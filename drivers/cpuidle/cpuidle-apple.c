@@ -132,6 +132,7 @@ static const char *const apple_cpuidle_socs[] = {
 	"apple,t8011",
 	"apple,t8015",
 	"apple,t8020",
+	"apple,t8030",
 	NULL
 };
 
