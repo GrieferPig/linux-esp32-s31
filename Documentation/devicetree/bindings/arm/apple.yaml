@@ -82,6 +82,10 @@ description: |
   - iPhone 8 Plus
   - iPhone X
 
+  Devices based on the "A13" SoC:
+
+  - iPhone 11 Pro
+
   Devices based on the "A18 Pro" SoC:
 
   - MacBook Neo (A18 Pro, 2026)
@@ -325,6 +329,13 @@ properties:
           - enum:
               - apple,j420 # iPad Pro 4 (12.9-inch) (Wi-Fi)
           - const: apple,t8027
+          - const: apple,arm-platform
+
+      - description: Apple A13 SoC based platforms
+        items:
+          - enum:
+              - apple,d421 # iPhone 11 Pro
+          - const: apple,t8030
           - const: apple,arm-platform
 
       - description: Apple A18 Pro SoC based platforms

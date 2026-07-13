@@ -92,12 +92,14 @@ properties:
           - apple,firestorm
           - apple,hurricane-zephyr
           - apple,icestorm
+          - apple,lightning
           - apple,mistral
           - apple,monsoon
           - apple,sawtooth
           - apple,tahiti-e
           - apple,tahiti-p
           - apple,tempest
+          - apple,thunder
           - apple,twister
           - apple,typhoon
           - apple,vortex
