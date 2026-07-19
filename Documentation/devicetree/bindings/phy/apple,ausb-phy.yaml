@@ -26,6 +26,7 @@ properties:
           - apple,t8011-ausb-phy
           - apple,t8015-ausb-phy
           - apple,t8020-ausb-phy
+          - apple,t8030-ausb-phy
       - const: apple,ausb-phy
 
   reg:
