@@ -80,6 +80,7 @@ dtb-$(CONFIG_ARCH_APPLE) += t8020-j218.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8020-n841.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8027-j420.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8030-d421.dtb
+dtb-$(CONFIG_ARCH_APPLE) += t8030-d79.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8103-j274.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8103-j293.dtb
 dtb-$(CONFIG_ARCH_APPLE) += t8103-j313.dtb
