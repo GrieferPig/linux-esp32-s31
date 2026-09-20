@@ -103,3 +103,4 @@ obj-$(CONFIG_PINCTRL_ULTRARISC)	+= ultrarisc/
 obj-$(CONFIG_PINCTRL_UNIPHIER)	+= uniphier/
 obj-$(CONFIG_PINCTRL_VISCONTI)	+= visconti/
 obj-$(CONFIG_PINCTRL_WMT)	+= vt8500/
+obj-$(CONFIG_PINCTRL_S5L8940X_GPIO)  += pinctrl-s5l8940x-gpio.o
