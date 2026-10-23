@@ -107,6 +107,10 @@ static const struct of_device_id st_accel_of_match[] = {
 		.compatible = "st,iis328dq",
 		.data = IIS328DQ_ACCEL_DEV_NAME,
 	},
+	{
+		.compatible = "st,lis3dsh-accel",
+		.data = LIS3DSH_ACCEL_DEV_NAME,
+	},
 	{ }
 };
 MODULE_DEVICE_TABLE(of, st_accel_of_match);
@@ -166,6 +170,7 @@ static const struct spi_device_id st_accel_id_table[] = {
 	{ .name = LIS302DL_ACCEL_DEV_NAME },
 	{ .name = LSM303C_ACCEL_DEV_NAME },
 	{ .name = IIS328DQ_ACCEL_DEV_NAME },
+	{ .name = LIS3DSH_ACCEL_DEV_NAME },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, st_accel_id_table);
