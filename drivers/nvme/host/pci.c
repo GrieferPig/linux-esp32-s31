@@ -3419,7 +3419,8 @@ static int nvme_pci_enable(struct nvme_dev *dev)
 	if (pci_enable_device_mem(pdev))
 		return result;
 
-	pci_set_master(pdev);
+	if (!dev->late_bus_master)
+		pci_set_master(pdev);
 
 	if (!nvme_pci_csts_readable(dev)) {
 		dev_dbg(dev->ctrl.device, "reading CSTS register failed\n");
@@ -3484,6 +3485,9 @@ static int nvme_pci_enable(struct nvme_dev *dev)
 		if (result)
 			goto free_irq;
 	}
+
+	if (dev->late_bus_master)
+		pci_set_master(pdev);
 
 	nvme_map_cmb(dev);
 
