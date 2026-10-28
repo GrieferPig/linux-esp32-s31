@@ -103,15 +103,16 @@ config APPLE_ADMAC
 	  Enable support for Audio DMA Controller found on Apple Silicon SoCs.
 
 config APPLE_SIO_DMA
-	tristate "Apple T8010 SmartIO DMA support"
+	tristate "Apple S8000/T8010 SmartIO DMA support"
 	depends on APPLE_SIO
 	select DMA_ENGINE
 	select DMA_VIRTUAL_CHANNELS
 	help
 	  Enable support for the DMA service provided by the SmartIO
-	  coprocessor on Apple T8010 SoCs. The first supported client is the
-	  SPI3 transmit channel used by the touchscreen controller. Transfers
-	  are submitted through the SmartIO firmware endpoint protocol.
+	  coprocessor on Apple S8000/S8003 and T8010 SoCs: one channel per
+	  firmware endpoint (SPI, MCA audio, UART), with slave scatter-gather
+	  and cyclic transfers submitted through the SmartIO endpoint
+	  protocol.
 
 config ARM_DMA350
 	tristate "Arm DMA-350 support"
