@@ -63,6 +63,13 @@ properties:
               - apple,s5l8960x-akf-mailbox-v1
           - const: apple,akf-mailbox-v1
 
+      - description:
+          The A7 IOP mailbox (AppleA7IOP) is an older variant found on the
+          A10, used for example by the GPU and always-on coprocessors. Each
+          message is a single 64-bit word with the endpoint in its top byte.
+        items:
+          - const: apple,t8010-a7iop-mailbox
+
   reg:
     maxItems: 1
 
