@@ -7,12 +7,14 @@
 #include <linux/compiler_attributes.h>
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/types.h>
 #include <linux/xarray.h>
 #include <uapi/drm/pvr_drm.h>
 
 #include "pvr_device.h"
 #include "pvr_rogue_fwif_shared.h"
+#include "pvr_vm.h"
 
 /* Forward declaration from pvr_free_list.h. */
 struct pvr_free_list;
@@ -81,9 +83,27 @@ struct pvr_hwrt_dataset {
 
 	/** @max_rts: Maximum render targets for this HWRT data set. */
 	u32 max_rts;
+
+	/** @pin_lock: Protects @vm_ctx and @pins. */
+	struct mutex pin_lock;
+
+	/**
+	 * @vm_ctx: VM context the first job on this data set ran in, or %NULL
+	 * before then. Jobs in any other VM context are refused.
+	 */
+	struct pvr_vm_context *vm_ctx;
+
+	/**
+	 * @pins: PM MLists of @data and the free lists in @free_lists, pinned in
+	 * @vm_ctx while this data set exists.
+	 */
+	struct pvr_vm_pin pins[ROGUE_FWIF_NUM_RTDATAS + ROGUE_FWIF_NUM_RTDATA_FREELISTS];
 };
 
 struct drm_gem_object *pvr_hwrt_data_resv_obj(struct pvr_hwrt_data *hwrt_data);
+
+int pvr_hwrt_dataset_bind_vm(struct pvr_hwrt_dataset *hwrt,
+			     struct pvr_vm_context *vm_ctx);
 
 struct pvr_hwrt_dataset *
 pvr_hwrt_dataset_create(struct pvr_file *pvr_file,
@@ -122,6 +142,9 @@ pvr_hwrt_dataset_lookup(struct pvr_file *pvr_file, u32 handle)
 
 void
 pvr_hwrt_dataset_put(struct pvr_hwrt_dataset *hwrt);
+
+void
+pvr_hwrt_dataset_destroy(struct pvr_hwrt_dataset *hwrt);
 
 /**
  * pvr_hwrt_data_lookup() - Lookup HWRT data pointer from handle and index
