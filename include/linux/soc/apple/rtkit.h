@@ -192,6 +192,19 @@ int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
 int apple_rtkit_poll(struct apple_rtkit *rtk);
 
 /*
+ * Convert an endpoint number relative to start of app endpoint to an absolute
+ * endpoint number.
+ *
+ * Returns the endpoint number on success, 0 on failure. A driver with an
+ * epmap_done callback may call it from that callback; others only once the
+ * co-processor runs.
+ *
+ * @rtk:            RTKit reference
+ * @app_ep:         Endpoint number relative to the first app endpoint
+ */
+u8 apple_rtkit_app_ep_to_ep(struct apple_rtkit *rtk, u8 app_ep);
+
+/*
  * Get RTKit protocol version.
  *
  * @rtk:            RTKit reference
