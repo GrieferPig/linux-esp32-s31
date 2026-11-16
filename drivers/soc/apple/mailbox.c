@@ -581,6 +581,31 @@ static const struct apple_mbox_hw apple_mbox_a7iop_hw = {
 	.irq_bit_send_empty = APPLE_A7IOP_MBOX_IRQ_A2I_EMPTY,
 };
 
+/*
+ * S5L8960X ANS1 uses AppleA7IOP V1. Unlike the A9/A10 V2 mailbox, its
+ * interrupt setup is a single enable write at +0x04 (irq_control_type MASK).
+ * Its FIFOs must be enabled at probe, before the client starts the IOP
+ * (control_enable); the V2 setup instead enables them when starting mailbox
+ * communication. The 64-bit endpoint/payload format and FIFO locations are
+ * shared.
+ */
+static const struct apple_mbox_hw apple_mbox_a7iop_v1_hw = {
+	.control_full = APPLE_A7IOP_MBOX_CONTROL_FULL,
+	.control_empty = APPLE_A7IOP_MBOX_CONTROL_EMPTY,
+	.control_enable = APPLE_A7IOP_MBOX_CONTROL_ENABLE,
+	/* The endpoint is split here; clients see a message and endpoint pair. */
+	.is_96bit = true,
+	.a2i_control = APPLE_A7IOP_MBOX_A2I_CONTROL,
+	.a2i_send0 = APPLE_A7IOP_MBOX_A2I_SEND,
+	.i2a_control = APPLE_A7IOP_MBOX_I2A_CONTROL,
+	.i2a_recv0 = APPLE_A7IOP_MBOX_I2A_RECV,
+	.packed_endpoint = true,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_MASK,
+	.irq_enable = 0x04,
+	.irq_bit_recv_not_empty = APPLE_A7IOP_MBOX_IRQ_I2A_NOT_EMPTY,
+	.irq_bit_send_empty = APPLE_A7IOP_MBOX_IRQ_A2I_EMPTY,
+};
+
 static const struct apple_mbox_hw apple_mbox_asc_hw = {
 	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
@@ -621,6 +646,8 @@ static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,asc-mailbox-v4", .data = &apple_mbox_asc_hw },
 	{ .compatible = "apple,t8015-asc-mailbox", .data = &apple_mbox_t8015_hw },
 	{ .compatible = "apple,t8010-a7iop-mailbox", .data = &apple_mbox_a7iop_hw },
+	/* The A7's ANS mailbox needs the V1 setup; listed before its fallback. */
+	{ .compatible = "apple,s5l8960x-akf-mailbox-v1", .data = &apple_mbox_a7iop_v1_hw },
 	/*
 	 * A7-A8X ANS/AKF coprocessors: same FIFO, mask and packing layout as
 	 * A7IOP. apple_mbox_akf_hw describes the same registers with the
