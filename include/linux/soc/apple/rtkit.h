@@ -195,4 +195,7 @@ int apple_rtkit_poll(struct apple_rtkit *rtk);
 void apple_rtkit_protocol_version(struct apple_rtkit *rtk, u16 *major_ver,
 				  u16 *minor_ver);
 
+/* Terminal only: bounded requests, no callback join or buffer release. */
+int apple_rtkit_shutdown_terminal(struct apple_rtkit *rtk);
+
 #endif /* _LINUX_APPLE_RTKIT_H_ */
