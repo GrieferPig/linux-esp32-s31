@@ -536,7 +536,7 @@ static const struct apple_mbox_hw apple_mbox_t8015_hw = {
 	.irq_control_type = APPLE_MBOX_IRQ_CTL_NONE,
 };
 
-static const struct apple_mbox_hw apple_mbox_akf_hw = {
+static const struct apple_mbox_hw __maybe_unused apple_mbox_akf_hw = {
 	.control_full = APPLE_AKF_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_AKF_MBOX_CONTROL_EMPTY,
 	.control_enable = APPLE_AKF_MBOX_CONTROL_ENABLE,
@@ -620,8 +620,13 @@ static const struct apple_mbox_hw apple_mbox_m3_hw = {
 static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,asc-mailbox-v4", .data = &apple_mbox_asc_hw },
 	{ .compatible = "apple,t8015-asc-mailbox", .data = &apple_mbox_t8015_hw },
-	{ .compatible = "apple,akf-mailbox-v1", .data = &apple_mbox_akf_hw },
 	{ .compatible = "apple,t8010-a7iop-mailbox", .data = &apple_mbox_a7iop_hw },
+	/*
+	 * A7-A8X ANS/AKF coprocessors: same FIFO, mask and packing layout as
+	 * A7IOP. apple_mbox_akf_hw describes the same registers with the
+	 * endpoint left in the message word for RTKit to split.
+	 */
+	{ .compatible = "apple,akf-mailbox-v1", .data = &apple_mbox_a7iop_hw },
 	{ .compatible = "apple,m3-mailbox-v2", .data = &apple_mbox_m3_hw },
 	{}
 };
