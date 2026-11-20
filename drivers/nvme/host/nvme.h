@@ -203,6 +203,12 @@ enum nvme_quirks {
 	 * The controller fetches 512 bytes for the 256 byte APST table
 	 */
 	NVME_QUIRK_APST_BUF_512			= (1 << 25),
+
+	/* Diagnostic host: expose namespaces read-only and reject media changes. */
+	NVME_QUIRK_READ_ONLY			= (1 << 26),
+
+	/* With READ_ONLY: permit only namespace 1 Write/Flush for bring-up. */
+	NVME_QUIRK_PRIMARY_NS_WRITES		= (1 << 27),
 };
 
 static inline char *nvme_quirk_name(enum nvme_quirks q)
@@ -260,6 +266,10 @@ static inline char *nvme_quirk_name(enum nvme_quirks q)
 		return "no_fua";
 	case NVME_QUIRK_APST_BUF_512:
 		return "apst_buf_512";
+	case NVME_QUIRK_READ_ONLY:
+		return "read_only";
+	case NVME_QUIRK_PRIMARY_NS_WRITES:
+		return "primary_ns_writes";
 	}
 
 	return "unknown";
