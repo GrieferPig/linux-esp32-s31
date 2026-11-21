@@ -494,6 +494,8 @@ properties:
           - ti,hdc1050
             # Temperature and humidity sensor with i2c interface
           - ti,hdc1080
+            # LED driver with DWI brightness control
+          - ti,lm3534
             # Thermometer with SPI interface
           - ti,lm70
           - ti,lm71
