@@ -634,6 +634,16 @@ config ADI_AXI_ADC
 	  To compile this driver as a module, choose M here: the
 	  module will be called adi-axi-adc.
 
+config APPLE_ORION_VBUS
+	tristate "Apple Orion Bellatrix Lightning VBUS ADC"
+	depends on I2C && OF
+	help
+	  Read the input voltage at the Lightning connector on boards with
+	  the Orion Bellatrix ADC wired to VBUS.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called apple-orion-vbus.
+
 config ASPEED_ADC
 	tristate "Aspeed ADC"
 	depends on ARCH_ASPEED || COMPILE_TEST
