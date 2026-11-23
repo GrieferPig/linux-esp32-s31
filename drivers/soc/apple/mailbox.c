@@ -586,8 +586,9 @@ static const struct apple_mbox_hw apple_mbox_a7iop_hw = {
  * interrupt setup is a single enable write at +0x04 (irq_control_type MASK).
  * Its FIFOs must be enabled at probe, before the client starts the IOP
  * (control_enable); the V2 setup instead enables them when starting mailbox
- * communication. The 64-bit endpoint/payload format and FIFO locations are
- * shared.
+ * communication. They are enabled again on every start too (needs_enable):
+ * after system sleep the A7's ANS mailbox comes back with its FIFOs off.
+ * The 64-bit endpoint/payload format and FIFO locations are shared.
  */
 static const struct apple_mbox_hw apple_mbox_a7iop_v1_hw = {
 	.control_full = APPLE_A7IOP_MBOX_CONTROL_FULL,
@@ -600,6 +601,7 @@ static const struct apple_mbox_hw apple_mbox_a7iop_v1_hw = {
 	.i2a_control = APPLE_A7IOP_MBOX_I2A_CONTROL,
 	.i2a_recv0 = APPLE_A7IOP_MBOX_I2A_RECV,
 	.packed_endpoint = true,
+	.needs_enable = true,
 	.irq_control_type = APPLE_MBOX_IRQ_CTL_MASK,
 	.irq_enable = 0x04,
 	.irq_bit_recv_not_empty = APPLE_A7IOP_MBOX_IRQ_I2A_NOT_EMPTY,
