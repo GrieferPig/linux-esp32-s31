@@ -11,7 +11,8 @@
  *
  * Each sensor accumulates samples between a "start" (CTL0 set, bit 3) and a
  * "freeze" (CTL0 clear, bit 3). A read freezes the accumulator, reads the
- * result word (BK: bit 31 valid, signed Q6 degrees Celsius in the low bits)
+ * result word (BK: bit 31 valid, signed Q6 degrees Celsius in the low bits),
+ * the interval's hottest and coolest codes (BK1, Q6 in bits 31:16 and 15:0)
  * and the sample count, and starts the next interval, as iOS's timer
  * callback does.
  */
@@ -46,6 +47,7 @@ enum s8003_page {
  * @ctl_set: CTL0 set register
  * @ctl_clear: CTL0 clear register
  * @bk: result register
+ * @bk1: interval maximum (31:16) and minimum (15:0) register
  * @count: accumulated sample count
  * @sign_bit: sign bit of the Q6 value (14 for sensor-accuracy 2, else 15)
  */
@@ -54,6 +56,7 @@ struct s8003_sensor_desc {
 	u16 ctl_set;
 	u16 ctl_clear;
 	u16 bk;
+	u16 bk1;
 	u16 count;
 	u8 sign_bit;
 };
@@ -66,11 +69,11 @@ struct s8003_sensor_desc {
  * and is not exposed.
  */
 static const struct s8003_sensor_desc s8003_sensors[] = {
-	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
-	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14 },
-	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x038, 15 },
-	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x078, 15 },
-	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x01c, 0x024, 14 },
+	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x11c, 0x124, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x028, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x068, 0x078, 15 },
+	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x228, 0x238, 15 },
 };
 
 struct s8003_thermal;
@@ -93,12 +96,13 @@ static int s8003_sample(struct s8003_sensor *s)
 {
 	const struct s8003_sensor_desc *d = s->desc;
 	void __iomem *base = s->priv->page[d->page];
-	u32 ctl, bk, count;
-	int temp;
+	u32 ctl, bk, bk1, count;
+	int temp, max, min;
 
 	writel(S8003_CTL0_ACCUMULATE, base + d->ctl_clear);
 	ctl = readl(base + d->ctl_set);
 	bk = readl(base + d->bk);
+	bk1 = readl(base + d->bk1);
 	count = readl(base + d->count);
 	writel(S8003_CTL0_ACCUMULATE, base + d->ctl_set);
 
@@ -107,6 +111,21 @@ static int s8003_sample(struct s8003_sensor *s)
 		return -EAGAIN;
 
 	temp = sign_extend32(bk, d->sign_bit) * 1000 / 64;
+	/*
+	 * Report the hottest code of the interval. Under load the CPU
+	 * sensors swing by 10 C and more within 100 ms, so the last code
+	 * alone often catches a dip, and a dip below the trip's hysteresis
+	 * makes step_wise release the CPUs while the die is still hot.
+	 * A new interval starts with BK1 at -25 C (max) and 125 C (min),
+	 * and BK1 can lag the count by one sample: use it only when the
+	 * pair is ordered, and never report less than the last code.
+	 */
+	if (count >= 2) {
+		max = sign_extend32(bk1 >> 16, d->sign_bit) * 1000 / 64;
+		min = sign_extend32(bk1, d->sign_bit) * 1000 / 64;
+		if (min <= max && max > temp)
+			temp = max;
+	}
 	/*
 	 * Reject impossible codes; iOS substitutes 30 C instead. Except a
 	 * code above 150 C right after a reading of 100 C or more: that is
