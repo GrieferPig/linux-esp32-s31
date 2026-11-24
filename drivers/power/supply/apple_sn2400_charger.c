@@ -25,6 +25,12 @@
 #define SN2400_STATUS_CHARGING		BIT(7)
 
 #define SN2400_REG_INPUT_LIMIT		0x09
+/*
+ * iOS AppleSN2400ChargerFunction writes the battery charge-current cap here,
+ * min(mA, 2550) / 10, and 0 to stop charging while the input stays on: that
+ * is how AppleARMPMUCharger's chargeLimit 0 (IsCharging false,
+ * PredictiveChargingInhibit, the PoSM SoC hold) reaches the charger.
+ */
 #define SN2400_REG_CHARGE_LIMIT		0x0d
 #define SN2400_REG_CONTROL		0x10
 #define SN2400_CONTROL_SPREAD_SPECTRUM	GENMASK(1, 0)
@@ -77,6 +83,25 @@
 #define SN2400_THERMAL_REDUCED_UA	500000
 
 /*
+ * Charge control from userspace (control mode without apple,keep-charge-limit):
+ * constant_charge_current caps 0x0d between SN2400_CHARGE_MIN_UA and the
+ * monitored battery's constant-charge-current-max (iOS's own ceiling, ADT
+ * charge-limits[0]); charge_behaviour inhibit-charge writes 0x0d = 0 and keeps
+ * the input on, force-discharge also turns the input off. The charge limit
+ * (charge_end, charge_start) holds the charge the same way. Anything but
+ * normal charging needs a gauge capacity no older than
+ * SN2400_THERMAL_STALE_MS and above SN2400_CHARGE_FLOOR_PCT; without one the
+ * charger charges as normal.
+ */
+#define SN2400_CHARGE_MIN_UA		100000
+#define SN2400_CHARGE_FLOOR_PCT		10
+#define SN2400_CHARGE_FLOOR_HYST_PCT	5
+#define SN2400_CHARGE_BEHAVIOURS \
+	(BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) | \
+	 BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE) | \
+	 BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE))
+
+/*
  * A board whose charger node has "apple,read-only" gets a driver that only
  * reads the status, input-limit and control registers and leaves the charger
  * as the bootloader programmed it: no foldback, no ADC, nothing written on
@@ -111,6 +136,12 @@ enum sn2400_thermal_level {
 	SN2400_THERMAL_NORMAL,
 	SN2400_THERMAL_REDUCED,
 	SN2400_THERMAL_OFF,
+};
+
+enum sn2400_charge_mode {
+	SN2400_CHARGE_NORMAL,
+	SN2400_CHARGE_INHIBIT,
+	SN2400_CHARGE_DISCHARGE,
 };
 
 enum sn2400_foldback_state {
@@ -169,6 +200,21 @@ struct sn2400_charger {
 	bool charge_held;
 	/* The thresholds are registered on the gauge's power supply */
 	bool charge_ext;
+	/* The input is known to be off (0x10 OFF, 0x09 = 0) */
+	bool input_off;
+	/* 0x0d may be changed at runtime: control mode, no keep-charge-limit */
+	bool charge_control;
+	/* Userspace settings, under lock */
+	unsigned int charge_ua;
+	enum power_supply_charge_behaviour behaviour;
+	/* Work state: last 0x0d written (-1 unknown), the applied mode */
+	int charge_reg;
+	enum sn2400_charge_mode mode;
+	/* At or below SN2400_CHARGE_FLOOR_PCT; cleared a little above it */
+	bool low;
+	int capacity;
+	unsigned long capacity_read_at;
+	bool capacity_read;
 };
 
 static int sn2400_read_adc(struct sn2400_charger *charger,
@@ -261,11 +307,14 @@ static int sn2400_set_input_limit(struct sn2400_charger *charger,
 		if (!ret)
 			ret = regmap_write(charger->regmap,
 					   SN2400_REG_INPUT_LIMIT, 0);
+		charger->input_off = !ret;
 		if (!ret)
 			*applied_ua = 0;
 
 		return ret;
 	}
+
+	charger->input_off = false;
 
 	/*
 	 * Give the charger the HDQ bus before enabling its input path. The
@@ -445,7 +494,67 @@ static int sn2400_match_gauge(struct power_supply *psy, void *data)
 static const enum power_supply_property sn2400_charge_limit_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
 	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
+
+/*
+ * Userspace charge control, shared by the charger and the gauge's battery.
+ * The work applies it at once; the limits are checked here.
+ */
+static int sn2400_set_charge_control(struct sn2400_charger *charger,
+				     enum power_supply_property psp, int value)
+{
+	if (!charger->charge_control)
+		return -EPERM;
+
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		/* Never above the battery's limit, iOS's own ceiling. */
+		if (value < SN2400_CHARGE_MIN_UA ||
+		    value > charger->max_charge_ua)
+			return -EINVAL;
+		value -= value % SN2400_INPUT_REG_STEP_UA;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		if (value < 0 ||
+		    value > POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE ||
+		    !(SN2400_CHARGE_BEHAVIOURS & BIT(value)))
+			return -EINVAL;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (value < 0 || value > 100)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* The start applies up to the end: either may be written first. */
+	mutex_lock(&charger->lock);
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		charger->charge_ua = value;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		charger->behaviour = value;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+		charger->charge_start = value;
+		break;
+	default:
+		charger->charge_end = value;
+		break;
+	}
+	/* Read the capacity and apply the change at the next run, now. */
+	WRITE_ONCE(charger->thermal_checked, 0);
+	if (!charger->stopped)
+		mod_delayed_work(system_percpu_wq, &charger->work, 0);
+	mutex_unlock(&charger->lock);
+
+	power_supply_changed(charger->psy);
+	return 0;
+}
 
 static int sn2400_charge_limit_get(struct power_supply *psy,
 				   const struct power_supply_ext *ext,
@@ -457,8 +566,10 @@ static int sn2400_charge_limit_get(struct power_supply *psy,
 	mutex_lock(&charger->lock);
 	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
 		val->intval = charger->charge_start;
-	else
+	else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
 		val->intval = charger->charge_end;
+	else
+		val->intval = charger->behaviour;
 	mutex_unlock(&charger->lock);
 	return 0;
 }
@@ -468,21 +579,7 @@ static int sn2400_charge_limit_set(struct power_supply *psy,
 				   void *data, enum power_supply_property psp,
 				   const union power_supply_propval *val)
 {
-	struct sn2400_charger *charger = data;
-
-	if (val->intval < 0 || val->intval > 100)
-		return -EINVAL;
-
-	/* The start applies up to the end: either may be written first. */
-	mutex_lock(&charger->lock);
-	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
-		charger->charge_start = val->intval;
-	else
-		charger->charge_end = val->intval;
-	if (!charger->stopped)
-		mod_delayed_work(system_percpu_wq, &charger->work, 0);
-	mutex_unlock(&charger->lock);
-	return 0;
+	return sn2400_set_charge_control(data, psp, val->intval);
 }
 
 static int sn2400_charge_limit_writeable(struct power_supply *psy,
@@ -494,6 +591,7 @@ static int sn2400_charge_limit_writeable(struct power_supply *psy,
 
 static const struct power_supply_ext sn2400_charge_limit_ext = {
 	.name = "apple-sn2400-charge-limit",
+	.charge_behaviours = SN2400_CHARGE_BEHAVIOURS,
 	.properties = sn2400_charge_limit_props,
 	.num_properties = ARRAY_SIZE(sn2400_charge_limit_props),
 	.get_property = sn2400_charge_limit_get,
@@ -513,7 +611,7 @@ static void sn2400_charge_limit_register(struct sn2400_charger *charger)
 {
 	int ret;
 
-	if (charger->charge_ext || !charger->gauge || !charger->control)
+	if (charger->charge_ext || !charger->gauge || !charger->charge_control)
 		return;
 	charger->charge_ext = true;
 	ret = power_supply_register_extension(charger->gauge,
@@ -529,22 +627,12 @@ static void sn2400_charge_limit_register(struct sn2400_charger *charger)
 }
 
 /*
- * Follow the battery temperature: the gauge is found once it has registered,
- * and read every SN2400_THERMAL_POLL_MS. Returns whether the level changed.
+ * The gauge of the monitored battery, once it has registered. A charger that
+ * may change its charge limit then gives the gauge's battery the thresholds
+ * and charge_behaviour, where desktops look for them.
  */
-static bool sn2400_update_thermal(struct sn2400_charger *charger)
+static void sn2400_find_gauge(struct sn2400_charger *charger)
 {
-	enum sn2400_thermal_level level = charger->thermal_level;
-	union power_supply_propval val;
-	int ret = -ENODEV;
-
-	if (!charger->thermal ||
-	    (charger->thermal_checked &&
-	     time_is_after_jiffies(charger->thermal_checked +
-				   msecs_to_jiffies(SN2400_THERMAL_POLL_MS))))
-		return false;
-	charger->thermal_checked = jiffies ?: 1;
-
 	if (!charger->gauge) {
 		struct sn2400_gauge_match match = { .battery = charger->battery };
 
@@ -552,6 +640,18 @@ static bool sn2400_update_thermal(struct sn2400_charger *charger)
 		charger->gauge = match.psy;
 	}
 	sn2400_charge_limit_register(charger);
+}
+
+/*
+ * Follow the battery temperature, read from the gauge by
+ * sn2400_update_gauge(). Returns whether the level changed.
+ */
+static bool sn2400_update_thermal(struct sn2400_charger *charger)
+{
+	enum sn2400_thermal_level level = charger->thermal_level;
+	union power_supply_propval val;
+	int ret = -ENODEV;
+
 	if (charger->gauge)
 		ret = power_supply_get_property(charger->gauge,
 						POWER_SUPPLY_PROP_TEMP, &val);
@@ -590,6 +690,216 @@ static bool sn2400_update_thermal(struct sn2400_charger *charger)
 	charger->thermal_level = level;
 
 	return true;
+}
+
+static bool sn2400_charge_control_active(struct sn2400_charger *charger)
+{
+	bool active;
+
+	mutex_lock(&charger->lock);
+	active = charger->behaviour != POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO ||
+		 charger->charge_end < 100;
+	mutex_unlock(&charger->lock);
+
+	return active;
+}
+
+static void sn2400_read_capacity(struct sn2400_charger *charger)
+{
+	union power_supply_propval val;
+	int ret = -ENODEV;
+
+	if (charger->gauge)
+		ret = power_supply_get_property(charger->gauge,
+						POWER_SUPPLY_PROP_CAPACITY,
+						&val);
+	if (ret || val.intval < 0 || val.intval > 100)
+		return;
+
+	charger->capacity = val.intval;
+	charger->capacity_read_at = jiffies;
+	charger->capacity_read = true;
+}
+
+/*
+ * Every SN2400_THERMAL_POLL_MS: the battery temperature for the guard, and
+ * the capacity while charge control needs it.
+ */
+static void sn2400_update_gauge(struct sn2400_charger *charger)
+{
+	unsigned long checked = READ_ONCE(charger->thermal_checked);
+
+	if (!charger->thermal && !charger->charge_control)
+		return;
+	if (checked && time_is_after_jiffies(checked +
+				msecs_to_jiffies(SN2400_THERMAL_POLL_MS)))
+		return;
+	WRITE_ONCE(charger->thermal_checked, jiffies ?: 1);
+
+	sn2400_find_gauge(charger);
+	if (charger->charge_control && sn2400_charge_control_active(charger))
+		sn2400_read_capacity(charger);
+	if (charger->thermal)
+		sn2400_update_thermal(charger);
+}
+
+static bool sn2400_capacity_fresh(struct sn2400_charger *charger)
+{
+	return charger->capacity_read &&
+	       time_is_after_jiffies(charger->capacity_read_at +
+				     msecs_to_jiffies(SN2400_THERMAL_STALE_MS));
+}
+
+/*
+ * What userspace asked for, as far as the battery allows it: anything but
+ * normal charging needs a fresh capacity above SN2400_CHARGE_FLOOR_PCT. The
+ * charge limit holds the charge from the end threshold until the capacity
+ * falls below the start threshold.
+ */
+static enum sn2400_charge_mode sn2400_charge_mode(struct sn2400_charger *charger)
+{
+	enum power_supply_charge_behaviour behaviour;
+	unsigned int start, end;
+
+	if (!charger->charge_control)
+		return SN2400_CHARGE_NORMAL;
+
+	mutex_lock(&charger->lock);
+	behaviour = charger->behaviour;
+	end = charger->charge_end;
+	start = min(charger->charge_start, end);
+	mutex_unlock(&charger->lock);
+
+	if (end >= 100)
+		charger->charge_held = false;
+	if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO && end >= 100)
+		return SN2400_CHARGE_NORMAL;
+	if (!sn2400_capacity_fresh(charger))
+		return SN2400_CHARGE_NORMAL;
+	if (charger->capacity <= SN2400_CHARGE_FLOOR_PCT)
+		charger->low = true;
+	else if (charger->capacity >
+		 SN2400_CHARGE_FLOOR_PCT + SN2400_CHARGE_FLOOR_HYST_PCT)
+		charger->low = false;
+	if (charger->low)
+		return SN2400_CHARGE_NORMAL;
+
+	if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE)
+		return SN2400_CHARGE_DISCHARGE;
+	if (behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+		return SN2400_CHARGE_INHIBIT;
+
+	if (charger->capacity >= end)
+		charger->charge_held = true;
+	else if (charger->capacity < start)
+		charger->charge_held = false;
+
+	return charger->charge_held ? SN2400_CHARGE_INHIBIT :
+				      SN2400_CHARGE_NORMAL;
+}
+
+/* Asleep nothing re-checks the capacity: do not charge through the band. */
+static bool sn2400_in_band(struct sn2400_charger *charger)
+{
+	unsigned int start, end;
+
+	mutex_lock(&charger->lock);
+	end = charger->charge_end;
+	start = min(charger->charge_start, end);
+	mutex_unlock(&charger->lock);
+
+	return charger->charge_control && end < 100 &&
+	       sn2400_capacity_fresh(charger) && !charger->low &&
+	       charger->capacity >= start;
+}
+
+static void sn2400_log_charge_mode(struct sn2400_charger *charger,
+				   enum sn2400_charge_mode mode)
+{
+	bool fresh = sn2400_capacity_fresh(charger);
+	unsigned int start, end;
+
+	mutex_lock(&charger->lock);
+	end = charger->charge_end;
+	start = min(charger->charge_start, end);
+	mutex_unlock(&charger->lock);
+
+	if (mode == SN2400_CHARGE_DISCHARGE)
+		dev_info(charger->dev,
+			 "battery at %d %%: input off, running from the battery\n",
+			 charger->capacity);
+	else if (mode == SN2400_CHARGE_INHIBIT && charger->charge_held)
+		dev_info(charger->dev,
+			 "battery at %d %%: charging held (charge limit %u..%u %%)\n",
+			 charger->capacity, start, end);
+	else if (mode == SN2400_CHARGE_INHIBIT)
+		dev_info(charger->dev,
+			 "battery at %d %%: charging inhibited, running from the input\n",
+			 charger->capacity);
+	else if (sn2400_charge_control_active(charger) &&
+		 (!fresh || charger->low))
+		dev_warn(charger->dev,
+			 "battery %s: charging as normal despite charge control\n",
+			 fresh ? "low" : "capacity unknown");
+	else
+		dev_info(charger->dev, "charging resumed\n");
+}
+
+/*
+ * 0x0d: the charge-current cap, or 0 to stop charging with the input on. The
+ * suspend handler's choice is quiet: it is undone at resume.
+ */
+static int sn2400_apply_charge_mode(struct sn2400_charger *charger,
+				    enum sn2400_charge_mode mode, bool quiet)
+{
+	int max_reg = charger->max_charge_ua / SN2400_INPUT_REG_STEP_UA;
+	unsigned int charge_ua;
+	int reg;
+	int ret;
+
+	if (!charger->charge_control)
+		return 0;
+
+	mutex_lock(&charger->lock);
+	charge_ua = min(charger->charge_ua, charger->max_charge_ua);
+	mutex_unlock(&charger->lock);
+
+	reg = mode == SN2400_CHARGE_NORMAL ?
+		charge_ua / SN2400_INPUT_REG_STEP_UA : 0;
+
+	/*
+	 * A held charge or a lowered cap must stay: check that nothing reset
+	 * 0x0d. The default, the full limit, is left alone as before.
+	 */
+	if (charger->charge_reg >= 0 && charger->charge_reg != max_reg) {
+		unsigned int now;
+
+		if (!regmap_read(charger->regmap, SN2400_REG_CHARGE_LIMIT,
+				 &now) && now != charger->charge_reg) {
+			dev_warn_ratelimited(charger->dev,
+					     "charge limit %#04x became %#04x\n",
+					     charger->charge_reg, now);
+			charger->charge_reg = -1;
+		}
+	}
+
+	if (reg != charger->charge_reg) {
+		ret = regmap_write(charger->regmap, SN2400_REG_CHARGE_LIMIT,
+				   reg);
+		if (ret) {
+			charger->charge_reg = -1;
+			return ret;
+		}
+		charger->charge_reg = reg;
+	}
+
+	if (!quiet && mode != charger->mode) {
+		WRITE_ONCE(charger->mode, mode);
+		sn2400_log_charge_mode(charger, mode);
+		power_supply_changed(charger->psy);
+	}
+
+	return 0;
 }
 
 static void sn2400_log_usb_host(struct sn2400_charger *charger)
@@ -643,66 +953,13 @@ static int sn2400_lower_input_limit(struct sn2400_charger *charger,
 	return ret;
 }
 
-/* Program the battery charge current: none while held, else the limit. */
-static int sn2400_write_charge_limit(struct sn2400_charger *charger, bool held)
-{
-	return regmap_write(charger->regmap, SN2400_REG_CHARGE_LIMIT,
-			    held ? 0 : charger->max_charge_ua /
-				       SN2400_INPUT_REG_STEP_UA);
-}
-
-/*
- * Hold or release the charge from the gauge's capacity, read with the
- * temperature (the gauge is found by sn2400_update_thermal()).
- */
-static int sn2400_update_hold(struct sn2400_charger *charger)
-{
-	union power_supply_propval val = { .intval = -1 };
-	unsigned int start, end;
-	bool held;
-	int ret;
-
-	mutex_lock(&charger->lock);
-	end = charger->charge_end;
-	start = min(charger->charge_start, end);
-	held = charger->charge_held;
-	mutex_unlock(&charger->lock);
-
-	if (end >= 100) {
-		held = false;
-	} else if (charger->gauge &&
-		   !power_supply_get_property(charger->gauge,
-					      POWER_SUPPLY_PROP_CAPACITY, &val)) {
-		if (val.intval >= end)
-			held = true;
-		else if (val.intval < start)
-			held = false;
-	}
-	if (held == charger->charge_held)
-		return 0;
-
-	ret = sn2400_write_charge_limit(charger, held);
-	if (ret)
-		return ret;
-	mutex_lock(&charger->lock);
-	charger->charge_held = held;
-	mutex_unlock(&charger->lock);
-	if (held)
-		dev_info(charger->dev, "battery at %d %%: charging held (charge limit %u..%u %%)\n",
-			 val.intval, start, end);
-	else
-		dev_info(charger->dev, "charging resumed (charge limit %u..%u %%)\n",
-			 start, end);
-	power_supply_changed(charger->psy);
-	return 0;
-}
-
 static void sn2400_charger_work(struct work_struct *work)
 {
 	struct sn2400_charger *charger =
 		container_of(to_delayed_work(work), struct sn2400_charger, work);
 	unsigned int input_limit_ua = charger->input_limit_ua;
 	unsigned int next_poll_ms = SN2400_STABLE_POLL_MS;
+	enum sn2400_charge_mode mode;
 	unsigned int status;
 	int ibus_ua = 0;
 	int vbus_uv = 0;
@@ -711,6 +968,10 @@ static void sn2400_charger_work(struct work_struct *work)
 	ret = regmap_read(charger->regmap, SN2400_REG_STATUS, &status);
 	if (ret)
 		goto fail_safe;
+
+	/* Give the battery its charge thresholds even before a cable comes. */
+	if (charger->charge_control)
+		sn2400_find_gauge(charger);
 
 	if (!(status & SN2400_STATUS_VBUS)) {
 		if (input_limit_ua) {
@@ -743,24 +1004,29 @@ static void sn2400_charger_work(struct work_struct *work)
 	charger->vbus_absent = false;
 	sn2400_log_usb_host(charger);
 
-	if (sn2400_update_thermal(charger) &&
-	    charger->thermal_level == SN2400_THERMAL_OFF) {
-		ret = sn2400_disable_input(charger);
-		if (ret)
-			goto fail_safe;
+	sn2400_update_gauge(charger);
+	mode = sn2400_charge_mode(charger);
+	ret = sn2400_apply_charge_mode(charger, mode, false);
+	if (ret)
+		goto fail_safe;
+
+	/*
+	 * A hot or cold battery, or force-discharge: no input, the phone runs
+	 * on its battery. Off until allowed again, then probe anew.
+	 */
+	if (charger->thermal_level == SN2400_THERMAL_OFF ||
+	    mode == SN2400_CHARGE_DISCHARGE) {
+		if (!charger->input_off) {
+			ret = sn2400_disable_input(charger);
+			if (ret)
+				goto fail_safe;
+		}
 		input_limit_ua = 0;
-		/* Off until the battery is back in range, then probe anew. */
 		charger->state = SN2400_FOLDBACK_IDLE;
 		charger->target_limit_ua = 0;
-	}
-	if (charger->thermal_level == SN2400_THERMAL_OFF) {
 		sn2400_cache(charger, 0, status, 0, 0, 0);
 		goto out_schedule;
 	}
-
-	ret = sn2400_update_hold(charger);
-	if (ret)
-		goto fail_safe;
 
 	/* The USB host or the battery temperature lowered the cap: follow it at once. */
 	if (charger->state != SN2400_FOLDBACK_IDLE &&
@@ -948,10 +1214,16 @@ static int sn2400_charger_get_property(struct power_supply *psy,
 		ret = charger->status_error;
 		if (ret)
 			break;
-		if (!(charger->status & SN2400_STATUS_VBUS))
+		/*
+		 * The status bit stays set while charge control holds the
+		 * charge (0x0d = 0): report what the driver applied.
+		 */
+		if (!(charger->status & SN2400_STATUS_VBUS) ||
+		    READ_ONCE(charger->mode) == SN2400_CHARGE_DISCHARGE)
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else if ((charger->status & SN2400_STATUS_CHARGING) &&
-			 !charger->charge_held)
+		else if (READ_ONCE(charger->mode) == SN2400_CHARGE_INHIBIT)
+			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
+		else if (charger->status & SN2400_STATUS_CHARGING)
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -992,6 +1264,12 @@ static int sn2400_charger_get_property(struct power_supply *psy,
 	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX:
 		val->intval = charger->max_charge_ua;
 		break;
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+		val->intval = charger->charge_ua;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		val->intval = charger->behaviour;
+		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
 		val->intval = charger->usb_grant_ua;
 		break;
@@ -1011,8 +1289,25 @@ static const enum power_supply_property sn2400_charger_properties[] = {
 	POWER_SUPPLY_PROP_CURRENT_NOW,
 	POWER_SUPPLY_PROP_CURRENT_MAX,
 	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT_MAX,
+	POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 	POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT,
 };
+
+static int sn2400_charger_property_is_writeable(struct power_supply *psy,
+						enum power_supply_property property)
+{
+	struct sn2400_charger *charger = power_supply_get_drvdata(psy);
+
+	/* input_current_limit stays the USB controller's, kernel only. */
+	switch (property) {
+	case POWER_SUPPLY_PROP_CONSTANT_CHARGE_CURRENT:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		return charger->charge_control;
+	default:
+		return 0;
+	}
+}
 
 /*
  * The USB device controller reports what the host allows (usb-psy-name):
@@ -1028,7 +1323,7 @@ static int sn2400_charger_set_property(struct power_supply *psy,
 	unsigned int grant;
 
 	if (property != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
-		return -EINVAL;
+		return sn2400_set_charge_control(charger, property, val->intval);
 
 	grant = max(val->intval, 0);
 	mutex_lock(&charger->lock);
@@ -1057,10 +1352,13 @@ static const struct power_supply_desc sn2400_charger_desc = {
 	.num_properties = ARRAY_SIZE(sn2400_charger_properties),
 	.get_property = sn2400_charger_get_property,
 	.set_property = sn2400_charger_set_property,
+	.property_is_writeable = sn2400_charger_property_is_writeable,
+	.charge_behaviours = SN2400_CHARGE_BEHAVIOURS,
 };
 
 static int sn2400_charger_stop(struct sn2400_charger *charger)
 {
+	int max_reg = charger->max_charge_ua / SN2400_INPUT_REG_STEP_UA;
 	bool changed;
 	int ret;
 
@@ -1072,9 +1370,18 @@ static int sn2400_charger_stop(struct sn2400_charger *charger)
 	if (!charger->control)
 		return 0;
 
-	/* Whatever runs next (a kexec'd kernel, iBoot) finds full charging. */
-	if (charger->charge_held && !sn2400_write_charge_limit(charger, false))
-		charger->charge_held = false;
+	/*
+	 * Whatever runs next (a kexec'd kernel, iBoot) finds full charging: a
+	 * 0 would survive into iBoot and the next kernel.
+	 */
+	if (charger->charge_control && charger->charge_reg != max_reg) {
+		if (regmap_write(charger->regmap, SN2400_REG_CHARGE_LIMIT,
+				 max_reg))
+			dev_err(charger->dev,
+				"failed to restore the charge limit\n");
+		else
+			charger->charge_reg = max_reg;
+	}
 
 	ret = sn2400_disable_input(charger);
 	mutex_lock(&charger->lock);
@@ -1204,7 +1511,8 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 	struct sn2400_charger *charger;
 	struct device *hwmon;
 	u32 input_limit_ua;
-	unsigned int status;
+	unsigned int status, boot_reg;
+	bool keep;
 	int ret;
 
 	charger = devm_kzalloc(&pdev->dev, sizeof(*charger), GFP_KERNEL);
@@ -1239,6 +1547,7 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 	charger->session_max_input_ua = input_limit_ua;
 	charger->vbus_since = jiffies;
 	charger->usb_host_logged = -1;
+	charger->charge_reg = -1;
 
 	ret = devm_mutex_init(&pdev->dev, &charger->adc_lock);
 	if (ret)
@@ -1266,6 +1575,14 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 				     "failed to read initial charger status\n");
 	charger->status = status;
 	charger->status_error = 0;
+
+	/*
+	 * The power-supply core sets the sysfs modes from
+	 * property_is_writeable() at registration: decide now whether
+	 * userspace may change the charge limit.
+	 */
+	keep = device_property_read_bool(&pdev->dev, "apple,keep-charge-limit");
+	charger->charge_control = charger->control && !keep;
 
 	psy_config.drv_data = charger;
 	psy_config.fwnode = dev_fwnode(&pdev->dev);
@@ -1296,17 +1613,16 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 			   battery_info->temp_alert_min != INT_MIN ||
 			   battery_info->temp_alert_max != INT_MAX;
 	power_supply_put_battery_info(charger->psy, battery_info);
+	/* The gauge of the same battery: temperature and capacity. */
+	charger->battery = fwnode_find_reference(dev_fwnode(&pdev->dev),
+						 "monitored-battery", 0);
+	if (IS_ERR(charger->battery))
+		return dev_err_probe(&pdev->dev, PTR_ERR(charger->battery),
+				     "no monitored battery\n");
+	ret = devm_add_action_or_reset(&pdev->dev, sn2400_put_battery, charger);
+	if (ret)
+		return ret;
 	if (charger->thermal) {
-		charger->battery = fwnode_find_reference(dev_fwnode(&pdev->dev),
-							 "monitored-battery", 0);
-		if (IS_ERR(charger->battery))
-			return dev_err_probe(&pdev->dev,
-					     PTR_ERR(charger->battery),
-					     "no monitored battery\n");
-		ret = devm_add_action_or_reset(&pdev->dev, sn2400_put_battery,
-					       charger);
-		if (ret)
-			return ret;
 		dev_info(&pdev->dev,
 			 "battery %d..%d C, full input %d..%d C\n",
 			 charger->temp_min / 10, charger->temp_max / 10,
@@ -1343,7 +1659,11 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 			 "read-only: status %#04x input %#04x control %#04x charge %#04x hdq %#04x\n",
 			 status, input_reg, control_reg, charge_reg, hdq_reg);
 		/* Report the limit the bootloader left (D111 encoding: 10 mA steps). */
+		if (!charge_reg)
+			dev_warn(&pdev->dev,
+				 "charging is stopped (0x0d = 0), likely left by a crashed kernel; a controlling boot restores it\n");
 		charger->max_charge_ua = charge_reg * SN2400_INPUT_REG_STEP_UA;
+		charger->charge_ua = charger->max_charge_ua;
 		sn2400_cache(charger, 0, status, 0, 0,
 			     sn2400_monitor_input_limit(control_reg,
 							input_reg));
@@ -1353,16 +1673,24 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 	/*
 	 * "apple,keep-charge-limit": leave 0x0d as the bootloader set it, as
 	 * the iPhone 6s Plus's iOS driver does, and report what it holds.
+	 *
+	 * Except a 0, which is how charge control stops charging. Nothing
+	 * restores it when a kernel dies with charging held (a panic or an
+	 * emergency restart skips shutdown, and the I2C controller has no
+	 * atomic transfers for a restart handler), and iBoot may not either.
+	 * A controlling probe never keeps a 0, whatever the mode.
 	 */
-	if (device_property_read_bool(&pdev->dev, "apple,keep-charge-limit")) {
-		unsigned int charge_reg;
+	ret = regmap_read(charger->regmap, SN2400_REG_CHARGE_LIMIT, &boot_reg);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret,
+				     "failed to read charge limit\n");
+	if (!boot_reg)
+		dev_warn(&pdev->dev,
+			 "charging was left stopped (0x0d = 0), likely by a crashed kernel: restoring %u mA\n",
+			 charger->max_charge_ua / 1000);
 
-		ret = regmap_read(charger->regmap, SN2400_REG_CHARGE_LIMIT,
-				  &charge_reg);
-		if (ret)
-			return dev_err_probe(&pdev->dev, ret,
-					     "failed to read charge limit\n");
-		charger->max_charge_ua = charge_reg * SN2400_INPUT_REG_STEP_UA;
+	if (keep && boot_reg) {
+		charger->max_charge_ua = boot_reg * SN2400_INPUT_REG_STEP_UA;
 	} else {
 		ret = regmap_write(charger->regmap, SN2400_REG_CHARGE_LIMIT,
 				   charger->max_charge_ua /
@@ -1370,7 +1698,10 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 		if (ret)
 			return dev_err_probe(&pdev->dev, ret,
 					     "failed to program battery charge current limit\n");
+		charger->charge_reg =
+			charger->max_charge_ua / SN2400_INPUT_REG_STEP_UA;
 	}
+	charger->charge_ua = charger->max_charge_ua;
 
 	hwmon = devm_hwmon_device_register_with_info(&pdev->dev, "sn2400",
 						     charger,
@@ -1408,6 +1739,7 @@ static void sn2400_charger_shutdown(struct platform_device *pdev)
 static int sn2400_charger_suspend(struct device *dev)
 {
 	struct sn2400_charger *charger = dev_get_drvdata(dev);
+	enum sn2400_charge_mode mode;
 	unsigned int input_limit_ua;
 	unsigned int status;
 	int ret;
@@ -1424,9 +1756,22 @@ static int sn2400_charger_suspend(struct device *dev)
 	if (ret)
 		goto restart;
 
-	/* Asleep the work does not run: a hot or cold battery gets no input. */
+	/*
+	 * Asleep the work does not run. Hold the charge from the start
+	 * threshold up, so a night on a charger does not pass the end
+	 * threshold; below it the phone charges and may.
+	 */
+	mode = sn2400_charge_mode(charger);
+	if (mode == SN2400_CHARGE_NORMAL && sn2400_in_band(charger))
+		mode = SN2400_CHARGE_INHIBIT;
+	ret = sn2400_apply_charge_mode(charger, mode, true);
+	if (ret)
+		goto restart;
+
+	/* A hot or cold battery, or force-discharge, gets no input. */
 	if ((status & SN2400_STATUS_VBUS) &&
-	    charger->thermal_level != SN2400_THERMAL_OFF) {
+	    charger->thermal_level != SN2400_THERMAL_OFF &&
+	    mode != SN2400_CHARGE_DISCHARGE) {
 		input_limit_ua = min(charger->session_max_input_ua,
 				     SN2400_INPUT_START_UA);
 		ret = sn2400_set_input_limit(charger, input_limit_ua,
@@ -1450,6 +1795,12 @@ static int sn2400_charger_resume(struct device *dev)
 {
 	struct sn2400_charger *charger = dev_get_drvdata(dev);
 
+	/*
+	 * jiffies stood still asleep: the last capacity is as old as the
+	 * sleep. Read the gauge before deciding anything.
+	 */
+	charger->capacity_read = false;
+	WRITE_ONCE(charger->thermal_checked, 0);
 	sn2400_charger_start(charger, -EAGAIN);
 
 	return 0;

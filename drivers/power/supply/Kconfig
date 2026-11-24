@@ -351,6 +351,13 @@ config CHARGER_APPLE_SN2400
 	  state and the input limit the bootloader left, and writes no charger
 	  register. The control module parameter overrides the DT.
 
+	  Userspace can lower the battery charge current (constant_charge_current,
+	  never above the monitored battery's limit), stop charging while the
+	  phone keeps running from the cable (charge_behaviour inhibit-charge) or
+	  run it from its battery (force-discharge), and hold the battery at a
+	  charge level (charge_control_end_threshold and start_threshold on the
+	  gauge's battery). Without a battery capacity it charges as normal.
+
 config APPLE_BELLATRIX_POWER
 	tristate "Apple Bellatrix USB power status"
 	depends on I2C
