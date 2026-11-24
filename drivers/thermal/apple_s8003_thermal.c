@@ -60,12 +60,16 @@ struct s8003_sensor_desc {
 
 /*
  * Sensor IDs are the hardware channels: SOC0..SOC2, then TCC0..TCC2.
- * Only SOC0, SOC1 and TCC2 have been checked against live readings on
- * J71t; the other three are not exposed until their mapping is.
+ * SOC0, SOC1 and TCC2 have been checked against live readings on J71t,
+ * TCC0 and TCC1 on an iPhone 6s Plus (N66), where TCC1 is the hottest of
+ * the CPU complex sensors under load. SOC2 never reads valid on the N66
+ * and is not exposed.
  */
 static const struct s8003_sensor_desc s8003_sensors[] = {
 	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
 	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14 },
+	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x038, 15 },
+	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x060, 0x078, 15 },
 	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x220, 0x238, 15 },
 };
 
@@ -103,9 +107,21 @@ static int s8003_sample(struct s8003_sensor *s)
 		return -EAGAIN;
 
 	temp = sign_extend32(bk, d->sign_bit) * 1000 / 64;
-	/* Reject impossible codes; iOS substitutes 30 C instead. */
-	if (temp < -40000 || temp > 150000)
+	/*
+	 * Reject impossible codes; iOS substitutes 30 C instead. Except a
+	 * code above 150 C right after a reading of 100 C or more: that is
+	 * a sensor at the end of its range (the TCC sensors read 160.8 C
+	 * just before an N66 reset itself), so report 150 C and keep the
+	 * zone hot instead of failing its reads. A lone high code from a
+	 * cool sensor stays an error, so it cannot trip the critical trip.
+	 */
+	if (temp < -40000)
 		return -ERANGE;
+	if (temp > 150000) {
+		if (!s->valid || s->temp < 100000)
+			return -ERANGE;
+		temp = 150000;
+	}
 
 	s->temp = temp;
 	s->sampled = jiffies;
