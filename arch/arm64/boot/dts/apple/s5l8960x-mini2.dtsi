@@ -413,6 +413,59 @@
 };
 
 /*
+ * The built-in microphones, the same on every iPad mini 2 and 3 (IPSW
+ * device trees of J85, J86, J87, J85m, J86m and J87m): the headset codec,
+ * a CS42L81 on SPI2 (/arm-io/spi2/audio-codec, chip select 0 on pin 79,
+ * which the spi2 pins mux as SPI2's own), sends DMIC1A and DMIC1B
+ * (dmic1a-intmic, dmic1b-intmic; the product node says builtin-mics = 2)
+ * to MCA0 (/arm-io/mca0/audio-codec, the iPad Air's iisConfig: I2S, two
+ * 16-bit slots, the codec drives the clocks from MCA0's 12 MHz MCLK). The
+ * SPI node's reg is the iPad Air's, so the control port runs at the iPad
+ * Air's rate.
+ *
+ * Unlike the iPad Air's, this codec drives no speakers (no aoutN-speaker,
+ * spkr_mute or spkr-gain-db in the ADT): the speakers are the CS35L19s
+ * above. The card is capture only. The headphone output (hpout-hp), the
+ * headset microphone (mic2-extmic), the jack switches (ext_sw1 and ext_sw2,
+ * AP GPIO 9 and 8) and the codec interrupt (AP GPIO 13) are not described.
+ */
+&spi2 {
+	status = "okay";
+
+	cs42l81: audio-codec@0 {
+		compatible = "cirrus,cs42l81";
+		reg = <0>;
+		spi-max-frequency = <100000>;
+		clocks = <&mca0>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+	};
+};
+
+/ {
+	sound-mics {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPad mini Microphones";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&mics_codec_dai>;
+		simple-audio-card,frame-master = <&mics_codec_dai>;
+		simple-audio-card,widgets = "Microphone", "Internal Mic";
+		simple-audio-card,routing = "DMIC1A", "Internal Mic",
+					    "DMIC1B", "Internal Mic";
+		/* no playback stream: nothing can power the codec's outputs */
+		capture-only;
+
+		simple-audio-card,cpu {
+			sound-dai = <&mca0>;
+		};
+
+		mics_codec_dai: simple-audio-card,codec {
+			sound-dai = <&cs42l81>;
+		};
+	};
+};
+
+/*
  * The ambient light sensor, the same in the device trees of every iPad
  * mini 2 and 3 (J85-J87, J85m-J87m: i2c3/als, als,ct819 at 0x39, interrupt
  * GPIO 17). Its alsCalibration refers to the unit's SysCfg LSCI record,
