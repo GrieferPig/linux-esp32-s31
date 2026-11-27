@@ -542,6 +542,18 @@ static int cs42l81_core_power_up(struct cs42l81 *cs)
 
 	cs42l81_clear_status(cs);
 
+	/*
+	 * The output drivers stay powered down until a playback route asks
+	 * for them: the speaker and headphone events clear these bits. iOS
+	 * disableAudio leaves the same bits set (0x0220 = 0x28, 0x022e =
+	 * 0x18). Set them here too, so that a capture-only card (iPad mini 2
+	 * and 3, whose speakers are separate amplifiers) never depends on the
+	 * reset state of the drivers.
+	 */
+	regmap_set_bits(map, CS42L81_DRV_PDN,
+			CS42L81_DRV_PDN_HP | CS42L81_DRV_PDN_LINE);
+	regmap_set_bits(map, CS42L81_SPK_PDN, CS42L81_SPK_PDN_ALL);
+
 	ret = regmap_read(map, CS42L81_REVID, &rev);
 	if (ret) {
 		dev_err(cs->dev, "failed to read the revision: %d\n", ret);
