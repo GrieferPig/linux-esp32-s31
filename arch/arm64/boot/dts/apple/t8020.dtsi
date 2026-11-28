@@ -557,6 +557,85 @@
 			};
 		};
 
+		/*
+		 * The Always-On Processor, from the ADT's aop node (iop,ascwrap-v2):
+		 * its ASC wrapper with the mailbox at +0x8000, its reset vector
+		 * base (as for the PMP) and its SRAM (the nub's region-base and
+		 * region-size). The ADT lists its interrupts as 190, 189, 192,
+		 * 191, the order it lists the PMP's 301, 300, 303, 302 in. It
+		 * reaches memory through dart-aop, stream 0 (mapper-aop). "ps" is
+		 * the power state of the AOP blocks its firmware tunes first,
+		 * which iBoot leaves on. The firmware also tunes blocks in the
+		 * debug domain, which iBoot leaves on and Linux would otherwise
+		 * turn off as unused.
+		 */
+		dart_aop: iommu@24ac00000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x4ac00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 204 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			/*
+			 * The AOP's own accesses (stream 15) pass through to
+			 * 0x2_xxxx_xxxx: ADT "bypass" 0x8000, "bypass-address"
+			 * byte 15 = 2.
+			 */
+			apple,bypass-address = <15 0x2>;
+		};
+
+		aop_mbox: mbox@24a408000 {
+			compatible = "apple,t8020-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x4a408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 189 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 190 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 191 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 192 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
+		aop: aop@24a400000 {
+			compatible = "apple,t8020-aop";
+			reg = <0x2 0x4a400000 0x0 0x4000>,
+			      <0x2 0x4a050000 0x0 0x4000>,
+			      <0x2 0x4ae00000 0x0 0x190000>,
+			      <0x2 0x3d2840c8 0x0 0x4>;
+			reg-names = "akf", "control", "sram", "ps";
+			mboxes = <&aop_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dart_aop 0>;
+			power-domains = <&ps_debug>;
+			/*
+			 * Off here: the firmware is board-specific, and each
+			 * board names its file from the IPSW in firmware-name.
+			 */
+			status = "disabled";
+
+			aop_accel: accel {
+				compatible = "apple,t8010-aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8010-aop-gyro";
+			};
+
+			/*
+			 * The link to the SMC. iBoot reserves the last 8 KiB of
+			 * the AOP's SRAM for its rings (smc-shared-region-base/
+			 * -size); the doorbells are the ADT's smc-aop
+			 * link-tx_config and smc-control smc-aop-charge-config.
+			 */
+			aop_smc: smc-control {
+				compatible = "apple,t8020-aop-smc-control";
+				apple,smc = <&smc>;
+				apple,shared-region = /bits/ 64 <0x24af8e000 0x2000>;
+				apple,smc-doorbell = <0x2 0x3e430000 0x20 0x2d>;
+				apple,aop-doorbell = <0x2 0x4a430000 0x80 0x2f>;
+			};
+		};
+
 		/* The always-on processor's GPIOs, 52 pins. */
 		pinctrl_aop: pinctrl@24a820000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
