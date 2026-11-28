@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple S8000 and T8010 Always-On Processor (AOP)
+ * Apple S8000 to T8020 Always-On Processor (AOP)
  *
  * The AOP runs RTKit firmware that the operating system loads: a main image
  * into the AOP's SRAM and an external segment into system memory, with boot
  * arguments filled in. On the S8000 (A9) the AOP sees its SRAM through a window
  * that has to be set up first, and its firmware takes more boot arguments.
+ * The A12's AOP is a 64-bit core whose firmware is a single Mach-O image,
+ * which the driver lays out in the SRAM the way iBoot does on iOS.
  * Its services talk AFK/EPIC over shared ring buffers on the RTKit
  * application endpoints, as on later SoCs (see the Asahi Linux AOP
  * driver). Each service with a device tree child node of the same name gets a
@@ -21,8 +23,10 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
+#include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/iopoll.h>
 #include <linux/list.h>
+#include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -34,6 +38,10 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+
+#ifdef CONFIG_ARM_ARCH_TIMER
+#include <asm/arch_timer.h>
+#endif
 
 #define APPLE_AOP_CPU_CONTROL		0x44
 #define APPLE_AOP_CPU_CONTROL_RUN	BIT(4)
@@ -57,14 +65,41 @@
 /*
  * Main image: an RTKit header ("uuid", then its version) that gives the
  * offset and size of the boot argument key/value block. Version 5 (iPadOS 16)
- * has two more words before them than version 4 (iOS 15).
+ * has two more words before them than version 4 (iOS 15). The 32-bit
+ * firmware has it at 0x20, the A12's 64-bit firmware at 0x204, after its
+ * reset vector page.
  */
-#define APPLE_AOP_IMAGE_MAGIC		0x20
 #define APPLE_AOP_IMAGE_MAGIC_UUID	0x64697575	/* "uuid" */
-#define APPLE_AOP_IMAGE_VERSION		0x24
-#define APPLE_AOP_IMAGE_BOOTARGS_V4	0x40
-#define APPLE_AOP_IMAGE_BOOTARGS_V5	0x48
-#define APPLE_AOP_IMAGE_HEADER_SIZE	0x50
+#define APPLE_AOP_IMAGE_VERSION		0x04
+#define APPLE_AOP_IMAGE_BOOTARGS_V4	0x20
+#define APPLE_AOP_IMAGE_BOOTARGS_V5	0x28
+#define APPLE_AOP_IMAGE_HEADER_SIZE	0x30
+
+/* T8020: the 64-bit firmware is a Mach-O whose segments iBoot lays out */
+#define MACHO_MAGIC_64			0xfeedfacf
+#define MACHO_CPU_TYPE_ARM64		0x0100000c
+#define MACHO_HEADER_SIZE		0x20
+#define MACHO_LC_SEGMENT_64		0x19
+#define MACHO_LC_UNIXTHREAD		0x05
+#define MACHO_SEGMENT_SIZE		0x48
+#define MACHO_ARM64_THREAD_PC		(0x10 + 32 * 8)
+
+/* T8020: a power state of the AOP's own domains: target in 3:0, actual in 7:4 */
+#define APPLE_AOP_PS_TARGET		GENMASK(3, 0)
+#define APPLE_AOP_PS_ACTUAL		GENMASK(7, 4)
+#define APPLE_AOP_PS_ON			0xf
+#define APPLE_AOP_PS_TIMEOUT_US		10000
+
+/*
+ * T8020: the event register of the AOP's own interrupt controller (KIC); reading it
+ * takes the next pending event off its queue.
+ */
+#define APPLE_AOP_KIC_EVENT		0x81c
+#define APPLE_AOP_KIC_MAX_EVENTS	1024
+
+/* T8020: the reset vector base, as for the PMP (iOS's ASCWrapV2) */
+#define APPLE_AOP_RVBAR			0x0
+#define APPLE_AOP_RVBAR_ENABLE		BIT(0)
 
 #define APPLE_AOP_FOURCC(a, b, c, d)                                     \
 	(((u32)(a) << 24) | ((u32)(b) << 16) | ((u32)(c) << 8) | (u32)(d))
@@ -78,7 +113,15 @@
 #define APPLE_AOP_BOOTARG_SOC		APPLE_AOP_FOURCC('S', 'O', 'C', '_')
 #define APPLE_AOP_BOOTARG_SOCR		APPLE_AOP_FOURCC('S', 'O', 'C', 'R')
 #define APPLE_AOP_BOOTARG_STKG		APPLE_AOP_FOURCC('S', 'T', 'K', 'G')
-#define APPLE_AOP_MAX_BOOTARGS		10
+#define APPLE_AOP_BOOTARG_V8FQ		APPLE_AOP_FOURCC('v', '8', 'F', 'q')
+#define APPLE_AOP_BOOTARG_BBON		APPLE_AOP_FOURCC('b', 'b', 'O', 'n')
+#define APPLE_AOP_BOOTARG_PARC		APPLE_AOP_FOURCC('p', 'A', 'R', 'C')
+#define APPLE_AOP_BOOTARG_ALIG		APPLE_AOP_FOURCC('a', 'l', 'i', 'g')
+#define APPLE_AOP_BOOTARG_CPAD		APPLE_AOP_FOURCC('C', 'p', 'A', 'd')
+
+/* ASCWrapV2: the reset vector base, in the coprocessor's own register block */
+#define APPLE_AOP_ASCV2_RVBAR_OFFSET	0x50000
+#define APPLE_AOP_MAX_BOOTARGS		16
 
 #define APPLE_AOP_HALT_TIMEOUT_US	10000
 
@@ -224,6 +267,22 @@ struct apple_aop_hw {
 	bool soc_bootargs;
 	/* Only the AOPt boot argument, from "apple,aop-target" */
 	bool target_bootarg;
+	/* A 64-bit Mach-O image, without an external segment */
+	bool macho;
+	/* The "control" registers hold the reset vector base, not a boot flag */
+	bool rvbar;
+	/* SOC_ and SOCR boot arguments, which select the chip's tunables */
+	bool chip_bootargs;
+	/* v8Fq: the timebase frequency, which the firmware's timer needs */
+	bool timebase_bootarg;
+	/* alig, bbOn, pARC: from the AOP nub, as iBoot passes them */
+	bool board_bootargs;
+	/* CpAd, WrAd and nCal, as iBoot passes them to an ASCWrapV2 coprocessor */
+	bool ascv2_bootargs;
+	/* Offset of the image header's "uuid" magic */
+	u32 header;
+	/* Seconds to wait for the firmware's hello */
+	int boot_wait_s;
 };
 
 struct apple_aop {
@@ -231,8 +290,10 @@ struct apple_aop {
 	const struct apple_aop_hw *hw;
 	void __iomem *akf;
 	void __iomem *control;
+	void __iomem *ps;
 	void __iomem *sram;
 	resource_size_t akf_base;
+	resource_size_t control_base;
 	resource_size_t sram_base;
 	resource_size_t sram_size;
 	u32 target, chip_id, chip_revision;
@@ -254,15 +315,62 @@ struct apple_aop {
 
 static bool apple_aop_is_started(struct apple_aop *aop)
 {
-	return (readl(aop->akf + APPLE_AOP_CPU_CONTROL) & APPLE_AOP_CPU_CONTROL_RUN) ||
-	       readl(aop->control + APPLE_AOP_CONTROL_AUTO_BOOT);
+	if (readl(aop->akf + APPLE_AOP_CPU_CONTROL) & APPLE_AOP_CPU_CONTROL_RUN)
+		return true;
+	return !aop->hw->rvbar && readl(aop->control + APPLE_AOP_CONTROL_AUTO_BOOT);
+}
+
+/*
+ * T8020: the firmware's chip tunables, applied first thing, write into AOP
+ * blocks whose power state the boot loader leaves on; in a boot without
+ * iBoot it is still clock gated and the accesses hang. Turn it on as iBoot
+ * does; the firmware hands it to automatic power management later itself.
+ */
+/*
+ * T8020: the AOP's interrupt controller sits in the always-on domain and holds events
+ * from before the firmware runs (type 4, which the firmware has no handler for and never
+ * acknowledges: it would take the interrupt over and over). On iOS its queue is empty
+ * when the firmware starts. Take everything off it first.
+ */
+static void apple_aop_kic_drain(struct apple_aop *aop)
+{
+	unsigned int i;
+	u32 event;
+
+	for (i = 0; i < APPLE_AOP_KIC_MAX_EVENTS; i++) {
+		event = readl(aop->akf + APPLE_AOP_KIC_EVENT);
+		if (!event)
+			break;
+		dev_dbg(aop->dev, "dropped pending event %#x\n", event);
+	}
+	if (i)
+		dev_info(aop->dev, "dropped %u pending interrupt events\n", i);
+}
+
+static int apple_aop_power_on(struct apple_aop *aop)
+{
+	u32 val;
+	int ret;
+
+	if (!aop->ps)
+		return 0;
+
+	val = readl(aop->ps);
+	writel((val & ~APPLE_AOP_PS_TARGET) | APPLE_AOP_PS_ON, aop->ps);
+	ret = readl_poll_timeout(aop->ps, val,
+				 FIELD_GET(APPLE_AOP_PS_ACTUAL, val) == APPLE_AOP_PS_ON,
+				 10, APPLE_AOP_PS_TIMEOUT_US);
+	if (ret)
+		dev_err(aop->dev, "power state stuck at %#x\n", val);
+	return ret;
 }
 
 static bool apple_aop_halt(struct apple_aop *aop)
 {
 	u32 val;
 
-	writel(0, aop->control + APPLE_AOP_CONTROL_AUTO_BOOT);
+	if (!aop->hw->rvbar)
+		writel(0, aop->control + APPLE_AOP_CONTROL_AUTO_BOOT);
 	writel(readl(aop->akf + APPLE_AOP_CPU_CONTROL) & ~APPLE_AOP_CPU_CONTROL_RUN,
 	       aop->akf + APPLE_AOP_CPU_CONTROL);
 
@@ -291,14 +399,17 @@ static void apple_aop_add_bootarg(struct apple_aop_bootarg *args, unsigned int *
 static int apple_aop_patch_bootargs(struct apple_aop *aop, u8 *image, size_t size,
 				    struct apple_aop_bootarg *args, unsigned int count)
 {
-	size_t offset, end, pos, location;
+	size_t offset, end, pos, location, header = aop->hw->header;
 	unsigned int i;
 
-	if (get_unaligned_le32(image + APPLE_AOP_IMAGE_MAGIC) == APPLE_AOP_IMAGE_MAGIC_UUID &&
-	    get_unaligned_le32(image + APPLE_AOP_IMAGE_VERSION) == 4)
-		location = APPLE_AOP_IMAGE_BOOTARGS_V4;
+	if (size < header + APPLE_AOP_IMAGE_HEADER_SIZE)
+		return -EINVAL;
+
+	if (get_unaligned_le32(image + header) == APPLE_AOP_IMAGE_MAGIC_UUID &&
+	    get_unaligned_le32(image + header + APPLE_AOP_IMAGE_VERSION) == 4)
+		location = header + APPLE_AOP_IMAGE_BOOTARGS_V4;
 	else
-		location = APPLE_AOP_IMAGE_BOOTARGS_V5;
+		location = header + APPLE_AOP_IMAGE_BOOTARGS_V5;
 
 	offset = get_unaligned_le32(image + location);
 	end = get_unaligned_le32(image + location + 4);
@@ -362,18 +473,119 @@ static void apple_aop_map_sram(struct apple_aop *aop)
 	writel(1, aop->akf + APPLE_AOP_REMAP_ENABLE);
 }
 
+/*
+ * T8020: lay out the Mach-O's segments in the SRAM, as iBoot does. The
+ * segment that holds the entry point starts at the SRAM's base; segments
+ * that are not in the SRAM's range (log strings) are not loaded. The
+ * firmware maps its external text (__ETEXT) at the physical address its
+ * EC0p boot argument gives, so the offset that segment lands at is returned.
+ */
+static int apple_aop_macho_cmd(const u8 *data, size_t end, size_t *pos, u32 *cmd)
+{
+	u32 cmdsize;
+
+	if (*pos + 8 > end)
+		return -EINVAL;
+	*cmd = get_unaligned_le32(data + *pos);
+	cmdsize = get_unaligned_le32(data + *pos + 4);
+	if (cmdsize < 8 || cmdsize > end - *pos)
+		return -EINVAL;
+	return cmdsize;
+}
+
+static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t size,
+				 size_t *image_size, u64 *etext)
+{
+	u64 entry = U64_MAX, base = U64_MAX, top = 0;
+	size_t pos, end;
+	u32 i, ncmds, cmd;
+	int cmdsize;
+	u8 *image;
+	int pass;
+
+	if (size < MACHO_HEADER_SIZE || get_unaligned_le32(data) != MACHO_MAGIC_64 ||
+	    get_unaligned_le32(data + 4) != MACHO_CPU_TYPE_ARM64)
+		return ERR_PTR(-EINVAL);
+	ncmds = get_unaligned_le32(data + 0x10);
+	end = get_unaligned_le32(data + 0x14);
+	if (end > size - MACHO_HEADER_SIZE)
+		return ERR_PTR(-EINVAL);
+	end += MACHO_HEADER_SIZE;
+
+	image = kvzalloc(aop->sram_size, GFP_KERNEL);
+	if (!image)
+		return ERR_PTR(-ENOMEM);
+	*etext = U64_MAX;
+
+	/* The entry point, its segment, then that segment and those after it */
+	for (pass = 0; pass < 3; pass++) {
+		pos = MACHO_HEADER_SIZE;
+		for (i = 0; i < ncmds; i++, pos += cmdsize) {
+			u64 vmaddr, vmsize, fileoff, filesize;
+			const u8 *seg = data + pos + 0x18;
+
+			cmdsize = apple_aop_macho_cmd(data, end, &pos, &cmd);
+			if (cmdsize < 0)
+				goto err;
+
+			if (pass == 0 && cmd == MACHO_LC_UNIXTHREAD &&
+			    cmdsize >= MACHO_ARM64_THREAD_PC + 8)
+				entry = get_unaligned_le64(data + pos + MACHO_ARM64_THREAD_PC);
+			if (pass == 0 || cmd != MACHO_LC_SEGMENT_64)
+				continue;
+			if (cmdsize < MACHO_SEGMENT_SIZE)
+				goto err;
+
+			vmaddr = get_unaligned_le64(seg);
+			vmsize = get_unaligned_le64(seg + 8);
+			fileoff = get_unaligned_le64(seg + 16);
+			filesize = get_unaligned_le64(seg + 24);
+
+			if (pass == 1) {
+				if (entry >= vmaddr && entry - vmaddr < vmsize)
+					base = vmaddr;
+				continue;
+			}
+
+			if (!filesize || vmaddr < base || vmaddr - base >= aop->sram_size)
+				continue;
+			if (filesize > aop->sram_size - (vmaddr - base) ||
+			    fileoff > size || filesize > size - fileoff)
+				goto err;
+			memcpy(image + (vmaddr - base), data + fileoff, filesize);
+			top = max(top, vmaddr - base + filesize);
+			if (!strncmp((const char *)data + pos + 8, "__ETEXT", 16))
+				*etext = vmaddr - base;
+		}
+		if (pass == 1 && base == U64_MAX)
+			goto err;
+	}
+
+	if (!top)
+		goto err;
+	*image_size = min_t(size_t, ALIGN(top, 4), aop->sram_size);
+	return image;
+
+err:
+	kvfree(image);
+	return ERR_PTR(-EINVAL);
+}
+
 static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 {
 	struct apple_aop_bootarg args[APPLE_AOP_MAX_BOOTARGS];
-	const struct firmware *main_fw, *ext_fw;
+	const struct firmware *main_fw, *ext_fw = NULL;
 	const char *main_name, *ext_name;
 	struct device_node *np = aop->dev->of_node;
 	u8 prng[32], nonce[8], guard[4], ncal = 0;
-	__le64 ecid_le = cpu_to_le64(ecid), ext_le, wrapper_le;
-	__le32 target_le = 0, chip_le, revision_le;
+	__le64 ecid_le = cpu_to_le64(ecid), ext_le, wrapper_le, coproc_le;
+	__le32 target_le = 0, chip_le, revision_le, timebase_le, align_le, baseband_le;
+	u8 arc;
 	unsigned int count = 0;
 	bool has_target = aop->hw->target_bootarg &&
 			  of_property_present(np, "apple,aop-target");
+	size_t size;
+	u64 etext;
 	u32 target;
 	u8 *image;
 	int ret;
@@ -386,7 +598,7 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 	}
 
 	ret = of_property_read_string_index(np, "firmware-name", 0, &main_name);
-	if (!ret)
+	if (!ret && !aop->hw->macho)
 		ret = of_property_read_string_index(np, "firmware-name", 1, &ext_name);
 	if (ret)
 		return dev_err_probe(aop->dev, ret, "no firmware-name\n");
@@ -394,31 +606,50 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 	ret = request_firmware(&main_fw, main_name, aop->dev);
 	if (ret)
 		return ret;
-	ret = request_firmware(&ext_fw, ext_name, aop->dev);
-	if (ret)
-		goto out_main;
 
-	if (main_fw->size > aop->sram_size || main_fw->size % 4 ||
-	    main_fw->size < APPLE_AOP_IMAGE_HEADER_SIZE || !ext_fw->size) {
-		dev_err(aop->dev, "invalid firmware sizes %zu/%zu\n",
-			main_fw->size, ext_fw->size);
-		ret = -EINVAL;
-		goto out_ext;
-	}
+	if (aop->hw->macho) {
+		image = apple_aop_macho_image(aop, main_fw->data, main_fw->size, &size,
+					      &etext);
+		if (IS_ERR(image)) {
+			dev_err(aop->dev, "invalid firmware image %s\n", main_name);
+			ret = PTR_ERR(image);
+			goto out_main;
+		}
+		if (etext == U64_MAX) {
+			dev_err(aop->dev, "no external text in %s\n", main_name);
+			kvfree(image);
+			ret = -EINVAL;
+			goto out_main;
+		}
+		ext_le = cpu_to_le64(aop->sram_base + etext);
+	} else {
+		ret = request_firmware(&ext_fw, ext_name, aop->dev);
+		if (ret)
+			goto out_main;
 
-	aop->ext_size = ext_fw->size;
-	aop->ext = dma_alloc_coherent(aop->dev, aop->ext_size, &aop->ext_dma, GFP_KERNEL);
-	if (!aop->ext) {
-		ret = -ENOMEM;
-		goto out_ext;
-	}
-	memcpy(aop->ext, ext_fw->data, ext_fw->size);
-	ext_le = cpu_to_le64(aop->ext_dma);
+		size = main_fw->size;
+		if (size > aop->sram_size || size % 4 || !ext_fw->size) {
+			dev_err(aop->dev, "invalid firmware sizes %zu/%zu\n",
+				size, ext_fw->size);
+			ret = -EINVAL;
+			goto out_ext;
+		}
 
-	image = kmemdup(main_fw->data, main_fw->size, GFP_KERNEL);
-	if (!image) {
-		ret = -ENOMEM;
-		goto out_ext;
+		aop->ext_size = ext_fw->size;
+		aop->ext = dma_alloc_coherent(aop->dev, aop->ext_size, &aop->ext_dma,
+					      GFP_KERNEL);
+		if (!aop->ext) {
+			ret = -ENOMEM;
+			goto out_ext;
+		}
+		memcpy(aop->ext, ext_fw->data, ext_fw->size);
+		ext_le = cpu_to_le64(aop->ext_dma);
+
+		image = kvmemdup(main_fw->data, size, GFP_KERNEL);
+		if (!image) {
+			ret = -ENOMEM;
+			goto out_ext;
+		}
 	}
 
 	get_random_bytes(prng, sizeof(prng));
@@ -429,23 +660,64 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 		get_random_bytes(nonce, sizeof(nonce));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_NONC, nonce, sizeof(nonce));
 	}
+	if (aop->hw->soc_bootargs || aop->hw->chip_bootargs) {
+		chip_le = cpu_to_le32(aop->chip_id);
+		revision_le = cpu_to_le32(aop->chip_revision);
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_SOC,
+				      &chip_le, sizeof(chip_le));
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_SOCR,
+				      &revision_le, sizeof(revision_le));
+	}
+	if (aop->hw->timebase_bootarg) {
+		u32 timebase = 0;
+
+#ifdef CONFIG_ARM_ARCH_TIMER
+		/* The AOP runs off the SoC's timebase, as the CPUs do */
+		timebase = arch_timer_get_cntfrq();
+#endif
+		if (!timebase) {
+			dev_err(aop->dev, "no timebase frequency\n");
+			ret = -EINVAL;
+			goto out_image;
+		}
+		timebase_le = cpu_to_le32(timebase);
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_V8FQ,
+				      &timebase_le, sizeof(timebase_le));
+	}
+	if (aop->hw->board_bootargs) {
+		/* As iBoot fills them in, from the AOP nub's properties in the ADT */
+		u32 align = 0;
+
+		of_property_read_u32(np, "apple,aop-memory-alignment", &align);
+		align_le = cpu_to_le32(align);
+		baseband_le = cpu_to_le32(of_property_read_bool(np, "apple,has-baseband"));
+		arc = of_property_read_bool(np, "apple,pmu-arc-reset");
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_ALIG,
+				      &align_le, sizeof(align_le));
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_BBON,
+				      &baseband_le, sizeof(baseband_le));
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PARC, &arc, sizeof(arc));
+	}
+	if (aop->hw->ascv2_bootargs) {
+		coproc_le = cpu_to_le64(aop->control_base - APPLE_AOP_ASCV2_RVBAR_OFFSET);
+		wrapper_le = cpu_to_le64(aop->akf_base);
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_CPAD,
+				      &coproc_le, sizeof(coproc_le));
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_WRAD,
+				      &wrapper_le, sizeof(wrapper_le));
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_NCAL, &ncal, sizeof(ncal));
+	}
 	if (aop->hw->soc_bootargs) {
 		/* A random stack guard with one zero byte */
 		get_random_bytes(guard, sizeof(guard));
 		guard[get_random_u32_below(sizeof(guard))] = 0;
 		target_le = cpu_to_le32(aop->target);
-		chip_le = cpu_to_le32(aop->chip_id);
-		revision_le = cpu_to_le32(aop->chip_revision);
 		wrapper_le = cpu_to_le64(aop->akf_base);
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_AOPT,
 				      &target_le, sizeof(target_le));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_NCAL, &ncal, sizeof(ncal));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_WRAD,
 				      &wrapper_le, sizeof(wrapper_le));
-		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_SOC,
-				      &chip_le, sizeof(chip_le));
-		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_SOCR,
-				      &revision_le, sizeof(revision_le));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_STKG, guard, sizeof(guard));
 	}
 
@@ -453,13 +725,14 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_AOPT,
 				      &target_le, sizeof(target_le));
 
-	ret = apple_aop_patch_bootargs(aop, image, main_fw->size, args, count);
+	ret = apple_aop_patch_bootargs(aop, image, size, args, count);
 	if (ret)
 		dev_err(aop->dev, "unexpected boot arguments in %s: %d\n", main_name, ret);
 	else
-		apple_aop_write_sram(aop, image, main_fw->size);
+		apple_aop_write_sram(aop, image, size);
 
-	kfree_sensitive(image);
+out_image:
+	kvfree_sensitive(image, aop->hw->macho ? aop->sram_size : size);
 	memzero_explicit(prng, sizeof(prng));
 	memzero_explicit(nonce, sizeof(nonce));
 	memzero_explicit(guard, sizeof(guard));
@@ -590,6 +863,8 @@ static void apple_aop_announce(struct apple_aop_ep *ep, u32 channel, const void 
 	rw->service.aop = ep->aop;
 	rw->service.endpoint = ep->index;
 	rw->service.channel = le32_to_cpu(announce->channel);
+	dev_dbg(ep->aop->dev, "service %.20s: channel %u, announced %#x\n",
+		announce->name, channel, le32_to_cpu(announce->channel));
 	memcpy(rw->service.name, announce->name, sizeof(announce->name));
 
 	dev_dbg(ep->aop->dev, "endpoint 0x%02x channel %u: service %s\n", ep->index,
@@ -1020,9 +1295,16 @@ static int apple_aop_probe(struct platform_device *pdev)
 	if (IS_ERR(aop->akf))
 		return PTR_ERR(aop->akf);
 	aop->akf_base = res->start;
-	aop->control = devm_platform_ioremap_resource_byname(pdev, "control");
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "control");
+	aop->control = devm_ioremap_resource(dev, res);
 	if (IS_ERR(aop->control))
 		return PTR_ERR(aop->control);
+	aop->control_base = res->start;
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "ps")) {
+		aop->ps = devm_platform_ioremap_resource_byname(pdev, "ps");
+		if (IS_ERR(aop->ps))
+			return PTR_ERR(aop->ps);
+	}
 	aop->sram = devm_platform_get_and_ioremap_resource(pdev, 2, &res);
 	if (IS_ERR(aop->sram))
 		return PTR_ERR(aop->sram);
@@ -1043,13 +1325,16 @@ static int apple_aop_probe(struct platform_device *pdev)
 
 	if (aop->hw->soc_bootargs) {
 		ret = of_property_read_u32(np, "apple,aop-target", &aop->target);
-		if (!ret)
-			ret = of_property_read_u32(np, "apple,chip-id", &aop->chip_id);
+		if (ret)
+			return dev_err_probe(dev, ret, "no AOP target from the bootloader\n");
+	}
+
+	if (aop->hw->soc_bootargs || aop->hw->chip_bootargs) {
+		ret = of_property_read_u32(np, "apple,chip-id", &aop->chip_id);
 		if (!ret)
 			ret = of_property_read_u32(np, "apple,chip-revision", &aop->chip_revision);
 		if (ret)
-			return dev_err_probe(dev, ret,
-					     "no AOP target or chip ID from the bootloader\n");
+			return dev_err_probe(dev, ret, "no chip ID from the bootloader\n");
 	}
 
 	aop->eps = devm_kcalloc(dev, AFK_ENDPOINT_COUNT, sizeof(*aop->eps), GFP_KERNEL);
@@ -1061,7 +1346,9 @@ static int apple_aop_probe(struct platform_device *pdev)
 		mutex_init(&aop->eps[i].lock);
 	}
 
-	ret = apple_aop_load(aop, ecid);
+	ret = apple_aop_power_on(aop);
+	if (!ret)
+		ret = apple_aop_load(aop, ecid);
 	memzero_explicit(&ecid, sizeof(ecid));
 	if (ret)
 		goto err_free;
@@ -1075,8 +1362,13 @@ static int apple_aop_probe(struct platform_device *pdev)
 		goto err_free;
 	}
 
-	writel(APPLE_AOP_IRQ_MASK_ALL, aop->akf + APPLE_AOP_IRQ_MASK_SET);
-	writel(APPLE_AOP_IRQ_INBOX | APPLE_AOP_IRQ_OUTBOX, aop->akf + APPLE_AOP_IRQ_MASK_CLEAR);
+	if (aop->hw->rvbar) {
+		/* Nothing to set up here; the KIC was put in iOS's state before the load */
+	} else {
+		writel(APPLE_AOP_IRQ_MASK_ALL, aop->akf + APPLE_AOP_IRQ_MASK_SET);
+		writel(APPLE_AOP_IRQ_INBOX | APPLE_AOP_IRQ_OUTBOX,
+		       aop->akf + APPLE_AOP_IRQ_MASK_CLEAR);
+	}
 
 	/*
 	 * From here on, the firmware is consumed until the next boot. The
@@ -1086,9 +1378,14 @@ static int apple_aop_probe(struct platform_device *pdev)
 	prop = of_find_property(np, "apple,ecid", NULL);
 	if (prop)
 		of_remove_property(np, prop);
+	if (aop->hw->rvbar) {
+		apple_aop_kic_drain(aop);
+		writeq(aop->sram_base | APPLE_AOP_RVBAR_ENABLE, aop->control + APPLE_AOP_RVBAR);
+	}
 	writel(readl(aop->akf + APPLE_AOP_CPU_CONTROL) | APPLE_AOP_CPU_CONTROL_RUN,
 	       aop->akf + APPLE_AOP_CPU_CONTROL);
-	writel(1, aop->control + APPLE_AOP_CONTROL_AUTO_BOOT);
+	if (!aop->hw->rvbar)
+		writel(1, aop->control + APPLE_AOP_CONTROL_AUTO_BOOT);
 
 	/*
 	 * The firmware was just loaded and starts from scratch: wait for its
@@ -1098,10 +1395,22 @@ static int apple_aop_probe(struct platform_device *pdev)
 	 * up.
 	 */
 	ret = apple_rtkit_boot(aop->rtk);
+	/*
+	 * The A12's firmware sets up its devices before its RTKit answers;
+	 * keep waiting, past its own 60 s link timeout, after which it would
+	 * report a crash instead.
+	 */
+	for (i = 1; ret == -ETIME && i < aop->hw->boot_wait_s; i++) {
+		if (i == 1)
+			dev_info(dev, "waiting for the firmware to boot\n");
+		ret = apple_rtkit_boot(aop->rtk);
+	}
 	if (ret) {
 		dev_err(dev, "firmware did not boot: %d\n", ret);
 		goto err_halt;
 	}
+	if (i > 1)
+		dev_info(dev, "firmware booted after %d s\n", i);
 
 	for (i = AFK_ENDPOINT_START; i < AFK_ENDPOINT_START + AFK_ENDPOINT_COUNT; i++) {
 		ret = apple_rtkit_start_ep(aop->rtk, i);
@@ -1153,12 +1462,14 @@ static void apple_aop_shutdown(struct platform_device *pdev)
 }
 
 static const struct apple_aop_hw apple_aop_s8000_hw = {
+	.header = 0x20,
 	.sram_window = true,
 	.sram_32bit = true,
 	.soc_bootargs = true,
 };
 
 static const struct apple_aop_hw apple_aop_t8010_hw = {
+	.header = 0x20,
 	.nonce = true,
 };
 
@@ -1167,8 +1478,28 @@ static const struct apple_aop_hw apple_aop_t8010_hw = {
  * AOP target from the ADT's iop-aop-nub (1 on the iPad Pro 2).
  */
 static const struct apple_aop_hw apple_aop_t8011_hw = {
+	.header = 0x20,
 	.nonce = true,
 	.target_bootarg = true,
+};
+
+/*
+ * The A12's AOP is a 64-bit core. Its firmware is a Mach-O that runs from the
+ * SRAM, which its reset vector base points at, as iOS's ASCWrapV2 and the
+ * A12's PMP do. Its external text runs from the SRAM too, at the address
+ * EC0p gives. The chip ID and revision select the firmware's tunables for
+ * the chip; the other boot arguments keep the firmware's defaults.
+ */
+static const struct apple_aop_hw apple_aop_t8020_hw = {
+	.header = 0x204,
+	.boot_wait_s = 70,
+	.nonce = true,
+	.timebase_bootarg = true,
+	.board_bootargs = true,
+	.ascv2_bootargs = true,
+	.macho = true,
+	.rvbar = true,
+	.chip_bootargs = true,
 };
 
 static const struct of_device_id apple_aop_of_match[] = {
@@ -1177,6 +1508,7 @@ static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,t8011-aop", .data = &apple_aop_t8011_hw },
 	/* The A11's AOP takes the A10's loader and interface. */
 	{ .compatible = "apple,t8015-aop", .data = &apple_aop_t8010_hw },
+	{ .compatible = "apple,t8020-aop", .data = &apple_aop_t8020_hw },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_aop_of_match);
