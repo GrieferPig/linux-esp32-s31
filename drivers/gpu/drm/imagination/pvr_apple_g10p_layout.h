@@ -66,6 +66,7 @@ u32 pvr_apple_g10p_3d_producer(void);
 u32 pvr_apple_g10p_3d_stamp_offset(void);
 /* Heap offset of the context-0 GPU page-table root pair, P+0x162c/+0x1630 */
 u32 pvr_apple_g10p_mmu_root_offset(void);
+u32 pvr_apple_g10p_mmu_gen_offset(void);
 u32 pvr_apple_g10p_init_offset(void);
 u32 pvr_apple_g10p_compute_producer(void);
 /*

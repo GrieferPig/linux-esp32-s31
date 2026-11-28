@@ -190,16 +190,17 @@ static int pvr_apple_t8015_init(struct pvr_apple *apple)
 
 	/*
 	 * Compute only. The geometry and fragment stamps are where the G10P
-	 * layout puts them, so that reading them sees 0, not heap word 0. The
-	 * TLB generation is unknown on G10P: mmu_gen stays 0, and
+	 * layout puts them, so that reading them sees 0, not heap word 0.
+	 * How G10P takes a new page-table root is not known yet:
 	 * pvr_apple_t8015_prepare_job() keeps every job on the VM already
-	 * loaded, so pvr_apple_switch_vm() never writes it.
+	 * loaded, so pvr_apple_switch_vm() does not run.
 	 */
 	layout->stamp[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_stamp_offset();
 	layout->stamp[APPLE_ENGINE_GEOM] = pvr_apple_g10p_ta_stamp_offset();
 	layout->stamp[APPLE_ENGINE_FRAG] = pvr_apple_g10p_3d_stamp_offset();
 	layout->producer[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_compute_producer();
 	layout->mmu_root = pvr_apple_g10p_mmu_root_offset();
+	layout->mmu_gen = pvr_apple_g10p_mmu_gen_offset();
 	return 0;
 }
 
@@ -384,14 +385,6 @@ static void pvr_apple_t8015_events(struct pvr_apple *apple)
 {
 }
 
-/*
- * The G10P TLB generation is not mapped yet. Jobs run only on the VM loaded
- * at init, whose driver pages are mapped before the firmware starts.
- */
-static void pvr_apple_t8015_mmu_flush(struct pvr_apple *apple)
-{
-}
-
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
@@ -407,5 +400,4 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.write_compute = pvr_apple_t8015_write_compute,
 	.prepare_job = pvr_apple_t8015_prepare_job,
 	.events = pvr_apple_t8015_events,
-	.mmu_flush = pvr_apple_t8015_mmu_flush,
 };

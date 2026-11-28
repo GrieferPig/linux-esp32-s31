@@ -122,6 +122,7 @@
 #define HEAP_3D_STATUS		0x87000u	/* queue +0x88 target (inherited; unverified on G10P) */
 #define HEAP_IO_RAM		0x320000u	/* RAM behind unused I/O table entries */
 #define HEAP_MMU_CTX		0x88000u	/* T+0x914c: per-context GPU page-table root PAs (u64) */
+#define HEAP_MMU_GEN		0x88800u	/* T+0x9148: per-context TLB generations (u32) */
 #define HEAP_END		0x89000u
 
 /* Region sizes, for the static layout checks below */
@@ -461,6 +462,13 @@ static void build_device_context(u8 *heap, u64 win_pa, u64 heap_pa, u64 gpu_root
 	 */
 	wr64(heap, HEAP_MMU_CTX, gpu_root);
 	wr32(heap, HEAP_T + 0x914c, fw_va(HEAP_MMU_CTX));
+	/*
+	 * Per-context TLB generations, u32 each: fw 0x19cd4 compares word n
+	 * with its own copy (the array at X+0x100) and, if they differ,
+	 * invalidates; a change in bits 22 and up is a full invalidation. The
+	 * firmware never sets the pointer.
+	 */
+	wr32(heap, HEAP_T + 0x9148, fw_va(HEAP_MMU_GEN));
 }
 
 static void write_work_entry(u8 *heap, u32 entry, u32 engine, u32 queue, u32 head, u8 slot)
@@ -870,6 +878,11 @@ u32 pvr_apple_g10p_ta_stamp_offset(void)
 u32 pvr_apple_g10p_mmu_root_offset(void)
 {
 	return HEAP_P + 0x162c;	/* context-0 GPU page-table root; see build_device_context() */
+}
+
+u32 pvr_apple_g10p_mmu_gen_offset(void)
+{
+	return HEAP_MMU_GEN;	/* context 0 */
 }
 
 u32 pvr_apple_g10p_ready_offset(void)
