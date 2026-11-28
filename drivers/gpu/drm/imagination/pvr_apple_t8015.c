@@ -1,0 +1,346 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Apple A11 (T8015): the G10P GFX firmware's coprocessor and memory.
+ *
+ * The firmware runs on "gfx-kf", an A7IOP coprocessor, and speaks RTKit
+ * (version 12) through an ASC mailbox. As on the A10 it is booted by
+ * programming its 1 MiB window into Fender and the IOP and setting Fender's
+ * run bit, and it powers the Rogue core through Fender's power state. The
+ * coprocessor only starts cleanly out of a PMGR reset of the GFX power
+ * domain, which stays on by itself (auto-enable): every boot pulses it.
+ *
+ * The init data (pvr_apple_g10p_layout.c) follow the G10P firmware, not the
+ * A10's. Jobs are not supported yet: the firmware is booted, takes the init
+ * data and its doorbell, and no context is created on it.
+ *
+ * Messages, AGX endpoints:
+ *   0x20  init: 0x81 << 48 | physical address of the init page
+ *   0x21  doorbell: 0x83 << 48 | class makes the firmware scan its rings
+ */
+
+#include "pvr_apple.h"
+#include "pvr_apple_chip.h"
+#include "pvr_apple_g10p_layout.h"
+#include "pvr_device.h"
+
+#include <linux/delay.h>
+#include <linux/dma-mapping.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/platform_device.h>
+#include <linux/reset.h>
+#include <linux/sizes.h>
+#include <linux/soc/apple/rtkit.h>
+
+#define APPLE_EP_AGX_INIT		0x20
+#define APPLE_EP_AGX_DOORBELL		0x21
+#define APPLE_MSG_INIT			(0x81ull << 48)
+#define APPLE_MSG_KICK			(0x83ull << 48)
+
+/* Fender beyond the power state: the firmware window, the run bit */
+#define FENDER_PERF_STATE_MAX		2	/* the ADT's gpu-num-perf-states */
+#define FENDER_WINDOW			0x200c
+#define FENDER_RUN			0x2048
+#define FENDER_RUN_ENABLE		BIT(0)
+
+/* A7IOP: the IOP's copy of the firmware window */
+#define IOP_WINDOW			0x0008
+#define IOP_WINDOW_ENABLE		0x0038
+
+struct pvr_apple_t8015 {
+	void __iomem *iop;
+	struct apple_rtkit *rtk;
+	struct reset_control *reset;
+
+	void *win;		/* the window, then host RAM for I/O entry 0 */
+	dma_addr_t win_dma;
+	size_t win_next;	/* RTKit buffers are carved after the image */
+	dma_addr_t heap_dma;
+	bool rtk_idle;		/* RTKit's mailbox stopped while the GPU is off */
+};
+
+static int pvr_apple_t8015_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
+{
+	struct pvr_apple *apple = cookie;
+	struct pvr_apple_t8015 *t = apple->chip_data;
+	size_t size = ALIGN(bfr->size, SZ_4K);
+
+	if (bfr->iova) {
+		/* Firmware-chosen address: must lie inside the window */
+		if (bfr->iova + bfr->size > PVR_APPLE_G10P_WINDOW_SIZE)
+			return -EINVAL;
+		bfr->buffer = t->win + bfr->iova;
+		bfr->is_mapped = true;
+		return 0;
+	}
+	if (t->win_next + size > pvr_apple_g10p_init_offset())
+		return -ENOMEM;
+	bfr->iova = t->win_next;
+	bfr->buffer = t->win + t->win_next;
+	t->win_next += size;
+	return 0;
+}
+
+static void pvr_apple_t8015_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
+{
+	/* Carved from the window, which lives as long as the device */
+}
+
+static void pvr_apple_t8015_recv_message(void *cookie, u8 endpoint, u64 message)
+{
+	struct pvr_apple *apple = cookie;
+
+	dev_dbg(apple_dev(apple), "firmware ep %#x: %#016llx\n", endpoint, message);
+}
+
+static void pvr_apple_t8015_crashed(void *cookie, const void *crashlog, size_t size)
+{
+	struct pvr_apple *apple = cookie;
+
+	dev_err(apple_dev(apple), "GFX firmware crashed (%zu byte crashlog)\n", size);
+	if (crashlog)
+		print_hex_dump(KERN_ERR, "crashlog: ", DUMP_PREFIX_OFFSET, 16, 4, crashlog, size,
+			       false);
+	pvr_apple_firmware_fault(apple);
+}
+
+static const struct apple_rtkit_ops pvr_apple_t8015_rtkit_ops = {
+	.crashed = pvr_apple_t8015_crashed,
+	.recv_message = pvr_apple_t8015_recv_message,
+	.shmem_setup = pvr_apple_t8015_shmem_setup,
+	.shmem_destroy = pvr_apple_t8015_shmem_destroy,
+};
+
+/* The window is programmed in two copies: Fender (4-byte stride) and IOP (8). */
+static void pvr_apple_t8015_set_window(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+	const u32 fields[] = {
+		lower_32_bits(t->win_dma), upper_32_bits(t->win_dma),
+		0, 0, PVR_APPLE_G10P_WINDOW_SIZE, 0,
+	};
+	unsigned int i;
+
+	writel(0, t->iop + IOP_WINDOW_ENABLE);
+	for (i = 0; i < ARRAY_SIZE(fields); i++) {
+		writel(fields[i], apple->fender + FENDER_WINDOW + 4 * i);
+		writel(fields[i], t->iop + IOP_WINDOW + 8 * i);
+	}
+	writel(1, t->iop + IOP_WINDOW_ENABLE);
+}
+
+static int pvr_apple_t8015_init(struct pvr_apple *apple)
+{
+	struct device *dev = apple_dev(apple);
+	struct platform_device *pdev = to_platform_device(dev);
+	struct pvr_apple_layout *layout = &apple->layout;
+	struct pvr_apple_t8015 *t;
+	int err;
+
+	t = devm_kzalloc(dev, sizeof(*t), GFP_KERNEL);
+	if (!t)
+		return -ENOMEM;
+	apple->chip_data = t;
+
+	t->iop = devm_platform_ioremap_resource_byname(pdev, "iop");
+	if (IS_ERR(t->iop))
+		return PTR_ERR(t->iop);
+	t->reset = devm_reset_control_get_exclusive(dev, NULL);
+	if (IS_ERR(t->reset))
+		return dev_err_probe(dev, PTR_ERR(t->reset), "no GFX reset\n");
+
+	/* The firmware addresses host memory physically through its own MMU. */
+	err = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(40));
+	if (err)
+		return err;
+	t->win = dmam_alloc_coherent(dev, PVR_APPLE_G10P_WINDOW_ALLOC, &t->win_dma, GFP_KERNEL);
+	apple->heap = dmam_alloc_coherent(dev, PVR_APPLE_G10P_HEAP_SIZE, &t->heap_dma,
+					  GFP_KERNEL);
+	if (!t->win || !apple->heap)
+		return -ENOMEM;
+	if (!IS_ALIGNED(t->win_dma, SZ_16K))
+		return dev_err_probe(dev, -EINVAL, "firmware window %pad not 16 KiB aligned\n",
+				     &t->win_dma);
+	t->win_next = PVR_APPLE_G10P_FW_RUNTIME;
+
+	/* The firmware writes into its image while it runs: the copy is for a reset */
+	err = pvr_apple_fw_load(apple, PVR_APPLE_G10P_FW_RUNTIME);
+	if (err)
+		return err;
+	memcpy(t->win, apple->fw_image, apple->fw_size);
+
+	t->rtk = devm_apple_rtkit_init(dev, apple, NULL, 0, &pvr_apple_t8015_rtkit_ops);
+	if (IS_ERR(t->rtk))
+		return dev_err_probe(dev, PTR_ERR(t->rtk), "RTKit init failed\n");
+
+	/*
+	 * No jobs: only the context-0 page-table root is a known place. The
+	 * other offsets are left at 0 and nothing reads them (no
+	 * write_compute or submit, and events and mmu_flush are the chip's).
+	 */
+	layout->mmu_root = pvr_apple_g10p_mmu_root_offset();
+	return 0;
+}
+
+/*
+ * A PMGR reset of the GFX domain: quiesce (DEV_DISABLE), reset, and release
+ * in the opposite order. Without it the coprocessor starts but stalls.
+ */
+static int pvr_apple_t8015_reset(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+	int err;
+
+	err = reset_control_assert(t->reset);
+	if (err)
+		return err;
+	usleep_range(2000, 3000);
+	return reset_control_deassert(t->reset);
+}
+
+static int pvr_apple_t8015_boot(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+	struct device *dev = apple_dev(apple);
+	int err;
+
+	/* The mailbox first: the firmware talks as soon as it runs */
+	if (t->rtk_idle) {
+		err = apple_rtkit_reinit(t->rtk);
+		if (err)
+			return err;
+		t->rtk_idle = false;
+	}
+	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
+	err = pvr_apple_t8015_reset(apple);
+	if (err) {
+		dev_err(dev, "GFX reset failed: %d\n", err);
+		return err;
+	}
+	pvr_apple_t8015_set_window(apple);
+	writel(readl(apple->fender + FENDER_RUN) | FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
+
+	err = apple_rtkit_boot(t->rtk);
+	if (err) {
+		dev_err(dev, "GFX firmware boot failed: %d\n", err);
+		goto err_stop;
+	}
+	err = apple_rtkit_start_ep(t->rtk, APPLE_EP_AGX_INIT);
+	if (!err)
+		err = apple_rtkit_start_ep(t->rtk, APPLE_EP_AGX_DOORBELL);
+	if (err)
+		goto err_shutdown;
+
+	err = pvr_apple_fender_power_on(apple);
+	if (err)
+		goto err_shutdown;
+	return 0;
+
+err_shutdown:
+	apple_rtkit_shutdown(t->rtk);
+err_stop:
+	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
+	return err;
+}
+
+/* The window and heap layouts: see pvr_apple_g10p_layout.c */
+static int pvr_apple_t8015_start(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+	struct device *dev = apple_dev(apple);
+	u32 init = pvr_apple_g10p_init_offset();
+	u32 ready;
+	int err;
+
+	memset(t->win + init, 0, PVR_APPLE_G10P_WINDOW_ALLOC - init);
+	memset(apple->heap, 0, PVR_APPLE_G10P_HEAP_SIZE);
+	/* No geometry or fragment queues yet: their G10P layout is unverified */
+	pvr_apple_g10p_build(t->win, t->win_dma, apple->heap, t->heap_dma, apple->vm_root);
+	wmb();
+
+	err = apple_rtkit_send_message(t->rtk, APPLE_EP_AGX_INIT,
+				       APPLE_MSG_INIT | (t->win_dma + init), NULL, false);
+	if (err)
+		return err;
+	err = read_poll_timeout(heap_read32, ready, ready == 1, 1000, 3000000, false, apple,
+				pvr_apple_g10p_ready_offset());
+	if (err) {
+		dev_err(dev, "GFX firmware did not accept init data\n");
+		return err;
+	}
+	dev_info(dev, "GFX firmware initialized (window %pad, heap %pad)\n", &t->win_dma,
+		 &t->heap_dma);
+	return 0;
+}
+
+/*
+ * Shut the firmware down and power the GPU off through state 0. A wedged or
+ * crashed firmware may not answer: go on regardless; the next boot resets
+ * the coprocessor.
+ */
+static void pvr_apple_t8015_stop(struct pvr_apple *apple, bool recover)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+
+	pvr_apple_request_power_state(apple, 0);
+	if (READ_ONCE(apple->stopping))
+		apple_rtkit_shutdown_terminal(t->rtk);
+	else if (apple_rtkit_shutdown(t->rtk) && recover)
+		apple_rtkit_reinit(t->rtk);
+	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE,
+	       apple->fender + FENDER_RUN);
+}
+
+static void pvr_apple_t8015_idle(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+
+	/* its mailbox would keep the GPU's power domain on */
+	if (READ_ONCE(apple->stopping))
+		t->rtk_idle = true;
+	else
+		t->rtk_idle = !apple_rtkit_mbox_stop(t->rtk);
+}
+
+static void pvr_apple_t8015_restore_image(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+
+	/* The window as at probe: the image, zeroes after it, RTKit buffers anew */
+	memset(t->win, 0, pvr_apple_g10p_init_offset());
+	memcpy(t->win, apple->fw_image, apple->fw_size);
+	t->win_next = PVR_APPLE_G10P_FW_RUNTIME;
+	wmb();
+}
+
+static int pvr_apple_t8015_kick(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+
+	return apple_rtkit_send_message(t->rtk, APPLE_EP_AGX_DOORBELL, APPLE_MSG_KICK, NULL,
+					false);
+}
+
+/* The G10P event ring is not mapped yet: nothing is posted without jobs */
+static void pvr_apple_t8015_events(struct pvr_apple *apple)
+{
+}
+
+/* The G10P TLB generation is not mapped yet; without jobs nothing runs on the GPU */
+static void pvr_apple_t8015_mmu_flush(struct pvr_apple *apple)
+{
+}
+
+const struct pvr_apple_chip pvr_apple_chip_t8015 = {
+	.fw_name = "apple/gfx-t8015.bin",
+	.perf_state_max = FENDER_PERF_STATE_MAX,
+	.init = pvr_apple_t8015_init,
+	.boot = pvr_apple_t8015_boot,
+	.start = pvr_apple_t8015_start,
+	.stop = pvr_apple_t8015_stop,
+	.idle = pvr_apple_t8015_idle,
+	.restore_image = pvr_apple_t8015_restore_image,
+	.kick = pvr_apple_t8015_kick,
+	.events = pvr_apple_t8015_events,
+	.mmu_flush = pvr_apple_t8015_mmu_flush,
+};

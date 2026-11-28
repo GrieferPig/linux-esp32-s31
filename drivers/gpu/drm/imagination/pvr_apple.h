@@ -30,6 +30,7 @@ extern const struct pvr_apple_chip pvr_apple_chip_s5l8960x;
 extern const struct pvr_apple_chip pvr_apple_chip_s8003;
 extern const struct pvr_apple_chip pvr_apple_chip_t7000;
 extern const struct pvr_apple_chip pvr_apple_chip_t8010;
+extern const struct pvr_apple_chip pvr_apple_chip_t8015;
 
 /*
  * The A10's GPU resolves 38-bit data addresses (a triangle renders with its

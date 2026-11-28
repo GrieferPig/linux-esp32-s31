@@ -35,7 +35,9 @@ powervr-$(CONFIG_DRM_POWERVR_APPLE) += \
 	pvr_apple_layout.o \
 	pvr_apple_queue.o \
 	pvr_apple_s8003.o \
-	pvr_apple_t8010.o
+	pvr_apple_t8010.o \
+	pvr_apple_t8015.o \
+	pvr_apple_g10p_layout.o
 
 powervr-$(CONFIG_DEBUG_FS) += \
 	pvr_debugfs.o
