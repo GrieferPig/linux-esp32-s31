@@ -22,6 +22,7 @@
 #include "pvr_apple_chip.h"
 #include "pvr_apple_g10p_layout.h"
 #include "pvr_device.h"
+#include "pvr_rogue_cr_defs.h"
 
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -42,6 +43,17 @@
 #define FENDER_WINDOW			0x200c
 #define FENDER_RUN			0x2048
 #define FENDER_RUN_ENABLE		BIT(0)
+
+/*
+ * The G10P's ID: its Rogue ID registers read 0 (CORE_REVISION and PBVNC,
+ * the designer and changeset fields alike); only CORE_ID holds a value.
+ * The driver gives the core an ID of its own, after the A10's 13.10.6.2.
+ */
+#define T8015_CORE_ID			0x7e1
+#define T8015_BVNC_B			14
+#define T8015_BVNC_V			10
+#define T8015_BVNC_N			6
+#define T8015_BVNC_C			2
 
 /* A7IOP: the IOP's copy of the firmware window */
 #define IOP_WINDOW			0x0008
@@ -321,6 +333,22 @@ static int pvr_apple_t8015_kick(struct pvr_apple *apple)
 					false);
 }
 
+/* With the core powered by boot: check CORE_ID, then report the driver's ID */
+static int pvr_apple_t8015_read_gpu_id(struct pvr_apple *apple, struct pvr_gpu_id *gpu_id)
+{
+	u32 id = pvr_cr_read32(apple->pvr_dev, ROGUE_CR_CORE_ID);
+
+	if (id != T8015_CORE_ID) {
+		dev_err(apple_dev(apple), "CORE_ID %#x is not the A11's\n", id);
+		return -ENODEV;
+	}
+	gpu_id->b = T8015_BVNC_B;
+	gpu_id->v = T8015_BVNC_V;
+	gpu_id->n = T8015_BVNC_N;
+	gpu_id->c = T8015_BVNC_C;
+	return 0;
+}
+
 /* The G10P event ring is not mapped yet: nothing is posted without jobs */
 static void pvr_apple_t8015_events(struct pvr_apple *apple)
 {
@@ -334,6 +362,7 @@ static void pvr_apple_t8015_mmu_flush(struct pvr_apple *apple)
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
+	.read_gpu_id = pvr_apple_t8015_read_gpu_id,
 	.init = pvr_apple_t8015_init,
 	.boot = pvr_apple_t8015_boot,
 	.start = pvr_apple_t8015_start,
