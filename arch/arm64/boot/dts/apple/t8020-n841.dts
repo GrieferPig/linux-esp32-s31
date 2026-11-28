@@ -237,3 +237,19 @@
 		apple,wlan = <&wifi0>;
 	};
 };
+
+/ {
+	aliases {
+		aop = &aop; /* m1n1 passes the AOP its boot arguments and calibration */
+	};
+};
+
+/* The AOP firmware comes from the IPSW (Firmware/AOP/aopfw-iphone11baop). */
+&aop {
+	firmware-name = "apple/aop-iphone11b.bin";
+	/* From the ADT's iop-aop-nub; iBoot passes them to the firmware */
+	apple,aop-memory-alignment = <0x80>;
+	apple,has-baseband;
+	apple,pmu-arc-reset;
+	status = "okay";
+};
