@@ -194,9 +194,8 @@
 #define QUEUE_RUN_BLOCK		0x800u	/* in the queue's own page, 0x20 bytes */
 #define JOB_SLOTS		PVR_APPLE_G10P_JOB_SLOTS
 #define JOB_STRIDE		0x1000u
-#define JOB_CMD			0x000u		/* compute command, 0x2c8 bytes */
+#define JOB_CMD			0x000u		/* compute command, 0x2c0 bytes */
 #define JOB_USEQ			0x400u		/* microsequence, 0x80 bytes */
-#define JOB_CDM_ARGS			0x500u		/* CDM register arguments */
 
 /* Self-consistency of the heap map, checked at build time. */
 static_assert(HEAP_X + HEAP_X_SIZE <= HEAP_P,		"X overruns P");
@@ -282,6 +281,12 @@ static inline void wr64(u8 *base, u32 offset, u64 value)
 {
 	wr32(base, offset, (u32)value);
 	wr32(base, offset + 4, (u32)(value >> 32));
+}
+
+static inline u32 rd32(const u8 *base, u32 offset)
+{
+	return base[offset] | base[offset + 1] << 8 | base[offset + 2] << 16 |
+	       (u32)base[offset + 3] << 24;
 }
 
 /* Firmware VA of a heap offset */
@@ -515,70 +520,100 @@ static void build_compute_queue(u8 *heap)
 }
 
 /*
- * The compute command of the reference job: Start, WaitIRQ (compute finished),
- * Finalize, End, with a host completion stamp at fw VA.
- * CDM register arguments: context/storage base (RGX+0x498), terminate PDS
- * code/data (the driver's HALT program), control stream base (RGX+0x480).
- * Payload inherited from the A10; not verified on G10P.
+ * The G10P compute command (type 3, 0x2c0 bytes), as the AGXG10P kext fills
+ * it (kext +0x15040, +0x43594) and the firmware reads it.
  */
-static void write_cdm_args(u8 *heap, u32 args, u64 stream, u64 ctx_state)
+#define CMD_TYPE		0x000u	/* 3: compute */
+#define CMD_SEQ			0x004u	/* u64 job counter; must stay below the cancel threshold */
+#define CMD_CONTEXT_ID		0x010u	/* RGX +0x10200 bits 8+ */
+#define CMD_CTX_STATE		0x014u	/* fw VA of the context state (0x74+ bytes) */
+#define CMD_REGS		0x068u	/* u64 RGX +0x14020, u64 +0x14000, u64 per unit +0x118d0 */
+#define CMD_USEQ		0x1e8u	/* fw VA of the microsequence */
+#define CMD_USEQ_SIZE		0x1ecu	/* its size, 64-byte aligned */
+#define CMD_ALT			0x1f0u	/* non-zero: another start path (fw 0x104e0) */
+#define CMD_STAMP0		0x26cu	/* per-slot stamp addresses */
+#define CMD_STAMP1		0x270u
+#define CMD_TOKEN		0x274u	/* bits 8..14: scheduling-pool entry */
+#define CMD_SLOT		0x278u	/* u8 scheduling slot */
+#define CMD_SKIP		0x2bcu	/* non-zero: the start and finalize skip the job */
+
+/* Context state: the u64 cancel threshold StartCompute compares CMD_SEQ with */
+#define CTX_CANCEL		0x6cu
+
+#define SKU_START_COMPUTE	0x29u	/* 0x48 bytes */
+#define SKU_WAIT_COMPUTE	0x101u	/* opcode 1, event 1 << 8 */
+#define SKU_FINALIZE_COMPUTE	0x2au	/* 0x2c bytes */
+#define SKU_END			0x40000018u
+
+#define USEQ_SIZE		0x80u	/* 0x48 + 4 + 0x2c + 4, aligned to 64 */
+
+/*
+ * The microsequence ("SKU stream") of a compute job, as the kext's builder
+ * (kext +0x432e4) emits it, without its optional timestamps. @cmd is the
+ * command in the heap; @units is the unit-state array (X+0xe8) and
+ * @channel a block of the channel's own.
+ */
+static void write_microsequence(u8 *heap, u32 useq, u32 cmd, u64 seq)
 {
-	wr64(heap, args + 0x00, ctx_state);
-	wr32(heap, args + 0x08, 0x201000);
-	wr32(heap, args + 0x0c, 0x201010);
-	wr64(heap, args + 0x10, stream);
+	u32 c = fw_va(cmd), units = fw_va(HEAP_UNIT_STATE_2), channel = fw_va(HEAP_UNIT_SHARED);
+	u32 u = useq;
+
+	wr32(heap, u + 0x00, SKU_START_COMPUTE);
+	wr32(heap, u + 0x04, c + 0x18);
+	wr32(heap, u + 0x08, c + CMD_REGS);
+	wr32(heap, u + 0x0c, units);
+	wr32(heap, u + 0x10, channel);
+	wr32(heap, u + 0x14, rd32(heap, cmd + CMD_CONTEXT_ID));
+	wr32(heap, u + 0x2c, c + CMD_ALT);
+	wr32(heap, u + 0x38, c + CMD_SKIP);
+	wr64(heap, u + 0x3c, seq);
+	wr32(heap, u + 0x44, fw_va(HEAP_CTX_STATE) + CTX_CANCEL);
+	u += 0x48;
+
+	wr32(heap, u, SKU_WAIT_COMPUTE);
+	u += 4;
+
+	wr32(heap, u + 0x00, SKU_FINALIZE_COMPUTE);
+	wr32(heap, u + 0x04, units);
+	wr32(heap, u + 0x08, channel);
+	wr32(heap, u + 0x0c, rd32(heap, cmd + CMD_CONTEXT_ID));
+	wr32(heap, u + 0x10, c + CMD_ALT);
+	wr32(heap, u + 0x1c, rd32(heap, cmd + CMD_STAMP1));
+	wr32(heap, u + 0x20, rd32(heap, cmd + CMD_TOKEN));
+	wr32(heap, u + 0x28, c + CMD_SKIP);
+	u += 0x2c;
+
+	wr32(heap, u, SKU_END);
 }
 
 /*
- * Microsequence of a compute job: StartCompute, WaitIRQ (compute finished),
- * FinalizeCompute, End. Finalize writes @seq to the first completion stamp.
- * @flag is the word StartCompute requires to be 0 and FinalizeCompute checks
- * before stopping the CDM; iOS 17 points both at its compute command +0x2c4.
+ * @stream: GPU VA of the CDM control stream, RGX +0x14000 (the kext's first
+ * word of the userspace compute arguments). RGX +0x14020 and the per-unit
+ * context buffers stay 0: their meaning is not known yet, and a
+ * terminate-only stream needs neither.
  */
-static void write_microsequence(u8 *heap, u32 useq, u32 cdm_args, u32 seq, u32 flag)
+static void write_compute_command(u8 *heap, u32 cmd, u32 useq, u32 seq, u64 stream)
 {
-	/* StartCompute (0x48 bytes) */
-	wr32(heap, useq + 0x00, 11);
-	wr32(heap, useq + 0x04, fw_va(HEAP_CDM_REGS));
-	wr32(heap, useq + 0x08, fw_va(cdm_args));
-	wr32(heap, useq + 0x0c, fw_va(HEAP_UNIT_SHARED));
-	wr32(heap, useq + 0x2c, fw_va(HEAP_CTX_STATE));
-	wr32(heap, useq + 0x38, fw_va(flag));
-	wr32(heap, useq + 0x44, fw_va(HEAP_UNIT_SHARED + 0x108));
-	/* WaitIRQ: event mask << 6 (compute finished: 0x4 << 6) */
-	wr32(heap, useq + 0x48, 0x100);
-	/* FinalizeCompute (0x30 bytes) */
-	wr32(heap, useq + 0x4c, 12);
-	wr32(heap, useq + 0x50, fw_va(HEAP_UNIT_SHARED));
-	wr32(heap, useq + 0x68, fw_va(HEAP_STAMP));
-	wr32(heap, useq + 0x6c, seq);
-	wr32(heap, useq + 0x74, fw_va(flag));
-	/* End */
-	wr32(heap, useq + 0x7c, 2);
-}
-
-static void write_compute_command(u8 *heap, u32 cmd, u32 useq, u32 seq)
-{
-	wr32(heap, cmd + 0x000, 3);
-	wr32(heap, cmd + 0x014, fw_va(HEAP_CTX_STATE));
-	wr32(heap, cmd + 0x1e8, fw_va(useq));
-	wr32(heap, cmd + 0x1ec, 0x80);			/* microsequence size */
-	wr32(heap, cmd + 0x26c, fw_va(HEAP_STAMP + 4));	/* host stamp address */
-	wr32(heap, cmd + 0x274, seq);			/* stamp value */
+	wr32(heap, cmd + CMD_TYPE, 3);
+	wr64(heap, cmd + CMD_SEQ, seq);
+	wr32(heap, cmd + CMD_CTX_STATE, fw_va(HEAP_CTX_STATE));
+	wr64(heap, cmd + CMD_REGS + 0x0, 0);
+	wr64(heap, cmd + CMD_REGS + 0x8, stream);
+	wr32(heap, cmd + CMD_USEQ, fw_va(useq));
+	wr32(heap, cmd + CMD_USEQ_SIZE, USEQ_SIZE);
+	wr32(heap, cmd + CMD_STAMP0, fw_va(HEAP_STAMP + 4));
+	wr32(heap, cmd + CMD_STAMP1, fw_va(HEAP_STAMP));
+	wr32(heap, cmd + CMD_TOKEN, seq);
+	heap[cmd + CMD_SLOT] = 0;
+	write_microsequence(heap, useq, cmd, seq);
 }
 
 static void build_compute_command(u8 *heap)
 {
 	/* Reference job 1 (the bring-up layout); the driver writes per-job slots */
-	write_compute_command(heap, HEAP_COMPUTE_CMD, HEAP_USEQ, 1);
-	write_microsequence(heap, HEAP_USEQ, HEAP_CDM_ARGS, 1, HEAP_UNIT_SHARED + 0x100);
-
-	wr32(heap, HEAP_UNIT_SHARED + 0x108, 1);
-
-	write_cdm_args(heap, HEAP_CDM_ARGS, 0x200000, 0x202000);
-	/* Context store/load PDS program (RGX_CDM_CONTEXT_PDS0) */
-	wr32(heap, HEAP_CTX_STATE + 0x38, 0x201000);
-	wr32(heap, HEAP_CTX_STATE + 0x3c, 0x201010);
+	write_compute_command(heap, HEAP_COMPUTE_CMD, HEAP_USEQ, 1, PVR_APPLE_G10P_GPU_DATA);
+	/* No cancel: every job counter is below it */
+	wr64(heap, HEAP_CTX_STATE + CTX_CANCEL, ~0ull);
 }
 
 void pvr_apple_g10p_build(u8 *win, u64 win_pa, u8 *heap, u64 heap_pa, u64 gpu_root)
@@ -605,9 +640,7 @@ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_sta
 
 	for (i = 0; i < JOB_STRIDE; i++)
 		heap[slot + i] = 0;
-	write_compute_command(heap, slot + JOB_CMD, slot + JOB_USEQ, seq);
-	write_microsequence(heap, slot + JOB_USEQ, slot + JOB_CDM_ARGS, seq, slot + JOB_CMD + 0x2c4);
-	write_cdm_args(heap, slot + JOB_CDM_ARGS, stream, ctx_state);
+	write_compute_command(heap, slot + JOB_CMD, slot + JOB_USEQ, seq, stream);
 
 	wr32(heap, HEAP_CMD_RING + 4 * ((seq - 1) % RING_ENTRIES), fw_va(slot + JOB_CMD));
 	write_work_entry(heap, work, 2, HEAP_QUEUE, seq % RING_ENTRIES, 0);
