@@ -316,6 +316,20 @@
 			#performance-domain-cells = <0>;
 		};
 
+		/*
+		 * SmartIO's DART (ADT dart-sio, mapper-sio is stream 0). The
+		 * coprocessor reaches its firmware, the boot loader's data and
+		 * the DMA buffers only through it.
+		 */
+		dart_sio: iommu@235004000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x35004000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 427 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_sio_cpu>;
+		};
+
 		i2c0: i2c@235010000 {
 			compatible = "apple,t8020-i2c", "apple,i2c";
 			reg = <0x2 0x35010000 0x0 0x1000>;
@@ -419,6 +433,51 @@
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
 			power-domains = <&ps_uart1>;
+			status = "disabled";
+		};
+
+		sio_mbox: mbox@236408000 {
+			compatible = "apple,t8020-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x36408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 429 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 430 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 431 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 432 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_sio_cpu>;
+		};
+
+		/*
+		 * SmartIO, an RTKit coprocessor in an ASC wrapper that moves
+		 * the samples and bytes of the MCA, SPI and UART blocks. The
+		 * channel number is the firmware endpoint of the ADT's
+		 * dma-channels entries (0x16 to 0x79). The boot loader
+		 * describes the firmware's memory and parameters and enables
+		 * the node (alias sio).
+		 *
+		 * The firmware looks at every mapped DMA shim (ADT dmashim:
+		 * SPI, UART and the MCA switch) when it handles an interrupt,
+		 * so their domains stay up while it runs.
+		 */
+		sio: dma-controller@236400000 {
+			compatible = "apple,t8020-sio", "apple,sio";
+			reg = <0x2 0x36400000 0x0 0x8000>;
+			mboxes = <&sio_mbox>;
+			iommus = <&dart_sio 0>;
+			power-domains = <&ps_sio_cpu>, <&ps_spi_p>, <&ps_uart_p>,
+					<&ps_audio>;
+			power-domain-names = "cpu", "spi", "uart", "audio";
+			dma-channels = <128>;
+			#dma-cells = <1>;
+			/*
+			 * Off until m1n1 finds the firmware iBoot loaded and
+			 * started (it then fills in the firmware's memory and
+			 * parameters and enables the node): the driver cannot
+			 * start SmartIO without it.
+			 */
 			status = "disabled";
 		};
 
