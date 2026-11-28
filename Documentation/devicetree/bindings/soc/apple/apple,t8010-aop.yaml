@@ -4,18 +4,20 @@
 $id: http://devicetree.org/schemas/soc/apple/apple,t8010-aop.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple S8000, T8010 and T8011 Always-On Processor
+title: Apple S8000 to T8020 Always-On Processor
 
 maintainers:
   - Dalton Alexandre <alley.nightly_0b@icloud.com>
 
 description:
-  The Always-On Processor (AOP) of the A9, A10 and A10X is an ARMv7 coprocessor
+  The Always-On Processor (AOP) of the A9 to A11 is an ARMv7 coprocessor
   that runs RTKit firmware and serves the motion sensors (accelerometer,
   gyroscope, compass, pressure) and the always-on microphones. It runs from
   local SRAM, with a further firmware segment in system memory, and talks
-  to the application processor through an A7 IOP mailbox. Its firmware is
-  board-specific and is loaded by the operating system.
+  to the application processor through an A7 IOP mailbox. The A12's AOP is
+  a 64-bit core whose firmware runs from the SRAM alone and reaches system
+  memory through a DART. The firmware is board-specific and is loaded by
+  the operating system.
 
 properties:
   compatible:
@@ -24,18 +26,28 @@ properties:
       - apple,t8010-aop
       - apple,t8011-aop
       - apple,t8015-aop
+      - apple,t8020-aop
 
   reg:
+    minItems: 3
     items:
       - description: AKF coprocessor control registers
-      - description: Always-on boot control registers
+      - description:
+          Always-on boot control registers; on the T8020 the reset vector
+          base
       - description: Local SRAM
+      - description:
+          T8020 only, the power state of the AOP's own blocks that its
+          firmware tunes first; the driver turns it on before starting the
+          AOP
 
   reg-names:
+    minItems: 3
     items:
       - const: akf
       - const: control
       - const: sram
+      - const: ps
 
   mboxes:
     maxItems: 1
@@ -44,9 +56,16 @@ properties:
     const: mbox
 
   firmware-name:
+    minItems: 1
     items:
       - description: Main image, loaded into the local SRAM
       - description: External segment, loaded into system memory
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
 
   apple,ecid:
     $ref: /schemas/types.yaml#/definitions/uint64
@@ -71,6 +90,78 @@ properties:
     description:
       The SoC's chip revision, filled in by the bootloader. The S8000
       firmware's boot arguments carry it.
+
+  apple,aop-memory-alignment:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      From the Apple device tree's AOP nub, as iBoot passes it to the A12's
+      firmware (boot argument "alig").
+
+  apple,has-baseband:
+    type: boolean
+    description:
+      The device has a cellular modem. From the Apple device tree's AOP nub,
+      as iBoot passes it to the A12's firmware (boot argument "bbOn").
+
+  apple,pmu-arc-reset:
+    type: boolean
+    description:
+      From the Apple device tree's AOP nub, as iBoot passes it to the A12's
+      firmware (boot argument "pARC"). With it, the firmware's speaker
+      amplifier code asks the SMC for a PMU setting at startup.
+
+  smc-control:
+    type: object
+    description:
+      The A12 firmware's link to the SMC, which the operating system sets
+      up. It runs over two rings in memory, one per direction, with a
+      doorbell register in each direction.
+    properties:
+      compatible:
+        const: apple,t8020-aop-smc-control
+
+      apple,smc:
+        $ref: /schemas/types.yaml#/definitions/phandle
+        description: The SMC at the other end of the link.
+
+      apple,shared-region:
+        $ref: /schemas/types.yaml#/definitions/uint64-array
+        items:
+          - description: physical address of the rings
+          - description: size of both rings; the AOP sends on the first half
+        description:
+          Memory for the rings, as iBoot reserves it at the end of the AOP's
+          SRAM (smc-shared-region-base and -size in the AOP nub).
+
+      apple,smc-doorbell:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        items:
+          - description: register address, upper 32 bits
+          - description: register address, lower 32 bits
+          - description: value to write
+          - description: the SMC's interrupt number
+        description:
+          How the AOP rings the SMC, from the Apple device tree's smc-aop
+          "link-tx_config".
+
+      apple,aop-doorbell:
+        $ref: /schemas/types.yaml#/definitions/uint32-array
+        items:
+          - description: register address, upper 32 bits
+          - description: register address, lower 32 bits
+          - description: value to write
+          - description: the AOP's interrupt number
+        description:
+          How the SMC rings the AOP, from the Apple device tree's AOP
+          smc-control "smc-aop-charge-config".
+
+    required:
+      - compatible
+      - apple,smc
+      - apple,shared-region
+      - apple,smc-doorbell
+      - apple,aop-doorbell
+    additionalProperties: false
 
   aop-audio:
     type: object
@@ -135,6 +226,23 @@ required:
   - mboxes
   - mbox-names
   - firmware-name
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: apple,t8020-aop
+    then:
+      properties:
+        firmware-name:
+          maxItems: 1
+      required:
+        - iommus
+    else:
+      properties:
+        firmware-name:
+          minItems: 2
+        iommus: false
 
 additionalProperties: false
 
