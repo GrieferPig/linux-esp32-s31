@@ -167,7 +167,22 @@
 #define RGX_SIZE		0x100000u
 
 #define RING_ENTRIES		256u
-#define RING_ENTRY_STRIDE	0x20u	/* candidate: 32-byte slots; the firmware's ring-cache helper (fw 0x1bdec) is called with 0x20 B/entry; records are the inherited A10 20-byte format */
+#define RING_ENTRY_STRIDE	0x20u	/* fw 0x21458: entries + index << 5 */
+
+/*
+ * A work-ring entry, as the scheduler (fw 0x21352..0x216e0, compute leg
+ * 0x21752..0x21856) reads it. An entry whose engine is not the ring's is
+ * consumed and dropped (fw 0x216c2).
+ */
+#define WORK_ENGINE		0x00u	/* u32: 0 geometry, 1 fragment, 2 compute */
+#define WORK_QUEUE		0x04u	/* fw VA of the queue */
+#define WORK_HEAD		0x08u	/* command-ring head after this work: queue +0x18, state +0x30 */
+#define WORK_SLOT		0x0cu	/* u8 scheduling slot (bit index, fw 0x147de) */
+#define WORK_FLAG		0x10u	/* non-zero: skip the queue +0x20/+0x38 check */
+
+/* The queue's per-run block: fw 0x2157c sets its byte 2 to 4 (A10 g9p: +0x80) */
+#define QUEUE_RUN		0x84u
+#define QUEUE_RUN_BLOCK		0x800u	/* in the queue's own page, 0x20 bytes */
 #define JOB_SLOTS		PVR_APPLE_G10P_JOB_SLOTS
 #define JOB_STRIDE		0x1000u
 #define JOB_CMD			0x000u		/* compute command, 0x2c8 bytes */
@@ -448,18 +463,29 @@ static void build_device_context(u8 *heap, u64 win_pa, u64 heap_pa, u64 gpu_root
 	wr32(heap, HEAP_T + 0x914c, fw_va(HEAP_MMU_CTX));
 }
 
+static void write_work_entry(u8 *heap, u32 entry, u32 engine, u32 queue, u32 head, u8 slot)
+{
+	u32 i;
+
+	for (i = 0; i < RING_ENTRY_STRIDE; i++)
+		heap[entry + i] = 0;
+	wr32(heap, entry + WORK_ENGINE, engine);
+	wr32(heap, entry + WORK_QUEUE, fw_va(queue));
+	wr32(heap, entry + WORK_HEAD, head);
+	heap[entry + WORK_SLOT] = slot;
+	wr32(heap, entry + WORK_FLAG, 1);
+}
+
 static void build_compute_queue(u8 *heap)
 {
-	/* Compute work ring (ring 2): queue, engine 2 (compute), head 1 */
-	wr32(heap, ring_entries(2) + 0x8, fw_va(HEAP_QUEUE));
-	wr32(heap, ring_entries(2) + 0xc, 2);
-	wr16(heap, ring_entries(2) + 0x10, 1);
+	/* Compute work ring (ring 2): the reference job's entry, head 1 */
+	write_work_entry(heap, ring_entries(2), 2, HEAP_QUEUE, 1, 0);
 
 	wr32(heap, HEAP_QUEUE + 0x00, fw_va(HEAP_QUEUE_STATE));
 	wr32(heap, HEAP_QUEUE + 0x04, fw_va(HEAP_CMD_RING));
 	wr32(heap, HEAP_QUEUE + 0x0c, fw_va(HEAP_CP_POOL));	/* scheduling entries */
 	wr32(heap, HEAP_QUEUE + 0x44, 1);			/* hardware unit mask */
-	wr32(heap, HEAP_QUEUE + 0x88, fw_va(HEAP_IO_RAM));		/* inherited; unverified on G10P */
+	wr32(heap, HEAP_QUEUE + QUEUE_RUN, fw_va(HEAP_QUEUE + QUEUE_RUN_BLOCK));
 	wr32(heap, HEAP_QUEUE_STATE + 0x50, 256);
 	wr32(heap, HEAP_CMD_RING, fw_va(HEAP_COMPUTE_CMD));
 }
@@ -560,11 +586,7 @@ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_sta
 	write_cdm_args(heap, slot + JOB_CDM_ARGS, stream, ctx_state);
 
 	wr32(heap, HEAP_CMD_RING + 4 * ((seq - 1) % RING_ENTRIES), fw_va(slot + JOB_CMD));
-	for (i = 0; i < RING_ENTRY_STRIDE; i++)
-		heap[work + i] = 0;
-	wr32(heap, work + 0x8, fw_va(HEAP_QUEUE));
-	wr32(heap, work + 0xc, 2);			/* engine: compute */
-	wr16(heap, work + 0x10, seq % RING_ENTRIES);	/* command-ring head after it */
+	write_work_entry(heap, work, 2, HEAP_QUEUE, seq % RING_ENTRIES, 0);
 }
 
 /*
@@ -579,7 +601,7 @@ void pvr_apple_g10p_build_ta(u8 *heap)
 	wr32(heap, HEAP_TA_QUEUE + 0x04, fw_va(HEAP_TA_CMD_RING));
 	wr32(heap, HEAP_TA_QUEUE + 0x0c, fw_va(HEAP_TA_POOL));
 	wr32(heap, HEAP_TA_QUEUE + 0x44, 1);		/* hardware unit mask */
-	wr32(heap, HEAP_TA_QUEUE + 0x88, fw_va(HEAP_TA_STATUS));	/* inherited; unverified on G10P */
+	wr32(heap, HEAP_TA_QUEUE + QUEUE_RUN, fw_va(HEAP_TA_STATUS));	/* target unverified on G10P */
 	wr32(heap, HEAP_TA_QUEUE_STATE + 0x50, 256);
 }
 
@@ -684,12 +706,7 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, useq + 0xa8, 2);
 
 	wr32(heap, HEAP_TA_CMD_RING + 4 * ((seq - 1) % RING_ENTRIES), fw_va(cmd));
-	for (i = 0; i < RING_ENTRY_STRIDE; i++)
-		heap[work + i] = 0;
-	wr32(heap, work + 0x8, fw_va(HEAP_TA_QUEUE));
-	wr32(heap, work + 0xc, 0);			/* engine: geometry */
-	wr16(heap, work + 0x10, seq % RING_ENTRIES);	/* command-ring head after it */
-	heap[work + 0x12] = TA_SLOT;			/* scheduling slot */
+	write_work_entry(heap, work, 0, HEAP_TA_QUEUE, seq % RING_ENTRIES, TA_SLOT);
 }
 
 /* The fragment (3D) queue: work ring 1, scheduling slot 2, command type 1 */
@@ -699,7 +716,7 @@ void pvr_apple_g10p_build_3d(u8 *heap)
 	wr32(heap, HEAP_3D_QUEUE + 0x04, fw_va(HEAP_3D_CMD_RING));
 	wr32(heap, HEAP_3D_QUEUE + 0x0c, fw_va(HEAP_3D_POOL));
 	wr32(heap, HEAP_3D_QUEUE + 0x44, 1);		/* hardware unit mask */
-	wr32(heap, HEAP_3D_QUEUE + 0x88, fw_va(HEAP_3D_STATUS));	/* inherited; unverified on G10P */
+	wr32(heap, HEAP_3D_QUEUE + QUEUE_RUN, fw_va(HEAP_3D_STATUS));	/* target unverified on G10P */
 	wr32(heap, HEAP_3D_QUEUE_STATE + 0x50, 256);
 }
 
@@ -791,12 +808,7 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, useq + 0xc4, 2);
 
 	wr32(heap, HEAP_3D_CMD_RING + 4 * ((seq - 1) % RING_ENTRIES), fw_va(cmd));
-	for (i = 0; i < RING_ENTRY_STRIDE; i++)
-		heap[work + i] = 0;
-	wr32(heap, work + 0x8, fw_va(HEAP_3D_QUEUE));
-	wr32(heap, work + 0xc, 1);			/* engine: fragment */
-	wr16(heap, work + 0x10, seq % RING_ENTRIES);
-	heap[work + 0x12] = F_SLOT;
+	write_work_entry(heap, work, 1, HEAP_3D_QUEUE, seq % RING_ENTRIES, F_SLOT);
 }
 
 /*
