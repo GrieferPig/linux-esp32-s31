@@ -435,6 +435,12 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 		no-map;
 	};
 
+	/* TRM ch.42 H.264 Encoder — TX1/RX5 reference ring in HP L2MEM. */
+	h264_ref: video-buffer@8ff14000 {
+		reg = <0x8ff14000 0x17000>;
+		no-map;
+	};
+
 	p4_dma: dma-pool@8ff2b000 {
 		compatible = "shared-dma-pool";
 		reg = <0x8ff2b000 0x11000>;
@@ -447,6 +453,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	dma-noncoherent;
 	dma-ranges = <0x48000000 0x48000000 0x04000000>,
 		     <0x4ff04000 0x8ff04000 0x10000>,
+		     <0x4ff14000 0x8ff14000 0x17000>,
 		     <0x4ff2b000 0x8ff2b000 0x11000>;
 };
 
@@ -1015,6 +1022,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 };
 
 &h264 {
+	memory-region = <&h264_ref>;
 	status = "okay";
 };
 
