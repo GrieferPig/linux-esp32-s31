@@ -5,7 +5,7 @@
  * Exposes standard V4L2 controls (brightness, contrast, saturation, hue,
  * sharpness, AWB) and ISP pipeline ioctls (CCM, BF, AWB/AE stats) on 0x500a1000.
  *
- * Hardware reference: ESP32-P4 rev1.3 TRM ch.39 ISP + ESP-IDF
+ * Hardware reference: ESP32-P4 rev1.3 TRM ch.34 ISP + ESP-IDF
  * soc/esp32p4/register/hw_ver1/soc/isp_reg.h and esp_hal_cam/esp32p4/isp_ll.h.
  */
 #include <linux/bitfield.h>
@@ -14,21 +14,25 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/reset.h>
+#include <linux/spinlock.h>
 #include <uapi/linux/esp-isp.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-fh.h>
 #include <media/v4l2-ioctl.h>
 
-/* ESP32-P4 rev1.3 TRM ch.39 ISP / IDF hw_ver1/soc/isp_reg.h */
+#include "esp32p4-isp.h"
+
+/* ESP32-P4 rev1.3 TRM ch.34 ISP / IDF hw_ver1/soc/isp_reg.h */
 #define ISP_CLK_EN		0x04
 #define ISP_CNTL		0x08
-#define ISP_CCM_EN		BIT(7)
-#define ISP_BF_EN		BIT(8)
-#define ISP_SHARP_EN		BIT(12)
-#define ISP_COLOR_EN		BIT(14)
-#define ISP_AWB_EN		BIT(17)
-#define ISP_AE_EN		BIT(19)
+#define ISP_BF_EN		BIT(4)
+#define ISP_CCM_EN		BIT(8)
+#define ISP_SHARP_EN		BIT(11)
+#define ISP_COLOR_EN		BIT(12)
+#define ISP_AE_EN		BIT(14)
+#define ISP_AWB_EN		BIT(16)
 
 #define ISP_CCM_COEF0		0x14
 #define ISP_CCM_COEF1		0x18
@@ -42,7 +46,11 @@
 
 #define ISP_AE_BLOCK_MEAN_0	0xd8
 #define ISP_SHARP_CTRL0		0xf4
+#define ISP_SHARP_AMOUNT_LOW	GENMASK(23, 16)
+#define ISP_SHARP_AMOUNT_HIGH	GENMASK(31, 24)
 #define ISP_AWB_MODE		0x164
+#define ISP_AWB_TRIGGER_MODE	GENMASK(1, 0)
+#define ISP_AWB_AUTO_UPDATE	1
 #define ISP_AWB_RESULT0		0x17c
 #define ISP_AWB_RESULT1		0x180
 #define ISP_AWB_RESULT2		0x184
@@ -64,11 +72,21 @@ struct p4_isp {
 	struct mutex lock;
 };
 
+/* CSI stream setup and V4L2 controls update disjoint fields of ISP_CNTL. */
+static DEFINE_RAW_SPINLOCK(p4_isp_reg_lock);
+
+void esp32p4_isp_update_bits(void __iomem *reg, u32 mask, u32 value)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&p4_isp_reg_lock, flags);
+	writel((readl(reg) & ~mask) | (value & mask), reg);
+	raw_spin_unlock_irqrestore(&p4_isp_reg_lock, flags);
+}
+
 static void isp_rmw(struct p4_isp *isp, u32 reg, u32 mask, u32 val)
 {
-	u32 cur = readl(isp->base + reg);
-
-	writel((cur & ~mask) | (val & mask), isp->base + reg);
+	esp32p4_isp_update_bits(isp->base + reg, mask, val);
 }
 
 static int p4_isp_s_ctrl(struct v4l2_ctrl *ctrl)
@@ -98,12 +116,14 @@ static int p4_isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		return 0;
 	case V4L2_CID_SHARPNESS:
 		isp_rmw(isp, ISP_CNTL, ISP_SHARP_EN, ctrl->val ? ISP_SHARP_EN : 0);
-		if (ctrl->val)
-			writel(ctrl->val & 0xff, isp->base + ISP_SHARP_CTRL0);
+		isp_rmw(isp, ISP_SHARP_CTRL0, ISP_SHARP_AMOUNT_LOW | ISP_SHARP_AMOUNT_HIGH,
+			FIELD_PREP(ISP_SHARP_AMOUNT_LOW, ctrl->val) |
+			FIELD_PREP(ISP_SHARP_AMOUNT_HIGH, ctrl->val));
 		return 0;
 	case V4L2_CID_AUTO_WHITE_BALANCE:
+		if (ctrl->val)
+			isp_rmw(isp, ISP_AWB_MODE, ISP_AWB_TRIGGER_MODE, ISP_AWB_AUTO_UPDATE);
 		isp_rmw(isp, ISP_CNTL, ISP_AWB_EN, ctrl->val ? ISP_AWB_EN : 0);
-		isp_rmw(isp, ISP_AWB_MODE, BIT(4), ctrl->val ? BIT(4) : 0);
 		return 0;
 	default:
 		return -EINVAL;
@@ -215,6 +235,7 @@ static const struct v4l2_file_operations p4_isp_fops = {
 static int p4_isp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	struct reset_control *reset;
 	struct resource *res;
 	struct p4_isp *isp;
 	int ret;
@@ -237,6 +258,13 @@ static int p4_isp_probe(struct platform_device *pdev)
 	isp->clk = devm_clk_get_enabled(dev, NULL);
 	if (IS_ERR(isp->clk))
 		return PTR_ERR(isp->clk);
+
+	reset = devm_reset_control_get_shared(dev, NULL);
+	if (IS_ERR(reset))
+		return dev_err_probe(dev, PTR_ERR(reset), "cannot get ISP reset\n");
+	ret = reset_control_reset(reset);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot reset ISP\n");
 
 	isp_rmw(isp, ISP_CLK_EN, BIT(0), BIT(0));
 

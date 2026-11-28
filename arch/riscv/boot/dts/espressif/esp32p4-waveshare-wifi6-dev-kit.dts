@@ -514,6 +514,8 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	memory-region = <&camera_buffers>;
 	espressif,mipi-supplier = <&p4_fb>;
 	status = "okay";
+	clocks = <&periphclk ESP32P4_CLK_ISP>;
+	resets = <&periphclk ESP32P4_RST_ISP>;
 };
 
 &periphclk {
