@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/dma/apple,t8020-sio.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A12 and later SmartIO coprocessor and DMA controller
+
+description: |
+  From the A12 (T8020) on, SmartIO is an RTKit coprocessor in an ASC
+  wrapper. Its firmware is resident; the boot loader describes the
+  firmware's memory (memory-region entries with iommu-addresses) and its
+  boot parameters (apple,sio-firmware-params). The coprocessor provides
+  DMA channels for peripheral controllers; clients select the firmware
+  endpoint number used by their peripheral.
+
+  The A7 to A10 SmartIO is described by apple,sio.yaml.
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+allOf:
+  - $ref: dma-controller.yaml#
+
+properties:
+  compatible:
+    items:
+      - enum:
+          - apple,t8020-sio
+          - apple,t8103-sio
+      - const: apple,sio
+
+  reg:
+    maxItems: 1
+    description: ASC coprocessor control registers
+
+  mboxes:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    minItems: 1
+    maxItems: 4
+    description:
+      The coprocessor's own domain first, then the domains of the DMA shims
+      the firmware touches, which stay up while it runs.
+
+  power-domain-names:
+    minItems: 1
+    items:
+      - const: cpu
+      - const: spi
+      - const: uart
+      - const: audio
+
+  memory-region:
+    minItems: 1
+    maxItems: 16
+    description:
+      Firmware memory, filled in by the boot loader. Each region carries
+      iommu-addresses for this device.
+
+  apple,sio-firmware-params:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Pairs of firmware parameter key and value, filled in by the boot
+      loader and sent to the firmware at start.
+
+  dma-channels:
+    maximum: 128
+
+  '#dma-cells':
+    const: 1
+    description:
+      Clients specify the SmartIO DMA endpoint number, for example 0x2c for
+      MCA1 transmit.
+
+required:
+  - compatible
+  - reg
+  - mboxes
+  - iommus
+  - power-domains
+  - dma-channels
+  - '#dma-cells'
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    soc {
+      #address-cells = <2>;
+      #size-cells = <2>;
+
+      sio: dma-controller@236400000 {
+        compatible = "apple,t8020-sio", "apple,sio";
+        reg = <0x2 0x36400000 0x0 0x8000>;
+        mboxes = <&sio_mbox>;
+        iommus = <&dart_sio 0>;
+        power-domains = <&ps_sio_cpu>, <&ps_spi_p>, <&ps_uart_p>,
+                        <&ps_audio>;
+        power-domain-names = "cpu", "spi", "uart", "audio";
+        dma-channels = <128>;
+        #dma-cells = <1>;
+      };
+    };
