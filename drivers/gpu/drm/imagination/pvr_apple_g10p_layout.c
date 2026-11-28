@@ -181,6 +181,14 @@
 #define WORK_SLOT		0x0cu	/* u8 scheduling slot (bit index, fw 0x147de) */
 #define WORK_FLAG		0x10u	/* non-zero: skip the queue +0x20/+0x38 check */
 
+/*
+ * The queue's context list: a BSD TAILQ head {first, last}, empty as
+ * {NULL, &first}. A job's start (fw 0x6bf4) takes TAILQ_LAST of it and
+ * links the job's context state in through its +0x64/+0x68.
+ */
+#define QUEUE_CTX_LIST		0x08u
+#define QUEUE_CTX_HEAD		0x900u	/* in the queue's own page, 8 bytes */
+
 /* The queue's per-run block: fw 0x2157c sets its byte 2 to 4 (A10 g9p: +0x80) */
 #define QUEUE_RUN		0x84u
 #define QUEUE_RUN_BLOCK		0x800u	/* in the queue's own page, 0x20 bytes */
@@ -484,6 +492,13 @@ static void write_work_entry(u8 *heap, u32 entry, u32 engine, u32 queue, u32 hea
 	wr32(heap, entry + WORK_FLAG, 1);
 }
 
+static void init_queue_lists(u8 *heap, u32 queue)
+{
+	wr32(heap, queue + QUEUE_CTX_LIST, fw_va(queue + QUEUE_CTX_HEAD));
+	wr32(heap, queue + QUEUE_CTX_HEAD + 0x0, 0);
+	wr32(heap, queue + QUEUE_CTX_HEAD + 0x4, fw_va(queue + QUEUE_CTX_HEAD));
+}
+
 static void build_compute_queue(u8 *heap)
 {
 	/* Compute work ring (ring 2): the reference job's entry, head 1 */
@@ -494,6 +509,7 @@ static void build_compute_queue(u8 *heap)
 	wr32(heap, HEAP_QUEUE + 0x0c, fw_va(HEAP_CP_POOL));	/* scheduling entries */
 	wr32(heap, HEAP_QUEUE + 0x44, 1);			/* hardware unit mask */
 	wr32(heap, HEAP_QUEUE + QUEUE_RUN, fw_va(HEAP_QUEUE + QUEUE_RUN_BLOCK));
+	init_queue_lists(heap, HEAP_QUEUE);
 	wr32(heap, HEAP_QUEUE_STATE + 0x50, 256);
 	wr32(heap, HEAP_CMD_RING, fw_va(HEAP_COMPUTE_CMD));
 }
@@ -610,6 +626,7 @@ void pvr_apple_g10p_build_ta(u8 *heap)
 	wr32(heap, HEAP_TA_QUEUE + 0x0c, fw_va(HEAP_TA_POOL));
 	wr32(heap, HEAP_TA_QUEUE + 0x44, 1);		/* hardware unit mask */
 	wr32(heap, HEAP_TA_QUEUE + QUEUE_RUN, fw_va(HEAP_TA_STATUS));	/* target unverified on G10P */
+	init_queue_lists(heap, HEAP_TA_QUEUE);
 	wr32(heap, HEAP_TA_QUEUE_STATE + 0x50, 256);
 }
 
@@ -725,6 +742,7 @@ void pvr_apple_g10p_build_3d(u8 *heap)
 	wr32(heap, HEAP_3D_QUEUE + 0x0c, fw_va(HEAP_3D_POOL));
 	wr32(heap, HEAP_3D_QUEUE + 0x44, 1);		/* hardware unit mask */
 	wr32(heap, HEAP_3D_QUEUE + QUEUE_RUN, fw_va(HEAP_3D_STATUS));	/* target unverified on G10P */
+	init_queue_lists(heap, HEAP_3D_QUEUE);
 	wr32(heap, HEAP_3D_QUEUE_STATE + 0x50, 256);
 }
 
