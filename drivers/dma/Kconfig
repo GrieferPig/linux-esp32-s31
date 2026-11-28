@@ -114,6 +114,21 @@ config APPLE_SIO_DMA
 	  and cyclic transfers submitted through the SmartIO endpoint
 	  protocol.
 
+config APPLE_SIO_RTKIT_DMA
+	tristate "Apple A12/M1 SmartIO DMA support"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on APPLE_RTKIT
+	select DMA_ENGINE
+	select DMA_VIRTUAL_CHANNELS
+	help
+	  Enable support for the DMA service provided by the SmartIO
+	  coprocessor that runs RTKit, as found on the Apple A12 (T8020)
+	  and M1: one channel per firmware endpoint (SPI, MCA audio, UART),
+	  with slave scatter-gather and cyclic transfers. The boot loader
+	  describes the coprocessor's firmware memory and parameters.
+
+	  The A7 to A10 SmartIO is driven by APPLE_SIO_DMA instead.
+
 config ARM_DMA350
 	tristate "Arm DMA-350 support"
 	depends on ARM || ARM64 || COMPILE_TEST

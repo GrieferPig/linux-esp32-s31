@@ -2764,6 +2764,7 @@ F:	drivers/clk/clk-apple-t8010-touch.c
 F:	drivers/cpufreq/apple-soc-cpufreq.c
 F:	drivers/dma/apple-admac.c
 F:	drivers/dma/apple-sio-dma.c
+F:	drivers/dma/apple-sio-rtkit.c
 F:	drivers/gpio/gpio-macsmc.c
 F:	drivers/hwmon/macsmc-hwmon.c
 F:	drivers/pmdomain/apple/
