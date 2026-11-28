@@ -1016,6 +1016,8 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 #endif
 
 &{/soc/jpeg@50086000} {
+	/* TRM ch.33.7.2 JPEG — only 2D-DMA RX channel 0 has color conversion. */
+	dmas = <&dma2d 0>;
 	/delete-property/ status;
 };
 

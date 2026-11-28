@@ -47,6 +47,7 @@
 #define D2D_TX_RESET_AVAIL	BIT(24)
 #define D2D_RX_RESET_AVAIL	BIT(23)
 #define D2D_RX_M2M		BIT(0)
+#define D2D_RX_CSC_BYPASS	((7U << 3) | 1U)
 #define D2D_OUT_EOF_MODE	BIT(1)
 #define D2D_DSCR_BURST_EN	BIT(2)
 #define D2D_MEM_BURST_128	(4U << 6)
@@ -108,8 +109,9 @@ struct esp_dma2d_desc {
 		D2D_JPEG_GRAY,
 		D2D_JPEG_XFER,
 	} mode;
-	/* S31 JPEG decode/encode transfer options (D2D_JPEG_XFER only). */
+	/* JPEG decode/encode transfer options (D2D_JPEG_XFER only). */
 	bool jpeg_encode;
+	bool jpeg_full_range;
 	u8 mb_size;
 	u8 rx_csc;
 	u8 rx_post_scramble;
@@ -517,6 +519,9 @@ esp_dma2d_prep_jpeg_xfer(struct dma_chan *dchan,
 
 	desc->mode = D2D_JPEG_XFER;
 	desc->jpeg_encode = cfg->encode;
+	desc->jpeg_full_range = !cfg->encode &&
+		of_device_is_compatible(dchan->device->dev->of_node, "espressif,esp32p4-dma2d") &&
+		cfg->rx_full_range;
 	desc->mb_size = cfg->mb_size;
 	desc->rx_csc = cfg->rx_csc;
 	desc->rx_post_scramble = cfg->rx_post_scramble;
@@ -592,6 +597,11 @@ static int esp_dma2d_stop(struct esp_dma2d_chan *chan)
 	writel(D2D_CH_RST | D2D_CMD_DISABLE, chan->rx + D2D_CONF0);
 	writel(0, chan->tx + D2D_CONF0);
 	writel(chan->has_srm ? 0 : D2D_RX_M2M, chan->rx + D2D_CONF0);
+	if (chan->active && chan->active->jpeg_full_range) {
+		/* TRM ch.6.4.7 2D-DMA — release RX0 with CSC and byte swap off. */
+		writel(D2D_RX_CSC_BYPASS, chan->rx + D2D_RX_COLOR_CONV);
+		writel(0, chan->rx + D2D_RX_SCRAMBLE);
+	}
 	writel(U32_MAX, chan->tx + D2D_INT_CLR);
 	writel(U32_MAX, chan->rx + D2D_INT_CLR);
 	return 0;
@@ -690,9 +700,20 @@ static void esp_dma2d_start(struct esp_dma2d_chan *chan)
 		static const u32 bt601_yuv2rgb[6] = {
 			298U, 210164121U, 1995050U, 35540784U, 528682U, 195899392U,
 		};
+		/*
+		 * P4 TRM ch.6.4.7 — DMA2D_IN_COLOR_PARAM_H/M/L.
+		 * JFIF uses Y in [0, 255] with Cb and Cr centered at 128.
+		 * Pack each row's signed coefficients for 256 * RGB.
+		 */
+		static const u32 jfif_ycbcr2rgb[6] = {
+			256, 359 | ((-359 * 128 & 0x3ffff) << 10),
+			256 | ((-88 & 0x7ff) << 10),
+			(-183 & 0x3ff) | (((88 + 183) * 128) << 10),
+			256 | (454 << 10), (-454 * 128 & 0x3ffff) << 10,
+		};
 		u32 tx_conf = D2D_DSCR_BURST_EN | D2D_MEM_BURST_128;
 		u32 rx_conf = D2D_DSCR_BURST_EN | D2D_MEM_BURST_128;
-		u32 csc = (7U << 3) | 1U; /* input_sel=7 (disabled), output_sel=1 */
+		u32 csc = D2D_RX_CSC_BYPASS;
 		bool load_bt601 = false;
 
 		writel(D2D_CH_RST, chan->tx + D2D_CONF0);
@@ -730,11 +751,12 @@ static void esp_dma2d_start(struct esp_dma2d_chan *chan)
 		writel(csc, chan->rx + D2D_RX_COLOR_CONV);
 		writel((u32)desc->rx_post_scramble << 3, chan->rx + D2D_RX_SCRAMBLE);
 		if (load_bt601) {
-			int k;
+			const u32 *params = desc->jpeg_full_range ?
+					    jfif_ycbcr2rgb : bt601_yuv2rgb;
+			unsigned int k;
 
-			for (k = 0; k < 6; k++)
-				writel(bt601_yuv2rgb[k],
-				       chan->rx + D2D_RX_COLOR_PARAM0 + k * 4);
+			for (k = 0; k < ARRAY_SIZE(bt601_yuv2rgb); k++)
+				writel(params[k], chan->rx + D2D_RX_COLOR_PARAM0 + k * 4);
 		}
 		writel(D2D_JPEG, chan->tx + D2D_TX_PERI);
 		writel(D2D_JPEG, chan->rx + D2D_RX_PERI);
