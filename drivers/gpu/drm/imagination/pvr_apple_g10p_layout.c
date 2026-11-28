@@ -553,7 +553,19 @@ static void build_compute_queue(u8 *heap)
 #define CMD_SLOT		0x278u	/* u8 scheduling slot */
 #define CMD_SKIP		0x2bcu	/* non-zero: the start and finalize skip the job */
 
-/* Context state: the u64 cancel threshold StartCompute compares CMD_SEQ with */
+/*
+ * Context state, as the kext builds it (kext 0x16e78..0x16ef0). A job's
+ * retirement (fw 0x65f6) walks the queue's context list and drops a
+ * context once *CTX_IDLE_PTR == CTX_IDLE_VALUE (or a count at +0x10..+0x18
+ * reaches +0xc); a null CTX_IDLE_PTR crashes the firmware. The kext points
+ * it at a per-context buffer and writes 0 to CTX_IDLE_VALUE; here it points
+ * at a zero word in the context state's own page.
+ */
+#define CTX_IDLE_PTR		0x00u	/* fw VA of a word that is 0 when idle */
+#define CTX_ID			0x04u	/* kext: a per-context sequence number */
+#define CTX_IDLE_VALUE		0x08u
+#define CTX_IDLE_WORD		0x100u	/* in the context state's page */
+/* the u64 cancel threshold StartCompute compares CMD_SEQ with */
 #define CTX_CANCEL		0x6cu
 
 #define SKU_START_COMPUTE	0x29u	/* 0x48 bytes */
@@ -628,6 +640,10 @@ static void build_compute_command(u8 *heap)
 {
 	/* Reference job 1 (the bring-up layout); the driver writes per-job slots */
 	write_compute_command(heap, HEAP_COMPUTE_CMD, HEAP_USEQ, 1, PVR_APPLE_G10P_GPU_DATA);
+	wr32(heap, HEAP_CTX_STATE + CTX_IDLE_PTR, fw_va(HEAP_CTX_STATE + CTX_IDLE_WORD));
+	wr32(heap, HEAP_CTX_STATE + CTX_ID, 1);
+	wr32(heap, HEAP_CTX_STATE + CTX_IDLE_VALUE, 0);
+	wr32(heap, HEAP_CTX_STATE + CTX_IDLE_WORD, 0);
 	/* No cancel: every job counter is below it */
 	wr64(heap, HEAP_CTX_STATE + CTX_CANCEL, ~0ull);
 }
