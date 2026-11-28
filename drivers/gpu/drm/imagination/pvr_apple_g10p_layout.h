@@ -22,6 +22,7 @@
 /* window buffer: the window, then host RAM for IO entry 0 (fw writes +0x110000) */
 #define PVR_APPLE_G10P_WINDOW_ALLOC	0x200000u
 #define PVR_APPLE_G10P_FW_RUNTIME	0x8f000u	/* image + firmware runtime data */
+#define PVR_APPLE_G10P_JOB_SLOTS	16u		/* compute jobs in flight: per-job heap slots */
 #define PVR_APPLE_G10P_HEAP_SIZE	0x400000u	/* host heap; mapped whole by one descriptor */
 
 /*

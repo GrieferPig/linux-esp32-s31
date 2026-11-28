@@ -21,8 +21,11 @@
 #include "pvr_apple.h"
 #include "pvr_apple_chip.h"
 #include "pvr_apple_g10p_layout.h"
+#include "pvr_context.h"
 #include "pvr_device.h"
+#include "pvr_job.h"
 #include "pvr_rogue_cr_defs.h"
+#include "pvr_vm.h"
 
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
@@ -186,10 +189,16 @@ static int pvr_apple_t8015_init(struct pvr_apple *apple)
 		return dev_err_probe(dev, PTR_ERR(t->rtk), "RTKit init failed\n");
 
 	/*
-	 * No jobs: only the context-0 page-table root is a known place. The
-	 * other offsets are left at 0 and nothing reads them (no
-	 * write_compute or submit, and events and mmu_flush are the chip's).
+	 * Compute only. The geometry and fragment stamps are where the G10P
+	 * layout puts them, so that reading them sees 0, not heap word 0. The
+	 * TLB generation is unknown on G10P: mmu_gen stays 0, and
+	 * pvr_apple_t8015_prepare_job() keeps every job on the VM already
+	 * loaded, so pvr_apple_switch_vm() never writes it.
 	 */
+	layout->stamp[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_stamp_offset();
+	layout->stamp[APPLE_ENGINE_GEOM] = pvr_apple_g10p_ta_stamp_offset();
+	layout->stamp[APPLE_ENGINE_FRAG] = pvr_apple_g10p_3d_stamp_offset();
+	layout->producer[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_compute_producer();
 	layout->mmu_root = pvr_apple_g10p_mmu_root_offset();
 	return 0;
 }
@@ -349,12 +358,36 @@ static int pvr_apple_t8015_read_gpu_id(struct pvr_apple *apple, struct pvr_gpu_i
 	return 0;
 }
 
-/* The G10P event ring is not mapped yet: nothing is posted without jobs */
+static void pvr_apple_t8015_write_compute(struct pvr_apple *apple, u32 seq, u64 stream,
+					  u64 ctx_state)
+{
+	pvr_apple_g10p_write_compute_job(apple->heap, seq, stream, ctx_state);
+}
+
+/*
+ * The firmware takes context 0's page-table root from the T+0x914c array
+ * at init; how it is told of a new root later is not known on G10P. Take
+ * no job that would need another VM (pvr_apple_switch_vm()), nor any
+ * geometry or fragment job.
+ */
+static int pvr_apple_t8015_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
+{
+	if (job->type != DRM_PVR_JOB_TYPE_COMPUTE)
+		return -EOPNOTSUPP;
+	if (pvr_vm_get_page_table_root_addr(job->ctx->vm_ctx) != apple->vm_root)
+		return -EOPNOTSUPP;
+	return 0;
+}
+
+/* The G10P event ring is not mapped yet: completions are read from the stamps */
 static void pvr_apple_t8015_events(struct pvr_apple *apple)
 {
 }
 
-/* The G10P TLB generation is not mapped yet; without jobs nothing runs on the GPU */
+/*
+ * The G10P TLB generation is not mapped yet. Jobs run only on the VM loaded
+ * at init, whose driver pages are mapped before the firmware starts.
+ */
 static void pvr_apple_t8015_mmu_flush(struct pvr_apple *apple)
 {
 }
@@ -362,6 +395,7 @@ static void pvr_apple_t8015_mmu_flush(struct pvr_apple *apple)
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
+	.compute_slots = PVR_APPLE_G10P_JOB_SLOTS,
 	.read_gpu_id = pvr_apple_t8015_read_gpu_id,
 	.init = pvr_apple_t8015_init,
 	.boot = pvr_apple_t8015_boot,
@@ -370,6 +404,8 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.idle = pvr_apple_t8015_idle,
 	.restore_image = pvr_apple_t8015_restore_image,
 	.kick = pvr_apple_t8015_kick,
+	.write_compute = pvr_apple_t8015_write_compute,
+	.prepare_job = pvr_apple_t8015_prepare_job,
 	.events = pvr_apple_t8015_events,
 	.mmu_flush = pvr_apple_t8015_mmu_flush,
 };

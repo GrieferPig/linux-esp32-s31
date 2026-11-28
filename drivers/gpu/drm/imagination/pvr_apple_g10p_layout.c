@@ -168,7 +168,7 @@
 
 #define RING_ENTRIES		256u
 #define RING_ENTRY_STRIDE	0x20u	/* candidate: 32-byte slots; the firmware's ring-cache helper (fw 0x1bdec) is called with 0x20 B/entry; records are the inherited A10 20-byte format */
-#define JOB_SLOTS		16u
+#define JOB_SLOTS		PVR_APPLE_G10P_JOB_SLOTS
 #define JOB_STRIDE		0x1000u
 #define JOB_CMD			0x000u		/* compute command, 0x2c8 bytes */
 #define JOB_USEQ			0x400u		/* microsequence, 0x80 bytes */
