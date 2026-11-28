@@ -11,6 +11,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -27,6 +28,9 @@
 /* ESP32-P4 rev1.3 TRM ch.34 ISP / IDF hw_ver1/soc/isp_reg.h */
 #define ISP_CLK_EN		0x04
 #define ISP_CNTL		0x08
+#define ISP_MIPI_DATA_EN	BIT(0)
+#define ISP_ENABLE		BIT(1)
+#define ISP_INPUT_SRC		GENMASK(28, 27)
 #define ISP_BF_EN		BIT(4)
 #define ISP_CCM_EN		BIT(8)
 #define ISP_SHARP_EN		BIT(11)
@@ -44,7 +48,26 @@
 #define ISP_BF_GAU0		0x30
 #define ISP_BF_GAU1		0x34
 
+#define ISP_FRAME_CFG		0x10
+#define ISP_FRAME_HEIGHT	GENMASK(11, 0)
+#define ISP_FRAME_WIDTH		GENMASK(23, 12)
+
+#define ISP_INT_RAW		0x64
+#define ISP_INT_CLR		0x70
+#define ISP_AE_FRAME_DONE	BIT(9)
+
+#define ISP_AE_CTRL		0xc0
+#define ISP_AE_UPDATE		BIT(0)
+#define ISP_AE_MONITOR		0xc4
+#define ISP_AE_BX		0xc8
+#define ISP_AE_BY		0xcc
+#define ISP_AE_WINPIXNUM	0xd0
+#define ISP_AE_SUBWIN_PIXNUM	GENMASK(16, 0)
+#define ISP_AE_WIN_RECIPROCAL	0xd4
 #define ISP_AE_BLOCK_MEAN_0	0xd8
+#define ISP_AE_GRID_SIZE	5
+#define ISP_AE_TIMEOUT_US	200000
+
 #define ISP_SHARP_CTRL0		0xf4
 #define ISP_SHARP_AMOUNT_LOW	GENMASK(23, 16)
 #define ISP_SHARP_AMOUNT_HIGH	GENMASK(31, 24)
@@ -146,6 +169,55 @@ static int p4_isp_querycap(struct file *file, void *fh,
 	return 0;
 }
 
+static int isp_get_ae_stats(struct p4_isp *isp, struct esp_isp_ae_stats *stats)
+{
+	void __iomem *base = isp->base;
+	u32 ctrl, frame, block_width, block_height, pixels, status;
+	unsigned int i;
+	int ret;
+
+	/* TRM ch.34.7.5 ISP — a CSI stream also needs ISP_MIPI_DATA_EN. */
+	ctrl = readl(base + ISP_CNTL);
+	if (!(ctrl & ISP_ENABLE) || !(ctrl & (ISP_INPUT_SRC | ISP_MIPI_DATA_EN)))
+		return -ENODATA;
+
+	/* TRM ch.34.7.9 ISP — size the 5x5 AE window from ISP_FRAME_CFG. */
+	frame = readl(base + ISP_FRAME_CFG);
+	block_width = (FIELD_GET(ISP_FRAME_WIDTH, frame) + 1) / ISP_AE_GRID_SIZE;
+	block_height = (FIELD_GET(ISP_FRAME_HEIGHT, frame) + 1) / ISP_AE_GRID_SIZE;
+	pixels = block_width * block_height;
+	if (pixels < 2 || !FIELD_FIT(ISP_AE_SUBWIN_PIXNUM, pixels))
+		return -ERANGE;
+
+	/* Select the median sample point and disable environment monitoring. */
+	writel(0, base + ISP_AE_CTRL);
+	writel(0, base + ISP_AE_MONITOR);
+	writel(block_width, base + ISP_AE_BX);
+	writel(block_height, base + ISP_AE_BY);
+	writel(pixels, base + ISP_AE_WINPIXNUM);
+	writel(BIT(20) / pixels, base + ISP_AE_WIN_RECIPROCAL);
+
+	/* ISP_AE_UPDATE triggers one frame and AE_FRAME_DONE latches its result. */
+	isp_rmw(isp, ISP_CNTL, ISP_AE_EN, ISP_AE_EN);
+	writel(ISP_AE_FRAME_DONE, base + ISP_INT_CLR);
+	writel(ISP_AE_UPDATE, base + ISP_AE_CTRL);
+	ret = readl_poll_timeout(base + ISP_INT_RAW, status,
+				 status & ISP_AE_FRAME_DONE, 1000, ISP_AE_TIMEOUT_US);
+	if (!ret) {
+		/* TRM ch.34.9.1 ISP — B00 is the high byte of BLOCK_MEAN_0. */
+		for (i = 0; i < ARRAY_SIZE(stats->block_mean); i++) {
+			if (!(i % 4))
+				status = readl(base + ISP_AE_BLOCK_MEAN_0 + i);
+			stats->block_mean[i] = status >> 24;
+			status <<= 8;
+		}
+	}
+
+	isp_rmw(isp, ISP_CNTL, ISP_AE_EN, 0);
+	writel(ISP_AE_FRAME_DONE, base + ISP_INT_CLR);
+	return ret;
+}
+
 static long p4_isp_default_ioctl(struct file *file, void *fh, bool valid_prio,
 				 unsigned int cmd, void *arg)
 {
@@ -201,20 +273,8 @@ static long p4_isp_default_ioctl(struct file *file, void *fh, bool valid_prio,
 		st->sum_b = readl(isp->base + ISP_AWB_RESULT3);
 		return 0;
 	}
-	case ESP_ISP_IOC_GET_AE_STATS: {
-		struct esp_isp_ae_stats *ae = arg;
-		unsigned int i;
-
-		for (i = 0; i < 6; i++) {
-			u32 v = readl(isp->base + ISP_AE_BLOCK_MEAN_0 + i * 4);
-			ae->block_mean[i * 4 + 0] = v & 0xff;
-			ae->block_mean[i * 4 + 1] = (v >> 8) & 0xff;
-			ae->block_mean[i * 4 + 2] = (v >> 16) & 0xff;
-			ae->block_mean[i * 4 + 3] = (v >> 24) & 0xff;
-		}
-		ae->block_mean[24] = readl(isp->base + ISP_AE_BLOCK_MEAN_0 + 24) & 0xff;
-		return 0;
-	}
+	case ESP_ISP_IOC_GET_AE_STATS:
+		return isp_get_ae_stats(isp, arg);
 	default:
 		return -ENOTTY;
 	}
