@@ -153,7 +153,7 @@ void esp32p4_backtrace_snapshot(bool after)
 	unsigned int cpu;
 	u32 bus, gate = 0;
 
-	BUILD_BUG_ON(IS_ENABLED(CONFIG_MMU));
+	BUILD_BUG_ON(IS_ENABLED(CONFIG_MMU) && !IS_ENABLED(CONFIG_ESP32P4_MMU));
 
 	if (!READ_ONCE(p4_diag_ready) || !p4_diag_uart_ready())
 		return;

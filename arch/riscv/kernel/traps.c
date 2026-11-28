@@ -27,6 +27,13 @@
 #include <asm/bug.h>
 #include <asm/cfi.h>
 #include <asm/csr.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+static inline bool esp32p4_vm_handle_fault(struct pt_regs *r) { return false; }
+#else
+#include <asm/esp32p4_vm.h>
+static inline bool esp32p4_mmu_handle_fault(struct pt_regs *r) { return false; }
+#endif
 #include <asm/processor.h>
 #include <asm/ptrace.h>
 #include <asm/smp.h>
@@ -168,8 +175,21 @@ DO_ERROR_INFO(do_trap_unknown,
 	SIGILL, ILL_ILLTRP, "unknown exception");
 DO_ERROR_INFO(do_trap_insn_misaligned,
 	SIGBUS, BUS_ADRALN, "instruction address misaligned");
-DO_ERROR_INFO(do_trap_insn_fault,
-	SIGSEGV, SEGV_ACCERR, "instruction access fault");
+asmlinkage __visible __trap_section void do_trap_insn_fault(struct pt_regs *regs)
+{
+	if (user_mode(regs)) {
+		irqentry_enter_from_user_mode(regs);
+		local_irq_enable();
+		if (!(IS_ENABLED(CONFIG_ESP32P4_MMU) ? esp32p4_mmu_handle_fault(regs) : esp32p4_vm_handle_fault(regs)))
+			do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->badaddr, "Oops - instruction access fault");
+		local_irq_disable();
+		irqentry_exit_to_user_mode(regs);
+	} else {
+		irqentry_state_t state = irqentry_nmi_enter(regs);
+		do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->badaddr, "Oops - instruction access fault");
+		irqentry_nmi_exit(regs, state);
+	}
+}
 
 static bool esp32s31_hart0_pie_insn(struct pt_regs *regs)
 {
@@ -268,8 +288,21 @@ asmlinkage __visible __trap_section void do_trap_insn_illegal(struct pt_regs *re
 	}
 }
 
-DO_ERROR_INFO(do_trap_load_fault,
-	SIGSEGV, SEGV_ACCERR, "load access fault");
+asmlinkage __visible __trap_section void do_trap_load_fault(struct pt_regs *regs)
+{
+	if (user_mode(regs)) {
+		irqentry_enter_from_user_mode(regs);
+		local_irq_enable();
+		if (!(IS_ENABLED(CONFIG_ESP32P4_MMU) ? esp32p4_mmu_handle_fault(regs) : esp32p4_vm_handle_fault(regs)))
+			do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->badaddr, "Oops - load access fault");
+		local_irq_disable();
+		irqentry_exit_to_user_mode(regs);
+	} else {
+		irqentry_state_t state = irqentry_nmi_enter(regs);
+		do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->badaddr, "Oops - load access fault");
+		irqentry_nmi_exit(regs, state);
+	}
+}
 
 enum misaligned_access_type {
 	MISALIGNED_STORE,
@@ -322,8 +355,21 @@ asmlinkage __visible __trap_section void do_trap_store_misaligned(struct pt_regs
 	do_trap_misaligned(regs, MISALIGNED_STORE);
 }
 
-DO_ERROR_INFO(do_trap_store_fault,
-	SIGSEGV, SEGV_ACCERR, "store (or AMO) access fault");
+asmlinkage __visible __trap_section void do_trap_store_fault(struct pt_regs *regs)
+{
+	if (user_mode(regs)) {
+		irqentry_enter_from_user_mode(regs);
+		local_irq_enable();
+		if (!(IS_ENABLED(CONFIG_ESP32P4_MMU) ? esp32p4_mmu_handle_fault(regs) : esp32p4_vm_handle_fault(regs)))
+			do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->badaddr, "Oops - store (or AMO) access fault");
+		local_irq_disable();
+		irqentry_exit_to_user_mode(regs);
+	} else {
+		irqentry_state_t state = irqentry_nmi_enter(regs);
+		do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->badaddr, "Oops - store (or AMO) access fault");
+		irqentry_nmi_exit(regs, state);
+	}
+}
 DO_ERROR_INFO(do_trap_ecall_s,
 	SIGILL, ILL_ILLTRP, "environment call from S-mode");
 DO_ERROR_INFO(do_trap_ecall_m,

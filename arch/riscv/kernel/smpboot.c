@@ -34,6 +34,7 @@
 #include <asm/mmu_context.h>
 #include <asm/numa.h>
 #include <asm/tlbflush.h>
+#include <asm/esp32p4_mmu.h>
 #include <asm/sections.h>
 #include <asm/smp.h>
 #include <uapi/asm/hwcap.h>
@@ -247,6 +248,9 @@ asmlinkage __visible void smp_callin(void)
 	pr_debug("CPU%u: Booted secondary hartid %lu\n", curr_cpuid,
 		cpuid_to_hartid_map(curr_cpuid));
 
+#ifdef CONFIG_ESP32P4_MMU
+	esp32p4_mmu_init_secondary_cpu();
+#endif
 	set_cpu_online(curr_cpuid, true);
 
 	/*

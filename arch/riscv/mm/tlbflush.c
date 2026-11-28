@@ -1,4 +1,65 @@
 // SPDX-License-Identifier: GPL-2.0
+#ifdef CONFIG_ESP32P4_MMU
+#include <linux/mm.h>
+#include <asm/tlbflush.h>
+#include <asm/esp32p4_mmu.h>
+
+unsigned long tlb_flush_all_threshold __read_mostly = 64;
+
+void local_flush_tlb_kernel_range(unsigned long start, unsigned long end)
+{
+	esp32p4_mmu_flush_tlb_kernel_range(start, end);
+}
+
+void flush_tlb_all(void)
+{
+	esp32p4_mmu_flush_tlb_all();
+}
+
+void flush_tlb_mm(struct mm_struct *mm)
+{
+	esp32p4_mmu_flush_tlb_mm(mm);
+}
+
+void flush_tlb_mm_range(struct mm_struct *mm, unsigned long start,
+			unsigned long end, unsigned int page_size)
+{
+	esp32p4_mmu_flush_tlb_range(mm, start, end);
+}
+
+void flush_tlb_page(struct vm_area_struct *vma, unsigned long addr)
+{
+	esp32p4_mmu_flush_tlb_range(vma->vm_mm, addr, addr + PAGE_SIZE);
+}
+
+void flush_tlb_range(struct vm_area_struct *vma, unsigned long start,
+		     unsigned long end)
+{
+	esp32p4_mmu_flush_tlb_range(vma->vm_mm, start, end);
+}
+
+void flush_tlb_kernel_range(unsigned long start, unsigned long end)
+{
+	esp32p4_mmu_flush_tlb_kernel_range(start, end);
+}
+
+bool arch_tlbbatch_should_defer(struct mm_struct *mm)
+{
+	return false;
+}
+
+void arch_tlbbatch_add_pending(struct arch_tlbflush_unmap_batch *batch,
+			       struct mm_struct *mm, unsigned long start,
+			       unsigned long end)
+{
+}
+
+void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
+{
+	esp32p4_mmu_flush_tlb_all();
+}
+#else
+// SPDX-License-Identifier: GPL-2.0
 
 #include <linux/mm.h>
 #include <linux/smp.h>
@@ -245,3 +306,5 @@ void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
 			  0, FLUSH_TLB_MAX_SIZE, PAGE_SIZE);
 	cpumask_clear(&batch->cpumask);
 }
+
+#endif /* CONFIG_ESP32P4_MMU */

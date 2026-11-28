@@ -26,6 +26,10 @@ static inline void activate_mm(struct mm_struct *prev,
 	switch_mm(prev, next, NULL);
 }
 
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
+
 #define init_new_context init_new_context
 static inline int init_new_context(struct task_struct *tsk,
 			struct mm_struct *mm)
@@ -33,9 +37,13 @@ static inline int init_new_context(struct task_struct *tsk,
 #ifdef CONFIG_MMU
 	atomic_long_set(&mm->context.id, 0);
 #endif
+#ifdef CONFIG_ESP32P4_MMU
+	return esp32p4_mmu_init_new_context(tsk, mm);
+#else
 	if (IS_ENABLED(CONFIG_RISCV_ISA_SUPM))
 		clear_bit(MM_CONTEXT_LOCK_PMLEN, &mm->context.flags);
 	return 0;
+#endif
 }
 
 DECLARE_STATIC_KEY_FALSE(use_asid_allocator);
@@ -45,6 +53,21 @@ DECLARE_STATIC_KEY_FALSE(use_asid_allocator);
 static inline unsigned long mm_untag_mask(struct mm_struct *mm)
 {
 	return -1UL >> mm->context.pmlen;
+}
+#endif
+
+#ifdef CONFIG_ESP32P4_MMU
+#define destroy_context destroy_context
+static inline void destroy_context(struct mm_struct *mm)
+{
+	esp32p4_mmu_destroy_context(mm);
+}
+#elif defined(CONFIG_ESP32P4_SHARED_MMU_PMP)
+#include <asm/esp32p4_vm.h>
+#define destroy_context destroy_context
+static inline void destroy_context(struct mm_struct *mm)
+{
+	esp32p4_vm_destroy_context(mm);
 }
 #endif
 

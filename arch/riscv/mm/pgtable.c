@@ -12,8 +12,12 @@ int ptep_set_access_flags(struct vm_area_struct *vma,
 	asm goto(ALTERNATIVE("nop", "j %l[svvptc]", 0, RISCV_ISA_EXT_SVVPTC, 1)
 		 : : : : svvptc);
 
-	if (!pte_same(ptep_get(ptep), entry))
+	if (!pte_same(ptep_get(ptep), entry)) {
 		__set_pte_at(vma->vm_mm, ptep, entry);
+#ifdef CONFIG_ESP32P4_MMU
+		esp32p4_mmu_update_pte(vma->vm_mm, address, pte_val(entry));
+#endif
+	}
 	/*
 	 * update_mmu_cache will unconditionally execute, handling both
 	 * the case that the PTE changed and the spurious fault case.
@@ -23,6 +27,9 @@ int ptep_set_access_flags(struct vm_area_struct *vma,
 svvptc:
 	if (!pte_same(ptep_get(ptep), entry)) {
 		__set_pte_at(vma->vm_mm, ptep, entry);
+#ifdef CONFIG_ESP32P4_MMU
+		esp32p4_mmu_update_pte(vma->vm_mm, address, pte_val(entry));
+#endif
 		/* Here only not svadu is impacted */
 		flush_tlb_page(vma, address);
 		return true;

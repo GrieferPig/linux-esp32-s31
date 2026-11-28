@@ -15,6 +15,25 @@
 #define FLUSH_TLB_NO_ASID       ((unsigned long)-1)
 
 #ifdef CONFIG_MMU
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+static inline void local_flush_tlb_all(void)
+{
+	asm volatile("fence.i" ::: "memory");
+}
+static inline void local_flush_tlb_all_asid(unsigned long asid)
+{
+	local_flush_tlb_all();
+}
+static inline void local_flush_tlb_page(unsigned long addr)
+{
+	local_flush_tlb_all();
+}
+static inline void local_flush_tlb_page_asid(unsigned long addr, unsigned long asid)
+{
+	local_flush_tlb_all();
+}
+#else
 static inline void local_flush_tlb_all(void)
 {
 	__asm__ __volatile__ ("sfence.vma" : : : "memory");
@@ -42,6 +61,7 @@ static inline void local_flush_tlb_page_asid(unsigned long addr,
 	else
 		local_flush_tlb_page(addr);
 }
+#endif /* CONFIG_ESP32P4_MMU */
 
 void flush_tlb_all(void);
 void flush_tlb_mm(struct mm_struct *mm);

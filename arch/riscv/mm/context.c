@@ -17,7 +17,7 @@
 #include <asm/mmu_context.h>
 #include <asm/switch_to.h>
 
-#ifdef CONFIG_MMU
+#if defined(CONFIG_MMU) && !defined(CONFIG_ESP32P4_MMU)
 
 DEFINE_STATIC_KEY_FALSE(use_asid_allocator);
 
@@ -297,7 +297,13 @@ early_initcall(asids_init);
 static inline void set_mm(struct mm_struct *prev,
 			  struct mm_struct *next, unsigned int cpu)
 {
-	/* Nothing to do here when there is no MMU */
+#ifdef CONFIG_ESP32P4_MMU
+	cpumask_set_cpu(cpu, mm_cpumask(next));
+	cpumask_clear_cpu(cpu, mm_cpumask(prev));
+	esp32p4_mmu_switch_mm(prev, next, cpu);
+#elif defined(CONFIG_ESP32P4_SHARED_MMU_PMP)
+	esp32p4_vm_switch_mm(prev, next, cpu);
+#endif
 }
 #endif
 

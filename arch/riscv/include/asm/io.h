@@ -25,14 +25,14 @@
 /*
  *  I/O port access constants.
  */
-#ifdef CONFIG_MMU
+#if defined(CONFIG_MMU) && !defined(CONFIG_ESP32P4_MMU)
 #define IO_SPACE_LIMIT		(PCI_IO_SIZE - 1)
 #define PCI_IOBASE		((void __iomem *)PCI_IO_START)
 
 #define ioremap_wc(addr, size)	\
 	ioremap_prot((addr), (size), __pgprot(_PAGE_KERNEL_NC))
 
-#endif /* CONFIG_MMU */
+#endif /* CONFIG_MMU && !CONFIG_ESP32P4_MMU */
 
 /*
  * Emulation routines for the port-mapped IO space used by some PCI drivers.
@@ -137,9 +137,24 @@ __io_writes_outs(outs, u64, q, __io_pbr(), __io_paw())
 #define outsq(addr, buffer, count) __outsq(PCI_IOBASE + (addr), buffer, count)
 #endif
 
+#ifdef CONFIG_ESP32P4_MMU
+/* ESP32P4_MMU_IOREMAP: M-mode peripheral MMIO & NOR flash are identity-mapped */
+static inline void __iomem *ioremap(phys_addr_t offset, size_t size)
+{
+	return (void __iomem *)(unsigned long)offset;
+}
+#define ioremap ioremap
+#define ioremap_wc(addr, size) ioremap((addr), (size))
+#define ioremap_uc(addr, size) ioremap((addr), (size))
+#define ioremap_np(addr, size) ioremap((addr), (size))
+#define ioremap_cache(addr, size) ioremap((addr), (size))
+static inline void iounmap(volatile void __iomem *addr) {}
+#define iounmap iounmap
+#define arch_memremap_wb(addr, size, flags) ((__force void *)(unsigned long)(addr))
+#endif
 #include <asm-generic/io.h>
 
-#ifdef CONFIG_MMU
+#if defined(CONFIG_MMU) && !defined(CONFIG_ESP32P4_MMU)
 #define arch_memremap_wb(addr, size, flags)	\
 	((__force void *)ioremap_prot((addr), (size), __pgprot(_PAGE_KERNEL)))
 #endif

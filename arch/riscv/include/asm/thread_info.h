@@ -18,8 +18,13 @@
 #else
 #define KASAN_STACK_ORDER	0
 #endif
+#ifdef CONFIG_ESP32P4_MMU
+#define THREAD_SIZE_ORDER	0
+#define THREAD_SIZE		SZ_8K
+#else
 #define THREAD_SIZE_ORDER	(CONFIG_THREAD_SIZE_ORDER + KASAN_STACK_ORDER)
 #define THREAD_SIZE		(PAGE_SIZE << THREAD_SIZE_ORDER)
+#endif
 
 /*
  * By aligning VMAP'd stacks to 2 * THREAD_SIZE, we can detect overflow by
@@ -32,7 +37,11 @@
 #define THREAD_ALIGN            THREAD_SIZE
 #endif
 
+#ifdef CONFIG_ESP32P4_MMU
+#define THREAD_SHIFT            13
+#else
 #define THREAD_SHIFT            (PAGE_SHIFT + THREAD_SIZE_ORDER)
+#endif
 #define OVERFLOW_STACK_SIZE     SZ_4K
 
 #define IRQ_STACK_SIZE		THREAD_SIZE

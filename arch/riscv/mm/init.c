@@ -368,7 +368,23 @@ static void __init relocate_kernel(void)
 }
 #endif /* CONFIG_RELOCATABLE */
 
-#ifdef CONFIG_MMU
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+pgd_t swapper_pg_dir[PTRS_PER_PGD] __aligned(256);
+EXPORT_SYMBOL(swapper_pg_dir);
+void __init setup_vm(uintptr_t dtb_pa)
+{
+	dtb_early_va = (void *)dtb_pa;
+	dtb_early_pa = dtb_pa;
+	kernel_map.va_pa_offset = 0;
+	kernel_map.virt_addr = (uintptr_t)_start;
+	kernel_map.phys_addr = (uintptr_t)_start;
+}
+static void __init setup_vm_final(void)
+{
+	esp32p4_mmu_init_boot();
+}
+#elif defined(CONFIG_MMU)
 struct pt_alloc_ops pt_ops __meminitdata;
 
 pgd_t swapper_pg_dir[PTRS_PER_PGD] __page_aligned_bss;

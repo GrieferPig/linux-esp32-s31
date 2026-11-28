@@ -55,6 +55,9 @@
 #include <uapi/linux/sched/types.h>
 
 #include "sched.h"
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 #include "stats.h"
 #include "autogroup.h"
 
@@ -5523,6 +5526,33 @@ pick_next_entity(struct rq *rq, struct cfs_rq *cfs_rq)
 	}
 
 	se = pick_eevdf(cfs_rq);
+#if defined(CONFIG_ESP32P4_MMU) && defined(CONFIG_SMP)
+	if (se && !se->sched_delayed && entity_is_task(se) && cfs_rq->nr_queued > 1) {
+		struct task_struct *p_top = task_of(se);
+		int this_cpu = cpu_of(rq);
+
+		if (p_top->mm && !esp32p4_mmu_task_compatible_with_cpu(p_top, this_cpu)) {
+			struct rb_node *node = rb_first_cached(&cfs_rq->tasks_timeline);
+			int budget = 8;
+
+			while (node && budget-- > 0) {
+				struct sched_entity *cand = __node_2_se(node);
+				node = rb_next(node);
+				if (cand == se || cand->sched_delayed || !entity_is_task(cand))
+					continue;
+				/* Bounded fairness window (4ms vruntime) prevents starvation */
+				if ((s64)(cand->vruntime - se->vruntime) > 4000000LL)
+					break;
+				if (esp32p4_mmu_task_compatible_with_cpu(task_of(cand), this_cpu)) {
+					esp32p4_mmu_record_sched_pick(true);
+					esp32p4_mmu_record_sched_pick(false);
+					se = cand;
+					break;
+				}
+			}
+		}
+	}
+#endif
 	if (se->sched_delayed) {
 		dequeue_entities(rq, se, DEQUEUE_SLEEP | DEQUEUE_DELAYED);
 		/*
@@ -8629,6 +8659,9 @@ select_task_rq_fair(struct task_struct *p, int prev_cpu, int wake_flags)
 	}
 	rcu_read_unlock();
 
+#if defined(CONFIG_ESP32P4_MMU) && defined(CONFIG_SMP)
+	new_cpu = esp32p4_mmu_select_compat_cpu(p, new_cpu);
+#endif
 	return new_cpu;
 }
 

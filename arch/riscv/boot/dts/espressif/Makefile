@@ -45,3 +45,4 @@ dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-lp.dtbo
 
 dtb-$(CONFIG_SOC_ESP32P4) += esp32p4-generic.dtb
 dtb-$(CONFIG_SOC_ESP32P4) += esp32p4-waveshare-wifi6-dev-kit.dtb
+dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-generic-mmu.dtb esp32p4-waveshare-wifi6-dev-kit-mmu.dtb

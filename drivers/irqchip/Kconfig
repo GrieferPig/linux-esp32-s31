@@ -868,7 +868,7 @@ endmenu
 
 config ESP32P4_IRQCHIP
 	bool "ESP32-P4 M-mode CLIC and interrupt matrix"
-	depends on SOC_ESP32P4 && RISCV_M_MODE && !MMU
+	depends on SOC_ESP32P4 && RISCV_M_MODE
 	select IRQ_DOMAIN
 	select GENERIC_IRQ_IPI_MUX if SMP
 	select GENERIC_IRQ_EFFECTIVE_AFF_MASK if SMP

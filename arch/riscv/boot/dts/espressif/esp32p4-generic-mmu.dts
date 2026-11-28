@@ -1,0 +1,9 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+#include "esp32p4-generic.dts"
+
+/ {
+	chosen {
+		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
+		stdout-path = "usbserial0:115200n8";
+	};
+};

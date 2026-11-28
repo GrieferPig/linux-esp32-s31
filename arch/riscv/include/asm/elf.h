@@ -50,7 +50,11 @@ extern bool compat_elf_check_arch(Elf32_Ehdr *hdr);
  * the loader.  We need to make sure that it is out of the way of the program
  * that it will "exec", and that there is sufficient room for the brk.
  */
+#ifdef CONFIG_ESP32P4_MMU
+#define ELF_ET_DYN_BASE		_AC(0x4A100000, UL)
+#else
 #define ELF_ET_DYN_BASE		((DEFAULT_MAP_WINDOW / 3) * 2)
+#endif
 
 #ifdef CONFIG_64BIT
 #define STACK_RND_MASK		(is_compat_task() ? \

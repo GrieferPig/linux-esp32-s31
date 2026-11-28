@@ -15,13 +15,18 @@
 #include <linux/entry-common.h>
 
 #include <asm/ucontext.h>
+#ifndef CONFIG_ESP32P4_MMU
 #include <asm/vdso.h>
+#endif
 #include <asm/signal.h>
 #include <asm/signal32.h>
 #include <asm/switch_to.h>
 #include <asm/vector.h>
 #include <asm/csr.h>
 #include <asm/cacheflush.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 
 unsigned long signal_minsigstksz __ro_after_init;
 
@@ -479,7 +484,9 @@ static int setup_rt_frame(struct ksignal *ksig, sigset_t *set,
 		return -EFAULT;
 
 	/* Set up to return from userspace. */
-#ifdef CONFIG_MMU
+#ifdef CONFIG_ESP32P4_MMU
+	regs->ra = (unsigned long)esp32p4_sigreturn_trampoline;
+#elif defined(CONFIG_MMU)
 	regs->ra = (unsigned long)VDSO_SYMBOL(
 		current->mm->context.vdso, rt_sigreturn);
 #else

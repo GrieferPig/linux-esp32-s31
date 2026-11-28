@@ -8,12 +8,22 @@
 #include <asm/vector.h>
 #include <asm/esp32s31_blob_fp.h>
 #include <asm/esp32s31_radio_view.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#else
+#include <asm/esp32p4_vm.h>
+#endif
 
 static inline void arch_exit_to_user_mode_prepare(struct pt_regs *regs,
 						  unsigned long ti_work)
 {
 	esp32s31_radio_mm_user_return_check();
 	esp32s31_blob_fp_user_return_check();
+#ifdef CONFIG_ESP32P4_MMU
+	esp32p4_mmu_user_return_check();
+#else
+	esp32p4_vm_user_return_check();
+#endif
 	if (ti_work & _TIF_RISCV_V_DEFER_RESTORE) {
 		clear_thread_flag(TIF_RISCV_V_DEFER_RESTORE);
 		/*

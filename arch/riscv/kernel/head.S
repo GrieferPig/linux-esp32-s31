@@ -75,7 +75,7 @@ pe_head_start:
 #endif
 
 .align 2
-#ifdef CONFIG_MMU
+#if defined(CONFIG_MMU) && !defined(CONFIG_ESP32P4_MMU)
 	.global relocate_enable_mmu
 relocate_enable_mmu:
 	/* Relocate return address */
@@ -195,7 +195,7 @@ secondary_start_sbi:
 
 .Lsecondary_start_common:
 
-#ifdef CONFIG_MMU
+#if defined(CONFIG_MMU) && !defined(CONFIG_ESP32P4_MMU)
 	/* Enable virtual memory and relocate to virtual address */
 	la a0, swapper_pg_dir
 	XIP_FIXUP_OFFSET a0
@@ -252,8 +252,13 @@ SYM_CODE_START(_start_kernel)
 	csrw 0x306, t0
 	csrci 0x320, 5
 	csrw 0x017, zero
+#ifdef CONFIG_SMP
 	csrr t0, mhartid
 	bnez t0, esp32p4_secondary_start
+#else
+	csrr t0, mhartid
+	bnez t0, .Lsecondary_park
+#endif
 #endif
 #ifdef CONFIG_SOC_ESP32S31
 	/* Keep S-mode interrupts off while the CLIC path is still firmware-owned. */
@@ -408,11 +413,11 @@ SYM_CODE_START(_start_kernel)
 #ifdef CONFIG_SOC_ESP32S31
 	ESP32S31_DCACHE_WRITEBACK_LINUX_PSRAM
 #endif
-#ifdef CONFIG_MMU
+#if defined(CONFIG_MMU) && !defined(CONFIG_ESP32P4_MMU)
 	la a0, early_pg_dir
 	XIP_FIXUP_OFFSET a0
 	call relocate_enable_mmu
-#endif /* CONFIG_MMU */
+#endif /* CONFIG_MMU && !CONFIG_ESP32P4_MMU */
 
 	/* Restore virtual pointers before publishing canonical trap identity.
 	 * Before MMU relocation tp still held a physical XIP data alias. */

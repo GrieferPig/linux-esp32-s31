@@ -11,7 +11,11 @@
 #include <linux/const.h>
 
 /* Size of region mapped by a page global directory */
+#ifdef CONFIG_ESP32P4_MMU
+#define PGDIR_SHIFT     26
+#else
 #define PGDIR_SHIFT     22
+#endif
 #define PGDIR_SIZE      (_AC(1, UL) << PGDIR_SHIFT)
 #define PGDIR_MASK      (~(PGDIR_SIZE - 1))
 

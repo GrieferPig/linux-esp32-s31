@@ -47,7 +47,7 @@ static inline unsigned long __untagged_addr_remote(struct mm_struct *mm, unsigne
 /*
  * User space memory access functions
  */
-#ifdef CONFIG_MMU
+#if defined(CONFIG_MMU) && !defined(CONFIG_ESP32P4_MMU)
 #include <linux/errno.h>
 #include <linux/compiler.h>
 #include <linux/thread_info.h>
@@ -478,6 +478,87 @@ static inline void user_access_restore(unsigned long enabled) { }
 		goto label;
 
 #else /* CONFIG_MMU */
+#ifdef CONFIG_ESP32P4_MMU
+#include <linux/unaligned.h>
+#include <asm/esp32p4_mmu.h>
+
+#define access_ok(addr, size) ({						\
+	unsigned long __a = (unsigned long)(addr);				\
+	unsigned long __s = (unsigned long)(size);				\
+	(__s == 0) ? (__a <= P4_MMU_USER_END) :					\
+		(__a >= P4_MMU_USER_START && __a <= P4_MMU_USER_END &&		\
+		 __s <= P4_MMU_USER_END - __a);					\
+})
+
+static inline __must_check unsigned long
+raw_copy_from_user(void *to, const void __user *from, unsigned long n)
+{
+	return esp32p4_mmu_copy_from_user(to, from, n);
+}
+
+static inline __must_check unsigned long
+raw_copy_to_user(void __user *to, const void *from, unsigned long n)
+{
+	return esp32p4_mmu_copy_to_user(to, from, n);
+}
+#define INLINE_COPY_FROM_USER
+#define INLINE_COPY_TO_USER
+#define __clear_user(to, n) esp32p4_mmu_clear_user((to), (n))
+
+#define __get_kernel_nofault(dst, src, type, err_label)			\
+do {									\
+	*((type *)dst) = get_unaligned((type *)(src));			\
+	if (0)								\
+		goto err_label;						\
+} while (0)
+
+#define __put_kernel_nofault(dst, src, type, err_label)			\
+do {									\
+	put_unaligned(*((type *)src), (type *)(dst));			\
+	if (0)								\
+		goto err_label;						\
+} while (0)
+#elif defined(CONFIG_ESP32P4_SHARED_MMU_PMP)
+#include <linux/unaligned.h>
+
+extern unsigned long esp32p4_vm_copy_from_user(void *to,
+					       const void __user *from,
+					       unsigned long n);
+extern unsigned long esp32p4_vm_copy_to_user(void __user *to,
+					     const void *from,
+					     unsigned long n);
+extern unsigned long esp32p4_vm_clear_user(void __user *to, unsigned long n);
+
+static inline __must_check unsigned long
+raw_copy_from_user(void *to, const void __user *from, unsigned long n)
+{
+	return esp32p4_vm_copy_from_user(to, from, n);
+}
+
+static inline __must_check unsigned long
+raw_copy_to_user(void __user *to, const void *from, unsigned long n)
+{
+	return esp32p4_vm_copy_to_user(to, from, n);
+}
+#define INLINE_COPY_FROM_USER
+#define INLINE_COPY_TO_USER
+
+#define __clear_user(to, n) esp32p4_vm_clear_user((to), (n))
+
+#define __get_kernel_nofault(dst, src, type, err_label)			\
+do {									\
+	*((type *)dst) = get_unaligned((type *)(src));			\
+	if (0)								\
+		goto err_label;						\
+} while (0)
+
+#define __put_kernel_nofault(dst, src, type, err_label)			\
+do {									\
+	put_unaligned(*((type *)src), (type *)(dst));			\
+	if (0)								\
+		goto err_label;						\
+} while (0)
+#endif /* CONFIG_ESP32P4_SHARED_MMU_PMP */
 #include <asm-generic/uaccess.h>
 #endif /* CONFIG_MMU */
 #endif /* _ASM_RISCV_UACCESS_H */

@@ -13,7 +13,13 @@ endif
 KCOV_INSTRUMENT_init.o := n
 
 obj-y += init.o
-obj-$(CONFIG_MMU) += extable.o fault.o pageattr.o pgtable.o tlbflush.o
+obj-$(CONFIG_MMU) += extable.o fault.o pgtable.o tlbflush.o
+ifndef CONFIG_ESP32P4_MMU
+obj-$(CONFIG_MMU) += pageattr.o
+obj-$(CONFIG_ESP32P4_SHARED_MMU_PMP) += esp32p4_shared_mmu.o
+else
+obj-$(CONFIG_ESP32P4_MMU) += esp32p4_mmu.o
+endif
 obj-y += cacheflush.o
 obj-y += context.o
 obj-$(CONFIG_ESP32S31_RADIO_SMODE) += esp32s31-radio-view.o

@@ -14,7 +14,7 @@
 #include <asm/asm-extable.h>
 
 /* We don't even really need the extable code, but for now keep it simple */
-#ifndef CONFIG_MMU
+#if !defined(CONFIG_MMU) || defined(CONFIG_ESP32P4_MMU)
 #define __enable_user_access()		do { } while (0)
 #define __disable_user_access()		do { } while (0)
 #endif
@@ -36,6 +36,9 @@
 static inline int
 arch_futex_atomic_op_inuser(int op, int oparg, int *oval, u32 __user *uaddr)
 {
+#ifdef CONFIG_ESP32P4_MMU
+	return esp32p4_mmu_futex_atomic_op(op, oparg, oval, uaddr);
+#endif
 	int oldval = 0, ret = 0;
 
 	if (!access_ok(uaddr, sizeof(u32)))
@@ -76,6 +79,9 @@ static inline int
 futex_atomic_cmpxchg_inatomic(u32 *uval, u32 __user *uaddr,
 			      u32 oldval, u32 newval)
 {
+#ifdef CONFIG_ESP32P4_MMU
+	return esp32p4_mmu_futex_cmpxchg(uval, uaddr, oldval, newval);
+#endif
 	int ret = 0;
 	u32 val;
 	uintptr_t tmp;

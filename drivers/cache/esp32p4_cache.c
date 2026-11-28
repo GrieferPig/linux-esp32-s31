@@ -265,3 +265,48 @@ void esp32p4_cache_sync_all_for_exec(void)
 {
 	esp32p4_cache_sync_for_exec(ESP32P4_RAM_START, p4_exec_ram_end);
 }
+
+static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op)
+{
+	unsigned long flags;
+	u32 start, end, len;
+	int ret = 0;
+
+	if (!size)
+		return 0;
+	/* Cover full 64 MiB PSRAM VA space (0x48000000..0x4C000000) */
+	if (vaddr < ESP32P4_RAM_START || vaddr >= 0x4C000000U ||
+	    size > 0x4C000000U - vaddr)
+		return -EINVAL;
+
+	start = ALIGN_DOWN(vaddr, P4_DMA_CACHE_ALIGN);
+	end = ALIGN(vaddr + size, P4_DMA_CACHE_ALIGN);
+	raw_spin_lock_irqsave(&p4_cache_engine_lock, flags);
+	while (start < end) {
+		len = min_t(u32, end - start, SZ_64K - (start & (SZ_64K - 1)));
+		ret = p4_cache_dma_sync(start, len, P4_CACHE_L1D, op);
+		if (!ret)
+			ret = p4_cache_dma_sync(start, len, P4_CACHE_L2, op);
+		if (ret)
+			break;
+		start += len;
+	}
+	raw_spin_unlock_irqrestore(&p4_cache_engine_lock, flags);
+	return ret;
+}
+
+int esp32p4_vm_cache_wb(u32 start, u32 size)
+{
+	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB);
+}
+EXPORT_SYMBOL_GPL(esp32p4_vm_cache_wb);
+
+int esp32p4_vm_cache_wb_inval(u32 start, u32 size)
+{
+	int ret = p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB);
+
+	if (ret)
+		return ret;
+	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_INV);
+}
+EXPORT_SYMBOL_GPL(esp32p4_vm_cache_wb_inval);

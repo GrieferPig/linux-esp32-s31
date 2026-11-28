@@ -105,7 +105,7 @@ config ARCH_ESPRESSIF
 
 config SOC_ESP32P4
 	bool "Espressif ESP32-P4 machine-mode noMMU"
-	depends on ARCH_ESPRESSIF && !MMU && 32BIT
+	depends on ARCH_ESPRESSIF && 32BIT
 	select RISCV_ESP_CLIC_TRAP_QUIRK
 	select ESP32P4_IRQCHIP
 	select ESP32P4_SYSTIMER
@@ -129,6 +129,33 @@ config ESP32P4_XIP_PHYS_ADDR
 	hex
 	depends on ESP32P4_NOMMU_XIP
 	default 0x40200000
+
+config ESP32P4_SHARED_MMU_PMP
+	bool "ESP32-P4 shared PSRAM remapper and per-hart PMP protection"
+	depends on SOC_ESP32P4 && RISCV_M_MODE
+
+config ESP32P4_MMU
+	def_bool y
+	depends on SOC_ESP32P4 && RISCV_M_MODE && MMU && ESP32P4_SHARED_MMU_PMP
+	select HAVE_PAGE_SIZE_64KB
+	help
+	  Enables experimental per-hart PMP isolation and optional 64 KiB shared
+	  PSRAM MMU remapping window (/dev/p4vm, /proc/p4vm_stats) for ESP32-P4.
+
+config ESP32P4_PMP_PROTECT_ONLY
+	bool "B1 mode: per-hart PMP protection with stable mappings only"
+	depends on ESP32P4_SHARED_MMU_PMP
+	help
+	  Isolates PMP and validated uaccess overhead without dynamic PSRAM MMU
+	  remapping transactions.
+
+config ESP32P4_SHARED_MMU_DYNAMIC
+	bool "B2 mode: dynamic 64 KiB shared-MMU admission and COW"
+	depends on ESP32P4_SHARED_MMU_PMP && !ESP32P4_PMP_PROTECT_ONLY
+	default y
+	help
+	  Enables dynamic 64 KiB PSRAM MMU remapping, cross-hart compatibility
+	  admission, IPI withdrawal rendezvous, and COW page breaking.
 
 config SOC_ESP32S31
 	bool "Espressif ESP32-S31 SoC"

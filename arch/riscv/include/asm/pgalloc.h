@@ -15,8 +15,18 @@
 #endif
 
 #ifdef CONFIG_MMU
+#ifdef CONFIG_ESP32P4_MMU
+#define __HAVE_ARCH_PGD_FREE
+#endif
 #define __HAVE_ARCH_PUD_FREE
 #include <asm-generic/pgalloc.h>
+
+#ifdef CONFIG_ESP32P4_MMU
+static inline void pgd_free(struct mm_struct *mm, pgd_t *pgd)
+{
+	esp32p4_pgd_free(pgd);
+}
+#endif
 
 static inline void pmd_populate_kernel(struct mm_struct *mm,
 	pmd_t *pmd, pte_t *pte)
@@ -130,7 +140,11 @@ static inline pgd_t *pgd_alloc(struct mm_struct *mm)
 {
 	pgd_t *pgd;
 
+#ifdef CONFIG_ESP32P4_MMU
+	pgd = (pgd_t *)esp32p4_pgd_alloc();
+#else
 	pgd = __pgd_alloc(mm, 0);
+#endif
 	if (likely(pgd != NULL)) {
 		/* Copy kernel mappings */
 		sync_kernel_mappings(pgd);

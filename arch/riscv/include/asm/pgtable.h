@@ -30,6 +30,16 @@
 #define KERNEL_LINK_ADDR	PAGE_OFFSET
 #endif
 
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#define HAVE_ARCH_UNMAPPED_AREA
+#define PTRS_PER_PGD    64
+#define PTRS_PER_PTE    1024
+#define KERN_VIRT_SIZE  P4_MMU_LINEAR_SIZE
+#define VMALLOC_START   P4_MMU_VMALLOC_START
+#define VMALLOC_END     P4_MMU_VMALLOC_END
+#define VMALLOC_SIZE    (VMALLOC_END - VMALLOC_START)
+#else
 /* Number of entries in the page global directory */
 #define PTRS_PER_PGD    (PAGE_SIZE / sizeof(pgd_t))
 /* Number of entries in the page table */
@@ -44,6 +54,7 @@
 #define VMALLOC_SIZE     (KERN_VIRT_SIZE >> 1)
 #define VMALLOC_END      PAGE_OFFSET
 #define VMALLOC_START    (PAGE_OFFSET - VMALLOC_SIZE)
+#endif
 
 #define BPF_JIT_REGION_SIZE	(SZ_128M)
 #ifdef CONFIG_64BIT
@@ -505,6 +516,14 @@ static inline void update_mmu_cache_range(struct vm_fault *vmf,
 		struct vm_area_struct *vma, unsigned long address,
 		pte_t *ptep, unsigned int nr)
 {
+#ifdef CONFIG_ESP32P4_MMU
+	unsigned int i;
+
+	for (i = 0; i < nr; i++)
+		esp32p4_mmu_update_pte(vma->vm_mm, address + i * PAGE_SIZE,
+					pte_val(ptep[i]));
+	return;
+#endif
 	asm goto(ALTERNATIVE("nop", "j %l[svvptc]", 0, RISCV_ISA_EXT_SVVPTC, 1)
 		 : : : : svvptc);
 
@@ -582,6 +601,10 @@ static inline void set_ptes(struct mm_struct *mm, unsigned long addr,
 
 	for (;;) {
 		__set_pte_at(mm, ptep, pteval);
+#ifdef CONFIG_ESP32P4_MMU
+		esp32p4_mmu_update_pte(mm, addr, pte_val(pteval));
+		addr += PAGE_SIZE;
+#endif
 		if (--nr == 0)
 			break;
 		ptep++;
@@ -594,6 +617,9 @@ static inline void pte_clear(struct mm_struct *mm,
 	unsigned long addr, pte_t *ptep)
 {
 	__set_pte_at(mm, ptep, __pte(0));
+#ifdef CONFIG_ESP32P4_MMU
+	esp32p4_mmu_update_pte(mm, addr, 0);
+#endif
 }
 
 #define __HAVE_ARCH_PTEP_SET_ACCESS_FLAGS	/* defined in mm/pgtable.c */
@@ -609,6 +635,9 @@ static inline pte_t ptep_get_and_clear(struct mm_struct *mm,
 {
 	pte_t pte = __pte(atomic_long_xchg((atomic_long_t *)ptep, 0));
 
+#ifdef CONFIG_ESP32P4_MMU
+	esp32p4_mmu_update_pte(mm, address, 0);
+#endif
 	page_table_check_pte_clear(mm, pte);
 
 	return pte;
@@ -619,6 +648,9 @@ static inline void ptep_set_wrprotect(struct mm_struct *mm,
 				      unsigned long address, pte_t *ptep)
 {
 	atomic_long_and(~(unsigned long)_PAGE_WRITE, (atomic_long_t *)ptep);
+#ifdef CONFIG_ESP32P4_MMU
+	esp32p4_mmu_update_pte(mm, address, READ_ONCE(ptep->pte));
+#endif
 }
 
 #define __HAVE_ARCH_PTEP_CLEAR_YOUNG_FLUSH
@@ -1099,6 +1131,8 @@ static inline pte_t pte_swp_clear_exclusive(pte_t pte)
 #define TASK_SIZE	TASK_SIZE_64
 #endif
 
+#elif defined(CONFIG_ESP32P4_MMU)
+#define TASK_SIZE	P4_MMU_USER_END
 #else
 #define TASK_SIZE	FIXADDR_START
 #endif

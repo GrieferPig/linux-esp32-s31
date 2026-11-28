@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+#include "esp32p4-waveshare-wifi6-dev-kit.dts"
+
+/ {
+	chosen {
+		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
+		stdout-path = "usbserial0:115200n8";
+	};
+};
+
+&{/memory@48000000} {
+	/* TRM ch.9.3.3.1 System and Memory - external RAM address window. */
+	reg = <0x48000000 0x02000000>;
+};

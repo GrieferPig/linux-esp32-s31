@@ -34,6 +34,9 @@
 #else
 #define PAGE_OFFSET		kernel_map.page_offset
 #endif /* CONFIG_XIP_KERNEL */
+#elif defined(CONFIG_ESP32P4_MMU)
+#include <asm/esp32p4_mmu_layout.h>
+#define PAGE_OFFSET		P4_MMU_PSRAM_BASE
 #else
 #define PAGE_OFFSET		_AC(0xc0000000, UL)
 #endif /* CONFIG_64BIT */
@@ -124,8 +127,13 @@ extern unsigned long vmemmap_start_pfn;
 #define is_kernel_mapping(x)	\
 	((x) >= kernel_map.virt_addr && (x) < (kernel_map.virt_addr + kernel_map.size))
 
+#ifdef CONFIG_ESP32P4_MMU
+#define is_linear_mapping(x)	\
+	((x) >= P4_MMU_PSRAM_BASE && (x) < P4_MMU_LINEAR_END)
+#else
 #define is_linear_mapping(x)	\
 	((x) >= PAGE_OFFSET && (!IS_ENABLED(CONFIG_64BIT) || (x) < PAGE_OFFSET + KERN_VIRT_SIZE))
+#endif
 
 #ifndef CONFIG_DEBUG_VIRTUAL
 #define linear_mapping_pa_to_va(x)	((void *)((unsigned long)(x) + kernel_map.va_pa_offset))

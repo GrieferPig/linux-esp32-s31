@@ -463,7 +463,7 @@ static int hwprobe_get_cpus(struct riscv_hwprobe __user *pairs,
 	return 0;
 }
 
-#ifdef CONFIG_MMU
+#ifdef CONFIG_HAVE_GENERIC_VDSO
 
 static DECLARE_COMPLETION(boot_probes_done);
 static atomic_t pending_boot_probes = ATOMIC_INIT(1);
