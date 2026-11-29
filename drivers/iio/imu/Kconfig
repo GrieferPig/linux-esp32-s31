@@ -66,15 +66,15 @@ config ADIS16550
 	  called adis16550.
 
 config APPLE_OSCAR
-	tristate "Apple M7 motion coprocessor (A7 iPads)"
+	tristate "Apple M7/M8 motion coprocessor (A7 and A8X iPads)"
 	depends on SERIAL_DEV_BUS
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on OF
 	help
 	  Say yes here for the accelerometer, gyroscope and compass of the
-	  Apple A7 iPads, which sit behind the M7 motion coprocessor on a
-	  UART. The driver powers the M7, uploads its firmware and reads
-	  the sensors.
+	  Apple A7 iPads and the iPad Air 2, which sit behind the M7 or M8
+	  motion coprocessor on a UART. The driver powers the coprocessor,
+	  uploads its firmware and reads the sensors.
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called apple-oscar.

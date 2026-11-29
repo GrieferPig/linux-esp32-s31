@@ -1,11 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple M7 motion coprocessor ("Oscar") on the A7 iPads
+ * Apple M7 and M8 motion coprocessors ("Oscar") on the A7 and A8X iPads
  *
  * The accelerometer, gyroscope and compass of the A7 iPads sit behind the
  * M7, an NXP LPC18xx-class microcontroller on UART4 (Apple's
  * /arm-io/uart4/oscar). It has no flash for its firmware: its boot ROM
  * takes CoreMotionOscarFirmware.image over the UART at every power-up.
+ *
+ * The iPad Air 2 has the M8 instead (Apple's /arm-io/uart8/oscar,
+ * oscar-version 2, firmware coremotion-oscar2-ipad5b.image), with the same
+ * sensor chips. iOS 15.8.8's AppleOscar boots and talks to both the same
+ * way: the same power-up order and delays, '?', the whole image in 512-byte
+ * writes, "OK\r\n", the same ICPA packets and commands. For version 2 it
+ * waits up to 10 s, not 1 s, for the boot ROM's '?', and it tries only the
+ * one baud rate (1.5 Mbaud without an oscar-baudrate).
  *
  * Boot: three supplies on (core, I/O, sensors, in that order), reset
  * released; the ROM sends '?', takes the whole image and answers "OK\r\n";
@@ -33,6 +41,7 @@
  */
 
 #include <linux/completion.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
@@ -77,6 +86,11 @@
 
 #define OSCAR_IDLE_MS		3000
 
+struct oscar_variant {
+	const char *fw_name;		/* default, when the node names none */
+	unsigned int rom_ready_ms;	/* wait for the boot ROM's '?' */
+};
+
 enum oscar_state {
 	OSCAR_OFF,
 	OSCAR_ROM_WAIT,		/* waiting for the boot ROM's '?' */
@@ -114,6 +128,7 @@ struct oscar {
 	struct regulator *core, *io, *sensors;
 	struct gpio_desc *reset;
 	bool core_on, io_on, sensors_on;
+	const struct oscar_variant *variant;
 	const char *fw_name;
 
 	spinlock_t lock;		/* rx state, samples */
@@ -676,7 +691,8 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 	msleep(20);
 	gpiod_set_value_cansleep(o->reset, 0);
 
-	if (!wait_for_completion_timeout(&o->rom_ready, msecs_to_jiffies(1000))) {
+	if (!wait_for_completion_timeout(&o->rom_ready,
+					 msecs_to_jiffies(o->variant->rom_ready_ms))) {
 		dev_err(o->dev, "no answer from the M7 boot ROM\n");
 		ret = -ETIMEDOUT;
 		goto fail;
@@ -699,7 +715,10 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 		goto fail;
 	}
 	if (!o->rom_ok) {
-		dev_err(o->dev, "the M7 boot ROM refused the image\n");
+		/* the M8's ROM answers F0 to F4: magic, size, header CRC, image CRC, base */
+		dev_err(o->dev, "the M7 boot ROM refused the image (%c%c)\n",
+			isprint(o->line[0]) ? o->line[0] : '?',
+			isprint(o->line[1]) ? o->line[1] : '?');
 		ret = -EINVAL;
 		goto fail;
 	}
@@ -788,8 +807,13 @@ static int oscar_probe(struct serdev_device *serdev)
 	INIT_DELAYED_WORK(&o->idle_work, oscar_idle_work);
 	serdev_device_set_drvdata(serdev, o);
 
-	o->fw_name = "apple/s5l8960x-oscar.bin";
+	o->variant = device_get_match_data(dev);
+	if (!o->variant)
+		return -ENODEV;
+	o->fw_name = o->variant->fw_name;
 	device_property_read_string(dev, "firmware-name", &o->fw_name);
+	if (!o->fw_name)
+		return dev_err_probe(dev, -EINVAL, "no firmware-name\n");
 
 	o->core = devm_regulator_get(dev, "core");
 	if (IS_ERR(o->core))
@@ -868,8 +892,19 @@ static int oscar_suspend(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(oscar_pm_ops, oscar_suspend, NULL);
 
+static const struct oscar_variant oscar_m7 = {
+	.fw_name = "apple/s5l8960x-oscar.bin",
+	.rom_ready_ms = 1000,
+};
+
+/* The firmware image is per board (ipad5, ipad5b): the node names it. */
+static const struct oscar_variant oscar_m8 = {
+	.rom_ready_ms = 10000,
+};
+
 static const struct of_device_id oscar_of_match[] = {
-	{ .compatible = "apple,s5l8960x-oscar" },
+	{ .compatible = "apple,s5l8960x-oscar", .data = &oscar_m7 },
+	{ .compatible = "apple,t7000-oscar", .data = &oscar_m8 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, oscar_of_match);
@@ -885,6 +920,7 @@ static struct serdev_device_driver oscar_driver = {
 };
 module_serdev_device_driver(oscar_driver);
 
-MODULE_DESCRIPTION("Apple M7 motion coprocessor (accelerometer, gyroscope, compass)");
+MODULE_DESCRIPTION("Apple M7/M8 motion coprocessor (accelerometer, gyroscope, compass)");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_FIRMWARE("apple/s5l8960x-oscar.bin");
+MODULE_FIRMWARE("apple/t7001-oscar.bin");
