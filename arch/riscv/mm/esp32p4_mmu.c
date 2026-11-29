@@ -28,6 +28,9 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/memblock.h>
+#include <linux/notifier.h>
+#include <linux/oom.h>
+#include <linux/vmstat.h>
 #include <linux/soc/espressif/esp32p4.h>
 #include <asm/csr.h>
 #include <asm/pgtable.h>
@@ -1749,6 +1752,46 @@ static int __init esp32p4_mmu_proc_init(void)
 	return 0;
 }
 late_initcall(esp32p4_mmu_proc_init);
+
+static int p4_mmu_reclaim_pcp(struct notifier_block *nb, unsigned long action,
+			      void *data)
+{
+	unsigned long *freed = data;
+	unsigned long recovered = 0;
+	struct zone *zone;
+
+	/*
+	 * The P4 PSRAM mapping uses 64 KiB pages (TRM ch.9.3.3.1, External
+	 * Memory Address Mapping). The per-CPU lists can hold MiB of usable
+	 * memory in a small PSRAM zone. Direct reclaim skips the normal
+	 * drain when it reclaims nothing, so return those free pages to the
+	 * buddy allocator before OOM selects a victim.
+	 */
+	for_each_populated_zone(zone) {
+		unsigned long before, after;
+
+		if (!managed_zone(zone))
+			continue;
+		before = zone_page_state_snapshot(zone, NR_FREE_PAGES);
+		drain_all_pages(zone);
+		after = zone_page_state_snapshot(zone, NR_FREE_PAGES);
+		if (after > before)
+			recovered += after - before;
+	}
+
+	*freed += recovered;
+	return recovered ? NOTIFY_OK : NOTIFY_DONE;
+}
+
+static struct notifier_block p4_mmu_oom_notifier = {
+	.notifier_call = p4_mmu_reclaim_pcp,
+};
+
+static int __init p4_mmu_register_oom_notifier(void)
+{
+	return register_oom_notifier(&p4_mmu_oom_notifier);
+}
+late_initcall(p4_mmu_register_oom_notifier);
 
 /* ---- Required Linux MMU arch symbols for M-mode ESP32-P4 ---- */
 #include <linux/binfmts.h>
