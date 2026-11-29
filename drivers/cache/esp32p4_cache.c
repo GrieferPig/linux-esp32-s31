@@ -41,6 +41,7 @@ u32 esp32p4_clic_rev1 = 1;
 #define P4_CACHE_SYNC_DONE	BIT(4)
 #define P4_CACHE_SYNC_WB	BIT(2)
 #define P4_CACHE_SYNC_INV	BIT(0)
+#define P4_CACHE_L1I		GENMASK(1, 0)
 #define P4_CACHE_L1D		BIT(4)
 #define P4_CACHE_L2		BIT(5)
 #define P4_DMA_CACHE_ALIGN	128
@@ -266,7 +267,7 @@ void esp32p4_cache_sync_all_for_exec(void)
 	esp32p4_cache_sync_for_exec(ESP32P4_RAM_START, p4_exec_ram_end);
 }
 
-static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op)
+static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op, bool sync_icache)
 {
 	unsigned long flags;
 	u32 start, end, len;
@@ -287,6 +288,8 @@ static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op)
 		ret = p4_cache_dma_sync(start, len, P4_CACHE_L1D, op);
 		if (!ret)
 			ret = p4_cache_dma_sync(start, len, P4_CACHE_L2, op);
+		if (!ret && sync_icache)
+			ret = p4_cache_dma_sync(start, len, P4_CACHE_L1I, op);
 		if (ret)
 			break;
 		start += len;
@@ -297,16 +300,22 @@ static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op)
 
 int esp32p4_vm_cache_wb(u32 start, u32 size)
 {
-	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB);
+	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB, false);
 }
 EXPORT_SYMBOL_GPL(esp32p4_vm_cache_wb);
 
 int esp32p4_vm_cache_wb_inval(u32 start, u32 size)
 {
-	int ret = p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB);
+	int ret = esp32p4_vm_cache_wb(start, size);
 
 	if (ret)
 		return ret;
-	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_INV);
+	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_INV, false);
 }
 EXPORT_SYMBOL_GPL(esp32p4_vm_cache_wb_inval);
+
+/* ESP-IDF cache_ll_invalidate_addr(): invalidate L1I, L1D and L2. */
+int esp32p4_vm_cache_invalidate(u32 start, u32 size)
+{
+	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_INV, true);
+}

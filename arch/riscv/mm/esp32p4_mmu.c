@@ -334,14 +334,31 @@ static int p4_hw_user_map_locked(u32 uslot, u16 phys_page)
 {
 	u32 hw_slot = P4_MMU_USER_SLOT_BASE + uslot;
 	u32 va = P4_MMU_USER_START + (uslot << PAGE_SHIFT);
+	int ret;
 
 	if (test_bit(uslot, p4_hw_installed_bm)) {
 		if (p4_hw_installed_phys[uslot] == phys_page)
 			return 0;
-		if (p4_cache_wb_inval_va(va, PAGE_SIZE) != 0)
-			return -EIO;
+		ret = p4_cache_wb_inval_va(va, PAGE_SIZE);
+		if (ret)
+			return ret;
 	}
 	p4_hw_mmu_write_slot(hw_slot, phys_page);
+	/*
+	 * ESP32-P4 v1.3 TRM ch.7.3.3.3, Manual-Invalidate.
+	 * Follow ESP-IDF s_do_mapping(): invalidate this VA after changing
+	 * its translation. A previously invalid slot can leave stale cache
+	 * lines in L1I, L1D or L2 even on the first installation.
+	 */
+	atomic_inc(&st_cache_attempts);
+	ret = esp32p4_vm_cache_invalidate(va, PAGE_SIZE);
+	if (ret) {
+		atomic_inc(&st_cache_errors);
+		p4_hw_mmu_clear_slot(hw_slot);
+		__clear_bit(uslot, p4_hw_installed_bm);
+		return ret;
+	}
+	atomic_inc(&st_cache_ok);
 	__set_bit(uslot, p4_hw_installed_bm);
 	p4_hw_installed_phys[uslot] = phys_page;
 	return 0;
