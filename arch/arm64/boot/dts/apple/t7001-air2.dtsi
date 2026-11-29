@@ -149,12 +149,31 @@
 			regulator-name = "touch-analog";
 		};
 
+		/* The M8 motion coprocessor's supplies, see &serial8. */
+		oscar_core: regulator-oscar-core {
+			compatible = "apple,d2207-oscar-core-regulator";
+			regulator-name = "oscar-core";
+		};
+
+		oscar_io: regulator-oscar-io {
+			compatible = "apple,d2207-oscar-io-regulator";
+			regulator-name = "oscar-io";
+		};
+
+		oscar_sensors: regulator-oscar-sensors {
+			compatible = "apple,d2207-oscar-sensors-regulator";
+			regulator-name = "oscar-sensors";
+		};
+
 		pmu_gpio: gpio {
 			compatible = "apple,d2207-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
-			/* Only Bluetooth (2) and Wi-Fi (3) REG_ON are used; the other lines stay as iBoot left them. */
-			gpio-reserved-ranges = <0 2>, <4 6>, <11 1>, <13 8>;
+			/*
+			 * Only the M8 reset (0) and Bluetooth (2) and Wi-Fi (3)
+			 * REG_ON are used; the other lines stay as iBoot left them.
+			 */
+			gpio-reserved-ranges = <1 1>, <4 6>, <11 1>, <13 8>;
 			/* Lines 10 and 12 are the Smart Cover hall sensors. */
 			interrupt-controller;
 			#interrupt-cells = <2>;
@@ -477,6 +496,37 @@
  * audio crackles, and an HFP call's SCO audio (64 kbit/s each way) does not
  * fit.
  */
+/*
+ * The M8 motion coprocessor on UART8 (Apple's /arm-io/uart8/oscar,
+ * oscar-version 2, the same on the J81 and the J82), with the accelerometer,
+ * gyroscope and compass behind it. Its supplies are D2207 switches (ADT
+ * oscar_power1, oscar_power2 and sensor_power) and its reset is D2207
+ * GPIO 0, active low (ADT flags 0x2000001: the polarity byte is 0, which
+ * iOS's _setGPIOFunction inverts). The firmware is the board's
+ * coremotion-oscar2-ipad5b.image.
+ */
+&serial8 {
+	pinctrl-0 = <&uart8_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	motion-coprocessor {
+		compatible = "apple,t7000-oscar";
+		core-supply = <&oscar_core>;
+		io-supply = <&oscar_io>;
+		sensors-supply = <&oscar_sensors>;
+		reset-gpios = <&pmu_gpio 0 GPIO_ACTIVE_LOW>;
+		firmware-name = "apple/t7001-oscar.bin";
+		/*
+		 * Not measured yet: the identity, as on the A7 iPads, until a
+		 * tilt test on a J81 says otherwise.
+		 */
+		mount-matrix = "1", "0", "0",
+			       "0", "1", "0",
+			       "0", "0", "1";
+	};
+};
+
 &serial3 {
 	pinctrl-0 = <&uart3_pins>;
 	pinctrl-names = "default";
