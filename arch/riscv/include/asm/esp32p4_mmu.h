@@ -24,7 +24,7 @@ struct esp32p4_mmu_ctx {
 	u8  slot_perms[P4_MMU_USER_SLOTS];
 };
 
-extern const u32 esp32p4_sigreturn_trampoline[16];
+extern const u32 esp32p4_sigreturn_trampoline[];
 
 void __init esp32p4_mmu_init_boot(void);
 void esp32p4_mmu_init_secondary_cpu(void);
