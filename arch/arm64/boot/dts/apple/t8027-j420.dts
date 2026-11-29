@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 4 (12.9-inch, Wi-Fi), J420 iPad8,11
+ *
+ * Initial compile-only scaffold. This is not a hardware support or boot
+ * claim.
+ *
+ * Copyright (c) 2026, Mohammad Al Akkaoui
+ */
+
+/dts-v1/;
+
+#include "t8027.dtsi"
+
+/ {
+	compatible = "apple,j420", "apple,t8027", "apple,arm-platform";
+	model = "Apple iPad Pro 4 (12.9-inch, Wi-Fi)";
+	chassis-type = "tablet";
+
+	aliases {
+		serial0 = &serial0;
+	};
+
+	chosen {
+		stdout-path = "serial0";
+	};
+
+	memory@800000000 {
+		device_type = "memory";
+		reg = <0x8 0 0 0>; /* To be filled by loader */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* To be filled by loader */
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
