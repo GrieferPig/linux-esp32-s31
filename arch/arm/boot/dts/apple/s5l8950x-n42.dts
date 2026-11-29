@@ -1,0 +1,29 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPhone 5 (Global) -- iPhone5,2 / N42AP / S5L8950X (Apple A6).
+ *
+ * Booted from a jailbroken iOS through kDFU: iBSS, then a patched iBEC
+ * starts m1n1 (armv7) with bootx, and m1n1 starts Linux.
+ */
+
+/dts-v1/;
+
+#include "s5l8950x-5.dtsi"
+
+/ {
+	compatible = "apple,n42ap", "apple,s5l8950x", "apple,arm";
+	model = "Apple iPhone 5 (Global) (iPhone5,2)";
+
+	chosen {
+		/*
+		 * console=tty0 draws the boot log on the 640x1136 portrait
+		 * simple-framebuffer; ttyGS0 stays last so /dev/console is the
+		 * USB CDC ACM serial gadget.
+		 */
+		bootargs = "console=tty0 console=ttyGS0,115200 lpj=6500000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:52:00:01 g_cdc.dev_addr=02:10:5a:52:00:02";
+
+		/* Overwritten by m1n1 kboot_prepare_dt() when an initrd is loaded. */
+		linux,initrd-start = <0x88000000>;
+		linux,initrd-end   = <0x88000000>;
+	};
+};

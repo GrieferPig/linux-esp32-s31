@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPhone 5 (N41 / iPhone5,1 and N42 / iPhone5,2, S5L8950X / Apple A6):
+ * what the two models share.  Apple sells them as one phone that differs in
+ * its cellular bands, which Linux does not drive, and the N42's ADT names
+ * its touch controller "multi-touch,n41".  Everything below was read from
+ * the N42: the iPhone5,2 iOS 8.4.1 (12H321) ADT as iBoot passes it, and the
+ * iPhone5,2 10.3.4 (14G61) ADT and kernelcache.  N41 is untested.
+ */
+
+#include "s5l8950x.dtsi"
+
+/ {
+	aliases {
+		serial0 = &uart6;
+	};
+};
+
+/*
+ * UART6 is the debug port.  Production iBEC leaves it gated off unless
+ * debug-uarts is set, so there is no earlycon on it: the serial driver
+ * switches the gate on before its first register access.
+ */
+&uart6_ps {
+	status = "okay";
+};
+
+&uart6 {
+	status = "okay";
+};
