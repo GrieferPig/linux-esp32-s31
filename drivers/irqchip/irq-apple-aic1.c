@@ -559,6 +559,20 @@ static int aic1_irq_domain_map(struct irq_domain *d, unsigned int virq,
 			    NULL, NULL);
 	irq_set_probe(virq);
 
+	/* Every line is routed to CPU0 (aic1_irq_unmask writes TARGET = CPU0)
+	 * and the chip has no irq_set_affinity, so say so: affinity and
+	 * effective affinity CPU0, and no balancing.  /proc/irq/N then tells
+	 * the truth, irqaffinity= is not needed, and nothing expects a
+	 * device interrupt on CPU1. */
+	{
+		struct irq_data *irqd = irq_get_irq_data(virq);
+
+		irqd_set_single_target(irqd);
+		irq_data_update_affinity(irqd, cpumask_of(0));
+		irq_data_update_effective_affinity(irqd, cpumask_of(0));
+		irq_set_status_flags(virq, IRQ_NO_BALANCING);
+	}
+
 	return 0;
 }
 
