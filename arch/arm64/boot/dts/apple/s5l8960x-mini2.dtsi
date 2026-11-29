@@ -523,12 +523,9 @@
 		io-supply = <&oscar_io>;
 		sensors-supply = <&oscar_sensors>;
 		reset-gpios = <&pinctrl 66 GPIO_ACTIVE_LOW>;
-		/*
-		 * As measured on the iPad Air (J71); the mini's own placement
-		 * has not been checked yet.
-		 */
-		mount-matrix = "1", "0", "0",
-			       "0", "1", "0",
+		/* Measured on a J85. */
+		mount-matrix = "0", "1", "0",
+			       "-1", "0", "0",
 			       "0", "0", "1";
 	};
 };
