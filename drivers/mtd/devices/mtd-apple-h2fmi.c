@@ -841,9 +841,14 @@ static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
 				     b->page, H2FMI_PARAMS_SIZE, &status);
 	if (!ret && status != PPN_ST_GOOD)
 		ret = -EIO;
-	if (!ret)
+	if (!ret) {
 		ret = h2fmi_parse_geometry(b->page, H2FMI_PARAMS_SIZE,
 					   &b->geometry);
+		/* Keep what the package said, so a new profile can be added. */
+		if (ret)
+			dev_err(fmi->dev, "unsupported PPN parameters: %*ph\n",
+				64, b->page);
+	}
 	mutex_unlock(&b->lock);
 	return ret;
 }

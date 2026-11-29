@@ -73,7 +73,32 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 		*geometry = g;
 		return 0;
 	}
+	/*
+	 * iPhone 5 (N42) SanDisk 1Xnm64GeX2, PPN 1.5.5: the P105 16 GB
+	 * address layout with 1056 instead of 1064 blocks per CAU (live
+	 * 12H321 ADT flash-controller0/disk: caus 2, cau-bits 4,
+	 * blocks-per-cau 1056, block-bits 11, page-address-bits 8, 256 MLC
+	 * and 128 SLC pages, page-size 16448). Read-only: see
+	 * h2fmi_geometry_writable().
+	 */
+	if (g.caus == 2 && g.cau_bits == 4 && g.blocks == 1056 &&
+	    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
+	    g.page_bits == 8) {
+		*geometry = g;
+		return 0;
+	}
 	return -EOPNOTSUPP;
+}
+
+/*
+ * Program and erase are offered only on the two P105 profiles they were
+ * measured on. Any other accepted profile is read-only whatever the
+ * platform compatible says.
+ */
+static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
+{
+	return (g->caus == 2 && g->blocks == 1064) ||
+	       (g->caus == 8 && g->blocks == 2088);
 }
 
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
