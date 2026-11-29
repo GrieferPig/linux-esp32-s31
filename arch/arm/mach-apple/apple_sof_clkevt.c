@@ -53,6 +53,8 @@
 #include <linux/printk.h>
 #include <linux/processor.h>
 
+bool apple_s5l_has_pmccntr(void);	/* pmccntr.c */
+
 /* One SOF per 125 us microframe at high speed. */
 #define SOF_TICK_HZ		8000
 
@@ -171,13 +173,19 @@ static struct clock_event_device sof_clkevt = {
 static int __init apple_sof_clkevt_register(void)
 {
 	unsigned int before = READ_ONCE(sof_seen);
-	u32 start = pmccntr();
 	unsigned long cpu_hz = 1000000000UL;	/* only used to size the spin */
+	u32 start;
 
 	if (sof_superseded) {
 		pr_err("SOF-TIMER: not needed -- the AIC timer is the tick, SOF interrupts stay off.\n");
 		return 0;
 	}
+	/* The spin below counts CPU cycles; the A6 has no cycle counter */
+	if (!apple_s5l_has_pmccntr()) {
+		pr_err("SOF-TIMER: no cycle counter on this core, not registering\n");
+		return 0;
+	}
+	start = pmccntr();
 
 	while ((u32)(pmccntr() - start) < cpu_hz * 2) {	/* up to ~2 s */
 		if (READ_ONCE(sof_seen) != before)

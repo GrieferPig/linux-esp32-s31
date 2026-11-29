@@ -15,6 +15,7 @@
 #include <linux/kernel.h>
 #include <linux/sched_clock.h>
 
+#include <asm/cputype.h>
 #include <asm/delay.h>
 
 /* Fallback only.  apple_s5l_pmccntr_init() is handed the rate measured against
@@ -83,6 +84,16 @@ static void __init apple_pmccntr_enable(void)
 	asm volatile("mcr p15, 0, %0, c9, c12, 0" :: "r"(v));
 
 	isb();
+}
+
+/*
+ * Only the A5's Cortex-A9 has the ARM PMU and so this counter. The A6's
+ * Swift cores (implementer 'a') take an undefined instruction on any CP15
+ * c9 PMU access.
+ */
+bool apple_s5l_has_pmccntr(void)
+{
+	return read_cpuid_part() == ARM_CPU_PART_CORTEX_A9;
 }
 
 /* Split in two so the caller can enable the counter, measure the real CPU
