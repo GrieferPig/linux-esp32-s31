@@ -4,28 +4,32 @@
 $id: http://devicetree.org/schemas/iio/imu/apple,s5l8960x-oscar.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple M7 motion coprocessor
+title: Apple M7 and M8 motion coprocessors
 
 maintainers:
   - ricktav <82380971+ricktav@users.noreply.github.com>
 
 description:
-  The M7 ("Oscar") of the Apple A7 iPads, a microcontroller on a UART that
-  carries the accelerometer, gyroscope and compass. It has no firmware of its
-  own; the host uploads it at every power-up.
+  The M7 ("Oscar") of the Apple A7 iPads and the M8 ("Oscar2", oscar-version
+  2 in Apple's device tree) of the A8 and A8X iPads, microcontrollers on a
+  UART that carry the accelerometer, gyroscope and compass. They have no
+  firmware of their own; the host uploads it at every power-up. The M8's
+  firmware image differs from board to board, so its node names the file.
 
 allOf:
   - $ref: /schemas/serial/serial-peripheral-props.yaml#
 
 properties:
   compatible:
-    const: apple,s5l8960x-oscar
+    enum:
+      - apple,s5l8960x-oscar
+      - apple,t7000-oscar
 
   core-supply:
-    description: M7 core supply (Apple's oscar_power1).
+    description: Coprocessor core supply (Apple's oscar_power1).
 
   io-supply:
-    description: M7 I/O supply (Apple's oscar_power2).
+    description: Coprocessor I/O supply (Apple's oscar_power2).
 
   sensors-supply:
     description: Sensor supply (Apple's sensor_power).
@@ -45,6 +49,14 @@ required:
   - io-supply
   - sensors-supply
   - reset-gpios
+
+if:
+  properties:
+    compatible:
+      const: apple,t7000-oscar
+then:
+  required:
+    - firmware-name
 
 unevaluatedProperties: false
 
