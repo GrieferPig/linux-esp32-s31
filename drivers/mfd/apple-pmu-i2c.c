@@ -20,9 +20,95 @@
 #include <linux/gpio/driver.h>
 #include <linux/apple-pmu-i2c.h>
 
+struct apple_pmu_off_info {
+    u8 pre_zero_reg;        /* written 0 first (WLED/boost disable) */
+    u8 events_reg;          /* read nevents bytes to clear pending events */
+    u8 masks_reg;           /* write nevents off_masks bytes */
+    u8 nevents;
+    const u8 *off_masks;
+    u8 alarm_ctrl_reg;      /* written 0x01 (no RTC wake alarm) */
+    u8 zero_reg1;           /* written 0 */
+    u8 zero_reg2;           /* optional second register written 0 */
+    u8 boot_flags_reg;      /* cleared with mask 0xd0 for iBoot */
+    u8 standby_reg;         /* ORed with 0x01 in atomic power-off */
+};
+
 struct apple_pmu_i2c_info {
     unsigned reg_bits, val_bits;
     unsigned gpio_cfg;      /* GPIO n's configuration register: gpio_cfg + n */
+    unsigned ngpio;
+    const struct apple_pmu_off_info *off;
+};
+
+#define APPLE_PMU_GPIO_WAKE     0x02
+
+/*
+ * D1946 power-off, the way AppleD1946PMU::_shutdownGated does it (kernelcache
+ * 12H321, 0x80ecec80; vtable slot 0x3a4).  In order:
+ *
+ *   0xd2 = 0                  the backlight's strings off
+ *   read 0x01..0x09           the event registers, which clears them, so
+ *                             a stale event does not wake it at once
+ *   0x12..0x1a = mask table   the events allowed to wake it: iOS's table
+ *   0x5b = 0x01               no RTC wake alarm (0x41 with one)
+ *   0xa1 = 0
+ *   0xaf &= ~0xd0             flags for iBoot; a restart sets 0x90 instead
+ *   0x61..0x72: bit 1 off     wake off on every PMU GPIO configured as an
+ *                             input (config >= 0x60) -- "cannot turn off GPIO
+ *                             wakes" is iOS's message when this fails
+ *   0x1b |= 1                 "pmu go stdby": the PMU drops every rail
+ *
+ * Read on the iPad mini under Linux before any of it: the masks all 0x00,
+ * 0x5b 0x03, 0xaf 0x40, 0x1b 0x00.  iOS's other branch, an external shutdown
+ * function, needs function-external_shutdown in the ADT, which P105's PMU
+ * does not have.  Hold starts the iPad again, into iOS.
+ */
+static const u8 d1946_off_masks[9] = {
+    0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xae, 0xff, 0xff,
+};
+
+static const struct apple_pmu_off_info d1946_off_info = {
+    .pre_zero_reg   = 0xd2,
+    .events_reg     = 0x01,
+    .masks_reg      = 0x12,
+    .nevents        = ARRAY_SIZE(d1946_off_masks),
+    .off_masks      = d1946_off_masks,
+    .alarm_ctrl_reg = 0x5b,
+    .zero_reg1      = 0xa1,
+    .boot_flags_reg = 0xaf,
+    .standby_reg    = 0x1b,
+};
+
+/*
+ * D1972 (iPhone 5, S5L8950X, ADT "pmu,d1972"): 8-bit register addressing,
+ * 12 GPIOs at 0x68 + n (AppleD1972PMU vtable +0x3c4, 14G61 0x810e7678), and
+ * the same shutdown sequence as D1946 with shifted registers
+ * (AppleD1972PMU::_shutdownGated, 14G61 0x810e7a80):
+ *
+ *   0x7d = 0                  pre-shutdown disable
+ *   read 0x01..0x09           clear pending events
+ *   0x12..0x1a = mask table   wake masks (0xae is at byte 5, not byte 6)
+ *   0x62 = 0x01               no RTC wake alarm (RTC counter is 0x64..0x67)
+ *   0xa2 = 0, 0xa4 = 0
+ *   0xb0 &= ~0xd0             boot flags for iBoot
+ *   0x68..0x73: bit 1 off     clear wake bit on all 12 input GPIOs (>= 0x60)
+ *   0x1b |= 1                 PMU standby
+ */
+static const u8 d1972_off_masks[9] = {
+    0x88, 0xff, 0xff, 0xff, 0xff, 0xae, 0xff, 0xff, 0xff,
+};
+
+static const struct apple_pmu_off_info d1972_off_info = {
+    .pre_zero_reg   = 0x7d,
+    .events_reg     = 0x01,
+    .masks_reg      = 0x12,
+    .nevents        = ARRAY_SIZE(d1972_off_masks),
+    .off_masks      = d1972_off_masks,
+    .alarm_ctrl_reg = 0x62,
+    .zero_reg1      = 0xa2,
+    .zero_reg2      = 0xa4,
+    .boot_flags_reg = 0xb0,
+    .standby_reg    = 0x1b,
 };
 
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d2333_info = { .reg_bits = 16, .val_bits = 8 };
@@ -46,7 +132,12 @@ static const struct apple_pmu_i2c_info apple_pmu_i2c_chestnut_info = { .reg_bits
  * _setLDO's bounds check of 0x16.
  */
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d1946_info = {
-    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x61,
+    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x61, .ngpio = 18,
+    .off = &d1946_off_info,
+};
+static const struct apple_pmu_i2c_info apple_pmu_i2c_d1972_info = {
+    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x68, .ngpio = 12,
+    .off = &d1972_off_info,
 };
 /*
  * The iPad 3's D1974 (ADT "pmu,d1974") takes the same 8-bit addressing and
@@ -56,75 +147,51 @@ static const struct apple_pmu_i2c_info apple_pmu_i2c_d1946_info = {
  * D1946's power-off is not checked against this chip.
  */
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d1974_info = {
-    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x64,
+    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x64, .ngpio = 18,
 };
+
 /*
- * Power-off, the way AppleD1946PMU::_shutdownGated does it (kernelcache
- * 12H321, 0x80ecec80; vtable slot 0x3a4).  In order:
- *
- *   0xd2 = 0                  the backlight's strings off
- *   read 0x01..0x09           the event registers, which clears them, so
- *                             a stale event does not wake it at once
- *   0x12..0x1a = mask table   the events allowed to wake it: iOS's table
- *   0x5b = 0x01               no RTC wake alarm (0x41 with one)
- *   0xa1 = 0
- *   0xaf &= ~0xd0             flags for iBoot; a restart sets 0x90 instead
- *   0x61..0x72: bit 1 off     wake off on every PMU GPIO configured as an
- *                             input (config >= 0x60) -- "cannot turn off GPIO
- *                             wakes" is iOS's message when this fails
- *   0x1b |= 1                 "pmu go stdby": the PMU drops every rail
- *
- * Read on this iPad under Linux before any of it: the masks all 0x00, 0x5b
- * 0x03, 0xaf 0x40, 0x1b 0x00.  iOS's other branch, an external shutdown
- * function, needs function-external_shutdown in the ADT, which P105's PMU
- * does not have.  Hold starts the iPad again, into iOS.
- *
- * All of it but the last write runs in the power-off prepare stage, where
- * regmap may still sleep; the last one runs with interrupts off, straight
- * through the I2C adapter's atomic transfer.
+ * Power-off, the way AppleD1946PMU::_shutdownGated (12H321, 0x80ecec80) and
+ * AppleD1972PMU::_shutdownGated (14G61, 0x810e7a80) do it.  All of it but the
+ * last write runs in the power-off prepare stage, where regmap may still sleep;
+ * the last one runs with interrupts off, straight through the I2C adapter's
+ * atomic transfer.
  */
-#define D1946_EVENTS        0x01
-#define D1946_EVENT_MASKS   0x12
-#define D1946_NEVENTS       9
-#define D1946_STANDBY       0x1b
-#define D1946_ALARM_CTRL    0x5b
-#define D1946_GPIO_CFG      0x61
-#define D1946_NGPIO         18
-#define D1946_GPIO_WAKE     0x02
-#define D1946_REG_A1        0xa1
-#define D1946_BOOT_FLAGS    0xaf
-#define D1946_WLED_ENABLE   0xd2
-
-static const u8 d1946_off_masks[D1946_NEVENTS] = {
-    0x88, 0xff, 0xff, 0xff, 0xff, 0xff, 0xae, 0xff, 0xff,
-};
-
-static int apple_pmu_d1946_power_off_prepare(struct sys_off_data *data)
+static int apple_pmu_power_off_prepare(struct sys_off_data *data)
 {
-    struct regmap *map = ((struct apple_pmu_i2c *)data->cb_data)->regmap;
+    struct apple_pmu_i2c *pmu = data->cb_data;
+    const struct apple_pmu_i2c_info *info = pmu->info;
+    const struct apple_pmu_off_info *off = info->off;
+    struct regmap *map = pmu->regmap;
     unsigned int i, v;
 
-    regmap_write(map, D1946_WLED_ENABLE, 0);
-    for (i = 0; i < D1946_NEVENTS; i++)
-        regmap_read(map, D1946_EVENTS + i, &v);
-    for (i = 0; i < D1946_NEVENTS; i++)
-        regmap_write(map, D1946_EVENT_MASKS + i, d1946_off_masks[i]);
-    regmap_write(map, D1946_ALARM_CTRL, 0x01);
-    regmap_write(map, D1946_REG_A1, 0);
-    regmap_update_bits(map, D1946_BOOT_FLAGS, 0xd0, 0);
-    for (i = 0; i < D1946_NGPIO; i++)
-        if (!regmap_read(map, D1946_GPIO_CFG + i, &v) && v >= 0x60 && (v & D1946_GPIO_WAKE))
-            regmap_write(map, D1946_GPIO_CFG + i, v & ~D1946_GPIO_WAKE);
+    if (off->pre_zero_reg)
+        regmap_write(map, off->pre_zero_reg, 0);
+    for (i = 0; i < off->nevents; i++)
+        regmap_read(map, off->events_reg + i, &v);
+    for (i = 0; i < off->nevents; i++)
+        regmap_write(map, off->masks_reg + i, off->off_masks[i]);
+    regmap_write(map, off->alarm_ctrl_reg, 0x01);
+    if (off->zero_reg1)
+        regmap_write(map, off->zero_reg1, 0);
+    if (off->zero_reg2)
+        regmap_write(map, off->zero_reg2, 0);
+    regmap_update_bits(map, off->boot_flags_reg, 0xd0, 0);
+    for (i = 0; i < info->ngpio; i++)
+        if (!regmap_read(map, info->gpio_cfg + i, &v) && v >= 0x60 && (v & APPLE_PMU_GPIO_WAKE))
+            regmap_write(map, info->gpio_cfg + i, v & ~APPLE_PMU_GPIO_WAKE);
     return NOTIFY_DONE;
 }
 
-static int apple_pmu_d1946_power_off(struct sys_off_data *data)
+static int apple_pmu_power_off(struct sys_off_data *data)
 {
-    struct i2c_client *client = to_i2c_client(((struct apple_pmu_i2c *)data->cb_data)->dev);
-    int v = i2c_smbus_read_byte_data(client, D1946_STANDBY);
+    struct apple_pmu_i2c *pmu = data->cb_data;
+    const struct apple_pmu_off_info *off = pmu->info->off;
+    struct i2c_client *client = to_i2c_client(pmu->dev);
+    int v = i2c_smbus_read_byte_data(client, off->standby_reg);
 
     if (v >= 0)
-        i2c_smbus_write_byte_data(client, D1946_STANDBY, v | 0x01);
+        i2c_smbus_write_byte_data(client, off->standby_reg, v | 0x01);
     mdelay(1000);
     pr_emerg("apple-pmu-i2c: the PMU did not power off (standby %d)\n", v);
     return NOTIFY_DONE;
@@ -224,7 +291,8 @@ static int apple_pmu_gpio_direction_input(struct gpio_chip *gc, unsigned int n)
     return apple_pmu_gpio_get_direction(gc, n) == GPIO_LINE_DIRECTION_IN ? 0 : -EPERM;
 }
 
-static int apple_pmu_gpio_register(struct apple_pmu_i2c *pmu, unsigned int cfg_base)
+static int apple_pmu_gpio_register(struct apple_pmu_i2c *pmu, unsigned int cfg_base,
+                                   unsigned int ngpio)
 {
     struct apple_pmu_gpio *g = devm_kzalloc(pmu->dev, sizeof(*g), GFP_KERNEL);
     struct gpio_chip *gc;
@@ -238,7 +306,7 @@ static int apple_pmu_gpio_register(struct apple_pmu_i2c *pmu, unsigned int cfg_b
     gc->parent = pmu->dev;
     gc->owner = THIS_MODULE;
     gc->base = -1;
-    gc->ngpio = D1946_NGPIO;
+    gc->ngpio = ngpio;
     gc->can_sleep = true;
     gc->get_direction = apple_pmu_gpio_get_direction;
     gc->direction_input = apple_pmu_gpio_direction_input;
@@ -250,6 +318,7 @@ static int apple_pmu_gpio_register(struct apple_pmu_i2c *pmu, unsigned int cfg_b
 
 static const struct of_device_id apple_pmu_i2c_of_match[] = {
     { .compatible = "apple,pmu-d1974", .data = &apple_pmu_i2c_d1974_info },
+    { .compatible = "apple,pmu-d1972", .data = &apple_pmu_i2c_d1972_info },
     { .compatible = "apple,pmu-d1946", .data = &apple_pmu_i2c_d1946_info },
     { .compatible = "apple,pmu-d2333", .data = &apple_pmu_i2c_d2333_info },
     { .compatible = "apple,pmu-chestnut", .data = &apple_pmu_i2c_chestnut_info },
@@ -276,6 +345,7 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
     info = of_id->data;
 
     pmu->dev = &i2c->dev;
+    pmu->info = info;
     i2c_set_clientdata(i2c, pmu);
 
     pmu->config.reg_bits = info->reg_bits;
@@ -321,20 +391,20 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
             }
     }
 
-    if (info == &apple_pmu_i2c_d1946_info && of_device_is_system_power_controller(node)) {
+    if (info->off && of_device_is_system_power_controller(node)) {
         ret = devm_register_sys_off_handler(&i2c->dev, SYS_OFF_MODE_POWER_OFF_PREPARE,
                                             SYS_OFF_PRIO_DEFAULT,
-                                            apple_pmu_d1946_power_off_prepare, pmu);
+                                            apple_pmu_power_off_prepare, pmu);
         if (!ret)
             ret = devm_register_sys_off_handler(&i2c->dev, SYS_OFF_MODE_POWER_OFF,
                                                 SYS_OFF_PRIO_DEFAULT,
-                                                apple_pmu_d1946_power_off, pmu);
+                                                apple_pmu_power_off, pmu);
         if (ret)
             dev_warn(&i2c->dev, "no power-off: %d\n", ret);
     }
 
-    if (info->gpio_cfg && of_property_read_bool(node, "gpio-controller")) {
-        ret = apple_pmu_gpio_register(pmu, info->gpio_cfg);
+    if (info->gpio_cfg && info->ngpio && of_property_read_bool(node, "gpio-controller")) {
+        ret = apple_pmu_gpio_register(pmu, info->gpio_cfg, info->ngpio);
         if (ret)
             dev_warn(&i2c->dev, "no GPIOs: %d\n", ret);
     }
