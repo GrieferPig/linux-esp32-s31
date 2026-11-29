@@ -37,6 +37,10 @@
 #define OPHY_UOTGTUNE1_DEVICE		0x549
 #define OPHY_UOTGTUNE1_S5L8950X_DEVICE	0x749
 #define OPHY_UOTGTUNE2_DEVICE		0x2ff3
+/* PHY version 4 (S5L8950X): ADT otgphyctrl hsic-tuning-val, written to +0x5c
+ * by AppleS5L8930XUSBPhy (14G61). */
+#define OPHY_HSICTUNE			0x5c
+#define OPHY_HSICTUNE_S5L8950X		0xa30a3a3
 
 #define PMGR_BASE		0x3F100000
 #define PMGR_GATE_ON		0xF
@@ -118,6 +122,7 @@ struct s5l_usbphy_soc_data {
 	u32 pmgr_usb_ehci;
 	u32 pmgr_usb_ohci0;
 	u32 uotgtune1_device;
+	u32 hsic_tuning;	/* OPHY_HSICTUNE, when non-zero */
 };
 
 static const struct s5l_usbphy_soc_data s5l8940x_usbphy_data = {
@@ -158,6 +163,7 @@ static const struct s5l_usbphy_soc_data s5l8950x_usbphy_data = {
 	.pmgr_usb_ehci = 0x108c,
 	.pmgr_usb_ohci0 = 0x1094,
 	.uotgtune1_device = OPHY_UOTGTUNE1_S5L8950X_DEVICE,
+	.hsic_tuning = OPHY_HSICTUNE_S5L8950X,
 };
 
 struct s5l_usbphy {
@@ -243,6 +249,8 @@ static int s5l_usbphy_cold_init(struct s5l_usbphy *p)
 	writel(OPHYUNK1_START, p->base + OPHYUNK1);
 	writel(p->data->uotgtune1_device, p->base + OPHY_UOTGTUNE1);
 	writel(OPHY_UOTGTUNE2_DEVICE, p->base + OPHY_UOTGTUNE2);
+	if (p->data->hsic_tuning)
+		writel(p->data->hsic_tuning, p->base + OPHY_HSICTUNE);
 	udelay(10);
 
 	v = readl(p->base + OPHYCLK);
@@ -298,6 +306,8 @@ static int s5l_usbphy_init(struct phy *phy)
 			ret = s5l_usbphy_cold_init(p);
 			if (ret)
 				goto disable_clock;
+		} else if (p->data->hsic_tuning) {
+			writel(p->data->hsic_tuning, p->base + OPHY_HSICTUNE);
 		}
 	} else if (readl(p->base + OPHYPWR) != OPHYPWR_ACTIVE) {
 		/* Legacy compatibles keep the tuning firmware leaves, unless
