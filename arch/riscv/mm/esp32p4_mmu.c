@@ -1508,19 +1508,22 @@ unsigned long arch_get_unmapped_area(struct file *filp, unsigned long addr,
 	struct mm_struct *mm = current->mm;
 	struct vm_area_struct *vma;
 	struct vm_unmapped_area_info info = {};
+	unsigned long area;
 
 	if (len > P4_MMU_USER_END - P4_MMU_USER_START)
 		return -ENOMEM;
 
 	if (flags & MAP_FIXED) {
-		if (addr < P4_MMU_USER_START || addr + len > P4_MMU_USER_END)
+		if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END ||
+		    len > P4_MMU_USER_END - addr)
 			return -EINVAL;
 		return addr;
 	}
 
 	if (addr) {
 		addr = PAGE_ALIGN(addr);
-		if (addr >= P4_MMU_USER_START && addr + len <= P4_MMU_USER_END) {
+		if (addr >= P4_MMU_USER_START && addr < P4_MMU_USER_END &&
+		    len <= P4_MMU_USER_END - addr) {
 			vma = find_vma(mm, addr);
 			if (!vma || addr + len <= vm_start_gap(vma))
 				return addr;
@@ -1530,7 +1533,12 @@ unsigned long arch_get_unmapped_area(struct file *filp, unsigned long addr,
 	info.length = len;
 	info.low_limit = max_t(unsigned long, mm->mmap_base, P4_MMU_USER_START);
 	info.high_limit = P4_MMU_USER_END;
-	return vm_unmapped_area(&info);
+	area = vm_unmapped_area(&info);
+	if (area == -ENOMEM && info.low_limit > P4_MMU_USER_START) {
+		info.low_limit = P4_MMU_USER_START;
+		area = vm_unmapped_area(&info);
+	}
+	return area;
 }
 
 /* ---- Compact Software Page-Table Slab Allocators ---- */
@@ -1655,6 +1663,12 @@ void __init esp32p4_mmu_init_boot(void)
 	u32 pwr, s, linear_slots;
 
 	static_assert(PAGE_SHIFT == P4_MMU_SLOT_SHIFT);
+	/*
+	 * Retain the standard 1 MiB stack guard with the 64 KiB PSRAM
+	 * pages used by the mapping in TRM ch.7.3.3.1. Command-line
+	 * parsing runs later and can set an explicit page count.
+	 */
+	stack_guard_gap = 1UL << 20;
 	if (ram_start != P4_MMU_PSRAM_BASE || ram_end <= ram_start ||
 	    ram_end > P4_MMU_LINEAR_END || !IS_ALIGNED(ram_end, PAGE_SIZE))
 		panic("esp32p4-mmu: unsupported PSRAM range [%pa, %pa)\n",
