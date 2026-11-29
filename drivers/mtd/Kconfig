@@ -209,6 +209,7 @@ config MTD_PARTITIONED_MASTER
 config MTD_APPLE_SFTL
 	tristate "Apple PPN VFL/SwissPPNFTL translation"
 	depends on BLOCK
+	select CRC32
 	help
 	  Recover the logical block medium stored in Apple VFL/SwissPPNFTL
 	  metadata on the measured 64 GB and 16 GB Hynix PPN layouts. The

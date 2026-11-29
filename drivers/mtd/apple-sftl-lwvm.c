@@ -1,0 +1,171 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * LwVM partitions stored in pieces.
+ *
+ * block/partitions/lwvm.c adds each LwVM partition whose chunks are stored in
+ * order and back to back as an ordinary partition, and skips the others.
+ * This decoder reads the same header with the same checks and keeps, for
+ * every partition, the map from partition chunk to disk chunk, so the SFTL
+ * block frontend can serve a scattered partition read-only through it.
+ *
+ * A map entry is the partition index in the top four bits and the partition
+ * chunk in the low twelve; owner 0xf is the header chunk or a free chunk.
+ */
+#include <linux/bitops.h>
+#include <linux/crc32.h>
+#include <linux/ctype.h>
+#include <linux/errno.h>
+#include <linux/export.h>
+#include <linux/math64.h>
+#include <linux/string.h>
+#include <linux/unaligned.h>
+
+#include "apple-sftl-lwvm.h"
+
+#define LWVM_MEDIA_OFFSET	0x20
+#define LWVM_COUNT_OFFSET	0x28
+#define LWVM_CRC_OFFSET		0x2c
+#define LWVM_PARTS_OFFSET	0x200
+#define LWVM_PART_BYTES		0x80
+#define LWVM_MAP_OFFSET		0x800
+#define LWVM_CHUNK_FREE		0xf
+#define LWVM_NAME_CHARS		36
+
+/* 6a9088cf-8afd-630a-e351-e24887e0b98b, the CRC-protected variant. */
+static const u8 lwvm_signature[16] = {
+	0x6a, 0x90, 0x88, 0xcf, 0x8a, 0xfd, 0x63, 0x0a,
+	0xe3, 0x51, 0xe2, 0x48, 0x87, 0xe0, 0xb9, 0x8b,
+};
+
+/* The chunk is the smallest power of two that splits the disk in 1024. */
+unsigned int apple_sftl_lwvm_chunk_shift(u64 media_bytes)
+{
+	if (media_bytes < 2ULL * APPLE_SFTL_LWVM_HEADER_BYTES * APPLE_SFTL_LWVM_CHUNKS)
+		return 0;
+	return fls64(DIV_ROUND_UP_ULL(media_bytes, APPLE_SFTL_LWVM_CHUNKS) - 1);
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_chunk_shift);
+
+static bool lwvm_crc_ok(const u8 *header)
+{
+	static const u8 zero[4];
+	u32 crc;
+
+	crc = crc32_le(~0, header, LWVM_CRC_OFFSET);
+	crc = crc32_le(crc, zero, sizeof(zero));
+	crc = crc32_le(crc, header + LWVM_CRC_OFFSET + 4,
+		       APPLE_SFTL_LWVM_HEADER_BYTES - LWVM_CRC_OFFSET - 4);
+	return ~crc == get_unaligned_le32(header + LWVM_CRC_OFFSET);
+}
+
+static void lwvm_part(const u8 *entry, unsigned int shift, struct apple_sftl_lwvm_part *part)
+{
+	unsigned int i;
+
+	memcpy(part->guid, entry + 16, sizeof(part->guid));
+	part->begin = get_unaligned_le64(entry + 32);
+	part->end = get_unaligned_le64(entry + 40);
+	part->attributes = get_unaligned_le64(entry + 48);
+	for (i = 0; i < LWVM_NAME_CHARS; i++) {
+		u16 c = get_unaligned_le16(entry + 56 + 2 * i);
+
+		if (!c)
+			break;
+		part->name[i] = c < 0x80 && isprint(c) ? c : '!';
+	}
+	part->name[i] = 0;
+	part->chunk_shift = shift;
+	memset(part->chunk, 0xff, sizeof(part->chunk));
+	/* block/partitions/lwvm.c ignores these entries without a word. */
+	if (part->end <= part->begin || (part->begin | part->end) & 511) {
+		part->error = -EINVAL;
+		return;
+	}
+	if (part->end - part->begin > (u64)APPLE_SFTL_LWVM_CHUNKS << shift) {
+		part->error = -EFBIG;
+		return;
+	}
+	part->nr_chunks = DIV_ROUND_UP_ULL(part->end - part->begin, 1ULL << shift);
+}
+
+/*
+ * Returns -ENOENT without an LwVM signature, -EBADMSG for a header that fails
+ * its CRC, size or count check (try the copy), and -EINVAL for a map that
+ * block/partitions/lwvm.c rejects as a whole.
+ */
+int apple_sftl_lwvm_decode(const u8 *header, u64 media_bytes, struct apple_sftl_lwvm *lwvm)
+{
+	unsigned int shift = apple_sftl_lwvm_chunk_shift(media_bytes);
+	unsigned int i, k;
+	u32 count;
+
+	if (!shift || memcmp(header, lwvm_signature, sizeof(lwvm_signature)))
+		return -ENOENT;
+	count = get_unaligned_le32(header + LWVM_COUNT_OFFSET);
+	if (!lwvm_crc_ok(header) ||
+	    get_unaligned_le64(header + LWVM_MEDIA_OFFSET) != media_bytes ||
+	    count < 1 || count > APPLE_SFTL_LWVM_MAX_PARTS)
+		return -EBADMSG;
+
+	memset(lwvm, 0, sizeof(*lwvm));
+	lwvm->media_bytes = media_bytes;
+	lwvm->chunk_shift = shift;
+	lwvm->chunks = media_bytes >> shift;
+	lwvm->nr_parts = count;
+	for (i = 0; i < count; i++)
+		lwvm_part(header + LWVM_PARTS_OFFSET + i * LWVM_PART_BYTES, shift,
+			  &lwvm->parts[i]);
+
+	for (k = 0; k < APPLE_SFTL_LWVM_CHUNKS; k++) {
+		u16 entry = get_unaligned_le16(header + LWVM_MAP_OFFSET + 2 * k);
+		unsigned int owner = entry >> 12, index = entry & 0xfff;
+		struct apple_sftl_lwvm_part *part;
+
+		if (owner == LWVM_CHUNK_FREE)
+			continue;
+		if (!k || k >= lwvm->chunks || owner >= count)
+			return -EINVAL;
+		part = &lwvm->parts[owner];
+		part->mapped++;
+		if (part->error)
+			continue;
+		if (index >= part->nr_chunks)
+			part->error = -ERANGE;
+		else if (part->chunk[index] != APPLE_SFTL_LWVM_NO_CHUNK)
+			part->error = -EEXIST;
+		else
+			part->chunk[index] = k;
+	}
+
+	for (i = 0; i < count; i++) {
+		struct apple_sftl_lwvm_part *part = &lwvm->parts[i];
+		bool in_order = true;
+
+		if (part->error)
+			continue;
+		for (k = 0; k < part->nr_chunks; k++) {
+			if (part->chunk[k] == APPLE_SFTL_LWVM_NO_CHUNK) {
+				part->error = -ENODATA;
+				break;
+			}
+			if (part->chunk[k] != part->chunk[0] + k)
+				in_order = false;
+		}
+		part->pieced = !part->error && !in_order;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_decode);
+
+/* Partition byte offset to disk byte offset, through the chunk map. */
+int apple_sftl_lwvm_map(const struct apple_sftl_lwvm_part *part, u64 offset, u64 *disk_offset)
+{
+	u64 mask = (1ULL << part->chunk_shift) - 1;
+
+	if (part->error || offset >= part->end - part->begin)
+		return -ERANGE;
+	*disk_offset = ((u64)part->chunk[offset >> part->chunk_shift] << part->chunk_shift) |
+		       (offset & mask);
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_map);
