@@ -3519,10 +3519,16 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 #define T16_NEXT		6U	/* first page follows the new block's summary */
 #define T16_NEXT_LBA		3000U
 #define T16_REMNANT		7U	/* a context block of an older format */
+#define T16_OPEN		6U	/* open after the new block, all lanes */
+#define T16_OPEN_LBA		3000U
+/* The same layout on the iPhone 5: 1056 blocks, 1046 superblocks. */
+#define N42_BLOCKS		1056U
+#define N42_SUBBLOCKS		1046U
 
 struct t16_fixture {
 	struct apple_ppn provider;
 	struct apple_ppn_ops ops;
+	u16 blocks, subblocks;	/* per CAU; the VFL is in the top two blocks */
 	u16 vfl_block;		/* bank holding the VFL; the other is erased */
 	u16 range_records;	/* range records in the context */
 	bool summary_own_span;	/* the new block's span counts its summary */
@@ -3551,6 +3557,7 @@ struct t16_fixture {
 	bool trim_bad_count;	/* the first TRIM above the checkpoint claims too many ranges */
 	bool trim_last;		/* omit ordinary records after the TRIM slots */
 	bool closed_trim;	/* one TRIM after the data run in the new closed block */
+	bool open_repeat;	/* an open block starts on the summary's last sequence */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -3569,15 +3576,15 @@ static unsigned int t16_lanes(u32 block)
 	return block == T16_NEW ? 3 : T16_LANES;
 }
 
-static u16 t16_usage(unsigned int lane, u32 block)
+static u16 t16_usage(const struct t16_fixture *f, unsigned int lane, u32 block)
 {
 	if (!block)
 		return 0xb002;
 	if (block == T16_NEW && lane == 2)
 		return 0xbffe;
-	if (block >= 1062)
+	if (block >= f->blocks - 2U)
 		return 0xbff1;
-	if (block >= T16_SUBBLOCKS)
+	if (block >= f->subblocks)
 		return 0xb003;
 	return 0;
 }
@@ -3593,7 +3600,7 @@ static void t16_meta(u8 *meta, u8 kind, u8 flags, u64 sequence, u32 key, u32 hig
 static int t16_vfl(struct t16_fixture *f, unsigned int lane, u32 block,
 		   unsigned int page, u8 *data, u8 *oob, u8 *status)
 {
-	u16 group = block == 1063 ? 0 : 1;
+	u16 group = block == f->blocks - 1U ? 0 : 1;
 	unsigned int i;
 
 	if (block != f->vfl_block || page > T16_LANES + 1)
@@ -3609,10 +3616,10 @@ static int t16_vfl(struct t16_fixture *f, unsigned int lane, u32 block,
 		put_unaligned_le32(U32_MAX, data);
 		put_unaligned_le32(T16_DISK, data + 4);
 		put_unaligned_le32(0x100000, data + 8);
-		put_unaligned_le16(T16_SUBBLOCKS, data + 12);
-		put_unaligned_le16(T16_SUBBLOCKS, data + 14);
+		put_unaligned_le16(f->subblocks, data + 12);
+		put_unaligned_le16(f->subblocks, data + 14);
 		for (i = 0; i < 8; i++) {
-			put_unaligned_le16(i < 4 ? 1063 : 1062, data + 0x100 + 4 * i);
+			put_unaligned_le16(f->blocks - (i < 4 ? 1 : 2), data + 0x100 + 4 * i);
 			data[0x100 + 4 * i + 2] = i % 4;
 		}
 		for (i = 0; i < T16_LANES; i++)
@@ -3620,9 +3627,9 @@ static int t16_vfl(struct t16_fixture *f, unsigned int lane, u32 block,
 		return 0;
 	}
 	oob[1] = page - 1;
-	for (i = 0; i < T16_BLOCKS; i++)
-		put_unaligned_le16(t16_usage(page - 1, i), data + 2 * i);
-	memset(data + 2 * T16_BLOCKS, 0xff, APPLE_PPN_PAGE_SIZE - 2 * T16_BLOCKS);
+	for (i = 0; i < f->blocks; i++)
+		put_unaligned_le16(t16_usage(f, page - 1, i), data + 2 * i);
+	memset(data + 2 * f->blocks, 0xff, APPLE_PPN_PAGE_SIZE - 2 * f->blocks);
 	return 0;
 }
 
@@ -3644,8 +3651,8 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 			continue;
 		subtype = groups[i].subtype;
 		start = (index - first) * groups[i].entries;
-		entries = start >= T16_SUBBLOCKS ? 0 :
-			  min_t(u32, groups[i].entries, T16_SUBBLOCKS - start);
+		entries = start >= f->subblocks ? 0 :
+			  min_t(u32, groups[i].entries, f->subblocks - start);
 		break;
 	}
 	t16_meta(meta, 0x1f, subtype, T16_CONTEXT_BASE + index, 0, U32_MAX);
@@ -3655,7 +3662,7 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 		put_unaligned_le32(1, payload);
 		put_unaligned_le32(T16_CONTEXT, payload + 4);
 	} else if (index == 3 && !f->legacy) {
-		put_unaligned_le32(T16_SUBBLOCKS, payload + 4096 - 4);
+		put_unaligned_le32(f->subblocks, payload + 4096 - 4);
 	} else if (subtype == 3) {
 		for (i = 0; i < entries; i++) {
 			u32 block = start + i;
@@ -3887,6 +3894,17 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		put_unaligned_le32(T16_NEXT_LBA + slot, payload);
 		t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot, sequence >> 16);
 	}
+	/*
+	 * The open block's first record repeats the last sequence the new
+	 * block's summary counted; the next three continue from there.
+	 */
+	if (block == T16_OPEN && f->open_repeat && slot < 4) {
+		u64 sequence = t16_last(f) + slot;
+
+		memset(payload, 'r', 4096);
+		put_unaligned_le32(T16_OPEN_LBA + slot, payload);
+		t16_meta(meta, 1, 0, sequence, T16_OPEN_LBA + slot, sequence >> 16);
+	}
 }
 
 static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
@@ -3896,7 +3914,7 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 	struct t16_fixture *f = priv;
 	unsigned int lane = cau * 2 + bus, width, index, chunk, i;
 
-	if (bus >= 2 || cau >= 2 || block >= T16_BLOCKS ||
+	if (bus >= 2 || cau >= 2 || block >= f->blocks ||
 	    page >= (context ? T16_PAGES / 2 : T16_PAGES))
 		return -EINVAL;
 	memset(data, 0xff, APPLE_PPN_PAGE_SIZE);
@@ -3904,12 +3922,12 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 	*status = 0x49;
 	if (context)
 		return t16_vfl(f, lane, block, page, data, oob, status);
-	if (block >= T16_SUBBLOCKS || t16_usage(lane, block))
+	if (block >= f->subblocks || t16_usage(f, lane, block))
 		return 0;
 	width = t16_lanes(block);
 	/* Lanes of the superblock in order, the retired lane skipped. */
 	for (index = 0, i = 0; i < lane; i++)
-		if (!t16_usage(i, block))
+		if (!t16_usage(f, i, block))
 			index++;
 	for (chunk = 0; chunk < 4; chunk++)
 		t16_slot(f, block, (page * width + index) * 4 + chunk,
@@ -3930,6 +3948,8 @@ static struct t16_fixture *t16_fixture(struct kunit *test)
 		.ops = &f->ops, .priv = f, .buses = 2, .caus = 2,
 		.blocks = T16_BLOCKS, .pages = T16_PAGES,
 	};
+	f->blocks = T16_BLOCKS;
+	f->subblocks = T16_SUBBLOCKS;
 	f->vfl_block = 1063;
 	f->range_records = 32;
 	f->new_block = true;
@@ -4542,6 +4562,47 @@ static void sftl_test_64gb_8k_load(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/*
+ * On the iPhone 5 profile a record that repeats the previous sequence is
+ * replayed in block order and the journal goes on; the P105 16 GB profile
+ * still refuses the same medium.
+ */
+static void sftl_test_n42_repeated_sequence(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u64 last;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->legacy = true;
+	last = t16_last(f);
+	f->open_repeat = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->open_repeat = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last);
+	apple_sftl_free(sftl);
+
+	f->open_repeat = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last + 3);
+	t16_expect_page(test, sftl, T16_OPEN_LBA, 'r', T16_OPEN_LBA);
+	t16_expect_page(test, sftl, T16_OPEN_LBA + 3, 'r', T16_OPEN_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
 static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_rotate_mounted),
 	KUNIT_CASE(sftl_test_vfl_rotation_cuts),
@@ -4618,6 +4679,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_closed_trim_flag1),
 	KUNIT_CASE(sftl_test_16gb_hidden_tail),
 	KUNIT_CASE(sftl_test_64gb_8k_load),
+	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	{}
 };
 
