@@ -254,6 +254,23 @@
 			status = "disabled";
 		};
 
+		/*
+		 * UART8 (Apple's /arm-io/uart8, which carries the oscar node of
+		 * the M8 motion coprocessor on the iPad Air 2), disabled until
+		 * a board enables it.
+		 */
+		serial8: serial@20a0e0000 {
+			compatible = "apple,t7000-uart", "apple,t8010-uart", "apple,s5l-uart";
+			reg = <0x2 0x0a0e0000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 166 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart8>;
+			status = "disabled";
+		};
+
 		i2c0: i2c@20a110000 {
 			compatible = "apple,t7000-i2c", "apple,i2c";
 			reg = <0x2 0x0a110000 0x0 0x1000>;
@@ -468,6 +485,16 @@
 
 			uart5_pins: uart5-pins {
 				pinmux = <APPLE_PINMUX(34, 1)>;
+			};
+
+			/*
+			 * The ADT names only TX (function-tx, pin 122, function
+			 * 1); RX is taken to be the next pin, as on UART3 and on
+			 * the A7's UART4.
+			 */
+			uart8_pins: uart8-pins {
+				pinmux = <APPLE_PINMUX(122, 1)>,
+					 <APPLE_PINMUX(123, 1)>;
 			};
 		};
 
