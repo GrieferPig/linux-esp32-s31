@@ -6,6 +6,7 @@
  */
 
 #include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/delay.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -176,6 +177,7 @@ struct s5l_usbphy {
 	bool lpo_supply_on;
 	struct device *dev;
 	struct clk *refclk;
+	struct clk_bulk_data gates[3];	/* uperf, otg, usbreg; optional */
 	const struct s5l_usbphy_soc_data *data;
 	struct mutex lock;
 	unsigned int init_users;
@@ -204,6 +206,44 @@ static int s5l_pmgr_on(struct s5l_usbphy *p, u32 off)
 	}
 	dev_err(p->dev, "PMGR +0x%x stuck at 0x%08x\n", off, v);
 	return -ETIMEDOUT;
+}
+
+/*
+ * The OTG side's PMGR gates, when the tree names them as clocks (S5L8950X:
+ * UPERF, USB-OTG and USBREG, ADT ids 0x04, 0x35 and 0x06): switched on at
+ * probe in the order native firmware uses, and held from then on.  The
+ * gadget is the console and the network, so they are never switched off,
+ * not on a failed probe and not on unbind; the enable count also keeps
+ * clk_disable_unused away from them.  s5l_usbphy_init() still checks the
+ * same registers directly, which is all a tree without these clocks gets.
+ */
+static const char * const s5l_usbphy_gate_names[] = { "uperf", "otg", "usbreg" };
+
+static int s5l_usbphy_hold_gates(struct s5l_usbphy *p)
+{
+	int i, n = ARRAY_SIZE(s5l_usbphy_gate_names), ret;
+	bool any = false;
+
+	BUILD_BUG_ON(ARRAY_SIZE(s5l_usbphy_gate_names) != ARRAY_SIZE(p->gates));
+	for (i = 0; i < n; i++)
+		p->gates[i].id = s5l_usbphy_gate_names[i];
+	ret = devm_clk_bulk_get_optional(p->dev, n, p->gates);
+	if (ret)
+		return dev_err_probe(p->dev, ret, "PMGR gates\n");
+	for (i = 0; i < n; i++)
+		any |= !!p->gates[i].clk;
+	if (!any)
+		return 0;
+
+	for (i = 0; i < n; i++)
+		if (p->gates[i].clk)
+			dev_dbg(p->dev, "PMGR gate %s was %s\n",
+				__clk_get_name(p->gates[i].clk),
+				__clk_is_enabled(p->gates[i].clk) ? "on" : "off");
+	ret = clk_bulk_prepare_enable(n, p->gates);
+	if (ret)
+		return dev_err_probe(p->dev, ret, "enabling the PMGR gates\n");
+	return 0;
 }
 
 static int s5l_usbphy_clk_sel(unsigned long rate)
@@ -255,8 +295,13 @@ static int s5l_usbphy_cold_init(struct s5l_usbphy *p)
 
 	v = readl(p->base + OPHYCLK);
 	writel((v & ~OPHYCLK_CLKSEL_MASK) | clksel, p->base + OPHYCLK);
-	if ((readl(p->base + OPHYCLK) & OPHYCLK_CLKSEL_MASK) != clksel) {
-		dev_err(p->dev, "PHY reference clock selection did not latch\n");
+	v = readl(p->base + OPHYCLK);
+	if ((v & OPHYCLK_CLKSEL_MASK) != clksel) {
+		dev_err(p->dev, "PHY reference clock selection did not latch: OPHYCLK 0x%08x OPHYPWR 0x%08x PMGR uperf 0x%08x otg 0x%08x usbreg 0x%08x\n",
+			v, readl(p->base + OPHYPWR),
+			readl(p->pmgr + p->data->pmgr_uperf),
+			readl(p->pmgr + p->data->pmgr_usb_otg),
+			readl(p->pmgr + p->data->pmgr_usbreg));
 		return -EIO;
 	}
 
@@ -540,9 +585,9 @@ static int s5l_hostphy_power_on(struct phy *phy)
 		writel(readl(p->usbcplx) | USBCPLX_HSIC_EN, p->usbcplx);
 
 	dev_dbg(p->dev, "host PHY on: EHCI=0x%08x OHCI0=0x%08x usb-complex=0x%08x\n",
-		 readl(p->pmgr + p->data->pmgr_usb_ehci),
-		 readl(p->pmgr + p->data->pmgr_usb_ohci0),
-		 p->usbcplx ? readl(p->usbcplx) : 0);
+		readl(p->pmgr + p->data->pmgr_usb_ehci),
+		readl(p->pmgr + p->data->pmgr_usb_ohci0),
+		p->usbcplx ? readl(p->usbcplx) : 0);
 	return 0;
 
 err_disable_hsic:
@@ -760,6 +805,7 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 	struct s5l_usbphy *p;
 	struct phy *phy;
 	struct phy_provider *provider;
+	int ret;
 
 	if (of_device_is_compatible(pdev->dev.of_node, "apple,s5l8945x-usb1-phy"))
 		return s5l_usb1phy_probe(pdev);
@@ -791,6 +837,10 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "failed to ioremap PMGR\n");
 		return -ENOMEM;
 	}
+
+	ret = s5l_usbphy_hold_gates(p);
+	if (ret)
+		return ret;
 
 	/* usb-complex, for the HSIC enable bit: optional, the second reg. */
 	if (platform_get_resource(pdev, IORESOURCE_MEM, 1)) {
