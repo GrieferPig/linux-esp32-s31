@@ -29,6 +29,10 @@ static void __init apple_s5l_reserve(void)
 {
 	phys_addr_t phys = P105_FB_PHYS & ~(SZ_1M - 1);
 
+	/* The A6 boards describe iBoot's scanout in reserved-memory. */
+	if (of_machine_is_compatible("apple,s5l8950x"))
+		return;
+
 	memblock_remove(phys, P105_FB_PHYS - phys);
 }
 
@@ -121,6 +125,7 @@ static void __init apple_s5l_init_time(void)
 static const char * const apple_s5l_dt_compat[] __initconst = {
 	"apple,s5l8940x",
 	"apple,s5l8942x",
+	"apple,s5l8950x",
 	NULL
 };
 

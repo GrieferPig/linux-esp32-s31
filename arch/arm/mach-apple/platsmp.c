@@ -96,17 +96,38 @@ static void tramp_target(phys_addr_t pa)
 	dsb(st);
 }
 
-/* On the core going down: clean L1, leave coherency, WFI.  Returns only if
- * the core was not powered off after all (an interrupt already pending). */
+/* On the core going down: clean L1, leave coherency (on Cortex-A9), WFI.
+ * Returns only if the core was not powered off after all (an interrupt already
+ * pending).  Apple Swift (S5L8950X) does not use Cortex-A9 ACTLR.SMP bit 6. */
 static int apple_s5l_powerdown(unsigned long arg)
 {
-	v7_exit_coherency_flush(louis);
+	if (read_cpuid_part() == ARM_CPU_PART_CORTEX_A9) {
+		v7_exit_coherency_flush(louis);
+		wfi();
+		asm volatile(
+		"	mrc	p15, 0, r0, c1, c0, 1\n"
+		"	orr	r0, r0, #(1 << 6)\n"		/* ACTLR.SMP */
+		"	mcr	p15, 0, r0, c1, c0, 1\n"
+		"	isb\n"
+		"	mrc	p15, 0, r0, c1, c0, 0\n"
+		"	orr	r0, r0, #(1 << 2)\n"		/* SCTLR.C */
+		"	mcr	p15, 0, r0, c1, c0, 0\n"
+		"	isb\n"
+		: : : "r0", "memory");
+		return 1;
+	}
+
+	asm volatile(
+	"	mrc	p15, 0, r0, c1, c0, 0\n"
+	"	bic	r0, r0, #(1 << 2)\n"		/* SCTLR.C */
+	"	mcr	p15, 0, r0, c1, c0, 0\n"
+	"	isb\n"
+	"	bl	v7_flush_dcache_louis\n"
+	"	dsb\n"
+	: : : "r0", "r1", "r2", "r3", "r4", "r5", "r6",
+	      "r9", "r10", "ip", "lr", "memory");
 	wfi();
 	asm volatile(
-	"	mrc	p15, 0, r0, c1, c0, 1\n"
-	"	orr	r0, r0, #(1 << 6)\n"		/* ACTLR.SMP */
-	"	mcr	p15, 0, r0, c1, c0, 1\n"
-	"	isb\n"
 	"	mrc	p15, 0, r0, c1, c0, 0\n"
 	"	orr	r0, r0, #(1 << 2)\n"		/* SCTLR.C */
 	"	mcr	p15, 0, r0, c1, c0, 0\n"
@@ -144,7 +165,9 @@ static void __init apple_smp_prepare_cpus(unsigned int max_cpus)
 	of_node_put(page);
 	of_node_put(cpus);
 
-	pmgr = of_find_compatible_node(NULL, NULL, "apple,s5l8940x-pmgr");
+	pmgr = of_find_compatible_node(NULL, NULL, "apple,s5l8950x-pmgr");
+	if (!pmgr)
+		pmgr = of_find_compatible_node(NULL, NULL, "apple,s5l8940x-pmgr");
 	if (pmgr)
 		pmgr_base = of_iomap(pmgr, 0);
 	of_node_put(pmgr);
