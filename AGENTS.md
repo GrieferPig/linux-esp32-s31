@@ -1,5 +1,15 @@
 # Agent instructions
 
+## Read orchard's AGENTS.md first
+
+Every agent working in any OrchardLinux repository reads OrchardLinux/orchard's
+AGENTS.md before it starts, every session, whatever the task:
+https://github.com/OrchardLinux/orchard/blob/main/AGENTS.md
+(raw: https://raw.githubusercontent.com/OrchardLinux/orchard/main/AGENTS.md).
+Fetch it even without a local orchard checkout. Its rules apply here too,
+above all: every build goes through `orchard build`, never a producer or a
+build script run by hand. Where this file says more, both apply.
+
 This is Orchard's kernel: upstream Linux with Hoolock's A7-A11 work and
 Orchard's changes on top (branch `main` for the arm64 boards, `armv7` for the
 32-bit ones). It is the source of the kernel Orchard builds. Kernel work
