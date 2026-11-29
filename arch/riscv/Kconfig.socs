@@ -137,6 +137,8 @@ config ESP32P4_SHARED_MMU_PMP
 config ESP32P4_MMU
 	def_bool y
 	depends on SOC_ESP32P4 && RISCV_M_MODE && MMU && ESP32P4_SHARED_MMU_PMP
+	# The exception table resides in read-only XIP flash.
+	select BUILDTIME_TABLE_SORT
 	select HAVE_PAGE_SIZE_64KB
 	help
 	  Enables experimental per-hart PMP isolation and optional 64 KiB shared
