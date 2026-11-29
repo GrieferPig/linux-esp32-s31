@@ -27,4 +27,13 @@
 #define P4_MMU_USER_SLOT_BASE	((P4_MMU_USER_START - P4_MMU_PSRAM_BASE) >> P4_MMU_SLOT_SHIFT)
 #define P4_MMU_USER_SLOTS	((P4_MMU_USER_END - P4_MMU_USER_START) >> P4_MMU_SLOT_SHIFT)
 
+#if defined(CONFIG_ESP32P4_MMU) && !defined(__ASSEMBLER__)
+struct page;
+struct vm_area_struct;
+
+#define __HAVE_ARCH_COPY_USER_HIGHPAGE
+void copy_user_highpage(struct page *to, struct page *from,
+			unsigned long addr, struct vm_area_struct *vma);
+#endif
+
 #endif /* _ASM_RISCV_ESP32P4_MMU_LAYOUT_H */

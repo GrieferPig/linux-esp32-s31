@@ -24,6 +24,7 @@
 #include <linux/uaccess.h>
 #include <linux/futex.h>
 #include <linux/highmem.h>
+#include <linux/kmsan.h>
 #include <linux/pagemap.h>
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
@@ -1337,7 +1338,7 @@ static void *p4_uaccess_alias_locked(struct page *page, unsigned long addr,
 	lockdep_assert_held(&p4_hw_lock);
 	if (!p4_pfn_to_psram_page(page_to_pfn(page), &phys_page))
 		return linear;
-	if (test_bit(slot, p4_hw_installed_bm) &&
+	if (slot < P4_MMU_USER_SLOTS && test_bit(slot, p4_hw_installed_bm) &&
 	    p4_hw_installed_phys[slot] == phys_page)
 		return (void *)addr;
 
@@ -1346,6 +1347,25 @@ static void *p4_uaccess_alias_locked(struct page *page, unsigned long addr,
 		return linear;
 	return (void *)(P4_MMU_USER_START + (slot << PAGE_SHIFT) +
 			offset_in_page(addr));
+}
+
+void copy_user_highpage(struct page *to, struct page *from,
+			unsigned long addr, struct vm_area_struct *vma)
+{
+	void *dest = page_address(to);
+	void *src = page_address(from);
+	unsigned long flags;
+
+	/*
+	 * TRM ch.9.3.3.1-3 System and Memory: the PSRAM remap can leave
+	 * dirty user data absent from the cached linear alias. Keep the
+	 * resident translation stable while copying the COW source.
+	 */
+	raw_spin_lock_irqsave(&p4_hw_lock, flags);
+	src = p4_uaccess_alias_locked(from, addr & PAGE_MASK, src);
+	memcpy(dest, src, PAGE_SIZE);
+	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+	kmsan_unpoison_memory(dest, PAGE_SIZE);
 }
 
 static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,

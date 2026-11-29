@@ -182,7 +182,12 @@ extern struct pt_alloc_ops pt_ops __meminitdata;
 
 #ifdef CONFIG_MMU
 /* Number of PGD entries that a user-mode program can use */
+#ifdef CONFIG_ESP32P4_MMU
+/* The P4 user aperture ends partway through its last PGD entry. */
+#define USER_PTRS_PER_PGD   DIV_ROUND_UP(TASK_SIZE, PGDIR_SIZE)
+#else
 #define USER_PTRS_PER_PGD   (TASK_SIZE / PGDIR_SIZE)
+#endif
 
 /* Page protection bits */
 #define _PAGE_BASE	(_PAGE_PRESENT | _PAGE_ACCESSED | _PAGE_USER)
