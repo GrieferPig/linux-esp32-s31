@@ -152,6 +152,38 @@
 		};
 
 		/*
+		 * USB OTG gates (ADT usb-complex clock-gates; device-clocks
+		 * UPERF id 0x04 index 0x21, USB-OTG id 0x35 index 0x22, USBREG
+		 * id 0x06 index 0x27).  Registered with the OTG PHY, which holds
+		 * them from probe.  The host side's USB-EHCI (+0x108c) and
+		 * USB-OHCI0 (+0x1094) stay with the PHY's host power-on and are
+		 * not clocks, so nothing at late_initcall can switch them off.
+		 */
+		uperf_ps: uperf-ps@f101084 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101084 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uperf_ps";
+		};
+
+		usb_otg_ps: usb-otg-ps@f101088 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101088 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "usb_otg_ps";
+		};
+
+		usbreg_ps: usbreg-ps@f10109c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10109c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "usbreg_ps";
+		};
+
+		/*
 		 * Individual PMGR power-state gates (offset = 0x1000 + ps_idx * 4
 		 * from the 81-entry x 44-byte ADT pmgr device-clocks table).
 		 *
@@ -351,15 +383,17 @@
 		/*
 		 * USB OTG PHY (ADT /arm-io/otgphyctrl + /arm-io/usb-complex).
 		 * Uses S5L8950X PMGR gates (+0x1084/+0x1088/+0x109c) and
-		 * OPHY_UOTGTUNE1 = 0x749.
+		 * OPHY_UOTGTUNE1 = 0x749.  The PHY holds the three OTG gates
+		 * from probe.
 		 */
 		otgphy: phy@6000000 {
 			compatible = "apple,s5l8950x-otgphy";
 			reg = <0x6000000 0x1000>,	/* otgphyctrl */
 			      <0xf108000 0x1000>;	/* usb-complex */
 			#phy-cells = <1>;
-			clocks = <&refclk24mhz>;
-			clock-names = "ref";
+			clocks = <&refclk24mhz>, <&uperf_ps>, <&usb_otg_ps>,
+				 <&usbreg_ps>;
+			clock-names = "ref", "uperf", "otg", "usbreg";
 			status = "okay";
 		};
 
