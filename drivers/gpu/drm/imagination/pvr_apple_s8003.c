@@ -580,6 +580,8 @@ struct pvr_apple_s8003 {
 	/* Statistics (debugfs apple_jobs): live per-VM states and A8 PM objects, doorbells */
 	atomic_t vms_live, pm_objs_live;
 	atomic64_t doorbells, doorbell_wakes, doorbell_pll_unlocked, doorbell_refused;
+	atomic64_t doorbell_rekicks;	/* rung again for a work-ring entry left untaken */
+	u64 t7000_rekick_at[APPLE_ENGINES];	/* the system counter at the last one */
 	atomic64_t refused[S8003_REFUSALS];	/* jobs refused, by reason */
 	bool bif_read;			/* t7000_report_fault() read the fault registers */
 };
@@ -1520,6 +1522,8 @@ static void s8003_wb_sets_update(struct pvr_apple_s8003 *s)
 	WRITE_ONCE(s->wb_sets, s8003_vm_sets(s->pm_last) | s8003_vm_sets(s->pm_prev));
 }
 
+static void t7000_rekick(struct pvr_apple *apple);
+
 /* What the firmware posted since the last look; wherever a job is waited for */
 static void pvr_apple_s8003_events(struct pvr_apple *apple)
 {
@@ -1539,6 +1543,8 @@ static void pvr_apple_s8003_events(struct pvr_apple *apple)
 		WRITE_ONCE(s->failed, true);
 		dev_err(apple_dev(apple), "GFX firmware's rings are no longer read\n");
 	}
+	if (s->v->soc && !READ_ONCE(s->failed))
+		t7000_rekick(apple);
 	/* A job's stamp: its watermarks follow; look again soon */
 	if (xchg(&s->stamped, false))
 		pvr_apple_firmware_progress(apple);
@@ -4684,6 +4690,51 @@ static void t7000_publish(struct pvr_apple *apple, enum pvr_apple_engine engine,
 	s->t7000_kick_woke[engine] = t7000_ring(apple, dm[fw_engine]);
 }
 
+/* How long a work-ring entry may stay untaken before the doorbell is rung again */
+#define T7000_REKICK_MS		50
+
+/*
+ * The firmware takes a work-ring entry at once. On the A7 a compute job
+ * every few thousand was never taken: its entry stayed in the ring
+ * (consumer one behind the producer), the job before it done, the other
+ * engines idle and no fault, until the job's timeout reset the GPU. The
+ * doorbell was lost. Ring it again for an entry left untaken
+ * T7000_REKICK_MS after its kick (and after the last such ring): ringing
+ * for an entry the firmware took already adds no work. From the
+ * completion check, which runs while jobs are pending.
+ */
+static void t7000_rekick(struct pvr_apple *apple)
+{
+	static const u32 dm[] = {
+		ROGUE_CR_MTS_SCHEDULE_DM_DM0, ROGUE_CR_MTS_SCHEDULE_DM_DM1, ROGUE_CR_MTS_SCHEDULE_DM_DM2,
+	};
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u64 now = arch_timer_read_counter();
+	u64 wait = (u64)arch_timer_get_cntfrq() * T7000_REKICK_MS / MSEC_PER_SEC;
+	int engine;
+
+	if (READ_ONCE(s->stuck))
+		return;
+	for (engine = 0; engine < APPLE_ENGINES; engine++) {
+		u32 fw_engine = s8003_engine(engine);
+		u8 *ctl = s8003_object(s, S8003_WORK_CTL + 4 * fw_engine);
+		u32 producer = ring_read(ctl, S8003_RING_PRODUCER);
+		u32 consumer = ring_read(ctl, S8003_RING_CONSUMER);
+		u64 kick = READ_ONCE(s->t7000_kick[engine]);
+
+		if (consumer == producer || !kick || now - kick < wait ||
+		    now - READ_ONCE(s->t7000_rekick_at[engine]) < wait)
+			continue;
+		WRITE_ONCE(s->t7000_rekick_at[engine], now);
+		atomic64_inc(&s->doorbell_rekicks);
+		dev_warn_ratelimited(apple_dev(apple),
+				     "engine %d: work ring %u/%u untaken %llu ms after its doorbell; ringing again\n",
+				     engine, consumer, producer,
+				     (now - kick) * MSEC_PER_SEC / arch_timer_get_cntfrq());
+		t7000_ring(apple, dm[fw_engine]);
+	}
+}
+
 /* The A8's compute record: the A9's with every offset from 0x10 on 8 further */
 #define T7000_CU_W_SIZE			0x298
 #define T7000_CU_TERMINATE1		0x00900004	/* the terminate program's descriptor (A9 0x00a00004) */
@@ -6050,6 +6101,7 @@ static void t7000_debugfs_reset(struct pvr_apple *apple)
 	atomic64_set(&s->doorbell_wakes, 0);
 	atomic64_set(&s->doorbell_pll_unlocked, 0);
 	atomic64_set(&s->doorbell_refused, 0);
+	atomic64_set(&s->doorbell_rekicks, 0);
 	for (i = 0; i < S8003_REFUSALS; i++)
 		atomic64_set(&s->refused[i], 0);
 }
@@ -6207,11 +6259,12 @@ static void t7000_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   clamp(max(READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor)), 2u,
 			 (u32)T7000_PM_BLOCKS_MAX),
 		   READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor), (u32)T7000_PM_BLOCKS_MAX);
-	seq_printf(m, "a8 doorbells %lld in_fender_state_0 %lld pll5_relocking %lld not_rung %lld\n",
+	seq_printf(m, "a8 doorbells %lld in_fender_state_0 %lld pll5_relocking %lld not_rung %lld rekicks %lld\n",
 		   (long long)atomic64_read(&s->doorbells),
 		   (long long)atomic64_read(&s->doorbell_wakes),
 		   (long long)atomic64_read(&s->doorbell_pll_unlocked),
-		   (long long)atomic64_read(&s->doorbell_refused));
+		   (long long)atomic64_read(&s->doorbell_refused),
+		   (long long)atomic64_read(&s->doorbell_rekicks));
 	/* jobs refused, by reason: all 0 when every job reached the firmware */
 	seq_puts(m, "a8 refused");
 	for (r = 0; r < S8003_REFUSALS; r++)
