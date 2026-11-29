@@ -30,6 +30,8 @@
  * Logical-address translation and allocation belong to the FTL above.
  */
 
+#include <linux/clk.h>
+#include <linux/clk-provider.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/fault-inject.h>
@@ -43,11 +45,35 @@
 #include <linux/mtd/apple-ppn.h>
 #include <linux/ktime.h>
 #include <linux/mtd/mtd.h>
+#include <linux/moduleparam.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
 #include "mtd-apple-h2fmi.h"
+
+/*
+ * Per-SoC policy.  read_only: no program, erase or mutation-status command
+ * is ever sent, no MTD is writable and SFTL gets no program or erase
+ * callback.  no_sdr_reset: the packages are never reset to SDR (NAND
+ * reset 0xff, set feature 0xef), neither at probe nor to recover from a
+ * failed transaction. The driver only
+ * runs on the DDR interface iBoot leaves.
+ */
+struct h2fmi_soc {
+	bool read_only;
+	bool no_sdr_reset;
+};
+
+/* A5 (P105): the measured platform, writes and SDR recovery as before. */
+static const struct h2fmi_soc h2fmi_s5l8940x = { };
+
+/* A6 (iPhone 5, N42): read-only bring-up. */
+static const struct h2fmi_soc h2fmi_s5l8950x = {
+	.read_only = true,
+	.no_sdr_reset = true,
+};
 
 #define H2FMI_BUSES		2
 #define H2FMI_PAGE_MASK		(H2FMI_PAGE_DATA - 1)
@@ -176,8 +202,12 @@ struct h2fmi {
 	struct platform_device *sftl;
 	struct apple_ppn_ops ppn_ops;
 	struct apple_ppn_access access;
+	struct clk_bulk_data *clks;
+	int nclks;
 	bool reset_needed;	/* a transaction failed; reset before the next */
 	unsigned int resets;
+	bool read_only;		/* no program/erase command ever reaches a package */
+	bool sdr_allowed;	/* the packages may be reset to SDR */
 };
 
 /*
@@ -208,6 +238,20 @@ static int h2fmi_cmd_write(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u8 op2
 {
 	int i;
 
+	/*
+	 * Read-only: program (8A, 17), its status (79) and erase (6A D7)
+	 * never leave the controller.  Without SDR permission neither does
+	 * the reset (FF) or set feature (EF, E7) the SDR bring-up needs.
+	 */
+	if (fmi->read_only && (op == 0x8a || op == 0x17 || op == 0x79 || op == 0x6a)) {
+		dev_err(fmi->dev, "read-only: refusing NAND opcodes %02x %02x\n", op, op2);
+		return -EROFS;
+	}
+	if (!fmi->sdr_allowed && (op == 0xff || op == 0xef || op == 0xe7)) {
+		dev_err(fmi->dev, "no SDR reset on this platform: refusing NAND opcodes %02x %02x\n",
+			op, op2);
+		return -EPERM;
+	}
 	for (i = 0; i < ARRAY_SIZE(h2fmi_ops); i++)
 		if (h2fmi_ops[i][0] == op && h2fmi_ops[i][1] == op2) {
 			writel(op | op2 << 8, b->fmc + FMC_CMD);
@@ -712,6 +756,13 @@ static int h2fmi_recover(struct h2fmi *fmi)
 	mutex_lock_nested(&fmi->bus[1].lock, SINGLE_DEPTH_NESTING);
 	if (fmi->bus[0].failed || fmi->bus[1].failed) {
 		ret = -EIO;
+	} else if (fmi->reset_needed && !fmi->sdr_allowed) {
+		/* Recovery is a reset to SDR, which this platform does not do. */
+		for (i = 0; i < H2FMI_BUSES; i++)
+			fmi->bus[i].failed = true;
+		dev_err(fmi->dev, "PPN transaction failed and no reset is allowed, stopping\n");
+		fmi->reset_needed = false;
+		ret = -EIO;
 	} else if (fmi->reset_needed) {
 		ret = fmi->resets++ < H2FMI_MAX_RESETS ?
 		      h2fmi_sdr_bringup(fmi, &fmi->bus[0].geometry) : -EIO;
@@ -1017,6 +1068,8 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 	u8 status, *expected;
 	int ret;
 
+	if (fmi->read_only)
+		return -EROFS;
 	if (!data || !oob)
 		return -EINVAL;
 	ret = h2fmi_page_row(&b->geometry, cau, block, page, &row);
@@ -1260,6 +1313,8 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	u8 status;
 	int ret;
 
+	if (fmi->read_only)
+		return -EROFS;
 	if (bus >= H2FMI_BUSES)
 		return -EINVAL;
 	b = &fmi->bus[bus];
@@ -1307,9 +1362,13 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 	/* The recovery supports the measured 64 GB and 16 GB profiles. */
 	if (!IS_ENABLED(CONFIG_MTD_APPLE_SFTL) ||
 	    !((g->caus == 8 && g->blocks == 2088 && g->pages == 128 && g->slc_pages == 64) ||
-	      (g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128)))
+	      (g->caus == 2 && g->blocks == 1064 && g->pages == 256 && g->slc_pages == 128) ||
+	      (g->caus == 2 && g->blocks == 1056 && g->pages == 256 && g->slc_pages == 128)))
 		return 0;
 	fmi->ppn_ops.read_page = h2fmi_ppn_read;
+	/* A read-only provider has neither program nor erase: SFTL stays read-only. */
+	if (fmi->read_only)
+		goto publish;
 	fmi->ppn_ops.program_page = h2fmi_ppn_program;
 	/*
 	 * Erase follows the discovered geometry. SFTL verifies every erased
@@ -1321,6 +1380,7 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		dev_info(fmi->dev,
 			 "PPN geometry %u CAUs x %u blocks x %u pages has no valid erase extent; reclamation stays off\n",
 			 g->caus, g->blocks, g->pages);
+publish:
 	fmi->sftl = platform_device_register_data(fmi->dev, "apple-sftl",
 						 PLATFORM_DEVID_AUTO,
 						 &provider, sizeof(provider));
@@ -1484,8 +1544,9 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 
 	mtd->type = MTD_NANDFLASH;
 	/* Page metadata is MTD OOB.  Pages are programmed whole, data and OOB
-	 * together; there is no erase. */
-	mtd->flags = MTD_WRITEABLE | MTD_NO_ERASE;
+	 * together; there is no erase.  A read-only instance has no write
+	 * method at all, so the MTD core answers every write with an error. */
+	mtd->flags = fmi->read_only ? MTD_NO_ERASE : MTD_WRITEABLE | MTD_NO_ERASE;
 	mtd->erasesize = g->pages * H2FMI_PAGE_DATA;
 	mtd->size = (u64)g->blocks * mtd->erasesize;
 	mtd->writesize = H2FMI_PAGE_DATA;
@@ -1503,25 +1564,69 @@ static int h2fmi_setup_mtd(struct h2fmi *fmi, int idx)
 
 	/* _read_oob only: add_mtd_device() rejects a driver that has both. */
 	mtd->_read_oob = h2fmi_mtd_read_oob;
-	mtd->_write_oob = h2fmi_mtd_write_oob;
+	if (!fmi->read_only)
+		mtd->_write_oob = h2fmi_mtd_write_oob;
 	mtd->_block_isbad = h2fmi_mtd_block_isbad;
 
 	return mtd_device_register(mtd, NULL, 0);
 }
 
+/*
+ * The PMGR gates listed in the node's clocks (S5L8950X: FMI0, FMI0-BCH,
+ * FMI1, FMI1-BCH, FMI-DLL) are switched on before the first register
+ * access: on the A6 a read of a gated block stalls the bus without an
+ * abort.  Each gate's state as iBoot left it is logged.  A node without
+ * clocks (P105) is unchanged: nothing is switched.
+ *
+ * They are never switched off again, not after a failed probe and not on
+ * unbind: the ADT lists the same ids as power gates, so switching them off
+ * would drop the DDR and DLL state iBoot trained, which only a reboot
+ * restores, and would turn any later access into a bus stall.  The enable
+ * count is kept, so clk_disable_unused leaves them alone too.
+ */
+static int h2fmi_clocks(struct h2fmi *fmi)
+{
+	int i, ret;
+
+	fmi->nclks = devm_clk_bulk_get_all(fmi->dev, &fmi->clks);
+	if (fmi->nclks < 0)
+		return dev_err_probe(fmi->dev, fmi->nclks, "PMGR gates\n");
+	if (!fmi->nclks)
+		return 0;
+	for (i = 0; i < fmi->nclks; i++)
+		dev_dbg(fmi->dev, "PMGR gate %s was %s\n",
+			__clk_get_name(fmi->clks[i].clk),
+			__clk_is_enabled(fmi->clks[i].clk) ? "on" : "off");
+	ret = clk_bulk_prepare_enable(fmi->nclks, fmi->clks);
+	if (ret)
+		return dev_err_probe(fmi->dev, ret, "enabling the PMGR gates\n");
+	return 0;
+}
+
 static int h2fmi_probe(struct platform_device *pdev)
 {
+	const struct h2fmi_soc *soc;
 	struct h2fmi *fmi;
 	int i, ret;
 
 	BUILD_BUG_ON(H2FMI_PAGE_DATA != (1 << H2FMI_PAGE_SHIFT));
 	BUILD_BUG_ON(H2FMI_PAGE_RAW != 16448);
 
+	soc = of_device_get_match_data(&pdev->dev);
+	if (!soc)
+		return -ENODEV;
 	fmi = devm_kzalloc(&pdev->dev, sizeof(*fmi), GFP_KERNEL);
 	if (!fmi)
 		return -ENOMEM;
 	fmi->dev = &pdev->dev;
+	/* Both guards hold from the first command on. */
+	fmi->read_only = soc->read_only;
+	fmi->sdr_allowed = !soc->no_sdr_reset;
 	apple_ppn_access_init(&fmi->access);
+
+	ret = h2fmi_clocks(fmi);
+	if (ret)
+		return ret;
 
 	/* Six regions, in the ADT's order: FMI, FMC, ECC for bus 0, then bus 1. */
 	for (i = 0; i < H2FMI_BUSES; i++) {
@@ -1543,8 +1648,9 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return -ENOMEM;
 
 		/* iBoot read the NAND to boot and leaves the block clocked and
-		 * in DDR.  Nothing here turns the clocks on.  If the interface
-		 * is not in DDR, the packages are reset and run in SDR. */
+		 * in DDR.  Only gates named in the node are switched on (see
+		 * h2fmi_clocks()).  If the interface is not in DDR, the packages
+		 * are reset and run in SDR where the platform allows it. */
 		dev_info(&pdev->dev, "bus %d: FMC_ON=0x%08x IF_CTRL=0x%08x\n",
 			 i, readl(b->fmc + FMC_ON), readl(b->fmc + FMC_IF_CTRL));
 	}
@@ -1552,6 +1658,9 @@ static int h2fmi_probe(struct platform_device *pdev)
 	/* Without iBoot's DDR state, bring both packages up in SDR first. */
 	if (readl(fmi->bus[0].fmc + FMC_ON) != FMC_ON_DDR ||
 	    readl(fmi->bus[1].fmc + FMC_ON) != FMC_ON_DDR) {
+		if (!fmi->sdr_allowed)
+			return dev_err_probe(&pdev->dev, -ENODEV,
+					     "interface not in DDR and no SDR reset allowed\n");
 		mutex_lock(&fmi->bus[0].lock);
 		mutex_lock_nested(&fmi->bus[1].lock, SINGLE_DEPTH_NESTING);
 		ret = h2fmi_sdr_bringup(fmi, NULL);
@@ -1572,6 +1681,8 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, -EINVAL,
 					     "PPN package geometries disagree\n");
 	}
+	if (!h2fmi_geometry_writable(&fmi->bus[0].geometry))
+		fmi->read_only = true;
 	fmi->ndies = H2FMI_BUSES * fmi->bus[0].geometry.caus;
 	fmi->mtd = devm_kcalloc(&pdev->dev, fmi->ndies, sizeof(*fmi->mtd), GFP_KERNEL);
 	fmi->die = devm_kcalloc(&pdev->dev, fmi->ndies, sizeof(*fmi->die), GFP_KERNEL);
@@ -1597,9 +1708,10 @@ static int h2fmi_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, fmi);
-	dev_info(&pdev->dev, "%u CAUs, %u blocks of %u KiB each\n",
+	dev_info(&pdev->dev, "%u CAUs, %u blocks of %u KiB each%s\n",
 		 fmi->ndies, fmi->bus[0].geometry.blocks,
-		 fmi->mtd[0].erasesize / 1024);
+		 fmi->mtd[0].erasesize / 1024,
+		 fmi->read_only ? ", read-only" : "");
 	return 0;
 }
 
@@ -1615,7 +1727,9 @@ static void h2fmi_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id h2fmi_of_match[] = {
-	{ .compatible = "apple,s5l8940x-fmi" },
+	{ .compatible = "apple,s5l8940x-fmi", .data = &h2fmi_s5l8940x },
+	/* No fallback to s5l8940x-fmi in the DT: an older driver would bind it writable. */
+	{ .compatible = "apple,s5l8950x-fmi", .data = &h2fmi_s5l8950x },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, h2fmi_of_match);
