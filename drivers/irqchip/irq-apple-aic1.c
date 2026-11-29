@@ -774,8 +774,33 @@ static bool aic1_tmr_registered;
 static bool aic1_tmr_percpu;
 static DEFINE_PER_CPU(struct clock_event_device, aic1_clkevts);
 
+/*
+ * The timer is one of the per-core registers of the AIC: the window at 0x2000
+ * is banked by the core that accesses it (WHOAMI, the EVENT/IACK and the IPI
+ * registers are, and IPI_SEND there already tells the two cores apart), and
+ * its timer event is a local event (type 7) in that core's own EVENT.  So each
+ * core has a timer of its own, and the A6's CPU1 is given its own (see
+ * aic1_tmr_cpu_online).  A window picked for one CPU overrides the global
+ * choice; 0 means none picked.
+ */
+static DEFINE_PER_CPU(u32, aic1_tmr_cpu_win);
+/* The window a CPU's own self-test saw fire, kept across CPU hotplug. */
+static u32 aic1_tmr_cpu_ok[AIC1_NR_CPUS];
+static u64 aic1_tmr_cpu_last[AIC1_NR_CPUS];
+
+/* Timer events taken per CPU: /sys/module/aic1/parameters/timer_events.
+ * Both counts must grow; CPU1's staying at 0 means CPU1 has no tick. */
+#undef MODULE_PARAM_PREFIX
+#define MODULE_PARAM_PREFIX "aic1."
+static unsigned int timer_events[AIC1_NR_CPUS];
+module_param_array(timer_events, uint, NULL, 0444);
+
 static inline u32 aic1_tmr_base(void)
 {
+	u32 win = this_cpu_read(aic1_tmr_cpu_win);
+
+	if (win)
+		return win;
 	return aic1_tmr_percpu ? AIC1_CPU_WINDOW(smp_processor_id()) :
 				 aic1_tmr_win;
 }
@@ -829,8 +854,14 @@ static void aic1_tmr_arm(struct apple_aic1 *aic, u32 delta)
  */
 static void aic1_tmr_event(struct apple_aic1 *aic)
 {
+	unsigned int cpu = smp_processor_id();
+
 	aic1_tmr_events++;
 	aic1_tmr_last = aic1_time(aic);
+	if (cpu < AIC1_NR_CPUS) {
+		aic1_tmr_cpu_last[cpu] = aic1_tmr_last;
+		WRITE_ONCE(timer_events[cpu], timer_events[cpu] + 1);
+	}
 	aic1_tmr_disarm(aic);
 
 	if (aic1_tmr_registered) {
@@ -854,21 +885,11 @@ static int aic1_ce_shutdown(struct clock_event_device *ce)
 	return 0;
 }
 
-/*
- * CPU hotplug STARTING, on the CPU itself with interrupts off: its window's
- * timer set up the way the probe found it working, and its clockevent.
- * Installed before smp_init(), so it runs on CPU0 at once and on CPU1 as CPU1
- * comes up.
- */
-static int aic1_tmr_cpu_starting(unsigned int cpu)
+/* The CPU's own clockevent, registered on that CPU. */
+static void aic1_tmr_register_ce(unsigned int cpu)
 {
 	struct clock_event_device *ce = per_cpu_ptr(&aic1_clkevts, cpu);
-	struct apple_aic1 *aic = apple_aic1;
 
-	if (cpu) {
-		aic1_tmr_write(aic, AIC1_TMR_CFG, AIC1_TMR_CFG_IBOOT);
-		aic1_tmr_disarm(aic);
-	}
 	ce->name = "apple-aic1-timer";
 	ce->features = CLOCK_EVT_FEAT_ONESHOT;
 	/* Above the USB SOF tick (250), which stays registered as a spare. */
@@ -879,6 +900,23 @@ static int aic1_tmr_cpu_starting(unsigned int cpu)
 	ce->tick_resume = aic1_ce_shutdown;
 	ce->cpumask = cpumask_of(cpu);
 	clockevents_config_and_register(ce, AIC1_TIMER_HZ, 0xf, 0x7fffffff);
+}
+
+/*
+ * CPU hotplug STARTING, on the CPU itself with interrupts off: its window's
+ * timer set up the way the probe found it working, and its clockevent.
+ * Installed before smp_init(), so it runs on CPU0 at once and on CPU1 as CPU1
+ * comes up.
+ */
+static int aic1_tmr_cpu_starting(unsigned int cpu)
+{
+	struct apple_aic1 *aic = apple_aic1;
+
+	if (cpu) {
+		aic1_tmr_write(aic, AIC1_TMR_CFG, AIC1_TMR_CFG_IBOOT);
+		aic1_tmr_disarm(aic);
+	}
+	aic1_tmr_register_ce(cpu);
 	return 0;
 }
 
@@ -887,6 +925,124 @@ static int aic1_tmr_cpu_dying(unsigned int cpu)
 	aic1_tmr_disarm(apple_aic1);
 	return 0;
 }
+
+#ifdef CONFIG_SMP
+/*
+ * On a secondary CPU, from its own hotplug thread with interrupts on: put
+ * this CPU's timer in @win, arm a 10 ms shot and wait up to 200 ms of AIC
+ * timebase for the event to come back to THIS CPU (timer_events[cpu]).  An
+ * event that went to the other core instead is only an early tick there.
+ */
+static bool aic1_tmr_cpu_try(struct apple_aic1 *aic, unsigned int cpu, u32 win,
+			     const char *what)
+{
+	unsigned int before = READ_ONCE(timer_events[cpu]);
+	unsigned int other = READ_ONCE(timer_events[!cpu]);
+	u32 cfg0, cnt_a, cnt_b;
+	u64 t0, t;
+
+	this_cpu_write(aic1_tmr_cpu_win, win);
+	cfg0 = aic1_tmr_read(aic, AIC1_TMR_CFG);
+	aic1_tmr_write(aic, AIC1_TMR_CFG, AIC1_TMR_CFG_IBOOT);
+
+	t0 = aic1_time(aic);
+	aic1_tmr_arm(aic, AIC1_TIMER_HZ / 100);
+	cnt_a = aic1_tmr_read(aic, AIC1_TMR_CNT);
+	do {
+		if (READ_ONCE(timer_events[cpu]) != before)
+			break;
+		cpu_relax();
+		t = aic1_time(aic);
+	} while (t - t0 < AIC1_TIMER_HZ / 5);
+	cnt_b = aic1_tmr_read(aic, AIC1_TMR_CNT);
+
+	if (READ_ONCE(timer_events[cpu]) != before) {
+		pr_info("AIC-TIMER: CPU%u %s window %#x: a 10 ms shot fired on CPU%u after %llu us\n",
+			cpu, what, win, cpu,
+			div_u64((aic1_tmr_cpu_last[cpu] - t0) * 1000000ULL,
+				AIC1_TIMER_HZ));
+		return true;
+	}
+
+	pr_err("AIC-TIMER: CPU%u %s window %#x: nothing on CPU%u in 200 ms (CPU%u took %u timer events meanwhile). CFG was %#x, CNT %#x -> %#x, STAT %#x\n",
+	       cpu, what, win, cpu, !cpu, READ_ONCE(timer_events[!cpu]) - other,
+	       cfg0, cnt_a, cnt_b, aic1_tmr_read(aic, AIC1_TMR_STAT));
+	/* Stop it through the window that is this CPU's for certain.  Not
+	 * through @win: if the banked window turned out to reach CPU0's timer,
+	 * a disarm there would kill CPU0's tick, while the shot it got was
+	 * only an early tick that CPU0 has re-armed since. */
+	this_cpu_write(aic1_tmr_cpu_win, AIC1_CPU_WINDOW(cpu));
+	aic1_tmr_disarm(aic);
+	this_cpu_write(aic1_tmr_cpu_win, 0);
+	return false;
+}
+
+/*
+ * CPU hotplug ONLINE (dynamic state), A6 only, on a secondary CPU: give it
+ * the AIC timer of its own core as its tick.  Until this runs the CPU has
+ * only the dummy clockevent, and with no broadcast device on this SoC a CPU
+ * left like that never ticks: RCU stalls on it with idle=poll, and in WFI
+ * the first wait for it hangs the system.  The timer is tested before it is
+ * trusted, through the banked window first (the one CPU0 runs on), then the
+ * CPU's explicit window.
+ */
+static int aic1_tmr_cpu_online(unsigned int cpu)
+{
+	struct apple_aic1 *aic = apple_aic1;
+	u32 win;
+
+	if (!cpu || cpu >= AIC1_NR_CPUS || !aic)
+		return 0;
+
+	win = aic1_tmr_cpu_ok[cpu];
+	if (!win) {
+		if (aic1_tmr_cpu_try(aic, cpu, AIC1_ALIAS_WINDOW, "banked"))
+			win = AIC1_ALIAS_WINDOW;
+		else if (aic1_tmr_cpu_try(aic, cpu, AIC1_CPU_WINDOW(cpu), "explicit"))
+			win = AIC1_CPU_WINDOW(cpu);
+	}
+	if (!win) {
+		pr_err("AIC-TIMER: FAIL -- CPU%u: its own AIC timer never fired; CPU%u has no tick (expect RCU stalls; boot with maxcpus=1)\n",
+		       cpu, cpu);
+		return 0;
+	}
+
+	aic1_tmr_cpu_ok[cpu] = win;
+	this_cpu_write(aic1_tmr_cpu_win, win);
+	aic1_tmr_write(aic, AIC1_TMR_CFG, AIC1_TMR_CFG_IBOOT);
+	aic1_tmr_disarm(aic);
+	aic1_tmr_register_ce(cpu);
+	pr_info("AIC-TIMER: PASS -- CPU%u has its own clockevent (window %#x)\n",
+		cpu, win);
+	return 0;
+}
+
+/*
+ * No teardown: going offline, the CPU's timer is still its tick device until
+ * the tick code lets go of it, and apple_aic1_secondary_init() quiesces the
+ * window before the CPU comes back.
+ */
+static bool __init aic1_tmr_setup_secondaries(void)
+{
+	int ret;
+
+	/* The A5 keeps its PMU tick and CPU0-only AIC timer as they were. */
+	if (num_possible_cpus() < 2 || !of_machine_is_compatible("apple,s5l8950x"))
+		return false;
+
+	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
+					"irqchip/apple-aic1/timer:online",
+					aic1_tmr_cpu_online, NULL);
+	if (ret < 0) {
+		pr_err("AIC-TIMER: no hotplug state for the secondary timers (%d)\n",
+		       ret);
+		return false;
+	}
+	return true;
+}
+#else
+static inline bool aic1_tmr_setup_secondaries(void) { return false; }
+#endif
 
 /*
  * Arm a 10 ms shot in one window and wait up to 200 ms of timebase for the
@@ -941,6 +1097,7 @@ static bool aic1_tmr_tried __initdata;
 static int __init aic1_timer_init(void)
 {
 	struct apple_aic1 *aic = apple_aic1;
+	bool secondaries = false;
 
 	if (!aic || aic1_tmr_tried)
 		return 0;
@@ -963,8 +1120,10 @@ static int __init aic1_timer_init(void)
 				  "irqchip/apple-aic1/timer:starting",
 				  aic1_tmr_cpu_starting, aic1_tmr_cpu_dying);
 	} else {
-		/* The alias fired: one timer, CPU0's. */
+		/* The banked window fired: CPU0's timer.  On the A6 each further
+		 * CPU tests and takes its own as it comes online. */
 		aic1_tmr_cpu_starting(0);
+		secondaries = aic1_tmr_setup_secondaries();
 	}
 #ifdef CONFIG_ARCH_APPLE_S5L
 	{
@@ -976,7 +1135,9 @@ static int __init aic1_timer_init(void)
 	}
 #endif
 	pr_err("AIC-TIMER: PASS -- clockevent registered at 24 MHz, %s. The tick no longer needs a USB host.\n",
-	       aic1_tmr_percpu ? "one per CPU" : "CPU0 only");
+	       aic1_tmr_percpu ? "one per CPU" :
+	       secondaries ? "CPU0 now, each other CPU its own once online" :
+			     "CPU0 only");
 	return 0;
 }
 
