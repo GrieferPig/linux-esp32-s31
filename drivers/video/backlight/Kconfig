@@ -458,6 +458,15 @@ config BACKLIGHT_APPLE_PMU_WLED
 	  The iPad mini 1's backlight, driven by the white-LED strings of its
 	  D1946 PMU, as /sys/class/backlight/apple-pmu-wled (0..2047).
 
+config BACKLIGHT_APPLE_LM3534
+	tristate "Apple TI LM3534 + DWI backlight (iPhone 5 / N42)"
+	depends on I2C && OF
+	select REGMAP_I2C
+	help
+	  Backlight driver for Apple S5L8950X devices (iPhone 5) using an
+	  external TI LM3534 LED driver over I2C0 for enable control and the
+	  SoC DWI block for 11-bit brightness updates (0..2047).
+
 config BACKLIGHT_GPIO
 	tristate "Generic GPIO based Backlight Driver"
 	depends on GPIOLIB || COMPILE_TEST
