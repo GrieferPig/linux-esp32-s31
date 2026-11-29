@@ -39,6 +39,7 @@ properties:
           - enum:
               - apple,t6000-aic
               - apple,t6020-aic
+              - apple,t8027-aic
               - apple,t8112-aic
           - const: apple,aic2
       - items:
