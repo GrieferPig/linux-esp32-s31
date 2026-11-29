@@ -1,0 +1,384 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple A6 (S5L8950X) SoC core device tree include.
+ *
+ * Shared by iPhone 5 (N41 / iPhone5,1 and N42 / iPhone5,2).
+ *
+ * Every address, IRQ, and PMGR power-state offset below was verified from the
+ * decrypted iPhone5,2 iOS 8.4.1 (12H321) Apple Device Tree, iBEC, and
+ * kernelcache (AppleS5L8950XPerformanceController + USB PHY init).
+ *
+ * What sits outside the SoC (PMU, touch, display panel, Wi-Fi, Bluetooth,
+ * battery) is described by the iPhone 5 include, s5l8950x-5.dtsi.
+ */
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&aic>;
+
+	/*
+	 * 1 GiB DRAM at 0x80000000..0xc0000000.  m1n1 overwrites reg at boot
+	 * from iBoot's boot_args (phys_base, mem_size).
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x3fc00000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * iBoot's scanout buffer.  Base and size are patched by m1n1
+		 * at boot from boot_args.video together with framebuffer0.
+		 */
+		fb_region: framebuffer@bf000000 {
+			reg = <0xbf000000 0x400000>;
+			no-map;
+		};
+
+		/*
+		 * First page of DRAM: physical 0 aliases here when a secondary
+		 * core leaves reset via PMGR+0x1214/+0x1220 (platsmp.c).
+		 */
+		cpu_reset_page: cpu-reset@80000000 {
+			reg = <0x80000000 0x1000>;
+			no-map;
+		};
+
+		/*
+		 * iBoot's 16 KiB persistent RAM (its console and panic data),
+		 * which the boot chain keeps across a reset.
+		 */
+		pram_region: pram@bfffc000 {
+			reg = <0xbfffc000 0x4000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * simple-framebuffer over iBoot's live CLCD scanout (640x1136 portrait
+	 * Retina panel on iPhone 5).  m1n1 patches reg/width/height/stride
+	 * from boot_args.video before entering Linux.
+	 */
+	framebuffer0: framebuffer@bf000000 {
+		compatible = "simple-framebuffer";
+		reg = <0xbf000000 0x400000>;
+		width = <640>;
+		height = <1136>;
+		stride = <2560>;
+		format = "a8r8g8b8";
+		memory-region = <&fb_region>;
+		status = "okay";
+	};
+
+	/*
+	 * Dual Apple Swift (ARMv7s) cores with integrated architectural L2
+	 * cache (no external PL310, no Cortex-A9 SCU).
+	 *
+	 * ADT /cpus/cpu0 reg = 0, /cpus/cpu1 reg = 1.  XNU indexes cores by
+	 * MPIDR Aff0 (0 and 1, Aff1 = 0).  Secondary bring-up uses PMGR
+	 * +0x1214 (START) and +0x1220 (RUN), verified from
+	 * AppleS5L8950XPerformanceController in iOS 8.4.1 kernelcache.
+	 */
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		apple,cpu-reset-page = <&cpu_reset_page>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "apple,swift", "arm,armv7";
+			reg = <0x0>;
+			enable-method = "apple,pmgr-core";
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "apple,swift", "arm,armv7";
+			reg = <0x1>;
+			enable-method = "apple,pmgr-core";
+		};
+	};
+
+	refclk24mhz: clock-24000000 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	soc: soc@30000000 {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x30000000 0x10000000>;
+
+		/* Apple Interrupt Controller rev 1 (ADT /arm-io/aic). */
+		aic: interrupt-controller@f200000 {
+			compatible = "aic,1";
+			reg = <0xf200000 0x10000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#address-cells = <0>;
+			apple,main-cpus = <2>;
+		};
+
+		/*
+		 * 24 MHz watchdog counter (ADT /arm-io/wdt, wdt-version 1):
+		 * used as wall clocksource, sched_clock, udelay timer, and
+		 * CPU frequency calibration reference.
+		 */
+		wdt: timer@f103020 {
+			compatible = "apple,s5l8940x-wdt-timer";
+			reg = <0xf103020 0x10>;
+			interrupts = <4>;
+			clock-frequency = <24000000>;
+			status = "okay";
+		};
+
+		/*
+		 * Power/clock manager (ADT /arm-io/pmgr).  Kept disabled so no
+		 * generic driver gates boot-critical clocks; platsmp.c looks
+		 * up the node directly for PMGR_CORE_STOP/START/RUN
+		 * (+0x1210/+0x1214/+0x1220).
+		 */
+		pmgr: power-management@f100000 {
+			compatible = "apple,s5l8950x-pmgr", "apple,s5l8940x-pmgr", "syscon";
+			reg = <0xf100000 0x7000>;
+			status = "disabled";
+		};
+
+		/*
+		 * Individual PMGR power-state gates (offset = 0x1000 + ps_idx * 4
+		 * from the 81-entry x 44-byte ADT pmgr device-clocks table).
+		 *
+		 * Every gate is disabled here and enabled by the board next to
+		 * the consumer that claims it.  A registered gate nobody holds
+		 * is switched off by clk_disable_unused at late_initcall, and
+		 * iBoot leaves most of these on: on N42 that cut took the USB
+		 * OTG PHY with it ("PHY reference clock selection did not
+		 * latch", gadget start -EIO) although no USB gate is among
+		 * them.  An unregistered gate keeps the state iBoot left.
+		 */
+		/*
+		 * CDMA (ADT id 0x31, index 0x1f).  No Linux driver claims it yet,
+		 * so no board should enable it: it must stay as iBoot left it.
+		 */
+		cdma_ps: cdma-ps@f10107c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10107c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "cdma_ps";
+			status = "disabled";
+		};
+
+		spi1_ps: spi1-ps@f1010e8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010e8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "spi1_ps";
+			status = "disabled";
+		};
+
+		uart1_ps: uart1-ps@f1010fc {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010fc 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart1_ps";
+			status = "disabled";
+		};
+
+		uart2_ps: uart2-ps@f101100 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101100 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart2_ps";
+			status = "disabled";
+		};
+
+		uart3_ps: uart3-ps@f101104 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101104 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart3_ps";
+			status = "disabled";
+		};
+
+		uart4_ps: uart4-ps@f101108 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101108 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart4_ps";
+			status = "disabled";
+		};
+
+		uart5_ps: uart5-ps@f10110c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10110c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart5_ps";
+			status = "disabled";
+		};
+
+		uart6_ps: uart6-ps@f101110 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101110 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart6_ps";
+			status = "disabled";
+		};
+
+		i2c0_ps: i2c0-ps@f101118 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101118 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c0_ps";
+			status = "disabled";
+		};
+
+		i2c1_ps: i2c1-ps@f10111c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10111c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c1_ps";
+			status = "disabled";
+		};
+
+		i2c2_ps: i2c2-ps@f101120 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101120 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c2_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * GPIO / pinctrl block (ADT /arm-io/gpio, "gpio,s5l8950x",
+		 * "gpio,s5l8930x"): 29 ports = 232 pins, IRQ 119.
+		 */
+		gpio: gpio@fa00000 {
+			compatible = "apple,s5l8950x-gpio", "apple,s5l8940x-gpio";
+			reg = <0xfa00000 0x1000>;
+			interrupts = <119>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			pin-count = <232>;
+			interrupt-groups = <1>;
+			status = "okay";
+		};
+
+		/*
+		 * UARTs (ADT /arm-io/uart1..uart6; S5L8950X has no uart0).
+		 * uart6 is the board's boot-console / debug-console port.
+		 */
+		uart1: serial@2600000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2600000 0x1000>;
+			interrupts = <22>;
+			clocks = <&uart1_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart2: serial@2700000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2700000 0x1000>;
+			interrupts = <23>;
+			clocks = <&uart2_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart3: serial@2800000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2800000 0x1000>;
+			interrupts = <24>;
+			clocks = <&uart3_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart4: serial@2900000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2900000 0x1000>;
+			interrupts = <25>;
+			clocks = <&uart4_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart5: serial@2a00000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2a00000 0x1000>;
+			interrupts = <26>;
+			clocks = <&uart5_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart6: serial@2b00000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2b00000 0x1000>;
+			interrupts = <27>;
+			clocks = <&uart6_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
+		 * USB OTG PHY (ADT /arm-io/otgphyctrl + /arm-io/usb-complex).
+		 * Uses S5L8950X PMGR gates (+0x1084/+0x1088/+0x109c) and
+		 * OPHY_UOTGTUNE1 = 0x749.
+		 */
+		otgphy: phy@6000000 {
+			compatible = "apple,s5l8950x-otgphy";
+			reg = <0x6000000 0x1000>,	/* otgphyctrl */
+			      <0xf108000 0x1000>;	/* usb-complex */
+			#phy-cells = <1>;
+			clocks = <&refclk24mhz>;
+			clock-names = "ref";
+			status = "okay";
+		};
+
+		/*
+		 * DWC2 USB-OTG gadget controller (ADT /arm-io/usb-complex/usb-device:
+		 * reg 0x06100000, IRQ 11, num-of-eps 14, fifo-depth 0x820).
+		 */
+		dwc2: usb@6100000 {
+			compatible = "apple,s5l8950x-dwc2", "apple,s5l8942x-dwc2",
+				     "apple,s5l8940x-dwc2", "snps,dwc2";
+			reg = <0x6100000 0x10000>;
+			interrupts = <11>;
+			phys = <&otgphy 0>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			g-rx-fifo-size = <512>;
+			g-np-tx-fifo-size = <128>;
+			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
+			status = "okay";
+		};
+	};
+};
