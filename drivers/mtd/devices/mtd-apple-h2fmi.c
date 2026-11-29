@@ -64,6 +64,7 @@
 struct h2fmi_soc {
 	bool read_only;
 	bool no_sdr_reset;
+	bool clean_by_status;	/* status 49 alone means erased (read-only only) */
 };
 
 /* A5 (P105): the measured platform, writes and SDR recovery as before. */
@@ -73,6 +74,7 @@ static const struct h2fmi_soc h2fmi_s5l8940x = { };
 static const struct h2fmi_soc h2fmi_s5l8950x = {
 	.read_only = true,
 	.no_sdr_reset = true,
+	.clean_by_status = true,
 };
 
 #define H2FMI_BUSES		2
@@ -208,6 +210,8 @@ struct h2fmi {
 	unsigned int resets;
 	bool read_only;		/* no program/erase command ever reaches a package */
 	bool sdr_allowed;	/* the packages may be reset to SDR */
+	bool clean_by_status;	/* a 49 page is erased whatever its data phase held */
+	unsigned int clean_logged;
 };
 
 /*
@@ -1157,6 +1161,40 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
 	return ret;
 }
 
+/*
+ * A page the package reports clean (49) whose data phase was not all FF.
+ * On the A5 an erased page always read back FF, and the driver insists on
+ * it, since erase and program verification rely on it.  The iPhone 5's
+ * SanDisk package does not: its first boot read 49 with other bytes on a
+ * block the VFL lists.  iBEC (N42 12H321, single-page PPN read at
+ * 0xbff09810, status switch at 0xbff09914) never looks at the data of a 49
+ * page: 40 is good, 42 good with a refresh note, 43..45 an error, 49
+ * "clean".  Where clean_by_status is set (read-only S5L8950X only), do the
+ * same: the page is erased and its data and metadata read as FF.  The first
+ * few such pages are logged with what the data phase really held.
+ * Caller holds b->lock.
+ */
+static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row)
+{
+	unsigned int i, ff = 0, zero = 0;
+
+	if (!fmi->clean_by_status)
+		return false;
+	if (fmi->clean_logged < 8) {
+		fmi->clean_logged++;
+		for (i = 0; i < H2FMI_PAGE_RAW; i++) {
+			ff += b->page[i] == 0xff;
+			zero += !b->page[i];
+		}
+		dev_dbg(fmi->dev,
+			"row %08x status 49 with data: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
+			row, ff, zero, H2FMI_PAGE_RAW, b->page, b->page + H2FMI_CHUNK_LO,
+			fmi->clean_logged);
+	}
+	memset(b->page, 0xff, H2FMI_PAGE_RAW);
+	return true;
+}
+
 static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 			      u8 *data, u8 *oob, u8 *stp)
 {
@@ -1186,7 +1224,8 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 				     b->page, H2FMI_PAGE_RAW, &st);
 	if (!ret && h2fmi_page_status(st) >= 0) {
 		if (st == PPN_ST_ERASED &&
-		    memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW))
+		    memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
+		    !h2fmi_clean_by_status(fmi, b, row))
 			ret = -EBADMSG;
 		else
 			h2fmi_split_page(b->page, data, oob);
@@ -1226,7 +1265,8 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
 				     b->page, H2FMI_PAGE_RAW, status);
 	if (!ret && h2fmi_page_status(*status) >= 0) {
-		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW))
+		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
+		    !h2fmi_clean_by_status(fmi, b, row))
 			ret = -EIO;
 		else
 			h2fmi_split_page(b->page, data, oob);
@@ -1622,6 +1662,8 @@ static int h2fmi_probe(struct platform_device *pdev)
 	/* Both guards hold from the first command on. */
 	fmi->read_only = soc->read_only;
 	fmi->sdr_allowed = !soc->no_sdr_reset;
+	/* Only a driver that can never program may take the status alone. */
+	fmi->clean_by_status = soc->clean_by_status && fmi->read_only;
 	apple_ppn_access_init(&fmi->access);
 
 	ret = h2fmi_clocks(fmi);
