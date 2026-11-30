@@ -34,9 +34,9 @@
  * The rules this file keeps:
  *  - 0x3d is the only register it writes.  pmu_chg_write() refuses any
  *    other.  It never reads 0x01..0x09: those clear on read.
- *  - It writes nothing until armed (module parameter, default off); until
- *    then it logs what it would do.  Disarming puts back the value it found
- *    at probe.
+ *  - It is armed by default (module parameter armed=0 turns it off); disarmed
+ *    it writes nothing and logs what it would do.  Disarming puts back the
+ *    value it found at probe.  Unbinding does not restore 0x3d.
  *  - Above 45 C on the battery gauge it drops to 100 mA, and stays there
  *    until below 40 C. Missing/failed temperature also selects this fallback.
  *    iBEC's charge table ends at 45 C. This is derating, not charge inhibition.
@@ -68,9 +68,9 @@
 #define HOT_DECI_C		450
 #define COOL_DECI_C		400
 
-static bool armed;
+static bool armed = true;
 module_param(armed, bool, 0644);
-MODULE_PARM_DESC(armed, "write 0x3d (default off: log only)");
+MODULE_PARM_DESC(armed, "write 0x3d (default on; off: log only)");
 
 static int max_input_ma = ILIM_DEFAULT_MA;
 module_param(max_input_ma, int, 0644);
