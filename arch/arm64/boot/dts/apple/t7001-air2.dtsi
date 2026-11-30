@@ -528,6 +528,20 @@
 		mount-matrix = "-1", "0", "0",
 			       "0", "-1", "0",
 			       "0", "0", "1";
+		/*
+		 * Fitted on a J81 from buffered recordings while it was turned
+		 * by hand: the gravity the accelerometer sees must turn as the
+		 * integrated gyroscope says, and the field the compass sees
+		 * must keep one dip below the horizon in ten held poses. The
+		 * gyroscope is turned a quarter about z from the
+		 * accelerometer; the compass has the accelerometer's axes.
+		 */
+		gyro-mount-matrix = "0", "-1", "0",
+				    "1", "0", "0",
+				    "0", "0", "1";
+		magn-mount-matrix = "-1", "0", "0",
+				    "0", "-1", "0",
+				    "0", "0", "1";
 	};
 };
 
