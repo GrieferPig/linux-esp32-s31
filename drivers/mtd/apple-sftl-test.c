@@ -3410,6 +3410,7 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 #define T16_SUMMARY		4U
 #define T16_NEXT		6U	/* first page follows the new block's summary */
 #define T16_NEXT_LBA		3000U
+#define T16_REMNANT		7U	/* a context block of an older format */
 
 struct t16_fixture {
 	struct apple_ppn provider;
@@ -3420,6 +3421,11 @@ struct t16_fixture {
 	bool new_block;
 	bool legacy;		/* a one-record base: a 12H321 context, not native */
 	bool next_block;	/* the next block's first page carries the summary's sequences */
+	bool remnant;		/* a context block the checkpoint does not use */
+	u64 remnant_sequence;	/* of the remnant's first page; 50 when zero */
+	bool remnant_reused;	/* erased and rewritten with the journal's next records */
+	bool remnant_mixed;	/* ... but its last record is an old one */
+	bool remnant_context;	/* its second chunk is a context record newer than the checkpoint */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -3529,7 +3535,9 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 		for (i = 0; i < entries; i++) {
 			u32 block = start + i;
 
-			payload[8 * i] = block == T16_CONTEXT ? 7 : block == T16_OLD ? 3 :
+			payload[8 * i] = block == T16_CONTEXT ||
+					 (block == T16_REMNANT && f->remnant) ? 7 :
+					 block == T16_OLD ? 3 :
 					 block == 0 ? 8 : 9;
 			if (block == T16_OLD)
 				put_unaligned_le16(1024, payload + 8 * i + 2);
@@ -3623,6 +3631,26 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 			memset(payload, 0, 4096);
 			t16_meta(meta, 1, 0, base + slot, 0xffff0000, (base + slot) >> 16);
 		}
+		return;
+	}
+	if (block == T16_REMNANT && f->remnant && f->remnant_reused && slot < 4 &&
+	    !(f->remnant_mixed && slot == 3)) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, 'x', 4096);
+		put_unaligned_le32(T16_NEXT_LBA + slot, payload);
+		t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot, sequence >> 16);
+		return;
+	}
+	if (block == T16_REMNANT && f->remnant && f->remnant_context && slot == 1) {
+		t16_meta(meta, 0x1f, 2, T16_CONTEXT_BASE + 1000, 0, U32_MAX);
+		memset(payload, 0, 4096);
+		return;
+	}
+	if (block == T16_REMNANT && f->remnant && (!slot || (f->remnant_reused && slot == 3))) {
+		/* Left by an earlier format: not a context record, no base. */
+		t16_meta(meta, 1, 0, f->remnant_sequence ?: 50, 5, 0);
+		memset(payload, 'r', 4096);
 		return;
 	}
 	if (block == T16_NEXT && f->next_block && slot < T16_SUMMARY) {
@@ -3768,6 +3796,64 @@ static void sftl_test_16gb_native_summary(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/* A block the checkpoint reserves as context but whose first page has no
+ * base header does not stop a 16 GB medium from loading: reads need only the
+ * checkpoint. Writes stay off, which the reader-only 16 GB layout does anyway.
+ * A block with a sequence at or past the checkpoint's is still refused.
+ */
+static void sftl_test_16gb_context_remnant(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->remnant = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+
+	/* A block newer than the selected checkpoint may hold a later save. */
+	f->remnant_sequence = T16_CONTEXT_BASE;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->remnant_sequence = T16_CONTEXT_BASE - 1;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+
+	/* Newer context records are refused, wherever the block's head is. */
+	f->remnant_sequence = 0;
+	f->remnant_context = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+}
+
+/* iOS erases a former context block and writes data to it after the
+ * checkpoint: the role table is older than the journal. The block is not a
+ * remnant; replay maps its records and the medium loads. A page that also
+ * holds an old record is not that case and is refused.
+ */
+static void sftl_test_16gb_reused_context_block(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->remnant = true;
+	f->remnant_reused = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+
+	f->remnant_mixed = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+}
+
 /* When bank 1063 is erased, the member list comes from bank 1062. */
 static void sftl_test_16gb_second_bootstrap(struct kunit *test)
 {
@@ -3876,6 +3962,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_second_bootstrap),
 	KUNIT_CASE(sftl_test_16gb_context_rules),
 	KUNIT_CASE(sftl_test_16gb_native_summary),
+	KUNIT_CASE(sftl_test_16gb_context_remnant),
+	KUNIT_CASE(sftl_test_16gb_reused_context_block),
 	{}
 };
 
