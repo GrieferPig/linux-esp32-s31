@@ -90,6 +90,7 @@ struct oscar_variant {
 	const char *chip;		/* "M7" or "M8", for messages */
 	const char *fw_name;		/* default, when the node names none */
 	unsigned int rom_ready_ms;	/* wait for the boot ROM's '?' */
+	u8 rom_sync;			/* byte the boot ROM trims its clock on, or 0 */
 };
 
 enum oscar_state {
@@ -655,6 +656,29 @@ static void oscar_power_off(struct oscar *o)
 	o->core_on = false;
 }
 
+/*
+ * The M8's boot ROM runs from its internal oscillator and trims it on bytes
+ * from the AP before it says anything: it reads 0x80 bytes, nudging the trim,
+ * until one arrives intact, and only then sends '?'. Without them it waits
+ * forever (seen over SWD on a J81: the ROM polls its UART in that loop).
+ * Send them one at a time, so that none is left over for the image.
+ */
+static int oscar_rom_wait(struct oscar *o)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(o->variant->rom_ready_ms);
+	u8 sync = o->variant->rom_sync;
+
+	if (!sync)
+		return wait_for_completion_timeout(&o->rom_ready, end - jiffies) ? 0 : -ETIMEDOUT;
+
+	do {
+		serdev_device_write_buf(o->serdev, &sync, 1);
+		if (wait_for_completion_timeout(&o->rom_ready, 1))
+			return 0;
+	} while (time_before(jiffies, end));
+	return -ETIMEDOUT;
+}
+
 static int oscar_boot(struct oscar *o, const struct firmware *fw)
 {
 	unsigned long flags;
@@ -692,10 +716,9 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 	msleep(20);
 	gpiod_set_value_cansleep(o->reset, 0);
 
-	if (!wait_for_completion_timeout(&o->rom_ready,
-					 msecs_to_jiffies(o->variant->rom_ready_ms))) {
+	ret = oscar_rom_wait(o);
+	if (ret) {
 		dev_err(o->dev, "no answer from the %s boot ROM\n", o->variant->chip);
-		ret = -ETIMEDOUT;
 		goto fail;
 	}
 
@@ -902,6 +925,7 @@ static const struct oscar_variant oscar_m7 = {
 /* The firmware image is per board (ipad5, ipad5b): the node names it. */
 static const struct oscar_variant oscar_m8 = {
 	.chip = "M8",
+	.rom_sync = 0x80,
 	.rom_ready_ms = 10000,
 };
 
