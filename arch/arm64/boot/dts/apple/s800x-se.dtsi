@@ -49,6 +49,87 @@
 	};
 };
 
+/*
+ * Wi-Fi of the iPhone SE. The IPSW device trees of N69 and N69u (iOS
+ * 15.8.8) wire a BCM43452 ("hans" module) on PCIe port 1 the same way as
+ * the iPhone 6s: PERST# GPIO 161, CLKREQ# 165, DEVICE_WAKE 73, REG_ON on
+ * D2255 GPIO 10 and the platform control on UART4 (TX 28, RTS 30).
+ */
+/ {
+	aliases {
+		wifi0 = &wifi0;		/* the loader adds the MAC and calibration */
+	};
+
+	/* ADT uart4/wlan function-reg_on: D2255 GPIO 10 */
+	wlan_vdd: regulator-wlan-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-vdd";
+		gpio = <&pmu_gpio 10 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		off-on-delay-us = <100000>;
+	};
+};
+
+&pcie0 {
+	pinctrl-0 = <&wifi_clkreq_pins>;
+	pinctrl-names = "default";
+
+	/*
+	 * Wi-Fi, from the ADT pci-bridge1: PERST# GPIO 161, CLKREQ# 165,
+	 * DEVICE_WAKE 73, 2.5 GT/s. The module has no host wake on an AP
+	 * GPIO; iOS takes it as a D2255 event.
+	 */
+	pci@1,0 {
+		device_type = "pci";
+		reg = <0x800 0x0 0x0 0x0 0x0>;
+		bus-range = <2 2>;
+		reset-gpios = <&pinctrl_ap 161 GPIO_ACTIVE_LOW>;
+		max-link-speed = <1>;
+		aspm-no-l0s;
+		aspm-no-l1;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * BCM43452 (14e4:47ab); bus 2 maps to pcie0_dart1. The model
+		 * file names the module (ADT uart4/wlan module-instance).
+		 */
+		wifi0: wifi@0,0 {
+			compatible = "pci14e4,47ab";
+			reg = <0x20000 0x0 0x0 0x0 0x0>;
+			apple,wlan-uart = <&wlan_uart4>;
+			device-wake-gpios = <&pinctrl_ap 73 GPIO_ACTIVE_HIGH>;
+			vdd-supply = <&wlan_vdd>;
+			/* cfg80211's country goes to the firmware as <ISO code>/0 */
+			brcm,ccode-map-trivial;
+		};
+	};
+};
+
+&pinctrl_ap {
+	/*
+	 * Port 1 CLKREQ# (ADT pci-bridge1 function-clkreq) in its peripheral
+	 * function: iBoot doesn't set it up for Wi-Fi on a tethered boot.
+	 */
+	wifi_clkreq_pins: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(165, 1)>;
+	};
+
+	/* ADT uart4 function-tx and function-rts */
+	wlan_uart4_pins: wlan-uart4-pins {
+		pinmux = <APPLE_PINMUX(28, 1)>,
+			 <APPLE_PINMUX(30, 1)>;
+	};
+};
+
+&wlan_uart4 {
+	pinctrl-0 = <&wlan_uart4_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0 &ps_mipi_dsi>;
 };
