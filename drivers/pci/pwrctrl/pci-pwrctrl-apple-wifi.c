@@ -238,6 +238,10 @@ static const struct of_device_id apple_wifi_pwrctrl_of_match[] = {
 		.compatible = "pci14e4,440a",
 		.data = &apple_j172_wifi_data,
 	},
+	{
+		.compatible = "pci14e4,47ab",
+		.data = &apple_bcm4350_wifi_data,
+	},
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_wifi_pwrctrl_of_match);
