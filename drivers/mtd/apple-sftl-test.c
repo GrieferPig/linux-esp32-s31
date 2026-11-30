@@ -1410,6 +1410,44 @@ static void sftl_test_torn_page_not_last(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
+/* iOS 9's hidden-tail records (type 2, flag 1) are accepted on the 16 GB
+ * layout only. On 64 GB they are a torn page, tolerated as the last
+ * programmed page of an open block and refused before another page.
+ */
+static void sftl_test_hidden_tail_is_torn_on_64gb(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct sftl_test_page *page = kunit_kzalloc(test, sizeof(*page), GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	unsigned int i, j;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	memset(data, 'n', 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE, data, 1), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	for (i = 1; i < 3; i++) {
+		memset(page->data, 'h', sizeof(page->data));
+		for (j = 0; j < 4; j++)
+			sftl_test_meta(page->oob + j * APPLE_SFTL_META, 2, 1,
+				       TEST_APPEND_FIRST + 4 * i + j, 15625000 + 4 * i + j);
+		KUNIT_ASSERT_EQ(test, sftl_test_program_page(f, 0, 0, 5, i, page->data,
+							     page->oob), 0);
+		if (i == 1) {
+			/* Alone and last, it is a torn page the load survives. */
+			KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+			apple_sftl_free(sftl);
+			sftl = NULL;
+		}
+	}
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+}
+
 static void sftl_test_append_scans_entire_candidate(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -3426,6 +3464,9 @@ struct t16_fixture {
 	bool remnant_reused;	/* erased and rewritten with the journal's next records */
 	bool remnant_mixed;	/* ... but its last record is an old one */
 	bool remnant_context;	/* its second chunk is a context record newer than the checkpoint */
+	u32 hidden_key;		/* two pages of type 2, flag 1 records, then data, after the new block */
+	u32 hidden_epoch_skew;	/* added to the hidden records' user epoch */
+	bool hidden_last;	/* only one such page, every record with hidden_key */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -3653,6 +3694,27 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		memset(payload, 'r', 4096);
 		return;
 	}
+	if (block == T16_NEXT && f->hidden_last && slot < 4) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, 'h', 4096);
+		t16_meta(meta, 2, 1, sequence, f->hidden_key, sequence >> 16);
+		return;
+	}
+	if (block == T16_NEXT && f->hidden_key && !f->hidden_last && slot < 12) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, slot < 8 ? 'h' : 'x', 4096);
+		if (slot < 8) {
+			put_unaligned_le32(f->hidden_key + slot, payload);
+			t16_meta(meta, 2, 1, sequence, f->hidden_key + slot,
+				 (sequence >> 16) + f->hidden_epoch_skew);
+		} else {
+			put_unaligned_le32(T16_NEXT_LBA + slot - 8, payload);
+			t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot - 8, sequence >> 16);
+		}
+		return;
+	}
 	if (block == T16_NEXT && f->next_block && slot < T16_SUMMARY) {
 		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
 
@@ -3854,6 +3916,72 @@ static void sftl_test_16gb_reused_context_block(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
+/* iOS 9 writes the hidden tail, past the exported disk, as type 2 with
+ * flag 1. Several such pages before data in an open block are not torn
+ * pages: the hidden pages are mapped and the exported disk is unaffected.
+ * The same shape with a key inside the disk is still refused.
+ */
+static void sftl_test_16gb_hidden_tail(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->hidden_key = T16_LPAGES - 8;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.disk_pages, T16_DISK);
+	KUNIT_EXPECT_EQ(test, info.logical_pages, T16_LPAGES);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, T16_CONTEXT_BASE + t16_records(f) +
+			t16_new_slots() + 12 - 1);
+	for (i = 0; i < 8; i++) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, T16_LPAGES - 8 + i, data), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), T16_LPAGES - 8 + i);
+		KUNIT_EXPECT_EQ(test, data[4], 'h');
+	}
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, T16_LPAGES, data), -EINVAL);
+	apple_sftl_free(sftl);
+
+	/* A key inside the disk is a torn page, and data follows it. */
+	f->hidden_key = T16_DISK - 4;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	/* So is a key just past the hidden tail: only the last record is. */
+	f->hidden_key = T16_LPAGES - 7;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	/* So is a hidden key whose user epoch is not valid yet. */
+	f->hidden_key = T16_LPAGES - 8;
+	f->hidden_epoch_skew = 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->hidden_epoch_skew = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+
+	/* A key at the end of the hidden tail, in the last programmed page of
+	 * the open block, is a torn page that the load survives. Were it taken
+	 * for a hidden record, replay would refuse the key.
+	 */
+	f->hidden_last = true;
+	f->hidden_key = T16_LPAGES;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+	/* The last hidden key is accepted, and then reads back. */
+	f->hidden_key = T16_LPAGES - 1;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, T16_LPAGES - 1, data), 0);
+	KUNIT_EXPECT_EQ(test, data[4], 'h');
+	apple_sftl_free(sftl);
+}
+
 /* When bank 1063 is erased, the member list comes from bank 1062. */
 static void sftl_test_16gb_second_bootstrap(struct kunit *test)
 {
@@ -3936,6 +4064,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_torn_page_at_load),
 	KUNIT_CASE(sftl_test_checkpointed_open_copies),
 	KUNIT_CASE(sftl_test_torn_page_not_last),
+	KUNIT_CASE(sftl_test_hidden_tail_is_torn_on_64gb),
 	KUNIT_CASE(sftl_test_append_scans_entire_candidate),
 	KUNIT_CASE(sftl_test_append_reserves_vfl_members),
 	KUNIT_CASE(sftl_test_append_closes_at_sequence_limit),
@@ -3964,6 +4093,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_native_summary),
 	KUNIT_CASE(sftl_test_16gb_context_remnant),
 	KUNIT_CASE(sftl_test_16gb_reused_context_block),
+	KUNIT_CASE(sftl_test_16gb_hidden_tail),
 	{}
 };
 
