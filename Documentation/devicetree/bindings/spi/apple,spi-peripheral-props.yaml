@@ -1,0 +1,28 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/spi/apple,spi-peripheral-props.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Peripheral-specific properties for the Apple SPI controller
+
+maintainers:
+  - Berkay Kösebay <berkaykosebay@gmail.com>
+
+description:
+  See spi-peripheral-props.yaml for more info.
+
+properties:
+  apple,s8000-spi-clock-phase:
+    description: |
+      The two-bit clock-phase value Apple's firmware programs for this device
+      on an S8000-family controller. Bit 0 is CPHA and must agree with the
+      spi-cpha property. Bit 1 sets bit 20 of the controller's configuration
+      register and makes the controller insert at least two clock cycles
+      between words. Bit 1 is not CPOL; its electrical effect is not known.
+      Without this property the controller is programmed from the SPI mode
+      alone.
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 1, 2, 3]
+
+additionalProperties: true
