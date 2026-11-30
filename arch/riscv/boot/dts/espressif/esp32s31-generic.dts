@@ -7,3 +7,48 @@
 	model = "Espressif ESP32-S31 S-mode (generic)";
 	compatible = "espressif,esp32s31";
 };
+
+/* Keep the UART0 pinctrl and the PSRAM supply for the boot CPU. */
+&ana_i2c {
+	status = "disabled";
+};
+
+&axi_gdma {
+	status = "disabled";
+};
+
+&cam {
+	status = "disabled";
+};
+
+&cordic {
+	status = "disabled";
+};
+
+&dma2d {
+	status = "disabled";
+};
+
+&efuse {
+	status = "disabled";
+};
+
+&jpeg {
+	status = "disabled";
+};
+
+&ppa {
+	status = "disabled";
+};
+
+&rmt {
+	status = "disabled";
+};
+
+&trng {
+	status = "disabled";
+};
+
+&usb_phy {
+	status = "disabled";
+};
