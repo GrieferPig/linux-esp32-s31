@@ -1391,6 +1391,7 @@ config TOUCHSCREEN_HIMAX_HX83112B
 config TOUCHSCREEN_APPLE_Z2
 	tristate "Apple Z2 multi-touch (Cypress/Broadcom) via SPI"
 	depends on SPI && OF
+	depends on FW_LOADER
 	select INPUT_MT
 	default y
 endif
