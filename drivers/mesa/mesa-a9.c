@@ -189,13 +189,13 @@ static inline int mesa_a9_image_result_parse(const u8 *raw, size_t len,
 	return 0;
 }
 
-static inline bool mesa_a9_status_valid(const u8 *rx, size_t len)
+static inline bool mesa_status_valid_mask(const u8 *rx, size_t len, u8 mask)
 {
 	if (len != MESA_A9_STATUS_XFER_LEN)
 		return false;
 
 	return rx[MESA_A9_STATUS_ECHO_LEN + 0] == MESA_A9_STATUS_HDR0 &&
-	       rx[MESA_A9_STATUS_ECHO_LEN + 1] == MESA_A9_STATUS_HDR1 &&
+	       (rx[MESA_A9_STATUS_ECHO_LEN + 1] & mask) == MESA_A9_STATUS_HDR1 &&
 	       rx[MESA_A9_STATUS_ECHO_LEN + 3] == MESA_A9_STATUS_HDR3;
 }
 
@@ -203,12 +203,12 @@ static inline bool mesa_a9_status_valid(const u8 *rx, size_t len)
  * Validate first, then copy. On failure the caller's structure is not touched,
  * so a stale status can never be mistaken for a fresh one.
  */
-static inline int mesa_a9_status_parse(const u8 *rx, size_t len,
-				       struct mesa_a9_status *st)
+static inline int mesa_status_parse(const u8 *rx, size_t len,
+				       struct mesa_a9_status *st, u8 mask)
 {
 	const u8 *raw;
 
-	if (!mesa_a9_status_valid(rx, len))
+	if (!mesa_status_valid_mask(rx, len, mask))
 		return -EPROTO;
 
 	raw = rx + MESA_A9_STATUS_ECHO_LEN;
@@ -223,6 +223,17 @@ static inline int mesa_a9_status_parse(const u8 *rx, size_t len,
 		      (u32)raw[MESA_A9_STATUS_ST_CONTEXT + 3] << 24;
 
 	return 0;
+}
+
+static inline bool mesa_a9_status_valid(const u8 *rx, size_t len)
+{
+	return mesa_status_valid_mask(rx, len, 0xff);
+}
+
+static inline int mesa_a9_status_parse(const u8 *rx, size_t len,
+				       struct mesa_a9_status *st)
+{
+	return mesa_status_parse(rx, len, st, 0xff);
 }
 
 /* Reflected CRC-16/IBM, polynomial 0xa001 and initial value zero. */
@@ -354,6 +365,8 @@ struct mesa_a9_flow_result {
 };
 
 struct mesa_a9_flow {
+	bool sanddollar;
+	u8 pair_failcode;
 	enum mesa_a9_step step;		/* issued, result pending; or terminal */
 	enum mesa_a9_step stop_step;
 	enum mesa_a9_stop stop_reason;
@@ -484,8 +497,8 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 		if (r->command_mode < 1 || r->command_mode > 4)
 			return mesa_a9_flow_stop(flow, MESA_A9_STOP_PROTOCOL, r);
 		flow->status_parsed = true;
-		if (r->command_mode != 1 ||
-		    r->sensor_type != MESA_A9_MODE1_SENSOR_TYPE)
+		if (!flow->sanddollar && (r->command_mode != 1 ||
+		    r->sensor_type != MESA_A9_MODE1_SENSOR_TYPE))
 			return mesa_a9_flow_stop(flow, MESA_A9_STOP_UNSUPPORTED, r);
 		next = MESA_A9_STEP_REPORT;
 		break;
@@ -493,6 +506,11 @@ static inline enum mesa_a9_step mesa_a9_flow_next(
 		if (!r->ret) {
 			next = MESA_A9_STEP_COUNTER;
 			break;
+		}
+		if (flow->sanddollar) {
+			if (r->failed_cmd == 0x16 && r->sep_status && flow->pair_failcode)
+				flow->failcode = flow->pair_failcode;
+			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
 		}
 		if (!mesa_a9_flow_recognized_failure(r))
 			return mesa_a9_flow_stop(flow, mesa_a9_flow_classify(r), r);
@@ -590,9 +608,6 @@ static const u8 mesa_a9_capture_pause_tx[] = {
 };
 
 /* Power sequencing delays from AppleMesa_setSensorPower (static analysis). */
-#define MESA_A9_ON_1V8_US	1000
-#define MESA_A9_ON_3V0_MS	100
-#define MESA_A9_OFF_3V0_US	1000
 #define MESA_A9_OFF_DEFAULT_MS	1000
 #define MESA_A9_OFF_MAX_MS	5000
 
@@ -624,7 +639,39 @@ struct mesa_a9_bio {
 	bool needs_recovery;
 };
 
+struct mesa_variant {
+	u16 id_min, id_max;
+	u8 status_mask, patch_state, flagged_state;
+	u8 counter_len, param_opcode, param_max, pair_failcode;
+	u8 extra_param_len, module_serial_len;
+	u32 frame_len, fallback_len, subarray_len;
+	u32 on_gap_ms, on_delay_ms, off_gap_ms, off_delay_ms;
+	bool sanddollar;
+};
+
+static const struct mesa_variant mesa_s8000 = {
+	.id_min = MESA_A9_SENSOR_ID, .id_max = MESA_A9_SENSOR_ID,
+	.status_mask = 0xff, .patch_state = MESA_A9_MODE1_SENSOR_TYPE,
+	.counter_len = MESA_A9_COUNTER_CHALLENGE_LEN, .param_opcode = 0x50,
+	.param_max = MESA_A9_ENCRYPTED_PARAM_MAX, .pair_failcode = MESA_A9_FAILCODE_TYPE1,
+	.frame_len = MESA_A9_FRAME_LEN, .on_gap_ms = 1, .on_delay_ms = 100,
+	.off_gap_ms = 1, .off_delay_ms = MESA_A9_OFF_DEFAULT_MS,
+};
+
+static const struct mesa_variant mesa_t8010 = {
+	.id_min = 0x3351, .id_max = 0x3352, .status_mask = 0x3f,
+	.patch_state = 0x20, .flagged_state = 0x1d,
+	.counter_len = 64, .param_opcode = 0x55, .param_max = 55, .pair_failcode = 9,
+	.extra_param_len = 77, .module_serial_len = 73,
+	.frame_len = 29184, .fallback_len = 18432, .subarray_len = 2432,
+	.on_gap_ms = 3, .on_delay_ms = 7, .off_gap_ms = 4, .off_delay_ms = 6,
+	.sanddollar = true,
+};
+
 struct mesa_a9 {
+	const struct mesa_variant *variant;
+	u32 on_gap_us, off_gap_us, on_delay_ms;
+	atomic_t irq_pending;
 	struct mesa_a9_bio bio;
 	struct device *dev;
 	struct spi_device *spi;
@@ -845,7 +892,7 @@ static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
 		enabled_1v8 = true;
 	}
 
-	usleep_range(MESA_A9_ON_1V8_US, MESA_A9_ON_1V8_US + 250);
+	usleep_range(mesa->on_gap_us, mesa->on_gap_us + 250);
 
 	if (!mesa->vdd_3v0_on) {
 		ret = regulator_enable(mesa->vdd_3v0);
@@ -860,14 +907,14 @@ static int mesa_a9_power_on_locked(struct mesa_a9 *mesa)
 		mesa->vdd_3v0_on = true;
 	}
 
-	msleep(MESA_A9_ON_3V0_MS);
+	msleep(mesa->on_delay_ms);
 	WRITE_ONCE(mesa->powered, true);
 	/* Keep a potentially floating sensor IRQ disabled until both rails have
 	 * settled. Firmware owns its trigger type; this only controls delivery.
 	 */
 	mesa_a9_irq_enable_locked(mesa);
 	dev_info(mesa->dev, "power on: 1v8 then 3v0 (%u ms settle)\n",
-		 MESA_A9_ON_3V0_MS);
+		 mesa->on_delay_ms);
 
 	return 0;
 }
@@ -891,7 +938,7 @@ static void mesa_a9_power_off_locked(struct mesa_a9 *mesa)
 	}
 
 	if (any)
-		usleep_range(MESA_A9_OFF_3V0_US, MESA_A9_OFF_3V0_US + 250);
+		usleep_range(mesa->off_gap_us, mesa->off_gap_us + 250);
 
 	if (mesa->vdd_1v8_on) {
 		if (regulator_disable(mesa->vdd_1v8))
@@ -947,6 +994,8 @@ static void mesa_a9_irq_disable_locked(struct mesa_a9 *mesa)
 {
 	if (mesa->irq_enabled) {
 		disable_irq(mesa->spi->irq);
+		if (atomic_xchg(&mesa->irq_pending, 0))
+			enable_irq(mesa->spi->irq);
 		mesa->irq_enabled = false;
 	}
 }
@@ -961,6 +1010,8 @@ static irqreturn_t mesa_a9_irq(int irq, void *data)
 {
 	struct mesa_a9 *mesa = data;
 
+	if (mesa->variant->sanddollar && !atomic_xchg(&mesa->irq_pending, 1))
+		disable_irq_nosync(irq);
 	atomic_inc(&mesa->irq_count);
 	WRITE_ONCE(mesa->last_irq, jiffies);
 	wake_up(&mesa->irq_wait);
@@ -1005,7 +1056,10 @@ static int mesa_a9_spi_locked(struct mesa_a9 *mesa, const void *tx,
 	if (!len || len > spi_max_transfer_size(mesa->spi))
 		return -EMSGSIZE;
 
-	return spi_sync_transfer(mesa->spi, &xfer, 1);
+	ret = spi_sync_transfer(mesa->spi, &xfer, 1);
+	if (!ret && tx == mesa_a9_status_tx && atomic_xchg(&mesa->irq_pending, 0))
+		enable_irq(mesa->spi->irq);
+	return ret;
 }
 
 /* Internal status polls are not constrained by the legacy one-shot counter. */
@@ -1026,7 +1080,7 @@ static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
 		ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, rx, sizeof(rx));
 		if (ret)
 			return ret;
-		ret = mesa_a9_status_parse(rx, sizeof(rx), status);
+		ret = mesa_status_parse(rx, sizeof(rx), status, mesa->variant->status_mask);
 		if (ret != -EPROTO)
 			return ret;
 		dev_warn(mesa->dev, "status reply did not parse (try %u): %*ph\n", try + 1,
@@ -1064,8 +1118,8 @@ static int mesa_a9_status_locked(struct mesa_a9 *mesa)
 		return ret;
 	}
 
-	ret = mesa_a9_status_parse(mesa->last_rx, sizeof(mesa->last_rx),
-				   &mesa->last_status);
+	ret = mesa_status_parse(mesa->last_rx, sizeof(mesa->last_rx),
+				   &mesa->last_status, mesa->variant->status_mask);
 	mesa->last_status_err = ret;
 	mesa->last_status_valid = !ret;
 	if (ret)
@@ -1183,6 +1237,13 @@ out:
 	return ret;
 }
 
+static bool mesa_id_matches(struct mesa_a9 *mesa, const struct mesa_a9_status *st)
+{
+	u16 id = st->context;
+
+	return !st->state && id >= mesa->variant->id_min && id <= mesa->variant->id_max;
+}
+
 static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 {
 	struct mesa_a9_status st = { };
@@ -1203,7 +1264,7 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 	ret = mesa_a9_status_once_locked(mesa, &st);
 	if (ret)
 		goto done;
-	if (st.state != 0 || (st.context & 0xffff) != MESA_A9_SENSOR_ID) {
+	if (!mesa_id_matches(mesa, &st)) {
 		ret = -ENODEV;
 		goto done;
 	}
@@ -1412,57 +1473,59 @@ done:
  * fill and a little-endian CRC over bytes 0..61.  The reply is asynchronous;
  * Apple accepts sensor status byte 8 equal to either zero or 0x29.
  */
-static int mesa_a9_send_encrypted_params_locked(struct mesa_a9 *mesa,
-						 const u8 *payload,
-						 size_t payload_len)
+#define MESA_T8010_PARAM2_LEN	77
+#define MESA_CONTAINER_OVERHEAD	9
+
+static int mesa_send_container(struct mesa_a9 *mesa, const u8 *payload,
+			       size_t payload_len, size_t frame_len)
 {
-	struct mesa_a9_status st = { };
-	u8 frame[MESA_A9_ENCRYPTED_FRAME_LEN] = { };
+	u8 frame[MESA_T8010_PARAM2_LEN] = {};
+	int irqs = atomic_read(&mesa->irq_count);
+	int ret;
+
+	if (!payload_len || frame_len < MESA_CONTAINER_OVERHEAD ||
+	    frame_len > sizeof(frame) || payload_len > frame_len - MESA_CONTAINER_OVERHEAD)
+		return -EINVAL;
+	frame[0] = 0x80;
+	frame[1] = mesa->variant->param_opcode;
+	put_unaligned_le16(frame_len, frame + 3);
+	memcpy(frame + 7, payload, payload_len);
+	put_unaligned_le16(mesa_a9_crc16(frame, frame_len - 2), frame + frame_len - 2);
+	ret = mesa_a9_spi_locked(mesa, frame, NULL, frame_len);
+	memzero_explicit(frame, sizeof(frame));
+	if (ret || !mesa->variant->sanddollar)
+		return ret;
+	if (!wait_event_timeout(mesa->irq_wait, atomic_read(&mesa->irq_count) != irqs,
+				msecs_to_jiffies(MESA_A9_SESSION_WAIT_MS)))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+static int mesa_a9_send_encrypted_params_locked(struct mesa_a9 *mesa,
+						const u8 *payload, size_t payload_len,
+						size_t frame_len)
+{
+	struct mesa_a9_status st = {};
 	unsigned int max_polls, polls;
 	int ret;
 
-	if (!payload || !payload_len ||
-	    payload_len > MESA_A9_ENCRYPTED_PARAM_MAX)
-		return -EINVAL;
-
-	frame[0] = 0x80;
-	frame[1] = 0x50;
-	frame[2] = 0x00;
-	frame[3] = MESA_A9_ENCRYPTED_FRAME_LEN;
-	memcpy(frame + 7, payload, payload_len);
-	put_unaligned_le16(mesa_a9_crc16(frame, MESA_A9_ENCRYPTED_CRC_OFFSET),
-			     frame + MESA_A9_ENCRYPTED_CRC_OFFSET);
-
-	ret = mesa_a9_spi_locked(mesa, frame, NULL, sizeof(frame));
+	ret = mesa_send_container(mesa, payload, payload_len, frame_len);
 	if (ret)
-		goto done;
-
-	/*
-	 * XNU waits for the Mesa IRQ before reading status.  GPIO44 is not yet
-	 * described to Linux, so wait the complete Apple command budget before
-	 * the first read; otherwise the just-completed patch's status 0x29 can be
-	 * accepted as a stale result immediately.  Once GPIO44 is described, the
-	 * IRQ edge becomes the exact completion gate and this conservative delay
-	 * can go away.
-	 */
-	msleep(MESA_A9_SESSION_WAIT_MS);
+		return ret;
+	if (!mesa->variant->sanddollar)
+		msleep(MESA_A9_SESSION_WAIT_MS);
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
 		if (ret)
-			goto done;
+			return ret;
 		if (st.state == 0 &&
-		    (st.status == 0 || st.status == MESA_A9_PATCH_DONE_STATUS)) {
-			ret = 0;
-			goto done;
-		}
+		    (st.status == 0 || st.status == MESA_A9_PATCH_DONE_STATUS))
+			return 0;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
-	ret = -ETIMEDOUT;
-done:
-	memzero_explicit(frame, sizeof(frame));
-	return ret;
+	return -ETIMEDOUT;
 }
 
 /*
@@ -1481,32 +1544,40 @@ static int mesa_a9_apply_sensor_params_locked(struct mesa_a9 *mesa,
 					       struct mesa_a9_flow_result *r)
 {
 	u8 input[4] = { };
-	u8 output[MESA_A9_ENCRYPTED_PARAM_MAX] = { };
-	const u8 commands[] = { 0x5d, 0x5c };
+	u8 output[MESA_T8010_PARAM2_LEN - MESA_CONTAINER_OVERHEAD] = { };
+	const u8 commands[] = { 0x5d, 0x5c, 0x6a };
 	size_t output_len;
 	unsigned int i;
 	int ret = 0;
 
-	for (i = 0; i < ARRAY_SIZE(commands); i++) {
+	for (i = 0; i < (mesa->variant->sanddollar ? ARRAY_SIZE(commands) : 2); i++) {
+		bool extra = commands[i] == 0x6a;
+		size_t frame_len = extra ? mesa->variant->extra_param_len : MESA_A9_ENCRYPTED_FRAME_LEN;
+		size_t cap = extra ? sizeof(output) : mesa->variant->param_max;
+
 		output_len = 0;
 		r->sep_status = 0;
 		r->failed_cmd = commands[i];
-		ret = mesa_a9_sbio_xfer(commands[i], input, sizeof(input),
-					output, sizeof(output), &output_len,
+		ret = mesa_a9_sbio_xfer(commands[i], extra ? NULL : input,
+					extra ? 0 : sizeof(input),
+					output, cap, &output_len,
 					&r->sep_status);
-		if (ret || !output_len || output_len > sizeof(output)) {
+		if (!ret && extra && !output_len)
+			continue;
+		if (ret || !output_len || output_len > cap) {
 			if (!ret)
 				ret = -EPROTO;
 			goto done;
 		}
 
-		r->failed_cmd = 0x50;
+		r->failed_cmd = mesa->variant->param_opcode;
 		ret = mesa_a9_send_encrypted_params_locked(mesa, output,
-							 output_len);
+							 output_len, frame_len);
 		memzero_explicit(output, sizeof(output));
 		if (ret)
 			goto done;
 	}
+	/* Type 3 can also use 0x6f; its enabling flag is unread. */
 	r->failed_cmd = 0;
 done:
 	memzero_explicit(input, sizeof(input));
@@ -1563,33 +1634,17 @@ static int mesa_a9_operation_state_locked(struct mesa_a9 *mesa,
  * takes the transform bytes at offset 9.  Both exchanges are volatile: they
  * neither address nor write sensor NVM.
  */
-static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
-					   const u8 *input, size_t input_len,
-					   u8 *output, size_t output_len)
+static int mesa_read_transform(struct mesa_a9 *mesa, u8 *output, size_t output_len,
+			       bool final_status, bool check_crc)
 {
-	struct mesa_a9_status st = { };
-	u8 tx[7 + MESA_A9_KX_LEN] = { };
+	struct mesa_a9_status st = {};
 	u8 read_cmd[11] = { 0x80, 0x13, 0x00, 0x0b, 0, 0, 0 };
 	u8 rx[MESA_A9_SENSOR_REPLY_OVERHEAD +
 	      MESA_A9_COUNTER_RESPONSE_LEN] = { };
 	u8 zeros[sizeof(rx)] = { };
-	const size_t tx_len = 7 + input_len;
 	const size_t rx_len = MESA_A9_SENSOR_REPLY_OVERHEAD + output_len;
 	unsigned int max_polls, polls;
 	int ret;
-
-	if ((command != 0x72 && command != 0x73) || !input || !output ||
-	    !input_len || input_len > MESA_A9_KX_LEN ||
-	    !output_len || output_len > MESA_A9_COUNTER_RESPONSE_LEN)
-		return -EINVAL;
-
-	tx[0] = 0x80;
-	tx[1] = command;
-	put_unaligned_le32(tx_len, tx + 3);
-	memcpy(tx + 7, input, input_len);
-	ret = mesa_a9_spi_locked(mesa, tx, NULL, tx_len);
-	if (ret)
-		goto done;
 
 	max_polls = DIV_ROUND_UP(MESA_A9_SESSION_WAIT_MS,
 				 MESA_A9_POLL_INTERVAL_MS);
@@ -1618,17 +1673,81 @@ static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
 	ret = mesa_a9_spi_locked(mesa, zeros, rx, rx_len);
 	if (ret)
 		goto done;
-	ret = mesa_a9_sensor_response_extract(rx, rx_len, output, output_len);
-	if (ret)
-		goto done;
-	mesa->session_sensor_crc_ok++;
+	if (check_crc) {
+		ret = mesa_a9_sensor_response_extract(rx, rx_len, output, output_len);
+		if (ret)
+			goto done;
+		mesa->session_sensor_crc_ok++;
+	} else {
+		memcpy(output, rx + MESA_A9_SENSOR_PAYLOAD_OFFSET, output_len);
+	}
 
-	/* Apple performs one final validity poll but does not inspect its state. */
-	ret = mesa_a9_status_once_locked(mesa, &st);
+	if (final_status)
+		ret = mesa_a9_status_once_locked(mesa, &st);
 done:
-	memzero_explicit(tx, sizeof(tx));
 	memzero_explicit(rx, sizeof(rx));
 	memzero_explicit(zeros, sizeof(zeros));
+	return ret;
+}
+
+static int mesa_a9_sensor_transform_locked(struct mesa_a9 *mesa, u8 command,
+					   const u8 *input, size_t input_len,
+					   u8 *output, size_t output_len)
+{
+	u8 tx[7 + MESA_A9_COUNTER_RESPONSE_LEN] = {};
+	const size_t tx_len = 7 + input_len;
+	int ret;
+
+	if ((command != 0x72 && command != 0x73) || !input || !output ||
+	    !input_len || input_len > sizeof(tx) - 7 ||
+	    !output_len || output_len > MESA_A9_COUNTER_RESPONSE_LEN)
+		return -EINVAL;
+
+	tx[0] = 0x80;
+	tx[1] = command;
+	put_unaligned_le32(tx_len, tx + 3);
+	memcpy(tx + 7, input, input_len);
+	ret = mesa_a9_spi_locked(mesa, tx, NULL, tx_len);
+	memzero_explicit(tx, sizeof(tx));
+	if (ret)
+		return ret;
+	return mesa_read_transform(mesa, output, output_len, true,
+				   command != 0x72 || !mesa->variant->sanddollar);
+}
+
+static int mesa_t8010_module_serial(struct mesa_a9 *mesa, struct mesa_a9_flow_result *r)
+{
+	struct mesa_a9_status st;
+	u8 request[64] = {}, response[64] = {}, serial[20] = {};
+	size_t len;
+	int ret;
+
+	ret = mesa_a9_status_once_locked(mesa, &st);
+	if (ret)
+		return ret;
+	r->failed_cmd = 0x31;
+	ret = mesa_a9_sbio_xfer(0x31, NULL, 0, request, sizeof(request), &len, &r->sep_status);
+	if (!ret && len != sizeof(request))
+		ret = -EPROTO;
+	if (ret)
+		goto out;
+	r->failed_cmd = mesa->variant->param_opcode;
+	ret = mesa_send_container(mesa, request, sizeof(request),
+				  mesa->variant->module_serial_len);
+	if (ret)
+		goto out;
+	ret = mesa_read_transform(mesa, response, sizeof(response), false, true);
+	if (ret)
+		goto out;
+	r->failed_cmd = 0x32;
+	ret = mesa_a9_sbio_xfer(0x32, response, sizeof(response), serial, sizeof(serial),
+				&len, &r->sep_status);
+	if (!ret && len != 18 && len != 20)
+		ret = -EPROTO;
+out:
+	memzero_explicit(request, sizeof(request));
+	memzero_explicit(response, sizeof(response));
+	memzero_explicit(serial, sizeof(serial));
 	return ret;
 }
 
@@ -1699,7 +1818,7 @@ static int mesa_a9_session_status_locked(struct mesa_a9 *mesa,
 	ret = mesa_a9_status_once_locked(mesa, st);
 	if (ret)
 		return ret;
-	if (st->state != 0 || (st->context & 0xffff) != MESA_A9_SENSOR_ID)
+	if (!mesa_id_matches(mesa, st))
 		return -ENODEV;
 	mesa->session_status_samples++;
 	switch (st->raw[12]) {
@@ -1850,22 +1969,22 @@ static int mesa_a9_session_report_locked(struct mesa_a9 *mesa,
 static int mesa_a9_session_counter_locked(struct mesa_a9 *mesa,
 					  struct mesa_a9_flow_result *r)
 {
-	u8 counter_challenge[MESA_A9_COUNTER_CHALLENGE_LEN] = { };
+	u8 counter_challenge[MESA_A9_COUNTER_RESPONSE_LEN] = { };
 	u8 counter_response[MESA_A9_COUNTER_RESPONSE_LEN] = { };
 	size_t out_len = 0;
 	int ret;
 
 	r->failed_cmd = 0x42;
 	ret = mesa_a9_sbio_xfer(0x42, NULL, 0, counter_challenge,
-				sizeof(counter_challenge), &out_len,
+				mesa->variant->counter_len, &out_len,
 				&r->sep_status);
-	if (!ret && out_len != sizeof(counter_challenge))
+	if (!ret && out_len != mesa->variant->counter_len)
 		ret = -EPROTO;
 	if (ret)
 		goto done;
 	r->failed_cmd = 0x73;
 	ret = mesa_a9_sensor_transform_locked(mesa, 0x73, counter_challenge,
-					      sizeof(counter_challenge),
+					      mesa->variant->counter_len,
 					      counter_response,
 					      sizeof(counter_response));
 	if (ret)
@@ -1928,6 +2047,9 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 
 	switch (step) {
 	case MESA_A9_STEP_RESET:
+		mesa->flow.sanddollar = mesa->variant->sanddollar;
+		mesa->flow.pair_failcode = mesa->variant->pair_failcode;
+		/* AOP reset-begin/end (0x20/0x21) need an AOP client. */
 		/* resetSensorAndLoadPatch: reset type 2 is a full rail cycle. */
 		return mesa_a9_session_power_cycle_locked(mesa);
 	case MESA_A9_STEP_STATUS:
@@ -1935,6 +2057,10 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 	case MESA_A9_STEP_REPORT:
 		return mesa_a9_session_report_locked(mesa, st, r);
 	case MESA_A9_STEP_PAIR:
+		if (mesa->variant->sanddollar &&
+		    mesa->session_sensor_type != mesa->variant->patch_state &&
+		    mesa->session_sensor_type != mesa->variant->flagged_state)
+			mesa->flow.pair_failcode = 0;
 		/*
 		 * prepareNotPairedSession leaves outEstablishPaired=true for
 		 * generation 1, type 0x6e and failcode 4, so prepareSession runs
@@ -1949,6 +2075,15 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 	case MESA_A9_STEP_COUNTER:
 		return mesa_a9_session_counter_locked(mesa, r);
 	case MESA_A9_STEP_PATCH_FETCH:
+		if (mesa->variant->sanddollar &&
+		    (st->status == 0 || st->status == 0x1d || st->status == 0x3d ||
+		     (mesa->session_sensor_type != mesa->variant->patch_state &&
+		      !(mesa->session_sensor_type == mesa->variant->flagged_state &&
+			(st->status & BIT(7)))))) {
+			dev_warn(mesa->dev, "state %#x (raw %#x): patch type 1 selection is not implemented (condition unread)\n",
+				 mesa->session_sensor_type, st->status);
+			return -EOPNOTSUPP;
+		}
 		return mesa_a9_patch_fetch_locked(mesa, r);
 	case MESA_A9_STEP_PATCH_LOAD:
 		r->failed_cmd = 0x06;
@@ -1959,6 +2094,11 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 			mesa->session_params_complete = true;
 		return ret;
 	case MESA_A9_STEP_COMMIT:
+		if (mesa->variant->sanddollar) {
+			ret = mesa_t8010_module_serial(mesa, r);
+			if (ret)
+				return ret;
+		}
 		return mesa_a9_commit_locked(r);
 	case MESA_A9_STEP_OPSTATE:
 		return mesa_a9_operation_state_locked(mesa, r);
@@ -1999,6 +2139,11 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
 		return ret;
+	/* A second session would need reset notice 0x19 or 0x1a on T8010.
+	 * Their selecting condition is unread. Keep the one-attempt limit.
+	 */
+	if (mesa->session_attempted && mesa->variant->sanddollar)
+		dev_warn(mesa->dev, "second session refused: reset notice selector unknown\n");
 	if (mesa->session_attempted || mesa->patch_attempted ||
 	    mesa->calibration_attempted)
 		return -EALREADY;
@@ -2058,9 +2203,10 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
 			if (r.ret)
 				mesa->calibration_result = r.ret;
 		}
-		if (ran == MESA_A9_STEP_PAIR &&
-		    mesa_a9_flow_recognized_failure(&r))
-			mesa->session_prepare_failcode = MESA_A9_FAILCODE_TYPE1;
+		if (ran == MESA_A9_STEP_PAIR && mesa->flow.pair_failcode &&
+		    (mesa_a9_flow_recognized_failure(&r) ||
+		     (mesa->variant->sanddollar && r.failed_cmd == 0x16 && r.sep_status)))
+			mesa->session_prepare_failcode = mesa->variant->pair_failcode;
 	}
 
 	/* A rejected 0x48 is ignored by Apple: the calibration still counts. */
@@ -2182,7 +2328,7 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 		mesa->relay_failed_cmd = 0x06;
 		goto done;
 	}
-	ret = mesa_a9_sbio_xfer(0x65, frame, MESA_A9_FRAME_LEN, NULL, 0,
+	ret = mesa_a9_sbio_xfer(0x65, frame, mesa->variant->frame_len, NULL, 0,
 				&out_len, &status);
 	if (ret) {
 		mesa->relay_failed_cmd = 0x65;
@@ -2430,13 +2576,8 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	bool relay = mode != 0;
 	struct mesa_a9_status st = { };
 	struct mesa_a9_image_result image_result = { };
-	u8 read_cmd[11] = {
-		0x80, 0x13, 0x00, 0x0b, 0x00, 0x00, 0x00,
-		MESA_A9_FRAME_LEN & 0xff,
-		(MESA_A9_FRAME_LEN >> 8) & 0xff,
-		(MESA_A9_FRAME_LEN >> 16) & 0xff,
-		(MESA_A9_FRAME_LEN >> 24) & 0xff,
-	};
+	size_t frame_len = mesa->variant->frame_len;
+	u8 read_cmd[11] = { 0x80, 0x13, 0x00, 0x0b };
 	u8 *frame = NULL, *zeros = NULL;
 	unsigned int max_polls, polls, poll_ms, logged = 0;
 	unsigned int seen_state = ~0U, seen_status = ~0U, seen_flags9 = ~0U;
@@ -2549,10 +2690,15 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			}
 		}
 		if (st.state == 7) {
-			if (st.context != MESA_A9_FRAME_LEN) {
+			if (mesa->variant->fallback_len && st.context <= SZ_64K &&
+			    st.context >= mesa->variant->fallback_len)
+				frame_len = st.context >= mesa->variant->frame_len ?
+					mesa->variant->frame_len : mesa->variant->fallback_len;
+			else if (st.context != frame_len) {
 				ret = -EPROTO;
 				goto pause;
 			}
+			put_unaligned_le32(frame_len, read_cmd + 7);
 			/*
 			 * A frame that is ready on the very first status read of an operation was taken
 			 * before the operation started (the sensor stays armed between operations, and
@@ -2562,7 +2708,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 			 */
 			stale = first && !polls && mesa->bio.capturing;
 			if (need_lift || stale) {
-				u8 *drop = kvzalloc(2 * MESA_A9_FRAME_LEN, GFP_KERNEL);
+				u8 *drop = kvzalloc(2 * frame_len, GFP_KERNEL);
 
 				if (!drop) {
 					ret = -ENOMEM;
@@ -2570,9 +2716,9 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 				}
 				ret = mesa_a9_spi_locked(mesa, read_cmd, NULL, sizeof(read_cmd));
 				if (!ret)
-					ret = mesa_a9_spi_locked(mesa, drop, drop + MESA_A9_FRAME_LEN,
-								 MESA_A9_FRAME_LEN);
-				memzero_explicit(drop, 2 * MESA_A9_FRAME_LEN);
+					ret = mesa_a9_spi_locked(mesa, drop, drop + frame_len,
+								 frame_len);
+				memzero_explicit(drop, 2 * frame_len);
 				kvfree(drop);
 				if (!ret)
 					ret = mesa_a9_spi_locked(mesa, mesa_a9_capture_start_tx, NULL,
@@ -2606,20 +2752,35 @@ wait:
 	if (ret)
 		goto pause;
 
-	frame = kvzalloc(MESA_A9_FRAME_LEN, GFP_KERNEL);
-	zeros = kvzalloc(MESA_A9_FRAME_LEN, GFP_KERNEL);
+	frame = kvzalloc(frame_len, GFP_KERNEL);
+	zeros = kvzalloc(frame_len, GFP_KERNEL);
 	if (!frame || !zeros) {
 		ret = -ENOMEM;
 		goto pause;
 	}
-	ret = mesa_a9_spi_locked(mesa, zeros, frame, MESA_A9_FRAME_LEN);
+	ret = mesa_a9_spi_locked(mesa, zeros, frame, frame_len);
 	if (ret)
 		goto pause;
 
+	if (frame_len == mesa->variant->frame_len && mesa->variant->subarray_len) {
+		size_t n = mesa->variant->subarray_len, off;
+
+		for (off = 0; off < frame_len; off += n) {
+			if (get_unaligned_le32(frame + off + 3) != n ||
+			    get_unaligned_le16(frame + off + n - 2) != mesa_a9_crc16(frame + off, n - 2))
+				dev_warn_ratelimited(mesa->dev, "capture subarray %zu failed length/CRC check\n",
+						     off / n);
+		}
+	}
 	mesa->capture_complete = true;
-	mesa->capture_len = MESA_A9_FRAME_LEN;
+	mesa->capture_len = frame_len;
 	if (mode == 1 && mesa->bio.capturing)
 		mesa->last_match_frame = jiffies | 1;
+	if (relay && frame_len != mesa->variant->frame_len) {
+		dev_warn(mesa->dev, "8-bit capture (%zu bytes) cannot be relayed\n", frame_len);
+		ret = -EMSGSIZE;
+		goto pause;
+	}
 	if (relay) {
 		relay_ret = mesa_a9_relay_frame_locked(mesa, frame,
 						 &image_result, mode == 2,
@@ -2644,9 +2805,9 @@ pause:
 		ret = pause_ret;
 done:
 	if (frame)
-		memzero_explicit(frame, MESA_A9_FRAME_LEN);
+		memzero_explicit(frame, frame_len);
 	if (zeros)
-		memzero_explicit(zeros, MESA_A9_FRAME_LEN);
+		memzero_explicit(zeros, frame_len);
 	kvfree(frame);
 	kvfree(zeros);
 	mesa->last_status = st;
@@ -3973,13 +4134,32 @@ static int mesa_a9_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
 	struct mesa_a9 *mesa;
-	u32 off_ms = MESA_A9_OFF_DEFAULT_MS;
+	u32 on_gap, off_gap, on_delay, off_ms;
 	int ret;
 
 	mesa = devm_kzalloc(dev, sizeof(*mesa), GFP_KERNEL);
 	if (!mesa)
 		return -ENOMEM;
 
+	mesa->variant = spi_get_device_match_data(spi);
+	if (!mesa->variant)
+		return -ENODEV;
+
+	on_gap = mesa->variant->on_gap_ms;
+	off_gap = mesa->variant->off_gap_ms;
+	on_delay = mesa->variant->on_delay_ms;
+	off_ms = mesa->variant->off_delay_ms;
+	if (mesa->variant->sanddollar) {
+		device_property_read_u32(dev, "apple,power-on-1v8-3v0-delay-ms", &on_gap);
+		device_property_read_u32(dev, "apple,power-off-3v0-1v8-delay-ms", &off_gap);
+		device_property_read_u32(dev, "apple,power-on-delay-ms", &on_delay);
+		if (!on_gap || on_gap > 5000 || !off_gap || off_gap > 5000 ||
+		    !on_delay || on_delay > 5000)
+			return -EINVAL;
+	}
+	mesa->on_gap_us = on_gap * 1000;
+	mesa->off_gap_us = off_gap * 1000;
+	mesa->on_delay_ms = on_delay;
 	mesa->dev = dev;
 	mesa->spi = spi;
 	mesa->patch_half = -1;
@@ -4008,8 +4188,8 @@ static int mesa_a9_probe(struct spi_device *spi)
 	    (!off_ms || off_ms > MESA_A9_OFF_MAX_MS)) {
 		dev_warn(dev, "power-off delay %u ms outside 1..%u; using %u\n",
 			 off_ms, MESA_A9_OFF_MAX_MS,
-			 MESA_A9_OFF_DEFAULT_MS);
-		off_ms = MESA_A9_OFF_DEFAULT_MS;
+			 mesa->variant->off_delay_ms);
+		off_ms = mesa->variant->off_delay_ms;
 	}
 	mesa->power_off_ms = off_ms;
 
@@ -4035,6 +4215,8 @@ static int mesa_a9_probe(struct spi_device *spi)
 	 * is passed here. It starts disabled and is enabled only after an explicit
 	 * power-on has settled both rails.
 	 */
+	if (!spi->irq && mesa->variant->sanddollar)
+		return dev_err_probe(dev, -EINVAL, "missing sensor IRQ\n");
 	if (spi->irq < 0)
 		return dev_err_probe(dev, spi->irq, "IRQ lookup\n");
 	if (spi->irq > 0) {
@@ -4107,13 +4289,15 @@ static void mesa_a9_shutdown(struct spi_device *spi)
 }
 
 static const struct of_device_id mesa_a9_of_match[] = {
-	{ .compatible = "apple,s8000-mesa" },
+	{ .compatible = "apple,s8000-mesa", .data = &mesa_s8000 },
+	{ .compatible = "apple,t8010-mesa", .data = &mesa_t8010 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, mesa_a9_of_match);
 
 static const struct spi_device_id mesa_a9_spi_id[] = {
-	{ "s8000-mesa" },
+	{ "s8000-mesa", (kernel_ulong_t)&mesa_s8000 },
+	{ "t8010-mesa", (kernel_ulong_t)&mesa_t8010 },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, mesa_a9_spi_id);
