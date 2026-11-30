@@ -73,6 +73,18 @@
 		enable-active-high;
 		off-on-delay-us = <100000>;
 	};
+
+	/*
+	 * The battery rail, which feeds the baseband directly (the PMU only
+	 * switches it with bb_on). Describing it gives the modem node a supply,
+	 * which is what makes the PCI pwrctrl core create its device.
+	 */
+	vbat: regulator-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "vbat";
+		regulator-always-on;
+		regulator-boot-on;
+	};
 };
 
 &pcie0 {
@@ -136,6 +148,7 @@
 		baseband: modem@0,0 {
 			compatible = "pci17cb,300";
 			reg = <0x30000 0x0 0x0 0x0 0x0>;
+			vbat-supply = <&vbat>;
 			bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
 			radio-on-gpios = <&pinctrl_ap 140 GPIO_ACTIVE_LOW>;
 			reset-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_LOW>;
@@ -271,10 +284,12 @@
  * the CS35L21 on MCA2. Its digital LDO
  * pulldown is D2255 line 12 (ADT function-digitalldo_pulldown), which
  * iOS drives low before it uses the codec; the shared PMU node keeps
- * that line reserved, these phones free it.
+ * that line reserved, these phones free it. Lines 2 and 14 are the
+ * baseband's bb_on and bb_ldo (ADT baseband function-bb_on / bb_ldo),
+ * driven by its PCI power control.
  */
 &pmu_gpio {
-	gpio-reserved-ranges = <0 8>, <9 1>, <11 1>, <13 8>;
+	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <11 1>, <13 1>, <15 6>;
 };
 
 /* ADT mca0 function-i2s_route: aud0 -> pin0 */
