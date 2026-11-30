@@ -16,10 +16,58 @@ maintainers:
 
 allOf:
   - $ref: dai-common.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8020-mca
+    then:
+      # The A12's clusters are 0x800 apart. Its samples move through SmartIO
+      # DMA, which has endpoints only for the SERDES units the device uses,
+      # so only those are listed.
+      properties:
+        dmas:
+          minItems: 1
+        dma-names:
+          minItems: 1
+          items:
+            pattern: '^(tx|rx)[0-5][ab]$'
+    else:
+      properties:
+        dmas:
+          minItems: 16
+        dma-names:
+          minItems: 16
+          items:
+            - const: tx0a
+            - const: rx0a
+            - const: tx0b
+            - const: rx0b
+            - const: tx1a
+            - const: rx1a
+            - const: tx1b
+            - const: rx1b
+            - const: tx2a
+            - const: rx2a
+            - const: tx2b
+            - const: rx2b
+            - const: tx3a
+            - const: rx3a
+            - const: tx3b
+            - const: rx3b
+            - const: tx4a
+            - const: rx4a
+            - const: tx4b
+            - const: rx4b
+            - const: tx5a
+            - const: rx5a
+            - const: tx5b
+            - const: rx5b
 
 properties:
   compatible:
     oneOf:
+      - const: apple,t8020-mca
       - items:
           - const: apple,t6020-mca
           - const: apple,t8103-mca
@@ -49,7 +97,6 @@ properties:
     const: 0
 
   dmas:
-    minItems: 16
     maxItems: 24
     description:
       DMA channels corresponding to the SERDES units in the peripheral. They are
@@ -57,32 +104,7 @@ properties:
       as associated to the TXA, RXA, TXB, RXB units.
 
   dma-names:
-    minItems: 16
-    items:
-      - const: tx0a
-      - const: rx0a
-      - const: tx0b
-      - const: rx0b
-      - const: tx1a
-      - const: rx1a
-      - const: tx1b
-      - const: rx1b
-      - const: tx2a
-      - const: rx2a
-      - const: tx2b
-      - const: rx2b
-      - const: tx3a
-      - const: rx3a
-      - const: tx3b
-      - const: rx3b
-      - const: tx4a
-      - const: rx4a
-      - const: tx4b
-      - const: rx4b
-      - const: tx5a
-      - const: rx5a
-      - const: tx5b
-      - const: rx5b
+    maxItems: 24
     description: |
       Names for the DMA channels: 'tx'/'rx', then cluster number, then 'a'/'b'
       based on the associated SERDES unit.
