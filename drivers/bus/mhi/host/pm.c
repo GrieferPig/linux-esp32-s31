@@ -1213,6 +1213,9 @@ int mhi_async_power_up(struct mhi_controller *mhi_cntrl)
 		DEV_ST_TRANSITION_PBL : DEV_ST_TRANSITION_READY;
 
 	mhi_queue_state_transition(mhi_cntrl, next_state);
+	/* Already in SBL: no EE change event will come for it */
+	if (current_ee == MHI_EE_SBL)
+		mhi_queue_state_transition(mhi_cntrl, DEV_ST_TRANSITION_SBL);
 
 	mutex_unlock(&mhi_cntrl->pm_mutex);
 
