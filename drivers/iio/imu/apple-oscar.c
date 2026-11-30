@@ -87,6 +87,7 @@
 #define OSCAR_IDLE_MS		3000
 
 struct oscar_variant {
+	const char *chip;		/* "M7" or "M8", for messages */
 	const char *fw_name;		/* default, when the node names none */
 	unsigned int rom_ready_ms;	/* wait for the boot ROM's '?' */
 };
@@ -205,10 +206,10 @@ static void oscar_packet(struct oscar *o, const u8 *pkt, size_t len)
 		complete(&o->fw_ready);
 		return;
 	case OSCAR_REP_LOG:
-		dev_dbg(o->dev, "M7: %.*s\n", (int)plen, payload);
+		dev_dbg(o->dev, "%s: %.*s\n", o->variant->chip, (int)plen, payload);
 		return;
 	case OSCAR_REP_BAD_PACKET:
-		dev_dbg(o->dev, "M7 rejected a packet\n");
+		dev_dbg(o->dev, "%s rejected a packet\n", o->variant->chip);
 		if (o->cmd_seq) {
 			o->cmd_failed = true;
 			complete(&o->cmd_done);
@@ -693,7 +694,7 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 
 	if (!wait_for_completion_timeout(&o->rom_ready,
 					 msecs_to_jiffies(o->variant->rom_ready_ms))) {
-		dev_err(o->dev, "no answer from the M7 boot ROM\n");
+		dev_err(o->dev, "no answer from the %s boot ROM\n", o->variant->chip);
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
@@ -710,24 +711,24 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 		goto fail;
 	}
 	if (!wait_for_completion_timeout(&o->rom_done, msecs_to_jiffies(20000))) {
-		dev_err(o->dev, "the M7 boot ROM did not answer the image\n");
+		dev_err(o->dev, "the %s boot ROM did not answer the image\n", o->variant->chip);
 		ret = -ETIMEDOUT;
 		goto fail;
 	}
 	if (!o->rom_ok) {
 		/* the M8's ROM answers F0 to F4: magic, size, header CRC, image CRC, base */
-		dev_err(o->dev, "the M7 boot ROM refused the image (%c%c)\n",
+		dev_err(o->dev, "the %s boot ROM refused the image (%c%c)\n", o->variant->chip,
 			isprint(o->line[0]) ? o->line[0] : '?',
 			isprint(o->line[1]) ? o->line[1] : '?');
 		ret = -EINVAL;
 		goto fail;
 	}
 	if (!wait_for_completion_timeout(&o->fw_ready, msecs_to_jiffies(2000)))
-		dev_warn(o->dev, "no ready report from the M7 firmware\n");
+		dev_warn(o->dev, "no ready report from the %s firmware\n", o->variant->chip);
 
 	if (!oscar_get_prop(o, OSCAR_DEV_SYSTEM, OSCAR_PROP_BUILD, build, &n)) {
 		build[n] = 0;
-		dev_info(o->dev, "M7 firmware %s\n", build);
+		dev_info(o->dev, "%s firmware %s\n", o->variant->chip, build);
 	}
 
 	for (i = 0; i < OSCAR_NUM_SENSORS; i++)
@@ -763,7 +764,7 @@ static void oscar_boot_work(struct work_struct *work)
 	}
 	release_firmware(fw);
 	if (ret) {
-		dev_err(o->dev, "M7 boot failed: %d\n", ret);
+		dev_err(o->dev, "%s boot failed: %d\n", o->variant->chip, ret);
 		return;
 	}
 
@@ -893,12 +894,14 @@ static int oscar_suspend(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(oscar_pm_ops, oscar_suspend, NULL);
 
 static const struct oscar_variant oscar_m7 = {
+	.chip = "M7",
 	.fw_name = "apple/s5l8960x-oscar.bin",
 	.rom_ready_ms = 1000,
 };
 
 /* The firmware image is per board (ipad5, ipad5b): the node names it. */
 static const struct oscar_variant oscar_m8 = {
+	.chip = "M8",
 	.rom_ready_ms = 10000,
 };
 
