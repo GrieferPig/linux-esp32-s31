@@ -862,7 +862,8 @@ static void apple_aop_announce(struct apple_aop_ep *ep, u32 channel, const void 
 	rw->aop = ep->aop;
 	rw->service.aop = ep->aop;
 	rw->service.endpoint = ep->index;
-	rw->service.channel = le32_to_cpu(announce->channel);
+	/* The firmware routes requests by the queue entry's channel. */
+	rw->service.channel = channel;
 	dev_dbg(ep->aop->dev, "service %.20s: channel %u, announced %#x\n",
 		announce->name, channel, le32_to_cpu(announce->channel));
 	memcpy(rw->service.name, announce->name, sizeof(announce->name));
@@ -1118,7 +1119,7 @@ void apple_aop_unlisten(const struct apple_aop_service *service)
 EXPORT_SYMBOL_GPL(apple_aop_unlisten);
 
 static int apple_aop_send_epic(struct apple_aop_ep *ep, u32 channel, u16 subtype, u16 tag,
-			       const void *data, size_t len)
+			       const void *data, size_t len, size_t reply_len)
 {
 	struct afk_ring *ring = &ep->tx;
 	struct afk_qe_header qe;
@@ -1130,6 +1131,8 @@ static int apple_aop_send_epic(struct apple_aop_ep *ep, u32 channel, u16 subtype
 		.category = EPIC_CATEGORY_NOTIFY,
 		.subtype = cpu_to_le16(subtype),
 		.tag = cpu_to_le16(tag),
+		/* As iOS: the room the caller has for reply data */
+		.inline_len = cpu_to_le32(reply_len),
 	};
 	size_t base, rptr, wptr, total = sizeof(hdr) + len, used;
 
@@ -1183,7 +1186,8 @@ int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const v
 		mutex_unlock(&ep->lock);
 		return -EBUSY;
 	}
-	ret = apple_aop_send_epic(ep, service->channel, subtype, tag + 1, data, len);
+	ret = apple_aop_send_epic(ep, service->channel, subtype, tag + 1, data, len,
+				  reply ? reply_len : 0);
 	if (!ret)
 		ep->calls[tag] = &call;
 	mutex_unlock(&ep->lock);
