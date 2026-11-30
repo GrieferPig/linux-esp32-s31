@@ -498,19 +498,8 @@
 			};
 		};
 
-		/*
-		 * SPI1 -- transport for the multi-touch controller.
-		 *
-		 * Exposed as spidev on purpose.  Per the build plan, v1 drives the
-		 * panel from a userspace daemon that speaks Apple's Z2 protocol
-		 * and injects events via uinput; writing a kernel multitouch
-		 * driver is explicitly out of scope for "LXDE on glass".
-		 *
-		 * Bound by the Sandcastle-port spi-s5l8940x.c (built from
-		 * patches/files-sandcastle-port/).  The ADT records DMA channels
-		 * 11/12 on the cdma controller if PIO ever becomes the bottleneck.
-		 */
-				spi1: spi@2100000 {
+		/* SPI1 -- transport for the multi-touch controller. */
+		spi1: spi@2100000 {
 			compatible = "apple,s5l8940x-spi";
 			reg = <0x2100000 0x1000>;
 			interrupts = <29>;
@@ -520,10 +509,16 @@
 			status = "okay";
 
 			touch@0 {
-				compatible = "apple,z2-multitouch";
+				compatible = "apple,p105-z2-multitouch";
 				reg = <0>;
 				spi-max-frequency = <5000000>;
 				generation = <1>;
+				firmware-name = "P105.mtprops";
+				apple,firmware-execute-address = <0x10003400>;
+				apple,calibration-address = <0x10009000>;
+				/* The live iOS 8.4.1 personality uses 0x17c9. */
+				apple,fll-mval = <0x17c9>;
+				apple,scan-start-report = [9b 0b 0b 02];
 				hv-supply = <&touch_ana>;
 				core-supply = <&touch_ldo>;
 				/* The ADT writes GPIOs as (port << 8) | pin, eight
