@@ -1426,22 +1426,36 @@ static unsigned int s3c24xx_serial_getclk(struct s3c24xx_uart_port *ourport,
 			quot = div / 16 - 1;
 			baud = rate / div;
 		} else if (drv_data->has_ubrdiv_oversampling) {
-			unsigned int oversampling;
-			unsigned int divisor;
+			unsigned int oversampling = 0;
+			unsigned int divisor = 0;
+			unsigned int best = UINT_MAX;
+			unsigned int osr;
 
-			oversampling = min_t(unsigned long,
-					     T8010_MAX_OVERSAMPLING,
-					     rate / req_baud);
-			if (oversampling < T8010_MIN_OVERSAMPLING) {
-				clk_put(clk);
-				continue;
+			/*
+			 * Take the highest oversampling whose divisor comes
+			 * closest: 1 Mbaud from 24 MHz needs 12 x 2, which
+			 * 16 x anything cannot give.
+			 */
+			for (osr = T8010_MAX_OVERSAMPLING;
+			     osr >= T8010_MIN_OVERSAMPLING; osr--) {
+				unsigned int div, off;
+
+				div = DIV_ROUND_CLOSEST(rate,
+							(unsigned long)osr *
+							req_baud);
+				if (!div ||
+				    div > FIELD_MAX(T8010_UBRDIV_DIV) + 1)
+					continue;
+
+				off = abs_diff(rate / (div * osr),
+					       (unsigned long)req_baud);
+				if (off < best) {
+					best = off;
+					oversampling = osr;
+					divisor = div;
+				}
 			}
-
-			divisor = DIV_ROUND_CLOSEST(rate,
-						    (unsigned long)oversampling *
-						    req_baud);
-			if (!divisor ||
-			    divisor > FIELD_MAX(T8010_UBRDIV_DIV) + 1) {
+			if (!oversampling) {
 				clk_put(clk);
 				continue;
 			}
