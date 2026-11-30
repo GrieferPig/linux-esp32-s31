@@ -70,6 +70,7 @@ config APPLE_OSCAR
 	depends on SERIAL_DEV_BUS
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on OF
+	select CRC32
 	help
 	  Say yes here for the accelerometer, gyroscope and compass of the
 	  Apple A7 iPads and the iPad Air 2, which sit behind the M7 or M8

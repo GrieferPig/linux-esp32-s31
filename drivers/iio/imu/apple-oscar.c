@@ -41,6 +41,7 @@
  */
 
 #include <linux/completion.h>
+#include <linux/crc32.h>
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
@@ -53,6 +54,7 @@
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/serdev.h>
+#include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
@@ -92,6 +94,7 @@ struct oscar_variant {
 	unsigned int rom_ready_ms;	/* wait for the boot ROM's '?' */
 	u8 rom_sync;			/* byte the boot ROM trims its clock on, or 0 */
 	bool batch_is_report;		/* the batch interval is the report interval */
+	bool no_32k;			/* no 32 kHz clock: its firmware needs the patch */
 };
 
 enum oscar_state {
@@ -686,7 +689,100 @@ static int oscar_rom_wait(struct oscar *o)
 	return -ETIMEDOUT;
 }
 
-static int oscar_boot(struct oscar *o, const struct firmware *fw)
+/*
+ * Under Linux the J81's M8 never gets its 32 kHz clock: its alarm timer
+ * (0x40040000) stands still. Where iOS has it from is not known yet. The
+ * ipad5b firmware waits for that counter at start, takes every time stamp
+ * from it and sleeps deeply until its alarm, so it hangs, reports nothing or
+ * panics on a time stamp. For that one image, patch it to count time on its
+ * free-running 1 MHz timer (0x400e0008) and to sleep lightly:
+ *
+ *   0x1ffc4ade  counter read -> ~TC of the 1 MHz timer (a stub at 0x1ffc5bd2)
+ *   0x1ffc5bce  wait for the RTC to start -> return at once
+ *   0x1ffc5c2e  preset the RTC -> return at once
+ *   0x1ffc49d0  "RTC clock is broken" check after deep sleep -> skipped
+ *   0x1ffc879a  time scale 15625/512 (32 kHz ticks to us) -> 512/512
+ *   0x1ffc8768  counter wrapped -> a stub at 0x1ffc5c30 that adds the 2^32 us
+ *               itself (IRQs off, sequence count kept), as the alarm IRQ
+ *               that does it in the original never fires
+ *   0x1ffc48b6  idle -> always the light sleep (WFI, clocks on); nothing
+ *               wakes it from the deep one
+ *
+ * The bytes are our own code; Apple's image is recognised by its CRC, and
+ * both header CRCs are recomputed for the boot ROM.
+ */
+struct oscar_fw_patch {
+	u32 addr;
+	u8 len;
+	u8 bytes[44];
+};
+
+static const struct oscar_fw_patch oscar_ipad5b_patches[] = {
+	{ 0x1ffc4ade,  6, { 0x01, 0xf0, 0x78, 0xb8, 0x00, 0xbf } },
+	{ 0x1ffc5bce, 18, { 0x00, 0x20, 0x70, 0x47, 0x02, 0x48, 0x00, 0x68, 0xc0, 0x43,
+			    0x70, 0x47, 0x00, 0xbf, 0x08, 0x00, 0x0e, 0x40 } },
+	{ 0x1ffc5c2e,  2, { 0x70, 0x47 } },
+	{ 0x1ffc5c30, 44, { 0x42, 0x1a, 0xb2, 0xf1, 0x00, 0x4f, 0x0e, 0xd9, 0xef, 0xf3,
+			    0x10, 0x83, 0x72, 0xb6, 0xa2, 0x68, 0x01, 0x32, 0xa2, 0x60,
+			    0x01, 0x36, 0x66, 0x60, 0xe0, 0x60, 0x01, 0x32, 0xa2, 0x60,
+			    0x22, 0x61, 0x83, 0xf3, 0x10, 0x88, 0x00, 0xe0, 0x08, 0x46,
+			    0x02, 0xf0, 0x9c, 0xbd } },
+	{ 0x1ffc49d0,  2, { 0x2b, 0xe0 } },
+	{ 0x1ffc879a,  4, { 0x40, 0xf2, 0x00, 0x23 } },
+	{ 0x1ffc8768,  4, { 0xfd, 0xf7, 0x62, 0xba } },
+	{ 0x1ffc48b6,  2, { 0x00, 0xbf } },
+};
+
+#define OSCAR_FW_HDR		16
+#define OSCAR_FW_BASE		0x1ffb0000
+#define OSCAR_IPAD5B_CRC	0xbfa66965	/* AOFB-27~139418 */
+
+static u32 oscar_crc32(const void *p, size_t len)
+{
+	return ~crc32_le(~0, p, len);
+}
+
+/* Returns a patched copy to kvfree(), NULL to use the image as it is. */
+static u8 *oscar_fixup_firmware(struct oscar *o, const struct firmware *fw)
+{
+	size_t plen = fw->size - OSCAR_FW_HDR;
+	u8 *data;
+	int i;
+
+	if (!o->variant->no_32k)
+		return NULL;
+	if (fw->size < OSCAR_FW_HDR || get_unaligned_le32(fw->data + 4) * 4 != plen ||
+	    get_unaligned_le32(fw->data + 8) != OSCAR_IPAD5B_CRC ||
+	    oscar_crc32(fw->data + OSCAR_FW_HDR, plen) != OSCAR_IPAD5B_CRC) {
+		dev_warn(o->dev,
+			 "%s firmware is not the one this driver can patch (CRC %08x, not %08x): it will wait for a 32 kHz clock it does not get\n",
+			 o->variant->chip,
+			 fw->size >= OSCAR_FW_HDR ? get_unaligned_le32(fw->data + 8) : 0,
+			 OSCAR_IPAD5B_CRC);
+		return NULL;
+	}
+
+	data = kvmemdup(fw->data, fw->size, GFP_KERNEL);
+	if (!data)
+		return NULL;
+	for (i = 0; i < ARRAY_SIZE(oscar_ipad5b_patches); i++) {
+		const struct oscar_fw_patch *f = &oscar_ipad5b_patches[i];
+		size_t off = f->addr - OSCAR_FW_BASE;
+
+		if (off + f->len > plen) {
+			kvfree(data);
+			return NULL;
+		}
+		memcpy(data + OSCAR_FW_HDR + off, f->bytes, f->len);
+	}
+	put_unaligned_le32(oscar_crc32(data + OSCAR_FW_HDR, plen), data + 8);
+	put_unaligned_le32(oscar_crc32(data, 12), data + 12);
+	dev_info(o->dev, "%s firmware patched to run without its 32 kHz clock\n",
+		 o->variant->chip);
+	return data;
+}
+
+static int oscar_boot(struct oscar *o, const u8 *image, size_t size)
 {
 	unsigned long flags;
 	u8 build[0x80];
@@ -733,10 +829,10 @@ static int oscar_boot(struct oscar *o, const struct firmware *fw)
 	o->state = OSCAR_ROM_LOAD;
 	spin_unlock_irqrestore(&o->lock, flags);
 
-	ret = serdev_device_write(o->serdev, fw->data, fw->size, msecs_to_jiffies(5000));
+	ret = serdev_device_write(o->serdev, image, size, msecs_to_jiffies(5000));
 	if (ret < 0)
 		goto fail;
-	if (ret != fw->size) {
+	if (ret != size) {
 		ret = -EIO;
 		goto fail;
 	}
@@ -774,6 +870,7 @@ static void oscar_boot_work(struct work_struct *work)
 {
 	struct oscar *o = container_of(work, struct oscar, boot_work);
 	const struct firmware *fw;
+	u8 *patched;
 	int ret, tries;
 
 	for (tries = 0; tries < 10; tries++) {
@@ -787,11 +884,13 @@ static void oscar_boot_work(struct work_struct *work)
 		return;
 	}
 
+	patched = oscar_fixup_firmware(o, fw);
 	for (tries = 0; tries < 2; tries++) {
-		ret = oscar_boot(o, fw);
+		ret = oscar_boot(o, patched ?: fw->data, fw->size);
 		if (!ret)
 			break;
 	}
+	kvfree(patched);
 	release_firmware(fw);
 	if (ret) {
 		dev_err(o->dev, "%s boot failed: %d\n", o->variant->chip, ret);
@@ -935,6 +1034,7 @@ static const struct oscar_variant oscar_m8 = {
 	.rom_sync = 0x80,
 	.rom_ready_ms = 10000,
 	.batch_is_report = true,
+	.no_32k = true,
 };
 
 static const struct of_device_id oscar_of_match[] = {
