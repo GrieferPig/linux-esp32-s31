@@ -35,6 +35,13 @@
  * 2000 degrees/s) and a 25-30 C temperature word. Property 0 is the report interval in
  * microseconds (0 stops the sensor), property 0x16 the batch interval.
  *
+ * Each sensor is an IIO device with a buffer that the driver fills with
+ * every record, as it arrives; a record's timestamp is the arrival time of
+ * its packet, less its age by the coprocessor's clock. The coprocessor
+ * delivers on its own, so there is no trigger: nothing a user of the buffer
+ * can leave unset or clear.
+ * Polled reads stream on demand and stop after OSCAR_IDLE_MS unused.
+ *
  * All of this is from iOS 12.5.8's AppleOscar and the firmware, and was
  * checked on a J71. The M7 drops the tail of packets sent back to back, so
  * commands go out in short pieces.
@@ -46,7 +53,9 @@
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
+#include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
+#include <linux/iio/kfifo_buf.h>
 #include <linux/kernel.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
@@ -56,6 +65,7 @@
 #include <linux/serdev.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <linux/units.h>
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 
@@ -87,6 +97,9 @@
 #define OSCAR_TEMP_NONE		0x7fffffff
 
 #define OSCAR_IDLE_MS		3000
+#define OSCAR_PENDING		8	/* samples queued for the buffer per packet */
+#define OSCAR_MIN_HZ		1
+#define OSCAR_MAX_HZ		100
 
 struct oscar_variant {
 	const char *chip;		/* "M7" or "M8", for messages */
@@ -113,6 +126,11 @@ enum oscar_kind {
 
 struct oscar;
 
+struct oscar_sample {
+	s32 xyz[3];
+	s64 ts;
+};
+
 struct oscar_sensor {
 	struct oscar *oscar;
 	struct iio_dev *indio_dev;
@@ -121,10 +139,15 @@ struct oscar_sensor {
 	u8 report;
 	u32 interval_us;
 	bool streaming;
+	bool buffered;			/* buffer on: stream until it goes off */
 	bool fresh;
 	unsigned long last_use;
 	s32 xyz[3];
 	s32 temp;
+	s64 ts;
+	/* filled under the oscar's lock, pushed after it is dropped */
+	struct oscar_sample pending[OSCAR_PENDING];
+	unsigned int npending;
 	struct iio_mount_matrix orientation;
 };
 
@@ -177,8 +200,35 @@ static u16 oscar_checksum(const u8 *buf, size_t len)
 
 /* ---- receive side, called from the serdev receive path ---- */
 
+/*
+ * A record's time is the coprocessor's, in microseconds. The newest record
+ * of a packet is stamped with the time the packet arrived and the older ones
+ * that much earlier as the coprocessor's clock says.
+ */
+static u64 oscar_newest_time(const u8 *p, size_t len)
+{
+	u64 t, newest = 0;
+	size_t off;
+
+	for (off = 0; off + OSCAR_REC_LEN <= len; ) {
+		const u8 *r = p + off;
+
+		if (r[0] <= 1) {
+			t = get_unaligned_le64(r + 2);
+			if (t > newest)
+				newest = t;
+		}
+		if (r[1] < 10)
+			break;
+		off += r[1];
+	}
+	return newest;
+}
+
 static void oscar_sensor_report(struct oscar *o, struct oscar_sensor *s, const u8 *p, size_t len)
 {
+	s64 now = iio_get_time_ns(s->indio_dev);
+	u64 newest = oscar_newest_time(p, len), t;
 	size_t off;
 
 	for (off = 0; off + OSCAR_REC_LEN <= len; ) {
@@ -186,11 +236,19 @@ static void oscar_sensor_report(struct oscar *o, struct oscar_sensor *s, const u
 		u8 rec_len = r[1];
 
 		if (r[0] <= 1) {
+			t = get_unaligned_le64(r + 2);
 			s->xyz[0] = get_unaligned_le32(r + 0x10);
 			s->xyz[1] = get_unaligned_le32(r + 0x14);
 			s->xyz[2] = get_unaligned_le32(r + 0x18);
 			s->temp = get_unaligned_le32(r + 0x1c);
+			s->ts = now - (s64)min(newest - t, (u64)NSEC_PER_SEC) * NSEC_PER_USEC;
 			s->fresh = true;
+			if (s->buffered && s->npending < OSCAR_PENDING) {
+				struct oscar_sample *q = &s->pending[s->npending++];
+
+				memcpy(q->xyz, s->xyz, sizeof(q->xyz));
+				q->ts = s->ts;
+			}
 		}
 		if (rec_len < 10)
 			break;
@@ -276,6 +334,33 @@ static void oscar_parse(struct oscar *o)
 	}
 }
 
+/* Hand the queued samples to the buffers, after the oscar's lock is dropped. */
+static void oscar_push_pending(struct oscar *o)
+{
+	struct oscar_sample q[OSCAR_PENDING];
+	struct {
+		s32 xyz[3];
+		aligned_s64 ts;
+	} scan = { };
+	unsigned long flags;
+	unsigned int i, j, n;
+
+	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+		struct oscar_sensor *s = &o->sensor[i];
+
+		spin_lock_irqsave(&o->lock, flags);
+		n = s->npending;
+		memcpy(q, s->pending, n * sizeof(q[0]));
+		s->npending = 0;
+		spin_unlock_irqrestore(&o->lock, flags);
+
+		for (j = 0; j < n; j++) {
+			memcpy(scan.xyz, q[j].xyz, sizeof(scan.xyz));
+			iio_push_to_buffers_with_ts(s->indio_dev, &scan, sizeof(scan), q[j].ts);
+		}
+	}
+}
+
 static size_t oscar_receive_buf(struct serdev_device *serdev, const u8 *data, size_t count)
 {
 	struct oscar *o = serdev_device_get_drvdata(serdev);
@@ -323,6 +408,7 @@ static size_t oscar_receive_buf(struct serdev_device *serdev, const u8 *data, si
 	}
 	spin_unlock_irqrestore(&o->lock, flags);
 
+	oscar_push_pending(o);
 	return count;
 }
 
@@ -480,7 +566,7 @@ static void oscar_idle_work(struct work_struct *work)
 		struct oscar_sensor *s = &o->sensor[i];
 
 		mutex_lock(&s->lock);
-		if (s->streaming) {
+		if (s->streaming && !s->buffered) {
 			if (time_after(jiffies, s->last_use + msecs_to_jiffies(OSCAR_IDLE_MS)))
 				oscar_stream(s, false);
 			else
@@ -539,14 +625,22 @@ static const struct iio_chan_spec_ext_info oscar_ext_info[] = {
 	{ }
 };
 
-#define OSCAR_AXIS(_type, _axis, _index, _ext) {			\
+#define OSCAR_AXIS(_type, _axis, _index) {				\
 	.type = _type,							\
 	.modified = 1,							\
 	.channel2 = IIO_MOD_##_axis,					\
 	.address = _index,						\
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),			\
 	.info_mask_shared_by_type = BIT(IIO_CHAN_INFO_SCALE),		\
-	.ext_info = _ext,						\
+	.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),	\
+	.ext_info = oscar_ext_info,					\
+	.scan_index = _index,						\
+	.scan_type = {							\
+		.sign = 's',						\
+		.realbits = 32,						\
+		.storagebits = 32,					\
+		.endianness = IIO_CPU,					\
+	},								\
 }
 
 #define OSCAR_TEMP {							\
@@ -554,26 +648,30 @@ static const struct iio_chan_spec_ext_info oscar_ext_info[] = {
 	.address = 3,							\
 	.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) |			\
 			      BIT(IIO_CHAN_INFO_SCALE),			\
+	.scan_index = -1,						\
 }
 
 static const struct iio_chan_spec oscar_accel_channels[] = {
-	OSCAR_AXIS(IIO_ACCEL, X, 0, oscar_ext_info),
-	OSCAR_AXIS(IIO_ACCEL, Y, 1, oscar_ext_info),
-	OSCAR_AXIS(IIO_ACCEL, Z, 2, oscar_ext_info),
+	OSCAR_AXIS(IIO_ACCEL, X, 0),
+	OSCAR_AXIS(IIO_ACCEL, Y, 1),
+	OSCAR_AXIS(IIO_ACCEL, Z, 2),
+	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
 static const struct iio_chan_spec oscar_gyro_channels[] = {
-	OSCAR_AXIS(IIO_ANGL_VEL, X, 0, NULL),
-	OSCAR_AXIS(IIO_ANGL_VEL, Y, 1, NULL),
-	OSCAR_AXIS(IIO_ANGL_VEL, Z, 2, NULL),
+	OSCAR_AXIS(IIO_ANGL_VEL, X, 0),
+	OSCAR_AXIS(IIO_ANGL_VEL, Y, 1),
+	OSCAR_AXIS(IIO_ANGL_VEL, Z, 2),
 	OSCAR_TEMP,
+	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
 static const struct iio_chan_spec oscar_magn_channels[] = {
-	OSCAR_AXIS(IIO_MAGN, X, 0, NULL),
-	OSCAR_AXIS(IIO_MAGN, Y, 1, NULL),
-	OSCAR_AXIS(IIO_MAGN, Z, 2, NULL),
+	OSCAR_AXIS(IIO_MAGN, X, 0),
+	OSCAR_AXIS(IIO_MAGN, Y, 1),
+	OSCAR_AXIS(IIO_MAGN, Z, 2),
 	OSCAR_TEMP,
+	IIO_CHAN_SOFT_TIMESTAMP(3),
 };
 
 static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const *chan,
@@ -584,6 +682,10 @@ static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
 		return oscar_sample(s, chan->address, val);
+	case IIO_CHAN_INFO_SAMP_FREQ:
+		*val = USEC_PER_SEC;
+		*val2 = s->interval_us;
+		return IIO_VAL_FRACTIONAL;
 	case IIO_CHAN_INFO_SCALE:
 		switch (chan->type) {
 		case IIO_ACCEL:		/* 1/65536 g in m/s^2 */
@@ -610,8 +712,75 @@ static int oscar_read_raw(struct iio_dev *indio_dev, struct iio_chan_spec const 
 	}
 }
 
+/* A new rate takes effect at once when the sensor is streaming. */
+static int oscar_write_raw(struct iio_dev *indio_dev, struct iio_chan_spec const *chan,
+			   int val, int val2, long mask)
+{
+	struct oscar_sensor *s = *(struct oscar_sensor **)iio_priv(indio_dev);
+	u64 uhz = (u64)val * MICRO + val2;
+	int ret = 0;
+
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
+		return -EINVAL;
+	if (val < 0 || val2 < 0 || uhz < OSCAR_MIN_HZ * MICRO || uhz > OSCAR_MAX_HZ * MICRO)
+		return -EINVAL;
+
+	mutex_lock(&s->lock);
+	s->interval_us = div64_u64((u64)USEC_PER_SEC * MICRO, uhz);
+	if (s->streaming) {
+		ret = oscar_stream(s, false);
+		if (!ret)
+			ret = oscar_stream(s, true);
+	}
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
 static const struct iio_info oscar_iio_info = {
 	.read_raw = oscar_read_raw,
+	.write_raw = oscar_write_raw,
+};
+
+/* The buffer streams for as long as it is on, without the idle timeout. */
+static int oscar_buffer_postenable(struct iio_dev *indio_dev)
+{
+	struct oscar_sensor *s = *(struct oscar_sensor **)iio_priv(indio_dev);
+	unsigned long flags;
+	int ret;
+
+	if (s->oscar->state != OSCAR_RUN)
+		return -EAGAIN;
+	mutex_lock(&s->lock);
+	ret = oscar_stream(s, true);
+	if (!ret) {
+		spin_lock_irqsave(&s->oscar->lock, flags);
+		s->buffered = true;
+		spin_unlock_irqrestore(&s->oscar->lock, flags);
+	}
+	mutex_unlock(&s->lock);
+	return ret;
+}
+
+static int oscar_buffer_predisable(struct iio_dev *indio_dev)
+{
+	struct oscar_sensor *s = *(struct oscar_sensor **)iio_priv(indio_dev);
+	unsigned long flags;
+
+	mutex_lock(&s->lock);
+	spin_lock_irqsave(&s->oscar->lock, flags);
+	s->buffered = false;
+	s->npending = 0;
+	spin_unlock_irqrestore(&s->oscar->lock, flags);
+	/* polled reads may still want it; the idle work stops it later */
+	s->last_use = jiffies;
+	mutex_unlock(&s->lock);
+	schedule_delayed_work(&s->oscar->idle_work, msecs_to_jiffies(OSCAR_IDLE_MS));
+	return 0;
+}
+
+static const struct iio_buffer_setup_ops oscar_buffer_ops = {
+	.postenable = oscar_buffer_postenable,
+	.predisable = oscar_buffer_predisable,
 };
 
 static int oscar_register(struct oscar *o)
@@ -631,13 +800,19 @@ static int oscar_register(struct oscar *o)
 	int i, ret;
 
 	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
-		struct iio_dev *indio_dev = o->sensor[i].indio_dev;
+		struct oscar_sensor *s = &o->sensor[i];
+		struct iio_dev *indio_dev = s->indio_dev;
 
 		indio_dev->name = kinds[i].name;
 		indio_dev->info = &oscar_iio_info;
 		indio_dev->modes = INDIO_DIRECT_MODE;
 		indio_dev->channels = kinds[i].channels;
 		indio_dev->num_channels = kinds[i].num_channels;
+
+		ret = devm_iio_kfifo_buffer_setup(o->dev, indio_dev,
+						  &oscar_buffer_ops);
+		if (ret)
+			return ret;
 		ret = devm_iio_device_register(o->dev, indio_dev);
 		if (ret)
 			return ret;
@@ -907,6 +1082,23 @@ static void oscar_boot_work(struct work_struct *work)
 	}
 }
 
+/* As iio_read_mount_matrix(), for a property of another name. */
+static int oscar_read_matrix(struct device *dev, const char *prop, struct iio_mount_matrix *m)
+{
+	static const char * const identity[] = { "1", "0", "0", "0", "1", "0", "0", "0", "1" };
+	int ret;
+
+	ret = device_property_read_string_array(dev, prop, m->rotation, ARRAY_SIZE(m->rotation));
+	if (ret == ARRAY_SIZE(m->rotation))
+		return 0;
+	if (ret >= 0)
+		return -EINVAL;
+	if (ret != -EINVAL)
+		return ret;
+	memcpy(m->rotation, identity, sizeof(identity));
+	return 0;
+}
+
 static int oscar_probe(struct serdev_device *serdev)
 {
 	static const struct {
@@ -975,13 +1167,18 @@ static int oscar_probe(struct serdev_device *serdev)
 		s->temp = OSCAR_TEMP_NONE;
 	}
 	/*
-	 * The board's mount-matrix is the accelerometer's; the gyroscope and
-	 * compass are other chips whose axes are not known yet, so they
-	 * report in their own frame without a matrix.
+	 * The gyroscope and the compass are chips of their own, each with
+	 * its own axes on the board.
 	 */
 	ret = iio_read_mount_matrix(dev, &o->sensor[OSCAR_ACCEL].orientation);
+	if (!ret)
+		ret = oscar_read_matrix(dev, "gyro-mount-matrix",
+					&o->sensor[OSCAR_GYRO].orientation);
+	if (!ret)
+		ret = oscar_read_matrix(dev, "magn-mount-matrix",
+					&o->sensor[OSCAR_MAGN].orientation);
 	if (ret)
-		return ret;
+		return dev_err_probe(dev, ret, "bad mount matrix\n");
 
 	serdev_device_set_client_ops(serdev, &oscar_serdev_ops);
 	ret = devm_serdev_device_open(dev, serdev);
@@ -1020,7 +1217,28 @@ static int oscar_suspend(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(oscar_pm_ops, oscar_suspend, NULL);
+/* Sensors whose buffer is on stream again; polled ones start on demand. */
+static int oscar_resume(struct device *dev)
+{
+	struct oscar *o = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (o->state != OSCAR_RUN)
+		return 0;
+	for (i = 0; i < OSCAR_NUM_SENSORS; i++) {
+		struct oscar_sensor *s = &o->sensor[i];
+
+		mutex_lock(&s->lock);
+		ret = s->buffered ? oscar_stream(s, true) : 0;
+		mutex_unlock(&s->lock);
+		if (ret)
+			dev_warn(dev, "cannot restart the %s stream: %d\n",
+				 s->indio_dev->name, ret);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(oscar_pm_ops, oscar_suspend, oscar_resume);
 
 static const struct oscar_variant oscar_m7 = {
 	.chip = "M7",
