@@ -10,17 +10,18 @@
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 
-#define BLOCKS 2088
-#define NORMAL_PAGES 128
-#define SLC_PAGES 64
-#define LANES 16
-
 static unsigned int bus = UINT_MAX, cau = UINT_MAX, block = UINT_MAX;
 module_param(bus, uint, 0444);
 module_param(cau, uint, 0444);
 module_param(block, uint, 0444);
+static bool vfl;
+module_param(vfl, bool, 0444);
+MODULE_PARM_DESC(vfl, "Capture both 16 GB VFL banks in SLC view on every lane");
 
 static struct device *parent, *child;
+static u32 buses, caus, blocks, normal_pages, slc_pages, lanes;
+static u32 pages_per_group, record_count;
+static bool legacy;
 
 struct ppns_record {
 	u8 magic[4];
@@ -31,7 +32,7 @@ struct ppns_record {
 
 struct capture {
 	struct mutex lock;
-	u32 next;
+	u32 next, size;
 	loff_t offset;
 	int error;
 	struct ppns_record record;
@@ -49,53 +50,117 @@ static int match_sftl(struct device *dev, const void *controller)
 	       dev->parent == controller;
 }
 
+/* The parent owns the provider and unregisters the child before freeing it.
+ * Call with both devices locked in driver-core order.
+ */
+static const struct apple_ppn *bound_provider(void)
+{
+	const struct apple_ppn *ppn = dev_get_platdata(child);
+
+	if (!device_is_registered(child) || !device_is_bound(parent) ||
+	    strcmp(dev_driver_string(parent), "apple-h2fmi") ||
+	    !device_is_bound(child) || strcmp(dev_driver_string(child), "apple-sftl") ||
+	    !ppn || ppn->dev != parent || !ppn->ops || !ppn->ops->read_page)
+		return NULL;
+	return ppn;
+}
+
+static int capture_geometry(void)
+{
+	const struct apple_ppn *ppn = bound_provider();
+
+	if (!ppn)
+		return -ENODEV;
+	/* Match the same provider tuples as apple_sftl_load(). */
+	if (ppn->buses != 2)
+		return -EOPNOTSUPP;
+	if (ppn->caus == 8 && ppn->blocks == 2088 && ppn->pages == 128)
+		legacy = true;
+	else if (ppn->caus != 2 || ppn->blocks != 1064 || ppn->pages != 256)
+		return -EOPNOTSUPP;
+
+	buses = ppn->buses;
+	caus = ppn->caus;
+	blocks = ppn->blocks;
+	normal_pages = ppn->pages;
+	slc_pages = normal_pages / 2;
+	lanes = buses * caus;
+	if (vfl) {
+		if (legacy)
+			return -EOPNOTSUPP;
+		if (bus != UINT_MAX || cau != UINT_MAX || block != UINT_MAX)
+			return -EINVAL;
+		pages_per_group = slc_pages;
+		record_count = 2 * lanes * pages_per_group;
+	} else {
+		if (bus >= buses || cau >= caus || block >= blocks)
+			return -EINVAL;
+		pages_per_group = normal_pages + slc_pages;
+		record_count = (lanes + (block > 0) + (block + 1 < blocks)) *
+			       pages_per_group;
+	}
+	return 0;
+}
+
 static int read_record(struct capture *s)
 {
 	struct ppns_record *r = &s->record;
 	const struct apple_ppn *ppn;
-	u32 index = s->next / (NORMAL_PAGES + SLC_PAGES);
-	u32 page = s->next % (NORMAL_PAGES + SLC_PAGES);
+	u32 index = s->next / pages_per_group;
+	u32 page = s->next % pages_per_group;
 	u32 physical = block;
-	bool slc = page >= NORMAL_PAGES;
+	bool slc = vfl || page >= normal_pages;
+	bool no_data;
 	int ret, i;
 
-	if (index < LANES) {
-		r->bus = index / 8;
-		r->cau = index % 8;
+	if (vfl) {
+		physical = blocks - 2 + index / lanes;
+		index %= lanes;
+	}
+	if (index < lanes) {
+		/* Preserve the v1 stream order. Use SFTL lane order in v2. */
+		r->bus = legacy ? index / caus : index % buses;
+		r->cau = legacy ? index % caus : index / buses;
 	} else {
 		r->bus = bus;
 		r->cau = cau;
-		physical = index == LANES && block ? block - 1 : block + 1;
+		physical = index == lanes && block ? block - 1 : block + 1;
 	}
-	if (slc)
-		page -= NORMAL_PAGES;
+	if (slc && !vfl)
+		page -= normal_pages;
 
-	/* The parent owns the provider and destroys the child before freeing
-	 * it. Lock both in driver-core order so unbind cannot free its data.
-	 */
+	r->status = 0;
 	device_lock(parent);
 	device_lock(child);
-	ppn = dev_get_platdata(child);
-	if (!device_is_registered(child) || !device_is_bound(parent) ||
-	    strcmp(dev_driver_string(parent), "apple-h2fmi") ||
-	    !device_is_bound(child) || !ppn || ppn->dev != parent ||
-	    ppn->buses != 2 || ppn->caus != 8 || ppn->blocks != BLOCKS ||
-	    ppn->pages != NORMAL_PAGES || !ppn->ops || !ppn->ops->read_page)
+	ppn = bound_provider();
+	if (!ppn || ppn->buses != buses || ppn->caus != caus ||
+	    ppn->blocks != blocks || ppn->pages != normal_pages)
 		ret = -ENODEV;
 	else
 		ret = ppn->ops->read_page(ppn->priv, r->bus, r->cau, physical, page,
 					  slc, s->data, s->oob, &r->status);
 	device_unlock(child);
 	device_unlock(parent);
-	if (ret)
+	/* v2 can distinguish a retired row or an SLC view without a data
+	 * phase from a real page. Neither supplies data to copy.
+	 */
+	no_data = !legacy && ((!ret && r->status == 0x45) ||
+			     (ret == -EIO && slc && r->status == 0x61));
+	if (ret && !no_data)
 		return ret;
-	/* These statuses carry a data phase. A retired row does not. */
-	if (r->status != 0x40 && r->status != 0x42 && r->status != 0x49)
+	if (!no_data && r->status != 0x40 && r->status != 0x42 && r->status != 0x49)
 		return -EIO;
 	memcpy(r->magic, "PPNS", 4);
-	r->version = 1;
-	r->row = cpu_to_le32((slc ? BIT(22) : 0) | (r->cau << 19) | (physical << 7) | page);
-	r->length = cpu_to_le32(sizeof(r->raw));
+	r->version = legacy ? 1 : 2;
+	/* CAU starts at bit 19 on both packages. The 16 GB package uses
+	 * eight page bits and a four-bit CAU field, so SLC selects bit 23.
+	 */
+	r->row = cpu_to_le32((slc ? BIT(legacy ? 22 : 23) : 0) |
+			     (r->cau << 19) | (physical << (legacy ? 7 : 8)) | page);
+	r->length = cpu_to_le32(no_data ? 0 : sizeof(r->raw));
+	s->size = no_data ? offsetof(struct ppns_record, raw) : sizeof(*r);
+	if (no_data)
+		return 0;
 	for (i = 0; i < 4; i++) {
 		u8 *dst = r->raw + 4112 * i;
 		const u8 *data = s->data + 4096 * i;
@@ -119,7 +184,6 @@ static int capture_open(struct inode *inode, struct file *file)
 	if (!s)
 		return -ENOMEM;
 	mutex_init(&s->lock);
-	s->offset = sizeof(s->record);
 	file->private_data = s;
 	return stream_open(inode, file);
 }
@@ -127,7 +191,6 @@ static int capture_open(struct inode *inode, struct file *file)
 static ssize_t capture_read(struct file *file, char __user *out, size_t count, loff_t *pos)
 {
 	struct capture *s = file->private_data;
-	u32 groups = LANES + (block > 0) + (block + 1 < BLOCKS);
 	ssize_t ret;
 
 	if (!count)
@@ -137,8 +200,8 @@ static ssize_t capture_read(struct file *file, char __user *out, size_t count, l
 	ret = s->error;
 	if (ret)
 		goto out;
-	if (s->offset == sizeof(s->record)) {
-		if (s->next == groups * (NORMAL_PAGES + SLC_PAGES))
+	if (s->offset == s->size) {
+		if (s->next == record_count)
 			goto out;
 		ret = read_record(s);
 		if (ret) {
@@ -148,7 +211,7 @@ static ssize_t capture_read(struct file *file, char __user *out, size_t count, l
 		s->next++;
 		s->offset = 0;
 	}
-	ret = simple_read_from_buffer(out, count, &s->offset, &s->record, sizeof(s->record));
+	ret = simple_read_from_buffer(out, count, &s->offset, &s->record, s->size);
 out:
 	mutex_unlock(&s->lock);
 	return ret;
@@ -181,8 +244,6 @@ static int __init capture_init(void)
 	static_assert(sizeof(struct ppns_record) == 16 + 16448);
 	if (!of_machine_is_compatible("apple,p105ap"))
 		return -ENODEV;
-	if (bus >= 2 || cau >= 8 || block >= BLOCKS)
-		return -EINVAL;
 	parent = bus_find_device(&platform_bus_type, NULL, NULL, match_controller);
 	if (!parent)
 		return -ENODEV;
@@ -191,7 +252,13 @@ static int __init capture_init(void)
 		put_device(parent);
 		return -ENODEV;
 	}
-	ret = misc_register(&capture_device);
+	device_lock(parent);
+	device_lock(child);
+	ret = capture_geometry();
+	device_unlock(child);
+	device_unlock(parent);
+	if (!ret)
+		ret = misc_register(&capture_device);
 	if (ret) {
 		put_device(child);
 		put_device(parent);
