@@ -8,20 +8,20 @@
 #include <linux/types.h>
 #include <linux/bitops.h>
 #include <linux/spinlock.h>
+#include <asm/esp32p4_pmp_range.h>
 
 struct mm_struct;
 struct pt_regs;
 struct vm_area_struct;
 struct task_struct;
 
-/* Compact per-mm metadata for the remappable user aperture. */
+/* Compact per-mm metadata for the remappable user aperture (1132 B on RV32). */
 struct esp32p4_mmu_ctx {
 	raw_spinlock_t lock;
 	u32 map_gen;
 	u32 perm_gen;
-	DECLARE_BITMAP(slot_bm, P4_MMU_USER_SLOTS);
+	struct p4_pmp_perm_map perm_map;
 	u16 slot_phys[P4_MMU_USER_SLOTS];
-	u8  slot_perms[P4_MMU_USER_SLOTS];
 };
 
 extern const u32 esp32p4_sigreturn_trampoline[];
