@@ -90,9 +90,11 @@ static DEFINE_MUTEX(p4_txn_mutex);
 static DEFINE_RAW_SPINLOCK(p4_hw_lock);
 
 static struct p4_cpu_state p4_cpus[NR_CPUS];
+#define P4_MMU_LINEAR_SLOTS	(P4_MMU_LINEAR_SIZE >> P4_MMU_SLOT_SHIFT)
 static DECLARE_BITMAP(p4_hw_installed_bm, P4_MMU_USER_SLOTS);
 static DECLARE_BITMAP(p4_hw_installed_writable, P4_MMU_USER_SLOTS);
 static u16 p4_hw_installed_phys[P4_MMU_USER_SLOTS];
+static u16 p4_phys_alias_cnt[P4_MMU_LINEAR_SLOTS];
 static struct p4_pmp_perm_map p4_eff_perm_map; /* guarded by p4_hw_lock */
 static enum p4_pmp_evict_policy p4_pmp_evict_policy = P4_PMP_EVICT_SIZE_LRU;
 #define P4_WITHDRAW_TIMEOUT_US	50000
@@ -361,30 +363,6 @@ static int p4_cache_wb_inval_va(u32 va, u32 size)
 	return ret;
 }
 
-static unsigned int p4_find_any_alias_locked(u16 phys_page, u32 skip_slot)
-{
-	unsigned int slot;
-
-	lockdep_assert_held(&p4_hw_lock);
-	for_each_set_bit(slot, p4_hw_installed_bm, P4_MMU_USER_SLOTS)
-		if (slot != skip_slot && p4_hw_installed_phys[slot] == phys_page)
-			return slot;
-	return P4_MMU_USER_SLOTS;
-}
-
-static unsigned int p4_find_writable_alias_locked(u16 phys_page, u32 skip_slot)
-{
-	unsigned int slot;
-
-	lockdep_assert_held(&p4_hw_lock);
-	for_each_set_bit(slot, p4_hw_installed_bm, P4_MMU_USER_SLOTS)
-		if (slot != skip_slot &&
-		    p4_hw_installed_phys[slot] == phys_page &&
-		    test_bit(slot, p4_hw_installed_writable))
-			return slot;
-	return P4_MMU_USER_SLOTS;
-}
-
 static bool p4_slot_matches_locked(u32 slot, u16 phys_page)
 {
 	return test_bit(slot, p4_hw_installed_bm) &&
@@ -400,6 +378,49 @@ static bool p4_slot_matches_perms_locked(u32 slot, u16 phys_page, u8 perms)
 	return true;
 }
 
+static bool p4_phys_has_other_alias_locked(u16 phys_page, u32 skip_slot)
+{
+	u16 cnt;
+
+	if (phys_page >= P4_MMU_LINEAR_SLOTS)
+		return true;
+	cnt = p4_phys_alias_cnt[phys_page];
+	if (cnt == 0)
+		return false;
+	if (cnt == 1 && skip_slot < P4_MMU_USER_SLOTS &&
+	    p4_slot_matches_locked(skip_slot, phys_page))
+		return false;
+	return true;
+}
+
+static unsigned int p4_find_any_alias_locked(u16 phys_page, u32 skip_slot)
+{
+	unsigned int slot;
+
+	lockdep_assert_held(&p4_hw_lock);
+	if (!p4_phys_has_other_alias_locked(phys_page, skip_slot))
+		return P4_MMU_USER_SLOTS;
+	for_each_set_bit(slot, p4_hw_installed_bm, P4_MMU_USER_SLOTS)
+		if (slot != skip_slot && p4_hw_installed_phys[slot] == phys_page)
+			return slot;
+	return P4_MMU_USER_SLOTS;
+}
+
+static unsigned int p4_find_writable_alias_locked(u16 phys_page, u32 skip_slot)
+{
+	unsigned int slot;
+
+	lockdep_assert_held(&p4_hw_lock);
+	if (!p4_phys_has_other_alias_locked(phys_page, skip_slot))
+		return P4_MMU_USER_SLOTS;
+	for_each_set_bit(slot, p4_hw_installed_bm, P4_MMU_USER_SLOTS)
+		if (slot != skip_slot &&
+		    p4_hw_installed_phys[slot] == phys_page &&
+		    test_bit(slot, p4_hw_installed_writable))
+			return slot;
+	return P4_MMU_USER_SLOTS;
+}
+
 static struct page *p4_resident_page(u16 phys_page)
 {
 	return pfn_to_page(PFN_DOWN(P4_MMU_PSRAM_BASE) + phys_page);
@@ -408,6 +429,7 @@ static struct page *p4_resident_page(u16 phys_page)
 static int p4_hw_user_unmap_locked(u32 slot)
 {
 	u32 va = P4_MMU_USER_START + (slot << PAGE_SHIFT);
+	u16 phys_page;
 	int ret;
 
 	if (!test_bit(slot, p4_hw_installed_bm))
@@ -416,9 +438,12 @@ static int p4_hw_user_unmap_locked(u32 slot)
 	if (ret)
 		return ret;
 	p4_hw_mmu_clear_slot(P4_MMU_USER_SLOT_BASE + slot);
+	phys_page = p4_hw_installed_phys[slot];
 	__clear_bit(slot, p4_hw_installed_bm);
 	__clear_bit(slot, p4_hw_installed_writable);
-	put_page(p4_resident_page(p4_hw_installed_phys[slot]));
+	if (phys_page < P4_MMU_LINEAR_SLOTS && p4_phys_alias_cnt[phys_page])
+		p4_phys_alias_cnt[phys_page]--;
+	put_page(p4_resident_page(phys_page));
 	return 0;
 }
 
@@ -448,15 +473,17 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 	 * evicting conflicting aliases whenever a writable mapping is installed
 	 * or an existing writable alias is superseded.
 	 */
-	for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
-		if (s == slot || p4_hw_installed_phys[s] != phys_page)
-			continue;
-		if (writable || test_bit(s, p4_hw_installed_writable)) {
-			ret = p4_hw_user_unmap_locked(s);
-			if (ret)
-				goto put;
-		} else {
-			had_ro_alias = true;
+	if (p4_phys_has_other_alias_locked(phys_page, slot)) {
+		for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
+			if (s == slot || p4_hw_installed_phys[s] != phys_page)
+				continue;
+			if (writable || test_bit(s, p4_hw_installed_writable)) {
+				ret = p4_hw_user_unmap_locked(s);
+				if (ret)
+					goto put;
+			} else {
+				had_ro_alias = true;
+			}
 		}
 	}
 
@@ -494,6 +521,8 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 	atomic_inc(&st_cache_ok);
 	p4_hw_installed_phys[slot] = phys_page;
 	__set_bit(slot, p4_hw_installed_bm);
+	if (phys_page < P4_MMU_LINEAR_SLOTS)
+		p4_phys_alias_cnt[phys_page]++;
 	if (writable)
 		__set_bit(slot, p4_hw_installed_writable);
 	else
@@ -875,12 +904,14 @@ static bool p4_peer_conflicts_locked(unsigned int peer,
 		if (!p4_slot_matches_locked(slot, phys) &&
 		    p4_cpu_grants_slot_locked(peer, slot))
 			return true;
-		for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
-			if (s == slot || p4_hw_installed_phys[s] != phys)
-				continue;
-			if ((want_write || test_bit(s, p4_hw_installed_writable)) &&
-			    p4_cpu_grants_slot_locked(peer, s))
-				return true;
+		if (p4_phys_has_other_alias_locked(phys, slot)) {
+			for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
+				if (s == slot || p4_hw_installed_phys[s] != phys)
+					continue;
+				if ((want_write || test_bit(s, p4_hw_installed_writable)) &&
+				    p4_cpu_grants_slot_locked(peer, s))
+					return true;
+			}
 		}
 	}
 	if (ctx == pctx)
@@ -1442,6 +1473,22 @@ void esp32p4_mmu_user_return_check(void)
 	struct esp32p4_mmu_ctx *ctx = mm ? READ_ONCE(mm->context.p4_mmu) : NULL;
 	unsigned long flags;
 
+	/*
+	 * Called with IRQs disabled on trap/syscall return to U-mode. Only
+	 * `cpu` itself modifies p4_cpus[cpu] while `mm` is live; remote
+	 * quiesce requests set p4_pending_harts and queue an async IPI that
+	 * runs once MIE is re-enabled on mret, while PTE mutators advance
+	 * ctx->map_gen/perm_gen. Skip p4_hw_lock on the unchanged fast path.
+	 */
+	smp_rmb();
+	if (!cpumask_test_cpu(cpu, &p4_pending_harts) &&
+	    (!ctx ||
+	     (READ_ONCE(p4_cpus[cpu].state) == P4_CPU_ADMITTED &&
+	      READ_ONCE(p4_cpus[cpu].admitted_mm) == mm &&
+	      READ_ONCE(p4_cpus[cpu].admitted_map_gen) == READ_ONCE(ctx->map_gen) &&
+	      READ_ONCE(p4_cpus[cpu].admitted_perm_gen) == READ_ONCE(ctx->perm_gen))))
+		return;
+
 	raw_spin_lock_irqsave(&p4_hw_lock, flags);
 	if (cpumask_test_cpu(cpu, &p4_pending_harts))
 		p4_quiesce_local_locked(cpu);
@@ -1897,16 +1944,13 @@ retry:
  * frame. Pin the selected MSPI mapping with p4_hw_lock while accessing it.
  * The software PTE has already authorized and pinned the backing page.
  */
-static void *p4_uaccess_alias_locked(struct page *page, unsigned long addr,
-				    void *linear, bool write)
+static void *p4_uaccess_alias_phys_locked(u16 phys_page, unsigned long addr,
+					 void *linear, bool write)
 {
 	unsigned int slot = (addr - P4_MMU_USER_START) >> PAGE_SHIFT;
 	unsigned int keep = P4_MMU_USER_SLOTS;
-	u16 phys_page;
 
 	lockdep_assert_held(&p4_hw_lock);
-	if (!p4_pfn_to_psram_page(page_to_pfn(page), &phys_page))
-		return linear;
 	if (slot < P4_MMU_USER_SLOTS && p4_slot_matches_locked(slot, phys_page))
 		keep = slot;
 
@@ -1920,6 +1964,9 @@ static void *p4_uaccess_alias_locked(struct page *page, unsigned long addr,
 				offset_in_page(addr));
 	}
 
+	if (keep != P4_MMU_USER_SLOTS && test_bit(keep, p4_hw_installed_writable))
+		return (void *)addr;
+
 	if (keep == P4_MMU_USER_SLOTS)
 		keep = p4_find_any_alias_locked(phys_page, P4_MMU_USER_SLOTS);
 	if (keep == P4_MMU_USER_SLOTS)
@@ -1929,13 +1976,15 @@ static void *p4_uaccess_alias_locked(struct page *page, unsigned long addr,
 	 * Keep single-writer coherence on kernel writes by marking the chosen
 	 * resident user VA writable and flushing any remaining RO aliases.
 	 */
-	for (;;) {
-		unsigned int extra = p4_find_any_alias_locked(phys_page, keep);
+	if (p4_phys_has_other_alias_locked(phys_page, keep)) {
+		for (;;) {
+			unsigned int extra = p4_find_any_alias_locked(phys_page, keep);
 
-		if (extra == P4_MMU_USER_SLOTS)
-			break;
-		if (p4_hw_user_unmap_locked(extra))
-			break;
+			if (extra == P4_MMU_USER_SLOTS)
+				break;
+			if (p4_hw_user_unmap_locked(extra))
+				break;
+		}
 	}
 	__set_bit(keep, p4_hw_installed_writable);
 	if (keep == slot)
@@ -1944,18 +1993,30 @@ static void *p4_uaccess_alias_locked(struct page *page, unsigned long addr,
 			offset_in_page(addr));
 }
 
-static int p4_uaccess_prepare_write_locked(struct page *page, unsigned long addr)
+static void *p4_uaccess_alias_locked(struct page *page, unsigned long addr,
+				    void *linear, bool write)
 {
-	unsigned int slot = (addr - P4_MMU_USER_START) >> PAGE_SHIFT;
-	unsigned int keep, s, peer;
 	u16 phys_page;
 
 	lockdep_assert_held(&p4_hw_lock);
 	if (!p4_pfn_to_psram_page(page_to_pfn(page), &phys_page))
+		return linear;
+	return p4_uaccess_alias_phys_locked(phys_page, addr, linear, write);
+}
+
+static int p4_uaccess_prepare_write_phys_locked(u16 phys_page, unsigned long addr)
+{
+	unsigned int slot = (addr - P4_MMU_USER_START) >> PAGE_SHIFT;
+	unsigned int keep, s, peer;
+
+	lockdep_assert_held(&p4_hw_lock);
+	if (slot < P4_MMU_USER_SLOTS &&
+	    p4_slot_matches_perms_locked(slot, phys_page, P4_PMP_W))
 		return -1;
 	keep = (slot < P4_MMU_USER_SLOTS && p4_slot_matches_locked(slot, phys_page)) ?
 		slot : p4_find_any_alias_locked(phys_page, P4_MMU_USER_SLOTS);
-	if (keep == P4_MMU_USER_SLOTS)
+	if (keep == P4_MMU_USER_SLOTS ||
+	    !p4_phys_has_other_alias_locked(phys_page, keep))
 		return -1;
 
 	for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
@@ -1972,6 +2033,16 @@ static int p4_uaccess_prepare_write_locked(struct page *page, unsigned long addr
 		p4_hw_user_unmap_locked(s);
 	}
 	return -1;
+}
+
+static int p4_uaccess_prepare_write_locked(struct page *page, unsigned long addr)
+{
+	u16 phys_page;
+
+	lockdep_assert_held(&p4_hw_lock);
+	if (!p4_pfn_to_psram_page(page_to_pfn(page), &phys_page))
+		return -1;
+	return p4_uaccess_prepare_write_phys_locked(phys_page, addr);
 }
 
 void copy_user_highpage(struct page *to, struct page *from,
@@ -1997,7 +2068,10 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 				       unsigned long n, int mode)
 {
 	struct mm_struct *mm = current->mm;
+	struct esp32p4_mmu_ctx *ctx;
 	unsigned long rem = n;
+	bool write = (mode != 0);
+	u8 need_perm = write ? P4_PMP_W : (P4_PMP_R | P4_PMP_W);
 
 	if (!n)
 		return 0;
@@ -2007,16 +2081,58 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 		atomic_inc(&st_uaccess_faults);
 		return n;
 	}
+	ctx = READ_ONCE(mm->context.p4_mmu);
 
 	while (rem > 0) {
 		unsigned long chunk = min_t(unsigned long, rem,
 					    PAGE_SIZE - (uaddr & ~PAGE_MASK));
+		unsigned int slot = (uaddr - P4_MMU_USER_START) >> PAGE_SHIFT;
+		bool can_sleep = !faulthandler_disabled() && !in_atomic() && !irqs_disabled();
 		struct page *pg = NULL;
 		void *kaddr = NULL;
 		unsigned long flags;
-		bool can_sleep = !faulthandler_disabled() && !in_atomic() && !irqs_disabled();
+		u16 phys_page;
 
-		if (p4_resolve_user_page(mm, uaddr, mode != 0, &pg, &kaddr) != 0) {
+		if (ctx) {
+			for (;;) {
+				int peer_wait = -1;
+				bool hit;
+
+				raw_spin_lock_irqsave(&ctx->lock, flags);
+				hit = p4_pmp_perm_map_test(&ctx->perm_map, slot) &&
+				      (p4_pmp_perm_map_get(&ctx->perm_map, slot) & need_perm);
+				if (!hit) {
+					raw_spin_unlock_irqrestore(&ctx->lock, flags);
+					break;
+				}
+				phys_page = ctx->slot_phys[slot];
+				raw_spin_lock(&p4_hw_lock);
+				if (write)
+					peer_wait = p4_uaccess_prepare_write_phys_locked(phys_page, uaddr);
+				if (peer_wait >= 0 && can_sleep) {
+					raw_spin_unlock(&p4_hw_lock);
+					raw_spin_unlock_irqrestore(&ctx->lock, flags);
+					p4_wait_for_quiesce((unsigned int)peer_wait);
+					continue;
+				}
+				kaddr = (void *)(P4_MMU_PSRAM_BASE +
+						 ((u32)phys_page << PAGE_SHIFT) +
+						 offset_in_page(uaddr));
+				kaddr = p4_uaccess_alias_phys_locked(phys_page, uaddr,
+								     kaddr, write);
+				if (mode == 0)
+					memcpy(kbuf, kaddr, chunk);
+				else if (mode == 1)
+					memcpy(kaddr, kbuf, chunk);
+				else
+					memset(kaddr, 0, chunk);
+				raw_spin_unlock(&p4_hw_lock);
+				raw_spin_unlock_irqrestore(&ctx->lock, flags);
+				goto next_chunk;
+			}
+		}
+
+		if (p4_resolve_user_page(mm, uaddr, write, &pg, &kaddr) != 0) {
 			atomic_inc(&st_uaccess_faults);
 			return rem;
 		}
@@ -2025,14 +2141,14 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 			int peer_wait = -1;
 
 			raw_spin_lock_irqsave(&p4_hw_lock, flags);
-			if (mode != 0)
+			if (write)
 				peer_wait = p4_uaccess_prepare_write_locked(pg, uaddr);
 			if (peer_wait < 0 || !can_sleep)
 				break;
 			raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 			p4_wait_for_quiesce((unsigned int)peer_wait);
 		}
-		kaddr = p4_uaccess_alias_locked(pg, uaddr, kaddr, mode != 0);
+		kaddr = p4_uaccess_alias_locked(pg, uaddr, kaddr, write);
 		if (mode == 0)
 			memcpy(kbuf, kaddr, chunk);
 		else if (mode == 1)
@@ -2042,6 +2158,7 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 		raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 
 		put_page(pg);
+next_chunk:
 		if (kbuf)
 			kbuf = (u8 *)kbuf + chunk;
 		uaddr += chunk;
@@ -2489,6 +2606,7 @@ void __init esp32p4_mmu_init_boot(void)
 
 	bitmap_zero(p4_hw_installed_bm, P4_MMU_USER_SLOTS);
 	bitmap_zero(p4_hw_installed_writable, P4_MMU_USER_SLOTS);
+	memset(p4_phys_alias_cnt, 0, sizeof(p4_phys_alias_cnt));
 	p4_pmp_init_cpu(0);
 
 	pr_info("esp32p4-mmu: %u MiB linear PSRAM, %u identity slots, 64 KiB pages\n",
