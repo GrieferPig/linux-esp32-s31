@@ -16,7 +16,6 @@ obj-y += init.o
 obj-$(CONFIG_MMU) += extable.o fault.o pgtable.o tlbflush.o
 ifndef CONFIG_ESP32P4_MMU
 obj-$(CONFIG_MMU) += pageattr.o
-obj-$(CONFIG_ESP32P4_SHARED_MMU_PMP) += esp32p4_shared_mmu.o
 else
 obj-$(CONFIG_ESP32P4_MMU) += esp32p4_mmu.o
 endif

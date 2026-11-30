@@ -130,34 +130,15 @@ config ESP32P4_XIP_PHYS_ADDR
 	depends on ESP32P4_NOMMU_XIP
 	default 0x40200000
 
-config ESP32P4_SHARED_MMU_PMP
-	bool "ESP32-P4 shared PSRAM remapper and per-hart PMP protection"
-	depends on SOC_ESP32P4 && RISCV_M_MODE
-
 config ESP32P4_MMU
 	def_bool y
-	depends on SOC_ESP32P4 && RISCV_M_MODE && MMU && ESP32P4_SHARED_MMU_PMP
+	depends on SOC_ESP32P4 && RISCV_M_MODE && MMU
 	# The exception table resides in read-only XIP flash.
 	select BUILDTIME_TABLE_SORT
 	select HAVE_PAGE_SIZE_64KB
 	help
 	  Use 64 KiB Linux pages with the shared PSRAM remapper and per-hart
 	  PMP protection. Runtime counters are available in /proc/p4mmu_stats.
-
-config ESP32P4_PMP_PROTECT_ONLY
-	bool "B1 mode: per-hart PMP protection with stable mappings only"
-	depends on ESP32P4_SHARED_MMU_PMP
-	help
-	  Isolates PMP and validated uaccess overhead without dynamic PSRAM MMU
-	  remapping transactions.
-
-config ESP32P4_SHARED_MMU_DYNAMIC
-	bool "B2 mode: dynamic 64 KiB shared-MMU admission and COW"
-	depends on ESP32P4_SHARED_MMU_PMP && !ESP32P4_PMP_PROTECT_ONLY
-	default y
-	help
-	  Enables dynamic 64 KiB PSRAM MMU remapping, cross-hart compatibility
-	  admission, IPI withdrawal rendezvous, and COW page breaking.
 
 config SOC_ESP32S31
 	bool "Espressif ESP32-S31 SoC"

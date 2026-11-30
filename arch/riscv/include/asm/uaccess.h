@@ -518,47 +518,7 @@ do {									\
 	if (0)								\
 		goto err_label;						\
 } while (0)
-#elif defined(CONFIG_ESP32P4_SHARED_MMU_PMP)
-#include <linux/unaligned.h>
-
-extern unsigned long esp32p4_vm_copy_from_user(void *to,
-					       const void __user *from,
-					       unsigned long n);
-extern unsigned long esp32p4_vm_copy_to_user(void __user *to,
-					     const void *from,
-					     unsigned long n);
-extern unsigned long esp32p4_vm_clear_user(void __user *to, unsigned long n);
-
-static inline __must_check unsigned long
-raw_copy_from_user(void *to, const void __user *from, unsigned long n)
-{
-	return esp32p4_vm_copy_from_user(to, from, n);
-}
-
-static inline __must_check unsigned long
-raw_copy_to_user(void __user *to, const void *from, unsigned long n)
-{
-	return esp32p4_vm_copy_to_user(to, from, n);
-}
-#define INLINE_COPY_FROM_USER
-#define INLINE_COPY_TO_USER
-
-#define __clear_user(to, n) esp32p4_vm_clear_user((to), (n))
-
-#define __get_kernel_nofault(dst, src, type, err_label)			\
-do {									\
-	*((type *)dst) = get_unaligned((type *)(src));			\
-	if (0)								\
-		goto err_label;						\
-} while (0)
-
-#define __put_kernel_nofault(dst, src, type, err_label)			\
-do {									\
-	put_unaligned(*((type *)src), (type *)(dst));			\
-	if (0)								\
-		goto err_label;						\
-} while (0)
-#endif /* CONFIG_ESP32P4_SHARED_MMU_PMP */
+#endif /* CONFIG_ESP32P4_MMU */
 #include <asm-generic/uaccess.h>
 #endif /* CONFIG_MMU */
 #endif /* _ASM_RISCV_UACCESS_H */

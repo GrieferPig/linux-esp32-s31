@@ -12,9 +12,6 @@
 typedef struct {
 #ifndef CONFIG_MMU
 	unsigned long	end_brk;
-#ifdef CONFIG_ESP32P4_SHARED_MMU_PMP
-	struct esp32p4_vm_ctx *p4_vm;
-#endif
 #else
 	atomic_long_t id;
 #ifdef CONFIG_ESP32P4_MMU

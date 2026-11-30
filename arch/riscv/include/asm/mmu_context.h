@@ -62,13 +62,6 @@ static inline void destroy_context(struct mm_struct *mm)
 {
 	esp32p4_mmu_destroy_context(mm);
 }
-#elif defined(CONFIG_ESP32P4_SHARED_MMU_PMP)
-#include <asm/esp32p4_vm.h>
-#define destroy_context destroy_context
-static inline void destroy_context(struct mm_struct *mm)
-{
-	esp32p4_vm_destroy_context(mm);
-}
 #endif
 
 #include <asm-generic/mmu_context.h>

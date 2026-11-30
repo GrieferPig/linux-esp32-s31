@@ -40,9 +40,6 @@
 #include <asm/tlb.h>
 #include <asm/tlbflush.h>
 #include <asm/mmu_context.h>
-#ifdef CONFIG_ESP32P4_SHARED_MMU_PMP
-#include <asm/esp32p4_vm.h>
-#endif
 #include "internal.h"
 
 unsigned long highest_memmap_pfn;
@@ -1510,9 +1507,6 @@ SYSCALL_DEFINE2(munmap, unsigned long, addr, size_t, len)
  */
 void exit_mmap(struct mm_struct *mm)
 {
-#ifdef CONFIG_ESP32P4_SHARED_MMU_PMP
-	esp32p4_vm_destroy_context(mm);
-#endif
 	VMA_ITERATOR(vmi, mm, 0);
 	struct vm_area_struct *vma;
 

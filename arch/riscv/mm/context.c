@@ -301,8 +301,6 @@ static inline void set_mm(struct mm_struct *prev,
 	cpumask_set_cpu(cpu, mm_cpumask(next));
 	cpumask_clear_cpu(cpu, mm_cpumask(prev));
 	esp32p4_mmu_switch_mm(prev, next, cpu);
-#elif defined(CONFIG_ESP32P4_SHARED_MMU_PMP)
-	esp32p4_vm_switch_mm(prev, next, cpu);
 #endif
 }
 #endif

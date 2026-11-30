@@ -298,15 +298,9 @@ static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op, bool sync_icache)
 	return ret;
 }
 
-int esp32p4_vm_cache_wb(u32 start, u32 size)
-{
-	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB, false);
-}
-EXPORT_SYMBOL_GPL(esp32p4_vm_cache_wb);
-
 int esp32p4_vm_cache_wb_inval(u32 start, u32 size)
 {
-	int ret = esp32p4_vm_cache_wb(start, size);
+	int ret = p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB, false);
 
 	if (ret)
 		return ret;
