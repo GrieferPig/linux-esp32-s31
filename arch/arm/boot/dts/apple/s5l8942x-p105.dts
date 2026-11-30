@@ -306,14 +306,11 @@
 	/*
 	 * The four buttons, SoC GPIO pins 0-3 (the ADT's /buttons), pull-ups,
 	 * active low -- read live, docs/research/p105-gpio.md.  Hold is the
-	 * power key; Home is KEY_HOMEPAGE, as on Linux phones.  The side switch
-	 * (mute or rotation lock on iOS; the ADT's ringer A/B, pin 4) is a
-	 * switch, SW_MUTE_DEVICE: 1 with its orange mark showing (pin low, iOS's
-	 * "mute"); p105-keys makes it pick what the volume buttons set.  The
+	 * power key; Home is KEY_HOMEPAGE, as on Linux phones.  The
 	 * smart-cover sensors are PMU GPIOs, not these.  Codes: KEY_HOMEPAGE
-	 * 172, KEY_POWER 116, KEY_VOLUMEUP 115, KEY_VOLUMEDOWN 114, EV_SW 5,
-	 * SW_MUTE_DEVICE 14; flags 1 = GPIO_ACTIVE_LOW.  Interrupts through the
-	 * GPIO block's group 0 (pinctrl-s5l8940x-gpio).
+	 * 172, KEY_POWER 116, KEY_VOLUMEUP 115, KEY_VOLUMEDOWN 114.
+	 * Flags 1 = GPIO_ACTIVE_LOW.  Interrupts through the GPIO block's
+	 * group 0 (pinctrl-s5l8940x-gpio).
 	 */
 	gpio-keys {
 		compatible = "gpio-keys";
@@ -343,11 +340,16 @@
 			linux,code = <114>;
 			debounce-interval = <20>;
 		};
+	};
+
+	/* ADT ringer A/B: pin low with the orange mark showing (silent). */
+	gpio-keys-switch {
+		compatible = "gpio-keys";
+
 		side-switch {
 			label = "Side Switch";
 			gpios = <&gpio 4 1>;
-			linux,input-type = <5>;
-			linux,code = <14>;
+			linux,code = <113>;	/* KEY_MUTE, held while on silent */
 			debounce-interval = <50>;
 		};
 	};
