@@ -116,6 +116,13 @@ properties:
     minimum: 0
     maximum: 15
 
+  apple,no-auto-pm:
+    description:
+      Retains a firmware-inherited power-state word as read-only. The provider
+      may report the state but must not enable auto-PM, change its floor,
+      power or clock gate it, or reset it.
+    type: boolean
+
 required:
   - compatible
   - reg
