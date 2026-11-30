@@ -77,6 +77,7 @@ struct sftl_geometry {
 	bool writer;		/* append, reclamation and checkpoints are modelled */
 	bool summary_sequences;	/* a summary may consume one sequence per chunk */
 	bool degrade_remnants;	/* a context block with an unknown base only blocks writes */
+	bool hidden_tail_type2;	/* iOS 9 writes the hidden tail as type 2, flag 1 */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -103,7 +104,7 @@ static const struct sftl_geometry sftl_16gb = {
 	.bootstrap = { 1063, 1062 }, .nr_bootstrap = 2,
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
-	.degrade_remnants = true,
+	.degrade_remnants = true, .hidden_tail_type2 = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -1399,6 +1400,15 @@ static bool sftl_journal_meta(const struct apple_sftl *sftl, const u8 *meta)
 	if (meta[0] == 1 && meta[1] == 1 && sequence <= sftl->checkpoint_sequence &&
 	    get_unaligned_le32(meta + 8) < sftl->geo->disk_pages)
 		return get_unaligned_le32(meta + 12) <= sequence >> 16;
+
+	/* iOS 9 writes its hidden tail pages (past the exported disk) as type 2
+	 * with flag 1, seen on a 16 GB P105 after a large write. They map nothing
+	 * the disk shows; replay maps them out of sight like any hidden page.
+	 */
+	if (sftl->geo->hidden_tail_type2 && meta[0] == 2 && meta[1] == 1 &&
+	    get_unaligned_le32(meta + 8) >= sftl->geo->disk_pages &&
+	    get_unaligned_le32(meta + 8) < sftl->geo->lpages)
+		return sftl_user_epoch_valid(sftl, meta, sequence);
 
 	return sftl_erased(meta, SFTL_META) ||
 		((meta[0] == 1 || meta[0] == 2) &&
