@@ -328,6 +328,8 @@
 			interrupts = <AIC_IRQ 427 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_sio_cpu>;
+			/* ADT "bypass" 0x8000, "bypass-address" byte 15 = 2 */
+			apple,bypass-address = <15 0x2>;
 		};
 
 		i2c0: i2c@235010000 {
