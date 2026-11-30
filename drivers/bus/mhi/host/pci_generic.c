@@ -963,7 +963,60 @@ static const struct mhi_pci_dev_info mhi_netprisma_fcun69_info = {
 };
 
 /* Keep the list sorted based on the PID. New VID should be added as the last entry */
+/*
+ * Apple Mav13 (Qualcomm MDM9635 class) on the iPhone 6s / 6s Plus, as described by
+ * iOS's AppleBasebandPCIMAVControl "MHIDeviceLegacy" descriptor: ring sizes are the iOS
+ * byte sizes divided by the 16-byte element size. The boot ROM takes SBL1 over BHI; SBL1
+ * then loads the other images over Sahara (channels 2/3), with Apple's extensions, from
+ * userspace.
+ */
+static const struct mhi_channel_config mhi_apple_mav13_channels[] = {
+	MHI_CHANNEL_CONFIG_UL_SBL(2, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_DL_SBL(3, "SAHARA", 128, 1),
+	MHI_CHANNEL_CONFIG_UL(4, "DIAG", 128, 2),
+	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 128, 2),
+	MHI_CHANNEL_CONFIG_UL(14, "QMI", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 1),
+	MHI_CHANNEL_CONFIG_UL(16, "QMI", 64, 1),
+	MHI_CHANNEL_CONFIG_DL(17, "QMI", 32, 1),
+	MHI_CHANNEL_CONFIG_UL(32, "DUN", 128, 2),
+	MHI_CHANNEL_CONFIG_DL(33, "DUN", 128, 2),
+	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 512, 3),
+	MHI_CHANNEL_CONFIG_HW_DL(101, "IP_HW0", 1024, 4),
+};
+
+static struct mhi_event_config mhi_apple_mav13_events[] = {
+	MHI_EVENT_CONFIG_CTRL(0, 64),
+	MHI_EVENT_CONFIG_SW_DATA(1, 256),
+	MHI_EVENT_CONFIG_SW_DATA(2, 512),
+	MHI_EVENT_CONFIG_HW_DATA(3, 1024, 100),
+	MHI_EVENT_CONFIG_HW_DATA(4, 2048, 101),
+};
+
+static const struct mhi_controller_config mhi_apple_mav13_config = {
+	.max_channels = 128,
+	.timeout_ms = 20000,
+	.num_channels = ARRAY_SIZE(mhi_apple_mav13_channels),
+	.ch_cfg = mhi_apple_mav13_channels,
+	.num_events = ARRAY_SIZE(mhi_apple_mav13_events),
+	.event_cfg = mhi_apple_mav13_events,
+};
+
+static const struct mhi_pci_dev_info mhi_apple_mav13_info = {
+	.name = "apple-mav13",
+	.fw = "apple/mav13/sbl1.mbn",
+	.config = &mhi_apple_mav13_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 32,
+	.mru_default = 32768,
+	.sideband_wake = false,
+	.no_m3 = true,
+};
+
 static const struct pci_device_id mhi_pci_id_table[] = {
+	/* Apple Mav13 (MDM9635 class), iPhone 6s */
+	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0300),
+		.driver_data = (kernel_ulong_t) &mhi_apple_mav13_info },
 	{PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0116),
 		.driver_data = (kernel_ulong_t) &mhi_qcom_sa8775p_info },
 	/* Telit FN920C04 (sdx35) */
