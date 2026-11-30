@@ -29,6 +29,14 @@
 		clock-output-names = "clkref";
 	};
 
+	/* ADT /arm-io clock-frequencies[0x43], the NCOs' input 0 */
+	nco_clkref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <900000000>;
+		clock-output-names = "nco_ref";
+	};
+
 	cpus {
 		/* PMGR CPU start block (m1n1 smp.c, A12: 0xd4000) */
 		apple,cpu-start = <0x2 0x3b0d4000>;
@@ -473,6 +481,38 @@
 			#size-cells = <1>;
 
 			reg = <0x2 0x3b000000 0 0x8c000>;
+		};
+
+		/* The NCO block the A10 has, at the same PMGR offset */
+		nco: clock-controller@23b044000 {
+			compatible = "apple,t8020-nco", "apple,t8010-nco";
+			reg = <0x2 0x3b044000 0x0 0x14000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * ADT /arm-io/mca0..5 and mca-switch. Cluster n's sync
+		 * generator takes NCO channel n, as on the M1. The NCO has five
+		 * channels; cluster 5 (the haptic engine's, which the AOP
+		 * drives) lists channel 4 only to fill its place.
+		 */
+		mca: i2s@238400000 {
+			compatible = "apple,t8020-mca";
+			reg = <0x2 0x38400000 0x0 0x3000>,
+			      <0x2 0x38300000 0x0 0x30000>;
+			interrupts = <AIC_IRQ 399 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 400 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 401 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 402 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 403 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 404 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&nco 0>, <&nco 1>, <&nco 2>, <&nco 3>,
+				 <&nco 4>, <&nco 4>;
+			power-domains = <&ps_audio>, <&ps_mca0>, <&ps_mca1>,
+					<&ps_mca2>, <&ps_mca3>, <&ps_mca4>,
+					<&ps_mca5>;
+			#sound-dai-cells = <1>;
 		};
 
 		pinctrl_ap: pinctrl@23c100000 {
