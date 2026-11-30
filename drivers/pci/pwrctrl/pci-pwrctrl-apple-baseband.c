@@ -1,0 +1,168 @@
+// SPDX-License-Identifier: GPL-2.0-only
+/*
+ * Apple PCIe baseband power control
+ *
+ * The Qualcomm modem of the iPhone 6s and 6s Plus ("Mav13",
+ * 17cb:0300) sits behind an apcie port that iOS keeps off until the modem
+ * has been powered: the ADT marks the port "manual-enable". This driver is
+ * the pci-pwrctrl endpoint that powers the modem before the port trains,
+ * in the order the iOS baseband driver uses (ADT /baseband functions and
+ * its `config` words: 500 ms power key, 100 ms reset readback, 100 ms
+ * settle, 250 ms power-cycle low time):
+ *
+ *   bb_on high (kept high from init on), coredump low, bb_rst and radio_on
+ *   released (inputs), 110 ms; radio_on asserted for 500 ms, released;
+ *   10 ms; then bb_rst read back until the modem lets it go high (up to
+ *   100 ms in 10 ms steps), and 100 ms to settle before the link trains.
+ *
+ * Power off is iOS's power cycle without the restart: bb_on low.
+ * bb_ldo is left alone: iOS's kernel never raises it either (only its
+ * userspace does, for the USB side of the modem).
+ */
+#include <linux/delay.h>
+#include <linux/device.h>
+#include <linux/gpio/consumer.h>
+#include <linux/iopoll.h>
+#include <linux/module.h>
+#include <linux/of.h>
+#include <linux/pci-pwrctrl.h>
+#include <linux/platform_device.h>
+
+#define APPLE_BB_POWER_KEY_MS		500	/* ADT config[1] */
+#define APPLE_BB_RESET_TIMEOUT_US	100000	/* ADT config[5] */
+#define APPLE_BB_SETTLE_MS		100	/* ADT config[9] */
+#define APPLE_BB_OFF_MS			250	/* ADT config[0] */
+
+struct apple_bb_pwrctrl {
+	struct pci_pwrctrl pwrctrl;
+	struct gpio_desc *bb_on;	/* PMU GPIO, output */
+	struct gpio_desc *radio_on;	/* power key: asserted = driven, released = input */
+	struct gpio_desc *bb_rst;	/* reset: released = input, read back */
+	struct gpio_desc *coredump;	/* optional, output */
+	struct gpio_desc *reset_det;	/* optional, input: asserted = modem in reset */
+};
+
+/* An Apple "release" leaves the pin to the modem: input, never driven inactive. */
+static int apple_bb_release(struct gpio_desc *gpio)
+{
+	return gpio ? gpiod_direction_input(gpio) : 0;
+}
+
+static int apple_bb_assert(struct gpio_desc *gpio)
+{
+	return gpio ? gpiod_direction_output(gpio, 1) : 0;
+}
+
+static int apple_bb_power_on(struct pci_pwrctrl *pwrctrl)
+{
+	struct apple_bb_pwrctrl *bb =
+		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
+	struct device *dev = pwrctrl->dev;
+	int ret, rst;
+
+	ret = gpiod_set_value_cansleep(bb->bb_on, 1);
+	if (ret)
+		return ret;
+	if (bb->coredump)
+		gpiod_set_value_cansleep(bb->coredump, 0);
+
+	ret = apple_bb_release(bb->bb_rst) ?: apple_bb_release(bb->radio_on);
+	if (ret)
+		return ret;
+	msleep(110);
+
+	ret = apple_bb_assert(bb->radio_on);
+	if (ret)
+		return ret;
+	msleep(APPLE_BB_POWER_KEY_MS);
+	ret = apple_bb_release(bb->radio_on);
+	if (ret)
+		return ret;
+	usleep_range(10000, 11000);
+
+	/* bb_rst is active low: logical 0 = the modem left reset */
+	ret = read_poll_timeout(gpiod_get_value_cansleep, rst, rst <= 0,
+				10000, APPLE_BB_RESET_TIMEOUT_US, false,
+				bb->bb_rst);
+	if (rst < 0)
+		return rst;
+	if (ret)
+		dev_warn(dev, "modem held bb_rst low for %u ms\n",
+			 APPLE_BB_RESET_TIMEOUT_US / 1000);
+
+	msleep(APPLE_BB_SETTLE_MS);
+
+	if (bb->reset_det)
+		dev_info(dev, "powered on, reset_det %s\n",
+			 gpiod_get_value_cansleep(bb->reset_det) ? "in reset" : "alive");
+	return 0;
+}
+
+static int apple_bb_power_off(struct pci_pwrctrl *pwrctrl)
+{
+	struct apple_bb_pwrctrl *bb =
+		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
+	int ret;
+
+	apple_bb_release(bb->radio_on);
+	apple_bb_release(bb->bb_rst);
+	ret = gpiod_set_value_cansleep(bb->bb_on, 0);
+	msleep(APPLE_BB_OFF_MS);
+	return ret;
+}
+
+static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct apple_bb_pwrctrl *bb;
+	int ret;
+
+	bb = devm_kzalloc(dev, sizeof(*bb), GFP_KERNEL);
+	if (!bb)
+		return -ENOMEM;
+
+	/* iOS raises bb_on at driver init and keeps it high */
+	bb->bb_on = devm_gpiod_get(dev, "bb-on", GPIOD_OUT_HIGH);
+	if (IS_ERR(bb->bb_on))
+		return dev_err_probe(dev, PTR_ERR(bb->bb_on), "bb-on GPIO\n");
+	bb->radio_on = devm_gpiod_get(dev, "radio-on", GPIOD_IN);
+	if (IS_ERR(bb->radio_on))
+		return dev_err_probe(dev, PTR_ERR(bb->radio_on), "radio-on GPIO\n");
+	bb->bb_rst = devm_gpiod_get(dev, "reset", GPIOD_IN);
+	if (IS_ERR(bb->bb_rst))
+		return dev_err_probe(dev, PTR_ERR(bb->bb_rst), "reset GPIO\n");
+	bb->coredump = devm_gpiod_get_optional(dev, "coredump", GPIOD_OUT_LOW);
+	if (IS_ERR(bb->coredump))
+		return dev_err_probe(dev, PTR_ERR(bb->coredump), "coredump GPIO\n");
+	bb->reset_det = devm_gpiod_get_optional(dev, "reset-detect", GPIOD_IN);
+	if (IS_ERR(bb->reset_det))
+		return dev_err_probe(dev, PTR_ERR(bb->reset_det), "reset-detect GPIO\n");
+
+	bb->pwrctrl.power_on = apple_bb_power_on;
+	bb->pwrctrl.power_off = apple_bb_power_off;
+	pci_pwrctrl_init(&bb->pwrctrl, dev);
+
+	ret = devm_pci_pwrctrl_device_set_ready(dev, &bb->pwrctrl);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register power control\n");
+
+	return 0;
+}
+
+static const struct of_device_id apple_bb_pwrctrl_of_match[] = {
+	{ .compatible = "pci17cb,300" },	/* Qualcomm MDM9x35, iPhone 6s and 6s Plus */
+	{ }
+};
+MODULE_DEVICE_TABLE(of, apple_bb_pwrctrl_of_match);
+
+static struct platform_driver apple_bb_pwrctrl_driver = {
+	.driver = {
+		.name = "pci-pwrctrl-apple-baseband",
+		.of_match_table = apple_bb_pwrctrl_of_match,
+	},
+	.probe = apple_bb_pwrctrl_probe,
+};
+module_platform_driver(apple_bb_pwrctrl_driver);
+
+MODULE_DESCRIPTION("Apple PCIe baseband power control driver");
+MODULE_LICENSE("GPL");

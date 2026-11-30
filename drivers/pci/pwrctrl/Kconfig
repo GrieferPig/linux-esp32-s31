@@ -24,6 +24,20 @@ config PCI_PWRCTRL_GENERIC
 	  of the PCI slots or endpoints are expected to be defined in the
 	  devicetree node of the PCI bridge or endpoint.
 
+config PCI_PWRCTRL_APPLE_BASEBAND
+	tristate "Apple PCIe baseband power control"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on GPIOLIB
+	select PCI_PWRCTRL
+	help
+	  Say Y here to power the Qualcomm modem of the iPhone 6s and 6s Plus
+	  (17cb:0300) before its apcie port trains, in the order the iOS
+	  baseband driver uses (bb_on, the radio_on power key, the bb_rst
+	  readback).
+	  Without it the modem never appears on the PCIe bus.
+
+	  If unsure, say N.
+
 config PCI_PWRCTRL_APPLE_WIFI
 	tristate "Apple PCIe Wi-Fi power control"
 	depends on ARCH_APPLE || COMPILE_TEST
