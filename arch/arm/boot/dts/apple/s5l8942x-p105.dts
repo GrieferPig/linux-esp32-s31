@@ -38,6 +38,7 @@
 		serial0 = &uart0;
 		serial1 = &uart1;
 		bluetooth0 = &bluetooth;
+		rtc0 = &pmu_rtc;
 	};
 
 	chosen {
@@ -944,6 +945,8 @@
                 #gpio-cells = <2>;
                 #address-cells = <1>;
                 #size-cells = <0>;
+
+                #include "apple-d1946-rtc.dtsi"
 
                 /* ADT function-power_ana is 0x020c: flags 0x02 plus index 0x0c,
                  * i.e. LDO 12 -- not a register address.  AppleD1946PMU::_setLDO
