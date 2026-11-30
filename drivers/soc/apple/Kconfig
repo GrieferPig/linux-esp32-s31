@@ -162,6 +162,16 @@ config APPLE_MIPI_DSI_PANEL_PM
 	  on again on wake, the way iOS does, on displays the boot loader set
 	  up. Without it the panel stays powered while the phone sleeps.
 
+config APPLE_SEP_A9
+	# Built in only: it uses dcache_clean_poc(), dcache_inval_poc() and
+	# dcache_clean_inval_poc(), which arm64 does not export to modules.
+	bool "Apple A9 Secure Enclave mailbox"
+	depends on ARCH_APPLE || (ARM64 && COMPILE_TEST)
+	help
+	  Mailbox and debug transport for the Secure Enclave on Apple A9
+	  (S8000/S8003). The driver is inert unless sep_a9.enable=1 is
+	  passed on the kernel command line.
+
 config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST
