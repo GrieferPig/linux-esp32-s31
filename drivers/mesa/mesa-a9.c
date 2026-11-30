@@ -3516,6 +3516,61 @@ static void mesa_bio_loaded(struct mesa_a9 *mesa, bool global)
 	mutex_unlock(&mesa->bio.lock);
 }
 
+/*
+ * The single-user catacomb has no DSID, nonce table or commit.
+ * PREPARE exports the user blob; the global export is empty. CONFIRM is
+ * local. LOAD accepts the empty global or imports the user's sealed blob.
+ */
+static int mesa_t8010_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
+			   void *data, u32 *len)
+{
+	size_t length;
+	u32 status;
+	int ret;
+
+	switch (cmd) {
+	case SEP_BIO_A9_CATACOMB_PREPARE:
+		if (kind == SEP_BIO_A9_GLOBAL) {
+			*len = 0;
+			return 0;
+		}
+		ret = mesa_a9_sbio_xfer(0x56, NULL, 0, data, SEP_BIO_A9_BLOB_MAX,
+					&length, &status);
+		if (ret)
+			return ret;
+		if (length < 0x80 || length > SEP_BIO_A9_BLOB_MAX)
+			return -EPROTO;
+		*len = length;
+		return 0;
+	case SEP_BIO_A9_CATACOMB_CONFIRM:
+		return 0;
+	case SEP_BIO_A9_CATACOMB_LOAD:
+		/* Reject malformed headers before 0x55 clears the live record. */
+		if (*len) {
+			const u8 *blob = data;
+
+			if (*len < 0x80 || get_unaligned_le32(blob) != 0x4346544c ||
+			    get_unaligned_le32(blob + 8) || blob[0x18] != 0x3a ||
+			    get_unaligned_be24(blob + 0x25) != *len - 0x38)
+				return -EINVAL;
+			ret = mesa_a9_sbio_xfer(0x55, data, *len, NULL, 0, &length, &status);
+			if (ret) {
+				/* 0x55 can clear user 501 before checking the tag. */
+				mutex_lock(&mesa->bio.lock);
+				memset(&mesa->bio.ids, 0, sizeof(mesa->bio.ids));
+				mesa->bio.user_loaded = false;
+				mesa->bio.restoring = true;
+				mutex_unlock(&mesa->bio.lock);
+				return ret;
+			}
+		}
+		mesa_bio_loaded(mesa, !*len);
+		return 0;
+	default:
+		return -ENOTTY;
+	}
+}
+
 static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len)
 {
 	struct mesa_a9 *mesa = priv;
@@ -3527,6 +3582,11 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
+	if (mesa->variant->sanddollar) {
+		ret = mesa_t8010_blob(mesa, cmd, kind, data, len);
+		mutex_unlock(&mesa->lock);
+		return ret;
+	}
 	put_unaligned_le32(kind == SEP_BIO_A9_GLOBAL ? U32_MAX : MESA_A9_USER_ID, key);
 	switch (cmd) {
 	case SEP_BIO_A9_CATACOMB_PREPARE:
@@ -3541,8 +3601,15 @@ static int mesa_bio_blob(void *priv, unsigned int cmd, u32 kind, void *data, u32
 		ret = mesa_a9_sbio_xfer(0x37, key, sizeof(key), NULL, 0, &length, &status);
 		break;
 	case SEP_BIO_A9_CATACOMB_LOAD: {
-		u32 uid = get_unaligned_le32(data + 8);
-		bool global = uid == U32_MAX;
+		u32 uid;
+		bool global;
+
+		if (*len < 0x40) {
+			ret = -EINVAL;
+			break;
+		}
+		uid = get_unaligned_le32(data + 8);
+		global = uid == U32_MAX;
 
 		if ((!global && uid != MESA_A9_USER_ID) || memchr_inv(data + 12, 0, 20))
 			ret = -EINVAL;

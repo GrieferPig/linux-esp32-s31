@@ -4171,6 +4171,12 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 	void *buf;
 	int ret;
 
+	/* LOAD has no kind selector. On iOS 15 the empty global blob is
+	 * represented solely by its length, with no userspace pointer.
+	 */
+	if (load && !req->length && !req->kind &&
+	    sep_a9_instance && sep_a9_instance->soc == &sep_t8010)
+		return bio_ops->blob(bio_priv, cmd, req->kind, NULL, &req->length);
 	if (load && (req->kind || req->length < 0x40 ||
 		     req->length > SEP_BIO_A9_BLOB_MAX))
 		return -EINVAL;
