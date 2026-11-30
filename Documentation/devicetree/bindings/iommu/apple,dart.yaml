@@ -102,6 +102,20 @@ properties:
       Value of the diagnostic configuration register, from the Apple device
       tree property "diag-config" of the same DART.
 
+  apple,bypass-address:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: stream ID
+          maximum: 15
+        - description: upper address byte the DART adds
+          maximum: 0xff
+    description:
+      Streams that pass through untranslated, with an upper address byte the
+      DART adds, such as the stream a coprocessor uses for its own accesses.
+      From the Apple device tree properties "bypass" (a mask of the streams)
+      and "bypass-address" (one byte per stream) of the same DART.
+
 required:
   - compatible
   - reg
@@ -126,6 +140,16 @@ allOf:
         interrupts:
           maxItems: 1
         interrupt-names: false
+
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,t8020-dart
+    then:
+      properties:
+        apple,bypass-address: false
 
   - if:
       properties:
