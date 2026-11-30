@@ -12,7 +12,7 @@
 #else
 
 #include <asm/pgtable.h>
-#ifdef CONFIG_ESP32P4_NOMMU_XIP
+#ifdef CONFIG_ESP32P4_XIP
 #define LOAD_OFFSET CONFIG_ESP32P4_XIP_PHYS_ADDR
 #define RO_AFTER_INIT_DATA
 #else
@@ -54,7 +54,7 @@ SECTIONS
 	}
 
 	. = ALIGN(SECTION_ALIGN);
-#ifndef CONFIG_ESP32P4_NOMMU_XIP
+#ifndef CONFIG_ESP32P4_XIP
 	__init_begin = .;
 #endif
 	__init_text_begin = .;
@@ -89,7 +89,7 @@ SECTIONS
 	. = ALIGN(PECOFF_SECTION_ALIGNMENT);
 	__pecoff_text_end = .;
 #endif
-#ifdef CONFIG_ESP32P4_NOMMU_XIP
+#ifdef CONFIG_ESP32P4_XIP
 	/* P4 TRM ch.9 System and Memory - separate flash and PSRAM windows. */
 	RO_DATA(SECTION_ALIGN)
 	.srodata : { *(.srodata*) }
@@ -142,7 +142,7 @@ SECTIONS
 
 	/* Start of data section */
 	_sdata = .;
-#ifndef CONFIG_ESP32P4_NOMMU_XIP
+#ifndef CONFIG_ESP32P4_XIP
 	RO_DATA(SECTION_ALIGN)
 	.srodata : {
 		*(.srodata*)
@@ -177,7 +177,7 @@ SECTIONS
 #endif
 
 	/* End of data section */
-#ifdef CONFIG_ESP32P4_NOMMU_XIP
+#ifdef CONFIG_ESP32P4_XIP
 	.data.ro_after_init : AT(ADDR(.data.ro_after_init) - LOAD_OFFSET) {
 		__start_ro_after_init = .;
 		*(.data..ro_after_init)
@@ -186,7 +186,7 @@ SECTIONS
 	}
 #endif
 	_edata = .;
-#ifdef CONFIG_ESP32P4_NOMMU_XIP
+#ifdef CONFIG_ESP32P4_XIP
 	__esp32p4_xip_size = ABSOLUTE(__esp32p4_data_load - _start + _edata - __init_begin);
 	ASSERT((__esp32p4_data_load & 3) == 0 && (_edata & 3) == 0,
 	       "P4 initialized data must be word-aligned")

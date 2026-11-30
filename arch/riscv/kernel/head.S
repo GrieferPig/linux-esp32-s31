@@ -53,7 +53,7 @@ SYM_CODE_START(_start)
 #endif
 #endif
 	/* Effective size of kernel image */
-#ifdef CONFIG_ESP32P4_NOMMU_XIP
+#ifdef CONFIG_ESP32P4_XIP
 	.dword __esp32p4_xip_size
 #else
 	.dword _end - _start
@@ -318,7 +318,7 @@ SYM_CODE_START(_start_kernel)
 	li t0, SR_FS_VS
 	csrc CSR_STATUS, t0
 
-#ifdef CONFIG_ESP32P4_NOMMU_XIP
+#ifdef CONFIG_ESP32P4_XIP
 	/* Only hart 0 reaches here. Initialize RAM before using writable globals. */
 	la a2, __esp32p4_data_load
 	la a3, __init_begin

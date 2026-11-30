@@ -2,7 +2,7 @@
 #ifndef _ASM_RISCV_RUNTIME_CONST_H
 #define _ASM_RISCV_RUNTIME_CONST_H
 
-#if defined(CONFIG_XIP_KERNEL) || defined(CONFIG_ESP32P4_NOMMU_XIP)
+#if defined(CONFIG_XIP_KERNEL) || defined(CONFIG_ESP32P4_XIP)
 /* XIP: kernel text is in read-only flash — can't patch instructions.
  * Fall back to the generic (variable-load) implementation. */
 #include <asm-generic/runtime-const.h>

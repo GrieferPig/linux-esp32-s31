@@ -89,7 +89,7 @@ obj-$(CONFIG_SMP)		+= cpu_ops.o
 
 obj-$(CONFIG_RISCV_BOOT_SPINWAIT) += cpu_ops_spinwait.o
 ifeq ($(CONFIG_SMP),y)
-obj-$(CONFIG_ESP32P4_NOMMU_XIP) += esp32p4_smp.o
+obj-$(CONFIG_ESP32P4_XIP) += esp32p4_smp.o
 endif
 obj-$(CONFIG_MODULES)		+= module.o
 obj-$(CONFIG_MODULE_SECTIONS)	+= module-sections.o

@@ -66,13 +66,6 @@ static inline void flush_dcache_page(struct page *page)
 #ifdef CONFIG_ESP32P4_MMU
 #define flush_icache_user_page(vma, pg, addr, len) \
 	esp32p4_mmu_flush_icache_user_page((vma), (pg), (addr), (len))
-#elif defined(CONFIG_SOC_ESP32P4)
-/* noMMU access_remote_vm deliberately passes a NULL struct page. */
-#define flush_icache_user_page(vma, pg, addr, len) \
-do { \
-	if ((vma)->vm_flags & VM_EXEC) \
-		esp32p4_flush_icache_range((addr), (addr) + (len)); \
-} while (0)
 #else
 #define flush_icache_user_page(vma, pg, addr, len)		\
 do {								\

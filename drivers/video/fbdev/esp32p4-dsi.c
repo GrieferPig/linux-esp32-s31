@@ -1246,7 +1246,7 @@ static void dsi_dma_channel_config(struct esp32p4_dsi *dsi)
 
 	/* Memory -> peripheral, DMA as flow controller. */
 	ch->cfg1.tt_fc = 1;
-	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP)) {
+	if (IS_ENABLED(CONFIG_ESP32P4_XIP)) {
 		ch->cfg0.src_multblk_type = DSI_DMA_MULTBLK_RELOAD;
 		ch->cfg0.dst_multblk_type = DSI_DMA_MULTBLK_RELOAD;
 	} else {
@@ -1302,7 +1302,7 @@ static void dsi_dma_program(struct esp32p4_dsi *dsi)
 	};
 	struct esp32p4_dsi_lli *lli;
 
-	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP)) {
+	if (IS_ENABLED(CONFIG_ESP32P4_XIP)) {
 		dmac_channel_reg_t *ch =
 			(dmac_channel_reg_t *)&dsi->gdma->ch[DSI_GDMA_CHANNEL];
 
@@ -1362,7 +1362,7 @@ static int dsi_dma_init(struct esp32p4_dsi *dsi)
 
 	dev_info(dsi->dev, "VDMA channel %d, %llu bytes, %u x 64-bit (%s)\n",
 		 DSI_GDMA_CHANNEL, frame_bytes, block_size,
-		 IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP) ? "address reload" :
+		 IS_ENABLED(CONFIG_ESP32P4_XIP) ? "address reload" :
 							"linked list");
 	return 0;
 }
@@ -1411,7 +1411,7 @@ static int dsi_stream_on(struct esp32p4_dsi *dsi)
 	u32 depth;
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP))
+	if (!IS_ENABLED(CONFIG_ESP32P4_XIP))
 		events |= DSI_DMA_EVENT_FRAME_DONE;
 
 	/* Drop any bridge event left by command-mode initialization. */
@@ -1430,7 +1430,7 @@ static int dsi_stream_on(struct esp32p4_dsi *dsi)
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_st_ena0.val = events;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_sig_ena0.val = events;
 	dsi_dma_program(dsi);
-	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP))
+	if (IS_ENABLED(CONFIG_ESP32P4_XIP))
 		dsi_channel_enable(dsi);
 	else
 		dsi_lli_rearm(dsi);
@@ -1532,7 +1532,7 @@ static int dsi_handle_irq_locked(struct esp32p4_dsi *dsi)
 		return -EIO;
 	}
 
-	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP) ||
+	if (IS_ENABLED(CONFIG_ESP32P4_XIP) ||
 	    !(status & DSI_DMA_EVENT_FRAME_DONE))
 		return 0;
 
@@ -1707,7 +1707,7 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		}
 	}
 
-	if (!IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP)) {
+	if (!IS_ENABLED(CONFIG_ESP32P4_XIP)) {
 		struct device_node *fb_node;
 		u32 lli_addr = 0;
 

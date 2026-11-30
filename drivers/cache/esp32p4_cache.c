@@ -165,7 +165,7 @@ static void __init p4_cache_early_init(const void *fdt)
 		panic("P4 unsupported executable PSRAM capacity: %x", capacity);
 	p4_exec_ram_end = ESP32P4_RAM_START + capacity;
 
-	if (!IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP)) {
+	if (!IS_ENABLED(CONFIG_ESP32P4_XIP)) {
 		fb = -1;
 		fdt_for_each_subnode(child, fdt, chosen) {
 			if (fdt_node_check_compatible(fdt, child,
@@ -209,7 +209,7 @@ int esp32p4_display_cache_writeback(u32 start, u32 size)
 	    size > ESP32P4_FB_END - start || size > ESP32P4_CACHE_CHUNK ||
 	    ((start | size) & 63))
 		return -EINVAL;
-	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP))
+	if (IS_ENABLED(CONFIG_ESP32P4_XIP))
 		return p4_cache_range_op(start, size, P4_CACHE_SYNC_WB);
 	if (!display_writeback)
 		return -ENODEV;
@@ -227,7 +227,7 @@ int esp32p4_camera_cache_invalidate(u32 start, u32 size)
 
 	if (!size)
 		return 0;
-	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP))
+	if (IS_ENABLED(CONFIG_ESP32P4_XIP))
 		return p4_cache_range_op(start, size, P4_CACHE_SYNC_INV);
 	if (start < ESP32P4_RAM_START || start >= ESP32P4_RAM_END ||
 	    size > ESP32P4_RAM_END - start)
@@ -280,7 +280,7 @@ void esp32p4_cache_sync_for_exec(unsigned long start, unsigned long end)
 #endif
 	if (start < ESP32P4_RAM_START || end > p4_exec_ram_end)
 		panic("P4 executable cache range invalid: %lx..%lx", start, end);
-	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP)) {
+	if (IS_ENABLED(CONFIG_ESP32P4_XIP)) {
 		ret = p4_cache_range_op(start, end - start, P4_CACHE_SYNC_WB);
 	} else {
 		if (!exec_sync)

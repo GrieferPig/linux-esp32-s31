@@ -104,8 +104,8 @@ config ARCH_ESPRESSIF
 	  This enables support for Espressif RISC-V SoCs.
 
 config SOC_ESP32P4
-	bool "Espressif ESP32-P4 machine-mode noMMU"
-	depends on ARCH_ESPRESSIF && 32BIT
+	bool "Espressif ESP32-P4 machine-mode MMU"
+	depends on ARCH_ESPRESSIF && 32BIT && MMU
 	select RISCV_ESP_CLIC_TRAP_QUIRK
 	select ESP32P4_IRQCHIP
 	select ESP32P4_SYSTIMER
@@ -115,10 +115,11 @@ config SOC_ESP32P4
 	select DMA_GLOBAL_POOL
 	select COMMON_CLK
 	help
-	  ESP32-P4 Linux runs in machine mode without an MMU or SBI.
-	  It can execute from PSRAM or use the ESP32P4 NOMMU XIP layout.
+	  ESP32-P4 Linux runs in machine mode with virtual memory backed by
+	  the shared PSRAM remapper and per-hart PMP protection, executing
+	  from PSRAM or mapped NOR flash (XIP).
 
-config ESP32P4_NOMMU_XIP
+config ESP32P4_XIP
 	bool "Execute ESP32-P4 Linux from mapped NOR flash"
 	depends on SOC_ESP32P4 && RISCV_M_MODE && PHYS_RAM_BASE_FIXED && !COMPILE_TEST
 	help
@@ -127,7 +128,7 @@ config ESP32P4_NOMMU_XIP
 
 config ESP32P4_XIP_PHYS_ADDR
 	hex
-	depends on ESP32P4_NOMMU_XIP
+	depends on ESP32P4_XIP
 	default 0x40200000
 
 config ESP32P4_MMU

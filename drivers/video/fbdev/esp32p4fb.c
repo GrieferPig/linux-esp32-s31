@@ -285,7 +285,7 @@ static int p4_fb_probe(struct platform_device *pdev)
 			interrupts[0], interrupts[1]);
 		return -EINVAL;
 	}
-	if (!IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP) &&
+	if (!IS_ENABLED(CONFIG_ESP32P4_XIP) &&
 	    (of_property_read_u32(node, "espressif,cache-writeback-entry", &cache) ||
 	     !esp32p4_retained_entry_valid(cache))) {
 		dev_err(&pdev->dev, "invalid retained cache writeback entry\n");
