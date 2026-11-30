@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/soc/apple/apple,sep.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A9 Secure Enclave Processor
+
+maintainers:
+  - Berkay Kösebay <berkaykosebay@gmail.com>
+
+description: |
+  The Secure Enclave Processor (SEP) in Apple S8000 and S8003 SoCs. The AP
+  talks to it through a mailbox in the SEP's register window. To cold boot
+  sepOS, the AP also reads the SoC's TZ0 range registers and sets the AP
+  fuse lock, and hands sepOS a root shared-memory page.
+
+properties:
+  compatible:
+    oneOf:
+      - items:
+          - const: apple,s8003-sep
+          - const: apple,s8000-sep
+      - const: apple,s8000-sep
+
+  reg:
+    minItems: 1
+    items:
+      - description: SEP register window, holding the mailbox
+      - description:
+          TZ0 range registers (first page, last page, lock flag), read to
+          find the memory the boot firmware protected for the SEP
+      - description:
+          AP fuse word whose bit 31 locks the fuse array until the next
+          reset; set before sepOS is booted, as Apple's SEP boot path does
+
+  reg-names:
+    minItems: 1
+    items:
+      - const: sep
+      - const: tz
+      - const: fuse-lock
+
+  interrupts:
+    description:
+      The four mailbox interrupt lines, in the order Apple's device tree
+      lists them.
+    maxItems: 4
+    minItems: 4
+
+  memory-region:
+    minItems: 1
+    items:
+      - description:
+          A page handed to sepOS as its root shared memory when Linux cold
+          boots it
+      - description:
+          The TZ0 window the boot firmware protects for the SEP, kept away
+          from Linux
+
+  memory-region-names:
+    minItems: 1
+    items:
+      - const: root
+      - const: tz0
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+
+dependencies:
+  memory-region: [ memory-region-names ]
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        sep@20da00000 {
+            compatible = "apple,s8003-sep", "apple,s8000-sep";
+            reg = <0x2 0x0da00000 0x0 0x10000>,
+                  <0x2 0x00000480 0x0 0x18>,
+                  <0x2 0x102bc004 0x0 0x4>;
+            reg-names = "sep", "tz", "fuse-lock";
+            interrupts = <AIC_IRQ 99 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 98 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 101 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 100 IRQ_TYPE_LEVEL_HIGH>;
+            memory-region = <&sep_root>, <&sep_tz0>;
+            memory-region-names = "root", "tz0";
+        };
+    };
