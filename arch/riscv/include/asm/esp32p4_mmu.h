@@ -46,11 +46,9 @@ void esp32p4_mmu_flush_tlb_range(struct mm_struct *mm, unsigned long start,
 				 unsigned long end);
 void esp32p4_mmu_flush_tlb_kernel_range(unsigned long start, unsigned long end);
 
-/* Compact kmem_cache page-table allocators (256B PGD, 4KiB PTE table) */
+/* Compact PGD allocation */
 void *esp32p4_pgd_alloc(void);
 void esp32p4_pgd_free(void *pgd);
-void *esp32p4_pte_alloc(void);
-void esp32p4_pte_free(void *pte);
 
 /* Complete M-mode uaccess & futex atomics */
 unsigned long esp32p4_mmu_copy_from_user(void *to, const void __user *from,
@@ -62,7 +60,6 @@ int esp32p4_mmu_futex_atomic_op(int op, int oparg, int *oval, u32 __user *uaddr)
 int esp32p4_mmu_futex_cmpxchg(u32 *uval, u32 __user *uaddr, u32 oldval, u32 newval);
 
 /* Scheduler compatibility query (for M4 dual-core conflict-aware scheduling) */
-bool esp32p4_mmu_mms_compatible(struct mm_struct *a, struct mm_struct *b);
 bool esp32p4_mmu_task_compatible_with_cpu(struct task_struct *p, int cpu);
 int esp32p4_mmu_select_compat_cpu(struct task_struct *p, int new_cpu);
 void esp32p4_mmu_record_sched_pick(bool compat_pick);

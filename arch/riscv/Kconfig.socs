@@ -141,8 +141,8 @@ config ESP32P4_MMU
 	select BUILDTIME_TABLE_SORT
 	select HAVE_PAGE_SIZE_64KB
 	help
-	  Enables experimental per-hart PMP isolation and optional 64 KiB shared
-	  PSRAM MMU remapping window (/dev/p4vm, /proc/p4vm_stats) for ESP32-P4.
+	  Use 64 KiB Linux pages with the shared PSRAM remapper and per-hart
+	  PMP protection. Runtime counters are available in /proc/p4mmu_stats.
 
 config ESP32P4_PMP_PROTECT_ONLY
 	bool "B1 mode: per-hart PMP protection with stable mappings only"

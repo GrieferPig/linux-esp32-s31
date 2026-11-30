@@ -97,7 +97,6 @@ struct p4_cpu_state {
 	u32 pmp_base[P4_PMP_DYN_MAX];
 	u32 pmp_size[P4_PMP_DYN_MAX];
 	u8 pmp_valid[P4_PMP_DYN_MAX];
-	atomic_t uaccess_depth;
 	atomic_t withdraw_req_seq;
 	atomic_t withdraw_ack_seq;
 	atomic_t quiesce_pending; /* persisted obligation if timeout occurred */
@@ -113,7 +112,6 @@ static u32 __maybe_unused p4_withdraw_timeout_ms = 50;
 
 /* Compact slab caches for software page tables */
 static struct kmem_cache *p4_pgd_cache;
-static struct kmem_cache *p4_pte_cache;
 static struct kmem_cache *p4_ctx_cache;
 
 /* Telemetry counters exposed at /proc/p4mmu_stats */
@@ -588,8 +586,7 @@ static void p4_try_complete_quiesce(unsigned int cpu)
 {
 	u32 req = atomic_read(&p4_cpus[cpu].withdraw_req_seq);
 
-	if (atomic_read(&p4_cpus[cpu].withdraw_ack_seq) < req &&
-	    atomic_read(&p4_cpus[cpu].uaccess_depth) == 0) {
+	if (atomic_read(&p4_cpus[cpu].withdraw_ack_seq) < req) {
 		smp_wmb();
 		atomic_set(&p4_cpus[cpu].withdraw_ack_seq, req);
 		atomic_set(&p4_cpus[cpu].quiesce_pending, 0);
@@ -1609,47 +1606,7 @@ void esp32p4_pgd_free(void *pgd)
 	kmem_cache_free(p4_pgd_cache, pgd);
 }
 
-void *esp32p4_pte_alloc(void)
-{
-	return kmem_cache_zalloc(p4_pte_cache, GFP_PGTABLE_USER);
-}
-
-void esp32p4_pte_free(void *pte)
-{
-	kmem_cache_free(p4_pte_cache, pte);
-}
-
 /* ---- Scheduler Compatibility Queries (M4 Dual-Core Support) ---- */
-
-bool esp32p4_mmu_mms_compatible(struct mm_struct *a, struct mm_struct *b)
-{
-	struct esp32p4_mmu_ctx *ca, *cb;
-	unsigned long flags;
-	bool compat = true;
-
-	if (!a || !b || a == b || a == &init_mm || b == &init_mm)
-		return true;
-	ca = READ_ONCE(a->context.p4_mmu);
-	cb = READ_ONCE(b->context.p4_mmu);
-	if (!ca || !cb)
-		return true;
-
-	/* Lock in deterministic pointer order to prevent ABBA deadlock */
-	if (ca < cb) {
-		raw_spin_lock_irqsave(&ca->lock, flags);
-		raw_spin_lock(&cb->lock);
-		compat = p4_ctxs_compatible_locked(ca, cb);
-		raw_spin_unlock(&cb->lock);
-		raw_spin_unlock_irqrestore(&ca->lock, flags);
-	} else {
-		raw_spin_lock_irqsave(&cb->lock, flags);
-		raw_spin_lock(&ca->lock);
-		compat = p4_ctxs_compatible_locked(ca, cb);
-		raw_spin_unlock(&ca->lock);
-		raw_spin_unlock_irqrestore(&cb->lock, flags);
-	}
-	return compat;
-}
 
 bool esp32p4_mmu_task_compatible_with_cpu(struct task_struct *p, int cpu)
 {
