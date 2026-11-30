@@ -521,11 +521,12 @@
 		reset-gpios = <&pmu_gpio 0 GPIO_ACTIVE_LOW>;
 		firmware-name = "apple/t7001-oscar.bin";
 		/*
-		 * Not measured yet: the identity, as on the A7 iPads, until a
-		 * tilt test on a J81 says otherwise.
+		 * Measured on a J81: upright with Home down reads +y, landscape
+		 * with Home on the right +x, flat screen up +z, so x and y point
+		 * the other way from the A7 iPads' M7.
 		 */
-		mount-matrix = "1", "0", "0",
-			       "0", "1", "0",
+		mount-matrix = "-1", "0", "0",
+			       "0", "-1", "0",
 			       "0", "0", "1";
 	};
 };
