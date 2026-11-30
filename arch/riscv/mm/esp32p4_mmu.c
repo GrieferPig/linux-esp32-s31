@@ -22,6 +22,8 @@
 #include <linux/smp.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
+#include <linux/timekeeping.h>
+#include <uapi/linux/time.h>
 #include <linux/uaccess.h>
 #include <linux/futex.h>
 #include <linux/highmem.h>
@@ -71,6 +73,7 @@ enum p4_cpu_adm_state {
 	P4_CPU_IDLE = 0,
 	P4_CPU_ADMITTED = 1,
 	P4_CPU_WITHDRAWN = 2,
+	P4_CPU_LAZY = 3,
 };
 
 struct p4_cpu_state {
@@ -95,6 +98,14 @@ static DECLARE_BITMAP(p4_hw_installed_bm, P4_MMU_USER_SLOTS);
 static DECLARE_BITMAP(p4_hw_installed_writable, P4_MMU_USER_SLOTS);
 static u16 p4_hw_installed_phys[P4_MMU_USER_SLOTS];
 static u16 p4_phys_alias_cnt[P4_MMU_LINEAR_SLOTS];
+static DECLARE_BITMAP(p4_phys_linear_clean_bm, P4_MMU_LINEAR_SLOTS);
+
+static inline bool p4_cpu_has_grants_locked(unsigned int cpu)
+{
+	enum p4_cpu_adm_state st = p4_cpus[cpu].state;
+
+	return st == P4_CPU_ADMITTED || st == P4_CPU_LAZY;
+}
 static struct p4_pmp_perm_map p4_eff_perm_map; /* guarded by p4_hw_lock */
 static enum p4_pmp_evict_policy p4_pmp_evict_policy = P4_PMP_EVICT_SIZE_LRU;
 #define P4_WITHDRAW_TIMEOUT_US	50000
@@ -141,6 +152,8 @@ static atomic_t st_sched_conflict_defers;
 static atomic_t st_va_disjoint_allocs;
 static atomic_t st_va_overlap_fallbacks;
 static atomic_t st_ro_alias_shares;
+static atomic_t st_linear_clean_skips;
+static atomic_t st_fast_ecalls;
 
 /* Coalescing and eviction telemetry protected by p4_hw_lock */
 static u64 st_pmp_refill_pages;
@@ -441,8 +454,11 @@ static int p4_hw_user_unmap_locked(u32 slot)
 	phys_page = p4_hw_installed_phys[slot];
 	__clear_bit(slot, p4_hw_installed_bm);
 	__clear_bit(slot, p4_hw_installed_writable);
-	if (phys_page < P4_MMU_LINEAR_SLOTS && p4_phys_alias_cnt[phys_page])
+	if (phys_page < P4_MMU_LINEAR_SLOTS && p4_phys_alias_cnt[phys_page]) {
 		p4_phys_alias_cnt[phys_page]--;
+		if (!p4_phys_alias_cnt[phys_page])
+			clear_bit(phys_page, p4_phys_linear_clean_bm);
+	}
 	put_page(p4_resident_page(phys_page));
 	return 0;
 }
@@ -492,6 +508,8 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 		ret = p4_cache_wb_inval_va(linear, PAGE_SIZE);
 		if (ret)
 			goto put;
+		if (phys_page < P4_MMU_LINEAR_SLOTS)
+			set_bit(phys_page, p4_phys_linear_clean_bm);
 		atomic_inc(&st_cache_attempts);
 		ret = esp32p4_vm_cache_invalidate(va, PAGE_SIZE);
 		if (ret) {
@@ -503,9 +521,17 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 		return 0;
 	}
 
-	ret = p4_cache_wb_inval_va(linear, PAGE_SIZE);
-	if (ret)
-		goto put;
+	if (!writable && phys_page < P4_MMU_LINEAR_SLOTS &&
+	    p4_phys_alias_cnt[phys_page] > 0 &&
+	    test_bit(phys_page, p4_phys_linear_clean_bm)) {
+		atomic_inc(&st_linear_clean_skips);
+	} else {
+		ret = p4_cache_wb_inval_va(linear, PAGE_SIZE);
+		if (ret)
+			goto put;
+		if (phys_page < P4_MMU_LINEAR_SLOTS)
+			set_bit(phys_page, p4_phys_linear_clean_bm);
+	}
 	ret = p4_hw_user_unmap_locked(slot);
 	if (ret)
 		goto put;
@@ -564,6 +590,15 @@ static inline bool p4_pfn_to_psram_page(unsigned long pfn, u16 *out_page)
 	*out_page = (u16)((pa - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT);
 	return true;
 }
+
+void esp32p4_mmu_clear_linear_clean(unsigned long pfn)
+{
+	u16 phys_page;
+
+	if (p4_pfn_to_psram_page(pfn, &phys_page))
+		clear_bit(phys_page, p4_phys_linear_clean_bm);
+}
+EXPORT_SYMBOL(esp32p4_mmu_clear_linear_clean);
 
 /*
  * Shared coalesced PMP range programmer (load + fault refill).
@@ -642,6 +677,22 @@ static bool p4_pmp_slot_covered_locked(const struct p4_pmp_table_state *t,
 		}
 	}
 	return false;
+}
+
+static inline u8 p4_pmp_slot_perms_locked(const struct p4_pmp_table_state *t,
+					   u32 uslot)
+{
+	u32 va = P4_MMU_USER_START + (uslot << PAGE_SHIFT);
+	u32 bm = t->valid_bm;
+
+	while (bm) {
+		u32 i = p4_pmp_ctz32(bm);
+
+		bm &= ~(1U << i);
+		if (p4_pmp_addr_in_range(va, t->base[i], t->size[i]))
+			return t->perms[i];
+	}
+	return 0;
 }
 
 static const struct p4_pmp_perm_map *
@@ -792,7 +843,7 @@ static bool p4_ctx_compatible_with_peers_locked(unsigned int cpu,
 		struct esp32p4_mmu_ctx *pctx;
 		bool compat;
 
-		if (peer == cpu || p4_cpus[peer].state != P4_CPU_ADMITTED)
+		if (peer == cpu || !p4_cpu_has_grants_locked(peer))
 			continue;
 		pctx = p4_cpus[peer].admitted_ctx;
 		if (!pctx || pctx == ctx)
@@ -892,7 +943,7 @@ static bool p4_peer_conflicts_locked(unsigned int peer,
 	struct esp32p4_mmu_ctx *pctx = p4_cpus[peer].admitted_ctx;
 	bool compat;
 
-	if (p4_cpus[peer].state != P4_CPU_ADMITTED || !pctx)
+	if (!p4_cpu_has_grants_locked(peer) || !pctx)
 		return false;
 	if (!p4_slot_matches_perms_locked(slot, ctx->slot_phys[slot],
 					  p4_pmp_perm_map_get(&ctx->perm_map, slot))) {
@@ -973,10 +1024,12 @@ retry:
 			goto wait;
 		if (!p4_peer_conflicts_locked(peer, ctx, slot))
 			continue;
-		delay_us = ktime_us_delta(p4_cpus[peer].lease_until, ktime_get());
-		if (delay_us > 0) {
-			ret = -EAGAIN;
-			goto out;
+		if (p4_cpus[peer].state == P4_CPU_ADMITTED) {
+			delay_us = ktime_us_delta(p4_cpus[peer].lease_until, ktime_get());
+			if (delay_us > 0) {
+				ret = -EAGAIN;
+				goto out;
+			}
 		}
 		contended = true;
 		atomic_inc(&st_conflict_withdraws);
@@ -1369,6 +1422,10 @@ void esp32p4_mmu_destroy_context(struct mm_struct *mm)
 	raw_spin_lock_irqsave(&p4_hw_lock, flags);
 	for (c = 0; c < nr_cpu_ids; c++) {
 		if (p4_cpus[c].admitted_ctx == ctx) {
+			if (c == smp_processor_id() && p4_cpu_has_grants_locked(c))
+				p4_pmp_clear_dyn(c);
+			else if (p4_cpu_has_grants_locked(c))
+				p4_request_quiesce_locked(c);
 			p4_cpus[c].state = P4_CPU_WITHDRAWN;
 			p4_cpus[c].admitted_mm = NULL;
 			p4_cpus[c].admitted_ctx = NULL;
@@ -1392,10 +1449,16 @@ void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 	atomic_inc(&st_switch_mm);
 	if (!next || next == &init_mm) {
 		raw_spin_lock_irqsave(&p4_hw_lock, flags);
-		p4_pmp_clear_dyn(cpu);
-		p4_cpus[cpu].state = P4_CPU_IDLE;
-		p4_cpus[cpu].admitted_mm = NULL;
-		p4_cpus[cpu].admitted_ctx = NULL;
+		if (cpumask_test_cpu(cpu, &p4_pending_harts)) {
+			p4_quiesce_local_locked(cpu);
+		} else if (p4_cpus[cpu].state == P4_CPU_ADMITTED) {
+			p4_cpus[cpu].state = P4_CPU_LAZY;
+		} else if (p4_cpus[cpu].state != P4_CPU_LAZY) {
+			p4_pmp_clear_dyn(cpu);
+			p4_cpus[cpu].state = P4_CPU_IDLE;
+			p4_cpus[cpu].admitted_mm = NULL;
+			p4_cpus[cpu].admitted_ctx = NULL;
+		}
 		raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 		return;
 	}
@@ -1418,11 +1481,12 @@ void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 	if (!cpumask_empty(&p4_pending_harts))
 		goto revoke;
 
-	/* Fast path 1: same mm & unchanged generations */
-	if (p4_cpus[cpu].state == P4_CPU_ADMITTED &&
+	/* Fast path 1: same mm (active or lazy) & unchanged generations */
+	if (p4_cpu_has_grants_locked(cpu) &&
 	    p4_cpus[cpu].admitted_mm == next &&
 	    p4_cpus[cpu].admitted_map_gen == ctx->map_gen &&
 	    p4_cpus[cpu].admitted_perm_gen == ctx->perm_gen) {
+		p4_cpus[cpu].state = P4_CPU_ADMITTED;
 		atomic_inc(&st_fastpath_same_mm);
 		raw_spin_unlock(&p4_hw_lock);
 		raw_spin_unlock_irqrestore(&ctx->lock, flags);
@@ -1630,7 +1694,7 @@ static void p4_flush_user_slots(struct mm_struct *mm, unsigned int first,
 			__set_bit(slot, p4_pending_unmaps);
 	}
 	for_each_online_cpu(peer)
-		if (peer != cpu && p4_cpus[peer].state == P4_CPU_ADMITTED &&
+		if (peer != cpu && p4_cpu_has_grants_locked(peer) &&
 		    (!mm || p4_cpus[peer].admitted_mm == mm))
 			p4_request_quiesce_locked(peer);
 
@@ -1969,8 +2033,11 @@ static void *p4_uaccess_alias_phys_locked(u16 phys_page, unsigned long addr,
 
 	if (keep == P4_MMU_USER_SLOTS)
 		keep = p4_find_any_alias_locked(phys_page, P4_MMU_USER_SLOTS);
-	if (keep == P4_MMU_USER_SLOTS)
+	if (keep == P4_MMU_USER_SLOTS) {
+		if (phys_page < P4_MMU_LINEAR_SLOTS)
+			clear_bit(phys_page, p4_phys_linear_clean_bm);
 		return linear;
+	}
 
 	/*
 	 * Keep single-writer coherence on kernel writes by marking the chosen
@@ -2024,7 +2091,7 @@ static int p4_uaccess_prepare_write_phys_locked(u16 phys_page, unsigned long add
 			continue;
 		for_each_online_cpu(peer) {
 			if (peer != smp_processor_id() &&
-			    p4_cpus[peer].state == P4_CPU_ADMITTED &&
+			    p4_cpu_has_grants_locked(peer) &&
 			    p4_cpu_grants_slot_locked(peer, s)) {
 				p4_request_quiesce_locked(peer);
 				return (int)peer;
@@ -2064,6 +2131,68 @@ void copy_user_highpage(struct page *to, struct page *from,
 	kmsan_unpoison_memory(dest, PAGE_SIZE);
 }
 
+static __always_inline void p4_uaccess_copy_bytes(void *kbuf, void *uptr,
+						  unsigned long chunk, int mode)
+{
+	if (mode == 0) {
+		if (chunk <= 16 &&
+		    (((unsigned long)kbuf | (unsigned long)uptr | chunk) & 3) == 0) {
+			u32 *d = kbuf;
+			const u32 *s = uptr;
+
+			d[0] = s[0];
+			if (chunk >= 8)
+				d[1] = s[1];
+			if (chunk >= 12)
+				d[2] = s[2];
+			if (chunk == 16)
+				d[3] = s[3];
+		} else if (chunk == 1) {
+			*(u8 *)kbuf = *(const u8 *)uptr;
+		} else if (chunk == 2 &&
+			   (((unsigned long)kbuf | (unsigned long)uptr) & 1) == 0) {
+			*(u16 *)kbuf = *(const u16 *)uptr;
+		} else {
+			memcpy(kbuf, uptr, chunk);
+		}
+	} else if (mode == 1) {
+		if (chunk <= 16 &&
+		    (((unsigned long)kbuf | (unsigned long)uptr | chunk) & 3) == 0) {
+			u32 *d = uptr;
+			const u32 *s = kbuf;
+
+			d[0] = s[0];
+			if (chunk >= 8)
+				d[1] = s[1];
+			if (chunk >= 12)
+				d[2] = s[2];
+			if (chunk == 16)
+				d[3] = s[3];
+		} else if (chunk == 1) {
+			*(u8 *)uptr = *(const u8 *)kbuf;
+		} else if (chunk == 2 &&
+			   (((unsigned long)kbuf | (unsigned long)uptr) & 1) == 0) {
+			*(u16 *)uptr = *(const u16 *)kbuf;
+		} else {
+			memcpy(uptr, kbuf, chunk);
+		}
+	} else {
+		if (chunk <= 16 && (((unsigned long)uptr | chunk) & 3) == 0) {
+			u32 *d = uptr;
+
+			d[0] = 0;
+			if (chunk >= 8)
+				d[1] = 0;
+			if (chunk >= 12)
+				d[2] = 0;
+			if (chunk == 16)
+				d[3] = 0;
+		} else {
+			memset(uptr, 0, chunk);
+		}
+	}
+}
+
 static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 				       unsigned long n, int mode)
 {
@@ -2094,6 +2223,32 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 		u16 phys_page;
 
 		if (ctx) {
+			unsigned int cpu;
+			bool fp0_ok = false;
+
+			raw_spin_lock_irqsave(&p4_hw_lock, flags);
+			cpu = smp_processor_id();
+			smp_rmb();
+			if (!cpumask_test_cpu(cpu, &p4_pending_harts) &&
+			    p4_cpus[cpu].state == P4_CPU_ADMITTED &&
+			    p4_cpus[cpu].admitted_mm == mm &&
+			    p4_cpus[cpu].admitted_map_gen == READ_ONCE(ctx->map_gen) &&
+			    p4_cpus[cpu].admitted_perm_gen == READ_ONCE(ctx->perm_gen) &&
+			    (p4_pmp_slot_perms_locked(&p4_cpus[cpu].pmp_table, slot) & need_perm) &&
+			    test_bit(slot, p4_hw_installed_bm)) {
+				if (!write ||
+				    (test_bit(slot, p4_hw_installed_writable) &&
+				     p4_hw_installed_phys[slot] < P4_MMU_LINEAR_SLOTS &&
+				     p4_phys_alias_cnt[p4_hw_installed_phys[slot]] <= 1)) {
+					p4_uaccess_copy_bytes(kbuf, (void *)uaddr,
+							      chunk, mode);
+					fp0_ok = true;
+				}
+			}
+			raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+			if (fp0_ok)
+				goto next_chunk;
+
 			for (;;) {
 				int peer_wait = -1;
 				bool hit;
@@ -2120,12 +2275,7 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 						 offset_in_page(uaddr));
 				kaddr = p4_uaccess_alias_phys_locked(phys_page, uaddr,
 								     kaddr, write);
-				if (mode == 0)
-					memcpy(kbuf, kaddr, chunk);
-				else if (mode == 1)
-					memcpy(kaddr, kbuf, chunk);
-				else
-					memset(kaddr, 0, chunk);
+				p4_uaccess_copy_bytes(kbuf, kaddr, chunk, mode);
 				raw_spin_unlock(&p4_hw_lock);
 				raw_spin_unlock_irqrestore(&ctx->lock, flags);
 				goto next_chunk;
@@ -2149,12 +2299,7 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 			p4_wait_for_quiesce((unsigned int)peer_wait);
 		}
 		kaddr = p4_uaccess_alias_locked(pg, uaddr, kaddr, write);
-		if (mode == 0)
-			memcpy(kbuf, kaddr, chunk);
-		else if (mode == 1)
-			memcpy(kaddr, kbuf, chunk);
-		else
-			memset(kaddr, 0, chunk);
+		p4_uaccess_copy_bytes(kbuf, kaddr, chunk, mode);
 		raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 
 		put_page(pg);
@@ -2186,6 +2331,111 @@ unsigned long esp32p4_mmu_clear_user(void __user *to, unsigned long n)
 	return p4_uaccess_common(NULL, (unsigned long)to, n, 2);
 }
 EXPORT_SYMBOL(esp32p4_mmu_clear_user);
+
+struct p4_fast_timespec64 {
+	s64 tv_sec;
+	s64 tv_nsec;
+};
+
+bool esp32p4_mmu_fast_ecall(struct pt_regs *regs)
+{
+	unsigned long flags;
+	long syscall = regs->a7;
+	unsigned int cpu;
+	struct mm_struct *mm;
+	struct esp32p4_mmu_ctx *ctx;
+
+	if (unlikely(READ_ONCE(current_thread_info()->flags) ||
+		     READ_ONCE(current_thread_info()->syscall_work)))
+		return false;
+
+#ifdef __NR_getpid
+	if (syscall == __NR_getpid) {
+		mm = current->mm;
+		ctx = mm ? READ_ONCE(mm->context.p4_mmu) : NULL;
+		cpu = smp_processor_id();
+		smp_rmb();
+		if (unlikely(cpumask_test_cpu(cpu, &p4_pending_harts)))
+			return false;
+		if (ctx && unlikely(READ_ONCE(p4_cpus[cpu].state) != P4_CPU_ADMITTED ||
+				    READ_ONCE(p4_cpus[cpu].admitted_mm) != mm ||
+				    READ_ONCE(p4_cpus[cpu].admitted_map_gen) != READ_ONCE(ctx->map_gen) ||
+				    READ_ONCE(p4_cpus[cpu].admitted_perm_gen) != READ_ONCE(ctx->perm_gen)))
+			return false;
+		regs->a0 = task_tgid_vnr(current);
+		atomic_inc(&st_fast_ecalls);
+		return true;
+	}
+#endif
+
+#ifdef __NR_clock_gettime64
+	if (syscall == __NR_clock_gettime64) {
+		clockid_t clk = (clockid_t)regs->a0;
+		unsigned long uaddr = (unsigned long)regs->a1;
+		struct timespec64 ts64;
+		struct p4_fast_timespec64 out;
+		unsigned int slot;
+		u16 phys_page;
+		bool ok = false;
+
+		if (clk != CLOCK_MONOTONIC && clk != CLOCK_REALTIME)
+			return false;
+		if (uaddr < P4_MMU_USER_START ||
+		    uaddr > P4_MMU_USER_END - sizeof(out) ||
+		    (uaddr & PAGE_MASK) != ((uaddr + sizeof(out) - 1) & PAGE_MASK))
+			return false;
+		mm = current->mm;
+		ctx = mm ? READ_ONCE(mm->context.p4_mmu) : NULL;
+		if (!mm || !ctx)
+			return false;
+		cpu = smp_processor_id();
+		smp_rmb();
+		if (unlikely(cpumask_test_cpu(cpu, &p4_pending_harts) ||
+			     READ_ONCE(p4_cpus[cpu].state) != P4_CPU_ADMITTED ||
+			     READ_ONCE(p4_cpus[cpu].admitted_mm) != mm ||
+			     READ_ONCE(p4_cpus[cpu].admitted_map_gen) != READ_ONCE(ctx->map_gen) ||
+			     READ_ONCE(p4_cpus[cpu].admitted_perm_gen) != READ_ONCE(ctx->perm_gen)))
+			return false;
+
+		if (clk == CLOCK_MONOTONIC)
+			ktime_get_ts64(&ts64);
+		else
+			ktime_get_real_ts64(&ts64);
+		out.tv_sec = (s64)ts64.tv_sec;
+		out.tv_nsec = (s64)ts64.tv_nsec;
+
+		slot = (uaddr - P4_MMU_USER_START) >> PAGE_SHIFT;
+		raw_spin_lock_irqsave(&p4_hw_lock, flags);
+		cpu = smp_processor_id();
+		smp_rmb();
+		if (!cpumask_test_cpu(cpu, &p4_pending_harts) &&
+		    p4_cpus[cpu].state == P4_CPU_ADMITTED &&
+		    p4_cpus[cpu].admitted_mm == mm &&
+		    p4_cpus[cpu].admitted_map_gen == READ_ONCE(ctx->map_gen) &&
+		    p4_cpus[cpu].admitted_perm_gen == READ_ONCE(ctx->perm_gen) &&
+		    (p4_pmp_slot_perms_locked(&p4_cpus[cpu].pmp_table, slot) & P4_PMP_W) &&
+		    test_bit(slot, p4_hw_installed_bm) &&
+		    test_bit(slot, p4_hw_installed_writable)) {
+			phys_page = p4_hw_installed_phys[slot];
+			if (phys_page < P4_MMU_LINEAR_SLOTS &&
+			    p4_phys_alias_cnt[phys_page] <= 1) {
+				p4_uaccess_copy_bytes(&out, (void *)uaddr,
+						      sizeof(out), 1);
+				ok = true;
+			}
+		}
+		raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+		if (!ok)
+			return false;
+
+		regs->a0 = 0;
+		atomic_inc(&st_fast_ecalls);
+		return true;
+	}
+#endif
+
+	return false;
+}
 
 int esp32p4_mmu_futex_atomic_op(int op, int oparg, int *oval, u32 __user *uaddr)
 {
@@ -2607,6 +2857,7 @@ void __init esp32p4_mmu_init_boot(void)
 	bitmap_zero(p4_hw_installed_bm, P4_MMU_USER_SLOTS);
 	bitmap_zero(p4_hw_installed_writable, P4_MMU_USER_SLOTS);
 	memset(p4_phys_alias_cnt, 0, sizeof(p4_phys_alias_cnt));
+	bitmap_zero(p4_phys_linear_clean_bm, P4_MMU_LINEAR_SLOTS);
 	p4_pmp_init_cpu(0);
 
 	pr_info("esp32p4-mmu: %u MiB linear PSRAM, %u identity slots, 64 KiB pages\n",
@@ -2715,6 +2966,8 @@ static int p4mmu_stats_show(struct seq_file *m, void *v)
 	seq_printf(m, "va_slots_in_use=%u\n", slots_in_use);
 	seq_printf(m, "va_slots_refsum=%lu\n", slots_refsum);
 	seq_printf(m, "ro_alias_shares=%d\n", atomic_read(&st_ro_alias_shares));
+	seq_printf(m, "linear_clean_skips=%d\n", atomic_read(&st_linear_clean_skips));
+	seq_printf(m, "fast_ecalls=%d\n", atomic_read(&st_fast_ecalls));
 	return 0;
 }
 

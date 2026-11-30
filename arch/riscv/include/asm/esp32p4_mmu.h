@@ -46,6 +46,8 @@ void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 			   unsigned int cpu);
 void esp32p4_mmu_user_return_check(void);
 bool esp32p4_mmu_handle_fault(struct pt_regs *regs);
+bool esp32p4_mmu_fast_ecall(struct pt_regs *regs);
+void esp32p4_mmu_clear_linear_clean(unsigned long pfn);
 
 /* Software PTE -> hardware MMU / PMP synchronization hooks */
 void esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long addr,

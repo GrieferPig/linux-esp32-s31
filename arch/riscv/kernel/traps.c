@@ -431,6 +431,10 @@ void do_trap_ecall_u(struct pt_regs *regs)
 
 		regs->epc += 4;
 		regs->orig_a0 = regs->a0;
+#ifdef CONFIG_ESP32P4_MMU
+		if (esp32p4_mmu_fast_ecall(regs))
+			return;
+#endif
 		regs->a0 = -ENOSYS;
 
 		riscv_v_vstate_discard(regs);

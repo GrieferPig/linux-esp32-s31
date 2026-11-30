@@ -180,11 +180,13 @@ void flush_icache_pte(struct mm_struct *mm, pte_t pte)
 		return;
 	}
 
+#ifndef CONFIG_ESP32P4_MMU
 	folio = page_folio(pfn_to_page(pfn));
 	if (!test_bit(PG_dcache_clean, &folio->flags.f)) {
 		flush_icache_mm(mm, false);
 		set_bit(PG_dcache_clean, &folio->flags.f);
 	}
+#endif
 #endif
 }
 #endif /* CONFIG_MMU */

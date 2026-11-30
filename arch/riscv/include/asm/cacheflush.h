@@ -36,8 +36,15 @@ static inline void local_flush_icache_range(unsigned long start,
 
 #define PG_dcache_clean PG_arch_1
 
+#ifdef CONFIG_ESP32P4_MMU
+void esp32p4_mmu_clear_linear_clean(unsigned long pfn);
+#endif
+
 static inline void flush_dcache_folio(struct folio *folio)
 {
+#ifdef CONFIG_ESP32P4_MMU
+	esp32p4_mmu_clear_linear_clean(folio_pfn(folio));
+#endif
 	if (test_bit(PG_dcache_clean, &folio->flags.f))
 		clear_bit(PG_dcache_clean, &folio->flags.f);
 }
