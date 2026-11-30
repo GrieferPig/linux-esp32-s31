@@ -2090,8 +2090,9 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 {
 	const struct pci_dev *pdev = devinfo->pdev;
 	struct brcmf_bus *bus = dev_get_drvdata(&pdev->dev);
-	u32 coreid, base, words, idx, sromctl, otpsize;
+	u32 coreid, base, words, idx, sromctl = 0, otpsize;
 	bool optional = false;
+	bool has_sprom;
 	u16 *otp;
 	struct brcmf_core *core;
 	int ret;
@@ -2168,8 +2169,11 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 		return -ENODEV;
 	}
 
-	if (coreid == BCMA_CORE_CHIPCOMMON) {
-		/* Chips with OTP accessed via ChipCommon need additional
+	has_sprom = coreid == BCMA_CORE_CHIPCOMMON &&
+		    (devinfo->ci->cc_caps & BCMA_CC_CAP_SPROM);
+
+	if (has_sprom) {
+		/* Chips with SPROM/OTP accessed via ChipCommon need additional
 		 * handling to access the OTP
 		 */
 		brcmf_pcie_select_core(devinfo, coreid);
@@ -2200,7 +2204,7 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 		brcmf_dbg(PCIE, "[%8x] 0x%04x\n", base + 2 * idx, otp[idx]);
 	}
 
-	if (coreid == BCMA_CORE_CHIPCOMMON) {
+	if (has_sprom) {
 		brcmf_pcie_select_core(devinfo, coreid);
 		WRITECC32(devinfo, sromcontrol, sromctl);
 	}
