@@ -712,9 +712,11 @@
 					apple,wled-enables = <0x3f>;
 				};
 
-				/* The USB input limit, 0x3d.  The K93's charger
+				/*
+				 * The USB input limit, 0x3d. The K93's charger
 				 * node allows 2100 mA (usb-input-limit-max 0x834);
-				 * the driver writes nothing until armed. */
+				 * the driver is armed by default.
+				 */
 				charger@3d {
 					compatible = "apple,pmu-d1946-charger";
 					reg = <0x3d>;
