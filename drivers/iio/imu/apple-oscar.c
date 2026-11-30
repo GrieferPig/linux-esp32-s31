@@ -91,6 +91,7 @@ struct oscar_variant {
 	const char *fw_name;		/* default, when the node names none */
 	unsigned int rom_ready_ms;	/* wait for the boot ROM's '?' */
 	u8 rom_sync;			/* byte the boot ROM trims its clock on, or 0 */
+	bool batch_is_report;		/* the batch interval is the report interval */
 };
 
 enum oscar_state {
@@ -447,7 +448,13 @@ static int oscar_stream(struct oscar_sensor *s, bool on)
 	if (s->streaming == on)
 		return 0;
 	if (on) {
-		ret = oscar_set_prop(o, s->dev, OSCAR_PROP_BATCH, 0);
+		/*
+		 * The M7 reports every sample with batching off. The M8 takes
+		 * the batch interval as its report interval and, with 0, samples
+		 * without ever reporting ("report=0" in its own log).
+		 */
+		ret = oscar_set_prop(o, s->dev, OSCAR_PROP_BATCH,
+				     o->variant->batch_is_report ? s->interval_us : 0);
 		if (ret)
 			return ret;
 	}
@@ -927,6 +934,7 @@ static const struct oscar_variant oscar_m8 = {
 	.chip = "M8",
 	.rom_sync = 0x80,
 	.rom_ready_ms = 10000,
+	.batch_is_report = true,
 };
 
 static const struct of_device_id oscar_of_match[] = {
