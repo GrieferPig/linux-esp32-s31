@@ -128,6 +128,30 @@
 	status = "okay";
 };
 
-&usb_otghs {
+&ana_i2c {
+	status = "okay";
+};
+
+&cam {
+	status = "okay";
+};
+
+&cordic {
+	status = "okay";
+};
+
+&efuse {
+	status = "okay";
+};
+
+&jpeg {
+	status = "okay";
+};
+
+&ppa {
+	status = "okay";
+};
+
+&rmt {
 	status = "okay";
 };

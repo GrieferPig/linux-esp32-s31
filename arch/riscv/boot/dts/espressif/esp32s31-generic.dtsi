@@ -17,11 +17,46 @@
 	status = "okay";
 };
 
-&cam {
+&ahb_gdma {
 	status = "okay";
 };
 
-/* The USB host connector and its VBUS supply belong to the carrier. */
-&usb_otghs {
+&radio {
+	status = "okay";
+};
+
+&wifi {
+	status = "okay";
+};
+
+&bluetooth {
+	status = "okay";
+};
+
+&ana_i2c {
+	status = "disabled";
+};
+
+&cam {
+	status = "disabled";
+};
+
+&cordic {
+	status = "disabled";
+};
+
+&efuse {
+	status = "disabled";
+};
+
+&jpeg {
+	status = "disabled";
+};
+
+&ppa {
+	status = "disabled";
+};
+
+&rmt {
 	status = "disabled";
 };
