@@ -33,6 +33,7 @@ properties:
               - apple,angel-pmic-rtc
               - apple,august-pmic-rtc
               - apple,agnes-pmic-rtc
+              - apple,d2542-pmic-rtc
           - const: apple,antigua-pmic-rtc
       - const: apple,amber-pmic-rtc
       - const: apple,antigua-pmic-rtc
