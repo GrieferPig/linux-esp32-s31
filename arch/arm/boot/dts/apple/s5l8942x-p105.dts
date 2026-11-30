@@ -1106,13 +1106,14 @@
                 /* LIS3DSH: added to st_accel by patches/tree */
                 compatible = "st,lis3dsh-accel";
                 reg = <0x1d>;
-                /* the ADT's orientation is minus the identity: it takes the
-                 * chip to iOS's axes, where gravity reads -1 g.  IIO reads
-                 * the push against it, +1 g up, so the chip's axes are the
-                 * screen's: x right, y up (away from Home), z out */
-                mount-matrix = "1", "0", "0",
-                               "0", "1", "0",
-                               "0", "0", "1";
+                /*
+                 * The ADT orientation is minus the identity. Raw Y is
+                 * positive in upright portrait (Home at the bottom);
+                 * iio-sensor-proxy expects negative Y for that position.
+                 */
+                mount-matrix = "-1", "0", "0",
+                               "0", "-1", "0",
+                               "0", "0", "-1";
             };
         };
 
