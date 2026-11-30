@@ -253,3 +253,21 @@
 	apple,pmu-arc-reset;
 	status = "okay";
 };
+
+/*
+ * Measured on an iPhone XR: the accelerometer reports gravity on the device's
+ * axes, as on the iPhone 8 Plus: upright y = -1 g, on its left side x = -1 g,
+ * flat screen up z = -1 g. iio-sensor-proxy takes upright as negative y and
+ * needs z flipped. The gyroscope follows the iPhone 8 Plus (not measured).
+ */
+&aop_accel {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "-1";
+};
+
+&aop_gyro {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "1";
+};
