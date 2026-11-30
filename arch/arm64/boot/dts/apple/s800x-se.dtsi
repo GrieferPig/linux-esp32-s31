@@ -50,13 +50,17 @@
 };
 
 /*
- * Wi-Fi of the iPhone SE. The IPSW device trees of N69 and N69u (iOS
- * 15.8.8) wire a BCM43452 ("hans" module) on PCIe port 1 the same way as
- * the iPhone 6s: PERST# GPIO 161, CLKREQ# 165, DEVICE_WAKE 73, REG_ON on
- * D2255 GPIO 10 and the platform control on UART4 (TX 28, RTS 30).
+ * Wi-Fi and Bluetooth of the iPhone SE. The IPSW device trees of N69 and
+ * N69u (iOS 15.8.8) wire a BCM43452 ("hans" module) the same way as the
+ * iPhone 6s: Wi-Fi on PCIe port 1 (PERST# GPIO 161, CLKREQ# 165,
+ * DEVICE_WAKE 73), REG_ON on D2255 GPIO 10 and the platform control on
+ * UART4 (TX 28, RTS 30); Bluetooth (bluetooth,n88) on UART1 with power on
+ * D2255 GPIO 8 and BT_WAKE on AP GPIO 71.
  */
 / {
 	aliases {
+		bluetooth0 = &bluetooth;	/* the loader adds the device address */
+		serial1 = &serial1;
 		wifi0 = &wifi0;		/* the loader adds the MAC and calibration */
 	};
 
@@ -122,12 +126,41 @@
 		pinmux = <APPLE_PINMUX(28, 1)>,
 			 <APPLE_PINMUX(30, 1)>;
 	};
+
+	/* ADT uart1: TX 24 and RTS 26; RX and CTS follow them */
+	bluetooth_uart1_pins: bluetooth-uart1-pins {
+		pinmux = <APPLE_PINMUX(24, 1)>,
+			 <APPLE_PINMUX(25, 1)>,
+			 <APPLE_PINMUX(26, 1)>,
+			 <APPLE_PINMUX(27, 1)>;
+	};
 };
 
 &wlan_uart4 {
 	pinctrl-0 = <&wlan_uart4_pins>;
 	pinctrl-names = "default";
 	status = "okay";
+};
+
+/*
+ * The BCM43452's Bluetooth on UART1, from the ADT uart1/bluetooth node:
+ * power enable on D2255 GPIO 8, BT_WAKE on AP GPIO 71, 3 Mbit/s
+ * transport-speed. The Patchram follows the Wi-Fi module vendor (Murata,
+ * TDK or USI) that brcmfmac reads from the OTP.
+ */
+&serial1 {
+	pinctrl-0 = <&bluetooth_uart1_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+
+	bluetooth: bluetooth {
+		compatible = "apple,n69-bcm43452-bt";
+		current-speed = <115200>;
+		max-speed = <3000000>;
+		shutdown-gpios = <&pmu_gpio 8 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl_ap 71 GPIO_ACTIVE_HIGH>;
+		apple,wlan = <&wifi0>;
+	};
 };
 
 &framebuffer0 {
