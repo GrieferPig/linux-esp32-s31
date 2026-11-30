@@ -1,0 +1,20 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config APPLE_MESA_A9
+	# Built in only, like the SEP driver it depends on; module builds of
+	# the pair are not supported yet.
+	bool "Apple A9 Mesa sensor AP-side power and status transport"
+	depends on SPI
+	depends on REGULATOR
+	depends on APPLE_SEP_A9
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Power sequencing, volatile patch upload, frame capture and an in-kernel
+	  SBIO relay for the Mesa fingerprint sensor on Apple A9 (s8000/s8003)
+	  iPads.
+
+	  Probe is deliberately inert. The driver cannot provision the sensor,
+	  write sensor NVM or store keys. It is enabled only by the
+	  mesa_a9.enable=1 kernel parameter, and every sensor operation is an
+	  explicit debugfs write gated by CAP_SYS_RAWIO.
+
+	  Say Y here for Apple A9 iPads.
