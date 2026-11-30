@@ -19,6 +19,9 @@ obj-$(CONFIG_APPLE_AOP_T8010) += apple-aop.o
 obj-$(CONFIG_APPLE_MESA) += apple-mesa.o
 apple-aop-y := aop.o
 
+obj-$(CONFIG_APPLE_AOP_SMC) += apple-aop-smc.o
+apple-aop-smc-y := aop-smc.o
+
 obj-$(CONFIG_APPLE_PMP_T8015_V1) += pmp_t8015_v1.o
 obj-$(CONFIG_APPLE_SIO) += apple-sio.o
 apple-sio-y := apple-sio-core.o

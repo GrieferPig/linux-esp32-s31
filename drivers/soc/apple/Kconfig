@@ -50,6 +50,18 @@ config APPLE_AOP_T8010
 
 	  Say 'y' or 'm' here if you have an A9- to A12-based iPad or iPhone.
 
+config APPLE_AOP_SMC
+	tristate "Apple AOP-SMC link"
+	depends on APPLE_AOP_T8010 && MFD_MACSMC
+	default APPLE_AOP_T8010
+	help
+	  From the A12 on, the Always-On Processor talks to the SMC directly,
+	  over a link the operating system sets up. The AOP firmware stops
+	  after 60 seconds when that link does not come up, and the speaker
+	  amplifier it runs needs it. This driver sets the link up.
+
+	  Say 'y' or 'm' here if you have an A12-based iPad or iPhone.
+
 config APPLE_MESA
 	tristate "Apple Mesa (Touch ID) sensor"
 	depends on SPI && OF && REGULATOR
