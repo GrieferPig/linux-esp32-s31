@@ -634,6 +634,18 @@
 				#address-cells = <1>;
 				#size-cells = <1>;
 
+				/*
+				 * ADT spmi-pmu info-rtc 0x1402, info-rtc_alarm_offset
+				 * 0x1408, info-rtc_alarm_ctrl 0x1400: the layout of the
+				 * A11's Antigua RTC.
+				 */
+				rtc@1400 {
+					compatible = "apple,d2542-pmic-rtc", "apple,antigua-pmic-rtc";
+					reg = <0x1400 0x10>;
+					nvmem-cells = <&rtc_offset>;
+					nvmem-cell-names = "rtc_offset";
+				};
+
 				/* The scratchpad iBoot keeps its boot state in. */
 				nvmem@6000 {
 					compatible = "apple,pmic-nvmem";
@@ -656,6 +668,10 @@
 						panic_count: panic-count@2,4 {
 							reg = <0x2 0x1>;
 							bits = <4 4>;
+						};
+
+						rtc_offset: rtc-offset@4 {
+							reg = <0x4 0x4>;
 						};
 
 						shutdown_flag: shutdown-flag@f {
