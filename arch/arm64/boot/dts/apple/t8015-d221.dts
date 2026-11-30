@@ -13,7 +13,10 @@
 	model = "Apple iPhone X (GSM)";
 };
 
-/* The D221 keeps its own name for the module ahead of the PCI ID. */
+/* The D221 keeps its own name for the module ahead of the PCI ID,
+ * and names its Wi-Fi module as the ADT's wlan module-instance does.
+ */
 &wifi0 {
 	compatible = "apple,d221-bcm4357-wifi", "pci14e4,440a";
+	brcm,board-type = "apple,herculesk";
 };
