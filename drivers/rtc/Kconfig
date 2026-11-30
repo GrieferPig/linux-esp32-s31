@@ -994,6 +994,16 @@ config RTC_DRV_RX6110
 
 comment "Platform RTC drivers"
 
+config RTC_DRV_APPLE_D1946
+	tristate "Apple D1946 PMU RTC"
+	depends on MFD_APPLE_PMU_I2C
+	help
+	  Read the real-time clock in the Apple D1946 power management
+	  unit, as used in the first-generation iPad mini and the iPad 2.
+	  The driver is read-only: it cannot set the time or alarms.
+
+	  This driver can also be built as a module, called rtc-apple-d1946.
+
 # this 'CMOS' RTC driver is arch dependent because it requires
 # <asm/mc146818rtc.h> defining CMOS_READ/CMOS_WRITE, and a
 # global rtc_lock ... it's not yet just another platform_device.
