@@ -468,6 +468,22 @@ static void build_device_context(u8 *heap, u64 win_pa, u64 heap_pa, u64 gpu_root
 	 */
 	wr64(heap, HEAP_P + 0x162c, gpu_root);
 	/*
+	 * Each engine's job slots (kext 0x3088c..0x308c8): (1 << n) - 1 for
+	 * the GTP, FRG and CDM slot counts of the kext's GPU configuration
+	 * (its +0x38c/+0x390/+0x394, printed as GTPSlots/FRGSlots/CDMSlots).
+	 * The firmware (fw 0x197c0, 0xcc80) copies them into its engine table;
+	 * with zero, no slot is ever queued for power-on (fw 0x3a80 walks
+	 * [0x5d618]) and a queued job never starts. One slot per engine, as on
+	 * the A10, until the counts are known. P+0x15f8 (flags) stays 0, as the
+	 * kext leaves it.
+	 */
+	wr32(heap, HEAP_P + 0x1600, 1);
+	wr32(heap, HEAP_P + 0x1604, 1);
+	wr32(heap, HEAP_P + 0x1608, 1);
+	/* kext constants the firmware reads at fw 0x197c0 */
+	wr32(heap, HEAP_P + 0x1640, 1);
+	wr32(heap, HEAP_P + 0x1644, 1);
+	/*
 	 * Per-context GPU page-table roots: T+0x914c is the fw VA of a u64 PA
 	 * array, T+0x9150.. masks of the contexts besides 0. The scheduler
 	 * (fw 0x19abe) writes context 0 and each masked one to RGX +0x17030
