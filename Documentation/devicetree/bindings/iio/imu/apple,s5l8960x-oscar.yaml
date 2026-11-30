@@ -43,6 +43,22 @@ properties:
   mount-matrix:
     description: Orientation of the accelerometer in the device.
 
+  gyro-mount-matrix:
+    $ref: /schemas/types.yaml#/definitions/non-unique-string-array
+    minItems: 9
+    maxItems: 9
+    description:
+      Orientation of the gyroscope in the device, in the format of
+      mount-matrix. The gyroscope is a chip of its own; identity when absent.
+
+  magn-mount-matrix:
+    $ref: /schemas/types.yaml#/definitions/non-unique-string-array
+    minItems: 9
+    maxItems: 9
+    description:
+      Orientation of the compass in the device, in the format of
+      mount-matrix. The compass is a chip of its own; identity when absent.
+
 required:
   - compatible
   - core-supply
