@@ -48,6 +48,10 @@ void esp32p4_mmu_user_return_check(void);
 bool esp32p4_mmu_handle_fault(struct pt_regs *regs);
 bool esp32p4_mmu_fast_ecall(struct pt_regs *regs);
 void esp32p4_mmu_clear_linear_clean(unsigned long pfn);
+void esp32p4_mmu_flush_dcache_folio(unsigned long pfn, unsigned int nr_pages);
+void esp32p4_mmu_flush_icache_user_page(struct vm_area_struct *vma,
+					struct page *pg, unsigned long addr,
+					unsigned long len);
 
 /* Software PTE -> hardware MMU / PMP synchronization hooks */
 void esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long addr,

@@ -37,13 +37,16 @@ static inline void local_flush_icache_range(unsigned long start,
 #define PG_dcache_clean PG_arch_1
 
 #ifdef CONFIG_ESP32P4_MMU
-void esp32p4_mmu_clear_linear_clean(unsigned long pfn);
+void esp32p4_mmu_flush_dcache_folio(unsigned long pfn, unsigned int nr_pages);
+void esp32p4_mmu_flush_icache_user_page(struct vm_area_struct *vma,
+					struct page *pg, unsigned long addr,
+					unsigned long len);
 #endif
 
 static inline void flush_dcache_folio(struct folio *folio)
 {
 #ifdef CONFIG_ESP32P4_MMU
-	esp32p4_mmu_clear_linear_clean(folio_pfn(folio));
+	esp32p4_mmu_flush_dcache_folio(folio_pfn(folio), folio_nr_pages(folio));
 #endif
 	if (test_bit(PG_dcache_clean, &folio->flags.f))
 		clear_bit(PG_dcache_clean, &folio->flags.f);
@@ -60,7 +63,10 @@ static inline void flush_dcache_page(struct page *page)
  * RISC-V doesn't have an instruction to flush parts of the instruction cache,
  * so instead we just flush the whole thing.
  */
-#ifdef CONFIG_SOC_ESP32P4
+#ifdef CONFIG_ESP32P4_MMU
+#define flush_icache_user_page(vma, pg, addr, len) \
+	esp32p4_mmu_flush_icache_user_page((vma), (pg), (addr), (len))
+#elif defined(CONFIG_SOC_ESP32P4)
 /* noMMU access_remote_vm deliberately passes a NULL struct page. */
 #define flush_icache_user_page(vma, pg, addr, len) \
 do { \

@@ -42,9 +42,16 @@ int ptep_test_and_clear_young(struct vm_area_struct *vma,
 			      unsigned long address,
 			      pte_t *ptep)
 {
+	int ret;
+
 	if (!pte_young(ptep_get(ptep)))
 		return 0;
-	return test_and_clear_bit(_PAGE_ACCESSED_OFFSET, &pte_val(*ptep));
+	ret = test_and_clear_bit(_PAGE_ACCESSED_OFFSET, &pte_val(*ptep));
+#ifdef CONFIG_ESP32P4_MMU
+	if (ret)
+		esp32p4_mmu_update_pte(vma->vm_mm, address, READ_ONCE(ptep->pte));
+#endif
+	return ret;
 }
 EXPORT_SYMBOL_GPL(ptep_test_and_clear_young);
 

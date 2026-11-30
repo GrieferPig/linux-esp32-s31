@@ -16,6 +16,9 @@
 #include <linux/soc/espressif/esp32p4.h>
 #include <asm/dma-noncoherent.h>
 #include <asm/soc.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu_layout.h>
+#endif
 
 typedef int (*p4_cache_fn)(u32 start, u32 size);
 static p4_cache_fn exec_sync;
@@ -238,6 +241,8 @@ int esp32p4_camera_cache_invalidate(u32 start, u32 size)
 }
 EXPORT_SYMBOL_GPL(esp32p4_camera_cache_invalidate);
 
+static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op, bool sync_icache);
+
 void esp32p4_cache_sync_for_exec(unsigned long start, unsigned long end)
 {
 	unsigned long flags;
@@ -245,6 +250,34 @@ void esp32p4_cache_sync_for_exec(unsigned long start, unsigned long end)
 
 	if (end <= start)
 		return;
+#ifdef CONFIG_ESP32P4_MMU
+	if (start >= P4_MMU_VMALLOC_START && end <= P4_MMU_VMALLOC_END) {
+		ret = p4_cache_vm_range_op(start, end - start,
+					   P4_CACHE_SYNC_WB, false);
+		if (!ret) {
+			u32 s = ALIGN_DOWN(start, P4_DMA_CACHE_ALIGN);
+			u32 e = ALIGN(end, P4_DMA_CACHE_ALIGN);
+
+			raw_spin_lock_irqsave(&p4_cache_engine_lock, flags);
+			while (s < e) {
+				u32 len = min_t(u32, e - s,
+						SZ_64K - (s & (SZ_64K - 1)));
+
+				ret = p4_cache_dma_sync(s, len, P4_CACHE_L1I,
+							P4_CACHE_SYNC_INV);
+				if (ret)
+					break;
+				s += len;
+			}
+			raw_spin_unlock_irqrestore(&p4_cache_engine_lock, flags);
+		}
+		if (ret)
+			panic("P4 vmalloc executable cache sync failed: %lx..%lx",
+			      start, end);
+		asm volatile("fence.i" ::: "memory");
+		return;
+	}
+#endif
 	if (start < ESP32P4_RAM_START || end > p4_exec_ram_end)
 		panic("P4 executable cache range invalid: %lx..%lx", start, end);
 	if (IS_ENABLED(CONFIG_ESP32P4_NOMMU_XIP)) {
