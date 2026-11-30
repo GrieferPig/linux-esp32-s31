@@ -142,7 +142,18 @@
  * under pongoOS with the word at 0x4f0000ff. Arm and wake-test therefore only
  * warn about bit 28, and refuse any other difference from this value.
  */
-#define SEP_PS_HANDOFF		0x4f0000ff
+struct sep_soc_data {
+	u32 handoff;
+	u64 dram_base;
+	bool alloc_root;
+};
+
+static const struct sep_soc_data sep_s800x = {
+	.handoff = 0x4f0000ff, .dram_base = 0x800000000ULL,
+};
+static const struct sep_soc_data sep_t8010 = {
+	.handoff = 0x5f0000ff, .dram_base = 0x800000000ULL, .alloc_root = true,
+};
 
 /*
  * SEP block registers snapshotted read-only at probe and arm, in this order:
@@ -1065,6 +1076,7 @@ struct sep_boot {
 };
 
 struct sep_a9 {
+	const struct sep_soc_data *soc;
 	struct sep_boot *boot;		/* synchronous cold path, under cfg_lock */
 	void *upload;
 	size_t upload_size;
@@ -3991,10 +4003,10 @@ static ssize_t sep_dbg_fifo_read(struct file *file, char __user *ubuf,
 	else
 		len += scnprintf(buf + len, size - len,
 				 "pmgr now=%08x (%s %08x)\n", ps,
-				 ps == SEP_PS_HANDOFF ? "handoff" :
-				 (ps & ~SEP_PS_AUTO_ENABLE) == SEP_PS_HANDOFF ?
+				 ps == sep->soc->handoff ? "handoff" :
+				 !((ps ^ sep->soc->handoff) & ~SEP_PS_AUTO_ENABLE) ?
 				 "handoff+AUTO" : "NOT handoff",
-				 SEP_PS_HANDOFF);
+				 sep->soc->handoff);
 
 	if (sep->armed_once) {
 		len += scnprintf(buf + len, size - len,
@@ -4382,9 +4394,9 @@ static int sep_pwrstate_gate(struct sep_a9 *sep, u32 ps, const char *what)
 			ps & SEP_PS_RESET ? " reset" : "");
 		return -EIO;
 	}
-	if ((ps & ~SEP_PS_AUTO_ENABLE) != SEP_PS_HANDOFF) {
+	if ((ps ^ sep->soc->handoff) & ~SEP_PS_AUTO_ENABLE) {
 		dev_err(sep->dev, "%s refused: pwrstate=%08x differs from the pongoOS handoff word %08x beyond AUTO_ENABLE, SEP untouched\n",
-			what, ps, SEP_PS_HANDOFF);
+			what, ps, sep->soc->handoff);
 		return -EIO;
 	}
 	if (ps & SEP_PS_AUTO_ENABLE)
@@ -5289,7 +5301,7 @@ static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 	first = readl(tz);
 	last = readl(tz + 4);
 	locked = readl(tz + 16);
-	base = 0x800000000ULL + ((u64)first << 12);
+	base = sep->soc->dram_base + ((u64)first << 12);
 	size = last < first ? 0 : ((u64)last - first + 1) << 12;
 	seq_buf_printf(log, "sep xnu: tz0 %s base=%llx size=%llx\n",
 		       locked ? "locked" : "UNLOCKED", base, size);
@@ -5305,7 +5317,8 @@ static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 	*tz_base = base;
 	*tz_size = size;
 	ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "tz0", &r);
-	if (ret || r.start != base || resource_size(&r) != size)
+	if ((!ret && (r.start != base || resource_size(&r) != size)) ||
+	    (ret && !sep->soc->alloc_root))
 		seq_buf_puts(log, "note: TZ0 differs from its Linux reservation\n");
 	if (!size || region_intersects(base, size, IORESOURCE_SYSTEM_RAM,
 				       IORES_DESC_NONE) != REGION_DISJOINT) {
@@ -5334,6 +5347,9 @@ static void sep_boot_image_info(struct sep_a9 *sep)
 	for (i = 0; i < ARRAY_SIZE(offsets); i++) {
 		size_t n;
 
+		/* Only the initial image header is common to both images. */
+		if (i && sep->soc != &sep_s800x)
+			break;
 		if (offsets[i] >= sep->upload_size)
 			continue;
 		n = min_t(size_t, sep->upload_size - offsets[i], 64);
@@ -5349,7 +5365,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	struct resource r;
 	u64 tz_base = 0, tz_size = 0;
 	dma_addr_t dma;
-	struct page *fw;
+	struct page *fw, *root_page = NULL;
 	void *root;
 	phys_addr_t pa;
 	size_t size = PAGE_ALIGN(sep->upload_size);
@@ -5372,7 +5388,8 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	if (!sep->dev->of_node ||
 	    of_property_match_string(sep->dev->of_node, "reg-names", "tz") < 0 ||
 	    of_property_match_string(sep->dev->of_node, "reg-names", "fuse-lock") < 0 ||
-	    of_property_match_string(sep->dev->of_node, "memory-region-names", "root") < 0) {
+	    (!sep->soc->alloc_root &&
+	     of_property_match_string(sep->dev->of_node, "memory-region-names", "root") < 0)) {
 		seq_buf_puts(&b->log, "stop: cold boot needs the SEP's tz and fuse-lock registers and root region in the device tree\n");
 		return -ENODEV;
 	}
@@ -5381,22 +5398,24 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 		seq_buf_puts(&b->log, "stop: inherited mailbox busy or faulted; possible running sepOS\n");
 		return ret ?: -EBUSY;
 	}
-	ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "root", &r);
-	if (ret || resource_size(&r) < SEP_BOOT_PAGE || !IS_ALIGNED(r.start, SEP_BOOT_PAGE) ||
-	    upper_32_bits(r.start >> 12)) {
-		seq_buf_puts(&b->log, "stop: missing or unusable root shmem reservation\n");
-		return ret ?: -ERANGE;
-	}
-	root = devm_memremap(sep->dev, r.start, SEP_BOOT_PAGE, MEMREMAP_WB);
-	if (IS_ERR(root)) {
-		seq_buf_puts(&b->log, "stop: cannot map reserved root shmem\n");
-		return PTR_ERR(root);
-	}
-	marker = get_unaligned_le32(root);
-	seq_buf_printf(&b->log, "inherited root pa=%pa word=%08x\n", &r.start, marker);
-	if (marker == SEP_BOOT_NULL) {
-		seq_buf_puts(&b->log, "stop: Pongo root descriptor present; possible running sepOS\n");
-		return -EBUSY;
+	if (!sep->soc->alloc_root) {
+		ret = of_reserved_mem_region_to_resource_byname(sep->dev->of_node, "root", &r);
+		if (ret || resource_size(&r) < SEP_BOOT_PAGE || !IS_ALIGNED(r.start, SEP_BOOT_PAGE) ||
+		    upper_32_bits(r.start >> 12)) {
+			seq_buf_puts(&b->log, "stop: missing or unusable root shmem reservation\n");
+			return ret ?: -ERANGE;
+		}
+		root = devm_memremap(sep->dev, r.start, SEP_BOOT_PAGE, MEMREMAP_WB);
+		if (IS_ERR(root)) {
+			seq_buf_puts(&b->log, "stop: cannot map reserved root shmem\n");
+			return PTR_ERR(root);
+		}
+		marker = get_unaligned_le32(root);
+		seq_buf_printf(&b->log, "inherited root pa=%pa word=%08x\n", &r.start, marker);
+		if (marker == SEP_BOOT_NULL) {
+			seq_buf_puts(&b->log, "stop: Pongo root descriptor present; possible running sepOS\n");
+			return -EBUSY;
+		}
 	}
 	if (!size || sep->upload_failed) {
 		seq_buf_puts(&b->log, "stop: complete firmware upload required\n");
@@ -5431,21 +5450,20 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	ret = sep_boot_tz(sep, &tz_base, &tz_size);
 	if (ret)
 		goto out;
-	if (r.start < tz_base + tz_size && r.start + SEP_BOOT_PAGE > tz_base) {
+	if (sep->soc->alloc_root ||
+	    (r.start < tz_base + tz_size && r.start + SEP_BOOT_PAGE > tz_base)) {
 		/*
-		 * The reserved root page lies inside iBoot's TZ0, where the AP
-		 * cannot write.  Use one page of ordinary RAM instead; sepOS
-		 * keeps it, so it is never freed.
+		 * T8010 has no inherited page. A9 can inherit a page inside
+		 * TZ0. Supply ordinary RAM to the SEP in either case.
 		 */
-		struct page *pg = alloc_page(GFP_KERNEL | __GFP_ZERO);
-
-		if (!pg || upper_32_bits(page_to_phys(pg) >> 12)) {
+		root_page = alloc_page(GFP_KERNEL | __GFP_ZERO);
+		if (!root_page || upper_32_bits(page_to_phys(root_page) >> 12)) {
 			seq_buf_puts(&b->log, "stop: no page for the root shmem\n");
 			ret = -ENOMEM;
 			goto out;
 		}
-		root = page_address(pg);
-		r.start = page_to_phys(pg);
+		root = page_address(root_page);
+		r.start = page_to_phys(root_page);
 		r.end = r.start + SEP_BOOT_PAGE - 1;
 		seq_buf_printf(&b->log, "root moved out of TZ0: pa=%pa\n", &r.start);
 	}
@@ -5498,8 +5516,11 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	b->discovered = !ret;
 out:
 	/* ROM gives no release fence for a submitted image, even on timeout. */
-	if (!submitted)
+	if (!submitted) {
+		if (root_page)
+			__free_page(root_page);
 		dma_free_pages(sep->dev, size, fw, dma, DMA_TO_DEVICE);
+	}
 	return ret;
 }
 
@@ -5789,6 +5810,7 @@ static int sep_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	sep->dev = &pdev->dev;
+	sep->soc = device_get_match_data(sep->dev) ?: &sep_s800x;
 	mutex_init(&sep->lock);
 	mutex_init(&sep->tx_lock);
 	mutex_init(&sep->cfg_lock);
@@ -5906,8 +5928,9 @@ static void sep_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id sep_of_match[] = {
-	{ .compatible = "apple,s8000-sep" },
-	{ .compatible = "apple,s8003-sep" },
+	{ .compatible = "apple,s8000-sep", .data = &sep_s800x },
+	{ .compatible = "apple,s8003-sep", .data = &sep_s800x },
+	{ .compatible = "apple,t8010-sep", .data = &sep_t8010 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, sep_of_match);
@@ -5958,13 +5981,15 @@ static int __init sep_init(void)
 	 * driver instantiates itself from it; registering our own device would
 	 * create a second instance.
 	 */
-	np = of_find_compatible_node(NULL, NULL, "apple,s8003-sep");
-	if (!np)
-		np = of_find_compatible_node(NULL, NULL, "apple,s8000-sep");
+	np = of_find_matching_node(NULL, sep_of_match);
 	if (np) {
 		of_node_put(np);
 		return platform_driver_register(&sep_driver);
 	}
+
+	/* T8010 has no board-independent fallback device. */
+	if (of_machine_is_compatible("apple,t8010"))
+		return platform_driver_register(&sep_driver);
 
 	sep_pdev = platform_device_register_simple("sep-a9", -1, res,
 						   ARRAY_SIZE(res));
