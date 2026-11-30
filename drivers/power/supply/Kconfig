@@ -276,8 +276,9 @@ config CHARGER_APPLE_PMU
 	depends on MFD_APPLE_PMU_I2C && POWER_SUPPLY
 	help
 	  Raises the D1946 PMU's USB input current limit (register 0x3d) the
-	  way iBEC does, so the iPad mini 1 charges under Linux.  It writes
-	  nothing until armed through its "armed" module parameter.
+	  way iBEC does, so the iPad mini 1 charges under Linux. The driver
+	  is armed by default; apple_pmu_charger.armed=0 on the kernel
+	  command line disables writes.
 
 config BATTERY_BQ27XXX
 	tristate "BQ27xxx battery driver"
