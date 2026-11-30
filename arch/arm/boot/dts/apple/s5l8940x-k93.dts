@@ -48,6 +48,7 @@
 	aliases {
 		serial0 = &uart0;
 		serial3 = &uart3;
+		rtc0 = &pmu_rtc;
 	};
 
 	chosen {
@@ -650,6 +651,8 @@
 				#gpio-cells = <2>;
 				#address-cells = <1>;
 				#size-cells = <0>;
+
+				#include "apple-d1946-rtc.dtsi"
 
 				/*
 				 * The digitizer's rail: the ADT's function-power_ldo
