@@ -73,8 +73,31 @@
 #define HP_SDIO_HOST_CTRL0		0xc0
 #define HP_SDIO_HOST_FUNC_CTRL0		0xc4
 #define HP_EMAC_CTRL0			0xc8
+#define HP_DMA2D_CTRL0			0xb0
+#define HP_PPA_CTRL0			0xb4
+#define HP_JPEG_CTRL0			0xb8
+/* S31 IDF bitscrambler_ll_set_bus_clock_{sys,rx,tx}_enable(). */
+#define HP_BITSCRAMBLER_CTRL0		0xa4
+#define HP_BITSCRAMBLER_CLK_EN		(BIT(0) | BIT(3) | BIT(6))
+#define HP_BITSCRAMBLER_RST_EN		(BIT(1) | BIT(4) | BIT(7))
+
+/* S31 IDF etm_ll_enable_bus_clock() and etm_ll_set_clock_source(). */
+#define HP_ETM_CTRL0			0xa8
+#define HP_ETM_APB_CLK_EN		BIT(1)
+#define HP_ETM_RST_EN			BIT(2)
+#define HP_ETM_CLK_SRC_SEL		GENMASK(5, 4)
+#define HP_ETM_CLK_EN			BIT(6)
+
+#define HP_CORDIC_CTRL0			0x1b4
+#define HP_RMT_CTRL0			0xbc
+#define HP_LCDCAM_CTRL0			0x14c
+#define HP_LCDCAM_LCDCAM_CTRL0		0x154
+#define HP_LCDCAM_CAM_CTRL0		0x158
 #define HP_UART0_CTRL0			0x88
 #define HP_UART_CTRL_STRIDE		0x04
+#define HP_PARLIO_BUS_CTRL0		0x98
+#define HP_PARLIO_RX_CTRL0		0x9c
+#define HP_PARLIO_TX_CTRL0		0xa0
 #define HP_GPSPI2_CTRL0			0x6c
 #define HP_GPSPI_CTRL_STRIDE		0x04
 #define HP_I2S0_APB_CTRL0		0xe4
@@ -163,6 +186,72 @@
 #define HP_SYS_TWAI1_MEM_LP_CTRL		0x2a4
 #define HP_SYS_TWAI_MEM_LP_EN		BIT(2)
 #define HP_SYS_TWAI_MEM_FORCE_CTRL	BIT(3)
+/* S31 TRM ch.6 2D-DMA / IDF dma2d_ll_enable_bus_clock(), dma2d_ll_reset_register(), dma2d_ll_mem_force_power_on(). */
+#define HP_DMA2D_SYS_CLK_EN		BIT(0)
+#define HP_DMA2D_RST_EN			BIT(1)
+#define HP_DMA2D_FORCE_NORST		BIT(2)
+#define HP_SYS_DMA2D_MEM_LP_CTRL		0x210
+#define HP_SYS_DMA2D_MEM_LP_EN		BIT(2)
+#define HP_SYS_DMA2D_MEM_FORCE_CTRL	BIT(3)
+/* S31 TRM ch.35 JPEG / IDF jpeg_ll_enable_bus_clock(), jpeg_ll_reset_module_register(). */
+#define HP_JPEG_SYS_CLK_EN		BIT(0)
+#define HP_JPEG_RST_EN			BIT(1)
+#define HP_JPEG_FORCE_NORST		BIT(2)
+#define HP_SYS_JPEG_MEM_LP_CTRL		0x2a0
+#define HP_SYS_JPEG_MEM_LP_EN		BIT(2)
+#define HP_SYS_JPEG_MEM_FORCE_CTRL	BIT(3)
+/* S31 TRM ch.34 PPA / IDF ppa_ll_enable_bus_clock(), ppa_ll_reset_register(), ppa_ll_mem_force_power_on(). */
+#define HP_PPA_SYS_CLK_EN		BIT(0)
+#define HP_PPA_RST_EN			BIT(1)
+#define HP_PPA_FORCE_NORST		BIT(2)
+#define HP_SYS_PPA_MEM_LP_CTRL		0x29c
+#define HP_SYS_PPA_MEM_LP_EN		BIT(2)
+#define HP_SYS_PPA_MEM_FORCE_CTRL	BIT(3)
+/* S31 TRM ch.33 PARLIO and ESP-IDF parlio_ll.h clock-domain controls. */
+#define HP_PARLIO_SYS_CLK_EN		BIT(0)
+#define HP_PARLIO_APB_CLK_EN		BIT(1)
+#define HP_PARLIO_BUS_RST_EN		BIT(2)
+#define HP_PARLIO_CORE_RST_EN		BIT(0)
+#define HP_PARLIO_CORE_SRC		GENMASK(3, 2)
+#define HP_PARLIO_CORE_CLK_EN		BIT(4)
+#define HP_PARLIO_CORE_DIV		GENMASK(12, 5)
+#define HP_PARLIO_CORE_FRAC		GENMASK(28, 13)
+#define HP_PARLIO_EXTERNAL_SRC		3
+#define HP_ALIVE_PARLIO_PAD_CTRL	0x04
+#define HP_ALIVE_PARLIO_PAD_TX_EN	BIT(30)
+#define HP_ALIVE_PARLIO_PAD_RX_EN	BIT(31)
+
+/* S31 TRM ch.5 System and Memory / IDF cordic_ll_enable_bus_clock(),
+ * cordic_ll_enable_clock() and cordic_ll_set_clock_source(): XTAL is selector 0.
+ */
+#define HP_CORDIC_APB_CLK_EN		BIT(0)
+#define HP_CORDIC_APB_RST_EN		BIT(1)
+#define HP_CORDIC_CLK_EN		BIT(4)
+#define HP_CORDIC_CLK_SRC_SEL		GENMASK(8, 7)
+/* S31 TRM ch.39 LCD_CAM / IDF cam_ll_enable_bus_clock(), cam_ll_reset_register(), cam_ll_enable_clk(). */
+#define HP_LCDCAM_APB_CLK_EN		BIT(0)
+#define HP_LCDCAM_APB_RST_EN		BIT(1)
+#define HP_LCDCAM_SYS_CLK_EN		BIT(2)
+#define HP_LCDCAM_RST_EN		BIT(3)
+#define HP_LCDCAM_FORCE_NORST		BIT(4)
+#define HP_LCDCAM_CLK_SRC_SEL		GENMASK(1, 0)
+#define HP_LCDCAM_CLK_EN		BIT(2)
+#define HP_LCDCAM_CLK_DIV_NUM		GENMASK(10, 3)
+#define HP_SYS_LCDCAM_MEM_LP_CTRL	0x264
+#define HP_SYS_LCDCAM_MEM_LP_EN		BIT(2)
+#define HP_SYS_LCDCAM_MEM_FORCE_CTRL	BIT(3)
+/* S31 TRM ch.52 RMT / IDF rmt_ll_enable_bus_clock(), rmt_ll_reset_register(), rmt_ll_mem_force_power_on(). */
+#define HP_RMT_SYS_CLK_EN		BIT(0)
+#define HP_RMT_RST_EN			BIT(1)
+#define HP_RMT_FORCE_NORST		BIT(2)
+#define HP_RMT_CLK_SRC_SEL		GENMASK(4, 3)
+#define HP_RMT_CLK_EN			BIT(5)
+#define HP_RMT_CLK_DIV_NUM		GENMASK(13, 6)
+#define HP_RMT_CLK_DIV_NUMERATOR	GENMASK(21, 14)
+#define HP_RMT_CLK_DIV_DENOMINATOR	GENMASK(29, 22)
+#define HP_SYS_RMT_MEM_LP_CTRL		0x204
+#define HP_SYS_RMT_MEM_LP_EN		BIT(2)
+#define HP_SYS_RMT_MEM_LP_FORCE_CTRL	BIT(3)
 
 #define CNNT_CLK_EN			0x00
 #define CNNT_SYS_SDMMC_MEM_LP_CTRL	0x10
@@ -255,6 +344,13 @@ enum esp32s31_clk_kind {
 	ESP32S31_CLK_KIND_TWAI0,
 	ESP32S31_CLK_KIND_TWAI1,
 	ESP32S31_CLK_KIND_WDT1,
+	ESP32S31_CLK_KIND_DMA2D,
+	ESP32S31_CLK_KIND_RMT,
+	ESP32S31_CLK_KIND_JPEG,
+	ESP32S31_CLK_KIND_PPA,
+	ESP32S31_CLK_KIND_CAM,
+	ESP32S31_CLK_KIND_PARLIO_RX,
+	ESP32S31_CLK_KIND_PARLIO_TX,
 	ESP32S31_CLK_KIND_GENERIC,
 };
 
@@ -338,6 +434,28 @@ static const struct esp32s31_reset_desc esp32s31_resets[ESP32S31_RST_NR] = {
 		HP_I2S_FORCE_NORST, ESP32S31_BANK_HP },
 	[ESP32S31_RST_I2S1] = { HP_I2S0_APB_CTRL0 + HP_I2S_CTRL_STRIDE,
 		HP_I2S_APB_RST_EN, HP_I2S_FORCE_NORST, ESP32S31_BANK_HP },
+	[ESP32S31_RST_DMA2D] = { HP_DMA2D_CTRL0, HP_DMA2D_RST_EN,
+		HP_DMA2D_FORCE_NORST, ESP32S31_BANK_HP },
+	[ESP32S31_RST_RMT] = { HP_RMT_CTRL0, HP_RMT_RST_EN,
+		HP_RMT_FORCE_NORST, ESP32S31_BANK_HP },
+	[ESP32S31_RST_JPEG] = { HP_JPEG_CTRL0, HP_JPEG_RST_EN,
+		HP_JPEG_FORCE_NORST, ESP32S31_BANK_HP },
+	[ESP32S31_RST_PPA] = { HP_PPA_CTRL0, HP_PPA_RST_EN,
+		HP_PPA_FORCE_NORST, ESP32S31_BANK_HP },
+	[ESP32S31_RST_CAM] = { HP_LCDCAM_CTRL0,
+		HP_LCDCAM_APB_RST_EN | HP_LCDCAM_RST_EN,
+		HP_LCDCAM_FORCE_NORST, ESP32S31_BANK_HP },
+	[ESP32S31_RST_BITSCRAMBLER] = { HP_BITSCRAMBLER_CTRL0,
+		HP_BITSCRAMBLER_RST_EN, 0, ESP32S31_BANK_HP },
+	[ESP32S31_RST_ETM] = { HP_ETM_CTRL0, HP_ETM_RST_EN, 0, ESP32S31_BANK_HP },
+	[ESP32S31_RST_CORDIC] = { HP_CORDIC_CTRL0, HP_CORDIC_APB_RST_EN,
+		0, ESP32S31_BANK_HP },
+	[ESP32S31_RST_PARLIO_BUS] = { HP_PARLIO_BUS_CTRL0, HP_PARLIO_BUS_RST_EN,
+		0, ESP32S31_BANK_HP },
+	[ESP32S31_RST_PARLIO_RX] = { HP_PARLIO_RX_CTRL0, HP_PARLIO_CORE_RST_EN,
+		0, ESP32S31_BANK_HP },
+	[ESP32S31_RST_PARLIO_TX] = { HP_PARLIO_TX_CTRL0, HP_PARLIO_CORE_RST_EN,
+		0, ESP32S31_BANK_HP },
 };
 
 static void __iomem *esp32s31_reset_base(struct esp32s31_clk_priv *priv,
@@ -627,6 +745,87 @@ static void esp32s31_twai_prepare(struct esp32s31_clk_priv *priv,
 	esp32s31_rmw(priv->hp, reg, HP_TWAI_RST_EN, 0);
 }
 
+static void esp32s31_dma2d_prepare(struct esp32s31_clk_priv *priv)
+{
+	/*
+	 * S31 TRM ch.6 2D-DMA / IDF dma2d_ll_mem_force_power_on() and
+	 * dma2d_ll_enable_bus_clock(): 2D-DMA memory defaults to powered down
+	 * in HP_SYSTEM_DMA2D_MEM_LP_CTRL_REG (LP_EN=1, LP_MODE=2).
+	 */
+	esp32s31_rmw(priv->hp_sys, HP_SYS_DMA2D_MEM_LP_CTRL,
+		     HP_SYS_DMA2D_MEM_LP_EN | HP_SYS_DMA2D_MEM_FORCE_CTRL,
+		     HP_SYS_DMA2D_MEM_FORCE_CTRL);
+	esp32s31_rmw(priv->hp, HP_DMA2D_CTRL0, HP_DMA2D_RST_EN,
+		     HP_DMA2D_SYS_CLK_EN | HP_DMA2D_FORCE_NORST);
+}
+
+static void esp32s31_jpeg_prepare(struct esp32s31_clk_priv *priv)
+{
+	/*
+	 * S31 TRM ch.35 JPEG / IDF jpeg_ll_mem_powered_by_pmu():
+	 * HP_SYSTEM_JPEG_MEM_LP_CTRL_REG (+0x2a0) defaults to LP_EN=1, LP_MODE=2.
+	 * Force power-on and release JPEG reset with sys_clk enabled.
+	 */
+	esp32s31_rmw(priv->hp_sys, HP_SYS_JPEG_MEM_LP_CTRL,
+		     HP_SYS_JPEG_MEM_LP_EN | HP_SYS_JPEG_MEM_FORCE_CTRL,
+		     HP_SYS_JPEG_MEM_FORCE_CTRL);
+	esp32s31_rmw(priv->hp, HP_JPEG_CTRL0, HP_JPEG_RST_EN,
+		     HP_JPEG_SYS_CLK_EN | HP_JPEG_FORCE_NORST);
+}
+
+static void esp32s31_ppa_prepare(struct esp32s31_clk_priv *priv)
+{
+	/*
+	 * S31 TRM ch.34 PPA / IDF ppa_ll_mem_force_power_on() and
+	 * ppa_ll_enable_bus_clock(): HP_SYSTEM_PPA_MEM_LP_CTRL_REG (+0x29c)
+	 * defaults to LP_EN=1, LP_MODE=2 (shut down).
+	 */
+	esp32s31_rmw(priv->hp_sys, HP_SYS_PPA_MEM_LP_CTRL,
+		     HP_SYS_PPA_MEM_LP_EN | HP_SYS_PPA_MEM_FORCE_CTRL,
+		     HP_SYS_PPA_MEM_FORCE_CTRL);
+	esp32s31_rmw(priv->hp, HP_PPA_CTRL0, HP_PPA_RST_EN,
+		     HP_PPA_SYS_CLK_EN | HP_PPA_FORCE_NORST);
+}
+
+static void esp32s31_cam_prepare(struct esp32s31_clk_priv *priv)
+{
+	/*
+	 * S31 TRM ch.39 LCD_CAM / IDF cam_ll_enable_bus_clock(), cam_ll_enable_clk():
+	 * Force-power-on LCDCAM internal SRAM (+0x264), enable APB/SYS/LCDCAM core
+	 * clocks, and enable CAM XCLK (XTAL 40 MHz / 2 = 20 MHz).
+	 */
+	esp32s31_rmw(priv->hp_sys, HP_SYS_LCDCAM_MEM_LP_CTRL,
+		     HP_SYS_LCDCAM_MEM_LP_EN | HP_SYS_LCDCAM_MEM_FORCE_CTRL,
+		     HP_SYS_LCDCAM_MEM_FORCE_CTRL);
+	esp32s31_rmw(priv->hp, HP_LCDCAM_CTRL0,
+		     HP_LCDCAM_APB_RST_EN | HP_LCDCAM_RST_EN,
+		     HP_LCDCAM_APB_CLK_EN | HP_LCDCAM_SYS_CLK_EN |
+		     HP_LCDCAM_FORCE_NORST);
+	esp32s31_rmw(priv->hp, HP_LCDCAM_LCDCAM_CTRL0,
+		     HP_LCDCAM_CLK_SRC_SEL | HP_LCDCAM_CLK_DIV_NUM,
+		     FIELD_PREP(HP_LCDCAM_CLK_SRC_SEL, 1) | HP_LCDCAM_CLK_EN);
+	esp32s31_rmw(priv->hp, HP_LCDCAM_CAM_CTRL0,
+		     HP_LCDCAM_CLK_SRC_SEL | HP_LCDCAM_CLK_DIV_NUM,
+		     FIELD_PREP(HP_LCDCAM_CLK_DIV_NUM, 1) | HP_LCDCAM_CLK_EN);
+}
+
+static void esp32s31_rmt_prepare(struct esp32s31_clk_priv *priv)
+{
+	/*
+	 * S31 TRM ch.52 RMT / IDF rmt_ll_mem_force_power_on() and
+	 * rmt_ll_set_group_clock_src(): RMT RAM defaults to powered down in
+	 * HP_SYSTEM_RMT_MEM_LP_CTRL_REG (LP_EN=1, LP_MODE=2). Select XTAL
+	 * (40 MHz, div 1) so the RMT driver derives exact 1 us ticks.
+	 */
+	esp32s31_rmw(priv->hp_sys, HP_SYS_RMT_MEM_LP_CTRL,
+		     HP_SYS_RMT_MEM_LP_EN | HP_SYS_RMT_MEM_LP_FORCE_CTRL,
+		     HP_SYS_RMT_MEM_LP_FORCE_CTRL);
+	esp32s31_rmw(priv->hp, HP_RMT_CTRL0,
+		     HP_RMT_RST_EN | HP_RMT_CLK_SRC_SEL | HP_RMT_CLK_DIV_NUM |
+		     HP_RMT_CLK_DIV_NUMERATOR | HP_RMT_CLK_DIV_DENOMINATOR,
+		     HP_RMT_SYS_CLK_EN | HP_RMT_FORCE_NORST | HP_RMT_CLK_EN);
+}
+
 static int esp32s31_clk_prepare(struct clk_hw *hw)
 {
 	struct esp32s31_clk *clk = to_esp32s31_clk(hw);
@@ -716,6 +915,40 @@ static int esp32s31_clk_prepare(struct clk_hw *hw)
 			esp32s31_wdt1_prepare(priv);
 			clk->initialized = true;
 		}
+		break;
+	case ESP32S31_CLK_KIND_DMA2D:
+		if (!clk->initialized) {
+			esp32s31_dma2d_prepare(priv);
+			clk->initialized = true;
+		}
+		break;
+	case ESP32S31_CLK_KIND_RMT:
+		if (!clk->initialized) {
+			esp32s31_rmt_prepare(priv);
+			clk->initialized = true;
+		}
+		break;
+	case ESP32S31_CLK_KIND_JPEG:
+		if (!clk->initialized) {
+			esp32s31_jpeg_prepare(priv);
+			clk->initialized = true;
+		}
+		break;
+	case ESP32S31_CLK_KIND_PPA:
+		if (!clk->initialized) {
+			esp32s31_ppa_prepare(priv);
+			clk->initialized = true;
+		}
+		break;
+	case ESP32S31_CLK_KIND_CAM:
+		if (!clk->initialized) {
+			esp32s31_cam_prepare(priv);
+			clk->initialized = true;
+		}
+		break;
+	case ESP32S31_CLK_KIND_PARLIO_RX:
+	case ESP32S31_CLK_KIND_PARLIO_TX:
+		esp32s31_rmw(priv->hp, clk->reg, 0, HP_PARLIO_CORE_CLK_EN);
 		break;
 	case ESP32S31_CLK_KIND_GENERIC:
 		if (!clk->initialized) {
@@ -829,6 +1062,34 @@ static void esp32s31_clk_unprepare(struct clk_hw *hw)
 			      HP_TIMERGRP_APB_CLK_EN | HP_TIMERGRP_WDT_CLK_EN, 0);
 		clk->initialized = false;
 		break;
+	case ESP32S31_CLK_KIND_DMA2D:
+		esp32s31_rmw(priv->hp, HP_DMA2D_CTRL0, HP_DMA2D_SYS_CLK_EN, 0);
+		clk->initialized = false;
+		break;
+	case ESP32S31_CLK_KIND_RMT:
+		esp32s31_rmw(priv->hp, HP_RMT_CTRL0,
+			     HP_RMT_SYS_CLK_EN | HP_RMT_CLK_EN, 0);
+		clk->initialized = false;
+		break;
+	case ESP32S31_CLK_KIND_JPEG:
+		esp32s31_rmw(priv->hp, HP_JPEG_CTRL0, HP_JPEG_SYS_CLK_EN, 0);
+		clk->initialized = false;
+		break;
+	case ESP32S31_CLK_KIND_PPA:
+		esp32s31_rmw(priv->hp, HP_PPA_CTRL0, HP_PPA_SYS_CLK_EN, 0);
+		clk->initialized = false;
+		break;
+	case ESP32S31_CLK_KIND_CAM:
+		esp32s31_rmw(priv->hp, HP_LCDCAM_CAM_CTRL0, HP_LCDCAM_CLK_EN, 0);
+		esp32s31_rmw(priv->hp, HP_LCDCAM_LCDCAM_CTRL0, HP_LCDCAM_CLK_EN, 0);
+		esp32s31_rmw(priv->hp, HP_LCDCAM_CTRL0,
+			     HP_LCDCAM_APB_CLK_EN | HP_LCDCAM_SYS_CLK_EN, 0);
+		clk->initialized = false;
+		break;
+	case ESP32S31_CLK_KIND_PARLIO_RX:
+	case ESP32S31_CLK_KIND_PARLIO_TX:
+		esp32s31_rmw(priv->hp, clk->reg, HP_PARLIO_CORE_CLK_EN, 0);
+		break;
 	case ESP32S31_CLK_KIND_GENERIC:
 		esp32s31_rmw(priv->hp, clk->reg, clk->enable_mask, 0);
 		clk->initialized = false;
@@ -885,6 +1146,25 @@ static int esp32s31_clk_is_prepared(struct clk_hw *hw)
 	case ESP32S31_CLK_KIND_WDT1:
 		return !!(readl(priv->hp + HP_TIMERGRP1_CTRL0) &
 			  HP_TIMERGRP_WDT_CLK_EN);
+	case ESP32S31_CLK_KIND_DMA2D:
+		return !!(readl(priv->hp + HP_DMA2D_CTRL0) &
+			  HP_DMA2D_SYS_CLK_EN);
+	case ESP32S31_CLK_KIND_RMT:
+		return (readl(priv->hp + HP_RMT_CTRL0) &
+			(HP_RMT_SYS_CLK_EN | HP_RMT_CLK_EN)) ==
+		       (HP_RMT_SYS_CLK_EN | HP_RMT_CLK_EN);
+	case ESP32S31_CLK_KIND_JPEG:
+		return !!(readl(priv->hp + HP_JPEG_CTRL0) &
+			  HP_JPEG_SYS_CLK_EN);
+	case ESP32S31_CLK_KIND_PPA:
+		return !!(readl(priv->hp + HP_PPA_CTRL0) &
+			  HP_PPA_SYS_CLK_EN);
+	case ESP32S31_CLK_KIND_CAM:
+		return !!(readl(priv->hp + HP_LCDCAM_CAM_CTRL0) &
+			  HP_LCDCAM_CLK_EN);
+	case ESP32S31_CLK_KIND_PARLIO_RX:
+	case ESP32S31_CLK_KIND_PARLIO_TX:
+		return !!(readl(priv->hp + clk->reg) & HP_PARLIO_CORE_CLK_EN);
 	case ESP32S31_CLK_KIND_GENERIC:
 		reg = readl(priv->hp + clk->reg);
 		return (reg & clk->enable_mask) == clk->enable_mask;
@@ -1223,6 +1503,84 @@ static const struct clk_ops esp32s31_i2s_ops = {
 	.set_rate = esp32s31_i2s_set_rate,
 };
 
+static u8 esp32s31_parlio_rx_parent(struct clk_hw *hw)
+{
+	struct esp32s31_clk *clk = to_esp32s31_clk(hw);
+	u32 value = readl(clk->priv->hp + HP_PARLIO_RX_CTRL0);
+
+	return FIELD_GET(HP_PARLIO_CORE_SRC, value) == HP_PARLIO_EXTERNAL_SRC;
+}
+
+static int esp32s31_parlio_rx_set_parent(struct clk_hw *hw, u8 index)
+{
+	struct esp32s31_clk_priv *priv = to_esp32s31_clk(hw)->priv;
+	unsigned long flags;
+	u32 source = index ? HP_PARLIO_EXTERNAL_SRC : 0;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	esp32s31_rmw(priv->hp_alive, HP_ALIVE_PARLIO_PAD_CTRL,
+		     HP_ALIVE_PARLIO_PAD_RX_EN, index ? HP_ALIVE_PARLIO_PAD_RX_EN : 0);
+	esp32s31_rmw(priv->hp, HP_PARLIO_RX_CTRL0,
+		     HP_PARLIO_CORE_SRC | HP_PARLIO_CORE_DIV | HP_PARLIO_CORE_FRAC,
+		     FIELD_PREP(HP_PARLIO_CORE_SRC, source));
+	spin_unlock_irqrestore(&priv->lock, flags);
+	return 0;
+}
+
+static unsigned long esp32s31_parlio_rate(struct clk_hw *hw, unsigned long parent)
+{
+	struct esp32s31_clk *clk = to_esp32s31_clk(hw);
+	u32 value = readl(clk->priv->hp + clk->reg);
+
+	return parent / (FIELD_GET(HP_PARLIO_CORE_DIV, value) + 1);
+}
+
+static unsigned int esp32s31_parlio_tx_div(unsigned long parent, unsigned long rate)
+{
+	return clamp_t(unsigned int, DIV_ROUND_CLOSEST(parent, max(1UL, rate)), 1, 256);
+}
+
+static long esp32s31_parlio_tx_round_rate(struct clk_hw *hw, unsigned long rate,
+					      unsigned long *parent_rate)
+{
+	return *parent_rate / esp32s31_parlio_tx_div(*parent_rate, rate);
+}
+
+static int esp32s31_parlio_tx_set_rate(struct clk_hw *hw, unsigned long rate,
+					   unsigned long parent_rate)
+{
+	struct esp32s31_clk_priv *priv = to_esp32s31_clk(hw)->priv;
+	unsigned long flags;
+	u32 divider = esp32s31_parlio_tx_div(parent_rate, rate) - 1;
+
+	spin_lock_irqsave(&priv->lock, flags);
+	esp32s31_rmw(priv->hp_alive, HP_ALIVE_PARLIO_PAD_CTRL, HP_ALIVE_PARLIO_PAD_TX_EN, 0);
+	esp32s31_rmw(priv->hp, HP_PARLIO_TX_CTRL0,
+		     HP_PARLIO_CORE_SRC | HP_PARLIO_CORE_DIV | HP_PARLIO_CORE_FRAC,
+		     FIELD_PREP(HP_PARLIO_CORE_DIV, divider));
+	spin_unlock_irqrestore(&priv->lock, flags);
+	return 0;
+}
+
+static const struct clk_ops esp32s31_parlio_rx_ops = {
+	.prepare = esp32s31_clk_prepare,
+	.unprepare = esp32s31_clk_unprepare,
+	.is_prepared = esp32s31_clk_is_prepared,
+	.get_parent = esp32s31_parlio_rx_parent,
+	.set_parent = esp32s31_parlio_rx_set_parent,
+	.determine_rate = __clk_mux_determine_rate,
+	.recalc_rate = esp32s31_parlio_rate,
+};
+
+static const struct clk_ops esp32s31_parlio_tx_ops = {
+	.prepare = esp32s31_clk_prepare,
+	.unprepare = esp32s31_clk_unprepare,
+	.is_prepared = esp32s31_clk_is_prepared,
+	.recalc_rate = esp32s31_parlio_rate,
+	.round_rate = esp32s31_parlio_tx_round_rate,
+	.set_rate = esp32s31_parlio_tx_set_rate,
+};
+
 static bool esp32s31_clk_is_critical(unsigned int id)
 {
 	switch (id) {
@@ -1282,6 +1640,12 @@ static int __esp32s31_register_clk(struct device *dev,
 	case ESP32S31_CLK_KIND_I2S0:
 	case ESP32S31_CLK_KIND_I2S1:
 		ops = &esp32s31_i2s_ops;
+		break;
+	case ESP32S31_CLK_KIND_PARLIO_RX:
+		ops = &esp32s31_parlio_rx_ops;
+		break;
+	case ESP32S31_CLK_KIND_PARLIO_TX:
+		ops = &esp32s31_parlio_tx_ops;
 		break;
 	default:
 		ops = &esp32s31_gate_ops;
@@ -1375,6 +1739,9 @@ static int esp32s31_register_gate(struct device *dev,
 }
 
 static const char * const esp32s31_xtal_parent[] = { "xtal" };
+static const char * const esp32s31_parlio_rx_parents[] = {
+	"xtal", "s31-parlio-pad-rx",
+};
 static const char * const esp32s31_bbpll_parent[] = { "bbpll" };
 static const char * const esp32s31_mpll_parent[] = { "mpll" };
 static const char * const esp32s31_ref50_parents[] = { "cpll", "mpll" };
@@ -1750,6 +2117,71 @@ static int esp32s31_clk_probe(struct platform_device *pdev)
 	ret = esp32s31_register_clk(dev, priv, ESP32S31_CLK_I2S1,
 				    "i2s1", ESP32S31_CLK_KIND_I2S1,
 				    12288000UL);
+	if (ret)
+		return ret;
+	ret = esp32s31_register_clk(dev, priv, ESP32S31_CLK_DMA2D,
+				    "dma2d", ESP32S31_CLK_KIND_DMA2D,
+				    sys_rate);
+	if (ret)
+		return ret;
+	ret = esp32s31_register_clk(dev, priv, ESP32S31_CLK_RMT,
+				    "rmt", ESP32S31_CLK_KIND_RMT,
+				    ESP32S31_XTAL_RATE);
+	if (ret)
+		return ret;
+	ret = esp32s31_register_clk(dev, priv, ESP32S31_CLK_JPEG,
+				    "jpeg", ESP32S31_CLK_KIND_JPEG,
+				    sys_rate);
+	if (ret)
+		return ret;
+	ret = esp32s31_register_clk(dev, priv, ESP32S31_CLK_PPA,
+				    "ppa", ESP32S31_CLK_KIND_PPA,
+				    sys_rate);
+	if (ret)
+		return ret;
+	ret = esp32s31_register_clk(dev, priv, ESP32S31_CLK_CAM,
+				    "cam", ESP32S31_CLK_KIND_CAM,
+				    ESP32S31_XTAL_RATE / 2);
+	if (ret)
+		return ret;
+
+	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_BITSCRAMBLER, "bitscrambler",
+				     sys_rate, HP_BITSCRAMBLER_CTRL0,
+				     HP_BITSCRAMBLER_CLK_EN,
+				     HP_BITSCRAMBLER_RST_EN, 0);
+	if (ret)
+		return ret;
+
+	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_ETM, "soc-etm",
+				     ESP32S31_XTAL_RATE, HP_ETM_CTRL0,
+				     HP_ETM_APB_CLK_EN | HP_ETM_CLK_EN,
+				     HP_ETM_RST_EN | HP_ETM_CLK_SRC_SEL, 0);
+	if (ret)
+		return ret;
+
+	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_CORDIC, "cordic",
+				     ESP32S31_XTAL_RATE, HP_CORDIC_CTRL0,
+				     HP_CORDIC_APB_CLK_EN | HP_CORDIC_CLK_EN,
+				     HP_CORDIC_APB_RST_EN | HP_CORDIC_CLK_SRC_SEL, 0);
+	if (ret)
+		return ret;
+
+	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_PARLIO_BUS, "parlio-bus",
+				     sys_rate, HP_PARLIO_BUS_CTRL0,
+				     HP_PARLIO_SYS_CLK_EN | HP_PARLIO_APB_CLK_EN,
+				     HP_PARLIO_BUS_RST_EN, 0);
+	if (ret)
+		return ret;
+	ret = __esp32s31_register_clk(dev, priv, ESP32S31_CLK_PARLIO_RX, "parlio-rx",
+				      ESP32S31_CLK_KIND_PARLIO_RX, 0,
+				      HP_PARLIO_RX_CTRL0, esp32s31_parlio_rx_parents,
+				      ARRAY_SIZE(esp32s31_parlio_rx_parents));
+	if (ret)
+		return ret;
+	ret = __esp32s31_register_clk(dev, priv, ESP32S31_CLK_PARLIO_TX, "parlio-tx",
+				      ESP32S31_CLK_KIND_PARLIO_TX, 0,
+				      HP_PARLIO_TX_CTRL0, esp32s31_xtal_parent,
+				      ARRAY_SIZE(esp32s31_xtal_parent));
 	if (ret)
 		return ret;
 

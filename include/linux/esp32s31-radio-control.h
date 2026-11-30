@@ -49,6 +49,17 @@ enum s31_wifi_control_op {
 	S31_WIFI_SOFTMAC_TX_VIEW_CAP = 28,
 	S31_WIFI_SOFTMAC_COEX_BSS = 31,
 	S31_WIFI_SOFTMAC_TX_BATCH_CAP = 33,
+	S31_RADIO_SECURITY_CAP = 34,
+	S31_RADIO_ECDSA_VERIFY = 35,
+	S31_RADIO_DS_CAP = 36,
+	S31_RADIO_DS_SIGN = 37,
+	S31_RADIO_WPAN_CAP = 48,
+	S31_RADIO_WPAN_START = 49,
+	S31_RADIO_WPAN_STOP = 50,
+	S31_RADIO_WPAN_CHANNEL = 51,
+	S31_RADIO_WPAN_FILTER = 52,
+	S31_RADIO_WPAN_TX = 53,
+	S31_RADIO_WPAN_ED = 54,
 };
 
 /* Exact association selection, independent of credential representation. */
@@ -114,6 +125,50 @@ struct s31_wifi_control {
 	uint32_t length;
 	uint8_t data[S31_EAP_CHUNK];
 };
+
+#define S31_RADIO_SECURITY_ABI 1U
+#define S31_RADIO_ECDSA_MAX_BYTES 48U
+
+/* Little-endian parameters for the shared ROM/IDF crypto owner. */
+struct s31_radio_ecdsa_request {
+	uint8_t digest[S31_RADIO_ECDSA_MAX_BYTES];
+	uint8_t r[S31_RADIO_ECDSA_MAX_BYTES];
+	uint8_t s[S31_RADIO_ECDSA_MAX_BYTES];
+	uint8_t x[S31_RADIO_ECDSA_MAX_BYTES];
+	uint8_t y[S31_RADIO_ECDSA_MAX_BYTES];
+};
+
+#define S31_RADIO_DS_ABI 1U
+#define S31_RADIO_DS_BLOB_BYTES 1604U
+#define S31_RADIO_DS_RSA_BYTES 512U
+#define S31_RADIO_DS_SLOTS 5U
+
+struct s31_radio_ds_payload {
+	uint32_t key[S31_RADIO_DS_BLOB_BYTES / sizeof(uint32_t)];
+	uint8_t message[S31_RADIO_DS_RSA_BYTES];
+	uint8_t signature[S31_RADIO_DS_RSA_BYTES];
+};
+
+enum s31_radio_ds_status {
+	S31_RADIO_DS_OK,
+	S31_RADIO_DS_NO_KEY,
+	S31_RADIO_DS_BAD_BLOB,
+	S31_RADIO_DS_NO_MEMORY,
+	S31_RADIO_DS_IO_ERROR,
+};
+
+#define S31_RADIO_WPAN_ABI 1U
+#define S31_WPAN_MAX_PSDU 127U
+#define S31_WPAN_FCS_BYTES 2U
+#define S31_RADIO_IF_WPAN_RX 32U
+#define S31_RADIO_IF_WPAN_TX 33U
+#define S31_RADIO_IF_WPAN_ED 34U
+
+/* Matching IEEE 802.15.4 status codes, independent of the vendor enum. */
+#define S31_WPAN_TX_OK 0U
+#define S31_WPAN_TX_CHANNEL_BUSY 1U
+#define S31_WPAN_TX_NO_ACK 2U
+#define S31_WPAN_TX_FAILED 3U
 
 #define S31_WIFI_IF_STA 0U
 #define S31_WIFI_IF_AP 1U

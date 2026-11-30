@@ -185,6 +185,59 @@
 			status = "disabled";
 		};
 
+		/* S31 TRM ch.35 JPEG Codec and ch.12 Interrupt Matrix (ETS_JPEG_INTR_SOURCE = 101). */
+		jpeg: jpeg@20344000 {
+			compatible = "espressif,esp32s31-jpeg";
+			reg = <0x20344000 0x1000>;
+			interrupt-parent = <&intmtx>;
+			interrupts = <101 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc ESP32S31_CLK_JPEG>;
+			resets = <&clkc ESP32S31_RST_JPEG>;
+			dmas = <&dma2d 0>;
+			dma-names = "codec";
+			status = "okay";
+		};
+
+		/* S31 TRM ch.6 2D-DMA and ch.12 Interrupt Matrix — two M2M TX/RX pairs. */
+		dma2d: dma-controller@20346000 {
+			compatible = "espressif,esp32s31-dma2d";
+			reg = <0x20346000 0x1000>;
+			interrupt-parent = <&intmtx>;
+			interrupts = <108 IRQ_TYPE_LEVEL_HIGH>,
+				     <105 IRQ_TYPE_LEVEL_HIGH>,
+				     <109 IRQ_TYPE_LEVEL_HIGH>,
+				     <106 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "tx0", "rx0", "tx1", "rx1";
+			clocks = <&clkc ESP32S31_CLK_DMA2D>;
+			resets = <&clkc ESP32S31_RST_DMA2D>;
+			#dma-cells = <1>;
+			status = "okay";
+		};
+
+		/* S31 TRM ch.52 RMT and ch.12 Interrupt Matrix (ETS_RMT_INTR_SOURCE = 22). */
+		rmt: rmt@20355000 {
+			compatible = "espressif,esp32s31-rmt";
+			reg = <0x20355000 0x1000>;
+			interrupt-parent = <&intmtx>;
+			interrupts = <22 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc ESP32S31_CLK_RMT>;
+			resets = <&clkc ESP32S31_RST_RMT>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&rmt_default>;
+			status = "okay";
+		};
+
+		/* S31 TRM ch.5: BitScrambler bank; HP_SYSTEM control in IDF LL. */
+		bitscrambler: bitscrambler@20356000 {
+			compatible = "espressif,esp32s31-bitscrambler";
+			reg = <0x20356000 0x1000>, <0x20586140 0x4>,
+			      <0x20586220 0x4>;
+			reg-names = "unit", "peripheral-select", "memory-power";
+			clocks = <&clkc ESP32S31_CLK_BITSCRAMBLER>;
+			resets = <&clkc ESP32S31_RST_BITSCRAMBLER>;
+			status = "disabled";
+		};
+
 		uhci0: serial@2038a000 {
 			compatible = "espressif,esp32s31-uart";
 			reg = <0x2038a000 0x1000>;
@@ -196,6 +249,26 @@
 			pinctrl-names = "default";
 			pinctrl-0 = <&uart0_default>;
 			status = "okay";
+		};
+
+		/* S31 TRM ch.5: SOC_ETM and GPIO_EXT address windows. */
+		etm: event-matrix@20393000 {
+			compatible = "espressif,esp32s31-etm";
+			reg = <0x20393000 0x1000>, <0x20583f58 0x34>;
+			reg-names = "matrix", "gpio-tasks";
+			clocks = <&clkc ESP32S31_CLK_ETM>;
+			resets = <&clkc ESP32S31_RST_ETM>;
+			status = "disabled";
+		};
+
+		/* S31 TRM ch.25 UART Controller: one UHCI shared by the HP UARTs. */
+		uart_dma: uart-dma@20398000 {
+			compatible = "espressif,esp32s31-uhci";
+			reg = <0x20398000 0x1000>, <0x2f076400 0x2800>;
+			reg-names = "uhci", "dma-buf";
+			clocks = <&clkc ESP32S31_CLK_UHCI>;
+			resets = <&clkc ESP32S31_RST_UHCI>;
+			status = "disabled";
 		};
 
 		clkc: clock-controller@20587000 {
@@ -227,6 +300,25 @@
 			clock-names = "cpu";
 			#mbox-cells = <0>;
 			status = "okay";
+
+			lp_i2c: i2c {
+				compatible = "espressif,esp32s31-lp-i2c";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			lp_spi: spi {
+				compatible = "espressif,esp32s31-lp-spi";
+				#address-cells = <1>;
+				#size-cells = <0>;
+				status = "disabled";
+			};
+
+			lp_uart: serial {
+				compatible = "espressif,esp32s31-lp-uart";
+				status = "disabled";
+			};
 		};
 
 		pmu: power-controller@20704000 {
@@ -252,6 +344,12 @@
 				compatible = "espressif,esp32s31-btdm";
 				status = "disabled";
 			};
+		};
+
+		wpan: wpan {
+			compatible = "espressif,esp32s31-wpan";
+			espressif,radio = <&radio>;
+			status = "disabled";
 		};
 
 		ana_i2c: regulator@20704208 {
@@ -313,6 +411,18 @@
 			/* The closed Wi-Fi stack owns the same AES island (IDF source 55)
 			 * while associated.  Do not register an independent Linux Crypto
 			 * API owner until arbitration with the blob gate exists. */
+			status = "disabled";
+		};
+
+		digital_signature: digital-signature {
+			compatible = "espressif,esp32s31-ds";
+			espressif,radio = <&radio>;
+			status = "disabled";
+		};
+
+		ecdsa: ecdsa {
+			compatible = "espressif,esp32s31-ecdsa";
+			espressif,radio = <&radio>;
 			status = "disabled";
 		};
 
@@ -422,6 +532,16 @@
 				rx-pins {
 					pinmux = <ESP32S31_MATRIX_IN(43, 16, 0)>;
 					bias-pull-up;
+					input-enable;
+				};
+			};
+
+			/* IDF gpio_sig_map.h: RMT_SIG_OUT0_IDX=246, RMT_SIG_IN0_IDX=246. */
+			rmt_default: rmt-default-pins {
+				rmt-pins {
+					pinmux = <ESP32S31_MATRIX_OUT(45, 246, 0)>,
+						 <ESP32S31_MATRIX_IN(45, 246, 0)>;
+					drive-strength = <20>;
 					input-enable;
 				};
 			};
@@ -984,6 +1104,25 @@
 			interrupt-parent = <&clic>;
 		};
 
+		/* S31 TRM ch.33 PARLIO and ch.3 GDMA: AXI DMA selector 3. */
+		parlio: parallel-io@2038e000 {
+			compatible = "espressif,esp32s31-parlio";
+			reg = <0x2038e000 0x400>;
+			interrupt-parent = <&intmtx>;
+			interrupts = <117 IRQ_TYPE_LEVEL_HIGH>, <118 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "rx", "tx";
+			clocks = <&clkc ESP32S31_CLK_PARLIO_BUS>,
+				 <&clkc ESP32S31_CLK_PARLIO_RX>,
+				 <&clkc ESP32S31_CLK_PARLIO_TX>,
+				 <&clkc ESP32S31_CLK_XTAL>;
+			clock-names = "bus", "rx", "tx", "xtal";
+			resets = <&clkc ESP32S31_RST_PARLIO_BUS>,
+				 <&clkc ESP32S31_RST_PARLIO_RX>,
+				 <&clkc ESP32S31_RST_PARLIO_TX>;
+			reset-names = "bus", "rx", "tx";
+			status = "disabled";
+		};
+
 		uart1: serial@2038b000 {
 			compatible = "espressif,esp32s31-uart";
 			reg = <0x2038b000 0x1000>;
@@ -1145,6 +1284,41 @@
 			resets = <&clkc ESP32S31_RST_TWAI1>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&twai1_default>;
+			status = "disabled";
+		};
+
+		/* S31 TRM ch.34 PPA / IDF esp32s31.peripherals.ld + interrupts.h. */
+		ppa: ppa@20345000 {
+			compatible = "espressif,esp32s31-ppa";
+			reg = <0x20345000 0x1000>;
+			interrupt-parent = <&intmtx>;
+			interrupts = <102 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc ESP32S31_CLK_PPA>;
+			resets = <&clkc ESP32S31_RST_PPA>;
+			dmas = <&dma2d 0>, <&dma2d 1>;
+			dma-names = "srm", "fg";
+			status = "okay";
+		};
+
+		/* S31 TRM ch.5 System and Memory, CORDIC address aperture. */
+		cordic: cordic@2039b000 {
+			compatible = "espressif,esp32s31-cordic";
+			reg = <0x2039b000 0x1000>;
+			clocks = <&clkc ESP32S31_CLK_CORDIC>;
+			resets = <&clkc ESP32S31_RST_CORDIC>;
+		};
+
+		/* S31 TRM ch.39 LCD_CAM DVP / IDF cam_ll.h + gdma_channel.h (CAM0=0). */
+		cam: cam@20396000 {
+			compatible = "espressif,esp32s31-cam";
+			reg = <0x20396000 0x1000>;
+			interrupt-parent = <&intmtx>;
+			interrupts = <13 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc ESP32S31_CLK_CAM>;
+			resets = <&clkc ESP32S31_RST_CAM>;
+			dmas = <&axi_gdma 1 0>;
+			dma-names = "rx";
+			bus-width = <8>;
 			status = "disabled";
 		};
 
