@@ -2057,6 +2057,8 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	{ .compatible = "apple,j81-bcm4350c2-bt" },
 	/* The iPhone 6s Plus BCM4350C5, as the iPad Air 2's C2 so far. */
 	{ .compatible = "apple,n66-bcm4350c5-bt" },
+	/* The iPhone SE BCM43452 uses the plain sequence at 115,200 baud. */
+	{ .compatible = "apple,n69-bcm43452-bt" },
 	/* The iPhone 8 Plus BCM4357B1: legacy LE scanning and connections. */
 	{ .compatible = "apple,d21-bcm4357b1-bt",
 	  .data = &bcm4357b1_d21_device_data },
