@@ -29,6 +29,7 @@
 #include <linux/of.h>
 #include <linux/of_clk.h>
 #include <linux/of_dma.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/pm_domain.h>
 #include <linux/regmap.h>
@@ -120,6 +121,13 @@
 
 #define SWITCH_STRIDE	0x8000
 #define CLUSTER_STRIDE	0x4000
+
+/*
+ * The A12 (T8020) has the same clusters 0x800 apart (ADT /arm-io/mca0..5
+ * reg 0x38400000 + 0x800 * n, each 0x800 long); its DMA adapters keep the
+ * 0x8000 spacing (0x38300000 + 0x8000 * n).
+ */
+#define T8020_CLUSTER_STRIDE	0x800
 
 #define MAX_NCLUSTERS	6
 
@@ -1176,15 +1184,20 @@ static int apple_mca_probe(struct platform_device *pdev)
 	struct resource *res;
 	void __iomem *base;
 	int nclusters;
+	unsigned long stride;
 	int ret, i;
+
+	stride = (unsigned long)device_get_match_data(&pdev->dev);
+	if (!stride)
+		stride = CLUSTER_STRIDE;
 
 	base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 
-	if (resource_size(res) < CLUSTER_STRIDE)
+	if (resource_size(res) < stride)
 		return -EINVAL;
-	nclusters = (resource_size(res) - CLUSTER_STRIDE) / CLUSTER_STRIDE + 1;
+	nclusters = (resource_size(res) - stride) / stride + 1;
 
 	mca = devm_kzalloc_flex(&pdev->dev, *mca, clusters, nclusters);
 	if (!mca)
@@ -1233,7 +1246,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 
 		cl->host = mca;
 		cl->no = i;
-		cl->base = base + CLUSTER_STRIDE * i;
+		cl->base = base + stride * i;
 		cl->port_clk_driver = -1;
 		cl->clk_parent = of_clk_get(pdev->dev.of_node, i);
 		if (IS_ERR(cl->clk_parent)) {
@@ -1329,6 +1342,7 @@ static void apple_mca_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_mca_of_match[] = {
+	{ .compatible = "apple,t8020-mca", .data = (void *)T8020_CLUSTER_STRIDE },
 	{ .compatible = "apple,t8103-mca", },
 	{ .compatible = "apple,mca", },
 	{}
