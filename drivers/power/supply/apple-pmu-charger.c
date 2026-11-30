@@ -56,7 +56,10 @@
 
 #define PMU_STATUS0		0x0a	/* bit 6: VBUS there */
 #define PMU_STATUS0_VBUS	BIT(6)
+#define PMU_INSUSP0		0x1b	/* bit 2: input suspend */
+#define PMU_INSUSP1		0x1c	/* bit 7: input suspend */
 #define PMU_ILIM		0x3d	/* the only register written */
+#define PMU_ICHG		0x3f	/* charge current setting */
 
 #define ILIM_MIN_CODE		0x02	/* < 100 mA; also the PMU's own sag value */
 #define ILIM_STEP		8	/* codes per ramp step, 100 mA */
@@ -141,6 +144,25 @@ static int pmu_chg_read(struct pmu_chg *c, unsigned int reg, u8 *val)
 	if (!ret)
 		*val = v;
 	return ret;
+}
+
+static void pmu_chg_log_vbus(struct pmu_chg *c, u8 ilim, bool is_armed)
+{
+	static const unsigned int regs[] = { PMU_INSUSP0, PMU_INSUSP1, PMU_ICHG };
+	unsigned int i;
+	int ret;
+	u8 val;
+
+	dev_info(c->dev, "VBUS on: 0x3d = 0x%02x, %s\n", ilim,
+		 is_armed ? "armed" : "disarmed");
+	for (i = 0; i < ARRAY_SIZE(regs); i++) {
+		ret = pmu_chg_read(c, regs[i], &val);
+		if (ret)
+			dev_warn(c->dev, "VBUS on: failed to read 0x%02x: %d\n",
+				 regs[i], ret);
+		else
+			dev_info(c->dev, "VBUS on: 0x%02x = 0x%02x\n", regs[i], val);
+	}
 }
 
 static void pmu_chg_sagged(struct pmu_chg *c, u8 at)
@@ -242,8 +264,10 @@ static void pmu_chg_work(struct work_struct *w)
 	if (changed) {
 		/* a source's sag is that source's: a new cable starts afresh */
 		c->ceiling = 0xff;
-		if (online)
+		if (online) {
+			pmu_chg_log_vbus(c, cur, is_armed);
 			c->last_written = 0;	/* a new session: a low 0x3d now is not a sag */
+		}
 	}
 
 	if (!online)
@@ -353,6 +377,8 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	if (pmu_chg_read(c, PMU_ILIM, &c->probe_code) || pmu_chg_read(c, PMU_STATUS0, &st))
 		return -EIO;
 	c->online = st & PMU_STATUS0_VBUS;
+	if (c->online)
+		pmu_chg_log_vbus(c, c->probe_code, READ_ONCE(armed));
 
 	cfg.drv_data = c;
 	cfg.of_node = pdev->dev.of_node;
