@@ -128,6 +128,7 @@
 #define DART_T8020_TCR_TRANSLATE_ENABLE BIT(7)
 #define DART_T8020_TCR_BYPASS_DART      BIT(8)
 #define DART_T8020_TCR_BYPASS_DAPF      BIT(12)
+#define DART_T8020_TCR_BYPASS_ADDRESS   GENMASK(23, 16)
 
 #define DART_T8020_TTBR       0x200
 #define DART_T8020_USB4_TTBR  0x400
@@ -280,6 +281,9 @@ struct apple_dart {
 	u32 has_error_reflector : 1;
 	u32 has_fetch_config : 1;
 	u32 has_diag_config : 1;
+
+	DECLARE_BITMAP(bypass_address_streams, DART_MAX_STREAMS);
+	u8 bypass_address[DART_MAX_STREAMS];
 };
 
 static DEFINE_MUTEX(apple_dart_groups_lock);
@@ -376,6 +380,7 @@ struct apple_dart_hw {
 	u32 tcr_enabled;
 	u32 tcr_disabled;
 	u32 tcr_bypass;
+	u32 tcr_bypass_address;
 	u32 tcr_4level;
 
 	u32 ttbr;
@@ -819,6 +824,15 @@ static void apple_dart_s5l8960x_set_configs(struct apple_dart *dart)
 		writel(0, dart->smmu + DART_S5L8960X_SMMU_DIAG);
 }
 
+static void apple_dart_hw_set_bypass_address(struct apple_dart *dart)
+{
+	int sid;
+
+	for_each_set_bit(sid, dart->bypass_address_streams, DART_MAX_STREAMS)
+		writel(field_prep(dart->hw->tcr_bypass_address, dart->bypass_address[sid]),
+		       dart->regs + DART_TCR(dart, sid));
+}
+
 static int apple_dart_hw_reset(struct apple_dart *dart)
 {
 	u32 config;
@@ -840,6 +854,7 @@ static int apple_dart_hw_reset(struct apple_dart *dart)
 	bitmap_set(stream_map.sidmap, 0, dart->num_streams);
 	apple_dart_hw_disable_dma(&stream_map);
 	apple_dart_hw_clear_all_ttbrs(&stream_map);
+	apple_dart_hw_set_bypass_address(dart);
 
 	/* enable all streams globally since TCR is used to control isolation */
 	if (dart->hw->enable_streams)
@@ -1971,6 +1986,38 @@ static int apple_dart_s5l8960x_parse_config(struct apple_dart *dart)
 	return 0;
 }
 
+/*
+ * Streams a coprocessor uses for its own accesses pass through untranslated,
+ * with an upper address byte the DART adds (the ADT's "bypass" and
+ * "bypass-address"); iBoot sets them up, and a reset clears them.
+ */
+static int apple_dart_parse_bypass_address(struct apple_dart *dart)
+{
+	struct device_node *np = dart->dev->of_node;
+	u32 sid, addr;
+	int i, n;
+
+	n = of_property_count_u32_elems(np, "apple,bypass-address");
+	if (n == -EINVAL)
+		return 0;
+	if (n < 0 || n % 2 || !dart->hw->tcr_bypass_address) {
+		dev_err(dart->dev, "invalid apple,bypass-address\n");
+		return -EINVAL;
+	}
+	for (i = 0; i < n; i += 2) {
+		of_property_read_u32_index(np, "apple,bypass-address", i, &sid);
+		of_property_read_u32_index(np, "apple,bypass-address", i + 1, &addr);
+		if (sid >= dart->num_streams || addr > U8_MAX) {
+			dev_err(dart->dev, "invalid apple,bypass-address entry %u\n", sid);
+			return -EINVAL;
+		}
+		set_bit(sid, dart->bypass_address_streams);
+		dart->bypass_address[sid] = addr;
+	}
+
+	return 0;
+}
+
 static int apple_dart_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -2087,6 +2134,10 @@ static int apple_dart_probe(struct platform_device *pdev)
 		if (ret)
 			goto err_clk_disable;
 	}
+
+	ret = apple_dart_parse_bypass_address(dart);
+	if (ret)
+		goto err_clk_disable;
 
 	ret = apple_dart_hw_reset(dart);
 	if (ret)
@@ -2273,6 +2324,7 @@ static const struct apple_dart_hw apple_dart_hw_t8020 = {
 	.tcr_enabled = DART_T8020_TCR_TRANSLATE_ENABLE,
 	.tcr_disabled = 0,
 	.tcr_bypass = DART_T8020_TCR_BYPASS_DAPF | DART_T8020_TCR_BYPASS_DART,
+	.tcr_bypass_address = DART_T8020_TCR_BYPASS_ADDRESS,
 
 	.ttbr = DART_T8020_TTBR,
 	.ttbr_valid = DART_T8020_TTBR_VALID,
