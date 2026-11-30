@@ -3408,6 +3408,8 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 #define T16_NEW_LBA		2000U
 #define T16_NEW_RUN		10U
 #define T16_SUMMARY		4U
+#define T16_NEXT		6U	/* first page follows the new block's summary */
+#define T16_NEXT_LBA		3000U
 
 struct t16_fixture {
 	struct apple_ppn provider;
@@ -3417,6 +3419,7 @@ struct t16_fixture {
 	bool summary_own_span;	/* the new block's span counts its summary */
 	bool new_block;
 	bool legacy;		/* a one-record base: a 12H321 context, not native */
+	bool next_block;	/* the next block's first page carries the summary's sequences */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -3550,7 +3553,7 @@ static u32 t16_new_slots(void)
 	return 3 * T16_PAGES * 4 - T16_SUMMARY;
 }
 
-/* The highest sequence the new block and its summary's own chunks reach. */
+/* The highest sequence the new block, its summary and the next block reach. */
 static u64 t16_last(const struct t16_fixture *f)
 {
 	return T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + T16_SUMMARY - 1;
@@ -3620,6 +3623,14 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 			memset(payload, 0, 4096);
 			t16_meta(meta, 1, 0, base + slot, 0xffff0000, (base + slot) >> 16);
 		}
+		return;
+	}
+	if (block == T16_NEXT && f->next_block && slot < T16_SUMMARY) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+
+		memset(payload, 'x', 4096);
+		put_unaligned_le32(T16_NEXT_LBA + slot, payload);
+		t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot, sequence >> 16);
 	}
 }
 
@@ -3714,6 +3725,46 @@ static void sftl_test_16gb_medium(struct kunit *test)
 	memset(data, 'w', 4096);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 0, data, 1), -EROFS);
 	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+/* iOS 9.3.5 (13G36) media on a 16 GB unit has a native context. A closing
+ * summary that counts its own chunks takes none of those sequences: the next
+ * block's first page carries them. Taking them too duplicated each sequence
+ * and stopped journal replay. A 12H321 context still takes them.
+ */
+static void sftl_test_16gb_native_summary(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->next_block = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEXT_LBA, 'x', T16_NEXT_LBA);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 3, 'x', T16_NEXT_LBA + 3);
+	apple_sftl_free(sftl);
+
+	/* In a 12H321 context the summary takes those sequences itself. */
+	f->legacy = true;
+	f->next_block = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	apple_sftl_free(sftl);
+	/* Both together would count every sequence twice. */
+	f->next_block = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->next_block = false;
+	/* A native context without it ends at the last padded slot. */
+	f->legacy = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f) - T16_SUMMARY);
 	apple_sftl_free(sftl);
 }
 
@@ -3824,6 +3875,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_medium),
 	KUNIT_CASE(sftl_test_16gb_second_bootstrap),
 	KUNIT_CASE(sftl_test_16gb_context_rules),
+	KUNIT_CASE(sftl_test_16gb_native_summary),
 	{}
 };
 

@@ -1530,8 +1530,12 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 	}
 	/* 12H321 summaries can count their own chunks after the last run. The
 	 * sequences belong to the summary and to no record of another block.
+	 * Media whose context is native (13G36, iOS 9) does not: there the
+	 * next block's first page carries those sequences, as a 16 GB P105
+	 * on iOS 9.3.5 shows, so the summary takes none of them.
 	 */
-	if (sftl->geo->summary_sequences && span == relative_end + chunks) {
+	if (sftl->geo->summary_sequences && !sftl->native_context &&
+	    span == relative_end + chunks) {
 		u32 address = block * sftl_stride(sftl) + pages * 4 - chunks, k;
 
 		for (k = 0; k < chunks; k++) {
