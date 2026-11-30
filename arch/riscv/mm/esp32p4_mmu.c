@@ -921,22 +921,55 @@ void esp32p4_mmu_user_return_check(void)
 void esp32p4_mmu_update_kernel_pte(unsigned long addr, unsigned long pte_raw)
 {
 	unsigned long flags;
-	u32 hw_slot;
-	u16 phys_page;
+	u32 va = addr & PAGE_MASK;
+	u32 hw_slot, old, entry = 0;
+	u16 phys_page = 0;
+	int ret = 0;
 
 	if (addr < P4_MMU_VMALLOC_START || addr >= P4_MMU_VMALLOC_END)
 		return;
-
-	hw_slot = (u32)((addr - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT);
-	raw_spin_lock_irqsave(&p4_hw_lock, flags);
-	if ((pte_raw & _PAGE_PRESENT) &&
-	    p4_pfn_to_psram_page(__page_val_to_pfn(pte_raw), &phys_page)) {
-		p4_hw_mmu_write_slot(hw_slot, phys_page);
-	} else {
-		p4_cache_wb_inval_va((u32)(addr & PAGE_MASK), PAGE_SIZE);
-		p4_hw_mmu_clear_slot(hw_slot);
+	if (pte_raw & _PAGE_PRESENT) {
+		if (!p4_pfn_to_psram_page(__page_val_to_pfn(pte_raw), &phys_page))
+			panic("esp32p4-mmu: invalid vmalloc PTE %#lx at %#x",
+			      pte_raw, va);
+		entry = phys_page | P4_MMU_ACCESS_BIT | P4_MMU_VALID_BIT;
 	}
+
+	hw_slot = (va - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT;
+	raw_spin_lock_irqsave(&p4_hw_lock, flags);
+	/* ESP-IDF mmu_ll_read_entry(): index and content share one port. */
+	writel(hw_slot, P4_MMU_ITEM_INDEX);
+	old = readl(P4_MMU_ITEM_CONTENT);
+	if (old == entry)
+		goto out;
+
+	/*
+	 * TRM ch.9.3.3.3 System and Memory — Write-back and Manual-Invalidate.
+	 * Finish writes through the old VA while it still maps its frame.
+	 * The page allocator initializes new frames through the linear alias.
+	 * Publish those writes before using the vmalloc VA, then discard its
+	 * cached translation's data as in ESP-IDF s_do_mapping().
+	 */
+	if (old & P4_MMU_VALID_BIT) {
+		ret = p4_cache_wb_inval_va(va, PAGE_SIZE);
+		if (ret)
+			goto out;
+	}
+	if (!entry) {
+		p4_hw_mmu_clear_slot(hw_slot);
+		goto out;
+	}
+	ret = p4_cache_wb_inval_va(P4_MMU_PSRAM_BASE +
+				   ((u32)phys_page << PAGE_SHIFT), PAGE_SIZE);
+	if (ret)
+		goto out;
+	p4_hw_mmu_write_slot(hw_slot, phys_page);
+	ret = esp32p4_vm_cache_invalidate(va, PAGE_SIZE);
+out:
 	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+	/* A kernel PTE update cannot return an error to its caller. */
+	if (ret)
+		panic("esp32p4-mmu: vmalloc cache sync at %#x failed: %d", va, ret);
 }
 
 void esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long addr,
