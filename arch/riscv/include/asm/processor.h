@@ -37,7 +37,15 @@
 #endif
 #define STACK_ALIGN		16
 
+#ifdef CONFIG_ESP32P4_MMU
+#ifndef __ASSEMBLER__
+unsigned long esp32p4_mmu_stack_top(void);
+#endif
+#define STACK_TOP		esp32p4_mmu_stack_top()
+#define HAVE_ARCH_PICK_MMAP_LAYOUT
+#else
 #define STACK_TOP		DEFAULT_MAP_WINDOW
+#endif
 
 #ifdef CONFIG_MMU
 #define user_max_virt_addr() arch_get_mmap_end(ULONG_MAX, 0, 0)

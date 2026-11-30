@@ -21,6 +21,13 @@ struct esp32p4_mmu_ctx {
 	u32 map_gen;
 	u32 perm_gen;
 	struct p4_pmp_perm_map perm_map;
+	DECLARE_BITMAP(va_resv_bm, P4_MMU_USER_SLOTS);
+	unsigned long stack_top;
+	u16 stack_resv_start;
+	u16 stack_resv_nr;
+	u16 brk_resv_start;
+	u16 brk_resv_nr;
+	bool layout_ready;
 	u16 slot_phys[P4_MMU_USER_SLOTS];
 };
 
@@ -31,6 +38,10 @@ void esp32p4_mmu_init_secondary_cpu(void);
 
 int esp32p4_mmu_init_new_context(struct task_struct *tsk, struct mm_struct *mm);
 void esp32p4_mmu_destroy_context(struct mm_struct *mm);
+int esp32p4_mmu_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm);
+void esp32p4_mmu_exit_mmap(struct mm_struct *mm);
+unsigned long esp32p4_mmu_stack_top(void);
+unsigned long esp32p4_mmu_et_dyn_base(void);
 void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 			   unsigned int cpu);
 void esp32p4_mmu_user_return_check(void);

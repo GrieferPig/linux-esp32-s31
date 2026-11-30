@@ -33,6 +33,7 @@
 #ifdef CONFIG_ESP32P4_MMU
 #include <asm/esp32p4_mmu.h>
 #define HAVE_ARCH_UNMAPPED_AREA
+#define HAVE_ARCH_UNMAPPED_AREA_TOPDOWN
 #define PTRS_PER_PGD    64
 #define PTRS_PER_PTE    1024
 #define KERN_VIRT_SIZE  P4_MMU_LINEAR_SIZE

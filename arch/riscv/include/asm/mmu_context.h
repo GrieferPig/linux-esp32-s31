@@ -8,7 +8,9 @@
 #define _ASM_RISCV_MMU_CONTEXT_H
 
 #include <linux/mm_types.h>
+#ifndef CONFIG_ESP32P4_MMU
 #include <asm-generic/mm_hooks.h>
+#endif
 
 #include <linux/mm.h>
 #include <linux/sched.h>
@@ -28,6 +30,23 @@ static inline void activate_mm(struct mm_struct *prev,
 
 #ifdef CONFIG_ESP32P4_MMU
 #include <asm/esp32p4_mmu.h>
+
+static inline int arch_dup_mmap(struct mm_struct *oldmm,
+				struct mm_struct *mm)
+{
+	return esp32p4_mmu_dup_mmap(oldmm, mm);
+}
+
+static inline void arch_exit_mmap(struct mm_struct *mm)
+{
+	esp32p4_mmu_exit_mmap(mm);
+}
+
+static inline bool arch_vma_access_permitted(struct vm_area_struct *vma,
+		bool write, bool execute, bool foreign)
+{
+	return true;
+}
 #endif
 
 #define init_new_context init_new_context
