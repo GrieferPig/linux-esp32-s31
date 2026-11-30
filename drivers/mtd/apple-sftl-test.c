@@ -3402,7 +3402,6 @@ static void sftl_test_gc_preserves_last_sequences(struct kunit *test)
 #define T16_UNMAPPED		0x7fffffU
 #define T16_CONTEXT		1U
 #define T16_CONTEXT_BASE	1000000ULL
-#define T16_RECORDS		56U	/* 24 fixed, 32 range records */
 #define T16_OLD			2U	/* closed before the checkpoint */
 #define T16_OLD_BASE		100ULL
 #define T16_NEW			5U	/* closed after it, lane 2 retired */
@@ -3417,7 +3416,19 @@ struct t16_fixture {
 	u16 range_records;	/* range records in the context */
 	bool summary_own_span;	/* the new block's span counts its summary */
 	bool new_block;
+	bool legacy;		/* a one-record base: a 12H321 context, not native */
 };
+
+/* Fixed records before the ranges: the native base, statistics and tables. */
+static u32 t16_fixed(const struct t16_fixture *f)
+{
+	return f->legacy ? 1 : 24;
+}
+
+static u32 t16_records(const struct t16_fixture *f)
+{
+	return t16_fixed(f) + f->range_records;
+}
 
 static unsigned int t16_lanes(u32 block)
 {
@@ -3491,7 +3502,10 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 	u8 subtype = 4;
 
 	memset(payload, 0, 4096);
-	for (i = 0; i < ARRAY_SIZE(groups); first += groups[i++].records) {
+	/* A 12H321 context has a one-record base, then only range records. */
+	if (f->legacy)
+		subtype = index ? 4 : 1;
+	for (i = 0; !f->legacy && i < ARRAY_SIZE(groups); first += groups[i++].records) {
 		if (index >= first + groups[i].records)
 			continue;
 		subtype = groups[i].subtype;
@@ -3506,7 +3520,7 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 	if (index == 0) {
 		put_unaligned_le32(1, payload);
 		put_unaligned_le32(T16_CONTEXT, payload + 4);
-	} else if (index == 3) {
+	} else if (index == 3 && !f->legacy) {
 		put_unaligned_le32(T16_SUBBLOCKS, payload + 4096 - 4);
 	} else if (subtype == 3) {
 		for (i = 0; i < entries; i++) {
@@ -3517,7 +3531,7 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 			if (block == T16_OLD)
 				put_unaligned_le16(1024, payload + 8 * i + 2);
 		}
-	} else if (subtype == 4 && index == 24) {
+	} else if (subtype == 4 && index == t16_fixed(f)) {
 		/* LBAs 0..1023 live in the old block; the rest is unmapped. */
 		put_unaligned_le32(0, payload);
 		put_unaligned_le32(0xfffffff0, payload + 4);
@@ -3536,6 +3550,12 @@ static u32 t16_new_slots(void)
 	return 3 * T16_PAGES * 4 - T16_SUMMARY;
 }
 
+/* The highest sequence the new block and its summary's own chunks reach. */
+static u64 t16_last(const struct t16_fixture *f)
+{
+	return T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + T16_SUMMARY - 1;
+}
+
 /* Address slot -> contents of the old, new and context blocks. */
 static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8 *meta)
 {
@@ -3544,7 +3564,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	memset(payload, 0xff, 4096);
 	memset(meta, 0xff, 16);
 	if (block == T16_CONTEXT) {
-		if (slot < 24 + f->range_records)
+		if (slot < t16_records(f))
 			t16_context_record(f, slot, payload, meta);
 		return;
 	}
@@ -3569,7 +3589,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		return;
 	}
 	if (block == T16_NEW && f->new_block) {
-		u64 base = T16_CONTEXT_BASE + 24 + f->range_records;
+		u64 base = T16_CONTEXT_BASE + t16_records(f);
 
 		if (slot >= t16_new_slots()) {
 			u32 index = slot - t16_new_slots();
@@ -3675,14 +3695,15 @@ static void sftl_test_16gb_medium(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->legacy = true;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
 	KUNIT_EXPECT_TRUE(test, info.read_only);
 	KUNIT_EXPECT_EQ(test, info.disk_pages, T16_DISK);
 	KUNIT_EXPECT_EQ(test, info.logical_pages, T16_LPAGES);
-	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, T16_CONTEXT_BASE + T16_RECORDS - 1);
+	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, T16_CONTEXT_BASE + t16_records(f) - 1);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence,
-			T16_CONTEXT_BASE + T16_RECORDS + t16_new_slots() + T16_SUMMARY - 1);
+			t16_last(f));
 	t16_expect_page(test, sftl, 0, 'o', 0);
 	t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
 	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
@@ -3712,8 +3733,9 @@ static void sftl_test_16gb_second_bootstrap(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
-/* 12H321 range records come in multiples of 16; a summary span that counts
- * its own chunks is accounted only when exactly those chunks are missing.
+/* Native range records come in multiples of 16; a 12H321 summary span that
+ * counts its own chunks is accounted only when exactly those chunks are
+ * missing.
  */
 static void sftl_test_16gb_context_rules(struct kunit *test)
 {
@@ -3730,11 +3752,12 @@ static void sftl_test_16gb_context_rules(struct kunit *test)
 	KUNIT_EXPECT_LT(test, apple_sftl_load(&f->provider, &sftl), 0);
 	f->range_records = 32;
 	/* Without the summary's own span the sequence ends at the last pad. */
+	f->legacy = true;
 	f->summary_own_span = false;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence,
-			T16_CONTEXT_BASE + T16_RECORDS + t16_new_slots() - 1);
+			t16_last(f) - T16_SUMMARY);
 	apple_sftl_free(sftl);
 }
 
