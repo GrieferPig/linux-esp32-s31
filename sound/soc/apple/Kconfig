@@ -35,6 +35,17 @@ config SND_SOC_APPLE_T8010_PDM
 	  controller of the Apple A10, which records the built-in
 	  microphones of the iPad 6 and iPad 7.
 
+config SND_SOC_APPLE_MAGGIE
+	tristate "Apple Maggie FPGA (iPhone 7 loudspeakers)"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on SPI && GPIOLIB && COMMON_CLK
+	depends on APPLE_AOP_SPUAPP
+	help
+	  The FPGA behind the iPhone 7's loudspeakers, which clocks their
+	  frame on MCA1. The driver loads its bitstream, provides the
+	  frame while the loudspeakers play, and drives the bottom
+	  speaker's amplifier through the Always-On Processor.
+
 config SND_SOC_APPLE_T8020_SPEAKERS
 	tristate "Apple A12 speaker card"
 	depends on SND_SOC_APPLE_MCA && OF
