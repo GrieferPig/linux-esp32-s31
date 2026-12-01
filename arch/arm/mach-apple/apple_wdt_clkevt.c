@@ -37,6 +37,7 @@
 #define pr_fmt(fmt) "apple-wdt: " fmt
 
 #include <linux/clocksource.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
@@ -47,6 +48,7 @@
 #include <linux/of_address.h>
 #include <linux/printk.h>
 #include <linux/reboot.h>
+#include <linux/seq_file.h>
 #include <linux/sched_clock.h>
 #include <linux/watchdog.h>
 
@@ -272,16 +274,28 @@ static int apple_wdt_restart(struct sys_off_data *data)
  */
 static int apple_wdt_reboot_notify(struct notifier_block *nb, unsigned long action, void *data)
 {
-	if (action == SYS_RESTART) {
+	if (action == SYS_RESTART || action == SYS_POWER_OFF || action == SYS_HALT) {
 		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
 		u32 ctrl = apple_wdt_counter_gated() ?
 			(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN) : WDT_CTRL_RESET_EN;
 
 		writel_relaxed(now + 10 * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
 		writel(ctrl, wdt_base + WDT_CTRL);
-		pr_info("restart: the watchdog will reset the machine in 10 s at the latest\n");
+		pr_info("%s: the watchdog will reset the machine in 10 s at the latest\n",
+			action == SYS_RESTART ? "restart" : action == SYS_POWER_OFF ? "power off" : "halt");
 	}
 	return NOTIFY_DONE;
+}
+
+/*
+ * Power off: this board has no way to cut its own power, and a phone booted
+ * from iOS that "powers off" belongs back in iOS. So a power off is the
+ * restart, at once -- at a low priority, so a real power-off driver wins.
+ */
+static int apple_wdt_power_off(struct sys_off_data *data)
+{
+	pr_emerg("power off: no power-off control here; restarting through the watchdog\n");
+	return apple_wdt_restart(data);
 }
 
 static struct notifier_block apple_wdt_reboot_nb = {
@@ -381,6 +395,10 @@ static int __init apple_wdt_restart_init(void)
 		pr_err("no restart handler: %ld\n", PTR_ERR(h));
 	else
 		pr_info("restart through the watchdog's bite\n");
+	h = register_sys_off_handler(SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_LOW,
+				     apple_wdt_power_off, NULL);
+	if (IS_ERR(h))
+		pr_err("no power-off handler: %ld\n", PTR_ERR(h));
 	return 0;
 }
 device_initcall(apple_wdt_restart_init);
@@ -416,10 +434,23 @@ static u32 apple_wdt_ctrl_on(void)
 static int apple_wdt_ping(struct watchdog_device *wdd)
 {
 	u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
+	u32 bite = now + wdd->timeout * APPLE_WDT_REF_HZ;
 
-	writel(now + wdd->timeout * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
+	writel(bite, wdt_base + WDT_BITE_TIME);
+	/* the bite lies past the counter's wrap: said once per turn or so */
+	if (bite < now)
+		pr_info("watchdog: ping across the wrap: CUR %#010x BITE %#010x\n", now, bite);
 	return 0;
 }
+
+/* debugfs apple-wdt/state: the counter, the bite and CTRL, for the flights */
+static int apple_wdt_state_show(struct seq_file *s, void *unused)
+{
+	seq_printf(s, "cur %#010x bite %#010x ctrl %#x\n", readl_relaxed(wdt_base + WDT_CUR_TIME),
+		   readl_relaxed(wdt_base + WDT_BITE_TIME), readl_relaxed(wdt_base + WDT_CTRL));
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(apple_wdt_state);
 
 static int apple_wdt_start(struct watchdog_device *wdd)
 {
@@ -490,6 +521,8 @@ static int __init apple_wdt_watchdog_init(void)
 	}
 	pr_info("watchdog: armed, %u s, petted by the kernel until userspace opens /dev/watchdog (boot CTRL %#x)\n",
 		apple_wdt_wdd.timeout, ctrl);
+	debugfs_create_file("state", 0444, debugfs_create_dir("apple-wdt", NULL), NULL,
+			    &apple_wdt_state_fops);
 	return 0;
 }
 device_initcall(apple_wdt_watchdog_init);
