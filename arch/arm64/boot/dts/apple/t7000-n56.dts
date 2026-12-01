@@ -71,6 +71,24 @@
  * The display pipe takes the 1080x1920 MIPI DSI panel over from simpledrm.
  * No panel supply is given: the panel stays on in system sleep.
  */
+
+/*
+ * The display pipe's scanout buffers come from CMA. The 16 MiB default
+ * region fits the boot console framebuffer of a 750x1334 panel, not one
+ * of 1080x1920 (~8.3 MB each in XRGB8888): without this node labwc was
+ * left without a scanout buffer and the screen stayed on the splash
+ * logo. 32 MiB holds console framebuffer, scanout and headroom.
+ */
+&{/reserved-memory} {
+	cma: linux,cma {
+		compatible = "shared-dma-pool";
+		reusable;
+		size = <0x0 0x2000000>;
+		alignment = <0x0 0x2000000>;
+		linux,cma-default;
+	};
+};
+
 &disp0 {
 	status = "okay";
 };
