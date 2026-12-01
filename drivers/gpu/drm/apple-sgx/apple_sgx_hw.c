@@ -46,6 +46,11 @@
  * build takes it out of the user's own IPSW (scripts/extract-sgx-firmware.py)
  * into /lib/firmware/apple/sgx543.fw, and the offsets below are for that
  * exact 12H321 build, which the script checks by hash.
+ *
+ * The A6 (S5L8950X, an SGX543MP3) has the same register banks and the
+ * same initialisation, but its kext is another build (SGXDriver543RC2) with
+ * a microkernel of its own, apple/sgx543-s5l8950x.fw: what differs between
+ * the two builds is in struct sgx_variant.
  */
 
 #include <linux/bits.h>
@@ -68,6 +73,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
@@ -172,10 +178,6 @@
 
 /* ---- the firmware file (scripts/extract-sgx-firmware.py) --------------- */
 
-#define SGX_FW_NAME			"apple/sgx543.fw"
-#define SGX_FW_DATA_SIZE		0x16094		/* kext __DATA,__data */
-#define SGX_FW_CONST_SIZE		0x730		/* kext __TEXT,__const */
-
 struct sgx_fw_header {
 	char magic[8];			/* "SGX543FW" */
 	__le32 version;			/* 1 */
@@ -185,21 +187,13 @@ struct sgx_fw_header {
 	char build[16];			/* "12H321" */
 };
 
-/* In __data: the microkernel, its boot program, and tables. */
-#define UK_CODE_OFF			0x00060
-#define UK_CODE_SIZE			0x11f88
-#define UK_CODE2_OFF			0x11fe8		/* more USSE code */
-#define UK_CODE2_SIZE			0x3b58
-#define UK_BOOT_OFF			0x15b40
-#define UK_BOOT_SIZE			0x248
+/* In the A5's __data, after the boot program: its tables. */
 #define UK_TAB_BASE			0x15d90
 
 /* The code buffer: the boot program at 0, the microkernel at 0x1000 (iOS's
- * this+0x6d0), and the entry points into the boot program for core 0 and for
- * the others (0x80bfa068, 0x80bfa06c). */
+ * this+0x6d0), and core 0's entry into the boot program (0x80bfa068). */
 #define UK_START			0x1000
 #define UK_ENTRY_CORE0			0x40
-#define UK_ENTRY_OTHERS			0x240
 
 /* ---- commands: the DDK's kernel CCB (sgx_mkif_km.h), as iOS uses it ---- */
 
@@ -217,13 +211,14 @@ struct sgx_ccb_cmd {
 };
 
 /* The handlers iOS hands the microkernel (this+0x72c..0x73c, computed at
- * 0x80bfa448), as offsets into the microkernel.  Which is which follows
- * from where iOS sends them: TA and TRANSFER from the submit of the
- * render and the transfer queue (slot 38 of the vtables at 0x80c02798 and
- * 0x80c02898), POWER from deinitSGX (0x80bf4048) exactly as the DDK's
- * SGXPrePowerState does it, HWPERF with the perf-counter selectors it
- * copies into the host control block (0x80bfb1f0), and 0x738 for each
- * context after a hardware recovery (0x80bf3f42), with cache control 6. */
+ * 0x80bfa448), as offsets into the microkernel (struct sgx_variant).
+ * Which is which follows from where iOS sends them: TA and TRANSFER from
+ * the submit of the render and the transfer queue (slot 38 of the vtables
+ * at 0x80c02798 and 0x80c02898), POWER from deinitSGX (0x80bf4048) exactly
+ * as the DDK's SGXPrePowerState does it, HWPERF with the perf-counter
+ * selectors it copies into the host control block (0x80bfb1f0), and 0x738
+ * for each context after a hardware recovery (0x80bf3f42), with cache
+ * control 6. */
 enum sgx_cmd_type {
 	SGX_CMD_TA,
 	SGX_CMD_POWER,
@@ -233,15 +228,116 @@ enum sgx_cmd_type {
 	SGX_CMD_NUM
 };
 
-static const struct {
-	u32 off;
-	const char *name;
-} uk_handlers[SGX_CMD_NUM] = {
-	[SGX_CMD_TA]		= { 0x1fa8, "TA" },
-	[SGX_CMD_POWER]		= { 0x1bf0, "POWER" },
-	[SGX_CMD_TRANSFER]	= { 0x1e80, "TRANSFER" },
-	[SGX_CMD_RECOVER]	= { 0x21d0, "RECOVER" },
-	[SGX_CMD_HWPERF]	= { 0x21d8, "HWPERF" },
+static const char *const uk_handler_names[SGX_CMD_NUM] = {
+	[SGX_CMD_TA]		= "TA",
+	[SGX_CMD_POWER]		= "POWER",
+	[SGX_CMD_TRANSFER]	= "TRANSFER",
+	[SGX_CMD_RECOVER]	= "RECOVER",
+	[SGX_CMD_HWPERF]	= "HWPERF",
+};
+
+/* The small PDS programs the loader copies out of __const. */
+enum { T_6D8, T_6E0, T_6E8, T_6F0, T_6F8, T_704, T_NUM };
+
+/*
+ * What one kext build has where.  Every number here is an offset into one
+ * exact build -- into __data, __const, the microkernel or its boot program
+ * -- so each is checked against that build's disassembly, not derived.
+ *
+ * The A5's (S5L8940X/8942X, class SGXDriver543, the P105's and the K93's
+ * 12H321 kernelcache) is the one the comments in this file quote addresses
+ * from.  The A6's (S5L8950X, class SGXDriver543RC2, the N42's 12H321
+ * kernelcache) is another build of the microkernel: its code is 0xdf0
+ * bytes shorter, its templates smaller, and the A5's tables and four
+ * extra buffers are gone -- its loader (0x80ad5fb8) and setup (0x80ad66a0)
+ * allocate none of them, and initSGX (0x80ad0048) leaves USE_CODE_BASE_1
+ * alone.  Its initSGX writes the same registers in the same order but
+ * for BIF_MMU_CTRL (3 where the A5 has 2) and the SLC bypass (no erratum
+ * 31195 bits).  The iOS addresses each value comes from are with it.
+ */
+struct sgx_variant {
+	const char *fw_name;
+	const char *kext;		/* for messages */
+	u32 data_size, const_size;	/* kext __DATA,__data and __TEXT,__const */
+	u32 code_off, code_size;	/* the microkernel, in __data */
+	u32 code2_off, code2_size;	/* more USSE code, a buffer of its own */
+	u32 boot_off, boot_size;	/* the boot program, in __data */
+	u32 entry_others;		/* the other cores' entry into the boot program */
+	u32 boot_core0, boot_core0_to;	/* the boot program's word that sends core 0
+					 * on, and where in the microkernel */
+	u32 handlers[SGX_CMD_NUM];
+	struct { u16 off, size; } tmpl[T_NUM];	/* in __const */
+	u32 pds_6e8;			/* the 6e8 program's USE code */
+	u32 pds_6f0[5];			/* the 6f0 program's, words 2, 3, 6, 7, 10 */
+	u32 pds_6f8[4];			/* the 6f8 program's, words 4, 8, 12, 16 */
+	u32 limm_6f0;			/* the LIMM with the 6f0 program's address */
+	u32 limm_n, limm_n_val;		/* a LIMM with a small constant */
+	u32 limm_pair[2];		/* LIMMs with 0x02800900, each followed at
+					 * +0x18 by one with the 6f8 program's
+					 * address >> 4 */
+	u32 bif_mmu_ctrl;		/* (MASTER_)BIF_MMU_CTRL */
+	bool tables;			/* the A5's tables and buffers 794-7a0 */
+};
+
+/* SGXDriver543: loader 0x80bf9754, setup 0x80bfa080, fill 0x80bfa884. */
+static const struct sgx_variant sgx_a5 = {
+	.fw_name	= "apple/sgx543.fw",
+	.kext		= "SGXDriver543 (S5L8940X) 12H321",
+	.data_size	= 0x16094,
+	.const_size	= 0x730,
+	.code_off	= 0x60,
+	.code_size	= 0x11f88,
+	.code2_off	= 0x11fe8,
+	.code2_size	= 0x3b58,
+	.boot_off	= 0x15b40,
+	.boot_size	= 0x248,
+	.entry_others	= 0x240,	/* 0x80bfa06c */
+	.boot_core0	= 0x70,
+	.boot_core0_to	= 0x9d40,
+	.handlers	= { 0x1fa8, 0x1bf0, 0x1e80, 0x21d0, 0x21d8 },
+	.tmpl		= { { 0x084, 0x18 }, { 0x09c, 0x38 }, { 0x0d4, 0x18 },
+			    { 0x0ec, 0x350 }, { 0x43c, 0x9c }, { 0x4d8, 0x258 } },
+	.pds_6e8	= 0xc0,
+	.pds_6f0	= { 0x10d20, 0xd0d0, 0x4340, 0xac50, 0x1470 },
+	.pds_6f8	= { 0xd3f0, 0x4510, 0x11190, 0xad20 },
+	.limm_6f0	= 0xe0,
+	.limm_n		= 0xf0,
+	.limm_n_val	= 7,
+	.limm_pair	= { 0x7f98, 0x86c8 },
+	.bif_mmu_ctrl	= 2,
+	.tables		= true,
+};
+
+/* SGXDriver543RC2: initSGX 0x80ad0048 (clock helpers 0x80acfdd4 and
+ * 0x80acfe2c, the same as the A5's), loader 0x80ad5fb8, setup 0x80ad66a0
+ * (handlers from the table at 0x80ad6bd0), fill 0x80ad6cb0, entries
+ * 0x80ad6688 / 0x80ad668c. */
+static const struct sgx_variant sgx_a6 = {
+	.fw_name	= "apple/sgx543-s5l8950x.fw",
+	.kext		= "SGXDriver543RC2 (S5L8950X) 12H321",
+	.data_size	= 0x14eb4,
+	.const_size	= 0x300,
+	.code_off	= 0x60,
+	.code_size	= 0x11198,
+	.code2_off	= 0x111f8,
+	.code2_size	= 0x3a88,
+	.boot_off	= 0x14c80,
+	.boot_size	= 0x188,
+	.entry_others	= 0x180,
+	.boot_core0	= 0x60,
+	.boot_core0_to	= 0x9690,
+	.handlers	= { 0x19e8, 0x1630, 0x18c0, 0x1c10, 0x1c18 },
+	.tmpl		= { { 0x084, 0x18 }, { 0x09c, 0x38 }, { 0x0d4, 0x18 },
+			    { 0x0ec, 0x134 }, { 0x220, 0x9c }, { 0x2bc, 0x44 } },
+	.pds_6e8	= 0xa0,
+	.pds_6f0	= { 0x10080, 0xc5f0, 0x3d80, 0xa5a0, 0xf00 },
+	.pds_6f8	= { 0xc910, 0x3f50, 0x103d0, 0xa670 },
+	.limm_6f0	= 0xc0,
+	.limm_n		= 0xd0,
+	.limm_n_val	= 6,
+	.limm_pair	= { 0x7998, 0x80c8 },
+	.bif_mmu_ctrl	= 3,
+	.tables		= false,
 };
 
 /* POWER's Data[1], and what the microkernel sets in the power status when
@@ -278,15 +374,17 @@ static const struct sgx_buf_desc {
 	u8 pte;			/* PTE_RO, PTE_SHARED or 0 */
 	u32 off;		/* into __data or __const */
 } sgx_buf_descs[B_NUM] = {
-	/* 0x80bf9754, the loader */
-	[B_CODE]	= { "code 6d4",	UK_START + UK_CODE_SIZE, 0x1000, SRC_ZERO, PTE_RO },
-	[B_PDS_6D8]	= { "pds 6d8",	0x18,	0x1000, SRC_CONST, PTE_SHARED, 0x084 },
-	[B_PDS_6E0]	= { "pds 6e0",	0x38,	0x1000, SRC_CONST, PTE_SHARED, 0x09c },
-	[B_PDS_6E8]	= { "pds 6e8",	0x18,	0x1000, SRC_CONST, PTE_SHARED, 0x0d4 },
-	[B_PDS_6F0]	= { "pds 6f0",	0x350,	0x1000, SRC_CONST, PTE_SHARED, 0x0ec },
-	[B_PDS_6F8]	= { "pds 6f8",	0x9c,	0x1000, SRC_CONST, PTE_SHARED, 0x43c },
-	[B_CODE2]	= { "code 700",	UK_CODE2_SIZE, 0x1000, SRC_DATA, PTE_RO, UK_CODE2_OFF },
-	[B_PDS_704]	= { "pds 704",	0x258,	0x1000, SRC_CONST, PTE_SHARED, 0x4d8 },
+	/* 0x80bf9754, the loader; sizes and offsets of the code and the
+	 * templates are the variant's (sgx_buf_desc()) */
+	[B_CODE]	= { "code 6d4",	0,	0x1000, SRC_ZERO, PTE_RO },
+	[B_PDS_6D8]	= { "pds 6d8",	0,	0x1000, SRC_CONST, PTE_SHARED },
+	[B_PDS_6E0]	= { "pds 6e0",	0,	0x1000, SRC_CONST, PTE_SHARED },
+	[B_PDS_6E8]	= { "pds 6e8",	0,	0x1000, SRC_CONST, PTE_SHARED },
+	[B_PDS_6F0]	= { "pds 6f0",	0,	0x1000, SRC_CONST, PTE_SHARED },
+	[B_PDS_6F8]	= { "pds 6f8",	0,	0x1000, SRC_CONST, PTE_SHARED },
+	[B_CODE2]	= { "code 700",	0,	0x1000, SRC_DATA, PTE_RO },
+	[B_PDS_704]	= { "pds 704",	0,	0x1000, SRC_CONST, PTE_SHARED },
+	/* the A5's only, from here to 7a0 */
 	[B_TAB_784]	= { "tab 784",	0xf0,	0x1000, SRC_DATA, PTE_RO, UK_TAB_BASE + 0x28 },
 	[B_TAB_78C]	= { "tab 78c",	0x140,	0x1000, SRC_DATA, PTE_RO, UK_TAB_BASE + 0x118 },
 	/* 0x80bfa080, the setup */
@@ -314,6 +412,40 @@ static const struct sgx_buf_desc {
 	[B_BLT_BLOCK]	= { "blt pds",	0x1000,	0x1000, SRC_ZERO, PTE_CC },
 	[B_BLT_PARAM]	= { "blt param", 0x8000, SZ_1M, SRC_ZERO, PTE_CC },
 };
+
+/* A buffer as this kext build has it; size 0: it has none. */
+static struct sgx_buf_desc sgx_buf_desc(struct apple_sgx *sgx, enum sgx_buf_id id)
+{
+	const struct sgx_variant *v = sgx->var;
+	struct sgx_buf_desc d = sgx_buf_descs[id];
+
+	switch (id) {
+	case B_CODE:
+		d.size = UK_START + v->code_size;
+		break;
+	case B_CODE2:
+		d.size = v->code2_size;
+		d.off = v->code2_off;
+		break;
+	case B_PDS_6D8 ... B_PDS_6F8:
+		d.size = v->tmpl[T_6D8 + id - B_PDS_6D8].size;
+		d.off = v->tmpl[T_6D8 + id - B_PDS_6D8].off;
+		break;
+	case B_PDS_704:
+		d.size = v->tmpl[T_704].size;
+		d.off = v->tmpl[T_704].off;
+		break;
+	case B_TAB_784 ... B_TAB_78C:
+	case B_TAB_774 ... B_IDX_77C:
+	case B_794 ... B_7A0:
+		if (!v->tables)
+			d.size = 0;
+		break;
+	default:
+		break;
+	}
+	return d;
+}
 
 /* A clock-gating mode, as iOS writes it into every 2-bit field: 1 keeps the
  * clock on, 2 lets the hardware gate it.  iOS uses 2 when auto clock gating
@@ -495,10 +627,12 @@ void apple_sgx_mmu_unmap(struct apple_sgx *sgx, u32 va, size_t size)
 
 static int sgx_buf_alloc(struct apple_sgx *sgx, enum sgx_buf_id id)
 {
-	const struct sgx_buf_desc *d = &sgx_buf_descs[id];
+	const struct sgx_buf_desc desc = sgx_buf_desc(sgx, id), *d = &desc;
 	struct sgx_buf *b = &sgx->buf[id];
 	int ret;
 
+	if (!d->size)
+		return 0;	/* not in this kext build */
 	b->size = ALIGN(d->size, SGX_PAGE_SIZE);
 	b->cpu = dmam_alloc_coherent(sgx->dev, b->size, &b->dma, GFP_KERNEL);
 	if (!b->cpu)
@@ -557,51 +691,61 @@ static u32 uk_at(struct apple_sgx *sgx, u32 off)
 
 static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 {
+	const struct sgx_variant *v = sgx->var;
 	struct sgx_buf *b = sgx->buf;
 	u32 *code = b[B_CODE].cpu, *uk = code + UK_START / 4;
 	u32 *pds, *t, i;
-	static const struct { u32 off; u32 imm; } consts[] = {
-		{ 0x0000, 0x01001000 }, { 0x0058, 0x00800900 }, { 0x00f0, 7 },
-		{ 0x7f98, 0x02800900 }, { 0x86c8, 0x02800900 },
+	const struct { u32 off; u32 imm; } consts[] = {
+		{ 0x0000, 0x01001000 }, { 0x0058, 0x00800900 },
+		{ v->limm_n, v->limm_n_val },
+		{ v->limm_pair[0], 0x02800900 }, { v->limm_pair[1], 0x02800900 },
 	};
 
 	/* Contents, as the loader and setup leave them. */
 	for (i = 0; i < B_NUM; i++) {
-		const struct sgx_buf_desc *d = &sgx_buf_descs[i];
+		const struct sgx_buf_desc d = sgx_buf_desc(sgx, i);
 
+		if (!b[i].cpu)
+			continue;
 		memset(b[i].cpu, 0, b[i].size);
-		if (d->src == SRC_DATA)
-			memcpy(b[i].cpu, data + d->off, d->size);
-		else if (d->src == SRC_CONST)
-			memcpy(b[i].cpu, cnst + d->off, d->size);
+		if (d.src == SRC_DATA)
+			memcpy(b[i].cpu, data + d.off, d.size);
+		else if (d.src == SRC_CONST)
+			memcpy(b[i].cpu, cnst + d.off, d.size);
 	}
-	memcpy(code, data + UK_BOOT_OFF, UK_BOOT_SIZE);
-	memcpy(uk, data + UK_CODE_OFF, UK_CODE_SIZE);
-	for (i = 0; i < 24; i++)
-		b[B_IDX_77C].cpu[i] = i;
+	memcpy(code, data + v->boot_off, v->boot_size);
+	memcpy(uk, data + v->code_off, v->code_size);
+	if (v->tables)
+		for (i = 0; i < 24; i++)
+			b[B_IDX_77C].cpu[i] = i;
 
 	/* The microkernel's LIMMs that carry addresses and constants
-	 * (0x80bfa4e0-0x80bfa72c, 0x80bfac20-0x80bfad1c, 0x80bfae48-). */
+	 * (0x80bfa4e0-0x80bfa72c, 0x80bfac20-0x80bfad1c, 0x80bfae48-; the A6:
+	 * 0x80ad6934-0x80ad6b70, 0x80ad6ffa-0x80ad711e). */
 	for (i = 0; i < ARRAY_SIZE(consts); i++)
 		uk_set_limm(uk + consts[i].off / 4, consts[i].imm);
 	uk_set_limm(uk + 0x010 / 4, b[B_PDS_6E0].va >> 4);
 	uk_set_limm(uk + 0x018 / 4, b[B_740].va);
 	uk_set_limm(uk + 0x060 / 4, b[B_PDS_6E8].va >> 4);
-	uk_set_limm(uk + 0x0e0 / 4, b[B_PDS_6F0].va & ~0xfu);
-	uk_set_limm(uk + 0x2b0 / 4, b[B_7A0].va);
-	uk_set_limm(uk + 0x340 / 4, b[B_79C].va);
-	uk_set_limm(uk + 0x390 / 4, b[B_794].va);
-	uk_set_limm(uk + 0x3b0 / 4, b[B_798].va);
-	uk_set_limm(uk + 0x588 / 4, b[B_TAB_774].va);
-	uk_set_limm(uk + 0x7fb0 / 4, b[B_PDS_6F8].va >> 4);
-	uk_set_limm(uk + 0x86e0 / 4, b[B_PDS_6F8].va >> 4);
+	uk_set_limm(uk + v->limm_6f0 / 4, b[B_PDS_6F0].va & ~0xfu);
+	if (v->tables) {
+		uk_set_limm(uk + 0x2b0 / 4, b[B_7A0].va);
+		uk_set_limm(uk + 0x340 / 4, b[B_79C].va);
+		uk_set_limm(uk + 0x390 / 4, b[B_794].va);
+		uk_set_limm(uk + 0x3b0 / 4, b[B_798].va);
+		uk_set_limm(uk + 0x588 / 4, b[B_TAB_774].va);
+	}
+	for (i = 0; i < ARRAY_SIZE(v->limm_pair); i++)
+		uk_set_limm(uk + (v->limm_pair[i] + 0x18) / 4, b[B_PDS_6F8].va >> 4);
 
 	/* The boot program: where core 0 continues in the microkernel, and
 	 * where the others go into the second code buffer. */
-	code[0x70 / 4] |= ((UK_START + 0x9d40) >> 3) & 0xfffff;
-	code[0x240 / 4] |= ((b[B_CODE2].va + 0x70 - b[B_CODE].va) >> 3) & 0xfffff;
+	code[v->boot_core0 / 4] |= ((UK_START + v->boot_core0_to) >> 3) & 0xfffff;
+	code[v->entry_others / 4] |=
+		((b[B_CODE2].va + 0x70 - b[B_CODE].va) >> 3) & 0xfffff;
 
-	/* The PDS programs, pointed at microkernel entry points (0x80bfaa6a-). */
+	/* The PDS programs, pointed at microkernel entry points (0x80bfaa6a-;
+	 * the A6: 0x80ad6e92-0x80ad7172). */
 	pds = b[B_PDS_6D8].cpu;
 	pds[0] = uk_use(sgx, uk_at(sgx, 0));
 	pds[1] = 1;
@@ -613,34 +757,34 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	pds[4] = uk_use(sgx, uk_at(sgx, 0x90));
 	pds[5] = 1;
 	pds = b[B_PDS_6E8].cpu;
-	pds[0] = uk_use(sgx, uk_at(sgx, 0xc0));
+	pds[0] = uk_use(sgx, uk_at(sgx, v->pds_6e8));
 	pds[1] = 1;
 	pds[2] = 0;
 	pds = b[B_PDS_6F0].cpu;
 	pds[0] = 0;
 	pds[1] = 0x100;
-	pds[2] = uk_use(sgx, uk_at(sgx, 0x10d20));
-	pds[3] = uk_use(sgx, uk_at(sgx, 0xd0d0));
+	pds[2] = uk_use(sgx, uk_at(sgx, v->pds_6f0[0]));
+	pds[3] = uk_use(sgx, uk_at(sgx, v->pds_6f0[1]));
 	pds[4] = 0x200;
-	pds[6] = uk_use(sgx, uk_at(sgx, 0x4340));
-	pds[7] = uk_use(sgx, uk_at(sgx, 0xac50));
+	pds[6] = uk_use(sgx, uk_at(sgx, v->pds_6f0[2]));
+	pds[7] = uk_use(sgx, uk_at(sgx, v->pds_6f0[3]));
 	pds[8] = 1;
 	pds[9] = 0;
-	pds[10] = uk_use(sgx, uk_at(sgx, 0x1470));
+	pds[10] = uk_use(sgx, uk_at(sgx, v->pds_6f0[4]));
 	pds = b[B_PDS_6F8].cpu;
 	pds[0] = 0;
 	pds[1] = 0x200;
 	pds[2] = 0;
 	pds[3] = 0x8000f;
-	pds[4] = uk_use(sgx, uk_at(sgx, 0xd3f0));
+	pds[4] = uk_use(sgx, uk_at(sgx, v->pds_6f8[0]));
 	pds[5] = 1;
 	pds[6] = 0x240100;
 	pds[7] = 0x420000;
-	pds[8] = uk_use(sgx, uk_at(sgx, 0x4510));
+	pds[8] = uk_use(sgx, uk_at(sgx, v->pds_6f8[1]));
 	pds[9] = 1;
-	pds[12] = uk_use(sgx, uk_at(sgx, 0x11190));
+	pds[12] = uk_use(sgx, uk_at(sgx, v->pds_6f8[2]));
 	pds[13] = 1;
-	pds[16] = uk_use(sgx, uk_at(sgx, 0xad20));
+	pds[16] = uk_use(sgx, uk_at(sgx, v->pds_6f8[3]));
 	pds[17] = 1;
 	pds = b[B_PDS_704].cpu;
 	pds[0] = 0;
@@ -652,15 +796,17 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	pds[9] = 1;
 
 	/* The blob's tables, linked up (0x80bfadde-0x80bfae20). */
-	t = b[B_TAB_774].cpu;
-	t[0] |= b[B_TAB_784].va >> 4;
-	t[5] |= (b[B_TAB_784].va + 0x50) >> 4;
-	t[7] |= (b[B_TAB_784].va + 0xa0) >> 4;
-	t[3] |= b[B_IDX_77C].va;
-	t = b[B_TAB_784].cpu;
-	t[0x20 / 4] = 0x1000001;
-	t[0x70 / 4] = 0x1000101;
-	t[0xc0 / 4] = 0x1000231;
+	if (v->tables) {
+		t = b[B_TAB_774].cpu;
+		t[0] |= b[B_TAB_784].va >> 4;
+		t[5] |= (b[B_TAB_784].va + 0x50) >> 4;
+		t[7] |= (b[B_TAB_784].va + 0xa0) >> 4;
+		t[3] |= b[B_IDX_77C].va;
+		t = b[B_TAB_784].cpu;
+		t[0x20 / 4] = 0x1000001;
+		t[0x70 / 4] = 0x1000101;
+		t[0xc0 / 4] = 0x1000231;
+	}
 
 	/* The block the microkernel finds through the LIMM at +0x18: the other
 	 * buffers and the page directory (0x80bfa898-).  The timing and duty
@@ -748,9 +894,10 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_TILE1, 0xbeffe00);	/* 0xe0000000-0xefffffff */
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_TILE2, 0xcffff00);	/* 0xf0000000-0xffffffff */
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_CTRL_INVAL, 8);
-	sgx_write(sgx, SGX_MASTER_BIF_MMU_CTRL, 2);
+	/* 2 on the A5; the A6 adds bit 0 (the DDK's PREFETCHING_ON) */
+	sgx_write(sgx, SGX_MASTER_BIF_MMU_CTRL, sgx->var->bif_mmu_ctrl);
 	for (n = 0; n < sgx->ncores; n++)
-		sgx_write(sgx, SGX_CORE(n) + SGX_BIF_MMU_CTRL, 2);
+		sgx_write(sgx, SGX_CORE(n) + SGX_BIF_MMU_CTRL, sgx->var->bif_mmu_ctrl);
 	sgx_write(sgx, SGX_MASTER_BIF_CTRL, 0);
 	udelay(10);
 
@@ -774,7 +921,7 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_MASTER_REG_414C, 0);
 	for (n = 0; n < sgx->ncores; n++) {
 		sgx_write(sgx, SGX_CORE(n) + SGX_BOOT_ENTRY,
-			  (n ? UK_ENTRY_OTHERS : UK_ENTRY_CORE0) >> 3);
+			  (n ? sgx->var->entry_others : UK_ENTRY_CORE0) >> 3);
 		sgx_write(sgx, SGX_CORE(n) + SGX_BOOT_ENTRY + 0x14, 0);
 	}
 
@@ -795,7 +942,9 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_PDS_EXEC, b[B_PDS_6D8].va & ~0xfu);
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_PDS_DATA, 1);
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_PDS_INFO, 0x12001);
-	sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(1), b[B_TAB_78C].va >> 6);
+	/* the A6's initSGX leaves this one alone: it has no 78c table */
+	if (sgx->var->tables)
+		sgx_write(sgx, SGX_BCAST + SGX_USE_CODE_BASE(1), b[B_TAB_78C].va >> 6);
 	sgx_write(sgx, SGX_BCAST + SGX_EVENT_KICKER, b[B_KICKER].va);
 	sgx_write(sgx, SGX_BCAST + 0x630, 2);
 	sgx_write(sgx, SGX_CORE(0) + 0xa58, 0x2200c000);
@@ -804,27 +953,29 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 
 static int sgx_boot_ukernel(struct apple_sgx *sgx)
 {
+	const struct sgx_variant *v = sgx->var;
 	const struct firmware *fw;
 	const struct sgx_fw_header *h;
 	u32 *host, val;
 	unsigned int n;
 	int ret;
 
-	ret = request_firmware(&fw, SGX_FW_NAME, sgx->dev);
+	ret = request_firmware(&fw, v->fw_name, sgx->dev);
 	if (ret) {
-		dev_err(sgx->dev, "no %s (./cascadia a5 firmware): %d\n",
-			SGX_FW_NAME, ret);
+		dev_err(sgx->dev, "no %s (from the IPSW's kernelcache): %d\n",
+			v->fw_name, ret);
 		return ret;
 	}
+	/* Both kexts are 12H321's; the sizes tell them apart. */
 	h = (const void *)fw->data;
 	if (fw->size < sizeof(*h) || memcmp(h->magic, "SGX543FW", 8) ||
 	    le32_to_cpu(h->version) != 1 ||
-	    le32_to_cpu(h->data_size) != SGX_FW_DATA_SIZE ||
-	    le32_to_cpu(h->const_size) != SGX_FW_CONST_SIZE ||
-	    le32_to_cpu(h->data_off) + SGX_FW_DATA_SIZE > fw->size ||
-	    le32_to_cpu(h->const_off) + SGX_FW_CONST_SIZE > fw->size ||
+	    le32_to_cpu(h->data_size) != v->data_size ||
+	    le32_to_cpu(h->const_size) != v->const_size ||
+	    le32_to_cpu(h->data_off) + v->data_size > fw->size ||
+	    le32_to_cpu(h->const_off) + v->const_size > fw->size ||
 	    strncmp(h->build, "12H321", sizeof(h->build))) {
-		dev_err(sgx->dev, "%s is not the 12H321 microkernel\n", SGX_FW_NAME);
+		dev_err(sgx->dev, "%s is not %s's microkernel\n", v->fw_name, v->kext);
 		ret = -EINVAL;
 		goto out;
 	}
@@ -1016,7 +1167,7 @@ static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
 
 	cmd = (struct sgx_ccb_cmd *)sgx->buf[B_750].cpu + wo;
 	memset(cmd, 0, sizeof(*cmd));
-	cmd->service = (UK_START + uk_handlers[type].off) >> 3;
+	cmd->service = (UK_START + sgx->var->handlers[type]) >> 3;
 	cmd->cache_control = cache_control;
 	cmd->data[0] = data0;
 	cmd->data[1] = data1;
@@ -1037,7 +1188,7 @@ static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
 	dev_info(sgx->dev,
 		 "command %s (cc 0x%x, data 0x%x 0x%x): %s after %lld us, CCB write %u read %u, "
 		 "core0 EVENT_STATUS 0x%08x\n",
-		 uk_handlers[type].name, cache_control, data0, data1,
+		 uk_handler_names[type], cache_control, data0, data1,
 		 ret ? "NOT TAKEN" : "taken",
 		 ktime_us_delta(ktime_get(), start), wo, READ_ONCE(ctl[1]),
 		 sgx_read(sgx, SGX_CORE(0) + SGX_EVENT_STATUS));
@@ -2387,6 +2538,7 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	spin_lock_init(&sgx->ccb_lock);
 	spin_lock_init(&sgx->blt_lock);
 	INIT_WORK(&sgx->boot_work, sgx_boot_work);
+	sgx->var = device_get_match_data(dev);
 	sgx->brn_31195 = of_property_read_bool(dev->of_node, "apple,brn-31195");
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
@@ -2484,7 +2636,8 @@ static void apple_sgx_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_sgx_of_match[] = {
-	{ .compatible = "apple,s5l8940x-sgx" },
+	{ .compatible = "apple,s5l8940x-sgx", .data = &sgx_a5 },
+	{ .compatible = "apple,s5l8950x-sgx", .data = &sgx_a6 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_sgx_of_match);
@@ -2501,6 +2654,7 @@ static struct platform_driver apple_sgx_driver = {
 };
 module_platform_driver(apple_sgx_driver);
 
-MODULE_DESCRIPTION("Apple S5L8940X PowerVR SGX543MP2: microkernel, queues, render node");
-MODULE_FIRMWARE(SGX_FW_NAME);
+MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2 and S5L8950X SGX543MP3: microkernel, queues, render node");
+MODULE_FIRMWARE("apple/sgx543.fw");
+MODULE_FIRMWARE("apple/sgx543-s5l8950x.fw");
 MODULE_LICENSE("GPL");

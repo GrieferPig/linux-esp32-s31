@@ -24,6 +24,7 @@ struct drm_file;
 struct drm_gem_object;
 struct page;
 struct resource;
+struct sgx_variant;
 
 /* The register window: six 16 KiB banks -- bank 0 broadcast (write only:
  * a read hangs the bus), bank 1 the master, bank 2 + n core n. */
@@ -155,6 +156,7 @@ struct apple_sgx {
 	resource_size_t size;
 	struct clk_bulk_data *clks;
 	int num_clks;
+	const struct sgx_variant *var;	/* the kext build its microkernel is from */
 	unsigned int ncores;
 	u32 core_id, core_rev;
 	bool brn_31195;
