@@ -202,6 +202,7 @@
 		spi-cpol;
 		spi-cpha;
 		apple,z2-no-init-ack;
+		/* dr1408: its long result reads need it; it breaks the XR's touch */
 		apple,spi-full-duplex-descriptor;
 		interrupts-extended = <&pinctrl_ap 208 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&pinctrl_ap 27 GPIO_ACTIVE_LOW>;

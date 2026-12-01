@@ -99,7 +99,11 @@ properties:
     description:
       The SPI controller sets up full-duplex transfers of any length with
       its descriptor registers, as iOS does on the A12 for this controller
-      (iPad 8); without it only transfers that fit the FIFO are.
+      (iPad 8); without it only transfers that fit the FIFO are. A device
+      opts in because the setup is not right for every A12 SPI device: on
+      the iPhone XR it corrupts the touch controller's reads (bad CRC on
+      the first read after the firmware upload, no touches), which iOS's
+      rule for choosing it does not yet explain.
 
   apple,z2-no-init-ack:
     description:
