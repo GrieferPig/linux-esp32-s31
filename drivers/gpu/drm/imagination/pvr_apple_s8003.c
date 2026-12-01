@@ -4717,12 +4717,6 @@ static void t7000_publish(struct pvr_apple *apple, enum pvr_apple_engine engine,
  * check waits for both stamps and Apple's kext reuses a record only after
  * its stamps retire.
  */
-static unsigned int a7_cu_records = 2;
-module_param(a7_cu_records, uint, 0644);
-MODULE_PARM_DESC(a7_cu_records, "T7000: compute records to alternate, 1 or 2 (default 2)");
-static bool a7_cu_mirror_wait = true;
-module_param(a7_cu_mirror_wait, bool, 0644);
-MODULE_PARM_DESC(a7_cu_mirror_wait, "T7000: rewrite a compute record only once its last job shows its mirror stamp (default 1)");
 
 /*
  * Wait until compute job @seq shows its mirror stamp (the channel's first
@@ -4772,7 +4766,6 @@ static int t7000_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
 	u32 global = s8003_object_addr(&s->layout, S8003_CHANNEL + 2);
 	u32 stamp = addr + S8003_CU_STAMP, slot = vm->slot[0], seq, k, w_off, useq_off, w, reuse;
 	u8 *p = s8003_channel(s, APPLE_ENGINE_COMPUTE);
-	bool two = READ_ONCE(a7_cu_records) >= 2;
 	u8 *work;
 	unsigned int i;
 	int err;
@@ -4786,19 +4779,17 @@ static int t7000_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
 	seq = apple->last_seq + 1;
 	k = seq - 1;
 	/* the record this job takes, and the job that used it last */
-	w_off = two && (seq & 1) ? T7000_CU_W1 : S8003_CH_W;
-	useq_off = two && (seq & 1) ? T7000_CU_USEQ1 : S8003_CU_USEQ;
-	/* seq - 1 with one record, or right after a7_cu_records changed */
+	w_off = seq & 1 ? T7000_CU_W1 : S8003_CH_W;
+	useq_off = seq & 1 ? T7000_CU_USEQ1 : S8003_CU_USEQ;
+	/* seq - 2, or seq - 1 for the first job after a reset left the record before in use */
 	reuse = s->t7000_cu_w[(seq - 1) & 1] == w_off ? seq - 1 : seq - 2;
 	/* statistics: the job before this one still retiring when its finish stamp was seen */
 	if ((s32)(get32(p + S8003_CU_STAMP) - apple->last_seq) < 0)
 		s->t7000_cu_mirror_behind++;
-	if (READ_ONCE(a7_cu_mirror_wait)) {
-		err = t7000_cu_mirror_wait(apple, reuse);
-		if (err)
-			return s8003_submit_error(apple, vm, "compute", err, S8003_REFUSED_SLOT_WAIT,
-						  "record slot wait (mirror stamp)");
-	}
+	err = t7000_cu_mirror_wait(apple, reuse);
+	if (err)
+		return s8003_submit_error(apple, vm, "compute", err, S8003_REFUSED_SLOT_WAIT,
+					  "record slot wait (mirror stamp)");
 	err = t7000_publish_check(apple, APPLE_ENGINE_COMPUTE);
 	if (err)
 		return s8003_submit_error(apple, vm, "compute", err, S8003_REFUSED_PUBLISH,
@@ -5978,13 +5969,12 @@ static void t7000_report_hang(struct pvr_apple *apple)
 			get32(ctl + S8003_RING_PRODUCER));
 		if (engine == APPLE_ENGINE_COMPUTE)
 			dev_err(apple_dev(apple),
-				"hang: compute: watermarks %u %u %u %u host %u; records seq %u %u; previous job still retiring at submit %llu, longest mirror wait %llu us (a7_cu_records %u, a7_cu_mirror_wait %d)\n",
+				"hang: compute: watermarks %u %u %u %u host %u; records seq %u %u; previous job still retiring at submit %llu, longest mirror wait %llu us\n",
 				get32(p + S8003_CH_CTL), get32(p + S8003_CH_CTL + 0x10),
 				get32(p + S8003_CH_CTL + 0x20), get32(p + S8003_CH_CTL + 0x30),
 				get32(p + S8003_CH_CTL + S8003_CH_CTL_HOST),
 				get32(p + S8003_CH_W + 0x278), get32(p + T7000_CU_W1 + 0x278),
-				s->t7000_cu_mirror_behind, s->t7000_cu_mirror_wait_max_us,
-				READ_ONCE(a7_cu_records), READ_ONCE(a7_cu_mirror_wait));
+				s->t7000_cu_mirror_behind, s->t7000_cu_mirror_wait_max_us);
 	}
 	dev_err(apple_dev(apple), "hang: firmware %s, Fender state %#x\n",
 		s->failed ? "rings unreadable" : READ_ONCE(apple->fault) ? "posted a fault" :
@@ -6306,9 +6296,8 @@ static void t7000_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   clamp(max(READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor)), 2u,
 			 (u32)T7000_PM_BLOCKS_MAX),
 		   READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor), (u32)T7000_PM_BLOCKS_MAX);
-	seq_printf(m, "a8 compute prev_still_retiring %llu longest_mirror_wait_us %llu records %u mirror_wait %d\n",
-		   s->t7000_cu_mirror_behind, s->t7000_cu_mirror_wait_max_us,
-		   READ_ONCE(a7_cu_records), READ_ONCE(a7_cu_mirror_wait));
+	seq_printf(m, "a8 compute prev_still_retiring %llu longest_mirror_wait_us %llu\n",
+		   s->t7000_cu_mirror_behind, s->t7000_cu_mirror_wait_max_us);
 	seq_printf(m, "a8 doorbells %lld in_fender_state_0 %lld pll5_relocking %lld not_rung %lld\n",
 		   (long long)atomic64_read(&s->doorbells),
 		   (long long)atomic64_read(&s->doorbell_wakes),
