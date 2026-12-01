@@ -54,6 +54,7 @@ properties:
           - silan,sc7a20
       - description: STMicroelectronics Gyroscopes
         enum:
+          - apple,ap3gdl-d5
           - st,l3g4200d-gyro
           - st,l3g4is-gyro
           - st,l3gd20-gyro
