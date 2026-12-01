@@ -1,0 +1,198 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple A6X (S5L8955X): the parts shared by every board on it, the iPad 4
+ * (P101 iPad3,4 Wi-Fi, P102 iPad3,5 GSM, P103 iPad3,6 Global).
+ *
+ * Every address and interrupt here comes from the boards' Apple device trees
+ * in the iOS 10.3.4 IPSWs (14G60 for P101, 14G61 for P102 and P103), which
+ * are not encrypted.  P102 and P103 agree node for node; P101 lacks only the
+ * modem (baseband, usb-ehci1/hsic-baseband, usb-ohci2) and uart1/debug.
+ *
+ * What the A6X shares with the A5 (S5L8942X), closely enough for the same
+ * drivers: arm-io at 0x30000000 (size 0x10000000), the "aic,1" interrupt
+ * controller at 0x0f200000, the wdt-version 1 watchdog at 0x0f103020, PMGR at
+ * 0x0f100000, the OTG PHY at 0x06000000, usb-complex at 0x0f108000 and its
+ * DWC2 device controller at 0x06100000 (IRQ 11, 14 endpoints, fifo-depth
+ * 0x820).
+ *
+ * What it does not:
+ *  - Apple Swift cores ("apple,swift", ARMv7), not Cortex-A9.  The ADT has no
+ *    PL310, SCU, TWD or global-timer node, so this file has none either.
+ *  - It is of the A6 family: its nodes name s5l8950x, never the A5's s5l8940x.
+ *  - The pmgr device-clocks table has 44-byte entries and USB's power states
+ *    one register further on than the A5's (phy-apple-s5l-usb.c).
+ *  - The panel is eDP (edp,s5l8955x), not MIPI-DSI.
+ *  - The boot console UART is uart6.
+ *
+ * Only what a first RAM boot needs is described: interrupt controller,
+ * watchdog counter (the clocksource), iBoot's framebuffer and the USB gadget
+ * (the console).  The second core stays off until its start-up has been
+ * checked against the A6 family's power manager: the A5's PMGR core-start
+ * registers come from its own driver (platsmp.c).
+ *
+ * Not run on a device yet.
+ */
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&aic>;
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+	};
+
+	/*
+	 * DRAM starts at 0x80000000 on these chips; the static ADT's memory
+	 * node is zero.  m1n1 writes the real base and size from iBoot's boot
+	 * arguments (dt_set_memory).
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x0>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* iBoot's scanout: m1n1 fills in where it is */
+		fb_region: framebuffer@0 {
+			reg = <0x0 0x0>;
+			no-map;
+		};
+	};
+
+	/*
+	 * iBoot's scanout, kept running.  m1n1 fills reg, width, height and
+	 * stride from iBoot's boot arguments and enables it (dt_set_fb).  The
+	 * pixel order is not in the boot arguments; x8r8g8b8 is the A5X's.
+	 */
+	framebuffer0: framebuffer@0 {
+		compatible = "simple-framebuffer";
+		reg = <0x0 0x0>;
+		memory-region = <&fb_region>;
+		format = "x8r8g8b8";
+		status = "disabled";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * reg is the ADT's.  Linux matches it against MPIDR, which no
+		 * one has read on a Swift core yet: if it differs, the boot log
+		 * says so and Linux runs on the boot CPU alone, as it does here
+		 * anyway.  The first boot log's "mpidr" gives the real value.
+		 */
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "apple,swift";
+			reg = <0x0>;
+		};
+
+		/* Off: see the comment at the top of this file. */
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "apple,swift";
+			reg = <0x1>;
+			status = "disabled";
+		};
+	};
+
+	uart_clk: clock-24000000 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	soc: soc@30000000 {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x30000000 0x10000000>;
+
+		/* ADT /arm-io/aic: aic,1, #main-cpus 2 */
+		aic: interrupt-controller@f200000 {
+			compatible = "aic,1";
+			reg = <0xf200000 0x10000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#address-cells = <0>;
+			apple,main-cpus = <2>;
+		};
+
+		/*
+		 * ADT /arm-io/wdt: wdt,s5l8955x ... wdt,s5l8920x, wdt-version 1,
+		 * the A5's block at the same address.  Its 24 MHz counter is the
+		 * clocksource (arch/arm/mach-apple/apple_wdt_clkevt.c).
+		 */
+		wdt: timer@f103020 {
+			compatible = "apple,s5l8955x-wdt-timer",
+				     "apple,s5l8940x-wdt-timer";
+			reg = <0xf103020 0x10>;
+			interrupts = <4>;
+			clock-frequency = <24000000>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT /arm-io/pmgr: pmgr,s5l8955x, pmgr,s5l8950x.  Not the A5's
+		 * driver: nothing here claims "apple,s5l8940x-pmgr", so the second
+		 * core's start-up (platsmp.c) finds no PMGR and leaves it off.
+		 */
+		pmgr: power-management@f100000 {
+			compatible = "apple,s5l8955x-pmgr", "syscon";
+			reg = <0xf100000 0x7000>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
+		 * reachable through the Lightning connector without an accessory,
+		 * so off; the console is the USB gadget.
+		 */
+		uart6: serial@2b00000 {
+			compatible = "apple,s5l-uart", "samsung,s3c6400-uart";
+			reg = <0x2b00000 0x1000>;
+			interrupts = <27>;
+			clocks = <&uart_clk>, <&uart_clk>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/otgphyctrl (phy-version 4) and usb-complex
+		 * (0x0f108000, ranges 0 -> 0x06100000).
+		 */
+		otgphy: phy@6000000 {
+			compatible = "apple,s5l8955x-otgphy";
+			reg = <0x6000000 0x1000>,
+			      <0xf108000 0x1000>;
+			#phy-cells = <1>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT /arm-io/usb-complex/usb-device: usb-device,s5l8955x ...
+		 * s5l8900x, IRQ 11, num-of-eps 14, fifo-depth 0x820, as the A5's.
+		 */
+		dwc2: usb@6100000 {
+			compatible = "apple,s5l8955x-dwc2", "apple,s5l8940x-dwc2",
+				     "snps,dwc2";
+			reg = <0x6100000 0x10000>;
+			interrupts = <11>;
+			phys = <&otgphy 0>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			g-rx-fifo-size = <512>;
+			g-np-tx-fifo-size = <128>;
+			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
+			status = "okay";
+		};
+	};
+};

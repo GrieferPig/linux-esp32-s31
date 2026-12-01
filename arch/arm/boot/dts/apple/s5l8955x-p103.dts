@@ -1,0 +1,25 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad (4th generation) Global -- iPad3,6 / P103AP / S5L8955X (Apple A6X).
+ *
+ * The chip's parts are in s5l8955x.dtsi, from this board's Apple device
+ * tree (iOS 10.3.4).  Not run on a device yet.
+ *
+ * The console is the USB gadget's ACM port (ttyGS0), as on the iPad 3:
+ * the Lightning connector carries no UART.  console=tty0 also puts the log
+ * on iBoot's framebuffer once simplefb takes it.  rdinit=/init is the
+ * initramfs that comes with the kernel.
+ */
+
+/dts-v1/;
+
+#include "s5l8955x.dtsi"
+
+/ {
+	compatible = "apple,p103ap", "apple,s5l8955x", "apple,s5l8950x", "apple,arm";
+	model = "Apple iPad (iPad3,6)";
+
+	chosen {
+		bootargs = "console=tty0 console=ttyGS0,115200 rdinit=/init panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:03:00:01 g_cdc.dev_addr=02:10:5a:03:00:02";
+	};
+};
