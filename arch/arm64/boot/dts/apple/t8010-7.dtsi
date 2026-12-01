@@ -175,8 +175,17 @@
  * Apple's iPhone 7 AOP firmware (aopfw-t8010aop) serves the accelerometer,
  * gyroscope, compass and pressure sensor. Its mount-matrix has not been
  * measured on a phone yet, so the sensors report in the AOP's own frame.
+ *
+ * The AOP's SRAM is 0xd8000 bytes here: iBoot sets that size in the Apple
+ * device tree at boot (its static value is 0xa0000), and this firmware is
+ * built for it (its main image is 0xa3780 bytes, its RTSZ boot argument is
+ * 0xd8000 and its external segment is linked right behind, at 0x010d8000).
+ * iBoot keeps the 0x8000 bytes after it for itself.
  */
 &aop {
+	reg = <0x2 0x10800000 0x0 0x4000>,
+	      <0x2 0x10000500 0x0 0x100>,
+	      <0x2 0x10e00000 0x0 0xd8000>;
 	firmware-name = "apple/aop-t8010.bin", "apple/aop-t8010-ext.bin";
 	status = "okay";
 };
