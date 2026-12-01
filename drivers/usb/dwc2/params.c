@@ -123,6 +123,20 @@ static void dwc2_set_s5l8940x_params(struct dwc2_hsotg *hsotg)
 	p->no_clock_gating = true;
 }
 
+/*
+ * Apple's A6 (iPhone 5).  iOS 8.4.1 AppleSynopsysOTGDevice::doCoreInit writes
+ * GAHBCFG = ADT "ahb-burst" (0xe on N42) | DMAEn | GlblIntrMsk, i.e. buffer
+ * DMA with INCR16 bursts, and never sets DCFG.DescDMA.  Do the same.
+ */
+static void dwc2_set_s5l8950x_params(struct dwc2_hsotg *hsotg)
+{
+	struct dwc2_core_params *p = &hsotg->params;
+
+	dwc2_set_s5l8940x_params(hsotg);
+	p->ahbcfg = GAHBCFG_HBSTLEN_INCR16 << GAHBCFG_HBSTLEN_SHIFT;
+	p->g_dma_desc = false;
+}
+
 static void dwc2_set_socfpga_agilex_params(struct dwc2_hsotg *hsotg)
 {
 	struct dwc2_core_params *p = &hsotg->params;
@@ -336,6 +350,7 @@ const struct of_device_id dwc2_of_match_table[] = {
 	{ .compatible = "lantiq,arx100-usb", .data = &dwc2_set_ltq_ase_params },
 	{ .compatible = "lantiq,xrx200-usb", .data = &dwc2_set_ltq_xrx200_params },
 	{ .compatible = "lantiq,xrx300-usb", .data = &dwc2_set_ltq_xrx200_params },
+	{ .compatible = "apple,s5l8950x-dwc2", .data = dwc2_set_s5l8950x_params },
 	{ .compatible = "apple,s5l8940x-dwc2", .data = dwc2_set_s5l8940x_params },
 	{ .compatible = "snps,dwc2" },
 	{ .compatible = "samsung,s3c6400-hsotg",
