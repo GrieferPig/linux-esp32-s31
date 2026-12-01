@@ -10,6 +10,7 @@
 
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/iommu.h>
 #include <linux/mhi.h>
 #include <linux/module.h>
 #include <linux/pci.h>
@@ -59,6 +60,12 @@ struct mhi_pci_dev_info {
 	unsigned int dma_data_width;
 	unsigned int vf_dma_data_width;
 	unsigned int mru_default;
+	/*
+	 * Size of the MHI control and data windows (MHICTRLBASE..LIMIT,
+	 * MHIDATABASE..LIMIT), at the top of the device's IOVA space;
+	 * 0 for the whole DMA mask.
+	 */
+	u64 mhi_window;
 	bool sideband_wake;
 	bool no_m3;
 	bool reset_on_remove;
@@ -977,8 +984,6 @@ static const struct mhi_channel_config mhi_apple_mav13_channels[] = {
 	MHI_CHANNEL_CONFIG_DL(5, "DIAG", 128, 2),
 	MHI_CHANNEL_CONFIG_UL(14, "QMI", 64, 1),
 	MHI_CHANNEL_CONFIG_DL(15, "QMI", 32, 1),
-	MHI_CHANNEL_CONFIG_UL(16, "QMI", 64, 1),
-	MHI_CHANNEL_CONFIG_DL(17, "QMI", 32, 1),
 	MHI_CHANNEL_CONFIG_UL(32, "DUN", 128, 2),
 	MHI_CHANNEL_CONFIG_DL(33, "DUN", 128, 2),
 	MHI_CHANNEL_CONFIG_HW_UL(100, "IP_HW0", 512, 3),
@@ -1009,6 +1014,8 @@ static const struct mhi_pci_dev_info mhi_apple_mav13_info = {
 	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
 	.dma_data_width = 32,
 	.mru_default = 32768,
+	/* SBL stays in READY with the full 4 GiB window; iOS gives it 16 MiB */
+	.mhi_window = SZ_16M,
 	.sideband_wake = false,
 	.no_m3 = true,
 };
@@ -1468,6 +1475,19 @@ static int mhi_pci_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 	mhi_cntrl->cntrl_dev = &pdev->dev;
 	mhi_cntrl->iova_start = 0;
 	mhi_cntrl->iova_stop = (dma_addr_t)DMA_BIT_MASK(dma_data_width);
+	if (info->mhi_window) {
+		struct iommu_domain *domain = iommu_get_domain_for_dev(&pdev->dev);
+		dma_addr_t end = mhi_cntrl->iova_stop;
+
+		/*
+		 * Top of the IOVA space, where the DMA API allocates first: the
+		 * rings, contexts and buffers of one device stay inside it.
+		 */
+		if (domain && domain->geometry.force_aperture)
+			end = min_t(dma_addr_t, end, domain->geometry.aperture_end);
+		mhi_cntrl->iova_stop = end;
+		mhi_cntrl->iova_start = end - info->mhi_window + 1;
+	}
 	mhi_cntrl->fw_image = info->fw;
 	mhi_cntrl->edl_image = info->edl;
 	mhi_cntrl->no_m3 = info->no_m3;
