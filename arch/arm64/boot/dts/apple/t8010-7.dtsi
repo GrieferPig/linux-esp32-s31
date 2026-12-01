@@ -50,6 +50,14 @@
 	power-domains = <&ps_disp0_fe &ps_disp0_be &ps_mipi_dsi>;
 };
 
+&aop_i2s_oe {
+	status = "okay";
+};
+
+&aop_i2s_switch {
+	status = "okay";
+};
+
 &hurricane_opp09 {
 	status = "okay";
 };
@@ -314,3 +322,67 @@
 &usbdev {
 	usb-psy-name = "usb";
 };
+
+&i2s_switch {
+	status = "okay";
+};
+
+/*
+ * ADT mca0 function-i2s_route aud0 -> pin4. The codec sits on AOP pads
+ * behind the AOP's i2s-switch (function-i2s_route_aop "mca1" -> "pin0",
+ * aop_i2s_oe_reg_val 8): only with these words do the pads carry the link.
+ */
+&mca0 {
+	compatible = "apple,t8010-mca-codec";
+	apple,i2s-switch = <&i2s_switch 0 4>;
+	apple,aop-i2s-route = <&aop_i2s_switch 0x0 0x00000100>,
+			      <&aop_i2s_switch 0x4 0x00181818>,
+			      <&aop_i2s_switch 0x8 0x00080808>,
+			      <&aop_i2s_switch 0xc 0x00180808>,
+			      <&aop_i2s_switch 0x3c 0x10>,
+			      <&aop_i2s_switch 0x40 0x0>,
+			      <&aop_i2s_oe 0x0 0x8>;
+	status = "okay";
+};
+
+&spi1 {
+	cs-gpios = <&pinctrl_ap 131 GPIO_ACTIVE_LOW>,
+		   <&pinctrl_ap 177 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	cs42l71: audio-codec@0 {
+		compatible = "cirrus,cs42l71";
+		reg = <0>;
+		/* The ADT allows ~12 MHz (83 ns bit period); register traffic is light. */
+		spi-max-frequency = <1000000>;
+		clocks = <&mca0>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+	};
+};
+
+/* The built-in microphones, through MCA0 and the codec. */
+/ {
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPhone 7";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		simple-audio-card,dai-link@0 {
+			reg = <0>;
+			format = "dsp_a";
+			bitclock-master = <&codec_dai>;
+			frame-master = <&codec_dai>;
+
+			cpu {
+				sound-dai = <&mca0>;
+			};
+
+			codec_dai: codec {
+				sound-dai = <&cs42l71>;
+			};
+		};
+	};
+};
+
