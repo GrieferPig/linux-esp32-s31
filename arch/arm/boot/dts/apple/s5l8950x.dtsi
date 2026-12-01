@@ -548,9 +548,15 @@
 			phys = <&otgphy 0>;
 			phy-names = "usb2-phy";
 			dr_mode = "peripheral";
-			g-rx-fifo-size = <512>;
-			g-np-tx-fifo-size = <128>;
-			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
+			/*
+			 * The FIFO map iOS 8.4.1 programs (AppleSynopsysOTGDevice
+			 * ::doCoreInit): GRXFSIZ 0x21b, GNPTXFSIZ 16, DIEPTXF1 64,
+			 * DIEPTXF2-6 256 words, i.e. two HS bulk packets per IN
+			 * endpoint.  FIFOs 7 and 8 stay small for interrupt EPs.
+			 */
+			g-rx-fifo-size = <539>;
+			g-np-tx-fifo-size = <16>;
+			g-tx-fifo-size = <64 256 256 256 256 256 16 16>;
 			status = "okay";
 		};
 	};
