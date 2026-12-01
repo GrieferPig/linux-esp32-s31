@@ -8,10 +8,20 @@
 
 #include "t8020.dtsi"
 #include "t8020-common.dtsi"
-#include "t8020-ipad.dtsi"
+#include "t8020-ipad8.dtsi"
 
 / {
 	compatible = "apple,j172a", "apple,t8020", "apple,arm-platform";
 	model = "Apple iPad 8 (Cellular)";
 	chassis-type = "tablet";
+};
+
+/* ADT /arm-io/uart2/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,magnoliab";
+};
+
+/* ADT iop-aop-nub has-baseband */
+&aop {
+	apple,has-baseband;
 };
