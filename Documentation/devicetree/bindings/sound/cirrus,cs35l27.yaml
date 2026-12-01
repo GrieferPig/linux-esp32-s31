@@ -1,0 +1,72 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/cirrus,cs35l27.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Cirrus Logic CS35L27 speaker amplifier
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: |
+  Boosted class-D speaker amplifier with a TDM serial port, run with
+  Apple's power-on sequence. The iPhone XR uses one for its top speaker.
+  The amplifier's PLL takes its reference from MCLK; it plays one slot of
+  the frame and can send voltage and current sense data back on two more.
+
+allOf:
+  - $ref: dai-common.yaml#
+
+properties:
+  compatible:
+    const: cirrus,cs35l27
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+
+  clock-names:
+    const: mclk
+
+  '#sound-dai-cells':
+    const: 0
+
+  port:
+    $ref: audio-graph-port.yaml#
+    unevaluatedProperties: false
+
+required:
+  - compatible
+  - reg
+  - '#sound-dai-cells'
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        amplifier@40 {
+            compatible = "cirrus,cs35l27";
+            reg = <0x40>;
+            reset-gpios = <&pinctrl 136 GPIO_ACTIVE_LOW>;
+            interrupt-parent = <&pinctrl>;
+            interrupts = <131 IRQ_TYPE_LEVEL_LOW>;
+            #sound-dai-cells = <0>;
+            sound-name-prefix = "Top";
+        };
+    };
