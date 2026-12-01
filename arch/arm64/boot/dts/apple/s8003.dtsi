@@ -307,3 +307,98 @@
  * the S8003 (APL1022) on 16nm. There are some minor differences
  * such as timing in cpufreq state transistions.
  */
+
+/*
+ * GPU clock states, from the live ADT's sgx perf-states (filled by iBoot;
+ * the IPSW's are zeros), read on an iPhone 6s (N71m): state 0 is off, 1..4
+ * run 340 / 474 / 550 / 723 MHz. opp-level is the Fender performance state
+ * the driver requests.
+ */
+/ {
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+
+		opp1 {
+			opp-hz = /bits/ 64 <340000000>;
+			opp-level = <1>;
+		};
+		opp2 {
+			opp-hz = /bits/ 64 <474000000>;
+			opp-level = <2>;
+		};
+		opp3 {
+			opp-hz = /bits/ 64 <550000000>;
+			opp-level = <3>;
+		};
+		opp4 {
+			opp-hz = /bits/ 64 <723000000>;
+			opp-level = <4>;
+		};
+	};
+};
+
+&gpu {
+	operating-points-v2 = <&gpu_opp>;
+	#cooling-cells = <2>;
+};
+
+/*
+ * Every S8003 device is fanless. On the iPhone 6s the full GPU clock takes
+ * the SoC from 50 to 93 C in about two minutes and into the critical trip.
+ * Throttle the GPU from 60 C (step by step down to 340 MHz, which holds the
+ * SoC near 65 C under a CTS load), well before the SoC-wide 80 C passive
+ * trip, and the CPUs from 70 C: with the GPU already at its slowest state,
+ * a GPU load still climbs past 70 C on CPU heat (vkmark at 750x1334: 63-71 C
+ * at 340 MHz).
+ */
+&{/thermal-zones/soc0-thermal/trips} {
+	soc0_gpu: gpu-passive {
+		temperature = <60000>;
+		hysteresis = <3000>;
+		type = "passive";
+	};
+
+	soc0_cpu: cpu-passive {
+		temperature = <70000>;
+		hysteresis = <3000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/soc0-thermal/cooling-maps} {
+	map1 {
+		trip = <&soc0_gpu>;
+		cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map2 {
+		trip = <&soc0_cpu>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/soc1-thermal/trips} {
+	soc1_gpu: gpu-passive {
+		temperature = <60000>;
+		hysteresis = <3000>;
+		type = "passive";
+	};
+
+	soc1_cpu: cpu-passive {
+		temperature = <70000>;
+		hysteresis = <3000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/soc1-thermal/cooling-maps} {
+	map1 {
+		trip = <&soc1_gpu>;
+		cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+
+	map2 {
+		trip = <&soc1_cpu>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
