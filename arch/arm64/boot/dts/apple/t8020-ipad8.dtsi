@@ -202,6 +202,7 @@
 		spi-cpol;
 		spi-cpha;
 		apple,z2-no-init-ack;
+		apple,spi-full-duplex-descriptor;
 		interrupts-extended = <&pinctrl_ap 208 IRQ_TYPE_EDGE_FALLING>;
 		reset-gpios = <&pinctrl_ap 27 GPIO_ACTIVE_LOW>;
 		pinctrl-names = "display-sync-active";

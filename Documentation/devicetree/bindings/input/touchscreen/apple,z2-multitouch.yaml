@@ -94,6 +94,13 @@ properties:
       Minimum firmware blob length sent using 16 bits per word.
     default: 1
 
+  apple,spi-full-duplex-descriptor:
+    type: boolean
+    description:
+      The SPI controller sets up full-duplex transfers of any length with
+      its descriptor registers, as iOS does on the A12 for this controller
+      (iPad 8); without it only transfers that fit the FIFO are.
+
   apple,z2-no-init-ack:
     description:
       Do not append the standard 0x1a 0xa1 ACK transfer after the initial
