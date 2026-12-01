@@ -450,9 +450,29 @@ static void apple_vxd_remove(struct platform_device *pdev)
 	pm_runtime_disable(&pdev->dev);
 }
 
+/*
+ * Reboot and kexec: stop the decoder's firmware and its GART, so a kernel
+ * started next (kexec) finds the coprocessor idle and probes it afresh.
+ * The video node stays: user space is gone by now.
+ */
+static void apple_vxd_shutdown(struct platform_device *pdev)
+{
+	struct apple_vxd_dev *vxd = platform_get_drvdata(pdev);
+
+	if (!vxd)
+		return;
+	apple_vxd_fw_request_cancel(vxd);
+	cancel_delayed_work_sync(&vxd->watchdog_work);
+	apple_vxd_fw_cleanup(vxd);
+	flush_work(&vxd->job_done_work);
+	cancel_delayed_work_sync(&vxd->watchdog_work);
+	apple_vxd_gart_fini(vxd);
+}
+
 static struct platform_driver apple_vxd_driver = {
 	.probe = apple_vxd_probe,
 	.remove = apple_vxd_remove,
+	.shutdown = apple_vxd_shutdown,
 	.driver = {
 		.name = APPLE_VXD_DRV_NAME,
 		.pm = &apple_vxd_pm_ops,
