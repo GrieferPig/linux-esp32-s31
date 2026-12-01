@@ -14,6 +14,7 @@
 #include <linux/types.h>
 #include <linux/iio/common/st_sensors.h>
 
+#define AP3GDL_D5_GYRO_DEV_NAME		"ap3gdl-d5"
 #define L3G4200D_GYRO_DEV_NAME		"l3g4200d"
 #define LSM330D_GYRO_DEV_NAME		"lsm330d_gyro"
 #define LSM330DL_GYRO_DEV_NAME		"lsm330dl_gyro"

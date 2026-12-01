@@ -19,6 +19,10 @@
 
 static const struct of_device_id st_gyro_of_match[] = {
 	{
+		.compatible = "apple,ap3gdl-d5",
+		.data = AP3GDL_D5_GYRO_DEV_NAME,
+	},
+	{
 		.compatible = "st,l3g4200d-gyro",
 		.data = L3G4200D_GYRO_DEV_NAME,
 	},
@@ -93,6 +97,7 @@ static int st_gyro_i2c_probe(struct i2c_client *client)
 }
 
 static const struct i2c_device_id st_gyro_id_table[] = {
+	{ AP3GDL_D5_GYRO_DEV_NAME },
 	{ L3G4200D_GYRO_DEV_NAME },
 	{ LSM330D_GYRO_DEV_NAME },
 	{ LSM330DL_GYRO_DEV_NAME },
