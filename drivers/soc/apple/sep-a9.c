@@ -190,6 +190,10 @@
 #define SEP_XART_PREFIX_LEN	17
 #define SEP_XART_OOL_SIZE	0x8000
 #define SEP_XART_MAX_PAYLOAD	(SEP_XART_OOL_SIZE - SEP_XART_PREFIX_LEN)
+/* Results are XNU errno values, as AppleSEPXART returns them. */
+#define SEP_XART_RESULT_OK	0x00
+#define SEP_XART_RESULT_EINVAL	0x16
+#define SEP_XART_RESULT_EROFS	0x1e
 
 enum sep_xart_phase {
 	SEP_XART_EXPECT_MISS,
@@ -218,11 +222,12 @@ static void sep_xart_unpack(u64 raw, struct sep_xart_word *word)
 }
 
 /* A response changes only result/op and length; tag, flags and CRC echo. */
-static u64 sep_xart_response(const struct sep_xart_word *request, u16 len)
+static u64 sep_xart_response(const struct sep_xart_word *request, u8 result,
+			     u16 len)
 {
 	return (u64)request->ep | (u64)request->tag << 8 |
-	       (u64)len << 24 | (u64)request->flags << 40 |
-	       (u64)request->crc << 48;
+	       (u64)result << 16 | (u64)len << 24 |
+	       (u64)request->flags << 40 | (u64)request->crc << 48;
 }
 
 static u16 sep_xart_crc16(const u8 *bytes, size_t len)
@@ -2184,7 +2189,8 @@ static void sep_xart_work(struct work_struct *work)
 	if (!ret) {
 		before = readl(sep->mbox + SEP_MBOX_SND_STS);
 		ret = sep_xart_commit_response(sep,
-				sep_xart_response(&request, reply_len), generation);
+				sep_xart_response(&request, SEP_XART_RESULT_OK,
+						  reply_len), generation);
 		committed = !ret;
 		if (!ret)
 			ret = sep_tx_drain(sep, before, "xart-ram response");
@@ -3320,7 +3326,8 @@ out_lock:
 	sep_xart_unpack(raw, &request);
 	request.flags = 1;
 	before = readl(sep->mbox + SEP_MBOX_SND_STS);
-	ret = sep_send_word(sep, sep_xart_response(&request, 0));
+	ret = sep_send_word(sep, sep_xart_response(&request,
+						   SEP_XART_RESULT_OK, 0));
 	if (!ret)
 		ret = sep_tx_drain(sep, before, "xart-ram capability-1");
 	if (ret) {
