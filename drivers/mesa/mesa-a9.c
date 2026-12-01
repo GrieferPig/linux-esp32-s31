@@ -3284,28 +3284,62 @@ static void mesa_bio_reset_ids(struct mesa_a9 *mesa)
 	mutex_unlock(&bio->lock);
 }
 
+/*
+ * Remove one identity the way iOS does: SBIO 0x57 with the 20-byte identity (user id, UUID), nothing
+ * before or after it.  Status 0x103 means sepOS does not hold that identity, so the local entry is
+ * stale and goes as well.  The templates must be saved again afterwards; the dirty event asks for it.
+ */
+static int mesa_bio_remove_locked(struct mesa_a9 *mesa, unsigned int index)
+{
+	struct mesa_a9_bio *bio = &mesa->bio;
+	u8 identity[sizeof(__le32) + SEP_BIO_UUID_LEN];
+	size_t length;
+	u32 status = 0;
+	int ret;
+
+	put_unaligned_le32(MESA_A9_USER_ID, identity);
+	mutex_lock(&bio->lock);
+	memcpy(identity + sizeof(__le32), bio->ids.id[index].uuid, SEP_BIO_UUID_LEN);
+	mutex_unlock(&bio->lock);
+
+	ret = mesa_a9_sbio_xfer(0x57, identity, sizeof(identity), NULL, 0, &length, &status);
+	dev_info(&mesa->spi->dev, "remove identity: ret=%d sep_status=%#x\n", ret, status);
+	if (ret && status != 0x103)
+		return ret;
+
+	mutex_lock(&bio->lock);
+	if (index < bio->ids.count) {
+		memmove(&bio->ids.id[index], &bio->ids.id[index + 1],
+			(bio->ids.count - index - 1) * sizeof(bio->ids.id[0]));
+		bio->ids.count--;
+		memset(&bio->ids.id[bio->ids.count], 0, sizeof(bio->ids.id[0]));
+	}
+	mutex_unlock(&bio->lock);
+	return 0;
+}
+
+/* req == NULL removes every identity, one 0x57 each, as iOS does; there is no remove-all command. */
 static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
 {
 	struct mesa_a9 *mesa = priv;
-	__le32 global = cpu_to_le32(U32_MAX);
-	size_t length;
-	u32 status;
-	int ret;
+	bool removed = false;
+	int index, ret;
 
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
-	if (req && mesa_bio_find(&mesa->bio.ids, req->uuid) < 0)
-		ret = -ENOENT;
-	else if (req && mesa->bio.ids.count != 1)
-		ret = -EOPNOTSUPP;
-	else {
-		ret = mesa_a9_sbio_xfer(0x2d, &global, sizeof(global), NULL, 0, &length, &status);
-		if (!ret)
-			mesa_bio_reset_ids(mesa);
+	if (req) {
+		index = mesa_bio_find(&mesa->bio.ids, req->uuid);
+		ret = index < 0 ? -ENOENT : mesa_bio_remove_locked(mesa, index);
+		removed = !ret;
+	} else {
+		while (!ret && mesa->bio.ids.count) {
+			ret = mesa_bio_remove_locked(mesa, mesa->bio.ids.count - 1);
+			removed |= !ret;
+		}
 	}
 	mutex_unlock(&mesa->lock);
-	if (!ret)
+	if (removed)
 		apple_sep_a9_bio_dirty();
 	return ret;
 }
