@@ -103,7 +103,7 @@ properties:
 
   apple,spi-full-duplex-descriptor:
     type: boolean
-    description:
+    description: |
       The SPI controller sets up full-duplex transfers of any length with
       its descriptor registers, as iOS does on the A12 for this controller
       (iPad 8); without it only transfers that fit the FIFO are. A device
