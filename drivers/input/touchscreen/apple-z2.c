@@ -76,10 +76,25 @@ MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
  * firmware file is the HBPP DATA packet itself and the proximity and panel
  * calibration are separate blobs (N41/N42); otherwise the packet is taken
  * from an mtprops file and the calibration is one blob (P105).
+ * n1spi_reads: frames are read the way AppleMultitouchN1SPI reads them
+ * (N41/N42) rather than AppleMultitouchZ2SPI: an empty answer advances the
+ * sequence too, and a failed exchange is retried up to five times, each
+ * primed with a second length query.
  */
 struct hx_touch_variant {
     bool raw_packet;
+    bool n1spi_reads;
 };
+
+/*
+ * A stalled controller the kernel boots is restarted HXT_RESTART_DELAY_MS
+ * later, at most HXT_RESTARTS times within HXT_RESTART_WINDOW; past that it
+ * is left off, so a controller that never recovers is not power-cycled
+ * forever.
+ */
+#define HXT_RESTARTS            6
+#define HXT_RESTART_WINDOW      (60 * HZ)
+#define HXT_RESTART_DELAY_MS    1000
 
 struct hx_touch_data {
     struct mutex mutex;
@@ -97,11 +112,16 @@ struct hx_touch_data {
     struct regulator *regu_core;
     struct regulator *regu_pmuclk;
     struct completion irq_done;
-    struct work_struct boot_work;
+    struct delayed_work boot_work;
     struct delayed_work lost_work;
     unsigned lost_frame;
+    struct work_struct drain_work;
+    bool recovering;
+    unsigned long restart_times[HXT_RESTARTS];
+    unsigned restart_next, restart_count;
     const char *firmware_name;
     bool raw_packet;
+    bool n1spi_reads;
     u32 ref_clk_div;
     u32 execute_addr;
     u32 cal_addr;
@@ -242,10 +262,16 @@ static int hx_touch_xfer(struct hx_touch_data *hxt, const u8 *tx, u8 *rx, unsign
     ret = gpiod_direction_output(hxt->gpiod_cs, 0);
     if (ret)
         return ret;
-    usleep_range(1000, 1200);
+    if (hxt->spi->cs_setup.value)
+        spi_delay_exec(&hxt->spi->cs_setup, &xfer);
+    else
+        usleep_range(1000, 1200);
     ret = spi_sync_transfer(hxt->spi, &xfer, 1);
+    if (hxt->spi->cs_hold.value)
+        spi_delay_exec(&hxt->spi->cs_hold, &xfer);
     cs_ret = gpiod_direction_output(hxt->gpiod_cs, 1);
-    usleep_range(1000, 1200);
+    if (!hxt->spi->cs_hold.value)
+        usleep_range(1000, 1200);
     return ret ?: cs_ret;
 }
 
@@ -339,24 +365,212 @@ static int hx_touch_read_report(struct hx_touch_data *hxt)
     return 0;
 }
 
+static int hx_touch_query_length(struct hx_touch_data *hxt, u8 seq)
+{
+    u8 *q = hxt->tx_data, *r = hxt->rx_data;
+    int ret;
+
+    memset(q, 0, 16);
+    q[0] = 0xeb;
+    q[1] = seq;
+    put_unaligned_le16(hx_touch_sum16(q, 14), q + 14);
+    ret = hx_touch_xfer(hxt, q, r, 16);
+    if(ret)
+        return ret;
+    if((r[0] & 0xf0) != 0xe0 || get_unaligned_le16(r + 14) != hx_touch_sum16(r, 14))
+        return -EBADMSG;
+    return get_unaligned_le16(r + 1);
+}
+
+static int hx_touch_n1spi_read_report(struct hx_touch_data *hxt, u8 seq, bool retry)
+{
+    u8 *q = hxt->tx_data, *r = hxt->rx_data, query[16];
+    unsigned n, plen;
+    int len, ret;
+
+    /* After a failed exchange iOS primes the pipeline with a second
+     * same-sequence length command (0x80717c10). */
+    if(retry) {
+        len = hx_touch_query_length(hxt, seq);
+        if(len < 0)
+            return len;
+    }
+    len = hx_touch_query_length(hxt, seq);
+    if(len <= 0 || len > Z2_MAX_PACKET) {
+        hxt_trace(hxt, "q %u: %16ph (length %d)\n", seq, r, len);
+        if(len > Z2_MAX_PACKET)
+            return -EMSGSIZE;
+        return len;     /* zero is a successful, empty exchange */
+    }
+
+    /* iOS has a configurable mid-read IOSleep at 0x80717c48. Give the
+     * controller at least 1 ms with CS high before requesting the data.
+     * hx_touch_xfer already waits this long on boards without CS timings. */
+    memcpy(query, r, sizeof(query));
+    if(hxt->spi->cs_hold.value)
+        usleep_range(1000, 1200);
+
+    n = len + 5;
+    memset(q, 0, n);
+    q[0] = 0xeb;
+    q[1] = seq;
+    q[2] = 1;
+    put_unaligned_le16(hx_touch_sum16(q, 3), q + n - 2);
+    ret = hx_touch_xfer(hxt, q, r, n);
+    if(ret)
+        return ret;
+
+    /* Keep printk outside the query-to-data interval. */
+    hxt_trace(hxt, "q %u: %16ph d: %*ph (%u)\n", seq, query, min(n, 16u), r, n);
+    plen = get_unaligned_le16(r + 2);
+    if((r[0] != 0xea && r[0] != 0xeb) || r[1] != seq ||
+       (hx_touch_sum16(r, 5) & 0xff) || plen < 2 || plen + 5 > n)
+        return -EBADMSG;
+    if(hx_touch_sum16(r + 5, plen - 2) != get_unaligned_le16(r + plen + 3))
+        return -EBADMSG;
+
+    hx_touch_process_report(hxt, r + 5, plen - 2);
+    hxt->nframes++;
+    return 1;
+}
+
+static int hx_touch_n1spi_next_report(struct hx_touch_data *hxt)
+{
+    int ret, attempt;
+
+    /* Host IRQ 0x807172f4 supplies five retries. 0x80717cfa waits 1 ms
+     * before retrying. A valid zero length also advances the sequence. */
+    for(attempt = 0; attempt <= 5; attempt++) {
+        if(attempt) {
+            hxt->nretries++;
+            usleep_range(1000, 1200);
+        }
+        ret = hx_touch_n1spi_read_report(hxt, 1 + hxt->read_tag, attempt != 0);
+        if(ret >= 0) {
+            hxt->read_tag = !hxt->read_tag;
+            break;
+        }
+    }
+    return ret;
+}
+
+/* One frame: 1 a frame, 0 nothing to read, < 0 a failed read. */
+static int hx_touch_read_one(struct hx_touch_data *hxt)
+{
+    int ret;
+
+    if(hxt->n1spi_reads)
+        return hx_touch_n1spi_next_report(hxt);
+    ret = hx_touch_read_report(hxt);
+    if(ret == -ENOENT)
+        return 0;
+    return ret ?: 1;
+}
+
+/* Lift every contact: a finger down when the frames stopped stays down. */
+static void hx_touch_lift_all(struct hx_touch_data *hxt)
+{
+    int slot;
+
+    for(slot = 0; slot < HXT_MAX_SLOTS; slot++) {
+        input_mt_slot(hxt->input_dev, slot);
+        input_mt_report_slot_inactive(hxt->input_dev);
+    }
+    input_mt_sync_frame(hxt->input_dev);
+    input_sync(hxt->input_dev);
+}
+
+/* Whether one more restart fits in the budget. */
+static bool hx_touch_restart_admit(struct hx_touch_data *hxt)
+{
+    unsigned long now = jiffies;
+
+    if(hxt->restart_count == HXT_RESTARTS &&
+       time_before(now, hxt->restart_times[hxt->restart_next] + HXT_RESTART_WINDOW))
+        return false;
+    hxt->restart_times[hxt->restart_next] = now;
+    hxt->restart_next = (hxt->restart_next + 1) % HXT_RESTARTS;
+    if(hxt->restart_count < HXT_RESTARTS)
+        hxt->restart_count++;
+    return true;
+}
+
+/* Called with the mutex held: boot the controller again, within the budget. */
+static void hx_touch_schedule_restart(struct hx_touch_data *hxt, int ret)
+{
+    if(READ_ONCE(hxt->removed))
+        return;
+    if(!hx_touch_restart_admit(hxt)) {
+        hxt->recovering = false;
+        dev_err(&hxt->spi->dev,
+                "touch controller stalled again (%d): %u restarts within %u s, leaving it off\n",
+                ret, HXT_RESTARTS, HXT_RESTART_WINDOW / HZ);
+        return;
+    }
+    hxt->recovering = true;
+    schedule_delayed_work(&hxt->boot_work, msecs_to_jiffies(HXT_RESTART_DELAY_MS));
+}
+
+/*
+ * Called with the mutex held when ATTN is still asserted after a batch of
+ * failed or empty reads.  The interrupt is on ATTN's falling edge, so no
+ * frame would ever be read again: lift every contact and, on a board whose
+ * controller the kernel boots, restart it.  A controller that user space
+ * boots (no firmware-name) is left to it.
+ */
+static void hx_touch_stalled(struct hx_touch_data *hxt, int ret)
+{
+    hx_touch_lift_all(hxt);
+    if(!hxt->firmware_name) {
+        dev_warn_ratelimited(&hxt->spi->dev, "frame stalled (%d, %5ph)\n",
+                             ret, hxt->rx_data);
+        return;
+    }
+    if(!hxt->recovering)
+        dev_warn(&hxt->spi->dev, "frame stalled (%d, %5ph), restarting the controller\n",
+                 ret, hxt->rx_data);
+    hxt->ready = 0;
+    hx_touch_schedule_restart(hxt, ret);
+}
+
 /* Read while ATTN stays asserted: the interrupt is on its falling edge, and
  * a frame left unread leaves the line low with no edge to come -- which is
- * also why a failed read does not end the loop while the line is down. */
+ * also why a failed read does not end the loop while the line is down.
+ * Called with the mutex held. */
 static void hx_touch_read_all_reports(struct hx_touch_data *hxt)
 {
-    int i, ret;
+    int i, ret = 0;
 
     for(i = 0; i < 16; i++) {
-        ret = hx_touch_read_report(hxt);
-        if(ret && ret != -ENOENT) {
+        ret = hx_touch_read_one(hxt);
+        if(ret < 0) {
             hxt->lost_frame = hxt->nframes;
             mod_delayed_work(system_wq, &hxt->lost_work, msecs_to_jiffies(HXT_LOST_FRAME_MS));
         }
         if(gpiod_get_value(hxt->gpiod_irq) <= 0)
-            break;
-        if(ret)
+            return;
+        if(ret <= 0)
             usleep_range(1000, 2000);
     }
+
+    if(READ_ONCE(hxt->removed))
+        return;
+    if(ret > 0) {
+        /* A full batch of good frames: go on from work, as a still
+         * asserted ATTN brings no new edge. */
+        schedule_work(&hxt->drain_work);
+        return;
+    }
+    hx_touch_stalled(hxt, ret);
+}
+
+static void hx_touch_drain_work(struct work_struct *work)
+{
+    struct hx_touch_data *hxt = container_of(work, struct hx_touch_data, drain_work);
+
+    guard(mutex)(&hxt->mutex);
+    if(!READ_ONCE(hxt->removed) && hxt->ready && gpiod_get_value(hxt->gpiod_irq) > 0)
+        hx_touch_read_all_reports(hxt);
 }
 
 /* A frame lost on the bus may have been a touch's last, the one that
@@ -368,16 +582,10 @@ static void hx_touch_lost_work(struct work_struct *work)
 {
     struct hx_touch_data *hxt = container_of(to_delayed_work(work),
                                              struct hx_touch_data, lost_work);
-    int slot;
 
     mutex_lock(&hxt->mutex);
     if(hxt->nframes == hxt->lost_frame) {
-        for(slot = 0; slot < HXT_MAX_SLOTS; slot++) {
-            input_mt_slot(hxt->input_dev, slot);
-            input_mt_report_slot_inactive(hxt->input_dev);
-        }
-        input_mt_sync_frame(hxt->input_dev);
-        input_sync(hxt->input_dev);
+        hx_touch_lift_all(hxt);
         dev_dbg(&hxt->spi->dev, "frame lost, contacts lifted\n");
     }
     mutex_unlock(&hxt->mutex);
@@ -1170,15 +1378,18 @@ static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
 
 static void hx_touch_boot_work(struct work_struct *work)
 {
-	struct hx_touch_data *hxt = container_of(work, struct hx_touch_data, boot_work);
+	struct hx_touch_data *hxt = container_of(to_delayed_work(work), struct hx_touch_data, boot_work);
 	struct device *dev = &hxt->spi->dev;
 	const struct firmware *fw, *cal = NULL;
 	u8 *packet;
 	int len, ret;
 
+	/* A restart after a stall: power-cycle the controller. */
+	if (hxt->powered)
+		hx_touch_power_off(hxt);
 	ret = request_firmware(&fw, hxt->firmware_name, dev);
 	if (ret)
-		return;
+		goto failed;
 	if (hxt->raw_packet) {
 		ret = -EINVAL;
 		if (fw->size >= 20 && fw->size <= SZ_128K &&
@@ -1191,10 +1402,8 @@ static void hx_touch_boot_work(struct work_struct *work)
 			}
 		}
 		release_firmware(fw);
-		if (ret) {
-			dev_err(dev, "touch controller boot failed: %pe\n", ERR_PTR(ret));
-			return;
-		}
+		if (ret)
+			goto failed;
 		packet = NULL;
 		goto ready;
 	}
@@ -1229,8 +1438,11 @@ static void hx_touch_boot_work(struct work_struct *work)
 
 ready:
 	mutex_lock(&hxt->mutex);
+	hxt->read_tag = 0;
 	hxt->ready = 1;
 	hx_touch_read_all_reports(hxt);
+	if (hxt->ready)
+		hxt->recovering = false;
 	mutex_unlock(&hxt->mutex);
 	dev_info(dev, "touch controller ready\n");
 
@@ -1238,8 +1450,14 @@ release_cal:
 	release_firmware(cal);
 free_packet:
 	kvfree(packet);
-	if (ret)
-		dev_err(dev, "touch controller boot failed: %pe\n", ERR_PTR(ret));
+failed:
+	if (ret) {
+		dev_err_ratelimited(dev, "touch controller boot failed: %pe\n", ERR_PTR(ret));
+		mutex_lock(&hxt->mutex);
+		if (hxt->recovering)
+			hx_touch_schedule_restart(hxt, ret);
+		mutex_unlock(&hxt->mutex);
+	}
 }
 
 static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
@@ -1314,6 +1532,7 @@ static int hx_touch_spi_probe(struct spi_device *spi)
         struct device_node *np = spi->dev.of_node;
 
         hxt->raw_packet = variant->raw_packet;
+        hxt->n1spi_reads = variant->n1spi_reads;
         hxt->ref_clk_div = 0x20;
         of_property_read_u32(np, "apple,ref-clk-div-val", &hxt->ref_clk_div);
         if (of_property_read_string(np, "firmware-name", &hxt->firmware_name) ||
@@ -1395,6 +1614,7 @@ static int hx_touch_spi_probe(struct spi_device *spi)
         return ret;
 
     INIT_DELAYED_WORK(&hxt->lost_work, hx_touch_lost_work);
+    INIT_WORK(&hxt->drain_work, hx_touch_drain_work);
     ret = devm_add_action_or_reset(&spi->dev, hx_touch_cancel_lost, hxt);
     if(ret)
         return ret;
@@ -1406,8 +1626,8 @@ static int hx_touch_spi_probe(struct spi_device *spi)
         return ret;
 
     if (hxt->firmware_name) {
-        INIT_WORK(&hxt->boot_work, hx_touch_boot_work);
-        schedule_work(&hxt->boot_work);
+        INIT_DELAYED_WORK(&hxt->boot_work, hx_touch_boot_work);
+        schedule_delayed_work(&hxt->boot_work, 0);
         return 0;
     }
 
@@ -1429,7 +1649,11 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 	struct hx_touch_data *hxt = spi_get_drvdata(spi);
 
 	if (hxt->firmware_name) {
-		cancel_work_sync(&hxt->boot_work);
+		mutex_lock(&hxt->mutex);
+		WRITE_ONCE(hxt->removed, true);
+		mutex_unlock(&hxt->mutex);
+		cancel_delayed_work_sync(&hxt->boot_work);
+		cancel_work_sync(&hxt->drain_work);
 		if (hxt->powered)
 			hx_touch_power_off(hxt);
 		return;
@@ -1440,6 +1664,7 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 	WRITE_ONCE(hxt->removed, true);
 	complete_all(&hxt->irq_done);
 	mutex_unlock(&hxt->mutex);
+	cancel_work_sync(&hxt->drain_work);
 
 	down_write(&hxt->misc_sem);
 	if (hxt->powered)
@@ -1448,7 +1673,10 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 }
 
 static const struct hx_touch_variant hx_touch_p105 = { };
-static const struct hx_touch_variant hx_touch_n42 = { .raw_packet = true };
+static const struct hx_touch_variant hx_touch_n42 = {
+    .raw_packet = true,
+    .n1spi_reads = true,
+};
 
 static const struct of_device_id hx_touch_of_match[] = {
     { .compatible = "apple,n42-z2-multitouch", .data = &hx_touch_n42 },
