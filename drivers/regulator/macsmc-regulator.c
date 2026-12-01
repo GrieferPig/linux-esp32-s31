@@ -82,12 +82,19 @@ static const struct macsmc_rail macsmc_t8015_rails[] = {
  * iPhone XR: the touch controller's core supply and the enable of its clock,
  * the ADT multi-touch node's function-power_ldo = pKW4('rBK3', 0x5020000)
  * and function-clock_enable = pKW4('gP00', 0x8000000).
+ *
+ * iPad 8: the touch controller's analog and LDO supplies, the ADT
+ * multi-touch node's function-power_ana = pKW4('rLD5', 0) and
+ * function-power_ldo = pKW4('rLDn', 0). A board's SMC has only its own
+ * keys; the others are skipped.
  */
 static const struct macsmc_rail macsmc_t8020_rails[] = {
 	{ .name = "touch-core", .key = SMC_KEY(rBK3),
 	  .on = 0x05020001, .off = 0x05020000 },
 	{ .name = "touch-clock", .key = SMC_KEY(gP00),
 	  .on = 0x08000001, .off = 0x08000000 },
+	{ .name = "touch-ana", .key = SMC_KEY(rLD5), .on = 1 },
+	{ .name = "touch-ldo", .key = SMC_KEY(rLDn), .on = 1 },
 	{ }
 };
 
