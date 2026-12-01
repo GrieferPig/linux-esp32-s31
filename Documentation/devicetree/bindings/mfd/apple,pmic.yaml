@@ -46,7 +46,9 @@ properties:
           - enum:
               - apple,agnes-pmic
               - apple,d2542-pmic
+              - apple,d2652-pmic
               - apple,calpe-pmic
+              - apple,imola-pmic
           - const: apple,spmi-pmic
       - enum:
           - apple,acorn-pmic

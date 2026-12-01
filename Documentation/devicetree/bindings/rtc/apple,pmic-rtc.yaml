@@ -34,6 +34,8 @@ properties:
               - apple,august-pmic-rtc
               - apple,agnes-pmic-rtc
               - apple,d2542-pmic-rtc
+              - apple,d2652-pmic-rtc
+              - apple,imola-pmic-rtc
           - const: apple,antigua-pmic-rtc
       - const: apple,amber-pmic-rtc
       - const: apple,antigua-pmic-rtc
