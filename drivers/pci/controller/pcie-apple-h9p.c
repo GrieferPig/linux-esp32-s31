@@ -28,6 +28,7 @@
 #include <linux/module.h>
 #include <linux/msi.h>
 #include <linux/of.h>
+#include <linux/kexec.h>
 #include <linux/of_address.h>
 #include <linux/of_device.h>
 #include <linux/of_irq.h>
@@ -4808,8 +4809,46 @@ static const struct of_device_id apple_h9p_pcie_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_h9p_pcie_of_match);
 
+/*
+ * kexec on S8000/S8003: hand the next kernel the controller as close to a
+ * cold boot as possible. Without this the ports stay trained and powered
+ * (the baseband link up, its modem running SBL) and the next kernel's probe
+ * hangs in the host setup. Every port goes down the way suspend takes it
+ * (PME_Turn_Off, PERST#, LTSSM stop, port off) with root routing blocked
+ * first, and the endpoints lose power, so the next probe powers them up
+ * fresh. There is no storage handover: the warm profile runs without NVMe.
+ */
+static void apple_h9p_pcie_shutdown(struct platform_device *pdev)
+{
+	struct apple_h9p_pcie *pcie = apple_h9p_pcie_lookup(&pdev->dev);
+	unsigned int port;
+
+	if (!kexec_in_progress || !pcie ||
+	    pcie->hw->setup_ports != apple_s8003_setup_ports)
+		return;
+
+	cancel_delayed_work_sync(&pcie->late_work);
+	for (port = 0; port < pcie->num_ports; port++) {
+		void __iomem *cfg = pcie->base_config + port * H9P_CFG_PORT_STRIDE;
+
+		if (!(pcie->enabled_ports & BIT(port)))
+			continue;
+		if (apple_s8003_port_is_on(pcie, port)) {
+			writew(0, cfg + PCI_COMMAND);
+			h9p_rmw(cfg + PCI_PRIMARY_BUS, GENMASK(23, 8), 0);
+		}
+		apple_s8003_port_down(pcie, port);
+	}
+	if (pcie->pwrctrl_powered) {
+		pci_pwrctrl_power_off_devices(pcie->dev);
+		pcie->pwrctrl_powered = false;
+	}
+	dev_info(pcie->dev, "kexec: ports down, endpoints off\n");
+}
+
 static struct platform_driver apple_h9p_pcie_driver = {
 	.probe = apple_h9p_pcie_probe,
+	.shutdown = apple_h9p_pcie_shutdown,
 	.driver = {
 		.name = "pcie-apple-h9p",
 		.of_match_table = apple_h9p_pcie_of_match,
