@@ -26,6 +26,8 @@ allOf:
       # DMA, which has endpoints only for the SERDES units the device uses,
       # so only those are listed.
       properties:
+        reg:
+          minItems: 3
         dmas:
           minItems: 1
         dma-names:
@@ -34,6 +36,10 @@ allOf:
             pattern: '^(tx|rx)[0-5][ab]$'
     else:
       properties:
+        reg:
+          maxItems: 2
+        '#clock-cells': false
+        apple,mclk-outputs: false
         dmas:
           minItems: 16
         dma-names:
@@ -80,9 +86,31 @@ properties:
           - const: apple,mca
 
   reg:
+    minItems: 2
     items:
       - description: Register region of the MCA clusters proper
       - description: Register region of the DMA glue and its FIFOs
+      - description:
+          A12 only, the MCLK generators' control words in the power
+          manager (ADT mca-switch reg[2]), one per generator.
+
+  '#clock-cells':
+    const: 1
+    description:
+      A12 only. The MCLK a switch port's MCLK pin puts out, by port number,
+      for a codec or amplifier that needs it whether a stream runs or not.
+
+  apple,mclk-outputs:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    description:
+      A12 only. The board's MCLK pins, as pairs of switch port and the MCLK
+      generator that drives it (the ADT's mclk-config).
+    items:
+      items:
+        - description: switch port
+          maximum: 5
+        - description: MCLK generator
+          maximum: 5
 
   interrupts:
     minItems: 4
