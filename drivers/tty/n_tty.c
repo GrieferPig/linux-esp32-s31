@@ -1880,7 +1880,11 @@ static void n_tty_close(struct tty_struct *tty)
 		n_tty_packet_mode_flush(tty);
 
 	down_write(&tty->termios_rwsem);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	kfree(ldata);
+#else
 	vfree(ldata);
+#endif
 	tty->disc_data = NULL;
 	up_write(&tty->termios_rwsem);
 }
@@ -1898,7 +1902,11 @@ static int n_tty_open(struct tty_struct *tty)
 	struct n_tty_data *ldata;
 
 	/* Currently a malloc failure here can panic */
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	ldata = kzalloc(sizeof(*ldata), GFP_KERNEL);
+#else
 	ldata = vzalloc(sizeof(*ldata));
+#endif
 	if (!ldata)
 		return -ENOMEM;
 

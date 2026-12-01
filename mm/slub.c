@@ -3179,12 +3179,25 @@ static inline bool shuffle_freelist(struct kmem_cache *s, struct slab *slab)
 }
 #endif /* CONFIG_SLAB_FREELIST_RANDOM */
 
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+static atomic_t subslab_normal_pages_live;
+
+static inline void subslab_account_normal(struct kmem_cache *s, int delta_pages)
+{
+	atomic_add(delta_pages, &s->normal_live_pages);
+	atomic_add(delta_pages, &subslab_normal_pages_live);
+}
+#else
+static inline void subslab_account_normal(struct kmem_cache *s, int delta_pages) { }
+#endif
+
 static __always_inline void account_slab(struct slab *slab, int order,
 					 struct kmem_cache *s, gfp_t gfp)
 {
 	if (memcg_kmem_online() && (s->flags & SLAB_ACCOUNT))
 		alloc_slab_obj_exts(slab, s, gfp, true);
 
+	subslab_account_normal(s, 1 << order);
 	mod_node_page_state(slab_pgdat(slab), cache_vmstat_idx(s),
 			    PAGE_SIZE << order);
 }
@@ -3199,6 +3212,7 @@ static __always_inline void unaccount_slab(struct slab *slab, int order,
 	 */
 	free_slab_obj_exts(slab);
 
+	subslab_account_normal(s, -(1 << order));
 	mod_node_page_state(slab_pgdat(slab), cache_vmstat_idx(s),
 			    -(PAGE_SIZE << order));
 }
@@ -4880,12 +4894,328 @@ redo:
 	return object;
 }
 #else /* CONFIG_SLUB_TINY */
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+/*
+ * Pack caches with object size/align <= 32 KiB into 4 KiB..32 KiB sub-slabs
+ * carved from 64 KiB order-0 carrier pages. Slot 0 holds struct subslab_carrier
+ * metadata; slots 1..15 are 15 naturally 4 KiB-aligned sub-slab units (60 KiB).
+ */
+#define SUBSLAB_SHIFT		12
+#define SUBSLAB_SIZE		(1UL << SUBSLAB_SHIFT)
+#define SUBSLAB_SLOTS		((PAGE_SIZE >> SUBSLAB_SHIFT) - 1)
+#define SUBSLAB_MAX_UNITS	8
+#define SUBSLAB_FULL_BM		GENMASK(SUBSLAB_SLOTS - 1, 0)
+
+struct subslab_slot {
+	struct list_head partial;
+	struct kmem_cache *cache;
+	void *freelist;
+	u16 inuse;
+	u16 total;
+	u8 nunits;
+	struct rcu_head rcu_head;
+};
+
+struct subslab_carrier {
+	struct list_head lru;
+	u32 used_bm;
+	u8 unit_head[SUBSLAB_SLOTS];
+	struct subslab_slot slots[SUBSLAB_SLOTS];
+};
+
+static struct kmem_cache subslab_magic_cache;
+static bool subslab_ready __ro_after_init;
+static DEFINE_SPINLOCK(subslab_lock);
+static LIST_HEAD(subslab_avail_carriers);
+static atomic_t subslab_carriers_live;
+static atomic_t subslab_slots_live;
+static atomic_t subslab_large_kmalloc_pages;
+
+static inline unsigned int subslab_units(const struct kmem_cache *s)
+{
+	return DIV_ROUND_UP(s->size, SUBSLAB_SIZE);
+}
+
+static inline unsigned int subslab_align_units(const struct kmem_cache *s)
+{
+	unsigned int au = s->align >> SUBSLAB_SHIFT;
+
+	return au > 1 ? au : 1;
+}
+
+static inline bool subslab_eligible(const struct kmem_cache *s)
+{
+	return READ_ONCE(subslab_ready) &&
+	       s->size <= (SUBSLAB_MAX_UNITS << SUBSLAB_SHIFT) &&
+	       s->align <= (SUBSLAB_MAX_UNITS << SUBSLAB_SHIFT);
+}
+
+bool esp32p4_is_subslab(const struct slab *slab)
+{
+	return slab && slab->slab_cache == &subslab_magic_cache;
+}
+
+static inline struct subslab_carrier *slab_to_carrier(const struct slab *slab)
+{
+	return (struct subslab_carrier *)slab_address(slab);
+}
+
+static inline unsigned int subslab_ptr_idx(const struct subslab_carrier *c,
+					   const void *obj)
+{
+	unsigned int phys_slot = ((unsigned long)obj - (unsigned long)c) >>
+				 SUBSLAB_SHIFT;
+	unsigned int head;
+
+	WARN_ON_ONCE(phys_slot == 0 || phys_slot > SUBSLAB_SLOTS);
+	head = READ_ONCE(c->unit_head[phys_slot - 1]);
+	WARN_ON_ONCE(head >= SUBSLAB_SLOTS);
+	return head;
+}
+
+struct kmem_cache *esp32p4_subslab_obj_cache(const struct slab *slab,
+					     const void *obj)
+{
+	const struct subslab_carrier *c = slab_to_carrier(slab);
+	unsigned int idx = subslab_ptr_idx(c, obj);
+
+	return READ_ONCE(c->slots[idx].cache);
+}
+
+static bool subslab_find_fit(u32 used_bm, unsigned int nunits,
+			     unsigned int align_units, unsigned int *idx_out)
+{
+	u32 need = GENMASK(nunits - 1, 0);
+	unsigned int i;
+
+	for (i = align_units - 1; i + nunits <= SUBSLAB_SLOTS; i += align_units) {
+		if (!(used_bm & (need << i))) {
+			*idx_out = i;
+			return true;
+		}
+	}
+	return false;
+}
+
+static void *subslab_alloc(struct kmem_cache *s, gfp_t gfpflags)
+{
+	bool allow_spin = gfpflags_allow_spinning(gfpflags);
+	struct subslab_carrier *carrier, *chosen = NULL;
+	struct subslab_slot *slot;
+	struct folio *folio;
+	unsigned long flags;
+	void *slot_base, *head = NULL, *first;
+	unsigned int nunits = subslab_units(s);
+	unsigned int align_units = subslab_align_units(s);
+	unsigned int idx = 0, i, total;
+
+	if (allow_spin) {
+		spin_lock_irqsave(&subslab_lock, flags);
+	} else if (!spin_trylock_irqsave(&subslab_lock, flags)) {
+		return ERR_PTR(-EBUSY);
+	}
+
+	if (!list_empty(&s->subslab_partial)) {
+		void *obj;
+
+		slot = list_first_entry(&s->subslab_partial,
+					struct subslab_slot, partial);
+		obj = slot->freelist;
+		slot->freelist = get_freepointer(s, obj);
+		slot->inuse++;
+		if (!slot->freelist)
+			list_del_init(&slot->partial);
+		spin_unlock_irqrestore(&subslab_lock, flags);
+		return obj;
+	}
+
+	list_for_each_entry(carrier, &subslab_avail_carriers, lru) {
+		if (subslab_find_fit(carrier->used_bm, nunits, align_units, &idx)) {
+			chosen = carrier;
+			break;
+		}
+	}
+	if (chosen) {
+		carrier = chosen;
+		carrier->used_bm |= GENMASK(nunits - 1, 0) << idx;
+		if (carrier->used_bm == SUBSLAB_FULL_BM)
+			list_del_init(&carrier->lru);
+		goto init_slot;
+	}
+
+	spin_unlock_irqrestore(&subslab_lock, flags);
+
+	{
+		gfp_t alloc_gfp = (gfpflags & (GFP_RECLAIM_MASK | GFP_CONSTRAINT_MASK)) &
+				  ~__GFP_ZERO;
+
+		if (unlikely(alloc_gfp & GFP_SLAB_BUG_MASK))
+			alloc_gfp = kmalloc_fix_flags(alloc_gfp);
+		if (unlikely(!allow_spin))
+			folio = (struct folio *)alloc_frozen_pages_nolock(0, NUMA_NO_NODE, 0);
+		else
+			folio = (struct folio *)alloc_frozen_pages(alloc_gfp, 0);
+		if (!folio)
+			return NULL;
+
+		__folio_set_slab(folio);
+		folio_slab(folio)->slab_cache = &subslab_magic_cache;
+		mod_node_page_state(folio_pgdat(folio),
+				    NR_SLAB_UNRECLAIMABLE_B, PAGE_SIZE);
+		atomic_inc(&subslab_carriers_live);
+
+		carrier = folio_address(folio);
+		memset(carrier, 0, sizeof(*carrier));
+		INIT_LIST_HEAD(&carrier->lru);
+		for (i = 0; i < SUBSLAB_SLOTS; i++)
+			INIT_LIST_HEAD(&carrier->slots[i].partial);
+		BUG_ON(!subslab_find_fit(0, nunits, align_units, &idx));
+		carrier->used_bm = GENMASK(nunits - 1, 0) << idx;
+
+		if (allow_spin) {
+			spin_lock_irqsave(&subslab_lock, flags);
+		} else if (!spin_trylock_irqsave(&subslab_lock, flags)) {
+			folio->mapping = NULL;
+			__folio_clear_slab(folio);
+			mod_node_page_state(folio_pgdat(folio),
+					    NR_SLAB_UNRECLAIMABLE_B, -PAGE_SIZE);
+			atomic_dec(&subslab_carriers_live);
+			free_frozen_pages(&folio->page, 0);
+			return ERR_PTR(-EBUSY);
+		}
+		if (carrier->used_bm != SUBSLAB_FULL_BM)
+			list_add_tail(&carrier->lru, &subslab_avail_carriers);
+	}
+
+init_slot:
+	atomic_add(nunits, &subslab_slots_live);
+	atomic_add(nunits, &s->subslab_live_slots);
+	slot = &carrier->slots[idx];
+	total = (nunits << SUBSLAB_SHIFT) / s->size;
+	BUG_ON(total == 0);
+	INIT_LIST_HEAD(&slot->partial);
+	slot->nunits = nunits;
+	for (i = 0; i < nunits; i++)
+		WRITE_ONCE(carrier->unit_head[idx + i], idx);
+	WRITE_ONCE(slot->cache, s);
+	slot->inuse = 1;
+	slot->total = total;
+
+	slot_base = (void *)carrier + ((idx + 1) << SUBSLAB_SHIFT);
+	first = setup_object(s, slot_base);
+	if (total > 1) {
+		for (i = total - 1; i >= 1; i--) {
+			void *p = setup_object(s, slot_base + i * s->size);
+
+			set_freepointer(s, p, head);
+			head = p;
+		}
+		list_add(&slot->partial, &s->subslab_partial);
+	}
+	slot->freelist = head;
+	spin_unlock_irqrestore(&subslab_lock, flags);
+
+	return first;
+}
+
+static struct folio *subslab_release_slot_locked(struct subslab_carrier *carrier,
+						   unsigned int idx,
+						   struct kmem_cache *s)
+{
+	struct subslab_slot *slot = &carrier->slots[idx];
+	unsigned int nunits = slot->nunits;
+
+	lockdep_assert_held(&subslab_lock);
+	atomic_sub(nunits, &subslab_slots_live);
+	atomic_sub(nunits, &s->subslab_live_slots);
+	WRITE_ONCE(slot->cache, NULL);
+	slot->freelist = NULL;
+	carrier->used_bm &= ~(GENMASK(nunits - 1, 0) << idx);
+	if (carrier->used_bm == 0) {
+		list_del_init(&carrier->lru);
+		return virt_to_folio(carrier);
+	}
+	if (list_empty(&carrier->lru))
+		list_add(&carrier->lru, &subslab_avail_carriers);
+	return NULL;
+}
+
+static void subslab_free_carrier_folio(struct folio *free_folio)
+{
+	free_folio->mapping = NULL;
+	__folio_clear_slab(free_folio);
+	mod_node_page_state(folio_pgdat(free_folio),
+			    NR_SLAB_UNRECLAIMABLE_B, -PAGE_SIZE);
+	atomic_dec(&subslab_carriers_live);
+	free_frozen_pages(&free_folio->page, 0);
+}
+
+static void subslab_rcu_free_slot(struct rcu_head *head)
+{
+	struct subslab_slot *slot = container_of(head, struct subslab_slot, rcu_head);
+	struct subslab_carrier *carrier =
+		(struct subslab_carrier *)((unsigned long)slot & PAGE_MASK);
+	unsigned int idx = slot - carrier->slots;
+	struct folio *free_folio;
+	unsigned long flags;
+
+	spin_lock_irqsave(&subslab_lock, flags);
+	free_folio = subslab_release_slot_locked(carrier, idx, slot->cache);
+	spin_unlock_irqrestore(&subslab_lock, flags);
+
+	if (free_folio)
+		subslab_free_carrier_folio(free_folio);
+}
+
+static void subslab_free(struct slab *slab, void *obj)
+{
+	struct subslab_carrier *carrier = slab_to_carrier(slab);
+	struct folio *free_folio = NULL;
+	struct subslab_slot *defer_rcu_slot = NULL;
+	unsigned int idx = subslab_ptr_idx(carrier, obj);
+	struct subslab_slot *slot = &carrier->slots[idx];
+	struct kmem_cache *s;
+	unsigned long flags;
+
+	spin_lock_irqsave(&subslab_lock, flags);
+	s = slot->cache;
+	slot->inuse--;
+	if (slot->inuse == 0) {
+		if (!list_empty(&slot->partial))
+			list_del_init(&slot->partial);
+		if (unlikely(s->flags & SLAB_TYPESAFE_BY_RCU)) {
+			slot->freelist = NULL;
+			defer_rcu_slot = slot;
+		} else {
+			free_folio = subslab_release_slot_locked(carrier, idx, s);
+		}
+	} else {
+		set_freepointer(s, obj, slot->freelist);
+		slot->freelist = obj;
+		if (list_empty(&slot->partial))
+			list_add(&slot->partial, &s->subslab_partial);
+	}
+	spin_unlock_irqrestore(&subslab_lock, flags);
+
+	if (defer_rcu_slot)
+		call_rcu(&defer_rcu_slot->rcu_head, subslab_rcu_free_slot);
+	if (free_folio)
+		subslab_free_carrier_folio(free_folio);
+}
+#endif /* CONFIG_ESP32P4_SLUB_SUBPAGE */
+
 static void *__slab_alloc_node(struct kmem_cache *s,
 		gfp_t gfpflags, int node, unsigned long addr, size_t orig_size)
 {
 	struct partial_context pc;
 	struct slab *slab;
 	void *object;
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (subslab_eligible(s))
+		return subslab_alloc(s, gfpflags);
+#endif
 
 	pc.flags = gfpflags;
 	pc.orig_size = orig_size;
@@ -5596,6 +5926,9 @@ static void *___kmalloc_large_node(size_t size, gfp_t flags, int node)
 		ptr = folio_address(folio);
 		lruvec_stat_mod_folio(folio, NR_SLAB_UNRECLAIMABLE_B,
 				      PAGE_SIZE << order);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+		atomic_add(1 << order, &subslab_large_kmalloc_pages);
+#endif
 		__folio_set_large_kmalloc(folio);
 	}
 
@@ -6468,6 +6801,15 @@ static void free_deferred_objects(struct irq_work *work)
 		void *x = pos;
 
 		slab = virt_to_slab(x);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+		if (unlikely(esp32p4_is_subslab(slab))) {
+			s = esp32p4_subslab_obj_cache(slab, x);
+			x -= s->offset;
+			set_freepointer(s, x, NULL);
+			subslab_free(slab, x);
+			continue;
+		}
+#endif
 		s = slab->slab_cache;
 
 		/* Point 'x' back to the beginning of allocated object */
@@ -6628,6 +6970,13 @@ static void do_slab_free(struct kmem_cache *s,
 				struct slab *slab, void *head, void *tail,
 				int cnt, unsigned long addr)
 {
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (unlikely(esp32p4_is_subslab(slab))) {
+		WARN_ON_ONCE(cnt != 1 || head != tail);
+		subslab_free(slab, head);
+		return;
+	}
+#endif
 	__slab_free(s, slab, head, tail, cnt, addr);
 }
 #endif /* CONFIG_SLUB_TINY */
@@ -6716,6 +7065,10 @@ static inline struct kmem_cache *virt_to_cache(const void *obj)
 	slab = virt_to_slab(obj);
 	if (WARN_ONCE(!slab, "%s: Object is not a Slab page!\n", __func__))
 		return NULL;
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (unlikely(esp32p4_is_subslab(slab)))
+		return esp32p4_subslab_obj_cache(slab, obj);
+#endif
 	return slab->slab_cache;
 }
 
@@ -6771,6 +7124,9 @@ static void free_large_kmalloc(struct folio *folio, void *object)
 
 	lruvec_stat_mod_folio(folio, NR_SLAB_UNRECLAIMABLE_B,
 			      -(PAGE_SIZE << order));
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	atomic_sub(1 << order, &subslab_large_kmalloc_pages);
+#endif
 	__folio_clear_large_kmalloc(folio);
 	free_frozen_pages(&folio->page, order);
 }
@@ -6805,8 +7161,18 @@ void kvfree_rcu_cb(struct rcu_head *head)
 	}
 
 	slab = folio_slab(folio);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (unlikely(esp32p4_is_subslab(slab))) {
+		s = esp32p4_subslab_obj_cache(slab, obj);
+		slab_addr = (void *)((unsigned long)obj & ~(SUBSLAB_SIZE - 1));
+	} else {
+		s = slab->slab_cache;
+		slab_addr = folio_address(folio);
+	}
+#else
 	s = slab->slab_cache;
 	slab_addr = folio_address(folio);
+#endif
 
 	if (is_kfence_address(obj)) {
 		obj = kfence_object_start(obj);
@@ -6845,7 +7211,12 @@ void kfree(const void *object)
 	}
 
 	slab = folio_slab(folio);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	s = unlikely(esp32p4_is_subslab(slab)) ?
+		esp32p4_subslab_obj_cache(slab, x) : slab->slab_cache;
+#else
 	s = slab->slab_cache;
+#endif
 	slab_free(s, slab, x, _RET_IP_);
 }
 EXPORT_SYMBOL(kfree);
@@ -6876,7 +7247,12 @@ void kfree_nolock(const void *object)
 	}
 
 	slab = folio_slab(folio);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	s = unlikely(esp32p4_is_subslab(slab)) ?
+		esp32p4_subslab_obj_cache(slab, x) : slab->slab_cache;
+#else
 	s = slab->slab_cache;
+#endif
 
 	memcg_slab_free_hook(s, slab, &x, 1);
 	alloc_tagging_slab_free_hook(s, slab, &x, 1);
@@ -6952,7 +7328,13 @@ __do_krealloc(const void *p, size_t new_size, unsigned long align, gfp_t flags, 
 			WARN_ON(p != folio_address(folio));
 			ks = folio_size(folio);
 		} else {
-			s = folio_slab(folio)->slab_cache;
+			struct slab *sb = folio_slab(folio);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+			s = unlikely(esp32p4_is_subslab(sb)) ?
+				esp32p4_subslab_obj_cache(sb, p) : sb->slab_cache;
+#else
+			s = sb->slab_cache;
+#endif
 			orig_size = get_orig_size(s, (void *)p);
 			ks = s->object_size;
 		}
@@ -7270,7 +7652,13 @@ int build_detached_freelist(struct kmem_cache *s, size_t size,
 		}
 		/* Derive kmem_cache from object */
 		df->slab = folio_slab(folio);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+		df->s = unlikely(esp32p4_is_subslab(df->slab)) ?
+			esp32p4_subslab_obj_cache(df->slab, object) :
+			df->slab->slab_cache;
+#else
 		df->s = df->slab->slab_cache;
+#endif
 	} else {
 		df->slab = folio_slab(folio);
 		df->s = cache_from_obj(s, object); /* Support for memcg */
@@ -7285,6 +7673,11 @@ int build_detached_freelist(struct kmem_cache *s, size_t size,
 		return size;
 
 	set_freepointer(df->s, object, NULL);
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (unlikely(esp32p4_is_subslab(df->slab)))
+		return size;
+#endif
 
 	same = size;
 	while (size) {
@@ -8045,6 +8438,10 @@ bool __kmem_cache_empty(struct kmem_cache *s)
 	int node;
 	struct kmem_cache_node *n;
 
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (atomic_read(&s->subslab_live_slots))
+		return false;
+#endif
 	for_each_kmem_cache_node(s, node, n)
 		if (n->nr_partial || node_nr_slabs(n))
 			return false;
@@ -8064,6 +8461,13 @@ int __kmem_cache_shutdown(struct kmem_cache *s)
 	/* we might have rcu sheaves in flight */
 	if (s->cpu_sheaves)
 		rcu_barrier();
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (s->flags & SLAB_TYPESAFE_BY_RCU)
+		rcu_barrier();
+	if (atomic_read(&s->subslab_live_slots))
+		return 1;
+#endif
 
 	/* Attempt to free all objects */
 	for_each_kmem_cache_node(s, node, n) {
@@ -8213,6 +8617,14 @@ void __check_heap_object(const void *ptr, unsigned long n,
 	ptr = kasan_reset_tag(ptr);
 
 	/* Find object and usable object size. */
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (unlikely(esp32p4_is_subslab(slab))) {
+		s = esp32p4_subslab_obj_cache(slab, ptr);
+		offset = (unsigned long)ptr & (SUBSLAB_SIZE - 1);
+		offset %= s->size;
+		goto check_offset;
+	}
+#endif
 	s = slab->slab_cache;
 
 	/* Reject impossible pointers. */
@@ -8225,6 +8637,8 @@ void __check_heap_object(const void *ptr, unsigned long n,
 		offset = ptr - kfence_object_start(ptr);
 	else
 		offset = (ptr - slab_address(slab)) % s->size;
+
+check_offset: __maybe_unused;
 
 	/* Adjust for redzone and reject if within the redzone. */
 	if (!is_kfence && kmem_cache_debug_flags(s, SLAB_RED_ZONE)) {
@@ -8437,6 +8851,11 @@ static struct kmem_cache * __init bootstrap(struct kmem_cache *static_cache)
 	struct kmem_cache_node *n;
 
 	memcpy(s, static_cache, kmem_cache->object_size);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	INIT_LIST_HEAD(&s->subslab_partial);
+	atomic_set(&s->subslab_live_slots, 0);
+	atomic_set(&s->normal_live_pages, 0);
+#endif
 
 	/*
 	 * This runs very early, and only the boot processor is supposed to be
@@ -8497,6 +8916,9 @@ void __init kmem_cache_init(void)
 
 	kmem_cache = bootstrap(&boot_kmem_cache);
 	kmem_cache_node = bootstrap(&boot_kmem_cache_node);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	subslab_ready = true;
+#endif
 
 	/* Now we can use the kmem_cache to allocate kmalloc slabs */
 	setup_kmalloc_cache_index_table();
@@ -8562,6 +8984,11 @@ int do_kmem_cache_create(struct kmem_cache *s, const char *name,
 #endif
 	s->align = args->align;
 	s->ctor = args->ctor;
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	INIT_LIST_HEAD(&s->subslab_partial);
+	atomic_set(&s->subslab_live_slots, 0);
+	atomic_set(&s->normal_live_pages, 0);
+#endif
 #ifdef CONFIG_HARDENED_USERCOPY
 	s->useroffset = args->useroffset;
 	s->usersize = args->usersize;
@@ -10082,3 +10509,44 @@ void get_slabinfo(struct kmem_cache *s, struct slabinfo *sinfo)
 	sinfo->cache_order = oo_order(s->oo);
 }
 #endif /* CONFIG_SLUB_DEBUG */
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+static int subslab_proc_show(struct seq_file *m, void *v)
+{
+	struct kmem_cache *s;
+	int carriers = atomic_read(&subslab_carriers_live);
+	int slots = atomic_read(&subslab_slots_live);
+	int normal = atomic_read(&subslab_normal_pages_live);
+	int large = atomic_read(&subslab_large_kmalloc_pages);
+
+	seq_printf(m, "carriers_live=%d (%luK) subslots_live=%d normal_pages=%d (%luK) large_kmalloc_pages=%d (%luK)\n",
+		   carriers, (unsigned long)carriers * (PAGE_SIZE / 1024), slots,
+		   normal, (unsigned long)normal * (PAGE_SIZE / 1024),
+		   large, (unsigned long)large * (PAGE_SIZE / 1024));
+
+	mutex_lock(&slab_mutex);
+	list_for_each_entry(s, &slab_caches, list) {
+		struct kmem_cache_node *n = get_node(s, 0);
+		unsigned long nr_partial = n ? n->nr_partial : 0;
+		int sub_slots = atomic_read(&s->subslab_live_slots);
+		int norm_pages = atomic_read(&s->normal_live_pages);
+
+		if (norm_pages || sub_slots || nr_partial ||
+		    s->size > (SUBSLAB_MAX_UNITS << SUBSLAB_SHIFT))
+			seq_printf(m, "%-24s size=%6u align=%6u flags=%#08x normal_pages=%3d (%4luK) sub_slots=%4d (%4luK) nr_partial=%lu\n",
+				   s->name, s->size, s->align, s->flags,
+				   norm_pages, (unsigned long)norm_pages * (PAGE_SIZE / 1024),
+				   sub_slots, (unsigned long)sub_slots * (SUBSLAB_SIZE / 1024),
+				   nr_partial);
+	}
+	mutex_unlock(&slab_mutex);
+	return 0;
+}
+
+static int __init subslab_proc_init(void)
+{
+	proc_create_single("subslab", 0444, NULL, subslab_proc_show);
+	return 0;
+}
+late_initcall(subslab_proc_init);
+#endif /* CONFIG_ESP32P4_SLUB_SUBPAGE */

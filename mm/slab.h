@@ -294,8 +294,20 @@ struct kmem_cache {
 	unsigned int usersize;		/* Usercopy region size */
 #endif
 
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	struct list_head subslab_partial;
+	atomic_t subslab_live_slots;
+	atomic_t normal_live_pages;
+#endif
+
 	struct kmem_cache_node *node[MAX_NUMNODES];
 };
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+bool esp32p4_is_subslab(const struct slab *slab);
+struct kmem_cache *esp32p4_subslab_obj_cache(const struct slab *slab,
+					     const void *obj);
+#endif
 
 #if defined(CONFIG_SYSFS) && !defined(CONFIG_SLUB_TINY)
 #define SLAB_SUPPORTS_SYSFS 1

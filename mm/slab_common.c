@@ -1012,6 +1012,11 @@ size_t __ksize(const void *object)
 		return folio_size(folio);
 	}
 
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (esp32p4_is_subslab(folio_slab(folio)))
+		return slab_ksize(esp32p4_subslab_obj_cache(folio_slab(folio), object));
+#endif
+
 #ifdef CONFIG_SLUB_DEBUG
 	skip_orig_size_check(folio_slab(folio)->slab_cache, object);
 #endif

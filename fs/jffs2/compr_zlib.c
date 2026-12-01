@@ -49,7 +49,11 @@ static int __init alloc_workspaces(void)
 
 	jffs2_dbg(1, "Allocated %d bytes for deflate workspace\n",
 		  zlib_deflate_workspacesize(MAX_WBITS, MAX_MEM_LEVEL));
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	inf_strm.workspace = kmalloc(zlib_inflate_workspacesize(), GFP_KERNEL);
+#else
 	inf_strm.workspace = vmalloc(zlib_inflate_workspacesize());
+#endif
 	if (!inf_strm.workspace) {
 		vfree(def_strm.workspace);
 		return -ENOMEM;
@@ -62,7 +66,11 @@ static int __init alloc_workspaces(void)
 static void free_workspaces(void)
 {
 	vfree(def_strm.workspace);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	kfree(inf_strm.workspace);
+#else
 	vfree(inf_strm.workspace);
+#endif
 }
 #else
 #define alloc_workspaces() (0)
