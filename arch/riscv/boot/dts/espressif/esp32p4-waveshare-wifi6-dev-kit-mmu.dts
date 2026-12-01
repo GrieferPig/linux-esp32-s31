@@ -22,6 +22,14 @@
 	status = "disabled";
 };
 
+&p4_fb {
+	status = "disabled";
+};
+
+&{/reserved-memory/framebuffer@49000000} {
+	status = "disabled";
+};
+
 &camera_buffers {
 	status = "disabled";
 };

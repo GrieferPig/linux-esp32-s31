@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "lp-i2c";
+	espressif,resource-claims = "i2c-display-pads";
+	espressif,gpio-claims = <7 8>;
+};
+
+&lp_i2c {
+	espressif,param-name = "clock-frequency";
+	espressif,param-values = <100000 400000>;
+	clock-frequency = <100000>;
+	status = "okay";
+};
