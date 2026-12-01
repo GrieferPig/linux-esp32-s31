@@ -154,6 +154,8 @@ enum apple_z2_variant {
 	APPLE_Z2_VARIANT_D20,
 	APPLE_Z2_VARIANT_D201,
 	APPLE_Z2_VARIANT_D21,
+	/* iPad 8: the iPad 7's runtime on the HID-transport HBPP 0x104 bootloader */
+	APPLE_Z2_VARIANT_J171A,
 };
 
 struct apple_z2_hbpp_reg {
@@ -222,6 +224,9 @@ struct apple_z2_n1_info {
  * @recover_control_stall: restart after a sustained control-only runtime loop
  * @shifted_reply_header: accept an interrupt reply whose header arrives one
  *			byte late, leaving only the low checksum byte
+ * @upload_hz:		firmware upload clock, if above the device's
+ * @hbpp_blob_max:	most payload bytes the bootloader takes per data
+ *			packet; 0 for no limit
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -233,6 +238,7 @@ struct apple_z2_chip_info {
 	bool recover_control_stall;
 	bool shifted_reply_header;
 	unsigned int upload_hz;	/* firmware upload clock, if above the device's */
+	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -321,12 +327,26 @@ struct apple_z2 {
 	const char *fw_name;
 	u8 *tx_buf;
 	u8 *rx_buf;
+	size_t rx_buf_size;
+	u16 max_packet_size;	/* DeviceInfo's runtime window, J171a */
+	bool runtime_resync;	/* J171a: query the result length twice */
 };
 
 static bool apple_z2_uses_ipad_protocol(const struct apple_z2 *z2)
 {
 	return z2->variant == APPLE_Z2_VARIANT_J172 ||
-	       z2->variant == APPLE_Z2_VARIANT_J71B;
+	       z2->variant == APPLE_Z2_VARIANT_J71B ||
+	       z2->variant == APPLE_Z2_VARIANT_J171A;
+}
+
+/*
+ * The iPad 8 (K1F19,9) runs the iPad 7's reports behind iOS's
+ * AppleHIDTransportSPI: byte-wide transfers, every reply validated, an exact
+ * result length and a runtime window from DeviceInfo.
+ */
+static bool apple_z2_is_j171a(const struct apple_z2 *z2)
+{
+	return z2->variant == APPLE_Z2_VARIANT_J171A;
 }
 
 static bool apple_z2_is_k1(const struct apple_z2 *z2)
@@ -382,6 +402,15 @@ static int apple_z2_spi_transfer(struct apple_z2 *z2,
 	unsigned int expected = 0, i;
 	int error;
 
+	if (apple_z2_is_j171a(z2)) {
+		/*
+		 * The firmware's transport is byte-oriented; a 16-bit word
+		 * would swap each byte pair on the wire.
+		 */
+		for (i = 0; i < count; i++)
+			xfers[i].bits_per_word = 8;
+		return spi_sync_transfer(z2->spidev, xfers, count);
+	}
 	if (!apple_z2_is_j72(z2))
 		return spi_sync_transfer(z2->spidev, xfers, count);
 	spi_message_init(&message);
@@ -495,6 +524,8 @@ static void apple_z2_z2_checksum(u8 *cmd, unsigned int len);
 static bool apple_z2_z2_checksum_valid(const u8 *cmd, unsigned int len);
 static int apple_z2_hbpp_xfer(struct apple_z2 *z2, unsigned int len);
 static int apple_z2_hbpp_nop(struct apple_z2 *z2);
+static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
+				       u32 size, bool init, bool defer_irq_wait);
 static void apple_z2_platform_power_off(struct apple_z2 *z2);
 static int apple_z2_j71t_boot(struct apple_z2 *z2);
 static int apple_z2_boot(struct apple_z2 *z2);
@@ -908,6 +939,30 @@ static void apple_z2_dispatch_frame(struct apple_z2 *z2, const u8 *payload,
 		return;
 	}
 
+	/* The iPad 8 sends a sequence of reports, each bounded by its length. */
+	if (apple_z2_is_j171a(z2)) {
+		while (payload_len) {
+			if (payload_len < 4 ||
+			    payload[0] != APPLE_Z2_FRAME_INPUT_REPORT)
+				goto malformed;
+			report_len = get_unaligned_le16(payload + 2);
+			if (report_len > payload_len - 4)
+				goto malformed;
+			report = payload + 4;
+			if ((payload[1] & APPLE_Z2_INTERFACE_GRAPE) && report_len &&
+			    report[0] == APPLE_Z2_HID_REPORT_ID)
+				apple_z2_parse_touches(z2, report, report_len);
+			payload += 4 + report_len;
+			payload_len -= 4 + report_len;
+		}
+		return;
+malformed:
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "malformed input report, %zu bytes left\n",
+				     payload_len);
+		return;
+	}
+
 	if (payload_len < 4 || payload[0] != APPLE_Z2_FRAME_INPUT_REPORT)
 		return;
 
@@ -955,6 +1010,110 @@ static bool apple_z2_gen2_packet_valid(const u8 *buf, size_t buf_len,
 		checksum -= buf[5 + i];
 
 	return !checksum;
+}
+
+/*
+ * The iPad 8's result length (iOS deviceGetResultLength, Round To Bytes 1):
+ * an E1 reply with a valid checksum, the pending byte count at 1, and a
+ * transfer of exactly that count and the five header bytes. Zero pending is
+ * a valid idle reply.
+ */
+static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
+{
+	const u8 *reply = z2->rx_buf;
+	size_t total;
+	u16 pending;
+
+	*wire_len = 0;
+	if (reply[0] != APPLE_Z2_REPLY_INTERRUPT_DATA)
+		return -EPROTO;
+	if (!apple_z2_z2_checksum_valid(reply, APPLE_Z2_CMD_SIZE))
+		return -EBADMSG;
+	pending = get_unaligned_le16(reply + 1);
+	if (!pending)
+		return 0;
+	total = (size_t)pending + 5;
+	if (total > z2->max_packet_size || total > z2->rx_buf_size)
+		return -EMSGSIZE;
+	*wire_len = total;
+	return 0;
+}
+
+static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
+{
+	struct spi_transfer xfer = { };
+	unsigned int queries = z2->runtime_resync ? 2 : 1;
+	size_t pkt_len;
+	u16 payload_len;
+	u8 counter;
+	int error;
+
+	z2->runtime_frame_valid = false;
+	z2->runtime_queue_empty = false;
+	counter = z2->index_parity + 1;
+	do {
+		memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
+		memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
+		z2->tx_buf[0] = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
+		z2->tx_buf[1] = counter;
+		apple_z2_z2_checksum(z2->tx_buf, APPLE_Z2_CMD_SIZE);
+		xfer.tx_buf = z2->tx_buf;
+		xfer.rx_buf = z2->rx_buf;
+		xfer.len = APPLE_Z2_CMD_SIZE;
+		error = apple_z2_spi_transfer(z2, &xfer, 1);
+		if (error)
+			return error;
+		apple_z2_post_z2_xfer_delay(z2);
+		error = apple_z2_j171a_result_length(z2, &pkt_len);
+		if (error)
+			return error;
+	} while (--queries);
+
+	if (!pkt_len) {
+		/* iOS accepts an idle reply and moves on to the other tag. */
+		z2->runtime_queue_empty = true;
+		z2->index_parity = !z2->index_parity;
+		return 0;
+	}
+
+	memset(z2->rx_buf, 0xa5, pkt_len);
+	xfer.tx_buf = z2->rx_buf;
+	xfer.rx_buf = z2->rx_buf;
+	xfer.len = pkt_len;
+	error = apple_z2_spi_transfer(z2, &xfer, 1);
+	if (error)
+		return error;
+
+	if (!apple_z2_gen2_packet_valid(z2->rx_buf, pkt_len, counter, true,
+					true))
+		return -EPROTO;
+	z2->runtime_frame_valid = true;
+	payload_len = get_unaligned_le16(z2->rx_buf + 2);
+	apple_z2_dispatch_frame(z2, z2->rx_buf + 5, payload_len - 2);
+	z2->index_parity = !z2->index_parity;
+	return 0;
+}
+
+/* iOS retries a rejected result up to five times, asking the length twice. */
+static int apple_z2_j171a_read_packet(struct apple_z2 *z2)
+{
+	unsigned int attempt;
+	int error;
+
+	for (attempt = 0; attempt < 5; attempt++) {
+		if (attempt)
+			usleep_range(1000, 1100);
+		error = apple_z2_j171a_read_packet_once(z2);
+		if (!error) {
+			z2->runtime_resync = false;
+			return 0;
+		}
+		z2->runtime_resync = true;
+	}
+	dev_warn_ratelimited(&z2->spidev->dev,
+			     "result read failed after %u attempts: %d\n",
+			     attempt, error);
+	return error;
 }
 
 /*
@@ -1112,6 +1271,8 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 
 	if (apple_z2_is_k1(z2))
 		return apple_z2_k1_read_packet(z2);
+	if (apple_z2_is_j171a(z2))
+		return apple_z2_j171a_read_packet(z2);
 
 	z2->runtime_frame_valid = false;
 	z2->runtime_queue_empty = false;
@@ -1285,6 +1446,7 @@ static void apple_z2_reset_protocol(struct apple_z2 *z2)
 	z2->runtime_frame_valid = false;
 	z2->surface_descriptor_valid = false;
 	z2->control_reads = 0;
+	z2->runtime_resync = false;
 }
 
 static int apple_z2_advance_protocol(struct apple_z2 *z2,
@@ -1352,6 +1514,18 @@ static void apple_z2_apply_z2_delays(struct apple_z2 *z2)
 	if (apple_z2_uses_gen1_data(z2)) {
 		hold_us = z2->info->cs_hold_us;
 		inactive_us = z2->info->cs_inactive_us;
+	}
+
+	/*
+	 * K1F19,9 gives chip select a preamble of 0 ns and a postamble of
+	 * 10000 ns: a hold, without setup or inactive time.
+	 */
+	if (apple_z2_is_j171a(z2)) {
+		memset(&z2->spidev->cs_setup, 0, sizeof(z2->spidev->cs_setup));
+		apple_z2_set_spi_delay(&z2->spidev->cs_hold, cs_delay_us);
+		memset(&z2->spidev->cs_inactive, 0,
+		       sizeof(z2->spidev->cs_inactive));
+		return;
 	}
 
 	if (cs_delay_us) {
@@ -1459,7 +1633,8 @@ static int apple_z2_read_device_info_locked(struct apple_z2 *z2)
 	u16 max_packet_size;
 	u8 interface_version;
 	u8 platform_id;
-	bool checksum_valid;
+	bool checksum_valid = false;
+	unsigned int attempt;
 	int error;
 
 	/* Matching K1 ProtocolZ2 supports wake before DeviceInfo discovery. */
@@ -1469,20 +1644,28 @@ static int apple_z2_read_device_info_locked(struct apple_z2 *z2)
 		return error;
 	usleep_range(2000, 2100);
 
-	error = apple_z2_z2_cmd_locked_delay(z2, APPLE_Z2_CMD_DEVICE_INFO, 0,
-					     "device-info", false);
-	if (error)
-		return error;
+	/* iOS's getDeviceInfo tries the request and its reply four times. */
+	for (attempt = 0; attempt < (apple_z2_is_j171a(z2) ? 4 : 1); attempt++) {
+		if (attempt)
+			usleep_range(5000, 5100);
+		error = apple_z2_z2_cmd_locked_delay(z2, APPLE_Z2_CMD_DEVICE_INFO,
+						     0, "device-info", false);
+		if (error)
+			return error;
 
-	apple_z2_post_z2_xfer_delay(z2);
+		apple_z2_post_z2_xfer_delay(z2);
 
-	/* Matching K1 ProtocolZ2 retrieves DeviceInfo with LAST (0xe1). */
-	error = apple_z2_z2_cmd_locked_delay(z2, APPLE_Z2_CMD_LAST, 0,
-					     "device-info-reply", false);
-	if (error)
-		return error;
+		/* Matching K1 ProtocolZ2 retrieves DeviceInfo with LAST (0xe1). */
+		error = apple_z2_z2_cmd_locked_delay(z2, APPLE_Z2_CMD_LAST, 0,
+						     "device-info-reply", false);
+		if (error)
+			return error;
 
-	checksum_valid = apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE);
+		checksum_valid = apple_z2_z2_checksum_valid(z2->rx_buf,
+							    APPLE_Z2_CMD_SIZE);
+		if (z2->rx_buf[0] == APPLE_Z2_CMD_DEVICE_INFO && checksum_valid)
+			break;
+	}
 	if (z2->rx_buf[0] != APPLE_Z2_CMD_DEVICE_INFO || !checksum_valid)
 		return -EPROTO;
 
@@ -1494,6 +1677,23 @@ static int apple_z2_read_device_info_locked(struct apple_z2 *z2)
 	    (max_packet_size < APPLE_Z2_CMD_SIZE ||
 	     max_packet_size > APPLE_Z2_K1_MAX_PACKET_SIZE - 8))
 		return -EMSGSIZE;
+
+	/* Results are read up to the window DeviceInfo advertises. */
+	if (apple_z2_is_j171a(z2)) {
+		if (max_packet_size < APPLE_Z2_CMD_SIZE)
+			return -EMSGSIZE;
+		if (max_packet_size > z2->rx_buf_size) {
+			u8 *buf = devm_kzalloc(&z2->spidev->dev, max_packet_size,
+					       GFP_KERNEL);
+
+			if (!buf)
+				return -ENOMEM;
+			devm_kfree(&z2->spidev->dev, z2->rx_buf);
+			z2->rx_buf = buf;
+			z2->rx_buf_size = max_packet_size;
+		}
+		z2->max_packet_size = max_packet_size;
+	}
 
 	dev_dbg(&z2->spidev->dev,
 		"device info: platform=%u interface=%u max-packet=%u\n",
@@ -1534,6 +1734,19 @@ static int apple_z2_write_report_locked(struct apple_z2 *z2, u8 report,
 	    (z2->rx_buf[0] != APPLE_Z2_CMD_LAST ||
 	     !apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE)))
 		return -EPROTO;
+
+	/* The iPad 8 confirms the write: its command, report and status 0. */
+	if (apple_z2_is_j171a(z2)) {
+		if (z2->rx_buf[0] != APPLE_Z2_CMD_LAST)
+			return -EPROTO;
+		if (!apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE))
+			return -EBADMSG;
+		if (z2->rx_buf[8])
+			return -EIO;
+		if (z2->rx_buf[6] != APPLE_Z2_CMD_CTRL_WRITE_SHORT ||
+		    z2->rx_buf[7] != report)
+			return -EPROTO;
+	}
 
 	return 0;
 }
@@ -1576,6 +1789,22 @@ static int apple_z2_read_report_info_locked(struct apple_z2 *z2, u8 report,
 	return 0;
 }
 
+/* The iPad 8's read reply: its command, report, status 0 and checksum. */
+static int apple_z2_j171a_check_report(struct apple_z2 *z2, u8 report,
+				       u16 len)
+{
+	u8 command = len <= 11 ? APPLE_Z2_CMD_CTRL_READ_SHORT :
+				 APPLE_Z2_CMD_CTRL_READ_LONG;
+	size_t size = len <= 11 ? APPLE_Z2_CMD_SIZE : (size_t)len + 5;
+
+	if (z2->rx_buf[0] != command || z2->rx_buf[1] != report ||
+	    z2->rx_buf[2])
+		return -EPROTO;
+	if (!apple_z2_z2_checksum_valid(z2->rx_buf, size))
+		return -EBADMSG;
+	return 0;
+}
+
 static int apple_z2_read_report_locked(struct apple_z2 *z2, u8 report,
 				       u16 len, const char *tag)
 {
@@ -1585,6 +1814,9 @@ static int apple_z2_read_report_locked(struct apple_z2 *z2, u8 report,
 	int error;
 
 	if (!len || len > APPLE_Z2_RX_BUF_SIZE - 5)
+		return -EMSGSIZE;
+	if (apple_z2_is_j171a(z2) &&
+	    (len > 512 || (size_t)len + 5 > z2->max_packet_size))
 		return -EMSGSIZE;
 
 	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
@@ -1608,6 +1840,8 @@ static int apple_z2_read_report_locked(struct apple_z2 *z2, u8 report,
 		snprintf(last_tag, sizeof(last_tag), "%s-last", tag);
 		error = apple_z2_z2_cmd_locked(z2, APPLE_Z2_CMD_LAST, 0,
 					       last_tag);
+		if (!error && apple_z2_is_j171a(z2))
+			error = apple_z2_j171a_check_report(z2, report, len);
 		if (!error)
 			dev_dbg(&z2->spidev->dev, "%s short read done\n",
 				tag);
@@ -1644,6 +1878,8 @@ static int apple_z2_read_report_locked(struct apple_z2 *z2, u8 report,
 	apple_z2_post_z2_xfer_delay(z2);
 	dev_dbg(&z2->spidev->dev, "%s long read len=%u\n", tag, data_len);
 
+	if (apple_z2_is_j171a(z2))
+		return apple_z2_j171a_check_report(z2, report, len);
 	return 0;
 }
 
@@ -2102,7 +2338,9 @@ static int apple_z2_j172_init_reads_locked(struct apple_z2 *z2)
 	/* J71b firmware reports 0x73 as unsupported (status 2, no data). */
 	if (apple_z2_is_j71b(z2) && status == 2 && !prop_len) {
 		prop_len = 0;
-	} else if (status || prop_len != 8) {
+	} else if (status ||
+		   (apple_z2_is_j171a(z2) ? !prop_len || prop_len > 512 :
+					    prop_len != 8)) {
 		return -EPROTO;
 	} else {
 		error = apple_z2_read_report_locked(z2, 0x73, prop_len,
@@ -2136,7 +2374,7 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 {
 	static const u8 rep9d[] = { 0x01, 0x00, 0x00, 0x00,
 				    0x00, 0x00, 0x00, 0x00 };
-	static const u8 repbf[] = { 0x9d, 0x81, 0x09, 0x00 };
+	u8 repbf[] = { 0x9d, 0x81, 0x09, 0x00 };
 	u8 status;
 	u16 len;
 	int error;
@@ -2173,6 +2411,13 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 		return error;
 	if (status || len != sizeof(repbf))
 		return -EPROTO;
+	/* The iPad 8 writes back the mode its firmware reports. */
+	if (apple_z2_is_j171a(z2)) {
+		error = apple_z2_read_report_locked(z2, 0xbf, len, "bf-read");
+		if (error)
+			return error;
+		memcpy(repbf, z2->rx_buf + 3, sizeof(repbf));
+	}
 	error = apple_z2_write_report_locked(z2, 0xbf, repbf,
 					     sizeof(repbf), "j172-bf");
 	if (error)
@@ -2687,12 +2932,14 @@ static void apple_z2_pulse_gpio_pair(struct gpio_desc *gpio0,
 static int apple_z2_j172_sync_claim_gpios(struct apple_z2 *z2)
 {
 	struct device *dev = &z2->spidev->dev;
+	/* iOS leaves the iPad 8's sync pins inputs until it routes them. */
+	enum gpiod_flags flags = apple_z2_is_j171a(z2) ? GPIOD_IN : GPIOD_OUT_LOW;
 	int error;
 
 	if (!z2->display_sync1_gpio) {
 		z2->display_sync1_gpio =
 			devm_gpiod_get_optional(dev, "display-sync1",
-						GPIOD_OUT_LOW);
+						flags);
 		if (IS_ERR(z2->display_sync1_gpio)) {
 			error = PTR_ERR(z2->display_sync1_gpio);
 			z2->display_sync1_gpio = NULL;
@@ -2703,7 +2950,7 @@ static int apple_z2_j172_sync_claim_gpios(struct apple_z2 *z2)
 	if (!z2->display_sync_gpio) {
 		z2->display_sync_gpio =
 			devm_gpiod_get_optional(dev, "display-sync",
-						GPIOD_OUT_LOW);
+						flags);
 		if (IS_ERR(z2->display_sync_gpio)) {
 			error = PTR_ERR(z2->display_sync_gpio);
 			z2->display_sync_gpio = NULL;
@@ -2867,7 +3114,8 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 		return;
 	}
 
-	if (apple_z2_is_iphone7_plus(z2) || apple_z2_is_n61(z2))
+	if (apple_z2_is_iphone7_plus(z2) || apple_z2_is_n61(z2) ||
+	    apple_z2_is_j171a(z2))
 		gpiod_set_value_cansleep(z2->reset_gpio, 1);
 
 	if (z2->clk_enabled) {
@@ -2970,6 +3218,50 @@ static int apple_z2_k1_power_on(struct apple_z2 *z2)
 err_power_off:
 	apple_z2_platform_power_off(z2);
 	return dev_err_probe(&z2->spidev->dev, error, "power-on failed\n");
+}
+
+/*
+ * iPad 8 (ADT multi-touch): its analog and LDO supplies are SMC switches
+ * (function-power_ana rLD5, function-power_ldo rLDn), then the sync pins,
+ * the reference clock and 15 ms, under reset. The supplies stay on, as
+ * dr1408 found them working; a power cycle is not needed between boots.
+ */
+static int apple_z2_j171a_power_on(struct apple_z2 *z2)
+{
+	int error;
+
+	gpiod_set_value_cansleep(z2->reset_gpio, 1);
+	if (!z2->ana_enabled) {
+		error = regulator_enable(z2->ana_supply);
+		if (error)
+			return dev_err_probe(&z2->spidev->dev, error,
+					     "analog supply enable failed\n");
+		z2->ana_enabled = true;
+	}
+	if (!z2->core_enabled) {
+		error = regulator_enable(z2->core_supply);
+		if (error)
+			return dev_err_probe(&z2->spidev->dev, error,
+					     "LDO supply enable failed\n");
+		z2->core_enabled = true;
+	}
+	error = apple_z2_j172_sync_set_active(z2);
+	if (error)
+		goto err_power_off;
+	error = apple_z2_enable_clock(z2);
+	if (error)
+		goto err_power_off;
+	usleep_range(15000, 16000);
+	error = apple_z2_advance_protocol(z2, APPLE_Z2_STATE_OFF,
+					  APPLE_Z2_STATE_POWERED);
+	if (error)
+		goto err_power_off;
+	z2->platform_powered = true;
+	return 0;
+
+err_power_off:
+	apple_z2_platform_power_off(z2);
+	return error;
 }
 
 static int apple_z2_j172_power_on(struct apple_z2 *z2)
@@ -3161,6 +3453,8 @@ static int apple_z2_platform_power_on(struct apple_z2 *z2)
 		return apple_z2_j71b_power_on(z2);
 	if (apple_z2_uses_n1(z2))
 		return apple_z2_j71t_power_on(z2);
+	if (apple_z2_is_j171a(z2))
+		return apple_z2_j171a_power_on(z2);
 	if (apple_z2_uses_ipad_protocol(z2))
 		return apple_z2_j172_power_on(z2);
 	if (apple_z2_is_iphone7_plus(z2))
@@ -3370,6 +3664,51 @@ static const u8 *apple_z2_build_iphone7_cal(struct apple_z2 *z2,
 		return ERR_PTR(error);
 
 	return apple_z2_build_hbpp_blob(z2, address, cal_data, cal_size, size);
+}
+
+/*
+ * Send a calibration in HBPP data packets of at most @blob_max payload bytes
+ * at advancing addresses, as the firmware file's own blobs are split.
+ */
+static int apple_z2_send_split_cal(struct apple_z2 *z2, const char *property,
+				   u32 address, u32 max_size, size_t blob_max)
+{
+	size_t offset, part, size;
+	int cal_size;
+	int error;
+
+	if (!device_property_present(&z2->spidev->dev, property)) {
+		dev_info(&z2->spidev->dev, "no %s, keeping the firmware default\n",
+			 property);
+		return 0;
+	}
+	cal_size = device_property_count_u8(&z2->spidev->dev, property);
+	if (cal_size <= 0)
+		return cal_size ?: -EINVAL;
+	if (cal_size > max_size)
+		return -E2BIG;
+
+	u8 *cal_data __free(kfree) = kmalloc(cal_size, GFP_KERNEL);
+	if (!cal_data)
+		return -ENOMEM;
+	error = device_property_read_u8_array(&z2->spidev->dev, property,
+					      cal_data, cal_size);
+	if (error)
+		return error;
+
+	for (offset = 0; offset < cal_size; offset += part) {
+		part = min_t(size_t, cal_size - offset, blob_max);
+		u8 *blob __free(kfree) =
+			apple_z2_build_hbpp_blob(z2, address + offset,
+						 cal_data + offset, part, &size);
+		if (IS_ERR(blob))
+			return PTR_ERR(no_free_ptr(blob));
+		error = apple_z2_send_firmware_blob(z2, blob, size, false,
+						    false);
+		if (error)
+			return error;
+	}
+	return 0;
 }
 
 /* N1 controller values are two BE16 halves, low half first. */
@@ -3819,6 +4158,7 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 		.bits_per_word = 8,
 	};
 	u16 expected_ack = 0;
+	unsigned int attempt = 0;
 	bool ready;
 	int error;
 
@@ -3831,7 +4171,8 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	 * swap every byte pair a second time.
 	 */
 	if (!init && !apple_z2_is_iphone7_plus(z2) &&
-	    !apple_z2_is_k1(z2) && size >= z2->bpw16_min_len)
+	    !apple_z2_is_k1(z2) && !apple_z2_is_j171a(z2) &&
+	    size >= z2->bpw16_min_len)
 		blob_xfer.bits_per_word = 16;
 	if (init && apple_z2_is_j71b(z2))
 		blob_xfer.speed_hz = 500000;
@@ -3854,7 +4195,7 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	z2->tx_buf[0] = 0x1a;
 	z2->tx_buf[1] = 0xa1;
 	apple_z2_avoid_short_dma(z2, &ack_xfer);
-	if (apple_z2_is_k1(z2) && !init) {
+	if ((apple_z2_is_k1(z2) || apple_z2_is_j171a(z2)) && !init) {
 		if (size >= 20 && get_unaligned_be32(data) == 0x18e13001) {
 			expected_ack = APPLE_Z2_HBPP_ACK_BLOB;
 		} else if (size == 16 && get_unaligned_be16(data) == 0x1e33) {
@@ -3868,6 +4209,8 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 	}
 
 	reinit_completion(&z2->boot_irq);
+retry:
+	attempt++;
 	error = spi_sync_transfer(z2->spidev, &blob_xfer, 1);
 	if (error)
 		return error;
@@ -3884,6 +4227,13 @@ static int apple_z2_send_firmware_blob(struct apple_z2 *z2, const u8 *data,
 		error = spi_sync_transfer(z2->spidev, &ack_xfer, 1);
 		if (error)
 			return error;
+		/* iOS sends a rejected iPad 8 data packet up to five times. */
+		if (expected_ack == APPLE_Z2_HBPP_ACK_BLOB &&
+		    apple_z2_is_j171a(z2) && attempt < 5 &&
+		    get_unaligned_be16(z2->rx_buf) != expected_ack) {
+			apple_z2_post_ack_delay(z2);
+			goto retry;
+		}
 		if (expected_ack &&
 		    get_unaligned_be16(z2->rx_buf) != expected_ack)
 			return dev_err_probe(&z2->spidev->dev, -EPROTO,
@@ -3989,7 +4339,8 @@ static int apple_z2_wait_ready_irq(struct apple_z2 *z2, u32 timeout_ms)
 	if (!apple_z2_uses_hbpp14(z2))
 		return 0;
 
-	if (apple_z2_uses_ipad_protocol(z2) &&
+	/* The iPad 7 interrupts twice after the upload, the iPad 8 once. */
+	if (apple_z2_uses_ipad_protocol(z2) && !apple_z2_is_j171a(z2) &&
 	    !apple_z2_wait_firmware_irq(z2, timeout_ms))
 		return -ETIMEDOUT;
 
@@ -4241,6 +4592,15 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 				break;
 			}
 
+			if (z2->info->hbpp_blob_max) {
+				error = apple_z2_send_split_cal(z2, property,
+								address, max_size,
+								z2->info->hbpp_blob_max);
+				if (error)
+					return error;
+				break;
+			}
+
 			if (apple_z2_is_n61(z2)) {
 				data = apple_z2_build_n61_cal(z2, property, address,
 							      max_size, provider, &size);
@@ -4364,11 +4724,14 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		return error;
 	}
 
-	z2->booted = true;
+	/* The iPad 8's interrupts must not take control replies during setup. */
+	if (!apple_z2_is_j171a(z2))
+		z2->booted = true;
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_read_packet(z2);
 	if (!error && apple_z2_uses_ipad_protocol(z2) && !z2->runtime_frame_valid &&
-	    !(apple_z2_is_j71b(z2) && z2->runtime_queue_empty))
+	    !((apple_z2_is_j71b(z2) || apple_z2_is_j171a(z2)) &&
+	      z2->runtime_queue_empty))
 		error = -EPROTO;
 	if (!error && apple_z2_uses_ipad_protocol(z2))
 		error = apple_z2_advance_protocol(z2, APPLE_Z2_STATE_DEVICE_INFO,
@@ -4402,6 +4765,15 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	if (!error && apple_z2_is_j71b(z2) && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
 		apple_z2_irq_on(z2);
+	}
+	if (!error && apple_z2_is_j171a(z2)) {
+		/*
+		 * Control replies can still be queued at the handoff, and an
+		 * edge during setup was taken as a boot interrupt: read once.
+		 */
+		z2->runtime_resync = true;
+		z2->booted = true;
+		error = apple_z2_read_packet(z2);
 	}
 	mutex_unlock(&z2->io_lock);
 	return error;
@@ -4646,8 +5018,10 @@ static int apple_z2_boot(struct apple_z2 *z2)
 	if (error)
 		goto err_stop;
 
+	/* The iPad 8's bootloader may not interrupt; HBPP readiness decides. */
 	if (!wait_for_completion_timeout(&z2->boot_irq,
-					 msecs_to_jiffies(z2->boot_timeout_ms))) {
+					 msecs_to_jiffies(z2->boot_timeout_ms)) &&
+	    !apple_z2_is_j171a(z2)) {
 		error = -ETIMEDOUT;
 		goto err_stop;
 	}
@@ -5532,6 +5906,12 @@ static const struct apple_z2_chip_info apple_z2_j172_info = {
 	.variant = APPLE_Z2_VARIANT_J172,
 };
 
+static const struct apple_z2_chip_info apple_z2_j171a_info = {
+	.name = "iPad 8 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_J171A,
+	.hbpp_blob_max = 0x3f0,
+};
+
 static const struct apple_z2_chip_info apple_z2_d11_info = {
 	.name = "iPhone9,2 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_D11,
@@ -5610,6 +5990,7 @@ static int apple_z2_probe(struct spi_device *spi)
 	z2->rx_buf = devm_kzalloc(dev, APPLE_Z2_RX_BUF_SIZE, GFP_KERNEL);
 	if (!z2->rx_buf)
 		return -ENOMEM;
+	z2->rx_buf_size = APPLE_Z2_RX_BUF_SIZE;
 
 	z2->spidev = spi;
 	z2->info = info;
@@ -5721,6 +6102,16 @@ static int apple_z2_probe(struct spi_device *spi)
 
 	if (apple_z2_is_j72(z2) && (!z2->sync_active || !z2->sync_inactive))
 		return dev_err_probe(dev, -EINVAL, "missing J72 display-sync states\n");
+	if (apple_z2_is_j171a(z2)) {
+		z2->ana_supply = devm_regulator_get(dev, "ana");
+		if (IS_ERR(z2->ana_supply))
+			return dev_err_probe(dev, PTR_ERR(z2->ana_supply),
+					     "unable to get analog supply\n");
+		z2->core_supply = devm_regulator_get(dev, "core");
+		if (IS_ERR(z2->core_supply))
+			return dev_err_probe(dev, PTR_ERR(z2->core_supply),
+					     "unable to get LDO supply\n");
+	}
 	if (apple_z2_is_k1(z2)) {
 		z2->ana_supply = devm_regulator_get(dev, "ana");
 		if (IS_ERR(z2->ana_supply))
@@ -5755,17 +6146,22 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (apple_z2_is_k1(z2) && !z2->power_ldo_gpio)
 		return dev_err_probe(dev, -EINVAL, "missing LDO GPIO\n");
 	z2->display_sync_gpio =
-		devm_gpiod_get_optional(dev, "display-sync", GPIOD_OUT_LOW);
+		devm_gpiod_get_optional(dev, "display-sync",
+					apple_z2_is_j171a(z2) ? GPIOD_IN :
+								GPIOD_OUT_LOW);
 	if (IS_ERR(z2->display_sync_gpio))
 		return dev_err_probe(dev, PTR_ERR(z2->display_sync_gpio),
 				     "unable to get display-sync GPIO\n");
 	z2->display_sync1_gpio =
-		devm_gpiod_get_optional(dev, "display-sync1", GPIOD_OUT_LOW);
+		devm_gpiod_get_optional(dev, "display-sync1",
+					apple_z2_is_j171a(z2) ? GPIOD_IN :
+								GPIOD_OUT_LOW);
 	if (IS_ERR(z2->display_sync1_gpio))
 		return dev_err_probe(dev, PTR_ERR(z2->display_sync1_gpio),
 				     "unable to get display-sync1 GPIO\n");
 
-	if (apple_z2_is_n61(z2) || apple_z2_is_j72(z2) || apple_z2_is_k1(z2))
+	if (apple_z2_is_n61(z2) || apple_z2_is_j72(z2) || apple_z2_is_k1(z2) ||
+	    apple_z2_is_j171a(z2))
 		z2->clk = devm_clk_get(dev, NULL);
 	else
 		z2->clk = devm_clk_get_optional(dev, NULL);
@@ -5973,6 +6369,13 @@ static void apple_z2_remove(struct spi_device *spi)
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
 	apple_z2_stop(z2);
+	/* The iPad 8's supplies stay on across boots; drop them on unbind. */
+	if (apple_z2_is_j171a(z2)) {
+		if (z2->core_enabled && !regulator_disable(z2->core_supply))
+			z2->core_enabled = false;
+		if (z2->ana_enabled && !regulator_disable(z2->ana_supply))
+			z2->ana_enabled = false;
+	}
 }
 
 static void apple_z2_shutdown(struct spi_device *spi)
@@ -6080,6 +6483,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j207-touchscreen", .data = &apple_z2_j207_info },
 	{ .compatible = "apple,j208-touchscreen", .data = &apple_z2_j208_info },
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
+	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
 	{ .compatible = "apple,d20-touchscreen", .data = &apple_z2_iphone8_global_info },
@@ -6108,6 +6512,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j207-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j207_info },
 	{ .name = "j208-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j208_info },
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
+	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
 	{ .name = "d20-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_global_info },
