@@ -86,6 +86,15 @@
 };
 
 /*
+ * The loader's framebuffer is x2r10g10b10, as on the iPhone XR, and sRGB
+ * values copied into it show far too bright: like the XR's, it is taken as
+ * Apple's linear extended range, so simpledrm converts for it.
+ */
+&framebuffer0 {
+	apple,extended-range-linear;
+};
+
+/*
  * Bluetooth: the BCM4357's Bluetooth half, on UART1 (ADT uart1/bluetooth).
  * The pins follow the ADT's function-tx (211, RX next) and function-rts
  * (213, CTS next); power is the SMC GPIO key gP09, as the Wi-Fi half's is
