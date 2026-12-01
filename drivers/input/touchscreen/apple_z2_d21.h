@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * Apple Z2 touchscreen: the iPhone 8 Plus (D21, D211) start-up, interrupt
+ * Apple Z2 touchscreen: iPhone 8 (D20, D201) and iPhone 8 Plus
+ * (D21, D211) start-up, interrupt
  * and recovery backend of apple_z2.c.
  *
  * Copyright (C) The Asahi Linux Contributors
@@ -146,6 +147,8 @@ enum apple_z2_d21_variant {
 	APPLE_Z2_D21_VARIANT_J172,
 	APPLE_Z2_D21_VARIANT_D11,
 	APPLE_Z2_D21_VARIANT_D111,
+	APPLE_Z2_D21_VARIANT_D20,
+	APPLE_Z2_D21_VARIANT_D201,
 	APPLE_Z2_D21_VARIANT_D21,
 };
 
@@ -243,12 +246,21 @@ static bool apple_z2_d21_is_j172(const struct apple_z2_d21 *z2)
 
 static bool apple_z2_d21_is_d11(const struct apple_z2_d21 *z2)
 {
-	return z2->variant == APPLE_Z2_D21_VARIANT_D11;
+	/* D20 is the global C1F5D,3 iPhone 8 variant. */
+	return z2->variant == APPLE_Z2_D21_VARIANT_D11 ||
+	       z2->variant == APPLE_Z2_D21_VARIANT_D20;
 }
 
 static bool apple_z2_d21_is_d111(const struct apple_z2_d21 *z2)
 {
-	return z2->variant == APPLE_Z2_D21_VARIANT_D111;
+	/* D201 is GSM and uses the D111-style C1F5D report/calibration path. */
+	return z2->variant == APPLE_Z2_D21_VARIANT_D111 ||
+	       z2->variant == APPLE_Z2_D21_VARIANT_D201;
+}
+
+static bool apple_z2_d21_is_d20(const struct apple_z2_d21 *z2)
+{
+	return z2->variant == APPLE_Z2_D21_VARIANT_D20;
 }
 
 static bool apple_z2_d21_is_d21(const struct apple_z2_d21 *z2)
@@ -256,7 +268,26 @@ static bool apple_z2_d21_is_d21(const struct apple_z2_d21 *z2)
 	return z2->variant == APPLE_Z2_D21_VARIANT_D21;
 }
 
-static bool apple_z2_d21_is_iphone7_plus(const struct apple_z2_d21 *z2)
+static bool apple_z2_d21_is_d201(const struct apple_z2_d21 *z2)
+{
+	return z2->variant == APPLE_Z2_D21_VARIANT_D201;
+}
+
+/* D20/D201 and D21 all use the K1 HBPP 0x103 long-read data phase. */
+static bool apple_z2_d21_uses_k1_long_read(const struct apple_z2_d21 *z2)
+{
+	return apple_z2_d21_is_d20(z2) || apple_z2_d21_is_d201(z2) ||
+	       apple_z2_d21_is_d21(z2);
+}
+
+/* D20/D201 use the same SMC rBK3 and Chestnut analog-rail path as D21. */
+static bool apple_z2_d21_uses_smc_power(const struct apple_z2_d21 *z2)
+{
+	return apple_z2_d21_is_d21(z2) || apple_z2_d21_is_d20(z2) ||
+	       apple_z2_d21_is_d201(z2);
+}
+
+static bool apple_z2_d21_uses_iphone_protocol(const struct apple_z2_d21 *z2)
 {
 	return apple_z2_d21_is_d11(z2) || apple_z2_d21_is_d111(z2) ||
 	       apple_z2_d21_is_d21(z2);
@@ -665,7 +696,7 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 			 msg_len, nfingers);
 		return;
 	}
-	if (apple_z2_d21_is_iphone7_plus(z2) && nfingers &&
+	if (apple_z2_d21_uses_iphone_protocol(z2) && nfingers &&
 	    !z2->surface_descriptor_valid) {
 		dev_warn_ratelimited(&z2->spidev->dev,
 				     "iPhone 7 Plus touch packet without surface descriptor\n");
@@ -771,7 +802,7 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 		input_mt_slot(z2->input_dev, slot);
 		if (!input_mt_report_slot_state(z2->input_dev, MT_TOOL_FINGER, slot_valid))
 			continue;
-		if (apple_z2_d21_is_iphone7_plus(z2)) {
+		if (apple_z2_d21_uses_iphone_protocol(z2)) {
 			abs_x = (s16)le16_to_cpu(fingers[i].abs_x);
 			abs_y = (s16)le16_to_cpu(fingers[i].abs_y);
 			coords_valid = apple_z2_d21_scale_iphone7_coord(abs_x,
@@ -836,7 +867,7 @@ static void apple_z2_d21_parse_touches(struct apple_z2_d21 *z2,
 		input_report_abs(z2->input_dev, ABS_MT_WIDTH_MINOR,
 				 le16_to_cpu(fingers[i].tool_minor));
 		orientation = (s16)le16_to_cpu(fingers[i].orientation);
-		if (apple_z2_d21_is_iphone7_plus(z2))
+		if (apple_z2_d21_uses_iphone_protocol(z2))
 			orientation = (s16)(0x4000 - orientation);
 		input_report_abs(z2->input_dev, ABS_MT_ORIENTATION, orientation);
 		input_report_abs(z2->input_dev, ABS_MT_TOUCH_MAJOR,
@@ -893,7 +924,7 @@ static void apple_z2_d21_dispatch_frame(struct apple_z2_d21 *z2, const u8 *paylo
 	}
 
 	/* iPhone 7 Plus Gen2 packets carry the legacy report header directly. */
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		if (payload_len < APPLE_Z2_D21_FINGERS_OFFSET)
 			return;
 
@@ -958,11 +989,10 @@ static bool apple_z2_d21_gen2_packet_valid(const u8 *buf, size_t buf_len,
 }
 
 /*
- * D21 class controllers (HBPP 0x103, same generation as J71b) do not treat the
- * data phase of a long read as a dummy transfer: the transmitted bytes are the
- * ACK for the queued report, so a plain 0xa5 fill never releases it. Send a
- * well formed command frame instead, and run reads longer than one frame with
- * CPHA cleared.
+ * K1 HBPP 0x103 controllers (D20/D201/D21) do not treat the data phase of a
+ * long read as a dummy transfer: the transmitted bytes are the ACK for the
+ * queued report, so a plain 0xa5 fill never releases it. Send a well formed
+ * command frame instead, and run reads longer than one frame with CPHA cleared.
  */
 static int apple_z2_d21_gen1_read_frame(struct apple_z2_d21 *z2, u8 *buf, size_t len)
 {
@@ -1143,7 +1173,7 @@ static int apple_z2_d21_read_packet(struct apple_z2_d21 *z2)
 		wire_len = max_t(size_t, wire_len,
 				 APPLE_Z2_D21_GEN2_MIN_RESULT_SIZE);
 
-	if (apple_z2_d21_is_d21(z2)) {
+	if (apple_z2_d21_is_d21(z2) || apple_z2_d21_is_d201(z2)) {
 		/*
 		 * Data read of the presented frame: [EB][seq][01] with zero
 		 * filler, same seq as the pull.  Per the kext disassembly the
@@ -1160,7 +1190,7 @@ static int apple_z2_d21_read_packet(struct apple_z2_d21 *z2)
 							 APPLE_Z2_D21_CMD_SIZE);
 		memset(z2->rx_buf, 0, wire_len);
 		error = apple_z2_d21_gen1_exchange(z2, wire_len);
-	} else if (apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2)) {
+	} else if (apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2)) {
 		memset(z2->rx_buf, 0xa5, wire_len);
 		xfer.tx_buf = z2->rx_buf;
 		xfer.rx_buf = z2->rx_buf;
@@ -1171,7 +1201,7 @@ static int apple_z2_d21_read_packet(struct apple_z2_d21 *z2)
 	}
 	if (error)
 		return error;
-	if (apple_z2_d21_is_iphone7_plus(z2))
+	if (apple_z2_d21_uses_iphone_protocol(z2))
 		apple_z2_d21_post_z2_xfer_delay(z2);
 
 	/*
@@ -1372,7 +1402,7 @@ static void apple_z2_d21_avoid_short_dma(struct apple_z2_d21 *z2,
 	 * an RX buffer makes shorter writes full-duplex, which the T8010
 	 * controller handles through PIO without changing the wire transfer.
 	 */
-	if (!apple_z2_d21_is_iphone7_plus(z2) || !z2->dma_min_len ||
+	if (!apple_z2_d21_uses_iphone_protocol(z2) || !z2->dma_min_len ||
 	    !xfer->tx_buf || xfer->rx_buf ||
 	    xfer->len >= z2->dma_min_len)
 		return;
@@ -1589,7 +1619,7 @@ static int apple_z2_d21_read_report_locked(struct apple_z2_d21 *z2, u8 report,
 	}
 
 	data_len = len + 5;
-	if (apple_z2_d21_is_d21(z2)) {
+	if (apple_z2_d21_uses_k1_long_read(z2)) {
 		apple_z2_d21_gen1_prepare_report_read(z2, report, len);
 		xfer.tx_buf = z2->rx_buf;
 		xfer.rx_buf = z2->rx_buf;
@@ -1626,13 +1656,33 @@ static int apple_z2_d21_store_surface_descriptor(struct apple_z2_d21 *z2, u16 le
 	s16 min_y;
 	u32 width;
 	u32 height;
+	bool checksum_valid;
+	bool sequence_valid;
 
 	if (len != APPLE_Z2_D21_SURFACE_DESCRIPTOR_SIZE ||
 	    z2->rx_buf[0] != APPLE_Z2_D21_CMD_CTRL_READ_LONG ||
-	    z2->rx_buf[1] != APPLE_Z2_D21_REPORT_SURFACE ||
-	    (apple_z2_d21_is_d21(z2) ? z2->rx_buf[2] > 1 : z2->rx_buf[2] != 0) ||
-	    !apple_z2_d21_z2_checksum_valid(z2->rx_buf, len + 5))
+	    z2->rx_buf[1] != APPLE_Z2_D21_REPORT_SURFACE) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "surface descriptor header invalid: len=%u cmd=%02x report=%02x\n",
+				     len, z2->rx_buf[0], z2->rx_buf[1]);
 		return -EPROTO;
+	}
+	/* The K1 long-read framing yields sequence 0 on D20/D201 D9 replies. */
+	sequence_valid = apple_z2_d21_is_d21(z2) ? z2->rx_buf[2] <= 1 :
+							 z2->rx_buf[2] == 0;
+	if (!sequence_valid) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "surface descriptor sequence invalid: %02x variant=%u\n",
+				     z2->rx_buf[2], z2->variant);
+		return -EPROTO;
+	}
+	checksum_valid = apple_z2_d21_z2_checksum_valid(z2->rx_buf, len + 5);
+	if (!checksum_valid) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "surface descriptor checksum invalid: rx=%*phN\n",
+				     len + 5, z2->rx_buf);
+		return -EPROTO;
+	}
 
 	width = get_unaligned_le32(descriptor);
 	height = get_unaligned_le32(descriptor + 4);
@@ -1640,8 +1690,12 @@ static int apple_z2_d21_store_surface_descriptor(struct apple_z2_d21 *z2, u16 le
 	max_x = (s16)get_unaligned_le16(descriptor + 12);
 	min_y = (s16)get_unaligned_le16(descriptor + 10);
 	max_y = (s16)get_unaligned_le16(descriptor + 14);
-	if (!width || !height || max_x <= min_x || max_y <= min_y)
+	if (!width || !height || max_x <= min_x || max_y <= min_y) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "surface descriptor bounds invalid: %ux%u x=%d..%d y=%d..%d\n",
+				     width, height, min_x, max_x, min_y, max_y);
 		return -EPROTO;
+	}
 
 	z2->sensor_max_x = max_x;
 	z2->sensor_min_x = min_x;
@@ -1673,6 +1727,8 @@ static int apple_z2_d21_iphone7_plus_init_locked(struct apple_z2_d21 *z2)
 {
 	static const u8 disable_legacy_reports[] = { 0 };
 	u16 surface_len;
+	unsigned int attempts;
+	unsigned int attempt;
 	u8 status;
 	int error;
 
@@ -1681,27 +1737,46 @@ static int apple_z2_d21_iphone7_plus_init_locked(struct apple_z2_d21 *z2)
 	if (error)
 		return error;
 
-	error = apple_z2_d21_read_report_info_locked(z2, APPLE_Z2_D21_REPORT_SURFACE,
-						 &status, &surface_len,
-						 "iphone7-plus-d9");
+	/* D20/D201 may still be draining scan IRQs during the first D9 read. */
+	attempts = (apple_z2_d21_is_d20(z2) || apple_z2_d21_is_d201(z2)) ?
+		   APPLE_Z2_D21_D9_ATTEMPTS : 1;
+	for (attempt = 1; attempt <= attempts; attempt++) {
+		status = 0;
+		surface_len = 0;
+		error = apple_z2_d21_read_report_info_locked(z2,
+						     APPLE_Z2_D21_REPORT_SURFACE,
+						     &status, &surface_len,
+						     "iphone7-plus-d9");
+		if (!error && (status ||
+			       surface_len != APPLE_Z2_D21_SURFACE_DESCRIPTOR_SIZE)) {
+			if (apple_z2_d21_is_d21(z2)) {
+				dev_warn(&z2->spidev->dev,
+					 "D21 surface info odd (status=%u len=%u), using DT size\n",
+					 status, surface_len);
+				error = 0;
+				break;
+			}
+			error = -EPROTO;
+		}
+		if (!error)
+			error = apple_z2_d21_read_report_locked(z2,
+							       APPLE_Z2_D21_REPORT_SURFACE,
+							       surface_len,
+							       "iphone7-plus-d9-read");
+		if (!error)
+			error = apple_z2_d21_store_surface_descriptor(z2,
+								 surface_len);
+		if (!error)
+			break;
+
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "iPhone D9 attempt %u/%u failed: status=%u len=%u err=%d\n",
+				     attempt, attempts, status, surface_len, error);
+		if (attempt < attempts)
+			usleep_range(10000, 11000);
+	}
 	if (error)
 		return error;
-	if (status || surface_len != APPLE_Z2_D21_SURFACE_DESCRIPTOR_SIZE) {
-		if (!apple_z2_d21_is_d21(z2))
-			return -EPROTO;
-		dev_warn(&z2->spidev->dev,
-			 "D21 surface info odd (status=%u len=%u), using DT size\n",
-			 status, surface_len);
-	} else {
-		error = apple_z2_d21_read_report_locked(z2, APPLE_Z2_D21_REPORT_SURFACE,
-						    surface_len,
-						    "iphone7-plus-d9-read");
-		if (error)
-			return error;
-		error = apple_z2_d21_store_surface_descriptor(z2, surface_len);
-		if (error)
-			return error;
-	}
 
 	error = apple_z2_d21_write_report_locked(z2, APPLE_Z2_D21_REPORT_ENABLE,
 					     disable_legacy_reports,
@@ -2396,17 +2471,18 @@ static void apple_z2_d21_platform_power_off(struct apple_z2_d21 *z2)
 {
 	int error;
 
-	if (apple_z2_d21_is_iphone7_plus(z2))
+	if (apple_z2_d21_uses_iphone_protocol(z2))
 		gpiod_set_value_cansleep(z2->reset_gpio, 1);
 
 	if (z2->clk_enabled) {
 		clk_disable_unprepare(z2->clk);
 		z2->clk_enabled = false;
 	}
-	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2))
+	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2))
 		usleep_range(1000, 2000);
 
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2) &&
+	    !apple_z2_d21_uses_smc_power(z2)) {
 		if (z2->core_enabled) {
 			error = regulator_disable(z2->core_supply);
 			if (error) {
@@ -2428,7 +2504,7 @@ static void apple_z2_d21_platform_power_off(struct apple_z2_d21 *z2)
 		}
 	}
 	/*
-	 * Cut the touch digital-core rail (D21 ADT function-power_ldo =
+ * Cut the touch digital-core rail (D20/D201/D21 ADT function-power_ldo =
 	 * SMC key 'rBK3') FIRST — iOS's off order (kext enable=0 path: LDO
 	 * call, then ana) — then the HV regulator, letting the charge stored
 	 * on the die drain: the half-booted/blind core state is rail-backed
@@ -2463,7 +2539,7 @@ static void apple_z2_d21_platform_power_off(struct apple_z2_d21 *z2)
 			z2->ldo_enabled = false;
 		}
 	}
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		z2->platform_powered = false;
 		return;
 	}
@@ -2700,9 +2776,9 @@ static int apple_z2_d21_platform_power_on(struct apple_z2_d21 *z2)
 
 	if (apple_z2_d21_is_j172(z2))
 		return apple_z2_d21_j172_power_on(z2);
-	if (apple_z2_d21_is_d21(z2))
+	if (apple_z2_d21_uses_smc_power(z2))
 		return apple_z2_d21_power_on(z2);
-	if (apple_z2_d21_is_iphone7_plus(z2))
+	if (apple_z2_d21_uses_iphone_protocol(z2))
 		return apple_z2_d21_iphone7_plus_power_on(z2);
 
 	apple_z2_d21_set_gpio(z2->power_ana_gpio, 1);
@@ -2732,7 +2808,7 @@ static int apple_z2_d21_pulse_reset(struct apple_z2_d21 *z2)
 	 * survives into the next initialisation and the report stream comes
 	 * up in whatever mode the previous run left it in.
 	 */
-	unsigned int hold_ms = apple_z2_d21_is_iphone7_plus(z2) ? 25 : 1;
+	unsigned int hold_ms = apple_z2_d21_uses_iphone_protocol(z2) ? 25 : 1;
 
 	gpiod_set_value_cansleep(z2->reset_gpio, 1);
 	msleep(hold_ms);
@@ -2965,14 +3041,14 @@ static int apple_z2_d21_send_firmware_blob(struct apple_z2_d21 *z2, const u8 *da
 	 * SmartIO may still DMA these transfers, but using 16-bit SPI words would
 	 * swap every byte pair a second time.
 	 */
-	if (!init && !apple_z2_d21_is_iphone7_plus(z2) &&
+	if (!init && !apple_z2_d21_uses_iphone_protocol(z2) &&
 	    size >= z2->bpw16_min_len)
 		blob_xfer.bits_per_word = 16;
 
 	dev_dbg(&z2->spidev->dev, "firmware blob len=%u bpw=%u\n",
 		size, blob_xfer.bits_per_word);
 
-	if ((apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2)) && init) {
+	if ((apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2)) && init) {
 		if (size != 4 || data[0] != 0x1a || data[1] != 0xa1 ||
 		    data[2] != 0x18 || data[3] != 0xe1)
 			return dev_err_probe(&z2->spidev->dev, -EINVAL,
@@ -2990,7 +3066,7 @@ static int apple_z2_d21_send_firmware_blob(struct apple_z2_d21 *z2, const u8 *da
 	if (error)
 		return error;
 
-	if ((apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2)) && init) {
+	if ((apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2)) && init) {
 		ready = z2->rx_buf[0] == 0x1f && z2->rx_buf[1] == 0x01;
 		dev_info(&z2->spidev->dev, "D21 initial-blob reply: %*ph\n",
 			 8, z2->rx_buf);
@@ -3009,7 +3085,7 @@ static int apple_z2_d21_send_firmware_blob(struct apple_z2_d21 *z2, const u8 *da
 			 z2->ack_buf);
 		apple_z2_d21_post_ack_delay(z2);
 	}
-	if ((apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2)) && init) {
+	if ((apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2)) && init) {
 		error = apple_z2_d21_advance_protocol(z2, APPLE_Z2_D21_STATE_BOOT_IRQ,
 						  APPLE_Z2_D21_STATE_HBPP_READY);
 		if (error)
@@ -3122,7 +3198,7 @@ static int apple_z2_d21_wait_ready_irq(struct apple_z2_d21 *z2, u32 timeout_ms)
 			 "calibration request IRQ not seen within %u ms\n",
 			 timeout_ms);
 	}
-	if (!apple_z2_d21_is_j172(z2) && !apple_z2_d21_is_iphone7_plus(z2))
+	if (!apple_z2_d21_is_j172(z2) && !apple_z2_d21_uses_iphone_protocol(z2))
 		return 0;
 
 	if (apple_z2_d21_is_j172(z2) &&
@@ -3159,7 +3235,7 @@ static int apple_z2_d21_apply_fw_config(struct apple_z2_d21 *z2, const u8 *data,
 	cpol = apple_z2_d21_fw_config_word(data, 5);
 	boot_timeout = apple_z2_d21_fw_config_word(data, 9);
 	if ((valid & APPLE_Z2_D21_FW_CONFIG_MIN_DMA) && min_dma) {
-		if (apple_z2_d21_is_iphone7_plus(z2)) {
+		if (apple_z2_d21_uses_iphone_protocol(z2)) {
 			if (min_dma > APPLE_Z2_D21_RX_BUF_SIZE)
 				return -EINVAL;
 			z2->dma_min_len = min_dma;
@@ -3171,7 +3247,7 @@ static int apple_z2_d21_apply_fw_config(struct apple_z2_d21 *z2, const u8 *data,
 		z2->z2_inter_packet_delay_us = z2_delay;
 	/* iPhone 7 Plus uses zero to retain the required 1 ms CS delay. */
 	if ((valid & APPLE_Z2_D21_FW_CONFIG_CS_DELAY) &&
-	    (!apple_z2_d21_is_iphone7_plus(z2) || cs_delay))
+	    (!apple_z2_d21_uses_iphone_protocol(z2) || cs_delay))
 		z2->z2_cs_delay_us = cs_delay;
 	if ((valid & APPLE_Z2_D21_FW_CONFIG_BOOT_TIMEOUT) && boot_timeout)
 		z2->boot_timeout_ms = boot_timeout;
@@ -4818,7 +4894,7 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 			u32 max_size;
 			u32 provider;
 
-			if (!apple_z2_d21_is_iphone7_plus(z2))
+			if (!apple_z2_d21_uses_iphone_protocol(z2))
 				return -EINVAL;
 			if (size != sizeof(struct apple_z2_d21_fw_calibration) ||
 			    size > fw->size - fw_idx)
@@ -4921,7 +4997,7 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 		return error;
 	}
 
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		msleep(50);
 		mutex_lock(&z2->io_lock);
 		error = apple_z2_d21_iphone7_plus_init_locked(z2);
@@ -5095,7 +5171,7 @@ static int apple_z2_d21_boot(struct apple_z2_d21 *z2)
 	if (error)
 		return error;
 
-	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2)) {
 		error = apple_z2_d21_apply_initial_config(z2);
 		if (error)
 			goto err_stop;
@@ -5104,7 +5180,7 @@ static int apple_z2_d21_boot(struct apple_z2_d21 *z2)
 		error = apple_z2_d21_boot_preamble(z2, false);
 		if (error)
 			goto err_stop;
-	} else if (apple_z2_d21_is_iphone7_plus(z2)) {
+	} else if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		/* iPhone 7 Plus performs a legacy reset and zero preamble first. */
 		error = apple_z2_d21_pulse_reset(z2);
 		if (error)
@@ -5123,7 +5199,7 @@ static int apple_z2_d21_boot(struct apple_z2_d21 *z2)
 	irq_enabled = true;
 	if (apple_z2_d21_is_j172(z2)) {
 		error = apple_z2_d21_pulse_reset(z2);
-	} else if (apple_z2_d21_is_iphone7_plus(z2)) {
+	} else if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		gpiod_set_value_cansleep(z2->reset_gpio, 0);
 		usleep_range(1000, 2000);
 		error = 0;
@@ -5139,20 +5215,20 @@ static int apple_z2_d21_boot(struct apple_z2_d21 *z2)
 		error = -ETIMEDOUT;
 		goto err_stop;
 	}
-	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2)) {
 		error = apple_z2_d21_advance_protocol(z2,
 						  APPLE_Z2_D21_STATE_SPI_CONFIGURED,
 						  APPLE_Z2_D21_STATE_BOOT_IRQ);
 		if (error)
 			goto err_stop;
 	}
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		error = apple_z2_d21_iphone7_plus_post_boot_preamble(z2);
 		if (error)
 			goto err_stop;
 	}
 
-	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_is_j172(z2) || apple_z2_d21_uses_iphone_protocol(z2)) {
 		apple_z2_d21_irq_off(z2);
 		z2->upload_irq_masked = true;
 	}
@@ -5226,7 +5302,19 @@ static const struct apple_z2_d21_chip_info apple_z2_d21_info = {
 	.variant = APPLE_Z2_D21_VARIANT_D21,
 };
 
-static int apple_z2_d21_probe(struct spi_device *spi)
+static const struct apple_z2_d21_chip_info apple_z2_d20_info = {
+	.name = "iPhone10,1 Touchscreen",
+	.variant = APPLE_Z2_D21_VARIANT_D20,
+};
+
+static const struct apple_z2_d21_chip_info apple_z2_d201_info = {
+	/* D201 uses D111-style reports with the T8015 SMC power path. */
+	.name = "iPhone10,4 Touchscreen",
+	.variant = APPLE_Z2_D21_VARIANT_D201,
+};
+
+static int apple_z2_d21_probe(struct spi_device *spi,
+			      enum apple_z2_d21_variant board_variant)
 {
 	struct device *dev = &spi->dev;
 	const struct apple_z2_d21_chip_info *info;
@@ -5236,7 +5324,19 @@ static int apple_z2_d21_probe(struct spi_device *spi)
 	int cal_size;
 	int error;
 
-	info = &apple_z2_d21_info;
+	switch (board_variant) {
+	case APPLE_Z2_D21_VARIANT_D20:
+		info = &apple_z2_d20_info;
+		break;
+	case APPLE_Z2_D21_VARIANT_D201:
+		info = &apple_z2_d201_info;
+		break;
+	case APPLE_Z2_D21_VARIANT_D21:
+		info = &apple_z2_d21_info;
+		break;
+	default:
+		return -EINVAL;
+	}
 
 	z2 = devm_kzalloc(dev, sizeof(*z2), GFP_KERNEL);
 	if (!z2)
@@ -5256,7 +5356,7 @@ static int apple_z2_d21_probe(struct spi_device *spi)
 	z2->spidev = spi;
 	z2->variant = info->variant;
 	z2->boot_timeout_ms = 20;
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		z2->z2_inter_packet_delay_us = 1000;
 		z2->z2_cs_delay_us = 1000;
 		z2->boot_timeout_ms = 500;
@@ -5330,7 +5430,8 @@ static int apple_z2_d21_probe(struct spi_device *spi)
 	if (IS_ERR(z2->reset_gpio))
 		return dev_err_probe(dev, PTR_ERR(z2->reset_gpio),
 				     "unable to get reset GPIO\n");
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2) &&
+	    !apple_z2_d21_uses_smc_power(z2)) {
 		z2->hv_supply = devm_regulator_get(dev, "hv");
 		if (IS_ERR(z2->hv_supply))
 			return dev_err_probe(dev, PTR_ERR(z2->hv_supply),
@@ -5342,21 +5443,21 @@ static int apple_z2_d21_probe(struct spi_device *spi)
 					     "unable to get core supply\n");
 	}
 
-	if (apple_z2_d21_is_d21(z2)) {
+	if (apple_z2_d21_uses_smc_power(z2)) {
 		/*
-		 * The D21 ADT names the touch analog rail as
-		 * function-power_ana = 98:dpLE(0x302) - a switch inside the
-		 * "display-pmu,chestnut" I2C PMIC, the same rail the A10 parts
-		 * model as their HV supply.  Optional: when the DT does not
-		 * describe it, the rails stay as iBoot/iOS left them.
+		 * The D20/D21/D201 ADTs name the touch analog rail as
+		 * function-power_ana = dpLE(0x302) (provider phandles 97/98/99).
+		 * It is the switch inside the Chestnut PMIC at i2c0 address 0x27.
+		 * Optional: without a DT supply, the rail stays as iBoot/iOS left it.
 		 */
 		z2->hv_supply = devm_regulator_get_optional(dev, "hv");
 		if (IS_ERR(z2->hv_supply))
 			z2->hv_supply = NULL;
 
 		/*
-		 * function-power_ldo = 75:pKW4('rBK3', 0x5020000) - the touch
-		 * digital-core rail, provided by the SMC (smc-pmu).  Wired as
+		 * function-power_ldo = pKW4('rBK3', 0x5020000) (provider
+		 * phandles 75/77 on D20/D21 vs D201) - the digital-core rail,
+		 * provided by the SMC (smc-pmu).  Wired as
 		 * an optional "power-ldo" supply so a reload is a true core
 		 * power cycle; without a backing regulator this is a no-op.
 		 */
@@ -5408,7 +5509,7 @@ static int apple_z2_d21_probe(struct spi_device *spi)
 	error = device_property_read_string(dev, "firmware-name", &z2->fw_name);
 	if (error)
 		return dev_err_probe(dev, error, "unable to get firmware name\n");
-	if (apple_z2_d21_is_iphone7_plus(z2)) {
+	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		static const struct {
 			const char *name;
 			unsigned int max_size;
@@ -5453,7 +5554,7 @@ static int apple_z2_d21_probe(struct spi_device *spi)
 
 	if (apple_z2_d21_is_j172(z2)) {
 		slots = APPLE_Z2_D21_J172_MAX_CONTACTS;
-	} else if (apple_z2_d21_is_iphone7_plus(z2)) {
+	} else if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		/*
 		 * The iPhone report layout carries a finger key, and contacts
 		 * are looked up by it, so the core has to track keys and retire

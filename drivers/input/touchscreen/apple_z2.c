@@ -149,6 +149,8 @@ enum apple_z2_variant {
 	APPLE_Z2_VARIANT_D111,
 	APPLE_Z2_VARIANT_N61,
 	APPLE_Z2_VARIANT_J72,
+	APPLE_Z2_VARIANT_D20,
+	APPLE_Z2_VARIANT_D201,
 	APPLE_Z2_VARIANT_D21,
 };
 
@@ -5538,11 +5540,23 @@ static const struct apple_z2_chip_info apple_z2_iphone8_plus_info = {
 	.variant = APPLE_Z2_VARIANT_D21,
 };
 
-static bool apple_z2_spi_is_d21(struct spi_device *spi)
+static const struct apple_z2_chip_info apple_z2_iphone8_global_info = {
+	.name = "iPhone10,1 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_D20,
+};
+
+static const struct apple_z2_chip_info apple_z2_iphone8_gsm_info = {
+	.name = "iPhone10,4 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_D201,
+};
+
+static bool apple_z2_spi_uses_d21_backend(struct spi_device *spi)
 {
 	const struct apple_z2_chip_info *info = spi_get_device_match_data(spi);
 
-	return info && info->variant == APPLE_Z2_VARIANT_D21;
+	return info && (info->variant == APPLE_Z2_VARIANT_D21 ||
+			info->variant == APPLE_Z2_VARIANT_D20 ||
+			info->variant == APPLE_Z2_VARIANT_D201);
 }
 
 static const struct apple_z2_chip_info apple_z2_n61_info = {
@@ -5566,8 +5580,17 @@ static int apple_z2_probe(struct spi_device *spi)
 	info = spi_get_device_match_data(spi);
 	if (!info)
 		return -ENODEV;
-	if (info->variant == APPLE_Z2_VARIANT_D21)
-		return apple_z2_d21_probe(spi);
+	if (info->variant == APPLE_Z2_VARIANT_D20 ||
+	    info->variant == APPLE_Z2_VARIANT_D201 ||
+	    info->variant == APPLE_Z2_VARIANT_D21) {
+		enum apple_z2_d21_variant board_variant =
+			info->variant == APPLE_Z2_VARIANT_D20 ?
+			APPLE_Z2_D21_VARIANT_D20 :
+			info->variant == APPLE_Z2_VARIANT_D201 ?
+			APPLE_Z2_D21_VARIANT_D201 : APPLE_Z2_D21_VARIANT_D21;
+
+		return apple_z2_d21_probe(spi, board_variant);
+	}
 
 	z2 = devm_kzalloc_obj(dev, *z2);
 	if (!z2)
@@ -5935,7 +5958,7 @@ static void apple_z2_remove(struct spi_device *spi)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(spi);
 
-	if (apple_z2_spi_is_d21(spi)) {
+	if (apple_z2_spi_uses_d21_backend(spi)) {
 		apple_z2_d21_remove(spi);
 		return;
 	}
@@ -5948,7 +5971,7 @@ static void apple_z2_shutdown(struct spi_device *spi)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(spi);
 
-	if (apple_z2_spi_is_d21(spi))
+	if (apple_z2_spi_uses_d21_backend(spi))
 		return;
 	if (apple_z2_is_j72(z2))
 		apple_z2_stop(z2);
@@ -5958,7 +5981,7 @@ static int apple_z2_suspend(struct device *dev)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(to_spi_device(dev));
 
-	if (apple_z2_spi_is_d21(to_spi_device(dev)))
+	if (apple_z2_spi_uses_d21_backend(to_spi_device(dev)))
 		return apple_z2_d21_suspend(dev);
 	/* A controller still booting from the last resume stops first */
 	cancel_work_sync(&z2->resume_work);
@@ -6007,7 +6030,7 @@ static int apple_z2_resume(struct device *dev)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(to_spi_device(dev));
 
-	if (apple_z2_spi_is_d21(to_spi_device(dev)))
+	if (apple_z2_spi_uses_d21_backend(to_spi_device(dev)))
 		return apple_z2_d21_resume(dev);
 	z2->stopping = false;
 	z2->recovering = false;
@@ -6020,7 +6043,7 @@ static void __maybe_unused apple_z2_complete(struct device *dev)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(to_spi_device(dev));
 
-	if (apple_z2_spi_is_d21(to_spi_device(dev))) {
+	if (apple_z2_spi_uses_d21_backend(to_spi_device(dev))) {
 		apple_z2_d21_complete(dev);
 		return;
 	}
@@ -6051,6 +6074,8 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
+	{ .compatible = "apple,d20-touchscreen", .data = &apple_z2_iphone8_global_info },
+	{ .compatible = "apple,d201-touchscreen", .data = &apple_z2_iphone8_gsm_info },
 	{ .compatible = "apple,d21-touchscreen", .data = &apple_z2_iphone8_plus_info },
 	{ .compatible = "apple,n61-touchscreen", .data = &apple_z2_n61_info },
 	{ .compatible = "apple,n102-touchscreen", .data = &apple_z2_n102_info },
@@ -6077,6 +6102,8 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
+	{ .name = "d20-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_global_info },
+	{ .name = "d201-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_gsm_info },
 	{ .name = "d21-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_plus_info },
 	{ .name = "n61-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n61_info },
 	{ .name = "n102-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n102_info },

@@ -30,6 +30,8 @@ properties:
       - apple,j208-touchscreen
       - apple,d11-touchscreen
       - apple,d111-touchscreen
+      - apple,d20-touchscreen
+      - apple,d201-touchscreen
       - apple,d21-touchscreen
       - apple,n61-touchscreen
       - apple,n102-touchscreen
