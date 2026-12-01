@@ -220,6 +220,8 @@
 	      <0x2 0x10000500 0x0 0x100>,
 	      <0x2 0x10e00000 0x0 0xd8000>;
 	firmware-name = "apple/aop-t8010.bin", "apple/aop-t8010-ext.bin";
+	/* the ADT's iop-aop-nub has-baseband; m1n1 adds its aop-target */
+	apple,has-baseband;
 	status = "okay";
 };
 
