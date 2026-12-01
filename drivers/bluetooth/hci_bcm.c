@@ -1992,6 +1992,21 @@ static struct bcm_device_data bcm4355_j172_device_data = {
 };
 
 /*
+ * The iPad 8's BCM4355 C1 (ADT module-instance magnoliaa/magnoliab) is the
+ * iPad 7's chip: the same wake-before-power and early-baud sequence, Read
+ * Transmit Power listed but refused, and reserved bits in LE advertising
+ * event types. The unit's address comes from the loader.
+ */
+static struct bcm_device_data bcm4355c1_ipad8_device_data = {
+	.no_early_set_baudrate = true,
+	.wake_before_power_cycle = true,
+	.set_baudrate_before_patch = true,
+	.broken_read_transmit_power = true,
+	.fixup_le_adv_report_evt_type = true,
+	.use_bdaddr_property = true,
+};
+
+/*
  * The A7 iPads' BCM4324B5 reports legacy advertising with reserved bits set
  * in the event type (0x10, 0x13, 0x14, 0x20, 0x22-0x24 seen on a J71), as
  * the iPad 6's BCM4355C1 does.
@@ -2077,6 +2092,8 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	  .data = &bcm4355c0_ipad_pro2_device_data },
 	{ .compatible = "apple,j71b-bcm4355c1-bt",
 	  .data = &bcm4355_j71b_device_data },
+	{ .compatible = "apple,j171a-bcm4355c1-bt",
+	  .data = &bcm4355c1_ipad8_device_data },
 	{ .compatible = "apple,j172-bcm4355c1-bt",
 	  .data = &bcm4355_j172_device_data },
 	{ .compatible = "brcm,bcm4355c1-bt", .data = &bcm4355_device_data },
