@@ -142,46 +142,66 @@ static int cs42l71_release_cs(struct cs42l71 *cs)
 }
 
 /*
- * Port bring-up after a cold or soft reset, CS held for the whole
- * sequence: A1 50, 1 ms, poll 90 00 until status has 0x90 (at most
- * 49 x 1 ms), then A1 40. A timeout sends A1 01.
+ * Port bring-up after a cold or soft reset: A1 50, then a 90 00 poll every
+ * 1 ms, all in one SPI message so that the chip select stays asserted from
+ * the first byte to the last, as the port needs. A controller may drop it
+ * between messages even when asked to hold it (the A10's SPI does). The
+ * port is up once a poll's status has 0x90, and A1 40 then goes in a frame
+ * of its own. A timeout sends A1 01.
  */
 static int cs42l71_port_bringup(struct cs42l71 *cs)
 {
-	u8 poll_tx[2] = { CS42L71_OP_POLL, 0 };
-	u8 poll_rx[2];
+	struct spi_transfer *t;
+	struct spi_message m;
+	u8 *buf, st = 0;
 	int i, ret;
 
-	spi_bus_lock(cs->spi->controller);
-
-	ret = cs42l71_port_cmd(cs, CS42L71_PORT_BRINGUP, true);
-	if (ret)
-		goto abort;
-	fsleep(1000);
-
-	for (i = 0; i < CS42L71_BRINGUP_POLLS; i++) {
-		memset(poll_rx, 0, sizeof(poll_rx));
-		ret = cs42l71_xfer(cs, poll_tx, poll_rx, 2, true);
-		if (ret)
-			goto abort;
-		if ((poll_rx[1] & CS42L71_ST_SPI_READY) == CS42L71_ST_SPI_READY) {
-			ret = cs42l71_port_cmd(cs, CS42L71_PORT_RUN, false);
-			spi_bus_unlock(cs->spi->controller);
-			return ret;
-		}
-		fsleep(1000);
+	t = kcalloc(CS42L71_BRINGUP_POLLS + 1, sizeof(*t), GFP_KERNEL);
+	buf = kzalloc(2 + 4 * CS42L71_BRINGUP_POLLS, GFP_KERNEL);
+	if (!t || !buf) {
+		ret = -ENOMEM;
+		goto out_free;
 	}
 
-	dev_err(cs->dev,
-		"SPIv2 port not ready (status %#x, want bits 7+4)\n",
-		poll_rx[1]);
-	cs42l71_port_cmd(cs, CS42L71_PORT_ABORT, false);
-	spi_bus_unlock(cs->spi->controller);
-	return -ETIMEDOUT;
+	buf[0] = CS42L71_OP_PORT;
+	buf[1] = CS42L71_PORT_BRINGUP;
+	t[0].tx_buf = buf;
+	t[0].len = 2;
+	t[0].delay.value = 1000;
+	t[0].delay.unit = SPI_DELAY_UNIT_USECS;
+	for (i = 0; i < CS42L71_BRINGUP_POLLS; i++) {
+		u8 *p = buf + 2 + 4 * i;
 
+		p[0] = CS42L71_OP_POLL;
+		t[i + 1].tx_buf = p;
+		t[i + 1].rx_buf = p + 2;
+		t[i + 1].len = 2;
+		t[i + 1].delay.value = 1000;
+		t[i + 1].delay.unit = SPI_DELAY_UNIT_USECS;
+	}
+
+	spi_bus_lock(cs->spi->controller);
+	spi_message_init_with_transfers(&m, t, CS42L71_BRINGUP_POLLS + 1);
+	ret = spi_sync_locked(cs->spi, &m);
+	if (ret)
+		goto abort;
+
+	for (i = 0; i < CS42L71_BRINGUP_POLLS; i++) {
+		st = buf[2 + 4 * i + 3];
+		if ((st & CS42L71_ST_SPI_READY) == CS42L71_ST_SPI_READY) {
+			ret = cs42l71_port_cmd(cs, CS42L71_PORT_RUN, false);
+			goto out_unlock;
+		}
+	}
+	dev_err(cs->dev, "SPIv2 port not ready (status %#x, want bits 7+4)\n", st);
+	ret = -ETIMEDOUT;
 abort:
 	cs42l71_port_cmd(cs, CS42L71_PORT_ABORT, false);
+out_unlock:
 	spi_bus_unlock(cs->spi->controller);
+out_free:
+	kfree(t);
+	kfree(buf);
 	return ret;
 }
 
