@@ -1,0 +1,98 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/apple,t8010-maggie.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Maggie FPGA of the iPhone 7
+
+maintainers:
+  - Paul Scalise <paulscalise1@users.noreply.github.com>
+
+description: |
+  A Lattice iCE5LP4K FPGA on SPI, between the iPhone 7's loudspeaker link
+  (MCA1) and its speaker amplifiers. It provides the link's bit and frame
+  clocks and passes each speaker's slot to its amplifier. It has no flash:
+  the driver loads Apple's bitstream through SPI. It runs while the
+  Always-On Processor provides its MCLK and its enable, and the AOP also
+  drives the bottom speaker's amplifier.
+
+allOf:
+  - $ref: dai-common.yaml#
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    const: apple,t8010-maggie
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+    description: The FPGA's CRESET_B.
+
+  cdone-gpios:
+    maxItems: 1
+    description: The FPGA's CDONE, high once it is configured.
+
+  clocks:
+    items:
+      - description: The FPGA's MCLK
+      - description: The FPGA's enable
+
+  clock-names:
+    items:
+      - const: mclk
+      - const: enable
+
+  apple,spuapp:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The AOP's SPUApp service, which drives the bottom speaker's amplifier.
+
+  firmware-name:
+    maxItems: 1
+    description:
+      The FPGA's bitstream, the payload of the restore image's
+      Firmware/Maggie/AppleMaggieFirmwareImage.im4p.
+
+  '#sound-dai-cells':
+    const: 0
+
+required:
+  - compatible
+  - reg
+  - reset-gpios
+  - cdone-gpios
+  - clocks
+  - clock-names
+  - apple,spuapp
+  - firmware-name
+  - '#sound-dai-cells'
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    spi {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        fpga@1 {
+            compatible = "apple,t8010-maggie";
+            reg = <1>;
+            spi-max-frequency = <12000000>;
+            spi-cpha;
+            spi-cpol;
+            reset-gpios = <&pinctrl_ap 22 GPIO_ACTIVE_LOW>;
+            cdone-gpios = <&pinctrl_ap 26 GPIO_ACTIVE_HIGH>;
+            clocks = <&aop_spuapp 0>, <&aop_spuapp 1>;
+            clock-names = "mclk", "enable";
+            apple,spuapp = <&aop_spuapp>;
+            firmware-name = "apple/maggie-t8010.bin";
+            #sound-dai-cells = <0>;
+        };
+    };
