@@ -21,6 +21,8 @@
 // it supplies.
 
 #include <linux/bitfield.h>
+#include <linux/clk-provider.h>
+#include <linux/iopoll.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/init.h>
@@ -42,7 +44,6 @@
 #include <sound/soc.h>
 #include <sound/dmaengine_pcm.h>
 
-#define USE_RXB_FOR_CAPTURE
 
 /* Relative to cluster base */
 #define REG_STATUS		0x0
@@ -79,11 +80,7 @@
 
 #define CLUSTER_TX_OFF	CLUSTER_TXA_OFF
 
-#ifndef USE_RXB_FOR_CAPTURE
-#define CLUSTER_RX_OFF	CLUSTER_RXA_OFF
-#else
 #define CLUSTER_RX_OFF	CLUSTER_RXB_OFF
-#endif
 
 /* Relative to serdes unit base */
 #define REG_SERDES_STATUS	0x00
@@ -144,6 +141,8 @@ struct mca_cluster {
 	struct dma_chan *dma_chans[SNDRV_PCM_STREAM_LAST + 1];
 
 	bool clk_provider;
+	/* DSP_A: the frame sync is one bit clock long */
+	bool fsync_pulse;
 
 	bool port_clk_started[SNDRV_PCM_STREAM_LAST + 1];
 	int port_clk_driver; /* The cluster driving this cluster's port */
@@ -153,6 +152,9 @@ struct mca_cluster {
 
 	/* In case of clock consumer FE */
 	int syncgen_in_use;
+	/* A12 consumer: the cluster whose sync generator each direction uses */
+	struct mca_cluster *sync_cl[SNDRV_PCM_STREAM_LAST + 1];
+	struct device_link *sync_link[SNDRV_PCM_STREAM_LAST + 1];
 
 	unsigned int bclk_ratio;
 
@@ -175,9 +177,40 @@ struct mca_data {
 	/* Mutex for accessing port_clk_driver of foreign clusters */
 	struct mutex port_mutex;
 
+	/*
+	 * A12 (T8020): a sync generator's MCLK select takes 1-6 for a
+	 * cluster's MCLK and 7-12 for the bit clock coming in on port 0-5
+	 * (iOS, captured during playback with the codec as clock provider).
+	 */
+	bool t8020;
+
+	/* A12: PMGR's MCLK generator words, one per generator (MCK0-5) */
+	void __iomem *mck_base;
+	struct mca_mclk *mclks;
+	unsigned int nmclks;
+
 	int nclusters;
 	struct mca_cluster clusters[] __counted_by(nclusters);
 };
+
+/*
+ * A12 MCLK outputs: a PMGR generator drives a switch port's MCLK pin, for a
+ * codec or amplifier that needs its master clock whether a stream runs or
+ * not. The board names its pins and generators (ADT mclk-config).
+ */
+struct mca_mclk {
+	struct clk_hw hw;
+	struct mca_data *mca;
+	unsigned int pin, gen;
+	struct device_link **links;
+};
+
+#define MCK_ENABLE		BIT(31)
+#define MCK_BUSY		BIT(30)
+#define MCK_12MHZ		0x8a101000	/* as iOS writes it */
+#define MCK_DISABLED		0x00101000
+#define PORT_MCLK_OUT		BIT(0)
+#define PORT_MCLK_GEN		GENMASK(2, 0)	/* generator + 1 */
 
 static void mca_modify(struct mca_cluster *cl, int regoffset, u32 mask, u32 val)
 {
@@ -203,6 +236,9 @@ static struct mca_cluster *mca_dai_to_cluster(struct snd_soc_dai *dai)
 	return &mca->clusters[cluster_no];
 }
 
+static int mca_fe_get_portmask(struct snd_pcm_substream *substream);
+static struct mca_cluster *mca_sync_cluster(struct mca_cluster *cl, int portmask);
+
 /* called before PCM trigger */
 static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 				 struct snd_soc_dai *dai)
@@ -212,6 +248,7 @@ static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 	int serdes_unit = is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF;
 	int serdes_conf =
 		serdes_unit + (is_tx ? REG_TX_SERDES_CONF : REG_RX_SERDES_CONF);
+	int sync;
 
 	switch (cmd) {
 	case SNDRV_PCM_TRIGGER_START:
@@ -233,8 +270,9 @@ static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 			SERDES_STATUS_RST);
 		mca_modify(cl, serdes_conf, SERDES_CONF_SYNC_SEL,
 			   FIELD_PREP(SERDES_CONF_SYNC_SEL, 0));
+		sync = mca_sync_cluster(cl, mca_fe_get_portmask(substream))->no + 1;
 		mca_modify(cl, serdes_conf, SERDES_CONF_SYNC_SEL,
-			   FIELD_PREP(SERDES_CONF_SYNC_SEL, cl->no + 1));
+			   FIELD_PREP(SERDES_CONF_SYNC_SEL, sync));
 		/*
 		 * ADMAC gets started right after this. This delay seems
 		 * to be needed for that to be reliable, e.g. ensure the
@@ -290,6 +328,21 @@ static int mca_fe_get_portmask(struct snd_pcm_substream *substream)
 	}
 
 	return mask;
+}
+
+/*
+ * The cluster whose sync generator frames a stream. As a clock consumer on
+ * the A12, iOS uses the generator of the cluster numbered like the port the
+ * clocks come in on (port 0's codec clocks: cluster 0; port 5: cluster 5),
+ * so a cluster can send on one external clock and receive on another.
+ */
+static struct mca_cluster *mca_sync_cluster(struct mca_cluster *cl, int portmask)
+{
+	struct mca_data *mca = cl->host;
+
+	if (cl->clk_provider || !mca->t8020 || !portmask)
+		return cl;
+	return &mca->clusters[ffs(portmask) - 1];
 }
 
 static int mca_fe_enable_clocks(struct mca_cluster *cl)
@@ -399,6 +452,25 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 	if (cl->clk_provider)
 		return 0;
 
+	if (mca->t8020) {
+		/* Each direction on the generator of the port it listens to */
+		int portmask = mca_fe_get_portmask(substream);
+		struct mca_cluster *sc = mca_sync_cluster(cl, portmask);
+		int stream = substream->stream;
+
+		if (cl->sync_cl[stream])
+			return 0;
+		cl->sync_link[stream] = device_link_add(mca->dev, sc->pd_dev,
+							DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+							DL_FLAG_RPM_ACTIVE);
+		if (!cl->sync_link[stream])
+			return -EINVAL;
+		mca_modify(sc, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL, 6 + ffs(portmask));
+		mca_modify(sc, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, SYNCGEN_STATUS_EN);
+		cl->sync_cl[stream] = sc;
+		return 0;
+	}
+
 	/* Turn on the cluster power domain if not already in use */
 	if (!cl->syncgen_in_use) {
 		int port = ffs(mca_fe_get_portmask(substream)) - 1;
@@ -429,6 +501,17 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 
 	if (cl->clk_provider)
 		return 0;
+
+	if (cl->host->t8020) {
+		int stream = substream->stream;
+
+		if (!cl->sync_cl[stream])
+			return 0;
+		mca_modify(cl->sync_cl[stream], REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
+		device_link_del(cl->sync_link[stream]);
+		cl->sync_cl[stream] = NULL;
+		return 0;
+	}
 
 	cl->syncgen_in_use &= ~(1 << substream->stream);
 	if (cl->syncgen_in_use)
@@ -476,7 +559,7 @@ static int mca_configure_serdes(struct mca_cluster *cl, int serdes_unit,
 	}
 
 	serdes_conf_mask |= SERDES_CONF_SYNC_SEL;
-	serdes_conf |= FIELD_PREP(SERDES_CONF_SYNC_SEL, cl->no + 1);
+	serdes_conf |= FIELD_PREP(SERDES_CONF_SYNC_SEL, mca_sync_cluster(cl, portmask)->no + 1);
 
 	if (is_tx) {
 		serdes_conf_mask |= SERDES_CONF_UNK1 | SERDES_CONF_UNK2 |
@@ -598,9 +681,21 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		fpol_inv = 1;
 		bitstart = 0;
 		break;
+	case SND_SOC_DAIFMT_DSP_A:
+		/* A one-clock frame sync, data from the clock after it */
+		fpol_inv = 1;
+		bitstart = 1;
+		break;
 	default:
 		goto err;
 	}
+	cl->fsync_pulse = (fmt & SND_SOC_DAIFMT_FORMAT_MASK) == SND_SOC_DAIFMT_DSP_A;
+	/*
+	 * On the A12, iOS starts the data two bit clocks after a one-clock
+	 * frame sync that comes from the codec.
+	 */
+	if (cl->fsync_pulse && !cl->clk_provider && mca->t8020)
+		bitstart = 2;
 
 	switch (fmt & SND_SOC_DAIFMT_INV_MASK) {
 	case SND_SOC_DAIFMT_NB_IF:
@@ -728,25 +823,29 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 		 FIELD_PREP(DMA_ADAPTER_TX_LSB_PAD, pad) |
 		 FIELD_PREP(DMA_ADAPTER_RX_MSB_PAD, pad);
 
-#ifndef USE_RXB_FOR_CAPTURE
-	writel_relaxed(regval, mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
-#else
 	if (is_tx)
 		writel_relaxed(regval,
 			       mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
 	else
 		writel_relaxed(regval,
 			       mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
-#endif
 
 	if (!mca_fe_clocks_in_use(cl)) {
 		/*
 		 * Set up FSYNC duty cycle as even as possible.
 		 */
-		writel_relaxed((bclk_ratio / 2) - 1,
-			       cl->base + REG_SYNCGEN_HI_PERIOD);
-		writel_relaxed(((bclk_ratio + 1) / 2) - 1,
-			       cl->base + REG_SYNCGEN_LO_PERIOD);
+		struct mca_cluster *sc = mca_sync_cluster(cl, portmask);
+
+		if (cl->fsync_pulse) {
+			writel_relaxed(0, sc->base + REG_SYNCGEN_HI_PERIOD);
+			writel_relaxed(bclk_ratio - 2,
+				       sc->base + REG_SYNCGEN_LO_PERIOD);
+		} else {
+			writel_relaxed((bclk_ratio / 2) - 1,
+				       sc->base + REG_SYNCGEN_HI_PERIOD);
+			writel_relaxed(((bclk_ratio + 1) / 2) - 1,
+				       sc->base + REG_SYNCGEN_LO_PERIOD);
+		}
 		writel_relaxed(FIELD_PREP(MCLK_CONF_DIV, 0x1),
 			       cl->base + REG_MCLK_CONF);
 
@@ -768,8 +867,13 @@ static const u64 mca_fe_selectable_formats[] =
 	SND_SOC_POSSIBLE_DAIFMT_NB_IF	|
 	SND_SOC_POSSIBLE_DAIFMT_IB_IF,
 
-	/* pattern 2 */
+	/*
+	 * pattern 2: the frame sync's native polarity, the clocks running
+	 * throughout (which makes it the pick for a DSP_A link)
+	 */
 	SND_SOC_POSSIBLE_DAIFMT_LEFT_J	|
+	SND_SOC_POSSIBLE_DAIFMT_DSP_A	|
+	SND_SOC_POSSIBLE_DAIFMT_CONT	|
 	SND_SOC_POSSIBLE_DAIFMT_NB_NF	|
 	SND_SOC_POSSIBLE_DAIFMT_IB_NF
 };
@@ -891,8 +995,9 @@ static int mca_be_startup(struct snd_pcm_substream *substream,
 		return 0;
 	}
 
-	writel_relaxed(FIELD_PREP(PORT_CLOCK_SEL, fe_cl->no + 1),
-		       cl->base + REG_PORT_CLOCK_SEL);
+	/* Bits [2:0] pick the port's MCLK generator; leave them as they are */
+	mca_modify(cl, REG_PORT_CLOCK_SEL, PORT_CLOCK_SEL,
+		   FIELD_PREP(PORT_CLOCK_SEL, fe_cl->no + 1));
 
 	writel_relaxed(PORT_DATA_SEL_TXA(fe_cl->no),
 		       cl->base + REG_PORT_DATA_SEL);
@@ -935,7 +1040,7 @@ static void mca_be_shutdown(struct snd_pcm_substream *substream,
 		 * Turn off the lights (clocks).
 		 */
 		mca_modify(cl, REG_PORT_ENABLES, PORT_ENABLES_CLOCKS, 0);
-		writel_relaxed(0, cl->base + REG_PORT_CLOCK_SEL);
+		mca_modify(cl, REG_PORT_CLOCK_SEL, PORT_CLOCK_SEL, 0);
 		scoped_guard(mutex, &mca->port_mutex)
 			cl->port_clk_driver = -1;
 	}
@@ -1066,13 +1171,8 @@ static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 static struct dma_chan *mca_request_dma_channel(struct mca_cluster *cl, unsigned int stream)
 {
 	bool is_tx = (stream == SNDRV_PCM_STREAM_PLAYBACK);
-#ifndef USE_RXB_FOR_CAPTURE
-	char *name = devm_kasprintf(cl->host->dev, GFP_KERNEL,
-				    is_tx ? "tx%da" : "rx%da", cl->no);
-#else
 	char *name = devm_kasprintf(cl->host->dev, GFP_KERNEL,
 				    is_tx ? "tx%da" : "rx%db", cl->no);
-#endif
 	return of_dma_request_slave_channel(cl->host->dev->of_node, name);
 
 }
@@ -1176,6 +1276,133 @@ static void apple_mca_release(struct mca_data *mca)
 	reset_control_rearm(mca->rstc);
 }
 
+static int mca_mck_write(struct mca_mclk *m, u32 val)
+{
+	void __iomem *reg = m->mca->mck_base + 4 * m->gen;
+	u32 v;
+
+	writel(val, reg);
+	return readl_poll_timeout(reg, v, !(v & MCK_BUSY), 1, 1000);
+}
+
+static int mca_mclk_prepare(struct clk_hw *hw)
+{
+	struct mca_mclk *m = container_of(hw, struct mca_mclk, hw);
+	struct mca_data *mca = m->mca;
+	struct mca_cluster *port = &mca->clusters[m->pin];
+	int i, ret;
+
+	/* iOS keeps every cluster powered while audio runs; so do we */
+	for (i = 0; i < mca->nclusters; i++) {
+		m->links[i] = device_link_add(mca->dev, mca->clusters[i].pd_dev,
+					      DL_FLAG_STATELESS | DL_FLAG_PM_RUNTIME |
+					      DL_FLAG_RPM_ACTIVE);
+		if (!m->links[i]) {
+			ret = -EINVAL;
+			goto err;
+		}
+	}
+	ret = mca_mck_write(m, MCK_12MHZ);
+	if (ret)
+		goto err;
+	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
+	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, PORT_MCLK_OUT);
+	return 0;
+err:
+	while (i--)
+		device_link_del(m->links[i]);
+	return ret;
+}
+
+static void mca_mclk_unprepare(struct clk_hw *hw)
+{
+	struct mca_mclk *m = container_of(hw, struct mca_mclk, hw);
+	struct mca_data *mca = m->mca;
+	struct mca_cluster *port = &mca->clusters[m->pin];
+	int i;
+
+	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, 0);
+	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, 0);
+	mca_mck_write(m, MCK_DISABLED);
+	for (i = 0; i < mca->nclusters; i++)
+		device_link_del(m->links[i]);
+}
+
+static unsigned long mca_mclk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
+{
+	return 12000000;
+}
+
+static const struct clk_ops mca_mclk_ops = {
+	.prepare = mca_mclk_prepare,
+	.unprepare = mca_mclk_unprepare,
+	.recalc_rate = mca_mclk_recalc_rate,
+};
+
+static struct clk_hw *mca_mclk_get(struct of_phandle_args *spec, void *data)
+{
+	struct mca_data *mca = data;
+	unsigned int i;
+
+	for (i = 0; i < mca->nmclks; i++)
+		if (mca->mclks[i].pin == spec->args[0])
+			return &mca->mclks[i].hw;
+	return ERR_PTR(-EINVAL);
+}
+
+static void mca_unmap_mck(void *base)
+{
+	iounmap(base);
+}
+
+/* apple,mclk-outputs = <pin generator>, ...: the board's MCLK pins */
+static int mca_register_mclks(struct mca_data *mca, struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	struct resource *res;
+	int n, i, ret;
+
+	n = of_property_count_u32_elems(dev->of_node, "apple,mclk-outputs");
+	if (n <= 0)
+		return 0;
+	res = platform_get_resource(pdev, IORESOURCE_MEM, 2);
+	if (!res || n % 2)
+		return dev_err_probe(dev, -EINVAL, "MCLK outputs need the generator registers\n");
+	/* Inside PMGR's range (not requested again); non-posted like all Apple MMIO */
+	mca->mck_base = ioremap_np(res->start, resource_size(res));
+	if (!mca->mck_base)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, mca_unmap_mck, mca->mck_base);
+	if (ret)
+		return ret;
+	mca->nmclks = n / 2;
+	mca->mclks = devm_kcalloc(dev, mca->nmclks, sizeof(*mca->mclks), GFP_KERNEL);
+	if (!mca->mclks)
+		return -ENOMEM;
+	for (i = 0; i < mca->nmclks; i++) {
+		struct mca_mclk *m = &mca->mclks[i];
+		struct clk_init_data init = { .ops = &mca_mclk_ops };
+
+		of_property_read_u32_index(dev->of_node, "apple,mclk-outputs", 2 * i, &m->pin);
+		of_property_read_u32_index(dev->of_node, "apple,mclk-outputs", 2 * i + 1, &m->gen);
+		if (m->pin >= mca->nclusters || 4 * (m->gen + 1) > resource_size(res))
+			return dev_err_probe(dev, -EINVAL, "bad MCLK output %u/%u\n",
+					     m->pin, m->gen);
+		m->mca = mca;
+		m->links = devm_kcalloc(dev, mca->nclusters, sizeof(*m->links), GFP_KERNEL);
+		if (!m->links)
+			return -ENOMEM;
+		init.name = devm_kasprintf(dev, GFP_KERNEL, "%s-mclk%u", dev_name(dev), m->pin);
+		if (!init.name)
+			return -ENOMEM;
+		m->hw.init = &init;
+		ret = devm_clk_hw_register(dev, &m->hw);
+		if (ret)
+			return ret;
+	}
+	return devm_of_clk_add_hw_provider(dev, mca_mclk_get, mca);
+}
+
 static int apple_mca_probe(struct platform_device *pdev)
 {
 	struct mca_data *mca;
@@ -1203,6 +1430,7 @@ static int apple_mca_probe(struct platform_device *pdev)
 	if (!mca)
 		return -ENOMEM;
 	mca->dev = &pdev->dev;
+	mca->t8020 = stride == T8020_CLUSTER_STRIDE;
 	mca->nclusters = nclusters;
 	mutex_init(&mca->port_mutex);
 	platform_set_drvdata(pdev, mca);
@@ -1316,6 +1544,12 @@ static int apple_mca_probe(struct platform_device *pdev)
 			ret = -ENOMEM;
 			goto err_release;
 		}
+	}
+
+	if (mca->t8020) {
+		ret = mca_register_mclks(mca, pdev);
+		if (ret)
+			goto err_release;
 	}
 
 	ret = snd_soc_register_component(&pdev->dev, &mca_component,
