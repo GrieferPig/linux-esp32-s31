@@ -1663,11 +1663,19 @@ static const struct of_device_id cs42l71_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, cs42l71_of_match);
 
+/* The SPI core reports the device as spi:cs42l71, so autoloading needs this. */
+static const struct spi_device_id cs42l71_spi_ids[] = {
+	{ "cs42l71" },
+	{ }
+};
+MODULE_DEVICE_TABLE(spi, cs42l71_spi_ids);
+
 static struct spi_driver cs42l71_driver = {
 	.driver = {
 		.name = "cs42l71",
 		.of_match_table = cs42l71_of_match,
 	},
+	.id_table = cs42l71_spi_ids,
 	.probe = cs42l71_probe,
 };
 module_spi_driver(cs42l71_driver);
