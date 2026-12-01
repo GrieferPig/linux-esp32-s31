@@ -172,11 +172,30 @@
 	};
 };
 
+/* ADT /backlight function-backlight_enable is the LP8559's ("bklE"). */
+&dwi_bl {
+	apple,led-driver = <&backlight_led>;
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0_fe &ps_disp0_be &ps_dp>;
 };
 
+/*
+ * The panel link is eDP (ADT displayport): the pipe holds the dp domain and
+ * gets the DisplayPort transmitter's window (0x206700000). ADT displayport
+ * function-lcd_ldo = PMU GPIO 22: the panel supply, off in system sleep as
+ * on iOS.
+ */
 &disp0 {
+	reg = <0x2 0x06200000 0x0 0x9000>,
+	      <0x2 0x06304000 0x0 0x4000>,
+	      <0x2 0x06300000 0x0 0x4000>,
+	      <0x2 0x06700000 0x0 0x4000>;
+	reg-names = "adp", "dart0", "dart1", "dp";
+	apple,lcd-ldo-gpios = <&pmu_gpio 22 GPIO_ACTIVE_HIGH>;
+	backlight = <&dwi_bl>;
+	post-init-providers = <&pmu_gpio>, <&dwi_bl>;
 	status = "okay";
 };
 
@@ -190,6 +209,12 @@
 
 &i2c0 {
 	status = "okay";
+
+	/* ADT i2c0/lp8559: the backlight LED driver; DWI sends its levels. */
+	backlight_led: backlight@26 {
+		compatible = "ti,lp8559";
+		reg = <0x26>;
+	};
 
 	tristar: port-controller@1a {
 		compatible = "nxp,cbtl1610";
@@ -223,7 +248,7 @@
 			compatible = "apple,d2365-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
-			gpio-reserved-ranges = <1 9>, <11 2>, <15 9>;
+			gpio-reserved-ranges = <1 9>, <11 2>, <15 7>, <23 1>;
 			interrupt-controller;
 			#interrupt-cells = <2>;
 			interrupts-extended = <&pinctrl_ap 38 IRQ_TYPE_LEVEL_LOW>;
