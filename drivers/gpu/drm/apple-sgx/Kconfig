@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_APPLE_SGX
-	tristate "Apple S5L8940X PowerVR SGX543MP2"
+	tristate "Apple S5L8940X/S5L8950X PowerVR SGX543MP2/MP3"
 	depends on DRM
 	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on COMMON_CLK && OF
@@ -9,9 +9,11 @@ config DRM_APPLE_SGX
 	select DRM_KMS_HELPER
 	select DRM_SCHED
 	help
-	  The GPU of the Apple A5 (S5L8940X/8942X), a PowerVR SGX543MP2.
-	  Switches it on with the initialisation iOS runs, starts iOS's GPU
-	  microkernel (from /lib/firmware/apple/sgx543.fw, which the user
+	  The GPU of the Apple A5 (S5L8940X/8942X), a PowerVR SGX543MP2,
+	  and of the A6 (S5L8950X), an SGX543MP3.  Switches it on with the
+	  initialisation iOS runs, starts iOS's GPU microkernel (from
+	  /lib/firmware/apple/sgx543.fw on the A5 and
+	  /lib/firmware/apple/sgx543-s5l8950x.fw on the A6, which the user
 	  takes out of their own IPSW), and offers a render node for Mesa
 	  and sgx2d: GEM buffers in the GPU's address space and renders
 	  queued to the microkernel; KMS on the boot framebuffer, which the
