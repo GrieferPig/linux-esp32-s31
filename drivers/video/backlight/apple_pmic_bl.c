@@ -80,6 +80,8 @@ static int apple_pmic_bl_probe(struct platform_device *dev)
 	struct backlight_device *bl;
 	struct backlight_properties props;
 	struct apple_pmic_bl *data;
+	u32 max = APPLE_PMIC_BL_MAX_BRIGHTNESS;
+	int level;
 
 	data = devm_kzalloc(&dev->dev, sizeof(*data), GFP_KERNEL);
 	if (!data)
@@ -96,7 +98,11 @@ static int apple_pmic_bl_probe(struct platform_device *dev)
 
 	memset(&props, 0, sizeof(struct backlight_properties));
 	props.type = BACKLIGHT_RAW;
-	props.max_brightness = APPLE_PMIC_BL_MAX_BRIGHTNESS;
+	/* A board may cap the level below the register's range, as iOS does */
+	of_property_read_u32(dev->dev.of_node, "max-brightness", &max);
+	if (!max || max > APPLE_PMIC_BL_MAX_BRIGHTNESS)
+		return -EINVAL;
+	props.max_brightness = max;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 
 	bl = devm_backlight_device_register(&dev->dev, dev->name, &dev->dev,
@@ -106,7 +112,8 @@ static int apple_pmic_bl_probe(struct platform_device *dev)
 
 	platform_set_drvdata(dev, data);
 
-	bl->props.brightness = apple_pmic_bl_get_brightness(bl);
+	level = apple_pmic_bl_get_brightness(bl);
+	bl->props.brightness = level < 0 ? max : min_t(int, level, max);
 
 	return 0;
 }
