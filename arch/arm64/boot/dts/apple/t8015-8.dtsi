@@ -10,10 +10,54 @@
 
 / {
 	chassis-type = "handset";
+
+	aliases {
+		touchscreen0 = &touchscreen;
+	};
 };
 
 &dwi_bl {
 	status = "okay";
+};
+
+/* D20/D201 both route touch power_ana to Chestnut on i2c0 address 0x27. */
+&i2c0 {
+	status = "okay";
+
+	pmic@27 {
+		compatible = "apple,chestnut-pmic";
+		reg = <0x27>;
+
+		touch_hv: regulator-touch-hv {
+			compatible = "apple,chestnut-touch-hv-regulator";
+		};
+	};
+};
+
+/* D20 and D201 have the same SPI1 touch wiring in their Apple ADTs. */
+&spi1 {
+	cs-gpios = <&pinctrl_ap 138 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,d20-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <3000000>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		interrupts-extended = <&pinctrl_ap 102 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_ap 33 GPIO_ACTIVE_LOW>;
+		hv-supply = <&touch_hv>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/dfrmtfw-d20-c1f5d-3.bin";
+		touchscreen-size-x = <750>;
+		touchscreen-size-y = <1334>;
+	};
+};
+
+&touchclk {
+	clock-frequency = <32768>;
 };
 
 /*
