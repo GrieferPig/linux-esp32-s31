@@ -173,7 +173,8 @@ properties:
     description:
       The firmware's audio service. On the A10 and A10X it generates the
       clock of the PDM microphones, which the application processor's PDM
-      controller records from.
+      controller records from. On the A12 it generates the audio codec's
+      24 MHz second master clock.
     properties:
       compatible:
         oneOf:
@@ -181,6 +182,7 @@ properties:
           - items:
               - const: apple,t8011-aop-audio
               - const: apple,t8010-aop-audio
+          - const: apple,t8020-aop-audio
 
       "#clock-cells":
         const: 0
