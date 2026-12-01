@@ -2163,9 +2163,15 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 	image[0x13] = enroll;			/* mode == enrollment */
 	put_unaligned_le64(ktime_get_ns(), image + 0x40);
 	put_unaligned_le32(1, image + 0x48);	/* Mesa image type */
-	/* +0x4c/+0x4d are zero for the first local image; they are refreshed
-	 * from capture-object retry metadata only on the postponed-match path.
+	/*
+	 * +0x4d is the Home button state of the image, which AppleMesa fills for every image on this
+	 * sensor generation (handleCaptureData): 1 = no button event since the previous image and the
+	 * button is up.  sepOS takes a no-match on any other value as provisional (the AP is expected
+	 * to replay a passive image) and counts it; after two it answers 0x09 with status 1 until the
+	 * next match.  Linux relays one passive image per touch, so the value is always 1.  Seen on
+	 * 2026-12-01 with 0 here: three matches in a row failed after two no-match touches.
 	 */
+	image[0x4d] = 1;
 	put_unaligned_le32(1, image + 0x4f);	/* local Mesa image */
 	put_unaligned_le32(MESA_A9_USER_ID, image + 0x67);
 	/* +0x53 UUID, +0x83 identity, +0x93 count stay zero. */
@@ -2314,6 +2320,8 @@ static int mesa_a9_match_result_locked(struct mesa_a9 *mesa,
 	mesa->match_result_fetched = true;
 	/* Apple treats -1 in the first result word as no matched identity. */
 	mesa->match_identity_found = get_unaligned_le32(match) != U32_MAX;
+	dev_info(&mesa->spi->dev, "match: identity %s, provisional=%u\n",
+		 mesa->match_identity_found ? "found" : "not found", match[0x14]);
 	if (mesa->match_identity_found)
 		memcpy(mesa->match_identity, match, sizeof(mesa->match_identity));
 
