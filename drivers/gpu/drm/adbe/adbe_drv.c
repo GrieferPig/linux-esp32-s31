@@ -92,6 +92,7 @@
 #include <drm/display/drm_dp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_color_mgmt.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fb_dma_helper.h>
@@ -163,7 +164,29 @@
 #define ADP_PKT_TOKEN		GENMASK(15, 0)
 #define ADP_PKT_ENTRY		BIT(29)
 #define ADP_PKT_REG		GENMASK(15, 0)
-#define ADP_PKT_MAX_WORDS	8
+/* layer state, then the colour matrix (CTRL, then 9 coefficients) */
+#define ADP_PKT_MAX_WORDS	20
+
+/*
+ * A10 colour, as iBoot leaves it calibrated for the panel: a gamut matrix
+ * after blending (ADP_CM_*), and in the back end the "panel response
+ * correction" (PRC), a 257-point curve per channel. The PRC curve is plain
+ * MMIO, committed by writing 2 to PRC_COMMIT, and PRC_SIZE is nonzero while
+ * it is on. Its entries 0..255 are u0.14 and entry 256 has 15 bits. Never
+ * read PRC_COMMIT or PRC + 0x04. The matrix goes with each parameter packet.
+ */
+#define ADP_CM_CTRL		0x2074	/* bit 0: bypass */
+#define  ADP_CM_CTRL_BYPASS	BIT(0)
+#define ADP_CM_MATRIX		0x207c	/* 3x3, s4.12, a row per output channel */
+#define BE_BLOCK_EN		0x04
+#define  BE_BLOCK_EN_PRC	BIT(27)
+#define PRC_COMMIT		0x00
+#define PRC_SIZE		0x08
+#define PRC_LUT(c, i)		(0x1000 + 0x400 * (c) + 4 * (i))
+#define PRC_LUT_LAST(c)		(0x1c00 + 4 * (c))
+#define PRC_LUT_SIZE		257
+#define PRC_ENTRY_MAX		0x3fff
+#define PRC_LAST_MAX		0x7fff
 
 /*
  * Display DART (dart-disp0, "dart,s5l8960x" family), read only: TCR at 0xc
@@ -398,6 +421,13 @@ struct adbe {
 	 * not wait for the PMU or the backlight.
 	 */
 	void __iomem *dp;
+
+	/* A10 colour, if iBoot left it calibrated */
+	void __iomem *prc;		/* NULL: no GAMMA_LUT */
+	u16 prc_base[3][PRC_LUT_SIZE];	/* iBoot's (factory) curve */
+	bool has_cm;			/* iBoot's matrix is set: CTM */
+	s16 cm_cal[9];			/* that matrix, the panel's calibration */
+	u32 cm_words[9];		/* what the next packet carries */
 	struct drm_dp_aux aux;
 	struct notifier_block pm_nb;
 	struct gpio_desc *lcd_ldo;
@@ -629,6 +659,12 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 		if (readl(adbe->regs + ADP_STRIDE) != stride)
 			count = adbe_pkt_add(words, count, ADP_STRIDE, stride);
 		count = adbe_pkt_add(words, count, ADP_BASE, base);
+	}
+
+	if (adbe->has_cm) {
+		count = adbe_pkt_add(words, count, ADP_CM_CTRL, 0);
+		count = adbe_pkt_add_n(words, count, ADP_CM_MATRIX, adbe->cm_words,
+				       ARRAY_SIZE(adbe->cm_words));
 	}
 
 	ret = adbe_fifo_wait_ready(adbe);
@@ -923,6 +959,74 @@ static const u64 adbe_modifiers[] = {
 	DRM_FORMAT_MOD_INVALID,
 };
 
+/* @u (0xffff = 1.0) through the factory curve @base, linear between its points */
+static u32 adbe_prc_eval(const u16 *base, u16 u)
+{
+	u64 x = div_u64((u64)u << 24, 0xffff);		/* position, 16.16, 0..256 */
+	unsigned int i = x >> 16;
+	s64 frac = x & 0xffff;
+
+	if (i >= PRC_LUT_SIZE - 1)
+		return base[PRC_LUT_SIZE - 1];
+	return base[i] + (((s64)base[i + 1] - base[i]) * frac >> 16);
+}
+
+/*
+ * The factory curve, after the user's GAMMA_LUT if there is one, so that a
+ * night light or the like keeps the panel's calibration.
+ */
+static void adbe_prc_load(struct adbe *adbe, const struct drm_property_blob *blob)
+{
+	const struct drm_color_lut *lut = blob ? blob->data : NULL;
+	unsigned int c, i;
+
+	for (c = 0; c < 3; c++) {
+		for (i = 0; i < PRC_LUT_SIZE; i++) {
+			u32 v = adbe->prc_base[c][i];
+
+			if (lut)
+				v = adbe_prc_eval(adbe->prc_base[c],
+						  c == 0 ? lut[i].red :
+						  c == 1 ? lut[i].green : lut[i].blue);
+			if (i < PRC_LUT_SIZE - 1)
+				writel(min(v, PRC_ENTRY_MAX), adbe->prc + PRC_LUT(c, i));
+			else
+				writel(min(v, PRC_LAST_MAX), adbe->prc + PRC_LUT_LAST(c));
+		}
+	}
+	writel(2, adbe->prc + PRC_COMMIT);
+}
+
+/*
+ * The calibration times the CTM (S31.32 sign-magnitude), for the next
+ * packets. The CTM acts on linear values, between the colour manager's
+ * fixed curves.
+ */
+static void adbe_cm_set(struct adbe *adbe, const struct drm_property_blob *blob)
+{
+	const struct drm_color_ctm *ctm = blob ? blob->data : NULL;
+	int r, c, k;
+
+	for (r = 0; r < 3; r++) {
+		for (c = 0; c < 3; c++) {
+			s64 v = 0;
+
+			if (!ctm) {
+				adbe->cm_words[3 * r + c] = (u16)adbe->cm_cal[3 * r + c];
+				continue;
+			}
+			for (k = 0; k < 3; k++) {
+				u64 x = ctm->matrix[3 * k + c];
+				s64 q = min_t(u64, x & ~BIT_ULL(63), 16ULL << 32);
+
+				v += adbe->cm_cal[3 * r + k] * (x & BIT_ULL(63) ? -q : q);
+			}
+			v = (v + BIT_ULL(31)) >> 32;
+			adbe->cm_words[3 * r + c] = (u16)clamp_t(s64, v, S16_MIN, S16_MAX);
+		}
+	}
+}
+
 static int adbe_crtc_atomic_check(struct drm_crtc *crtc,
 				  struct drm_atomic_commit *state)
 {
@@ -934,6 +1038,9 @@ static int adbe_crtc_atomic_check(struct drm_crtc *crtc,
 		return 0;
 	if (crtc_state->mode.hdisplay != adbe->mode.hdisplay ||
 	    crtc_state->mode.vdisplay != adbe->mode.vdisplay)
+		return -EINVAL;
+	if (crtc_state->gamma_lut &&
+	    drm_color_lut_size(crtc_state->gamma_lut) != PRC_LUT_SIZE)
 		return -EINVAL;
 
 	return drm_atomic_helper_check_crtc_primary_plane(crtc_state);
@@ -947,6 +1054,14 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 	unsigned long flags;
 
 	crtc->state->event = NULL;
+	if (crtc->state->color_mgmt_changed) {
+		if (adbe->prc)
+			adbe_prc_load(adbe, crtc->state->gamma_lut);
+		if (adbe->has_cm) {
+			adbe_cm_set(adbe, crtc->state->ctm);
+			adbe->next_dirty = true;	/* the matrix goes in a packet */
+		}
+	}
 	if (adbe->next_dirty) {
 		adbe->next_dirty = false;
 		adbe_kick(adbe, adbe->next_format, adbe->next_base, adbe->next_stride, &event);
@@ -1292,6 +1407,49 @@ static int adbe_check_dart_bypass(struct adbe *adbe, u32 bus, phys_addr_t pa)
 /* Non-requesting views. Only an owned, blocked rollback may force-clear
  * residual translate bits, after the IOMMU driver has attempted the detach.
  */
+/*
+ * A10 colour. The PRC curve is used only if iBoot left it on (switching the
+ * block on would need the timing generator stopped), and it is read back as
+ * the panel's calibration. The matrix is used only if iBoot set it up: to
+ * iOS too, bypassed or all zero means "not set up".
+ */
+static int adbe_color_probe(struct adbe *adbe, struct platform_device *pdev)
+{
+	void __iomem *be, *prc;
+	unsigned int c, i;
+
+	if (platform_get_resource_byname(pdev, IORESOURCE_MEM, "prc") &&
+	    platform_get_resource_byname(pdev, IORESOURCE_MEM, "be")) {
+		be = devm_platform_ioremap_resource_byname(pdev, "be");
+		if (IS_ERR(be))
+			return PTR_ERR(be);
+		prc = devm_platform_ioremap_resource_byname(pdev, "prc");
+		if (IS_ERR(prc))
+			return PTR_ERR(prc);
+		if ((readl(be + BE_BLOCK_EN) & BE_BLOCK_EN_PRC) && readl(prc + PRC_SIZE)) {
+			for (c = 0; c < 3; c++) {
+				for (i = 0; i < PRC_LUT_SIZE - 1; i++)
+					adbe->prc_base[c][i] = readl(prc + PRC_LUT(c, i)) &
+							       PRC_ENTRY_MAX;
+				adbe->prc_base[c][i] = readl(prc + PRC_LUT_LAST(c)) &
+						       PRC_LAST_MAX;
+			}
+			adbe->prc = prc;
+		} else {
+			dev_info(&pdev->dev, "panel response correction off: no gamma\n");
+		}
+
+		if (!(readl(adbe->regs + ADP_CM_CTRL) & ADP_CM_CTRL_BYPASS)) {
+			for (i = 0; i < ARRAY_SIZE(adbe->cm_cal); i++) {
+				adbe->cm_cal[i] = (s16)readl(adbe->regs + ADP_CM_MATRIX + 4 * i);
+				adbe->has_cm |= adbe->cm_cal[i] != 0;
+			}
+			adbe_cm_set(adbe, NULL);
+		}
+	}
+	return 0;
+}
+
 static void adbe_dart_iounmap(void *map)
 {
 	iounmap(map);
@@ -2031,6 +2189,14 @@ static int adbe_modeset_init(struct adbe *adbe)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&adbe->crtc, &adbe_crtc_helper_funcs);
+	if (adbe->prc) {
+		ret = drm_mode_crtc_set_gamma_size(&adbe->crtc, PRC_LUT_SIZE);
+		if (ret)
+			return ret;
+	}
+	if (adbe->prc || adbe->has_cm)
+		drm_crtc_enable_color_mgmt(&adbe->crtc, 0, adbe->has_cm,
+					   adbe->prc ? PRC_LUT_SIZE : 0);
 
 	ret = drmm_encoder_init(drm, &adbe->encoder, NULL,
 				DRM_MODE_ENCODER_NONE, NULL);
@@ -2668,6 +2834,9 @@ static int adbe_probe(struct platform_device *pdev)
 	adbe->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(adbe->regs))
 		return PTR_ERR(adbe->regs);
+	ret = adbe_color_probe(adbe, pdev);
+	if (ret)
+		return ret;
 
 	/*
 	 * With a panel supply, the panel goes off in system sleep and the
