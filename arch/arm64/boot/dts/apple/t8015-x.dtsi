@@ -49,6 +49,12 @@
 		firmware-name = "apple/d221-touch";
 		touchscreen-size-x = <1125>;
 		touchscreen-size-y = <2436>;
+		/*
+		 * m1n1 hides the notch: the framebuffer starts 90 rows down
+		 * the panel (1125x2346). Start the touch axis there too, so
+		 * a tap lands where the finger is.
+		 */
+		touchscreen-min-y = <90>;
 	};
 };
 
