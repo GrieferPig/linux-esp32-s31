@@ -158,6 +158,18 @@ properties:
     description:
       Extended multi-touch calibration blob supplied by the bootloader
 
+  apple,z2-pbr-cal-blob:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    maxItems: 262144
+    description:
+      Full-scale (PBR) calibration blob supplied by the bootloader
+
+  apple,z2-kona-2h-cal-blob:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    maxItems: 262144
+    description:
+      Kona 2H calibration blob supplied by the bootloader
+
 required:
   - compatible
   - interrupts

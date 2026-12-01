@@ -89,6 +89,8 @@
 #define FIREFLY_P100_CAL_PROP_NAME       "apple,z2-firefly-p100-cal-blob"
 #define EXT_CAL_PROP_NAME                "apple,z2-ext-cal-blob"
 #define PROX_CAL_PROP_NAME               "apple,z2-prox-cal-blob"
+#define PBR_CAL_PROP_NAME                "apple,z2-pbr-cal-blob"
+#define KONA_2H_CAL_PROP_NAME            "apple,z2-kona-2h-cal-blob"
 
 /* Classic contact reports (iPad 5), parsed like MTParse_BinaryPathOrImage. */
 #define APPLE_Z2_CLASSIC_REPORT_FIRST    0x43
@@ -482,6 +484,8 @@ enum apple_z2_calibration_provider {
 	APPLE_Z2_CAL_FIREFLY_P100,
 	APPLE_Z2_CAL_EXT_MULTI_TOUCH,
 	APPLE_Z2_CAL_PROX = 9,
+	APPLE_Z2_CAL_PBR,
+	APPLE_Z2_CAL_KONA_2H,
 };
 
 static void apple_z2_apply_z2_delays(struct apple_z2 *z2);
@@ -3214,6 +3218,10 @@ static const char *apple_z2_calibration_property(u32 provider)
 		return EXT_CAL_PROP_NAME;
 	case APPLE_Z2_CAL_PROX:
 		return PROX_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_PBR:
+		return PBR_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_KONA_2H:
+		return KONA_2H_CAL_PROP_NAME;
 	default:
 		return NULL;
 	}
