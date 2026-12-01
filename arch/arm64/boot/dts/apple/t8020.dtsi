@@ -561,7 +561,10 @@
 		mca: i2s@238400000 {
 			compatible = "apple,t8020-mca";
 			reg = <0x2 0x38400000 0x0 0x3000>,
-			      <0x2 0x38300000 0x0 0x30000>;
+			      <0x2 0x38300000 0x0 0x30000>,
+			      /* PMGR's MCLK generator words (MCK0-5), ADT mca-switch reg[2] */
+			      <0x2 0x3b0400a4 0x0 0x18>;
+			#clock-cells = <1>;
 			interrupts = <AIC_IRQ 399 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 400 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 401 IRQ_TYPE_LEVEL_HIGH>,
