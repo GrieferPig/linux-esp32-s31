@@ -52,6 +52,8 @@ struct nvme_pci_dma_ops {
 	bool (*unmap_data)(struct request *req);
 	u32 (*queue_depth)(struct nvme_dev *dev, u32 depth);
 	u32 (*max_hw_sectors)(struct nvme_dev *dev, u32 max_hw_sectors);
+	/* admin queue entries, if not NVME_AQ_DEPTH */
+	u16 admin_queue_depth;
 };
 
 /*

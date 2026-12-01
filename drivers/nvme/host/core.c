@@ -5085,7 +5085,8 @@ int nvme_alloc_admin_tag_set(struct nvme_ctrl *ctrl, struct blk_mq_tag_set *set,
 
 	memset(set, 0, sizeof(*set));
 	set->ops = ops;
-	set->queue_depth = NVME_AQ_MQ_TAG_DEPTH;
+	/* NVME_AQ_MQ_TAG_DEPTH unless the driver shrank the admin queue */
+	set->queue_depth = ctrl->aq_depth - NVME_NR_AEN_COMMANDS - 1;
 	if (ctrl->ops->flags & NVME_F_FABRICS)
 		/* Reserved for fabric connect and keep alive */
 		set->reserved_tags = 2;
@@ -5155,10 +5156,11 @@ int nvme_alloc_io_tag_set(struct nvme_ctrl *ctrl, struct blk_mq_tag_set *set,
 	set->queue_depth = min_t(unsigned, ctrl->sqsize, BLK_MQ_MAX_DEPTH - 1);
 	/*
 	 * Some Apple controllers requires tags to be unique across admin and
-	 * the (only) I/O queue, so reserve the first 32 tags of the I/O queue.
+	 * the (only) I/O queue, so reserve the admin queue's tags (the first
+	 * 32 unless the driver shrank the admin queue) in the I/O queue.
 	 */
 	if (ctrl->quirks & NVME_QUIRK_SHARED_TAGS)
-		set->reserved_tags = NVME_AQ_DEPTH;
+		set->reserved_tags = ctrl->aq_depth;
 	else if (ctrl->ops->flags & NVME_F_FABRICS)
 		/* Reserved for fabric connect */
 		set->reserved_tags = 1;
@@ -5329,6 +5331,7 @@ int nvme_init_ctrl(struct nvme_ctrl *ctrl, struct device *dev,
 	ctrl->dev = dev;
 	ctrl->ops = ops;
 	ctrl->quirks = quirks;
+	ctrl->aq_depth = NVME_AQ_DEPTH;
 	ctrl->numa_node = NUMA_NO_NODE;
 	INIT_WORK(&ctrl->scan_work, nvme_scan_work);
 	INIT_WORK(&ctrl->async_event_work, nvme_async_event_work);

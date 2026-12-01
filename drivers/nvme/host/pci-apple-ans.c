@@ -671,4 +671,12 @@ const struct nvme_pci_dma_ops nvme_pci_apple_ans_ops = {
 	.unmap_data	= nvme_pci_apple_ans_unmap_data,
 	.queue_depth	= nvme_pci_apple_ans_queue_depth,
 	.max_hw_sectors = nvme_pci_apple_ans_max_hw_sectors,
+	/*
+	 * Admin and I/O commands share one tag space here (shared tags), and
+	 * the FlatDMA slots cap both queues together at 36 commands. A
+	 * 32-entry admin queue left the I/O queue 3 tags, so every read and
+	 * write waited for a slot. Like the M1 driver (apple.c), keep the admin
+	 * queue small: 2 tags plus the async event command, and 31 I/O tags.
+	 */
+	.admin_queue_depth = 4,
 };

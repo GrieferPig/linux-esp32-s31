@@ -430,6 +430,7 @@ struct nvme_ctrl {
 	u32 dmrsl;
 	u16 oacs;
 	u16 sqsize;
+	u16 aq_depth;	/* admin queue entries: NVME_AQ_DEPTH unless shrunk */
 	u32 max_namespaces;
 	atomic_t abort_limit;
 	u8 vwc;
