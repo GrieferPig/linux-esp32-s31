@@ -111,8 +111,6 @@ MODULE_PARM_DESC(inflight, "renders on the GPU at once, 2 (default) or 1");
 
 #define SGX_MAX_REKICKS			5
 
-/* The render details are read up to here (+0xa4 is written). */
-#define SGX_DETAILS_SIZE		0xa8
 #define SGX_MAX_BOS			4096
 #define SGX_MAX_IN_SYNCS		256
 #define SGX_MAX_BO_SIZE			SZ_256M
@@ -548,7 +546,7 @@ static int sgx_ioctl_get_param(struct drm_device *drm, void *data, struct drm_fi
 		args->value = sgx->ncores;
 		break;
 	case APPLE_SGX_PARAM_CLOCK_KHZ:
-		args->value = SGX_CLOCK_KHZ;
+		args->value = sgx->clock_khz;
 		break;
 	case APPLE_SGX_PARAM_UKERNEL_UP:
 		args->value = apple_sgx_up(sgx);
@@ -764,7 +762,7 @@ static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
 		job = sdrm->active[0];
 		if (!job->ta_done && (s32)(READ_ONCE(*done) - job->seq) >= 0)
 			job->ta_done = true;
-		if (job->ta_done && !READ_ONCE(job->details[0x24 / 4])) {
+		if (job->ta_done && !READ_ONCE(job->details[sdrm->sgx->det_busy / 4])) {
 			fences[nfences++] = job->hw_fence;
 			job->hw_fence = NULL;
 			for (i = 1; i < sdrm->nactive; i++)
@@ -1153,8 +1151,9 @@ static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 	job->details_obj = det;
 	for (i = 0; i < job->bo_count; i++)
 		listed |= job->bos[i] == det;
-	if (!listed || det->size < SGX_DETAILS_SIZE ||
-	    args->details_offset > det->size - SGX_DETAILS_SIZE) {
+	/* the render details are read up to the end of entry 1's first word */
+	if (!listed || det->size < sdrm->sgx->det_size ||
+	    args->details_offset > det->size - sdrm->sgx->det_size) {
 		ret = -EINVAL;
 		goto out_job;
 	}
