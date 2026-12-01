@@ -121,8 +121,10 @@
  * Wi-Fi, the same on every A11 iPhone (iOS 16.7.16 DeviceTree.d20ap, d201ap,
  * d21ap, d211ap, d22ap, d221ap): a BCM4357 on PCIe port 3 behind
  * dart-apcie3, PERST# on AP GPIO 167, CLKREQ# on 163, device-wake on 40, and
- * REG_ON on SMC PMU GPIO 14 ("gP0e"). brcmfmac takes the module (apolloe,
- * pegasusk, herculese, ...) from the ADT's module-instance.
+ * REG_ON on SMC PMU GPIO 14 ("gP0e"). The module differs per board (ADT
+ * uart4/wlan module-instance: apolloe, apollok, pegasuse, pegasusk,
+ * herculese, herculesk); each board's .dts names it in brcm,board-type,
+ * which brcmfmac picks its firmware by.
  */
 / {
 	aliases {

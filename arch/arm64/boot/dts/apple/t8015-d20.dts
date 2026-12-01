@@ -17,3 +17,8 @@
 &touchscreen {
 	firmware-name = "apple/dfrmtfw-d20-c1f5d-3.bin";
 };
+
+/* The D20's Wi-Fi module, as its ADT's wlan module-instance names it */
+&wifi0 {
+	brcm,board-type = "apple,apolloe";
+};

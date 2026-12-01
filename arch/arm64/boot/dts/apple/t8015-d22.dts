@@ -13,7 +13,7 @@
 	model = "Apple iPhone X (Global)";
 };
 
-/* The D22's Wi-Fi module, as its firmware recipe names it. */
+/* The D22's Wi-Fi module, as its ADT's wlan module-instance names it */
 &wifi0 {
 	brcm,board-type = "apple,herculese";
 };
