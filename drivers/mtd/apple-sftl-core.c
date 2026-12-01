@@ -81,6 +81,11 @@ struct sftl_geometry {
 	u8 lpp;			/* 4 KiB logical pages per physical page: 4 (16 KiB), 2 (8 KiB) */
 	bool reused_names;	/* a named older context block may hold newer user data */
 	bool moved_epochs;	/* GC-moved (flag 1) data after a checkpoint keeps its user epoch */
+	bool older_epoch_subtype1;	/* type 1, flag 1 after the checkpoint may keep an
+					 * older user epoch. 16 GB only until confirmed on
+					 * the device: it is read-only, while a 64 GB
+					 * checkpoint would persist a wrong acceptance.
+					 */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -108,6 +113,7 @@ static const struct sftl_geometry sftl_16gb = {
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
 	.degrade_remnants = true, .hidden_tail_type2 = true, .lpp = 4,
+	.older_epoch_subtype1 = true,
 };
 
 /*
@@ -1437,9 +1443,11 @@ static bool sftl_journal_meta(const struct apple_sftl *sftl, const u8 *meta)
 	u64 sequence = sftl_sequence(meta);
 
 	/* Native subtype-1 data covered by the checkpoint can retain an
-	 * earlier user epoch. It occupies the page but is never replayed.
+	 * earlier user epoch. On 16 GB media allow the same shape in replay:
+	 * a move has a new sequence but can retain the original user epoch.
 	 */
-	if (meta[0] == 1 && meta[1] == 1 && sequence <= sftl->checkpoint_sequence &&
+	if (meta[0] == 1 && meta[1] == 1 &&
+	    (sequence <= sftl->checkpoint_sequence || sftl->geo->older_epoch_subtype1) &&
 	    get_unaligned_le32(meta + 8) < sftl->geo->disk_pages)
 		return get_unaligned_le32(meta + 12) <= sequence >> 16;
 

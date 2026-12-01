@@ -3464,9 +3464,15 @@ struct t16_fixture {
 	bool remnant_reused;	/* erased and rewritten with the journal's next records */
 	bool remnant_mixed;	/* ... but its last record is an old one */
 	bool remnant_context;	/* its second chunk is a context record newer than the checkpoint */
+	bool remnant_moved;	/* reused for flag-1 moves, whose user epoch is older */
 	u32 hidden_key;		/* two pages of type 2, flag 1 records, then data, after the new block */
 	u32 hidden_epoch_skew;	/* added to the hidden records' user epoch */
 	bool hidden_last;	/* only one such page, every record with hidden_key */
+	u32 moved_pre;		/* flag-1 slots the checkpoint covers, before the moves */
+	u32 moved_slots;	/* type 1, flag 1 slots at the head of the next block */
+	u32 moved_key;		/* first moved key; its source is the old block */
+	bool moved_future;	/* the user epoch is one ahead of the sequence's */
+	bool moved_last;	/* omit ordinary records after the moved slots */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -3674,13 +3680,18 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		}
 		return;
 	}
-	if (block == T16_REMNANT && f->remnant && f->remnant_reused && slot < 4 &&
-	    !(f->remnant_mixed && slot == 3)) {
-		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + slot;
+	if (block == T16_REMNANT && f->remnant && f->remnant_reused &&
+	    slot < 4 && !(f->remnant_mixed && slot == 3)) {
+		u32 index = slot;
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() + index;
 
+		/* A move keeps its source's user epoch; its higher sequence wins.
+		 * The 'x' payload marker is test-only: a real move copies its source.
+		 */
 		memset(payload, 'x', 4096);
-		put_unaligned_le32(T16_NEXT_LBA + slot, payload);
-		t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot, sequence >> 16);
+		put_unaligned_le32(T16_NEXT_LBA + index, payload);
+		t16_meta(meta, 1, f->remnant_moved, sequence, T16_NEXT_LBA + index,
+			 f->remnant_moved ? 0 : sequence >> 16);
 		return;
 	}
 	if (block == T16_REMNANT && f->remnant && f->remnant_context && slot == 1) {
@@ -3713,6 +3724,36 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 			put_unaligned_le32(T16_NEXT_LBA + slot - 8, payload);
 			t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot - 8, sequence >> 16);
 		}
+		return;
+	}
+	if (block == T16_NEXT && f->moved_slots) {
+		u64 sequence = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots() +
+			       slot - f->moved_pre;
+		u32 key;
+
+		if (slot < f->moved_pre) {
+			/* Flag-1 data the checkpoint already covers. */
+			key = T16_NEXT_LBA + 8 + slot;
+			memset(payload, 's', 4096);
+			t16_meta(meta, 1, 1, T16_CONTEXT_BASE - f->moved_pre + slot, key, 0);
+		} else if (slot < f->moved_pre + f->moved_slots) {
+			slot -= f->moved_pre;
+			/* A move keeps its source's user epoch; its higher sequence wins.
+			 * The 'g' marker is test-only: a real move copies its source.
+			 */
+			key = f->moved_key + slot;
+			memset(payload, 'g', 4096);
+			t16_meta(meta, 1, 1, sequence, key,
+				 f->moved_future ? (sequence >> 16) + 1 : 0);
+		} else if (!f->moved_last && slot < f->moved_pre + f->moved_slots + 4) {
+			slot -= f->moved_pre + f->moved_slots;
+			key = T16_NEXT_LBA + slot;
+			memset(payload, 'x', 4096);
+			t16_meta(meta, 1, 0, sequence, key, sequence >> 16);
+		} else {
+			return;
+		}
+		put_unaligned_le32(key, payload);
 		return;
 	}
 	if (block == T16_NEXT && f->next_block && slot < T16_SUMMARY) {
@@ -3916,6 +3957,91 @@ static void sftl_test_16gb_reused_context_block(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
+static void sftl_test_16gb_moved_context_spare(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->remnant = true;
+	f->remnant_reused = true;
+	f->remnant_moved = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	apple_sftl_free(sftl);
+}
+
+/* One open block holds flag-1 pages the checkpoint covers, then moves above
+ * it with older user epochs. The block loads and the moves are replayed.
+ */
+static void sftl_test_16gb_moved_straddle(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->moved_pre = 2;
+	f->moved_slots = 4;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f) + 4);
+	for (i = 0; i < 4; i++) {
+		t16_expect_page(test, sftl, i, 'g', i);
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	}
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_16gb_moved_after_checkpoint(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->moved_slots = 8;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f) + 8);
+	/* The newer move wins over the summary even with an older user epoch. */
+	for (i = 0; i < 8; i++)
+		t16_expect_page(test, sftl, i, 'g', i);
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	apple_sftl_free(sftl);
+
+	/* Valid moved records still cannot bridge missing sequences. */
+	f->new_block = false;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->new_block = true;
+
+	/* Future epochs and old-epoch keys outside the disk are not moves. */
+	f->moved_future = true;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->moved_future = false;
+	f->moved_key = T16_DISK;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+
+	/* A single bad page at the end is still torn; its data is not mapped. */
+	f->moved_key = 0;
+	f->moved_future = true;
+	f->moved_slots = 4;
+	f->moved_last = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA, 'n', T16_NEW_LBA);
+	apple_sftl_free(sftl);
+}
+
 /* iOS 9 writes the hidden tail, past the exported disk, as type 2 with
  * flag 1. Several such pages before data in an open block are not torn
  * pages: the hidden pages are mapped and the exported disk is unaffected.
@@ -4093,6 +4219,9 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_native_summary),
 	KUNIT_CASE(sftl_test_16gb_context_remnant),
 	KUNIT_CASE(sftl_test_16gb_reused_context_block),
+	KUNIT_CASE(sftl_test_16gb_moved_context_spare),
+	KUNIT_CASE(sftl_test_16gb_moved_after_checkpoint),
+	KUNIT_CASE(sftl_test_16gb_moved_straddle),
 	KUNIT_CASE(sftl_test_16gb_hidden_tail),
 	{}
 };
