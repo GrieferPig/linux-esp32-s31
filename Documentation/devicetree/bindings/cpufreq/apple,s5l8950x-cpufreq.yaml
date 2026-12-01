@@ -1,0 +1,60 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/cpufreq/apple,s5l8950x-cpufreq.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple S5L8950X Swift CPU performance controller
+
+maintainers:
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
+
+description: |
+  Both CPUs reference one operating-points-v2 table with opp-shared.
+  Each entry gives the frequency in opp-hz and the PMGR hardware slot in
+  opp-level. PMGR sequences the clock and calibrated voltage together.
+  AMC settings depend on whether the CPUs are in the boot slot.
+
+properties:
+  compatible:
+    const: apple,s5l8950x-cpufreq
+
+  reg:
+    description: AMC register window
+    maxItems: 1
+
+  clocks:
+    description: 24 MHz PLL reference clock
+    maxItems: 1
+
+  apple,pmgr:
+    description: Syscon containing the PMGR performance table and selector
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  apple,amc-high-values:
+    description: AMC settings for slots above the boot slot, in write order
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - description: Value at offset 0x20c
+        const: 0x20400100
+      - description: Value at offset 0x438
+        const: 0x100010ff
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - apple,pmgr
+  - apple,amc-high-values
+
+additionalProperties: false
+
+examples:
+  - |
+    cpufreq@f800000 {
+        compatible = "apple,s5l8950x-cpufreq";
+        reg = <0x0f800000 0x1000>;
+        clocks = <&refclk24mhz>;
+        apple,pmgr = <&pmgr>;
+        apple,amc-high-values = <0x20400100 0x100010ff>;
+    };
