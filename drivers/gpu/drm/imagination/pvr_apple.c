@@ -34,6 +34,7 @@
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/devfreq.h>
+#include <linux/devfreq_cooling.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
@@ -245,6 +246,11 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 		dev_pm_opp_get_opp_count(dev), freq, apple->perf_state_max);
 }
 
+static void pvr_apple_cooling_unregister(void *cdev)
+{
+	devfreq_cooling_unregister(cdev);
+}
+
 /* Scale the clock once the firmware runs: no state changes while it starts */
 static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 {
@@ -271,6 +277,22 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	if (IS_ERR(apple->devfreq)) {
 		dev_warn(dev, "no GPU frequency scaling: %pe\n", apple->devfreq);
 		apple->devfreq = NULL;
+		return;
+	}
+
+	/*
+	 * A thermal zone can cap the clock (cooling-maps naming the GPU). A
+	 * phone has no fan: without this, the fastest state heats the SoC to
+	 * its critical trip within minutes (iPhone 6s: 50 to 93 C in ~2 min).
+	 */
+	if (of_property_present(dev->of_node, "#cooling-cells")) {
+		struct thermal_cooling_device *cdev;
+
+		cdev = of_devfreq_cooling_register(dev->of_node, apple->devfreq);
+		if (IS_ERR(cdev))
+			dev_warn(dev, "GPU is not a cooling device: %pe\n", cdev);
+		else
+			devm_add_action_or_reset(dev, pvr_apple_cooling_unregister, cdev);
 	}
 }
 
