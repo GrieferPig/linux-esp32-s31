@@ -12,6 +12,11 @@
  * The firmware talks to its devices only after they were attached, so the
  * driver attaches "pdm0" when it binds on A10. A10X firmware instead
  * accepts a direct clock command with a source index and a rate in Hz.
+ *
+ * On the A12 the service clocks the iPhone XR's audio codec instead: its
+ * second, 24 MHz master clock (the ADT's function-external_24mhz_mclk,
+ * "mckE"), switched by property 201 of the "mca0" device. iOS's calls carry
+ * the XOR of their payload words, which the A12 firmware gets too.
  */
 
 #include <linux/clk-provider.h>
@@ -25,6 +30,9 @@
 #define AOP_AUDIO_CALL_SET_PROP		0xc3000005
 
 #define AOP_AUDIO_DEV_PDM0		0x70646d30	/* 'pdm0' */
+#define AOP_AUDIO_DEV_MCA0		0x6d636130	/* 'mca0' */
+#define AOP_AUDIO_PROP_MCLK		201
+#define AOP_T8020_MCLK_RATE		24000000
 #define AOP_AUDIO_PROP_PDM_CLOCK	201
 #define AOP_AUDIO_PDM_CLOCK_START	0x78693020	/* 'xi0 ' */
 #define AOP_AUDIO_PDM_CLOCK_STOP	0x6f666620	/* 'off ' */
@@ -42,7 +50,8 @@ struct aop_audio_call_hdr {
 	__le32 zero0;
 	__le32 target;		/* 0xffffffff */
 	__le32 type;
-	u8 zero1[20];
+	u8 zero1[16];
+	__le32 checksum;	/* A12: XOR of the payload's 32-bit words */
 	__le64 len;		/* size of the call minus 4 */
 } __packed;
 
@@ -50,6 +59,14 @@ struct aop_audio_attach {
 	struct aop_audio_call_hdr hdr;
 	__le32 dev;
 	__le32 zero;
+} __packed;
+
+struct aop_audio_mclk {
+	struct aop_audio_call_hdr hdr;
+	__le32 dev;
+	__le32 prop;
+	__le32 size;
+	__le32 on;
 } __packed;
 
 struct aop_audio_pdm_clock {
@@ -67,6 +84,7 @@ struct aop_audio {
 	struct clk_hw hw;
 	unsigned long rate;
 	bool direct_clock;
+	bool t8020;
 };
 
 static void aop_audio_hdr(struct aop_audio_call_hdr *hdr, u32 type, size_t size)
@@ -78,10 +96,21 @@ static void aop_audio_hdr(struct aop_audio_call_hdr *hdr, u32 type, size_t size)
 	};
 }
 
-static int aop_audio_call(struct aop_audio *audio, const void *call, size_t size,
+static int aop_audio_call(struct aop_audio *audio, void *call, size_t size,
 			  const char *what)
 {
 	int ret;
+
+	if (audio->t8020 && size > sizeof(struct aop_audio_call_hdr)) {
+		struct aop_audio_call_hdr *hdr = call;
+		const __le32 *word = (const __le32 *)(hdr + 1);
+		size_t i, n = (size - sizeof(*hdr)) / sizeof(*word);
+		u32 sum = 0;
+
+		for (i = 0; i < n; i++)
+			sum ^= le32_to_cpu(word[i]);
+		hdr->checksum = cpu_to_le32(sum);
+	}
 
 	ret = apple_aop_call(&audio->service, AOP_AUDIO_COMMAND, call, size,
 			     NULL, 0);
@@ -124,6 +153,42 @@ static struct aop_audio *to_aop_audio(struct clk_hw *hw)
 {
 	return container_of(hw, struct aop_audio, hw);
 }
+
+static int aop_audio_mclk(struct aop_audio *audio, bool on)
+{
+	struct aop_audio_mclk call = {
+		.dev = cpu_to_le32(AOP_AUDIO_DEV_MCA0),
+		.prop = cpu_to_le32(AOP_AUDIO_PROP_MCLK),
+		.size = cpu_to_le32(sizeof(__le32)),
+		.on = cpu_to_le32(on),
+	};
+
+	aop_audio_hdr(&call.hdr, AOP_AUDIO_CALL_SET_PROP, sizeof(call));
+	return aop_audio_call(audio, &call, sizeof(call),
+			      on ? "start codec MCLK" : "stop codec MCLK");
+}
+
+static int aop_audio_mclk_prepare(struct clk_hw *hw)
+{
+	return aop_audio_mclk(to_aop_audio(hw), true);
+}
+
+static void aop_audio_mclk_unprepare(struct clk_hw *hw)
+{
+	aop_audio_mclk(to_aop_audio(hw), false);
+}
+
+static unsigned long aop_audio_mclk_recalc_rate(struct clk_hw *hw,
+						unsigned long parent_rate)
+{
+	return AOP_T8020_MCLK_RATE;
+}
+
+static const struct clk_ops aop_audio_mclk_ops = {
+	.prepare = aop_audio_mclk_prepare,
+	.unprepare = aop_audio_mclk_unprepare,
+	.recalc_rate = aop_audio_mclk_recalc_rate,
+};
 
 static int aop_audio_clk_prepare(struct clk_hw *hw)
 {
@@ -176,9 +241,7 @@ static int aop_audio_probe(struct platform_device *pdev)
 		/* the rate goes to the firmware with the start word */
 		.flags = CLK_SET_RATE_GATE,
 	};
-	struct aop_audio_attach attach = {
-		.dev = cpu_to_le32(AOP_AUDIO_DEV_PDM0),
-	};
+	struct aop_audio_attach attach = {};
 	struct aop_audio *audio;
 	int ret;
 
@@ -193,15 +256,25 @@ static int aop_audio_probe(struct platform_device *pdev)
 	/* The A10X firmware takes the clock as a direct command. */
 	audio->direct_clock = of_device_is_compatible(dev->of_node,
 						       "apple,t8011-aop-audio");
+	audio->t8020 = of_device_is_compatible(dev->of_node, "apple,t8020-aop-audio");
 
 	if (!audio->direct_clock) {
+		u32 target = audio->t8020 ? AOP_AUDIO_DEV_MCA0 : AOP_AUDIO_DEV_PDM0;
+
+		attach.dev = cpu_to_le32(target);
 		aop_audio_hdr(&attach.hdr, AOP_AUDIO_CALL_ATTACH, sizeof(attach));
-		ret = aop_audio_call(audio, &attach, sizeof(attach), "attach pdm0");
+		ret = aop_audio_call(audio, &attach, sizeof(attach),
+				     audio->t8020 ? "attach mca0" : "attach pdm0");
 		if (ret)
 			return ret;
 	}
+	if (audio->t8020) {
+		init.ops = &aop_audio_mclk_ops;
+		init.flags = 0;
+	}
 
-	init.name = devm_kasprintf(dev, GFP_KERNEL, "%s-pdm", dev_name(dev));
+	init.name = devm_kasprintf(dev, GFP_KERNEL, audio->t8020 ? "%s-mclk" : "%s-pdm",
+				   dev_name(dev));
 	if (!init.name)
 		return -ENOMEM;
 	audio->hw.init = &init;
@@ -214,6 +287,7 @@ static int aop_audio_probe(struct platform_device *pdev)
 
 static const struct of_device_id aop_audio_of_match[] = {
 	{ .compatible = "apple,t8010-aop-audio" },
+	{ .compatible = "apple,t8020-aop-audio" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, aop_audio_of_match);
@@ -227,5 +301,5 @@ static struct platform_driver aop_audio_driver = {
 };
 module_platform_driver(aop_audio_driver);
 
-MODULE_DESCRIPTION("Apple AOP audio service PDM clock");
+MODULE_DESCRIPTION("Apple AOP audio service clocks");
 MODULE_LICENSE("Dual MIT/GPL");
