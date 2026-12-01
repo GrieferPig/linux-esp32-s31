@@ -36,7 +36,7 @@
 #include <linux/slab.h>
 #include <linux/soc/apple/aop.h>
 #include <linux/soc/apple/rtkit.h>
-#include <linux/string.h>
+#include <linux/string_helpers.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -822,11 +822,15 @@ static void apple_aop_register_service(struct work_struct *work)
 	char name[32];
 
 	np = of_get_child_by_name(aop->dev->of_node, rw->service.name);
-	/* Device tree node names use '-' where a firmware may use '_'. */
-	if (!np && strchr(rw->service.name, '_')) {
-		strscpy(name, rw->service.name, sizeof(name));
+	/*
+	 * Device tree node names are lowercase and use '-' where a firmware
+	 * may use capitals or '_' (the iPhone 7's "SPUApp" is node "spuapp").
+	 */
+	if (!np) {
+		string_lower(name, rw->service.name);
 		strreplace(name, '_', '-');
-		np = of_get_child_by_name(aop->dev->of_node, name);
+		if (strcmp(name, rw->service.name))
+			np = of_get_child_by_name(aop->dev->of_node, name);
 	}
 	if (!np || !of_device_is_available(np))
 		goto out;
