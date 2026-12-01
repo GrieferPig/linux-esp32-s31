@@ -19,6 +19,15 @@
 };
 
 /*
+ * ADT aop-gpio supported-int-groups = 5, 6, as on the iPhone 7. The AOP
+ * firmware puts its own pins in groups 0 and 1; their lines reach the AIC
+ * as well and are not ours to service.
+ */
+&pinctrl_aop {
+	apple,irq-group = <5>;
+};
+
+/*
  * The Lightning port is the iPad 6's: Apple's device tree has the same
  * cbtl1610 Tristar at i2c0 0x1a, USB complex, otgphyctrl and dock
  * accessory power, so the iPad 6 charger and USB role switch apply.
