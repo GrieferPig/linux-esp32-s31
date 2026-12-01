@@ -1190,8 +1190,9 @@ static int apple_aop_send_epic(struct apple_aop_ep *ep, u32 channel, u16 subtype
 	return apple_aop_send(ep, AFK_OPC_SEND, FIELD_PREP(AFK_MSG_WPTR, wptr));
 }
 
-int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const void *data,
-		   size_t len, void *reply, size_t reply_len)
+int apple_aop_call_status(const struct apple_aop_service *service, u16 subtype,
+			  const void *data, size_t len, void *reply, size_t reply_len,
+			  u32 *status)
 {
 	struct apple_aop_ep *ep = apple_aop_ep(service->aop, service->endpoint);
 	struct apple_aop_call call = {
@@ -1228,7 +1229,21 @@ int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const v
 		mutex_unlock(&ep->lock);
 	}
 
-	return call.retcode > INT_MAX ? -EIO : call.retcode;
+	*status = call.retcode;
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_aop_call_status);
+
+int apple_aop_call(const struct apple_aop_service *service, u16 subtype, const void *data,
+		   size_t len, void *reply, size_t reply_len)
+{
+	u32 status;
+	int ret;
+
+	ret = apple_aop_call_status(service, subtype, data, len, reply, reply_len, &status);
+	if (ret)
+		return ret;
+	return status > INT_MAX ? -EIO : status;
 }
 EXPORT_SYMBOL_GPL(apple_aop_call);
 
