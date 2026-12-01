@@ -282,6 +282,8 @@ struct apple_aop_hw {
 	bool timebase_bootarg;
 	/* alig, bbOn, pARC: from the AOP nub, as iBoot passes them */
 	bool board_bootargs;
+	/* Only the bbOn boot argument, from "apple,has-baseband" */
+	bool baseband_bootarg;
 	/* CpAd, WrAd and nCal, as iBoot passes them to an ASCWrapV2 coprocessor */
 	bool ascv2_bootargs;
 	/* Offset of the image header's "uuid" magic */
@@ -702,6 +704,11 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_BBON,
 				      &baseband_le, sizeof(baseband_le));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PARC, &arc, sizeof(arc));
+	}
+	if (aop->hw->baseband_bootarg) {
+		baseband_le = cpu_to_le32(of_property_read_bool(np, "apple,has-baseband"));
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_BBON,
+				      &baseband_le, sizeof(baseband_le));
 	}
 	if (aop->hw->ascv2_bootargs) {
 		coproc_le = cpu_to_le64(aop->control_base - APPLE_AOP_ASCV2_RVBAR_OFFSET);
@@ -1512,12 +1519,14 @@ static const struct apple_aop_hw apple_aop_t8011_hw = {
 
 /*
  * The iPhone 7 and 7 Plus share one firmware (t8010aop), which tells the
- * boards apart by the AOP target, as iOS passes it (4 on the D101).
+ * boards apart by the AOP target, as iOS passes it (4 on the D101). It
+ * serves the loudspeaker amplifiers only when bbOn says there is a baseband.
  */
 static const struct apple_aop_hw apple_aop_d10_hw = {
 	.header = 0x20,
 	.nonce = true,
 	.target_bootarg = true,
+	.baseband_bootarg = true,
 };
 
 /*
