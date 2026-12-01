@@ -15,6 +15,15 @@ config MTD_ESP32S31_FLASH
 	  has enabled MSPI Flash auto-suspend, keeping the XIP instruction stream
 	  accessible.
 
+config MTD_ESP32P4_FLASH
+	bool "Espressif ESP32-P4 flash XIP window"
+	depends on SOC_ESP32P4 && OF
+	help
+	  Expose the 16 MiB SPI flash XIP window mapped by the ESP32-P4 SPL as a
+	  writable MTD NOR device with fixed DT partitions. Writes and erases
+	  park the peer core in PSRAM and call the ROM Flash API from PSRAM
+	  before invalidating L1D and L2 caches.
+
 config MTD_PMC551
 	tristate "Ramix PMC551 PCI Mezzanine RAM card support"
 	depends on PCI

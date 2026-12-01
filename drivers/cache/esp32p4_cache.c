@@ -346,3 +346,39 @@ int esp32p4_vm_cache_invalidate(u32 start, u32 size)
 {
 	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_INV, true);
 }
+EXPORT_SYMBOL_GPL(esp32p4_vm_cache_invalidate);
+
+/*
+ * TRM ch.9 System and Memory: Flash MSPI window 0x40000000..0x41000000 is
+ * backed by L1D and L2 caches; invalidate both after SPI1 write/erase.
+ */
+int esp32p4_flash_cache_invalidate(u32 vaddr, u32 size)
+{
+	unsigned long flags;
+	u32 start, end, len;
+	int ret = 0;
+
+	if (!size)
+		return 0;
+	if (vaddr < 0x40000000U || vaddr >= 0x41000000U ||
+	    size > 0x41000000U - vaddr)
+		return -EINVAL;
+
+	start = ALIGN_DOWN(vaddr, P4_DMA_CACHE_ALIGN);
+	end = ALIGN(vaddr + size, P4_DMA_CACHE_ALIGN);
+	raw_spin_lock_irqsave(&p4_cache_engine_lock, flags);
+	while (start < end) {
+		len = min_t(u32, end - start, SZ_64K - (start & (SZ_64K - 1)));
+		ret = p4_cache_dma_sync(start, len, P4_CACHE_L1D,
+					P4_CACHE_SYNC_INV);
+		if (!ret)
+			ret = p4_cache_dma_sync(start, len, P4_CACHE_L2,
+						P4_CACHE_SYNC_INV);
+		if (ret)
+			break;
+		start += len;
+	}
+	raw_spin_unlock_irqrestore(&p4_cache_engine_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(esp32p4_flash_cache_invalidate);
