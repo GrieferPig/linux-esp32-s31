@@ -50,6 +50,7 @@ struct apple_gpio_pinctrl {
 	struct pinctrl_desc pinctrl_desc;
 	struct gpio_chip gpio_chip;
 	u32 irq_group;
+	bool single_group;
 	u8 irqgrps[];
 };
 
@@ -462,13 +463,16 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		}
 
 		for (i = 0; i < girq->num_parents; i++) {
-			ret = platform_get_irq(to_platform_device(pctl->dev), i);
+			/* The handler finds pctl from irqgrps[grp] == grp. */
+			unsigned int grp = pctl->single_group ? pctl->irq_group : i;
+
+			ret = platform_get_irq(to_platform_device(pctl->dev), grp);
 			if (ret < 0)
 				goto out_return;
 
 			girq->parents[i] = ret;
-			pctl->irqgrps[i] = i;
-			irq_data[i] = &pctl->irqgrps[i];
+			pctl->irqgrps[grp] = grp;
+			irq_data[i] = &pctl->irqgrps[grp];
 		}
 
 		girq->parent_handler_data_array = irq_data;
@@ -518,8 +522,23 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 	/*
 	 * Some blocks route only some interrupt groups to the AP: the A12's
 	 * AOP GPIOs offer groups 4-6 (ADT supported-int-groups), 0 is not one.
+	 * The other groups belong to the always-on processor's firmware, which
+	 * arms, masks and acknowledges its own pins. Where their lines reach
+	 * the AIC as well (group 0 does on the A11), the AP cannot quiet a pin
+	 * it has no interrupt for without taking it away from the firmware, so
+	 * a pin left pending there (the firmware stopped, or a pin nobody owns)
+	 * would hold the line and the chained handler would run forever. With a
+	 * group named, take only its line, as iOS does.
 	 */
-	of_property_read_u32(pdev->dev.of_node, "apple,irq-group", &pctl->irq_group);
+	if (!of_property_read_u32(pdev->dev.of_node, "apple,irq-group", &pctl->irq_group) &&
+	    nirqs) {
+		if (pctl->irq_group >= nirqs)
+			return dev_err_probe(&pdev->dev, -EINVAL,
+					     "apple,irq-group %u has no interrupt\n",
+					     pctl->irq_group);
+		pctl->single_group = true;
+		pctl->gpio_chip.irq.num_parents = 1;
+	}
 
 	pins = devm_kmalloc_objs(&pdev->dev, pins[0], npins);
 	pin_names = devm_kmalloc_objs(&pdev->dev, pin_names[0], npins);
