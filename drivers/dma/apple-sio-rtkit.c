@@ -127,6 +127,9 @@ struct sio_chan {
 
 	bool configured;
 	struct sio_shmem_chan_config cfg;
+	/* The endpoint's record from apple,dma-configs, for clients without one */
+	bool has_dt_record;
+	struct apple_sio_dma_config dt_record;
 
 	struct sio_tx *current_tx;
 };
@@ -789,11 +792,18 @@ static int sio_device_config(struct dma_chan *chan,
 	bool is_tx = dir == DMA_MEM_TO_DEV;
 	struct sio_shmem_chan_config *cfg_shmem = sio->shmem;
 	struct sio_shmem_chan_config cfg = {};
+	const void *record = config->peripheral_config;
+	size_t record_size = config->peripheral_size;
 	unsigned long flags;
 	bool busy;
 	int ret;
 
-	if (config->peripheral_config) {
+	if (!record && siochan->has_dt_record) {
+		record = &siochan->dt_record;
+		record_size = sizeof(siochan->dt_record);
+	}
+
+	if (record) {
 		/*
 		 * The client's shim record, from the endpoint's entry in the
 		 * Apple device tree (for example MCA transmit {0x21, 0, 384,
@@ -803,9 +813,9 @@ static int sio_device_config(struct dma_chan *chan,
 		struct apple_sio_dma_config rec;
 		u32 burst;
 
-		if (config->peripheral_size != sizeof(rec))
+		if (record_size != sizeof(rec))
 			return -EINVAL;
-		memcpy(&rec, config->peripheral_config, sizeof(rec));
+		memcpy(&rec, record, sizeof(rec));
 		if (rec.fifo <= rec.trigger)
 			return -EINVAL;
 		if (!rec.limit) {
@@ -1084,6 +1094,45 @@ static void sio_rpm_put(void *data)
 	pm_runtime_put_noidle(data);
 }
 
+/*
+ * The endpoints' shim records as the Apple device tree gives them to iOS, one
+ * <endpoint xfer timeout fifo trigger word5 word6 word7> entry each (a
+ * client's dma-channels): the record a client without its own gets. The
+ * first entry for an endpoint counts.
+ */
+static int sio_parse_dma_configs(struct sio_data *sio)
+{
+	struct device_node *np = sio->dev->of_node;
+	int n, i;
+
+	n = of_property_count_u32_elems(np, "apple,dma-configs");
+	if (n == -EINVAL)
+		return 0;
+	if (n < 0 || n % 8)
+		return dev_err_probe(sio->dev, -EINVAL, "bad apple,dma-configs\n");
+
+	for (i = 0; i < n; i += 8) {
+		u32 w[8];
+		struct sio_chan *ch;
+
+		of_property_read_u32_index(np, "apple,dma-configs", i, &w[0]);
+		if (w[0] >= sio->nchannels)
+			return dev_err_probe(sio->dev, -EINVAL, "apple,dma-configs: endpoint %#x\n",
+					     w[0]);
+		ch = &sio->channels[w[0]];
+		if (ch->has_dt_record)
+			continue;
+		for (int k = 1; k < 8; k++)
+			of_property_read_u32_index(np, "apple,dma-configs", i + k, &w[k]);
+		ch->dt_record = (struct apple_sio_dma_config){
+			.xfer = w[1], .timeout = w[2], .fifo = w[3], .trigger = w[4],
+			.word5 = w[5], .word7 = w[6],
+		};
+		ch->has_dt_record = true;
+	}
+	return 0;
+}
+
 static int sio_probe(struct platform_device *pdev)
 {
 	struct device_node *np = pdev->dev.of_node;
@@ -1173,6 +1222,10 @@ static int sio_probe(struct platform_device *pdev)
 		INIT_WORK(&siochan->terminate_wq, sio_terminate_work);
 		vchan_init(&siochan->vc, dma);
 	}
+
+	err = sio_parse_dma_configs(sio);
+	if (err)
+		return err;
 
 	err = sio_map_firmware(&pdev->dev);
 	if (err)
