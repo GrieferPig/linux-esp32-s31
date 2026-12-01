@@ -28,13 +28,13 @@ patternProperties:
     unevaluatedProperties: false
     description: Touch ID sensor 1.8 V and 3 V supplies
 
-  "^touch-(core|clock)$":
+  "^touch-(core|clock|ana|ldo)$":
     type: object
     $ref: regulator.yaml#
     unevaluatedProperties: false
     description:
-      Touch controller core supply, and the switch of the touch
-      controller's clock
+      Touch controller core, analog and LDO supplies, and the switch of the
+      touch controller's clock
 
 required:
   - compatible
@@ -46,7 +46,7 @@ allOf:
           const: apple,t8015-smc-regulator
     then:
       patternProperties:
-        "^touch-(core|clock)$": false
+        "^touch-(core|clock|ana|ldo)$": false
     else:
       patternProperties:
         "^mesa-(1v8|3v0)$": false

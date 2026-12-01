@@ -25,6 +25,7 @@ properties:
       - apple,j96-touchscreen
       - apple,j120-touchscreen
       - apple,j121-touchscreen
+      - apple,j171a-touchscreen
       - apple,j172-touchscreen
       - apple,j207-touchscreen
       - apple,j208-touchscreen
@@ -212,6 +213,29 @@ allOf:
         - spi-cpol
   - $ref: touchscreen.yaml#
   - $ref: /schemas/spi/spi-peripheral-props.yaml#
+  - if:
+      properties:
+        compatible:
+          const: apple,j171a-touchscreen
+    then:
+      properties:
+        pinctrl-names:
+          const: display-sync-active
+        power-ana-gpios: false
+        power-ldo-gpios: false
+        hv-supply: false
+        apple,z2-bpw16-min-len: false
+      required:
+        - clocks
+        - ana-supply
+        - core-supply
+        - display-sync-gpios
+        - display-sync1-gpios
+        - pinctrl-0
+        - pinctrl-names
+        - spi-cpha
+        - spi-cpol
+        - apple,z2-no-init-ack
   - if:
       properties:
         compatible:
