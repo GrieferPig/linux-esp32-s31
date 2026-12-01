@@ -21,12 +21,16 @@ description:
 
 properties:
   compatible:
-    enum:
-      - apple,s8000-aop
-      - apple,t8010-aop
-      - apple,t8011-aop
-      - apple,t8015-aop
-      - apple,t8020-aop
+    oneOf:
+      - enum:
+          - apple,s8000-aop
+          - apple,t8010-aop
+          - apple,t8011-aop
+          - apple,t8015-aop
+          - apple,t8020-aop
+      - items:
+          - const: apple,d10-aop
+          - const: apple,t8010-aop
 
   reg:
     minItems: 3
@@ -77,7 +81,8 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
       The AOP target number from the Apple device tree, filled in by the
-      bootloader. The S8000 and T8011 firmware's boot arguments carry it.
+      bootloader. The S8000, T8011 and iPhone 7 (apple,d10-aop) firmware's
+      boot arguments carry it.
 
   apple,chip-id:
     $ref: /schemas/types.yaml#/definitions/uint32
