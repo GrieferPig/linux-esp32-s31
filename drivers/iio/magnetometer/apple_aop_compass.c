@@ -286,6 +286,7 @@ static int apple_aop_compass_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_aop_compass_of_match[] = {
+	{ .compatible = "apple,t8010-aop-compass" },
 	{ .compatible = "apple,t8015-aop-compass" },
 	{ }
 };
