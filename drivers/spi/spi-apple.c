@@ -419,6 +419,15 @@ static u32 apple_spi_t8010_config(struct apple_spi *spi,
 		if (device->mode & SPI_CPHA)
 			cfg |= APPLE_SPI_CFG_CPHA;
 		cfg |= APPLE_SPI_T8010_DESC_WORD_BITS << word_index;
+		/*
+		 * The word bits cover CPHA and CPOL too: clear them again for a
+		 * device that uses neither. In mode 3 the iPhone 7's codec read
+		 * every byte shifted by one bit; iOS gives it 0x4018.
+		 */
+		if (!(device->mode & SPI_CPHA))
+			cfg &= ~APPLE_SPI_CFG_CPHA;
+		if (!(device->mode & SPI_CPOL))
+			cfg &= ~APPLE_SPI_CFG_CPOL;
 		return cfg;
 	}
 
