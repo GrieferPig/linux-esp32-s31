@@ -430,7 +430,16 @@
 		 */
 		clcd: display-controller@a104000 {
 			compatible = "apple,s5l8950x-clcd", "apple,s5l8940x-clcd";
-			reg = <0xa104000 0x1000>, <0x9200000 0x1000>;
+			/*
+			 * UI-0 (layer 0), the position, and the display pipe's
+			 * general control (ADT clcd reg 0 is 0xa100000:
+			 * AppleH4DisplayPipe's general control at +0x1000, UI-0
+			 * at +0x4000).  Interrupt: the pipe's (its VBI), ADT
+			 * clcd interrupts[0]; [1] (42) is AppleMobileCLCD's.
+			 */
+			reg = <0xa104000 0x1000>, <0x9200000 0x1000>,
+			      <0xa101000 0x1000>;
+			interrupts = <43>;
 		};
 
 		/*
