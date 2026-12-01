@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/input/touchscreen/apple,p105-z2-multitouch.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple P105 Z2 N1 touchscreen
+title: Apple Z2 N1 touchscreen
 
 maintainers:
   - Alexandre Figueiredo <17xande@gmail.com>
@@ -15,7 +15,9 @@ allOf:
 
 properties:
   compatible:
-    const: apple,p105-z2-multitouch
+    enum:
+      - apple,n42-z2-multitouch
+      - apple,p105-z2-multitouch
 
   reg:
     maxItems: 1
@@ -43,7 +45,7 @@ properties:
 
   firmware-name:
     maxItems: 1
-    description: mtprops file containing the preconstructed HBPP DATA packet
+    description: HBPP DATA packet on N42 or an mtprops file containing it on P105
 
   generation:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -61,6 +63,21 @@ properties:
   apple,fll-mval:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: Frequency-locked loop multiplier used to calibrate the digitizer
+
+  apple,ref-clk-div-val:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Reference clock divider for the digitizer calibration
+    default: 32
+
+  apple,z2-prox-cal-blob:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    maxItems: 128
+    description: Per-device proximity calibration supplied by the bootloader
+
+  apple,z2-cal-blob:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    maxItems: 1536
+    description: Per-device panel calibration supplied by the bootloader
 
   apple,scan-start-report:
     $ref: /schemas/types.yaml#/definitions/uint8-array
