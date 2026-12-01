@@ -50,6 +50,17 @@ config APPLE_AOP_T8010
 
 	  Say 'y' or 'm' here if you have an A9- to A12-based iPad or iPhone.
 
+config APPLE_AOP_SPUAPP
+	tristate "Apple iPhone 7 AOP loudspeaker service"
+	depends on APPLE_AOP_T8010
+	depends on COMMON_CLK
+	help
+	  The iPhone 7's Always-On Processor switches the clock and enable of
+	  the loudspeaker path and drives two of its amplifiers. This driver
+	  provides them to the speaker drivers.
+
+	  Say 'y' or 'm' here if you have an iPhone 7.
+
 config APPLE_AOP_SMC
 	tristate "Apple AOP-SMC link"
 	depends on APPLE_AOP_T8010 && MFD_MACSMC
