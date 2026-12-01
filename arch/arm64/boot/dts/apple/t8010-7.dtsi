@@ -190,6 +190,15 @@
 	status = "okay";
 };
 
+/*
+ * ADT aop-gpio supported-int-groups = 5, 6. The AOP firmware puts its own
+ * pins in groups 0 and 1; their lines reach the AIC as well and are not ours
+ * to service.
+ */
+&pinctrl_aop {
+	apple,irq-group = <5>;
+};
+
 &bluetooth {
 	apple,wlan = <&wifi0>;
 };
