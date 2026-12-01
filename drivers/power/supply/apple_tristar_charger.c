@@ -1379,7 +1379,12 @@ again:
 	{
 		unsigned int poll_ms = TRISTAR_POLL_MS;
 
-		if ((chg->phase == TRISTAR_EMPTY || chg->phase == TRISTAR_CHARGING) &&
+		/*
+		 * Settled: the PMU's source events report the next change, so
+		 * poll slower. Without them the poll is the only way to see it.
+		 */
+		if (chg->nirqs > TRISTAR_IRQ_SOURCE &&
+		    (chg->phase == TRISTAR_EMPTY || chg->phase == TRISTAR_CHARGING) &&
 		    !ramp_delay && !READ_ONCE(chg->line_ns))
 			poll_ms = TRISTAR_IDLE_POLL_MS;
 		mod_delayed_work(chg->wq, &chg->poll_work,
