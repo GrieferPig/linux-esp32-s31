@@ -27,6 +27,15 @@
 #define P4_MMU_USER_SLOT_BASE	((P4_MMU_USER_START - P4_MMU_PSRAM_BASE) >> P4_MMU_SLOT_SHIFT)
 #define P4_MMU_USER_SLOTS	((P4_MMU_USER_END - P4_MMU_USER_START) >> P4_MMU_SLOT_SHIFT)
 
+/*
+ * TRM ch.9.3.3.1: Read-only 1:1 Flash XIP rootfs partition (0x40b10000..0x40e80000)
+ * plus split-aperture PIE offset (+160 MiB) placing .data/.bss inside PSRAM user VA.
+ */
+#define P4_MMU_FLASH_XIP_START	_AC(0x40b10000, UL)
+#define P4_MMU_FLASH_XIP_END	_AC(0x40e80000, UL)
+#define P4_MMU_FLASH_XIP_SLOTS	((P4_MMU_FLASH_XIP_END - P4_MMU_FLASH_XIP_START) >> P4_MMU_SLOT_SHIFT)
+#define P4_XIP_DATA_OFFSET	_AC(0x0a000000, UL)
+
 #if defined(CONFIG_ESP32P4_MMU) && !defined(__ASSEMBLER__)
 struct page;
 struct vm_area_struct;
