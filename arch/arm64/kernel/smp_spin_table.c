@@ -139,11 +139,12 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu)
 
 static int smp_spin_table_cpu_boot(unsigned int cpu)
 {
+	/* Parked in m1n1 by smp_spin_table_cpu_kill(): point it at the pen again. */
 	if (apple_cpu_stopped[cpu]) {
-		unsigned int cluster = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1);
+		int ret = smp_spin_table_cpu_prepare(cpu);
 
-		writel_relaxed(apple_cpu_bit(cpu, true), apple_cpu_start + 0x4);
-		writel(apple_cpu_bit(cpu, false), apple_cpu_start + 0x8 + 4 * cluster);
+		if (ret)
+			return ret;
 		apple_cpu_stopped[cpu] = false;
 	}
 
@@ -203,8 +204,28 @@ static void smp_spin_table_cpu_die(unsigned int cpu)
 
 static int smp_spin_table_cpu_kill(unsigned int cpu)
 {
+	unsigned int cluster = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1);
+	__le64 __iomem *release_addr;
+
 	/* No status register on the A12: give it the time m1n1 gives it. */
 	msleep(10);
+
+	/*
+	 * Start it again at once with an empty spin-table entry: it comes out
+	 * of reset in m1n1 and waits there as it did at boot, for this kernel
+	 * (smp_spin_table_cpu_boot) or for the next one after a kexec, which
+	 * only writes the entry and has no way to tell that a core is off.
+	 */
+	release_addr = ioremap_cache(cpu_release_addr[cpu], sizeof(*release_addr));
+	if (!release_addr)
+		return -ENOMEM;
+	writeq_relaxed(0, release_addr);
+	dcache_clean_inval_poc((__force unsigned long)release_addr,
+			       (__force unsigned long)release_addr + sizeof(*release_addr));
+	iounmap(release_addr);
+
+	writel_relaxed(apple_cpu_bit(cpu, true), apple_cpu_start + 0x4);
+	writel(apple_cpu_bit(cpu, false), apple_cpu_start + 0x8 + 4 * cluster);
 	apple_cpu_stopped[cpu] = true;
 	return 0;
 }
