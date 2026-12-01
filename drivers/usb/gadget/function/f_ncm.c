@@ -1154,8 +1154,17 @@ static enum hrtimer_restart ncm_tx_timeout(struct hrtimer *data)
 		 * XXX interface.
 		 *
 		 * This will call directly into u_ether's eth_start_xmit()
+		 *
+		 * eth_start_xmit() refuses the flush while every IN request
+		 * is queued on the controller.  Nothing else flushes the
+		 * pending NTB then: the tail of a burst waits for the next
+		 * packet from the stack, i.e. a TCP retransmit.  Try again.
 		 */
-		netdev->netdev_ops->ndo_start_xmit(NULL, netdev);
+		if (netdev->netdev_ops->ndo_start_xmit(NULL, netdev) ==
+		    NETDEV_TX_BUSY && !ncm->port.is_suspend) {
+			hrtimer_forward_now(data, TX_TIMEOUT_NSECS);
+			return HRTIMER_RESTART;
+		}
 	}
 	return HRTIMER_NORESTART;
 }
