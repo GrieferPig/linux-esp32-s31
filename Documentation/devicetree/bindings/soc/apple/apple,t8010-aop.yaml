@@ -112,7 +112,9 @@ properties:
     type: boolean
     description:
       The device has a cellular modem. From the Apple device tree's AOP nub,
-      as iBoot passes it to the A12's firmware (boot argument "bbOn").
+      as iBoot passes it to the A12's and the iPhone 7's (apple,d10-aop)
+      firmware (boot argument "bbOn"). The iPhone 7's firmware serves its
+      loudspeaker amplifiers only when it is set.
 
   apple,pmu-arc-reset:
     type: boolean
