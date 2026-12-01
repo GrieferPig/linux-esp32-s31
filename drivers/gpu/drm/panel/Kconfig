@@ -28,6 +28,16 @@ config DRM_PANEL_ANBERNIC_TD4310
 	  TD4310 panel controller such as the ones used on the Anbernic RG
 	  Vita Pro.
 
+config DRM_PANEL_APPLE_T8010_LCD
+	tristate "Apple A10 iPhone LCD (sleep control)"
+	depends on OF
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Puts the LCD of the A10 iPhones to sleep and wakes it up with DCS
+	  commands, on the DSI link that iBoot set up, so that the panel and
+	  its backlight are off while the display is blanked. The link and
+	  the display pipe keep running as iBoot left them.
+
 config DRM_PANEL_ARM_VERSATILE
 	tristate "ARM Versatile panel driver"
 	depends on OF
