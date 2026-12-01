@@ -171,7 +171,7 @@
  * on to the AOP pads the codec is wired to. Its layout is not decoded: the
  * DT gives the words to write (see apple,aop-i2s-route).
  */
-#define S8000_MCA_AOP_WRITES	4
+#define S8000_MCA_AOP_WRITES	8
 
 #define MCA_RATES	(SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_11025 | \
 			 SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_22050 | \
@@ -1392,6 +1392,34 @@ static const struct s8000_mca_hw s8000_codec_mca_hw = {
 };
 
 /*
+ * D10 (iPhone 7) MCA0 to the CS42L71 codec's main port: the same iisConfig
+ * as the 6s Plus (ADT mca0/audio-codec, iOS 15.8.8), on a version 5 MCA,
+ * with the SmartIO shim of the D10's dma-channels for endpoint 0x28 (FIFO
+ * 0x300, trigger 0x180).
+ */
+static const struct s8000_mca_hw t8010_codec_mca_hw = {
+	.version = 5,
+	.regs = &mca_v4_regs,
+	.dai_format = SND_SOC_DAIFMT_DSP_A,
+	.channels = 2,
+	.slots = 4,
+	.tx_slots = 0x3,
+	.tx_cfg = 0x133,
+	.rx_cfg = 0x137,
+	.rx_slots = 0x3,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.frame_flags = MCA_FRAME_POL,
+	.sync_bits = 1,
+	.mclk_ctl = 0x58,
+	.mclk_rate = 12000000,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0x300,
+	.sio_trigger = 0x180,
+};
+
+/*
  * N66 (iPhone 6s Plus) MCA2 TX to the CS35L19 speaker amplifier, from the
  * ADT's /arm-io/mca2/audio-speaker iisConfig (the phone's live ADT, iOS 15):
  *
@@ -1626,6 +1654,7 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,t7001-mca", .data = &t7001_mca_hw },
 	{ .compatible = "apple,t8011-mca", .data = &t8011_mca_hw },
 	{ .compatible = "apple,t8010-mca", .data = &t8010_mca_hw },
+	{ .compatible = "apple,t8010-mca-codec", .data = &t8010_codec_mca_hw },
 	{ .compatible = "apple,t8010-mca-i2s", .data = &t8010_i2s_mca_hw },
 	{ }
 };
