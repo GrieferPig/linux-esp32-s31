@@ -2438,7 +2438,7 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 	int irqs;
 	unsigned int rearms = 0;
 	unsigned long lift_deadline = 0, clear_since = 0;
-	bool need_lift = false;
+	bool need_lift = false, stale = false;
 
 	ret = mesa_a9_guard(mesa, true);
 	if (ret)
@@ -2545,7 +2545,15 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 				ret = -EPROTO;
 				goto pause;
 			}
-			if (need_lift) {
+			/*
+			 * A frame that is ready on the very first status read of an operation was taken
+			 * before the operation started (the sensor stays armed between operations, and
+			 * the Home button gets pressed).  It is not this operation's touch: drop it.  A
+			 * finger that is resting on the sensor produces a new frame right after.  Seen
+			 * on 2026-12-01: an enrolment counted touch 1 before the owner touched.
+			 */
+			stale = first && !polls && mesa->bio.capturing;
+			if (need_lift || stale) {
 				u8 *drop = kvzalloc(2 * MESA_A9_FRAME_LEN, GFP_KERNEL);
 
 				if (!drop) {
@@ -2563,7 +2571,8 @@ static int mesa_a9_capture_once_locked(struct mesa_a9 *mesa, int mode,
 								 sizeof(mesa_a9_capture_start_tx));
 				if (ret)
 					goto pause;
-				dev_info(&mesa->spi->dev, "capture: resting finger, frame dropped\n");
+				dev_info(&mesa->spi->dev, "capture: %s, frame dropped\n",
+					 stale ? "frame from before the operation" : "resting finger");
 				clear_since = 0;
 				goto wait;
 			}
