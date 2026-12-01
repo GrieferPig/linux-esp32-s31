@@ -82,3 +82,47 @@
 		cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
 	};
 };
+
+/*
+ * The CPUs as cooling devices (apple-soc-cpufreq registers them), so the
+ * SoC zones' cpu0 maps bind. The phone also throttles the CPUs from 70 C:
+ * with the GPU already at its slowest state, a GPU load still climbs past
+ * 70 C on CPU heat (vkmark at 750x1334: 63-71 C at 340 MHz).
+ */
+&cpu0 {
+	#cooling-cells = <2>;
+};
+
+&cpu1 {
+	#cooling-cells = <2>;
+};
+
+&{/thermal-zones/soc0-thermal/trips} {
+	soc0_cpu: cpu-passive {
+		temperature = <70000>;
+		hysteresis = <3000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/soc0-thermal/cooling-maps} {
+	map2 {
+		trip = <&soc0_cpu>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
+
+&{/thermal-zones/soc1-thermal/trips} {
+	soc1_cpu: cpu-passive {
+		temperature = <70000>;
+		hysteresis = <3000>;
+		type = "passive";
+	};
+};
+
+&{/thermal-zones/soc1-thermal/cooling-maps} {
+	map2 {
+		trip = <&soc1_cpu>;
+		cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+	};
+};
