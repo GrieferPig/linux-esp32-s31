@@ -1420,6 +1420,42 @@ static const struct s8000_mca_hw t8010_codec_mca_hw = {
 };
 
 /*
+ * D10 (iPhone 7) MCA1 TX to the loudspeakers, from the ADT's
+ * /arm-io/mca1/virtual-mca1/virtual-mca1a/audio-speaker-top iisConfig:
+ *
+ *   00 12 00 00 0f 10 01 00  00 00 00 00 fa 00 01 00
+ *   30 00 01 00 03 00 00 00  3e 00 00 00 02 05 10 10
+ *
+ * clock consumer, format flags 0x12, 15 slots of 16 bits in a fixed 250-bit
+ * frame (ten idle bit clocks) with a 1-bit sync pulse, the bottom and top
+ * speakers in slots 0 and 1. The Maggie FPGA provides the clocks, and the
+ * SmartIO shim words are virtual-mca1a's dma-channels for endpoint 0x2a
+ * (FIFO 0x120, trigger 0x90). The sense slots 1 to 5 of RX are not used.
+ *
+ * As on N66, the output is capped at -12 dB until there is speaker
+ * protection.
+ */
+static const struct s8000_mca_hw t8010_maggie_mca_hw = {
+	.version = 5,
+	.regs = &mca_v4_regs,
+	.dai_format = SND_SOC_DAIFMT_DSP_A,
+	.channels = 2,
+	.slots = 15,
+	.frame_bits = 250,
+	.tx_slots = 0x3,
+	.tx_cfg = 0x133,
+	.rx_cfg = 0x137,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.sync_bits = 1,
+	.attenuation = 4,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0x120,
+	.sio_trigger = 0x90,
+};
+
+/*
  * N66 (iPhone 6s Plus) MCA2 TX to the CS35L19 speaker amplifier, from the
  * ADT's /arm-io/mca2/audio-speaker iisConfig (the phone's live ADT, iOS 15):
  *
@@ -1656,6 +1692,7 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,t8010-mca", .data = &t8010_mca_hw },
 	{ .compatible = "apple,t8010-mca-codec", .data = &t8010_codec_mca_hw },
 	{ .compatible = "apple,t8010-mca-i2s", .data = &t8010_i2s_mca_hw },
+	{ .compatible = "apple,t8010-mca-maggie", .data = &t8010_maggie_mca_hw },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, s8000_mca_of_match);
