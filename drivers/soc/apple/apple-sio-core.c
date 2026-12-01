@@ -1204,11 +1204,12 @@ static const struct apple_sio_hw apple_sio_s8000_hw = {
 
 /*
  * SPI3 touch TX, MCA2 speaker TX, MCA4 headphone TX and PDM microphone RX,
- * each described by the J71b ADT, and MCA0 TX and RX, by the D10's.
+ * each described by the J71b ADT, and MCA0 TX and RX and MCA1 TX, by the
+ * D10's.
  */
 static const struct apple_sio_dma_range apple_sio_t8010_dma_ranges[] = {
 	{ 0x1a, 0x1a },
-	{ 0x28, 0x29 },
+	{ 0x28, 0x2a },
 	{ 0x2c, 0x2c },
 	{ 0x30, 0x30 },
 	{ 0x5b, 0x5b },
