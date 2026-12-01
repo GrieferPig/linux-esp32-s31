@@ -63,6 +63,12 @@
 	};
 
 	cpus {
+		/*
+		 * PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S8000, the A12's
+		 * offset too): lets a core go offline and be started again through
+		 * m1n1 (smp_spin_table.c), which kexec needs with both cores up.
+		 */
+		apple,cpu-start = <0x2 0x0e0d4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 
