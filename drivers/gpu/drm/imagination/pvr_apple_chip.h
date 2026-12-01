@@ -299,6 +299,9 @@ struct pvr_apple {
  *	free list has none (pvr_apple_free_list_has_pages()).
  * @gate_off_ms: How long the GPU's power domain stays off before the firmware
  *	is started again, and that a reset takes the domain off as well.
+ * @autosuspend_ms: Idle time before runtime PM powers the GPU off, where a
+ *	firmware boot costs more than the default second saves; 0 for the
+ *	default.
  * @wait_deadline: A wait for the GPU to go idle (pvr_apple_wait_idle()) has
  *	one deadline for all engines, not one per engine, and a wait that
  *	gives up says so, from memory only. A client that closes, or a VM
@@ -362,6 +365,7 @@ struct pvr_apple_chip {
 	unsigned int scenes;
 	bool own_pm_pages;
 	unsigned int gate_off_ms;
+	unsigned int autosuspend_ms;
 	bool wait_deadline;
 	bool fault_skips_done;
 	bool irq_thread;

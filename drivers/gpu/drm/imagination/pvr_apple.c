@@ -75,11 +75,11 @@ MODULE_PARM_DESC(apple_poll_us, "Apple A10: microseconds between job completion 
  */
 #define PVR_APPLE_FAST_US	1000
 
-/* Idle time before runtime PM powers the GPU off; tunable in sysfs.
- * Cold-booting the firmware takes ~500 ms on A8, so stay awake across
- * brief reading/thinking pauses rather than stalling the next touch.
+/*
+ * Idle time before runtime PM powers the GPU off, unless the chip sets its
+ * own (&pvr_apple_chip.autosuspend_ms); tunable in sysfs.
  */
-#define PVR_APPLE_AUTOSUSPEND_MS	10000
+#define PVR_APPLE_AUTOSUSPEND_MS	1000
 
 static unsigned int pvr_apple_perf_state;
 module_param_named(apple_perf_state, pvr_apple_perf_state, uint, 0444);
@@ -426,7 +426,8 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	 * Each runtime resume boots the firmware again: idle for longer than
 	 * a frame or two before powering it off.
 	 */
-	pm_runtime_set_autosuspend_delay(dev, PVR_APPLE_AUTOSUSPEND_MS);
+	pm_runtime_set_autosuspend_delay(dev, apple->chip->autosuspend_ms ?:
+					      PVR_APPLE_AUTOSUSPEND_MS);
 
 	return 0;
 }

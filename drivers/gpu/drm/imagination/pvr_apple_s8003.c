@@ -6658,6 +6658,11 @@ const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 	.own_pm_pages = true,
 	/* Keep the core awake across consecutive 60 Hz (16.7 ms) frames. */
 	.gate_off_ms = 40,
+	/*
+	 * A firmware boot takes ~500 ms on the A8: stay on across reading
+	 * pauses rather than stall the next touch.
+	 */
+	.autosuspend_ms = 10000,
 	.wait_deadline = true,
 	.fault_skips_done = true,
 	.irq_thread = true,
