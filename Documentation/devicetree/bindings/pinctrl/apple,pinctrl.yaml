@@ -71,6 +71,18 @@ properties:
     minItems: 1
     maxItems: 7
 
+  apple,irq-group:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 6
+    description:
+      The interrupt group that the application processor owns, on a
+      controller that it shares with a coprocessor (the always-on
+      processor's GPIOs), from supported-int-groups in Apple's device tree.
+      Pins that Linux takes as interrupts are put in this group and only
+      this group's interrupt is used; the coprocessor's firmware serves the
+      other groups. Without it all interrupts are used and pins are put in
+      group 0.
+
   interrupt-controller: true
 
   '#interrupt-cells':
