@@ -99,6 +99,7 @@
 #include <drm/drm_fbdev_dma.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_panel.h>
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
@@ -428,6 +429,10 @@ struct adbe {
 	bool has_cm;			/* iBoot's matrix is set: CTM */
 	s16 cm_cal[9];			/* that matrix, the panel's calibration */
 	u32 cm_words[9];		/* what the next packet carries */
+
+	/* The iPhones' DSI panel sleep control (apple,panel), found on first use */
+	struct device_node *dsi_panel_node;
+	struct drm_panel *dsi_panel;
 	struct drm_dp_aux aux;
 	struct notifier_block pm_nb;
 	struct gpio_desc *lcd_ldo;
@@ -1078,10 +1083,40 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 	spin_unlock_irqrestore(&crtc->dev->event_lock, flags);
 }
 
+/*
+ * The panel sleeps while the CRTC is off (the display blanked) and wakes when
+ * it comes back on. iBoot leaves it on, so it starts out enabled.
+ */
+static void adbe_dsi_panel_set(struct adbe *adbe, bool on)
+{
+	if (!adbe->dsi_panel) {
+		struct drm_panel *panel;
+
+		if (!adbe->dsi_panel_node)
+			return;
+		panel = of_drm_find_panel(adbe->dsi_panel_node);
+		if (IS_ERR(panel))
+			return;
+		adbe->dsi_panel = panel;
+		drm_panel_prepare(panel);
+		drm_panel_enable(panel);
+		if (on)
+			return;
+	}
+	if (on) {
+		drm_panel_prepare(adbe->dsi_panel);
+		drm_panel_enable(adbe->dsi_panel);
+	} else {
+		drm_panel_disable(adbe->dsi_panel);
+		drm_panel_unprepare(adbe->dsi_panel);
+	}
+}
+
 static void adbe_crtc_atomic_enable(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
 	drm_crtc_vblank_on(crtc);
+	adbe_dsi_panel_set(to_adbe(crtc->dev), true);
 }
 
 static void adbe_crtc_atomic_disable(struct drm_crtc *crtc,
@@ -1101,6 +1136,7 @@ static void adbe_crtc_atomic_disable(struct drm_crtc *crtc,
 	drm_crtc_vblank_off(crtc);
 	adbe->next_dirty = false;
 	adbe_park(adbe);
+	adbe_dsi_panel_set(adbe, false);
 
 	spin_lock_irqsave(&crtc->dev->event_lock, flags);
 	if (crtc->state->event && !crtc->state->active) {
@@ -1407,6 +1443,11 @@ static int adbe_check_dart_bypass(struct adbe *adbe, u32 bus, phys_addr_t pa)
 /* Non-requesting views. Only an owned, blocked rollback may force-clear
  * residual translate bits, after the IOMMU driver has attempted the detach.
  */
+static void adbe_put_node(void *np)
+{
+	of_node_put(np);
+}
+
 /*
  * A10 colour. The PRC curve is used only if iBoot left it on (switching the
  * block on would need the timing generator stopped), and it is read back as
@@ -2837,6 +2878,12 @@ static int adbe_probe(struct platform_device *pdev)
 	ret = adbe_color_probe(adbe, pdev);
 	if (ret)
 		return ret;
+	adbe->dsi_panel_node = of_parse_phandle(dev->of_node, "apple,panel", 0);
+	if (adbe->dsi_panel_node) {
+		ret = devm_add_action_or_reset(dev, adbe_put_node, adbe->dsi_panel_node);
+		if (ret)
+			return ret;
+	}
 
 	/*
 	 * With a panel supply, the panel goes off in system sleep and the
