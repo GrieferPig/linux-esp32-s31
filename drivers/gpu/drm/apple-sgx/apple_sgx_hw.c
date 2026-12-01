@@ -277,6 +277,9 @@ struct sgx_variant {
 					 * address >> 4 */
 	u32 bif_mmu_ctrl;		/* (MASTER_)BIF_MMU_CTRL */
 	bool tables;			/* the A5's tables and buffers 794-7a0 */
+	u32 clock_khz;			/* the core's, measured (apple_sgx.h) */
+	u32 details_entry;		/* the render details' entry 0; entry 1 is
+					 * 0x84 bytes on */
 };
 
 /* SGXDriver543: loader 0x80bf9754, setup 0x80bfa080, fill 0x80bfa884. */
@@ -306,6 +309,8 @@ static const struct sgx_variant sgx_a5 = {
 	.limm_pair	= { 0x7f98, 0x86c8 },
 	.bif_mmu_ctrl	= 2,
 	.tables		= true,
+	.clock_khz	= 256500,
+	.details_entry	= 0x20,		/* 0x80bf74f4; the TA command's +0x58 */
 };
 
 /* SGXDriver543RC2: initSGX 0x80ad0048 (clock helpers 0x80acfdd4 and
@@ -338,6 +343,15 @@ static const struct sgx_variant sgx_a6 = {
 	.limm_pair	= { 0x7998, 0x80c8 },
 	.bif_mmu_ctrl	= 3,
 	.tables		= false,
+	/* Told 256500, the timer ticked 6461 times in 5.02 s (flight
+	 * sgx2d0, 2026-11-29): 1287 a second x 256500 clocks = 330.1 MHz. */
+	.clock_khz	= 330000,
+	/* the details' header is 8 bytes shorter: the A6's microkernel reads
+	 * it at 0x14 and 0x18 where the A5's reads 0x1c and 0x20 (A5 uk
+	 * 0x32d8, A6 0x2d18), the 3D block builder (0x80ad2798) puts
+	 * details + 0x18 in the TA command, and the RT init leaves entry 1's
+	 * constants at +0x9c + 8 */
+	.details_entry	= 0x18,
 };
 
 /* POWER's Data[1], and what the microkernel sets in the power status when
@@ -860,7 +874,7 @@ static void sgx_uk_fill(struct apple_sgx *sgx, const u8 *data, const u8 *cnst)
 	 * management stay off (sample rate 0, enable byte 0). */
 	t = b[B_HOST].cpu;
 	t[HOST_HWR_SAMPLE_RATE] = 0x10;
-	t[HOST_UK_TIMER_CLOCK] = SGX_CLOCK_KHZ;
+	t[HOST_UK_TIMER_CLOCK] = sgx->clock_khz;
 	t[0x98 / 4] = 0x44af2000;	/* this+0x848, 1401.0 */
 	t[0x9c / 4] = 0x44af2000;
 
@@ -1549,8 +1563,8 @@ int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *src, u32 len, u32 p
 	cmd[0x64 / 4] |= 1;
 	cmd[0x68 / 4] = done_va;
 	cmd[0x6c / 4] = seq;
-	details[0x20 / 4] = cva;
-	details[0xa4 / 4] = cva;
+	details[sgx->det_ctx0 / 4] = cva;
+	details[sgx->det_ctx1 / 4] = cva;
 	ctx[6] = pb;
 	wmb();
 	WRITE_ONCE(ctl[0], (wo + size) & (SGX_TQ_CCB_SIZE - 1));
@@ -1569,7 +1583,8 @@ int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *src, u32 len, u32 p
  * it (the render details' +0x24, set when the TA starts, is 0). */
 bool apple_sgx_render_waiting(struct apple_sgx *sgx, u32 at, const u32 *details)
 {
-	return READ_ONCE(sgx->buf[B_R_CTL].cpu[1]) == at && !READ_ONCE(details[0x24 / 4]);
+	return READ_ONCE(sgx->buf[B_R_CTL].cpu[1]) == at &&
+	       !READ_ONCE(details[sgx->det_busy / 4]);
 }
 
 /* TA again for the render queue.  Now and then the microkernel takes the
@@ -2539,6 +2554,11 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	spin_lock_init(&sgx->blt_lock);
 	INIT_WORK(&sgx->boot_work, sgx_boot_work);
 	sgx->var = device_get_match_data(dev);
+	sgx->clock_khz = sgx->var->clock_khz;
+	sgx->det_ctx0 = sgx->var->details_entry;
+	sgx->det_busy = sgx->det_ctx0 + 4;
+	sgx->det_ctx1 = sgx->det_ctx0 + 0x84;
+	sgx->det_size = sgx->det_ctx1 + 4;
 	sgx->brn_31195 = of_property_read_bool(dev->of_node, "apple,brn-31195");
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));

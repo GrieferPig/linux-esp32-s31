@@ -104,12 +104,13 @@ struct sgx_variant;
 #define SGX_TA_HEAP_END			0x97800000u
 #define SGX_TILED_VA_START		0xe0000000u
 
-/* The GPU's core clock in kHz: PLL@0x18 (513 MHz) / 2, as measured -- the
- * microkernel's timer ticked 2500 times a second when told 102600 kHz, and
- * the USSEs run 2.0 G instructions a second, 8 a clock.  (GFX-CLK, 513 / 5,
- * is not the core's clock: docs/research/p105-gpu.md, "The GPU's clock,
- * measured".) */
-#define SGX_CLOCK_KHZ			256500
+/* The GPU's core clock in kHz is the variant's (sgx->clock_khz): the
+ * microkernel's timer ticks once every HOST_UK_TIMER_CLOCK core clocks, so
+ * clock = ticks a second x the value it was given.  The A5's: PLL@0x18
+ * (513 MHz) / 2, as measured -- it ticked 2500 times a second when told
+ * 102600, and the USSEs run 2.0 G instructions a second, 8 a clock.
+ * (GFX-CLK, 513 / 5, is not the core's clock: docs/research/p105-gpu.md,
+ * "The GPU's clock, measured".) */
 
 /* The DDK's SGXMKIF_CC_* (sgx_mkif_km.h): what a kernel CCB command asks
  * the microkernel to invalidate before it runs. */
@@ -157,6 +158,11 @@ struct apple_sgx {
 	struct clk_bulk_data *clks;
 	int num_clks;
 	const struct sgx_variant *var;	/* the kext build its microkernel is from */
+	u32 clock_khz;			/* the core's clock */
+	/* the render details (the render target's, which the TA command names
+	 * at +0x54): the hardware render context goes into both entries, and
+	 * the microkernel sets entry 0's word 1 while a render runs */
+	u32 det_ctx0, det_ctx1, det_busy, det_size;
 	unsigned int ncores;
 	u32 core_id, core_rev;
 	bool brn_31195;
