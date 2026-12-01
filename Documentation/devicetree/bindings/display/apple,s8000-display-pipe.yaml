@@ -60,6 +60,13 @@ properties:
       The panel's backlight, which must stay off until the panel is back
       after a wake.
 
+  apple,panel:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The iPhones' MIPI DSI panel, which sleeps while the display is
+      blanked. The link and the pipe keep running as the bootloader set
+      them up.
+
   power-domains:
     minItems: 2
     maxItems: 3
