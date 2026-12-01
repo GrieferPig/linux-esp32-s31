@@ -817,6 +817,13 @@ config SND_SOC_CS35L19
 	  and, as the CS35L21, of the iPhone 6s and 6s Plus: a sibling of
 	  the CS35L33, with Apple's power-on sequence.
 
+config SND_SOC_CS35L26
+	tristate "Cirrus Logic CS35L26 speaker amplifier"
+	depends on I2C && GPIOLIB && COMMON_CLK
+	help
+	  The boosted speaker amplifier of the iPhone 7's top speaker, which
+	  is also its earpiece.
+
 config SND_SOC_CS42L75
 	tristate "Cirrus Logic CS42L75 codec"
 	depends on SPI_MASTER && OF && COMMON_CLK
