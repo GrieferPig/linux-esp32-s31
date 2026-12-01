@@ -5955,6 +5955,19 @@ static const struct apple_z2_chip_info apple_z2_n61_info = {
 	.cs_inactive_us = 1000,
 };
 
+/*
+ * The N56 shares the N61's generation-1 runtime protocol, its SPI chip
+ * select timings and its calibration addresses; only the panel (and with
+ * it the digitizer) is bigger. Its mtprops personality is C1F5A,1.
+ */
+static const struct apple_z2_chip_info apple_z2_n56_info = {
+	.name = "iPhone 6 Plus Touchscreen",
+	.variant = APPLE_Z2_VARIANT_N61,
+	.cs_setup_us = 1000,
+	.cs_hold_us = 1000,
+	.cs_inactive_us = 1000,
+};
+
 static int apple_z2_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -6490,6 +6503,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,d201-touchscreen", .data = &apple_z2_iphone8_gsm_info },
 	{ .compatible = "apple,d21-touchscreen", .data = &apple_z2_iphone8_plus_info },
 	{ .compatible = "apple,n61-touchscreen", .data = &apple_z2_n61_info },
+	{ .compatible = "apple,n56-touchscreen", .data = &apple_z2_n56_info },
 	{ .compatible = "apple,n102-touchscreen", .data = &apple_z2_n102_info },
 	{ .compatible = "apple,n66-touchscreen", .data = &apple_z2_n66_info },
 	{ .compatible = "apple,n69-touchscreen", .data = &apple_z2_n69_info },
@@ -6519,6 +6533,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "d201-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_gsm_info },
 	{ .name = "d21-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_plus_info },
 	{ .name = "n61-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n61_info },
+	{ .name = "n56-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n56_info },
 	{ .name = "n102-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n102_info },
 	{ .name = "n66-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n66_info },
 	{ .name = "n69-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n69_info },
