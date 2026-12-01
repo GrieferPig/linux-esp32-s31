@@ -26,13 +26,17 @@ properties:
           - const: apple,arabela-pmic-bl
           - const: apple,anya-pmic-bl
       - items:
-          - const: apple,august-pmic-bl
+          - enum:
+              - apple,august-pmic-bl
+              - apple,d2652-pmic-bl
           - const: apple,aria-pmic-bl
       - const: apple,anya-pmic-bl
       - const: apple,aria-pmic-bl
 
   reg:
     maxItems: 1
+
+  max-brightness: true
 
 required:
   - compatible
