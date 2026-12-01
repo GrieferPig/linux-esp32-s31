@@ -299,6 +299,48 @@
 		};
 
 		/*
+		 * The GPU's two power states, GFX_SYS then GFX: ADT pmgr
+		 * device-clocks entry 0x2f, "GFX" (id 0x40, the sgx node's
+		 * clock-gates <0x40 0x41>), lists ps indices 0x09 and 0x0a,
+		 * the same two registers as on the S5L8940X/8942X.  The
+		 * other gate, "GFX-FAST" (0x41), has no power state.
+		 * apple-sgx enables them in this order.
+		 */
+		gfx_sys_ps: gfx-sys-ps@f101024 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101024 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx_sys_ps";
+		};
+
+		gfx_ps: gfx-ps@f101028 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101028 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx_ps";
+		};
+
+		/*
+		 * PowerVR SGX543MP3 (ADT /arm-io/sgx, "gpu,s5l8950x", IRQ 0x31;
+		 * the ADT's second window, 0x3f10b000, is left out as on the
+		 * A5).  The A5's register layout: 16 KiB banks, 0 broadcast and
+		 * write-only (a read hangs the bus), 1 the master, 2 + n core
+		 * n.  iOS's driver is another build (SGXDriver543RC2), so the
+		 * microkernel is its own: apple/sgx543-s5l8950x.fw.  No
+		 * brn_31195 in this ADT node, and the A6's initSGX sets no
+		 * erratum bypass bits.
+		 */
+		sgx: gpu@5100000 {
+			compatible = "apple,s5l8950x-sgx";
+			reg = <0x5100000 0x18000>;
+			interrupts = <49>;
+			clocks = <&gfx_sys_ps>, <&gfx_ps>;
+			clock-names = "gfx_sys", "gfx";
+		};
+
+		/*
 		 * GPIO / pinctrl block (ADT /arm-io/gpio, "gpio,s5l8950x",
 		 * "gpio,s5l8930x"): 29 ports = 232 pins, IRQ 119.
 		 */
