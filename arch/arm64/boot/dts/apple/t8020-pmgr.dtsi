@@ -7,6 +7,20 @@
 
 &pmgr {
 
+	/*
+	 * The touch controller's reference clock (ADT function-clock_enable
+	 * TCLK on the iPad 8: 24 MHz). The iPhone XR switches its controller's
+	 * clock through the SMC instead and leaves this one unused.
+	 */
+	touchclk: clock-controller@78000 {
+		compatible = "apple,t8020-touch-clock", "apple,t8010-touch-clock";
+		reg = <0x78000 0x8>;
+		#clock-cells = <0>;
+		clocks = <&clkref>;
+		clock-output-names = "touchclk";
+		clock-frequency = <24000000>;
+	};
+
 	ps_ecpu0: power-controller@80000 {
 		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x80000 4>;

@@ -152,3 +152,67 @@
 	apple,aop-memory-alignment = <0x80>;
 	status = "okay";
 };
+
+/*
+ * Touch (ADT /arm-io/spi3/multi-touch, "hid-transport,spi", personality
+ * K1F19,9): chip select on AP GPIO 51, reset on 27, interrupt on 208, the
+ * display sync pins 57 and 58 in their peripheral function, its analog and
+ * LDO supplies switched by the SMC (rLD5, rLDn) and its 24 MHz reference
+ * from the PMGR touch clock. SPI3 sends through SmartIO, endpoint 0x1a.
+ * The firmware's SPI configuration sets mode 3; its clock period is 41 ns.
+ */
+/ {
+	aliases {
+		/* m1n1 copies the ADT's touch calibrations here */
+		touchscreen0 = &touchscreen;
+	};
+};
+
+&smc {
+	regulators {
+		compatible = "apple,t8020-smc-regulator";
+
+		touch_ana: touch-ana {
+			regulator-name = "touch-ana";
+		};
+
+		touch_ldo: touch-ldo {
+			regulator-name = "touch-ldo";
+		};
+	};
+};
+
+&pinctrl_ap {
+	touch_display_sync_active: touch-display-sync-active-pins {
+		pinmux = <APPLE_PINMUX(57, 2)>,
+			 <APPLE_PINMUX(58, 2)>;
+	};
+};
+
+&spi3 {
+	cs-gpios = <&pinctrl_ap 51 GPIO_ACTIVE_LOW>;
+	dmas = <&sio 0x1a>;
+	dma-names = "tx";
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,j171a-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <24000000>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		interrupts-extended = <&pinctrl_ap 208 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl_ap 27 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "display-sync-active";
+		pinctrl-0 = <&touch_display_sync_active>;
+		display-sync-gpios = <&pinctrl_ap 57 GPIO_ACTIVE_HIGH>;
+		display-sync1-gpios = <&pinctrl_ap 58 GPIO_ACTIVE_HIGH>;
+		ana-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/dfrmtfw-j17xa-k1f19-9.bin";
+		touchscreen-size-x = <1620>;
+		touchscreen-size-y = <2160>;
+	};
+};
