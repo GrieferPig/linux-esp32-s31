@@ -128,6 +128,13 @@
 #define ADP_FORMAT_FLAGS	(BIT(0) | BIT(21) | BIT(22) | GENMASK(27, 24))
 #define ADP_BASE		0x4030
 #define ADP_STRIDE		0x4038
+/*
+ * One-plane layer format words, as the A10 pipe takes them through the FIFO.
+ * The iPhone 7's boot layer is two-plane 10-bit (0x036e4001), with the low
+ * bits in a second plane at ADP_BASE + 4 and ADP_STRIDE + 4.
+ */
+#define ADP_FORMAT_XRGB8888	0x053e4001
+#define ADP_FORMAT_XRGB2101010	0x013e4001
 #define ADP_LAYERS		0x4068
 
 #define ADP_ST_VBI		BIT(0)
@@ -156,7 +163,7 @@
 #define ADP_PKT_TOKEN		GENMASK(15, 0)
 #define ADP_PKT_ENTRY		BIT(29)
 #define ADP_PKT_REG		GENMASK(15, 0)
-#define ADP_PKT_MAX_WORDS	4
+#define ADP_PKT_MAX_WORDS	8
 
 /*
  * Display DART (dart-disp0, "dart,s5l8960x" family), read only: TCR at 0xc
@@ -334,12 +341,22 @@ struct adbe {
 	size_t fb_size;
 	u32 boot_base;
 	u32 boot_stride;
+	/*
+	 * Set when the boot layer is not one-plane XRGB8888 (the iPhone 7's).
+	 * The pipe keeps what a packet leaves out, so then every packet carries
+	 * the layer's format word and both planes.
+	 */
+	bool full_layer;
+	u32 boot_format;
+	u32 boot_base1;
+	u32 boot_stride1;
 	u32 saved_inten;
 	bool vbl_enabled;
 
 	/* Staged by the plane update, pushed by the CRTC flush. */
 	u32 next_base;
 	u32 next_stride;
+	u32 next_format;
 	bool next_dirty;
 	/* Commit tail only. */
 	u32 cur_base;
@@ -479,6 +496,19 @@ static void adbe_pkt_push(struct adbe *adbe, const u32 *words,
 		writel(words[i], adbe->regs + ADP_PKT);
 }
 
+/* Consecutive registers from @reg */
+static unsigned int adbe_pkt_add_n(u32 *words, unsigned int count, u32 reg,
+				   const u32 *values, unsigned int n)
+{
+	unsigned int i;
+
+	words[count++] = ADP_PKT_ENTRY | FIELD_PREP(ADP_PKT_COUNT, n) |
+			 FIELD_PREP(ADP_PKT_REG, reg);
+	for (i = 0; i < n; i++)
+		words[count++] = values[i];
+	return count;
+}
+
 static unsigned int adbe_pkt_add(u32 *words, unsigned int count, u32 reg,
 				 u32 value)
 {
@@ -576,7 +606,7 @@ static void adbe_flip_timeout(struct timer_list *t)
  * given and vblank is available, it completes when the pipe applies the
  * packet and *@event is cleared.
  */
-static int adbe_kick(struct adbe *adbe, u32 base, u32 stride,
+static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 		     struct drm_pending_vblank_event **event)
 {
 	u32 words[ADP_PKT_MAX_WORDS];
@@ -586,9 +616,20 @@ static int adbe_kick(struct adbe *adbe, u32 base, u32 stride,
 	u32 status;
 	int ret;
 
-	if (readl(adbe->regs + ADP_STRIDE) != stride)
-		count = adbe_pkt_add(words, count, ADP_STRIDE, stride);
-	count = adbe_pkt_add(words, count, ADP_BASE, base);
+	if (adbe->full_layer) {
+		/* Format, both bases, both strides. One plane: the second like the first. */
+		u32 layer[5] = { format, base, base, stride, stride };
+
+		if (format == adbe->boot_format && base == adbe->boot_base) {
+			layer[2] = adbe->boot_base1;
+			layer[4] = adbe->boot_stride1;
+		}
+		count = adbe_pkt_add_n(words, count, ADP_FORMAT, layer, ARRAY_SIZE(layer));
+	} else {
+		if (readl(adbe->regs + ADP_STRIDE) != stride)
+			count = adbe_pkt_add(words, count, ADP_STRIDE, stride);
+		count = adbe_pkt_add(words, count, ADP_BASE, base);
+	}
 
 	ret = adbe_fifo_wait_ready(adbe);
 	if (ret) {
@@ -643,13 +684,18 @@ static void adbe_park_pipe(struct adbe *adbe)
 	    readl(adbe->regs + ADP_BASE) == adbe->boot_base)
 		return;
 
-	if (!adbe_kick(adbe, adbe->boot_base, adbe->boot_stride, NULL) &&
+	if (!adbe_kick(adbe, adbe->boot_format, adbe->boot_base, adbe->boot_stride, NULL) &&
 	    !readl_poll_timeout(adbe->regs + ADP_BASE, base,
 				base == adbe->boot_base, 1000,
 				ADBE_PARK_WAIT_US))
 		return;
 
 	dev_warn(adbe->drm.dev, "park packet not applied, storing the boot base\n");
+	if (adbe->full_layer) {
+		writel(adbe->boot_format, adbe->regs + ADP_FORMAT);
+		writel(adbe->boot_base1, adbe->regs + ADP_BASE + 4);
+		writel(adbe->boot_stride1, adbe->regs + ADP_STRIDE + 4);
+	}
 	writel(adbe->boot_stride, adbe->regs + ADP_STRIDE);
 	writel(adbe->boot_base, adbe->regs + ADP_BASE);
 	if (!adbe_fifo_wait_ready(adbe)) {
@@ -842,6 +888,8 @@ static void adbe_plane_atomic_update(struct drm_plane *plane,
 	/* Keep the tag bits iBoot left in the low bits of both words. */
 	adbe->next_base = adbe_tag_word(bus, adbe->boot_base);
 	adbe->next_stride = adbe_tag_word(fb->pitches[0], adbe->boot_stride);
+	adbe->next_format = fb->format->format == DRM_FORMAT_XRGB2101010 ?
+			    ADP_FORMAT_XRGB2101010 : ADP_FORMAT_XRGB8888;
 	adbe->next_dirty = true;
 	/* DRM drops its reference at flip completion, which may precede the
 	 * boundary the pipe applies the base at; keep it mapped until then.
@@ -866,6 +914,8 @@ static const struct drm_plane_funcs adbe_plane_funcs = {
 
 static const u32 adbe_formats[] = {
 	DRM_FORMAT_XRGB8888,
+	/* Only with full_layer: the others never switch the layer's format. */
+	DRM_FORMAT_XRGB2101010,
 };
 
 static const u64 adbe_modifiers[] = {
@@ -899,7 +949,7 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 	crtc->state->event = NULL;
 	if (adbe->next_dirty) {
 		adbe->next_dirty = false;
-		adbe_kick(adbe, adbe->next_base, adbe->next_stride, &event);
+		adbe_kick(adbe, adbe->next_format, adbe->next_base, adbe->next_stride, &event);
 	}
 	if (!event)
 		return;
@@ -1073,7 +1123,7 @@ static struct device_node *adbe_find_boot_fb(struct adbe *adbe)
 		    height < ADBE_MIN_SIZE || height > ADBE_MAX_SIZE ||
 		    stride < width * 4 || stride > SZ_32K ||
 		    stride % ADBE_ALIGN ||
-		    strcmp(format, "x8r8g8b8") ||
+		    (strcmp(format, "x8r8g8b8") && strcmp(format, "x2r10g10b10")) ||
 		    resource_size(&adbe->boot) < (u64)stride * height) {
 			dev_err(adbe->drm.dev,
 				"boot framebuffer %ux%u, stride %u, %s not supported\n",
@@ -1082,6 +1132,7 @@ static struct device_node *adbe_find_boot_fb(struct adbe *adbe)
 			return ERR_PTR(-EINVAL);
 		}
 		adbe_init_mode(adbe, width, height);
+		adbe->full_layer = !strcmp(format, "x2r10g10b10");
 		adbe->pitch = stride;
 		adbe->fb_size = (size_t)stride * height;
 		return np;
@@ -1367,7 +1418,7 @@ static int adbe_verify_show(struct adbe *adbe, u32 base, u32 stride,
 	unsigned int i;
 	int ret;
 
-	ret = adbe_kick(adbe, base, stride, NULL);
+	ret = adbe_kick(adbe, adbe->boot_format, base, stride, NULL);
 	if (ret)
 		goto out;
 	ret = readl_poll_timeout(adbe->regs + ADP_STATUS, status,
@@ -1938,6 +1989,9 @@ static int adbe_adopt(struct adbe *adbe)
 
 	adbe->boot_base = base;
 	adbe->boot_stride = stride;
+	adbe->boot_format = readl(adbe->regs + ADP_FORMAT);
+	adbe->boot_base1 = readl(adbe->regs + ADP_BASE + 4);
+	adbe->boot_stride1 = readl(adbe->regs + ADP_STRIDE + 4);
 	adbe->cur_base = base;
 	adbe->bus_offset = adbe->boot.start - (base & ~ADBE_ADDR_TAG);
 	adbe->saved_inten = readl(adbe->regs + ADP_INTEN);
@@ -1965,7 +2019,8 @@ static int adbe_modeset_init(struct adbe *adbe)
 
 	ret = drm_universal_plane_init(drm, &adbe->plane, BIT(0),
 				       &adbe_plane_funcs, adbe_formats,
-				       ARRAY_SIZE(adbe_formats), adbe_modifiers,
+				       adbe->full_layer ? ARRAY_SIZE(adbe_formats) : 1,
+				       adbe_modifiers,
 				       DRM_PLANE_TYPE_PRIMARY, NULL);
 	if (ret)
 		return ret;
@@ -2657,6 +2712,12 @@ static int adbe_probe(struct platform_device *pdev)
 	if (!adbe->boot_va) {
 		ret = -ENOMEM;
 		goto put_fb;
+	}
+
+	/* The DART would need the boot layer's second plane mapped too. */
+	if (dart_scanout && adbe->full_layer) {
+		dev_info(dev, "two-plane boot layer: scanout stays in bypass\n");
+		dart_scanout = false;
 	}
 
 	/* Before any allocation: buffers then come from the DART's domain. */
