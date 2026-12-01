@@ -41,6 +41,11 @@ struct shmem_inode_info {
 #ifdef CONFIG_TMPFS_QUOTA
 	struct dquot __rcu	*i_dquot[MAXQUOTAS];
 #endif
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	void			*p4_small_buf;
+	size_t			p4_small_cap;
+	bool			p4_small_no_inline;
+#endif
 	struct inode		vfs_inode;
 };
 
