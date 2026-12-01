@@ -1751,10 +1751,15 @@ static int apple_h9p_msi_alloc(struct irq_domain *domain, unsigned int virq,
 	struct device *msi_dev = desc ? msi_desc_to_dev(desc) : NULL;
 	struct pci_dev *pdev;
 	unsigned long flags;
-	unsigned int port;
+	unsigned int port, base, i;
 	int ret, slot;
 
-	if (nr_irqs != 1 || !msi_dev || !dev_is_pci(msi_dev))
+	/*
+	 * Multi-message MSI takes a power-of-two block whose first vector is
+	 * aligned to its size: the device ORs the vector index into the
+	 * message data, which is the first vector's hwirq (compose_msg).
+	 */
+	if (!nr_irqs || !is_power_of_2(nr_irqs) || !msi_dev || !dev_is_pci(msi_dev))
 		return -ENOSPC;
 
 	pdev = to_pci_dev(msi_dev);
@@ -1766,30 +1771,35 @@ static int apple_h9p_msi_alloc(struct irq_domain *domain, unsigned int virq,
 		return -ENOSPC;
 	if (!(pcie->enabled_ports & BIT(port)))
 		return -ENOSPC;
+	if (nr_irqs > pcie->msi_count[port] || pcie->msi_first[port] % nr_irqs)
+		return -ENOSPC;
 
 	spin_lock_irqsave(&pcie->used_msi_lock, flags);
-	slot = find_first_zero_bit(pcie->used_msi[port], pcie->msi_count[port]);
-	if (slot >= pcie->msi_count[port]) {
-		spin_unlock_irqrestore(&pcie->used_msi_lock, flags);
-		return -ENOSPC;
-	}
-	__set_bit(slot, pcie->used_msi[port]);
+	slot = bitmap_find_free_region(pcie->used_msi[port], pcie->msi_count[port],
+				       ilog2(nr_irqs));
 	spin_unlock_irqrestore(&pcie->used_msi_lock, flags);
+	if (slot < 0)
+		return -ENOSPC;
 
-	fwspec.param[fwspec.param_count - 2] +=
-		pcie->msi_first[port] + slot;
-	ret = irq_domain_alloc_irqs_parent(domain, virq, 1, &fwspec);
-	if (ret) {
-		spin_lock_irqsave(&pcie->used_msi_lock, flags);
-		__clear_bit(slot, pcie->used_msi[port]);
-		spin_unlock_irqrestore(&pcie->used_msi_lock, flags);
-		return ret;
+	base = pcie->msi_first[port] + slot;
+	for (i = 0; i < nr_irqs; i++) {
+		fwspec = pcie->msi_fwspec;
+		fwspec.param[fwspec.param_count - 2] += base + i;
+		ret = irq_domain_alloc_irqs_parent(domain, virq + i, 1, &fwspec);
+		if (ret)
+			goto err_free;
+		irq_domain_set_hwirq_and_chip(domain, virq + i, base + i,
+					      &apple_h9p_msi_bottom_chip, pcie);
 	}
-
-	irq_domain_set_hwirq_and_chip(domain, virq,
-				      pcie->msi_first[port] + slot,
-				      &apple_h9p_msi_bottom_chip, pcie);
 	return 0;
+
+err_free:
+	if (i)
+		irq_domain_free_irqs_parent(domain, virq, i);
+	spin_lock_irqsave(&pcie->used_msi_lock, flags);
+	bitmap_release_region(pcie->used_msi[port], slot, ilog2(nr_irqs));
+	spin_unlock_irqrestore(&pcie->used_msi_lock, flags);
+	return ret;
 }
 
 static void apple_h9p_msi_free(struct irq_domain *domain, unsigned int virq,
