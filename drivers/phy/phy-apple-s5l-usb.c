@@ -167,6 +167,29 @@ static const struct s5l_usbphy_soc_data s5l8950x_usbphy_data = {
 	.hsic_tuning = OPHY_HSICTUNE_S5L8950X,
 };
 
+/*
+ * S5L8955X (Apple A6X): the A6's USB power-state registers.  From the P103
+ * ADT (iOS 10.3.4), pmgr device-clocks with 44-byte entries:
+ *   UPERF           id  4  index 0x21  +0x1084
+ *   USBOTG0         id 53  index 0x22  +0x1088
+ *   USB2HOST0       id 54  index 0x23  +0x108c
+ *   USB2HOST0_OHCI  id 55  index 0x25  +0x1094
+ *   USBREG0         id  6  index 0x27  +0x109c
+ * usb-complex's clock-gates begin <53 54 55 56 52>.  otgphyctrl gives
+ * uotgtune1-device 0x649 and uotgtune2-device 0x2ff3.  It keeps the PHY
+ * state firmware left, like the legacy compatibles: its tree names no
+ * reference clock for a cold start.
+ */
+static const struct s5l_usbphy_soc_data s5l8955x_usbphy_data = {
+	.cold_init = false,
+	.pmgr_uperf = 0x1084,
+	.pmgr_usb_otg = 0x1088,
+	.pmgr_usbreg = 0x109c,
+	.pmgr_usb_ehci = 0x108c,
+	.pmgr_usb_ohci0 = 0x1094,
+	.uotgtune1_device = 0x649,
+};
+
 struct s5l_usbphy {
 	void __iomem *base;
 	void __iomem *pmgr;
@@ -654,10 +677,10 @@ static int s5l_ohciphy_power_on(struct phy *phy)
 	struct s5l_usbphy *p = phy_get_drvdata(phy);
 	int ret;
 
-	ret = s5l_pmgr_on(p, PMGR_USB_EHCI);
+	ret = s5l_pmgr_on(p, p->data->pmgr_usb_ehci);
 	if (ret)
 		return ret;
-	return s5l_pmgr_on(p, PMGR_USB_OHCI0);
+	return s5l_pmgr_on(p, p->data->pmgr_usb_ohci0);
 }
 
 static const struct phy_ops s5l_ohciphy_ops = {
@@ -896,6 +919,7 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 
 static const struct of_device_id s5l_usbphy_of_match[] = {
 	{ .compatible = "apple,s5l8950x-otgphy", .data = &s5l8950x_usbphy_data },
+	{ .compatible = "apple,s5l8955x-otgphy", .data = &s5l8955x_usbphy_data },
 	{ .compatible = "apple,s5l8942x-otgphy", .data = &s5l8942x_usbphy_data },
 	{ .compatible = "apple,s5l8940x-otgphy", .data = &s5l8940x_usbphy_data },
 	{ .compatible = "apple,s5l8930x-otgphy", .data = &s5l8940x_usbphy_data },
