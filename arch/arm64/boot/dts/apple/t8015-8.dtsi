@@ -20,7 +20,10 @@
 	status = "okay";
 };
 
-/* D20/D201 both route touch power_ana to Chestnut on i2c0 address 0x27. */
+/*
+ * Every iPhone 8 and 8 Plus ADT (D20, D201, D21, D211) routes the touch
+ * function-power_ana to the Chestnut display PMIC on i2c0 address 0x27.
+ */
 &i2c0 {
 	status = "okay";
 
@@ -34,7 +37,13 @@
 	};
 };
 
-/* D20 and D201 have the same SPI1 touch wiring in their Apple ADTs. */
+/*
+ * The touch controller (ADT "hid-transport,k1") has the same SPI1 wiring in
+ * the D20, D201, D21 and D211 ADTs: chip select GPIO 138, reset GPIO 33,
+ * interrupt GPIO 102 and a 32768 Hz reference clock. The core rail (ADT
+ * function-power_ldo = rBK3) is switched by the driver through the SMC,
+ * so it is not a supply here.
+ */
 &spi1 {
 	cs-gpios = <&pinctrl_ap 138 GPIO_ACTIVE_LOW>;
 	status = "okay";
@@ -56,6 +65,11 @@
 	};
 };
 
+/*
+ * The ADTs' function-clock_enable asks for a 32768 Hz touch reference
+ * (KLCT 0x08, 0x64, 0x8000); the controller firmware's FLL setup assumes
+ * it. The t8015 default is the iPhone X's 24 MHz.
+ */
 &touchclk {
 	clock-frequency = <32768>;
 };
