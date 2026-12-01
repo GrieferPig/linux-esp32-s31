@@ -29,6 +29,7 @@ properties:
       - items:
           - enum:
               - apple,j71b-bcm4355c1-bt
+              - apple,j171a-bcm4355c1-bt
               - apple,j172-bcm4355c1-bt
           - const: brcm,bcm4355c1-bt
       - items:
