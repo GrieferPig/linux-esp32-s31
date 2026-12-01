@@ -2283,6 +2283,13 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	struct device *dev = apple_dev(apple);
 	int err;
 
+	/*
+	 * No clock changes while the GPU is stopped and powered off, as before
+	 * a runtime suspend (pvr_apple_power_off()); the next job's
+	 * pvr_apple_prepare_job() resumes them. Not under submit_lock: devfreq
+	 * has its own lock order.
+	 */
+	pvr_apple_devfreq_suspend(apple);
 	mutex_lock(&apple->submit_lock);
 	dev_warn(dev, "resetting the GPU\n");
 	pvr_apple_cancel_fences(apple, -ETIMEDOUT);
@@ -2312,6 +2319,8 @@ int pvr_apple_reset(struct pvr_device *pvr_dev)
 	mutex_unlock(&apple->submit_lock);
 	if (err)
 		dev_err(dev, "GPU reset failed: %d\n", err);
+	else
+		pvr_apple_devfreq_resume(apple);
 	return err;
 }
 

@@ -1096,8 +1096,12 @@ static int s8003_core_off(struct pvr_apple *apple)
 
 	fender_write(apple, FENDER_CORE, 0);
 	err = fender_wait(apple, FENDER_POWER_STATE, FENDER_POWER_REQUEST, 0);
-	if (!err)
+	if (!err) {
+		/* as t7000_core_off(): not across a devfreq or thermal clock change */
+		mutex_lock(&apple->perf_lock);
 		err = pvr_apple_request_power_state(apple, 0);
+		mutex_unlock(&apple->perf_lock);
+	}
 	return err;
 }
 
