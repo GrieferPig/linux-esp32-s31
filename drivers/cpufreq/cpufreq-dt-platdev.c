@@ -109,6 +109,7 @@ static const struct of_device_id blocklist[] __initconst = {
 	{ .compatible = "allwinner,sun50i-h700", },
 
 	{ .compatible = "apple,arm-platform", },
+	{ .compatible = "apple,s5l8950x", },
 
 	{ .compatible = "arm,vexpress", },
 
