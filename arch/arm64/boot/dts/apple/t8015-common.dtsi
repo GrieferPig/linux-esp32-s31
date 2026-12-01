@@ -29,6 +29,14 @@
 			reg = <0 0 0 0>; /* To be filled by loader */
 			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_hilo &ps_disp0_ppp>;
 			/* Format properties will be added by loader */
+			/*
+			 * An x2r10g10b10 framebuffer from the loader (seen on the
+			 * iPhone 8 Plus, as on the iPhone XR) is Apple's linear
+			 * extended range: sRGB values copied into it show far too
+			 * bright, so simpledrm converts for it. simpledrm reads
+			 * this only for that format.
+			 */
+			apple,extended-range-linear;
 			status = "disabled";
 		};
 	};
