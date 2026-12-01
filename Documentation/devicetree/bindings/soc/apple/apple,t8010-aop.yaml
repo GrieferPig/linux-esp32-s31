@@ -206,6 +206,42 @@ properties:
       - "#clock-cells"
     additionalProperties: false
 
+  spuapp:
+    type: object
+    description:
+      The iPhone 7 firmware's loudspeaker service ("SPUApp"). It switches
+      the 12 MHz MCLK of the top speaker's amplifier and the Maggie FPGA
+      (clock 0) and the FPGA's enable (clock 1), and drives the bottom
+      speaker's and the Taptic Engine's amplifiers, which sit on the AOP's
+      own I2C bus.
+    properties:
+      compatible:
+        const: apple,t8010-aop-spuapp
+
+      "#clock-cells":
+        const: 1
+
+      apple,btmspk-config:
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        minItems: 1
+        maxItems: 64
+        description:
+          The bottom speaker amplifier's configuration, the Apple device
+          tree's SPUApp spkamp-config_btmspk.
+
+      apple,arc-config:
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        minItems: 1
+        maxItems: 64
+        description:
+          The Taptic Engine amplifier's configuration, the Apple device
+          tree's SPUApp spkamp-config_arc.
+
+    required:
+      - compatible
+      - "#clock-cells"
+    additionalProperties: false
+
 patternProperties:
   "^(accel|gyro|compass|pressure)$":
     type: object
