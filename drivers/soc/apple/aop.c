@@ -1488,6 +1488,16 @@ static const struct apple_aop_hw apple_aop_t8011_hw = {
 };
 
 /*
+ * The iPhone 7 and 7 Plus share one firmware (t8010aop), which tells the
+ * boards apart by the AOP target, as iOS passes it (4 on the D101).
+ */
+static const struct apple_aop_hw apple_aop_d10_hw = {
+	.header = 0x20,
+	.nonce = true,
+	.target_bootarg = true,
+};
+
+/*
  * The A12's AOP is a 64-bit core. Its firmware is a Mach-O that runs from the
  * SRAM, which its reset vector base points at, as iOS's ASCWrapV2 and the
  * A12's PMP do. Its external text runs from the SRAM too, at the address
@@ -1508,6 +1518,7 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 
 static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,s8000-aop", .data = &apple_aop_s8000_hw },
+	{ .compatible = "apple,d10-aop", .data = &apple_aop_d10_hw },
 	{ .compatible = "apple,t8010-aop", .data = &apple_aop_t8010_hw },
 	{ .compatible = "apple,t8011-aop", .data = &apple_aop_t8011_hw },
 	/* The A11's AOP takes the A10's loader and interface. */
