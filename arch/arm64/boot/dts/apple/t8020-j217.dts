@@ -8,7 +8,7 @@
 
 #include "t8020.dtsi"
 #include "t8020-common.dtsi"
-#include "t8020-pmic-d2652.dtsi"
+#include "t8020-ipad.dtsi"
 
 / {
 	compatible = "apple,j217", "apple,t8020", "apple,arm-platform";

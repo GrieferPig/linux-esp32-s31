@@ -1,0 +1,45 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad mini 5, iPad Air 3, iPad 8
+ *
+ * Parts common to the A12 iPads, from Apple's device trees.
+ *
+ * target-type: J210, J211, J217, J218, J171a, J172a
+ *
+ * Copyright (c) 2026, dr1408
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
+ */
+
+#include <dt-bindings/input/input.h>
+#include "t8020-pmic-d2652.dtsi"
+
+/ {
+	/*
+	 * ADT buttons: volume-up and the others are SMC keys, volume-down
+	 * (function-button_voldown) is AP GPIO 137, pressed low.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		button-voldown {
+			label = "Volume Down";
+			gpios = <&pinctrl_ap 137 GPIO_ACTIVE_LOW>;
+			linux,code = <KEY_VOLUMEDOWN>;
+			debounce-interval = <20>;
+		};
+	};
+};
+
+/*
+ * The panel LEDs (ADT backlight, spmi-backlight): the PMIC's 11-bit level
+ * at 0x1e00, as iOS's AppleSPMIBacklight writes it. iOS stops at the ADT's
+ * calibratedMaxCurrent, 20.1 mA, which its milliAmps2DACTablePart2 maps
+ * to 1973. The boot loader leaves the LEDs on (SMC key rLDl).
+ */
+&pmic {
+	backlight@1e00 {
+		compatible = "apple,d2652-pmic-bl", "apple,aria-pmic-bl";
+		reg = <0x1e00 2>;
+		max-brightness = <1973>;
+	};
+};
