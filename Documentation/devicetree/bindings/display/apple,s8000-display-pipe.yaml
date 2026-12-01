@@ -97,20 +97,28 @@ allOf:
       properties:
         reg:
           minItems: 3
-          items:
-            - description:
-                ADP window, with the control and interrupt registers, the
-                parameter FIFO port and the pipe layer registers
-            - description: Display DART (dart-disp0), first window
-            - description: Display DART (dart-disp0), second window
-            - description: DisplayPort transmitter (displayport)
+          maxItems: 5
+          description:
+            The ADP window, with the control and interrupt registers, the
+            parameter FIFO port, the pipe layer registers and the colour
+            matrix; both windows of the display DART (dart-disp0); then the
+            DisplayPort transmitter (the iPads' eDP), or the pipe's back end
+            and its panel response correction curve (the iPhone 7), as
+            reg-names says.
         reg-names:
-          minItems: 3
-          items:
-            - const: adp
-            - const: dart0
-            - const: dart1
-            - const: dp
+          oneOf:
+            - minItems: 3
+              items:
+                - const: adp
+                - const: dart0
+                - const: dart1
+                - const: dp
+            - items:
+                - const: adp
+                - const: dart0
+                - const: dart1
+                - const: be
+                - const: prc
         interrupts:
           items:
             - description:
