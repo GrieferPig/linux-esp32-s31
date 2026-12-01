@@ -1091,6 +1091,7 @@ struct sep_a9 {
 	bool xart_pending;		/* exactly one copied request, under lock */
 	bool xart_stopped;		/* terminal protocol fault, under lock */
 	bool xart_ran;			/* one-shot gate, writer holds cfg_lock + lock */
+	bool xart_no_ios;		/* xart-no-ios override, one-way per boot */
 	/* Never set: the responder is a boot-lifetime service next to SBIO and sks. */
 	bool xart_exclusive;
 	u8 xart_ep;			/* under lock */
@@ -2843,12 +2844,13 @@ static ssize_t sep_dbg_status_read(struct file *file, char __user *ubuf,
 	ret += scnprintf(buf + ret, 1024 - ret,
 			 "tx=%llu rx=%llu tx_busy=%llu dropped=%llu log=%u\n"
 			 "rx_idle_ms=%u endpoints_complete=%u published=%u\n"
-			 "sbio_ep=%d sbio_ready=%d gt_ok=%u gt_stale=%u gt_dead=%d\n",
+			 "sbio_ep=%d sbio_ready=%d gt_ok=%u gt_stale=%u gt_dead=%d\n"
+			 "xart_no_ios=%u\n",
 			 sep->tx_count, sep->rx_count, sep->tx_busy, sep->dropped,
 			 sep->log_count,
 			 sep->rx_count ? jiffies_to_msecs(jiffies - sep->last_rx) : 0,
 			 complete, published, sbio_ep, sbio_ready, gt_ok,
-			 gt_stale, gt_dead);
+			 gt_stale, gt_dead, READ_ONCE(sep->xart_no_ios));
 
 	ret = simple_read_from_buffer(ubuf, count, ppos, buf, ret);
 	kfree(buf);
@@ -3233,12 +3235,58 @@ static int sep_find_named_ep(struct sep_a9 *sep, u32 name)
 	return found;
 }
 
+/*
+ * The RAM responder serves a store that Linux owns.  sepOS rolls its EEPROM
+ * nonce when it saves into that store, and the record iOS keeps in its own
+ * store can then never be opened again: an installed iOS boot-loops until an
+ * erase restore.  So the responder is locked until userspace states that
+ * there is no iOS to lose:
+ *	printf this-device-has-no-ios > xart-no-ios
+ * Only that exact string is accepted and the override lasts until reboot.
+ */
+static ssize_t sep_dbg_xart_no_ios_write(struct file *file,
+					 const char __user *ubuf, size_t count,
+					 loff_t *ppos)
+{
+	static const char consent[] = "this-device-has-no-ios";
+	struct sep_a9 *sep = file->private_data;
+	char buf[sizeof(consent)];
+	int ret = 0;
+
+	if (*ppos || count != sizeof(consent) - 1)
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, count))
+		return -EFAULT;
+	if (memcmp(buf, consent, count))
+		return -EINVAL;
+
+	mutex_lock(&sep->cfg_lock);
+	mutex_lock(&sep->lock);
+	if (sep->xart_ran && !sep->xart_no_ios) {
+		ret = -EBUSY;
+	} else if (!sep->xart_no_ios) {
+		WRITE_ONCE(sep->xart_no_ios, true);
+		dev_warn(sep->dev,
+			 "xart-no-ios: override set; a Linux-owned xART store makes an installed iOS unbootable\n");
+	}
+	mutex_unlock(&sep->lock);
+	mutex_unlock(&sep->cfg_lock);
+	return ret ? ret : count;
+}
+
+static const struct file_operations sep_dbg_xart_no_ios_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = sep_dbg_xart_no_ios_write,
+};
+
 /* cfg_lock serialises this one-shot responder against every active sender. */
 /*
  * Explicit debug-only capability-1 opt-in:
  *	echo "EP TAG" > xart-ram
  * EP/TAG must identify the exact zeroed opcode-0x0e query already observed in
  * this boot.  OOL publication remains a separate deliberate debugfs action.
+ * Fails with -EPERM unless xart-no-ios was written first.
  */
 static ssize_t sep_dbg_xart_ram_write(struct file *file,
 				      const char __user *ubuf, size_t count,
@@ -3271,6 +3319,10 @@ static ssize_t sep_dbg_xart_ram_write(struct file *file,
 		return -EINVAL;
 
 	mutex_lock(&sep->cfg_lock);
+	if (!sep->xart_no_ios) {
+		ret = -EPERM;
+		goto out;
+	}
 	if (!sep->running || sep->xart_ran) {
 		ret = sep->running ? -EALREADY : -ENXIO;
 		goto out;
@@ -5694,6 +5746,8 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 			    &sep_dbg_advertise_fops);
 	debugfs_create_file("send", 0200, sep->dbg, sep, &sep_dbg_send_fops);
 	debugfs_create_file("ool", 0200, sep->dbg, sep, &sep_dbg_ool_fops);
+	debugfs_create_file("xart-no-ios", 0200, sep->dbg, sep,
+			    &sep_dbg_xart_no_ios_fops);
 	debugfs_create_file("xart-ram", 0600, sep->dbg, sep,
 			    &sep_dbg_xart_ram_fops);
 	debugfs_create_file("arts-manifest", 0200, sep->dbg, sep,
