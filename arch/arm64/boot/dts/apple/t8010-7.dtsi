@@ -54,6 +54,11 @@
 	power-domains = <&ps_disp0_fe &ps_disp0_be &ps_mipi_dsi>;
 };
 
+&disp0 {
+	power-domains = <&ps_disp0_fe>, <&ps_disp0_be>, <&ps_mipi_dsi>;
+	status = "okay";
+};
+
 &aop_i2s_oe {
 	status = "okay";
 };
