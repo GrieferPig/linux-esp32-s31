@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The D2652 PMIC of the A12 iPads (iPad mini 5, Air 3 and 8):
+ * its RTC and the scratchpad iBoot keeps its boot state in.
+ *
+ * target-type: J210, J211, J217, J218, J171a, J172a
+ *
+ * Copyright (c) 2026, kiki <kieran@lavato.net>
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
+ */
+
+&spmi {
+	pmic: pmic@f {
+		compatible = "apple,d2652-pmic", "apple,spmi-pmic";
+		reg = <0xf SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/*
+		 * ADT spmi-pmu info-rtc_alarm_ctrl 0x1600, info-rtc 0x1602,
+		 * info-rtc_alarm_offset 0x1608: the layout of the A11's
+		 * Antigua RTC.
+		 */
+		rtc@1600 {
+			compatible = "apple,d2652-pmic-rtc", "apple,antigua-pmic-rtc";
+			reg = <0x1600 0x10>;
+			nvmem-cells = <&rtc_offset>;
+			nvmem-cell-names = "rtc_offset";
+		};
+
+		/* ADT spmi-pmu info-leg_scrpad 0x5000: iBoot's boot state. */
+		nvmem@5000 {
+			compatible = "apple,pmic-nvmem";
+			reg = <0x5000 0x300>;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				boot_stage: boot-stage@1 {
+					reg = <0x1 0x1>;
+				};
+
+				boot_error_count: boot-error-count@2,0 {
+					reg = <0x2 0x1>;
+					bits = <0 4>;
+				};
+
+				panic_count: panic-count@2,4 {
+					reg = <0x2 0x1>;
+					bits = <4 4>;
+				};
+
+				rtc_offset: rtc-offset@4 {
+					reg = <0x4 0x4>;
+				};
+
+				shutdown_flag: shutdown-flag@f {
+					reg = <0xf 0x1>;
+				};
+			};
+		};
+	};
+};

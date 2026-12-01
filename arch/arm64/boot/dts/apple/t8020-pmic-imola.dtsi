@@ -1,0 +1,65 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The Imola PMIC of the iPhone XS Max (D331p):
+ * its RTC and the scratchpad iBoot keeps its boot state in.
+ *
+ * target-type: D331p
+ *
+ * Copyright (c) 2026, kiki <kieran@lavato.net>
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
+ */
+
+&spmi {
+	pmic: pmic@f {
+		compatible = "apple,imola-pmic", "apple,spmi-pmic";
+		reg = <0xf SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/*
+		 * ADT spmi-pmu info-rtc_alarm_ctrl 0x1100, info-rtc 0x1102,
+		 * info-rtc_alarm_offset 0x1108: the layout of the A11's
+		 * Antigua RTC.
+		 */
+		rtc@1100 {
+			compatible = "apple,imola-pmic-rtc", "apple,antigua-pmic-rtc";
+			reg = <0x1100 0x10>;
+			nvmem-cells = <&rtc_offset>;
+			nvmem-cell-names = "rtc_offset";
+		};
+
+		/* ADT spmi-pmu info-leg_scrpad 0xa000: iBoot's boot state. */
+		nvmem@a000 {
+			compatible = "apple,pmic-nvmem";
+			reg = <0xa000 0x300>;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				boot_stage: boot-stage@1 {
+					reg = <0x1 0x1>;
+				};
+
+				boot_error_count: boot-error-count@2,0 {
+					reg = <0x2 0x1>;
+					bits = <0 4>;
+				};
+
+				panic_count: panic-count@2,4 {
+					reg = <0x2 0x1>;
+					bits = <4 4>;
+				};
+
+				rtc_offset: rtc-offset@4 {
+					reg = <0x4 0x4>;
+				};
+
+				shutdown_flag: shutdown-flag@f {
+					reg = <0xf 0x1>;
+				};
+			};
+		};
+	};
+};
