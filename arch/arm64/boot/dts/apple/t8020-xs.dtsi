@@ -142,3 +142,50 @@
 		label = "Battery Current";
 	};
 };
+
+/*
+ * Touch (ADT /arm-io/spi1/multi-touch, "hid-transport,k1", hbpp-version
+ * 0x105): the iPhone X's controller, on SPI1 with chip select AP GPIO 67
+ * (function-enable_cs), reset AP GPIO 5 (function-reset), its interrupt AOP
+ * GPIO 19 (interrupts 0x13, level low, interrupt group 6 as set_int_config
+ * gives it) and the PMGR touch clock (function-clock_enable, TCLK 24 MHz).
+ * Its analog supply is the Acorn display PMU at I2C3 0x2a (function-power_ana
+ * dpLE(0x6), function-power_pulldown), as on the iPhone X. Each board names
+ * its firmware and the panel's size; m1n1 passes the unit's calibration and
+ * firmware personality through touchscreen0.
+ */
+/ {
+	aliases {
+		touchscreen0 = &touchscreen;
+	};
+};
+
+&i2c3 {
+	status = "okay";
+
+	pmic@2a {
+		compatible = "apple,acorn-pmic";
+		reg = <0x2a>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		touch_ana: regulator-touch-analog {
+			compatible = "apple,acorn-touch-analog-regulator";
+			regulator-name = "touch-analog";
+		};
+	};
+};
+
+&spi1 {
+	cs-gpios = <&pinctrl_ap 67 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		reg = <0>;
+		spi-max-frequency = <4000000>;
+		interrupts-extended = <&pinctrl_aop 19 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_ap 5 GPIO_ACTIVE_LOW>;
+		ana-supply = <&touch_ana>;
+		clocks = <&touchclk>;
+	};
+};

@@ -25,3 +25,11 @@
 &bluetooth0 {
 	brcm,board-type = "apple,aladdink";
 };
+
+/* Firmware/D321_Multitouch.im4p; the panel's 1125 x 2436 pixels */
+&touchscreen {
+	compatible = "apple,d321-touchscreen", "apple,d221-touchscreen";
+	firmware-name = "apple/d321-touch";
+	touchscreen-size-x = <1125>;
+	touchscreen-size-y = <2436>;
+};
