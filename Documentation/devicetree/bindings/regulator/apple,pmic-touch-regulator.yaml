@@ -10,7 +10,8 @@ maintainers:
   - Paul Praschl <praschlpaul@g-p.at>
 
 description:
-  Fixed touchscreen supply switches provided by the D2089, D2186, D2207, Adelyn,
+  Fixed supply switches, for the touchscreens and other parts such as the
+  iPhone 7's cameras, provided by the D2089, D2186, D2207, Adelyn,
   Angel, August, Chestnut and Acorn PMICs. The compatible identifies both the PMIC and the physical supply;
   register layout is an implementation detail of the regulator driver. The
   D2089 also switches the supplies of the A7 iPads' M7 motion coprocessor,
@@ -23,6 +24,10 @@ properties:
   compatible:
     enum:
       - apple,acorn-touch-analog-regulator
+      - apple,adelyn-cam-avdd-regulator
+      - apple,adelyn-cam-avdd2-regulator
+      - apple,adelyn-cam-avdd3-regulator
+      - apple,adelyn-cam0-regulator
       - apple,adelyn-touch-core-regulator
       - apple,angel-touch-analog-regulator
       - apple,antigua-touch-core-regulator
