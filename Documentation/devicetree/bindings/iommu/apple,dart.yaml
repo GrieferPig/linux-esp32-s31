@@ -54,8 +54,9 @@ properties:
       - const: dart
       - const: smmu
     description:
-      The SMMU window of display DARTs; translation must be enabled per
-      stream in both units. Only S5L8960X display DARTs have this window.
+      The SMMU window of the display and camera DARTs; translation must be
+      enabled per stream in both units. Only S5L8960X DARTs have this window.
+      Where the SMMU has no interrupt of its own, the DART's covers it.
 
   interrupts:
     minItems: 1
