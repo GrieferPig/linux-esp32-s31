@@ -22,7 +22,7 @@
 /* The CAVLC table travels by CMD_DMA, 0x440 bytes, every slice. */
 #define APPLE_VXD_H264_VLC_BYTES	0x440
 
-/* Operating mode for 8-bit 4:2:0 frames (CMDS 0x7008, payload +0x08). */
+/* Operating mode for frames of every format (CMDS 0x7008, payload +0x08). */
 #define APPLE_VXD_H264_OPMODE_BASE	0x10010000
 
 /* Device VAs of the decode context's own buffers (DecodeCreateH264VLD). */
@@ -48,7 +48,7 @@ struct apple_vxd_h264_frame {
 
 	u32 src_va;			/* OUTPUT buffer, byte 0 */
 	u32 dst_luma, dst_chroma;	/* CAPTURE planes */
-	u32 dst_stride;			/* bytes, luma and chroma (NV12) */
+	u32 dst_stride;			/* luma row bytes (NV24's CbCr: twice) */
 	u32 colocated;			/* CAPTURE's stored-MB parameter buffer */
 	u32 dpb_luma[V4L2_H264_NUM_DPB_ENTRIES];	/* 0: not resolvable */
 	u32 dpb_chroma[V4L2_H264_NUM_DPB_ENTRIES];

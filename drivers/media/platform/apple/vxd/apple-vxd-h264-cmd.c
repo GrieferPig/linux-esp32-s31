@@ -33,10 +33,12 @@
  * ENTDEC_FE/BE_CONTROL 0xc/0x10).
  *
  * Supported here, by apple_vxd_h264_validate() and the slice checks:
- * progressive frames, 8-bit 4:2:0, I, P and B slices, CAVLC and CABAC,
- * 8x8 transform and scaling matrices (High profile), explicit and implicit
- * weighted prediction.  Not supported: interlace (field pictures, MBAFF),
- * FMO/ASO, SP/SI slices, the second deblock pass, alternate output.
+ * progressive frames in 4:2:0, 4:2:2 and 4:4:4 at 8 bits and 4:2:0 at
+ * 10 bits, I, P and B slices, CAVLC and CABAC, 8x8 transform and scaling
+ * matrices, lossless macroblocks (High 4:4:4 Predictive), explicit and
+ * implicit weighted prediction.  Not supported: interlace (field pictures,
+ * MBAFF), FMO/ASO, SP/SI slices, monochrome, separate colour planes, the
+ * second deblock pass, alternate output.
  */
 #include <linux/bitfield.h>
 #include <linux/errno.h>
@@ -57,6 +59,7 @@
 #define VXD_H264_BE_COL_PIC0		0x62f4	/* COL_PIC, LIST0_INVERSE, LIST1 */
 #define VXD_H264_BE_L0			0x633c
 #define VXD_H264_SCALING		0xe000
+#define VXD_H264_SCALING_444		0xe100	/* 4:4:4: the Cb and Cr 8x8 lists */
 /* Render commands (Apple 0x7000 bank = MSVDX CMDS). */
 #define VXD_H264_CMDS_SIZE		0x7000	/* display, coded, mode, Y, UV */
 #define VXD_H264_CMDS_INTRA		0x7018
@@ -72,6 +75,7 @@
 #define VXD_H264_CACHE_POLICY		0x013c000c	/* 0x62c4788 */
 #define VXD_H264_WEIGHTS_DEFAULT	0x55		/* 5 / 5 */
 #define VXD_H264_SCALING_WORDS		56		/* 2 x 8x8 + 6 x 4x4 */
+#define VXD_H264_SCALING_444_WORDS	64		/* 4 x 8x8 */
 #define VXD_H264_SCALING_FLAT		0x10
 #define VXD_H264_FIELD_FRAME		2		/* progressive */
 #define VXD_H264_WEIGHT_WORDS		64		/* 32 factors, 32 offsets */
@@ -130,9 +134,13 @@ static bool vxd_h264_has_scaling(const struct v4l2_ctrl_h264_pps *pps)
 	return pps->flags & V4L2_H264_PPS_FLAG_SCALING_MATRIX_PRESENT;
 }
 
-/* A scaling factor is 1..255: a zero list means the control was never set. */
+/*
+ * A scaling factor is 1..255: a zero list means the control was never set.
+ * 4:4:4 has 8x8 lists for Cb and Cr too.
+ */
 static bool vxd_h264_scaling_set(const struct v4l2_ctrl_h264_pps *pps,
-				 const struct v4l2_ctrl_h264_scaling_matrix *m)
+				 const struct v4l2_ctrl_h264_scaling_matrix *m,
+				 u32 chroma)
 {
 	unsigned int i, j;
 
@@ -144,7 +152,7 @@ static bool vxd_h264_scaling_set(const struct v4l2_ctrl_h264_pps *pps,
 				return false;
 	if (!(pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE))
 		return true;
-	for (i = 0; i < 2; i++)
+	for (i = 0; i < (chroma == 3 ? 6 : 2); i++)
 		for (j = 0; j < 64; j++)
 			if (!m->scaling_list_8x8[i][j])
 				return false;
@@ -156,21 +164,24 @@ int apple_vxd_h264_validate(const struct v4l2_ctrl_h264_sps *sps,
 			    const struct v4l2_ctrl_h264_scaling_matrix *scaling,
 			    const char **why)
 {
+	u32 chroma = V4L2_H264_SPS_HAS_CHROMA_FORMAT(sps) ? sps->chroma_format_idc : 1;
+
 	if (!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY))
 		*why = "interlaced coding (frame_mbs_only_flag = 0)";
 	else if (sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE)
 		*why = "separate colour planes";
-	else if (V4L2_H264_SPS_HAS_CHROMA_FORMAT(sps) && sps->chroma_format_idc != 1)
-		*why = "chroma format other than 4:2:0";
-	else if (sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8)
-		*why = "bit depth above 8";
-	else if (sps->flags & V4L2_H264_SPS_FLAG_QPPRIME_Y_ZERO_TRANSFORM_BYPASS)
-		*why = "lossless transform bypass";
+	else if (chroma < 1 || chroma > 3)
+		*why = "monochrome";
+	else if (sps->bit_depth_chroma_minus8 != sps->bit_depth_luma_minus8)
+		*why = "luma and chroma of different bit depths";
+	else if (sps->bit_depth_luma_minus8 &&
+		 (sps->bit_depth_luma_minus8 != 2 || chroma != 1))
+		*why = "bit depth other than 8, or 10 in 4:2:0";
 	else if (pps->num_slice_groups_minus1)
 		*why = "slice groups (FMO)";
 	else if (pps->weighted_bipred_idc > 2)
 		*why = "weighted_bipred_idc out of range";
-	else if (vxd_h264_has_scaling(pps) && !vxd_h264_scaling_set(pps, scaling))
+	else if (vxd_h264_has_scaling(pps) && !vxd_h264_scaling_set(pps, scaling, chroma))
 		*why = "scaling matrices signalled but the SCALING_MATRIX control is not set";
 	else
 		return 0;
@@ -233,6 +244,28 @@ static void vxd_h264_scaling_words(const struct apple_vxd_h264_frame *f,
 			       16);
 	}
 	for (i = 0; i < VXD_H264_SCALING_WORDS; i++)
+		w[i] = bytes[4 * i] | bytes[4 * i + 1] << 8 |
+		       bytes[4 * i + 2] << 16 | (u32)bytes[4 * i + 3] << 24;
+}
+
+/*
+ * 4:4:4's chroma 8x8 lists in V4L2's order (intra Cb, inter Cb, intra Cr,
+ * inter Cr), where the luma block above starts with inter: flat unless
+ * the PPS signals lists and the 8x8 transform is on.
+ */
+static void vxd_h264_scaling_words_444(const struct apple_vxd_h264_frame *f,
+				       u32 *w)
+{
+	const struct v4l2_ctrl_h264_scaling_matrix *m = f->scaling;
+	u8 bytes[4 * VXD_H264_SCALING_444_WORDS];
+	unsigned int i;
+
+	memset(bytes, VXD_H264_SCALING_FLAT, sizeof(bytes));
+	if (vxd_h264_has_scaling(f->pps) && m &&
+	    f->pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE)
+		for (i = 0; i < 4; i++)
+			memcpy(&bytes[64 * i], m->scaling_list_8x8[2 + i], 64);
+	for (i = 0; i < VXD_H264_SCALING_444_WORDS; i++)
 		w[i] = bytes[4 * i] | bytes[4 * i + 1] << 8 |
 		       bytes[4 * i + 2] << 16 | (u32)bytes[4 * i + 3] << 24;
 }
@@ -371,7 +404,7 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	u32 wmode = !!(pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED) |
 		    pps->weighted_bipred_idc << 1;
 	u32 hdr[VXD_CMD_SLICE_BLOCK_WORDS - 1] = { };
-	u32 sps0, pps0, pic0, slice0, slice1, skip, bits, longterm = 0;
+	u32 sps0, pps0, pic0, slice0, slice1, skip, bits, longterm = 0, cstride;
 	unsigned int i, n, highwater = 0;
 	bool min_bipred8, used[V4L2_H264_NUM_DPB_ENTRIES] = { };
 	/*
@@ -390,6 +423,10 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	       !!(sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE) << 10 |
 	       (chroma & 1) << 9 |
 	       !!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY) << 8 | (w - 1);
+	/* lossless macroblocks (High 4:4:4 Predictive), to the front and back end */
+	if (sps->profile_idc == 244 &&
+	    sps->flags & V4L2_H264_SPS_FLAG_QPPRIME_Y_ZERO_TRANSFORM_BYPASS)
+		sps0 |= BIT(20);
 	pps0 = ((u8)pps->second_chroma_qp_index_offset & 31) << 24 |
 	       ((u8)pps->chroma_qp_index_offset & 31) << 16 |
 	       pps->weighted_bipred_idc << 8 |
@@ -415,7 +452,9 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 		 ((u8)sl->slice_alpha_c0_offset_div2 & 15) << 8 |
 		 ((u8)sl->slice_beta_offset_div2 & 15) << 4 |
 		 VXD_H264_FIELD_FRAME << 2 | code;
-	hdr[2] = f->dst_stride | f->dst_stride << 16;
+	/* NV24's CbCr rows hold two samples a pixel */
+	cstride = chroma == 3 ? 2 * f->dst_stride : f->dst_stride;
+	hdr[2] = cstride | cstride << 16;
 	hdr[3] = mb_x | mb_y << 16;
 	hdr[4] = (w - 1) | (h - 1) << 16;
 	hdr[8] = sps->bit_depth_chroma_minus8 << 12 |
@@ -480,6 +519,11 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	vxd_h264_scaling_words(f, buf);
 	apple_vxd_cmd_block(cb, VXD_H264_SCALING, 0, buf,
 			    VXD_H264_SCALING_WORDS);
+	if (chroma == 3) {
+		vxd_h264_scaling_words_444(f, buf);
+		apple_vxd_cmd_block(cb, VXD_H264_SCALING_444, 0, buf,
+				    VXD_H264_SCALING_444_WORDS);
+	}
 
 	if (code == VXD_H264_CODE_B)
 		vxd_h264_emit_b(cb, f, l0, l1, l1_minus1, highwater, buf);

@@ -55,10 +55,11 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 				       const struct v4l2_ctrl_h264_sps *sps)
 {
 	const struct apple_vxd_dev *vxd = ctx->vxd;
+	u32 chroma;
 
 	/*
-	 * Reject the profiles whose tools the 8-bit 4:2:0 decoder lacks;
-	 * High 10/4:2:2/4:4:4 are caught by the chroma/bit-depth checks below.
+	 * Reject the profiles whose tools the decoder lacks; High 10, 4:2:2
+	 * and 4:4:4 are decided by the chroma/bit-depth checks below.
 	 * No allow-list: the control's default (profile_idc 0, before
 	 * userspace sets an SPS) must pass, or TRY_EXT_CTRLS on the current
 	 * values fails (v4l2-compliance).  What the AVC
@@ -66,6 +67,7 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 	 * picture.
 	 */
 	switch (sps->profile_idc) {
+	case 44: /* CAVLC 4:4:4 intra */
 	case 88: /* extended: data partitioning */
 	case 83: /* scalable baseline */
 	case 86: /* scalable high */
@@ -82,13 +84,21 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 		break;
 	}
 
-	if (sps->chroma_format_idc > 1) {
-		dev_dbg(vxd->dev, "sps: chroma format 4:2:2/4:4:4 not supported\n");
+	/*
+	 * 4:2:0, 4:2:2 and 4:4:4 in 8 bits, 4:2:0 also in 10 (P010): V4L2 has
+	 * no format for 10-bit 4:2:2 or 4:4:4.  The default SPS (all zero) is
+	 * 8-bit 4:2:0.
+	 */
+	chroma = V4L2_H264_SPS_HAS_CHROMA_FORMAT(sps) ? sps->chroma_format_idc : 1;
+	if (chroma < 1 || chroma > 3 ||
+	    sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE) {
+		dev_dbg(vxd->dev, "sps: chroma format %u not supported\n", chroma);
 		return -EINVAL;
 	}
-
-	if (sps->bit_depth_luma_minus8 > 0 || sps->bit_depth_chroma_minus8 > 0) {
-		dev_dbg(vxd->dev, "sps: 10-bit not supported\n");
+	if (sps->bit_depth_chroma_minus8 != sps->bit_depth_luma_minus8 ||
+	    (sps->bit_depth_luma_minus8 &&
+	     (sps->bit_depth_luma_minus8 != 2 || chroma != 1))) {
+		dev_dbg(vxd->dev, "sps: only 8 bits, or 10 in 4:2:0\n");
 		return -EINVAL;
 	}
 
@@ -187,9 +197,18 @@ static void apple_vxd_h264_stop(struct apple_vxd_ctx *ctx)
 static enum apple_vxd_image_fmt
 apple_vxd_h264_get_image_fmt(struct apple_vxd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
+	const struct v4l2_ctrl_h264_sps *sps = ctrl->p_new.p_h264_sps;
+	u32 chroma;
+
 	if (ctrl->id != V4L2_CID_STATELESS_H264_SPS)
 		return APPLE_VXD_IMG_FMT_ANY;
-
+	chroma = V4L2_H264_SPS_HAS_CHROMA_FORMAT(sps) ? sps->chroma_format_idc : 1;
+	if (chroma == 3)
+		return APPLE_VXD_IMG_FMT_444_8BIT;
+	if (chroma == 2)
+		return APPLE_VXD_IMG_FMT_422_8BIT;
+	if (sps->bit_depth_luma_minus8 == 2)
+		return APPLE_VXD_IMG_FMT_420_10BIT;
 	return APPLE_VXD_IMG_FMT_420_8BIT;
 }
 
@@ -524,10 +543,9 @@ static const struct apple_vxd_ctrl_desc apple_vxd_h264_ctrl_descs[] = {
 	{
 		.cfg.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
 		.cfg.min = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
-		.cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_422_INTRA,
+		.cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_INTRA,
 		.cfg.menu_skip_mask =
-			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED) |
-			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_HIGH_444_PREDICTIVE),
+			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
 		.cfg.def = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
 	},
 	{
@@ -548,6 +566,18 @@ apple_vxd_h264_decoded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_NV12,
 		.image_fmt = APPLE_VXD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_P010,
+		.image_fmt = APPLE_VXD_IMG_FMT_420_10BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV16,
+		.image_fmt = APPLE_VXD_IMG_FMT_422_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV24,
+		.image_fmt = APPLE_VXD_IMG_FMT_444_8BIT,
 	},
 };
 
