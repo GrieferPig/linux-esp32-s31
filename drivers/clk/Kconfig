@@ -69,9 +69,12 @@ config COMMON_CLK_APPLE_NCO
 config COMMON_CLK_APPLE_AOP_AUDIO
 	tristate "Clock driver for the Apple AOP audio service"
 	depends on APPLE_AOP_T8010 || COMPILE_TEST
+	depends on SND_SOC || !SND_SOC
 	help
-	  This driver supports the clock of the PDM microphones on Apple A10
-	  devices, which the Always-On Processor's audio service generates.
+	  This driver supports the clocks the Always-On Processor's audio
+	  service generates: the PDM microphones' on Apple A10 devices, the
+	  audio codec's second MCLK on the A12. On the A12 it also switches the
+	  bottom speaker amplifier the AOP runs.
 
 config COMMON_CLK_APPLE_S5L8960X_TOUCH
 	bool "Clock driver for Apple S5L8960X touchscreens"
