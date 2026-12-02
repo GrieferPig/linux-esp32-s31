@@ -1,0 +1,59 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/apple,t8010-jpeg.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple JPEG codec
+
+maintainers:
+  - Paul Scalise <paulscalise1@users.noreply.github.com>
+
+description:
+  One core of the Apple A10's JPEG codec. The A10 has two identical cores,
+  each behind a DART of its own. A core decodes baseline JPEG, parsing the
+  markers itself, and encodes pictures into whole JPEG files.
+
+properties:
+  compatible:
+    const: apple,t8010-jpeg
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - power-domains
+  - iommus
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        jpeg@207b00000 {
+            compatible = "apple,t8010-jpeg";
+            reg = <0x2 0x07b00000 0x0 0x4000>;
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 196 IRQ_TYPE_LEVEL_HIGH>;
+            power-domains = <&ps_jpg>;
+            iommus = <&dart_jpeg0 0>;
+        };
+    };
