@@ -241,6 +241,16 @@ struct simpledrm_device {
 	const struct drm_format_info *format;
 	unsigned int pitch;
 
+	/*
+	 * Scanout rotation (device tree "rotation", 0, 90 or 270): the mode is
+	 * the upright size, and each damaged rectangle is turned as it is copied
+	 * to the scanout, so that compositors render unrotated.  scan_width and
+	 * scan_height are the scanout's own size; row holds one scanout row.
+	 */
+	unsigned int rotation;
+	unsigned int scan_width, scan_height;
+	u32 *row;
+
 	/* memory management */
 	struct iosys_map screen_base;
 
@@ -618,6 +628,39 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
 	return 0;
 }
 
+/*
+ * Copy CLIP of the upright XRGB8888 framebuffer SRC (pitch SRC_PITCH) to the
+ * scanout, turned.  For rotation 270 the upright pixel (x, y) is at scanout
+ * (y, scan_height - 1 - x), as a compositor's 270 transform would place it;
+ * for 90 at (scan_width - 1 - y, x).  Every column x of the clip is one run of
+ * a scanout row, built in sdev->row and written with one copy, so that a
+ * write-combined scanout sees whole rows.
+ */
+static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
+				   unsigned int src_pitch, const struct drm_rect *clip)
+{
+	unsigned int count = clip->y2 - clip->y1, x, i;
+
+	for (x = clip->x1; x < clip->x2; x++) {
+		const u8 *col = src + x * 4;
+		unsigned int line, start;
+
+		if (sdev->rotation == 270) {
+			for (i = 0; i < count; i++)
+				sdev->row[i] = *(const u32 *)(col + (clip->y1 + i) * src_pitch);
+			line = sdev->scan_height - 1 - x;
+			start = clip->y1;
+		} else {
+			for (i = 0; i < count; i++)
+				sdev->row[i] = *(const u32 *)(col + (clip->y2 - 1 - i) * src_pitch);
+			line = x;
+			start = sdev->scan_width - clip->y2;
+		}
+		iosys_map_memcpy_to(&sdev->screen_base, line * sdev->pitch + start * 4,
+				    sdev->row, count * 4);
+	}
+}
+
 static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane,
 							 struct drm_atomic_state *state)
 {
@@ -646,6 +689,15 @@ static void simpledrm_primary_plane_helper_atomic_update(struct drm_plane *plane
 		if (!drm_rect_intersect(&dst_clip, &damage))
 			continue;
 
+		if (sdev->rotation) {
+			/* only the native format is offered when rotated */
+			if (fb->format != sdev->format || shadow_plane_state->data[0].is_iomem)
+				continue;
+			simpledrm_blit_rotated(sdev, shadow_plane_state->data[0].vaddr,
+					       fb->pitches[0], &damage);
+			continue;
+		}
+
 		iosys_map_incr(&dst, drm_fb_clip_offset(sdev->pitch, sdev->format, &dst_clip));
 		drm_fb_blit(&dst, &sdev->pitch, sdev->format->format, shadow_plane_state->data,
 			    fb, &damage, &shadow_plane_state->fmtcnv_state);
@@ -667,7 +719,7 @@ static void simpledrm_primary_plane_helper_atomic_disable(struct drm_plane *plan
 		return;
 
 	/* Clear screen to black if disabled */
-	iosys_map_memset(&sdev->screen_base, 0, 0, sdev->pitch * sdev->mode.vdisplay);
+	iosys_map_memset(&sdev->screen_base, 0, 0, sdev->pitch * sdev->scan_height);
 
 	drm_dev_exit(idx);
 }
@@ -677,6 +729,8 @@ static int simpledrm_primary_plane_helper_get_scanout_buffer(struct drm_plane *p
 {
 	struct simpledrm_device *sdev = simpledrm_device_of_dev(plane->dev);
 
+	if (sdev->rotation)
+		return -EOPNOTSUPP;
 	sb->width = sdev->mode.hdisplay;
 	sb->height = sdev->mode.vdisplay;
 	sb->format = sdev->format;
@@ -842,6 +896,11 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		mem = simplefb_get_memory_of(dev, of_node);
 		if (IS_ERR(mem))
 			return ERR_CAST(mem);
+		of_property_read_u32(of_node, "rotation", &sdev->rotation);
+		if (sdev->rotation != 0 && sdev->rotation != 90 && sdev->rotation != 270) {
+			drm_warn(dev, "rotation %u is not 0, 90 or 270; ignored\n", sdev->rotation);
+			sdev->rotation = 0;
+		}
 		panel_node = of_parse_phandle(of_node, "panel", 0);
 		if (panel_node) {
 			simplefb_read_u32_of(dev, panel_node, "width-mm", &width_mm);
@@ -867,6 +926,23 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	if (!height_mm)
 		height_mm = DRM_MODE_RES_MM(height, 96ul);
 
+	sdev->scan_width = width;
+	sdev->scan_height = height;
+	if (sdev->rotation && format->format != DRM_FORMAT_XRGB8888 &&
+	    format->format != DRM_FORMAT_ARGB8888) {
+		drm_warn(dev, "rotation needs a 32-bit RGB scanout; ignored\n");
+		sdev->rotation = 0;
+	}
+	if (sdev->rotation) {
+		sdev->row = devm_kmalloc_array(&pdev->dev, max(width, height), sizeof(u32),
+					       GFP_KERNEL);
+		if (!sdev->row)
+			return ERR_PTR(-ENOMEM);
+		swap(width, height);
+		swap(width_mm, height_mm);
+		drm_info(dev, "scanout %ux%u turned %u degrees: presenting %dx%d\n",
+			 sdev->scan_width, sdev->scan_height, sdev->rotation, width, height);
+	}
 	sdev->mode = simpledrm_mode(width, height, width_mm, height_mm);
 	sdev->format = format;
 	sdev->pitch = stride;
@@ -949,8 +1025,13 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 
 	/* Primary plane */
 
-	nformats = drm_fb_build_fourcc_list(dev, &format->format, 1,
-					    sdev->formats, ARRAY_SIZE(sdev->formats));
+	if (sdev->rotation) {
+		sdev->formats[0] = format->format;
+		nformats = 1;
+	} else {
+		nformats = drm_fb_build_fourcc_list(dev, &format->format, 1,
+						    sdev->formats, ARRAY_SIZE(sdev->formats));
+	}
 
 	primary_plane = &sdev->primary_plane;
 	ret = drm_universal_plane_init(dev, primary_plane, 0, &simpledrm_primary_plane_funcs,
