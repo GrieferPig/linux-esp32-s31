@@ -59,7 +59,7 @@
 		reset-gpios = <&pinctrl_ap 33 GPIO_ACTIVE_LOW>;
 		hv-supply = <&touch_hv>;
 		clocks = <&touchclk>;
-		firmware-name = "apple/dfrmtfw-d20-c1f5d-3.bin";
+		firmware-name = "apple/dfrmtfw-d20";
 		touchscreen-size-x = <750>;
 		touchscreen-size-y = <1334>;
 	};
