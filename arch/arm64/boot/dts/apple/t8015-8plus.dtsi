@@ -56,25 +56,6 @@
 };
 
 /*
- * Measured on an iPhone 8 Plus: the accelerometer reports gravity on the
- * device's axes (x right, y up, z out of the screen), as on the iPad 5 and
- * the A9 iPhones: upright y = -1 g, flat screen up z = -1 g. iio-sensor-proxy
- * takes upright as negative y and needs z flipped. The gyroscope turns
- * positive about z when the phone spins anticlockwise screen up.
- */
-&aop_accel {
-	mount-matrix = "1", "0", "0",
-		       "0", "1", "0",
-		       "0", "0", "-1";
-};
-
-&aop_gyro {
-	mount-matrix = "1", "0", "0",
-		       "0", "1", "0",
-		       "0", "0", "1";
-};
-
-/*
  * Bluetooth: the BCM4357's Bluetooth half, on UART1 (ADT uart1/bluetooth).
  * The pins follow the ADT's function-tx (211, RX next) and function-rts
  * (213, CTS next); power is the SMC GPIO key gP09, as the Wi-Fi half's is
