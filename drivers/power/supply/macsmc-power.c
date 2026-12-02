@@ -782,6 +782,23 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		 */
 		power->b0rm_swapped = !power->fw_ge_27 &&
 			!of_device_is_compatible(dev->parent->of_node, "apple,t8015-smc");
+		/*
+		 * Firmware does not always follow BCF0: the A12 iPhones' SMC has
+		 * a 4 byte BCF0 and a little-endian B0RM. Where the keys read,
+		 * take the order that lands closer to BUIC percent of B0FC.
+		 */
+		{
+			u16 rm, fc;
+			u8 uic;
+
+			if (apple_smc_read_u16(smc, SMC_KEY(B0RM), &rm) >= 0 &&
+			    apple_smc_read_u16(smc, SMC_KEY(B0FC), &fc) >= 0 &&
+			    apple_smc_read_u8(smc, SMC_KEY(BUIC), &uic) >= 0 && fc && uic) {
+				int want = fc * uic / 100;
+
+				power->b0rm_swapped = abs((int)swab16(rm) - want) < abs((int)rm - want);
+			}
+		}
 
 		/* B0AP changed from si16 to si32 in iOS 15.0 so detect it here */
 		ret = apple_smc_get_key_info(smc, SMC_KEY(B0AP), &info);
