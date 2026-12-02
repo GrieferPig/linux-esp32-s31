@@ -113,6 +113,18 @@ static struct delay_timer apple_wdt_delay = {
 };
 
 /*
+ * The A6 family's watchdog counter runs only while WDT_CTRL_ENABLE is set,
+ * and its bite needs ENABLE with RESET_EN.  The A6X (S5L8955X) is of that
+ * family -- its ADT pmgr names "pmgr,s5l8950x" after its own -- and has the
+ * same wdt-version 1 block, so it gets the A6's handling too.
+ */
+static bool apple_wdt_counter_gated(void)
+{
+	return of_machine_is_compatible("apple,s5l8950x") ||
+	       of_machine_is_compatible("apple,s5l8955x");
+}
+
+/*
  * Map the watchdog's 24 MHz counter (once). The A5 does this from the CPU
  * calibration; the A6 has no cycle counter to calibrate, so its clocksource
  * init maps it here directly.
@@ -142,7 +154,7 @@ static bool __init apple_wdt_map(void)
 	 * counter without RESET_EN so calibration and the clocksource tick; if
 	 * a boot watchdog is already armed (0xc), leave it intact.
 	 */
-	if (of_machine_is_compatible("apple,s5l8950x")) {
+	if (apple_wdt_counter_gated()) {
 		u32 ctrl = readl_relaxed(wdt_base + WDT_CTRL);
 
 		if (!(ctrl & WDT_CTRL_ENABLE)) {
@@ -228,7 +240,7 @@ unsigned long __init apple_s5l_calibrate_cpu_hz(void)
  */
 static int apple_wdt_restart(struct sys_off_data *data)
 {
-	if (of_machine_is_compatible("apple,s5l8950x")) {
+	if (apple_wdt_counter_gated()) {
 		/*
 		 * S5L8950X (A6) requires both WDT_CTRL_ENABLE and WDT_CTRL_RESET_EN
 		 * (0xc), following iBEC's wdt_enable() sequence.
@@ -262,7 +274,7 @@ static int apple_wdt_reboot_notify(struct notifier_block *nb, unsigned long acti
 {
 	if (action == SYS_RESTART) {
 		u32 now = readl_relaxed(wdt_base + WDT_CUR_TIME);
-		u32 ctrl = of_machine_is_compatible("apple,s5l8950x") ?
+		u32 ctrl = apple_wdt_counter_gated() ?
 			(WDT_CTRL_ENABLE | WDT_CTRL_RESET_EN) : WDT_CTRL_RESET_EN;
 
 		writel_relaxed(now + 10 * APPLE_WDT_REF_HZ, wdt_base + WDT_BITE_TIME);
