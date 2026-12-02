@@ -65,9 +65,14 @@ static int apple_vxd_hevc_try_ctrl(struct apple_vxd_ctx *ctx,
 	/* The default (all zero, before userspace sets an SPS) must pass. */
 	if (!sps->pic_width_in_luma_samples)
 		return 0;
-	if (sps->chroma_format_idc != 1 || sps->bit_depth_luma_minus8 ||
-	    sps->bit_depth_chroma_minus8) {
-		dev_dbg(ctx->vxd->dev, "hevc sps: only 8-bit 4:2:0 is supported\n");
+	/* 4:2:0 in 8 or 10 bits, 4:4:4 in 8; luma and chroma of one depth */
+	if ((sps->chroma_format_idc != 1 && sps->chroma_format_idc != 3) ||
+	    sps->bit_depth_chroma_minus8 != sps->bit_depth_luma_minus8 ||
+	    (sps->bit_depth_luma_minus8 &&
+	     (sps->bit_depth_luma_minus8 != 2 || sps->chroma_format_idc != 1)) ||
+	    sps->flags & V4L2_HEVC_SPS_FLAG_SEPARATE_COLOUR_PLANE) {
+		dev_dbg(ctx->vxd->dev,
+			"hevc sps: only 4:2:0 in 8 or 10 bits and 4:4:4 in 8 bits\n");
 		return -EINVAL;
 	}
 	if (sps->pic_width_in_luma_samples > APPLE_VXD_MAX_PIC_W ||
@@ -153,9 +158,15 @@ static void apple_vxd_hevc_stop(struct apple_vxd_ctx *ctx)
 static enum apple_vxd_image_fmt
 apple_vxd_hevc_get_image_fmt(struct apple_vxd_ctx *ctx, struct v4l2_ctrl *ctrl)
 {
+	const struct v4l2_ctrl_hevc_sps *sps = ctrl->p_new.p_hevc_sps;
+
 	if (ctrl->id != V4L2_CID_STATELESS_HEVC_SPS)
 		return APPLE_VXD_IMG_FMT_ANY;
-
+	/* the default SPS (all zero) is 8-bit 4:2:0 too */
+	if (sps->chroma_format_idc == 3)
+		return APPLE_VXD_IMG_FMT_444_8BIT;
+	if (sps->bit_depth_luma_minus8 == 2)
+		return APPLE_VXD_IMG_FMT_420_10BIT;
 	return APPLE_VXD_IMG_FMT_420_8BIT;
 }
 
@@ -249,7 +260,8 @@ static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
 	f.dst_luma = apple_vxd_buf_va(run.dst);
 	f.dst_chroma = f.dst_luma + stride * pix->height;
 	f.dst_stride = stride;
-	f.dst_cstride = stride;
+	/* NV24's CbCr rows hold two samples a pixel */
+	f.dst_cstride = f.sps->chroma_format_idc == 3 ? 2 * stride : stride;
 	if (!apple_vxd_hevc_aux(run.dst, &l, &aux, &rec)) {
 		why = "CAPTURE side buffer missing or too small";
 		ret = -EINVAL;
@@ -363,7 +375,7 @@ static const struct apple_vxd_ctrl_desc apple_vxd_hevc_ctrl_descs[] = {
 	{
 		.cfg.id = V4L2_CID_MPEG_VIDEO_HEVC_PROFILE,
 		.cfg.min = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
-		.cfg.max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_STILL_PICTURE,
+		.cfg.max = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN_10,
 		.cfg.def = V4L2_MPEG_VIDEO_HEVC_PROFILE_MAIN,
 	},
 	{
@@ -383,6 +395,14 @@ static const struct apple_vxd_decoded_fmt_desc apple_vxd_hevc_decoded_fmts[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_NV12,
 		.image_fmt = APPLE_VXD_IMG_FMT_420_8BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_P010,
+		.image_fmt = APPLE_VXD_IMG_FMT_420_10BIT,
+	},
+	{
+		.fourcc = V4L2_PIX_FMT_NV24,
+		.image_fmt = APPLE_VXD_IMG_FMT_444_8BIT,
 	},
 };
 

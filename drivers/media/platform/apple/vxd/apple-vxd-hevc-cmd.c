@@ -28,11 +28,11 @@
  * structures' reference indices) names them by number.  Apple numbers them
  * in its own DPB order; this driver uses the V4L2 DPB index.
  *
- * Supported: 8-bit 4:2:0 (Main, Main Still Picture), I/P/B, multiple
- * slices and dependent slice segments, tiles, WPP, long-term references,
- * weighted prediction, PCM, scaling lists.  Refused: other chroma formats
- * and bit depths (the output layout is not established), range extensions,
- * more than 15 references.
+ * Supported: 4:2:0 in 8 and 10 bits (Main, Main Still Picture, Main 10,
+ * output NV12 or P010) and 8-bit 4:4:4 (NV24), I/P/B, multiple slices and
+ * dependent slice segments, tiles, WPP, long-term references, weighted
+ * prediction, PCM, scaling lists.  Refused: 4:2:2 and monochrome, other bit
+ * depths, range extensions, more than 15 references.
  */
 #include <linux/align.h>
 #include <linux/bitfield.h>
@@ -206,10 +206,13 @@ int apple_vxd_hevc_validate(const struct v4l2_ctrl_hevc_sps *sps,
 	u32 ctb_log2 = sps->log2_min_luma_coding_block_size_minus3 + 3 +
 		       sps->log2_diff_max_min_luma_coding_block_size;
 
-	if (sps->chroma_format_idc != 1)
-		*why = "chroma format other than 4:2:0";
-	else if (sps->bit_depth_luma_minus8 || sps->bit_depth_chroma_minus8)
-		*why = "bit depth above 8 (Main 10 output layout not established)";
+	if (sps->chroma_format_idc != 1 && sps->chroma_format_idc != 3)
+		*why = "chroma format other than 4:2:0 or 4:4:4";
+	else if (sps->bit_depth_chroma_minus8 != sps->bit_depth_luma_minus8)
+		*why = "luma and chroma of different bit depths";
+	else if (sps->bit_depth_luma_minus8 &&
+		 (sps->bit_depth_luma_minus8 != 2 || sps->chroma_format_idc != 1))
+		*why = "bit depth other than 8, or 10 in 4:2:0";
 	else if (SPS_F(sps, SEPARATE_COLOUR_PLANE))
 		*why = "separate colour planes";
 	else if (ctb_log2 < 4 || ctb_log2 > 6 ||
@@ -735,15 +738,20 @@ static void hevc_emit_scaling(struct apple_vxd_cmdbuf *cb,
 				   m->scaling_list_dc_coef_16x16[i], 0);
 }
 
-/* 0x701c: Apple's line-buffer split for 4:2:0 (13d684 set at create). */
+/*
+ * 0x701c: Apple's line-buffer split (13d684 set at create): two thirds of
+ * the base for 4:2:0, one third for 4:4:4, whose lines carry twice the
+ * chroma.
+ */
 static u32 hevc_cache_policy(const struct hevc_pic *p)
 {
-	u32 t = (p->f->caps->cache_base * 0x15556) >> 17;
+	u32 cfi = p->f->sps->chroma_format_idc;
+	u32 t = (p->f->caps->cache_base * 0x15556) >> (cfi == 3 ? 18 : 17);
 
 	t = (t * 15) >> 5;
 	if (p->cache_div > 1)
 		t /= p->cache_div;
-	return 1 << 24 | ALIGN(t, 8) << 12 | 12;
+	return 1 << 24 | ALIGN(t, cfi & 2 ? 4 : 8) << 12 | 12;
 }
 
 static void hevc_emit_picture(struct apple_vxd_cmdbuf *cb, struct hevc_pic *p)
