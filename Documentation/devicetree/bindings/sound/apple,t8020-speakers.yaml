@@ -13,6 +13,8 @@ description: |
   The speakers of an A12 device: one MCA cluster's front end, which moves
   the samples, linked to the switch port its amplifiers (or the codec in
   front of them) listen on, in TDM slots of a DSP_A frame at 48 kHz.
+  Optionally also a microphone: another cluster's front end, receiving from
+  the switch port a codec sends its recording on, with its own frame layout.
 
 properties:
   compatible:
@@ -61,6 +63,46 @@ properties:
     required:
       - sound-dai
 
+  mic:
+    type: object
+    additionalProperties: false
+    description:
+      The microphone's capture link. The codec drives the port's bit clock
+      and frame.
+    properties:
+      apple,bclk-ratio:
+        $ref: /schemas/types.yaml#/definitions/uint32
+      apple,tdm-slots:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 32
+      apple,tdm-slot-width:
+        $ref: /schemas/types.yaml#/definitions/uint32
+      cpu:
+        type: object
+        additionalProperties: false
+        properties:
+          sound-dai:
+            description: The MCA front end, then the switch port's back end.
+            minItems: 2
+            maxItems: 2
+          dai-tdm-slot-rx-mask: true
+        required:
+          - sound-dai
+      codec:
+        type: object
+        additionalProperties: false
+        properties:
+          sound-dai:
+            maxItems: 1
+        required:
+          - sound-dai
+    required:
+      - apple,bclk-ratio
+      - apple,tdm-slots
+      - apple,tdm-slot-width
+      - cpu
+      - codec
+
 required:
   - compatible
   - apple,bclk-ratio
@@ -89,5 +131,20 @@ examples:
         codec {
             sound-dai = <&speaker_top>;
             dai-tdm-slot-rx-mask = <0 1 0 0>;
+        };
+
+        mic {
+            apple,bclk-ratio = <96>;
+            apple,tdm-slots = <4>;
+            apple,tdm-slot-width = <24>;
+
+            cpu {
+                sound-dai = <&mca 7>, <&mca 4>;
+                dai-tdm-slot-rx-mask = <1 0 0 0>;
+            };
+
+            codec {
+                sound-dai = <&audio_codec>;
+            };
         };
     };

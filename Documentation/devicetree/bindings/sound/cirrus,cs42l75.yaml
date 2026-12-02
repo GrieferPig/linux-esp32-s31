@@ -14,7 +14,8 @@ description: |
   protection DSP, controlled over an SPI bridge. On the iPhone XR it sits
   between the SoC and the speaker amplifiers: the SoC's playback arrives on
   one port, the amplifiers sit on another that the speaker protection DSP
-  drives. That DSP runs firmware the driver loads, which Apple ships in the
+  drives. The codec sends the recording of its microphone inputs on its
+  second port. That DSP runs firmware the driver loads, which Apple ships in the
   IPSW (Firmware/N841_CallanFirmware.im4p).
 
 allOf:
@@ -41,6 +42,9 @@ properties:
       - const: mclk
       - const: mclk2
 
+  '#sound-dai-cells':
+    const: 0
+
 required:
   - compatible
   - reg
@@ -64,5 +68,6 @@ examples:
             reset-gpios = <&pinctrl_aop 20 GPIO_ACTIVE_LOW>;
             clocks = <&mca 0>, <&aop_audio>;
             clock-names = "mclk", "mclk2";
+            #sound-dai-cells = <0>;
         };
     };
