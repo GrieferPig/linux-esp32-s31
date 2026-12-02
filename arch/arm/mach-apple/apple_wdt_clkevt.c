@@ -427,8 +427,8 @@ core_param(apple_wdt_timeout, apple_wdt_timeout, uint, 0444);
 
 static u32 apple_wdt_ctrl_on(void)
 {
-	/* the A6's counter only runs with ENABLE (see apple_wdt_map()) */
-	return of_machine_is_compatible("apple,s5l8950x") ? WDT_CTRL_ENABLE : 0;
+	/* the A6 family's counter only runs with ENABLE (see apple_wdt_map()) */
+	return apple_wdt_counter_gated() ? WDT_CTRL_ENABLE : 0;
 }
 
 static int apple_wdt_ping(struct watchdog_device *wdd)
