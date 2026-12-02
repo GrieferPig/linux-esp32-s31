@@ -83,6 +83,13 @@ properties:
   power-domains:
     maxItems: 1
 
+  apple,runtime-pm:
+    type: boolean
+    description:
+      The DART sits in a power domain that its masters turn off while idle,
+      and it loses its state there. It follows its masters' runtime power
+      state, and its state is restored when it powers up.
+
   apple,error-reflector:
     $ref: /schemas/types.yaml#/definitions/uint64
     description:
