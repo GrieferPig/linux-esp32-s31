@@ -204,6 +204,8 @@ static int t8020_mic_links(struct device *dev, struct t8020_speakers *sp)
 	fe->init = t8020_mic_fe_init;
 	fe->ops = &t8020_speakers_fe_ops;
 	fe->trigger[1] = SND_SOC_DPCM_TRIGGER_POST;
+	/* offer only the sample formats the codec sends (24 bits in 32) */
+	fe->dpcm_merged_format = 1;
 
 	be->name = "Microphone Codec";
 	be->cpus = &mic->be_cpu;
@@ -318,6 +320,8 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	fe->init = t8020_speakers_fe_init;
 	fe->ops = &t8020_speakers_fe_ops;
 	fe->trigger[0] = SND_SOC_DPCM_TRIGGER_POST;
+	/* offer only the sample formats the amplifiers take (16 and 24 bits) */
+	fe->dpcm_merged_format = 1;
 
 	be = &sp->links[1];
 	be->name = "Speaker Amplifiers";
