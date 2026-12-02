@@ -42,6 +42,8 @@ enum sftl_fault {
 	SFTL_UNKNOWN_STATUS,
 	SFTL_TORN_FOOTER,
 	SFTL_RUNTIME_FAILURE,
+	SFTL_CLOSED_TRIM_FLAG0,
+	SFTL_CLOSED_TRIM_FLAG1,
 };
 
 enum sftl_test_commit {
@@ -281,6 +283,19 @@ static void sftl_test_closed(struct sftl_fixture *f, unsigned int position,
 			memset(data + i * 4096, (slot + 1) & 0xff, 4096);
 			sftl_test_meta(oob + i * 16, 1, 0,
 				       TEST_CLOSED_FIRST + f->sequence_bias + slot, slot + 1);
+			if (slot == TEST_CLOSED_CHUNKS - 1 &&
+			    (f->fault == SFTL_CLOSED_TRIM_FLAG0 ||
+			     f->fault == SFTL_CLOSED_TRIM_FLAG1)) {
+				/* The last record is a TRIM of LBA 1 (the summary says so). */
+				memset(data + i * 4096, 0, 4096);
+				put_unaligned_le32(1, data + i * 4096);
+				put_unaligned_le32(TEST_CLOSED_FIRST >> 16, data + i * 4096 + 4);
+				put_unaligned_le32(1, data + i * 4096 + 8);
+				sftl_test_meta(oob + i * 16, 2,
+					       f->fault == SFTL_CLOSED_TRIM_FLAG1,
+					       TEST_CLOSED_FIRST + f->sequence_bias + slot,
+					       0xffff0001);
+			}
 		}
 	} else {
 		u32 span = TEST_CLOSED_CHUNKS;
@@ -290,6 +305,13 @@ static void sftl_test_closed(struct sftl_fixture *f, unsigned int position,
 		put_unaligned_le32((TEST_CLOSED_FIRST + f->sequence_bias) >> 16, data + 4);
 		put_unaligned_le32(1, data + 8);
 		put_unaligned_le32(TEST_CLOSED_CHUNKS, data + 12);
+		if (f->fault == SFTL_CLOSED_TRIM_FLAG0 || f->fault == SFTL_CLOSED_TRIM_FLAG1) {
+			put_unaligned_le32(TEST_CLOSED_CHUNKS - 1, data + 12);
+			put_unaligned_le32(TEST_CLOSED_CHUNKS - 1, data + 16);
+			put_unaligned_le32((TEST_CLOSED_FIRST + f->sequence_bias) >> 16, data + 20);
+			put_unaligned_le32(0xffff0001, data + 24);
+			put_unaligned_le32(1, data + 28);
+		}
 		if (f->fault == SFTL_ALLOCATION_FLOOR)
 			span += 8;
 		sftl_test_meta(oob, 0x1c, 8, TEST_CLOSED_FIRST + f->sequence_bias, span);
@@ -1479,6 +1501,21 @@ static void sftl_test_trim_flag1_is_torn_on_64gb(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 	apple_sftl_free(sftl);
+}
+
+static void sftl_test_closed_trim_flag1_is_torn_on_64gb(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_CLOSED_TRIM_FLAG0);
+	struct apple_sftl *sftl = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	/* A flag-0 TRIM in the closed block's summary loads. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->fault = SFTL_CLOSED_TRIM_FLAG1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
 static void sftl_test_append_scans_entire_candidate(struct kunit *test)
@@ -4382,6 +4419,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_torn_page_not_last),
 	KUNIT_CASE(sftl_test_hidden_tail_is_torn_on_64gb),
 	KUNIT_CASE(sftl_test_trim_flag1_is_torn_on_64gb),
+	KUNIT_CASE(sftl_test_closed_trim_flag1_is_torn_on_64gb),
 	KUNIT_CASE(sftl_test_append_scans_entire_candidate),
 	KUNIT_CASE(sftl_test_append_reserves_vfl_members),
 	KUNIT_CASE(sftl_test_append_closes_at_sequence_limit),
