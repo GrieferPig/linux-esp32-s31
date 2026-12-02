@@ -80,7 +80,11 @@
 
 #define CLUSTER_TX_OFF	CLUSTER_TXA_OFF
 
-#define CLUSTER_RX_OFF	CLUSTER_RXB_OFF
+/*
+ * The M1 records on RX B; the A12 on RX A, as iOS does (a microphone on the
+ * iPhone XR) and as its SmartIO DMA channels ("rxNa") are named.
+ */
+#define CLUSTER_RX_OFF	(cl->host->t8020 ? CLUSTER_RXA_OFF : CLUSTER_RXB_OFF)
 
 /* Relative to serdes unit base */
 #define REG_SERDES_STATUS	0x00
@@ -716,10 +720,19 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 
 	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
 		   SERDES_CONF_BCLK_POL, serdes_conf);
-	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
 	writel_relaxed(bitstart,
 		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
+	/*
+	 * A12 receiving from a codec that provides the clocks, as iOS records
+	 * the iPhone XR's microphone: the other bit clock edge from sending,
+	 * data from the clock after the frame sync.
+	 */
+	if (mca->t8020 && !cl->clk_provider && cl->fsync_pulse) {
+		serdes_conf ^= SERDES_CONF_BCLK_POL;
+		bitstart = 1;
+	}
+	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
+		   SERDES_CONF_BCLK_POL, serdes_conf);
 	writel_relaxed(bitstart,
 		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
 
@@ -828,7 +841,8 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 			       mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
 	else
 		writel_relaxed(regval,
-			       mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+			       mca->switch_base + (mca->t8020 ? REG_DMA_ADAPTER_A(cl->no) :
+						   REG_DMA_ADAPTER_B(cl->no)));
 
 	if (!mca_fe_clocks_in_use(cl)) {
 		/*
@@ -1172,7 +1186,8 @@ static struct dma_chan *mca_request_dma_channel(struct mca_cluster *cl, unsigned
 {
 	bool is_tx = (stream == SNDRV_PCM_STREAM_PLAYBACK);
 	char *name = devm_kasprintf(cl->host->dev, GFP_KERNEL,
-				    is_tx ? "tx%da" : "rx%db", cl->no);
+				    is_tx ? "tx%da" : cl->host->t8020 ? "rx%da" : "rx%db",
+				    cl->no);
 	return of_dma_request_slave_channel(cl->host->dev->of_node, name);
 
 }
