@@ -19,3 +19,33 @@
 	compatible = "apple,j2aap", "apple,s5l8945x", "apple,s5l8940x", "apple,arm";
 	model = "Apple iPad (iPad3,3)";
 };
+
+&soc {
+	/*
+	 * The NAND, through a read-only driver (drivers/misc/apple-h2fmi-ro.c):
+	 * flash-controller0's six windows as the ADT has them (FMI, FMC and ECC
+	 * per bus, the same as the P105), then the PMGR power-state registers of
+	 * FMI0, FMI0-BCH, FMI1 and FMI1-BCH (ADT device-clocks entries 59-62
+	 * carry PS indices 0x38-0x3b; the same rule gives SPI1's 0xf101104).
+	 *
+	 * This node is J2A's, not J1's: the CE bitmap and the geometry the
+	 * driver checks were measured on a 32 GB iPad3,3 (four PPN 1.6 packages,
+	 * CE0 and CE1 on both buses, 8 KiB pages).  Other capacities populate
+	 * other CEs, and addressing an absent CE wedges the FMC (P105).
+	 */
+	nand_ro: flash-controller@1200000 {
+		compatible = "orchard,s5l8945x-fmi-ro-probe";
+		reg = <0x1200000 0x1000>,	/* FMI0 */
+		      <0x1240000 0x1000>,	/* FMC0 */
+		      <0x1280000 0x1000>,	/* ECC0 */
+		      <0x1300000 0x1000>,	/* FMI1 */
+		      <0x1340000 0x1000>,	/* FMC1 */
+		      <0x1380000 0x1000>,	/* ECC1 */
+		      <0xf1010e0 0x10>;		/* PMGR PS FMI0..FMI1-BCH */
+		apple,ce-bitmap = <0x303>;
+		/* bring the bus up at probe and publish read-only MTDs, and a
+		 * read-only SFTL disk (applesftl0) on top: read_page only */
+		orchard,register-mtd;
+		orchard,register-sftl;
+	};
+};
