@@ -110,9 +110,12 @@
 	pinctrl-names = "default";
 
 	/*
-	 * Wi-Fi. PERST# and CLKREQ# match J127/J128 (9.7-inch) and
-	 * J98a/J99a (12.9-inch) ADTs; boards enable it with their module's
-	 * compatible and board-type.
+	 * Wi-Fi. The IPSW device trees of J127, J128, J98a and J99a
+	 * (iPadOS 16.7.16) wire it the same: PERST#, CLKREQ#, device wake,
+	 * MSI vectors, link speed, and reg_on on TCA7408 GPIO 1. The chip
+	 * differs by size (BCM4355 on the 9.7-inch, BCM4350 on the
+	 * 12.9-inch): s8001-j127-j128.dtsi and s8001-j98a-j99a.dtsi name it,
+	 * and each board its module (board-type).
 	 */
 	pci_wifi: pci@2,0 {
 		device_type = "pci";
@@ -123,7 +126,6 @@
 		apple,msi-vector-range = <16 4>;
 		aspm-no-l0s;
 		aspm-no-l1;
-		status = "disabled";
 
 		#address-cells = <3>;
 		#size-cells = <2>;
@@ -168,7 +170,13 @@
 	pinctrl-0 = <&bluetooth_uart3_pins>;
 	pinctrl-names = "default";
 	uart-has-rtscts;
+	status = "okay";
 
+	/*
+	 * Same wiring on all four boards (IPSW device trees): shutdown on
+	 * TCA7408 GPIO 0, wake on AP GPIO 206; the chip compatible comes
+	 * from s8001-j127-j128.dtsi and s8001-j98a-j99a.dtsi.
+	 */
 	bluetooth: bluetooth {
 		current-speed = <115200>;
 		max-speed = <3000000>;
@@ -197,4 +205,5 @@
 &wlan_uart2 {
 	pinctrl-0 = <&wlan_uart2_pins>;
 	pinctrl-names = "default";
+	status = "okay";
 };

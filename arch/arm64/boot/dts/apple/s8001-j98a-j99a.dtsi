@@ -28,3 +28,15 @@
 &ps_dcs7 {
 	apple,always-on; /* LPDDR4 interface */
 };
+
+/*
+ * Wi-Fi and Bluetooth: BCM4350C5 (WhitezinA/WhitezinB). The IPSW carries this chip's Wi-Fi
+ * firmware for these modules, and BlueTool its Patchrams.
+ */
+&bluetooth {
+	compatible = "apple,s8001-bcm4350c5-bt";
+};
+
+&wifi {
+	compatible = "pci14e4,43a3";
+};

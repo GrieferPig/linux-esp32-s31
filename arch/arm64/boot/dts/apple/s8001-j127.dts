@@ -13,3 +13,8 @@
 	compatible = "apple,j127", "apple,s8001", "apple,arm-platform";
 	model = "Apple iPad Pro (9.7-inch) (Wi-Fi)";
 };
+
+/* ADT uart2/wlan module-instance */
+&wifi {
+	brcm,board-type = "apple,simbaa";
+};

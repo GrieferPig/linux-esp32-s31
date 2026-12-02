@@ -14,24 +14,7 @@
 	model = "Apple iPad Pro (9.7-inch) (Cellular)";
 };
 
-&bluetooth {
-	compatible = "apple,j128-bcm4355b3-bt", "brcm,bcm4355c0-bt";
-};
-
-&pci_wifi {
-	status = "okay";
-};
-
-&serial3 {
-	status = "okay";
-};
-
-/* ADT uart2/wlan module-instance: BCM4355B3 (14e4:43dc) */
+/* ADT uart2/wlan module-instance */
 &wifi {
-	compatible = "pci14e4,43dc";
 	brcm,board-type = "apple,simbab";
-};
-
-&wlan_uart2 {
-	status = "okay";
 };
