@@ -8,10 +8,20 @@
 
 #include "t8020.dtsi"
 #include "t8020-common.dtsi"
+#include "t8020-xs.dtsi"
 #include "t8020-pmic-d2542.dtsi"
 
 / {
 	compatible = "apple,d321", "apple,t8020", "apple,arm-platform";
 	model = "Apple iPhone XS";
 	chassis-type = "handset";
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,aladdink";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,aladdink";
 };

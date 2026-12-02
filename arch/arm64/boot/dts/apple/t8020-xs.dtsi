@@ -1,0 +1,144 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPhone XS, iPhone XS Max
+ *
+ * Parts common to the A12 iPhones with a BCM4377, from Apple's device trees
+ * (d321ap, d331ap, d331pap: their SoC blocks, PCIe port 2 and sensors are
+ * wired alike) and kieroid's XS Max port (badapple).
+ *
+ * target-type: D321, D331, D331p
+ *
+ * Copyright (c) 2026, kiki <kieran@lavato.net>
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
+ */
+
+/ {
+	aliases {
+		/* m1n1 fills MAC addresses, antenna SKU and calibration through these */
+		wifi0 = &wifi0;
+		bluetooth0 = &bluetooth0;
+	};
+
+	/*
+	 * The ADT's wlan has no reg_on; badapple powers the BCM4377 with SMC
+	 * PMU GPIO 14, the XR's Wi-Fi REG_ON, and it runs on an XS Max.
+	 */
+	wlan_vdd: regulator-wlan-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-vdd";
+		gpio = <&smc_gpio 14 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		off-on-delay-us = <2500>;
+	};
+};
+
+/*
+ * Wi-Fi and Bluetooth: one BCM4377 on PCIe port 2 (ADT pci-bridge2/wlan,
+ * "wlan-pcie,bcm4377"), Wi-Fi function 0, Bluetooth function 1, behind
+ * dart-apcie2: PERST# on AP GPIO 106, CLKREQ# on 101, device-wake on 6, up
+ * to 5 GT/s. Each board sets the module (ADT /arm-io/wlan module-instance).
+ */
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie2 0 1>;
+	iommu-map-mask = <0xff00>;
+	pinctrl-0 = <&wifi_clkreq>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	port02: pci@2,0 {
+		device_type = "pci";
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		max-link-speed = <2>;
+		reset-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port02 0 0 0 0>,
+				<0 0 0 2 &port02 0 0 0 1>,
+				<0 0 0 3 &port02 0 0 0 2>,
+				<0 0 0 4 &port02 0 0 0 3>;
+
+		wifi0: wifi@0,0 {
+			compatible = "pci14e4,4488";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			device-wake-gpios = <&pinctrl_ap 6 GPIO_ACTIVE_HIGH>;
+			vdd-supply = <&wlan_vdd>;
+			local-mac-address = [00 00 00 00 00 00];
+			brcm,ccode-map-trivial;
+		};
+
+		bluetooth0: bluetooth@0,1 {
+			compatible = "pci14e4,5fa0";
+			reg = <0x10100 0x0 0x0 0x0 0x0>;
+			local-bd-address = [00 00 00 00 00 00];
+		};
+	};
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	wifi_clkreq: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(101, 1)>;
+	};
+};
+
+/*
+ * Sensors on the AOP's I2C masters, driven from Linux while the AOP stays
+ * stopped (these boards do not run its firmware): the CT721 light sensor
+ * on i2cm0, the HSCDTD602A compass and the BMP284 barometer on i2cm1, at
+ * the addresses the AOP firmware uses.
+ */
+&aop_i2c0 {
+	status = "okay";
+
+	light-sensor@29 {
+		compatible = "apple,ct721";
+		reg = <0x29>;
+	};
+};
+
+&aop_i2c1 {
+	status = "okay";
+
+	magnetometer@e {
+		compatible = "alps,hscdtd602a";
+		reg = <0x0e>;
+	};
+
+	pressure@76 {
+		compatible = "bosch,bmp284";
+		reg = <0x76>;
+	};
+};
+
+/* Input and battery rails, 48.16 fixed point ("ioft") */
+&smc_hwmon {
+	voltage-VP0u {
+		apple,key-id = "VP0u";
+		label = "USB Input Voltage";
+	};
+
+	current-IQ0u {
+		apple,key-id = "IQ0u";
+		label = "USB Input Current";
+	};
+
+	voltage-VQ0B {
+		apple,key-id = "VQ0B";
+		label = "Battery Voltage";
+	};
+
+	current-IQ0B {
+		apple,key-id = "IQ0B";
+		label = "Battery Current";
+	};
+};
