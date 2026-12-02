@@ -1,26 +1,23 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * apple-h2fmi-ro: a READ-ONLY probe of the S5L8945X (A5X) H2FMI and its PPN
- * NAND packages, for working out the iPad3,3's geometry and VFL layout.
+ * apple-h2fmi-ro: READ-ONLY access to the S5L8945X (A5X) H2FMI and its PPN
+ * NAND packages, as measured on a 32 GB iPad3,3.
  *
  * Derived from OrchardLinux/linux armv7 drivers/mtd/devices/mtd-apple-h2fmi.c
  * (register use and command sequences from iBEC by way of Orchard and Project
  * Cascadia), cut down to the read sequences and generalised to any CE and any
- * page size.  It is not an MTD driver and registers nothing but a misc device.
+ * page size.
  *
- * Probe touches no hardware: it only maps the windows.  Every access is an
- * explicit command written to /dev/h2fmi-ro; the answer is read back from it.
- *
- *   gates                    PMGR power state of FMI0, FMI0-BCH, FMI1, FMI1-BCH
- *   gates-on                 switch those four on (iBoot normally leaves them on)
- *   regs                     controller registers (refused unless the gates are on)
- *   params BUS CE            92 97: the 512-byte "PPN Device Info" page
- *   feature BUS CE FEAT LEN  EE E7: get feature FEAT, LEN bytes
- *   read BUS CE ROW LEN      0A 37: page read of ROW, LEN raw bytes
- *   stream LANE SLC FIRST N  then read(): N records [status, ret, lane, slc] + 8224 raw
- *                            bytes, pages FIRST.. of that lane's normal/SLC view
- *   sdr-bringup              NAND reset, read ID, power state async, SDR timing,
- *                            on every populated CE (only if not inherited in DDR)
+ * At probe it brings the bus up (SDR, unless iBoot left it in DDR), checks
+ * every package the CE bitmap lists against the iPad3,3 geometry measured on
+ * 2026-12-02, and registers 16 READ-ONLY MTDs: j2a-lane0..7 (normal view, 256
+ * pages a block) and j2a-lane0..7-slc (SLC view, 128 pages a block), 8192
+ * data + 32 OOB bytes a page. They have no write or erase method and no
+ * MTD_WRITEABLE flag, so the MTD core answers every write with -EROFS. With
+ * CONFIG_MTD_APPLE_SFTL it also registers a page provider for Orchard's SFTL
+ * with read_page only: no program_page and no erase_block, so the disk is
+ * read-only. A package with any other geometry (another capacity) is left
+ * alone after its parameter page, and nothing is registered.
  *
  * What it can NOT do, by construction:
  *   - program: 8A / 17 are not in the opcode table, and there is no page
@@ -28,34 +25,21 @@
  *   - erase: 6A D7 is not in the opcode table;
  *   - set feature: EF is refused unless issued by sdr_set_power(), which only
  *     writes feature 0x180 = 2 (the volatile interface power state).
- * Addressing a CE that the ADT does not list (ce-bitmap) is refused, because on
- * the P105 that wedges the FMC.
- *
- * With the DT property "orchard,register-mtd" (and CONFIG_MTD) the probe also
- * brings the bus up, checks every package against the iPad3,3 geometry
- * measured on 2026-12-02, and registers 16 READ-ONLY MTDs: j2a-lane0..7 (normal
- * view, 256 pages a block) and j2a-lane0..7-slc (SLC view, 128 pages a block),
- * 8192 data + 32 OOB bytes a page. They have no write or erase method and no
- * MTD_WRITEABLE flag, so the MTD core answers every write with -EROFS.
- *
- * With "orchard,register-sftl" as well (and CONFIG_MTD_APPLE_SFTL, ported to
- * 8 KiB pages) it registers a page provider for Orchard's SFTL with read_page
- * only: no program_page and no erase_block, so the disk is read-only.
+ * Addressing a CE that the device tree does not list (apple,ce-bitmap) is
+ * refused, because on the P105 that wedges the FMC.
  */
 
 #include <linux/delay.h>
-#include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
-#include <linux/miscdevice.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mtd/mtd.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
-#include <linux/uaccess.h>
 #include <linux/unaligned.h>
 
 #define RO_BUSES		2
@@ -110,8 +94,8 @@ static const u8 ro_ops[][2] = {
 	{ 0x7a, 0x00 },		/* PPN data out */
 	{ 0x0a, 0x37 },		/* PPN page read */
 	{ 0xee, 0xe7 },		/* PPN get feature */
-	{ 0x90, 0x00 },		/* read ID (sdr-bringup) */
-	{ 0xff, 0x00 },		/* NAND reset (sdr-bringup) */
+	{ 0x90, 0x00 },		/* read ID (SDR bring-up) */
+	{ 0xff, 0x00 },		/* NAND reset (SDR bring-up) */
 	{ 0xef, 0x00 },		/* set feature: only via sdr_set_power() */
 	{ 0xe7, 0x00 },		/* set feature confirm */
 };
@@ -133,13 +117,6 @@ struct ro {
 	struct mutex lock;
 	u8 *res;
 	size_t res_len;
-	struct miscdevice misc;
-	/* "stream LANE SLC FIRST COUNT": read() returns COUNT records of
-	 * [status, ret, lane, slc] + 8224 raw bytes, pages FIRST.. of the lane view. */
-	bool stream;
-	u8 stream_lane, stream_slc;
-	u32 stream_first, stream_count, stream_cached;
-	u8 *stream_rec;
 };
 
 static int ro_wait(struct ro *ro, void __iomem *base, u32 off, u32 mask, u32 want)
@@ -585,49 +562,6 @@ static int ro_out(struct ro *ro, const char *fmt, ...)
 	return 0;
 }
 
-static int ro_do_gates(struct ro *ro, bool on)
-{
-	static const char * const name[RO_GATES] = { "FMI0", "FMI0-BCH", "FMI1", "FMI1-BCH" };
-	int i;
-
-	for (i = 0; on && i < RO_GATES; i++) {
-		void __iomem *r = ro->ps + 4 * i;
-		u32 v = readl(r);
-		int t;
-
-		/* clk-s5l8940x-pmgr's enable: clear bit 8 and the target, ask for 0xf. */
-		writel((v & ~0x10fu) | 0xfu, r);
-		for (t = 0; t < 1000 && (readl(r) >> 4 & 15) != 15; t++)
-			udelay(10);
-	}
-	for (i = 0; i < RO_GATES; i++) {
-		u32 v = readl(ro->ps + 4 * i);
-
-		ro_out(ro, "%-8s ps 0x%08x target %x actual %x\n", name[i], v, v & 15, v >> 4 & 15);
-	}
-	return ro_gates_on(ro) ? 0 : -ENXIO;
-}
-
-static int ro_do_regs(struct ro *ro)
-{
-	int i;
-
-	ro_learn_mode(ro);
-	for (i = 0; i < RO_BUSES; i++) {
-		struct ro_bus *b = &ro->bus[i];
-
-		ro_out(ro, "bus %d mode %d: FMC ON %08x IF_CTRL %08x CE_CTRL %08x RW_CTRL %08x STATUS %08x NAND_STATUS %08x\n",
-		       i, b->mode, readl(b->fmc + FMC_ON), readl(b->fmc + FMC_IF_CTRL),
-		       readl(b->fmc + FMC_CE_CTRL), readl(b->fmc + FMC_RW_CTRL),
-		       readl(b->fmc + FMC_STATUS), readl(b->fmc + FMC_NAND_STATUS));
-		ro_out(ro, "bus %d       FMI CONFIG %08x CONTROL %08x STATUS %08x DMA_STATUS %08x PIO_CONFIG %08x\n",
-		       i, readl(b->fmi + FMI_CONFIG), readl(b->fmi + FMI_CONTROL),
-		       readl(b->fmi + FMI_STATUS), readl(b->fmi + FMI_DMA_STATUS),
-		       readl(b->fmi + FMI_PIO_CONFIG));
-	}
-	return 0;
-}
-
 static int ro_do_bringup(struct ro *ro)
 {
 	u8 id[RO_ID_SIZE];
@@ -719,33 +653,7 @@ static int ro_do_get(struct ro *ro, unsigned int bus, unsigned int ce, u8 op, u8
 	return ret;
 }
 
-static int ro_exec(struct ro *ro, const char *cmd)
-{
-	unsigned int bus, ce, a, len;
-
-	ro->res_len = 0;
-	if (!strcmp(cmd, "gates"))
-		return ro_do_gates(ro, false);
-	if (!strcmp(cmd, "gates-on"))
-		return ro_do_gates(ro, true);
-	if (!ro_gates_on(ro)) {
-		ro_out(ro, "refused: FMI clock gates are off (try gates, gates-on)\n");
-		return -ENXIO;
-	}
-	if (!strcmp(cmd, "regs"))
-		return ro_do_regs(ro);
-	if (!strcmp(cmd, "sdr-bringup"))
-		return ro_do_bringup(ro);
-	if (sscanf(cmd, "params %u %u", &bus, &ce) == 2)
-		return ro_do_get(ro, bus, ce, 0x92, 0x97, 0, 1, RO_PARAMS_SIZE, false);
-	if (sscanf(cmd, "feature %u %u %i %u", &bus, &ce, &a, &len) == 4)
-		return ro_do_get(ro, bus, ce, 0xee, 0xe7, a & 0xffff, 2, len, false);
-	if (sscanf(cmd, "read %u %u %i %u", &bus, &ce, &a, &len) == 4)
-		return ro_do_get(ro, bus, ce, 0x0a, 0x37, a, 4, len, true);
-	return -EINVAL;
-}
-
-/* ---- read-only MTD view (DT "orchard,register-mtd", needs CONFIG_MTD) ----
+/* ---- read-only MTD view (needs CONFIG_MTD) ----
  *
  * The iPad3,3 geometry measured on 2026-12-02 (four PPN 1.6 packages, every
  * one identical). Each of the 8 lanes is a read-only MTD twice: the normal
@@ -789,8 +697,6 @@ static int ro_lane_page(struct ro *ro, unsigned int lane, bool slc, u32 block, u
 	return -ENODEV;
 }
 
-#if IS_ENABLED(CONFIG_MTD)
-#include <linux/mtd/mtd.h>
 
 struct ro_lane_mtd {
 	struct mtd_info mtd;
@@ -993,7 +899,7 @@ static int ro_mtd_init(struct ro *ro)
 		 2 * J2A_LANES, J2A_PAGES, J2A_SLC_PAGES, J2A_BLOCKS);
 	return 0;
 }
-#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL)
+#if IS_REACHABLE(CONFIG_MTD_APPLE_SFTL)
 #include <linux/mtd/apple-ppn.h>
 #include <linux/mtd/apple-ppn-access.h>
 
@@ -1050,116 +956,9 @@ static int ro_sftl_init(struct ro *ro)
 #else
 static int ro_sftl_init(struct ro *ro)
 {
-	return dev_err_probe(ro->dev, -EOPNOTSUPP, "orchard,register-sftl needs CONFIG_MTD_APPLE_SFTL\n");
+	return 0;	/* no SFTL disk without CONFIG_MTD_APPLE_SFTL; the MTDs stay */
 }
 #endif
-#else
-static int ro_sftl_init(struct ro *ro)
-{
-	return -EOPNOTSUPP;
-}
-
-static int ro_mtd_init(struct ro *ro)
-{
-	return dev_err_probe(ro->dev, -EOPNOTSUPP, "orchard,register-mtd needs CONFIG_MTD\n");
-}
-#endif
-
-static ssize_t ro_write(struct file *f, const char __user *ubuf, size_t n, loff_t *ppos)
-{
-	struct ro *ro = container_of(f->private_data, struct ro, misc);
-	char cmd[96];
-	int ret;
-
-	if (n >= sizeof(cmd))
-		return -EINVAL;
-	if (copy_from_user(cmd, ubuf, n))
-		return -EFAULT;
-	cmd[n] = 0;
-	strim(cmd);
-	mutex_lock(&ro->lock);
-	ro->stream = false;
-	if (!strncmp(strim(cmd), "stream ", 7)) {
-		unsigned int lane, slc, first, count;
-
-		if (sscanf(strim(cmd), "stream %u %u %u %u", &lane, &slc, &first, &count) != 4 ||
-		    lane >= J2A_LANES || slc > 1 || !count ||
-		    (u64)first + count > (u64)J2A_BLOCKS * (slc ? J2A_SLC_PAGES : J2A_PAGES))
-			ret = -EINVAL;
-		else if (!ro_gates_on(ro))
-			ret = -ENXIO;
-		else {
-			ro_learn_mode(ro);
-			ro->stream_lane = lane;
-			ro->stream_slc = slc;
-			ro->stream_first = first;
-			ro->stream_count = count;
-			ro->stream_cached = U32_MAX;
-			ro->stream = true;
-			ret = 0;
-		}
-	} else {
-		ret = ro_exec(ro, strim(cmd));
-	}
-	mutex_unlock(&ro->lock);
-	return ret ? ret : n;
-}
-
-static ssize_t ro_read(struct file *f, char __user *ubuf, size_t n, loff_t *ppos)
-{
-	struct ro *ro = container_of(f->private_data, struct ro, misc);
-	ssize_t ret;
-
-	mutex_lock(&ro->lock);
-	if (!ro->stream) {
-		ret = simple_read_from_buffer(ubuf, n, ppos, ro->res, ro->res_len);
-		mutex_unlock(&ro->lock);
-		return ret;
-	}
-	ret = 0;
-	while (n) {
-		const u32 rec = 4 + J2A_RAW, pages = ro->stream_slc ? J2A_SLC_PAGES : J2A_PAGES;
-		u64 pos = *ppos;
-		u32 index, off = do_div(pos, rec);
-		size_t k;
-
-		index = (u32)pos;
-		if (index >= ro->stream_count)
-			break;
-		if (index != ro->stream_cached) {
-			u32 page = ro->stream_first + index;
-			u8 st = 0;
-			int r;
-
-			memset(ro->stream_rec, 0, rec);
-			r = ro_lane_page(ro, ro->stream_lane, ro->stream_slc, page / pages, page % pages,
-					 ro->stream_rec + 4, &st);
-			ro->stream_rec[0] = st;
-			ro->stream_rec[1] = (u8)(s8)max(r, -128);
-			ro->stream_rec[2] = ro->stream_lane;
-			ro->stream_rec[3] = ro->stream_slc;
-			ro->stream_cached = index;
-		}
-		k = min_t(size_t, n, rec - off);
-		if (copy_to_user(ubuf, ro->stream_rec + off, k)) {
-			ret = ret ? ret : -EFAULT;
-			break;
-		}
-		ubuf += k;
-		n -= k;
-		*ppos += k;
-		ret += k;
-	}
-	mutex_unlock(&ro->lock);
-	return ret;
-}
-
-static const struct file_operations ro_fops = {
-	.owner = THIS_MODULE,
-	.read = ro_read,
-	.write = ro_write,
-	.llseek = default_llseek,
-};
 
 static int ro_probe(struct platform_device *pdev)
 {
@@ -1173,8 +972,7 @@ static int ro_probe(struct platform_device *pdev)
 	ro->dev = &pdev->dev;
 	mutex_init(&ro->lock);
 	ro->res = devm_kzalloc(&pdev->dev, RO_RESULT_MAX, GFP_KERNEL);
-	ro->stream_rec = devm_kzalloc(&pdev->dev, 4 + J2A_RAW, GFP_KERNEL);
-	if (!ro->res || !ro->stream_rec)
+	if (!ro->res)
 		return -ENOMEM;
 	if (of_property_read_u32(pdev->dev.of_node, "apple,ce-bitmap", &ro->ce_bitmap))
 		return dev_err_probe(&pdev->dev, -EINVAL, "no apple,ce-bitmap\n");
@@ -1200,53 +998,36 @@ static int ro_probe(struct platform_device *pdev)
 	if (!ro->ps)
 		return -ENOMEM;
 
-	ro->misc.minor = MISC_DYNAMIC_MINOR;
-	ro->misc.name = "h2fmi-ro";
-	ro->misc.fops = &ro_fops;
-	ro->misc.mode = 0600;
 	platform_set_drvdata(pdev, ro);
-	dev_info(&pdev->dev, "read-only NAND probe, ce-bitmap 0x%x; no hardware touched yet\n",
-		 ro->ce_bitmap);
-	ret = misc_register(&ro->misc);
-	if (ret)
-		return ret;
-	/* Only with the DT opt-in: bring the bus up now and publish read-only MTDs. */
-	if (of_property_read_bool(pdev->dev.of_node, "orchard,register-mtd")) {
-		ret = ro_mtd_init(ro);
-		if (ret)
-			dev_err(&pdev->dev, "no MTDs (%d); /dev/h2fmi-ro stays usable\n", ret);
-		/* The SFTL disk sits on the same checked bring-up as the MTDs. */
-		if (!ret && of_property_read_bool(pdev->dev.of_node, "orchard,register-sftl")) {
-			ret = ro_sftl_init(ro);
-			if (ret)
-				dev_err(&pdev->dev, "no SFTL provider (%d)\n", ret);
-		}
+	/* Bring the bus up now and publish the read-only MTDs, then the
+	 * read-only SFTL disk on top of the same checked bring-up. */
+	ret = ro_mtd_init(ro);
+	if (ret) {
+		dev_err(&pdev->dev, "no MTDs (%d)\n", ret);
+		return 0;
 	}
+	ret = ro_sftl_init(ro);
+	if (ret)
+		dev_err(&pdev->dev, "no SFTL provider (%d)\n", ret);
 	return 0;
 }
 
-static void ro_remove(struct platform_device *pdev)
-{
-	struct ro *ro = platform_get_drvdata(pdev);
-
-	misc_deregister(&ro->misc);
-}
-
 static const struct of_device_id ro_of_match[] = {
-	{ .compatible = "orchard,s5l8945x-fmi-ro-probe" },
+	{ .compatible = "apple,s5l8945x-fmi" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ro_of_match);
 
 static struct platform_driver ro_driver = {
 	.probe = ro_probe,
-	.remove = ro_remove,
 	.driver = {
 		.name = "apple-h2fmi-ro",
 		.of_match_table = ro_of_match,
+		/* the MTDs and the SFTL provider are never torn down */
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(ro_driver);
 
-MODULE_DESCRIPTION("Read-only probe of the Apple S5L8945X H2FMI / PPN NAND");
+MODULE_DESCRIPTION("Read-only access to the Apple S5L8945X H2FMI / PPN NAND");
 MODULE_LICENSE("GPL");

@@ -630,14 +630,14 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 config APPLE_H2FMI_RO
 	bool "Read-only access to the Apple S5L8945X H2FMI / PPN NAND"
-	depends on ARM && OF
+	depends on ARM && OF && MTD=y
 	help
 	  A read-only driver for the flash controller of the Apple A5X
 	  (S5L8945X) and its PPN NAND, as measured on a 32 GB iPad3,3.  It
-	  offers /dev/h2fmi-ro for parameter, feature and page reads, and with
-	  device tree opt-ins read-only MTDs per lane (CONFIG_MTD) and a
-	  read_page-only provider for the Apple SFTL (CONFIG_MTD_APPLE_SFTL).
-	  It has no program or erase operation.
+	  registers read-only MTDs per lane and, with CONFIG_MTD_APPLE_SFTL,
+	  a read_page-only provider for the Apple SFTL, so that the iPad's
+	  own flash can be read as a disk.  It has no program or erase
+	  operation.
 
 	  If unsure, say N.
 

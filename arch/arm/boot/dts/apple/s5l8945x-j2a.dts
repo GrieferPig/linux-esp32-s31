@@ -34,7 +34,7 @@
 	 * other CEs, and addressing an absent CE wedges the FMC (P105).
 	 */
 	nand_ro: flash-controller@1200000 {
-		compatible = "orchard,s5l8945x-fmi-ro-probe";
+		compatible = "apple,s5l8945x-fmi";
 		reg = <0x1200000 0x1000>,	/* FMI0 */
 		      <0x1240000 0x1000>,	/* FMC0 */
 		      <0x1280000 0x1000>,	/* ECC0 */
@@ -43,9 +43,5 @@
 		      <0x1380000 0x1000>,	/* ECC1 */
 		      <0xf1010e0 0x10>;		/* PMGR PS FMI0..FMI1-BCH */
 		apple,ce-bitmap = <0x303>;
-		/* bring the bus up at probe and publish read-only MTDs, and a
-		 * read-only SFTL disk (applesftl0) on top: read_page only */
-		orchard,register-mtd;
-		orchard,register-sftl;
 	};
 };
