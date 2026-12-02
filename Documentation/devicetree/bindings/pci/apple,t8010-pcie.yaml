@@ -117,7 +117,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8011-pcie
+            enum:
+              - apple,s8001-pcie
+              - apple,t8011-pcie
     then:
       properties:
         reg:
@@ -150,8 +152,6 @@ allOf:
             - const: nvmmu
         apple,preinit-phy-port-mask: false
       required:
-        - clocks
-        - clock-names
         - apple,nvmmu-iova
         - apple,nvme-hmb
     else:
@@ -179,6 +179,7 @@ allOf:
             contains:
               enum:
                 - apple,s8000-pcie
+                - apple,s8001-pcie
                 - apple,t7000-pcie
                 - apple,t8011-pcie
                 - apple,t8015-pcie
@@ -242,6 +243,7 @@ properties:
     oneOf:
       - enum:
           - apple,s8000-pcie
+          - apple,s8001-pcie
           - apple,s8003-pcie
           - apple,t7000-pcie
           - apple,t8010-pcie
@@ -286,9 +288,10 @@ properties:
 
   power-domains:
     minItems: 1
-    maxItems: 7
+    maxItems: 9
 
   power-domain-names:
+    minItems: 7
     items:
       - const: core
       - const: aux
@@ -297,6 +300,8 @@ properties:
       - const: link1
       - const: link2
       - const: link3
+      - const: link4
+      - const: link5
 
   msi-parent: true
 
@@ -449,6 +454,7 @@ if:
       contains:
         enum:
           - apple,s8000-pcie
+          - apple,s8001-pcie
           - apple,s8003-pcie
 then:
   properties:
