@@ -58,10 +58,13 @@ struct firmware;
 #define APPLE_VXD_MAX_PIC_W		1920
 #define APPLE_VXD_MAX_PIC_H		1088
 
-/* Output image formats.  P010/NV16 follow once HEVC/4:2:2 are proven. */
+/* Output image formats: the stream's chroma format and bit depth. */
 enum apple_vxd_image_fmt {
 	APPLE_VXD_IMG_FMT_ANY = 0,
 	APPLE_VXD_IMG_FMT_420_8BIT,
+	APPLE_VXD_IMG_FMT_420_10BIT,
+	APPLE_VXD_IMG_FMT_422_8BIT,
+	APPLE_VXD_IMG_FMT_444_8BIT,
 };
 
 /* One per codec unit (H.264, HEVC). */

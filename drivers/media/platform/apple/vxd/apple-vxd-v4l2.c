@@ -37,10 +37,12 @@ static void apple_vxd_reset_fmt(struct apple_vxd_ctx *ctx,
 /*
  * Every MSVDX surface base register (luma and chroma reconstruction,
  * references) drops the low 12 bits, and the extended row stride counts
- * 64-byte units.  With single-plane NV12 the chroma plane starts at
+ * 64-byte units.  In a single-plane picture the chroma plane starts at
  * bytesperline * height, so the luma stride is rounded up to 256 bytes:
  * with the height a multiple of 16 that keeps the chroma plane 4 KiB
- * aligned behind a page-aligned buffer.
+ * aligned behind a page-aligned buffer.  The CbCr plane follows with the
+ * same stride (NV12, NV16, P010) or twice it (NV24); P010 has two bytes a
+ * sample, the value in the top ten bits.
  */
 #define APPLE_VXD_NV12_STRIDE_ALIGN	256
 
@@ -48,14 +50,31 @@ static void apple_vxd_fill_decoded_pixfmt(struct apple_vxd_ctx *ctx,
 					  struct v4l2_pix_format_mplane *pix_mp)
 {
 	struct v4l2_plane_pix_format *plane = &pix_mp->plane_fmt[0];
+	u32 bpl;
 
 	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat,
 			    pix_mp->width, pix_mp->height);
-	if (pix_mp->pixelformat == V4L2_PIX_FMT_NV12) {
-		plane->bytesperline = ALIGN(pix_mp->width,
-					    APPLE_VXD_NV12_STRIDE_ALIGN);
-		plane->sizeimage = plane->bytesperline * pix_mp->height * 3 / 2;
+	switch (pix_mp->pixelformat) {
+	case V4L2_PIX_FMT_NV12:
+		bpl = ALIGN(pix_mp->width, APPLE_VXD_NV12_STRIDE_ALIGN);
+		plane->sizeimage = bpl * pix_mp->height * 3 / 2;
+		break;
+	case V4L2_PIX_FMT_P010:
+		bpl = ALIGN(2 * pix_mp->width, APPLE_VXD_NV12_STRIDE_ALIGN);
+		plane->sizeimage = bpl * pix_mp->height * 3 / 2;
+		break;
+	case V4L2_PIX_FMT_NV16:
+		bpl = ALIGN(pix_mp->width, APPLE_VXD_NV12_STRIDE_ALIGN);
+		plane->sizeimage = bpl * pix_mp->height * 2;
+		break;
+	case V4L2_PIX_FMT_NV24:
+		bpl = ALIGN(pix_mp->width, APPLE_VXD_NV12_STRIDE_ALIGN);
+		plane->sizeimage = bpl * pix_mp->height * 3;
+		break;
+	default:
+		return;
 	}
+	plane->bytesperline = bpl;
 }
 
 static const struct apple_vxd_decoded_fmt_desc *
