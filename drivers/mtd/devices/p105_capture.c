@@ -18,10 +18,23 @@ static bool vfl;
 module_param(vfl, bool, 0444);
 MODULE_PARM_DESC(vfl, "Capture both 16 GB VFL banks in SLC view on every lane");
 
+static bool all;
+module_param(all, bool, 0444);
+MODULE_PARM_DESC(all, "Read every block, lane and page of one view (needs view=)");
+static char *view;
+module_param(view, charp, 0444);
+MODULE_PARM_DESC(view, "all=1 view: mlc (256 pages/block) or slc (128 pages/block)");
+static unsigned int first, count = UINT_MAX;
+module_param(first, uint, 0444);
+MODULE_PARM_DESC(first, "all=1: first block (default 0)");
+module_param(count, uint, 0444);
+MODULE_PARM_DESC(count, "all=1: number of blocks (default: through the last block)");
+
 static struct device *parent, *child;
 static u32 buses, caus, blocks, normal_pages, slc_pages, lanes;
 static u32 pages_per_group, record_count;
-static bool legacy;
+static bool legacy, ranged, range_slc;
+static u32 first_block;
 
 struct ppns_record {
 	u8 magic[4];
@@ -50,7 +63,9 @@ static int match_sftl(struct device *dev, const void *controller)
 	       dev->parent == controller;
 }
 
-/* The parent owns the provider and unregisters the child before freeing it.
+/* Only a provider whose parent is bound to the apple-h2fmi driver (the only
+ * driver that registers a page reader) is read from here.
+ * The parent owns the provider and unregisters the child before freeing it.
  * Call with both devices locked in driver-core order.
  */
 static const struct apple_ppn *bound_provider(void)
@@ -85,13 +100,31 @@ static int capture_geometry(void)
 	normal_pages = ppn->pages;
 	slc_pages = normal_pages / 2;
 	lanes = buses * caus;
-	if (vfl) {
-		if (legacy)
+	if (vfl || all) {
+		u32 nblocks;
+
+		if (legacy || (vfl && all))
 			return -EOPNOTSUPP;
 		if (bus != UINT_MAX || cau != UINT_MAX || block != UINT_MAX)
 			return -EINVAL;
-		pages_per_group = slc_pages;
-		record_count = 2 * lanes * pages_per_group;
+		ranged = true;
+		if (vfl) {
+			range_slc = true;
+			first_block = blocks - 2;
+			nblocks = 2;
+		} else {
+			if (!view || (strcmp(view, "mlc") && strcmp(view, "slc")))
+				return -EINVAL;
+			range_slc = !strcmp(view, "slc");
+			if (first >= blocks)
+				return -EINVAL;
+			nblocks = min(count, blocks - first);
+			if (!nblocks)
+				return -EINVAL;
+			first_block = first;
+		}
+		pages_per_group = range_slc ? slc_pages : normal_pages;
+		record_count = nblocks * lanes * pages_per_group;
 	} else {
 		if (bus >= buses || cau >= caus || block >= blocks)
 			return -EINVAL;
@@ -109,12 +142,12 @@ static int read_record(struct capture *s)
 	u32 index = s->next / pages_per_group;
 	u32 page = s->next % pages_per_group;
 	u32 physical = block;
-	bool slc = vfl || page >= normal_pages;
+	bool slc = ranged ? range_slc : page >= normal_pages;
 	bool no_data;
 	int ret, i;
 
-	if (vfl) {
-		physical = blocks - 2 + index / lanes;
+	if (ranged) {
+		physical = first_block + index / lanes;
 		index %= lanes;
 	}
 	if (index < lanes) {
@@ -126,7 +159,7 @@ static int read_record(struct capture *s)
 		r->cau = cau;
 		physical = index == lanes && block ? block - 1 : block + 1;
 	}
-	if (slc && !vfl)
+	if (slc && !ranged)
 		page -= normal_pages;
 
 	r->status = 0;
@@ -146,6 +179,13 @@ static int read_record(struct capture *s)
 	 */
 	no_data = !legacy && ((!ret && r->status == 0x45) ||
 			     (ret == -EIO && slc && r->status == 0x61));
+	/* Whole-view mode records any other failed read (an uncorrectable page,
+	 * or an MLC read of an SLC-programmed block) as a header-only record
+	 * carrying its status. Status 0 and the data statuses still stop.
+	 */
+	if (all && !legacy && ret == -EIO && r->status && r->status != 0x40 &&
+	    r->status != 0x42 && r->status != 0x49)
+		no_data = true;
 	if (ret && !no_data)
 		return ret;
 	if (!no_data && r->status != 0x40 && r->status != 0x42 && r->status != 0x49)
@@ -275,5 +315,5 @@ static void __exit capture_exit(void)
 
 module_init(capture_init);
 module_exit(capture_exit);
-MODULE_DESCRIPTION("Read-only P105 normal/SLC PPNS capture");
+MODULE_DESCRIPTION("Read-only P105 normal/SLC PPNS capture (probe, VFL and whole-view modes)");
 MODULE_LICENSE("GPL");
