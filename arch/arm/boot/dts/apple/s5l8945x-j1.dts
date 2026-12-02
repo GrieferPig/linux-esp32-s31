@@ -498,6 +498,12 @@
 				 * (measured: driven high the chip never enters HBPP).
 				 * The boot tool drives it via HXT_IOC_SET_DL. */
 				download-gpios = <&gpio 166 1>;
+				/* The panel's y grows bottom to top.  Measured on an
+				 * iPad3,3 (J2A), whose Z2 firmware is byte-identical to
+				 * this board's J1.mtprops: without this property the
+				 * top-left corner read (28, 3947), with it (94, 156).
+				 * The P105 sets it too. */
+				touchscreen-inverted-y;
 				clocks = <&uart_clk>;
 			};
 		};
