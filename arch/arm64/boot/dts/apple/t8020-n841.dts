@@ -121,13 +121,15 @@
 /* The shim records of the endpoints in use (ADT mca2/mca2a dma-channels) */
 &sio {
 	apple,dma-configs = <0x30 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
-			    <0x31 0x21 0x0 0x240 0x180 0x0 0x0 0x0>;
+			    <0x31 0x21 0x0 0x240 0x180 0x0 0x0 0x0>,
+			    /* ADT mca1a: the microphone's receive channel */
+			    <0x2d 0x21 0x0 0x4b0 0x300 0x0 0x0 0x0>;
 };
 
 /* mca2a's SmartIO endpoints (ADT mca2/mca2a dma-channels) */
 &mca {
-	dmas = <&sio 0x30>;
-	dma-names = "tx2a";
+	dmas = <&sio 0x30>, <&sio 0x2d>;
+	dma-names = "tx2a", "rx1a";
 	/*
 	 * ADT mclk-config: the codec (mca1a) on pin 0 from generator 1, the
 	 * amplifier (mca2a) on pin 2 from generator 2
@@ -163,6 +165,25 @@
 			/* the top amplifier (slot 1 of the codec's bus), the AOP's bottom one */
 			sound-dai = <&speaker_top>, <&aop_audio>;
 			dai-tdm-slot-rx-mask = <0 1 0 0>;
+		};
+
+		/*
+		 * The main microphone, as iOS records: the codec's ASP2 on switch
+		 * port 4 into cluster 1, 24-bit in slot 0 of a 96-clock frame.
+		 */
+		mic {
+			apple,bclk-ratio = <96>;
+			apple,tdm-slots = <4>;
+			apple,tdm-slot-width = <24>;
+
+			cpu {
+				sound-dai = <&mca 7>, <&mca 4>;
+				dai-tdm-slot-rx-mask = <1 0 0 0>;
+			};
+
+			codec {
+				sound-dai = <&audio_codec>;
+			};
 		};
 	};
 };
@@ -367,5 +388,6 @@
 		reset-gpios = <&pinctrl_aop 20 GPIO_ACTIVE_LOW>;
 		clocks = <&mca 0>, <&aop_audio>;
 		clock-names = "mclk", "mclk2";
+		#sound-dai-cells = <0>;
 	};
 };
