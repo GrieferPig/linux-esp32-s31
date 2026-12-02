@@ -30,6 +30,7 @@
 #include <linux/of_platform.h>
 #include <linux/pci.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/slab.h>
 #include <linux/swab.h>
 #include <linux/types.h>
@@ -267,6 +268,7 @@ struct apple_dart {
 	u32 num_streams;
 	u32 supports_bypass : 1;
 	u32 four_level : 1;
+	u32 rpm : 1;	/* "apple,runtime-pm": powered with its masters */
 
 	struct iommu_group *sid2group[DART_MAX_STREAMS];
 	struct iommu_device iommu;
@@ -1056,6 +1058,28 @@ static void apple_dart_domain_block(struct apple_dart_domain *domain,
 	}
 }
 
+/*
+ * A DART with runtime PM ("apple,runtime-pm") sits in a power domain its
+ * masters turn off while idle. Powered off, it caches nothing and keeps no
+ * state, and resume restores its tables, so a flush skips it then. Anything
+ * else that writes its registers powers it first. Other DARTs are always on.
+ */
+static bool apple_dart_rpm_get_if_active(struct apple_dart *dart)
+{
+	return !dart->rpm || pm_runtime_get_if_active(dart->dev) > 0;
+}
+
+static int apple_dart_rpm_get(struct apple_dart *dart)
+{
+	return dart->rpm ? pm_runtime_resume_and_get(dart->dev) : 0;
+}
+
+static void apple_dart_rpm_put(struct apple_dart *dart)
+{
+	if (dart->rpm)
+		pm_runtime_put(dart->dev);
+}
+
 static int apple_dart_domain_flush_tlb(struct apple_dart_domain *domain)
 {
 	int i, j, ret, err = 0;
@@ -1068,11 +1092,14 @@ static int apple_dart_domain_flush_tlb(struct apple_dart_domain *domain)
 		for (j = 0; j < BITS_TO_LONGS(stream_map.dart->num_streams); j++)
 			stream_map.sidmap[j] = atomic_long_read(&domain_stream_map->sidmap[j]);
 
+		if (!apple_dart_rpm_get_if_active(stream_map.dart))
+			continue;
 		ret = stream_map.dart->hw->invalidate_tlb(&stream_map);
 		if (ret) {
 			apple_dart_domain_block(domain, &stream_map, ret);
 			err = ret;
 		}
+		apple_dart_rpm_put(stream_map.dart);
 	}
 
 	return err ?: READ_ONCE(domain->flush_error);
@@ -1422,7 +1449,11 @@ static int apple_dart_attach_dev_paging(struct iommu_domain *domain,
 		return ret;
 
 	for_each_stream_map(i, cfg, stream_map) {
+		ret = apple_dart_rpm_get(stream_map->dart);
+		if (ret)
+			return ret;
 		ret = apple_dart_setup_translation(dart_domain, stream_map);
+		apple_dart_rpm_put(stream_map->dart);
 		if (ret)
 			return ret;
 	}
@@ -1440,8 +1471,12 @@ static int apple_dart_attach_dev_identity(struct iommu_domain *domain,
 	if (!cfg->supports_bypass)
 		return -EINVAL;
 
-	for_each_stream_map(i, cfg, stream_map)
+	for_each_stream_map(i, cfg, stream_map) {
+		if (apple_dart_rpm_get(stream_map->dart))
+			continue;
 		apple_dart_hw_enable_bypass(stream_map);
+		apple_dart_rpm_put(stream_map->dart);
+	}
 	return 0;
 }
 
@@ -1463,8 +1498,11 @@ static int apple_dart_attach_dev_blocked(struct iommu_domain *domain,
 	int i;
 
 	for_each_stream_map(i, cfg, stream_map) {
+		if (apple_dart_rpm_get(stream_map->dart))
+			continue;
 		apple_dart_hw_disable_dma(stream_map);
 		apple_dart_s5l8960x_rearm_faults(stream_map->dart);
+		apple_dart_rpm_put(stream_map->dart);
 	}
 	return 0;
 }
@@ -1818,6 +1856,33 @@ static const struct iommu_ops apple_dart_iommu_ops = {
 	}
 };
 
+static irqreturn_t apple_dart_s5l8960x_smmu_irq(int irq, void *dev);
+
+/* A DART that may be off: its fault interrupts only while it is on */
+static irqreturn_t apple_dart_rpm_irq(int irq, void *dev)
+{
+	struct apple_dart *dart = dev;
+	irqreturn_t ret;
+
+	if (pm_runtime_get_if_active(dart->dev) <= 0)
+		return IRQ_NONE;
+	ret = dart->hw->irq_handler(irq, dart);
+	pm_runtime_put(dart->dev);
+	return ret;
+}
+
+static irqreturn_t apple_dart_rpm_smmu_irq(int irq, void *dev)
+{
+	struct apple_dart *dart = dev;
+	irqreturn_t ret;
+
+	if (pm_runtime_get_if_active(dart->dev) <= 0)
+		return IRQ_NONE;
+	ret = apple_dart_s5l8960x_smmu_irq(irq, dart);
+	pm_runtime_put(dart->dev);
+	return ret;
+}
+
 static irqreturn_t apple_dart_s5l8960x_smmu_irq(int irq, void *dev)
 {
 	struct apple_dart *dart = dev;
@@ -2143,13 +2208,16 @@ static int apple_dart_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_clk_disable;
 
-	ret = request_irq(dart->irq, dart->hw->irq_handler, IRQF_SHARED,
-			  "apple-dart fault handler", dart);
+	dart->rpm = of_property_read_bool(dev->of_node, "apple,runtime-pm");
+	ret = request_irq(dart->irq, dart->rpm ? apple_dart_rpm_irq : dart->hw->irq_handler,
+			  IRQF_SHARED, "apple-dart fault handler", dart);
 	if (ret)
 		goto err_clk_disable;
 
 	if (dart->smmu) {
-		ret = request_irq(dart->smmu_irq, apple_dart_s5l8960x_smmu_irq,
+		ret = request_irq(dart->smmu_irq,
+				  dart->rpm ? apple_dart_rpm_smmu_irq :
+					      apple_dart_s5l8960x_smmu_irq,
 				  IRQF_SHARED, "apple-dart SMMU fault handler", dart);
 		if (ret)
 			goto err_free_irq;
@@ -2157,6 +2225,14 @@ static int apple_dart_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, dart);
+
+	if (dart->rpm) {
+		/* On now; it goes off once no master needs it */
+		pm_runtime_set_active(dev);
+		ret = devm_pm_runtime_enable(dev);
+		if (ret)
+			goto err_free_irq;
+	}
 
 	ret = iommu_device_sysfs_add(&dart->iommu, dev, NULL, "apple-dart.%s",
 				     dev_name(&pdev->dev));
@@ -2515,7 +2591,29 @@ static __maybe_unused int apple_dart_resume(struct device *dev)
 	return 0;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(apple_dart_pm_ops, apple_dart_suspend, apple_dart_resume);
+/* System sleep: a runtime-suspended DART is off already and stays so */
+static __maybe_unused int apple_dart_sys_suspend(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (dart->rpm && pm_runtime_status_suspended(dev))
+		return 0;
+	return apple_dart_suspend(dev);
+}
+
+static __maybe_unused int apple_dart_sys_resume(struct device *dev)
+{
+	struct apple_dart *dart = dev_get_drvdata(dev);
+
+	if (dart->rpm && pm_runtime_status_suspended(dev))
+		return 0;
+	return apple_dart_resume(dev);
+}
+
+static const struct dev_pm_ops apple_dart_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(apple_dart_sys_suspend, apple_dart_sys_resume)
+	RUNTIME_PM_OPS(apple_dart_suspend, apple_dart_resume, NULL)
+};
 
 static const struct of_device_id apple_dart_of_match[] = {
 	{ .compatible = "apple,s5l8960x-dart", .data = &apple_dart_hw_s5l8960x },
@@ -2535,7 +2633,7 @@ static struct platform_driver apple_dart_driver = {
 		.name			= "apple-dart",
 		.of_match_table		= apple_dart_of_match,
 		.suppress_bind_attrs    = true,
-		.pm			= pm_sleep_ptr(&apple_dart_pm_ops),
+		.pm			= pm_ptr(&apple_dart_pm_ops),
 	},
 	.probe	= apple_dart_probe,
 	.remove = apple_dart_remove,
