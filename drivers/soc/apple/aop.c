@@ -18,6 +18,7 @@
  * boot and the driver cannot be unbound or unloaded after that.
  */
 
+#include <linux/clk.h>
 #include <linux/bitfield.h>
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
@@ -1288,6 +1289,7 @@ static void apple_aop_free_buffers(struct apple_aop *aop)
 
 static int apple_aop_probe(struct platform_device *pdev)
 {
+	struct clk_bulk_data *clks;
 	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
 	struct property *prop;
@@ -1330,6 +1332,15 @@ static int apple_aop_probe(struct platform_device *pdev)
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(44));
 	if (ret)
 		return ret;
+
+	/*
+	 * Clocks the firmware's own peripherals need from its start on: the
+	 * iPhone XR's AOP sets up the bottom speaker amplifier's PLL once, at
+	 * boot, from the MCLK on the MCA's switch pin 2.
+	 */
+	ret = devm_clk_bulk_get_all_enabled(dev, &clks);
+	if (ret < 0)
+		return dev_err_probe(dev, ret, "clocks\n");
 
 	if (apple_aop_is_started(aop))
 		return dev_err_probe(dev, -EBUSY,
