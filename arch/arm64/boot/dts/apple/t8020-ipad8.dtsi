@@ -218,3 +218,48 @@
 		touchscreen-size-y = <2160>;
 	};
 };
+
+/*
+ * Speakers (ADT /arm-io/audio-speaker, "audio-control,max98357", four
+ * channels): MAX98357 amplifiers with no codec in front, switched on with
+ * SD_MODE on AP GPIO 6 (function-reset). They listen on switch pin 1, which
+ * MCA cluster 1 feeds (ADT mca1a function-i2s_route aud2 -> pin1). iOS runs
+ * them at 48 kHz with 128 bit clocks a frame and the first four 16-bit
+ * slots (mca1a/audio-speaker), the MCA driving the clocks from NCO
+ * channel 1 (function-mclk_frequency); they take no MCLK.
+ */
+/ {
+	speaker_amp: audio-amplifier {
+		compatible = "maxim,max98357a";
+		sdmode-gpios = <&pinctrl_ap 6 GPIO_ACTIVE_HIGH>;
+		maxim,tdm;
+		#sound-dai-cells = <0>;
+	};
+
+	sound {
+		compatible = "apple,t8020-speakers";
+		model = "iPad 8 Speakers";
+		apple,bclk-ratio = <128>;
+		apple,tdm-slots = <8>;
+		apple,tdm-slot-width = <16>;
+
+		cpu {
+			sound-dai = <&mca 7>, <&mca 1>;
+			dai-tdm-slot-tx-mask = <1 1 1 1 0 0 0 0>;
+		};
+
+		codec {
+			sound-dai = <&speaker_amp>;
+		};
+	};
+};
+
+/* mca1a's transmit endpoint and its shim record (ADT mca1/mca1a dma-channels) */
+&sio {
+	apple,dma-configs = <0x2c 0x21 0x0 0x180 0xcc 0x0 0x0 0x0>;
+};
+
+&mca {
+	dmas = <&sio 0x2c>;
+	dma-names = "tx1a";
+};
