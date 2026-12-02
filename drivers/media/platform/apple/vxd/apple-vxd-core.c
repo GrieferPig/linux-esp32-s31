@@ -140,6 +140,27 @@ struct apple_vxd_job *apple_vxd_job_reserve(struct apple_vxd_ctx *ctx,
 	return job;
 }
 
+/*
+ * A hung picture or a firmware panic leaves the firmware unusable, and
+ * the hung picture's command buffer quarantined: eight of them and no
+ * picture could be sent any more.  Once nothing is in flight, take the
+ * firmware down, which reclaims every command buffer, and the next job
+ * starts it again.  A picture the firmware answered with error flags
+ * restarts nothing, since the firmware still runs.
+ */
+void apple_vxd_restart_hung(struct apple_vxd_dev *vxd)
+{
+	if (!READ_ONCE(vxd->fw_restart) && !READ_ONCE(vxd->fw_panicked))
+		return;
+	wait_event_timeout(vxd->job_wq, !vxd_jobs_active(vxd),
+			   msecs_to_jiffies(2 * APPLE_VXD_JOB_TIMEOUT_MS));
+	if (vxd_jobs_active(vxd))
+		return;
+	WRITE_ONCE(vxd->fw_restart, false);
+	dev_info(vxd->dev, "starting the firmware again\n");
+	apple_vxd_fw_cleanup(vxd);
+}
+
 /* Whether a picture of @ctx is still in flight. */
 bool apple_vxd_ctx_busy(struct apple_vxd_ctx *ctx)
 {
@@ -281,6 +302,7 @@ void apple_vxd_watchdog(struct work_struct *work)
 	if (!vxd_job_take(vxd, job, false, &copy))
 		return;
 
+	WRITE_ONCE(vxd->fw_restart, true);
 	dev_warn(vxd->dev,
 		 "decode job timed out: no completion for pipe %u fence %#x in %u ms (TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, irq status %#x)\n",
 		 copy.pipe, copy.fences[copy.nfences - 1]->id, APPLE_VXD_JOB_TIMEOUT_MS,

@@ -487,7 +487,7 @@ static void vxd_msg_dispatch(struct apple_vxd_dev *vxd, const u32 *msg, u32 n)
 	case VXD_MSG_PANIC:
 		vxd->fw_panicked = true;
 		dev_err_ratelimited(vxd->dev,
-				    "FW_DEVA_PANIC: fence %#x, error int %#x; decode is off until the firmware is rebooted\n",
+				    "FW_DEVA_PANIC: fence %#x, error int %#x; the firmware starts again at the next picture\n",
 				    (u32)FIELD_GET(VXD_MSG_FENCE, msg[0]),
 				    n > 1 ? msg[1] : 0);
 		vxd_fences_fail_all(vxd);

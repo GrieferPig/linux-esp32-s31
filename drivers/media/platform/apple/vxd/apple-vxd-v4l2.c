@@ -836,6 +836,8 @@ static void apple_vxd_device_run(void *priv)
 	if (ret < 0)
 		goto fail;
 
+	apple_vxd_restart_hung(vxd);
+
 	/* job_ready() saw a free pipe: this waits only if a job took it since. */
 	wait_event_timeout(vxd->job_wq,
 			   (job = apple_vxd_job_reserve(ctx, run.src, run.dst)), HZ);

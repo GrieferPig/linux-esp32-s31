@@ -386,6 +386,7 @@ struct apple_vxd_dev {
 	struct mutex ctx_lock;		/* the context list */
 	struct list_head ctxs;
 	u8 next_hw_ctx[2];		/* H.264, HEVC */
+	bool fw_restart;		/* a picture hung: start the firmware again */
 
 	/* V4L2 stateless device. */
 	struct v4l2_device v4l2_dev;
@@ -480,6 +481,7 @@ struct apple_vxd_job *apple_vxd_job_reserve(struct apple_vxd_ctx *ctx,
 void apple_vxd_job_end(struct apple_vxd_dev *vxd, struct apple_vxd_job *job,
 		       bool ok);
 bool apple_vxd_ctx_busy(struct apple_vxd_ctx *ctx);
+void apple_vxd_restart_hung(struct apple_vxd_dev *vxd);
 u8 apple_vxd_next_hw_ctx(struct apple_vxd_dev *vxd, bool hevc);
 void apple_vxd_run_preamble(struct apple_vxd_ctx *ctx,
 			    struct apple_vxd_run *run);
