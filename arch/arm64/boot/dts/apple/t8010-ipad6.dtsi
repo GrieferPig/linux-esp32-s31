@@ -94,13 +94,6 @@
 		charge-full-design-microamp-hours = <8827000>;
 	};
 
-	spi3_nclk: clock-spi3-nclk {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <61538461>;
-		clock-output-names = "spi3-nclk";
-	};
-
 	wlan_vdd: regulator-wlan-vdd {
 		compatible = "regulator-fixed";
 		regulator-name = "wlan-vdd";
@@ -498,7 +491,6 @@
 };
 
 &spi3 {
-	clocks = <&spi3_nclk>;
 	cs-gpios = <&pinctrl_ap 85 GPIO_ACTIVE_LOW>;
 	dmas = <&sio 0x1a>;
 	dma-names = "tx";

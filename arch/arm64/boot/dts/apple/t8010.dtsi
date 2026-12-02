@@ -30,6 +30,27 @@
 	};
 
 	/*
+	 * The SPI bus clocks: the ADT arm-io clock-frequencies entries of the
+	 * clock-ids of spi2 (0x134) and spi3 (0x135). iBoot fills that table
+	 * in, so the IPSW device trees leave it empty; a running D101 gives
+	 * 61538461 Hz for both. A board whose boot loader sets another rate
+	 * overrides it.
+	 */
+	spi2_nclk: clock-spi2-nclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "spi2-nclk";
+	};
+
+	spi3_nclk: clock-spi3-nclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "spi3-nclk";
+	};
+
+	/*
 	 * The NCO's reference, as on t8103: its rate is set per board from the
 	 * board's ADT clock-frequency table, since the true clock tree is unknown.
 	 */
@@ -587,7 +608,7 @@
 			reg = <0x2 0x0a088000 0x0 0x4000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 216 IRQ_TYPE_LEVEL_HIGH>;
-			clocks = <&clkref>;
+			clocks = <&spi2_nclk>;
 			power-domains = <&ps_spi2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -599,7 +620,7 @@
 			reg = <0x2 0x0a08c000 0x0 0x4000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>;
-			clocks = <&clkref>;
+			clocks = <&spi3_nclk>;
 			pinctrl-0 = <&spi3_pins>;
 			pinctrl-names = "default";
 			power-domains = <&ps_spi3>;
