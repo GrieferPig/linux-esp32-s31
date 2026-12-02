@@ -12,6 +12,10 @@
 / {
 	chassis-type = "tablet";
 
+	aliases {
+		serial5 = &serial5;
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -72,6 +76,26 @@
 					reg = <0x4 0x4>;
 				};
 			};
+		};
+	};
+};
+
+&pinctrl_ap {
+	battery_swi_pins: battery-swi-pins {
+		pinmux = <APPLE_PINMUX(130, 1)>;
+	};
+};
+
+&serial5 {
+	pinctrl-0 = <&battery_swi_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	onewire {
+		compatible = "ti,hdq-uart";
+
+		battery: fuel-gauge {
+			compatible = "ti,bq27540-hdq";
 		};
 	};
 };
