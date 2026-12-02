@@ -66,6 +66,9 @@ enum bcm4377_chip {
 #define BCM4377_BAR0_SLEEP_CONTROL_AWAKE      2
 #define BCM4377_BAR0_SLEEP_CONTROL_QUIESCE    3
 
+/* iOS writes 1 here before it reads the bootstage */
+#define BCM4377_BAR0_WAKE 0x154
+
 #define BCM4377_BAR0_DOORBELL	    0x174
 #define BCM4377_BAR0_DOORBELL_VALUE GENMASK(31, 16)
 #define BCM4377_BAR0_DOORBELL_IDX   GENMASK(15, 8)
@@ -83,6 +86,11 @@ enum bcm4377_chip {
 
 #define BCM4377_BAR2_CONTEXT_ADDR_LO 0x20048c
 #define BCM4377_BAR2_CONTEXT_ADDR_HI 0x200450
+/*
+ * On the A12 iPhones iOS writes the high word at 0x200490 and reads the
+ * device caps at 0x200450.
+ */
+#define BCM4377_BAR2_CONTEXT_ADDR_HI_A12 0x200490
 
 #define BCM4377_BAR2_RTI_STATUS	     0x20045c
 #define BCM4377_BAR2_RTI_WINDOW_LO   0x200494
@@ -578,6 +586,8 @@ struct bcm4377_data {
 	int taurus_cal_size;
 	const void *taurus_beamforming_cal_blob;
 	int taurus_beamforming_cal_size;
+	/* An A12 iPhone's 4377: iOS's wake and context registers */
+	bool a12;
 
 	char stepping[BCM4377_OTP_MAX_PARAM_LEN];
 	char vendor[BCM4377_OTP_MAX_PARAM_LEN];
@@ -1830,8 +1840,18 @@ static int bcm4377_boot(struct bcm4377_data *bcm4377)
 	dma_addr_t fw_dma;
 	int ret = 0;
 	u32 bootstage, rti_status;
+	int i;
 
-	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
+	/* On the A12 iOS tries this up to four times while the bootstage reads > 3 */
+	for (i = 0; i < (bcm4377->a12 ? 4 : 1); i++) {
+		if (bcm4377->a12) {
+			iowrite32(1, bcm4377->bar0 + BCM4377_BAR0_WAKE);
+			udelay(25);
+		}
+		bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
+		if (bootstage <= 3)
+			break;
+	}
 	rti_status = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_STATUS);
 
 	if (bootstage != 0) {
@@ -1937,7 +1957,9 @@ static int bcm4377_setup_rti(struct bcm4377_data *bcm4377)
 	iowrite32(lower_32_bits(bcm4377->ctx_dma),
 		  bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_CONTEXT_ADDR_LO);
 	iowrite32(upper_32_bits(bcm4377->ctx_dma),
-		  bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_CONTEXT_ADDR_HI);
+		  bcm4377->bar2 + bcm4377->hw->bar2_offset +
+			  (bcm4377->a12 ? BCM4377_BAR2_CONTEXT_ADDR_HI_A12 :
+					  BCM4377_BAR2_CONTEXT_ADDR_HI));
 	iowrite32(2, bcm4377->bar0 + BCM4377_BAR0_RTI_CONTROL);
 
 	ret = wait_for_completion_interruptible_timeout(&bcm4377->event,
@@ -2224,10 +2246,15 @@ static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 		return ret;
 	}
 
+	bcm4377->a12 = of_machine_is_compatible("apple,t8020");
 	bcm4377->taurus_beamforming_cal_blob =
 		of_get_property(np, "brcm,taurus-bf-cal-blob",
 				&bcm4377->taurus_beamforming_cal_size);
-	if (!bcm4377->taurus_beamforming_cal_blob) {
+	/*
+	 * Only the chips that send a calibration use the beamforming blob; the
+	 * ADTs of the A12 iPhones, with a 4377, do not have one.
+	 */
+	if (!bcm4377->taurus_beamforming_cal_blob && bcm4377->hw->send_calibration) {
 		dev_err(&bcm4377->pdev->dev,
 			"no brcm,taurus-bf-cal-blob property\n");
 		return -ENOENT;
