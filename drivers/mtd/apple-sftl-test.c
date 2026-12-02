@@ -1448,6 +1448,39 @@ static void sftl_test_hidden_tail_is_torn_on_64gb(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
+static void sftl_test_trim_flag1_is_torn_on_64gb(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct sftl_test_page *page = kunit_kzalloc(test, sizeof(*page), GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	put_unaligned_le32(1, page->data);
+	put_unaligned_le32(2, page->data + 8);
+	for (i = 0; i < 4; i++)
+		sftl_test_meta(page->oob + i * APPLE_SFTL_META, 2, 0,
+			       TEST_APPEND_FIRST + i, 0xffff0001);
+	KUNIT_ASSERT_EQ(test, sftl_test_program_page(f, 0, 0, 5, 0, page->data, page->oob), 0);
+	memset(page->data, 'n', sizeof(page->data));
+	for (i = 0; i < 4; i++)
+		sftl_test_meta(page->oob + i * APPLE_SFTL_META, 1, 0,
+			       TEST_APPEND_FIRST + 4 + i, TEST_APPEND_BASE + i);
+	KUNIT_ASSERT_EQ(test, sftl_test_program_page(f, 0, 0, 5, 1, page->data, page->oob), 0);
+	/* With flag 0 the same medium, including the later data page, loads. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+
+	page = sftl_test_written(f, 0, 0, 0);
+	KUNIT_ASSERT_NOT_NULL(test, page);
+	for (i = 0; i < 4; i++)
+		page->oob[i * APPLE_SFTL_META + 1] = 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
 static void sftl_test_append_scans_entire_candidate(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -3473,6 +3506,14 @@ struct t16_fixture {
 	u32 moved_key;		/* first moved key; its source is the old block */
 	bool moved_future;	/* the user epoch is one ahead of the sequence's */
 	bool moved_last;	/* omit ordinary records after the moved slots */
+	u32 trim_pre;		/* type 2, flag 1 TRIM slots the checkpoint covers, at the next block's head */
+	u32 trim_slots;		/* the same after the checkpoint, targeting LBAs 0 and 1 */
+	int trim_epoch_skew;	/* added to the covered or closed TRIM's user epoch */
+	u32 trim_key;		/* key of the covered records when not SFTL_TRIM */
+	u8 trim_flag;		/* flags of the covered records when not 1 */
+	bool trim_bad_count;	/* the first TRIM above the checkpoint claims too many ranges */
+	bool trim_last;		/* omit ordinary records after the TRIM slots */
+	bool closed_trim;	/* one TRIM after the data run in the new closed block */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -3648,6 +3689,7 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	}
 	if (block == T16_NEW && f->new_block) {
 		u64 base = T16_CONTEXT_BASE + t16_records(f);
+		u32 pad_start = T16_NEW_RUN + f->closed_trim;
 
 		if (slot >= t16_new_slots()) {
 			u32 index = slot - t16_new_slots();
@@ -3658,15 +3700,23 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 			put_unaligned_le16(0xffff, meta + 14);
 			memset(payload, 0, 4096);
 			if (!index) {
-				/* One data run, then padding up to the summary. */
+				/* One data run, an optional TRIM, then padding. */
 				put_unaligned_le32(0, payload);
 				put_unaligned_le32(base >> 16, payload + 4);
 				put_unaligned_le32(T16_NEW_LBA, payload + 8);
 				put_unaligned_le32(T16_NEW_RUN, payload + 12);
-				put_unaligned_le32(T16_NEW_RUN, payload + 16);
-				put_unaligned_le32(base >> 16, payload + 20);
-				put_unaligned_le32(0xffff0000, payload + 24);
-				put_unaligned_le32(t16_new_slots() - T16_NEW_RUN, payload + 28);
+				payload += 16;
+				if (f->closed_trim) {
+					put_unaligned_le32(T16_NEW_RUN, payload);
+					put_unaligned_le32(base >> 16, payload + 4);
+					put_unaligned_le32(0xffff0001, payload + 8);
+					put_unaligned_le32(1, payload + 12);
+					payload += 16;
+				}
+				put_unaligned_le32(pad_start, payload);
+				put_unaligned_le32(base >> 16, payload + 4);
+				put_unaligned_le32(0xffff0000, payload + 8);
+				put_unaligned_le32(t16_new_slots() - pad_start, payload + 12);
 			}
 			return;
 		}
@@ -3674,6 +3724,12 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 			memset(payload, 'n', 4096);
 			put_unaligned_le32(T16_NEW_LBA + slot, payload);
 			t16_meta(meta, 1, 0, base + slot, T16_NEW_LBA + slot, (base + slot) >> 16);
+		} else if (slot < pad_start) {
+			memset(payload, 0, 4096);
+			put_unaligned_le32(1, payload);
+			put_unaligned_le32(2, payload + 8);
+			t16_meta(meta, 2, f->trim_flag ?: 1, base + slot, 0xffff0001,
+				 ((base + slot) >> 16) + f->trim_epoch_skew);
 		} else {
 			memset(payload, 0, 4096);
 			t16_meta(meta, 1, 0, base + slot, 0xffff0000, (base + slot) >> 16);
@@ -3723,6 +3779,37 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 		} else {
 			put_unaligned_le32(T16_NEXT_LBA + slot - 8, payload);
 			t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + slot - 8, sequence >> 16);
+		}
+		return;
+	}
+	if (block == T16_NEXT && (f->trim_pre || f->trim_slots)) {
+		u64 base = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots();
+		u32 above = slot - f->trim_pre;
+
+		/* iOS 9 writes a TRIM as type 2, flag 1: the key is the TRIM tag. */
+		if (slot < f->trim_pre) {
+			u64 sequence = T16_CONTEXT_BASE - f->trim_pre + slot;
+
+			memset(payload, 0, 4096);
+			t16_meta(meta, 2, f->trim_flag ?: 1, sequence, f->trim_key ?: 0xffff0001,
+				 (sequence >> 16) + f->trim_epoch_skew);
+		} else if (above < f->trim_slots) {
+			u64 sequence = base + above;
+
+			memset(payload, 0, 4096);
+			t16_meta(meta, 2, 1, sequence, 0xffff0001, sequence >> 16);
+			if (!above) {
+				put_unaligned_le32(f->trim_bad_count ? 4096 : 1, payload);
+				put_unaligned_le32(0, payload + 4);
+				put_unaligned_le32(2, payload + 8);
+			}
+		} else if (!f->trim_last && above < f->trim_slots + 4) {
+			u64 sequence = base + above;
+
+			memset(payload, 'x', 4096);
+			put_unaligned_le32(T16_NEXT_LBA + above - f->trim_slots, payload);
+			t16_meta(meta, 1, 0, sequence, T16_NEXT_LBA + above - f->trim_slots,
+				 sequence >> 16);
 		}
 		return;
 	}
@@ -4042,6 +4129,109 @@ static void sftl_test_16gb_moved_after_checkpoint(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/* iOS 9 writes a TRIM as type 2, flag 1, and keeps writing after it in the
+ * same open block. Seen on a 16 GB P105: such a record 79 or 95 sequences
+ * below the checkpoint, then ordinary records above it. It is not a torn page.
+ */
+static void sftl_test_16gb_trim_flag1(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u64 base;
+	u32 i;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	base = T16_CONTEXT_BASE + t16_records(f) + t16_new_slots();
+
+	/* Covered TRIM page, then ordinary records: loads, nothing is unmapped. */
+	f->trim_pre = 4;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, base + 4 - 1);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	apple_sftl_free(sftl);
+
+	/* Above the checkpoint the sequence is consumed, preserving both LBAs. */
+	f->trim_pre = 0;
+	f->trim_slots = 4;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, base + 8 - 1);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, 1, 'o' + 1, 1);
+	t16_expect_page(test, sftl, 2, 'o' + 2, 2);
+	for (i = 0; i < 4; i++)
+		t16_expect_page(test, sftl, T16_NEXT_LBA + i, 'x', T16_NEXT_LBA + i);
+	apple_sftl_free(sftl);
+
+	/* Another tag with a hidden key, or a TRIM with a bad epoch, is a torn
+	 * page; valid pages after it make the medium inconsistent.
+	 */
+	f->trim_slots = 0;
+	f->trim_pre = 4;
+	f->trim_epoch_skew = 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->trim_epoch_skew = -1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->trim_epoch_skew = 0;
+	f->trim_key = 0xffff0002;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->trim_key = 0xffff0000;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->trim_key = 0;
+	f->trim_flag = 2;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->trim_flag = 0;
+
+	/* The same page as the last one of the block is a torn tail. */
+	f->trim_last = true;
+	f->trim_key = 0xffff0002;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+	f->trim_key = 0;
+	f->trim_epoch_skew = 1;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+
+	/* The payload is ignored, even if it cannot be a flag-0 payload. */
+	f->trim_epoch_skew = 0;
+	f->trim_last = false;
+	f->trim_pre = 0;
+	f->trim_slots = 4;
+	f->trim_bad_count = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_16gb_closed_trim_flag1(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->closed_trim = true;
+	f->next_block = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, t16_last(f));
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, 1, 'o' + 1, 1);
+	t16_expect_page(test, sftl, T16_NEXT_LBA, 'x', T16_NEXT_LBA);
+	apple_sftl_free(sftl);
+
+	f->trim_flag = 2;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	f->trim_flag = 0;
+	f->trim_epoch_skew = 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+}
+
 /* iOS 9 writes the hidden tail, past the exported disk, as type 2 with
  * flag 1. Several such pages before data in an open block are not torn
  * pages: the hidden pages are mapped and the exported disk is unaffected.
@@ -4191,6 +4381,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_checkpointed_open_copies),
 	KUNIT_CASE(sftl_test_torn_page_not_last),
 	KUNIT_CASE(sftl_test_hidden_tail_is_torn_on_64gb),
+	KUNIT_CASE(sftl_test_trim_flag1_is_torn_on_64gb),
 	KUNIT_CASE(sftl_test_append_scans_entire_candidate),
 	KUNIT_CASE(sftl_test_append_reserves_vfl_members),
 	KUNIT_CASE(sftl_test_append_closes_at_sequence_limit),
@@ -4222,6 +4413,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_moved_context_spare),
 	KUNIT_CASE(sftl_test_16gb_moved_after_checkpoint),
 	KUNIT_CASE(sftl_test_16gb_moved_straddle),
+	KUNIT_CASE(sftl_test_16gb_trim_flag1),
+	KUNIT_CASE(sftl_test_16gb_closed_trim_flag1),
 	KUNIT_CASE(sftl_test_16gb_hidden_tail),
 	{}
 };
