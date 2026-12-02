@@ -821,6 +821,12 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "gfx";
+		/*
+		 * The GPU firmware cannot be restarted, and the driver does not
+		 * put it to sleep: powered off in system sleep it was gone after
+		 * the resume (the first job timed out, iPhone XR).
+		 */
+		apple,always-on;
 	};
 
 	ps_isp_sys: power-controller@803a0 {
