@@ -409,6 +409,50 @@
 		};
 
 		/*
+		 * The camera ISP: a CPU of its own running Apple's firmware. Its
+		 * window is 0x140000 bytes with dart-isp and its SMMU at
+		 * 0x28000-0x2ffff. "pmgr-refclk" are the sensors' reference clock
+		 * controls in the PMGR.
+		 */
+		isp: isp@205b00000 {
+			compatible = "apple,t8010-isp";
+			reg = <0x2 0x05b00000 0x0 0x28000>,
+			      <0x2 0x05b30000 0x0 0x110000>,
+			      <0x2 0x0e040210 0x0 0xc>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 108 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_sys>, <&ps_isp_sens0>, <&ps_isp_sens1>,
+					<&ps_isp_sens2>, <&ps_isp_rsts0>, <&ps_isp_rsts1>,
+					<&ps_isp_vis>, <&ps_isp_be>, <&ps_isp_pearl>, <&ps_dprx>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2", "rsts0",
+					     "rsts1", "vis", "be", "pearl", "dprx";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+			pinctrl-names = "default", "func1", "func2";
+			pinctrl-0 = <&isp_refclk_gpio>;
+			pinctrl-1 = <&isp_refclk_f1>;
+			pinctrl-2 = <&isp_refclk_f2>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP's DART and the SMMU in front of it, which the
+		 * DART's one interrupt covers. Both go off with the ISP.
+		 */
+		dart_isp: iommu@205b28000 {
+			compatible = "apple,t8010-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x05b28000 0x0 0x4000>,
+			      <0x2 0x05b2c000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 112 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			status = "disabled";
+		};
+
+		/*
 		 * Imagination MSVDX ("VXD") H.264 decoder, ADT vxd@8100000. It
 		 * has its own two-level GART, so no DART.
 		 */
@@ -775,6 +819,22 @@
 				     <AIC_IRQ 46 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 47 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 48 IRQ_TYPE_LEVEL_HIGH>;
+
+			/* The camera sensors' reference clocks: rear (66), front (72) */
+			isp_refclk_gpio: isp-refclk-gpio-pins {
+				pinmux = <APPLE_PINMUX(66, 0)>,
+					 <APPLE_PINMUX(72, 0)>;
+			};
+
+			isp_refclk_f1: isp-refclk-f1-pins {
+				pinmux = <APPLE_PINMUX(66, 1)>,
+					 <APPLE_PINMUX(72, 1)>;
+			};
+
+			isp_refclk_f2: isp-refclk-f2-pins {
+				pinmux = <APPLE_PINMUX(66, 2)>,
+					 <APPLE_PINMUX(72, 2)>;
+			};
 
 			i2c0_pins: i2c0-pins {
 				pinmux = <APPLE_PINMUX(197, 1)>,
