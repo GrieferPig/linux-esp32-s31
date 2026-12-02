@@ -35,8 +35,9 @@
 struct apple_vxd_hevc_ctx {
 	struct apple_vxd_dev_buf genc[APPLE_VXD_HEVC_GENC_BUFS];
 	u32 genc_size;
-	struct apple_vxd_dev_buf side;
-	struct apple_vxd_dev_buf spdest;
+	/* The slice structures and their copy's destination, one per pipe. */
+	struct apple_vxd_dev_buf side[APPLE_VXD_MAX_PIPES];
+	struct apple_vxd_dev_buf spdest[APPLE_VXD_MAX_PIPES];
 	struct apple_vxd_dev_buf intra;
 	struct apple_vxd_dev_buf auxline;
 	struct apple_vxd_dev_buf stream_state;
@@ -91,8 +92,10 @@ static void apple_vxd_hevc_free(struct apple_vxd_dev *vxd,
 
 	for (i = 0; i < APPLE_VXD_HEVC_GENC_BUFS; i++)
 		apple_vxd_dev_buf_free(vxd, &h->genc[i]);
-	apple_vxd_dev_buf_free(vxd, &h->side);
-	apple_vxd_dev_buf_free(vxd, &h->spdest);
+	for (i = 0; i < APPLE_VXD_MAX_PIPES; i++) {
+		apple_vxd_dev_buf_free(vxd, &h->side[i]);
+		apple_vxd_dev_buf_free(vxd, &h->spdest[i]);
+	}
 	apple_vxd_dev_buf_free(vxd, &h->intra);
 	apple_vxd_dev_buf_free(vxd, &h->auxline);
 	apple_vxd_dev_buf_free(vxd, &h->stream_state);
@@ -118,11 +121,15 @@ static int apple_vxd_hevc_start(struct apple_vxd_ctx *ctx)
 		if (ret)
 			goto err;
 	}
-	ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_HEVC_SIDE_SIZE, &h->side);
-	if (!ret)
-		ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_HEVC_SPDEST_SIZE, &h->spdest);
-	if (!ret)
-		ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_HEVC_INTRA_SIZE, &h->intra);
+	for (i = 0; i < vxd->num_pipes; i++) {
+		ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_HEVC_SIDE_SIZE, &h->side[i]);
+		if (!ret)
+			ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_HEVC_SPDEST_SIZE,
+						      &h->spdest[i]);
+		if (ret)
+			goto err;
+	}
+	ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_HEVC_INTRA_SIZE, &h->intra);
 	if (!ret)
 		ret = apple_vxd_dev_buf_alloc(vxd, caps->buf_mult << 21, &h->auxline);
 	if (!ret)
@@ -133,6 +140,7 @@ static int apple_vxd_hevc_start(struct apple_vxd_ctx *ctx)
 	h->first_slice = true;
 	h->first_picture = true;
 	ctx->priv = h;
+	ctx->hw_ctx = apple_vxd_next_hw_ctx(vxd, true);
 	dev_dbg(vxd->dev,
 		"hevc: context buffers: genc 4 x %u bytes, aux line %u, stream state %u\n",
 		h->genc_size, caps->buf_mult << 21, caps->buf_mult << 12);
@@ -191,7 +199,8 @@ static bool apple_vxd_hevc_aux(struct vb2_v4l2_buffer *vbuf,
 	return true;
 }
 
-static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
+static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx,
+			      struct apple_vxd_run *run)
 {
 	const struct v4l2_pix_format_mplane *pix = &ctx->decoded_fmt.fmt.pix_mp;
 	struct apple_vxd_hevc_ctx *h = ctx->priv;
@@ -200,7 +209,6 @@ static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
 	struct apple_vxd_hevc_aux_layout l;
 	struct apple_vxd_cmdbuf *cb = NULL;
 	struct apple_vxd_hevc_record *rec;
-	struct apple_vxd_run run;
 	const char *why = NULL;
 	struct vb2_queue *cap_q;
 	unsigned int i, nslices = 0;
@@ -208,7 +216,7 @@ static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
 	const u8 *src;
 	int ret;
 
-	apple_vxd_run_preamble(ctx, &run);
+	apple_vxd_run_preamble(ctx, run);
 
 	if (!vxd->hw_ready || vxd->fw_panicked) {
 		dev_dbg(vxd->dev, "decode job with no usable firmware\n");
@@ -239,13 +247,13 @@ static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
 		goto out_why;
 	}
 
-	src = vb2_plane_vaddr(&run.src->vb2_buf, 0);
+	src = vb2_plane_vaddr(&run->src->vb2_buf, 0);
 	if (!src) {
 		why = "OUTPUT buffer has no kernel mapping";
 		ret = -EINVAL;
 		goto out_why;
 	}
-	ret = apple_vxd_hevc_find_nals(src, vb2_get_plane_payload(&run.src->vb2_buf, 0),
+	ret = apple_vxd_hevc_find_nals(src, vb2_get_plane_payload(&run->src->vb2_buf, 0),
 				       f.slices, min(nslices, APPLE_VXD_HEVC_MAX_SLICES),
 				       h->nals, &why);
 	if (ret)
@@ -256,13 +264,13 @@ static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
 	f.nals = h->nals;
 	f.nslices = nslices;
 	f.caps = &vxd->variant->hevc;
-	f.src = apple_vxd_buf_va(run.src);
-	f.dst_luma = apple_vxd_buf_va(run.dst);
+	f.src = apple_vxd_buf_va(run->src);
+	f.dst_luma = apple_vxd_buf_va(run->dst);
 	f.dst_chroma = f.dst_luma + stride * pix->height;
 	f.dst_stride = stride;
 	/* NV24's CbCr rows hold two samples a pixel */
 	f.dst_cstride = f.sps->chroma_format_idc == 3 ? 2 * stride : stride;
-	if (!apple_vxd_hevc_aux(run.dst, &l, &aux, &rec)) {
+	if (!apple_vxd_hevc_aux(run->dst, &l, &aux, &rec)) {
 		why = "CAPTURE side buffer missing or too small";
 		ret = -EINVAL;
 		goto out_why;
@@ -291,10 +299,10 @@ static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
 	for (i = 0; i < APPLE_VXD_HEVC_GENC_BUFS; i++)
 		f.genc[i] = h->genc[i].va;
 	f.genc_size = h->genc_size;
-	f.side = h->side.va;
-	f.side_cpu = h->side.mem.vaddr;
+	f.side = h->side[run->pipe].va;
+	f.side_cpu = h->side[run->pipe].mem.vaddr;
 	f.side_size = APPLE_VXD_HEVC_SIDE_SIZE;
-	f.spdest = h->spdest.va;
+	f.spdest = h->spdest[run->pipe].va;
 	f.intra = h->intra.va;
 	f.auxline = h->auxline.va;
 	f.stream_state = h->stream_state.va;
@@ -313,14 +321,14 @@ static int apple_vxd_hevc_run(struct apple_vxd_ctx *ctx)
 
 	dev_dbg(vxd->dev,
 		"hevc decode: src %u va %#x, %u slices (first NAL %#x+%u, header %u bits), dst %u Y %#x UV %#x stride %u, %zu command bytes in buf %u (va %#x), %u packets\n",
-		run.src->vb2_buf.index, f.src, nslices, h->nals[0].offset,
-		h->nals[0].size, h->nals[0].header_bits, run.dst->vb2_buf.index,
+		run->src->vb2_buf.index, f.src, nslices, h->nals[0].offset,
+		h->nals[0].size, h->nals[0].header_bits, run->dst->vb2_buf.index,
 		f.dst_luma, f.dst_chroma, stride, cb->used, cb->index, cb->va,
 		cb->npackets);
 
 	/* Controls were only read while building; the job may finish any time now. */
-	apple_vxd_run_postamble(ctx, &run);
-	ret = apple_vxd_submit(ctx, cb);
+	apple_vxd_run_postamble(ctx, run);
+	ret = apple_vxd_submit(ctx, cb, run);
 	if (ret) {
 		dev_warn_ratelimited(vxd->dev, "hevc decode: submit failed: %d\n", ret);
 		if (cb->state == APPLE_VXD_CMDBUF_HOST)
@@ -337,7 +345,7 @@ out_why:
 out:
 	if (cb)
 		apple_vxd_cmdbuf_put(vxd, cb);
-	apple_vxd_run_postamble(ctx, &run);
+	apple_vxd_run_postamble(ctx, run);
 	return ret;
 }
 

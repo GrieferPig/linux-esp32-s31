@@ -29,6 +29,7 @@
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/wait.h>
 #include <linux/workqueue.h>
 
 #include <media/media-device.h>
@@ -76,6 +77,8 @@ struct apple_vxd_variant {
 	u32 num_gart_pts;		/* mapped page tables (512 = 2 GiB) */
 	bool hevc_supported;
 	bool has_integration;		/* second reg range, see VXD_INTEG_CTRL */
+	/* Pixel pipes to decode on at once, at most what CORE_ID reports. */
+	unsigned int pipes;
 	/* HEVC buffer multiplier and command quirks; zero leaves HEVC off. */
 	struct apple_vxd_hevc_caps hevc;
 };
@@ -255,13 +258,15 @@ struct apple_vxd_buffer {
 };
 
 /*
- * Active decode job.  Submission is one picture: one stateless request, one
- * bitstream buffer, one capture surface.  Completion arrives from the
- * firmware through the TO_HOST ring as a 0xc0 message.
+ * One picture to decode: one stateless request, one bitstream buffer, one
+ * capture surface, taken off their queues by device_run(), and the pixel
+ * pipe it goes to.  Completion arrives from the firmware through the
+ * TO_HOST ring as a 0xc0 message.
  */
 struct apple_vxd_run {
 	struct vb2_v4l2_buffer *src;
 	struct vb2_v4l2_buffer *dst;
+	unsigned int pipe;
 };
 
 /*
@@ -278,13 +283,38 @@ struct apple_vxd_run {
 #define APPLE_VXD_JOB_MAX_PACKETS	128
 #define APPLE_VXD_JOB_TIMEOUT_MS	1000
 
+/*
+ * Pictures in flight, one per pixel pipe: bit 0 of every fence of a
+ * picture names its pipe, and the firmware routes the picture and its 0xc0
+ * by it.  Any two pictures can be in flight, of one stream or two (the
+ * firmware orders a picture after the one it references).
+ */
+#define APPLE_VXD_MAX_PIPES		2
+
+/*
+ * A pixel pipe's job, under job_lock.  device_run() reserves it with the
+ * picture's buffers (@active), the submit arms its fences (@submitted),
+ * and it ends on the last fence, the watchdog or a build failure.  A
+ * stream's pictures end in the order it sent them (@order): one that ends
+ * first waits, @done, for the stream's earlier one on the other pipe.
+ */
 struct apple_vxd_job {
+	struct apple_vxd_dev *vxd;
 	struct apple_vxd_ctx *ctx;
+	struct vb2_v4l2_buffer *src;
+	struct vb2_v4l2_buffer *dst;
 	struct apple_vxd_fence *fences[APPLE_VXD_JOB_MAX_FENCES];
 	unsigned int nfences;		/* armed; the last one is the job's */
 	unsigned int npackets;
+	unsigned int pipe;
 	u16 seq;
-	ktime_t submitted;
+	u32 order;
+	bool active;
+	bool submitted;
+	bool done;
+	bool ok;
+	ktime_t submit_time;
+	struct delayed_work watchdog;
 };
 
 struct apple_vxd_dev {
@@ -344,12 +374,18 @@ struct apple_vxd_dev {
 	/* Command buffers, allocated and mapped before the MTX starts. */
 	struct apple_vxd_cmdbuf_pool cmdbufs;
 
-	/* Active decode job. */
+	/* Decode jobs, one per pixel pipe in use. */
 	spinlock_t job_lock;
-	bool job_active;
-	struct apple_vxd_job job;	/* under job_lock while job_active */
+	unsigned int num_pipes;
+	u32 job_order;
+	struct apple_vxd_job jobs[APPLE_VXD_MAX_PIPES];
+	wait_queue_head_t job_wq;	/* a job ended */
 	struct work_struct job_done_work;
-	struct delayed_work watchdog_work;
+	/* A pipe came free: the contexts job_ready() held back may run. */
+	struct work_struct sched_work;
+	struct mutex ctx_lock;		/* the context list */
+	struct list_head ctxs;
+	u8 next_hw_ctx[2];		/* H.264, HEVC */
 
 	/* V4L2 stateless device. */
 	struct v4l2_device v4l2_dev;
@@ -375,13 +411,15 @@ struct apple_vxd_ctx {
 	struct v4l2_ctrl_handler ctrl_hdl;
 	enum apple_vxd_image_fmt image_fmt;
 	void *priv;
+	struct list_head node;		/* in vxd->ctxs */
+	u8 hw_ctx;			/* the stream's firmware context number */
 };
 
 struct apple_vxd_coded_fmt_ops {
 	int (*adjust_fmt)(struct apple_vxd_ctx *ctx, struct v4l2_format *f);
 	int (*start)(struct apple_vxd_ctx *ctx);
 	void (*stop)(struct apple_vxd_ctx *ctx);
-	int (*run)(struct apple_vxd_ctx *ctx);
+	int (*run)(struct apple_vxd_ctx *ctx, struct apple_vxd_run *run);
 	int (*try_ctrl)(struct apple_vxd_ctx *ctx, struct v4l2_ctrl *ctrl);
 	enum apple_vxd_image_fmt (*get_image_fmt)(struct apple_vxd_ctx *ctx,
 						  struct v4l2_ctrl *ctrl);
@@ -435,10 +473,14 @@ static inline u32 vxd_read(struct apple_vxd_dev *vxd, u32 off)
 irqreturn_t apple_vxd_irq(int irq, void *data);
 void apple_vxd_watchdog(struct work_struct *work);
 void apple_vxd_job_done(struct work_struct *work);
-void apple_vxd_job_finish(struct apple_vxd_ctx *ctx,
-			  enum vb2_buffer_state result);
-void apple_vxd_job_finish_no_pm(struct apple_vxd_ctx *ctx,
-				enum vb2_buffer_state result);
+void apple_vxd_sched(struct work_struct *work);
+struct apple_vxd_job *apple_vxd_job_reserve(struct apple_vxd_ctx *ctx,
+					    struct vb2_v4l2_buffer *src,
+					    struct vb2_v4l2_buffer *dst);
+void apple_vxd_job_end(struct apple_vxd_dev *vxd, struct apple_vxd_job *job,
+		       bool ok);
+bool apple_vxd_ctx_busy(struct apple_vxd_ctx *ctx);
+u8 apple_vxd_next_hw_ctx(struct apple_vxd_dev *vxd, bool hevc);
 void apple_vxd_run_preamble(struct apple_vxd_ctx *ctx,
 			    struct apple_vxd_run *run);
 void apple_vxd_run_postamble(struct apple_vxd_ctx *ctx,
@@ -483,7 +525,8 @@ struct apple_vxd_fence *apple_vxd_fence_arm(struct apple_vxd_dev *vxd,
 					    unsigned int packet, u8 type);
 void apple_vxd_fence_release(struct apple_vxd_dev *vxd,
 			     struct apple_vxd_fence *fence);
-int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb);
+int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb,
+		     const struct apple_vxd_run *run);
 
 /* cmdbuf.c */
 int apple_vxd_cmdbufs_init(struct apple_vxd_dev *vxd);

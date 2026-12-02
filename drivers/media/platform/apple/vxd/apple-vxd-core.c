@@ -21,23 +21,188 @@
 #include "apple-vxd.h"
 
 /*
- * Take the active job if @last_signalled says it is done (the completion
- * path) or unconditionally (the watchdog).  job_lock makes the two paths
- * exclusive: exactly one of them finishes a job.
+ * The job's buffers go back, CAPTURE first: returning the OUTPUT buffer
+ * completes its request, and a client woken by that dequeues the CAPTURE
+ * buffer at once (as v4l2_m2m_buf_done_and_job_finish() orders them).
  */
-static bool vxd_job_take(struct apple_vxd_dev *vxd, bool need_signal,
-			 struct apple_vxd_job *job)
+static void vxd_job_return(struct apple_vxd_dev *vxd, struct vb2_v4l2_buffer *src,
+			   struct vb2_v4l2_buffer *dst, bool ok)
+{
+	enum vb2_buffer_state state = ok ? VB2_BUF_STATE_DONE : VB2_BUF_STATE_ERROR;
+
+	v4l2_m2m_buf_done(dst, state);
+	v4l2_m2m_buf_done(src, state);
+	pm_runtime_put_autosuspend(vxd->dev);
+}
+
+/* @a was sent before @b (the order wraps) */
+static bool vxd_job_before(const struct apple_vxd_job *a, const struct apple_vxd_job *b)
+{
+	return (s32)(a->order - b->order) < 0;
+}
+
+/*
+ * A picture is decoded or has failed.  A stream's pictures end in the
+ * order it sent them: GStreamer pairs OUTPUT and CAPTURE buffers with its
+ * requests in that order.  One that ends before its stream's earlier
+ * picture on the other pipe waits for it, and goes with it.
+ */
+void apple_vxd_job_end(struct apple_vxd_dev *vxd, struct apple_vxd_job *job, bool ok)
+{
+	struct vb2_v4l2_buffer *src, *dst, *src2 = NULL, *dst2 = NULL;
+	struct apple_vxd_job *other = NULL;
+	unsigned long flags;
+	bool ok2 = false;
+	unsigned int i;
+
+	spin_lock_irqsave(&vxd->job_lock, flags);
+	if (!job->active || job->done) {
+		spin_unlock_irqrestore(&vxd->job_lock, flags);
+		return;
+	}
+	for (i = 0; i < vxd->num_pipes; i++)
+		if (&vxd->jobs[i] != job && vxd->jobs[i].active &&
+		    vxd->jobs[i].ctx == job->ctx)
+			other = &vxd->jobs[i];
+	if (other && !other->done && vxd_job_before(other, job)) {
+		job->done = true;
+		job->ok = ok;
+		spin_unlock_irqrestore(&vxd->job_lock, flags);
+		return;
+	}
+	src = job->src;
+	dst = job->dst;
+	job->active = false;
+	job->submitted = false;
+	if (other && other->done) {
+		src2 = other->src;
+		dst2 = other->dst;
+		ok2 = other->ok;
+		other->active = false;
+		other->submitted = false;
+		other->done = false;
+	}
+	spin_unlock_irqrestore(&vxd->job_lock, flags);
+
+	vxd_job_return(vxd, src, dst, ok);
+	if (src2)
+		vxd_job_return(vxd, src2, dst2, ok2);
+	wake_up_all(&vxd->job_wq);
+	schedule_work(&vxd->sched_work);
+}
+
+static bool vxd_jobs_active(struct apple_vxd_dev *vxd)
+{
+	unsigned long flags;
+	bool active = false;
+	unsigned int i;
+
+	spin_lock_irqsave(&vxd->job_lock, flags);
+	for (i = 0; i < APPLE_VXD_MAX_PIPES; i++)
+		active |= vxd->jobs[i].active;
+	spin_unlock_irqrestore(&vxd->job_lock, flags);
+	return active;
+}
+
+static void vxd_watchdogs_cancel(struct apple_vxd_dev *vxd)
+{
+	unsigned int i;
+
+	for (i = 0; i < APPLE_VXD_MAX_PIPES; i++)
+		cancel_delayed_work_sync(&vxd->jobs[i].watchdog);
+}
+
+/* A free pipe for @ctx's next picture, or NULL. */
+struct apple_vxd_job *apple_vxd_job_reserve(struct apple_vxd_ctx *ctx,
+					    struct vb2_v4l2_buffer *src,
+					    struct vb2_v4l2_buffer *dst)
+{
+	struct apple_vxd_dev *vxd = ctx->vxd;
+	struct apple_vxd_job *job = NULL;
+	unsigned long flags;
+	unsigned int i;
+
+	spin_lock_irqsave(&vxd->job_lock, flags);
+	for (i = 0; i < vxd->num_pipes && !job; i++) {
+		if (vxd->jobs[i].active)
+			continue;
+		job = &vxd->jobs[i];
+		job->ctx = ctx;
+		job->src = src;
+		job->dst = dst;
+		job->order = ++vxd->job_order;
+		job->nfences = 0;
+		job->active = true;
+		job->submitted = false;
+		job->done = false;
+	}
+	spin_unlock_irqrestore(&vxd->job_lock, flags);
+	return job;
+}
+
+/* Whether a picture of @ctx is still in flight. */
+bool apple_vxd_ctx_busy(struct apple_vxd_ctx *ctx)
+{
+	struct apple_vxd_dev *vxd = ctx->vxd;
+	unsigned long flags;
+	bool busy = false;
+	unsigned int i;
+
+	spin_lock_irqsave(&vxd->job_lock, flags);
+	for (i = 0; i < vxd->num_pipes; i++)
+		busy |= vxd->jobs[i].active && vxd->jobs[i].ctx == ctx;
+	spin_unlock_irqrestore(&vxd->job_lock, flags);
+	return busy;
+}
+
+/* A pipe came free: try the contexts job_ready() held back (not from device_run()). */
+void apple_vxd_sched(struct work_struct *work)
+{
+	struct apple_vxd_dev *vxd = container_of(work, struct apple_vxd_dev, sched_work);
+	struct apple_vxd_ctx *ctx;
+
+	mutex_lock(&vxd->ctx_lock);
+	list_for_each_entry(ctx, &vxd->ctxs, node)
+		v4l2_m2m_try_schedule(ctx->fh.m2m_ctx);
+	mutex_unlock(&vxd->ctx_lock);
+}
+
+/*
+ * A stream's firmware context number, in the low byte of every message's
+ * MMU context word: H.264 streams take 1..0x7f, HEVC streams 0x81..0xff,
+ * so two streams in flight at once never share one.
+ */
+u8 apple_vxd_next_hw_ctx(struct apple_vxd_dev *vxd, bool hevc)
+{
+	unsigned long flags;
+	u8 n;
+
+	spin_lock_irqsave(&vxd->job_lock, flags);
+	n = vxd->next_hw_ctx[hevc] % 0x7f + 1;
+	vxd->next_hw_ctx[hevc] = n;
+	spin_unlock_irqrestore(&vxd->job_lock, flags);
+	return hevc ? 0x80 | n : n;
+}
+
+/*
+ * Take @job's fences if its last one has signalled (the completion path)
+ * or unconditionally (the watchdog).  job_lock makes the two paths
+ * exclusive: exactly one of them ends a submitted job.
+ */
+static bool vxd_job_take(struct apple_vxd_dev *vxd, struct apple_vxd_job *job,
+			 bool need_signal, struct apple_vxd_job *copy)
 {
 	unsigned long flags;
 	bool taken = false;
 
 	spin_lock_irqsave(&vxd->job_lock, flags);
-	if (vxd->job_active && vxd->job.nfences &&
+	if (job->active && job->submitted && !job->done && job->nfences &&
 	    (!need_signal ||
-	     READ_ONCE(vxd->job.fences[vxd->job.nfences - 1]->state) ==
+	     READ_ONCE(job->fences[job->nfences - 1]->state) ==
 			APPLE_VXD_FENCE_SIGNALLED)) {
-		*job = vxd->job;
-		vxd->job_active = false;
+		*copy = *job;
+		job->submitted = false;
+		job->nfences = 0;
 		taken = true;
 	}
 	spin_unlock_irqrestore(&vxd->job_lock, flags);
@@ -49,16 +214,16 @@ static bool vxd_job_take(struct apple_vxd_dev *vxd, bool need_signal,
  * not arrive (the firmware answers only the 0x4004 message) is simply
  * released; a fault on any armed packet that did answer fails the picture.
  */
-static void vxd_job_complete(struct apple_vxd_dev *vxd,
-			     const struct apple_vxd_job *job, bool timed_out)
+static void vxd_job_complete(struct apple_vxd_dev *vxd, struct apple_vxd_job *job,
+			     const struct apple_vxd_job *copy, bool timed_out)
 {
-	struct apple_vxd_fence *last = job->fences[job->nfences - 1];
+	struct apple_vxd_fence *last = copy->fences[copy->nfences - 1];
 	unsigned int i, answered = 0;
 	bool error = timed_out;
 	u32 status = 0;
 
-	for (i = 0; i < job->nfences; i++) {
-		struct apple_vxd_fence *f = job->fences[i];
+	for (i = 0; i < copy->nfences; i++) {
+		struct apple_vxd_fence *f = copy->fences[i];
 
 		if (READ_ONCE(f->state) == APPLE_VXD_FENCE_SIGNALLED) {
 			answered++;
@@ -67,27 +232,38 @@ static void vxd_job_complete(struct apple_vxd_dev *vxd,
 		}
 	}
 	dev_dbg(vxd->dev,
-		"decode: %s: fence %#x (seq %#x), %u of %u packets answered, status %#x, %lld us -> %s\n",
-		timed_out ? "TIMEOUT" : "completion", last->id, job->seq,
-		answered, job->npackets, status,
-		ktime_us_delta(ktime_get(), job->submitted),
+		"decode: %s: pipe %u fence %#x (seq %#x), %u of %u packets answered, status %#x, %lld us -> %s\n",
+		timed_out ? "TIMEOUT" : "completion", copy->pipe, last->id, copy->seq,
+		answered, copy->npackets, status,
+		ktime_us_delta(ktime_get(), copy->submit_time),
 		error ? "ERROR" : "DONE");
-	for (i = 0; i < job->nfences; i++)
-		apple_vxd_fence_release(vxd, job->fences[i]);
-	apple_vxd_job_finish(job->ctx, error ? VB2_BUF_STATE_ERROR :
-						 VB2_BUF_STATE_DONE);
+	for (i = 0; i < copy->nfences; i++)
+		apple_vxd_fence_release(vxd, copy->fences[i]);
+	apple_vxd_job_end(vxd, job, !error);
 }
 
 void apple_vxd_job_done(struct work_struct *work)
 {
 	struct apple_vxd_dev *vxd = container_of(work, struct apple_vxd_dev,
 						 job_done_work);
-	struct apple_vxd_job job;
+	struct apple_vxd_job copy[APPLE_VXD_MAX_PIPES];
+	bool taken[APPLE_VXD_MAX_PIPES] = { };
+	unsigned int i, first = 0;
 
-	if (!vxd_job_take(vxd, true, &job))
-		return;
-	cancel_delayed_work(&vxd->watchdog_work);
-	vxd_job_complete(vxd, &job, false);
+	for (i = 0; i < vxd->num_pipes; i++) {
+		taken[i] = vxd_job_take(vxd, &vxd->jobs[i], true, &copy[i]);
+		if (taken[i])
+			cancel_delayed_work(&vxd->jobs[i].watchdog);
+	}
+	/* the earlier picture first, so a stream's order holds */
+	if (vxd->num_pipes > 1 && taken[0] && taken[1] && vxd_job_before(&copy[1], &copy[0]))
+		first = 1;
+	for (i = 0; i < vxd->num_pipes; i++) {
+		unsigned int k = (first + i) % vxd->num_pipes;
+
+		if (taken[k])
+			vxd_job_complete(vxd, &vxd->jobs[k], &copy[k], false);
+	}
 }
 
 /*
@@ -97,22 +273,23 @@ void apple_vxd_job_done(struct work_struct *work)
  */
 void apple_vxd_watchdog(struct work_struct *work)
 {
-	struct apple_vxd_dev *vxd = container_of(work, struct apple_vxd_dev,
-						 watchdog_work.work);
-	struct apple_vxd_job job;
+	struct apple_vxd_job *job = container_of(work, struct apple_vxd_job,
+						 watchdog.work);
+	struct apple_vxd_dev *vxd = job->vxd;
+	struct apple_vxd_job copy;
 
-	if (!vxd_job_take(vxd, false, &job))
+	if (!vxd_job_take(vxd, job, false, &copy))
 		return;
 
 	dev_warn(vxd->dev,
-		 "decode job timed out: no completion for fence %#x in %u ms (TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, irq status %#x)\n",
-		 job.fences[job.nfences - 1]->id, APPLE_VXD_JOB_TIMEOUT_MS,
+		 "decode job timed out: no completion for pipe %u fence %#x in %u ms (TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, irq status %#x)\n",
+		 copy.pipe, copy.fences[copy.nfences - 1]->id, APPLE_VXD_JOB_TIMEOUT_MS,
 		 vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX),
 		 vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX),
 		 vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX),
 		 vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX),
 		 vxd_read(vxd, VXD_REG_FW_PC), vxd_read(vxd, VXD_REG_IRQ_STATUS));
-	vxd_job_complete(vxd, &job, true);
+	vxd_job_complete(vxd, job, &copy, true);
 }
 
 /* Power on and read the identity and feature registers.  Read-only. */
@@ -149,6 +326,8 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 
 	vxd->num_entropy_pipes = id & VXD_CORE_ID_ENT_PIPES;
 	vxd->num_pixel_pipes = FIELD_GET(VXD_CORE_ID_PIX_PIPES, id);
+	vxd->num_pipes = clamp(min(vxd->num_pixel_pipes, vxd->variant->pipes), 1U,
+			       (unsigned int)APPLE_VXD_MAX_PIPES);
 
 	memcfg = vxd_read(vxd, VXD_REG_MTX_MEM_CFG);
 	vxd->mtx_mem_size = (u32)((FIELD_GET(VXD_MTX_MEM_BANK_COUNT, memcfg) - 1) *
@@ -173,41 +352,11 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 	return 0;
 }
 
-/* Job plumbing shared by the m2m device and the watchdog. */
-void apple_vxd_job_finish_no_pm(struct apple_vxd_ctx *ctx,
-				enum vb2_buffer_state result)
-{
-	v4l2_m2m_buf_done_and_job_finish(ctx->vxd->m2m_dev, ctx->fh.m2m_ctx,
-					 result);
-}
-
-void apple_vxd_job_finish(struct apple_vxd_ctx *ctx,
-			  enum vb2_buffer_state result)
-{
-	struct apple_vxd_dev *vxd = ctx ? ctx->vxd : NULL;
-
-	if (vxd) {
-		unsigned long flags;
-
-		spin_lock_irqsave(&vxd->job_lock, flags);
-		vxd->job_active = false;
-		spin_unlock_irqrestore(&vxd->job_lock, flags);
-		pm_runtime_put_autosuspend(vxd->dev);
-	}
-
-	if (ctx)
-		apple_vxd_job_finish_no_pm(ctx, result);
-}
-
+/* @run's buffers and pipe come from device_run(). */
 void apple_vxd_run_preamble(struct apple_vxd_ctx *ctx,
 			    struct apple_vxd_run *run)
 {
 	struct media_request *src_req;
-
-	memset(run, 0, sizeof(*run));
-
-	run->src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
-	run->dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
 
 	/* Apply request(s) controls if needed. */
 	src_req = run->src->vb2_buf.req_obj.req;
@@ -266,9 +415,14 @@ static int apple_vxd_suspend(struct device *dev)
 
 	if (vxd->m2m_dev)
 		v4l2_m2m_suspend(vxd->m2m_dev);
-	/* The watchdog finishes a job that never completes, so it goes last. */
+	/*
+	 * A mem2mem job ends at its submit, so wait for the pictures in
+	 * flight: the watchdog ends one that never completes.
+	 */
+	wait_event_timeout(vxd->job_wq, !vxd_jobs_active(vxd),
+			   msecs_to_jiffies(2 * APPLE_VXD_JOB_TIMEOUT_MS));
 	flush_work(&vxd->job_done_work);
-	cancel_delayed_work_sync(&vxd->watchdog_work);
+	vxd_watchdogs_cancel(vxd);
 	apple_vxd_fw_cleanup(vxd);
 	return 0;
 }
@@ -303,6 +457,11 @@ static const struct dev_pm_ops apple_vxd_pm_ops = {
 static const struct apple_vxd_variant s8000_vxd_variant = {
 	.vxd_version	= 7,
 	.num_gart_pts	= 512,		/* "setting 2GB mapping" [E] */
+	/*
+	 * One picture at a time: whether this core takes six-word messages on
+	 * its second pipe, as the A10's does, is not known.
+	 */
+	.pipes		= 1,
 	/* HEVCSupported = ((rev - 7) < 4) && ((0xD >> (rev - 7)) & 1) [E] */
 	.hevc_supported	= true,
 	.hevc = {
@@ -316,6 +475,7 @@ static const struct apple_vxd_variant s8000_vxd_variant = {
 static const struct apple_vxd_variant t8010_vxd_variant = {
 	.vxd_version	= 10,
 	.num_gart_pts	= 512,
+	.pipes		= 2,
 	.hevc_supported	= true,
 	.has_integration = true,
 	.hevc = {
@@ -358,8 +518,17 @@ static int apple_vxd_probe(struct platform_device *pdev)
 	spin_lock_init(&vxd->mbox_lock);
 	for (i = 0; i < APPLE_VXD_NUM_FENCES; i++)
 		init_completion(&vxd->fences[i].done);
-	INIT_DELAYED_WORK(&vxd->watchdog_work, apple_vxd_watchdog);
+	for (i = 0; i < APPLE_VXD_MAX_PIPES; i++) {
+		vxd->jobs[i].vxd = vxd;
+		vxd->jobs[i].pipe = i;
+		INIT_DELAYED_WORK(&vxd->jobs[i].watchdog, apple_vxd_watchdog);
+	}
+	vxd->num_pipes = 1;
+	init_waitqueue_head(&vxd->job_wq);
 	INIT_WORK(&vxd->job_done_work, apple_vxd_job_done);
+	INIT_WORK(&vxd->sched_work, apple_vxd_sched);
+	mutex_init(&vxd->ctx_lock);
+	INIT_LIST_HEAD(&vxd->ctxs);
 
 	vxd->regs = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(vxd->regs))
@@ -438,13 +607,14 @@ static void apple_vxd_remove(struct platform_device *pdev)
 
 	/* No video node appears from here on. */
 	apple_vxd_fw_request_cancel(vxd);
-	cancel_delayed_work_sync(&vxd->watchdog_work);
+	vxd_watchdogs_cancel(vxd);
 	apple_vxd_v4l2_cleanup(vxd);
 	apple_vxd_fw_cleanup(vxd);
 	apple_vxd_fw_release(vxd);
 	/* fw_cleanup failed every fence: let a pending job finish first. */
 	flush_work(&vxd->job_done_work);
-	cancel_delayed_work_sync(&vxd->watchdog_work);
+	vxd_watchdogs_cancel(vxd);
+	cancel_work_sync(&vxd->sched_work);
 	apple_vxd_gart_fini(vxd);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);
@@ -462,10 +632,11 @@ static void apple_vxd_shutdown(struct platform_device *pdev)
 	if (!vxd)
 		return;
 	apple_vxd_fw_request_cancel(vxd);
-	cancel_delayed_work_sync(&vxd->watchdog_work);
+	vxd_watchdogs_cancel(vxd);
 	apple_vxd_fw_cleanup(vxd);
 	flush_work(&vxd->job_done_work);
-	cancel_delayed_work_sync(&vxd->watchdog_work);
+	vxd_watchdogs_cancel(vxd);
+	cancel_work_sync(&vxd->sched_work);
 	apple_vxd_gart_fini(vxd);
 }
 

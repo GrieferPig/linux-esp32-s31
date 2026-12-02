@@ -274,6 +274,7 @@ static void vxd_boot_mtx(struct apple_vxd_dev *vxd, u32 fw_words)
  */
 static void vxd_post_boot_init(struct apple_vxd_dev *vxd)
 {
+	unsigned int pipe;
 	u32 val;
 
 	vxd_write(vxd, VXD_REG_COMMS_FLAGS, 0x1000000 | 0x60);
@@ -282,11 +283,15 @@ static void vxd_post_boot_init(struct apple_vxd_dev *vxd)
 	val &= VXD_MTX_CTRL_KEEP_MASK;
 	vxd_write(vxd, VXD_REG_MTX_CTRL, val);
 
+	/* 0x460 selects the pipe (from 1) the per-pipe registers address. */
+	for (pipe = 1; pipe <= vxd->num_pipes; pipe++) {
+		vxd_write(vxd, VXD_REG_CMD_KICK, pipe);
+		vxd_write(vxd, VXD_REG_PIPE_CR0, 0);
+		vxd_write(vxd, VXD_REG_PIPE_CR1, 0x4ce);
+		vxd_write(vxd, VXD_REG_PIPE_CR2, 0);
+		vxd_write(vxd, VXD_REG_PIPE_CR3, 0x2008);
+	}
 	vxd_write(vxd, VXD_REG_CMD_KICK, 1);
-	vxd_write(vxd, VXD_REG_PIPE_CR0, 0);
-	vxd_write(vxd, VXD_REG_PIPE_CR1, 0x4ce);
-	vxd_write(vxd, VXD_REG_PIPE_CR2, 0);
-	vxd_write(vxd, VXD_REG_PIPE_CR3, 0x2008);
 	vxd_write(vxd, VXD_REG_PIPE_SET_1, 0);
 	vxd_write(vxd, VXD_REG_PIPE_SET_2, 0x334);
 }

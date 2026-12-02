@@ -750,6 +750,9 @@ static void apple_vxd_stop_streaming(struct vb2_queue *q)
 {
 	struct apple_vxd_ctx *ctx = vb2_get_drv_priv(q);
 
+	/* Its pictures in flight come back first; the watchdog bounds the wait. */
+	wait_event_timeout(ctx->vxd->job_wq, !apple_vxd_ctx_busy(ctx),
+			   msecs_to_jiffies(2 * APPLE_VXD_JOB_TIMEOUT_MS));
 	if (V4L2_TYPE_IS_OUTPUT(q->type) && ctx->coded_fmt_desc->ops->stop)
 		ctx->coded_fmt_desc->ops->stop(ctx);
 
@@ -787,21 +790,60 @@ static const struct media_device_ops apple_vxd_media_ops = {
 	.req_queue = v4l2_m2m_request_queue,
 };
 
+/* Whether a pixel pipe is free: device_run() reserves it under job_lock. */
+static int apple_vxd_job_ready(void *priv)
+{
+	struct apple_vxd_ctx *ctx = priv;
+	struct apple_vxd_dev *vxd = ctx->vxd;
+	unsigned int i;
+
+	for (i = 0; i < vxd->num_pipes; i++)
+		if (!READ_ONCE(vxd->jobs[i].active))
+			return 1;
+	return 0;
+}
+
+/* A picture that never reaches the codec: its request's controls complete. */
+static void apple_vxd_request_complete(struct apple_vxd_ctx *ctx,
+				       struct vb2_v4l2_buffer *src)
+{
+	if (src->vb2_buf.req_obj.req)
+		v4l2_ctrl_request_complete(src->vb2_buf.req_obj.req, &ctx->ctrl_hdl);
+}
+
+/*
+ * One picture per pixel pipe: the picture's buffers leave their queues
+ * here, it goes to a free pipe, and the mem2mem job ends at once, so the
+ * framework can start the next picture on the other pipe.  The buffers
+ * come back when the firmware answers (apple_vxd_job_end()).
+ */
 static void apple_vxd_device_run(void *priv)
 {
 	struct apple_vxd_ctx *ctx = priv;
 	struct apple_vxd_dev *vxd = ctx->vxd;
 	const struct apple_vxd_coded_fmt_desc *desc = ctx->coded_fmt_desc;
+	struct apple_vxd_job *job = NULL;
+	struct apple_vxd_run run = { };
 	int ret;
 
 	if (WARN_ON(!desc))
 		return;
 
+	run.src = v4l2_m2m_src_buf_remove(ctx->fh.m2m_ctx);
+	run.dst = v4l2_m2m_dst_buf_remove(ctx->fh.m2m_ctx);
+
 	ret = pm_runtime_resume_and_get(vxd->dev);
-	if (ret < 0) {
-		apple_vxd_job_finish_no_pm(ctx, VB2_BUF_STATE_ERROR);
-		return;
+	if (ret < 0)
+		goto fail;
+
+	/* job_ready() saw a free pipe: this waits only if a job took it since. */
+	wait_event_timeout(vxd->job_wq,
+			   (job = apple_vxd_job_reserve(ctx, run.src, run.dst)), HZ);
+	if (!job) {
+		pm_runtime_put_autosuspend(vxd->dev);
+		goto fail;
 	}
+	run.pipe = job->pipe;
 
 	/*
 	 * A system sleep took the firmware down with the domain: start it
@@ -810,17 +852,24 @@ static void apple_vxd_device_run(void *priv)
 	 */
 	ret = apple_vxd_boot_firmware(vxd);
 	if (ret) {
-		apple_vxd_job_finish(ctx, VB2_BUF_STATE_ERROR);
-		return;
+		apple_vxd_request_complete(ctx, run.src);
+		apple_vxd_job_end(vxd, job, false);
+	} else if (desc->ops->run(ctx, &run)) {
+		apple_vxd_job_end(vxd, job, false);
 	}
+	v4l2_m2m_job_finish(vxd->m2m_dev, ctx->fh.m2m_ctx);
+	return;
 
-	ret = desc->ops->run(ctx);
-	if (ret)
-		apple_vxd_job_finish(ctx, VB2_BUF_STATE_ERROR);
+fail:
+	apple_vxd_request_complete(ctx, run.src);
+	v4l2_m2m_buf_done(run.dst, VB2_BUF_STATE_ERROR);
+	v4l2_m2m_buf_done(run.src, VB2_BUF_STATE_ERROR);
+	v4l2_m2m_job_finish(vxd->m2m_dev, ctx->fh.m2m_ctx);
 }
 
 static const struct v4l2_m2m_ops apple_vxd_m2m_ops = {
 	.device_run = apple_vxd_device_run,
+	.job_ready = apple_vxd_job_ready,
 };
 
 static int apple_vxd_queue_init(void *priv, struct vb2_queue *src_vq,
@@ -948,13 +997,20 @@ static int apple_vxd_open(struct file *filp)
 	}
 
 	v4l2_fh_add(&ctx->fh, filp);
+	mutex_lock(&vxd->ctx_lock);
+	list_add_tail(&ctx->node, &vxd->ctxs);
+	mutex_unlock(&vxd->ctx_lock);
 	return 0;
 }
 
 static int apple_vxd_release(struct file *filp)
 {
 	struct apple_vxd_ctx *ctx = file_to_vxd_ctx(filp);
+	struct apple_vxd_dev *vxd = ctx->vxd;
 
+	mutex_lock(&vxd->ctx_lock);
+	list_del(&ctx->node);
+	mutex_unlock(&vxd->ctx_lock);
 	v4l2_fh_del(&ctx->fh, filp);
 	apple_vxd_ctx_fini(ctx);
 	v4l2_fh_exit(&ctx->fh);

@@ -82,10 +82,14 @@ static bool vxd_ring_consumed(const struct apple_vxd_msg_ticket *t, u32 rd,
 	return done >= t->nwords && done <= vxd_ring_dist(t->start, wr, cap);
 }
 
-/* Apple's fence: (submission << 4) | (packet * 2 & 0xe) | core, core 0. */
-static u16 vxd_fence_id(u16 seq, unsigned int packet)
+/*
+ * Apple's fence: (submission << 4) | (packet * 2 & 0xe) | pipe.  Bit 0
+ * names the pixel pipe the picture goes to, and its 0xc0 comes back with
+ * the same fence.
+ */
+static u16 vxd_fence_id(u16 seq, unsigned int packet, unsigned int pipe)
 {
-	return (seq << 4) | ((packet * 2) & 0xe);
+	return (seq << 4) | ((packet * 2) & 0xe) | (pipe & 1);
 }
 
 /*
@@ -318,7 +322,7 @@ struct apple_vxd_fence *apple_vxd_fence_arm(struct apple_vxd_dev *vxd,
 	spin_lock_irqsave(&vxd->mbox_lock, flags);
 	fence = vxd_fence_arm_locked(vxd,
 				     vxd_fence_id(vxd_fence_next_seq_locked(vxd),
-						  packet), type);
+						  packet, 0), type);
 	spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 
 	return fence;
@@ -645,10 +649,12 @@ void apple_vxd_mbox_stop(struct apple_vxd_dev *vxd)
  * Messages are built twice (checked before anything is armed, rebuilt for
  * the push) so a 128-slice picture needs no per-packet array on the stack.
  */
-int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb)
+int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb,
+		     const struct apple_vxd_run *run)
 {
 	struct apple_vxd_fence *fences[APPLE_VXD_JOB_MAX_FENCES] = { };
 	struct apple_vxd_dev *vxd = ctx->vxd;
+	struct apple_vxd_job *job = &vxd->jobs[run->pipe];
 	struct apple_vxd_msg_ticket ticket;
 	u32 msg[VXD_DECODE_MSG_WORDS];
 	unsigned int i, narmed, first_armed, pushed = 0;
@@ -672,7 +678,7 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb)
 	for (i = 0, off = 0; i < n; i++) {
 		u32 *pkt = (u32 *)(cb->pkt + off);
 
-		ret = apple_vxd_packet_msg(vxd, pkt, 0, 0, i == n - 1, msg);
+		ret = apple_vxd_packet_msg(vxd, pkt, 0, ctx->hw_ctx, i == n - 1, msg);
 		if (ret < 0)
 			return ret;
 		off += VXD_PKT_HDR_BYTES + pkt[1];
@@ -689,7 +695,8 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb)
 	seq = vxd_fence_next_seq_locked(vxd);
 	for (i = 0; i < narmed; i++) {
 		fences[i] = vxd_fence_arm_locked(vxd,
-						 vxd_fence_id(seq, first_armed + i),
+						 vxd_fence_id(seq, first_armed + i,
+							      run->pipe),
 						 VXD_MSG_DECODE);
 		if (!fences[i])
 			break;
@@ -706,19 +713,19 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb)
 	if (ret)
 		goto out_fences;
 
+	/* device_run() reserved the pipe's job for this picture. */
 	spin_lock_irqsave(&vxd->job_lock, flags);
-	if (vxd->job_active) {
+	if (!job->active || job->ctx != ctx || job->submitted) {
 		spin_unlock_irqrestore(&vxd->job_lock, flags);
 		ret = -EBUSY;
 		goto out_unbind;
 	}
-	vxd->job.ctx = ctx;
-	vxd->job.nfences = narmed;
-	vxd->job.npackets = n;
-	vxd->job.seq = seq;
-	vxd->job.submitted = ktime_get();
-	memcpy(vxd->job.fences, fences, sizeof(fences));
-	vxd->job_active = true;
+	job->nfences = narmed;
+	job->npackets = n;
+	job->seq = seq;
+	job->submit_time = ktime_get();
+	memcpy(job->fences, fences, sizeof(fences));
+	job->submitted = true;
 	spin_unlock_irqrestore(&vxd->job_lock, flags);
 
 	/* The kext rewrites 0x1008 before a submit that follows a GART change. */
@@ -734,8 +741,8 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb)
 		int type;
 
 		off += VXD_PKT_HDR_BYTES + pkt[1];
-		type = apple_vxd_packet_msg(vxd, pkt, vxd_fence_id(seq, i), 0,
-					    i == n - 1, msg);
+		type = apple_vxd_packet_msg(vxd, pkt, vxd_fence_id(seq, i, run->pipe),
+					    ctx->hw_ctx, i == n - 1, msg);
 		if (i >= first_armed)
 			fences[i - first_armed]->type = type;
 		ret = apple_vxd_msg_push(vxd, msg, &ticket);
@@ -747,14 +754,15 @@ int apple_vxd_submit(struct apple_vxd_ctx *ctx, struct apple_vxd_cmdbuf *cb)
 		dev_err(vxd->dev, "decode: push %u of %d failed: %d%s\n", pushed + 1,
 			n, ret, pushed ? "; the command buffer stays quarantined" : "");
 		spin_lock_irqsave(&vxd->job_lock, flags);
-		vxd->job_active = false;
+		job->submitted = false;
+		job->nfences = 0;
 		spin_unlock_irqrestore(&vxd->job_lock, flags);
 		if (pushed)
 			goto out_fences;	/* release leaves the buffer DEVICE */
 		goto out_unbind;
 	}
 
-	schedule_delayed_work(&vxd->watchdog_work,
+	schedule_delayed_work(&job->watchdog,
 			      msecs_to_jiffies(APPLE_VXD_JOB_TIMEOUT_MS));
 	mutex_unlock(&vxd->power_lock);
 	return 0;
