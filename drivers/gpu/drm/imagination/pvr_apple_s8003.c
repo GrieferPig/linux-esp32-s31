@@ -56,6 +56,7 @@
 #include <clocksource/arm_arch_timer.h>
 #include <asm/arch_timer.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
+#include <crypto/sha2.h>
 #include <linux/bitfield.h>
 #include <linux/bitmap.h>
 #include <linux/cleanup.h>
@@ -298,6 +299,9 @@ struct t7000_soc {
  */
 struct t7000_fw_layout {
 	const char *build;		/* a short build label, for messages only */
+	const u8 (*sha256)[SHA256_DIGEST_SIZE]; /* the LDR files known to have this layout */
+	unsigned int nr_sha256;
+	bool fallback;			/* an LDR file nobody listed gets this layout */
 	/* INIT */
 	u32 init_objects;		/* the object list: CHANNEL x3, POLICY, 0x4b */
 	u32 init_tail;			/* the tail: 0x4e, 0x4c, PLATFORM, TAG_SEEN, 0x4f */
@@ -339,7 +343,8 @@ struct t7000_fw_layout {
 struct s8003_variant {
 	const char *name;
 	const struct t7000_soc *soc;	/* the A8 path's SoC: A8 or A7 */
-	const struct t7000_fw_layout *fw; /* the A8 path's firmware layout */
+	const struct t7000_fw_layout *const *fws; /* the A8 path's firmware layouts, one per known LDR file */
+	unsigned int nr_fws;
 	u32 page_size;			/* the GPU page size the firmware's tables have */
 	u32 image_size;			/* the unpacked firmware image */
 	u32 root_size, shared_size;	/* the root and shared memory as mapped */
@@ -383,6 +388,10 @@ struct s8003_variant {
 	/* A fault event @e (S8003_EVENT_SIZE bytes) was posted: say what it is; optional */
 	void (*event_fault)(struct pvr_apple *apple, const u8 *e);
 };
+
+static const struct t7000_fw_layout *t7000_fw_select(const struct s8003_variant *v,
+						     const void *image, size_t size,
+						     struct device *dev);
 
 struct s8003_mem {
 	struct pvr_gem_object *obj;
@@ -518,6 +527,7 @@ struct pvr_apple_s8003 {
 	const struct s8003_variant *v;
 	bool ch_root;			/* the channels are in the root memory: META's uncached window */
 	u64 pm_sets_va;			/* where the PM sets are mapped, in every VM */
+	const struct t7000_fw_layout *fwlay;	/* the A8 path's layout for the LDR file loaded (t7000_fw_select()) */
 	struct delayed_work drain_work;	/* reads the rings while the firmware runs */
 	struct mutex event_lock;	/* the rings the firmware posts to */
 	ktime_t touched;		/* s8003_touch() */
@@ -3539,6 +3549,11 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	err = pvr_apple_fw_load(apple, SZ_1M);
 	if (err)
 		return err;
+	if (v->nr_fws) {
+		s->fwlay = t7000_fw_select(v, apple->fw_image, apple->fw_size, dev);
+		if (!s->fwlay)
+			return -ENODEV;
+	}
 	err = pvr_meta_ldr_process(from_pvr_device(apple->pvr_dev), apple->fw_image,
 				   apple->fw_size, v->ldr, s, NULL);
 	if (!err && (!s->thread_pc || (v->ldr_conf_count && s->conf_count != v->ldr_conf_count)))
@@ -4071,9 +4086,27 @@ static const u32 s5l8960x_platform_38[] = {
 static const u32 s5l8960x_mhz[7] = { 0, 330, 390, 450, 165, 195, 225 };
 static const u32 s5l8960x_mv[7] = { 600, 871, 937, 1000, 871, 937, 1000 };
 
+/*
+ * The LDR files Orchard's firmware recipes produce for the A8 and the A7: they
+ * differ per device and restore image, and run with the one layout below.
+ */
+static const u8 t7000_fw_g4p_b0_sha256[][SHA256_DIGEST_SIZE] = {
+	/* A8: n102 and n56 (Orchard recipes) */
+	{ 0x5f, 0x99, 0xa8, 0xab, 0x88, 0xdd, 0xd3, 0x4f, 0x8f, 0x32, 0xc1, 0x1a, 0xdb, 0x21, 0xf6, 0xb2, 0x41, 0x0b, 0xec, 0xe3, 0xd2, 0x3a, 0x9a, 0xee, 0x56, 0x0c, 0xa8, 0x0f, 0xe8, 0xe4, 0x5f, 0x55 },
+	/* A8: n61 */
+	{ 0x36, 0xbf, 0xc9, 0x05, 0xaa, 0xf4, 0x1b, 0xaa, 0xc1, 0x74, 0x88, 0x49, 0x94, 0x2c, 0x4b, 0x5f, 0x79, 0x6b, 0x1d, 0x29, 0x3e, 0x81, 0x71, 0x04, 0x5e, 0xe4, 0x5c, 0xf2, 0x53, 0x15, 0x0c, 0x68 },
+	/* A8: j96 and j97 */
+	{ 0x0b, 0x60, 0xde, 0xf6, 0x72, 0x90, 0x39, 0x1b, 0x4c, 0x6a, 0xa9, 0x13, 0xd9, 0xa7, 0x8a, 0x81, 0x05, 0xd6, 0xd9, 0xb0, 0x37, 0x38, 0x17, 0x5b, 0x8e, 0x57, 0x32, 0x68, 0x9d, 0xb1, 0xe5, 0xba },
+	/* A7: j71 (the 16H88 kernelcache) */
+	{ 0x44, 0x81, 0x67, 0x30, 0x09, 0x8c, 0x99, 0x12, 0x41, 0x90, 0xc8, 0xe4, 0x93, 0x3d, 0xdb, 0xac, 0x6b, 0x1b, 0x50, 0xeb, 0x86, 0x55, 0x5e, 0x88, 0x6d, 0xa5, 0x67, 0xa2, 0x4d, 0xc0, 0xeb, 0x88 },
+};
+
 /* The A8's firmware: AGXG4P 133.6 from iOS 12.4 (g4p_b0), the layout the driver always had */
 static const struct t7000_fw_layout t7000_fw_g4p_b0 = {
 	.build = "g4p_b0",
+	.sha256 = t7000_fw_g4p_b0_sha256,
+	.nr_sha256 = ARRAY_SIZE(t7000_fw_g4p_b0_sha256),
+	.fallback = true,
 	.init_objects = 0x88,
 	.init_tail = 0x470,
 	.init_coremem = 0x4a4,
@@ -4096,6 +4129,38 @@ static const struct t7000_fw_layout t7000_fw_g4p_b0 = {
 	.ctl_tag_host = 0xd0e,
 	.ctl_mmu_root = 0xd12,
 };
+
+static const struct t7000_fw_layout *const t7000_fw_layouts[] = {
+	&t7000_fw_g4p_b0,
+};
+
+/*
+ * The layout of the LDR file the user supplied, by its SHA-256. A file nobody
+ * listed gets the A8's layout, as every file did before the table, unless the
+ * variant has no such default.
+ */
+static const struct t7000_fw_layout *t7000_fw_select(const struct s8003_variant *v,
+						     const void *image, size_t size,
+						     struct device *dev)
+{
+	u8 digest[SHA256_DIGEST_SIZE];
+	unsigned int i, j;
+
+	sha256(image, size, digest);
+	for (i = 0; i < v->nr_fws; i++)
+		for (j = 0; j < v->fws[i]->nr_sha256; j++)
+			if (!memcmp(v->fws[i]->sha256[j], digest, sizeof(digest)))
+				return v->fws[i];
+	for (i = 0; i < v->nr_fws; i++) {
+		if (!v->fws[i]->fallback)
+			continue;
+		dev_warn(dev, "unknown GFX firmware sha256 %*phN: assuming the %s layout\n",
+			 (int)sizeof(digest), digest, v->fws[i]->build);
+		return v->fws[i];
+	}
+	dev_err(dev, "unknown GFX firmware sha256 %*phN\n", (int)sizeof(digest), digest);
+	return NULL;
+}
 
 static const struct t7000_soc t7000_soc_a8 = {
 	.border_fw = T7000_BORDER_FW,
@@ -4222,7 +4287,7 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 		{ s->rgx_phys, 0, 0x20000 },
 	};
 	const struct t7000_soc *soc = s->v->soc;
-	const struct t7000_fw_layout *fw = s->v->fw;
+	const struct t7000_fw_layout *fw = s->fwlay;
 	u8 *init, *platform, *policy, *control, *o4c;
 	u32 pmin, pmax;
 	unsigned int i;
@@ -6900,7 +6965,8 @@ static const struct s8003_variant s8003_variant_a9 = {
 static const struct s8003_variant s8003_variant_a8 = {
 	.name = "A8",
 	.soc = &t7000_soc_a8,
-	.fw = &t7000_fw_g4p_b0,
+	.fws = t7000_fw_layouts,
+	.nr_fws = ARRAY_SIZE(t7000_fw_layouts),
 	.page_size = SZ_4K,
 	.image_size = T7000_IMAGE_SIZE,
 	.root_size = T7000_ROOT_SIZE,
@@ -6945,7 +7011,8 @@ static const struct s8003_variant s8003_variant_a8 = {
 static const struct s8003_variant s8003_variant_a7 = {
 	.name = "A7",
 	.soc = &t7000_soc_a7,
-	.fw = &t7000_fw_g4p_b0,
+	.fws = t7000_fw_layouts,
+	.nr_fws = ARRAY_SIZE(t7000_fw_layouts),
 	.page_size = SZ_4K,
 	.image_size = T7000_IMAGE_SIZE,
 	.root_size = T7000_ROOT_SIZE,

@@ -24,6 +24,7 @@ config DRM_POWERVR_APPLE
 	depends on DRM_POWERVR
 	depends on APPLE_RTKIT && (ARCH_APPLE || COMPILE_TEST)
 	depends on DRM_POWERVR=m || APPLE_RTKIT=y
+	select CRYPTO_LIB_SHA256
 	help
 	  Support the Rogue-based GPU of the Apple A10 (T8010), which runs
 	  Apple's GFX firmware on an RTKit coprocessor instead of
