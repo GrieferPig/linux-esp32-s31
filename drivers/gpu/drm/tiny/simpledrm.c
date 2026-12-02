@@ -628,36 +628,48 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
 	return 0;
 }
 
+#define SIMPLEDRM_TILE 32
+
 /*
  * Copy CLIP of the upright XRGB8888 framebuffer SRC (pitch SRC_PITCH) to the
- * scanout, turned.  For rotation 270 the upright pixel (x, y) is at scanout
- * (y, scan_height - 1 - x), as a compositor's 270 transform would place it;
- * for 90 at (scan_width - 1 - y, x).  Every column x of the clip is one run of
- * a scanout row, built in sdev->row and written with one copy, so that a
- * write-combined scanout sees whole rows.
+ * scanout, turned.  For rotation 90 the upright pixel (x, y) is at scanout
+ * (scan_width - 1 - y, x), as fbcon's rotate:1 draws; for 270 at
+ * (y, scan_height - 1 - x).  The copy goes in tiles of SIMPLEDRM_TILE squared
+ * pixels: a tile reads short runs of SIMPLEDRM_TILE rows, which stay in the
+ * cache, and writes each of its columns as one run of a scanout row, built in
+ * sdev->row and copied at once, so that a write-combined scanout sees runs.
  */
 static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
 				   unsigned int src_pitch, const struct drm_rect *clip)
 {
-	unsigned int count = clip->y2 - clip->y1, x, i;
+	unsigned int tx, ty, x, i;
 
-	for (x = clip->x1; x < clip->x2; x++) {
-		const u8 *col = src + x * 4;
-		unsigned int line, start;
+	for (ty = clip->y1; ty < clip->y2; ty += SIMPLEDRM_TILE) {
+		unsigned int y2 = min_t(unsigned int, ty + SIMPLEDRM_TILE, clip->y2);
+		unsigned int count = y2 - ty;
 
-		if (sdev->rotation == 270) {
-			for (i = 0; i < count; i++)
-				sdev->row[i] = *(const u32 *)(col + (clip->y1 + i) * src_pitch);
-			line = sdev->scan_height - 1 - x;
-			start = clip->y1;
-		} else {
-			for (i = 0; i < count; i++)
-				sdev->row[i] = *(const u32 *)(col + (clip->y2 - 1 - i) * src_pitch);
-			line = x;
-			start = sdev->scan_width - clip->y2;
+		for (tx = clip->x1; tx < clip->x2; tx += SIMPLEDRM_TILE) {
+			unsigned int x2 = min_t(unsigned int, tx + SIMPLEDRM_TILE, clip->x2);
+
+			for (x = tx; x < x2; x++) {
+				const u8 *col = src + x * 4;
+				unsigned int line, start;
+
+				if (sdev->rotation == 90) {
+					for (i = 0; i < count; i++)
+						sdev->row[i] = *(const u32 *)(col + (y2 - 1 - i) * src_pitch);
+					line = x;
+					start = sdev->scan_width - y2;
+				} else {
+					for (i = 0; i < count; i++)
+						sdev->row[i] = *(const u32 *)(col + (ty + i) * src_pitch);
+					line = sdev->scan_height - 1 - x;
+					start = ty;
+				}
+				iosys_map_memcpy_to(&sdev->screen_base, line * sdev->pitch + start * 4,
+						    sdev->row, count * 4);
+			}
 		}
-		iosys_map_memcpy_to(&sdev->screen_base, line * sdev->pitch + start * 4,
-				    sdev->row, count * 4);
 	}
 }
 
