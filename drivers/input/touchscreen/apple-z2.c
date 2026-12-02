@@ -88,6 +88,8 @@ struct hx_touch_data {
     struct regulator *regu_pmuclk;
     struct completion irq_done;
     struct work_struct boot_work;
+    struct delayed_work lost_work;
+    unsigned lost_frame;
     const char *firmware_name;
     u32 execute_addr;
     u32 cal_addr;
@@ -109,6 +111,9 @@ struct hx_touch_data {
 };
 
 #define miscdev_to_hxt(md) container_of(md, struct hx_touch_data, misc_dev)
+
+#define HXT_MAX_SLOTS           10
+#define HXT_LOST_FRAME_MS       200
 
 static void hx_touch_free(struct kref *ref)
 {
@@ -287,8 +292,19 @@ static int hx_touch_read_report(struct hx_touch_data *hxt)
         if(ret)
             return ret;
         hxt_trace(hxt, "d %u: %16ph (%u)\n", seq, r, n);
-        if(r[0] == 0xea || r[0] == 0xeb)
+        if(r[0] == 0xea || r[0] == 0xeb) {
+            /* A good header longer than what was asked for: the frame grew
+             * between the length and the read, a finger arriving (ea 02 b0
+             * 00 64 when 61 bytes were asked, iPad3,3 2026-12-02).  Ask for
+             * the length again rather than drop the frame. */
+            plen = r[2] | r[3] << 8;
+            if(tries < 3 && r[1] == seq && plen + 5 > n &&
+               !((r[0] + r[1] + r[2] + r[3] + r[4]) & 0xff)) {
+                hxt->nretries++;
+                continue;
+            }
             break;
+        }
         hxt->nretries++;
     }
     if(tries == 4) {
@@ -320,11 +336,46 @@ static void hx_touch_read_all_reports(struct hx_touch_data *hxt)
 
     for(i = 0; i < 16; i++) {
         ret = hx_touch_read_report(hxt);
+        if(ret && ret != -ENOENT) {
+            hxt->lost_frame = hxt->nframes;
+            mod_delayed_work(system_wq, &hxt->lost_work, msecs_to_jiffies(HXT_LOST_FRAME_MS));
+        }
         if(gpiod_get_value(hxt->gpiod_irq) <= 0)
             break;
         if(ret)
             usleep_range(1000, 2000);
     }
+}
+
+/* A frame lost on the bus may have been a touch's last, the one that
+ * carries its lift, and no frame follows once every finger is off: its
+ * contact would stay down, and a shell waiting for it to end ignores every
+ * touch after.  If no good frame came within HXT_LOST_FRAME_MS of a failed
+ * read, lift them all; a finger still down comes back with the next frame. */
+static void hx_touch_lost_work(struct work_struct *work)
+{
+    struct hx_touch_data *hxt = container_of(to_delayed_work(work),
+                                             struct hx_touch_data, lost_work);
+    int slot;
+
+    mutex_lock(&hxt->mutex);
+    if(hxt->nframes == hxt->lost_frame) {
+        for(slot = 0; slot < HXT_MAX_SLOTS; slot++) {
+            input_mt_slot(hxt->input_dev, slot);
+            input_mt_report_slot_inactive(hxt->input_dev);
+        }
+        input_mt_sync_frame(hxt->input_dev);
+        input_sync(hxt->input_dev);
+        dev_dbg(&hxt->spi->dev, "frame lost, contacts lifted\n");
+    }
+    mutex_unlock(&hxt->mutex);
+}
+
+static void hx_touch_cancel_lost(void *data)
+{
+    struct hx_touch_data *hxt = data;
+
+    cancel_delayed_work_sync(&hxt->lost_work);
 }
 
 static irqreturn_t hx_touch_irq_handler(int irq, void *dev_id)
@@ -1144,7 +1195,8 @@ static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
     input_set_abs_params(input, ABS_MT_WIDTH_MINOR, 0, 65535, 0, 0);
     input_set_abs_params(input, ABS_MT_ORIENTATION, -32768, 32767, 0, 0);
     touchscreen_parse_properties(input, true, &hxt->prop);
-    input_mt_init_slots(input, 10, INPUT_MT_DIRECT);
+    /* every frame lists every touch, so a slot a frame leaves out is lifted */
+    input_mt_init_slots(input, HXT_MAX_SLOTS, INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
 
     input->name = "S5L8940X Capacitive TouchScreen";
     input->phys = "input/ts";
@@ -1268,6 +1320,11 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     gpiod_direction_output(hxt->gpiod_cs, 0);
 
     ret = hx_touch_spi_create_touch_input(hxt);
+    if(ret)
+        return ret;
+
+    INIT_DELAYED_WORK(&hxt->lost_work, hx_touch_lost_work);
+    ret = devm_add_action_or_reset(&spi->dev, hx_touch_cancel_lost, hxt);
     if(ret)
         return ret;
 
