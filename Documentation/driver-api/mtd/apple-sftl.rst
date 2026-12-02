@@ -45,6 +45,18 @@ profile 3,906,266 and 3,906,250 entries, or 16,000,000,000 bytes. The disk has
 is ``applesftlN``. LwVM and filesystem interpretation happen above this
 logical provider. Encrypted partition contents remain ciphertext.
 
+The LwVM partition parser adds a partition to ``applesftlN`` only when its
+chunks are stored in order and back to back. iOS often scatters a partition
+over the disk. For those, the frontend adds a second, read-only disk,
+``applesftlNlwvm``, of the same size: its first page is a copy of the LwVM
+header that lists only the scattered partitions, each stored in order from
+chunk 1, and every other chunk of it is read through the chunk map from the
+main disk or as zeroes. The partition parser then adds them as
+``applesftlNlwvmP`` with their LwVM number, PARTUUID and name, so
+``root=PARTUUID=`` finds them as it finds any other partition. Partitions
+whose map has a hole, a doubled or an out-of-range chunk are reported and
+left out. The view has no write path.
+
 Failure and lifetime rules
 --------------------------
 

@@ -5,8 +5,10 @@
  * block/partitions/lwvm.c adds each LwVM partition whose chunks are stored in
  * order and back to back as an ordinary partition, and skips the others.
  * This decoder reads the same header with the same checks and keeps, for
- * every partition, the map from partition chunk to disk chunk, so the SFTL
- * block frontend can serve a scattered partition read-only through it.
+ * every partition, the map from partition chunk to disk chunk. From it the
+ * SFTL block frontend serves a read-only view disk whose header lists only
+ * the scattered partitions, each in order and back to back, so that the
+ * partition parser adds them as it adds the others.
  *
  * A map entry is the partition index in the top four bits and the partition
  * chunk in the low twelve; owner 0xf is the header chunk or a free chunk.
@@ -46,7 +48,8 @@ unsigned int apple_sftl_lwvm_chunk_shift(u64 media_bytes)
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_chunk_shift);
 
-static bool lwvm_crc_ok(const u8 *header)
+/* The CRC of the header with its CRC field read as zero. */
+static u32 lwvm_crc(const u8 *header)
 {
 	static const u8 zero[4];
 	u32 crc;
@@ -55,7 +58,12 @@ static bool lwvm_crc_ok(const u8 *header)
 	crc = crc32_le(crc, zero, sizeof(zero));
 	crc = crc32_le(crc, header + LWVM_CRC_OFFSET + 4,
 		       APPLE_SFTL_LWVM_HEADER_BYTES - LWVM_CRC_OFFSET - 4);
-	return ~crc == get_unaligned_le32(header + LWVM_CRC_OFFSET);
+	return ~crc;
+}
+
+static bool lwvm_crc_ok(const u8 *header)
+{
+	return lwvm_crc(header) == get_unaligned_le32(header + LWVM_CRC_OFFSET);
 }
 
 static void lwvm_part(const u8 *entry, unsigned int shift, struct apple_sftl_lwvm_part *part)
@@ -169,3 +177,62 @@ int apple_sftl_lwvm_map(const struct apple_sftl_lwvm_part *part, u64 offset, u64
 	return 0;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_map);
+
+/*
+ * Build the view of the pieced partitions from a header that
+ * apple_sftl_lwvm_decode() accepted into lwvm. Every other entry is
+ * cleared, so the partition parser skips it without a word and no
+ * partition is added twice. Returns the number of partitions listed; the
+ * view is only needed when that is not zero.
+ */
+u32 apple_sftl_lwvm_view(const u8 *header, const struct apple_sftl_lwvm *lwvm,
+			 struct apple_sftl_lwvm_view *view)
+{
+	u8 *h = view->header;
+	unsigned int i, k, next = 1;
+
+	memcpy(h, header, APPLE_SFTL_LWVM_HEADER_BYTES);
+	memset(view->chunk, 0xff, sizeof(view->chunk));
+	view->media_bytes = lwvm->media_bytes;
+	view->chunk_shift = lwvm->chunk_shift;
+	view->nr_parts = 0;
+	for (k = 1; k < APPLE_SFTL_LWVM_CHUNKS; k++)
+		put_unaligned_le16(LWVM_CHUNK_FREE << 12, h + LWVM_MAP_OFFSET + 2 * k);
+
+	/* Each disk chunk has one owner, so the partitions fit after chunk 0. */
+	for (i = 0; i < lwvm->nr_parts; i++) {
+		const struct apple_sftl_lwvm_part *part = &lwvm->parts[i];
+
+		if (!part->pieced) {
+			memset(h + LWVM_PARTS_OFFSET + i * LWVM_PART_BYTES, 0, LWVM_PART_BYTES);
+			continue;
+		}
+		for (k = 0; k < part->nr_chunks; k++, next++) {
+			put_unaligned_le16(i << 12 | k, h + LWVM_MAP_OFFSET + 2 * next);
+			view->chunk[next] = part->chunk[k];
+		}
+		view->nr_parts++;
+	}
+	put_unaligned_le32(lwvm_crc(h), h + LWVM_CRC_OFFSET);
+	return view->nr_parts;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_view);
+
+/* What a view byte offset holds, and where on the disk if it is stored. */
+enum apple_sftl_lwvm_page apple_sftl_lwvm_view_map(const struct apple_sftl_lwvm_view *view,
+						   u64 offset, u64 *disk_offset)
+{
+	u64 mask = (1ULL << view->chunk_shift) - 1;
+	u16 chunk;
+
+	if (offset < APPLE_SFTL_LWVM_HEADER_BYTES)
+		return APPLE_SFTL_LWVM_PAGE_HEADER;
+	if (offset >= view->media_bytes)
+		return APPLE_SFTL_LWVM_PAGE_ZERO;
+	chunk = view->chunk[offset >> view->chunk_shift];
+	if (chunk == APPLE_SFTL_LWVM_NO_CHUNK)
+		return APPLE_SFTL_LWVM_PAGE_ZERO;
+	*disk_offset = ((u64)chunk << view->chunk_shift) | (offset & mask);
+	return APPLE_SFTL_LWVM_PAGE_DISK;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_view_map);
