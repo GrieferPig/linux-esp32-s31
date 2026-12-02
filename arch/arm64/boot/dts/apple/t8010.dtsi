@@ -521,6 +521,38 @@
 			iommus = <&dart_jpeg1 0>;
 		};
 
+		dart_ave: iommu@207c30000 {
+			compatible = "apple,t8010-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07c30000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 179 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc_sys>;
+		};
+
+		/*
+		 * The video encoder: Apple's firmware on a 32-bit ARM CPU of its
+		 * own drives the encoder core, which the AP never touches. "cpu"
+		 * is the CPU's control block, with the AP's side of the mailbox at
+		 * +0x40000, "smmu" the unit in front of dart-ave, and "pmgr" the
+		 * PMGR page with the pipes' power states, which the firmware gets
+		 * mapped through the DART.
+		 */
+		ave: video-encoder@207c80000 {
+			compatible = "apple,t8010-ave";
+			reg = <0x2 0x07c80000 0x0 0x80000>,
+			      <0x2 0x07c20000 0x0 0x4000>,
+			      <0x2 0x0e088000 0x0 0x4000>;
+			reg-names = "cpu", "smmu", "pmgr";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 181 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc_sys>, <&ps_venc_pipe4>, <&ps_venc_pipe5>,
+					<&ps_venc_me0>, <&ps_venc_me1>;
+			power-domain-names = "sys", "pipe4", "pipe5", "me0", "me1";
+			iommus = <&dart_ave 0>;
+			firmware-name = "apple/ave-t8010.bin";
+		};
+
 		sio: dma-controller@20ae00000 {
 			compatible = "apple,t8010-sio";
 			reg = <0x2 0x0ae00000 0x0 0x10000>,
