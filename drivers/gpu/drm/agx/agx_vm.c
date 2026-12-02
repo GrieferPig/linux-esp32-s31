@@ -17,17 +17,20 @@
  */
 
 #include <drm/drm_gem.h>
+#include <drm/asahi_drm.h>
 #include <drm/drm_gem_shmem_helper.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmapool.h>
 #include <linux/kref.h>
 #include <linux/list.h>
+#include <linux/moduleparam.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/wait.h>
 
 #include "agx.h"
+#include "agx_21b91_memory.h"
 
 #define PC_ENTRIES	1024
 #define PD_ENTRIES	512
@@ -48,7 +51,8 @@ struct agx_pd {
 
 struct agx_mapping {
 	struct list_head node;
-	u64 addr, range;
+	u64 addr, range, offset;
+	bool write;
 	struct drm_gem_object *obj;
 };
 
@@ -117,6 +121,26 @@ int agx_vm_map_chunk(struct agx_device *agx)
 	dma_addr_t pd_dma, pt_dma;
 	u64 *pd, *pt;
 	u32 i, j;
+
+	if (agx->ipad_memory) {
+		struct agx21_memory *m = agx->ipad_memory;
+		u32 index = (AGX21_GPU_SHARED_VA >> 30) & (PC_ENTRIES - 1);
+		u32 expected;
+
+		/* J171 owns its shared mapping before InitData publication. Do not
+		 * replace it with an XS-generated page table after publication. */
+		if (!m->published || m->size != AGX21_ARENA_BYTES ||
+		    AGX_CHUNK_GVA != AGX21_GPU_SHARED_VA)
+			return -EINVAL;
+		expected = (agx21_memory_physical(m, AGX21_MEM_SHARED_PD) >> 12) << 4 | 1;
+		for (i = 0; i < AGX_NR_CTX; i++) {
+			u8 *pc = agx21_memory_cpu(m, AGX21_MEM_PC_BASE + i);
+
+			if (!pc || get_unaligned_le32(pc + index * 4) != expected)
+				return -EINVAL;
+		}
+		return 0;
+	}
 
 	pd = dma_pool_zalloc(agx->pd_pool, GFP_KERNEL, &pd_dma);
 	if (!pd)
@@ -252,16 +276,14 @@ static bool overlaps(struct agx_vm *vm, u64 addr, u64 range)
 {
 	struct agx_mapping *m;
 
+	if (addr < vm->kernel_end && vm->kernel_start < addr + range)
+		return true;
 	list_for_each_entry(m, &vm->mappings, node)
 		if (addr < m->addr + m->range && m->addr < addr + range)
 			return true;
 	return false;
 }
 
-/*
- * Unmap [addr, addr + range), splitting the mappings it cuts through, as
- * Vulkan rebinds sparse ranges over each other. Called with the VM idle.
- */
 static int cut(struct agx_vm *vm, u64 addr, u64 range)
 {
 	struct agx_mapping *m, *tmp, *right;
@@ -281,11 +303,14 @@ static int cut(struct agx_vm *vm, u64 addr, u64 range)
 			right->obj = m->obj;
 			right->addr = end;
 			right->range = m_end - end;
+			right->offset = m->offset + end - m->addr;
+			right->write = m->write;
 			list_add(&right->node, &vm->mappings);
 			m->range = addr - m->addr;
 		} else if (m->addr < addr) {
 			m->range = addr - m->addr;
 		} else if (end < m_end) {
+			m->offset += end - m->addr;
 			m->addr = end;
 			m->range = m_end - end;
 		} else {
@@ -297,10 +322,7 @@ static int cut(struct agx_vm *vm, u64 addr, u64 range)
 	return 0;
 }
 
-/*
- * Map range bytes of obj from offset at addr, or with single the page at
- * offset over the whole range, replacing what was there.
- */
+/* Shared VM binding implementation; preserve XS replacement semantics. */
 int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 range,
 		u64 addr, bool write, bool single)
 {
@@ -371,6 +393,8 @@ int agx_vm_bind(struct agx_vm *vm, struct drm_gem_object *obj, u64 offset, u64 r
 	m->obj = obj;
 	m->addr = addr;
 	m->range = range;
+	m->offset = offset;
+	m->write = write && !single;
 	list_add(&m->node, &vm->mappings);
 	agx_fw_flush_tlb(vm->agx, vm->ctx);
 	mutex_unlock(&vm->lock);
@@ -386,8 +410,8 @@ err:
 }
 
 /*
- * Unmap [addr, addr + range), splitting the bindings at its edges. Waits for
- * the VM's jobs first.
+ * Unmap every binding inside [addr, addr + range); partial ones fail. Waits
+ * for the VM's jobs first.
  *
  * ponytail: waits for all of them, not only those using the range. Track
  * per-mapping fences if unbinds under load ever stall.
@@ -433,11 +457,255 @@ out:
 	mutex_unlock(&vm->lock);
 }
 
+/* Diagnostic only: inspect writable GEM bindings on either side of one
+ * render job.  The target colour BO is not named by the render ioctl; Mesa
+ * references it from a GPU-side PBE descriptor.  Surveying every writable
+ * binding avoids guessing a VA from the command's shader/USC fields. */
+#define AGX_CAPTURE_MAX_MAPS 64
+#define AGX_CAPTURE_MAX_BYTES SZ_32M
+#define AGX_CAPTURE_PAGE AGX_PAGE
+static bool render_bo_capture;
+module_param_named(render_bo_capture, render_bo_capture, bool, 0600);
+MODULE_PARM_DESC(render_bo_capture, "Log writable GEM BO page changes across iPad render jobs");
+
+struct agx_capture_page {
+	u64 hash;
+	u32 red_rgba;
+	u8 first[16];
+};
+
+struct agx_capture_map {
+	struct drm_gem_object *obj;
+	u64 addr, range, offset;
+	u32 pages;
+	struct agx_capture_page *before;
+};
+
+struct agx_bo_capture {
+	struct device *dev;
+	struct agx_capture_map map[AGX_CAPTURE_MAX_MAPS];
+	u32 count, skipped;
+};
+
+static void agx_capture_page(const struct iosys_map *map, u64 off, u32 len,
+			     struct agx_capture_page *out)
+{
+	u8 bytes[256];
+	u64 hash = 0xcbf29ce484222325ULL;
+	u32 i, n, done = 0;
+
+	out->red_rgba = 0;
+	iosys_map_memcpy_from(out->first, map, off, sizeof(out->first));
+	while (done < len) {
+		n = min_t(u32, sizeof(bytes), len - done);
+		iosys_map_memcpy_from(bytes, map, off + done, n);
+		for (i = 0; i < n; i++) {
+			hash ^= bytes[i];
+			hash *= 0x100000001b3ULL;
+		}
+		for (i = 0; i + 3 < n; i += 4)
+			if (bytes[i] == 0xff && !bytes[i + 1] &&
+			    !bytes[i + 2] && bytes[i + 3] == 0xff)
+				out->red_rgba++;
+		done += n;
+	}
+	out->hash = hash;
+}
+
+struct agx_bo_capture *agx_vm_capture_begin(struct agx_vm *vm)
+{
+	struct agx_bo_capture *cap;
+	struct agx_mapping *m;
+	u64 total = 0;
+	u32 i, page;
+	int ret;
+
+	if (!render_bo_capture || !vm->agx->ipad_memory)
+		return NULL;
+	cap = kzalloc(sizeof(*cap), GFP_KERNEL);
+	if (!cap)
+		return NULL;
+	cap->dev = vm->agx->dev;
+	mutex_lock(&vm->lock);
+	list_for_each_entry(m, &vm->mappings, node) {
+		struct agx_capture_map *c;
+
+		if (!m->write)
+			continue;
+		if (cap->count == AGX_CAPTURE_MAX_MAPS ||
+		    m->range > AGX_CAPTURE_MAX_BYTES - total) {
+			cap->skipped++;
+			continue;
+		}
+		c = &cap->map[cap->count];
+		c->pages = DIV_ROUND_UP_ULL(m->range, AGX_CAPTURE_PAGE);
+		c->before = kcalloc(c->pages, sizeof(*c->before), GFP_KERNEL);
+		if (!c->before) {
+			cap->skipped++;
+			continue;
+		}
+		c->obj = m->obj;
+		drm_gem_object_get(c->obj);
+		c->addr = m->addr;
+		c->range = m->range;
+		c->offset = m->offset;
+		total += m->range;
+		cap->count++;
+	}
+	mutex_unlock(&vm->lock);
+
+	for (i = 0; i < cap->count; i++) {
+		struct agx_capture_map *c = &cap->map[i];
+		struct iosys_map map = { };
+		struct sg_table *sgt = to_drm_gem_shmem_obj(c->obj)->sgt;
+
+		if (sgt)
+			dma_sync_sgtable_for_cpu(cap->dev, sgt, DMA_BIDIRECTIONAL);
+		ret = drm_gem_vmap(c->obj, &map);
+		if (ret) {
+			dev_warn(vm->agx->dev, "BOCAP before vmap failed va=%#llx err=%d\n",
+				 c->addr, ret);
+			c->pages = 0;
+			if (sgt)
+				dma_sync_sgtable_for_device(cap->dev, sgt, DMA_BIDIRECTIONAL);
+			continue;
+		}
+		for (page = 0; page < c->pages; page++) {
+			u64 pos = (u64)page * AGX_CAPTURE_PAGE;
+			agx_capture_page(&map, c->offset + pos,
+				min_t(u64, AGX_CAPTURE_PAGE, c->range - pos),
+				&c->before[page]);
+		}
+		drm_gem_vunmap(c->obj, &map);
+		if (sgt)
+			dma_sync_sgtable_for_device(cap->dev, sgt, DMA_BIDIRECTIONAL);
+	}
+	dev_info(vm->agx->dev, "BOCAP before ctx=%u maps=%u skipped=%u bytes=%llu\n",
+		 vm->ctx, cap->count, cap->skipped, total);
+	return cap;
+}
+
+void agx_vm_capture_end(struct agx_bo_capture *cap)
+{
+	u32 i, page, changed;
+
+	if (!cap)
+		return;
+	for (i = 0; i < cap->count; i++) {
+		struct agx_capture_map *c = &cap->map[i];
+		struct agx_capture_page after;
+		struct iosys_map map = { };
+		struct sg_table *sgt = to_drm_gem_shmem_obj(c->obj)->sgt;
+		u32 red_before = 0, red_after = 0;
+		int ret;
+
+		changed = 0;
+		if (sgt)
+			dma_sync_sgtable_for_cpu(cap->dev, sgt, DMA_BIDIRECTIONAL);
+		ret = c->pages ? drm_gem_vmap(c->obj, &map) : -EINVAL;
+		if (ret) {
+			pr_warn("BOCAP after vmap unavailable va=%#llx err=%d\n",
+				c->addr, ret);
+			goto next_map;
+		}
+		for (page = 0; page < c->pages; page++) {
+			u64 pos = (u64)page * AGX_CAPTURE_PAGE;
+			agx_capture_page(&map, c->offset + pos,
+				min_t(u64, AGX_CAPTURE_PAGE, c->range - pos), &after);
+			red_before += c->before[page].red_rgba;
+			red_after += after.red_rgba;
+			if (after.hash == c->before[page].hash)
+				continue;
+			if (!changed)
+				pr_info("BOCAP changed va=%#llx size=%llu first_page=%u before=%016llx after=%016llx first16=%16ph -> %16ph\n",
+					c->addr, c->range, page,
+					c->before[page].hash, after.hash,
+					c->before[page].first, after.first);
+			changed++;
+		}
+		drm_gem_vunmap(c->obj, &map);
+		pr_info("BOCAP map va=%#llx size=%llu changed_pages=%u/%u red_rgba=%u->%u\n",
+			c->addr, c->range, changed, c->pages, red_before, red_after);
+	next_map:
+		if (sgt)
+			dma_sync_sgtable_for_device(cap->dev, sgt, DMA_BIDIRECTIONAL);
+		drm_gem_object_put(c->obj);
+		kfree(c->before);
+	}
+	pr_info("BOCAP after maps=%u skipped=%u\n", cap->count, cap->skipped);
+	kfree(cap);
+}
+
+/* Read-only proof that Mesa's VDM stream VA resolves to a bound GEM object.
+ * This is deliberately bounded and runs only for the one-shot iPad test. */
+static void agx_vm_diag_vdm(struct agx_vm *vm, u64 va)
+{
+	struct agx_mapping *m;
+	struct drm_gem_object *obj = NULL;
+	struct iosys_map map = { };
+	struct sg_table *sgt;
+	u64 offset = 0, available = 0;
+	bool writable = false;
+	u8 sample[64];
+	int ret;
+
+	if (!render_bo_capture || !vm->agx->ipad_memory)
+		return;
+	mutex_lock(&vm->lock);
+	list_for_each_entry(m, &vm->mappings, node) {
+		if (va < m->addr || va - m->addr >= m->range)
+			continue;
+		offset = m->offset + va - m->addr;
+		if (offset >= m->obj->size)
+			continue;
+		available = min_t(u64, m->range - (va - m->addr),
+				      m->obj->size - offset);
+		writable = m->write;
+		obj = m->obj;
+		drm_gem_object_get(obj);
+		break;
+	}
+	mutex_unlock(&vm->lock);
+	if (!obj) {
+		dev_err(vm->agx->dev, "GFX RDIAG VDM unmapped ctx=%u va=%#llx\n",
+			vm->ctx, va);
+		return;
+	}
+	if (!available) {
+		dev_err(vm->agx->dev, "GFX RDIAG VDM empty ctx=%u va=%#llx\n",
+			vm->ctx, va);
+		goto out;
+	}
+	sgt = to_drm_gem_shmem_obj(obj)->sgt;
+	if (sgt)
+		dma_sync_sgtable_for_cpu(vm->agx->dev, sgt, DMA_BIDIRECTIONAL);
+	ret = drm_gem_vmap(obj, &map);
+	if (!ret) {
+		u32 n = min_t(u64, sizeof(sample), available);
+
+		iosys_map_memcpy_from(sample, &map, offset, n);
+		dev_info(vm->agx->dev,
+			 "GFX RDIAG VDM ctx=%u va=%#llx bytes=%u writable=%u first=%*ph\n",
+			 vm->ctx, va, n, writable, n, sample);
+		drm_gem_vunmap(obj, &map);
+	} else {
+		dev_warn(vm->agx->dev,
+			 "GFX RDIAG VDM vmap failed ctx=%u va=%#llx err=%d\n",
+			 vm->ctx, va, ret);
+	}
+	if (sgt)
+		dma_sync_sgtable_for_device(vm->agx->dev, sgt, DMA_BIDIRECTIONAL);
+out:
+	drm_gem_object_put(obj);
+}
+
 /* Start a CDM control stream, or a render, in this VM. Returns its fence. */
 struct dma_fence *agx_vm_run(struct agx_vm *vm, u64 stream,
 			     const struct drm_asahi_cmd_render *render)
 {
-	if (render)
+	if (render) {
+		agx_vm_diag_vdm(vm, render->vdm_ctrl_stream_base);
 		return agx_fw_render(vm->agx, vm->ctx, render);
+	}
 	return agx_fw_run(vm->agx, vm->ctx, vm->kernel_start, stream);
 }

@@ -23,6 +23,8 @@
 #include <drm/asahi_drm.h>
 
 #include "agx.h"
+#include "agx-21b91-layout.h"
+#include "agx_21b91_memory.h"
 
 #define EP_MSGS			0x20
 #define EP_INTS			0x21
@@ -388,7 +390,28 @@ static const struct dma_fence_ops agx_fence_ops = {
 struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stream)
 {
 	struct dma_fence *fence;
+	int ret;
 	u32 n = agx->nr_cmds;
+
+	if (agx->ipad_memory) {
+		if (agx->wedged)
+			return ERR_PTR(-EIO);
+		fence = kzalloc(sizeof(*fence), GFP_KERNEL);
+		if (!fence)
+			return ERR_PTR(-ENOMEM);
+		dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock,
+			       agx->fence_ctx, ++agx->fence_seqno);
+		/* The 21B91 backend owns a single, serial command slot.  Run to
+		 * exact stamp and queue retirement before letting the scheduler
+		 * take another job; a 0x42 notification alone is not completion. */
+		ret = agx21_asahi_run(agx->ipad_transport, ctx, args, stream);
+		if (ret) {
+			agx->wedged = true;
+			dma_fence_set_error(fence, ret);
+		}
+		dma_fence_signal(fence);
+		return fence;
+	}
 	u32 cmd = agx->slot[n % NR_SLOTS].cmd, evc = agx->slot[n % NR_SLOTS].evc;
 	u32 useq = agx->slot[n % NR_SLOTS].useq;
 	u32 scratch = agx->slot[n % NR_SLOTS].scratch;
@@ -463,9 +486,9 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 /*
  * Render: a TA (tiling) job on the TA queue, then a 3D (fragment) job on the
  * 3D queue, kicked by agx_complete() once the TA stamp lands. Both use one
- * buffer manager (the parameter manager's heap, outside the chunk) and one
- * tiling buffer set sized for the largest target, in the chunk, which every
- * context maps at AGX_CHUNK_GVA. Layouts: kext FUN_fffffff0084d22c8 (TA registers),
+ * buffer manager (the parameter manager's heap) and one tiling buffer set
+ * sized for the largest target, in the chunk, which every context maps at
+ * AGX_CHUNK_GVA. Layouts: kext FUN_fffffff0084d22c8 (TA registers),
  * FUN_fffffff0084cd07c (3D registers), firmware FUN_00017018 (microsequence).
  */
 #define RN_MAX		16384
@@ -563,6 +586,90 @@ static int agx_render_init(struct agx_device *agx)
 	put64(agx, bms + 0xa8, gva(agx_alloc(agx, SZ_64K, AGX_PAGE)));
 	put64(agx, bms + 0xb0, gva(agx_alloc(agx, SZ_64K, AGX_PAGE)));
 	put64(agx, bms + 0xbc, fw_va(agx_alloc(agx, 0x100, 0x40)));
+	return 0;
+}
+
+/* J171/21B91: one-shot 8 MiB PM capacity experiment. The iPad BMD ABI
+ * remains native; only capacity changes relative to the prior baseline. */
+int agx21_render_init(struct agx_device *agx)
+{
+	struct agx21_memory *m = agx->ipad_memory;
+	const struct agx21_render_resources *r;
+	u32 scene, heap, plist, blist, bctl, bmd, bms, i;
+	u64 heap_pa, aligned_pa;
+	if (!m || !m->render_resources_reserved ||
+	    !m->render_queue_headers_initialized ||
+	    !m->render_policy_candidate_ready)
+		return -EINVAL;
+	r = &m->render_resources;
+	/* The 21B91 3D callback reads scene+0xc0 as a u64 pointer, then
+	 * dereferences control+0x20. Keep the entire zeroed control object
+	 * inside this iPad-owned scene allocation. */
+	if (m->objects[r->scene].size < 0x9040)
+		return -ERANGE;
+	if (get_unaligned_le64(agx21_memory_cpu(m, AGX21_MEM_B) + 0x2c8) !=
+	    AGX21_GPU_SHARED_VA + m->objects[r->pm_slots].offset ||
+	    get_unaligned_le64(agx21_memory_cpu(m, AGX21_MEM_B) + 0x2d0) !=
+	    agx21_memory_firmware_va(m, r->pm_slots))
+		return -EINVAL;
+	scene = m->objects[r->scene].offset;
+	heap = m->objects[r->parameter_heap].offset;
+	heap_pa = m->arena_pa + heap;
+	aligned_pa = ALIGN(heap_pa, SZ_128K);
+	if (aligned_pa < heap_pa ||
+	    aligned_pa + SZ_8M > heap_pa +
+	    m->objects[r->parameter_heap].size)
+		return -ERANGE;
+	heap = (u32)(aligned_pa - m->arena_pa);
+	agx->B = m->objects[AGX21_MEM_B].offset;
+	agx->C = m->objects[AGX21_MEM_C].offset;
+	agx->taq.info = m->objects[m->render_ids.queue[0][0]].offset;
+	agx->taq.ring = m->objects[m->render_ids.queue[0][2]].offset;
+	agx->fragq.info = m->objects[m->render_ids.queue[1][0]].offset;
+	agx->fragq.ring = m->objects[m->render_ids.queue[1][2]].offset;
+	agx->rn.ta = m->objects[m->render_ids.command[0]].offset;
+	agx->rn.frag = m->objects[m->render_ids.command[1]].offset;
+	agx->rn.scratch = agx->rn.ta + 0x1000;
+	agx->rn.init = agx->rn.frag + 0x1000;
+	agx->rn.tilemap = m->objects[r->tilemap].offset;
+	agx->rn.tpc = m->objects[r->tpc].offset;
+	agx->rn.heapmeta = m->objects[r->metadata].offset;
+	agx->rn.pre = m->objects[r->pre].offset;
+	bmd = agx->rn.bmd = scene;
+	bms = agx->rn.bms = scene + 0x100;
+	/* Firmware's InitBuffer cache flush maps a single 16 KiB page at a
+	 * time. Keep the 16 KiB plist wholly inside one aligned page. */
+	plist = scene + 0x4000;
+	blist = scene + 0x8000;
+	bctl = scene + 0x9000;
+	/* 64 physical 128 KiB blocks, 128 descriptor slots. Keep page and
+	 * block tables disjoint from the native scene/control structures. */
+	for (i = 0; i < 64 * 8; i++)
+		put32(agx, blist + i * 4, aligned_pa / SZ_4K + i * 4);
+	put32(agx, bctl, 64);
+	put32(agx, bctl + 4, 64);
+	/* iPad 21B91 AGXG11P writes this layout in
+	 * sub_FFFFFFF00847B4CC.  It is not the XS descriptor ABI. */
+	put32(agx, bmd + 0xc, -1);
+	put64(agx, bmd + 0x18, gva(plist));
+	put32(agx, bmd + 0x20, 128 * 32 * 4);
+	put32(agx, bmd + 0x28, 128);
+	put64(agx, bmd + 0x34, gva(blist));
+	put64(agx, bmd + 0x3c, fw_va(bctl));
+	put32(agx, bmd + 0x44, -1);
+	/* 21B91 InitBuffer divides 128 KiB by this allocation granule,
+	 * then multiplies by granule >> 12 to populate the PM page count.
+	 * The old value 1 made that count zero despite a registered PM slot.
+	 * XS uses 16 KiB at its corresponding BMD +0x58. */
+	put32(agx, bmd + 0x48, SZ_16K);
+	put64(agx, bmd + 0x54, fw_va(scene + 0xa40));
+	put32(agx, bmd + 0x6c, 128 * 32);
+	put32(agx, bmd + 0x70, 128 * 32);
+	/* Native +0x74 has a separate producer; do not alias +0x54. */
+	put64(agx, bms + 0xa0, gva(m->objects[r->mtile].offset));
+	put64(agx, bms + 0xa8, gva(m->objects[r->mlist].offset));
+	put64(agx, bms + 0xb0, gva(m->objects[r->vheap].offset));
+	put64(agx, bms + 0xc0, fw_va(scene + 0xb00));
 	return 0;
 }
 
@@ -705,8 +812,9 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 	const u32 r32[] = {
 		r->eot.rsrc_spec, r->eot.usc, 0, 0, r->isp_merge_upper_x,
 		r->isp_merge_upper_y, 0, 0,
-		/* utiles per macrotile, G13 JobParameters2 +0x20 */
-		t->tpm_y * 32 / r->utile_height_px | t->tpm_x * 32 / r->utile_width_px << 16,
+		/* BadApple G11: utiles per macrotile (3D register 0x16038). */
+		t->tpm_y * 32 / r->utile_height_px |
+			t->tpm_x * 32 / r->utile_width_px << 16,
 		tib, r->isp_bgobjdepth, r->isp_bgobjvals,
 		/* kext constants 0xfffffff0070cd8a0 */
 		0x1f, 0, 0, 1, 0,
@@ -771,6 +879,146 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 	put32(agx, cmd + 0x1c, fin + 0x80 - useq);
 }
 
+/* The 21B91 GFX kext writes longer microsequence records than XS. Keep the
+ * first experiment separate from the XS writer and refuse any layout that
+ * does not fit the two owned command pages. */
+static int agx21_render_rewrite(struct agx_device *agx, u32 ctx, u32 stamp)
+{
+	u32 ta = agx->rn.ta, d3 = agx->rn.frag, sc = agx->rn.scratch;
+	u32 ts = ta + 0x700, fs = d3 + 0xb00, tf = ts + 0x98;
+	u32 ff = fs + 0xa8;
+	u32 bmd = agx->rn.bmd, bms = agx->rn.bms;
+	u32 ta_stats = rn_stats(agx, 0x170) + 4;
+	u32 d3_stats = rn_stats(agx, 0x178) + 8;
+	u8 *buf = agx->buf;
+
+	if (ta + AGX_PAGE > agx->ipad_memory->size ||
+	    d3 + AGX_PAGE > agx->ipad_memory->size ||
+	    sc + 0x100 > agx->ipad_memory->size)
+		return -ERANGE;
+	/* Type-0 stamp/event are eight bytes later than XS. */
+	put32(agx, ta + 0x570, 0);
+	put32(agx, ta + 0x574, 0);
+	/* The native TA producer carries a translated scratch/status address
+	 * at command +0x570; FinalizeTA copies that address at record +0x44. */
+	put64(agx, ta + 0x570, fw_va(sc + 8));
+	if (agx21_patch_render_completion(buf + ta, AGX_PAGE, 0,
+		stamp, EV_TA) ||
+	    agx21_patch_render_completion(buf + d3, AGX_PAGE, 1,
+		stamp, EV_3D))
+		return -EINVAL;
+	/* 21B91 TA cmd+0x580 is an event-control slot, not the RUN event ID.
+	 * The first bank has slots 0..3: slot 4 would write its pointer into
+	 * evc+0x4c, which the firmware reads as the second-bank pending mask.
+	 * Keep EV_TA=4 for completion/doorbell; use an empty first-bank slot. */
+	put32(agx, ta + 0x580, 0);
+	/* 3D cmd+0x8dc is likewise a slot, in the second bank.  The zeroed
+	 * command already selects slot 0; make that choice explicit. */
+	put32(agx, d3 + 0x8dc, 0);
+	memset(buf + ts, 0, 0x140);
+	memset(buf + fs, 0, 0x140);
+	/* Native StartTA (0x94): the extra 0x7c/0x84/0x8c tail is not
+	 * BadApple padding. The no-auxiliary-record path is selected here. */
+	put32(agx, ts, 0x22);
+	put64(agx, ts + 0x04, fw_va(ta + 0x3c4));
+	put64(agx, ts + 0x0c, fw_va(ta + 0x40));
+	put64(agx, ts + 0x14, fw_va(bmd));
+	put64(agx, ts + 0x1c, fw_va(bms));
+	put64(agx, ts + 0x24, fw_va(ta_stats));
+	put64(agx, ts + 0x2c, fw_va(agx->taq.info));
+	put64(agx, ts + 0x34, fw_va(ta + 0x550));
+	put32(agx, ts + 0x3c, ctx);
+	/* 21B91 StartTA takes the low six bits of +0x44 and the upper
+	 * context field from +0x3c. Native TA +0x44 and 3D +0x54 have the
+	 * same descriptor+0x140->+8 producer; our 3D already uses ctx there.
+	 * Leaving TA +0x44 zero writes ctx<<8 to RGX +0x10208 rather than
+	 * ctx|(ctx<<8), unlike the working XS active-TA path. */
+	put32(agx, ts + 0x44, ctx);
+	/* Native 21B91 +0x50 is the descriptor's auxiliary dword (+0xd30),
+	 * not the completion event ID.  This bounded render has no auxiliary
+	 * descriptor, as in BadApple's corresponding XS +0x48 field. */
+	put32(agx, ts + 0x50, 0);
+	put64(agx, ts + 0x5c, fw_va(ta + 0x488));
+	put64(agx, ts + 0x64, fw_va(ta + 0x594));
+	/* XS native/BadApple both mirror cmd+0x580 at StartTA+0x6c.
+	 * iPad native instead mirrors cmd+0x588 at StartTA+0x74; do not
+	 * transplant XS's literal 4 into the shifted 21B91 record. */
+	put32(agx, ts + 0x74, get_unaligned_le32(buf + ta + 0x588));
+	/* Native J171 StartTA stores the command's +4 qword as a scalar.
+	 * Firmware compares it with *(u64 *)(ts+0x84); publishing its GPU
+	 * address instead always trips the scene+0xbc bypass status. */
+	put64(agx, ts + 0x7c, get_unaligned_le64(buf + ta + 4));
+	put64(agx, ts + 0x84, fw_va(sc + 0x20));
+	put32(agx, ts + 0x94, 0x40001);
+	/* Native FinalizeTA (0x64) and End. */
+	put32(agx, tf, 0x23);
+	put64(agx, tf + 0x04, fw_va(bms));
+	put64(agx, tf + 0x0c, fw_va(bmd));
+	put64(agx, tf + 0x14, fw_va(ta_stats));
+	put64(agx, tf + 0x1c, fw_va(agx->taq.info));
+	/* iPad AGXG11P sub_FFFFFFF00846D7CC: +0x24 is a pointer,
+	 * +0x2c/+0x30 are separate scalars, unlike XS FinalizeTA. */
+	put64(agx, tf + 0x24, fw_va(ta + 0x550));
+	put32(agx, tf + 0x2c, ctx);
+	put32(agx, tf + 0x30, 0);
+	put64(agx, tf + 0x34, fw_va(ta + 0x488));
+	put32(agx, tf + 0x3c, 0);
+	put32(agx, tf + 0x40, 0);
+	put64(agx, tf + 0x44, fw_va(sc + 8));
+	/* EVC completion count, not the GPU stamp: FW 0x1c20c only
+	 * unlinks when this counter equals EVC+0xc (one command). */
+	put32(agx, tf + 0x4c, 1);
+	put64(agx, tf + 0x50, 0);
+	put32(agx, tf + 0x54, -(0x94 + 4));
+	put64(agx, tf + 0x5c, fw_va(ta + 0x5d4));
+	put32(agx, tf + 0x64, 0x18 | 0x40 << 24);
+	/* Native Start3D (0xa4), wait, Finalize3D (0x84), End. */
+	put32(agx, fs, 0x24);
+	put64(agx, fs + 0x04, fw_va(d3 + 0x3c8));
+	put64(agx, fs + 0x0c, fw_va(d3 + 0x80));
+	put64(agx, fs + 0x14, fw_va(bms));
+	put64(agx, fs + 0x1c, fw_va(d3_stats));
+	put64(agx, fs + 0x24, fw_va(d3 + 0x888));
+	put64(agx, fs + 0x2c, fw_va(d3 + 0x88c));
+	put64(agx, fs + 0x34, fw_va(d3 + 0x8b8));
+	put64(agx, fs + 0x3c, fw_va(agx->fragq.info));
+	put64(agx, fs + 0x44, fw_va(d3));
+	put32(agx, fs + 0x4c, ctx);
+	put32(agx, fs + 0x54, ctx);
+	put64(agx, fs + 0x6c, fw_va(d3 + 0x770));
+	put64(agx, fs + 0x74, fw_va(d3 + 0x8f0));
+	put32(agx, fs + 0x90, EV_3D);
+	/* Native 21B91 0x8469660/0x84696e0 copies cmd+4's VALUE.
+	 * FW 0xfdac compares this scalar against *(fs+0x9c); a pointer
+	 * here sets cmd+0x8b8 and skips the hardware 3D kick. */
+	put64(agx, fs + 0x94, get_unaligned_le64(buf + d3 + 4));
+	put64(agx, fs + 0x9c, fw_va(sc + 0x60));
+	put32(agx, fs + 0xa4, 0x401);
+	put32(agx, ff, 0x25);
+	put32(agx, ff + 0x04, EV_3D);
+	put64(agx, ff + 0x0c, fw_va(sc + 0x48));
+	put32(agx, ff + 0x14, 1);
+	put64(agx, ff + 0x1c, fw_va(bms));
+	put64(agx, ff + 0x24, fw_va(sc + 0x80));
+	put64(agx, ff + 0x2c, 1);
+	put64(agx, ff + 0x34, fw_va(d3_stats));
+	put64(agx, ff + 0x3c, fw_va(d3 + 0x8b8));
+	put64(agx, ff + 0x44, fw_va(d3 + 0x888));
+	put64(agx, ff + 0x4c, fw_va(agx->fragq.info));
+	put64(agx, ff + 0x54, fw_va(d3));
+	put32(agx, ff + 0x5c, ctx);
+	put64(agx, ff + 0x64, fw_va(d3 + 0x770));
+	put32(agx, ff + 0x78, -(0xa4 + 4));
+	put64(agx, ff + 0x7c, fw_va(d3 + 0x930));
+	put32(agx, ff + 0x84, 0x18 | 0x40 << 24);
+	if (agx21_patch_render_microseq(buf + ta, AGX_PAGE, 0,
+		fw_va(ts), 0x100) ||
+	    agx21_patch_render_microseq(buf + d3, AGX_PAGE, 1,
+		fw_va(fs), 0x130))
+		return -EINVAL;
+	return 0;
+}
+
 /*
  * Queue the TA job behind an InitBuffer. The 3D job waits in its ring until
  * agx_complete() sees the TA stamp.
@@ -781,21 +1029,62 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	struct dma_fence *fence;
 	struct rn_tiling t;
 	u32 sc = agx->rn.scratch, init = agx->rn.init;
+	u32 render_stamp = DONE_STAMP;
 	u64 utile = (r->utile_width_px / 16) << 12 | (r->utile_height_px / 16) << 14 |
 		    ilog2(r->samples);
 
 	if (agx->wedged)
 		return ERR_PTR(-EIO);
+	if (agx->ipad_memory) {
+		int ret = agx21_render_next_stamp(agx->ipad_transport, &render_stamp);
+
+		if (ret)
+			return ERR_PTR(ret);
+	}
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
 
 	rn_tiling(r->width_px, r->height_px, r->utile_width_px, r->utile_height_px, &t);
+	if (agx->ipad_memory &&
+	    (!agx->ipad_memory->render_resources_reserved ||
+	     r->width_px > AGX21_RENDER_MAX_WIDTH ||
+	     r->height_px > AGX21_RENDER_MAX_HEIGHT ||
+	     r->layers != 1 || r->samples != 1 ||
+	     t.rgn_pages * SZ_4K > agx->ipad_memory->objects[
+		 agx->ipad_memory->render_resources.tilemap].size ||
+	     t.tpc_pages * SZ_4K > agx->ipad_memory->objects[
+		 agx->ipad_memory->render_resources.tpc].size)) {
+		kfree(fence);
+		return ERR_PTR(-EOPNOTSUPP);
+	}
 	memset(agx->buf + sc, 0, 0x100);
 	put64(agx, sc + 0x20, 1);
 	put64(agx, sc + 0x60, 1);
+	if (agx->ipad_memory)
+		dev_dbg(agx->dev,
+			 "J171 RENDER INPUT flags=%#x empty_tiles=%u bg=%#llx/%#x eot=%#llx/%#x\n",
+			 r->flags,
+			 !!(r->flags & DRM_ASAHI_RENDER_PROCESS_EMPTY_TILES),
+			 (unsigned long long)r->bg.usc, r->bg.rsrc_spec,
+			 (unsigned long long)r->eot.usc, r->eot.rsrc_spec);
 	rn_ta(agx, ctx, r, &t, utile);
 	rn_frag(agx, ctx, r, &t, utile);
+	if (agx->ipad_memory) {
+		int ret;
+		ret = agx21_render_rewrite(agx, ctx, render_stamp);
+		if (!ret)
+			ret = agx21_asahi_render(agx->ipad_transport, ctx,
+				agx->rn.ta, agx->rn.frag, sc);
+		if (ret) {
+			kfree(fence);
+			return ERR_PTR(ret);
+		}
+		dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock,
+			agx->fence_ctx, ++agx->fence_seqno);
+		dma_fence_signal(fence);
+		return fence;
+	}
 
 	dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock, agx->fence_ctx,
 		       ++agx->fence_seqno);
@@ -890,6 +1179,11 @@ void agx_fw_timeout(struct agx_device *agx)
 {
 	struct dma_fence *fence;
 	u64 st;
+	if (agx->ipad_memory) {
+		agx->wedged = true;
+		dev_err(agx->dev, "J171 firmware job timeout; reboot required\n");
+		return;
+	}
 
 	if (agx_complete(agx)) {
 		dev_warn(agx->dev, "job finished without an event\n");
@@ -1094,6 +1388,19 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
  */
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx)
 {
+	if (agx->ipad_memory) {
+		u32 old_fw, new_host;
+
+		/* J171's generation buffers are owned by the already-published
+		 * 21B91 InitData.  Never use XS offsets into that arena. */
+		wmb();
+		if (agx21_memory_request_tlb_flush(agx->ipad_memory, ctx,
+					   &old_fw, &new_host)) {
+			agx->wedged = true;
+			dev_err(agx->dev, "J171 TLB generation update failed for context %u\n", ctx);
+		}
+		return;
+	}
 	wmb();
 	WRITE_ONCE(*(u32 *)(agx->buf + agx->gen + ctx * 4),
 		   READ_ONCE(*(u32 *)(agx->buf + agx->gen_fw + ctx * 4)) + BIT(22));

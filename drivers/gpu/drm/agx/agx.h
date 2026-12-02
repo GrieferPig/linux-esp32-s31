@@ -36,6 +36,9 @@
 #define AGX_PAGE		SZ_16K
 
 struct agx_vm;
+struct agx_bo_capture;
+struct agx21_memory;
+struct platform_device;
 struct apple_rtkit;
 struct drm_asahi_cmd_render;
 struct asc_segment;
@@ -44,6 +47,10 @@ struct drm_gem_object;
 struct agx_device {
 	struct drm_device drm;
 	struct device *dev;
+	/* Non-NULL only when the J171/21B91 transport owns InitData.  The
+	 * ordinary XS firmware builder must never run for this device. */
+	struct agx21_memory *ipad_memory;
+	void *ipad_transport;
 	struct apple_rtkit *rtk;
 	const struct asc_segment *segs;
 	int nsegs;
@@ -82,6 +89,14 @@ struct agx_device {
 
 #define to_agx(d) container_of(d, struct agx_device, drm)
 
+struct agx_device *agx21_asahi_register(struct platform_device *pdev,
+	void *transport, struct agx21_memory *memory);
+int agx21_asahi_run(void *transport, u32 ctx, u64 args, u64 stream);
+int agx21_render_next_stamp(void *transport, u32 *stamp);
+int agx21_asahi_render(void *transport, u32 ctx, u32 ta_cmd, u32 frag_cmd,
+ u32 scratch);
+int agx21_render_init(struct agx_device *agx);
+
 /* agx_fw.c */
 int agx_fw_init(struct agx_device *agx, void __iomem *asc);
 struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stream);
@@ -103,6 +118,8 @@ int agx_vm_unbind(struct agx_vm *vm, u64 addr, u64 range);
 void agx_vm_unmap_object(struct agx_vm *vm, struct drm_gem_object *obj);
 struct agx_vm *agx_vm_job_start(struct agx_vm *vm);
 void agx_vm_job_end(struct agx_vm *vm);
+struct agx_bo_capture *agx_vm_capture_begin(struct agx_vm *vm);
+void agx_vm_capture_end(struct agx_bo_capture *capture);
 struct dma_fence *agx_vm_run(struct agx_vm *vm, u64 stream,
 			     const struct drm_asahi_cmd_render *render);
 

@@ -5,7 +5,8 @@
  *
  *  - USC addresses are relative to AGX_USC_BASE, which the firmware loads
  *    for every context, so queues must use it as usc_exec_base.
- *  - No helper programs, or layered or very large renders yet.
+ *  - No helper programs, layered or very large renders, or single-page
+ *    binds yet.
  *    Sampler heaps and timestamps are accepted and ignored; timestamp
  *    objects are only kept so that Mesa can bind them.
  *  - Each compute or render command is one scheduler job. Every queue is an entity
@@ -33,6 +34,8 @@
 #include <linux/xarray.h>
 
 #include "agx.h"
+#include "agx_21b91_memory.h"
+#include "agx_21b91_power.h"
 
 #define MAX_COMMANDS	64
 #define MAX_SYNCS	64
@@ -48,6 +51,7 @@ struct agx_job {
 	struct agx_vm *vm;
 	u64 stream;
 	struct drm_asahi_cmd_render *render;	/* or a compute stream */
+	struct agx_bo_capture *bo_capture;
 };
 
 #define to_job(j) container_of(j, struct agx_job, base)
@@ -120,6 +124,10 @@ static int agx_get_params(struct drm_device *drm, void *data, struct drm_file *f
 		.max_commands_per_submission = MAX_COMMANDS,
 		.command_timestamp_frequency_hz = 1000000000,
 	};
+	if (to_agx(drm)->ipad_memory)
+		p.command_timestamp_frequency_hz = 24000000;
+	if (to_agx(drm)->ipad_memory)
+		p.gpu_revision = 0x10; /* J171 G11P_B0, not XS's B1 */
 
 	if (args->param_group || args->pad)
 		return -EINVAL;
@@ -427,6 +435,8 @@ static int agx_walk(const u8 *cmdbuf, u32 size, u64 *streams,
 			streams[n++] = c.cdm_ctrl_stream_base;
 			break;
 		case DRM_ASAHI_CMD_RENDER:
+			/* J171 currently has a proven compute command only.  The
+			 * XS render producer must never reach 21B91 firmware. */
 			if (h.size != sizeof(**renders) || n == MAX_COMMANDS ||
 			    agx_fw_render_check((const void *)(cmdbuf + o)))
 				return -EINVAL;
@@ -485,6 +495,7 @@ static void agx_put_outs(struct agx_out *outs, u32 n)
 
 static void agx_job_free(struct agx_job *job)
 {
+	agx_vm_capture_end(job->bo_capture);
 	drm_sched_job_cleanup(&job->base);
 	agx_vm_job_end(job->vm);
 	kfree(job->render);
@@ -531,6 +542,14 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	n = ret = agx_walk(cmdbuf, args->cmdbuf_size, streams, renders);
 	if (ret < 0)
 		goto out_free;
+	if (to_agx(drm)->ipad_memory &&
+	    !to_agx(drm)->ipad_memory->render_resources_reserved) {
+		for (i = 0; i < n; i++)
+			if (renders[i]) {
+				ret = -EOPNOTSUPP;
+				goto out_free;
+			}
+	}
 	ret = agx_get_outs(file, syncs + args->in_sync_count, args->out_sync_count, outs);
 	if (ret)
 		goto out_outs;
@@ -616,6 +635,8 @@ static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 {
 	struct agx_job *job = to_job(sj);
 
+	if (job->render)
+		job->bo_capture = agx_vm_capture_begin(job->vm);
 	return agx_vm_run(job->vm, job->stream, job->render);
 }
 
@@ -666,7 +687,7 @@ static const struct drm_driver agx_drm_driver = {
 	.num_ioctls = ARRAY_SIZE(agx_ioctls),
 	.fops = &agx_fops,
 	.gem_create_object = agx_gem_create_object,
-	/* Imports map their pages for the GPU (agx_vm_bind uses the table) */
+	/* GPU binds require an already DMA-mapped imported SG table. */
 	.gem_prime_import_sg_table = drm_gem_shmem_prime_import_sg_table,
 	.dumb_create = drm_gem_shmem_dumb_create,
 	/* Mesa picks its driver by this name; this is the Asahi uAPI. */
@@ -681,6 +702,63 @@ static void agx_sched_fini(void *sched)
 	drm_sched_fini(sched);
 }
 
+/* Register BadApple's Asahi uAPI only after the J171 transport has started
+ * its own 21B91 firmware and published its iPad-specific InitData.  None of
+ * the XS InitData, queue or power startup code is called on this path. */
+struct agx_device *agx21_asahi_register(struct platform_device *pdev,
+	void *transport, struct agx21_memory *m)
+{
+	struct device *dev = &pdev->dev;
+	struct agx_device *agx;
+	unsigned int i;
+	int ret;
+
+	if (!transport || !m || !m->published || m->size != AGX21_ARENA_BYTES)
+		return ERR_PTR(-EINVAL);
+	agx = devm_drm_dev_alloc(dev, &agx_drm_driver, struct agx_device, drm);
+	if (IS_ERR(agx))
+		return agx;
+	agx->dev = dev;
+	agx->ipad_memory = m;
+	agx->ipad_transport = transport;
+	agx->buf = m->arena;
+	agx->pa = m->arena_pa;
+	if (m->render_resources_reserved) {
+		ret = agx21_render_init(agx);
+		if (ret)
+			return ERR_PTR(ret);
+	}
+	mutex_init(&agx->ctx_lock);
+	spin_lock_init(&agx->fence_lock);
+	agx->fence_ctx = dma_fence_context_alloc(1);
+	for (i = 0; i < AGX_NR_CTX; i++)
+		agx->pc[i] = m->objects[AGX21_MEM_PC_BASE + i].offset;
+	agx->pd_pool = dmam_pool_create("j171-agx-pd", dev, 0x1000, AGX_PAGE, 0);
+	agx->pt_pool = dmam_pool_create("j171-agx-pt", dev, 0x400, AGX_PAGE, 0);
+	if (!agx->pd_pool || !agx->pt_pool)
+		return ERR_PTR(-ENOMEM);
+	ret = agx_vm_map_chunk(agx); /* verify, never replace, J171 shared map */
+	if (ret)
+		return ERR_PTR(ret);
+	ret = drm_sched_init(&agx->sched, &(struct drm_sched_init_args){
+		.ops = &agx_sched_ops,
+		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
+		.credit_limit = 1,
+		.timeout = msecs_to_jiffies(JOB_TIMEOUT_MS),
+		.name = "j171-agx",
+		.dev = dev,
+	});
+	if (ret)
+		return ERR_PTR(ret);
+	ret = devm_add_action_or_reset(dev, agx_sched_fini, &agx->sched);
+	if (ret)
+		return ERR_PTR(ret);
+	ret = drm_dev_register(&agx->drm, 0);
+	if (ret)
+		return ERR_PTR(ret);
+	return agx;
+}
+
 static int agx_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -688,6 +766,12 @@ static int agx_probe(struct platform_device *pdev)
 	struct resource *res;
 	void __iomem *asc;
 	int len, ret;
+
+	/* J171 has a different firmware ABI. The explicit test entry never
+	 * reaches the XS InitData, queues or render/compute methods below.
+	 */
+	if (of_machine_is_compatible("apple,j171a"))
+		return agx21_transport_probe(pdev);
 
 	agx = devm_drm_dev_alloc(dev, &agx_drm_driver, struct agx_device, drm);
 	if (IS_ERR(agx))
@@ -755,6 +839,7 @@ static int agx_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id agx_of_match[] = {
+	{ .compatible = "cascadia,j171a-agx-21b91" },
 	{ .compatible = "apple,t8020-agx" },
 	{ }
 };
