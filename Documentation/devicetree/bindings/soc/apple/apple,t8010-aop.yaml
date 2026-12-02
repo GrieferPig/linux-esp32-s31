@@ -71,6 +71,12 @@ properties:
   power-domains:
     maxItems: 1
 
+  clocks:
+    maxItems: 4
+    description:
+      Clocks the firmware's own peripherals need from its start on, such
+      as the MCLK of a speaker amplifier the firmware brings up itself.
+
   apple,ecid:
     $ref: /schemas/types.yaml#/definitions/uint64
     description:
@@ -174,7 +180,8 @@ properties:
       The firmware's audio service. On the A10 and A10X it generates the
       clock of the PDM microphones, which the application processor's PDM
       controller records from. On the A12 it generates the audio codec's
-      24 MHz second master clock.
+      24 MHz second master clock and, where the firmware runs a speaker
+      amplifier, switches that amplifier.
     properties:
       compatible:
         oneOf:
@@ -186,6 +193,11 @@ properties:
 
       "#clock-cells":
         const: 0
+
+      "#sound-dai-cells":
+        const: 0
+        description:
+          A12 only. The speaker amplifier the firmware runs, as a DAI.
 
     required:
       - compatible
