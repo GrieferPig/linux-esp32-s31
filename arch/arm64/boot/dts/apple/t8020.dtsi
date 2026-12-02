@@ -743,6 +743,37 @@
 			};
 		};
 
+		/*
+		 * The AOP's two I2C masters, the same PA Semi block as the AP's.
+		 * The AOP firmware puts a DMA front end in front of them; on a board
+		 * whose AOP stays stopped, Linux drives the masters directly (iBoot
+		 * already muxes their pins). Their interrupts go to the AOP, so the
+		 * driver polls. i2cm0 carries the light and proximity sensors, i2cm1
+		 * the compass, barometer and bottom speaker amp. Never enable them
+		 * on a board that runs the AOP firmware, which owns them there. Not
+		 * named i2c@: m1n1 disables every i2c@ node missing from /arm-io,
+		 * and these live under the AOP in the ADT.
+		 */
+		aop_i2c0: aop-i2c@24a854000 {
+			compatible = "apple,t8020-i2c", "apple,i2c";
+			reg = <0x2 0x4a854000 0x0 0x1000>;
+			clocks = <&clkref>;
+			power-domains = <&ps_aop_i2cm0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		aop_i2c1: aop-i2c@24a858000 {
+			compatible = "apple,t8020-i2c", "apple,i2c";
+			reg = <0x2 0x4a858000 0x0 0x1000>;
+			clocks = <&clkref>;
+			power-domains = <&ps_aop_i2cm1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		/* The always-on processor's GPIOs, 52 pins. */
 		pinctrl_aop: pinctrl@24a820000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";

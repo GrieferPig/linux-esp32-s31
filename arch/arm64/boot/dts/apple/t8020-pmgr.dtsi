@@ -983,4 +983,34 @@
 		#reset-cells = <0>;
 		label = "smc-i2cm1";
 	};
+
+	/*
+	 * Id 0x31: the AOP firmware turns it on with its I2C and SPI masters,
+	 * and the masters are known to work with it on, so they hang off it.
+	 */
+	ps_aop_31: power-controller@840b0 {
+		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
+		reg = <0x840b0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "aop_31";
+	};
+
+	ps_aop_i2cm0: power-controller@84088 {
+		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
+		reg = <0x84088 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "aop_i2cm0";
+		power-domains = <&ps_aop_31>;
+	};
+
+	ps_aop_i2cm1: power-controller@84090 {
+		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
+		reg = <0x84090 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "aop_i2cm1";
+		power-domains = <&ps_aop_31>;
+	};
 };
