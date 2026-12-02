@@ -225,6 +225,25 @@ config MTD_APPLE_H2FMI
 
 	  If unsure, say N.
 
+config MTD_APPLE_H2FMI_P105_CAPTURE
+	tristate "Read-only raw flash capture for the iPad mini 1 (P105)"
+	depends on MTD_APPLE_H2FMI && MTD_APPLE_SFTL && OF
+	help
+	  Adds /dev/p105-capture, which streams raw pages, OOB and the
+	  controller status of each read from the P105's internal flash as
+	  PPNS records, read through the H2FMI provider's page reader: one
+	  block with its neighbours as controls, the 16 GB VFL banks, or a
+	  whole flash view in block ranges for a raw backup. The host tools
+	  that read and verify it are in OrchardLinux/orchard (tools/p105).
+
+	  The device is read-only. It is root-only (mode 0400), needs
+	  CAP_SYS_RAWIO, refuses an open for writing with -EROFS, and has
+	  no write, program or erase path. It loads only on an apple,p105ap
+	  machine with the apple-sftl provider bound to apple-h2fmi.
+
+	  To compile this as a module, choose M here: the module will be
+	  called p105_capture. If unsure, say N.
+
 config MTD_APPLE_H2FMI_FAULT_INJECT
 	bool "Test-only program and erase failure injection"
 	depends on MTD_APPLE_H2FMI && FAULT_INJECTION_DEBUG_FS
