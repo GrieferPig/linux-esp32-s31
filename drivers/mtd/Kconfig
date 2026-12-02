@@ -225,6 +225,11 @@ config MTD_APPLE_SFTL
 	  validates. Providers without a qualified erase operation return
 	  ENOSPC when their supply of blank blocks runs out.
 
+	  The LwVM partition parser adds only partitions stored in order on
+	  applesftlN. Those that iOS stored in scattered chunks are added
+	  read-only as partitions of a second disk, applesftlNlwvm, with their
+	  LwVM number, PARTUUID and name.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL
@@ -236,6 +241,7 @@ config MTD_APPLE_SFTL_KUNIT_TEST
 	  readback and recovery using synthetic flash.
 	  Exercise native accounting, checkpoint page cuts, interrupted lane
 	  retirement, both replicated VFL banks and fresh-loader replay.
+	  Decode LwVM chunk maps and check the view of scattered partitions.
 	  All test media and provider operations are synthetic.
 
 source "drivers/mtd/chips/Kconfig"

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Synthetic LwVM headers: contiguous, interleaved and partial partitions. */
+/*
+ * Synthetic LwVM headers: contiguous, interleaved and partial partitions,
+ * and the view that lists the scattered ones in order.
+ */
 #include <kunit/test.h>
 #include <linux/crc32.h>
 #include <linux/errno.h>
@@ -20,6 +23,8 @@ static const u8 test_signature[16] = {
 struct lwvm_fixture {
 	u8 *header;
 	struct apple_sftl_lwvm *lwvm;
+	struct apple_sftl_lwvm *again;	/* the view's header, decoded */
+	struct apple_sftl_lwvm_view *view;
 };
 
 static void header_init(u8 *h, u64 media, u32 count)
@@ -66,8 +71,12 @@ static int lwvm_init(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->header = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
 	f->lwvm = kunit_kzalloc(test, sizeof(*f->lwvm), GFP_KERNEL);
+	f->again = kunit_kzalloc(test, sizeof(*f->again), GFP_KERNEL);
+	f->view = kunit_kzalloc(test, sizeof(*f->view), GFP_KERNEL);
 	KUNIT_ASSERT_NOT_NULL(test, f->header);
 	KUNIT_ASSERT_NOT_NULL(test, f->lwvm);
+	KUNIT_ASSERT_NOT_NULL(test, f->again);
+	KUNIT_ASSERT_NOT_NULL(test, f->view);
 	test->priv = f;
 	return 0;
 }
@@ -77,6 +86,15 @@ static u64 map(struct kunit *test, const struct apple_sftl_lwvm_part *part, u64 
 	u64 disk = U64_MAX;
 
 	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_map(part, offset, &disk), 0);
+	return disk;
+}
+
+static u64 view_map(struct kunit *test, const struct apple_sftl_lwvm_view *view, u64 offset)
+{
+	u64 disk = U64_MAX;
+
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_map(view, offset, &disk),
+			APPLE_SFTL_LWVM_PAGE_DISK);
 	return disk;
 }
 
@@ -283,6 +301,82 @@ static void lwvm_bad_tables(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, map(test, &f->lwvm->parts[0], 16383), 511 * 16384ULL + 16383);
 }
 
+/*
+ * Only the scattered partition is listed, from chunk 1 and in order, so the
+ * partition parser adds it under its own number, GUID and name; the one it
+ * adds to the disk already is cleared. Every view page reads the right
+ * disk page.
+ */
+static void lwvm_view(struct kunit *test)
+{
+	struct lwvm_fixture *f = test->priv;
+	struct apple_sftl_lwvm_view *view = f->view;
+	struct apple_sftl_lwvm_part *data = &f->again->parts[1];
+	static const u8 empty[0x80];
+	u64 disk = 0;
+
+	header_init(f->header, TEST_MEDIA, 2);
+	header_part(f->header, 0, 0, 2 * TEST_CHUNK, "System");
+	header_part(f->header, 1, 2 * TEST_CHUNK, 5 * TEST_CHUNK + 512, "Data");
+	header_map(f->header, 1, 0, 0);
+	header_map(f->header, 2, 0, 1);
+	header_map(f->header, 9, 1, 0);
+	header_map(f->header, 4, 1, 1);
+	header_map(f->header, 3, 1, 2);
+	header_map(f->header, 700, 1, 3);
+	header_seal(f->header);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_decode(f->header, TEST_MEDIA, f->lwvm), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_view(f->header, f->lwvm, view), 1);
+	KUNIT_EXPECT_EQ(test, view->media_bytes, TEST_MEDIA);
+
+	/* The partition parser's checks pass, and Data is now in order. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_decode(view->header, TEST_MEDIA, f->again), 0);
+	KUNIT_EXPECT_EQ(test, f->again->nr_parts, 2);
+	KUNIT_EXPECT_EQ(test, f->again->parts[0].error, -EINVAL);
+	KUNIT_EXPECT_MEMEQ(test, view->header + 0x200, empty, sizeof(empty));
+	KUNIT_EXPECT_EQ(test, data->error, 0);
+	KUNIT_EXPECT_FALSE(test, data->pieced);
+	KUNIT_EXPECT_STREQ(test, data->name, "Data");
+	KUNIT_EXPECT_MEMEQ(test, view->header + 0x280, f->header + 0x280, 0x80);
+	KUNIT_EXPECT_EQ(test, data->nr_chunks, 4);
+	KUNIT_EXPECT_EQ(test, map(test, data, 0), 1 * TEST_CHUNK);
+	KUNIT_EXPECT_EQ(test, map(test, data, 3 * TEST_CHUNK + 511), 4 * TEST_CHUNK + 511);
+	KUNIT_EXPECT_MEMEQ(test, view->header, f->header, 0x2c);
+
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_map(view, 0, &disk),
+			APPLE_SFTL_LWVM_PAGE_HEADER);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_map(view, 4095, &disk),
+			APPLE_SFTL_LWVM_PAGE_HEADER);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_map(view, 4096, &disk),
+			APPLE_SFTL_LWVM_PAGE_ZERO);
+	KUNIT_EXPECT_EQ(test, view_map(test, view, TEST_CHUNK), 9 * TEST_CHUNK);
+	KUNIT_EXPECT_EQ(test, view_map(test, view, 2 * TEST_CHUNK - 1), 10 * TEST_CHUNK - 1);
+	KUNIT_EXPECT_EQ(test, view_map(test, view, 2 * TEST_CHUNK), 4 * TEST_CHUNK);
+	KUNIT_EXPECT_EQ(test, view_map(test, view, 3 * TEST_CHUNK + 4096), 3 * TEST_CHUNK + 4096);
+	KUNIT_EXPECT_EQ(test, view_map(test, view, 4 * TEST_CHUNK + 511), 700 * TEST_CHUNK + 511);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_map(view, 5 * TEST_CHUNK, &disk),
+			APPLE_SFTL_LWVM_PAGE_ZERO);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_map(view, TEST_MEDIA, &disk),
+			APPLE_SFTL_LWVM_PAGE_ZERO);
+}
+
+/* Nothing scattered, nothing to list; broken partitions are left out too. */
+static void lwvm_view_empty(struct kunit *test)
+{
+	struct lwvm_fixture *f = test->priv;
+
+	header_init(f->header, TEST_MEDIA, 2);
+	header_part(f->header, 0, 0, 2 * TEST_CHUNK, "System");
+	header_part(f->header, 1, 2 * TEST_CHUNK, 4 * TEST_CHUNK, "Hole");
+	header_map(f->header, 1, 0, 0);
+	header_map(f->header, 2, 0, 1);
+	header_map(f->header, 9, 1, 1);
+	header_seal(f->header);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_decode(f->header, TEST_MEDIA, f->lwvm), 0);
+	KUNIT_EXPECT_EQ(test, f->lwvm->parts[1].error, -ENODATA);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view(f->header, f->lwvm, f->view), 0);
+}
+
 static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_chunk_size),
 	KUNIT_CASE(lwvm_contiguous),
@@ -290,6 +384,8 @@ static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_partial_last_chunk),
 	KUNIT_CASE(lwvm_broken_partitions),
 	KUNIT_CASE(lwvm_bad_tables),
+	KUNIT_CASE(lwvm_view),
+	KUNIT_CASE(lwvm_view_empty),
 	{}
 };
 
