@@ -263,3 +263,12 @@
 	dmas = <&sio 0x2c>;
 	dma-names = "tx1a";
 };
+
+/*
+ * The GPU firmware the iPad 8 is given is 17.1.1's (21B91), the build
+ * dr1408's backend fits; the driver recognises it from the firmware, and
+ * falls back to this.
+ */
+&gfx_asc {
+	apple,firmware-build = "21b91";
+};

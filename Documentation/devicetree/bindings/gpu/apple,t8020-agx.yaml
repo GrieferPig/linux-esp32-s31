@@ -46,6 +46,14 @@ properties:
       The firmware's segments as Apple's device tree lists them (32 bytes
       each: physical address, address in the firmware's space, size).
 
+  apple,firmware-build:
+    description:
+      The GPU firmware build the board's boot loader is given, for when the
+      driver cannot recognise the loaded firmware itself.
+    enum:
+      - 20g81
+      - 21b91
+
   apple,g11-core-perf-states:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description: The GPU's performance states, frequency and voltage pairs.
