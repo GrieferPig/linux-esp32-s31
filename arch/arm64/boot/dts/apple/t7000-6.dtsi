@@ -52,6 +52,16 @@
 			linux,code = <KEY_MUTE>;
 		};
 	};
+
+	/*
+	 * Each board sets its charge current from its ADT. The ADTs carry no
+	 * battery temperature limits; iOS's charging policy keeps this range.
+	 */
+	battery_info: battery {
+		compatible = "simple-battery";
+		operating-range-celsius = <0 45>;
+		alert-celsius = <10 40>;
+	};
 };
 
 /* The bq27540 gauge on UART5's HDQ line (ADT uart5/gas-gauge). */
@@ -67,6 +77,49 @@
 			compatible = "ti,bq27540-hdq";
 		};
 	};
+};
+
+/*
+ * SN2400 (Tigris) charger at i2c1 0x75 owns the battery HDQ mux; uart5's
+ * bq27540 gauge answers through it (ADT uart5/gas-gauge
+ * function-battery_swi_request -> i2c1/tigris). The charger's ADT node is
+ * the same on the iPhone 6 and 6 Plus.
+ */
+&i2c1 {
+	status = "okay";
+
+	charger@75 {
+		compatible = "apple,sn2400";
+		reg = <0x75>;
+
+		sn2400_charger: charger {
+			compatible = "apple,sn2400-charger";
+			monitored-battery = <&battery_info>;
+			/* ADT charger usb-input-limit-max */
+			input-current-limit-microamp = <2000000>;
+			mux-states = <&hdq_mux 0>;
+			mux-state-names = "hdq";
+		};
+
+		hdq_mux: hdq-mux {
+			compatible = "apple,sn2400-hdq-mux";
+			#mux-state-cells = <1>;
+		};
+	};
+};
+
+&hdq_onewire {
+	mux-states = <&hdq_mux 1>;
+	mux-state-names = "hdq";
+};
+
+&fuel_gauge {
+	monitored-battery = <&battery_info>;
+};
+
+/* The USB device controller tells the SN2400 driver what the USB host allows. */
+&usbdev {
+	usb-psy-name = "usb";
 };
 
 &framebuffer0 {
