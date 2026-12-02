@@ -56,7 +56,6 @@ MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
 #define EV			3
 #define EV_TA			4
 #define EV_3D			7
-#define RGX_MMU_FAULT_STATUS	0x17040
 #define DONE_STAMP		0xcafe0003
 /*
  * Render stamps count up by 0x100 per job, as Apple's do: bits 14:8 are the
@@ -1220,7 +1219,7 @@ static void agx_dump_trace(struct agx_device *agx)
 void agx_fw_timeout(struct agx_device *agx)
 {
 	struct dma_fence *fence;
-	u64 st;
+
 	if (agx->ipad_memory) {
 		agx->wedged = true;
 		dev_err(agx->dev, "J171 firmware job timeout; reboot required\n");
@@ -1231,11 +1230,12 @@ void agx_fw_timeout(struct agx_device *agx)
 		dev_warn(agx->dev, "job finished without an event\n");
 		return;
 	}
-	st = readq(agx->rgx + RGX_MMU_FAULT_STATUS);
-	dev_err(agx->dev,
-		"job timed out, GPU wedged; MMU fault %#llx: VA %#llx ctx %llu requester %llu %s type %llu\n",
-		st, (st >> 24) & ~0x3fULL, (st >> 16) & 0x3f, (st >> 8) & 0xff,
-		st & BIT(4) ? "read" : "write", (st >> 1) & 7);
+	/*
+	 * Only the firmware may touch the RGX registers: reading the MMU fault
+	 * status here took an SError on the iPhone XR (the block was off) and
+	 * reset the phone. Report what shared memory holds instead.
+	 */
+	dev_err(agx->dev, "job timed out, GPU wedged; reboot required\n");
 	if (agx->active_stamp == agx->rn.scratch + 0x40 &&
 	    READ_ONCE(*(u32 *)(agx->buf + agx->rn.scratch)) != agx->rn.ta_stamp)
 		dev_err(agx->dev, "render stuck in its TA job\n");

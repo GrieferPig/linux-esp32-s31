@@ -874,10 +874,6 @@ static int agx_probe(struct platform_device *pdev)
 	if (!res)
 		return dev_err_probe(dev, -EINVAL, "no sgx registers\n");
 	agx->sgx = res->start;
-	/* The firmware owns these; only read the fault status after a hang. */
-	agx->rgx = devm_ioremap(dev, res->start, resource_size(res));
-	if (!agx->rgx)
-		return -ENOMEM;
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "fender");
 	if (!res)
 		return dev_err_probe(dev, -EINVAL, "no fender registers\n");

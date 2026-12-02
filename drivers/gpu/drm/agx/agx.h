@@ -55,7 +55,6 @@ struct agx_device {
 	const struct asc_segment *segs;
 	int nsegs;
 	phys_addr_t sgx, fender;
-	void __iomem *rgx;		/* read only, for the MMU fault status */
 
 	/* Firmware structures, see agx_fw.c. */
 	void *buf;
