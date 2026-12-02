@@ -2121,10 +2121,15 @@ static int apple_dart_probe(struct platform_device *pdev)
 			dart->smmu_irq = platform_get_irq_byname_optional(pdev, "smmu");
 			if (dart->smmu_irq == -EPROBE_DEFER)
 				return -EPROBE_DEFER;
-			if (dart->smmu_irq < 0 && platform_irq_count(pdev) > 1)
+			if (dart->smmu_irq < 0 && platform_irq_count(pdev) > 1) {
 				dart->smmu_irq = platform_get_irq(pdev, 1);
-			if (dart->smmu_irq < 0)
-				return dart->smmu_irq;
+				if (dart->smmu_irq < 0)
+					return dart->smmu_irq;
+			}
+			/*
+			 * Otherwise the DART's interrupt covers the SMMU too
+			 * (dart-isp), and the DART's handler looks at both.
+			 */
 		}
 	}
 
@@ -2214,7 +2219,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_clk_disable;
 
-	if (dart->smmu) {
+	if (dart->smmu && dart->smmu_irq >= 0) {
 		ret = request_irq(dart->smmu_irq,
 				  dart->rpm ? apple_dart_rpm_smmu_irq :
 					      apple_dart_s5l8960x_smmu_irq,
