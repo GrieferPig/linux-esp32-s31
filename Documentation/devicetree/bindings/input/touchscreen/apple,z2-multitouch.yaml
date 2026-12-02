@@ -121,16 +121,24 @@ properties:
   firmware-name:
     maxItems: 1
     description:
-      Firmware file name. For D20 and D201 this is a prefix; the driver
-      appends -c1f5d-3.bin or -c1f5d-4.bin according to the personality
-      supplied by the bootloader.
+      Firmware file name. With apple,firmware-prefix, the file used when
+      the bootloader passes no personality.
+
+  apple,firmware-prefix:
+    $ref: /schemas/types.yaml#/definitions/string
+    description:
+      Start of the firmware file names on a board whose controllers come
+      with more than one firmware personality. The driver loads
+      <prefix>-<personality>.bin, the personality in lower case with its
+      comma as a dash (C1F5D,4 gives <prefix>-c1f5d-4.bin), and leaves the
+      touchscreen off if that file is missing.
 
   apple,hid-merge-personality:
     $ref: /schemas/types.yaml#/definitions/string
     description:
       Touch firmware personality from this unit's Apple Device Tree.
-      The bootloader supplies it together with the calibration, so it can
-      be absent from the static DTB. D20/D201 require it at driver probe.
+      The bootloader supplies it together with the calibration, so it is
+      absent from the static DTB.
 
   apple,z2-cal-blob:
     $ref: /schemas/types.yaml#/definitions/uint8-array
@@ -209,16 +217,6 @@ required:
   - touchscreen-size-y
 
 allOf:
-  - if:
-      properties:
-        compatible:
-          enum:
-            - apple,d20-touchscreen
-            - apple,d201-touchscreen
-    then:
-      properties:
-        apple,hid-merge-personality:
-          enum: ["C1F5D,3", "C1F5D,4"]
   - if:
       properties:
         compatible:
