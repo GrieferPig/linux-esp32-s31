@@ -34,7 +34,10 @@
  *   status     read one legacy status poll (requires arm and power)
  *   calibration write the same-unit signed FDR blob (binary, write-only)
  *              while the sensor is off; it is sent only from inside prepare
- *   prepare    write "run" once: reset/status/0x17 -> session -> patch ->
+ *   prepare    write "session" once for the same order up to the commit and
+ *              the operating state, without a calibration (the patch stays
+ *              loaded and the sensor powered), or
+ *              write "run" once: reset/status/0x17 -> session -> patch ->
  *              parameters -> commit -> calibration
  *   patch-hex  write the hex reply bytes from SBIO 0x5f
  *   patch      write "apply" once, keeping power on after success
@@ -2049,7 +2052,7 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
 	case MESA_A9_STEP_RESET:
 		mesa->flow.sanddollar = mesa->variant->sanddollar;
 		mesa->flow.pair_failcode = mesa->variant->pair_failcode;
-		/* AOP reset-begin/end (0x20/0x21) need an AOP client. */
+		/* With apple,aop-mesa the owner sends the AOP's reset notices. */
 		/* resetSensorAndLoadPatch: reset type 2 is a full rail cycle. */
 		return mesa_a9_session_power_cycle_locked(mesa);
 	case MESA_A9_STEP_STATUS:
@@ -2129,7 +2132,7 @@ static int mesa_a9_flow_run_step_locked(struct mesa_a9 *mesa,
  * session material, the calibration nor the proprietary patch blob is
  * exported or logged.
  */
-static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
+static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_only)
 {
 	struct mesa_a9_status st = { };
 	struct mesa_a9_flow_result r = { };
@@ -2147,8 +2150,11 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
 	if (mesa->session_attempted || mesa->patch_attempted ||
 	    mesa->calibration_attempted)
 		return -EALREADY;
-	if (!mesa->calibration_buf || !mesa->calibration_len)
+	if (!session_only && (!mesa->calibration_buf || !mesa->calibration_len))
 		return -ENOKEY;
+	/* Without the calibration steps nothing may be staged for them. */
+	if (session_only && mesa->calibration_buf)
+		return -EBUSY;
 
 	mesa->session_attempted = true;
 	WRITE_ONCE(mesa->session_ready, false);
@@ -2207,6 +2213,21 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa)
 		    (mesa_a9_flow_recognized_failure(&r) ||
 		     (mesa->variant->sanddollar && r.failed_cmd == 0x16 && r.sep_status)))
 			mesa->session_prepare_failcode = mesa->variant->pair_failcode;
+		/*
+		 * The session alone: stop once the commit and the operating
+		 * state went through. The sensor keeps its patch and stays
+		 * powered; no calibration is sent and no match can start.
+		 */
+		if (session_only && ran == MESA_A9_STEP_OPSTATE && !r.ret) {
+			mesa->last_status = st;
+			mesa->last_status_valid = st.raw[0] == MESA_A9_STATUS_HDR0;
+			memzero_explicit(&st, sizeof(st));
+			memzero_explicit(&r, sizeof(r));
+			dev_info(mesa->dev,
+				 "flow session-only: done through commit, steps=%u\n",
+				 mesa->flow.steps);
+			return 0;
+		}
 	}
 
 	/* A rejected 0x48 is ignored by Apple: the calibration still counts. */
@@ -2905,11 +2926,12 @@ static ssize_t mesa_a9_prepare_write(struct file *file,
 	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
 	if (ret)
 		return ret;
-	if (strcmp(strim(cmd), "run") && strcmp(strim(cmd), "1"))
+	if (strcmp(strim(cmd), "run") && strcmp(strim(cmd), "1") &&
+	    strcmp(strim(cmd), "session"))
 		return -EINVAL;
 
 	mutex_lock(&mesa->lock);
-	ret = mesa_a9_prepare_session_locked(mesa);
+	ret = mesa_a9_prepare_session_locked(mesa, !strcmp(strim(cmd), "session"));
 	mutex_unlock(&mesa->lock);
 	return ret ? ret : count;
 }
