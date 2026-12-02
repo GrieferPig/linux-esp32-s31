@@ -92,7 +92,12 @@
 	};
 
 	/* iBoot's scanout, as it leaves it: landscape 1024x768 (the K93's
-	 * panel is scanned out that way), read and verified on this board. */
+	 * panel is scanned out that way), read and verified on this board.
+	 * No "rotation" for simpledrm: this board's desktop is the landscape
+	 * screen as it stands, upright with the Home button on the left, and
+	 * the touchscreen (touchscreen-swapped-x-y) and the motion sensors'
+	 * mount matrices below are in that screen's axes.  A portrait desktop
+	 * would be a rotation here together with those turned back. */
 	framebuffer0: framebuffer@9f6fc000 {
 		compatible = "simple-framebuffer";
 		reg = <0x9f6fc000 0x300000>;
