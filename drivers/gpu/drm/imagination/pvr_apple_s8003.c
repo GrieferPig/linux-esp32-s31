@@ -492,6 +492,15 @@ struct pvr_apple_s8003 {
 	DECLARE_BITMAP(sets, S8003_PM_SETS);
 	u32 next_set;
 	atomic64_t pm_pool_bytes;	/* bytes in live PM pool objects */
+	struct mutex pm_shared_lock;	/* creating pm_shared[] */
+	struct {
+		struct pvr_gem_object *obj;
+		void *map;
+		u32 zeroed;		/* the firmware start it was last zeroed for */
+		const struct s8003_pm *user;	/* last scene's set; submit_lock */
+	} pm_shared[2];
+	u32 pm_shared_count;
+	atomic64_t pm_guard_waits;
 	/*
 	 * Which sets the firmware may be writing, for s8003_touch(): per set
 	 * the last geometry and fragment job on it (0: none this start), and
@@ -1001,6 +1010,7 @@ static void s8003_unmap(struct pvr_apple *apple)
 static void pvr_apple_s8003_fini(struct pvr_apple *apple)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
+	unsigned int i;
 
 	/* A firmware left running keeps its memory (t7000_stuck()) */
 	if (s->stuck)
@@ -1011,6 +1021,17 @@ static void pvr_apple_s8003_fini(struct pvr_apple *apple)
 		s->park_vm = NULL;
 	}
 	s8003_mem_fini(apple, &s->zero);
+	for (i = 0; i < ARRAY_SIZE(s->pm_shared); i++) {
+		struct pvr_gem_object *obj = s->pm_shared[i].obj;
+
+		if (!obj)
+			continue;
+		atomic64_sub(pvr_gem_object_size(obj), &s->pm_pool_bytes);
+		pvr_gem_object_vunmap(obj);
+		pvr_gem_object_put(obj);
+		s->pm_shared[i].obj = NULL;
+	}
+	WRITE_ONCE(s->pm_shared_count, 0);
 	s8003_mem_fini(apple, &s->pmsets);
 	s8003_mem_fini(apple, &s->shared);
 	s8003_mem_fini(apple, &s->root);
@@ -1924,7 +1945,7 @@ static unsigned int pvr_apple_s8003_vm_scenes(struct pvr_apple *apple,
 	return max(n, 1U);
 }
 
-static void s8003_pm_put(struct pvr_apple_s8003 *s, struct s8003_pm *pm)
+static void s8003_pm_put(struct pvr_apple_s8003 *s, struct s8003_pm *pm, unsigned int idx)
 {
 	unsigned long flags;
 
@@ -1933,8 +1954,13 @@ static void s8003_pm_put(struct pvr_apple_s8003 *s, struct s8003_pm *pm)
 		__clear_bit(pm->set, s->sets);
 	spin_unlock_irqrestore(&s->set_lock, flags);
 	if (pm->pool) {
-		atomic64_sub(pvr_gem_object_size(pm->pool), &s->pm_pool_bytes);
-		pvr_gem_object_vunmap(pm->pool);
+		if (pm->shared) {
+			if (s->pm_shared[idx].user == pm)
+				s->pm_shared[idx].user = NULL;
+		} else {
+			atomic64_sub(pvr_gem_object_size(pm->pool), &s->pm_pool_bytes);
+			pvr_gem_object_vunmap(pm->pool);
+		}
 		pvr_gem_object_put(pm->pool);
 	}
 	if (pm->next_pool) {
@@ -1997,7 +2023,7 @@ static void s8003_vm_put(struct pvr_apple *apple, struct s8003_vm *vm)
 	unsigned int e;
 
 	for (e = 0; e < 2; e++)
-		s8003_pm_put(apple->chip_data, &vm->pm[e]);
+		s8003_pm_put(apple->chip_data, &vm->pm[e], e);
 }
 
 static u64 s8003_pm_set_va(const struct s8003_pm *pm, u32 page)
@@ -2023,6 +2049,7 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 			  u32 blocks)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
+	unsigned int idx = pm - vm->pm;
 	u8 *control, *list, *free, *record;
 	u32 previous = 0, i, j, k;
 	u64 list_va, aux_va;
@@ -2033,6 +2060,8 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 	if (pm->built == s->gen && pm->blocks >= blocks)
 		return 0;
 	if (pm->blocks < blocks) {
+		if (WARN_ON_ONCE(pm->shared))
+			return -EINVAL;
 		if (!pm->next_pool || pm->next_blocks < blocks)
 			return -ENOMEM;
 		/* This set is idle. Its previous pool can now be retired. */
@@ -2050,9 +2079,14 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 	}
 	pm->built = 0;
 	pm->rec_seq = 0;
-	memset(pm->pool_map, 0, pvr_gem_object_size(pm->pool));
+	if (!pm->shared || s->pm_shared[idx].zeroed != s->gen) {
+		memset(pm->pool_map, 0, pvr_gem_object_size(pm->pool));
+		dma_sync_sgtable_for_device(apple_dev(apple), pm->pool->base.sgt,
+					    DMA_BIDIRECTIONAL);
+		if (pm->shared)
+			s->pm_shared[idx].zeroed = s->gen;
+	}
 	memset(pm->aux_map, 0, S8003_PM_AUX_SIZE);
-	dma_sync_sgtable_for_device(apple_dev(apple), pm->pool->base.sgt, DMA_BIDIRECTIONAL);
 	dma_sync_sgtable_for_device(apple_dev(apple), pm->aux->base.sgt, DMA_BIDIRECTIONAL);
 
 	control = s->pmsets.map + pm->set * S8003_PM_SET_SIZE;
@@ -2656,6 +2690,11 @@ static bool pvr_apple_s8003_vm_evictable(struct pvr_apple *apple,
 	return true;
 }
 
+static bool s8003_pm_shared_param = true;
+module_param_named(apple_pm_shared, s8003_pm_shared_param, bool, 0644);
+MODULE_PARM_DESC(apple_pm_shared,
+		 "Apple A9: one PM pool per set index for all VMs (default 1); read when a set first gets a pool");
+
 static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
@@ -2667,8 +2706,10 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		return;
 
 	mutex_lock(&apple->submit_lock);
-	seq_printf(m, "a9 pm pools bytes %lld shared 0 (pools 0 x 128 blocks) guard_waits 0\n",
-		   atomic64_read(&s->pm_pool_bytes));
+	seq_printf(m, "a9 pm pools bytes %lld shared %d (pools %u x %u blocks) guard_waits %lld\n",
+		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s8003_pm_shared_param),
+		   READ_ONCE(s->pm_shared_count), S8003_PM_BLOCKS_MAX,
+		   atomic64_read(&s->pm_guard_waits));
 	xa_for_each(&s->vms, index, vm) {
 		for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
 			struct s8003_pm *pm = &vm->pm[i];
@@ -2704,6 +2745,39 @@ static void s8003_pm_mark_ready(struct pvr_apple_s8003 *s, struct s8003_pm *pm)
 	spin_lock_irqsave(&s->set_lock, flags);
 	pm->ready = true;
 	spin_unlock_irqrestore(&s->set_lock, flags);
+}
+
+static int s8003_pm_shared_get(struct pvr_apple *apple, unsigned int i)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	struct pvr_gem_object *obj;
+	void *map;
+	int err = 0;
+
+	mutex_lock(&s->pm_shared_lock);
+	if (s->pm_shared[i].obj)
+		goto out;
+	obj = pvr_gem_object_create(apple->pvr_dev,
+				    S8003_PM_BLOCKS_MAX * S8003_PM_BLOCK_SIZE,
+				    PVR_BO_FW_FLAGS_DEVICE_CACHED);
+	if (IS_ERR(obj)) {
+		err = PTR_ERR(obj);
+		goto out;
+	}
+	map = pvr_gem_object_vmap(obj);
+	if (IS_ERR(map)) {
+		err = PTR_ERR(map);
+		pvr_gem_object_put(obj);
+		goto out;
+	}
+	s->pm_shared[i].obj = obj;
+	s->pm_shared[i].map = map;
+	s->pm_shared[i].zeroed = 0;
+	WRITE_ONCE(s->pm_shared_count, s->pm_shared_count + 1);
+	atomic64_add(pvr_gem_object_size(obj), &s->pm_pool_bytes);
+out:
+	mutex_unlock(&s->pm_shared_lock);
+	return err;
 }
 
 static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
@@ -2767,6 +2841,29 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 			mutex_unlock(&apple->submit_lock);
 		}
 		mutex_lock(&apple->submit_lock);
+		if (!pm->pool && !pm->next_pool && READ_ONCE(s8003_pm_shared_param)) {
+			mutex_unlock(&apple->submit_lock);
+			err = s8003_pm_shared_get(apple, i);
+			if (err)
+				goto out;
+			mutex_lock(&apple->submit_lock);
+			if (!pm->pool) {
+				pvr_gem_object_get(s->pm_shared[i].obj);
+				pm->pool = s->pm_shared[i].obj;
+				pm->pool_map = s->pm_shared[i].map;
+				pm->blocks = S8003_PM_BLOCKS_MAX;
+				pm->shared = true;
+				pm->built = 0;
+			}
+			s8003_pm_mark_ready(s, pm);
+			mutex_unlock(&apple->submit_lock);
+			continue;
+		}
+		if (pm->shared) {
+			s8003_pm_mark_ready(s, pm);
+			mutex_unlock(&apple->submit_lock);
+			continue;
+		}
 		need_pool = max(pm->blocks, pm->next_blocks) < blocks;
 		if (!need_pool)
 			s8003_pm_mark_ready(s, pm);
@@ -2850,6 +2947,27 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	if (!pm)
 		return s8003_submit_error(apple, vm, "geometry", -EBUSY, S8003_REFUSED_PM,
 					  "no PM set");
+
+	if (pm->shared) {
+		unsigned int idx = pm - vm->pm;
+		const struct s8003_pm *user = s->pm_shared[idx].user;
+
+		if (user && user != pm && user->scene == s->gen) {
+			enum pvr_apple_engine engine = user->td_seq ? APPLE_ENGINE_FRAG :
+								     APPLE_ENGINE_GEOM;
+			u32 last_seq = user->td_seq ? user->td_seq : user->ta_seq;
+
+			if ((s32)(pvr_apple_s8003_engine_done(apple, engine) - last_seq) < 0) {
+				atomic64_inc(&s->pm_guard_waits);
+				err = s8003_wait_done(apple, engine, last_seq);
+				if (err)
+					return s8003_submit_error(apple, vm, "geometry", err,
+								  S8003_REFUSED_PM,
+								  "shared PM pool busy");
+			}
+		}
+		s->pm_shared[idx].user = pm;
+	}
 
 	/*
 	 * Take the firmware's feedback. The worker does not allocate: a larger
@@ -3235,6 +3353,7 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	INIT_DELAYED_WORK(&s->drain_work, s8003_drain_work);
 	spin_lock_init(&s->tag_lock);
 	spin_lock_init(&s->set_lock);
+	mutex_init(&s->pm_shared_lock);
 	xa_init(&s->vms);
 	s->next_slot = v->slot_first;
 	err = devm_mutex_init(dev, &s->event_lock);
