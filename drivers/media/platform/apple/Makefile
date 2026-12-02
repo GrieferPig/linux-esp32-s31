@@ -2,3 +2,4 @@
 obj-y += isp/
 obj-y += vxd/
 obj-y += jpeg/
+obj-y += ave/
