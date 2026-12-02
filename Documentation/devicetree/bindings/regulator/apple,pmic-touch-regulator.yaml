@@ -33,6 +33,7 @@ properties:
       - apple,antigua-touch-core-regulator
       - apple,august-touch-analog-regulator
       - apple,chestnut-touch-hv-regulator
+      - apple,d2089-oscar-clk32-regulator
       - apple,d2089-oscar-core-regulator
       - apple,d2089-oscar-io-regulator
       - apple,d2089-oscar-sensors-regulator

@@ -12,3 +12,23 @@
  * to no differentiation between these 2 for now.
  */
 #include "s5l8960x-mini2.dtsi"
+
+/*
+ * Apple's device tree gives the mini 3's M7 (not the mini 2's) a clock
+ * function, oscar1_clock = <pmu 'GPIc' 0 0x79fb 0x49fb>, which iOS applies to
+ * the PMIC's first 32 kHz clock output register (0x400, 0x79 off, 0x49 on)
+ * before it boots the M7. This PMIC leaves it off; the M7 firmware halts with
+ * "PMU 32kclk is not working" until it is on.
+ */
+&{/soc/i2c@20a110000/pmic@3c} {
+	oscar_clk32: regulator-oscar-clk32 {
+		compatible = "apple,d2089-oscar-clk32-regulator";
+		regulator-name = "oscar-clk32";
+	};
+};
+
+&serial4 {
+	motion-coprocessor {
+		clk32-supply = <&oscar_clk32>;
+	};
+};

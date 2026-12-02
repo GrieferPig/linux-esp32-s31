@@ -96,6 +96,28 @@ static const struct regulator_desc apple_d2089_oscar_io = {
 	.disable_val = 0,
 };
 
+/*
+ * The 32 kHz clock output the M7 runs from on the iPad mini 3: Apple's device
+ * tree gives that board (not the mini 2) function-oscar1_clock = <pmu 'GPIc'
+ * 0 0x79fb 0x49fb>. iOS 12.5.8's 'GPIc' function applies (mask 0xfb, value
+ * 0x49 on or 0x79 off) to a PMIC register that its index 0 selects. That
+ * index-to-register mapping was not found in iOS; register 0x400 (0x79 at
+ * boot, next to 0x401 at 0x49) was inferred from a register dump and
+ * confirmed on an iPad mini 3: with it at 0x49 the M7 boots, without it the
+ * firmware halts with "PMU 32kclk is not working". A clock provider would be
+ * the usual form for a PMIC clock output; this follows the other M7 switches.
+ */
+static const struct regulator_desc apple_d2089_oscar_clk32 = {
+	.name = "d2089-oscar-clk32",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x400,
+	.enable_mask = 0xfb,
+	.enable_val = 0x49,
+	.disable_val = 0x79,
+};
+
 static const struct regulator_desc apple_d2089_oscar_sensors = {
 	.name = "d2089-oscar-sensors",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -391,6 +413,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2089-touch-core-regulator",
 		.data = &apple_d2089_touch_core,
+	},
+	{
+		.compatible = "apple,d2089-oscar-clk32-regulator",
+		.data = &apple_d2089_oscar_clk32,
 	},
 	{
 		.compatible = "apple,d2089-oscar-core-regulator",

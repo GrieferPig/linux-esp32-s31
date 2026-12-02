@@ -34,6 +34,11 @@ properties:
   sensors-supply:
     description: Sensor supply (Apple's sensor_power).
 
+  clk32-supply:
+    description:
+      PMIC 32 kHz clock output the M7 runs from, where the PMIC does not have
+      it on already (Apple's oscar1_clock, on the iPad mini 3).
+
   reset-gpios:
     maxItems: 1
 

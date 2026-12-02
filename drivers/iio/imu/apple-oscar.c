@@ -155,8 +155,10 @@ struct oscar {
 	struct serdev_device *serdev;
 	struct device *dev;
 	struct regulator *core, *io, *sensors;
+	/* PMIC 32 kHz clock output, on boards whose PMIC leaves it off */
+	struct regulator *clk32;
 	struct gpio_desc *reset;
-	bool core_on, io_on, sensors_on;
+	bool core_on, io_on, sensors_on, clk32_on;
 	const struct oscar_variant *variant;
 	const char *fw_name;
 
@@ -836,6 +838,9 @@ static void oscar_power_off(struct oscar *o)
 		regulator_disable(o->io);
 	if (o->core_on)
 		regulator_disable(o->core);
+	if (o->clk32_on)
+		regulator_disable(o->clk32);
+	o->clk32_on = false;
 	o->sensors_on = false;
 	o->io_on = false;
 	o->core_on = false;
@@ -977,6 +982,18 @@ static int oscar_boot(struct oscar *o, const u8 *image, size_t size)
 	memset(o->line, 0, sizeof(o->line));
 	spin_unlock_irqrestore(&o->lock, flags);
 
+	/*
+	 * The M7 firmware checks its 32 kHz clock at start and halts with
+	 * "PMU 32kclk is not working" without it. Where the PMIC leaves that
+	 * output off (the iPad mini 3), it has to be on before the M7 boots;
+	 * the order against the supplies is not known from iOS, and untested.
+	 */
+	if (o->clk32) {
+		ret = regulator_enable(o->clk32);
+		if (ret)
+			goto fail;
+		o->clk32_on = true;
+	}
 	ret = regulator_enable(o->core);
 	if (ret)
 		goto fail;
@@ -1146,6 +1163,12 @@ static int oscar_probe(struct serdev_device *serdev)
 	o->sensors = devm_regulator_get(dev, "sensors");
 	if (IS_ERR(o->sensors))
 		return dev_err_probe(dev, PTR_ERR(o->sensors), "sensors supply\n");
+	o->clk32 = devm_regulator_get_optional(dev, "clk32");
+	if (IS_ERR(o->clk32)) {
+		if (PTR_ERR(o->clk32) != -ENODEV)
+			return dev_err_probe(dev, PTR_ERR(o->clk32), "clk32 supply\n");
+		o->clk32 = NULL;
+	}
 	o->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(o->reset))
 		return dev_err_probe(dev, PTR_ERR(o->reset), "reset GPIO\n");
