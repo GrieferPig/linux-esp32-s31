@@ -129,6 +129,7 @@ static int apple_z2_d21_smc_rw(struct apple_smc *smc, smc_key key,
 #define APPLE_Z2_D21_FW_CONFIG_CPHA          BIT(3)
 #define APPLE_Z2_D21_FW_CONFIG_CPOL          BIT(4)
 #define APPLE_Z2_D21_FW_CONFIG_BOOT_TIMEOUT  BIT(8)
+#define APPLE_Z2_D21_FW_CONFIG_HBPP_VERSION  BIT(11)
 
 enum apple_z2_d21_protocol_state {
 	APPLE_Z2_D21_STATE_OFF,
@@ -197,6 +198,7 @@ struct apple_z2_d21 {
 	unsigned int z2_inter_packet_delay_us;
 	unsigned int z2_cs_delay_us;
 	unsigned int boot_timeout_ms;
+	u32 hbpp_version;
 	s16 sensor_max_x;
 	s16 sensor_min_x;
 	s16 sensor_max_y;
@@ -2978,15 +2980,10 @@ static const u8 *apple_z2_d21_build_iphone7_cal(struct apple_z2_d21 *z2,
 
 	put_unaligned_be16(0x18e1, blob_data);
 	put_unaligned_be16(APPLE_Z2_D21_HBPP_CMD_BLOB, blob_data + 2);
-	/*
-	 * The length field counts the payload words less one. Apple's own
-	 * container for this part stores its firmware blobs that way (63592
-	 * bytes carries 15897, 17312 carries 4327), and the calibration packet
-	 * shares the framing. Sending the plain word count makes the packet one
-	 * word too long, so the controller reads into the trailing checksum and
-	 * rejects every calibration blob.
+	/* Legacy containers retain their minus-one framing. A container that
+	 * explicitly declares HBPP 0x103 uses the full payload word count.
 	 */
-	put_unaligned_be16(words - 1, blob_data + 4);
+	put_unaligned_be16(words - (z2->hbpp_version >= 0x104), blob_data + 4);
 	put_unaligned_be16(address, blob_data + 6);
 	put_unaligned_be16(address >> 16, blob_data + 8);
 	header_checksum = 0;
@@ -3234,6 +3231,13 @@ static int apple_z2_d21_apply_fw_config(struct apple_z2_d21 *z2, const u8 *data,
 	cpha = apple_z2_d21_fw_config_word(data, 4);
 	cpol = apple_z2_d21_fw_config_word(data, 5);
 	boot_timeout = apple_z2_d21_fw_config_word(data, 9);
+	if (valid & APPLE_Z2_D21_FW_CONFIG_HBPP_VERSION) {
+		u32 version = apple_z2_d21_fw_config_word(data, 10);
+
+		if (version != 0x103 && version != 0x104)
+			return -EINVAL;
+		z2->hbpp_version = version;
+	}
 	if ((valid & APPLE_Z2_D21_FW_CONFIG_MIN_DMA) && min_dma) {
 		if (apple_z2_d21_uses_iphone_protocol(z2)) {
 			if (min_dma > APPLE_Z2_D21_RX_BUF_SIZE)
@@ -5355,6 +5359,8 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 
 	z2->spidev = spi;
 	z2->variant = info->variant;
+	/* Preserve existing containers that do not declare HBPP framing. */
+	z2->hbpp_version = 0x104;
 	z2->boot_timeout_ms = 20;
 	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		z2->z2_inter_packet_delay_us = 1000;
@@ -5509,6 +5515,28 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 	error = device_property_read_string(dev, "firmware-name", &z2->fw_name);
 	if (error)
 		return dev_err_probe(dev, error, "unable to get firmware name\n");
+	if (apple_z2_d21_is_d20(z2) || apple_z2_d21_is_d201(z2)) {
+		const char *personality;
+		const char *suffix;
+
+		error = device_property_read_string(dev, "apple,hid-merge-personality",
+						    &personality);
+		if (error)
+			return dev_err_probe(dev, error, "missing touch personality\n");
+		if (!strcmp(personality, "C1F5D,3"))
+			suffix = "c1f5d-3.bin";
+		else if (!strcmp(personality, "C1F5D,4"))
+			suffix = "c1f5d-4.bin";
+		else
+			return dev_err_probe(dev, -EINVAL, "unsupported touch personality\n");
+
+		z2->fw_name = devm_kasprintf(dev, GFP_KERNEL, "%s-%s",
+					   z2->fw_name, suffix);
+		if (!z2->fw_name)
+			return -ENOMEM;
+		dev_info(dev, "touch personality %s, firmware %s\n",
+			 personality, z2->fw_name);
+	}
 	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		static const struct {
 			const char *name;
