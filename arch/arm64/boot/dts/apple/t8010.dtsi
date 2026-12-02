@@ -407,6 +407,46 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The JPEG codec: two identical cores, each with a DART of its
+		 * own. The PMGR has one power state for both and their DARTs.
+		 */
+		dart_jpeg0: iommu@207b04000 {
+			compatible = "apple,t8010-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b04000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 197 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+		};
+
+		jpeg0: jpeg@207b00000 {
+			compatible = "apple,t8010-jpeg";
+			reg = <0x2 0x07b00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 196 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg0 0>;
+		};
+
+		dart_jpeg1: iommu@207b0c000 {
+			compatible = "apple,t8010-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b0c000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 200 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+		};
+
+		jpeg1: jpeg@207b08000 {
+			compatible = "apple,t8010-jpeg";
+			reg = <0x2 0x07b08000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 199 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg1 0>;
+		};
+
 		sio: dma-controller@20ae00000 {
 			compatible = "apple,t8010-sio";
 			reg = <0x2 0x0ae00000 0x0 0x10000>,
