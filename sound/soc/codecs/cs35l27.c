@@ -112,9 +112,10 @@
 /*
  * AMP_VOL_PCM is 11-bit two's complement in 1/8 dB, as on the CS35L41 and
  * CS35L45 (inferred). iOS writes -3 (0x7fd, 0x90f4c4 from the config's
- * 0x07fd); this driver starts at -40 dB.
+ * 0x07fd), as the AOP does for the iPhone XR's bottom amplifier, so both
+ * speakers start at the same level.
  */
-#define CS35L27_VOL_SAFE		(0x800 - 320)
+#define CS35L27_VOL_IOS			0x7fd
 
 struct cs35l27 {
 	struct device *dev;
@@ -314,12 +315,9 @@ static int cs35l27_configure(struct cs35l27 *cs)
 			    ARRAY_SIZE(cs35l27_cfg_post_classg));
 	if (ret)
 		return ret;
-	/*
-	 * AMP_PCM_CONTROL (0x90f514): iOS writes 0x1007fd under 0x1177ff,
-	 * [20] from the config; the volume starts low here instead.
-	 */
+	/* AMP_PCM_CONTROL (0x90f514): iOS writes 0x1007fd under 0x1177ff */
 	ret = regmap_update_bits(map, CS35L27_AMP_PCM_CONTROL, 0x1177ff,
-				 0x100000 | CS35L27_VOL_SAFE);
+				 0x100000 | CS35L27_VOL_IOS);
 	if (ret)
 		return ret;
 	ret = cs35l27_apply(cs, cs35l27_cfg_pcm, ARRAY_SIZE(cs35l27_cfg_pcm));
