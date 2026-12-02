@@ -21,6 +21,7 @@ allOf:
               - apple,s5l8940x-dwc2
               - apple,s5l8942x-dwc2
               - apple,s5l8950x-dwc2
+              - apple,s5l8955x-dwc2
     then:
       required:
         - phys
@@ -33,6 +34,10 @@ allOf:
 properties:
   compatible:
     oneOf:
+      - items:
+          - const: apple,s5l8955x-dwc2
+          - const: apple,s5l8940x-dwc2
+          - const: snps,dwc2
       - items:
           - const: apple,s5l8950x-dwc2
           - const: apple,s5l8942x-dwc2
