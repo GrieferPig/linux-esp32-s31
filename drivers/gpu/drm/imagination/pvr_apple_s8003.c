@@ -289,6 +289,40 @@ struct t7000_soc {
 };
 
 /*
+ * Where the A8-path firmware finds its boot objects. The offsets of the INIT,
+ * PLATFORM and CONTROL objects change between firmware builds (the A8's AGXG4P
+ * 133.6 from iOS 12.4 and the A8X's AGXG4G from iPadOS 15.8 differ), while
+ * the ring layout, the events, the slots and the MMU do not. One entry per
+ * known build: t7000_fw_g4p_b0 is the A8's, the only one the driver had
+ * before this table.
+ */
+struct t7000_fw_layout {
+	const char *build;		/* a short build label, for messages only */
+	/* INIT */
+	u32 init_objects;		/* the object list: CHANNEL x3, POLICY, 0x4b */
+	u32 init_tail;			/* the tail: 0x4e, 0x4c, PLATFORM, TAG_SEEN, 0x4f */
+	u32 init_coremem;		/* the core memory: a u32 META address, then a u64 VA */
+	/* PLATFORM */
+	u32 plat_border;		/* the BorderColorTable pointer */
+	u32 plat_pio;			/* the PIO window table, 4 x {phys, META address, size} */
+	u32 plat_chip_info;		/* three words: major class, minor class, cores */
+	u32 plat_perf_hi;		/* the highest performance state */
+	u32 plat_perf_count;		/* the number of performance states */
+	u32 plat_mhz;			/* the MHz table */
+	u32 plat_mv;			/* the mV table */
+	u32 plat_irq;			/* the host interrupt: AIC word, bit, time offset */
+	u32 plat_thread;		/* the second thread's entry: pc, then sp */
+	u32 plat_fence;			/* the FenceBuffer pointer */
+	u32 plat_image_va;		/* the image's VA */
+	u32 plat_vm_ptr;		/* a heap VA word (DAT 0x712fab8 on the A8) */
+	/* CONTROL */
+	u32 ctl_temp;			/* gpu_temperature_limit */
+	u32 ctl_power;			/* the power target */
+	u32 ctl_floor, ctl_ceiling;	/* the floor and ceiling performance states */
+	u32 ctl_tag_host, ctl_mmu_root;	/* the TAG_HOST and MMU_ROOT pointers */
+};
+
+/*
  * The A7's firmware writes at GPU VA 0xff_ffff_fff0 at boot, as context 0
  * (an MMU fault on the J71 without a page there: bank 1, tag 3); a scratch
  * page at the top of the 40-bit GPU VA space takes the write.
@@ -305,6 +339,7 @@ struct t7000_soc {
 struct s8003_variant {
 	const char *name;
 	const struct t7000_soc *soc;	/* the A8 path's SoC: A8 or A7 */
+	const struct t7000_fw_layout *fw; /* the A8 path's firmware layout */
 	u32 page_size;			/* the GPU page size the firmware's tables have */
 	u32 image_size;			/* the unpacked firmware image */
 	u32 root_size, shared_size;	/* the root and shared memory as mapped */
@@ -4036,6 +4071,32 @@ static const u32 s5l8960x_platform_38[] = {
 static const u32 s5l8960x_mhz[7] = { 0, 330, 390, 450, 165, 195, 225 };
 static const u32 s5l8960x_mv[7] = { 600, 871, 937, 1000, 871, 937, 1000 };
 
+/* The A8's firmware: AGXG4P 133.6 from iOS 12.4 (g4p_b0), the layout the driver always had */
+static const struct t7000_fw_layout t7000_fw_g4p_b0 = {
+	.build = "g4p_b0",
+	.init_objects = 0x88,
+	.init_tail = 0x470,
+	.init_coremem = 0x4a4,
+	.plat_border = 0x188,
+	.plat_pio = 0x190,
+	.plat_chip_info = 0x300,
+	.plat_perf_hi = 0x30c,
+	.plat_perf_count = 0x310,
+	.plat_mhz = 0x314,
+	.plat_mv = 0x354,
+	.plat_irq = 0x494,
+	.plat_thread = 0x4a0,
+	.plat_fence = 0x4a8,
+	.plat_image_va = 0x4b0,
+	.plat_vm_ptr = 0x4b8,
+	.ctl_temp = 0x34,
+	.ctl_power = 0xc66,
+	.ctl_floor = 0xc6a,
+	.ctl_ceiling = 0xc6e,
+	.ctl_tag_host = 0xd0e,
+	.ctl_mmu_root = 0xd12,
+};
+
 static const struct t7000_soc t7000_soc_a8 = {
 	.border_fw = T7000_BORDER_FW,
 	.ps_gfx = T7000_PMGR_PS_GFX,
@@ -4161,6 +4222,7 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 		{ s->rgx_phys, 0, 0x20000 },
 	};
 	const struct t7000_soc *soc = s->v->soc;
+	const struct t7000_fw_layout *fw = s->v->fw;
 	u8 *init, *platform, *policy, *control, *o4c;
 	u32 pmin, pmax;
 	unsigned int i;
@@ -4176,13 +4238,13 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 	for (i = 0; i < ARRAY_SIZE(rings); i++)
 		put32(init + 4 * i, s8003_object_addr(layout, rings[i]));
 	for (i = 0; i < ARRAY_SIZE(objects); i++)
-		put32(init + 0x88 + 4 * i, s8003_object_addr(layout, objects[i]));
+		put32(init + fw->init_objects + 4 * i, s8003_object_addr(layout, objects[i]));
 	for (i = 0; i < ARRAY_SIZE(tail); i++)
-		put32(init + 0x470 + 4 * i, s8003_object_addr(layout, tail[i]));
+		put32(init + fw->init_tail + 4 * i, s8003_object_addr(layout, tail[i]));
 	/* No core memory: the image's end, size 0 (0x84724c4; P4 0x40024000, 0xe1c0024000, 0) */
-	put32(init + 0x4a4, (lower_32_bits(S8003_IMAGE_VA + T7000_IMAGE_SIZE) + 0x40000000) |
+	put32(init + fw->init_coremem, (lower_32_bits(S8003_IMAGE_VA + T7000_IMAGE_SIZE) + 0x40000000) |
 			    0x40000000);
-	put64(init + 0x4a8, S8003_IMAGE_VA + T7000_IMAGE_SIZE);
+	put64(init + fw->init_coremem + 4, S8003_IMAGE_VA + T7000_IMAGE_SIZE);
 	/* Channel headers {0, self, 0, self + 8}; no channel 1 +0x778 on the A8 */
 	for (i = 0; i < 3; i++) {
 		u8 *channel = s8003_object(s, S8003_CHANNEL + i);
@@ -4202,7 +4264,7 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 	for (i = 0; i < ARRAY_SIZE(t7000_platform_38); i++)
 		put32(platform + 0x38 + 4 * i, soc->platform_38[i]);
 	for (i = 0; i < ARRAY_SIZE(pio); i++) {
-		u8 *entry = platform + 0x190 + 16 * i;
+		u8 *entry = platform + fw->plat_pio + 16 * i;
 
 		put64(entry, pio[i].phys);
 		put32(entry + 8, pio[i].addr);
@@ -4223,22 +4285,22 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 	put32(platform + 0x2dc, 1);	/* agf_frg_vce_inval */
 	/* chip info {major class, minor class, cores}: the A8's {2, 4, 4} */
 	for (i = 0; i < 3; i++)
-		put32(platform + 0x300 + 4 * i,
+		put32(platform + fw->plat_chip_info + 4 * i,
 		      s->chip_info[0] ? s->chip_info[i] : soc->chip_info[i]);
-	put32(platform + 0x30c, 3);	/* the highest performance state */
-	put32(platform + 0x310, soc->perf_count);
+	put32(platform + fw->plat_perf_hi, 3);	/* the highest performance state */
+	put32(platform + fw->plat_perf_count, soc->perf_count);
 	for (i = 0; i < ARRAY_SIZE(s->mhz); i++) {
-		put32(platform + 0x314 + 4 * i, s->mhz[i]);
-		put32(platform + 0x354 + 4 * i, s->mv[i]);
+		put32(platform + fw->plat_mhz + 4 * i, s->mhz[i]);
+		put32(platform + fw->plat_mv + 4 * i, s->mv[i]);
 	}
 	/* The interrupt to the host: its word and bit among the AIC's software sets (P4 0x10, 0x400) */
-	put32(platform + 0x494, 4 * (s->irq / 32));
-	put32(platform + 0x498, BIT(s->irq % 32));
-	put32(platform + 0x49c, AIC_TIME & 0xfff);	/* in the time window */
-	put32(platform + 0x4a0, s->thread_pc);
-	put32(platform + 0x4a4, s->thread_sp);
-	put64(platform + 0x4b0, S8003_IMAGE_VA);
-	put64(platform + 0x4b8, 0x700000000ull);	/* DAT 0x712fab8 */
+	put32(platform + fw->plat_irq, 4 * (s->irq / 32));
+	put32(platform + fw->plat_irq + 4, BIT(s->irq % 32));
+	put32(platform + fw->plat_irq + 8, AIC_TIME & 0xfff);	/* in the time window */
+	put32(platform + fw->plat_thread, s->thread_pc);
+	put32(platform + fw->plat_thread + 4, s->thread_sp);
+	put64(platform + fw->plat_image_va, S8003_IMAGE_VA);
+	put64(platform + fw->plat_vm_ptr, 0x700000000ull);	/* DAT 0x712fab8 */
 	put32(platform + 0x4c8, 0xffff);	/* agf_gtp_ks */
 	put32(platform + 0x4cc, 7);		/* agf_frg_ks */
 	put32(platform + 0x4d0, 7);		/* agf_compute_ks */
@@ -4254,14 +4316,14 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 	put64(policy + 0x1008, arch_timer_read_counter());	/* the governor's last sample */
 
 	put32(control + 0x28, 1);
-	put32(control + 0x34, 0x78);		/* gpu_temperature_limit */
+	put32(control + fw->ctl_temp, 0x78);	/* gpu_temperature_limit */
 	put32(control + 0x4a, 1);
-	put32(control + 0xc66, 1867);		/* power target */
+	put32(control + fw->ctl_power, 1867);	/* power target */
 	t7000_perf_range(soc, q, &pmin, &pmax);
-	put32(control + 0xc6a, 100 * pmin);	/* floor performance state */
-	put32(control + 0xc6e, 100 * pmax);	/* ceiling performance state */
-	put32(control + 0xd0e, s8003_object_addr(layout, S8003_TAG_HOST));
-	put32(control + 0xd12, s8003_object_addr(layout, S8003_MMU_ROOT));
+	put32(control + fw->ctl_floor, 100 * pmin);	/* floor performance state */
+	put32(control + fw->ctl_ceiling, 100 * pmax);	/* ceiling performance state */
+	put32(control + fw->ctl_tag_host, s8003_object_addr(layout, S8003_TAG_HOST));
+	put32(control + fw->ctl_mmu_root, s8003_object_addr(layout, S8003_MMU_ROOT));
 	put32(control + 0xd16, 1);
 	/* GPU context 0 runs on the kernel VM, whose catalogue the boot stream gives the BIF */
 	put64(s8003_object(s, S8003_MMU_ROOT),
@@ -4274,10 +4336,10 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 	if (s->a7_scratch.map)
 		memset(s->a7_scratch.map, 0, PVR_DEVICE_PAGE_SIZE);
 	put64(platform + 0x30, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_YUV]);
-	put64(platform + 0x188, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_BORDER]);
+	put64(platform + fw->plat_border, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_BORDER]);
 	put64(o4c, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_BRN44455]);
 	if (soc->fence) {
-		put64(platform + 0x4a8, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_FENCE]);
+		put64(platform + fw->plat_fence, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_FENCE]);
 		put64(o4c + 8, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_FENCE]);
 	}
 }
@@ -6838,6 +6900,7 @@ static const struct s8003_variant s8003_variant_a9 = {
 static const struct s8003_variant s8003_variant_a8 = {
 	.name = "A8",
 	.soc = &t7000_soc_a8,
+	.fw = &t7000_fw_g4p_b0,
 	.page_size = SZ_4K,
 	.image_size = T7000_IMAGE_SIZE,
 	.root_size = T7000_ROOT_SIZE,
@@ -6882,6 +6945,7 @@ static const struct s8003_variant s8003_variant_a8 = {
 static const struct s8003_variant s8003_variant_a7 = {
 	.name = "A7",
 	.soc = &t7000_soc_a7,
+	.fw = &t7000_fw_g4p_b0,
 	.page_size = SZ_4K,
 	.image_size = T7000_IMAGE_SIZE,
 	.root_size = T7000_ROOT_SIZE,
