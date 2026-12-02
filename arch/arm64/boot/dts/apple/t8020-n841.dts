@@ -168,8 +168,10 @@
 		};
 
 		/*
-		 * The main microphone, as iOS records: the codec's ASP2 on switch
-		 * port 4 into cluster 1, 24-bit in slot 0 of a 96-clock frame.
+		 * The microphones, as iOS records: the codec's ASP2 on switch
+		 * port 4 into cluster 1, 24-bit in slots 0-3 (ADC1-4) of a 96-clock
+		 * frame: 0 main (bottom left), 1 rear (camera), 2 front (earpiece),
+		 * 3 by the loudspeaker; a mono capture takes the main microphone.
 		 */
 		mic {
 			apple,bclk-ratio = <96>;
@@ -178,7 +180,7 @@
 
 			cpu {
 				sound-dai = <&mca 7>, <&mca 4>;
-				dai-tdm-slot-rx-mask = <1 0 0 0>;
+				dai-tdm-slot-rx-mask = <1 1 1 1>;
 			};
 
 			codec {
