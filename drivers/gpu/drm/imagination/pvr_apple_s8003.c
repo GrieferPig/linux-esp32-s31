@@ -372,6 +372,8 @@ struct s8003_pm {
 	struct pvr_gem_object *next_pool;
 	void *next_pool_map;
 	u32 next_blocks;
+	u32 fb_high, fb_margin, fb_request;	/* last firmware feedback, in pages */
+	bool shared;
 	bool ready;			/* published under submit_lock and set_lock */
 	const struct pvr_hwrt_data *hwrt;	/* the scene's target */
 	u32 scene;			/* the firmware start the scene belongs to; 0: none */
@@ -489,6 +491,7 @@ struct pvr_apple_s8003 {
 	spinlock_t set_lock;		/* @sets, @next_set, &s8003_pm.set */
 	DECLARE_BITMAP(sets, S8003_PM_SETS);
 	u32 next_set;
+	atomic64_t pm_pool_bytes;	/* bytes in live PM pool objects */
 	/*
 	 * Which sets the firmware may be writing, for s8003_touch(): per set
 	 * the last geometry and fragment job on it (0: none this start), and
@@ -1930,10 +1933,12 @@ static void s8003_pm_put(struct pvr_apple_s8003 *s, struct s8003_pm *pm)
 		__clear_bit(pm->set, s->sets);
 	spin_unlock_irqrestore(&s->set_lock, flags);
 	if (pm->pool) {
+		atomic64_sub(pvr_gem_object_size(pm->pool), &s->pm_pool_bytes);
 		pvr_gem_object_vunmap(pm->pool);
 		pvr_gem_object_put(pm->pool);
 	}
 	if (pm->next_pool) {
+		atomic64_sub(pvr_gem_object_size(pm->next_pool), &s->pm_pool_bytes);
 		pvr_gem_object_vunmap(pm->next_pool);
 		pvr_gem_object_put(pm->next_pool);
 	}
@@ -2032,6 +2037,7 @@ static int s8003_pm_build(struct pvr_apple *apple, struct s8003_vm *vm, struct s
 			return -ENOMEM;
 		/* This set is idle. Its previous pool can now be retired. */
 		if (pm->pool) {
+			atomic64_sub(pvr_gem_object_size(pm->pool), &s->pm_pool_bytes);
 			pvr_gem_object_vunmap(pm->pool);
 			pvr_gem_object_put(pm->pool);
 		}
@@ -2608,6 +2614,9 @@ static void s8003_pm_feedback(struct pvr_apple *apple, struct s8003_vm *vm)
 		high = get32(list + S8003_PM_FEEDBACK);
 		margin = get32(list + S8003_PM_FEEDBACK + 4);
 		request = min(get32(list + S8003_PM_FEEDBACK + 12), (u32)S8003_PM_GROW_MAX);
+		WRITE_ONCE(pm->fb_high, high);
+		WRITE_ONCE(pm->fb_margin, margin);
+		WRITE_ONCE(pm->fb_request, request);
 		put32(list + S8003_PM_FEEDBACK_TAKEN, 1);
 		wmb();
 		vm->fb_at = now;
@@ -2645,6 +2654,43 @@ static bool pvr_apple_s8003_vm_evictable(struct pvr_apple *apple,
 		if (!s8003_pm_idle(apple, &vm->pm[i]))
 			return false;
 	return true;
+}
+
+static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	struct s8003_vm *vm;
+	unsigned long index;
+	unsigned int i;
+
+	if (!s)
+		return;
+
+	mutex_lock(&apple->submit_lock);
+	seq_printf(m, "a9 pm pools bytes %lld shared 0 (pools 0 x 128 blocks) guard_waits 0\n",
+		   atomic64_read(&s->pm_pool_bytes));
+	xa_for_each(&s->vms, index, vm) {
+		for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
+			struct s8003_pm *pm = &vm->pm[i];
+			const u8 *control;
+			const char *pool;
+
+			if (pm->set < 0)
+				continue;
+			control = s->pmsets.map + pm->set * S8003_PM_SET_SIZE;
+			pool = pm->shared ? "shared" : (pm->pool ? "own" : "none");
+			seq_printf(m, "a9 pm vm %p set %d blocks %u %s ready %d idle %d "
+				   "fb_high %u margin %u request %u fb_blocks %u "
+				   "ctl20 %u ctl24 %u ctl3c %#x ctl40 %#x ctl54 %u ctl58 %u\n",
+				   vm->vm_ctx, pm->set, pm->blocks, pool, pm->ready,
+				   s8003_pm_idle(apple, pm), READ_ONCE(pm->fb_high),
+				   READ_ONCE(pm->fb_margin), READ_ONCE(pm->fb_request),
+				   vm->fb_blocks, get32(control + 0x20), get32(control + 0x24),
+				   get32(control + 0x3c), get32(control + 0x40),
+				   get32(control + 0x54), get32(control + 0x58));
+		}
+	}
+	mutex_unlock(&apple->submit_lock);
 }
 
 /* Publish capacity only once its pages, CPU maps and aux VA are ready.
@@ -2733,14 +2779,17 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 			err = PTR_ERR(obj);
 			goto out;
 		}
+		atomic64_add(pvr_gem_object_size(obj), &s->pm_pool_bytes);
 		map = pvr_gem_object_vmap(obj);
 		if (IS_ERR(map)) {
 			err = PTR_ERR(map);
+			atomic64_sub(pvr_gem_object_size(obj), &s->pm_pool_bytes);
 			pvr_gem_object_put(obj);
 			goto out;
 		}
 		mutex_lock(&apple->submit_lock);
 		if (pm->next_pool) {
+			atomic64_sub(pvr_gem_object_size(pm->next_pool), &s->pm_pool_bytes);
 			pvr_gem_object_vunmap(pm->next_pool);
 			pvr_gem_object_put(pm->next_pool);
 		}
@@ -6610,6 +6659,7 @@ const struct pvr_apple_chip pvr_apple_chip_s8003 = {
 	.vm_fini = pvr_apple_s8003_vm_fini,
 	.vm_scenes = pvr_apple_s8003_vm_scenes,
 	.vm_evictable = pvr_apple_s8003_vm_evictable,
+	.debugfs_show = s8003_debugfs_show,
 	.mmu_flush = pvr_apple_s8003_mmu_flush,
 	.irq_ack = pvr_apple_s8003_irq_ack,
 };
