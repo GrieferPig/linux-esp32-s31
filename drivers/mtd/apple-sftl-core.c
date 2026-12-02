@@ -80,6 +80,7 @@ struct sftl_geometry {
 	bool hidden_tail_type2;	/* iOS 9 writes the hidden tail as type 2, flag 1 */
 	u8 lpp;			/* 4 KiB logical pages per physical page: 4 (16 KiB), 2 (8 KiB) */
 	bool reused_names;	/* a named older context block may hold newer user data */
+	bool moved_epochs;	/* GC-moved (flag 1) data after a checkpoint keeps its user epoch */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -118,7 +119,11 @@ static const struct sftl_geometry sftl_16gb = {
  * sections round to whole 2-record pages; 64-record map batches; 7812500
  * exported and 16 hidden logical pages; footers of 2-10 chunks. iOS names the
  * previous context block after a checkpoint and may already have reused it for
- * user data. Reads only: no writer, reclamation or VFL rotation.
+ * user data. Its garbage collector also moves user data after a checkpoint
+ * (kind 1, flag 1) and the moved pages keep their original user epoch, as a
+ * relocation does: seen on 2026-12-02 after a 2.8 GB write (block 1747, epoch
+ * 0x15ec at sequence 0x18bc7362). Reads only: no writer, reclamation or VFL
+ * rotation.
  */
 static const struct sftl_geometry sftl_32gb = {
 	.buses = 2, .caus = 4, .lanes = 8, .blocks = 2048, .pages = 256,
@@ -126,7 +131,7 @@ static const struct sftl_geometry sftl_32gb = {
 	.bootstrap = { 2041 }, .nr_bootstrap = 1,
 	.map_batch = APPLE_SFTL_NATIVE_MAP_BATCH,
 	.disk_pages = 7812500, .lpages = 7812516, .hidden_tail_type2 = true,
-	.degrade_remnants = true, .lpp = 2, .reused_names = true,
+	.degrade_remnants = true, .lpp = 2, .reused_names = true, .moved_epochs = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -1419,6 +1424,10 @@ static bool sftl_user_epoch_valid(const struct apple_sftl *sftl, const u8 *meta,
 
 	/* Relocation restamps the weave sequence and retains the original user epoch. */
 	if (meta[0] == 1 && !meta[1] && get_unaligned_le32(meta + 8) < sftl->geo->lpages)
+		return user_epoch <= sequence >> 16;
+	/* So does a garbage-collection move on the 32 GB layout (sftl_32gb). */
+	if (sftl->geo->moved_epochs && meta[0] == 1 && meta[1] == 1 &&
+	    get_unaligned_le32(meta + 8) < sftl->geo->lpages)
 		return user_epoch <= sequence >> 16;
 	return user_epoch == sequence >> 16;
 }
