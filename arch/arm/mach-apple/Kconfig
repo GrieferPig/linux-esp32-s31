@@ -18,6 +18,8 @@ menuconfig ARCH_APPLE_S5L
 	select COMMON_CLK
 	select GENERIC_IRQ_CHIP
 	select HAVE_ARM_TWD if SMP
+	select WATCHDOG
+	select WATCHDOG_CORE
 	help
 	  Support for Apple's 32-bit ARM application processors, as used in
 	  iOS devices from the A4 through the A6X.
