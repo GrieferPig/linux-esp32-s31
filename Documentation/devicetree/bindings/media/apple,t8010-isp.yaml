@@ -1,0 +1,130 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/apple,t8010-isp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A10 camera ISP
+
+maintainers:
+  - Paul Scalise <paulscalise1@users.noreply.github.com>
+
+description:
+  The A10's camera image signal processor, a CPU of its own that runs
+  Apple's firmware and drives the camera sensors. The host loads the
+  firmware into a window behind the ISP's DART, powers the sensors and talks
+  to the firmware through rings in shared memory.
+
+properties:
+  compatible:
+    const: apple,t8010-isp
+
+  reg:
+    items:
+      - description: the ISP's registers below its DART
+      - description: the ISP's registers above its DART and SMMU
+      - description: the sensors' reference clock controls in the PMGR
+
+  reg-names:
+    items:
+      - const: isp
+      - const: isp-hi
+      - const: pmgr-refclk
+
+  interrupts:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 10
+
+  power-domain-names:
+    items:
+      - const: sys
+      - const: sens0
+      - const: sens1
+      - const: sens2
+      - const: rsts0
+      - const: rsts1
+      - const: vis
+      - const: be
+      - const: pearl
+      - const: dprx
+
+  iommus:
+    maxItems: 4
+
+  pinctrl-0:
+    description: the sensors' reference clock pads as GPIOs
+  pinctrl-1:
+    description: the reference clock pads in function 1
+  pinctrl-2:
+    description: the reference clock pads in function 2
+
+  pinctrl-names:
+    items:
+      - const: default
+      - const: func1
+      - const: func2
+
+  cam-avdd-supply: true
+  cam-avdd2-supply: true
+  cam-avdd3-supply: true
+  cam0-supply: true
+
+  rear-shutdown-gpios:
+    maxItems: 1
+  tele-shutdown-gpios:
+    maxItems: 1
+  front-shutdown-gpios:
+    maxItems: 1
+
+  strobe-gpios:
+    maxItems: 1
+    description: the flash's supply enable
+
+  apple,platform-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: the board's camera platform, which selects the firmware's
+      sensor setup (0x90 on the iPhone 7)
+
+  firmware-name:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - power-domains
+  - power-domain-names
+  - iommus
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        isp@205b00000 {
+            compatible = "apple,t8010-isp";
+            reg = <0x2 0x05b00000 0x0 0x28000>,
+                  <0x2 0x05b30000 0x0 0x110000>,
+                  <0x2 0x0e040210 0x0 0xc>;
+            reg-names = "isp", "isp-hi", "pmgr-refclk";
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 108 IRQ_TYPE_LEVEL_HIGH>;
+            power-domains = <&ps_isp_sys>, <&ps_isp_sens0>, <&ps_isp_sens1>,
+                            <&ps_isp_sens2>, <&ps_isp_rsts0>, <&ps_isp_rsts1>,
+                            <&ps_isp_vis>, <&ps_isp_be>, <&ps_isp_pearl>, <&ps_dprx>;
+            power-domain-names = "sys", "sens0", "sens1", "sens2", "rsts0",
+                                 "rsts1", "vis", "be", "pearl", "dprx";
+            iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+            apple,platform-id = <0x90>;
+            firmware-name = "apple/isp-t8010.bin";
+        };
+    };
