@@ -1460,6 +1460,17 @@ static bool sftl_journal_meta(const struct apple_sftl *sftl, const u8 *meta)
 	    get_unaligned_le32(meta + 8) < sftl->geo->lpages)
 		return sftl_user_epoch_valid(sftl, meta, sequence);
 
+	/* iOS 9 also writes a TRIM record as type 2 with flag 1 (a 16 GB P105
+	 * showed the tag three times, each 79 or 95 sequences below its
+	 * checkpoint and followed by ordinary records in the same open block).
+	 * The epoch must equal the sequence's, as for every type-2 record.
+	 * If replay encounters one above the checkpoint, it consumes the
+	 * sequence without applying the unverified payload.
+	 */
+	if (sftl->geo->hidden_tail_type2 && meta[0] == 2 && meta[1] == 1 &&
+	    get_unaligned_le32(meta + 8) == SFTL_TRIM)
+		return get_unaligned_le32(meta + 12) == sequence >> 16;
+
 	return sftl_erased(meta, SFTL_META) ||
 		((meta[0] == 1 || meta[0] == 2) &&
 		 sftl_user_epoch_valid(sftl, meta, sequence) &&
@@ -1607,7 +1618,8 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 				if (ret)
 					goto out;
 				memcpy(meta, sftl->oob + chunk * SFTL_META, sizeof(meta));
-				if (meta[0] != 2 || meta[1] || sftl_sequence(meta) != sequence ||
+				/* sftl_add_journal() checks the flag and epoch. */
+				if (meta[0] != 2 || sftl_sequence(meta) != sequence ||
 				    get_unaligned_le32(meta + 8) != SFTL_TRIM) {
 					ret = -EBADMSG;
 					goto out;
@@ -1831,6 +1843,12 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			const u8 *payload;
 			u32 count, offset;
 
+			/* Flag 1 may mark a relocated TRIM. Applying its
+			 * unverified payload could discard newer data; a
+			 * missed TRIM leaves data in filesystem-free LBAs.
+			 */
+			if (sftl_flags(record) == 1)
+				continue;
 			ret = sftl_read_address(sftl, record->address, &chunk);
 			if (ret)
 				goto out;
