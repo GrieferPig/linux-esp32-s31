@@ -9,13 +9,16 @@
 #include "t8015-8.dtsi"
 
 /*
- * The D21 and D211 ADTs carry the same touch node: personality C1F5E,3,
- * the same pins, power and clock functions. Their IPSW has one multitouch
- * file, D21.mtprops, whose C1F5E,4 entry is the controller firmware.
+ * The D21 and D211 ADTs carry the same touch node: the same pins, power
+ * and clock functions. Their IPSW has one multitouch file, D21.mtprops,
+ * with a C1F5E,3 and a C1F5E,4 firmware; the unit's ADT personality picks
+ * one (the IPSW's ADT says C1F5E,3, the boot ADT of each unit says which
+ * its controller needs). C1F5E,4 is the one tested.
  */
 &touchscreen {
 	compatible = "apple,d21-touchscreen";
 	firmware-name = "apple/dfrmtfw-d21-c1f5e-4.bin";
+	apple,firmware-prefix = "apple/dfrmtfw-d21";
 	touchscreen-size-x = <1080>;
 	touchscreen-size-y = <1920>;
 };

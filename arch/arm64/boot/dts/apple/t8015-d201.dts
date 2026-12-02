@@ -17,7 +17,8 @@
 /* The bootloader supplies this unit's C1F5D personality and calibration. */
 &touchscreen {
 	compatible = "apple,d201-touchscreen";
-	firmware-name = "apple/dfrmtfw-d201";
+	firmware-name = "apple/dfrmtfw-d201-c1f5d-3.bin";
+	apple,firmware-prefix = "apple/dfrmtfw-d201";
 };
 
 /* The D201's Wi-Fi module, as its ADT's wlan module-instance names it */
