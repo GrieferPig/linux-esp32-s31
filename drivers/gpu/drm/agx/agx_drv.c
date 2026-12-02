@@ -759,6 +759,10 @@ struct agx_device *agx21_asahi_register(struct platform_device *pdev,
 	return agx;
 }
 
+static char *agx_firmware = "21b91";
+module_param_named(firmware, agx_firmware, charp, 0400);
+MODULE_PARM_DESC(firmware, "GPU firmware build iBoot loads: 21b91 (17.1.1) or 20g81 (16.6.1)");
+
 static int agx_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -767,11 +771,17 @@ static int agx_probe(struct platform_device *pdev)
 	void __iomem *asc;
 	int len, ret;
 
-	/* J171 has a different firmware ABI. The explicit test entry never
-	 * reaches the XS InitData, queues or render/compute methods below.
+	/*
+	 * Which firmware build iBoot was given decides the ABI. Orchard hands
+	 * every A12 board the 17.1.1 (21B91) GPU firmware, the build the 21B91
+	 * backend fits; the XS Max's 16.6.1 (20G81) layout below is kept for
+	 * that firmware and taken with agx.firmware=20g81.
 	 */
-	if (of_machine_is_compatible("apple,j171a"))
+	if (!strcmp(agx_firmware, "21b91"))
 		return agx21_transport_probe(pdev);
+	if (strcmp(agx_firmware, "20g81"))
+		return dev_err_probe(dev, -EINVAL, "unknown firmware build %s\n",
+				     agx_firmware);
 
 	agx = devm_drm_dev_alloc(dev, &agx_drm_driver, struct agx_device, drm);
 	if (IS_ERR(agx))
@@ -839,7 +849,6 @@ static int agx_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id agx_of_match[] = {
-	{ .compatible = "cascadia,j171a-agx-21b91" },
 	{ .compatible = "apple,t8020-agx" },
 	{ }
 };

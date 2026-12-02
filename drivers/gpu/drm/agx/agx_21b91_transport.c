@@ -1057,10 +1057,10 @@ int agx21_transport_probe(struct platform_device *pdev)
 	ret = agx21_read_power_tables(dev, power);
 	if (ret)
 		return dev_err_probe(dev, ret, "GFX J171 invalid live power handoff\n");
-	/* The experimental DT currently exports the perf arrays but not the
-	 * J171 ADT's policy scalars. Use the two values independently pinned to
-	 * the captured 21B91 J171 ADT only in this opt-in sparse-init run.
-	 * Normal transport and any future native policy path remain unchanged. */
+	/* Policy words a board's ADT lacks keep the values measured on the
+	 * iPad 8 (J171a, 21B91): the power sample period and the device's
+	 * maximum power. Every board's own ADT word, passed on by the boot
+	 * loader as apple,g11-policy-gpu-*, takes precedence. */
 	{
 		if (!(power->policy_present & (1ULL << 12))) {
 			power->policy[12] = 16; /* gpu-power-sample-period */
@@ -1168,6 +1168,8 @@ int agx21_transport_probe(struct platform_device *pdev)
 				m->objects[AGX21_MEM_HWB].size, power);
 		if (!ret)
 			policy_stage = "hwa-perf-boost";
+		/* Neither the iPad 8's nor the iPhone XR's ADT has the three
+		 * perf-boost properties: the iPad 8's no-override values. */
 		if (!ret)
 			ret = agx21_write_j171_perf_boost_defaults(hwa,
 				m->objects[AGX21_MEM_HWA].size);

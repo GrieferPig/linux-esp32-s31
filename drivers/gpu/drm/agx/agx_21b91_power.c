@@ -9,7 +9,6 @@
 int agx21_read_power_tables(struct device *dev, struct agx21_power_tables *out)
 {
  struct device_node *np = dev->of_node;
- const char *build;
  u32 *scratch, *core, *sram;
  u32 n, tables, words, i, t, c;
  u32 policy[AGX21_POLICY_WORDS] = {0};
@@ -75,10 +74,9 @@ int agx21_read_power_tables(struct device *dev, struct agx21_power_tables *out)
   "apple,g11-policy-gpu-perf-tgt-utilization",
  };
  int ret;
- if (!out || !np || !of_machine_is_compatible("apple,j171a"))
+ /* The boot loader's handoff (m1n1: live ADT sgx tables and gpu-* words) */
+ if (!out || !np)
   return -ENODEV;
- if (of_property_read_string(np, "apple,g11-firmware-build", &build) || strcmp(build,"21B91"))
-  return -EINVAL;
  if (of_property_read_u32(np,"apple,g11-state-count",&n) ||
      of_property_read_u32(np,"apple,g11-table-count",&tables) ||
      n < 2 || n > 16 || tables < 1 || tables > 8)
