@@ -15,6 +15,7 @@
 #include <linux/regmap.h>
 
 #define FXL6408_REG_DEVICE_ID		0x01
+#define FXL6408_MF_TI			0b010
 #define FXL6408_MF_FAIRCHILD		0b101
 #define FXL6408_MF_SHIFT		5
 
@@ -45,13 +46,15 @@
 
 static const struct regmap_range rd_range[] = {
 	{ FXL6408_REG_DEVICE_ID, FXL6408_REG_DEVICE_ID },
-	{ FXL6408_REG_IO_DIR, FXL6408_REG_OUTPUT },
+	{ FXL6408_REG_IO_DIR, FXL6408_REG_IO_DIR },
+	{ FXL6408_REG_OUTPUT, FXL6408_REG_OUTPUT },
 	{ FXL6408_REG_INPUT_STATUS, FXL6408_REG_INPUT_STATUS },
 };
 
 static const struct regmap_range wr_range[] = {
 	{ FXL6408_REG_DEVICE_ID, FXL6408_REG_DEVICE_ID },
-	{ FXL6408_REG_IO_DIR, FXL6408_REG_OUTPUT },
+	{ FXL6408_REG_IO_DIR, FXL6408_REG_IO_DIR },
+	{ FXL6408_REG_OUTPUT, FXL6408_REG_OUTPUT },
 	{ FXL6408_REG_OUTPUT_HIGH_Z, FXL6408_REG_OUTPUT_HIGH_Z },
 };
 
@@ -88,14 +91,28 @@ static const struct regmap_config regmap = {
 	.num_reg_defaults_raw = FXL6408_REG_INT_STS + 1,
 };
 
-static int fxl6408_identify(struct device *dev, struct regmap *regmap)
+struct fxl6408_chip_data {
+	u8 mf_id;
+};
+
+static const struct fxl6408_chip_data fxl6408_data = {
+	.mf_id = FXL6408_MF_FAIRCHILD,
+};
+
+static const struct fxl6408_chip_data tca7408_data = {
+	.mf_id = FXL6408_MF_TI,
+};
+
+static int fxl6408_identify(struct device *dev, struct regmap *regmap,
+			    const struct fxl6408_chip_data *data)
 {
+	u8 expected_mf = data ? data->mf_id : FXL6408_MF_FAIRCHILD;
 	int val, ret;
 
 	ret = regmap_read(regmap, FXL6408_REG_DEVICE_ID, &val);
 	if (ret)
 		return dev_err_probe(dev, ret, "error reading DEVICE_ID\n");
-	if (val >> FXL6408_MF_SHIFT != FXL6408_MF_FAIRCHILD)
+	if (val >> FXL6408_MF_SHIFT != expected_mf)
 		return dev_err_probe(dev, -ENODEV, "invalid device id 0x%02x\n", val);
 
 	return 0;
@@ -104,6 +121,7 @@ static int fxl6408_identify(struct device *dev, struct regmap *regmap)
 static int fxl6408_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
+	const struct fxl6408_chip_data *data = i2c_get_match_data(client);
 	int ret;
 	struct gpio_regmap_config gpio_config = {
 		.parent = dev,
@@ -119,7 +137,7 @@ static int fxl6408_probe(struct i2c_client *client)
 		return dev_err_probe(dev, PTR_ERR(gpio_config.regmap),
 				     "failed to allocate register map\n");
 
-	ret = fxl6408_identify(dev, gpio_config.regmap);
+	ret = fxl6408_identify(dev, gpio_config.regmap, data);
 	if (ret)
 		return ret;
 
@@ -144,13 +162,15 @@ static int fxl6408_resume(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(fxl6408_pm_ops, NULL, fxl6408_resume);
 
 static const __maybe_unused struct of_device_id fxl6408_dt_ids[] = {
-	{ .compatible = "fcs,fxl6408" },
+	{ .compatible = "fcs,fxl6408", .data = &fxl6408_data },
+	{ .compatible = "ti,tca7408", .data = &tca7408_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, fxl6408_dt_ids);
 
 static const struct i2c_device_id fxl6408_id[] = {
-	{ .name = "fxl6408" },
+	{ .name = "fxl6408", .driver_data = (kernel_ulong_t)&fxl6408_data },
+	{ .name = "tca7408", .driver_data = (kernel_ulong_t)&tca7408_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(i2c, fxl6408_id);
