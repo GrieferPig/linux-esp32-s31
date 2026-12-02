@@ -46,6 +46,10 @@
 	};
 };
 
+&dart_isp {
+	status = "okay";
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0_fe &ps_disp0_be &ps_mipi_dsi>;
 };
@@ -78,6 +82,26 @@
 		touch_core: regulator-touch-core {
 			compatible = "apple,adelyn-touch-core-regulator";
 			regulator-name = "touch-core";
+		};
+
+		cam_avdd: regulator-cam-avdd {
+			compatible = "apple,adelyn-cam-avdd-regulator";
+			regulator-name = "cam-avdd";
+		};
+
+		cam_avdd2: regulator-cam-avdd2 {
+			compatible = "apple,adelyn-cam-avdd2-regulator";
+			regulator-name = "cam-avdd2";
+		};
+
+		cam_avdd3: regulator-cam-avdd3 {
+			compatible = "apple,adelyn-cam-avdd3-regulator";
+			regulator-name = "cam-avdd3";
+		};
+
+		cam0: regulator-cam0 {
+			compatible = "apple,adelyn-cam0-regulator";
+			regulator-name = "cam0";
 		};
 
 		pmu_gpio: gpio {
