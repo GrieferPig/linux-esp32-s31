@@ -1,0 +1,3613 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Bring-up driver for the camera ISP of the Apple A10 (T8010, "H9" ISP), the
+ * iPhone 7's camera processor.
+ *
+ * The ISP is an ARM64 CPU of its own that runs Apple's firmware from DRAM.
+ * Unlike the RTKit coprocessors it boots through a handshake on eight scratch
+ * registers, then talks over rings of 64-byte slots in shared memory
+ * (TERMINAL, IO, DEBUG, BUF_H2T, BUF_T2H, SHAREDMALLOC, IO_T2H) with a
+ * doorbell register and one interrupt: the ancestor of the M1's ISP protocol.
+ * Every address the ISP sees is relative to the firmware's base and must lie
+ * within 256 MB above it, so this driver maps one window through the ISP's
+ * DART with the firmware at its start and allocates everything else (IPC
+ * memory, the firmware's heap and shared allocations, frames) inside it.
+ *
+ * Power: the PMU's four camera rails (enables only), the ISP's PMGR domains,
+ * the sensors' reference clocks (PMGR, then the pads' peripheral function),
+ * the rear camera's strobe supply and the sensors' shutdown lines; the
+ * firmware drives the sensors over its own I2C masters.
+ *
+ * Each camera is a V4L2 capture device (NV12 at sizes the ISP scales from a
+ * sensor mode of the same aspect). Buffers live in the window: the firmware
+ * boots when a queue first allocates buffers and powers down when the last
+ * buffer is gone. One camera streams at a time. For bring-up the firmware can
+ * also be driven from debugfs (t8010-isp/): "power", "boot", "cmd" (raw
+ * commands on the IO ring), "queue", "frame", "setfile", "regs", "pins".
+ */
+
+#include <linux/bitfield.h>
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/firmware.h>
+#include <linux/bitmap.h>
+#include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
+#include <linux/io.h>
+#include <linux/iopoll.h>
+#include <linux/leds.h>
+#include <linux/module.h>
+#include <linux/mutex.h>
+#include <linux/of.h>
+#include <linux/pinctrl/consumer.h>
+#include <linux/platform_device.h>
+#include <linux/pm_domain.h>
+#include <linux/pm_runtime.h>
+#include <linux/refcount.h>
+#include <linux/regulator/consumer.h>
+#include <linux/slab.h>
+#include <linux/unaligned.h>
+#include <linux/vmalloc.h>
+#include <linux/workqueue.h>
+
+#include <media/media-device.h>
+#include <media/v4l2-ctrls.h>
+#include <media/v4l2-device.h>
+#include <media/v4l2-event.h>
+#include <media/v4l2-fh.h>
+#include <media/v4l2-ioctl.h>
+#include <media/v4l2-subdev.h>
+#include <media/videobuf2-v4l2.h>
+
+/*
+ * ISP registers (offsets in the 0x140000 window; the DART and SMMU at
+ * 0x28000-0x2ffff are not ours)
+ */
+#define ISP_PMU_GATE(n)		(0x14 + 4 * (n))	/* 0x14 0x18, 0x20 0x24 */
+#define ISP_PMU_BUSY0		0x1c	/* outstanding transactions */
+#define ISP_PMU_BUSY1		0x28
+#define ISP_CLOCKS_ON		0x20080	/* written 1 once the clocks are on */
+#define ISP_IRQ_PENDING		0x40100	/* bit n: ring "src" n */
+#define ISP_IRQ_ENABLE		0x40104
+#define ISP_VERSION		0xa0000	/* >> 16: 6 on the A10 */
+#define ISP_TIMER_LO		0xa004c
+#define ISP_GPIO(n)		(0xc0100 + 4 * (n))	/* scratch registers for the handshake */
+#define ISP_REFCLK_EN(n)	(0xc0214 + 0x20 * (n))
+#define ISP_DOORBELL		0xc0500
+#define ISP_IRQ_CLEAR		0xc050c
+#define ISP_CPU_BASE		0x100008
+#define ISP_CPU_MASK		0x100028
+#define ISP_CPU_CTRL		0x100044	/* 0x30 run, 0 stop */
+#define  CPU_RUN		0x30
+#define ISP_CPU_IRQMASK(n)	(0x100a00 + 4 * (n))
+
+#define ISP_LO_END		0x28000		/* first window: 0..0x28000 */
+#define ISP_HI_START		0x30000		/* second window: 0x30000..0x140000 */
+
+#define MAGIC_WAKE		0x8042006
+#define MAGIC_ARGS		0xf7fbdff9
+#define MAGIC_WARM		0xfeedbabe
+
+#define FW_SIZE			0x600000	/* the firmware buffer: image + its BSS */
+#define IPC_SIZE		0x18000
+#define FW_WINDOW		0x10000000	/* what the firmware can address */
+#define WIN_MB			192	/* the window's size in MB, unless a mode needs more */
+#define SLOT_SIZE		0x40
+#define MAX_CHANS		32
+#define MAX_SMALLOC		64
+#define MAX_SETFILE		0x20000
+#define CMD_STOP		0x1
+#define CMD_POWER_DOWN		0x10
+#define CMD_CH_START		0x100
+#define CMD_CH_STOP		0x101
+#define CMD_CH_BUFFER_RETURN	0x104
+#define CMD_CH_CONFIG_SELECT	0x107
+#define CMD_CH_SIF_PIXEL_FORMAT	0x115	/* u8 format, u8: {1, 0} = raw buffers 10-bit packed */
+#define CMD_CH_INFO_GET		0x10d
+#define CMD_CH_AE_FPS_MAX	0x208	/* +0xc: fps * 256 */
+#define CMD_CH_AE_FPS_MIN	0x20a	/* +0xc: fps * 256 */
+/* 3A and the torch (+8 channel; payloads from +0xc) */
+#define CMD_CH_AE_BIAS		0x204	/* u16 target multiplier, 8.8; u32 tag */
+#define CMD_CH_AE_TIME		0x20f	/* u32 exposure time, us (shutter priority) */
+#define CMD_CH_AE_LOCK		0x226
+#define CMD_CH_AE_UNLOCK	0x227
+#define CMD_CH_AE_MANUAL_MODE	0x22b	/* u8: 1 shutter priority, 0 auto */
+/* the payload: us, u16 again, u16 isp gain, u16 sensor gain, tag, rate */
+#define CMD_CH_AE_MANUAL	0x23c
+#define CMD_CH_AWB_CCT		0x305	/* u32 kelvin (applies while locked); u32 tag */
+#define CMD_CH_AWB_LOCK		0x30f
+#define CMD_CH_AWB_UNLOCK	0x310
+#define CMD_CH_AF_ONE_SHOT	0x407
+#define CMD_CH_TORCH_OFF	0x602
+#define CMD_CH_TORCH_ON		0x603	/* u32 level 1-255 of 50 mA per driver */
+#define CMD_CH_FOCUS_POSITION	0x702	/* u8 0-255; u32 tag */
+#define CMD_CH_AF_CONTINUOUS	0x840f	/* u8 enable, u8 mode */
+#define CMD_CH_SET_FILE_LOAD	0x111
+#define CMD_CH_OUTPUT_CONFIG	0xb01
+#define CMD_CH_PREVIEW_STREAM	0xb0d
+#define META_BUFS		4
+#define SPARE_BUFS		2	/* frame buffers for when the application holds all */
+#define META_SIZE		0x3100
+#define MAX_BUFS		48	/* both cameras' frames and metadata buffers */
+/* the firmware's frame pool: 20 buffers queued stalled the stream after 64 frames */
+#define MAX_FRAMES		16
+/*
+ * A new stream's first frames are dark and off colour while AE and AWB start
+ * from their defaults: keep the first SKIP_MIN, and more until AE says it is
+ * stable, up to SKIP_MAX (they go straight back to the firmware).
+ */
+#define SKIP_MIN		4
+#define SKIP_MAX		15
+#define BUF_MSG_SIZE		0x180	/* iOS's length of a buffer message */
+#define BUF_ENTRY_SIZE		0x28
+#define BUF_MSG_MAX		((BUF_MSG_SIZE - 8) / BUF_ENTRY_SIZE)	/* 9 */
+#define BUF_CMD			0x30000000
+#define POOLS_PER_CHAN		22	/* H9: global pool id = channel * 22 + type */
+#define POOL_META		0
+#define POOL_PREVIEW		1
+#define BUF_ACK			0x80000000
+
+/* PMGR: the sensors' reference clocks (option 0 on D10: source 1, divider 22) */
+#define REFCLK_CFG		0x81000016
+#define REFCLK_KEEP		0x7cffffc0
+#define REFCLK_BUSY		BIT(30)
+#define REFCLK_EN		BIT(31)
+
+enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
+
+/* first-fit allocator over part of the window, units of 1 << order bytes */
+struct isp_heap {
+	unsigned long *map;
+	unsigned int order, nbits;
+	u32 base;			/* fw-relative */
+};
+
+struct isp_chan {
+	char name[32];
+	u32 type, src, num, rel;
+	u32 *ring;
+	u32 cursor;
+};
+
+/*
+ * A frame size, the sensor mode (CH_CAMERA_CONFIG_GET preset) it comes from,
+ * its top rate, the window it needs (MB) and how much of it to leave for the
+ * firmware's raw buffers.
+ */
+struct isp_mode {
+	u16 width, height;
+	u8 preset, max_fps;
+	u16 win_mb, raw_mb;
+	bool unlisted;		/* taken when asked for (a size or a rate), not enumerated */
+	bool uhd;		/* 3840x2160: only with the "UHD Video" control */
+};
+
+/* a frame's metadata (H9ISPServices' layout), for the controls */
+struct isp_meta {
+	bool valid;
+	u32 frame;
+	u64 ts;			/* the firmware's capture time stamp */
+	u32 exp_us, lux, cct;	/* exposure, scene brightness, AWB's estimate (K) */
+	u16 again, isp_gain, sensor_gain;	/* x256 */
+	u16 focus;		/* lens position 0-255 */
+	u16 wb[3];		/* AWB's R, G, B gains, 4.12 */
+	bool ae_stable, af_moving, af_settled;
+	u64 ap_ns;		/* CLOCK_MONOTONIC when it came back */
+};
+
+struct isp_video {
+	struct t8010_isp *isp;
+	struct video_device vdev;
+	struct vb2_queue queue;
+	struct mutex lock;		/* the video device's ioctls and queue */
+	struct v4l2_ctrl_handler ctrls;
+	unsigned int ch;		/* firmware channel */
+	const struct isp_mode *modes, *mode;
+	unsigned int n_modes;
+	struct v4l2_pix_format fmt;
+	unsigned int fps;		/* AE's frame-rate cap */
+	unsigned int want_fps;		/* the rate asked for (it picks the sensor mode) */
+	bool hfr;			/* "High Frame Rate": rates above 60 fps offered */
+	bool uhd;			/* "UHD Video": 3840x2160 offered */
+	struct list_head pending;	/* queued before the stream started; isp->lock */
+	bool has_ref;			/* holds the firmware: buffers allocated */
+	bool af_on;			/* continuous AF running (isp->lock) */
+	struct {			/* the controls as set (isp->lock): what is applied */
+		s32 exp_auto, exp_us, again, ev, awb, wb_temp, lock, focus_auto, focus;
+	} set;
+	struct v4l2_ctrl *af_status, *exp_us;
+	struct isp_meta md;		/* the newest frame's, kept after the stream (isp->lock) */
+	/* capture times: the firmware's clock mapped onto CLOCK_MONOTONIC (isp->lock) */
+	bool ts_valid;
+	s64 ts_off;			/* CLOCK_MONOTONIC - firmware clock, ns: the least seen */
+	u64 cap_ns, last_ns;		/* the newest metadata's capture time; the last stamp */
+	unsigned int skipped;		/* this stream's held back frames */
+	/*
+	 * A media device per camera: programs that look for "the" video node
+	 * of a sensor's media device (libmegapixels) find the right one.
+	 */
+	struct media_device mdev;
+	struct v4l2_device v4l2;
+	struct media_pad pad;		/* the video node's sink */
+	struct v4l2_subdev sensor;	/* the camera as a sensor, for media-controller programs */
+	struct media_pad sensor_pad;
+	struct v4l2_ctrl *exp_auto, *exp_abs, *again, *ev_bias, *awb, *wb_temp, *lock3a;
+	struct v4l2_ctrl *focus_auto, *focus_abs, *led_mode, *torch;
+	bool stopping;
+	u32 sequence;
+	int meta[META_BUFS];		/* metadata buffer tags while streaming */
+	int spare[SPARE_BUFS];		/* the spare frame buffers' tags (isp_spare_check()) */
+	unsigned int dropped;		/* frames that went into it */
+};
+
+/* a vb2 buffer: its tag in isp->bufs */
+struct isp_vb {
+	struct vb2_v4l2_buffer vb;
+	struct list_head list;
+	int tag;
+};
+
+/* vb2 memory: a piece of the window */
+/*
+ * A frame buffer, a piece of the window. Mappings and dma-buf exports hold
+ * references. If someone still holds it when the queue lets it go, it moves
+ * out of the window (when nothing maps it) so that the firmware can stop.
+ */
+struct isp_vbuf {
+	struct t8010_isp *isp;
+	void *vaddr;
+	u32 rel;
+	unsigned long size;
+	refcount_t refcount;
+	unsigned int pins;	/* CPU mappings, vmaps, attachments; isp->lock */
+	bool released;		/* the queue let it go */
+	bool own;		/* out of the window: vmalloc'ed, cached */
+};
+
+struct t8010_isp {
+	struct device *dev;
+	void __iomem *lo, *hi, *refclk;
+	struct regulator_bulk_data rails[4];
+	struct gpio_desc *shutdown[3];		/* rear, tele, front */
+	struct gpio_desc *strobe;
+	struct pinctrl *pinctrl;
+	struct pinctrl_state *pins[3];		/* GPIO, function 1, function 2 */
+	unsigned int pin_func;
+	struct dev_pm_domain_list *pds;
+	u32 platform_id;
+	const char *fw_default;
+
+	struct mutex lock;		/* the firmware: power, rings, buffers, streams */
+	bool powered, booted;
+
+	/* the window: firmware at offset 0, then the IPC memory, then the rest */
+	void *win;
+	dma_addr_t win_iova;
+	size_t win_size;
+	struct isp_heap ipc_heap, heap;
+
+	struct isp_chan chans[MAX_CHANS];
+	unsigned int n_chan;
+	struct isp_chan *terminal, *io, *buf_h2t, *buf_t2h, *smalloc, *io_t2h;
+	bool wedged;			/* the last stop left buffers in the firmware */
+	struct { u32 rel, size; } smallocs[MAX_SMALLOC];	/* the firmware's, rel 0 = free */
+
+	/*
+	 * Buffers we give the firmware: tag = index. V4L2 frames have vb set;
+	 * other preview frames (debugfs) are kept for "frame".
+	 */
+	struct isp_buf {
+		u32 rel, size, plane1, pool;	/* plane1: offset of plane 1, 0 = one plane */
+		bool used, queued;
+		u32 seq;
+		struct isp_vb *vb;
+	} bufs[MAX_BUFS];
+	unsigned int n_bufs;
+	void *buf_msgs;			/* a message area per BUF_H2T slot */
+	u32 buf_msgs_rel;
+	int latest;			/* newest returned preview buffer, -1: none */
+	u32 frames;
+	bool hold;			/* don't requeue: keep the latest frame */
+	u32 last_reply[64];
+	u32 last_reply_len;
+	struct delayed_work poll;
+	struct dentry *dbg;
+	int irq;
+
+	struct isp_video video[2];	/* rear (channel 0), front (channel 2) */
+	struct isp_video *streaming;
+	unsigned int users;		/* queues holding the firmware */
+	unsigned int vbufs;		/* vb2 buffers alive (maybe still mmapped) */
+	struct delayed_work off_work;
+	unsigned int boot_mb;		/* the window of the next boot */
+	struct mutex torch_lock;	/* taken before isp->lock */
+	u32 torch_level;		/* 0 off; while on it holds the firmware */
+	struct led_classdev torch_led;
+};
+
+static u32 isp_rd(struct t8010_isp *isp, u32 off)
+{
+	if (off < ISP_LO_END)
+		return readl(isp->lo + off);
+	return readl(isp->hi + off - ISP_HI_START);
+}
+
+static void isp_wr(struct t8010_isp *isp, u32 off, u32 val)
+{
+	if (off < ISP_LO_END)
+		writel(val, isp->lo + off);
+	else
+		writel(val, isp->hi + off - ISP_HI_START);
+}
+
+/* memory in the window */
+
+static int isp_heap_init(struct isp_heap *h, u32 base, size_t size, unsigned int order)
+{
+	h->base = base;
+	h->order = order;
+	h->nbits = size >> order;
+	h->map = bitmap_zalloc(h->nbits, GFP_KERNEL);
+	return h->map ? 0 : -ENOMEM;
+}
+
+static void isp_heap_destroy(struct isp_heap *h)
+{
+	bitmap_free(h->map);
+	h->map = NULL;
+}
+
+static void *isp_alloc(struct t8010_isp *isp, struct isp_heap *h, size_t size, u32 *rel)
+{
+	unsigned int n = DIV_ROUND_UP(size, 1UL << h->order);
+	unsigned long start;
+
+	if (!h->map || !n)
+		return NULL;
+	start = bitmap_find_next_zero_area(h->map, h->nbits, 0, n, 0);
+	if (start >= h->nbits)
+		return NULL;
+	bitmap_set(h->map, start, n);
+	*rel = h->base + (start << h->order);
+	memset(isp->win + *rel, 0, (size_t)n << h->order);
+	return isp->win + *rel;
+}
+
+static void isp_free(struct t8010_isp *isp, struct isp_heap *h, void *va, size_t size)
+{
+	u32 rel = va - isp->win;
+
+	if (h->map && rel >= h->base)
+		bitmap_clear(h->map, (rel - h->base) >> h->order,
+			     DIV_ROUND_UP(size, 1UL << h->order));
+}
+
+static unsigned int isp_heap_free_kb(struct isp_heap *h)
+{
+	return h->map ? (h->nbits - bitmap_weight(h->map, h->nbits)) << h->order >> 10 : 0;
+}
+
+static void *isp_ptr(struct t8010_isp *isp, u32 rel, size_t len)
+{
+	if (rel >= isp->win_size || len > isp->win_size - rel)
+		return NULL;
+	return isp->win + rel;
+}
+
+/* buffer tags */
+
+static int isp_tag_alloc(struct t8010_isp *isp)
+{
+	unsigned int i;
+
+	for (i = 0; i < MAX_BUFS; i++) {
+		if (isp->bufs[i].used)
+			continue;
+		memset(&isp->bufs[i], 0, sizeof(isp->bufs[i]));
+		isp->bufs[i].used = true;
+		isp->n_bufs = max(isp->n_bufs, i + 1);
+		return i;
+	}
+	return -ENOSPC;
+}
+
+static void isp_video_buf_done(struct t8010_isp *isp, struct isp_buf *b);
+
+/* rings */
+
+static u32 *isp_slot(struct isp_chan *c, u32 i)
+{
+	return c->ring + i * (SLOT_SIZE / 4);
+}
+
+static void isp_doorbell(struct t8010_isp *isp, struct isp_chan *c)
+{
+	/* pairs with the firmware's read of the slot after the doorbell */
+	wmb();
+	isp_wr(isp, ISP_DOORBELL, BIT(c->src));
+}
+
+/* a slot the firmware posted to us: owner bit clear */
+static bool isp_t2h_pending(struct isp_chan *c, u32 **slot)
+{
+	u32 *s = isp_slot(c, c->cursor);
+
+	if (READ_ONCE(s[0]) & 1)
+		return false;
+	dma_rmb();
+	if (!s[0] && !s[1] && !s[2])	/* never written: nothing there */
+		return false;
+	*slot = s;
+	return true;
+}
+
+static void isp_t2h_done(struct isp_chan *c)
+{
+	c->cursor = (c->cursor + 1) % c->num;
+}
+
+static void isp_service_terminal(struct t8010_isp *isp)
+{
+	struct isp_chan *c = isp->terminal;
+	u32 *s;
+	int n = 0;
+
+	while (c && n++ < c->num && isp_t2h_pending(c, &s)) {
+		u32 rel = s[0] & ~3, level = s[2];
+		const char *line = isp_ptr(isp, rel, 0x80);
+		char buf[0x81];
+
+		if (line && rel) {
+			memcpy(buf, line, 0x80);
+			buf[0x80] = 0;
+			strim(buf);
+			dev_dbg(isp->dev, "fw[%u]: %s\n", level, buf);
+		}
+		WRITE_ONCE(s[0], 1);
+		isp_t2h_done(c);
+	}
+}
+
+static void isp_service_smalloc(struct t8010_isp *isp)
+{
+	struct isp_chan *c = isp->smalloc;
+	u32 *s;
+	int n = 0;
+
+	while (c && n++ < c->num && isp_t2h_pending(c, &s)) {
+		u32 req = s[0] & ~3, size = s[1], tag = s[2], rel = 0;
+
+		unsigned int i;
+
+		if (!req) {
+			size_t len = ALIGN(max_t(u32, size, 0x1000), PAGE_SIZE);
+
+			for (i = 0; i < MAX_SMALLOC && isp->smallocs[i].rel; i++)
+				;
+			if (i == MAX_SMALLOC || !isp_alloc(isp, &isp->heap, len, &rel)) {
+				dev_err(isp->dev, "shared malloc %#x ('%.4s') failed (%u KB free)\n",
+					size, (char *)&tag, isp_heap_free_kb(&isp->heap));
+			} else {
+				isp->smallocs[i].rel = rel;
+				isp->smallocs[i].size = len;
+				dev_dbg(isp->dev, "shared malloc %#x '%.4s' at %#x (%u KB free)\n",
+					size, (char *)&tag, rel, isp_heap_free_kb(&isp->heap));
+			}
+		} else {
+			for (i = 0; i < MAX_SMALLOC && isp->smallocs[i].rel != req; i++)
+				;
+			dev_dbg(isp->dev, "shared free %#x%s\n", req,
+				i == MAX_SMALLOC ? " (unknown)" : "");
+			if (i < MAX_SMALLOC) {
+				isp_free(isp, &isp->heap, isp->win + req, isp->smallocs[i].size);
+				isp->smallocs[i].rel = 0;
+			}
+		}
+		WRITE_ONCE(s[1], 0);
+		WRITE_ONCE(s[2], 0);
+		dma_wmb();
+		WRITE_ONCE(s[0], rel | 1);
+		isp_t2h_done(c);
+		isp_doorbell(isp, c);
+	}
+}
+
+/*
+ * The firmware's performance request (CH_POWER_CONTROL, +0xc bit 0: the
+ * fast ISP and memory clocks, e.g. at 12 MP) needs nothing from the AP:
+ * apple-pmgr-misc keeps the A10's fabric and DRAM fast while it runs.
+ */
+#define FW_REQ_CH_POWER_CONTROL	0xe03
+
+static void isp_service_io_t2h(struct t8010_isp *isp)
+{
+	struct isp_chan *c = isp->io_t2h;
+	u32 *s;
+	int n = 0;
+
+	while (c && n++ < c->num && isp_t2h_pending(c, &s)) {
+		u32 w0 = s[0], w1 = s[1], w2 = s[2];
+		u32 *pkt = isp_ptr(isp, w0 & ~3, 16);
+
+		/* The performance request needs only its slot back (see above). */
+		if (!pkt || (pkt[1] & 0xffff) != FW_REQ_CH_POWER_CONTROL)
+			dev_dbg(isp->dev, "fw request %#x len %#x arg %#x: %*ph\n",
+				pkt ? pkt[1] & 0xffff : 0, w1, w2, pkt ? 16 : 0, pkt);
+		WRITE_ONCE(s[1], w1);
+		WRITE_ONCE(s[2], w2);
+		dma_wmb();
+		WRITE_ONCE(s[0], w0 | 1);
+		isp_t2h_done(c);
+		isp_doorbell(isp, c);
+	}
+}
+
+/*
+ * Hand buffers @idx[0..n) to the firmware in one message on BUF_H2T, without
+ * waiting: the slot comes back when the firmware has read the message.
+ */
+static int isp_queue_bufs(struct t8010_isp *isp, const unsigned int *idx, unsigned int n)
+{
+	struct isp_chan *c = isp->buf_h2t;
+	u32 *s, *msg, rel;
+	unsigned int i;
+
+	if (!c || !isp->buf_msgs || !n || n > BUF_MSG_MAX)
+		return -EINVAL;
+	s = isp_slot(c, c->cursor);
+	if (!(READ_ONCE(s[0]) & 1))
+		return -EBUSY;
+	msg = isp->buf_msgs + c->cursor * BUF_MSG_SIZE;
+	rel = isp->buf_msgs_rel + c->cursor * BUF_MSG_SIZE;
+	memset(msg, 0, BUF_MSG_SIZE);
+	msg[0] = 1;
+	msg[1] = n;
+	for (i = 0; i < n; i++) {
+		struct isp_buf *b = &isp->bufs[idx[i]];
+		u32 *e = msg + 2 + i * (BUF_ENTRY_SIZE / 4);
+
+		e[0] = b->rel;
+		e[1] = b->plane1 ? b->rel + b->plane1 : 0;
+		e[6] = b->plane1 ? 2 : 1;
+		e[7] = b->pool;
+		e[8] = idx[i];			/* the tag, u64 */
+		e[9] = 0;
+		b->queued = true;
+	}
+	WRITE_ONCE(s[1], BUF_MSG_SIZE);
+	WRITE_ONCE(s[2], BUF_CMD);
+	dma_wmb();
+	WRITE_ONCE(s[0], rel);
+	c->cursor = (c->cursor + 1) % c->num;
+	isp_doorbell(isp, c);
+	return 0;
+}
+
+/*
+ * The frame's capture time on CLOCK_MONOTONIC. The metadata carries it on the
+ * firmware's clock (6 MHz, counting since the firmware booted); the offset
+ * to CLOCK_MONOTONIC is the least seen between the two (the metadata comes
+ * back after the capture, never before), creeping up slowly should the
+ * clocks drift apart.
+ */
+static void isp_capture_time(struct isp_video *v, struct isp_meta *md)
+{
+	s64 fw_ns = div_u64(md->ts * 1000, 6), off = (s64)md->ap_ns - fw_ns;
+
+	if (!v->ts_valid || off < v->ts_off)
+		v->ts_off = off;
+	else
+		v->ts_off += (off - v->ts_off) >> 10;
+	v->ts_valid = true;
+	v->cap_ns = fw_ns + v->ts_off;
+}
+
+/*
+ * Whether @len bytes at @off lie in a metadata buffer, after its header. The
+ * firmware writes the offsets, so the check must not wrap around.
+ */
+static inline bool isp_meta_has(u32 off, u32 len)
+{
+	return off >= 0x14 && off <= META_SIZE && len <= META_SIZE - off;
+}
+
+/* the AE, AF and AWB results of a returned metadata buffer */
+static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
+{
+	const u8 *m = isp->win + b->rel;
+	struct isp_meta *md;
+	u32 n, off[5] = { 0 }, i;
+
+	if (!isp->streaming || (size_t)b->rel + META_SIZE > isp->win_size ||
+	    get_unaligned_le16(m) != 0x506)
+		return;
+	md = &isp->streaming->md;
+	n = get_unaligned_le32(m + 0x10);
+	for (i = 0; i < ARRAY_SIZE(off) && i < n; i++)
+		off[i] = get_unaligned_le32(m + 0x14 + 4 * i);
+	md->ap_ns = ktime_get_ns();
+	md->ts = get_unaligned_le64(m + 0x04);
+	md->frame = get_unaligned_le32(m + 0x0c);
+	isp_capture_time(isp->streaming, md);
+	if (isp_meta_has(off[2], 0x28)) {	/* auto exposure */
+		md->exp_us = get_unaligned_le32(m + off[2]);
+		md->again = get_unaligned_le16(m + off[2] + 0x04);
+		md->isp_gain = get_unaligned_le16(m + off[2] + 0x06);
+		md->sensor_gain = get_unaligned_le16(m + off[2] + 0x08);
+		md->lux = get_unaligned_le32(m + off[2] + 0x24);
+		md->ae_stable = get_unaligned_le32(m + off[2] + 0x10);
+	}
+	if (isp_meta_has(off[3], 0x1aa)) {	/* autofocus */
+		md->af_settled = get_unaligned_le16(m + off[3] + 0x18);
+		md->focus = get_unaligned_le16(m + off[3] + 0x1a);
+		md->af_moving = get_unaligned_le16(m + off[3] + 0x1a8);
+	}
+	if (isp_meta_has(off[4], 0x12)) {	/* white balance */
+		md->cct = get_unaligned_le32(m + off[4] + 0x08);
+		md->wb[0] = get_unaligned_le16(m + off[4] + 0x0c);
+		md->wb[1] = get_unaligned_le16(m + off[4] + 0x0e);
+		md->wb[2] = get_unaligned_le16(m + off[4] + 0x10);
+	}
+	md->valid = true;
+	dev_dbg(isp->dev, "frame %u: %u us, gains %u %u %u, AE %s, %u K, wb %u %u %u\n",
+		md->frame, md->exp_us, md->again, md->isp_gain, md->sensor_gain,
+		md->ae_stable ? "stable" : "moving", md->cct, md->wb[0], md->wb[1], md->wb[2]);
+}
+
+/*
+ * The firmware's frame pool must not run dry: at high rates (240 fps) the
+ * firmware stops for good when an application holds every frame buffer for
+ * a moment (its back end keeps the raw frames, and capture runs out of
+ * them: "Raw output buffer unavailable"). So with one frame buffer or none
+ * left in the pool (and none on the way), a spare goes in; a frame that
+ * lands there is dropped, and the spare goes back in only while the pool is
+ * still that low, so it takes no frames from an application that keeps up.
+ * Under isp->lock; @requeue[0..*nr) is what this message will queue.
+ */
+static void isp_spare_check(struct t8010_isp *isp, unsigned int *requeue, unsigned int *nr)
+{
+	struct isp_video *v = isp->streaming;
+	unsigned int i, k, frames = 0;
+
+	if (!v || v->stopping || isp->hold)
+		return;
+	for (i = 0; i < *nr; i++)
+		if (isp->bufs[requeue[i]].vb)
+			frames++;
+	for (i = 0; i < isp->n_bufs; i++)
+		if (isp->bufs[i].used && isp->bufs[i].vb && isp->bufs[i].queued)
+			frames++;
+	if (frames > 1)
+		return;
+	for (k = 0; k < SPARE_BUFS && *nr < BUF_MSG_MAX; k++) {
+		int t = v->spare[k];
+		bool pending = false;
+
+		if (t < 0 || isp->bufs[t].queued)
+			continue;
+		for (i = 0; i < *nr; i++)
+			pending |= requeue[i] == t;
+		if (!pending)
+			requeue[(*nr)++] = t;
+	}
+}
+
+static bool isp_is_spare(struct isp_video *v, unsigned int tag)
+{
+	unsigned int k;
+
+	for (k = 0; v && k < SPARE_BUFS; k++)
+		if (v->spare[k] == (int)tag)
+			return true;
+	return false;
+}
+
+static void isp_service_buf_t2h(struct t8010_isp *isp)
+{
+	struct isp_chan *c = isp->buf_t2h;
+	u32 *s;
+	int n = 0;
+
+	while (c && n++ < c->num && isp_t2h_pending(c, &s)) {
+		u32 w0 = s[0] & ~3, w1 = s[1], w2 = s[2];
+		u32 *msg = isp_ptr(isp, w0, BUF_MSG_SIZE);
+		unsigned int requeue[BUF_MSG_MAX], nr = 0, i, cnt = 0;
+
+		if (msg && (msg[0] == 1 || msg[0] == 2))	/* 4: a message, not buffers */
+			cnt = min(msg[1], 8U);
+		else
+			dev_dbg(isp->dev, "BUF_T2H message: %*ph\n", msg ? 32 : 0, msg);
+
+		for (i = 0; i < cnt; i++) {
+			u32 *e = msg + 2 + i * (BUF_ENTRY_SIZE / 4);
+			u32 tag = e[8];
+			struct isp_buf *b;
+
+			if (tag >= MAX_BUFS || !isp->bufs[tag].used) {
+				dev_warn(isp->dev, "buffer back: type %u tag %#x? %*ph\n", msg[0],
+					 tag, BUF_ENTRY_SIZE, e);
+				continue;
+			}
+			b = &isp->bufs[tag];
+			if (!b->queued) {	/* not ours to complete (again) */
+				dev_warn_ratelimited(isp->dev, "buffer %u (pool %u) back, not queued\n",
+						     tag, e[7]);
+				continue;
+			}
+			if (e[7] != b->pool)
+				dev_warn_ratelimited(isp->dev, "buffer %u back from pool %u, not %u\n",
+						     tag, e[7], b->pool);
+			b->queued = false;
+			b->seq = ++isp->frames;
+			if (isp->frames <= 4)
+				dev_dbg(isp->dev, "buffer %u (pool %u) back, #%u: %*ph\n", tag,
+					b->pool, isp->frames, BUF_ENTRY_SIZE, e);
+			if (b->vb) {
+				struct isp_video *v = isp->streaming;
+
+				if (v && !v->stopping && v->skipped < SKIP_MAX &&
+				    (v->skipped < SKIP_MIN || !v->md.ae_stable) &&
+				    nr < BUF_MSG_MAX) {
+					v->skipped++;
+					requeue[nr++] = tag;
+					continue;
+				}
+				isp_video_buf_done(isp, b);
+				isp_spare_check(isp, requeue, &nr);
+				continue;
+			}
+			if (isp_is_spare(isp->streaming, tag)) {
+				isp->streaming->dropped++;
+				isp_spare_check(isp, requeue, &nr);
+				continue;
+			}
+			if (b->pool % POOLS_PER_CHAN == POOL_META)
+				isp_parse_meta(isp, b);
+			/* a stopping stream takes its metadata buffers back for good */
+			if (isp->hold || (isp->streaming && isp->streaming->stopping))
+				continue;
+			if (b->pool % POOLS_PER_CHAN == POOL_PREVIEW) {
+				/* keep the newest frame, requeue the one before */
+				if (isp->latest >= 0 && nr < BUF_MSG_MAX)
+					requeue[nr++] = isp->latest;
+				isp->latest = tag;
+			} else if (nr < BUF_MSG_MAX) {
+				requeue[nr++] = tag;
+			}
+		}
+		WRITE_ONCE(s[1], 0);
+		WRITE_ONCE(s[2], BUF_ACK);
+		dma_wmb();
+		WRITE_ONCE(s[0], (w2 & BIT(28) ? w0 : 0) | 1);
+		isp_t2h_done(c);
+		isp_doorbell(isp, c);
+		if (nr && isp_queue_bufs(isp, requeue, nr))
+			dev_warn_ratelimited(isp->dev, "cannot requeue %u buffers\n", nr);
+		(void)w1;
+	}
+}
+
+static void isp_service(struct t8010_isp *isp)
+{
+	if (!isp->booted && !isp->terminal)
+		return;
+	isp_service_terminal(isp);
+	isp_service_smalloc(isp);
+	isp_service_io_t2h(isp);
+	isp_service_buf_t2h(isp);
+}
+
+static void isp_poll_work(struct work_struct *work)
+{
+	struct t8010_isp *isp = container_of(work, struct t8010_isp, poll.work);
+
+	if (mutex_trylock(&isp->lock)) {
+		if (isp->booted) {
+			u32 p = isp_rd(isp, ISP_IRQ_PENDING);
+
+			if (p)
+				isp_wr(isp, ISP_IRQ_CLEAR, p);
+			isp_service(isp);
+		}
+		mutex_unlock(&isp->lock);
+	}
+	if (READ_ONCE(isp->booted))	/* a safety net: the interrupt does the work */
+		schedule_delayed_work(&isp->poll, msecs_to_jiffies(200));
+}
+
+static irqreturn_t isp_irq_thread(int irq, void *data)
+{
+	struct t8010_isp *isp = data;
+	u32 p;
+
+	mutex_lock(&isp->lock);
+	if (!isp->powered) {	/* ISP_SYS may be off: don't touch it */
+		mutex_unlock(&isp->lock);
+		return IRQ_NONE;
+	}
+	p = isp_rd(isp, ISP_IRQ_PENDING);
+	if (p)
+		isp_wr(isp, ISP_IRQ_CLEAR, p);
+	if (isp->booted)
+		isp_service(isp);
+	else
+		isp_wr(isp, ISP_IRQ_ENABLE, 0);
+	mutex_unlock(&isp->lock);
+	return IRQ_HANDLED;
+}
+
+/*
+ * A command on an AP->ISP ring: copied into IPC memory, posted, and waited
+ * for (the firmware hands the slot back). @buf holds the command and gets the
+ * reply; its header is {u32 0, u16 opcode, u16 status}.
+ */
+static int isp_cmd(struct t8010_isp *isp, struct isp_chan *c, void *buf, u32 len,
+		   u32 resp_len, unsigned int timeout_ms)
+{
+	size_t size = ALIGN(max(len, resp_len), 64);
+	unsigned long end = jiffies + msecs_to_jiffies(timeout_ms);
+	u32 rel, *s = isp_slot(c, c->cursor);
+	void *p;
+	int ret = 0;
+
+	if (!(READ_ONCE(s[0]) & 1)) {
+		dev_err(isp->dev, "%s: slot %u busy\n", c->name, c->cursor);
+		return -EBUSY;
+	}
+	p = isp_alloc(isp, &isp->ipc_heap, size, &rel);
+	if (!p)
+		return -ENOMEM;
+	memcpy(p, buf, len);
+	WRITE_ONCE(s[1], len);
+	WRITE_ONCE(s[2], resp_len);
+	dma_wmb();
+	WRITE_ONCE(s[0], rel);
+	isp_doorbell(isp, c);
+
+	while (!(READ_ONCE(s[0]) & 1)) {
+		isp_service(isp);
+		if (time_after(jiffies, end)) {
+			dev_err(isp->dev, "%s: command %#x timed out\n", c->name,
+				((u32 *)buf)[1] & 0xffff);
+			ret = -ETIMEDOUT;
+			break;
+		}
+		usleep_range(500, 1000);
+	}
+	isp_service(isp);
+	c->cursor = (c->cursor + 1) % c->num;
+	if (!ret) {
+		dma_rmb();
+		memcpy(buf, p, resp_len);
+		if (((u32 *)buf)[1] >> 16)
+			ret = -EIO;
+	}
+	if (ret != -ETIMEDOUT)	/* a late reply would land in freed memory */
+		isp_free(isp, &isp->ipc_heap, p, size);
+	return ret;
+}
+
+/* opcode @op, @len bytes (header included), u32 words from +8 in @args */
+static int isp_cmd_simple(struct t8010_isp *isp, u16 op, u32 len, const u32 *args,
+			  unsigned int nargs, u32 *reply)
+{
+	u32 buf[64] = { 0 };
+	int ret;
+
+	if (len > sizeof(buf) || 8 + 4 * nargs > len)
+		return -EINVAL;
+	buf[1] = op;
+	memcpy(&buf[2], args, 4 * nargs);
+	ret = isp_cmd(isp, isp->io, buf, len, len, 5000);
+	if (reply)
+		memcpy(reply, buf, len);
+	memcpy(isp->last_reply, buf, len);
+	isp->last_reply_len = len;
+	dev_dbg(isp->dev, "cmd %#x: %d, status %#x\n", op, ret, buf[1] >> 16);
+	return ret;
+}
+
+/*
+ * A set-file (iOS's per-module tuning: lens shading, colour, noise) for channel
+ * @ch: its records are tuning commands, which the firmware replays itself.
+ * Kept in the window as long as the firmware runs, as iOS keeps it.
+ */
+static int isp_load_setfile(struct t8010_isp *isp, u32 ch, const char *name)
+{
+	const struct firmware *fw;
+	u32 args[3], rel;
+	void *p;
+	int ret;
+
+	ret = firmware_request_nowarn(&fw, name, isp->dev);
+	if (ret)
+		return ret;
+	ret = -EINVAL;
+	if (fw->size < 0x14 || fw->size > MAX_SETFILE)
+		goto out;
+	ret = -ENOMEM;
+	p = isp_alloc(isp, &isp->heap, fw->size, &rel);
+	if (!p)
+		goto out;
+	memcpy(p, fw->data, fw->size);
+	/* pairs with the firmware's read of the set-file once it has the command */
+	wmb();
+	args[0] = ch;
+	args[1] = rel;
+	args[2] = fw->size;
+	ret = isp_cmd_simple(isp, CMD_CH_SET_FILE_LOAD, 0x14, args, 3, NULL);
+	dev_dbg(isp->dev, "channel %u: set-file %s (%zu bytes): %d\n", ch, name, fw->size, ret);
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+/* the set-file iOS picks for a sensor (by CH_INFO_GET), if installed */
+static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
+{
+	const char *name = NULL;
+
+	switch (info[0x20 / 4]) {
+	case 0x303:	/* rear */
+		name = info[0x14 / 4] == 2 ? "apple/isp-t8010-set-5121.bin" :
+					     "apple/isp-t8010-set-5111.bin";
+		break;
+	case 0x314:	/* front */
+		name = "apple/isp-t8010-set-9151.bin";
+		break;
+	}
+	if (name && isp_load_setfile(isp, ch, name) == -ENOENT)
+		dev_info_once(isp->dev, "no %s, default tuning\n", name);
+}
+
+/* post a command without waiting for it (POWER_DOWN: the firmware parks) */
+static void isp_post(struct t8010_isp *isp, struct isp_chan *c, u16 op, u32 len)
+{
+	u32 rel, *s = isp_slot(c, c->cursor), *p;
+
+	if (!(READ_ONCE(s[0]) & 1))
+		return;
+	p = isp_alloc(isp, &isp->ipc_heap, 64, &rel);
+	if (!p)
+		return;
+	p[1] = op;
+	WRITE_ONCE(s[1], len);
+	WRITE_ONCE(s[2], len);
+	dma_wmb();
+	WRITE_ONCE(s[0], rel);
+	c->cursor = (c->cursor + 1) % c->num;
+	isp_doorbell(isp, c);
+}
+
+/*
+ * iOS's deinit: STOP, then POWER_DOWN with the scratch handshake: the firmware
+ * stops its tasks, cleans its caches and parks in wfi. Then nothing in the
+ * window changes any more and it may be freed. Returns false if it did not
+ * answer (the CPU is then stopped by force).
+ */
+static bool isp_power_down_fw(struct t8010_isp *isp)
+{
+	u32 v;
+
+	isp_cmd_simple(isp, CMD_STOP, 8, NULL, 0, NULL);
+	isp_wr(isp, ISP_GPIO(0), MAGIC_ARGS);
+	isp_post(isp, isp->io, CMD_POWER_DOWN, 8);
+	if (readx_poll_timeout(readl, isp->hi + ISP_GPIO(0) - ISP_HI_START, v,
+			       v == MAGIC_WAKE, 1000, 1000000)) {
+		dev_warn(isp->dev, "no answer to POWER_DOWN (GPIO0 %#x)\n", v);
+		return false;
+	}
+	usleep_range(10000, 11000);
+	isp_wr(isp, ISP_PMU_GATE(0), 0);
+	isp_wr(isp, ISP_PMU_GATE(1), 0);
+	isp_wr(isp, ISP_PMU_GATE(3), 0);
+	isp_wr(isp, ISP_PMU_GATE(4), 0);
+	if (readl_poll_timeout(isp->lo + ISP_PMU_BUSY0, v, !v, 1000, 100000) ||
+	    readl_poll_timeout(isp->lo + ISP_PMU_BUSY1, v, !v, 1000, 100000))
+		dev_warn(isp->dev, "ISP transactions still pending\n");
+	isp_wr(isp, ISP_IRQ_ENABLE, 0);
+	isp_wr(isp, ISP_GPIO(1), MAGIC_WARM);	/* the next boot halts the CPU first */
+	dev_dbg(isp->dev, "firmware powered down\n");
+	return true;
+}
+
+/* power */
+
+static const char * const isp_rail_names[] = { "cam-avdd", "cam-avdd2", "cam-avdd3", "cam0" };
+
+static void isp_refclk(struct t8010_isp *isp, unsigned int n, bool on)
+{
+	void __iomem *r = isp->refclk + 4 * n;
+	u32 v = readl(r);
+
+	if (on)
+		v = (v & REFCLK_KEEP) | REFCLK_CFG;
+	else
+		v &= ~REFCLK_EN;
+	writel(v, r);
+	if (readl_poll_timeout(r, v, !(v & REFCLK_BUSY), 100, 200000))
+		dev_warn(isp->dev, "reference clock %u busy (%#x)\n", n, v);
+}
+
+static void isp_pins(struct t8010_isp *isp, unsigned int func)
+{
+	if (func < ARRAY_SIZE(isp->pins) && !IS_ERR_OR_NULL(isp->pins[func]) &&
+	    !pinctrl_select_state(isp->pinctrl, isp->pins[func]))
+		isp->pin_func = func;
+}
+
+static int isp_power_on(struct t8010_isp *isp)
+{
+	unsigned int i;
+	int ret;
+
+	/* dart-isp (and with it ISP_SYS) comes up with us: a device link */
+	ret = pm_runtime_resume_and_get(isp->dev);
+	if (ret < 0)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(isp->rails); i++) {
+		ret = regulator_enable(isp->rails[i].consumer);
+		if (ret) {
+			while (i--)
+				regulator_disable(isp->rails[i].consumer);
+			pm_runtime_put_sync(isp->dev);
+			return ret;
+		}
+	}
+	usleep_range(2000, 3000);
+	for (i = 0; i < isp->pds->num_pds; i++) {
+		ret = pm_runtime_resume_and_get(isp->pds->pd_devs[i]);
+		if (ret < 0) {
+			dev_err(isp->dev, "power domain %u: %d\n", i, ret);
+			while (i--)
+				pm_runtime_put_sync(isp->pds->pd_devs[i]);
+			for (i = ARRAY_SIZE(isp->rails); i--; )
+				regulator_disable(isp->rails[i].consumer);
+			pm_runtime_put_sync(isp->dev);
+			return ret;
+		}
+	}
+	isp_wr(isp, ISP_CLOCKS_ON, 1);
+	/* the interrupt only while the ISP is powered: unpowered, its line reads high */
+	isp_wr(isp, ISP_IRQ_ENABLE, 0);
+	isp_wr(isp, ISP_IRQ_CLEAR, isp_rd(isp, ISP_IRQ_PENDING));
+	enable_irq(isp->irq);
+	dev_dbg(isp->dev, "on: version %#x, CPU control %#x, refclk %#x %#x %#x\n",
+		isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL), readl(isp->refclk),
+		readl(isp->refclk + 4), readl(isp->refclk + 8));
+
+	/* the sensors: reference clocks, strobe supply, out of shutdown */
+	for (i = 0; i < 3; i++)
+		isp_refclk(isp, i, true);
+	isp_wr(isp, ISP_REFCLK_EN(0), 0);
+	isp_wr(isp, ISP_REFCLK_EN(2), 0);
+	isp_pins(isp, isp->pin_func ? isp->pin_func : 1);
+	usleep_range(1000, 2000);
+	gpiod_set_value_cansleep(isp->strobe, 1);
+	for (i = 0; i < 3; i++) {
+		gpiod_set_value_cansleep(isp->shutdown[i], 1);
+		usleep_range(5000, 6000);
+	}
+	isp->powered = true;
+	return 0;
+}
+
+static void isp_stop_cpu(struct t8010_isp *isp)
+{
+	unsigned int i;
+
+	isp_wr(isp, ISP_IRQ_ENABLE, 0);
+	isp_wr(isp, ISP_CPU_CTRL, 0);
+	msleep(50);
+	for (i = 0; i < 4; i++)
+		isp_wr(isp, ISP_PMU_GATE(i < 2 ? i : i + 1), 0xffff);
+	for (i = 0; i < 3; i++)
+		isp_wr(isp, ISP_CPU_IRQMASK(i), 0xffffffff);
+	msleep(50);
+}
+
+static void isp_unboot(struct t8010_isp *isp)
+{
+	bool parked = false;
+
+	if (isp->booted && isp->powered)
+		parked = isp_power_down_fw(isp);
+	WRITE_ONCE(isp->booted, false);
+	cancel_delayed_work_sync(&isp->poll);
+	if (isp->powered && !parked)
+		isp_stop_cpu(isp);
+	isp->terminal = NULL;
+	isp->io = NULL;
+	isp->buf_h2t = NULL;
+	isp->buf_t2h = NULL;
+	isp->smalloc = NULL;
+	isp->io_t2h = NULL;
+	isp->n_chan = 0;
+	isp->n_bufs = 0;
+	memset(isp->bufs, 0, sizeof(isp->bufs));
+	isp->hold = false;
+	isp->buf_msgs = NULL;
+	isp->latest = -1;
+	isp->frames = 0;
+	memset(isp->smallocs, 0, sizeof(isp->smallocs));
+	isp_heap_destroy(&isp->heap);
+	isp_heap_destroy(&isp->ipc_heap);
+	if (isp->win)
+		dma_free_coherent(isp->dev, isp->win_size, isp->win, isp->win_iova);
+	isp->win = NULL;
+}
+
+static void isp_power_off(struct t8010_isp *isp)
+{
+	int i;
+
+	isp_unboot(isp);
+	isp->wedged = false;
+	if (!isp->powered)
+		return;
+	disable_irq_nosync(isp->irq);
+	for (i = 2; i >= 0; i--)
+		gpiod_set_value_cansleep(isp->shutdown[i], 0);
+	gpiod_set_value_cansleep(isp->strobe, 0);
+	isp_pins(isp, 0);
+	for (i = 0; i < 3; i++)
+		isp_refclk(isp, i, false);
+	for (i = isp->pds->num_pds - 1; i >= 0; i--)
+		pm_runtime_put_sync(isp->pds->pd_devs[i]);
+	for (i = ARRAY_SIZE(isp->rails) - 1; i >= 0; i--)
+		regulator_disable(isp->rails[i].consumer);
+	isp->powered = false;
+	pm_runtime_put_sync(isp->dev);	/* the window is gone: dart-isp may go down */
+	dev_dbg(isp->dev, "off\n");
+}
+
+/* boot */
+
+static int isp_wait_gpio(struct t8010_isp *isp, unsigned int n, u32 want, const char *what)
+{
+	unsigned long end = jiffies + msecs_to_jiffies(10000);
+	u32 v;
+
+	while ((v = isp_rd(isp, ISP_GPIO(n))) != want) {
+		isp_service(isp);
+		if (time_after(jiffies, end)) {
+			dev_err(isp->dev, "%s: GPIO%u = %#x\n", what, n, v);
+			return -ETIMEDOUT;
+		}
+		usleep_range(10000, 20000);
+	}
+	return 0;
+}
+
+static struct isp_chan *isp_find_chan(struct t8010_isp *isp, const char *name)
+{
+	unsigned int i;
+
+	for (i = 0; i < isp->n_chan; i++)
+		if (!strcmp(isp->chans[i].name, name))
+			return &isp->chans[i];
+	dev_err(isp->dev, "no channel %s\n", name);
+	return NULL;
+}
+
+static int isp_boot(struct t8010_isp *isp, const char *fw_name)
+{
+	const struct firmware *fw;
+	u32 n_chan, ipc_size, heap_size, rel, heap_rel = 0, table_rel, *args, args_rel;
+	void *heap = NULL;
+	unsigned int i;
+	int ret;
+
+	if (!isp->powered)
+		return -EIO;
+	isp_unboot(isp);
+
+	ret = request_firmware(&fw, fw_name, isp->dev);
+	if (ret)
+		return ret;
+	if (fw->size > FW_SIZE) {
+		release_firmware(fw);
+		return -EFBIG;
+	}
+
+	isp->win_size = (size_t)(isp->boot_mb ? isp->boot_mb : WIN_MB) << 20;
+	isp->boot_mb = 0;
+	isp->win = dma_alloc_coherent(isp->dev, isp->win_size, &isp->win_iova, GFP_KERNEL);
+	if (!isp->win) {
+		release_firmware(fw);
+		return -ENOMEM;
+	}
+	memset(isp->win, 0, FW_SIZE + IPC_SIZE);
+	memcpy(isp->win, fw->data, fw->size);
+	release_firmware(fw);
+	dev_dbg(isp->dev, "%s: %zu MB window at %pad\n", fw_name, isp->win_size >> 20,
+		&isp->win_iova);
+	if (isp->win_iova < SZ_2G) {	/* a bypassed access must not hit RAM */
+		ret = -ERANGE;
+		goto fail;
+	}
+
+	ret = isp_heap_init(&isp->ipc_heap, FW_SIZE, IPC_SIZE, 6);
+	if (!ret)
+		ret = isp_heap_init(&isp->heap, FW_SIZE + IPC_SIZE,
+				    isp->win_size - FW_SIZE - IPC_SIZE, PAGE_SHIFT);
+	if (ret)
+		goto fail;
+	ret = -ENOMEM;
+
+	/* the ISP may still run a previous firmware: stop it */
+	if (isp_rd(isp, ISP_CPU_CTRL) || isp_rd(isp, ISP_GPIO(1)) == MAGIC_WARM)
+		isp_stop_cpu(isp);
+	for (i = 0; i < 8; i++)
+		isp_wr(isp, ISP_GPIO(i), 0);
+
+	/* The DART driver sets the SMMU in front of dart-isp to translate. */
+
+	isp_wr(isp, ISP_CPU_BASE, lower_32_bits(isp->win_iova));
+	isp_wr(isp, 0x100010, 0);
+	isp_wr(isp, 0x100018, 0);
+	isp_wr(isp, 0x100020, 0);
+	isp_wr(isp, ISP_CPU_MASK, 0xfffff000);
+	isp_wr(isp, 0x100030, 0);
+	isp_wr(isp, 0x10003c, 0);
+	isp_wr(isp, ISP_CPU_CTRL, CPU_RUN);
+
+	ret = isp_wait_gpio(isp, 7, MAGIC_WAKE, "wake");
+	if (ret)
+		goto fail;
+	n_chan = isp_rd(isp, ISP_GPIO(0));
+	ipc_size = isp_rd(isp, ISP_GPIO(1)) + 1;
+	heap_size = isp_rd(isp, ISP_GPIO(3));
+	dev_dbg(isp->dev, "awake: %u channels, IPC %#x, heap %#x (GPIO2 %#x, GPIO4 %#x)\n",
+		n_chan, ipc_size, heap_size, isp_rd(isp, ISP_GPIO(2)), isp_rd(isp, ISP_GPIO(4)));
+	if (!n_chan || n_chan > MAX_CHANS || ipc_size > IPC_SIZE - 0x1000) {
+		ret = -EINVAL;
+		goto fail;
+	}
+	if (!isp_alloc(isp, &isp->ipc_heap, ALIGN(ipc_size, 64), &rel))
+		goto fail;
+	if (heap_size) {
+		heap = isp_alloc(isp, &isp->heap, ALIGN(max_t(u32, heap_size, 0x1000), PAGE_SIZE),
+				 &heap_rel);
+		if (!heap)
+			goto fail;
+	}
+	args = isp_alloc(isp, &isp->ipc_heap, 0x80, &args_rel);
+	if (!args)
+		goto fail;
+	args[0] = lower_32_bits(isp->win_iova);
+	args[1] = rel;
+	args[2] = FW_SIZE;
+	args[3] = max_t(size_t, isp->win_size, FW_WINDOW) - FW_SIZE;	/* shared memory */
+	args[4] = heap_rel;
+	args[5] = heap ? ALIGN(max_t(u32, heap_size, 0x1000), PAGE_SIZE) : 0;
+	args[6] = isp->platform_id;
+	args[0xf] = 0xc;
+	/* pairs with the firmware's read of the arguments after MAGIC_ARGS */
+	wmb();
+	isp_wr(isp, ISP_GPIO(0), args_rel);
+	isp_wr(isp, ISP_GPIO(7), MAGIC_ARGS);
+
+	ret = isp_wait_gpio(isp, 7, MAGIC_WAKE, "channel table");
+	if (ret)
+		goto fail;
+	table_rel = isp_rd(isp, ISP_GPIO(0));
+	for (i = 0; i < n_chan; i++) {
+		u8 *e = isp_ptr(isp, table_rel + 0x100 * i, 0x100);
+		struct isp_chan *c = &isp->chans[i];
+
+		if (!e) {
+			ret = -EINVAL;
+			goto fail;
+		}
+		strscpy(c->name, e, sizeof(c->name));
+		c->type = *(u32 *)(e + 0x40);
+		c->src = *(u32 *)(e + 0x44);
+		c->num = *(u32 *)(e + 0x48);
+		c->rel = *(u32 *)(e + 0x4c);
+		c->ring = isp_ptr(isp, c->rel, c->num * SLOT_SIZE);
+		c->cursor = 0;
+		dev_dbg(isp->dev, "channel %-12s type %u src %u slots %u at %#x, slot 0: %*ph\n",
+			c->name, c->type, c->src, c->num, c->rel, 12, c->ring);
+		if (!c->ring || !c->num || c->src > 31) {
+			ret = -EINVAL;
+			goto fail;
+		}
+	}
+	isp->n_chan = n_chan;
+	for (i = 0; i < n_chan; i++) {
+		struct isp_chan *c = &isp->chans[i];
+		unsigned int j;
+
+		if (c->type == RING_H2T)
+			for (j = 0; j < c->num; j++) {
+				u32 *s = isp_slot(c, j);
+
+				s[1] = 0;
+				s[2] = 0;
+				s[0] = 1;
+			}
+	}
+	/* pairs with the firmware's read of the rings after MAGIC_WAKE */
+	wmb();
+	isp_wr(isp, ISP_GPIO(3), MAGIC_WAKE);
+	ret = readx_poll_timeout(readl, isp->hi + ISP_GPIO(3) - ISP_HI_START, i, !i,
+				 10000, 10000000);
+	if (ret) {
+		dev_err(isp->dev, "no ack of the channel table (GPIO3 %#x)\n", i);
+		goto fail;
+	}
+
+	isp->terminal = isp_find_chan(isp, "TERMINAL");
+	isp->io = isp_find_chan(isp, "IO");
+	isp->buf_h2t = isp_find_chan(isp, "BUF_H2T");
+	isp->buf_t2h = isp_find_chan(isp, "BUF_T2H");
+	isp->smalloc = isp_find_chan(isp, "SHAREDMALLOC");
+	isp->io_t2h = isp_find_chan(isp, "IO_T2H");
+	if (!isp->terminal || !isp->io || !isp->buf_h2t || !isp->buf_t2h || !isp->smalloc ||
+	    !isp->io_t2h) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	isp->buf_msgs = isp_alloc(isp, &isp->heap, isp->buf_h2t->num * BUF_MSG_SIZE,
+				  &isp->buf_msgs_rel);
+	if (!isp->buf_msgs)
+		goto fail;
+	isp_wr(isp, ISP_IRQ_ENABLE, 0xf);
+	WRITE_ONCE(isp->booted, true);
+	schedule_delayed_work(&isp->poll, msecs_to_jiffies(200));
+	dev_dbg(isp->dev, "booted\n");
+
+	/* logging on, start, what is there */
+	{
+		u32 one = 1, reply[64], chans, ch;
+
+		isp_cmd_simple(isp, 0x4, 0xc, &one, 1, NULL);		/* PRINT_ENABLE */
+		isp_cmd_simple(isp, 0x0, 0x8, NULL, 0, NULL);		/* START */
+		if (!isp_cmd_simple(isp, 0x3, 0x1c, NULL, 0, reply)) {	/* CONFIG_GET */
+			dev_dbg(isp->dev, "config: %*ph\n", 0x1c, reply);
+			chans = min(reply[3], 8U);
+			for (ch = 0; ch < chans; ch++) {
+				if (isp_cmd_simple(isp, CMD_CH_INFO_GET, 200, &ch, 1, reply))
+					continue;
+				dev_dbg(isp->dev, "channel %u: present %#x, sensor %#x\n", ch,
+					reply[0x60 / 4], reply[0x20 / 4]);
+				if (reply[0x60 / 4])
+					isp_auto_setfile(isp, ch, reply);
+			}
+		}
+	}
+	return 0;
+
+fail:
+	dev_err(isp->dev, "boot failed: %d (GPIO %#x %#x %#x %#x %#x %#x %#x %#x)\n", ret,
+		isp_rd(isp, ISP_GPIO(0)), isp_rd(isp, ISP_GPIO(1)), isp_rd(isp, ISP_GPIO(2)),
+		isp_rd(isp, ISP_GPIO(3)), isp_rd(isp, ISP_GPIO(4)), isp_rd(isp, ISP_GPIO(5)),
+		isp_rd(isp, ISP_GPIO(6)), isp_rd(isp, ISP_GPIO(7)));
+	isp_service_terminal(isp);
+	isp_unboot(isp);
+	return ret;
+}
+
+/* the firmware for V4L2: up while a queue holds it or a buffer lives */
+
+/*
+ * Nobody uses the firmware: power it down in a moment. Programs often free
+ * their buffers and allocate them again right away (PipeWire does, while it
+ * negotiates), which would otherwise cost a firmware boot each time.
+ */
+static void isp_off_later(struct t8010_isp *isp)
+{
+	mod_delayed_work(system_percpu_wq, &isp->off_work, 2 * HZ);
+}
+
+/* the firmware, with a window of at least @mb MB (12 MP raw buffers need more) */
+static int isp_get(struct t8010_isp *isp, unsigned int mb)
+{
+	size_t need = (size_t)mb << 20;
+	int ret = 0;
+
+	mutex_lock(&isp->lock);
+	if (isp->booted && isp->win_size < need && !isp->users && !isp->vbufs)
+		isp_power_off(isp);	/* nobody holds it: boot again, bigger */
+	if (isp->booted && isp->wedged && !isp->users && !isp->vbufs) {
+		/* it kept buffers at the last stop: it no longer runs streams */
+		dev_warn(isp->dev, "restarting the firmware: it kept buffers at the last stop\n");
+		isp_power_off(isp);
+	}
+	if (!isp->booted) {
+		if (!isp->powered)
+			ret = isp_power_on(isp);
+		isp->boot_mb = max(mb, WIN_MB);
+		if (!ret)
+			ret = isp_boot(isp, isp->fw_default);
+		if (ret && !isp->users && !isp->vbufs)
+			isp_power_off(isp);
+	}
+	if (!ret && isp->win_size < need)
+		ret = -EBUSY;	/* the other camera holds a smaller window */
+	if (!ret)
+		isp->users++;
+	mutex_unlock(&isp->lock);
+	return ret;
+}
+
+static void isp_put(struct t8010_isp *isp)
+{
+	mutex_lock(&isp->lock);
+	if (!--isp->users && !isp->vbufs)
+		isp_off_later(isp);
+	mutex_unlock(&isp->lock);
+}
+
+static void isp_off_work(struct work_struct *work)
+{
+	struct t8010_isp *isp = container_of(work, struct t8010_isp, off_work.work);
+
+	mutex_lock(&isp->lock);
+	if (!isp->users && !isp->vbufs && isp->powered)
+		isp_power_off(isp);
+	mutex_unlock(&isp->lock);
+}
+
+/* V4L2 */
+
+/*
+ * Rear: 16:9 from the 2x2-binned 2048x1152 mode 5 (up to 120 fps, down to
+ * 2.9 fps for long exposures), and above 120 fps from mode 3 (the same size
+ * up to 240 fps, 5.5 fps at least; iOS's 240 fps slow motion), 4:3 from the
+ * binned 2048x1536 mode 8, 4K (3840x2160) from the 4096x2304 mode 2 at 30 fps
+ * as iOS records it (the mode reaches 60). Front: 3840x2160 (mode 2) and
+ * 3120x2336 (mode 1), both up to 30 fps.
+ */
+/*
+ * The rear's binned 2048x1152 is not enumerated, only taken when asked for:
+ * camerabin records from the viewfinder's stream (one V4L2 stream, where
+ * Android's camera source has two). A camera app that sizes its viewfinder
+ * to the largest size of the video's aspect ratio, but records only
+ * well-known sizes (1920x1080), would then ask that one stream for two
+ * sizes, and recording would fail to negotiate.
+ *
+ * The window: about 85 MB for the firmware (its image, a 31 MB heap, 45 MB it
+ * asks for at boot), then the raw buffers of the sensor mode (six, 10-bit
+ * packed: rear binned 2.8 MB, 12 MP 14.6 MB; front 3840x2160 10.4 MB,
+ * 3120x2336 and 3088x2320 9.1 MB), then the frames.
+ */
+static const struct isp_mode isp_rear_modes[] = {
+	{ 1920, 1080, 5, 120, 192, 24 }, { 1280, 720, 5, 120, 192, 24 },
+	{ 640, 360, 5, 120, 192, 24 }, { 2048, 1152, 5, 120, 192, 24, true },
+	{ 1600, 1200, 8, 60, 192, 24 }, { 1024, 768, 8, 60, 192, 24 },
+	{ 640, 480, 8, 60, 192, 24 }, { 2048, 1536, 8, 60, 192, 24 },
+	/* 4K (six 11.8 MB raw buffers) */
+	{ 3840, 2160, 2, 30, 288, 80, .uhd = true },
+	/* full resolution, 12 MP */
+	{ 4032, 3024, 1, 30, 288, 96 },
+	/* above 120 fps: mode 3 (eight raw buffers at these rates) */
+	{ 1280, 720, 3, 240, 192, 24, true }, { 640, 360, 3, 240, 192, 24, true },
+};
+
+static const struct isp_mode isp_front_modes[] = {
+	{ 1920, 1080, 2, 30, 192, 72 }, { 1280, 720, 2, 30, 192, 72 },
+	{ 640, 360, 2, 30, 192, 72 }, { 1600, 1200, 1, 30, 192, 64 },
+	{ 1024, 768, 1, 30, 192, 64 }, { 640, 480, 1, 30, 192, 64 },
+	/* 4K, the whole of mode 2 */
+	{ 3840, 2160, 2, 30, 288, 72, .uhd = true },
+	/* full resolution, 7 MP */
+	{ 3088, 2320, 3, 30, 224, 64 },
+};
+
+static const unsigned int isp_rates[] = { 240, 120, 60, 30, 15 };
+
+static unsigned int isp_pick_rate(const struct isp_mode *m, unsigned int fps)
+{
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(isp_rates); i++)
+		if (isp_rates[i] <= m->max_fps && isp_rates[i] <= max(fps, 15U))
+			return isp_rates[i];
+	return 15;
+}
+
+/* under isp->lock */
+/*
+ * AE's rate: fixed at @v->fps (CH_AE_FRAME_RATE_MAX_SET and _MIN_SET), as
+ * iOS records video; AE makes up for a dim scene with gain. Slow motion ran
+ * at half its rate in a dim scene without the floor, and 30 fps at about 20
+ * with a floor at half. The floor goes down first, so that it never stands
+ * above the cap.
+ */
+static int isp_set_rate(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 max[2] = { v->ch, v->fps * 256 }, low[2] = { v->ch, v->fps * 128 };
+	u32 fixed[2] = { v->ch, v->fps * 256 };
+
+	return isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, low, 2, NULL) ?:
+	       isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, max, 2, NULL) ?:
+	       isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, fixed, 2, NULL);
+}
+
+/* NV12 (output format 0) or YUYV (format 1: one plane, packed 4:2:2) */
+static bool isp_yuyv(u32 pixfmt)
+{
+	return pixfmt == V4L2_PIX_FMT_YUYV;
+}
+
+static void isp_fill_fmt(const struct isp_mode *m, u32 pixfmt, struct v4l2_pix_format *f)
+{
+	memset(f, 0, sizeof(*f));
+	f->width = m->width;
+	f->height = m->height;
+	f->pixelformat = isp_yuyv(pixfmt) ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_NV12;
+	f->field = V4L2_FIELD_NONE;
+	if (isp_yuyv(pixfmt)) {
+		f->bytesperline = ALIGN(2 * m->width, 64);
+		f->sizeimage = f->bytesperline * m->height;
+	} else {
+		f->bytesperline = ALIGN(m->width, 64);
+		f->sizeimage = f->bytesperline * m->height * 3 / 2;
+	}
+	/* full-range BT.601 (range 0 in the output config), as iOS's '420f' */
+	f->colorspace = V4L2_COLORSPACE_SRGB;
+	f->ycbcr_enc = V4L2_YCBCR_ENC_601;
+	f->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	f->xfer_func = V4L2_XFER_FUNC_SRGB;
+}
+
+/*
+ * 3840x2160 only with the "UHD Video" control: a camera app that sizes its
+ * video viewfinder to the largest size of the recording's aspect ratio
+ * can't record 1080p from a 4K viewfinder (as with 2048x1152, see
+ * isp_rear_modes), and an application that picks the largest size should
+ * not get 4K by default.
+ */
+static bool isp_mode_visible(struct isp_video *v, const struct isp_mode *m)
+{
+	return !m->uhd || READ_ONCE(v->uhd);
+}
+
+static const struct isp_mode *isp_find_mode(struct isp_video *v, u32 w, u32 h)
+{
+	const struct isp_mode *best = &v->modes[0];
+	unsigned int i, d, bd = UINT_MAX;
+
+	for (i = 0; i < v->n_modes; i++) {
+		if (!isp_mode_visible(v, &v->modes[i]))
+			continue;
+		d = abs((int)v->modes[i].width - (int)w) + abs((int)v->modes[i].height - (int)h);
+		if (d < bd) {
+			bd = d;
+			best = &v->modes[i];
+		}
+	}
+	return best;
+}
+
+/*
+ * Of the modes of @m's size, the one for @fps: the one with the lowest top
+ * rate that reaches @fps (slower sensor modes allow longer exposures), else
+ * the fastest.
+ */
+static const struct isp_mode *isp_mode_for_rate(struct isp_video *v, const struct isp_mode *m,
+						unsigned int fps)
+{
+	const struct isp_mode *best = m;
+	unsigned int i;
+
+	for (i = 0; i < v->n_modes; i++) {
+		const struct isp_mode *c = &v->modes[i];
+
+		if (c->width != m->width || c->height != m->height || !isp_mode_visible(v, c))
+			continue;
+		if (best->max_fps >= fps ? c->max_fps >= fps && c->max_fps < best->max_fps :
+					   c->max_fps > best->max_fps)
+			best = c;
+	}
+	return best;
+}
+
+/*
+ * Rates above 60 fps (slow motion) only with the "High Frame Rate" control:
+ * an application that asks for no rate gets the highest offered (GStreamer's
+ * v4l2src does), and it should not get 120 or 240 fps by default.
+ */
+static unsigned int isp_rate_cap(struct isp_video *v)
+{
+	return READ_ONCE(v->hfr) ? 240 : 60;
+}
+
+/* the top rate of @m's size, over its sensor modes */
+static unsigned int isp_size_max_fps(struct isp_video *v, const struct isp_mode *m)
+{
+	unsigned int i, max = m->max_fps;
+
+	for (i = 0; i < v->n_modes; i++)
+		if (v->modes[i].width == m->width && v->modes[i].height == m->height)
+			max = max_t(unsigned int, max, v->modes[i].max_fps);
+	return min(max, isp_rate_cap(v));
+}
+
+/* the firmware returned a V4L2 frame */
+static void isp_video_buf_done(struct t8010_isp *isp, struct isp_buf *b)
+{
+	struct isp_video *v = isp->streaming;
+	struct vb2_v4l2_buffer *vb = &b->vb->vb;
+	u64 now = ktime_get_ns(), t = now;
+
+	/* the newest capture time, if fresh (< 250 ms) and later than the last stamp */
+	if (v && v->ts_valid && v->cap_ns > v->last_ns &&
+	    v->cap_ns <= now && now - v->cap_ns < 250 * NSEC_PER_MSEC)
+		t = v->cap_ns;
+	if (v)
+		v->last_ns = t;
+	vb->vb2_buf.timestamp = t;
+	vb->field = V4L2_FIELD_NONE;
+	vb->sequence = v ? v->sequence++ : 0;
+	vb2_set_plane_payload(&vb->vb2_buf, 0, v ? v->fmt.sizeimage : 0);
+	vb2_buffer_done(&vb->vb2_buf, v && !v->stopping ? VB2_BUF_STATE_DONE :
+							  VB2_BUF_STATE_ERROR);
+}
+
+/* a command on @ch with payload words from +0xc; under isp->lock */
+static int isp_ch_cmd(struct t8010_isp *isp, u32 ch, u16 op, u32 len, const u32 *args,
+		      unsigned int n)
+{
+	u32 a[8] = { ch };
+
+	if (n > ARRAY_SIZE(a) - 1)
+		return -EINVAL;
+	if (n)
+		memcpy(&a[1], args, 4 * n);
+	return isp_cmd_simple(isp, op, len, a, n + 1, NULL);
+}
+
+/* EV bias in thirds of a stop, -2..+2 EV: round(256 * 2^(k/3)) */
+static const s64 isp_ev_mev[] = { -2000, -1667, -1333, -1000, -667, -333, 0,
+				  333, 667, 1000, 1333, 1667, 2000 };
+static const u16 isp_ev_mult[] = { 64, 81, 102, 128, 161, 203, 256, 323, 406, 512, 645, 813, 1024 };
+
+/* exposure: auto, manual (AE locked, time and gain fixed) or shutter priority */
+static int isp_apply_exposure(struct t8010_isp *isp, struct isp_video *v)
+{
+	/* analogue gain up to 8x (what AE uses before it adds ISP gain), the ISP the rest */
+	u32 again = min(v->set.again, 0x800);
+	u32 dgain = DIV_ROUND_CLOSEST(v->set.again * 0x100, again);
+	u32 ch = v->ch, time = v->set.exp_us, zero = 0, one = 1;
+	u32 man[5] = { time, again | dgain << 16, 0x100, 0, 0 };
+	int ret;
+
+	switch (v->set.exp_auto) {
+	case V4L2_EXPOSURE_MANUAL:
+		ret = isp_ch_cmd(isp, ch, CMD_CH_AE_MANUAL_MODE, 0x10, &zero, 1);
+		if (!ret)
+			ret = isp_ch_cmd(isp, ch, CMD_CH_AE_LOCK, 0xc, NULL, 0);
+		if (!ret)
+			ret = isp_ch_cmd(isp, ch, CMD_CH_AE_MANUAL, 0x20, man, 5);
+		return ret;
+	case V4L2_EXPOSURE_SHUTTER_PRIORITY:
+		ret = isp_ch_cmd(isp, ch, CMD_CH_AE_MANUAL_MODE, 0x10, &one, 1);
+		if (!ret)
+			ret = isp_ch_cmd(isp, ch, CMD_CH_AE_UNLOCK, 0xc, NULL, 0);
+		if (!ret)
+			ret = isp_ch_cmd(isp, ch, CMD_CH_AE_TIME, 0x10, &time, 1);
+		return ret;
+	default:
+		ret = isp_ch_cmd(isp, ch, CMD_CH_AE_MANUAL_MODE, 0x10, &zero, 1);
+		if (!ret)
+			ret = isp_ch_cmd(isp, ch, v->set.lock & V4L2_LOCK_EXPOSURE ?
+					 CMD_CH_AE_LOCK : CMD_CH_AE_UNLOCK, 0xc, NULL, 0);
+		return ret;
+	}
+}
+
+static int isp_apply_bias(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 args[2] = { isp_ev_mult[v->set.ev], 0 };
+
+	return isp_ch_cmd(isp, v->ch, CMD_CH_AE_BIAS, 0x14, args, 2);
+}
+
+/* white balance: auto (unless locked) or a colour temperature (AWB locked) */
+static int isp_apply_wb(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 cct[2] = { v->set.wb_temp, 0 };
+	int ret;
+
+	if (v->set.awb)
+		return isp_ch_cmd(isp, v->ch, v->set.lock & V4L2_LOCK_WHITE_BALANCE ?
+				  CMD_CH_AWB_LOCK : CMD_CH_AWB_UNLOCK, 0xc, NULL, 0);
+	ret = isp_ch_cmd(isp, v->ch, CMD_CH_AWB_LOCK, 0xc, NULL, 0);
+	if (!ret)
+		ret = isp_ch_cmd(isp, v->ch, CMD_CH_AWB_CCT, 0x14, cct, 2);
+	return ret;
+}
+
+/*
+ * Focus (rear): continuous AF (stopped while locked) or a lens position (0 far
+ * ... 255 near). Continuous AF does not scan by itself while the scene stays
+ * the same, so it starts with a one-shot scan.
+ */
+static int isp_apply_focus(struct t8010_isp *isp, struct isp_video *v)
+{
+	u32 af = v->set.focus_auto && !(v->set.lock & V4L2_LOCK_FOCUS);
+	u32 pos[2] = { v->set.focus, 0 };
+	int ret;
+
+	if (!v->set.focus_auto) {
+		v->af_on = false;
+		return isp_ch_cmd(isp, v->ch, CMD_CH_FOCUS_POSITION, 0x14, pos, 2);
+	}
+	ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_CONTINUOUS, 0x10, &af, 1);
+	if (!ret && af && !v->af_on)
+		ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
+	if (!ret)
+		v->af_on = af;
+	return ret;
+}
+
+static int isp_apply_controls(struct t8010_isp *isp, struct isp_video *v)
+{
+	int ret = isp_apply_exposure(isp, v);
+
+	if (!ret)
+		ret = isp_apply_bias(isp, v);
+	if (!ret)
+		ret = isp_apply_wb(isp, v);
+	v->af_on = false;
+	if (!ret && v->focus_auto)
+		ret = isp_apply_focus(isp, v);
+	return ret;
+}
+
+/* under isp->lock */
+static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
+{
+	const struct isp_mode *m = v->mode;
+	u32 stride = v->fmt.bytesperline, ch = v->ch;
+	u32 sel[2] = { ch, m->preset }, on[2] = { ch, 1 };
+	bool yuyv = isp_yuyv(v->fmt.pixelformat);
+	/*
+	 * +0x14 range: 0 full (iOS '420f', what the format says), 1/2 video range;
+	 * +0x18 format: 0 two planes 4:2:0, 1 one plane packed 4:2:2 (Y U Y V)
+	 */
+	u32 out[12] = { ch, m->width, m->height, 0, yuyv, stride, yuyv ? 0 : stride, 0, 0,
+			m->height, 0, m->width };
+	unsigned int idx[META_BUFS], i;
+	int ret;
+
+	ret = isp_cmd_simple(isp, CMD_CH_CONFIG_SELECT, 0x10, sel, 2, NULL);
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_OUTPUT_CONFIG, 0x38, out, 12, NULL);
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_PREVIEW_STREAM, 0x10, on, 2, NULL);
+	/*
+	 * CH_START allocates the raw buffers: six, two more if AE may go to
+	 * 120 fps, each 10 bits per pixel packed instead of 16 with {1, 0}.
+	 */
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_SIF_PIXEL_FORMAT, 0x10, (u32[]){ ch, 1 }, 2, NULL);
+	if (!ret)
+		ret = isp_set_rate(isp, v);
+	if (!ret)
+		ret = isp_cmd_simple(isp, CMD_CH_START, 0xc, &ch, 1, NULL);
+	if (!ret)
+		ret = isp_set_rate(isp, v);
+	if (!ret)
+		ret = isp_apply_controls(isp, v);
+	if (ret)
+		return ret;
+
+	/* metadata buffers: ours, requeued as they come back */
+	for (i = 0; i < META_BUFS; i++) {
+		int tag = isp_tag_alloc(isp);
+		struct isp_buf *b;
+
+		v->meta[i] = tag;
+		if (tag < 0)
+			return tag;
+		b = &isp->bufs[tag];
+		b->size = ALIGN(META_SIZE, PAGE_SIZE);
+		b->pool = ch * POOLS_PER_CHAN + POOL_META;
+		if (!isp_alloc(isp, &isp->heap, b->size, &b->rel)) {
+			b->used = false;
+			v->meta[i] = -1;
+			return -ENOMEM;
+		}
+		idx[i] = tag;
+	}
+	/* the spare frame buffers, queued when needed (isp_spare_check()) */
+	v->dropped = 0;
+	for (i = 0; i < SPARE_BUFS; i++) {
+		int tag = isp_tag_alloc(isp);
+		struct isp_buf *b;
+
+		v->spare[i] = tag;
+		if (tag < 0)
+			break;
+		b = &isp->bufs[tag];
+		b->size = PAGE_ALIGN(v->fmt.sizeimage);
+		b->plane1 = isp_yuyv(v->fmt.pixelformat) ? 0 : v->fmt.bytesperline * v->fmt.height;
+		b->pool = ch * POOLS_PER_CHAN + POOL_PREVIEW;
+		if (!isp_alloc(isp, &isp->heap, b->size, &b->rel)) {
+			b->used = false;
+			v->spare[i] = -1;
+			dev_warn(isp->dev, "%s: no room for spare frame buffer %u\n",
+				 v->vdev.name, i);
+			break;
+		}
+	}
+	return isp_queue_bufs(isp, idx, META_BUFS);
+}
+
+/* the firmware still holds frames or @v's metadata buffers */
+static bool isp_video_busy(struct t8010_isp *isp, struct isp_video *v)
+{
+	unsigned int i;
+
+	for (i = 0; i < MAX_BUFS; i++)
+		if (isp->bufs[i].used && isp->bufs[i].vb && isp->bufs[i].queued)
+			return true;
+	for (i = 0; i < META_BUFS; i++)
+		if (v->meta[i] >= 0 && isp->bufs[v->meta[i]].queued)
+			return true;
+	for (i = 0; i < SPARE_BUFS; i++)
+		if (v->spare[i] >= 0 && isp->bufs[v->spare[i]].queued)
+			return true;
+	return false;
+}
+
+/* under isp->lock: stop the channel and get every buffer back */
+static void isp_stream_stop(struct t8010_isp *isp, struct isp_video *v)
+{
+	unsigned long end = jiffies + HZ;
+	u32 ch = v->ch;
+	unsigned int i;
+
+	isp_cmd_simple(isp, CMD_CH_STOP, 0xc, &ch, 1, NULL);
+	isp_cmd_simple(isp, CMD_CH_BUFFER_RETURN, 0xc, &ch, 1, NULL);
+	while (isp_video_busy(isp, v) && time_before(jiffies, end)) {
+		isp_service(isp);
+		usleep_range(1000, 2000);
+	}
+	for (i = 0; i < MAX_BUFS; i++) {
+		struct isp_buf *b = &isp->bufs[i];
+
+		if (b->used && b->vb && b->queued) {
+			dev_warn(isp->dev, "buffer %u not returned\n", i);
+			isp->wedged = true;
+			b->queued = false;
+			vb2_buffer_done(&b->vb->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+		}
+	}
+	for (i = 0; i < META_BUFS; i++) {
+		struct isp_buf *b;
+
+		if (v->meta[i] < 0)
+			continue;
+		b = &isp->bufs[v->meta[i]];
+		v->meta[i] = -1;
+		if (b->queued) {	/* the firmware may still write it: keep it */
+			dev_warn(isp->dev, "metadata buffer not returned\n");
+			isp->wedged = true;
+			continue;
+		}
+		isp_free(isp, &isp->heap, isp->win + b->rel, b->size);
+		b->used = false;
+	}
+	for (i = 0; i < SPARE_BUFS; i++) {
+		struct isp_buf *b;
+
+		if (v->spare[i] < 0)
+			continue;
+		b = &isp->bufs[v->spare[i]];
+		v->spare[i] = -1;
+		if (b->queued) {
+			dev_warn(isp->dev, "spare frame buffer not returned\n");
+			isp->wedged = true;
+		} else {
+			isp_free(isp, &isp->heap, isp->win + b->rel, b->size);
+			b->used = false;
+		}
+	}
+	if (v->dropped)
+		dev_dbg(isp->dev, "%s: %u frames dropped (the application held every buffer)\n",
+			v->vdev.name, v->dropped);
+}
+
+/* vb2 memory: pieces of the window, mapped to user space page by page */
+
+static void isp_vb2_put(void *priv)
+{
+	struct isp_vbuf *buf = priv;
+	struct t8010_isp *isp = buf->isp;
+
+	if (!refcount_dec_and_test(&buf->refcount))
+		return;
+	if (buf->own) {
+		vfree(buf->vaddr);
+		kfree(buf);
+		return;
+	}
+	mutex_lock(&isp->lock);
+	isp_free(isp, &isp->heap, buf->vaddr, buf->size);
+	if (!--isp->vbufs && !isp->users)
+		isp_off_later(isp);
+	mutex_unlock(&isp->lock);
+	kfree(buf);
+}
+
+/*
+ * The queue has let @buf go but a dma-buf (PipeWire keeps one) still holds
+ * it: copy it out of the window so that the window and the firmware can go.
+ * Only while nothing maps it; else again when the last mapping goes.
+ */
+static void isp_vbuf_leave_window(struct isp_vbuf *buf)
+{
+	struct t8010_isp *isp = buf->isp;
+	void *copy;
+
+	if (!READ_ONCE(buf->released) || READ_ONCE(buf->own) ||
+	    refcount_read(&buf->refcount) < 2)
+		return;
+	copy = vmalloc(buf->size);
+	if (!copy)
+		return;
+	mutex_lock(&isp->lock);
+	if (!buf->pins && !buf->own && refcount_read(&buf->refcount) > 1) {
+		memcpy(copy, buf->vaddr, buf->size);
+		isp_free(isp, &isp->heap, buf->vaddr, buf->size);
+		buf->vaddr = copy;
+		buf->own = true;
+		copy = NULL;
+		if (!--isp->vbufs && !isp->users)
+			isp_off_later(isp);
+	}
+	mutex_unlock(&isp->lock);
+	vfree(copy);
+}
+
+static void isp_vbuf_unpin(struct isp_vbuf *buf)
+{
+	mutex_lock(&buf->isp->lock);
+	buf->pins--;
+	mutex_unlock(&buf->isp->lock);
+	isp_vbuf_leave_window(buf);
+}
+
+/* the vb2 queue's reference */
+static void isp_vb2_release(void *priv)
+{
+	struct isp_vbuf *buf = priv;
+
+	WRITE_ONCE(buf->released, true);
+	isp_vbuf_leave_window(buf);
+	isp_vb2_put(buf);
+}
+
+/* the buffer's pages, pinned (a mapping) until isp_vbuf_unpin() */
+static struct page **isp_vbuf_pin_pages(struct isp_vbuf *buf)
+{
+	unsigned long i, n = buf->size >> PAGE_SHIFT;
+	struct page **pages;
+
+	pages = kvmalloc_array(n, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return NULL;
+	mutex_lock(&buf->isp->lock);
+	for (i = 0; i < n; i++)
+		pages[i] = vmalloc_to_page(buf->vaddr + i * PAGE_SIZE);
+	buf->pins++;
+	mutex_unlock(&buf->isp->lock);
+	return pages;
+}
+
+static void *isp_vb2_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long size)
+{
+	struct isp_video *v = vb2_get_drv_priv(vb->vb2_queue);
+	struct t8010_isp *isp = v->isp;
+	struct isp_vbuf *buf;
+
+	buf = kzalloc_obj(*buf);
+	if (!buf)
+		return ERR_PTR(-ENOMEM);
+	size = PAGE_ALIGN(size);
+	mutex_lock(&isp->lock);
+	buf->vaddr = isp->booted ? isp_alloc(isp, &isp->heap, size, &buf->rel) : NULL;
+	if (buf->vaddr)
+		isp->vbufs++;
+	mutex_unlock(&isp->lock);
+	if (!buf->vaddr) {
+		kfree(buf);
+		return ERR_PTR(-ENOMEM);
+	}
+	buf->isp = isp;
+	buf->size = size;
+	refcount_set(&buf->refcount, 1);
+	return buf;
+}
+
+static void isp_vm_open(struct vm_area_struct *vma)
+{
+	struct isp_vbuf *buf = vma->vm_private_data;
+
+	mutex_lock(&buf->isp->lock);
+	buf->pins++;
+	mutex_unlock(&buf->isp->lock);
+	refcount_inc(&buf->refcount);
+}
+
+static void isp_vm_close(struct vm_area_struct *vma)
+{
+	struct isp_vbuf *buf = vma->vm_private_data;
+
+	isp_vbuf_unpin(buf);
+	isp_vb2_put(buf);
+}
+
+static const struct vm_operations_struct isp_vm_ops = {
+	.open = isp_vm_open,
+	.close = isp_vm_close,
+};
+
+static int isp_vb2_mmap(void *priv, struct vm_area_struct *vma)
+{
+	struct isp_vbuf *buf = priv;
+	struct page **pages;
+	int ret;
+
+	if (vma->vm_end - vma->vm_start > buf->size)
+		return -EINVAL;
+	pages = isp_vbuf_pin_pages(buf);
+	if (!pages)
+		return -ENOMEM;
+	vma->vm_pgoff = 0;
+	/* the window is mapped uncached (the ISP is not coherent): the same here */
+	if (!buf->own)
+		vma->vm_page_prot = pgprot_writecombine(vma->vm_page_prot);
+	ret = vm_map_pages(vma, pages, buf->size >> PAGE_SHIFT);
+	kvfree(pages);
+	if (ret) {
+		isp_vbuf_unpin(buf);
+		return ret;
+	}
+	vm_flags_set(vma, VM_DONTEXPAND | VM_DONTDUMP);
+	vma->vm_private_data = buf;
+	vma->vm_ops = &isp_vm_ops;
+	refcount_inc(&buf->refcount);	/* pinned above */
+	return 0;
+}
+
+/*
+ * dma-buf export: the buffer's pages, mapped for each importer (display,
+ * GPU) through its own IOMMU. The CPU only ever sees them uncached, so no
+ * cache maintenance. The dma-buf holds a buffer reference.
+ */
+struct isp_dmabuf_attach {
+	struct sg_table sgt;
+	enum dma_data_direction dir;
+	unsigned long attrs;	/* no cache maintenance for the uncached window */
+};
+
+static int isp_dmabuf_attach(struct dma_buf *dbuf, struct dma_buf_attachment *at)
+{
+	struct isp_vbuf *buf = dbuf->priv;
+	struct isp_dmabuf_attach *a;
+	struct page **pages;
+	int ret;
+
+	a = kzalloc_obj(*a);
+	if (!a)
+		return -ENOMEM;
+	pages = isp_vbuf_pin_pages(buf);
+	if (!pages) {
+		kfree(a);
+		return -ENOMEM;
+	}
+	a->attrs = buf->own ? 0 : DMA_ATTR_SKIP_CPU_SYNC;
+	ret = sg_alloc_table_from_pages(&a->sgt, pages, buf->size >> PAGE_SHIFT, 0, buf->size,
+					GFP_KERNEL);
+	kvfree(pages);
+	if (ret) {
+		isp_vbuf_unpin(buf);
+		kfree(a);
+		return ret;
+	}
+	a->dir = DMA_NONE;
+	at->priv = a;
+	return 0;
+}
+
+static void isp_dmabuf_detach(struct dma_buf *dbuf, struct dma_buf_attachment *at)
+{
+	struct isp_dmabuf_attach *a = at->priv;
+
+	if (a->dir != DMA_NONE)
+		dma_unmap_sgtable(at->dev, &a->sgt, a->dir, a->attrs);
+	sg_free_table(&a->sgt);
+	kfree(a);
+	isp_vbuf_unpin(dbuf->priv);
+}
+
+static struct sg_table *isp_dmabuf_map(struct dma_buf_attachment *at,
+				       enum dma_data_direction dir)
+{
+	struct isp_dmabuf_attach *a = at->priv;
+
+	if (a->dir == dir)
+		return &a->sgt;
+	if (a->dir != DMA_NONE)
+		dma_unmap_sgtable(at->dev, &a->sgt, a->dir, a->attrs);
+	a->dir = DMA_NONE;
+	if (dma_map_sgtable(at->dev, &a->sgt, dir, a->attrs))
+		return ERR_PTR(-EIO);
+	a->dir = dir;
+	return &a->sgt;
+}
+
+static void isp_dmabuf_unmap(struct dma_buf_attachment *at, struct sg_table *sgt,
+			     enum dma_data_direction dir)
+{
+	/* stays mapped until detach */
+}
+
+static int isp_vb2_mmap(void *priv, struct vm_area_struct *vma);
+
+static int isp_dmabuf_mmap(struct dma_buf *dbuf, struct vm_area_struct *vma)
+{
+	return isp_vb2_mmap(dbuf->priv, vma);
+}
+
+static int isp_dmabuf_vmap(struct dma_buf *dbuf, struct iosys_map *map)
+{
+	struct isp_vbuf *buf = dbuf->priv;
+
+	mutex_lock(&buf->isp->lock);
+	buf->pins++;
+	iosys_map_set_vaddr(map, buf->vaddr);
+	mutex_unlock(&buf->isp->lock);
+	return 0;
+}
+
+static void isp_dmabuf_vunmap(struct dma_buf *dbuf, struct iosys_map *map)
+{
+	isp_vbuf_unpin(dbuf->priv);
+}
+
+static void isp_dmabuf_release(struct dma_buf *dbuf)
+{
+	isp_vb2_put(dbuf->priv);
+}
+
+static const struct dma_buf_ops isp_dmabuf_ops = {
+	.attach = isp_dmabuf_attach,
+	.detach = isp_dmabuf_detach,
+	.map_dma_buf = isp_dmabuf_map,
+	.unmap_dma_buf = isp_dmabuf_unmap,
+	.mmap = isp_dmabuf_mmap,
+	.vmap = isp_dmabuf_vmap,
+	.vunmap = isp_dmabuf_vunmap,
+	.release = isp_dmabuf_release,
+};
+
+static struct dma_buf *isp_vb2_get_dmabuf(struct vb2_buffer *vb, void *priv, unsigned long flags)
+{
+	struct isp_vbuf *buf = priv;
+	DEFINE_DMA_BUF_EXPORT_INFO(exp);
+	struct dma_buf *dbuf;
+
+	exp.ops = &isp_dmabuf_ops;
+	exp.size = buf->size;
+	exp.flags = flags;
+	exp.priv = buf;
+	dbuf = dma_buf_export(&exp);
+	if (!IS_ERR(dbuf))
+		refcount_inc(&buf->refcount);
+	return dbuf;
+}
+
+static void *isp_vb2_vaddr(struct vb2_buffer *vb, void *priv)
+{
+	return ((struct isp_vbuf *)priv)->vaddr;
+}
+
+static unsigned int isp_vb2_num_users(void *priv)
+{
+	return refcount_read(&((struct isp_vbuf *)priv)->refcount);
+}
+
+static const struct vb2_mem_ops isp_vb2_memops = {
+	.alloc = isp_vb2_alloc,
+	.put = isp_vb2_release,
+	.get_dmabuf = isp_vb2_get_dmabuf,
+	.mmap = isp_vb2_mmap,
+	.vaddr = isp_vb2_vaddr,
+	.num_users = isp_vb2_num_users,
+};
+
+/* vb2 queue */
+
+static int isp_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned int *nplanes,
+			   unsigned int sizes[], struct device *alloc_devs[])
+{
+	struct isp_video *v = vb2_get_drv_priv(q);
+	struct t8010_isp *isp = v->isp;
+	unsigned long size = PAGE_ALIGN(v->fmt.sizeimage), avail, max, reserve;
+	int ret;
+
+	if (*nplanes && sizes[0] < v->fmt.sizeimage)
+		return -EINVAL;
+	if (!v->has_ref) {
+		ret = isp_get(isp, v->mode->win_mb);
+		if (ret)
+			return ret;
+		v->has_ref = true;
+	}
+	mutex_lock(&isp->lock);
+	avail = (unsigned long)isp_heap_free_kb(&isp->heap) << 10;
+	mutex_unlock(&isp->lock);
+	/*
+	 * leave room for the raw buffers the firmware asks for at the start (a
+	 * failed allocation hangs it) and for the spare frame buffer
+	 */
+	reserve = ((unsigned long)v->mode->raw_mb << 20) + SPARE_BUFS * size;
+	max = avail > reserve ? (avail - reserve) / size : 0;
+	max = min_t(unsigned long, max, MAX_FRAMES - min(vb2_get_num_buffers(q), MAX_FRAMES));
+	if (max < 2)
+		return -ENOMEM;
+	*nbuffers = min_t(unsigned long, *nbuffers, max);
+	if (!*nplanes) {
+		*nplanes = 1;
+		sizes[0] = v->fmt.sizeimage;
+	}
+	return 0;
+}
+
+static int isp_buf_init(struct vb2_buffer *vb)
+{
+	struct isp_video *v = vb2_get_drv_priv(vb->vb2_queue);
+	struct isp_vb *ivb = container_of(to_vb2_v4l2_buffer(vb), struct isp_vb, vb);
+	struct isp_vbuf *buf = vb->planes[0].mem_priv;
+	struct t8010_isp *isp = v->isp;
+	struct isp_buf *b;
+	int tag;
+
+	mutex_lock(&isp->lock);
+	tag = isp_tag_alloc(isp);
+	if (tag >= 0) {
+		b = &isp->bufs[tag];
+		b->rel = buf->rel;
+		b->size = buf->size;
+		b->plane1 = isp_yuyv(v->fmt.pixelformat) ? 0 : v->fmt.bytesperline * v->fmt.height;
+		b->pool = v->ch * POOLS_PER_CHAN + POOL_PREVIEW;
+		b->vb = ivb;
+	}
+	mutex_unlock(&isp->lock);
+	ivb->tag = tag;
+	INIT_LIST_HEAD(&ivb->list);
+	return tag < 0 ? tag : 0;
+}
+
+static void isp_buf_cleanup(struct vb2_buffer *vb)
+{
+	struct isp_video *v = vb2_get_drv_priv(vb->vb2_queue);
+	struct isp_vb *ivb = container_of(to_vb2_v4l2_buffer(vb), struct isp_vb, vb);
+
+	if (ivb->tag < 0)
+		return;
+	mutex_lock(&v->isp->lock);
+	v->isp->bufs[ivb->tag].used = false;
+	v->isp->bufs[ivb->tag].vb = NULL;
+	mutex_unlock(&v->isp->lock);
+	ivb->tag = -1;
+}
+
+static int isp_buf_prepare(struct vb2_buffer *vb)
+{
+	struct isp_video *v = vb2_get_drv_priv(vb->vb2_queue);
+
+	if (vb2_plane_size(vb, 0) < v->fmt.sizeimage)
+		return -EINVAL;
+	vb2_set_plane_payload(vb, 0, v->fmt.sizeimage);
+	return 0;
+}
+
+static void isp_buf_queue(struct vb2_buffer *vb)
+{
+	struct isp_video *v = vb2_get_drv_priv(vb->vb2_queue);
+	struct isp_vb *ivb = container_of(to_vb2_v4l2_buffer(vb), struct isp_vb, vb);
+	struct t8010_isp *isp = v->isp;
+	unsigned int tag = ivb->tag;
+
+	mutex_lock(&isp->lock);
+	if (isp->streaming != v)
+		list_add_tail(&ivb->list, &v->pending);
+	else if (isp_queue_bufs(isp, &tag, 1))
+		vb2_buffer_done(vb, VB2_BUF_STATE_ERROR);
+	mutex_unlock(&isp->lock);
+}
+
+static void isp_return_pending(struct isp_video *v, enum vb2_buffer_state state)
+{
+	struct isp_vb *ivb, *tmp;
+
+	list_for_each_entry_safe(ivb, tmp, &v->pending, list) {
+		list_del_init(&ivb->list);
+		vb2_buffer_done(&ivb->vb.vb2_buf, state);
+	}
+}
+
+static int isp_start_streaming(struct vb2_queue *q, unsigned int count)
+{
+	struct isp_video *v = vb2_get_drv_priv(q);
+	struct t8010_isp *isp = v->isp;
+	struct isp_vb *ivb, *tmp;
+	int ret;
+
+	mutex_lock(&isp->lock);
+	ret = isp->streaming ? -EBUSY : isp->booted ? 0 : -EIO;
+	if (!ret) {
+		v->stopping = false;
+		v->sequence = 0;
+		v->skipped = 0;
+		v->ts_valid = false;
+		v->cap_ns = 0;
+		v->last_ns = 0;
+		v->md.ae_stable = false;
+		ret = isp_stream_start(isp, v);
+		if (ret)
+			isp_stream_stop(isp, v);
+	}
+	if (ret) {
+		isp_return_pending(v, VB2_BUF_STATE_QUEUED);
+		mutex_unlock(&isp->lock);
+		return ret;
+	}
+	isp->streaming = v;
+	list_for_each_entry_safe(ivb, tmp, &v->pending, list) {
+		unsigned int tag = ivb->tag;
+
+		list_del_init(&ivb->list);
+		if (isp_queue_bufs(isp, &tag, 1))
+			vb2_buffer_done(&ivb->vb.vb2_buf, VB2_BUF_STATE_ERROR);
+	}
+	mutex_unlock(&isp->lock);
+	dev_dbg(isp->dev, "%s: streaming %ux%u at %u fps (sensor mode %u)\n", v->vdev.name,
+		v->mode->width, v->mode->height, v->fps, v->mode->preset);
+	return 0;
+}
+
+static void isp_stop_streaming(struct vb2_queue *q)
+{
+	struct isp_video *v = vb2_get_drv_priv(q);
+	struct t8010_isp *isp = v->isp;
+
+	mutex_lock(&isp->lock);
+	v->stopping = true;
+	if (isp->streaming == v && isp->booted)
+		isp_stream_stop(isp, v);
+	isp_return_pending(v, VB2_BUF_STATE_ERROR);
+	if (isp->streaming == v)
+		isp->streaming = NULL;
+	mutex_unlock(&isp->lock);
+}
+
+static const struct vb2_ops isp_vb2_ops = {
+	.queue_setup = isp_queue_setup,
+	.buf_init = isp_buf_init,
+	.buf_cleanup = isp_buf_cleanup,
+	.buf_prepare = isp_buf_prepare,
+	.buf_queue = isp_buf_queue,
+	.start_streaming = isp_start_streaming,
+	.stop_streaming = isp_stop_streaming,
+};
+
+/* the queue's last buffer is gone: let go of the firmware */
+static void isp_video_maybe_put(struct isp_video *v)
+{
+	if (v->has_ref && !vb2_get_num_buffers(&v->queue)) {
+		v->has_ref = false;
+		isp_put(v->isp);
+	}
+}
+
+/* ioctls */
+
+static int isp_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
+{
+	struct isp_video *v = video_drvdata(file);
+
+	strscpy(cap->driver, "t8010-isp", sizeof(cap->driver));
+	strscpy(cap->card, v->vdev.name, sizeof(cap->card));
+	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", dev_name(v->isp->dev));
+	return 0;
+}
+
+static int isp_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *f)
+{
+	if (f->index > 1)
+		return -EINVAL;
+	f->pixelformat = f->index ? V4L2_PIX_FMT_YUYV : V4L2_PIX_FMT_NV12;
+	return 0;
+}
+
+static int isp_g_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	f->fmt.pix = ((struct isp_video *)video_drvdata(file))->fmt;
+	return 0;
+}
+
+static int isp_try_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct isp_video *v = video_drvdata(file);
+
+	isp_fill_fmt(isp_find_mode(v, f->fmt.pix.width, f->fmt.pix.height),
+		     f->fmt.pix.pixelformat, &f->fmt.pix);
+	return 0;
+}
+
+static int isp_s_fmt(struct file *file, void *fh, struct v4l2_format *f)
+{
+	struct isp_video *v = video_drvdata(file);
+
+	if (vb2_is_busy(&v->queue))
+		return -EBUSY;
+	v->mode = isp_mode_for_rate(v, isp_find_mode(v, f->fmt.pix.width, f->fmt.pix.height),
+				    min(v->want_fps, isp_rate_cap(v)));
+	isp_fill_fmt(v->mode, f->fmt.pix.pixelformat, &v->fmt);
+	v->fps = isp_pick_rate(v->mode, min(v->want_fps, isp_rate_cap(v)));
+	f->fmt.pix = v->fmt;
+	return 0;
+}
+
+/* the index-th mode that is enumerated */
+static const struct isp_mode *isp_listed_mode(struct isp_video *v, u32 index)
+{
+	for (unsigned int i = 0; i < v->n_modes; i++)
+		if (!v->modes[i].unlisted && isp_mode_visible(v, &v->modes[i]) && !index--)
+			return &v->modes[i];
+	return NULL;
+}
+
+static int isp_enum_framesizes(struct file *file, void *fh, struct v4l2_frmsizeenum *fs)
+{
+	struct isp_video *v = video_drvdata(file);
+	const struct isp_mode *m = isp_listed_mode(v, fs->index);
+
+	if ((fs->pixel_format != V4L2_PIX_FMT_NV12 && !isp_yuyv(fs->pixel_format)) || !m)
+		return -EINVAL;
+	fs->type = V4L2_FRMSIZE_TYPE_DISCRETE;
+	fs->discrete.width = m->width;
+	fs->discrete.height = m->height;
+	return 0;
+}
+
+static int isp_enum_frameintervals(struct file *file, void *fh, struct v4l2_frmivalenum *fi)
+{
+	struct isp_video *v = video_drvdata(file);
+	const struct isp_mode *m = isp_find_mode(v, fi->width, fi->height);
+	unsigned int i, n = 0;
+
+	if ((fi->pixel_format != V4L2_PIX_FMT_NV12 && !isp_yuyv(fi->pixel_format)) ||
+	    m->width != fi->width ||
+	    m->height != fi->height)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(isp_rates); i++) {
+		if (isp_rates[i] > isp_size_max_fps(v, m))
+			continue;
+		if (n++ == fi->index) {
+			fi->type = V4L2_FRMIVAL_TYPE_DISCRETE;
+			fi->discrete.numerator = 1;
+			fi->discrete.denominator = isp_rates[i];
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static int isp_g_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
+{
+	struct isp_video *v = video_drvdata(file);
+
+	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+	memset(&a->parm.capture, 0, sizeof(a->parm.capture));
+	a->parm.capture.capability = V4L2_CAP_TIMEPERFRAME;
+	a->parm.capture.timeperframe.numerator = 1;
+	a->parm.capture.timeperframe.denominator = v->fps;
+	return 0;
+}
+
+/* the rate is AE's cap: the firmware lengthens frames when it needs the light */
+static int isp_s_parm(struct file *file, void *fh, struct v4l2_streamparm *a)
+{
+	struct isp_video *v = video_drvdata(file);
+	struct v4l2_fract *t = &a->parm.capture.timeperframe;
+	struct t8010_isp *isp = v->isp;
+
+	if (a->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+	v->want_fps = t->numerator ? t->denominator / t->numerator : 30;
+	if (!vb2_is_busy(&v->queue))
+		v->mode = isp_mode_for_rate(v, v->mode, min(v->want_fps, isp_rate_cap(v)));
+	v->fps = isp_pick_rate(v->mode, min(v->want_fps, isp_rate_cap(v)));
+	mutex_lock(&isp->lock);
+	if (isp->streaming == v)
+		isp_set_rate(isp, v);
+	mutex_unlock(&isp->lock);
+	return isp_g_parm(file, fh, a);
+}
+
+static int isp_enum_input(struct file *file, void *fh, struct v4l2_input *inp)
+{
+	if (inp->index)
+		return -EINVAL;
+	strscpy(inp->name, "Camera", sizeof(inp->name));
+	inp->type = V4L2_INPUT_TYPE_CAMERA;
+	return 0;
+}
+
+static int isp_g_input(struct file *file, void *fh, unsigned int *i)
+{
+	*i = 0;
+	return 0;
+}
+
+static int isp_s_input(struct file *file, void *fh, unsigned int i)
+{
+	return i ? -EINVAL : 0;
+}
+
+static int isp_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *p)
+{
+	struct isp_video *v = video_drvdata(file);
+	int ret = vb2_ioctl_reqbufs(file, fh, p);
+
+	isp_video_maybe_put(v);
+	return ret;
+}
+
+static const struct v4l2_ioctl_ops isp_ioctl_ops = {
+	.vidioc_querycap = isp_querycap,
+	.vidioc_enum_fmt_vid_cap = isp_enum_fmt,
+	.vidioc_g_fmt_vid_cap = isp_g_fmt,
+	.vidioc_try_fmt_vid_cap = isp_try_fmt,
+	.vidioc_s_fmt_vid_cap = isp_s_fmt,
+	.vidioc_enum_framesizes = isp_enum_framesizes,
+	.vidioc_enum_frameintervals = isp_enum_frameintervals,
+	.vidioc_g_parm = isp_g_parm,
+	.vidioc_s_parm = isp_s_parm,
+	.vidioc_enum_input = isp_enum_input,
+	.vidioc_g_input = isp_g_input,
+	.vidioc_s_input = isp_s_input,
+	.vidioc_reqbufs = isp_reqbufs,
+	.vidioc_create_bufs = vb2_ioctl_create_bufs,
+	.vidioc_prepare_buf = vb2_ioctl_prepare_buf,
+	.vidioc_querybuf = vb2_ioctl_querybuf,
+	.vidioc_expbuf = vb2_ioctl_expbuf,
+	.vidioc_qbuf = vb2_ioctl_qbuf,
+	.vidioc_dqbuf = vb2_ioctl_dqbuf,
+	.vidioc_streamon = vb2_ioctl_streamon,
+	.vidioc_streamoff = vb2_ioctl_streamoff,
+	.vidioc_subscribe_event = v4l2_ctrl_subscribe_event,
+	.vidioc_unsubscribe_event = v4l2_event_unsubscribe,
+};
+
+static int isp_video_release(struct file *file)
+{
+	struct isp_video *v = video_drvdata(file);
+	int ret;
+
+	mutex_lock(&v->lock);
+	ret = _vb2_fop_release(file, NULL);
+	isp_video_maybe_put(v);
+	mutex_unlock(&v->lock);
+	return ret;
+}
+
+static const struct v4l2_file_operations isp_fops = {
+	.owner = THIS_MODULE,
+	.open = v4l2_fh_open,
+	.release = isp_video_release,
+	.unlocked_ioctl = video_ioctl2,
+	.poll = vb2_fop_poll,
+	.mmap = vb2_fop_mmap,
+};
+
+/*
+ * The torch (the rear flash's white LEDs): the firmware drives their two
+ * LM3566 drivers over its own I2C, so it runs while the torch is on, streaming
+ * or not. @level 1-255 of the firmware's 50 mA per driver (255: 98 mA in all,
+ * by CH_LED_TORCH_CURRENTS_GET), 0 off. From the rear camera's flash controls
+ * and the "white:flash" LED.
+ */
+static int isp_set_torch(struct t8010_isp *isp, u32 level)
+{
+	u32 was;
+	int ret = 0;
+
+	mutex_lock(&isp->torch_lock);
+	was = isp->torch_level;
+	if (!level && !was)
+		goto out;
+	if (level && !was) {
+		ret = isp_get(isp, 0);
+		if (ret)
+			goto out;
+	}
+	mutex_lock(&isp->lock);
+	if (level)
+		ret = isp_ch_cmd(isp, 0, CMD_CH_TORCH_ON, 0x10, &level, 1);
+	else
+		isp_ch_cmd(isp, 0, CMD_CH_TORCH_OFF, 0xc, NULL, 0);
+	mutex_unlock(&isp->lock);
+	if (ret) {
+		if (!was)
+			isp_put(isp);
+		goto out;
+	}
+	isp->torch_level = level;
+	if (was && !level)
+		isp_put(isp);
+out:
+	mutex_unlock(&isp->torch_lock);
+	return ret;
+}
+
+static int isp_torch_led_set(struct led_classdev *led, enum led_brightness b)
+{
+	return isp_set_torch(container_of(led, struct t8010_isp, torch_led), b);
+}
+
+/* applied now while streaming, else when the stream starts */
+#define ISP_CID_HIGH_FRAME_RATE	(V4L2_CID_USER_BASE | 0x1f00)
+#define ISP_CID_UHD_VIDEO	(V4L2_CID_USER_BASE | 0x1f01)
+
+static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct isp_video *v = container_of(ctrl->handler, struct isp_video, ctrls);
+	struct t8010_isp *isp = v->isp;
+	int ret = 0;
+
+	switch (ctrl->id) {
+	case ISP_CID_HIGH_FRAME_RATE:
+		/* the next format or rate set picks the sensor mode for it */
+		WRITE_ONCE(v->hfr, ctrl->val);
+		return 0;
+	case ISP_CID_UHD_VIDEO:
+		WRITE_ONCE(v->uhd, ctrl->val);
+		return 0;
+	case V4L2_CID_FLASH_LED_MODE:
+		return isp_set_torch(isp, ctrl->val == V4L2_FLASH_LED_MODE_TORCH ?
+					  v->torch->val : 0);
+	case V4L2_CID_FLASH_TORCH_INTENSITY:
+		return v->led_mode->val == V4L2_FLASH_LED_MODE_TORCH ?
+		       isp_set_torch(isp, ctrl->val) : 0;
+	}
+
+	mutex_lock(&isp->lock);
+	switch (ctrl->id) {
+	case V4L2_CID_EXPOSURE_AUTO:
+		v->set.exp_auto = ctrl->val;
+		break;
+	case V4L2_CID_EXPOSURE_ABSOLUTE:
+		v->set.exp_us = ctrl->val * 100;
+		break;
+	case V4L2_CID_EXPOSURE:
+		v->set.exp_us = ctrl->val;
+		break;
+	case V4L2_CID_ANALOGUE_GAIN:
+		v->set.again = ctrl->val;
+		break;
+	case V4L2_CID_AUTO_EXPOSURE_BIAS:
+		v->set.ev = ctrl->val;
+		break;
+	case V4L2_CID_AUTO_WHITE_BALANCE:
+		v->set.awb = ctrl->val;
+		break;
+	case V4L2_CID_WHITE_BALANCE_TEMPERATURE:
+		v->set.wb_temp = ctrl->val;
+		break;
+	case V4L2_CID_3A_LOCK:
+		v->set.lock = ctrl->val;
+		break;
+	case V4L2_CID_FOCUS_AUTO:
+		v->set.focus_auto = ctrl->val;
+		break;
+	case V4L2_CID_FOCUS_ABSOLUTE:
+		v->set.focus = ctrl->val;
+		break;
+	}
+	if (isp->streaming == v && isp->booted) {
+		switch (ctrl->id) {
+		case V4L2_CID_EXPOSURE_AUTO:
+		case V4L2_CID_EXPOSURE_ABSOLUTE:
+		case V4L2_CID_EXPOSURE:
+		case V4L2_CID_ANALOGUE_GAIN:
+			ret = isp_apply_exposure(isp, v);
+			break;
+		case V4L2_CID_AUTO_EXPOSURE_BIAS:
+			ret = isp_apply_bias(isp, v);
+			break;
+		case V4L2_CID_AUTO_WHITE_BALANCE:
+		case V4L2_CID_WHITE_BALANCE_TEMPERATURE:
+			ret = isp_apply_wb(isp, v);
+			break;
+		case V4L2_CID_3A_LOCK:
+			ret = isp_apply_exposure(isp, v);
+			if (!ret)
+				ret = isp_apply_wb(isp, v);
+			if (!ret && v->focus_auto)
+				ret = isp_apply_focus(isp, v);
+			break;
+		case V4L2_CID_FOCUS_AUTO:
+		case V4L2_CID_FOCUS_ABSOLUTE:
+			ret = isp_apply_focus(isp, v);
+			break;
+		case V4L2_CID_AUTO_FOCUS_START:
+			ret = isp_ch_cmd(isp, v->ch, CMD_CH_AF_ONE_SHOT, 0xc, NULL, 0);
+			break;
+		}
+	}
+	mutex_unlock(&isp->lock);
+	return ret;
+}
+
+/*
+ * What auto exposure, autofocus and auto white balance chose for the newest
+ * frame, from its metadata; the value as set while the control is manual or
+ * nothing streams.
+ */
+static int isp_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct isp_video *v = container_of(ctrl->handler, struct isp_video, ctrls);
+	struct t8010_isp *isp = v->isp;
+	struct isp_meta *md = &v->md;
+	bool live;
+	u32 total;
+
+	mutex_lock(&isp->lock);
+	live = md->valid;	/* the newest frame, also between streams */
+	/* all the gain AE used: analogue x ISP x sensor digital, x256 */
+	total = (u32)(((u64)md->again * md->isp_gain * md->sensor_gain) >> 16);
+	switch (ctrl->id) {
+	case V4L2_CID_EXPOSURE_ABSOLUTE:
+		ctrl->val = live && v->set.exp_auto == V4L2_EXPOSURE_AUTO ?
+			    clamp_t(s32, DIV_ROUND_CLOSEST(md->exp_us, 100), ctrl->minimum,
+				    ctrl->maximum) : DIV_ROUND_CLOSEST(v->set.exp_us, 100);
+		break;
+	case V4L2_CID_EXPOSURE:
+		ctrl->val = live && v->set.exp_auto == V4L2_EXPOSURE_AUTO ?
+			    clamp_t(s32, md->exp_us, ctrl->minimum, ctrl->maximum) : v->set.exp_us;
+		break;
+	case V4L2_CID_ANALOGUE_GAIN:
+		ctrl->val = live && v->set.exp_auto != V4L2_EXPOSURE_MANUAL ?
+			    clamp_t(s32, total, ctrl->minimum, ctrl->maximum) : v->set.again;
+		break;
+	case V4L2_CID_WHITE_BALANCE_TEMPERATURE:
+		ctrl->val = live && v->set.awb && md->cct ?
+			    clamp_t(s32, rounddown(md->cct, ctrl->step), ctrl->minimum,
+				    ctrl->maximum) : v->set.wb_temp;
+		break;
+	case V4L2_CID_FOCUS_ABSOLUTE:
+		ctrl->val = live && v->set.focus_auto ? md->focus : v->set.focus;
+		break;
+	case V4L2_CID_AUTO_FOCUS_STATUS:
+		ctrl->val = isp->streaming != v || !live || !v->set.focus_auto ?
+			    V4L2_AUTO_FOCUS_STATUS_IDLE :
+			    md->af_moving ? V4L2_AUTO_FOCUS_STATUS_BUSY :
+			    V4L2_AUTO_FOCUS_STATUS_REACHED;
+		break;
+	}
+	mutex_unlock(&isp->lock);
+	return 0;
+}
+
+static const struct v4l2_ctrl_ops isp_ctrl_ops = {
+	.s_ctrl = isp_s_ctrl,
+	.g_volatile_ctrl = isp_g_volatile_ctrl,
+};
+
+/* both cameras: 3840x2160 (see isp_mode_visible()) */
+static const struct v4l2_ctrl_config isp_uhd_ctrl = {
+	.ops = &isp_ctrl_ops,
+	.id = ISP_CID_UHD_VIDEO,
+	.name = "UHD Video",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.min = 0, .max = 1, .step = 1, .def = 0,
+};
+
+/* rear camera: rates above 60 fps (slow motion, see isp_rate_cap()) */
+static const struct v4l2_ctrl_config isp_hfr_ctrl = {
+	.ops = &isp_ctrl_ops,
+	.id = ISP_CID_HIGH_FRAME_RATE,
+	.name = "High Frame Rate",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.min = 0, .max = 1, .step = 1, .def = 0,
+};
+
+static int isp_video_register(struct t8010_isp *isp, unsigned int i)
+{
+	struct isp_video *v = &isp->video[i];
+	struct video_device *vdev = &v->vdev;
+	struct vb2_queue *q = &v->queue;
+	int ret;
+
+	v->isp = isp;
+	v->mdev.dev = isp->dev;
+	snprintf(v->mdev.model, sizeof(v->mdev.model), "Apple T8010 ISP, %s camera",
+		 i ? "front" : "rear");
+	snprintf(v->mdev.bus_info, sizeof(v->mdev.bus_info), "platform:%s-%s",
+		 dev_name(isp->dev), i ? "front" : "rear");
+	media_device_init(&v->mdev);
+	v->v4l2.mdev = &v->mdev;
+	snprintf(v->v4l2.name, sizeof(v->v4l2.name), "%s-%s", dev_name(isp->dev),
+		 i ? "front" : "rear");
+	ret = v4l2_device_register(isp->dev, &v->v4l2);
+	if (ret)
+		return ret;
+	v->ch = i ? 2 : 0;
+	v->modes = i ? isp_front_modes : isp_rear_modes;
+	v->n_modes = i ? ARRAY_SIZE(isp_front_modes) : ARRAY_SIZE(isp_rear_modes);
+	v->mode = &v->modes[0];
+	v->fps = 30;
+	v->want_fps = 30;
+	isp_fill_fmt(v->mode, V4L2_PIX_FMT_NV12, &v->fmt);
+	memset(v->meta, -1, sizeof(v->meta));
+	memset(v->spare, -1, sizeof(v->spare));
+	INIT_LIST_HEAD(&v->pending);
+	mutex_init(&v->lock);
+
+	v4l2_ctrl_handler_init(&v->ctrls, 16);
+	v4l2_ctrl_new_std_menu(&v->ctrls, NULL, V4L2_CID_CAMERA_ORIENTATION,
+			       V4L2_CAMERA_ORIENTATION_EXTERNAL, 0,
+			       i ? V4L2_CAMERA_ORIENTATION_FRONT : V4L2_CAMERA_ORIENTATION_BACK);
+	/* both sensors read out landscape: upright after 270 degrees (front unmirrored) */
+	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
+	v->exp_auto = v4l2_ctrl_new_std_menu(&v->ctrls, &isp_ctrl_ops, V4L2_CID_EXPOSURE_AUTO,
+					     V4L2_EXPOSURE_SHUTTER_PRIORITY,
+					     BIT(V4L2_EXPOSURE_APERTURE_PRIORITY),
+					     V4L2_EXPOSURE_AUTO);
+	/* 100 us units, up to the longest frame (2.9 fps) */
+	v->exp_abs = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_EXPOSURE_ABSOLUTE,
+				       1, 3400, 1, 333);
+	/* the same in microseconds, for programs that look for "Exposure" (libmegapixels) */
+	v->exp_us = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_EXPOSURE,
+				      100, 340000, 1, 33300);
+	/* the total gain, x256: up to 8x analogue, then ISP digital gain */
+	v->again = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
+				     0x100, 0x2000, 1, 0x100);
+	v->ev_bias = v4l2_ctrl_new_int_menu(&v->ctrls, &isp_ctrl_ops, V4L2_CID_AUTO_EXPOSURE_BIAS,
+					    ARRAY_SIZE(isp_ev_mev) - 1, 6, isp_ev_mev);
+	v->awb = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_AUTO_WHITE_BALANCE,
+				   0, 1, 1, 1);
+	/* the set-files' range (CH_AWB_MANUAL_CCT_RANGE_GET), both cameras */
+	v->wb_temp = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops,
+				       V4L2_CID_WHITE_BALANCE_TEMPERATURE, 2500, 6500, 50, 5000);
+	v->lock3a = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_3A_LOCK, 0,
+				      V4L2_LOCK_EXPOSURE | V4L2_LOCK_WHITE_BALANCE |
+				      (i ? 0 : V4L2_LOCK_FOCUS), 0, 0);
+	if (!i) {	/* rear: autofocus, the torch; the front camera is fixed-focus */
+		v->focus_auto = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_FOCUS_AUTO,
+						  0, 1, 1, 1);
+		v->focus_abs = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops,
+						 V4L2_CID_FOCUS_ABSOLUTE, 0, 255, 1, 128);
+		v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_AUTO_FOCUS_START, 0, 0, 0, 0);
+		v->led_mode = v4l2_ctrl_new_std_menu(&v->ctrls, &isp_ctrl_ops,
+						     V4L2_CID_FLASH_LED_MODE,
+						     V4L2_FLASH_LED_MODE_TORCH,
+						     BIT(V4L2_FLASH_LED_MODE_FLASH),
+						     V4L2_FLASH_LED_MODE_NONE);
+		v->torch = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops,
+					     V4L2_CID_FLASH_TORCH_INTENSITY, 1, 255, 1, 128);
+		v->af_status = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops,
+						 V4L2_CID_AUTO_FOCUS_STATUS, 0,
+						 V4L2_AUTO_FOCUS_STATUS_BUSY |
+						 V4L2_AUTO_FOCUS_STATUS_REACHED |
+						 V4L2_AUTO_FOCUS_STATUS_FAILED, 0, 0);
+		v4l2_ctrl_new_custom(&v->ctrls, &isp_hfr_ctrl, NULL);
+	}
+	v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
+	if (v->ctrls.error)
+		return v->ctrls.error;
+	/* reads give what the auto modes chose; writes still reach s_ctrl */
+	v->exp_abs->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	v->exp_us->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	v->again->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	v->wb_temp->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	if (v->focus_abs)
+		v->focus_abs->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
+	if (v->af_status)	/* read-only, but not volatile by default */
+		v->af_status->flags |= V4L2_CTRL_FLAG_VOLATILE;
+	v->set.exp_auto = v->exp_auto->default_value;
+	v->set.exp_us = v->exp_abs->default_value * 100;
+	v->set.again = v->again->default_value;
+	v->set.ev = v->ev_bias->default_value;
+	v->set.awb = v->awb->default_value;
+	v->set.wb_temp = v->wb_temp->default_value;
+	v->set.lock = 0;
+	v->set.focus_auto = v->focus_auto ? v->focus_auto->default_value : 0;
+	v->set.focus = v->focus_abs ? v->focus_abs->default_value : 0;
+
+	q->type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+	q->io_modes = VB2_MMAP;
+	q->drv_priv = v;
+	q->buf_struct_size = sizeof(struct isp_vb);
+	q->ops = &isp_vb2_ops;
+	q->mem_ops = &isp_vb2_memops;
+	q->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC;
+	q->lock = &v->lock;
+	q->dev = isp->dev;
+	q->min_queued_buffers = 2;
+	ret = vb2_queue_init(q);
+	if (ret)
+		return ret;
+
+	strscpy(vdev->name, i ? "Front camera" : "Rear camera", sizeof(vdev->name));
+	vdev->fops = &isp_fops;
+	vdev->ioctl_ops = &isp_ioctl_ops;
+	vdev->release = video_device_release_empty;
+	vdev->v4l2_dev = &v->v4l2;
+	vdev->queue = q;
+	vdev->lock = &v->lock;
+	vdev->ctrl_handler = &v->ctrls;
+	vdev->vfl_dir = VFL_DIR_RX;
+	vdev->device_caps = V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_STREAMING;
+	video_set_drvdata(vdev, v);
+	v->pad.flags = MEDIA_PAD_FL_SINK;
+	ret = media_entity_pads_init(&vdev->entity, 1, &v->pad);
+	if (ret)
+		return ret;
+	return video_register_device(vdev, VFL_TYPE_VIDEO, -1);
+}
+
+/*
+ * The media graph, for media-controller programs (libmegapixels): each camera
+ * is a sensor subdevice ("isp-rear", "isp-front") linked to its video node.
+ * The firmware drives the real sensors; the subdevice offers the video node's
+ * sizes as YUYV and its rates (AE's cap), and the camera's controls.
+ */
+static void isp_sensor_fill(const struct isp_mode *m, struct v4l2_mbus_framefmt *f)
+{
+	memset(f, 0, sizeof(*f));
+	f->width = m->width;
+	f->height = m->height;
+	f->code = MEDIA_BUS_FMT_YUYV8_1X16;
+	f->field = V4L2_FIELD_NONE;
+	f->colorspace = V4L2_COLORSPACE_SRGB;
+	f->ycbcr_enc = V4L2_YCBCR_ENC_601;
+	f->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	f->xfer_func = V4L2_XFER_FUNC_SRGB;
+}
+
+static int isp_sensor_init_state(struct v4l2_subdev *sd, struct v4l2_subdev_state *st)
+{
+	struct isp_video *v = container_of(sd, struct isp_video, sensor);
+
+	isp_sensor_fill(&v->modes[0], v4l2_subdev_state_get_format(st, 0));
+	*v4l2_subdev_state_get_interval(st, 0) = (struct v4l2_fract){ 1, 30 };
+	return 0;
+}
+
+static int isp_sensor_enum_mbus_code(struct v4l2_subdev *sd, struct v4l2_subdev_state *st,
+				     struct v4l2_subdev_mbus_code_enum *c)
+{
+	if (c->pad || c->index)
+		return -EINVAL;
+	c->code = MEDIA_BUS_FMT_YUYV8_1X16;
+	return 0;
+}
+
+static int isp_sensor_enum_frame_size(struct v4l2_subdev *sd, struct v4l2_subdev_state *st,
+				      struct v4l2_subdev_frame_size_enum *fse)
+{
+	struct isp_video *v = container_of(sd, struct isp_video, sensor);
+	const struct isp_mode *m = isp_listed_mode(v, fse->index);
+
+	if (fse->pad || fse->code != MEDIA_BUS_FMT_YUYV8_1X16 || !m)
+		return -EINVAL;
+	fse->max_width = m->width;
+	fse->min_width = fse->max_width;
+	fse->max_height = m->height;
+	fse->min_height = fse->max_height;
+	return 0;
+}
+
+static int isp_sensor_enum_frame_interval(struct v4l2_subdev *sd, struct v4l2_subdev_state *st,
+					  struct v4l2_subdev_frame_interval_enum *fie)
+{
+	struct isp_video *v = container_of(sd, struct isp_video, sensor);
+	const struct isp_mode *m = isp_find_mode(v, fie->width, fie->height);
+	unsigned int i, n = 0;
+
+	if (fie->pad || fie->code != MEDIA_BUS_FMT_YUYV8_1X16 || m->width != fie->width ||
+	    m->height != fie->height)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(isp_rates); i++) {
+		if (isp_rates[i] > isp_size_max_fps(v, m))
+			continue;
+		if (n++ == fie->index) {
+			fie->interval = (struct v4l2_fract){ 1, isp_rates[i] };
+			return 0;
+		}
+	}
+	return -EINVAL;
+}
+
+static int isp_sensor_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *st,
+			      struct v4l2_subdev_format *fmt)
+{
+	struct isp_video *v = container_of(sd, struct isp_video, sensor);
+
+	if (fmt->pad)
+		return -EINVAL;
+	isp_sensor_fill(isp_find_mode(v, fmt->format.width, fmt->format.height), &fmt->format);
+	*v4l2_subdev_state_get_format(st, 0) = fmt->format;
+	return 0;
+}
+
+/* the rate is AE's cap, the same as the video node's */
+static int isp_sensor_set_frame_interval(struct v4l2_subdev *sd, struct v4l2_subdev_state *st,
+					 struct v4l2_subdev_frame_interval *fi)
+{
+	struct isp_video *v = container_of(sd, struct isp_video, sensor);
+	struct v4l2_mbus_framefmt *f = v4l2_subdev_state_get_format(st, 0);
+	struct v4l2_fract *t = &fi->interval;
+	unsigned int fps;
+
+	if (fi->pad)
+		return -EINVAL;
+	fps = min(t->numerator ? t->denominator / t->numerator : 30, isp_rate_cap(v));
+	fps = isp_pick_rate(isp_mode_for_rate(v, isp_find_mode(v, f->width, f->height), fps), fps);
+	*t = (struct v4l2_fract){ 1, fps };
+	*v4l2_subdev_state_get_interval(st, 0) = *t;
+	if (fi->which == V4L2_SUBDEV_FORMAT_ACTIVE) {
+		mutex_lock(&v->lock);
+		v->want_fps = fps;
+		if (!vb2_is_busy(&v->queue))
+			v->mode = isp_mode_for_rate(v, v->mode, fps);
+		v->fps = isp_pick_rate(v->mode, fps);
+		mutex_lock(&v->isp->lock);
+		if (v->isp->streaming == v)
+			isp_set_rate(v->isp, v);
+		mutex_unlock(&v->isp->lock);
+		mutex_unlock(&v->lock);
+	}
+	return 0;
+}
+
+static const struct v4l2_subdev_pad_ops isp_sensor_pad_ops = {
+	.enum_mbus_code = isp_sensor_enum_mbus_code,
+	.enum_frame_size = isp_sensor_enum_frame_size,
+	.enum_frame_interval = isp_sensor_enum_frame_interval,
+	.get_fmt = v4l2_subdev_get_fmt,
+	.set_fmt = isp_sensor_set_fmt,
+	.get_frame_interval = v4l2_subdev_get_frame_interval,
+	.set_frame_interval = isp_sensor_set_frame_interval,
+};
+
+static const struct v4l2_subdev_ops isp_sensor_ops = {
+	.pad = &isp_sensor_pad_ops,
+};
+
+static const struct v4l2_subdev_internal_ops isp_sensor_internal_ops = {
+	.init_state = isp_sensor_init_state,
+};
+
+static int isp_sensor_register(struct t8010_isp *isp, unsigned int i)
+{
+	struct isp_video *v = &isp->video[i];
+	struct v4l2_subdev *sd = &v->sensor;
+	int ret;
+
+	v4l2_subdev_init(sd, &isp_sensor_ops);
+	sd->internal_ops = &isp_sensor_internal_ops;
+	sd->owner = THIS_MODULE;
+	sd->dev = isp->dev;
+	sd->flags |= V4L2_SUBDEV_FL_HAS_DEVNODE;
+	sd->ctrl_handler = &v->ctrls;
+	strscpy(sd->name, i ? "isp-front" : "isp-rear", sizeof(sd->name));
+	sd->entity.function = MEDIA_ENT_F_CAM_SENSOR;
+	v->sensor_pad.flags = MEDIA_PAD_FL_SOURCE;
+	ret = media_entity_pads_init(&sd->entity, 1, &v->sensor_pad);
+	if (ret)
+		return ret;
+	ret = v4l2_subdev_init_finalize(sd);
+	if (ret)
+		return ret;
+	ret = v4l2_device_register_subdev(&v->v4l2, sd);
+	if (ret)
+		return ret;
+	ret = media_create_pad_link(&sd->entity, 0, &v->vdev.entity, 0,
+				    MEDIA_LNK_FL_ENABLED | MEDIA_LNK_FL_IMMUTABLE);
+	if (!ret)
+		ret = v4l2_device_register_subdev_nodes(&v->v4l2);
+	if (!ret)
+		ret = media_device_register(&v->mdev);
+	return ret;
+}
+
+/* undo isp_video_register() and isp_sensor_register(), however far they got */
+static void isp_camera_unregister(struct isp_video *v)
+{
+	struct v4l2_subdev *sd = &v->sensor;
+
+	if (media_devnode_is_registered(v->mdev.devnode))
+		media_device_unregister(&v->mdev);
+	if (sd->v4l2_dev)
+		v4l2_device_unregister_subdev(sd);
+	v4l2_subdev_cleanup(sd);
+	media_entity_cleanup(&sd->entity);
+	if (video_is_registered(&v->vdev))
+		video_unregister_device(&v->vdev);
+	v4l2_ctrl_handler_free(&v->ctrls);
+	if (v->v4l2.dev)
+		v4l2_device_unregister(&v->v4l2);
+	if (v->mdev.dev)
+		media_device_cleanup(&v->mdev);
+}
+
+/* debugfs */
+
+static ssize_t isp_power_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct t8010_isp *isp = file_inode(f)->i_private;
+	bool on;
+	int ret;
+
+	ret = kstrtobool_from_user(ubuf, len, &on);
+	if (ret)
+		return ret;
+	mutex_lock(&isp->lock);
+	if (isp->users || isp->vbufs)
+		ret = -EBUSY;	/* the cameras are in use */
+	else if (on && !isp->powered)
+		ret = isp_power_on(isp);
+	else if (!on)
+		isp_power_off(isp);
+	mutex_unlock(&isp->lock);
+	return ret ? ret : len;
+}
+
+static const struct file_operations isp_power_fops = {
+	.write = isp_power_write,
+	.open = simple_open,
+};
+
+static ssize_t isp_boot_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct t8010_isp *isp = file_inode(f)->i_private;
+	char name[96];
+	int ret;
+
+	if (len >= sizeof(name))
+		return -EINVAL;
+	if (copy_from_user(name, ubuf, len))
+		return -EFAULT;
+	name[len] = 0;
+	strim(name);
+	mutex_lock(&isp->lock);
+	if (isp->users || isp->vbufs) {
+		ret = -EBUSY;
+	} else if (!strcmp(name, "0") || !strcmp(name, "stop")) {
+		isp_unboot(isp);
+		ret = 0;
+	} else {
+		ret = isp_boot(isp, !strcmp(name, "1") ? isp->fw_default : name);
+	}
+	mutex_unlock(&isp->lock);
+	return ret ? ret : len;
+}
+
+static const struct file_operations isp_boot_fops = {
+	.write = isp_boot_write,
+	.open = simple_open,
+};
+
+/* "OPCODE LEN [WORD...]": a command on the IO ring, words from +8; reply in the log */
+static ssize_t isp_cmd_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct t8010_isp *isp = file_inode(f)->i_private;
+	char buf[512], *p, *tok;
+	u32 op, size, args[62], reply[64];
+	unsigned int n = 0;
+	int ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	p = buf;
+	tok = strsep(&p, " \n");
+	if (!tok || kstrtou32(tok, 0, &op))
+		return -EINVAL;
+	tok = strsep(&p, " \n");
+	if (!tok || kstrtou32(tok, 0, &size) || size < 8 || size > sizeof(reply))
+		return -EINVAL;
+	while ((tok = strsep(&p, " \n")) && n < ARRAY_SIZE(args))
+		if (*tok && !kstrtou32(tok, 0, &args[n]))
+			n++;
+	mutex_lock(&isp->lock);
+	ret = isp->booted ? isp_cmd_simple(isp, op, size, args, min(n, (size - 8) / 4), reply) :
+			    -EIO;
+	mutex_unlock(&isp->lock);
+	if (ret >= 0 || ret == -EIO) {
+		unsigned int o;
+
+		for (o = 0; o < size; o += 32)
+			dev_info(isp->dev, "reply +%#04x: %*ph\n", o, min(32U, size - o),
+				 (u8 *)reply + o);
+	}
+	return ret < 0 && ret != -EIO ? ret : len;
+}
+
+static const struct file_operations isp_cmd_fops = {
+	.write = isp_cmd_write,
+	.open = simple_open,
+};
+
+static int isp_regs_show(struct seq_file *m, void *unused)
+{
+	struct t8010_isp *isp = m->private;
+	unsigned int i;
+
+	mutex_lock(&isp->lock);
+	seq_printf(m, "powered %d booted %d window %pad + %zu MB, pins function %u\n",
+		   isp->powered, isp->booted, &isp->win_iova, isp->win_size >> 20, isp->pin_func);
+	seq_printf(m, "refclk %08x %08x %08x\n", readl(isp->refclk), readl(isp->refclk + 4),
+		   readl(isp->refclk + 8));
+	if (isp->powered) {
+		seq_printf(m, "version %08x cpu %08x base %08x irq pending %08x enable %08x\n",
+			   isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL),
+			   isp_rd(isp, ISP_CPU_BASE), isp_rd(isp, ISP_IRQ_PENDING),
+			   isp_rd(isp, ISP_IRQ_ENABLE));
+		seq_puts(m, "gpio");
+		for (i = 0; i < 8; i++)
+			seq_printf(m, " %08x", isp_rd(isp, ISP_GPIO(i)));
+		seq_putc(m, '\n');
+	}
+	seq_printf(m, "frames %u, latest %d, hold %d; buffers:", isp->frames, isp->latest,
+		   isp->hold);
+	for (i = 0; i < isp->n_bufs; i++)
+		seq_printf(m, " %u:p%u%s#%u", i, isp->bufs[i].pool, isp->bufs[i].queued ? "q" : "",
+			   isp->bufs[i].seq);
+	seq_puts(m, "\n");
+	for (i = 0; i < isp->n_chan; i++)
+		seq_printf(m, "%-12s type %u src %u slots %u at %#x cursor %u\n",
+			   isp->chans[i].name, isp->chans[i].type, isp->chans[i].src,
+			   isp->chans[i].num, isp->chans[i].rel, isp->chans[i].cursor);
+	mutex_unlock(&isp->lock);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(isp_regs);
+
+static int isp_meta_show(struct seq_file *sf, void *unused)
+{
+	struct t8010_isp *isp = sf->private;
+	struct isp_meta md;
+
+	mutex_lock(&isp->lock);
+	md = (isp->streaming ? isp->streaming : &isp->video[0])->md;
+	mutex_unlock(&isp->lock);
+	seq_printf(sf, "valid %d frame %u ts %llu at %llu ns\n",
+		   md.valid, md.frame, md.ts, md.ap_ns);
+	seq_printf(sf, "exposure %u us, gains %u %u %u /256, lux %u, cct %u K\n", md.exp_us,
+		   md.again, md.isp_gain, md.sensor_gain, md.lux, md.cct);
+	seq_printf(sf, "focus %u, moving %d, settled %d; wb gains %u %u %u /4096\n", md.focus,
+		   md.af_moving, md.af_settled, md.wb[0], md.wb[1], md.wb[2]);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(isp_meta);
+
+static ssize_t isp_pins_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct t8010_isp *isp = file_inode(f)->i_private;
+	unsigned int func;
+	int ret = kstrtouint_from_user(ubuf, len, 0, &func);
+
+	if (ret)
+		return ret;
+	mutex_lock(&isp->lock);
+	isp_pins(isp, func);
+	mutex_unlock(&isp->lock);
+	return len;
+}
+
+static const struct file_operations isp_pins_fops = {
+	.write = isp_pins_write,
+	.open = simple_open,
+};
+
+/* "CHAN NAME": load a set-file for a channel */
+static ssize_t isp_setfile_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct t8010_isp *isp = file_inode(f)->i_private;
+	char buf[128], name[100];
+	u32 ch;
+	int ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	if (sscanf(buf, "%u %99s", &ch, name) != 2)
+		return -EINVAL;
+	mutex_lock(&isp->lock);
+	ret = isp->booted ? isp_load_setfile(isp, ch, name) : -EIO;
+	mutex_unlock(&isp->lock);
+	return ret ? ret : len;
+}
+
+static const struct file_operations isp_setfile_fops = {
+	.write = isp_setfile_write,
+	.open = simple_open,
+};
+
+/*
+ * "POOL COUNT PLANE0 [PLANE1]": allocate COUNT buffers of PLANE0 (+ PLANE1)
+ * bytes for pool POOL and queue them; "hold 1" stops requeueing returned
+ * buffers (the newest preview frame stays readable), "hold 0" resumes.
+ */
+static ssize_t isp_queue_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct t8010_isp *isp = file_inode(f)->i_private;
+	unsigned int pool, count, p0, p1 = 0, idx[BUF_MSG_MAX], i, n = 0;
+	char buf[64];
+	int ret = 0;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	mutex_lock(&isp->lock);
+	if (sscanf(buf, "hold %u", &i) == 1) {
+		isp->hold = i;
+		goto out;
+	}
+	if (sscanf(buf, "%u %u %u %u", &pool, &count, &p0, &p1) < 3 || !count ||
+	    count > BUF_MSG_MAX || !p0) {
+		ret = -EINVAL;
+		goto out;
+	}
+	if (!isp->booted || isp->users) {
+		ret = isp->users ? -EBUSY : -EIO;
+		goto out;
+	}
+	for (i = 0; i < count; i++) {
+		u32 size = ALIGN(ALIGN(p0, 64) + p1, PAGE_SIZE);
+		int tag = isp_tag_alloc(isp);
+		struct isp_buf *b;
+
+		if (tag < 0) {
+			ret = tag;
+			break;
+		}
+		b = &isp->bufs[tag];
+		if (!isp_alloc(isp, &isp->heap, size, &b->rel)) {
+			b->used = false;
+			ret = -ENOMEM;
+			break;
+		}
+		b->size = size;
+		b->plane1 = p1 ? ALIGN(p0, 64) : 0;
+		b->pool = pool;
+		idx[n++] = tag;
+	}
+	if (n)
+		ret = isp_queue_bufs(isp, idx, n) ?: ret;
+	dev_dbg(isp->dev, "queued %u buffers for pool %u: %d (%u KB free)\n", n, pool, ret,
+		isp_heap_free_kb(&isp->heap));
+out:
+	mutex_unlock(&isp->lock);
+	return ret ? ret : len;
+}
+
+static const struct file_operations isp_queue_fops = {
+	.write = isp_queue_write,
+	.open = simple_open,
+};
+
+/* the newest preview frame, both planes as they are in memory */
+static ssize_t isp_frame_read(struct file *f, char __user *ubuf, size_t len, loff_t *pos)
+{
+	struct t8010_isp *isp = file_inode(f)->i_private;
+	ssize_t ret = -ENODATA;
+
+	mutex_lock(&isp->lock);
+	if (isp->win && isp->latest >= 0) {
+		struct isp_buf *b = &isp->bufs[isp->latest];
+
+		ret = simple_read_from_buffer(ubuf, len, pos, isp->win + b->rel, b->size);
+	}
+	mutex_unlock(&isp->lock);
+	return ret;
+}
+
+static const struct file_operations isp_frame_fops = {
+	.read = isp_frame_read,
+	.open = simple_open,
+	.llseek = default_llseek,
+};
+
+static int isp_probe(struct platform_device *pdev)
+{
+	struct device *dev = &pdev->dev;
+	static const char * const pin_states[] = { "default", "func1", "func2" };
+	static const char * const gpios[] = { "rear-shutdown", "tele-shutdown", "front-shutdown" };
+	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_NO_DEV_LINK };
+	struct t8010_isp *isp;
+	struct resource *res;
+	unsigned int i;
+	int ret;
+
+	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
+	if (!isp)
+		return -ENOMEM;
+	isp->dev = dev;
+	isp->latest = -1;
+	mutex_init(&isp->lock);
+	mutex_init(&isp->torch_lock);
+	INIT_DELAYED_WORK(&isp->poll, isp_poll_work);
+	INIT_DELAYED_WORK(&isp->off_work, isp_off_work);
+	platform_set_drvdata(pdev, isp);
+
+	isp->lo = devm_platform_ioremap_resource_byname(pdev, "isp");
+	if (IS_ERR(isp->lo))
+		return PTR_ERR(isp->lo);
+	isp->hi = devm_platform_ioremap_resource_byname(pdev, "isp-hi");
+	if (IS_ERR(isp->hi))
+		return PTR_ERR(isp->hi);
+	/* in the PMGR's range, which the power-state driver shares */
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmgr-refclk");
+	if (!res)
+		return -EINVAL;
+	isp->refclk = devm_ioremap(dev, res->start, resource_size(res));
+	if (!isp->refclk)
+		return -ENOMEM;
+
+	for (i = 0; i < ARRAY_SIZE(isp->rails); i++)
+		isp->rails[i].supply = isp_rail_names[i];
+	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(isp->rails), isp->rails);
+	if (ret)
+		return dev_err_probe(dev, ret, "no camera rails\n");
+	for (i = 0; i < ARRAY_SIZE(gpios); i++) {
+		isp->shutdown[i] = devm_gpiod_get_optional(dev, gpios[i], GPIOD_OUT_LOW);
+		if (IS_ERR(isp->shutdown[i]))
+			return PTR_ERR(isp->shutdown[i]);
+	}
+	isp->strobe = devm_gpiod_get_optional(dev, "strobe", GPIOD_OUT_LOW);
+	if (IS_ERR(isp->strobe))
+		return PTR_ERR(isp->strobe);
+	isp->pinctrl = devm_pinctrl_get(dev);
+	if (IS_ERR(isp->pinctrl))
+		return PTR_ERR(isp->pinctrl);
+	for (i = 0; i < ARRAY_SIZE(pin_states); i++)
+		isp->pins[i] = pinctrl_lookup_state(isp->pinctrl, pin_states[i]);
+
+	ret = devm_pm_domain_attach_list(dev, &pd_data, &isp->pds);
+	if (ret <= 0)
+		return dev_err_probe(dev, ret ? ret : -ENODEV, "no power domains\n");
+	of_property_read_u32(dev->of_node, "apple,platform-id", &isp->platform_id);
+	if (of_property_read_string(dev->of_node, "firmware-name", &isp->fw_default))
+		isp->fw_default = "apple/isp-t8010.bin";
+	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	ret = devm_pm_runtime_enable(dev);	/* suspended: ISP_SYS off until used */
+	if (ret)
+		return ret;
+
+	isp->dbg = debugfs_create_dir("t8010-isp", NULL);
+	debugfs_create_file("power", 0200, isp->dbg, isp, &isp_power_fops);
+	debugfs_create_file("boot", 0200, isp->dbg, isp, &isp_boot_fops);
+	debugfs_create_file("cmd", 0200, isp->dbg, isp, &isp_cmd_fops);
+	debugfs_create_file("regs", 0400, isp->dbg, isp, &isp_regs_fops);
+	debugfs_create_file("meta", 0400, isp->dbg, isp, &isp_meta_fops);
+	debugfs_create_file("pins", 0200, isp->dbg, isp, &isp_pins_fops);
+	debugfs_create_file("queue", 0200, isp->dbg, isp, &isp_queue_fops);
+	debugfs_create_file("frame", 0400, isp->dbg, isp, &isp_frame_fops);
+	debugfs_create_file("setfile", 0200, isp->dbg, isp, &isp_setfile_fops);
+
+	isp->irq = platform_get_irq(pdev, 0);
+	if (isp->irq < 0)
+		return isp->irq;
+	ret = devm_request_threaded_irq(dev, isp->irq, NULL, isp_irq_thread,
+					IRQF_ONESHOT | IRQF_NO_AUTOEN, dev_name(dev), isp);
+	if (ret)
+		goto err_debugfs;
+
+	for (i = 0; i < ARRAY_SIZE(isp->video); i++) {
+		ret = isp_video_register(isp, i);
+		if (!ret)
+			ret = isp_sensor_register(isp, i);
+		if (ret)
+			goto err_cameras;
+	}
+	/* desktop torch toggles look for a "*:flash" LED */
+	isp->torch_led.name = "white:flash";
+	isp->torch_led.max_brightness = 255;
+	isp->torch_led.brightness_set_blocking = isp_torch_led_set;
+	isp->torch_led.flags = LED_CORE_SUSPENDRESUME;
+	ret = led_classdev_register(dev, &isp->torch_led);
+	if (ret)
+		goto err_cameras;
+	dev_info(dev, "%u power domains, platform %#x; %s and %s; debugfs t8010-isp/\n",
+		 isp->pds->num_pds, isp->platform_id,
+		 video_device_node_name(&isp->video[0].vdev),
+		 video_device_node_name(&isp->video[1].vdev));
+	return 0;
+
+err_cameras:
+	for (i = 0; i < ARRAY_SIZE(isp->video); i++)
+		isp_camera_unregister(&isp->video[i]);
+err_debugfs:
+	debugfs_remove_recursive(isp->dbg);
+	return ret;
+}
+
+static void isp_remove(struct platform_device *pdev)
+{
+	struct t8010_isp *isp = platform_get_drvdata(pdev);
+	unsigned int i;
+
+	led_classdev_unregister(&isp->torch_led);	/* turns the torch off */
+	isp_set_torch(isp, 0);
+	for (i = 0; i < ARRAY_SIZE(isp->video); i++)
+		isp_camera_unregister(&isp->video[i]);
+	debugfs_remove_recursive(isp->dbg);
+	cancel_delayed_work_sync(&isp->off_work);
+	mutex_lock(&isp->lock);
+	isp_power_off(isp);
+	mutex_unlock(&isp->lock);
+}
+
+/*
+ * System sleep. The delayed power-off (2 s after the cameras close) must not
+ * run while the system sleeps: by then the power domains are off and its
+ * register writes would hang the bus (the video encoder's did). Power off now.
+ * While a camera is open its firmware, window and frames are in use: refuse
+ * the suspend (the PM core aborts it and resumes everything) rather than let
+ * the power go under them.
+ */
+static int isp_suspend(struct device *dev)
+{
+	struct t8010_isp *isp = dev_get_drvdata(dev);
+	int ret = 0;
+
+	cancel_delayed_work_sync(&isp->off_work);
+	mutex_lock(&isp->lock);
+	if (isp->users || isp->vbufs || isp->streaming)
+		ret = -EBUSY;
+	else if (isp->powered)
+		isp_power_off(isp);
+	mutex_unlock(&isp->lock);
+	if (ret)
+		dev_info(dev, "a camera is open: not suspending\n");
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(isp_pm_ops, isp_suspend, NULL);
+
+static const struct of_device_id isp_of_match[] = {
+	{ .compatible = "apple,t8010-isp" },
+	{}
+};
+MODULE_DEVICE_TABLE(of, isp_of_match);
+
+static struct platform_driver isp_driver = {
+	.driver = {
+		.name = "t8010-isp",
+		.of_match_table = isp_of_match,
+		.pm = pm_sleep_ptr(&isp_pm_ops),
+	},
+	.probe = isp_probe,
+	.remove = isp_remove,
+};
+module_platform_driver(isp_driver);
+
+MODULE_DESCRIPTION("Apple A10 (T8010) camera ISP, bring-up");
+MODULE_LICENSE("Dual MIT/GPL");
+MODULE_IMPORT_NS("DMA_BUF");

@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_APPLE_T8010_ISP
+	tristate "Apple T8010 camera ISP"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on IOMMU_API && DEBUG_FS && VIDEO_DEV && LEDS_CLASS && MEDIA_CONTROLLER
+	select VIDEOBUF2_V4L2
+	select VIDEO_V4L2_SUBDEV_API
+	help
+	  Driver for the Apple A10's camera image signal processor, a CPU of
+	  its own that runs Apple's ISP firmware (apple/isp-t8010.bin): a V4L2
+	  capture device per camera, the flash as a torch LED, and a debugfs
+	  interface to the firmware for bring-up.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called t8010_isp.
