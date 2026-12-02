@@ -49,6 +49,7 @@ properties:
           - ti,7416374 # for 7416374 (16-bit Output).
           - ti,lp3943-gpio
           - ti,palmas-gpio
+          - ti,tca7408
           - ti,tpic2810
           - ti,tps80036-gpio
           - ti,tps65913-gpio
