@@ -5515,28 +5515,9 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 	error = device_property_read_string(dev, "firmware-name", &z2->fw_name);
 	if (error)
 		return dev_err_probe(dev, error, "unable to get firmware name\n");
-	if (apple_z2_d21_is_d20(z2) || apple_z2_d21_is_d201(z2)) {
-		const char *personality;
-		const char *suffix;
-
-		error = device_property_read_string(dev, "apple,hid-merge-personality",
-						    &personality);
-		if (error)
-			return dev_err_probe(dev, error, "missing touch personality\n");
-		if (!strcmp(personality, "C1F5D,3"))
-			suffix = "c1f5d-3.bin";
-		else if (!strcmp(personality, "C1F5D,4"))
-			suffix = "c1f5d-4.bin";
-		else
-			return dev_err_probe(dev, -EINVAL, "unsupported touch personality\n");
-
-		z2->fw_name = devm_kasprintf(dev, GFP_KERNEL, "%s-%s",
-					   z2->fw_name, suffix);
-		if (!z2->fw_name)
-			return -ENOMEM;
-		dev_info(dev, "touch personality %s, firmware %s\n",
-			 personality, z2->fw_name);
-	}
+	z2->fw_name = apple_z2_fw_name(dev, z2->fw_name);
+	if (IS_ERR(z2->fw_name))
+		return PTR_ERR(z2->fw_name);
 	if (apple_z2_d21_uses_iphone_protocol(z2)) {
 		static const struct {
 			const char *name;

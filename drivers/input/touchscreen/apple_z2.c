@@ -9,6 +9,7 @@
 #include <linux/bitrev.h>
 #include <linux/bits.h>
 #include <linux/clk.h>
+#include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
@@ -23,10 +24,53 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
+#include <linux/property.h>
 #include <linux/regulator/consumer.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
+
+/*
+ * Apple's touch firmware comes in variants ("personalities"), and each
+ * unit's ADT names the one its controller needs; m1n1 passes that on as
+ * apple,hid-merge-personality. Where a board's IPSW carries more than one,
+ * the device tree names the files' common start in apple,firmware-prefix,
+ * and a unit's file is <prefix>-<personality>.bin, the personality in lower
+ * case with its comma as a dash (C1F5D,4: <prefix>-c1f5d-4.bin). If that
+ * file is missing, the touchscreen stays off and the log names it: a unit
+ * never gets another personality's firmware.
+ *
+ * Without apple,firmware-prefix, or when the bootloader passes no
+ * personality, firmware-name is the file, as before.
+ */
+static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
+{
+	const char *prefix, *personality, *c;
+	char *name, *p;
+
+	if (device_property_read_string(dev, "apple,firmware-prefix", &prefix))
+		return fw_name;
+	if (device_property_read_string(dev, "apple,hid-merge-personality",
+					&personality)) {
+		dev_info(dev, "no touch personality from the bootloader, loading %s\n",
+			 fw_name);
+		return fw_name;
+	}
+	for (c = personality; *c; c++)
+		if (!isalnum(*c) && *c != ',' && *c != '-')
+			break;
+	if (*c || c == personality) {
+		dev_err(dev, "bad touch personality \"%s\"\n", personality);
+		return ERR_PTR(-EINVAL);
+	}
+	name = devm_kasprintf(dev, GFP_KERNEL, "%s-%s.bin", prefix, personality);
+	if (!name)
+		return ERR_PTR(-ENOMEM);
+	for (p = name + strlen(prefix) + 1; *p; p++)
+		*p = *p == ',' ? '-' : tolower(*p);
+	dev_info(dev, "touch personality %s: %s\n", personality, name);
+	return name;
+}
 
 #include "apple_z2_n61.h"
 #include "apple_z2_j72.h"
@@ -6207,6 +6251,9 @@ static int apple_z2_probe(struct spi_device *spi)
 	error = device_property_read_string(dev, "firmware-name", &z2->fw_name);
 	if (error)
 		return dev_err_probe(dev, error, "unable to get firmware name\n");
+	z2->fw_name = apple_z2_fw_name(dev, z2->fw_name);
+	if (IS_ERR(z2->fw_name))
+		return PTR_ERR(z2->fw_name);
 	if (apple_z2_is_iphone7_plus(z2)) {
 		static const struct {
 			const char *name;
