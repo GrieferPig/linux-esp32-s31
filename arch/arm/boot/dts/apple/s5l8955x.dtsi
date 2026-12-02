@@ -70,12 +70,27 @@
 	 * iBoot's scanout, kept running.  m1n1 fills reg, width, height and
 	 * stride from iBoot's boot arguments and enables it (dt_set_fb).  The
 	 * pixel order is not in the boot arguments; x8r8g8b8 is the A5X's.
+	 *
+	 * The panel is the iPad 3's: the same 2048 x 1536 Retina panel in the
+	 * same housing, behind the same eDP block (the ADT's edp node is
+	 * "edp,s5l8955x", "edp,s5l8945x").  On the iPad 3 iBoot scans it out
+	 * landscape, 2048 x 1536, and simpledrm turns it upright (portrait,
+	 * home button at the bottom) with rotation 90; the same is set here.
+	 * If iBoot's boot arguments give a portrait size on this board (the
+	 * kernel log's "scanout ... turned 90 degrees: presenting ..." line),
+	 * this rotation is the one value to drop.  The ADT's /chosen
+	 * display-rotation is zero in the IPSW, filled by iBoot at boot.
+	 *
+	 * simpledrm.zoom=2 on the command line would present the desktop at
+	 * half size (768 x 1024), each pixel copied as a 2 x 2 block, for a
+	 * desktop without the GPU.  Off by default.
 	 */
 	framebuffer0: framebuffer@0 {
 		compatible = "simple-framebuffer";
 		reg = <0x0 0x0>;
 		memory-region = <&fb_region>;
 		format = "x8r8g8b8";
+		rotation = <90>;
 		status = "disabled";
 	};
 
