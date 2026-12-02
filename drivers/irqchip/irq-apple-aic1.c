@@ -39,6 +39,7 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 
+#include <asm/cputype.h>
 #include <asm/exception.h>
 #include <asm/mach/map.h>
 #include <asm/ptrace.h>
@@ -1040,8 +1041,13 @@ static bool __init aic1_tmr_setup_secondaries(void)
 {
 	int ret;
 
-	/* The A5 keeps its PMU tick and CPU0-only AIC timer as they were. */
-	if (num_possible_cpus() < 2 || !of_machine_is_compatible("apple,s5l8950x"))
+	/*
+	 * Only the A5's Cortex-A9 has the ARM PMU whose tick covers the other
+	 * core; it keeps that and the CPU0-only AIC timer as they were.  Apple's
+	 * own cores (Swift on the A6 and A6X) have no PMU, so every further
+	 * CPU takes its own AIC timer, whatever the board.
+	 */
+	if (num_possible_cpus() < 2 || read_cpuid_part() == ARM_CPU_PART_CORTEX_A9)
 		return false;
 
 	ret = cpuhp_setup_state_nocalls(CPUHP_AP_ONLINE_DYN,
