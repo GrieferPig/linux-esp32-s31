@@ -50,10 +50,16 @@
 		 * tick before the AIC timer (init/main.c, patches/tree/0001).
 		 *
 		 * console=tty0 also sends the log to fbcon, which takes the
-		 * panel over from j1fb when simplefb registers: the penguins and
-		 * the log, portrait (fbcon=rotate:1, home button at the bottom;
-		 * font:TER16x32 if the kernel has it, else fbcon's default).
-		 * ttyGS0 stays last, so it is still /dev/console.
+		 * panel over from j1fb when simpledrm registers its fbdev: the
+		 * penguins and the log, portrait with the home button at the
+		 * bottom, because simpledrm already presents the scanout upright
+		 * (the framebuffer node's rotation), so fbcon is not turned
+		 * itself (font:TER16x32 if the kernel has it, else fbcon's
+		 * default).  ttyGS0 stays last, so it is still /dev/console.
+		 *
+		 * simpledrm.zoom=2 here would present the desktop at 768 x 1024,
+		 * each pixel copied as a 2 x 2 block: a quarter of the pixels to
+		 * draw for a desktop without the GPU.  Off by default.
 		 *
 		 * Both cores start at boot, the mini's way (platsmp.c). lpj is
 		 * the 1 GHz A5's; the A5X is 1 GHz too.
@@ -61,7 +67,7 @@
 		 * external initrd here would make the kernel look for a second
 		 * archive.
 		 */
-		bootargs = "earlycon=j1fb console=tty0 console=ttyGS0,115200 fbcon=rotate:1,font:TER16x32 lpj=5000000 rdinit=/init panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:31:00:01 g_cdc.dev_addr=02:10:5a:31:00:02";
+		bootargs = "earlycon=j1fb console=tty0 console=ttyGS0,115200 fbcon=font:TER16x32 lpj=5000000 rdinit=/init panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:31:00:01 g_cdc.dev_addr=02:10:5a:31:00:02";
 	};
 
 	/*
@@ -103,10 +109,11 @@
 		/*
 		 * The panel is portrait and scans out 2048 x 1536, turned:
 		 * simpledrm presents 1536 x 2048 and turns each damaged
-		 * rectangle as it copies it, so that compositors render
-		 * unrotated.  This is the turn fbcon=rotate:1 draws the console
-		 * upright with: upright pixel (x, y) at scanout (2047 - y, x).
-		 * The touchscreen's axes are already the upright ones.
+		 * rectangle as it copies it, so that compositors and fbcon
+		 * render unrotated: upright pixel (x, y) at scanout
+		 * (2047 - y, x), the turn fbcon=rotate:1 used to draw on
+		 * simplefb.  The touchscreen's axes are already the upright
+		 * ones.
 		 */
 		rotation = <90>;
 	};
@@ -534,7 +541,7 @@
 		 * Display pipeline, recorded and left off. The mini's node
 		 * here is MIPI-DSI. This ADT's panel is eDP (edp@9500000,
 		 * max 4 lanes) fed by CLCD, with a highland-park block at
-		 * 0xb020000 that the mini does not have. simplefb can reuse
+		 * 0xb020000 that the mini does not have. simpledrm can reuse
 		 * iBoot's scanout once its base is known; it cannot be copied
 		 * from the mini's 768x1024 region at 0x9f6fc000.
 		 */
