@@ -1,0 +1,15 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_APPLE_JPEG
+	tristate "Apple T8010 JPEG decoder and encoder"
+	depends on VIDEO_DEV && IOMMU_API
+	depends on ARCH_APPLE || COMPILE_TEST
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	select V4L2_JPEG_HELPER
+	help
+	  V4L2 mem2mem JPEG decoder and encoder for the two JPEG cores of the
+	  Apple A10. Baseline JPEG, 4:4:4, 4:2:2, 4:2:0, 4:1:1 (decode) and
+	  grey; NV12, NV16, NV24, YUYV, UYVY, RGBA and RGB565 pictures.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called apple_jpeg.

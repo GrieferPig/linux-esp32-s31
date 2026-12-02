@@ -3,3 +3,4 @@
 comment "Apple media platform drivers"
 
 source "drivers/media/platform/apple/vxd/Kconfig"
+source "drivers/media/platform/apple/jpeg/Kconfig"
