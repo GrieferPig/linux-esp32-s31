@@ -76,6 +76,8 @@
 		cpu_e0: cpu@0 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x0>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -88,6 +90,8 @@
 		cpu_e1: cpu@1 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x1>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -100,6 +104,8 @@
 		cpu_e2: cpu@2 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x2>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -112,6 +118,8 @@
 		cpu_e3: cpu@3 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x3>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&tempest_opp>;
@@ -124,6 +132,8 @@
 		cpu_p0: cpu@10100 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10100>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&vortex_opp>;
@@ -136,6 +146,8 @@
 		cpu_p1: cpu@10101 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10101>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&vortex_opp>;
@@ -171,21 +183,25 @@
 		opp02 {
 			opp-hz = /bits/ 64 <792000000>;
 			opp-level = <2>;
+			opp-microvolt = <550000>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1056000000>;
 			opp-level = <3>;
+			opp-microvolt = <600000>;
 			clock-latency-ns = <105000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1308000000>;
 			opp-level = <4>;
+			opp-microvolt = <690625>;
 			clock-latency-ns = <115000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1572000000>;
 			opp-level = <5>;
+			opp-microvolt = <771875>;
 			clock-latency-ns = <125000>;
 		};
 	};
@@ -195,26 +211,31 @@
 		opp02 {
 			opp-hz = /bits/ 64 <744000000>;
 			opp-level = <2>;
+			opp-microvolt = <568750>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <1176000000>;
 			opp-level = <3>;
+			opp-microvolt = <606250>;
 			clock-latency-ns = <110000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1704000000>;
 			opp-level = <4>;
+			opp-microvolt = <706250>;
 			clock-latency-ns = <110000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <2136000000>;
 			opp-level = <5>;
+			opp-microvolt = <818750>;
 			clock-latency-ns = <125000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2376000000>;
 			opp-level = <6>;
+			opp-microvolt = <925000>;
 			clock-latency-ns = <130000>;
 		};
 	};
@@ -229,13 +250,28 @@
 	 * the next poll and P runs at full speed most of the time, so the
 	 * hysteresis is wider than that swing.
 	 */
+	/*
+	 * For the power_allocator governor (the CPU zones' policy where it is
+	 * chosen): sustainable-power in energy model units (1200 is about P at
+	 * 1704 MHz) and a switch-on trip at 25 C, which cuts the gains the
+	 * kernel derives from (85 C - switch-on) to a quarter. In 300 s with
+	 * all six cores busy, step_wise peaked at 98 C, power_allocator held P
+	 * at 1704 MHz and the die under 85 C (measured on an iPhone XS Max).
+	 */
 	thermal-zones {
 		pcpu-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
+			sustainable-power = <1200>;
 			thermal-sensors = <&tempsensor_acc 0>;
 
 			trips {
+				pcpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				pcpu_alert: pcpu-alert {
 					temperature = <85000>;
 					hysteresis = <10000>;
@@ -262,9 +298,16 @@
 		ecpu-thermal {
 			polling-delay-passive = <250>;
 			polling-delay = <1000>;
+			sustainable-power = <1000>;
 			thermal-sensors = <&tempsensor_acce 0>;
 
 			trips {
+				ecpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
 				ecpu_alert: ecpu-alert {
 					temperature = <85000>;
 					hysteresis = <10000>;
