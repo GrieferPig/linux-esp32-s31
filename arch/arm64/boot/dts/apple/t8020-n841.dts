@@ -147,7 +147,8 @@
 		compatible = "apple,t8020-speakers";
 		model = "iPhone XR Speakers";
 		apple,bclk-ratio = <250>;
-		apple,tdm-slots = <16>;
+		/* 15 slots of 16 bits in the 250-clock frame, as iOS's MCA counts them */
+		apple,tdm-slots = <15>;
 		apple,tdm-slot-width = <16>;
 		/* The CS42L75 drives ASP3's clocks, as iOS runs it */
 		apple,codec-clock-provider;
@@ -155,11 +156,12 @@
 		cpu {
 			sound-dai = <&mca 8>, <&mca 0>;
 			/* ADT mca2a: slots 12 and 13 (the codec's ASP3 RX ch 8/9) */
-			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 0 0>;
+			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 0>;
 		};
 
 		codec {
-			sound-dai = <&speaker_top>;
+			/* the top amplifier (slot 1 of the codec's bus), the AOP's bottom one */
+			sound-dai = <&speaker_top>, <&aop_audio>;
 			dai-tdm-slot-rx-mask = <0 1 0 0>;
 		};
 	};
@@ -320,12 +322,16 @@
 	apple,aop-memory-alignment = <0x80>;
 	apple,has-baseband;
 	apple,pmu-arc-reset;
+	/* the bottom speaker amplifier's MCLK, which the AOP locks to at its start */
+	clocks = <&mca 2>;
 	status = "okay";
 
 	/* The AOP's audio service: the codec's 24 MHz MCLK2 (ADT mckE) */
 	aop_audio: aop-audio {
 		compatible = "apple,t8020-aop-audio";
 		#clock-cells = <0>;
+		/* the bottom speaker amplifier, which the AOP runs */
+		#sound-dai-cells = <0>;
 	};
 };
 
