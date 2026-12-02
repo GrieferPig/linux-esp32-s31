@@ -94,6 +94,7 @@
 	framebuffer@bdb00000 {
 		compatible = "simple-framebuffer";
 		reg = <0xbdb00000 0xc00000>;
+		memory-region = <&fb_mem>;
 		width = <2048>;
 		height = <1536>;
 		stride = <8192>;
@@ -116,6 +117,17 @@
 
 		cpu_reset_page: cpu-reset@80000000 {
 			reg = <0x80000000 0x1000>;
+			no-map;
+		};
+
+		/*
+		 * iBoot's scanout, outside the memory node.  As a memory region
+		 * simpledrm maps it write-combined and writes it with memcpy;
+		 * through "reg" alone it is I/O memory, and ARM's memcpy_toio
+		 * stores one byte at a time.
+		 */
+		fb_mem: framebuffer@bdb00000 {
+			reg = <0xbdb00000 0xc00000>;
 			no-map;
 		};
 	};
