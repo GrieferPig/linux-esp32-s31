@@ -52,6 +52,9 @@ properties:
 
   interrupts:
     maxItems: 1
+    description:
+      Absent on a master whose interrupt goes elsewhere (the A12 AOP's), which
+      the driver then polls.
 
   clock-frequency:
     description: |
@@ -73,7 +76,6 @@ required:
   - compatible
   - reg
   - clocks
-  - interrupts
 
 unevaluatedProperties: false
 

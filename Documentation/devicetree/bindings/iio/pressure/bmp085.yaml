@@ -25,6 +25,7 @@ properties:
       - bosch,bmp085
       - bosch,bmp180
       - bosch,bmp280
+      - bosch,bmp284
       - bosch,bme280
       - bosch,bmp380
       - bosch,bmp580
