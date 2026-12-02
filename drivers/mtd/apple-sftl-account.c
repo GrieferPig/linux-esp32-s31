@@ -14,7 +14,7 @@
 #include "apple-sftl-account.h"
 #include "apple-sftl-reclaim.h"
 
-#define SFTL_STATS_START	4
+#define SFTL_STATS_START	4	/* 64 GB writer accounting: 16 KiB pages */
 #define SFTL_SB_START		8
 #define SFTL_USER_SEQ_START	16
 #define SFTL_READ_COUNT_START	28
@@ -22,27 +22,28 @@
 #define SFTL_SB_PER_RECORD	(APPLE_SFTL_CHUNK / SFTL_SB_ENTRY_BYTES)
 #define SFTL_MAX_WEAR		0xffff
 
-/* Records per native section: every section fills whole 4-record pages. */
-static u32 sftl_section_records(u32 subblocks, u32 per_record)
+/* Records per native section: every section fills whole pages of lpp records. */
+static u32 sftl_section_records(u32 subblocks, u32 per_record, u32 lpp)
 {
-	return round_up(DIV_ROUND_UP(subblocks, per_record), 4);
+	return round_up(DIV_ROUND_UP(subblocks, per_record), lpp);
 }
 
 /*
- * The fixed native records are, in order: base (4), statistics (4), block
- * table, closed-block user sequences and read counts, each sized from the
- * superblock count. Range records follow them.
+ * The fixed native records are, in order: base (one page), statistics (one
+ * page), block table, closed-block user sequences and read counts, each sized
+ * from the superblock count and rounded to whole pages. Range records follow
+ * them. A 16 KiB page holds four records, an 8 KiB page (iPad3,3) two.
  */
-bool apple_sftl_native_context_tag_for(u32 subblocks, u32 index, const u8 *meta)
+bool apple_sftl_native_context_tag_lpp(u32 subblocks, u32 lpp, u32 index, const u8 *meta)
 {
-	u32 sb_start = SFTL_SB_START;
-	u32 user_start = sb_start + sftl_section_records(subblocks, SFTL_SB_PER_RECORD);
-	u32 read_start = user_start + sftl_section_records(subblocks, APPLE_SFTL_CHUNK / 16);
-	u32 end = read_start + sftl_section_records(subblocks, APPLE_SFTL_CHUNK / 4);
+	u32 sb_start = 2 * lpp;
+	u32 user_start = sb_start + sftl_section_records(subblocks, SFTL_SB_PER_RECORD, lpp);
+	u32 read_start = user_start + sftl_section_records(subblocks, APPLE_SFTL_CHUNK / 16, lpp);
+	u32 end = read_start + sftl_section_records(subblocks, APPLE_SFTL_CHUNK / 4, lpp);
 	u32 start = 0, entries = 0, stride = 0;
 	u8 subtype;
 
-	if (index < SFTL_STATS_START)
+	if (index < lpp)
 		subtype = 1;
 	else if (index < sb_start)
 		subtype = 2;
@@ -67,6 +68,12 @@ bool apple_sftl_native_context_tag_for(u32 subblocks, u32 index, const u8 *meta)
 		get_unaligned_le16(meta + 8) == start &&
 		get_unaligned_le16(meta + 10) == entries &&
 		get_unaligned_le32(meta + 12) == U32_MAX;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_native_context_tag_lpp);
+
+bool apple_sftl_native_context_tag_for(u32 subblocks, u32 index, const u8 *meta)
+{
+	return apple_sftl_native_context_tag_lpp(subblocks, 4, index, meta);
 }
 
 bool apple_sftl_native_context_tag(u32 index, const u8 *meta)

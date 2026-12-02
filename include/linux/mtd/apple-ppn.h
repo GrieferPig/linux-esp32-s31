@@ -36,6 +36,9 @@ struct apple_ppn {
 	u16 caus;
 	u16 blocks;
 	u16 pages;
+	/* Data and OOB bytes per page; 0 means 16384 and 64 (the P105 layouts). */
+	u16 page_size;
+	u16 oob_size;
 	/* Shared by all raw writers on media also exposed through SFTL. */
 	struct apple_ppn_access *access;
 };
