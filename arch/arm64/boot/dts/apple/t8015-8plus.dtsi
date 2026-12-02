@@ -50,20 +50,9 @@
 
 / {
 	aliases {
-		aop = &aop; /* m1n1 passes the AOP its boot arguments and calibration */
 		bluetooth0 = &bluetooth; /* m1n1 adds the unit's device address */
 		serial1 = &serial1;
 	};
-};
-
-/* The AOP firmware comes from the IPSW (Firmware/AOP/aopfw-iphone10aop). */
-&aop {
-	firmware-name = "apple/aop-t8015.bin", "apple/aop-t8015-ext.bin";
-	status = "okay";
-};
-
-&aop_mbox {
-	status = "okay";
 };
 
 /*

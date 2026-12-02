@@ -11,6 +11,8 @@
 
 / {
 	aliases {
+		/* m1n1 passes the AOP its boot arguments and calibration */
+		aop = &aop;
 		ausbphy0 = &ausbphy0;
 		serial0 = &serial0;
 		/* Used by loader to fill properties*/
@@ -178,4 +180,18 @@
 	wifi_clkreq: wifi-clkreq-pins {
 		pinmux = <APPLE_PINMUX(163, 1)>;
 	};
+};
+
+/*
+ * The always-on processor, on every A11 iPhone. Its firmware comes from
+ * each board's IPSW (Firmware/AOP/aopfw-iphone10aop on the iPhone 8 and
+ * 8 Plus, aopfw-iphone10baop on the iPhone X) under the same names.
+ */
+&aop {
+	firmware-name = "apple/aop-t8015.bin", "apple/aop-t8015-ext.bin";
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
 };
