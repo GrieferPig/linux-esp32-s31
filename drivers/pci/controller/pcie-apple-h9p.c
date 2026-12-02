@@ -249,6 +249,20 @@
 #define S8003_RC_PORT_LSCNT(port)	(0x4020 + (port) * 0x0040)
 #define S8003_RC_PORT_LSCNT_ENABLE	3
 
+/*
+ * S8001 (A9X, TSMC). Shares AppleS800xPCIe and the TSMC PHY-IP block with
+ * S8003, with six root ports and shifted root-complex offsets (iOS:
+ * AppleS8001PCIe::_commonRegOffset, initCommon and _enableNVMeMode).
+ */
+#define S8001_RC_NVME_MODE0_VAL		0x101
+#define S8001_RC_NVME_MODE1		0x0104
+#define S8001_RC_STAT			0x0028
+#define S8001_RC_COMMON_DONE		0x0034
+#define S8001_RC_PRE_READY		0x0124
+#define S8001_RC_PORT_PWR_BASE		0x0124
+#define S8001_RC_PORT_REFCLK_BASE	0x0134
+#define S8001_RC_PORT_READY_BASE	0x013c
+
 #define S8003_PORT_LINKSTS		0x0088
 #define S8003_PORT_LINKSTS_UP		BIT(0)
 /* PME_Turn_Off request (0x31 sends it, AppleS800xPCIePort::disableGated) */
@@ -563,6 +577,86 @@ static const struct apple_h9p_tunable s8000_config_tunables[] = {
 };
 
 /*
+ * S8001 tunables, from the j128 live ADT (iPadOS 16.7.16 iBoot), where
+ * pci-bridge0 and pci-bridge2 carry the same per-port tables.
+ */
+static const struct apple_h9p_tunable s8001_phy_tunables[] = {
+	{ 0x0098, 0x0000000f, 0x00000000 },
+	{ 0x0164, 0x00f8ff00, 0x00000000 },
+	{ 0x08e0, 0x00000001, 0x00000001 },
+	{ 0x0000, 0x0000318c, 0x00002108 },
+	{ 0x0004, 0x0000318c, 0x00002108 },
+};
+
+static const struct apple_h9p_tunable s8001_rc_common_tunables[] = {
+	{ 0x0008, 0x7f7f7f7f, 0x00000000 },
+	{ 0x000c, 0x00073f3f, 0x00043f00 },
+	{ 0x0010, 0x00000700, 0x00000000 },
+	{ 0x0018, 0x00ffffff, 0x000c0960 },
+	{ 0x001c, 0x00001fff, 0x0000092c },
+	{ 0x0024, 0xffffffff, 0x00000000 },
+	{ 0x002c, 0x000000ff, 0x00000009 },
+	{ 0x0100, 0x30100010, 0x00000010 },
+	{ 0x0108, 0x00000010, 0x00000000 },
+	{ 0x010c, 0x00000007, 0x00000000 },
+	{ 0x0110, 0x00073f3f, 0x00043f00 },
+	{ 0x0120, 0x0003003f, 0x0001000f },
+	{ 0x0130, 0x000000ff, 0x0000000f },
+	{ 0x0138, 0x0000007f, 0x0000003e },
+	{ 0x0140, 0x00000707, 0x00000000 },
+	{ 0x0144, 0x00073f3f, 0x00043f00 },
+	{ 0x0180, 0x30100010, 0x00000000 },
+	{ 0x01a0, 0x0003003f, 0x0001000f },
+	{ 0x01b0, 0x000000ff, 0x0000000f },
+	{ 0x01b8, 0x0000007f, 0x0000003e },
+	{ 0x01c0, 0x00000707, 0x00000000 },
+	{ 0x01c4, 0x00073f3f, 0x00043f00 },
+	{ 0x0200, 0x30100010, 0x00000000 },
+	{ 0x0208, 0x00000010, 0x00000000 },
+	{ 0x020c, 0x00000007, 0x00000000 },
+	{ 0x0210, 0x00073f3f, 0x00043f00 },
+	{ 0x0220, 0x0003003f, 0x0001000f },
+	{ 0x0230, 0x000000ff, 0x0000000f },
+	{ 0x0238, 0x0000007f, 0x0000003e },
+	{ 0x0240, 0x00000707, 0x00000000 },
+	{ 0x0244, 0x00073f3f, 0x00043f00 },
+	{ 0x0280, 0x30100010, 0x00000000 },
+	{ 0x02a0, 0x0003003f, 0x0001000f },
+	{ 0x02b0, 0x000000ff, 0x0000000f },
+	{ 0x02b8, 0x0000007f, 0x0000003e },
+	{ 0x02c0, 0x00000707, 0x00000000 },
+	{ 0x02c4, 0x00073f3f, 0x00043f00 },
+	{ 0x0300, 0x30100010, 0x00000000 },
+	{ 0x0320, 0x0003003f, 0x0001000f },
+	{ 0x0330, 0x000000ff, 0x0000000f },
+	{ 0x0338, 0x0000007f, 0x0000003e },
+	{ 0x0340, 0x00000707, 0x00000000 },
+	{ 0x0344, 0x00073f3f, 0x00043f00 },
+	{ 0x0380, 0x30100010, 0x00000000 },
+	{ 0x03a0, 0x0003003f, 0x0001000f },
+	{ 0x03b0, 0x000000ff, 0x0000000f },
+	{ 0x03b8, 0x0000007f, 0x0000003e },
+	{ 0x03c0, 0x00000707, 0x00000000 },
+	{ 0x03c4, 0x00073f3f, 0x00043f00 },
+};
+
+static const struct apple_h9p_tunable s8001_config_tunables[] = {
+	{ 0x0098, 0x0000000f, 0x00000000 },
+	{ 0x0164, 0x00f8ff00, 0x00000000 },
+	{ 0x08e0, 0x00000001, 0x00000001 },
+};
+
+static const struct apple_h9p_tunable s8001_port_tunables[] = {
+	{ 0x0090, 0x000000ff, 0x00000028 },
+	{ 0x0130, 0x00000005, 0x00000005 },
+	{ 0x0134, 0x00000001, 0x00000001 },
+	{ 0x0138, 0x00007f7f, 0x00000000 },
+	{ 0x013c, 0x00000003, 0x00000002 },
+	{ 0x0140, 0x0073ffff, 0x00704c4b },
+	{ 0x0144, 0x0fff0fff, 0x00440089 },
+};
+
+/*
  * T8015 tunables, from the d221 runtime ADT. apcie-phy-tunables go to the
  * "phy" window, apcie-common-tunables to the root complex window,
  * pcie-rc-tunables to the root port's configuration space and
@@ -842,8 +936,21 @@ enum apple_h9p_port_result {
  * @nvmmu_optional: an NVMMU that can't be set up only disables storage
  * @j172_bridge_quirk: replay J172 firmware's bridge transactions on port 3
  */
+struct apple_s800x_regs {
+	u32 stat;
+	u32 common_done;
+	u32 pre_ready_set;
+	u32 nvme_mode0_val;
+	u32 nvme_mode1_reg;
+	u32 port_pwr_base;
+	u32 port_refclk_base;
+	u32 port_ready_base;
+	u8 lane_start[H9P_MAX_PORTS];
+};
+
 struct apple_h9p_hw {
 	u8 num_ports;
+	const struct apple_s800x_regs *s800x;
 	int (*parse)(struct apple_h9p_pcie *pcie);
 	int (*setup_common)(struct apple_h9p_pcie *pcie);
 	int (*setup_port)(struct apple_h9p_pcie *pcie, unsigned int port,
@@ -3275,18 +3382,67 @@ static void apple_t7000_port_down(struct apple_h9p_pcie *pcie,
 	h9p_rmw(rc + T7000_RC_PORT_REFCLK(port), T7000_RC_PORT_REFCLK_EN, 0);
 }
 
-/* lane configuration 1: x2 x1 x1 x1; 3: x2 x1 x2, port 3 unusable */
-static const u8 apple_s8003_lane_start[H9P_NUM_PORTS] = { 0, 2, 3, 4 };
-
 static u32 apple_s8003_lanes(struct apple_h9p_pcie *pcie, unsigned int port)
 {
+	const struct apple_s800x_regs *regs = pcie->hw->s800x;
 	unsigned int width = 1;
 
 	if (port == 0 ||
 	    (port == 2 && pcie->lane_cfg == S8003_RC_LANE_CFG_X2_X1_X2))
 		width = 2;
 
-	return GENMASK(width - 1, 0) << apple_s8003_lane_start[port];
+	return GENMASK(width - 1, 0) << regs->lane_start[port];
+}
+
+/*
+ * S8001 (A9X) has six ports in lane configuration 1 (x2, unused, x1, x1, x1,
+ * x1): port 0 uses lanes 0-1 (making port 1 unusable) and ports 2-5 use lanes
+ * 2-5. Other lane configurations are not described yet.
+ */
+static int apple_s8001_parse(struct apple_h9p_pcie *pcie)
+{
+	struct device *dev = pcie->dev;
+	struct device_node *np;
+	u32 reg, port, lanes;
+	int ret;
+
+	pcie->lane_cfg = S8003_RC_LANE_CFG_X2_X1_X1_X1;
+
+	for_each_child_of_node(dev->of_node, np) {
+		if (!of_node_name_eq(np, "pci"))
+			continue;
+
+		ret = of_property_read_u32_index(np, "reg", 0, &reg);
+		if (ret)
+			goto err_put;
+		port = reg >> 11;
+		if (port >= pcie->num_ports) {
+			ret = -EINVAL;
+			goto err_put;
+		}
+
+		ret = of_property_read_u32(np, "num-lanes", &lanes);
+		if (ret == -EINVAL)
+			continue;
+		if (ret)
+			goto err_put;
+
+		if (lanes != (port == 0 ? 2 : 1)) {
+			ret = -EINVAL;
+			goto err_put;
+		}
+	}
+
+	if (pcie->enabled_ports & BIT(1))
+		return dev_err_probe(dev, -EINVAL,
+				     "port 1 is unusable with port 0 at x2\n");
+
+	return 0;
+
+err_put:
+	dev_err_probe(dev, ret, "%pOF: invalid lane configuration\n", np);
+	of_node_put(np);
+	return ret;
 }
 
 /*
@@ -3343,22 +3499,25 @@ err_put:
 	return ret;
 }
 
-/* AppleS8003PCIe common init (initCommon) */
+/* AppleS800xPCIe common init (initCommon) */
 static int apple_s8003_setup_common(struct apple_h9p_pcie *pcie)
 {
+	const struct apple_s800x_regs *regs = pcie->hw->s800x;
 	int ret;
 
 	writel(H9P_RC_COMMON_CTL_INIT | pcie->lane_cfg,
 	       pcie->base_rc + S8003_RC_LANE_CFG);
+	if (regs->pre_ready_set)
+		h9p_rmw(pcie->base_rc + regs->pre_ready_set, 0, BIT(0));
 
-	ret = apple_h9p_wait(pcie->base_rc + S8003_RC_STAT,
+	ret = apple_h9p_wait(pcie->base_rc + regs->stat,
 			     S8003_RC_STAT_COMMON_READY,
 			     S8003_RC_STAT_COMMON_READY,
 			     S8003_RC_STAT_COMMON_READY, S8003_READY_TIMEOUT_US);
 	if (ret)
 		return dev_err_probe(pcie->dev, ret, "common init timeout\n");
 
-	writel(1, pcie->base_rc + S8003_RC_COMMON_DONE);
+	writel(1, pcie->base_rc + regs->common_done);
 
 	/* iOS: apcie-phy-tunables, then apcie-common-tunables */
 	apple_h9p_apply_tunable_set(pcie->base_phy, &pcie->hw->phy_tunables);
@@ -3370,9 +3529,29 @@ static int apple_s8003_setup_common(struct apple_h9p_pcie *pcie)
 /* NVMe mode of the root complex, set before the storage port powers up */
 static void apple_s8003_set_nvme_mode(struct apple_h9p_pcie *pcie)
 {
-	writel(1, pcie->base_rc + S8003_RC_NVME_MODE0);
+	const struct apple_s800x_regs *regs = pcie->hw->s800x;
+
+	writel(regs->nvme_mode0_val, pcie->base_rc + S8003_RC_NVME_MODE0);
 	usleep_range(100, 200);
-	h9p_writel_flush(1, pcie->base_rc + S8003_RC_NVME_MODE1);
+	h9p_writel_flush(1, pcie->base_rc + regs->nvme_mode1_reg);
+}
+
+static inline u32 apple_s800x_port_pwr(const struct apple_s800x_regs *regs,
+				       unsigned int port)
+{
+	return regs->port_pwr_base + port * H9P_RC_PORT_STRIDE;
+}
+
+static inline u32 apple_s800x_port_refclk(const struct apple_s800x_regs *regs,
+					  unsigned int port)
+{
+	return regs->port_refclk_base + port * H9P_RC_PORT_STRIDE;
+}
+
+static inline u32 apple_s800x_port_ready(const struct apple_s800x_regs *regs,
+					 unsigned int port)
+{
+	return regs->port_ready_base + port * H9P_RC_PORT_STRIDE;
 }
 
 /*
@@ -3383,15 +3562,17 @@ static void apple_s8003_set_nvme_mode(struct apple_h9p_pcie *pcie)
 static int apple_s8003_port_power_on(struct apple_h9p_pcie *pcie,
 				     unsigned int port)
 {
+	const struct apple_s800x_regs *regs = pcie->hw->s800x;
 	void __iomem *rc = pcie->base_rc;
 	u32 val;
 	int ret;
 
-	h9p_rmw(rc + S8003_RC_PORT_REFCLK(port), S8003_RC_PORT_REFCLK_ON, 0);
+	h9p_rmw(rc + apple_s800x_port_refclk(regs, port),
+		S8003_RC_PORT_REFCLK_ON, 0);
 	/* Keep the reference clock running: no CLKREQ# gating */
-	h9p_rmw(rc + S8003_RC_PORT_PWR(port), 0,
+	h9p_rmw(rc + apple_s800x_port_pwr(regs, port), 0,
 		S8003_RC_PORT_PWR_ON | S8003_RC_PORT_PWR_REFCLK_NOGATE);
-	ret = apple_h9p_wait(rc + S8003_RC_STAT, S8003_RC_STAT_PORT_READY,
+	ret = apple_h9p_wait(rc + regs->stat, S8003_RC_STAT_PORT_READY,
 			     S8003_RC_STAT_PORT_READY, S8003_RC_STAT_PORT_READY,
 			     S8003_READY_TIMEOUT_US);
 	if (ret)
@@ -3399,15 +3580,16 @@ static int apple_s8003_port_power_on(struct apple_h9p_pcie *pcie,
 	fsleep(100);
 
 	h9p_rmw(rc + S8003_RC_PORT_CTL(port), 0, S8003_RC_PORT_CTL_ENABLE);
-	ret = readl_poll_timeout(rc + S8003_RC_PORT_READY(port), val,
+	ret = readl_poll_timeout(rc + apple_s800x_port_ready(regs, port), val,
 				 val & S8003_RC_PORT_READY_DONE, 10,
 				 S8003_READY_TIMEOUT_US);
 	if (ret)
 		return ret;
 	h9p_rmw(rc + S8003_RC_PORT_CTL(port), S8003_RC_PORT_CTL_RESET, 0);
 
-	h9p_rmw(rc + S8003_RC_PORT_REFCLK(port), 0, S8003_RC_PORT_REFCLK_ON);
-	readl(rc + S8003_RC_PORT_REFCLK(port));
+	h9p_rmw(rc + apple_s800x_port_refclk(regs, port), 0,
+		S8003_RC_PORT_REFCLK_ON);
+	readl(rc + apple_s800x_port_refclk(regs, port));
 	fsleep(S8003_REFCLK_TO_PERST_US);
 
 	return 0;
@@ -3417,11 +3599,13 @@ static int apple_s8003_port_power_on(struct apple_h9p_pcie *pcie,
 static void apple_s8003_port_off(struct apple_h9p_pcie *pcie,
 				 unsigned int port)
 {
+	const struct apple_s800x_regs *regs = pcie->hw->s800x;
 	void __iomem *rc = pcie->base_rc;
 
-	h9p_rmw(rc + S8003_RC_PORT_REFCLK(port), S8003_RC_PORT_REFCLK_ON, 0);
+	h9p_rmw(rc + apple_s800x_port_refclk(regs, port),
+		S8003_RC_PORT_REFCLK_ON, 0);
 	fsleep(S8003_PERST_TO_REFCLK_US);
-	h9p_rmw(rc + S8003_RC_PORT_PWR(port), S8003_RC_PORT_PWR_ON, 0);
+	h9p_rmw(rc + apple_s800x_port_pwr(regs, port), S8003_RC_PORT_PWR_ON, 0);
 	h9p_rmw(rc + S8003_RC_PORT_CTL(port), S8003_RC_PORT_CTL_ENABLE, 0);
 }
 
@@ -3429,10 +3613,12 @@ static void apple_s8003_port_off(struct apple_h9p_pcie *pcie,
 static bool apple_s8003_port_is_on(struct apple_h9p_pcie *pcie,
 				   unsigned int port)
 {
+	const struct apple_s800x_regs *regs = pcie->hw->s800x;
 	void __iomem *rc = pcie->base_rc;
 
 	return (readl(rc + S8003_RC_PORT_CTL(port)) & S8003_RC_PORT_CTL_ENABLE) &&
-	       (readl(rc + S8003_RC_PORT_PWR(port)) & S8003_RC_PORT_PWR_ON);
+	       (readl(rc + apple_s800x_port_pwr(regs, port)) &
+		S8003_RC_PORT_PWR_ON);
 }
 
 /* Stop a link training state machine left running by the boot loader */
@@ -3726,8 +3912,8 @@ static int apple_s8003_setup_storage_port(struct apple_h9p_pcie *pcie,
 	}
 	apple_s8003_port_off(pcie, port);
 	if ((readl(rc + S8003_RC_PORT_CTL(port)) |
-	     readl(rc + S8003_RC_PORT_PWR(port)) |
-	     readl(rc + S8003_RC_PORT_REFCLK(port))) & BIT(0))
+	     readl(rc + apple_s800x_port_pwr(pcie->hw->s800x, port)) |
+	     readl(rc + apple_s800x_port_refclk(pcie->hw->s800x, port))) & BIT(0))
 		return -EIO;
 	msleep(S8003_PORT_OFF_HOLD_MS);
 
@@ -4748,7 +4934,33 @@ static const struct apple_h9p_hw apple_h9p_hw_t8015 = {
 	.port_tunables = H9P_TUNABLES(t8015_port_tunables),
 };
 
+static const struct apple_s800x_regs apple_s8003_regs = {
+	.stat = S8003_RC_STAT,
+	.common_done = S8003_RC_COMMON_DONE,
+	.nvme_mode0_val = 1,
+	.nvme_mode1_reg = S8003_RC_NVME_MODE1,
+	.port_pwr_base = 0x0114,
+	.port_refclk_base = 0x0124,
+	.port_ready_base = 0x012c,
+	/* lane configuration 1: x2 x1 x1 x1; 3: x2 x1 x2, port 3 unusable */
+	.lane_start = { 0, 2, 3, 4 },
+};
+
+static const struct apple_s800x_regs apple_s8001_regs = {
+	.stat = S8001_RC_STAT,
+	.common_done = S8001_RC_COMMON_DONE,
+	.pre_ready_set = S8001_RC_PRE_READY,
+	.nvme_mode0_val = S8001_RC_NVME_MODE0_VAL,
+	.nvme_mode1_reg = S8001_RC_NVME_MODE1,
+	.port_pwr_base = S8001_RC_PORT_PWR_BASE,
+	.port_refclk_base = S8001_RC_PORT_REFCLK_BASE,
+	.port_ready_base = S8001_RC_PORT_READY_BASE,
+	/* lane configuration 1: x2, (port 1 unused), x1, x1, x1, x1 */
+	.lane_start = { 0, 1, 2, 3, 4, 5 },
+};
+
 static const struct apple_h9p_hw apple_h9p_hw_s8003 = {
+	.s800x = &apple_s8003_regs,
 	.parse = apple_s8003_parse,
 	.setup_common = apple_s8003_setup_common,
 	.setup_ports = apple_s8003_setup_ports,
@@ -4771,12 +4983,38 @@ static const struct apple_h9p_hw apple_h9p_hw_s8003 = {
 	.no_port_irqs = true,
 };
 
+static const struct apple_h9p_hw apple_h9p_hw_s8001 = {
+	.num_ports = 6,
+	.s800x = &apple_s8001_regs,
+	.parse = apple_s8001_parse,
+	.setup_common = apple_s8003_setup_common,
+	.setup_ports = apple_s8003_setup_ports,
+	.port_down = apple_s8003_port_down,
+	.resume_port = apple_s8003_resume_port,
+	.recover_port = apple_s8003_setup_endpoint_port,
+	.nvme_mode_ports = BIT(0),
+	.link_settle_ms = 100,
+	.has_phy = true,
+	.has_phy_ip = true,
+	.has_nvmmu = true,
+	.phy_tunables = H9P_TUNABLES(s8001_phy_tunables),
+	.common_tunables = H9P_TUNABLES(s8001_rc_common_tunables),
+	.config_tunables = H9P_TUNABLES(s8001_config_tunables),
+	.port_tunables = H9P_TUNABLES(s8001_port_tunables),
+	/* AppleNVMeMMU on S8001 polls the init bit and drains the FIFO */
+	.nvmmu_init_busy = H9P_NVMMU_TCB_CTRL_INIT,
+	.nvmmu_inv_fifo = true,
+	.nvmmu_optional = true,
+	.no_port_irqs = true,
+};
+
 /*
  * The S8000 runs AppleS8003PCIe's sequence without the phy-ip lane init (iOS
  * AppleS8000PCIe overrides nothing else but the rc+0x114 write of the common
  * init, which this driver does at port power-up for both).
  */
 static const struct apple_h9p_hw apple_h9p_hw_s8000 = {
+	.s800x = &apple_s8003_regs,
 	.parse = apple_s8003_parse,
 	.setup_common = apple_s8003_setup_common,
 	.setup_ports = apple_s8003_setup_ports,
@@ -4799,6 +5037,7 @@ static const struct apple_h9p_hw apple_h9p_hw_s8000 = {
 
 static const struct of_device_id apple_h9p_pcie_of_match[] = {
 	{ .compatible = "apple,s8000-pcie", .data = &apple_h9p_hw_s8000 },
+	{ .compatible = "apple,s8001-pcie", .data = &apple_h9p_hw_s8001 },
 	{ .compatible = "apple,s8003-pcie", .data = &apple_h9p_hw_s8003 },
 	{ .compatible = "apple,t8011-pcie", .data = &apple_h9p_hw_t8011 },
 	{ .compatible = "apple,j172-pcie", .data = &apple_h9p_hw_j172 },
