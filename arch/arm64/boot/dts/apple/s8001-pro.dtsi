@@ -13,7 +13,20 @@
 	chassis-type = "tablet";
 
 	aliases {
+		bluetooth0 = &bluetooth;
+		serial3 = &serial3;
 		serial5 = &serial5;
+		wifi0 = &wifi;
+	};
+
+	/* ADT uart2/wlan function-reg_on: TCA7408 GPIO 1 */
+	wlan_vdd: regulator-wlan-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-vdd";
+		gpio = <&tca7408 1 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <100000>;
+		off-on-delay-us = <100000>;
 	};
 
 	gpio-keys {
@@ -80,9 +93,90 @@
 	};
 };
 
+&i2c1 {
+	status = "okay";
+
+	/* ADT i2c1/tca7408: GPIO 0 = BT power_enable, GPIO 1 = WLAN reg_on */
+	tca7408: gpio@43 {
+		compatible = "ti,tca7408";
+		reg = <0x43>;
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
+};
+
+&pcie0 {
+	pinctrl-0 = <&storage_clkreq>, <&wifi_clkreq>;
+	pinctrl-names = "default";
+
+	/*
+	 * Wi-Fi. PERST# and CLKREQ# match J127/J128 (9.7-inch) and
+	 * J98a/J99a (12.9-inch) ADTs; boards enable it with their module's
+	 * compatible and board-type.
+	 */
+	pci_wifi: pci@2,0 {
+		device_type = "pci";
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		bus-range = <2 2>;
+		reset-gpios = <&pinctrl_ap 100 GPIO_ACTIVE_LOW>;
+		max-link-speed = <1>;
+		apple,msi-vector-range = <16 4>;
+		aspm-no-l0s;
+		aspm-no-l1;
+		status = "disabled";
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi: wifi@0,0 {
+			reg = <0x20000 0x0 0x0 0x0 0x0>;
+			apple,wlan-uart = <&wlan_uart2>;
+			/* ADT pci-bridge2 function-device_wake */
+			device-wake-gpios = <&pinctrl_ap 174 GPIO_ACTIVE_HIGH>;
+			vdd-supply = <&wlan_vdd>;
+			/* cfg80211's country goes to the firmware as <ISO code>/0 */
+			brcm,ccode-map-trivial;
+		};
+	};
+};
+
 &pinctrl_ap {
 	battery_swi_pins: battery-swi-pins {
 		pinmux = <APPLE_PINMUX(130, 1)>;
+	};
+
+	/* The native UART3 node describes TX and RTS. */
+	bluetooth_uart3_pins: bluetooth-uart3-pins {
+		pinmux = <APPLE_PINMUX(90, 1)>,
+			 <APPLE_PINMUX(92, 1)>;
+	};
+
+	/* Port 2 CLKREQ# (ADT pci-bridge2 function-clkreq) */
+	wifi_clkreq: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(106, 1)>;
+	};
+
+	/* ADT uart2 function-tx and function-rts */
+	wlan_uart2_pins: wlan-uart2-pins {
+		pinmux = <APPLE_PINMUX(110, 1)>,
+			 <APPLE_PINMUX(112, 1)>;
+	};
+};
+
+&serial3 {
+	pinctrl-0 = <&bluetooth_uart3_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+
+	bluetooth: bluetooth {
+		current-speed = <115200>;
+		max-speed = <3000000>;
+		shutdown-gpios = <&tca7408 0 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl_ap 206 GPIO_ACTIVE_HIGH>;
+		apple,wlan = <&wifi>;
+		/* The boot loader fills in the unit's address from the ADT. */
+		local-bd-address = [00 00 00 00 00 00];
 	};
 };
 
@@ -98,4 +192,9 @@
 			compatible = "ti,bq27540-hdq";
 		};
 	};
+};
+
+&wlan_uart2 {
+	pinctrl-0 = <&wlan_uart2_pins>;
+	pinctrl-names = "default";
 };
