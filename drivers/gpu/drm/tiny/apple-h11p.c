@@ -68,6 +68,25 @@
 #define GP_FORMAT_XRGB8888	0x057c8000
 #define GP_FORMAT_XRGB2101010	0x03dc8000
 
+/*
+ * Formats iBoot leaves that the driver keeps as they are: the word stays in
+ * the plane and only the surface and stride change, so the pixel path iBoot
+ * set up, including whatever it programmed behind the plane, is untouched.
+ * 0x055c8000 is the iPad 8's (J171a), an 8-bit XRGB layout, checked on its
+ * panel. The framebuffer node the loader hands over must describe the same
+ * layout.
+ */
+struct apple_h11p_boot_format {
+	u32 word;
+	u32 drm_format;
+	const char *fb_format;
+	unsigned int cpp;
+};
+
+static const struct apple_h11p_boot_format apple_h11p_boot_formats[] = {
+	{ 0x055c8000, DRM_FORMAT_XRGB8888, "x8r8g8b8", 4 },
+};
+
 struct apple_h11p {
 	struct drm_device drm;
 	struct drm_simple_display_pipe pipe;
@@ -82,6 +101,12 @@ struct apple_h11p {
 	u32 live_surface;
 	u32 live_stride;
 	u32 live_format;
+	/*
+	 * The format word iBoot left, kept on every flip when it is one of
+	 * apple_h11p_boot_formats (the plane then takes only that format).
+	 */
+	u32 boot_format;
+	const struct apple_h11p_boot_format *keep;
 };
 
 static struct apple_h11p *to_h11p(struct drm_device *drm)
@@ -127,8 +152,11 @@ static void apple_h11p_flip(struct apple_h11p *h11p, struct drm_plane_state *sta
 	 * TTBRs are invalid, which they could not be if the scanout used it.
 	 */
 	stride = state->fb->pitches[0];
-	format = state->fb->format->format == DRM_FORMAT_XRGB2101010 ?
-		 GP_FORMAT_XRGB2101010 : GP_FORMAT_XRGB8888;
+	if (h11p->keep)
+		format = h11p->boot_format;
+	else
+		format = state->fb->format->format == DRM_FORMAT_XRGB2101010 ?
+			 GP_FORMAT_XRGB2101010 : GP_FORMAT_XRGB8888;
 
 	/*
 	 * Only touch the hardware when something actually moved. fbcon renders
@@ -198,6 +226,18 @@ static void apple_h11p_pipe_update(struct drm_simple_display_pipe *pipe,
 	apple_h11p_send_event(pipe);
 }
 
+/* A buffer the plane can fetch: wholly inside iBoot's 4 GiB window, aligned. */
+static bool apple_h11p_in_window(struct apple_h11p *h11p, dma_addr_t addr,
+				 u64 size)
+{
+	u64 end;
+
+	return size && !check_add_overflow((u64)addr, size - 1, &end) &&
+	       upper_32_bits(addr) == h11p->surface_hi &&
+	       upper_32_bits(end) == h11p->surface_hi &&
+	       IS_ALIGNED(addr, GP_SURFACE_ALIGN);
+}
+
 static int apple_h11p_pipe_check(struct drm_simple_display_pipe *pipe,
 				 struct drm_plane_state *plane_state,
 				 struct drm_crtc_state *crtc_state)
@@ -222,6 +262,17 @@ static int apple_h11p_pipe_check(struct drm_simple_display_pipe *pipe,
 		return -EINVAL;
 	if (!IS_ALIGNED(fb->pitches[0], GP_SURFACE_ALIGN))
 		return -EINVAL;
+
+	if (h11p->keep) {
+		u64 size;
+
+		if (fb->format->format != h11p->keep->drm_format ||
+		    fb->width != h11p->mode.hdisplay ||
+		    fb->height != h11p->mode.vdisplay ||
+		    check_mul_overflow((u64)fb->pitches[0], (u64)fb->height, &size) ||
+		    !apple_h11p_in_window(h11p, addr, size))
+			return -EINVAL;
+	}
 
 	return 0;
 }
@@ -340,6 +391,31 @@ static int apple_h11p_read_surface_hi(struct apple_h11p *h11p)
 		return -ENODEV;
 
 	ret = of_address_to_resource(fb, 0, &res);
+	if (!ret && h11p->keep) {
+		const char *format;
+		u32 width, height, stride, live_size;
+		u64 size;
+
+		/*
+		 * Keeping iBoot's format: the framebuffer node must describe
+		 * exactly the scanout the plane is running, at its base.
+		 */
+		live_size = readl(h11p->read + GP_DST_SIZE);
+		if (of_property_read_u32(fb, "width", &width) ||
+		    of_property_read_u32(fb, "height", &height) ||
+		    of_property_read_u32(fb, "stride", &stride) ||
+		    of_property_read_string(fb, "format", &format) ||
+		    strcmp(format, h11p->keep->fb_format) ||
+		    live_size != (width << 16 | height) ||
+		    stride < width * h11p->keep->cpp ||
+		    !IS_ALIGNED(stride, GP_SURFACE_ALIGN) ||
+		    readl(h11p->read + GP_STRIDE) != stride ||
+		    check_mul_overflow((u64)stride, (u64)height, &size) ||
+		    resource_size(&res) < size ||
+		    lower_32_bits(res.start) != readl(h11p->read + GP_SURFACE) ||
+		    !(readl(h11p->read + GP_BASE + 4) & BIT(31)))
+			ret = -EINVAL;
+	}
 	of_node_put(fb);
 	if (ret)
 		return ret;
@@ -363,6 +439,31 @@ static int apple_h11p_read_surface_hi(struct apple_h11p *h11p)
 	h11p->surface_hi = upper_32_bits(res.start);
 
 	return 0;
+}
+
+/*
+ * Before simpledrm goes, make sure a buffer of the full scanout can be
+ * allocated where the plane can fetch it; otherwise keep simpledrm.
+ */
+static int apple_h11p_preflight(struct apple_h11p *h11p)
+{
+	struct drm_gem_dma_object *bo;
+	u64 size;
+	int ret = 0;
+
+	if (check_mul_overflow((u64)readl(h11p->read + GP_STRIDE),
+			       (u64)h11p->mode.vdisplay, &size))
+		return -EINVAL;
+	bo = drm_gem_dma_create(&h11p->drm, size);
+	if (IS_ERR(bo))
+		return PTR_ERR(bo);
+	if (!apple_h11p_in_window(h11p, bo->dma_addr, bo->base.size))
+		ret = -ERANGE;
+	drm_info(&h11p->drm, "taking over %ux%u, format %#x, test buffer at %pad\n",
+		 h11p->mode.hdisplay, h11p->mode.vdisplay, h11p->boot_format,
+		 &bo->dma_addr);
+	drm_gem_object_put(&bo->base);
+	return ret;
 }
 
 static const struct dev_pm_domain_attach_data apple_h11p_pd_data = {
@@ -417,6 +518,11 @@ static int apple_h11p_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "no 36 bit DMA\n");
 
+	h11p->boot_format = readl(h11p->read + GP_FORMAT);
+	for (int i = 0; i < ARRAY_SIZE(apple_h11p_boot_formats); i++)
+		if (apple_h11p_boot_formats[i].word == h11p->boot_format)
+			h11p->keep = &apple_h11p_boot_formats[i];
+
 	ret = apple_h11p_read_surface_hi(h11p);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
@@ -443,13 +549,22 @@ static int apple_h11p_probe(struct platform_device *pdev)
 		return ret;
 
 	ret = drm_simple_display_pipe_init(drm, &h11p->pipe, &apple_h11p_pipe_funcs,
+					   h11p->keep ? &h11p->keep->drm_format :
 					   apple_h11p_formats,
-					   ARRAY_SIZE(apple_h11p_formats), NULL,
+					   h11p->keep ? 1 : ARRAY_SIZE(apple_h11p_formats),
+					   NULL,
 					   &h11p->connector);
 	if (ret)
 		return ret;
 
 	drm_mode_config_reset(drm);
+
+	if (h11p->keep) {
+		ret = apple_h11p_preflight(h11p);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret,
+					     "no buffer the plane can fetch; keeping simpledrm\n");
+	}
 
 	/*
 	 * simpledrm is on the same framebuffer, so it has to go before this
