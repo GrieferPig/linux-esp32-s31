@@ -70,8 +70,10 @@ struct agx_device {
 	struct { u32 cmd, evc, useq, scratch; } slot[4];
 	/* Render: one job's commands and the buffer manager, see agx_fw_render(). */
 	struct {
-		u32 bmd, bms, init, ta, frag, scratch, tilemap, tpc, heapmeta, pre;
-		bool frag_pending;
+		u32 bmd, bms, init, barrier, ta, frag, scratch, tilemap, tpc, heapmeta,
+		    pre;
+		/* last stamp values, see agx_fw_render() */
+		u32 ta_stamp, frag_stamp;
 	} rn;
 	bool wedged;
 
@@ -80,7 +82,7 @@ struct agx_device {
 	spinlock_t fence_lock;
 	u64 fence_ctx, fence_seqno;
 	struct dma_fence *active;
-	u32 active_stamp;
+	u32 active_stamp, active_value;
 
 	struct mutex ctx_lock;
 	unsigned long ctx_used[BITS_TO_LONGS(AGX_NR_CTX)];

@@ -10,13 +10,11 @@
  * Copyright (c) 2026 kiki <kieran@lavato.net>
  */
 
-#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
-#include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
@@ -25,6 +23,15 @@
 #include "agx.h"
 #include "agx-21b91-layout.h"
 #include "agx_21b91_memory.h"
+
+/*
+ * Nothing throttles the GPU for heat: the firmware's thermal and PPM limits
+ * are pinned below. The top pstate, 1098 MHz, gets the phone hot under a
+ * long load, so the default stops at 740 MHz, about half the power.
+ */
+static unsigned int max_pstate = 4;
+module_param(max_pstate, uint, 0444);
+MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
 
 #define EP_MSGS			0x20
 #define EP_INTS			0x21
@@ -51,6 +58,13 @@
 #define EV_3D			7
 #define RGX_MMU_FAULT_STATUS	0x17040
 #define DONE_STAMP		0xcafe0003
+/*
+ * Render stamps count up by 0x100 per job, as Apple's do: bits 14:8 are the
+ * job's slot in the firmware's table for its event, which must come in
+ * order (FUN_0001d8d8), and a barrier waits while target - stamp is
+ * positive as a signed int.
+ */
+#define STAMP_STEP		0x100
 
 /* One entry of the ADT's segment-ranges. */
 struct asc_segment {
@@ -132,7 +146,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 		{ 8, 10, 10, 21, 0x800, 1, 0xfffffffc00, 0x3fe00000 },
 		{ 8, 12, 12, 14, 0x200, 1, 0xfffffff000, 0x1fc000 },
 	};
-	u32 B, C, st, hb, ha, ttbr;
+	u32 B, C, st, hb, ha, ttbr, top;
 	int i, j;
 
 	B = agx->B = agx_alloc(agx, 0x8000, 0x4000);	/* RegionB */
@@ -187,11 +201,11 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * 100 the firmware duty-cycles the GPU and at 0 parks every job.
 	 * +0x770 and +0x820 pin the thermal and PPM limits.
 	 */
+	top = clamp(max_pstate, 1U, (u32)ARRAY_SIZE(mhz) - 1);
 	for (i = 0; i < ARRAY_SIZE(limits); i++)
-		put32(agx, (limits[i] > 0x2000 ? C : ha) + limits[i],
-		      (ARRAY_SIZE(mhz) - 1) * 100);
+		put32(agx, (limits[i] > 0x2000 ? C : ha) + limits[i], top * 100);
 	/* Highest pstate; the DVFS loop in FUN_00020b44 walks down from it. */
-	put32(agx, hb + 0xa6c, ARRAY_SIZE(mhz) - 1);
+	put32(agx, hb + 0xa6c, top);
 	/* VA bases; power-up loads +0x18 into RGX 0x10000. */
 	put64(agx, hb, 0x1400000000);
 	put64(agx, hb + 8, 0xffc00000);
@@ -250,6 +264,11 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put32(agx, C, 0x1);
 	/* The first power-up installs the job handlers only when set. */
 	put32(agx, C + 0xb1cc, 1);
+	/*
+	 * While a barrier waits, the scheduler only looks again when a channel
+	 * has a new message, unless this is set (FUN_000075fc, FUN_0000e048).
+	 */
+	put32(agx, C + 0x8970, 1);
 
 	/* Mem-desc table: va, pa >> 12, 0, 16K pages, flags */
 	put_unaligned_le64(AGX_CHUNK_VA, table);
@@ -475,6 +494,7 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 	spin_lock_irq(&agx->fence_lock);
 	agx->active = dma_fence_get(fence);
 	agx->active_stamp = scratch + 0x10;
+	agx->active_value = DONE_STAMP;
 	spin_unlock_irq(&agx->fence_lock);
 
 	agx->nr_cmds++;
@@ -491,9 +511,12 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
  * AGX_CHUNK_GVA. Layouts: kext FUN_fffffff0084d22c8 (TA registers),
  * FUN_fffffff0084cd07c (3D registers), firmware FUN_00017018 (microsequence).
  */
-#define RN_MAX		16384
-/* The tiling buffers fit 16384x4096 worth of macrotiles, in any shape */
-#define RN_BUDGET_W	16384
+#define RN_MAX		8192
+/*
+ * The tiling buffers fit 8192x4096 worth of macrotiles, in any shape. Twice
+ * that (16384x4096, 8192x8192) wedges the firmware, so such jobs fail here.
+ */
+#define RN_BUDGET_W	8192
 #define RN_BUDGET_H	4096
 #define RN_BLOCKS	64		/* parameter heap, 128K blocks */
 #define RN_MAX_BLOCKS	128
@@ -538,6 +561,7 @@ static int agx_render_init(struct agx_device *agx)
 	agx->rn.frag = agx_alloc(agx, 0xd00, 0x100);	/* cmd, evc +0xa00, useq +0xb00 */
 	agx->rn.scratch = agx_alloc(agx, 0x100, 0x100);
 	agx->rn.init = agx_alloc(agx, 0x40, 0x40);
+	agx->rn.barrier = agx_alloc(agx, 0x40, 0x40);
 	agx->rn.tilemap = agx_alloc(agx, t.rgn_pages * SZ_4K, AGX_PAGE);
 	agx->rn.tpc = agx_alloc(agx, t.tpc_pages * SZ_4K, AGX_PAGE);
 	agx->rn.heapmeta = agx_alloc(agx, AGX_PAGE, AGX_PAGE);
@@ -739,7 +763,8 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	/* stamp record {target, ?, value, event}, retired by FUN_0000d704 */
 	put64(agx, cmd + 0x560, fw_va(sc));
 	put64(agx, cmd + 0x568, fw_va(sc));
-	put32(agx, cmd + 0x570, DONE_STAMP);
+	/* the 21B91 path patches its completion itself, agx21_render_rewrite() */
+	put32(agx, cmd + 0x570, agx->ipad_memory ? DONE_STAMP : agx->rn.ta_stamp);
 	*(u8 *)(agx->buf + cmd + 0x574) = EV_TA;
 	put32(agx, cmd + 0x580, EV_TA);
 
@@ -834,7 +859,7 @@ static void rn_frag(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_
 	put64(agx, evc, fw_va(sc + 0x48));
 	put64(agx, cmd + 0x8c4, fw_va(sc + 0x40));
 	put64(agx, cmd + 0x8cc, fw_va(sc + 0x40));
-	put32(agx, cmd + 0x8d4, DONE_STAMP);
+	put32(agx, cmd + 0x8d4, agx->ipad_memory ? DONE_STAMP : agx->rn.frag_stamp);
 	*(u8 *)(agx->buf + cmd + 0x8d8) = EV_3D;
 	put32(agx, cmd + 0x8e4, EV_3D);
 
@@ -1020,15 +1045,15 @@ static int agx21_render_rewrite(struct agx_device *agx, u32 ctx, u32 stamp)
 }
 
 /*
- * Queue the TA job behind an InitBuffer. The 3D job waits in its ring until
- * agx_complete() sees the TA stamp.
+ * Queue the TA job behind an InitBuffer, and the 3D job behind a barrier on
+ * the TA's stamp, which the firmware resolves itself.
  */
 struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 				const struct drm_asahi_cmd_render *r)
 {
 	struct dma_fence *fence;
 	struct rn_tiling t;
-	u32 sc = agx->rn.scratch, init = agx->rn.init;
+	u32 sc = agx->rn.scratch, init = agx->rn.init, bar = agx->rn.barrier;
 	u32 render_stamp = DONE_STAMP;
 	u64 utile = (r->utile_width_px / 16) << 12 | (r->utile_height_px / 16) << 14 |
 		    ilog2(r->samples);
@@ -1058,7 +1083,16 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 		kfree(fence);
 		return ERR_PTR(-EOPNOTSUPP);
 	}
-	memset(agx->buf + sc, 0, 0x100);
+	if (agx->ipad_memory) {
+		/* The 21B91 path rewrites the stamps itself, agx21_render_rewrite() */
+		memset(agx->buf + sc, 0, 0x100);
+	} else {
+		agx->rn.ta_stamp += STAMP_STEP;
+		agx->rn.frag_stamp += STAMP_STEP;
+		/* everything but the stamps at +0 and +0x40, which only count up */
+		memset(agx->buf + sc + 8, 0, 0x38);
+		memset(agx->buf + sc + 0x48, 0, 0xb8);
+	}
 	put64(agx, sc + 0x20, 1);
 	put64(agx, sc + 0x60, 1);
 	if (agx->ipad_memory)
@@ -1091,7 +1125,7 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	spin_lock_irq(&agx->fence_lock);
 	agx->active = dma_fence_get(fence);
 	agx->active_stamp = sc + 0x40;
-	agx->rn.frag_pending = true;
+	agx->active_value = agx->rn.frag_stamp;
 	spin_unlock_irq(&agx->fence_lock);
 
 	/*
@@ -1102,39 +1136,47 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 	put32(agx, init, 6);
 	put32(agx, init + 4, ctx);
 	put64(agx, init + 0x14, fw_va(agx->rn.bmd));
-	put32(agx, init + 0x1c, DONE_STAMP);
+	put32(agx, init + 0x1c, agx->rn.ta_stamp);
 	agx_push(agx, &agx->taq, init);
 	agx_push(agx, &agx->taq, agx->rn.ta);
+
+	/*
+	 * Barrier {4, u64 stamp, target, event slot waited on, this queue's next
+	 * stamp, uuid, type}: the stamp's bits 14:8 pick the job slot on each
+	 * side (FUN_0001fb60). Type 0 links the jobs in the firmware's DAG,
+	 * which never released the 3D job. Other types have the scheduler poll
+	 * the stamp before starting the job (FUN_0001def8), see RegionC +0x8970.
+	 */
+	memset(agx->buf + bar, 0, 0x40);
+	put32(agx, bar, 4);
+	put64(agx, bar + 0x4, fw_va(sc));
+	put32(agx, bar + 0xc, agx->rn.ta_stamp);
+	put32(agx, bar + 0x10, EV_TA);
+	put32(agx, bar + 0x14, agx->rn.frag_stamp);
+	put32(agx, bar + 0x1c, 1);
+	agx_push(agx, &agx->fragq, bar);
 	agx_push(agx, &agx->fragq, agx->rn.frag);
+
 	agx_kick(agx, &agx->taq, CH_TA, EV_TA);
+	agx_kick(agx, &agx->fragq, CH_3D, EV_3D);
 	return fence;
 }
 
-/*
- * Signal the running job's fence if its stamp has landed, or kick a
- * render's 3D job once its TA job is done.
- */
+/* Signal the running job's fence if its stamp has landed. */
 static bool agx_complete(struct agx_device *agx)
 {
 	struct dma_fence *fence = NULL;
 	unsigned long flags;
-	bool kick = false;
 
 	spin_lock_irqsave(&agx->fence_lock, flags);
-	if (agx->rn.frag_pending &&
-	    READ_ONCE(*(u32 *)(agx->buf + agx->rn.scratch)) == DONE_STAMP) {
-		agx->rn.frag_pending = false;
-		kick = true;
-	} else if (agx->active &&
-	    READ_ONCE(*(u32 *)(agx->buf + agx->active_stamp)) == DONE_STAMP) {
+	if (agx->active &&
+	    READ_ONCE(*(u32 *)(agx->buf + agx->active_stamp)) == agx->active_value) {
 		dma_rmb();
 		fence = agx->active;
 		agx->active = NULL;
 		dma_fence_signal_locked(fence);
 	}
 	spin_unlock_irqrestore(&agx->fence_lock, flags);
-	if (kick)
-		agx_kick(agx, &agx->fragq, CH_3D, EV_3D);
 	if (fence)
 		dma_fence_put(fence);
 	return fence;
@@ -1194,12 +1236,15 @@ void agx_fw_timeout(struct agx_device *agx)
 		"job timed out, GPU wedged; MMU fault %#llx: VA %#llx ctx %llu requester %llu %s type %llu\n",
 		st, (st >> 24) & ~0x3fULL, (st >> 16) & 0x3f, (st >> 8) & 0xff,
 		st & BIT(4) ? "read" : "write", (st >> 1) & 7);
-	if (agx->rn.frag_pending)
+	if (agx->active_stamp == agx->rn.scratch + 0x40 &&
+	    READ_ONCE(*(u32 *)(agx->buf + agx->rn.scratch)) != agx->rn.ta_stamp)
 		dev_err(agx->dev, "render stuck in its TA job\n");
+	dev_err(agx->dev, "stamps: ta %#x of %#x, 3d %#x of %#x\n",
+		get32(agx, agx->rn.scratch), agx->rn.ta_stamp,
+		get32(agx, agx->rn.scratch + 0x40), agx->rn.frag_stamp);
 	agx_dump_trace(agx);
 	agx->wedged = true;
 	spin_lock_irq(&agx->fence_lock);
-	agx->rn.frag_pending = false;
 	fence = agx->active;
 	agx->active = NULL;
 	if (fence) {
@@ -1273,30 +1318,6 @@ const struct apple_rtkit_ops agx_rtk_ops = {
 	.shmem_setup = agx_shmem_setup,
 	.shmem_destroy = agx_shmem_destroy,
 };
-
-static int agx_dbg_show(struct seq_file *m, void *v)
-{
-	struct agx_device *agx = m->private;
-	int i;
-
-	seq_printf(m, "pa %pad va %#llx gva %#llx size %#x free %#x\n", &agx->pa,
-		   AGX_CHUNK_VA, AGX_CHUNK_GVA, AGX_CHUNK_SIZE, agx->off);
-	seq_printf(m, "B %#x C %#x info %#x\n", agx->B, agx->C, agx->cpq.info);
-	for (i = 0; i < ARRAY_SIZE(agx->chan_state); i++)
-		seq_printf(m, "chan %d state %#x ring %#x\n", i, agx->chan_state[i],
-			   agx->chan_ring[i]);
-	seq_printf(m, "ctx %*pb\n", AGX_NR_CTX, agx->ctx_used);
-	seq_printf(m, "rn ta %#x frag %#x\n", agx->rn.ta, agx->rn.frag);
-	return 0;
-}
-DEFINE_SHOW_ATTRIBUTE(agx_dbg);
-
-static void agx_debugfs(struct agx_device *agx)
-{
-	struct dentry *d = debugfs_create_dir("agx", NULL);
-
-	debugfs_create_file("info", 0400, d, agx, &agx_dbg_fops);
-}
 
 /*
  * Boot the firmware, hand it the init block and bring the GPU up. The
@@ -1374,7 +1395,6 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	ret = agx_render_init(agx);
 	if (ret)
 		return ret;
-	agx_debugfs(agx);
 	dev_info(dev, "firmware up, chunk at %pad\n", &agx->pa);
 	return 0;
 }
