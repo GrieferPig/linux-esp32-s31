@@ -223,7 +223,8 @@
 #define ADBE_PANEL_BL_MS	193
 #define ADBE_PANEL_HPD_WAIT_US	(500 * USEC_PER_MSEC)
 #define ADBE_PANEL_AUX_WAIT_US	(500 * USEC_PER_MSEC)
-#define ADBE_PANEL_TRIES	3
+/* Some panels (iPad 6) need several power cycles to wake, as on iPadOS. */
+#define ADBE_PANEL_TRIES	10
 /* Fast training: each pattern for at least 500 us. */
 #define ADBE_TPS_US		1000
 /* DPCD 0x100..0x10a: the link the boot loader trained, replayed on wake. */
@@ -253,11 +254,6 @@ static bool dart_scanout;
 module_param(dart_scanout, bool, 0444);
 MODULE_PARM_DESC(dart_scanout,
 		 "Scan out through the display DART, so any dma-buf can be shown; changes the boot picture during probe (default: off)");
-
-static unsigned int panel_tries = 10;
-module_param(panel_tries, uint, 0644);
-MODULE_PARM_DESC(panel_tries,
-		 "Number of panel power-cycle attempts on wake or boot recovery (default: 10)");
 #define ADBE_FLIP_VBLANKS	3	/* complete on VBI if bit 10 never comes */
 #define ADBE_FLIP_TIMEOUT_MS	100	/* complete anyway without an interrupt */
 #define ADBE_INTEN_VBLANK	(ADP_ST_VBI | ADP_ST_APPLIED)
@@ -2446,7 +2442,7 @@ static void adbe_panel_on_locked(struct adbe *adbe)
 	struct device *dev = adbe->drm.dev;
 	ktime_t on_at = ktime_get();
 	s64 lit_ms;
-	unsigned int max_tries = max(1U, panel_tries);
+	unsigned int max_tries = ADBE_PANEL_TRIES;
 	unsigned int tries;
 	int ret = -EIO;
 
@@ -2505,6 +2501,29 @@ static void adbe_panel_on(struct adbe *adbe)
 	mutex_unlock(&adbe->panel_lock);
 }
 
+/*
+ * Whether the panel is dark at boot: its supply is off, or the sink reports
+ * no trained link. A lit panel that only fails the sleep gate (a sink that
+ * needs handshake training, an ASSR mismatch) is left alone, as before.
+ */
+static bool adbe_panel_dark(struct adbe *adbe)
+{
+	u8 cfg[ADBE_LINK_CFG_LEN], status[DP_LINK_STATUS_SIZE];
+	unsigned int lanes;
+
+	if (gpiod_get_value_cansleep(adbe->lcd_ldo) != 1)
+		return true;
+	if (drm_dp_dpcd_read_data(&adbe->aux, DP_LINK_BW_SET, cfg, sizeof(cfg)))
+		return true;
+	lanes = cfg[DP_LANE_COUNT_SET - DP_LINK_BW_SET] & DP_LANE_COUNT_MASK;
+	if (!cfg[0] || !lanes || lanes > 4)
+		return true;
+	if (drm_dp_dpcd_read_link_status(&adbe->aux, status))
+		return true;
+	return !drm_dp_clock_recovery_ok(status, lanes) ||
+	       !drm_dp_channel_eq_ok(status, lanes);
+}
+
 static void adbe_panel_boot_work(struct work_struct *work)
 {
 	struct adbe *adbe = container_of(to_delayed_work(work), struct adbe,
@@ -2530,35 +2549,19 @@ static void adbe_panel_boot_work(struct work_struct *work)
 		return;
 	}
 
+	if (!adbe_panel_dark(adbe)) {
+		dev_dbg(dev, "eDP panel lit at boot, panel stays on in sleep: %s\n",
+			why);
+		mutex_unlock(&adbe->panel_lock);
+		return;
+	}
+
 	dev_warn(dev, "eDP panel not trained at boot (%s): retrying power-up\n",
 		 why);
 	adbe->panel_lost = true;
 	adbe_panel_on_locked(adbe);
 	mutex_unlock(&adbe->panel_lock);
 }
-
-static ssize_t panel_retry_store(struct device *dev,
-				 struct device_attribute *attr,
-				 const char *buf, size_t count)
-{
-	struct adbe *adbe = dev_get_drvdata(dev);
-
-	if (!adbe->dp)
-		return -ENODEV;
-
-	mutex_lock(&adbe->panel_lock);
-	adbe_panel_attach(adbe);
-	if (!adbe->panel_ready) {
-		mutex_unlock(&adbe->panel_lock);
-		return -EAGAIN;
-	}
-	adbe->panel_lost = true;
-	adbe_panel_on_locked(adbe);
-	mutex_unlock(&adbe->panel_lock);
-
-	return count;
-}
-static DEVICE_ATTR_WO(panel_retry);
 
 /*
  * Powering disp0 or dp off resets the pipe and the eDP link, which this
@@ -2719,8 +2722,6 @@ static int adbe_probe(struct platform_device *pdev)
 			dev_warn(dev, "panel stays on in sleep: %d\n", ret);
 			adbe->dp = NULL;
 		} else {
-			if (device_create_file(dev, &dev_attr_panel_retry))
-				dev_warn(dev, "cannot create panel_retry sysfs attribute\n");
 			schedule_delayed_work(&adbe->panel_work,
 					      msecs_to_jiffies(1500));
 		}
@@ -2742,7 +2743,6 @@ static void adbe_remove(struct platform_device *pdev)
 	struct adbe *adbe = platform_get_drvdata(pdev);
 
 	cancel_delayed_work_sync(&adbe->panel_work);
-	device_remove_file(&pdev->dev, &dev_attr_panel_retry);
 	drm_dev_unplug(&adbe->drm);
 	drm_atomic_helper_shutdown(&adbe->drm);
 	timer_delete_sync(&adbe->flip_timer);
