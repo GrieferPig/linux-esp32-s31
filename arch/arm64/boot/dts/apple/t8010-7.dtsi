@@ -352,7 +352,8 @@
 
 	touchscreen: touchscreen@0 {
 		reg = <0>;
-		spi-max-frequency = <3000000>;
+		/* The ADT's 124 ns clock period: 7.69 MHz from the 61.5 MHz bus clock */
+		spi-max-frequency = <8064516>;
 		spi-cpol;
 		spi-cpha;
 		apple,z2-no-init-ack;
