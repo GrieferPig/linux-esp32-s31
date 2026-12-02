@@ -377,6 +377,88 @@ static void lwvm_view_empty(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view(f->header, f->lwvm, f->view), 0);
 }
 
+static void header_run(u8 *h, unsigned int owner, unsigned int index,
+		       unsigned int disk_chunk, unsigned int count)
+{
+	while (count--)
+		header_map(h, disk_chunk++, owner, index++);
+}
+
+/*
+ * The 16 GB iPad mini 1 (P105) as iOS 9.3.5 left it after the Linux
+ * partition was added: System scattered over six runs, Data in order, and
+ * Linux (3) in three runs, partial last chunk included. The view must
+ * read the sectors the dm-linear table that booted it named:
+ * 0 19529728 @ 8978432, 19529728 163840 @ 30048256, 19693568 532840 @ 30474240.
+ */
+static void lwvm_p105_16gb(struct kunit *test)
+{
+	static const u8 linux_guid[16] = {
+		0x17, 0x46, 0xa4, 0x6a, 0xff, 0xc1, 0x4a, 0x28,
+		0x84, 0x4f, 0x0b, 0x16, 0x8b, 0x79, 0x18, 0x5f,
+	};
+	const u64 media = 3906250ULL * 4096, chunk = 1ULL << 24;
+	struct lwvm_fixture *f = test->priv;
+	struct apple_sftl_lwvm_part *linux_part = &f->lwvm->parts[2];
+	struct apple_sftl_lwvm_part *in_view = &f->again->parts[2];
+	u8 *h = f->header;
+
+	header_init(h, media, 3);
+	header_part(h, 0, 0x6000, 0x87bd9000, "System");
+	header_part(h, 1, 0x87bd9000, 0x147bd9000, "Data");
+	header_part(h, 2, 0x147bd9000, 0x3b1006000, "Linux");
+	memcpy(h + 0x200 + 2 * 0x80 + 16, linux_guid, sizeof(linux_guid));
+	header_run(h, 0, 0, 1, 81);
+	header_run(h, 0, 81, 924, 3);
+	header_run(h, 0, 84, 913, 4);
+	header_run(h, 0, 88, 870, 43);
+	header_run(h, 0, 131, 927, 3);
+	header_run(h, 0, 134, 922, 2);
+	header_run(h, 1, 0, 82, 192);
+	header_run(h, 2, 0, 274, 596);
+	header_run(h, 2, 596, 917, 5);
+	header_run(h, 2, 601, 930, 17);
+	header_seal(h);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_decode(h, media, f->lwvm), 0);
+	KUNIT_EXPECT_EQ(test, f->lwvm->chunks, 953);
+	KUNIT_EXPECT_TRUE(test, f->lwvm->parts[0].pieced);
+	KUNIT_EXPECT_EQ(test, f->lwvm->parts[0].nr_chunks, 136);
+	KUNIT_EXPECT_FALSE(test, f->lwvm->parts[1].pieced);
+	KUNIT_EXPECT_EQ(test, f->lwvm->parts[1].error, 0);
+	KUNIT_EXPECT_TRUE(test, linux_part->pieced);
+	KUNIT_EXPECT_EQ(test, linux_part->nr_chunks, 618);
+	KUNIT_EXPECT_EQ(test, linux_part->end - linux_part->begin, 20226408ULL * 512);
+	KUNIT_EXPECT_EQ(test, map(test, linux_part, 0), 8978432ULL * 512);
+	KUNIT_EXPECT_EQ(test, map(test, linux_part, 19529728ULL * 512 - 1),
+			(8978432ULL + 19529728) * 512 - 1);
+	KUNIT_EXPECT_EQ(test, map(test, linux_part, 19529728ULL * 512), 30048256ULL * 512);
+	KUNIT_EXPECT_EQ(test, map(test, linux_part, 19693568ULL * 512), 30474240ULL * 512);
+	KUNIT_EXPECT_EQ(test, map(test, linux_part, 20226408ULL * 512 - 1),
+			(30474240ULL + 532840) * 512 - 1);
+
+	/* System, then Linux from chunk 137: in order, same number and GUID. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_view(h, f->lwvm, f->view), 2);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_decode(f->view->header, media, f->again), 0);
+	KUNIT_EXPECT_EQ(test, f->again->parts[0].error, 0);
+	KUNIT_EXPECT_FALSE(test, f->again->parts[0].pieced);
+	KUNIT_EXPECT_EQ(test, f->again->parts[0].chunk[0], 1);
+	KUNIT_EXPECT_EQ(test, f->again->parts[1].error, -EINVAL);
+	KUNIT_EXPECT_EQ(test, in_view->error, 0);
+	KUNIT_EXPECT_FALSE(test, in_view->pieced);
+	KUNIT_EXPECT_STREQ(test, in_view->name, "Linux");
+	KUNIT_EXPECT_MEMEQ(test, in_view->guid, linux_guid, sizeof(linux_guid));
+	KUNIT_EXPECT_EQ(test, in_view->chunk[0], 137);
+	KUNIT_EXPECT_EQ(test, view_map(test, f->view, 137 * chunk), 8978432ULL * 512);
+	KUNIT_EXPECT_EQ(test, view_map(test, f->view, 137 * chunk + 19529728ULL * 512),
+			30048256ULL * 512);
+	KUNIT_EXPECT_EQ(test, view_map(test, f->view, 137 * chunk + 19693568ULL * 512 + 4096),
+			30474240ULL * 512 + 4096);
+	KUNIT_EXPECT_EQ(test, view_map(test, f->view, 137 * chunk + 20226408ULL * 512 - 1),
+			(30474240ULL + 532840) * 512 - 1);
+	KUNIT_EXPECT_EQ(test, view_map(test, f->view, 89 * chunk), 870 * chunk);
+}
+
 static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_chunk_size),
 	KUNIT_CASE(lwvm_contiguous),
@@ -386,6 +468,7 @@ static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_bad_tables),
 	KUNIT_CASE(lwvm_view),
 	KUNIT_CASE(lwvm_view_empty),
+	KUNIT_CASE(lwvm_p105_16gb),
 	{}
 };
 
