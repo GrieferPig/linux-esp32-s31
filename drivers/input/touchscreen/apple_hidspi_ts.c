@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Apple HIDSPI touchscreens: iPhone X ("hid-transport,k1") and iPhone XR
+ * Apple HIDSPI touchscreens: iPhone X and XS ("hid-transport,k1") and iPhone XR
  * ("hid-transport,spi").
  *
  * The controller starts in its HBPP bootloader. The host loads the firmware
@@ -1263,6 +1263,23 @@ static const struct ahts_variant ahts_d221 = {
 };
 
 /*
+ * iPhone XS, XS Max: the iPhone X's controller ("hid-transport,k1",
+ * hbpp-version 0x105, the same SPI configuration in the ADT and the Acorn
+ * PMU's power_ana), so the iPhone X's mode and CS delay. Its firmware's
+ * surface descriptor is required; the device tree gives the panel's size.
+ */
+static const struct ahts_variant ahts_xs = {
+	.name = "Apple iPhone XS Touchscreen",
+	.supplies = { "ana" },
+	.clk = true,
+	.hbpp_mode = SPI_MODE_3,
+	.hbpp_version = 0x105,
+	.cs_delay_us = 200,
+	.max_x = 1124,
+	.max_y = 2435,
+};
+
+/*
  * iPhone XR. The ADT's multi-touch node: hbpp-version 0x103, and
  * function-power_ana (hv), function-power_ldo (core) and function-clock_enable
  * (clken), the last two switched by the SMC. From Project Cascadia's driver,
@@ -1298,6 +1315,9 @@ static const struct ahts_variant ahts_n841 = {
 static const struct of_device_id ahts_of_match[] = {
 	{ .compatible = "apple,d221-touchscreen", .data = &ahts_d221 },
 	{ .compatible = "apple,n841-touchscreen", .data = &ahts_n841 },
+	{ .compatible = "apple,d321-touchscreen", .data = &ahts_xs },
+	{ .compatible = "apple,d331-touchscreen", .data = &ahts_xs },
+	{ .compatible = "apple,d331p-touchscreen", .data = &ahts_xs },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ahts_of_match);
@@ -1305,6 +1325,9 @@ MODULE_DEVICE_TABLE(of, ahts_of_match);
 static const struct spi_device_id ahts_spi_id[] = {
 	{ "d221-touchscreen", (kernel_ulong_t)&ahts_d221 },
 	{ "n841-touchscreen", (kernel_ulong_t)&ahts_n841 },
+	{ "d321-touchscreen", (kernel_ulong_t)&ahts_xs },
+	{ "d331-touchscreen", (kernel_ulong_t)&ahts_xs },
+	{ "d331p-touchscreen", (kernel_ulong_t)&ahts_xs },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, ahts_spi_id);
@@ -1324,3 +1347,6 @@ MODULE_DESCRIPTION("Apple HIDSPI touchscreen (iPhone X, iPhone XR)");
 MODULE_LICENSE("GPL");
 MODULE_FIRMWARE("apple/d221-touch-*.bin");
 MODULE_FIRMWARE("apple/n841-touch-*.bin");
+MODULE_FIRMWARE("apple/d321-touch-*.bin");
+MODULE_FIRMWARE("apple/d331-touch-*.bin");
+MODULE_FIRMWARE("apple/d331p-touch-*.bin");
