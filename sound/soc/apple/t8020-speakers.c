@@ -37,11 +37,20 @@
 #define SPEAKERS_MAX_PERIODS	16
 #define SPEAKERS_FMT	(SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_NF)
 
+/* An optional microphone link (the "mic" node): its own TDM layout */
+struct t8020_mic {
+	u32 bclk_ratio, slots, slot_width;
+	unsigned int rx_mask;
+	char route_sink[32], route_source[32];
+	struct snd_soc_dai_link_component fe_cpu, be_cpu, platform, codec;
+};
+
 struct t8020_speakers {
 	struct snd_soc_card card;
-	struct snd_soc_dai_link links[2];
-	struct snd_soc_dapm_route routes[1];
+	struct snd_soc_dai_link links[4];
+	struct snd_soc_dapm_route routes[2];
 	char route_sink[32], route_source[32];
+	struct t8020_mic mic;
 	u32 bclk_ratio, slots, slot_width;
 	/* The amplifiers' own slots (dai-tdm-slot-*-mask in the codec node) */
 	unsigned int codec_tx_mask, codec_rx_mask;
@@ -108,6 +117,19 @@ static const struct snd_soc_ops t8020_speakers_fe_ops = {
 	.startup = t8020_speakers_fe_startup,
 };
 
+static int t8020_mic_fe_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct t8020_speakers *sp = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	int ret;
+
+	ret = snd_soc_dai_set_tdm_slot(cpu, 0, sp->mic.rx_mask, sp->mic.slots,
+				       sp->mic.slot_width);
+	if (ret)
+		return ret;
+	return snd_soc_dai_set_bclk_ratio(cpu, sp->mic.bclk_ratio);
+}
+
 static int t8020_speakers_dlc(struct device *dev, struct device_node *np, int index,
 			      struct snd_soc_dai_link_component *dlc, u32 *arg)
 {
@@ -123,6 +145,86 @@ static int t8020_speakers_dlc(struct device *dev, struct device_node *np, int in
 	ret = snd_soc_get_dlc(&args, dlc);
 	if (ret)
 		of_node_put(args.np);
+	return ret;
+}
+
+/*
+ * mic { apple,bclk-ratio, apple,tdm-slots, apple,tdm-slot-width;
+ *       cpu { sound-dai = <FRONT>, <BACK>; dai-tdm-slot-rx-mask; };
+ *       codec { sound-dai = <&codec>; }; }
+ * A capture link pair, the codec providing the clocks (the iPhone XR's
+ * CS42L75 on switch port 4, as iOS records).
+ */
+static int t8020_mic_links(struct device *dev, struct t8020_speakers *sp)
+{
+	struct device_node *np = of_get_child_by_name(dev->of_node, "mic");
+	struct device_node *cpu_np = NULL, *codec_np = NULL;
+	struct t8020_mic *mic = &sp->mic;
+	struct snd_soc_dai_link *fe = &sp->links[2], *be = &sp->links[3];
+	unsigned int fe_no, be_no, tx;
+	int ret = 0;
+
+	if (!np)
+		return 0;
+	cpu_np = of_get_child_by_name(np, "cpu");
+	codec_np = of_get_child_by_name(np, "codec");
+	if (of_property_read_u32(np, "apple,bclk-ratio", &mic->bclk_ratio) ||
+	    of_property_read_u32(np, "apple,tdm-slots", &mic->slots) ||
+	    of_property_read_u32(np, "apple,tdm-slot-width", &mic->slot_width) ||
+	    !mic->slots || mic->slots > 32 || !cpu_np || !codec_np) {
+		ret = dev_err_probe(dev, -EINVAL, "bad mic node\n");
+		goto out;
+	}
+	ret = t8020_speakers_dlc(dev, cpu_np, 0, &mic->fe_cpu, NULL) ?:
+	      t8020_speakers_dlc(dev, cpu_np, 1, &mic->be_cpu, NULL) ?:
+	      t8020_speakers_dlc(dev, codec_np, 0, &mic->codec, NULL) ?:
+	      snd_soc_of_parse_tdm_slot(cpu_np, &tx, &mic->rx_mask, NULL, NULL);
+	if (ret)
+		goto out;
+	if (!mic->rx_mask)
+		mic->rx_mask = BIT(mic->slots) - 1;
+	if (!mic->be_cpu.dai_name || sscanf(mic->be_cpu.dai_name, "mca-i2s-%u", &be_no) != 1 ||
+	    !mic->fe_cpu.dai_name || sscanf(mic->fe_cpu.dai_name, "mca-pcm-%u", &fe_no) != 1) {
+		ret = dev_err_probe(dev, -EINVAL, "mic DAIs are not an MCA front and back end\n");
+		goto out;
+	}
+	mic->platform.of_node = mic->fe_cpu.of_node;
+
+	fe->name = "Microphone";
+	fe->stream_name = "Microphone";
+	fe->cpus = &mic->fe_cpu;
+	fe->num_cpus = 1;
+	fe->codecs = &snd_soc_dummy_dlc;
+	fe->num_codecs = 1;
+	fe->platforms = &mic->platform;
+	fe->num_platforms = 1;
+	fe->dynamic = 1;
+	fe->capture_only = 1;
+	fe->dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_IB_NF | SND_SOC_DAIFMT_CBP_CFP;
+	fe->init = t8020_mic_fe_init;
+	fe->ops = &t8020_speakers_fe_ops;
+	fe->trigger[1] = SND_SOC_DPCM_TRIGGER_POST;
+
+	be->name = "Microphone Codec";
+	be->cpus = &mic->be_cpu;
+	be->num_cpus = 1;
+	be->codecs = &mic->codec;
+	be->num_codecs = 1;
+	be->no_pcm = 1;
+	be->capture_only = 1;
+	be->be_hw_params_fixup = t8020_speakers_fixup;
+
+	/* The back end's stream feeds the front end's: "I2Sn RX" -> "PCMn RX" */
+	snprintf(mic->route_sink, sizeof(mic->route_sink), "PCM%u RX", fe_no);
+	snprintf(mic->route_source, sizeof(mic->route_source), "I2S%u RX", be_no);
+	sp->routes[1].sink = mic->route_sink;
+	sp->routes[1].source = mic->route_source;
+	sp->card.num_dapm_routes = 2;
+	sp->card.num_links = 4;
+out:
+	of_node_put(cpu_np);
+	of_node_put(codec_np);
+	of_node_put(np);
 	return ret;
 }
 
@@ -240,8 +342,12 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	sp->routes[0].sink = sp->route_sink;
 	sp->routes[0].source = sp->route_source;
 	sp->card.dapm_routes = sp->routes;
-	sp->card.num_dapm_routes = ARRAY_SIZE(sp->routes);
-	sp->card.num_links = ARRAY_SIZE(sp->links);
+	sp->card.num_dapm_routes = 1;
+	sp->card.num_links = 2;
+
+	ret = t8020_mic_links(dev, sp);
+	if (ret)
+		goto out;
 
 	sp->card.dev = dev;
 	sp->card.owner = THIS_MODULE;
