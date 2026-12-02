@@ -249,6 +249,7 @@ struct simpledrm_device {
 	 */
 	unsigned int rotation;
 	unsigned int scan_width, scan_height;
+	unsigned int zoom;
 	u32 *row;
 
 	/* memory management */
@@ -631,6 +632,15 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
 #define SIMPLEDRM_TILE 32
 
 /*
+ * A turned scanout can also be presented at a fraction of its size, each
+ * pixel then copied as a ZOOM x ZOOM block: compositors and clients without a
+ * GPU then draw a quarter of the pixels at zoom 2.
+ */
+static unsigned int simpledrm_zoom = 1;
+module_param_named(zoom, simpledrm_zoom, uint, 0444);
+MODULE_PARM_DESC(zoom, "Present a turned scanout at 1/zoom size, pixels enlarged in the copy (1 or 2)");
+
+/*
  * Copy CLIP of the upright XRGB8888 framebuffer SRC (pitch SRC_PITCH) to the
  * scanout, turned.  For rotation 90 the upright pixel (x, y) is at scanout
  * (scan_width - 1 - y, x), as fbcon's rotate:1 draws; for 270 at
@@ -638,11 +648,12 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
  * pixels: a tile reads short runs of SIMPLEDRM_TILE rows, which stay in the
  * cache, and writes each of its columns as one run of a scanout row, built in
  * sdev->row and copied at once, so that a write-combined scanout sees runs.
+ * At zoom z the run holds each pixel z times and is written to z rows.
  */
 static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
 				   unsigned int src_pitch, const struct drm_rect *clip)
 {
-	unsigned int tx, ty, x, i;
+	unsigned int z = sdev->zoom, tx, ty, x, i;
 
 	for (ty = clip->y1; ty < clip->y2; ty += SIMPLEDRM_TILE) {
 		unsigned int y2 = min_t(unsigned int, ty + SIMPLEDRM_TILE, clip->y2);
@@ -652,22 +663,27 @@ static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
 			unsigned int x2 = min_t(unsigned int, tx + SIMPLEDRM_TILE, clip->x2);
 
 			for (x = tx; x < x2; x++) {
-				const u8 *col = src + x * 4;
-				unsigned int line, start;
+				const u8 *px = src + x * 4;
+				long step = src_pitch;
+				unsigned int line, start, k;
 
 				if (sdev->rotation == 90) {
-					for (i = 0; i < count; i++)
-						sdev->row[i] = *(const u32 *)(col + (y2 - 1 - i) * src_pitch);
-					line = x;
-					start = sdev->scan_width - y2;
+					px += (y2 - 1) * src_pitch;
+					step = -step;
+					line = x * z;
+					start = sdev->scan_width - y2 * z;
 				} else {
-					for (i = 0; i < count; i++)
-						sdev->row[i] = *(const u32 *)(col + (ty + i) * src_pitch);
-					line = sdev->scan_height - 1 - x;
-					start = ty;
+					px += ty * src_pitch;
+					line = sdev->scan_height - (x + 1) * z;
+					start = ty * z;
 				}
-				iosys_map_memcpy_to(&sdev->screen_base, line * sdev->pitch + start * 4,
-						    sdev->row, count * 4);
+				for (i = 0; i < count; i++, px += step)
+					for (k = 0; k < z; k++)
+						sdev->row[i * z + k] = *(const u32 *)px;
+				for (k = 0; k < z; k++)
+					iosys_map_memcpy_to(&sdev->screen_base,
+							    (line + k) * sdev->pitch + start * 4,
+							    sdev->row, count * z * 4);
 			}
 		}
 	}
@@ -952,8 +968,20 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 			return ERR_PTR(-ENOMEM);
 		swap(width, height);
 		swap(width_mm, height_mm);
-		drm_info(dev, "scanout %ux%u turned %u degrees: presenting %dx%d\n",
-			 sdev->scan_width, sdev->scan_height, sdev->rotation, width, height);
+		sdev->zoom = 1;
+		if (simpledrm_zoom == 2 && !(width % 2) && !(height % 2)) {
+			sdev->zoom = 2;
+			width /= 2;
+			height /= 2;
+		} else if (simpledrm_zoom != 1) {
+			drm_warn(dev, "zoom %u is not 1, or 2 on an even size; ignored\n",
+				 simpledrm_zoom);
+		}
+		drm_info(dev, "scanout %ux%u turned %u degrees: presenting %dx%d (zoom %u)\n",
+			 sdev->scan_width, sdev->scan_height, sdev->rotation, width, height,
+			 sdev->zoom);
+	} else if (simpledrm_zoom != 1) {
+		drm_warn(dev, "zoom needs a turned scanout; ignored\n");
 	}
 	sdev->mode = simpledrm_mode(width, height, width_mm, height_mm);
 	sdev->format = format;
