@@ -4,7 +4,6 @@ config DRM_AGX
 	depends on DRM && ARCH_APPLE && APPLE_RTKIT
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_SCHED
-	select CRYPTO_LIB_SHA256
 	help
 	  Compute-only DRM driver for the GPU in the Apple A12 (T8020). It
 	  boots the GPU firmware and runs compute jobs through the Asahi uAPI.
