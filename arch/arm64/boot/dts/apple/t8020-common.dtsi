@@ -16,6 +16,7 @@
 		/* Used by loader to fill properties */
 		sio = &sio;
 		smc = &smc;
+		gfxasc = &gfx_asc;
 	};
 
 	chosen {

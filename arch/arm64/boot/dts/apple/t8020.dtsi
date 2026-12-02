@@ -850,6 +850,42 @@
 		 * firmware from the kernelcache (AppleT8020PMPFirmware); the
 		 * boot loader leaves it stopped.
 		 */
+		/*
+		 * The GPU's coprocessor (ADT gfx-asc, iop,ascwrap-v2), the same on
+		 * every A12 board: its ASC with the mailbox at +0x8000, and the
+		 * sgx (RGX) and fender ranges, which only the firmware maps. iBoot
+		 * loads the GPU firmware when it is sent one, and only then does
+		 * m1n1 reserve its segments and enable these two, so a boot
+		 * without it is unchanged. The ADT lists the mailbox interrupts
+		 * as 348, 347, 350, 349. ps_gfx is the one PMGR domain; the ADT's
+		 * gates 208 to 210 are virtual devices under it.
+		 */
+		gfx_asc_mbox: mbox@206408000 {
+			compatible = "apple,t8020-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x06408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 347 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 348 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 349 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 350 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
+		gfx_asc: gpu@206400000 {
+			compatible = "apple,t8020-agx";
+			reg = <0x2 0x06400000 0x0 0x8000>,
+			      <0x2 0x04000000 0x0 0x20000>,
+			      <0x2 0x04d00000 0x0 0x20000>;
+			reg-names = "asc", "sgx", "fender";
+			mboxes = <&gfx_asc_mbox>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
 		dart_pmp: iommu@23b300000 {
 			compatible = "apple,t8020-dart", "apple,t8103-dart";
 			reg = <0x2 0x3b300000 0x0 0x4000>;
