@@ -7,7 +7,7 @@
  *
  * The console is the USB gadget's ACM port (ttyGS0), as on the iPad 3:
  * the Lightning connector carries no UART.  console=tty0 also puts the log
- * on iBoot's framebuffer once simplefb takes it.  rdinit=/init is the
+ * on iBoot's framebuffer once simpledrm takes it.  rdinit=/init is the
  * initramfs that comes with the kernel.
  */
 

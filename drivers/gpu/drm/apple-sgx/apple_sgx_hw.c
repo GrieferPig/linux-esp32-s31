@@ -1615,7 +1615,7 @@ static void blt_put_prog(struct apple_sgx *sgx, u32 va, const u64 *p, int n)
 	memcpy(sgx->blt_code + (va - SGX_BLT_CODE_VA) / 8, p, n * sizeof(*p));
 }
 
-/* The framebuffer simplefb drives, from the device tree. */
+/* The framebuffer simpledrm drives, from the device tree. */
 int apple_sgx_fb_find(struct apple_sgx *sgx, struct resource *res)
 {
 	struct device_node *np, *mem;
@@ -2035,8 +2035,12 @@ static int sgx_fb_copy_safe(struct apple_sgx *sgx, u32 sx, u32 sy, u32 dx, u32 d
 	return ret;
 }
 
-/* fbcon on the GPU: simplefb's operations, with fills and copies replaced;
- * whatever the engine cannot do goes back to simplefb's (CPU) versions. */
+/* fbcon on the GPU: the framebuffer driver's operations, with fills and
+ * copies replaced; whatever the engine cannot do goes back to its (CPU)
+ * versions.  Only a driver that draws straight into the boot framebuffer
+ * qualifies (simplefb did).  simpledrm's fbdev draws into a shadow in system
+ * memory (smem_start 0) that it copies out itself, so with it fbcon stays on
+ * the CPU and this hook is not set. */
 extern struct fb_info *registered_fb[FB_MAX];	/* fbmem.c; both built in */
 static struct apple_sgx *sgx_fbcon;
 static struct fb_ops sgx_fbcon_ops;
@@ -2065,8 +2069,13 @@ static void sgx_fbcon_hook(struct apple_sgx *sgx)
 {
 	struct fb_info *info = registered_fb[0];
 
-	if (sgx->fb_hooked || !sgx->fb_w || !info || info->fix.smem_start != sgx->fb_pa)
+	if (sgx->fb_hooked || !sgx->fb_w || !info)
 		return;
+	if (info->fix.smem_start != sgx->fb_pa) {
+		dev_info(sgx->dev, "fbcon: %s does not draw into the boot framebuffer; fills and copies stay on the CPU\n",
+			 info->fix.id);
+		return;
+	}
 	sgx_fbcon_cpu = info->fbops;
 	sgx_fbcon_ops = *info->fbops;
 	sgx_fbcon_ops.fb_fillrect = sgx_fbcon_fillrect;

@@ -590,7 +590,7 @@
 		};
 
 		/*
-		 * Display pipeline.  simplefb above reuses the output of these
+		 * Display pipeline.  simpledrm above reuses the output of these
 		 * blocks rather than reprogramming them; a real CLCD + MIPI-DSI
 		 * driver for S5L8940X does not exist and is not needed to get a
 		 * desktop on screen.

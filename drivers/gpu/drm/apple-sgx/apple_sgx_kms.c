@@ -3,7 +3,7 @@
  * Apple S5L8940X (A5) PowerVR SGX543MP2 -- the screen, through KMS.
  *
  * The display pipe is iBoot's: it scans out a framebuffer at a fixed
- * physical address (the device tree's simple-framebuffer, which simplefb
+ * physical address (the device tree's simple-framebuffer, which simpledrm
  * keeps for fbcon), and nothing here programs it.  What is here is KMS on
  * that memory, so that GBM, EGL and compositors have a screen: one plane,
  * CRTC, encoder and connector, the framebuffer's one mode.  A KMS
