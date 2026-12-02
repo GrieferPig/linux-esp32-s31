@@ -98,6 +98,14 @@
 		height = <1536>;
 		stride = <8192>;
 		format = "x8r8g8b8";
+		/*
+		 * The panel is portrait and scans out 2048 x 1536, turned:
+		 * simpledrm presents 1536 x 2048 and turns each damaged
+		 * rectangle as it copies it, so that compositors render
+		 * unrotated (as fbcon=rotate:1 shows the console upright).
+		 * The touchscreen's axes are already the upright ones.
+		 */
+		rotation = <270>;
 	};
 
 	reserved-memory {
