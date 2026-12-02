@@ -9,8 +9,8 @@
  * fbcon=rotate:1 does). The 8x8 font at scale 2 gives 96 columns by 128
  * rows; it wraps to the top and clears the line ahead instead of scrolling.
  *
- * Once a framebuffer is registered (simplefb, a device_initcall) fbcon owns
- * the panel -- with console=tty0 it redraws the log under the penguins --
+ * Once a framebuffer is registered (simpledrm's fbdev, from its probe at
+ * device_initcall) fbcon owns the panel -- with console=tty0 it redraws the log under the penguins --
  * so this stops drawing there rather than at late_initcall.
  *
  * This runs before the kernel has any mapping for the panel, and while
@@ -22,7 +22,7 @@
  *
  * Everything here is __init on purpose. printk_late_init unregisters any
  * boot console whose code is in init memory, so this hands the panel back
- * (to simplefb/fbcon and userspace) at late_initcall time.
+ * (to simpledrm/fbcon and userspace) at late_initcall time.
  *
  * It used to be required: without it the J1 hung early in boot. That was
  * the missing tick before the AIC timer (irq-apple-aic1.c,
