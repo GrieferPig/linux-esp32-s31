@@ -452,6 +452,19 @@ static const struct dev_pm_domain_attach_data apple_h11p_pd_data = {
 	.pd_flags = PD_FLAG_DEV_LINK_ON,
 };
 
+static void __iomem *apple_h11p_map(struct platform_device *pdev,
+				    const char *name)
+{
+	struct resource *res;
+	void __iomem *base;
+
+	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
+	if (!res)
+		return IOMEM_ERR_PTR(-EINVAL);
+	base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	return base ?: IOMEM_ERR_PTR(-ENOMEM);
+}
+
 static int apple_h11p_probe(struct platform_device *pdev)
 {
 	struct apple_h11p *h11p;
@@ -466,11 +479,16 @@ static int apple_h11p_probe(struct platform_device *pdev)
 	drm = &h11p->drm;
 	platform_set_drvdata(pdev, h11p);
 
-	h11p->read = devm_platform_ioremap_resource_byname(pdev, "read");
+	/*
+	 * Mapped without claiming the regions: the read view of the block
+	 * also holds the DSI host's timing registers, which its own driver
+	 * claims.
+	 */
+	h11p->read = apple_h11p_map(pdev, "read");
 	if (IS_ERR(h11p->read))
 		return PTR_ERR(h11p->read);
 
-	h11p->write = devm_platform_ioremap_resource_byname(pdev, "write");
+	h11p->write = apple_h11p_map(pdev, "write");
 	if (IS_ERR(h11p->write))
 		return PTR_ERR(h11p->write);
 
