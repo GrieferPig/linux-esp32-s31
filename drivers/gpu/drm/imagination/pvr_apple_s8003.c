@@ -36,6 +36,8 @@
  * readings of Apple's kext and firmware.
  */
 
+#include <linux/math64.h>
+
 #include "pvr_apple.h"
 #include "pvr_apple_chip.h"
 #include "pvr_context.h"
@@ -523,6 +525,7 @@ struct pvr_apple_s8003 {
 	u32 set_frag[S8003_PM_SETS];
 	unsigned long wb_sets;
 	struct s8003_vm *pm_last, *pm_prev; /* last two scenes for cache-line reads */
+	u64 gpu_ticks[2], gpu_jobs[2], gpu_zero[2]; /* retired TA/3D phase times */
 	struct pvr_vm_context *park_vm;	/* maps what every VM maps, nothing else */
 
 	/* Bus addresses the firmware is told: its registers' and ours */
@@ -2454,6 +2457,19 @@ static struct s8003_job_slot s8003_slot_of(u32 seq, bool frag)
 	};
 }
 
+/*
+ * Submissions wait for last_seq - 1 before reusing either of the two records:
+ * the prior occupant of s8003_slot_of(last_seq + 1) is last_seq - 1. Preserve
+ * its result before fill_ta/fill_3d clears W. Failed fills do not count it.
+ */
+static u64 s8003_job_ticks(u8 *p, u32 seq, bool frag)
+{
+	struct s8003_job_slot at = s8003_slot_of(seq, frag);
+
+	dma_rmb();
+	return get_unaligned_le64(p + at.w + (frag ? 0x8ac : 0x550));
+}
+
 /* What the 3D engine is waited for between a fragment job's start and finish */
 static const u32 s8003_3d_wait[] = {
 	0x201,	    0x138204,  0x10,   0x8388204, 0,	  0x104000a, 0x1f,
@@ -2482,8 +2498,9 @@ static u8 *useq_put(u8 *out, const u32 *words, unsigned int n)
  * rebuilt only on a generation change (0xfffffff006cb1940). A fragment job
  * waits at @wait_stamp for @wait_seq, its geometry job's stamp.
  */
-static void s8003_job_write(u8 *p, u32 addr, u32 global, u32 pm, u32 pm_id, u32 slot, bool frag,
-			    u32 seq, u32 wait_stamp, u32 wait_seq, bool pm_record)
+static void s8003_job_write(struct pvr_apple_s8003 *s, u8 *p, u32 addr, u32 global, u32 pm,
+			    u32 pm_id, u32 slot, bool frag, u32 seq, u32 wait_stamp, u32 wait_seq,
+			    bool pm_record, u64 gpu_ticks)
 {
 	struct s8003_job_slot at = s8003_slot_of(seq, frag);
 	u32 w = addr + at.w, record = pm + S8003_PM_RECORD;
@@ -2495,6 +2512,13 @@ static void s8003_job_write(u8 *p, u32 addr, u32 global, u32 pm, u32 pm_id, u32 
 	const u32 time_start[] = { 0x80000018, result, time, time, seq };
 	const u32 time_end[] = { 0x18, result, time, time + 4, seq };
 	const u32 wait_ta = 0x801, end = 0x40000017;
+
+	if (gpu_ticks) {
+		s->gpu_ticks[frag] += gpu_ticks;
+		s->gpu_jobs[frag]++;
+	} else {
+		s->gpu_zero[frag]++;
+	}
 
 	put32(work + (frag ? 0x8ac : 0x550), 0);
 	put32(work + (frag ? 0x8b0 : 0x554), 0);
@@ -2743,6 +2767,11 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	if (!s)
 		return;
 
+	seq_printf(m, "gpu_ns geometry %llu fragment %llu jobs %llu %llu zero %llu %llu\n",
+		   mul_u64_u32_div(READ_ONCE(s->gpu_ticks[0]), 125, 3),
+		   mul_u64_u32_div(READ_ONCE(s->gpu_ticks[1]), 125, 3),
+		   READ_ONCE(s->gpu_jobs[0]), READ_ONCE(s->gpu_jobs[1]),
+		   READ_ONCE(s->gpu_zero[0]), READ_ONCE(s->gpu_zero[1]));
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld shared %d (pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s8003_pm_shared_param),
@@ -2960,6 +2989,7 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	u8 *p = s8003_channel(s, APPLE_ENGINE_GEOM);
 	struct s8003_pm *pm = NULL;
 	struct s8003_rt rt;
+	u64 gpu_ticks;
 	u32 seq, blocks;
 	bool pm_record;
 	unsigned int i;
@@ -3039,12 +3069,13 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 		if ((s32)(done - pm->rec_seq) < 0)
 			pm_record = true;
 	}
+	gpu_ticks = s8003_job_ticks(p, seq, false);
 	s8003_fill_ta(p + s8003_slot_of(seq, false).w, job->cmd, job->hwrt, &rt);
-	s8003_job_write(p, s8003_channel_addr(s, APPLE_ENGINE_GEOM),
+	s8003_job_write(s, p, s8003_channel_addr(s, APPLE_ENGINE_GEOM),
 			s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[0], false,
 			seq, s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4,
-			pm_record ? 0 : pm->rec_seq, pm_record);
+			pm_record ? 0 : pm->rec_seq, pm_record, gpu_ticks);
 	if (pm_record)
 		pm->rec_seq = seq;
 	pm->hwrt = job->hwrt;
@@ -3073,6 +3104,7 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	struct s8003_pm *pm = NULL;
 	struct s8003_rt rt;
 	unsigned int i;
+	u64 gpu_ticks;
 	u32 seq;
 	int err;
 
@@ -3094,14 +3126,16 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 					  "record slot wait");
 
 	seq = apple->frag_seq + 1;
+	gpu_ticks = s8003_job_ticks(p, seq, true);
 	err = s8003_fill_3d(p + s8003_slot_of(seq, true).w, job->cmd, job->hwrt, &rt);
 	if (err)
 		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_FILL,
 					  "3D record fill");
-	s8003_job_write(p, s8003_channel_addr(s, APPLE_ENGINE_FRAG),
+	s8003_job_write(s, p, s8003_channel_addr(s, APPLE_ENGINE_FRAG),
 			s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[1], true, seq,
-			s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4, pm->ta_seq, true);
+			s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4, pm->ta_seq, true,
+			gpu_ticks);
 	pm->td_seq = seq;
 	WRITE_ONCE(s->set_frag[pm->set], seq);
 	apple->frag_seq = seq;
