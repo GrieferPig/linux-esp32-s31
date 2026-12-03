@@ -13,6 +13,188 @@
 	aliases {
 		als0 = &als0;
 	};
+
+	sound_headphones: sound-headphones {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPad Pro Headphones";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&jack_cpu>;
+		simple-audio-card,frame-master = <&jack_cpu>;
+		simple-audio-card,widgets = "Headphone", "Headphones";
+		simple-audio-card,routing = "Headphones", "Jack HP";
+		simple-audio-card,pin-switches = "Headphones";
+		simple-audio-card,aux-devs = <&jack_codec>;
+
+		jack_cpu: simple-audio-card,cpu {
+			sound-dai = <&mca0>;
+		};
+
+		simple-audio-card,codec {
+			sound-dai = <&jack_codec>;
+		};
+	};
+
+	/*
+	 * Quad speakers: MCA2 playing to four MAX98721 amplifiers on one
+	 * 8-slot TDM link (audio-graph-card2 "semi-multi"). Slots 0..3 feed
+	 * CN Left (i2c1 0x31), CN Right (i2c1 0x34), FH Left (i2c2 0x31), and
+	 * FH Right (i2c2 0x34).
+	 */
+	sound_speakers: sound-speakers {
+		compatible = "audio-graph-card2";
+		label = "S8001 Speakers";
+		links = <&mca2_port>;
+
+		multi {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			ports@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					speakers_cpu_ep: endpoint {
+						remote-endpoint = <&mca2_ep>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					speaker_amp0_ep: endpoint {
+						remote-endpoint = <&amp0_ep>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					speaker_amp1_ep: endpoint {
+						remote-endpoint = <&amp1_ep>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+					speaker_amp2_ep: endpoint {
+						remote-endpoint = <&amp2_ep>;
+					};
+				};
+
+				port@4 {
+					reg = <4>;
+					speaker_amp3_ep: endpoint {
+						remote-endpoint = <&amp3_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&i2c1 {
+	speaker_cn_left: amplifier@31 {
+		compatible = "maxim,max98721";
+		reg = <0x31>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "CN Left";
+
+		port {
+			amp0_ep: endpoint {
+				remote-endpoint = <&speaker_amp0_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <1>;		/* slot 0 */
+			};
+		};
+	};
+
+	speaker_cn_right: amplifier@34 {
+		compatible = "maxim,max98721";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "CN Right";
+
+		port {
+			amp1_ep: endpoint {
+				remote-endpoint = <&speaker_amp1_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 1>;		/* slot 1 */
+			};
+		};
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	speaker_fh_left: amplifier@31 {
+		compatible = "maxim,max98721";
+		reg = <0x31>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "FH Left";
+
+		port {
+			amp2_ep: endpoint {
+				remote-endpoint = <&speaker_amp2_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 0 1>;		/* slot 2 */
+			};
+		};
+	};
+
+	speaker_fh_right: amplifier@34 {
+		compatible = "maxim,max98721";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "FH Right";
+
+		port {
+			amp3_ep: endpoint {
+				remote-endpoint = <&speaker_amp3_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 0 0 1>;	/* slot 3 */
+			};
+		};
+	};
+
+	/*
+	 * Headphone jack codec (ADT i2c2/audio-codec): reset on AP GPIO 8,
+	 * IRQ on AP GPIO 74. Tip sense is inverted as on Apple's other
+	 * CS42L83 boards.
+	 */
+	jack_codec: audio-codec@48 {
+		compatible = "cirrus,cs42l83";
+		reg = <0x48>;
+		reset-gpios = <&pinctrl_ap 8 GPIO_ACTIVE_HIGH>;
+		interrupts-extended = <&pinctrl_ap 74 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+		cirrus,ts-inv = <1>;
+		sound-name-prefix = "Jack";
+	};
+};
+
+/* ADT mca0 function-i2s_route: aud0 -> pin0 */
+&mca0 {
+	apple,i2s-switch = <&i2s_switch 0 0>;
+};
+
+/* ADT mca2 function-i2s_route: aud2 -> pin2 */
+&mca2 {
+	apple,i2s-switch = <&i2s_switch 2 2>;
+
+	mca2_port: port {
+		mca2_ep: endpoint {
+			remote-endpoint = <&speakers_cpu_ep>;
+			format = "dsp_a";
+			bitclock-master;
+			frame-master;
+		};
+	};
 };
 
 &aop {

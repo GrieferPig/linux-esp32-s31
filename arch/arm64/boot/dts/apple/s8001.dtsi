@@ -25,6 +25,14 @@
 		clock-output-names = "clkref";
 	};
 
+	/* ADT arm-io clock-frequencies[0x0e] for NCO clock-id 0x10e. */
+	nco_clkref: clock-nco-ref {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <800000000>;
+		clock-output-names = "nco-ref";
+	};
+
 	/* ADT arm-io clock-frequencies[0x30] for spi3 clock-id 0x130. */
 	spi3_nclk: clock-spi3-nclk {
 		compatible = "fixed-clock";
@@ -153,6 +161,11 @@
 			power-domains = <&ps_vdec>;
 		};
 
+		i2s_switch: syscon@20a003000 {
+			compatible = "apple,s8000-i2s-switch", "syscon";
+			reg = <0x2 0x0a003000 0x0 0x1000>;
+		};
+
 		spi3: spi@20a08c000 {
 			compatible = "apple,s8000-spi", "apple,spi";
 			reg = <0x2 0x0a08c000 0x0 0x4000>;
@@ -163,6 +176,42 @@
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
+		};
+
+		/* ADT /arm-io/mca0: headphone I2S link, SmartIO endpoint 0x28. */
+		mca0: mca@20a0a0000 {
+			compatible = "apple,s8001-mca-i2s";
+			reg = <0x2 0x0a0a0000 0x0 0x4000>,
+			      <0x2 0x0a002000 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 227 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca0>;
+			clocks = <&nco 0>;
+			clock-names = "bitclk";
+			dmas = <&sio 0x28>;
+			dma-names = "tx";
+			#clock-cells = <0>;
+			clock-output-names = "mca0-mclk";
+			#sound-dai-cells = <0>;
+		};
+
+		/* ADT /arm-io/mca2: quad-speaker TDM link, SmartIO endpoint 0x2c. */
+		mca2: mca@20a0a8000 {
+			compatible = "apple,s8001-mca-tdm";
+			reg = <0x2 0x0a0a8000 0x0 0x4000>,
+			      <0x2 0x0a002008 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 229 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca2>;
+			clocks = <&nco 2>;
+			clock-names = "bitclk";
+			dmas = <&sio 0x2c>;
+			dma-names = "tx";
+			#clock-cells = <0>;
+			clock-output-names = "mca2-mclk";
+			#sound-dai-cells = <0>;
 		};
 
 		serial0: serial@20a0c0000 {
@@ -271,6 +320,24 @@
 			status = "disabled";
 		};
 
+		/* ADT /arm-io/sio: iop,s8000, AppleA7IOP version 1 */
+		sio: dma-controller@20ae00000 {
+			compatible = "apple,s8000-sio";
+			reg = <0x2 0x0ae00000 0x0 0x10000>,
+			      <0x2 0x0a000000 0x0 0x2000>;
+			reg-names = "a7iop", "shim";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 211 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 210 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 213 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 212 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_sio>;
+			resets = <&ps_sio>;
+			firmware-name = "apple/s8001-smartio.bin";
+			dma-channels = <64>;
+			#dma-cells = <1>;
+		};
+
 		bus@20c000000 {
 			compatible = "apple,s8000-usb-complex", "apple,s5l8960x-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
@@ -350,6 +417,14 @@
 				clock-frequency = <24000000>;
 				status = "disabled";
 			};
+		};
+
+		/* ADT /arm-io/nco: nco,s8001, five channels 0x4000 apart */
+		nco: clock-controller@20e044000 {
+			compatible = "apple,s8000-nco", "apple,t8010-nco";
+			reg = <0x2 0x0e044000 0x0 0x14000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
 		};
 
 		aic: interrupt-controller@20e100000 {
