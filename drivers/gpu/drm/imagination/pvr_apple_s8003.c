@@ -230,6 +230,11 @@ enum {
  */
 #define S8003_DRAIN_MS			100
 
+/* An image segment: META address (bit 31 clear), size, offset in the image */
+struct t7000_seg {
+	u32 base, size, offset;
+};
+
 struct s8003_layout {
 	u32 offset[S8003_OBJECTS];
 	u8 shared[S8003_OBJECTS];	/* in the shared memory, not the root */
@@ -379,6 +384,8 @@ struct s8003_variant {
 	/* s8003_init_build(): the words the chip's firmware has its own layout for (PLATFORM) */
 	void (*init_chip)(struct pvr_apple *apple);
 	u32 coremem, coremem_size;	/* core memory's contents in the image (s8003_init_build()) */
+	/* optional: the image layout from the LDR's records instead of the A8 table (t7000_ldr_layout()) */
+	int (*image_layout)(struct pvr_apple_s8003 *s, const u8 *fw, size_t fw_size);
 	u32 perf_states;		/* the governor's states above 0 (s8003_init_pins()) */
 	void (*channels_init)(struct pvr_apple_s8003 *s);
 	int (*boot)(struct pvr_apple *apple);
@@ -597,6 +604,10 @@ struct pvr_apple_s8003 {
 
 	struct s8003_layout layout;
 	u8 *image;			/* the unpacked image, as the bootloader finds it */
+	u32 image_size;			/* v->image_size, or the LDR's (t7000_ldr_layout()) */
+	u32 coremem, coremem_size;	/* v->coremem/_size, or the LDR's */
+	const struct t7000_seg *segs;	/* the A8 path's segments: t7000_segments[] or @ldr_segs */
+	struct t7000_seg ldr_segs[4];
 	u32 conf[S8003_LDR_CONF_MAX][2];
 	u32 conf_count;
 	u32 thread_sp;
@@ -1016,9 +1027,9 @@ static void s8003_init_build(struct pvr_apple *apple, u32 q)
 	put32(s8003_object(s, S8003_CHANNEL + 1) + 0x778, 0xffffffff);
 	/* Core memory's contents: uncached address, GPU address, size */
 	put32(init + 0x480,
-	      (lower_32_bits(S8003_IMAGE_VA + v->coremem) + 0x40000000) | 0x40000000);
-	put64(init + 0x484, S8003_IMAGE_VA + v->coremem);
-	put32(init + 0x48c, v->coremem_size);
+	      (lower_32_bits(S8003_IMAGE_VA + s->coremem) + 0x40000000) | 0x40000000);
+	put64(init + 0x484, S8003_IMAGE_VA + s->coremem);
+	put32(init + 0x48c, s->coremem_size);
 
 	put64(policy + 8, 0x400000000ull);
 	put64(policy + 0x10, 0x3f800000);
@@ -3561,12 +3572,6 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	if (err)
 		return err;
 
-	s->image = kvzalloc(v->image_size, GFP_KERNEL);
-	if (!s->image)
-		return -ENOMEM;
-	err = devm_add_action_or_reset(dev, s8003_free_image, s->image);
-	if (err)
-		return err;
 	err = pvr_apple_fw_load(apple, SZ_1M);
 	if (err)
 		return err;
@@ -3575,6 +3580,21 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 		if (!s->fwlay)
 			return -ENODEV;
 	}
+	s->image_size = v->image_size;
+	s->coremem = v->coremem;
+	s->coremem_size = v->coremem_size;
+	if (v->image_layout) {
+		err = v->image_layout(s, apple->fw_image, apple->fw_size);
+		if (err)
+			return dev_err_probe(dev, err, "no %s image layout in the GFX firmware\n",
+					     v->name);
+	}
+	s->image = kvzalloc(s->image_size, GFP_KERNEL);
+	if (!s->image)
+		return -ENOMEM;
+	err = devm_add_action_or_reset(dev, s8003_free_image, s->image);
+	if (err)
+		return err;
 	err = pvr_meta_ldr_process(from_pvr_device(apple->pvr_dev), apple->fw_image,
 				   apple->fw_size, v->ldr, s, NULL);
 	if (!err && (!s->thread_pc || (v->ldr_conf_count && s->conf_count != v->ldr_conf_count)))
@@ -3634,7 +3654,7 @@ static int pvr_apple_s8003_start(struct pvr_apple *apple)
 			return err;
 	}
 	/* The firmware writes into its image while it runs: start from the copy */
-	memcpy(s->fw.map, s->image, v->image_size);
+	memcpy(s->fw.map, s->image, s->image_size);
 	v->init_build(apple, q);
 	s8003_jobs_reset(s);
 
@@ -3895,9 +3915,6 @@ static const struct s8003_object_size s8003_objects_a8[] = {
  * 0x4c and the 8-slot tables the A8's, PLATFORM its own. Its image and ring
  * lanes: see T7001_*.
  */
-#define T7001_IMAGE_SIZE		0	/* TBD: the private layout table (patches 3-4) */
-#define T7001_IMAGE_COREMEM		0	/* TBD: where patch 4 places core memory */
-#define T7001_IMAGE_COREMEM_SIZE	0	/* TBD: the LDR's core-memory section */
 #define T7001_RING_CTL_SIZE		T7000_RING_CTL_SIZE	/* unknown: 0x20 or 0x30, lanes 1-3 unmeasured */
 
 static const struct s8003_object_size s8003_objects_a8x[] = {
@@ -3933,29 +3950,132 @@ static const struct s8003_object_size s8003_objects_a8x[] = {
 	{ S8003_MMU_ROOT, true, 0x40 },
 };
 
-/* The image's segments: META address (bit 31 clear), size, offset in the image */
-static const struct {
-	u32 base, size, offset;
-} t7000_segments[4] = {
+/* The A8's image segments (iOS 12.4 g4p_b0, 0x84727c8) */
+static const struct t7000_seg t7000_segments[4] = {
 	{ 0x10000000, 0x1e000, 0x01000 },
 	{ 0x20000000, 0x03000, 0x1f000 },
 	{ 0x40000000, 0x01000, 0x00000 },	/* the bootloader's: not configured (0x8471b0c) */
 	{ 0x60000000, 0x02000, 0x22000 },
 };
 
+#define T7000_COREMEM_BASE		0x80000080	/* the 19H394 loader's constant */
+
+/*
+ * The image layout as the A8X's kext derives it from the LDR (19H394
+ * 0x668fc0c..0x668fe24): per segment (address bits 29-30) the extent of the
+ * LOADMEM and ZEROMEM records, each rounded up to a GPU page; segments 2, 0,
+ * 1, 3 in that order; then core memory's LOADMEM extent from
+ * T7000_COREMEM_BASE. Core memory's ZEROMEM records (the stacks) are skipped.
+ */
+static int t7000_ldr_layout(struct pvr_apple_s8003 *s, const u8 *fw, size_t fw_size)
+{
+	static const u8 order[] = { 2, 0, 1, 3 };
+	u32 lo[4] = { U32_MAX, U32_MAX, U32_MAX, U32_MAX }, hi[4] = {}, core_end = 0;
+	u32 off, pos = 0, n = 0;
+	unsigned int i;
+
+	if (fw_size < sizeof(struct rogue_meta_ldr_l1_data_blk))
+		return -EINVAL;
+	off = get_unaligned_le32(fw + offsetof(struct rogue_meta_ldr_block_hdr, sl_data));
+	while (off != U32_MAX) {
+		u16 cmd;
+		u32 addr, size;
+
+		if (off > fw_size - sizeof(struct rogue_meta_ldr_l1_data_blk) ||
+		    ++n > fw_size / sizeof(struct rogue_meta_ldr_l1_data_blk))
+			return -EINVAL;
+		cmd = get_unaligned_le16(fw + off);
+		addr = get_unaligned_le32(fw + off + 8);	/* cmd_data[0] */
+		size = get_unaligned_le32(fw + off + 12);	/* cmd_data[1] */
+		off = get_unaligned_le32(fw + off + 4);		/* next */
+		if (ROGUE_META_LDR_BLK_IS_COMMENT(cmd))
+			continue;
+		cmd &= ROGUE_META_LDR_CMD_MASK;
+		if (cmd == ROGUE_META_LDR_CMD_LOADMEM) {
+			/* cmd_data[1] is the L2 block: tag, length (data + 6), data */
+			u32 l2 = size, len;
+
+			if (l2 > fw_size - sizeof(struct rogue_meta_ldr_l2_data_blk))
+				return -EINVAL;
+			len = get_unaligned_le16(fw + l2 + 2);
+			if (len < 6 || len - 6 > fw_size - l2 - 4)
+				return -EINVAL;
+			size = len - 6;
+		} else if (cmd != ROGUE_META_LDR_CMD_ZEROMEM) {
+			continue;
+		}
+		if (!size || !(addr >> 27))
+			continue;
+		if ((addr & BIT(31)) && addr < 0x87ffffff) {
+			u32 c = addr - T7000_COREMEM_BASE;
+
+			if (cmd != ROGUE_META_LDR_CMD_LOADMEM || c >> 7 >= 0x17f)
+				continue;
+			if (size > (0x17f << 7) - c)	/* past the core-memory window */
+				return -EINVAL;
+			core_end = max(core_end, c + size);
+			continue;
+		}
+		i = (addr >> 29) & 3;
+		addr &= 0x7fffffff;
+		if (size > U32_MAX - addr)
+			return -EINVAL;
+		lo[i] = min(lo[i], addr);
+		hi[i] = max(hi[i], addr + size);
+	}
+	for (i = 0; i < ARRAY_SIZE(order); i++) {
+		struct t7000_seg *sg = &s->ldr_segs[order[i]];
+
+		sg->base = hi[order[i]] ? lo[order[i]] : 0;
+		sg->size = hi[order[i]] ? ALIGN(hi[order[i]] - lo[order[i]], PVR_DEVICE_PAGE_SIZE) : 0;
+		sg->offset = pos;
+		pos += sg->size;
+	}
+	/*
+	 * The bootloader's configuration (+0x200) and the handover (+0xff8) must
+	 * be where t7000_image_configure() puts them, behind seg2's own bytes, and
+	 * segments 0, 1 and 3 must exist: their MMU words are always written.
+	 */
+	if (s->ldr_segs[2].size != PVR_DEVICE_PAGE_SIZE || s->ldr_segs[2].base != 0x40000000 ||
+	    hi[2] - lo[2] > S8003_IMAGE_CONF || !hi[0] || !hi[1] || !hi[3])
+		return -EINVAL;
+	/* The image ends below the shared memory's VA */
+	if (ALIGN(pos + core_end, PVR_DEVICE_PAGE_SIZE) > S8003_SHARED_VA - S8003_IMAGE_VA)
+		return -EINVAL;
+	s->segs = s->ldr_segs;
+	s->coremem = pos;
+	s->coremem_size = core_end;
+	s->image_size = ALIGN(pos + core_end, PVR_DEVICE_PAGE_SIZE);
+	return 0;
+}
+
 /* Where a section of the LDR image goes, as 0x8472a00 reads it */
 static int t7000_ldr_mem(void *data, u32 addr, u32 size, bool zero, void **write_addr)
 {
 	struct pvr_apple_s8003 *s = data;
-	u32 seg = (addr >> 29) & 3, a = addr & 0x7fffffff;
+	const struct t7000_seg *sg = &s->segs[(addr >> 29) & 3];
+	u32 a = addr & 0x7fffffff;
 
-	/* core memory (0x80000080..): the A8's image has none */
-	if ((u32)(addr + 0x7fffff80) >> 7 < 0x17f || !((addr >> 27) & 0xf))
+	/* core memory (0x80000080..): the A8's image has none; the A8X's copy is in the image */
+	if ((u32)(addr + 0x7fffff80) >> 7 < 0x17f) {
+		u32 c = addr - T7000_COREMEM_BASE;
+
+		if (!s->coremem_size)
+			return -EINVAL;
+		if (zero) {		/* stacks: not part of the copy (the kext skips them) */
+			*write_addr = NULL;
+			return 0;
+		}
+		if (size > s->coremem_size || c > s->coremem_size - size)
+			return -EINVAL;
+		*write_addr = s->image + s->coremem + c;
+		return 0;
+	}
+	if (!((addr >> 27) & 0xf))
 		return -EINVAL;
-	if (a < t7000_segments[seg].base || size > t7000_segments[seg].size ||
-	    a - t7000_segments[seg].base > t7000_segments[seg].size - size)
+	if (a < sg->base || size > sg->size || a - sg->base > sg->size - size)
 		return -EINVAL;
-	*write_addr = s->image + t7000_segments[seg].offset + a - t7000_segments[seg].base;
+	*write_addr = s->image + sg->offset + a - sg->base;
 	return 0;
 }
 
@@ -3993,13 +4113,13 @@ static void t7000_image_configure(struct pvr_apple_s8003 *s)
 	unsigned int i;
 
 	for (i = 0; i < ARRAY_SIZE(t7000_segments); i++) {
-		u64 out = S8003_IMAGE_VA + t7000_segments[i].offset;
-		u32 limit = max(t7000_segments[i].size - 1, 0xfffu);
+		u64 out = S8003_IMAGE_VA + s->segs[i].offset;
+		u32 limit = max(s->segs[i].size - 1, 0xfffu);
 
 		if (i == 2)
 			continue;
 		put32(conf, META_CR_MMCU_SEGMENT_N_BASE(i));
-		put32(conf + 4, t7000_segments[i].base | T7000_SEGMMU_ALLTHRS_WRITEABLE);
+		put32(conf + 4, s->segs[i].base | T7000_SEGMMU_ALLTHRS_WRITEABLE);
 		put32(conf + 8, META_CR_MMCU_SEGMENT_N_LIMIT(i));
 		put32(conf + 12, limit);
 		put32(conf + 16, META_CR_MMCU_SEGMENT_N_OUTA0(i));
@@ -4051,7 +4171,7 @@ static int t7000_map(struct pvr_apple *apple)
 	unsigned int i;
 	int err;
 
-	err = s8003_mem_init(apple, &s->fw, S8003_IMAGE_VA, T7000_IMAGE_SIZE, T7000_FW_FLAGS);
+	err = s8003_mem_init(apple, &s->fw, S8003_IMAGE_VA, s->image_size, T7000_FW_FLAGS);
 	if (!err)
 		err = s8003_mem_init(apple, &s->root, S8003_ROOT_VA, T7000_ROOT_SIZE, T7000_FW_FLAGS);
 	if (!err)
@@ -7076,6 +7196,7 @@ static int t7000_init(struct pvr_apple *apple)
 	if (err)
 		return err;
 
+	s->segs = t7000_segments;	/* until a variant's image_layout replaces them */
 	s->pmgr = t7000_ioremap(dev, "pmgr");
 	s->bridges = t7000_ioremap(dev, "bridges");
 	if (!s->pmgr || !s->bridges)
@@ -7253,7 +7374,7 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.fws = t7001_fw_layouts,
 	.nr_fws = ARRAY_SIZE(t7001_fw_layouts),
 	.page_size = SZ_4K,
-	.image_size = T7001_IMAGE_SIZE,
+	.image_layout = t7000_ldr_layout,	/* image size, segments, core memory */
 	.root_size = T7000_ROOT_SIZE,
 	.shared_size = T7000_SHARED_SIZE,
 	.root_objects_end = T7000_ROOT_OBJECTS_END,
@@ -7274,8 +7395,6 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.unmap = t7000_unmap,
 	.init_build = s8003_init_build,
 	.init_chip = t7001_init_chip,
-	.coremem = T7001_IMAGE_COREMEM,
-	.coremem_size = T7001_IMAGE_COREMEM_SIZE,
 	.perf_states = 4,
 	.channels_init = s8003_channels_init,
 	.boot = t7000_boot,
