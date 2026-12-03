@@ -71,7 +71,12 @@
 #define LCDCAM_APB_EN		BIT(1)	/* SOC_CLK3 (+0x20) */
 #define LCD_CLK_EN		BIT(31)	/* I2S_CLK19 (+0x64) */
 #define CAM_CLK_EN		BIT(29)	/* I3C_CLK119 (+0x8c) */
+/* TRM rev1.3 ch.34.7.1 — CSI_BRG_SYS_CLK_EN and ISP_CLK_{SRC_SEL,DIV_NUM}. */
+#define ISP_CSI_BUS_EN		BIT(10)	/* SOC_CLK1 (+0x18) */
 #define ISP_CLK_EN		BIT(25)	/* CRYPTO_CLK25 (+0xa8) */
+#define ISP_CLK_SRC		GENMASK(24, 23)
+#define ISP_CLK_PLL240		FIELD_PREP(ISP_CLK_SRC, 1)
+#define ISP_CLK_DIV		GENMASK(7, 0) /* IOMUX_CLK26 (+0xac) */
 #define H264_SYS_EN		BIT(31)	/* SOC_CLK1 (+0x18) */
 #define H264_CLK_EN		BIT(19)	/* IOMUX_CLK26 (+0xac) */
 #define HP_ISP_RESET		BIT(29)	/* HP_RST0 (+0xc0) */
@@ -623,7 +628,11 @@ static int p4_clk_enable(struct clk_hw *hw)
 		p4_update(cc, I3C_CLK119, CAM_CLK_EN, CAM_CLK_EN);
 		break;
 	case ESP32P4_CLK_ISP:
-		p4_update(cc, CRYPTO_CLK25, ISP_CLK_EN, ISP_CLK_EN);
+		p4_update(cc, SOC_CLK1, ISP_CSI_BUS_EN, ISP_CSI_BUS_EN);
+		/* Use the CSI pipeline's 80 MHz working clock. */
+		p4_update(cc, IOMUX_CLK26, ISP_CLK_DIV, FIELD_PREP(ISP_CLK_DIV, 2));
+		p4_update(cc, CRYPTO_CLK25, ISP_CLK_SRC | ISP_CLK_EN,
+			  ISP_CLK_PLL240 | ISP_CLK_EN);
 		break;
 	case ESP32P4_CLK_H264:
 		p4_update(cc, SOC_CLK1, H264_SYS_EN, H264_SYS_EN);
@@ -821,6 +830,7 @@ static void p4_clk_disable(struct clk_hw *hw)
 		break;
 	case ESP32P4_CLK_ISP:
 		p4_update(cc, CRYPTO_CLK25, ISP_CLK_EN, 0);
+		p4_update(cc, SOC_CLK1, ISP_CSI_BUS_EN, 0);
 		break;
 	case ESP32P4_CLK_H264:
 		p4_update(cc, IOMUX_CLK26, H264_CLK_EN, 0);

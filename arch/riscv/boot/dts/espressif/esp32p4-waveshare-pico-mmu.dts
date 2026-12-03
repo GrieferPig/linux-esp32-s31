@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Native-MMU profile for Waveshare ESP32-P4-Pico (rev3.x, 32 MiB PSRAM).
+ * Unlike boards with separate USB-Serial/JTAG and UART Type-C connectors, the
+ * Waveshare ESP32-P4-Pico routes its sole Type-C port through the onboard CH343
+ * USB-to-UART bridge to UART0 (serial0), so stdout-path must stay on serial0.
+ */
+#include "esp32p4-waveshare-pico.dts"
+
+/ {
+	chosen {
+		/* TRM ch.46 UART — keep console on UART0 via onboard CH343 bridge. */
+		stdout-path = "serial0:115200n8";
+	};
+};

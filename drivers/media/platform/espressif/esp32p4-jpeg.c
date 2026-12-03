@@ -48,15 +48,15 @@
 #define JPEG_IRQ_ST		0x40
 #define JPEG_IRQ_CLR		0x44
 #define JPEG_DC0_COUNT		0x58
-#define JPEG_DC1_COUNT		0x5c
+/* TRM ch.33.8.1 JPEG — DHT FIFOs are ordered DC0, AC0, DC1, AC1. */
 #define JPEG_AC0_COUNT		0x60
-#define JPEG_AC1_COUNT		0x64
+#define JPEG_DC1_COUNT		0x68
+#define JPEG_AC1_COUNT		0x70
 #define JPEG_DC0_MIN		0x78
-#define JPEG_DC1_MIN		0x7c
-#define JPEG_AC0_MIN		0x80
+#define JPEG_AC0_MIN		0x7c
+#define JPEG_DC1_MIN		0x80
 #define JPEG_AC1_MIN		0x84
 
-#define JPEG_FSM_RST		BIT(0)
 #define JPEG_START		BIT(1)
 #define JPEG_FF_CHECK_EN	BIT(3)
 #define JPEG_SAMPLE_SEL		GENMASK(5, 4)
@@ -65,9 +65,10 @@
 #define JPEG_CQNR_TBL_SEL	GENMASK(12, 11)
 #define JPEG_COLOR_SPACE	GENMASK(14, 13)
 #define JPEG_HUFF_FIFO		BIT(15)
+#define JPEG_DECODE_TIMEOUT_THRES GENMASK(22, 17)
+#define JPEG_DECODE_TIMEOUT_DEFAULT 32
 #define JPEG_SOFT_RST		BIT(24)
 #define JPEG_FIFO_RST		BIT(25)
-#define JPEG_PIXEL_REV		BIT(26)
 #define JPEG_TAILER_EN		BIT(27)
 #define JPEG_DECODE		BIT(31)
 
@@ -76,7 +77,6 @@
 #define JPEG_DECODE_ERRORS	(GENMASK(8, 2) | GENMASK(15, 13) | GENMASK(24, 18))
 
 #define JPEG_TIMEOUT_MS		500
-#define JPEG_MIN_EDGE		16
 #define JPEG_MAX_EDGE		1920
 #define JPEG_MAX_INPUT		SZ_2M
 
@@ -219,22 +219,24 @@ static unsigned int jpeg_bpp(u32 pixfmt)
 
 static void jpeg_bound_format(struct v4l2_pix_format *pix, bool output)
 {
-	u32 bpp;
+	u32 align, bpp;
 
 	if (pix->pixelformat != V4L2_PIX_FMT_JPEG && !jpeg_bpp(pix->pixelformat))
 		pix->pixelformat = output ? V4L2_PIX_FMT_JPEG : V4L2_PIX_FMT_RGB565;
 
+	/* TRM ch.33.7.2 JPEG — grayscale HA and VA are in 8-pixel units. */
+	bpp = jpeg_bpp(pix->pixelformat);
+	align = bpp <= 1 ? 8 : 16;
 	pix->width = round_up(clamp_t(u32, pix->width ?: 64,
-				      JPEG_MIN_EDGE, JPEG_MAX_EDGE), 16);
+				      align, JPEG_MAX_EDGE), align);
 	pix->height = round_up(clamp_t(u32, pix->height ?: 64,
-				       JPEG_MIN_EDGE, JPEG_MAX_EDGE), 16);
+				       align, JPEG_MAX_EDGE), align);
 	pix->field = V4L2_FIELD_NONE;
 	pix->colorspace = V4L2_COLORSPACE_JPEG;
 	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
 	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
 	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 
-	bpp = jpeg_bpp(pix->pixelformat);
 	if (!bpp) {
 		pix->bytesperline = 0;
 		pix->sizeimage = clamp_t(u32, pix->sizeimage ?: pix->width * pix->height * 3 + SZ_4K,
@@ -473,9 +475,6 @@ static const struct v4l2_file_operations jpeg_fops = {
 	.poll = v4l2_m2m_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
-#ifndef CONFIG_MMU
-	.get_unmapped_area = v4l2_m2m_get_unmapped_area,
-#endif
 };
 
 static int jpeg_huffman_tables(const struct v4l2_jpeg_header *header,
@@ -575,7 +574,7 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 	u8 *input = vb2_plane_vaddr(src, 0);
 	size_t bytes = vb2_get_plane_payload(src, 0), offset;
 	unsigned int i, c, ncomp;
-	u32 config, dht_info = 0;
+	u32 config;
 	int ret;
 
 	if (!input)
@@ -599,6 +598,18 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 	ret = jpeg_huffman_tables(&header, tables);
 	if (ret)
 		return ret;
+	for (c = 0; c < ncomp; c++) {
+		const struct v4l2_jpeg_frame_component_spec *comp = &header.frame.component[c];
+		const struct v4l2_jpeg_scan_component_spec *scan_comp = &scan.component[c];
+		unsigned int q = comp->quantization_table_selector;
+		unsigned int dc = scan_comp->dc_entropy_coding_table_selector;
+		unsigned int ac = scan_comp->ac_entropy_coding_table_selector;
+
+		if (scan_comp->component_selector != comp->component_identifier ||
+		    q >= ARRAY_SIZE(quant) || quant[q].length != 64 ||
+		    dc > 1 || ac > 1 || !tables[dc] || !tables[2 + ac])
+			return -EINVAL;
+	}
 	if (!header.sos.start || header.sos.start < input + 2)
 		return -EINVAL;
 	offset = header.sos.start - input - 2;
@@ -613,6 +624,9 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 	dcfg.height = ctx->target.height;
 
 	if (ncomp == 1) {
+		if (header.frame.component[0].horizontal_sampling_factor != 1 ||
+		    header.frame.component[0].vertical_sampling_factor != 1)
+			return -EINVAL;
 		dcfg.block_w = 8;
 		dcfg.block_h = 8;
 		dcfg.pbyte = 1;
@@ -626,6 +640,7 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 
 		if (!yuv420 && !yuv444)
 			return -EOPNOTSUPP;
+		dcfg.rx_full_range = true;
 		dcfg.block_w = yuv420 ? 16 : 8;
 		dcfg.block_h = yuv420 ? 16 : 8;
 		dcfg.mb_size = yuv420 ? ESP_DMA2D_MB_16X16 : ESP_DMA2D_MB_8X8;
@@ -637,8 +652,12 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 			dcfg.pbyte = 4;
 			dcfg.rx_csc = yuv420 ? ESP_DMA2D_RX_CSC_YUV420_TO_RGB888_601
 					     : ESP_DMA2D_RX_CSC_YUV444_TO_RGB888_601;
+			/*
+			 * TRM ch.33.7.2 JPEG — DMA2D_IN_SCRAMBLE_SEL_POST_CH0
+			 * value 5 reverses the converter's byte order for RGB24.
+			 */
+			dcfg.rx_post_scramble = 5;
 		}
-		dcfg.rx_post_scramble = 0;
 	}
 
 	dma = dma_request_chan(jpeg->dev, "codec");
@@ -659,7 +678,14 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 
 	config = readl(base + JPEG_CONFIG) & ~(JPEG_SOFT_RST | JPEG_START);
 	writel(config | JPEG_SOFT_RST, base + JPEG_CONFIG);
-	config |= JPEG_DECODE | JPEG_QNR_FIFO | JPEG_HUFF_FIFO;
+	writel(config, base + JPEG_CONFIG);
+
+	/*
+	 * TRM ch.33.5.2.5, 33.7.3 JPEG — SOFT_RST preserves JPEG_CONFIG.
+	 * Restore the decoder threshold after any preceding encode job.
+	 */
+	config = JPEG_DECODE | JPEG_QNR_FIFO | JPEG_HUFF_FIFO |
+		 FIELD_PREP(JPEG_DECODE_TIMEOUT_THRES, JPEG_DECODE_TIMEOUT_DEFAULT);
 	writel(config, base + JPEG_CONFIG);
 
 	writel(0x03020100, base + JPEG_DQT_INFO);
@@ -680,8 +706,8 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 		       comp->quantization_table_selector, base + JPEG_C0 + c * 4);
 	}
 
-	dht_info = (0 << 0) | (1 << 4) | (0 << 8) | (1 << 12);
-	writel(dht_info, base + JPEG_DHT_INFO);
+	/* TRM ch.33.5.2.4 JPEG — map table IDs 0 and 1 for both classes. */
+	writel(0x1010, base + JPEG_DHT_INFO);
 	if (tables[0])
 		jpeg_write_huffman_idx(base, tables[0], false, 0);
 	if (tables[1])
@@ -699,19 +725,27 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 	dma_async_issue_pending(dma);
 	writel(config | JPEG_START, base + JPEG_CONFIG);
 
-	if (!wait_for_completion_timeout(&jpeg->dma_done, msecs_to_jiffies(JPEG_TIMEOUT_MS)))
+	if (!wait_for_completion_timeout(&jpeg->codec_done, msecs_to_jiffies(JPEG_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
-	else if (jpeg->codec_status & JPEG_DECODE_ERRORS)
+	else if (!(jpeg->codec_status & JPEG_DONE) || jpeg->codec_status & JPEG_DECODE_ERRORS)
 		ret = -EIO;
+	else if (!wait_for_completion_timeout(&jpeg->dma_done, msecs_to_jiffies(JPEG_TIMEOUT_MS)))
+		ret = -ETIMEDOUT;
 	else if (jpeg->dma_result != DMA_TRANS_NOERROR)
 		ret = -EIO;
 
 	writel(0, base + JPEG_IRQ_ENA);
 	synchronize_irq(jpeg->irq);
 	if (ret) {
+		int stop;
+
 		writel(config | JPEG_SOFT_RST, base + JPEG_CONFIG);
 		writel(config, base + JPEG_CONFIG);
-		dmaengine_terminate_sync(dma);
+		stop = dmaengine_terminate_sync(dma);
+		if (stop)
+			dev_err(jpeg->dev, "failed to quiesce JPEG DMA: %d\n", stop);
+		dev_dbg(jpeg->dev, "decode failed: %d, codec interrupt %#x\n",
+			ret, jpeg->codec_status);
 	} else {
 		*out_bytes = ctx->target.sizeimage;
 	}

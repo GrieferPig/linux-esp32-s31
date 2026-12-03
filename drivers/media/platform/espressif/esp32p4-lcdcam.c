@@ -463,9 +463,6 @@ static const struct v4l2_file_operations p4_cam_fops = {
 	.poll = vb2_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = vb2_fop_mmap,
-#ifndef CONFIG_MMU
-	.get_unmapped_area = vb2_fop_get_unmapped_area,
-#endif
 };
 
 /* ---------- Parallel RGB LCD (fbdev) ---------- */

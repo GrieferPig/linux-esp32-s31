@@ -186,12 +186,18 @@ static void __init p4_cache_early_init(const void *fdt)
 		if (esp32p4_retained_entry_valid(cam_inv))
 			camera_invalidate = (p4_cache_fn)(unsigned long)cam_inv;
 	}
-	/* Default .data value is already v1 before the first possible trap.
-	 * Only this retained revision103 handoff is reconstructed. Never switch
-	 * to an unverified CSR bank before a later IRQ probe rejects the DT. */
-	if (rev != 103)
-		panic("P4 cache setup requires chip revision 1.3");
-	esp32p4_clic_rev1 = 1;
+	/*
+	 * ESP-IDF soc/esp32p4/include/soc/clic_reg.h & interrupt_reg.h:
+	 * rev1.3 (103) uses legacy CLIC (MINTSTATUS=0x346, MMIO threshold);
+	 * rev3.x (300..399) uses standard CLIC (MINTSTATUS=0xfb1, CSR 0x347).
+	 * Cache sync registers (0x3ff10098) are unchanged across hw_ver1/hw_ver3.
+	 */
+	if (rev == 103)
+		esp32p4_clic_rev1 = 1;
+	else if (rev >= 300 && rev < 400)
+		esp32p4_clic_rev1 = 0;
+	else
+		panic("P4 cache setup requires chip revision 1.3 or 3.x (got %u)", rev);
 	dma_cache_alignment = P4_DMA_CACHE_ALIGN;
 	riscv_noncoherent_register_cache_ops(&p4_dma_cache_ops);
 	riscv_noncoherent_supported();
@@ -346,3 +352,42 @@ int esp32p4_vm_cache_invalidate(u32 start, u32 size)
 {
 	return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_INV, true);
 }
+EXPORT_SYMBOL_GPL(esp32p4_vm_cache_invalidate);
+
+/*
+ * TRM ch.9 System and Memory: Flash MSPI window 0x40000000..0x41000000 is
+ * backed by L1D and L2 caches; invalidate both after SPI1 write/erase.
+ */
+int esp32p4_flash_cache_invalidate(u32 vaddr, u32 size)
+{
+	unsigned long flags;
+	u32 start, end, len;
+	int ret = 0;
+
+	if (!size)
+		return 0;
+	if (vaddr < 0x40000000U || vaddr >= 0x41000000U ||
+	    size > 0x41000000U - vaddr)
+		return -EINVAL;
+
+	start = ALIGN_DOWN(vaddr, P4_DMA_CACHE_ALIGN);
+	end = ALIGN(vaddr + size, P4_DMA_CACHE_ALIGN);
+	raw_spin_lock_irqsave(&p4_cache_engine_lock, flags);
+	while (start < end) {
+		len = min_t(u32, end - start, SZ_64K - (start & (SZ_64K - 1)));
+		ret = p4_cache_dma_sync(start, len, P4_CACHE_L2,
+					P4_CACHE_SYNC_INV);
+		if (!ret)
+			ret = p4_cache_dma_sync(start, len, P4_CACHE_L1D,
+						P4_CACHE_SYNC_INV);
+		if (!ret)
+			ret = p4_cache_dma_sync(start, len, P4_CACHE_L1I,
+						P4_CACHE_SYNC_INV);
+		if (ret)
+			break;
+		start += len;
+	}
+	raw_spin_unlock_irqrestore(&p4_cache_engine_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(esp32p4_flash_cache_invalidate);
