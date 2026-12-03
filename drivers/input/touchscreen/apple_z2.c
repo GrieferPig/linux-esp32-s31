@@ -5935,6 +5935,16 @@ static const struct apple_z2_chip_info apple_z2_j121_info = {
 	.variant = APPLE_Z2_VARIANT_K1,
 };
 
+/*
+ * iPad Pro (9.7-inch) (A9X), Wi-Fi (J127) and Cellular (J128): one K1
+ * controller (ADT multi-touch "multi-touch,j127", "hid-transport,k1") with
+ * personality K1F19,1 on both boards.
+ */
+static const struct apple_z2_chip_info apple_z2_j127_info = {
+	.name = "iPad Pro (9.7-inch) Touchscreen",
+	.variant = APPLE_Z2_VARIANT_K1,
+};
+
 static const struct apple_z2_chip_info apple_z2_j207_info = {
 	.name = "iPad7,3 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_K1,
@@ -6556,6 +6566,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j96-touchscreen", .data = &apple_z2_j96_info },
 	{ .compatible = "apple,j120-touchscreen", .data = &apple_z2_j120_info },
 	{ .compatible = "apple,j121-touchscreen", .data = &apple_z2_j121_info },
+	{ .compatible = "apple,j127-touchscreen", .data = &apple_z2_j127_info },
 	{ .compatible = "apple,j207-touchscreen", .data = &apple_z2_j207_info },
 	{ .compatible = "apple,j208-touchscreen", .data = &apple_z2_j208_info },
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
@@ -6588,6 +6599,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j96-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j96_info },
 	{ .name = "j120-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j120_info },
 	{ .name = "j121-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j121_info },
+	{ .name = "j127-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j127_info },
 	{ .name = "j207-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j207_info },
 	{ .name = "j208-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j208_info },
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
