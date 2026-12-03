@@ -293,6 +293,7 @@ struct t7000_soc {
 	u32 perf_count;			/* PLATFORM perf_count */
 	bool fence;			/* a FenceBuffer named to the firmware */
 	bool slc;			/* SLC_CTRL_MISC and 0x3808 in the boot stream */
+	u64 slc_misc;			/* SLC_CTRL_MISC's boot stream value: the A8's 0x200001, the A8X's 64-bit word */
 	u32 rev_major;			/* CORE_REVISION[23:16] */
 	u32 chip_info[3];		/* without an ID read */
 	/*
@@ -4457,6 +4458,7 @@ static const struct t7000_soc t7000_soc_a8 = {
 	.perf_count = 16,
 	.fence = true,
 	.slc = true,
+	.slc_misc = 0x200001,
 	.rev_major = 3,
 	.chip_info = { 2, 4, 4 },
 	.settle_ms = 100,
@@ -4556,6 +4558,7 @@ static const struct t7000_soc t7000_soc_a8x = {
 	.perf_count = 16,
 	.fence = true,
 	.slc = true,
+	.slc_misc = 0x0003550000300001ull,	/* the J81's firmware list (19H394); the A8's value is not accepted by its firmware */
 	.rev_major = 7,
 	.chip_info = { 3, 2, 8 },
 	.settle_ms = 100,
@@ -5334,7 +5337,7 @@ static int t7000_release(struct pvr_apple *apple, u32 q)
 	t7000_stream_write64(&stream, ROGUE_CR_BIF_CAT_BASE0,
 			     pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx));
 	if (s->v->soc->slc) {
-		t7000_stream_write64(&stream, ROGUE_CR_SLC_CTRL_MISC, 0x200001);
+		t7000_stream_write64(&stream, ROGUE_CR_SLC_CTRL_MISC, s->v->soc->slc_misc);
 		t7000_stream_write64(&stream, T7000_CR_SLC_3808, 1);
 	}
 	t7000_stream_write64(&stream, ROGUE_CR_SOFT_RESET, 0);
