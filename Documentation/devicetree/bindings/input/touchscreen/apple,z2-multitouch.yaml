@@ -27,6 +27,7 @@ properties:
           - apple,j96-touchscreen
           - apple,j120-touchscreen
           - apple,j121-touchscreen
+          - apple,j127-touchscreen
           - apple,j171a-touchscreen
           - apple,j172-touchscreen
           - apple,j207-touchscreen
@@ -223,6 +224,7 @@ allOf:
           enum:
             - apple,j120-touchscreen
             - apple,j121-touchscreen
+            - apple,j127-touchscreen
             - apple,j207-touchscreen
             - apple,j208-touchscreen
     then:
@@ -404,6 +406,7 @@ allOf:
             - apple,j96-touchscreen
             - apple,j120-touchscreen
             - apple,j121-touchscreen
+            - apple,j127-touchscreen
             - apple,j207-touchscreen
             - apple,j208-touchscreen
             - apple,n61-touchscreen
