@@ -293,6 +293,16 @@ struct t7000_soc {
 	u32 perf_count;			/* PLATFORM perf_count */
 	bool fence;			/* a FenceBuffer named to the firmware */
 	bool slc;			/* SLC_CTRL_MISC and 0x3808 in the boot stream */
+	/*
+	 * The A8X's compute record (t7001_submit_compute): the A9's with the
+	 * cluster mask (+0x18) and the terminate descriptor (+0x244) the 19H394
+	 * firmware ran with, and the module's microsequence quirk: @cu_pad
+	 * copies of the start timestamp op (more firmware path time between the
+	 * CDM kick and the finish op: the unpadded sequence cut long kernels
+	 * off) and a poll of RGX CLK_STATUS under @cu_wait before the finish.
+	 */
+	u32 cu_desc, cu_cmask, cu_wait;
+	u16 cu_pad;
 	u64 slc_misc;			/* SLC_CTRL_MISC's boot stream value: the A8's 0x200001, the A8X's 64-bit word */
 	u32 rev_major;			/* CORE_REVISION[23:16] */
 	u32 chip_info[3];		/* without an ID read */
@@ -398,7 +408,7 @@ struct s8003_variant {
 	int (*init)(struct pvr_apple *apple);
 	void (*image_configure)(struct pvr_apple_s8003 *s);
 	int (*prepare)(struct pvr_apple *apple);	/* last step of the probe, after every refusal: the GPU is still off */
-	bool no_jobs;			/* the firmware boots, but the job records are not this firmware's yet */
+	u32 jobs;			/* BIT(DRM_PVR_JOB_TYPE_*) the variant takes: 0 = every type */
 	int (*map)(struct pvr_apple *apple);
 	void (*unmap)(struct pvr_apple *apple);
 	void (*init_build)(struct pvr_apple *apple, u32 q);
@@ -3779,9 +3789,9 @@ static int pvr_apple_s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 
-	if (s->v->no_jobs) {
-		dev_warn_once(apple_dev(apple), "%s: no jobs until the firmware's own records\n",
-			      s->v->name);
+	if (s->v->jobs && !(s->v->jobs & BIT(job->type))) {
+		dev_warn_once(apple_dev(apple), "%s: no jobs of type %u until the firmware's own records\n",
+			      s->v->name, job->type);
 		return -EOPNOTSUPP;
 	}
 	return s->v->prepare_job(apple, job);
@@ -4582,6 +4592,10 @@ static const struct t7000_soc t7000_soc_a8x = {
 	.fence = true,
 	.slc = true,
 	.slc_misc = 0x0003550000300001ull,	/* the J81's firmware list (19H394); the A8's value is not accepted by its firmware */
+	.cu_desc = 0x00900004,
+	.cu_cmask = 0xff,			/* 8 clusters */
+	.cu_pad = 50,
+	.cu_wait = 0x400,			/* USC_RUNNING (CLK_STATUS bit 10) must be 0 */
 	.rev_major = 7,
 	.chip_info = { 3, 2, 8 },
 	.settle_ms = 100,
@@ -5749,6 +5763,105 @@ static int t7000_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
 	put32(work + 0x27c, k);
 	put32(p + S8003_CH_RING + ((seq - 1) % S8003_CH_ENTRIES) * 4, w);
 	s->t7000_cu_w[seq & 1] = w_off;
+	apple->last_seq = seq;
+	t7000_publish(apple, APPLE_ENGINE_COMPUTE, seq % S8003_CH_ENTRIES);
+	return seq;
+}
+
+/*
+ * The A8X's compute job: the A9's record and microsequence (s8003_submit_compute)
+ * with the A8X's words (t7000_soc::cu_*), one record, and the A8's doorbell
+ * (t7000_publish). The padded sequence does not fit the A9's 0xc0 bytes: it
+ * lives in the page behind the channel's, where the A8's second record is. The
+ * finish op's last operand is a byte offset back to the start op, which
+ * grows with every inserted word.
+ */
+#define T7001_CU_PAD_MAX		64
+#define T7001_CU_USEQ_WORDS_MAX		(39 + 5 * T7001_CU_PAD_MAX + 3)
+
+static int t7001_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, struct pvr_job *job)
+{
+	const struct pvr_apple_g5p_cmd_compute *cmd = job->cmd;
+	const struct pvr_apple_g5p_compute_regs *g = &cmd->g5p;
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	const struct t7000_soc *soc = s->v->soc;
+	u32 addr = s8003_channel_addr(s, APPLE_ENGINE_COMPUTE);
+	u32 global = s8003_object_addr(&s->layout, S8003_CHANNEL + 2);
+	u32 w = addr + S8003_CH_W, slot = vm->slot[0], seq;
+	u32 pad = soc->cu_pad, useq_off = pad ? T7000_CU_SLOT1 : S8003_CU_USEQ;
+	u8 *p = s8003_channel(s, APPLE_ENGINE_COMPUTE);
+	u8 *work = p + S8003_CH_W;
+	u8 *useq = p + useq_off, *out = useq;	/* written straight into the channel's second page */
+	unsigned int i, nw;
+	int err;
+
+	BUILD_BUG_ON(T7000_CU_CHANNEL + T7000_CU_SLOT1 + 4 * T7001_CU_USEQ_WORDS_MAX > T7000_TA_CHANNEL);
+	if (pad > T7001_CU_PAD_MAX)
+		return -EINVAL;
+	err = s8003_wait_done(apple, APPLE_ENGINE_COMPUTE, apple->last_seq);
+	if (err)
+		return s8003_submit_error(apple, vm, "compute", err, S8003_REFUSED_SLOT_WAIT,
+					  "record slot wait");
+	err = t7000_publish_check(apple, APPLE_ENGINE_COMPUTE);
+	if (err)
+		return s8003_submit_error(apple, vm, "compute", err, S8003_REFUSED_PUBLISH,
+					  "publish");
+	seq = apple->last_seq + 1;
+	{
+		const u32 head[] = {
+			0x32, w + 0x10, w + 0x60, global + 0x720, addr, slot, 0, 0, 0, w + 0x1e8,
+			0, 0, seq,
+		};
+		const u32 start[] = { 0x80000018, w + 0x278, w + 0x280, w + 0x280, seq };
+		const u32 mid[] = { 0x101, 0x004a000a, 1, 1 };
+		const u32 tail[] = {
+			0x18, w + 0x278, w + 0x280, w + 0x284, seq,
+			0x33, global + 0x720, addr, slot, w + 0x1e8, 0, 0, seq,
+			addr + S8003_CU_STAMP + 4, seq, 0 /* back to the start op: set below */,
+			0x40000017,
+		};
+
+		const u32 wait[] = { 0x0008u << 12 | 0xa, soc->cu_wait, 0 };	/* op 0xa: (RGX[0x0008] & mask) == 0 */
+
+		memset(useq, 0, 4 * T7001_CU_USEQ_WORDS_MAX);
+		out = useq_put(out, head, ARRAY_SIZE(head));
+		for (i = 0; i <= pad; i++)	/* the start op, and @pad more copies of it */
+			out = useq_put(out, start, ARRAY_SIZE(start));
+		out = useq_put(out, mid, ARRAY_SIZE(mid));
+		if (soc->cu_wait)
+			out = useq_put(out, wait, ARRAY_SIZE(wait));
+		out = useq_put(out, tail, ARRAY_SIZE(tail));
+		nw = (out - useq) / 4;
+		/* the finish op's operand, 3 words before the end op: back to the start op's first copy */
+		put32(useq + 4 * (nw - 2), -(4 * (27 + 5 * pad + (soc->cu_wait ? 3 : 0))));
+	}
+	memset(work, 0, S8003_CU_W_SIZE);
+	put32(work, 3);
+	put32(work + 8, slot);
+	put32(work + 0xc, addr + S8003_CU_DEP);
+	put32(work + 0x10, g->config[0]);
+	put32(work + 0x14, g->config[1]);
+	put32(work + 0x18, soc->cu_cmask);
+	put64(work + 0x60, g->tail);
+	put64(work + 0x68, g->pds_terminate);
+	put64(work + 0x70, cmd->cmd.regs.cdm_ctrl_stream_base);
+	put32(work + 0x1e0, addr + useq_off);
+	put32(work + 0x1e4, 4 * nw);
+	for (i = 0; i < 4; i++)
+		put64(work + 0x1ec + i * 8, g->state[i]);
+	put64(work + 0x20c, g->tail);
+	put64(work + 0x214, g->terminate);
+	put64(work + 0x21c, g->pds_store);
+	put32(work + 0x224, g->pds_store1);
+	put64(work + 0x22c, g->pds_resume);
+	put32(work + 0x234, g->pds_resume1);
+	put64(work + 0x23c, g->terminate);
+	put32(work + 0x244, soc->cu_desc);
+	put32(work + 0x258, addr + S8003_CU_STAMP);
+	put32(work + 0x25c, addr + S8003_CU_STAMP + 4);
+	put32(work + 0x260, seq);
+	put32(work + 0x270, seq);
+	put32(p + S8003_CH_RING + ((seq - 1) % S8003_CH_ENTRIES) * 4, w);
 	apple->last_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_COMPUTE, seq % S8003_CH_ENTRIES);
 	return seq;
@@ -7548,7 +7661,7 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.fws = t7001_fw_layouts,
 	.nr_fws = ARRAY_SIZE(t7001_fw_layouts),
 	.prepare = t7001_pmgr_prepare,
-	.no_jobs = true,			/* until the A9-form TA/3D/compute records (the A8's would reach a 19H394 firmware) */
+	.jobs = BIT(DRM_PVR_JOB_TYPE_COMPUTE),	/* the A9-form compute record first; geometry and fragment follow (the A8's forms would reach a 19H394 firmware) */
 	.page_size = SZ_4K,
 	.image_layout = t7000_ldr_layout,	/* image size, segments, core memory */
 	.root_size = T7000_ROOT_SIZE,
@@ -7587,7 +7700,7 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.prepare_job = t7000_prepare_job,
 	.submit_geom = t7000_submit_geom,
 	.submit_frag = t7000_submit_frag,
-	.submit_compute = t7000_submit_compute,
+	.submit_compute = t7001_submit_compute,
 	.report_hang = t7000_report_hang,
 	.event_fault = t7000_event_fault,
 };
