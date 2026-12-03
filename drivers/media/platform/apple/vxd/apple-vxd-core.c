@@ -500,6 +500,20 @@ static const struct apple_vxd_variant s8000_vxd_variant = {
 	},
 };
 
+/* The S8001 (A9X) core reports vxd-version 9 and has the integration block. */
+static const struct apple_vxd_variant s8001_vxd_variant = {
+	.vxd_version	= 9,
+	.num_gart_pts	= 512,
+	.pipes		= 2,
+	.hevc_supported	= true,
+	.has_integration = true,
+	.hevc = {
+		.buf_mult	= 2,
+		.tail_7474	= true,
+		.cache_base	= 0xc00,
+	},
+};
+
 /* The T8010 core has two pixel pipes; it reports them in CORE_ID. */
 static const struct apple_vxd_variant t8010_vxd_variant = {
 	.vxd_version	= 10,
@@ -516,6 +530,7 @@ static const struct apple_vxd_variant t8010_vxd_variant = {
 
 static const struct of_device_id apple_vxd_of_match[] = {
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
+	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },
 	{ .compatible = "apple,t8010-vxd", .data = &t8010_vxd_variant },
 	{ }
 };
