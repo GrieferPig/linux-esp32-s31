@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Apple D2365 (Angel) direct PMIC shutdown. */
+/* Apple D2089 (Anya) and D2365 (Angel) direct PMIC shutdown. */
 
 #include <linux/bits.h>
 #include <linux/delay.h>
@@ -19,6 +19,30 @@
 #define APPLE_PMIC_STANDBY_REQUEST	BIT(0)
 #define APPLE_PMIC_RTC_NO_ALARM		0x01
 #define APPLE_PMIC_BOOT_SOURCE_FLAGS	0x90
+
+/*
+ * D2089 (Anya, A7 iPads), as iOS 12.5.8 AppleD2089PMU shuts down
+ * (_shutdownGated): the GPIO driver's 14 event bytes at 0x50 and masks at
+ * 0x70, the RTC alarm control at 0x5c4, the shutdown state at 0x4001 and
+ * 0x4003, the boot state at 0x400f, of which it keeps 0x2f, and the standby
+ * request at 0x10. The GPIO wake of an input line (configuration 0x60 and
+ * up) is bit 1. Bit 0 of 0x60 is the charger's live connection state.
+ */
+#define D2089_EVENTS		0x0050
+#define D2089_EVENT_MASK		0x0070
+#define D2089_EVENT_COUNT	14
+#define D2089_SOURCE_STATUS	0x0060
+#define D2089_SOURCE_ATTACHED	BIT(0)
+#define D2089_STANDBY		0x0010
+#define D2089_RTC_CONTROL	0x05c4
+#define D2089_GPIO_CONFIG	0x0400
+#define D2089_GPIO_COUNT		17
+#define D2089_GPIO_INPUT		0x60
+#define D2089_GPIO_WAKE		BIT(1)
+#define D2089_SHUTDOWN_STATE	0x4001
+#define D2089_SHUTDOWN_FLAGS	0x4003
+#define D2089_BOOT_STATE		0x400f
+#define D2089_BOOT_PRESERVE	0x2f
 
 #define D2365_EVENTS		0x0140
 #define D2365_EVENT_MASK		0x01c0
@@ -92,6 +116,24 @@ static int apple_d2365_source_attached(struct apple_d2365_poweroff *pmic,
 
 	*attached = status & pmic->data->source_mask;
 	return 0;
+}
+
+static int apple_d2089_gpio_prepare(struct apple_d2365_poweroff *pmic)
+{
+	u8 config[D2089_GPIO_COUNT];
+	int i, ret;
+
+	ret = regmap_bulk_read(pmic->regmap, D2089_GPIO_CONFIG,
+			       config, sizeof(config));
+	if (ret)
+		return ret;
+
+	for (i = 0; i < sizeof(config); i++)
+		if (config[i] >= D2089_GPIO_INPUT)
+			config[i] &= ~D2089_GPIO_WAKE;
+
+	return regmap_bulk_write(pmic->regmap, D2089_GPIO_CONFIG,
+				 config, sizeof(config));
 }
 
 static int apple_d2365_gpio_prepare(struct apple_d2365_poweroff *pmic)
@@ -305,6 +347,26 @@ static int apple_d2365_poweroff_final(struct sys_off_data *off)
 	return NOTIFY_DONE;
 }
 
+static const struct apple_d2365_poweroff_data apple_d2089_data = {
+	.event_provider = "apple,d2089-pmic-gpio",
+	.events = D2089_EVENTS,
+	.event_mask_reg = D2089_EVENT_MASK,
+	.event_count = D2089_EVENT_COUNT,
+	.event_mask = {
+		0xf2, 0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xfe, 0x00, 0x00,
+	},
+	.source_status = D2089_SOURCE_STATUS,
+	.source_mask = D2089_SOURCE_ATTACHED,
+	.standby = D2089_STANDBY,
+	.rtc_control = D2089_RTC_CONTROL,
+	.shutdown_state = D2089_SHUTDOWN_STATE,
+	.shutdown_flags = D2089_SHUTDOWN_FLAGS,
+	.boot_state = D2089_BOOT_STATE,
+	.boot_preserve = D2089_BOOT_PRESERVE,
+	.gpio_prepare = apple_d2089_gpio_prepare,
+};
+
 static const struct apple_d2365_poweroff_data apple_d2365_data = {
 	.event_provider = "apple,d2365-pmic-gpio",
 	.events = D2365_EVENTS,
@@ -329,6 +391,7 @@ static const struct apple_d2365_poweroff_data apple_d2365_data = {
 };
 
 static const struct of_device_id apple_d2365_poweroff_of_match[] = {
+	{ .compatible = "apple,d2089-poweroff", .data = &apple_d2089_data },
 	{ .compatible = "apple,d2365-poweroff", .data = &apple_d2365_data },
 	{ }
 };
@@ -489,6 +552,6 @@ static struct platform_driver apple_d2365_poweroff_driver = {
 };
 module_platform_driver(apple_d2365_poweroff_driver);
 
-MODULE_DESCRIPTION("Apple D2365 PMIC direct power-off driver");
+MODULE_DESCRIPTION("Apple D2089 and D2365 PMIC direct power-off driver");
 MODULE_AUTHOR("Stuart Fraser <me@stuartfraser.ca>");
 MODULE_LICENSE("GPL");
