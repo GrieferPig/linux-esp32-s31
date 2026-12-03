@@ -1117,8 +1117,33 @@ static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
 {
 	const char *name = NULL;
 
-	if (!isp->soc->controls) {	/* none known for the A9's sensors */
-		dev_info_once(isp->dev, "no set-files for these sensors, default tuning\n");
+	if (!isp->soc->controls) {
+		/*
+		 * The A9's set-files (H6ISP::H6ISPSetfileSelector in iOS 15):
+		 * the module from CH_INFO_GET's u16 at +0x18 (>> 4), the rear
+		 * camera's second design from the u32 at +0xc0.
+		 */
+		u32 m = (info[0x18 / 4] & 0xffff) >> 4, alt = info[0xc0 / 4];
+		char buf[48];
+
+		switch (info[0x20 / 4]) {
+		case 0x247:	/* rear */
+			snprintf(buf, sizeof(buf), "apple/isp-s8000-set-%s.bin",
+				 alt == 2 ? (m == 3 ? "9613_03" : "9611_03") :
+				 m == 3 ? "9613_01" : m == 2 ? "9612_01" : "9611_01");
+			break;
+		case 0x190:	/* front */
+			snprintf(buf, sizeof(buf), "apple/isp-s8000-set-%s.bin",
+				 m == 2 ? "1422_01" : "1421_01");
+			break;
+		default:
+			dev_info(isp->dev, "channel %u: sensor %#x has no known set-file\n", ch,
+				 info[0x20 / 4]);
+			return;
+		}
+		dev_info(isp->dev, "channel %u: module %u, design %u: %s\n", ch, m, alt, buf);
+		if (isp_load_setfile(isp, ch, buf) == -ENOENT)
+			dev_info(isp->dev, "no %s, default tuning\n", buf);
 		return;
 	}
 	switch (info[0x20 / 4]) {
