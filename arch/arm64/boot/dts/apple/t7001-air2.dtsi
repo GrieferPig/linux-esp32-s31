@@ -600,3 +600,7 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+&gpu {
+	status = "okay";
+};
