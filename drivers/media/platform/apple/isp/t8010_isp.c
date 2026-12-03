@@ -24,6 +24,14 @@
  * buffer is gone. One camera streams at a time. For bring-up the firmware can
  * also be driven from debugfs (t8010-isp/): "power", "boot", "cmd" (raw
  * commands on the IO ring), "queue", "frame", "setfile", "regs", "pins".
+ *
+ * The A9 (S8000/S8003, "H8" ISP, version 5) runs a 32-bit firmware of the
+ * A8's generation through the same handshake, rings and commands. Its DART
+ * sits lower in the window, its PMU gates are the A8's, it has two
+ * reference clocks and three rails, and it needs three writes before its
+ * CPU starts. Its buffer pools follow the A8's numbering and its sensor
+ * modes are not known yet, so it has no V4L2 devices: debugfs (s8000-isp/)
+ * only, with the values not read in iOS as module parameters (s8000_*).
  */
 
 #include <linux/bitfield.h>
@@ -100,6 +108,9 @@
 #define CMD_CH_CONFIG_SELECT	0x107
 #define CMD_CH_SIF_PIXEL_FORMAT	0x115	/* u8 format, u8: {1, 0} = raw buffers 10-bit packed */
 #define CMD_CH_INFO_GET		0x10d
+#define CMD_CH_POOL_CONFIG_GET	0x116	/* CH_BUFFER_POOL_CONFIG_GET */
+#define POOL_CONFIG_LEN		0x110	/* the A8's: up to 15 records of 0x10 bytes from +0x10 */
+#define POOL_RECORDS		15
 #define CMD_CH_AE_FPS_MAX	0x208	/* +0xc: fps * 256 */
 #define CMD_CH_AE_FPS_MIN	0x20a	/* +0xc: fps * 256 */
 /* 3A and the torch (+8 channel; payloads from +0xc) */
@@ -149,6 +160,46 @@
 #define REFCLK_BUSY		BIT(30)
 #define REFCLK_EN		BIT(31)
 
+/*
+ * The A9's values that were inferred rather than read in iOS
+ * (re/CAMERA-6S.md in linux-on-iphone6-6s): changeable without a rebuild,
+ * logged when the driver binds. Pool ids and the metadata size of -1 are
+ * the ones CH_BUFFER_POOL_CONFIG_GET reports for each channel at boot;
+ * other values apply to every channel.
+ */
+static uint s8000_refclk = 0x81000018;	/* ADT byte 0x58: source 1, divider 24 */
+module_param(s8000_refclk, uint, 0644);
+MODULE_PARM_DESC(s8000_refclk, "A9: the sensors' reference clock setting in the PMGR, at power-on");
+static uint s8000_pin_func = 1;
+module_param(s8000_pin_func, uint, 0644);
+MODULE_PARM_DESC(s8000_pin_func, "A9: the reference clock pads' function at power-on (1 or 2)");
+static uint s8000_irq_index;
+module_param(s8000_irq_index, uint, 0444);
+MODULE_PARM_DESC(s8000_irq_index, "A9: which of the ISP's interrupts (0-3: AIC 92-95) to take");
+static int s8000_meta_pool = -1;
+module_param(s8000_meta_pool, int, 0644);
+MODULE_PARM_DESC(s8000_meta_pool, "A9: the metadata pool id (-1: the channel's, from the firmware)");
+static int s8000_preview_pool = -1;
+module_param(s8000_preview_pool, int, 0644);
+MODULE_PARM_DESC(s8000_preview_pool, "A9: the frame pool id (-1: the channel's, from the firmware)");
+static int s8000_meta_size = -1;
+module_param(s8000_meta_size, int, 0644);
+MODULE_PARM_DESC(s8000_meta_size, "A9: the metadata buffers' size (-1: the channel's, from the firmware)");
+static uint s8000_platform_id;
+module_param(s8000_platform_id, uint, 0644);
+MODULE_PARM_DESC(s8000_platform_id, "A9: the camera platform for the firmware (0: the device tree's)");
+
+/*
+ * Until CH_BUFFER_POOL_CONFIG_GET says otherwise: the metadata and frame
+ * pools and the metadata size the 6s reports, pools 1 and 2 on channel 0,
+ * 16 and 17 on channel 1 (15 pools per channel).
+ */
+#define S8000_META_POOL		1
+#define S8000_PREVIEW_POOL	2
+#define S8000_CHAN_POOLS	15
+#define S8000_META_SIZE		0x2c40
+#define MAX_CAM_CHANS		8	/* channels asked for CH_INFO_GET */
+
 enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 
 /* what differs between the ISPs this driver runs */
@@ -164,7 +215,27 @@ struct isp_soc {
 	bool refclk_en;			/* ISP_REFCLK_EN 0 and 2 written 0 at power-on */
 	const char * const *rails;
 	unsigned int n_rails;
+	u32 version;			/* ISP_VERSION >> 16, checked if set */
+	const struct isp_reg_val {
+		u32 off, val;
+	} *pre_boot;			/* written before the CPU starts */
+	unsigned int n_pre_boot;
+	u32 stop_drain;			/* read 8 times after the CPU stops */
+	bool cameras;			/* V4L2 devices, the torch LED, set-files */
+	/*
+	 * Bring-up (A9): the boot logged at info level, the buffer pools
+	 * from CH_BUFFER_POOL_CONFIG_GET, the s8000_* module parameters
+	 */
+	bool bringup;
 };
+
+/* boot progress: at info level while a SoC is brought up */
+#define isp_note(isp, fmt, ...) do {					\
+	if ((isp)->soc->bringup)					\
+		dev_info((isp)->dev, fmt, ##__VA_ARGS__);		\
+	else								\
+		dev_dbg((isp)->dev, fmt, ##__VA_ARGS__);		\
+} while (0)
 
 /* first-fit allocator over part of the window, units of 1 << order bytes */
 struct isp_heap {
@@ -288,6 +359,8 @@ struct t8010_isp {
 	struct dev_pm_domain_list *pds;
 	u32 platform_id;
 	const char *fw_default;
+	u32 pool_id[MAX_CAM_CHANS][2];	/* bring-up: each channel's metadata and frame pools */
+	u32 meta_size[MAX_CAM_CHANS];	/* bring-up: each channel's metadata size */
 
 	struct mutex lock;		/* the firmware: power, rings, buffers, streams */
 	bool powered, booted;
@@ -716,6 +789,65 @@ static bool isp_is_spare(struct isp_video *v, unsigned int tag)
 	return false;
 }
 
+/*
+ * Channel @ch's pool of @type (POOL_META, POOL_PREVIEW). The A10 numbers its
+ * pools channel * 22 + type; the A9's firmware, like the A8's, numbers them
+ * in the order CH_BUFFER_POOL_CONFIG_GET reports them.
+ */
+static u32 isp_pool(struct t8010_isp *isp, u32 ch, u32 type)
+{
+	int p = type == POOL_META ? READ_ONCE(s8000_meta_pool) : READ_ONCE(s8000_preview_pool);
+
+	if (!isp->soc->bringup)
+		return ch * POOLS_PER_CHAN + type;
+	if (p >= 0)
+		return p;
+	return ch < MAX_CAM_CHANS ? isp->pool_id[ch][type] : U32_MAX;
+}
+
+/* the A9's metadata buffers' size on channel @ch */
+static u32 isp_meta_size(struct t8010_isp *isp, u32 ch)
+{
+	int n = READ_ONCE(s8000_meta_size);
+
+	if (n > 0)
+		return n;
+	return ch < MAX_CAM_CHANS ? isp->meta_size[ch] : 0;
+}
+
+/* until the firmware reports them */
+static void isp_pool_defaults(struct t8010_isp *isp)
+{
+	unsigned int ch;
+
+	for (ch = 0; ch < MAX_CAM_CHANS; ch++) {
+		isp->pool_id[ch][POOL_META] = S8000_META_POOL + ch * S8000_CHAN_POOLS;
+		isp->pool_id[ch][POOL_PREVIEW] = S8000_PREVIEW_POOL + ch * S8000_CHAN_POOLS;
+		isp->meta_size[ch] = S8000_META_SIZE;
+	}
+}
+
+/* a pool's kind (POOL_META, POOL_PREVIEW, else neither) and its channel */
+static u32 isp_pool_kind(struct t8010_isp *isp, u32 pool, u32 *chan)
+{
+	u32 ch;
+
+	if (!isp->soc->bringup) {
+		if (chan)
+			*chan = pool / POOLS_PER_CHAN;
+		return pool % POOLS_PER_CHAN;
+	}
+	for (ch = 0; ch < MAX_CAM_CHANS; ch++) {
+		if (chan)
+			*chan = ch;
+		if (pool == isp_pool(isp, ch, POOL_META))
+			return POOL_META;
+		if (pool == isp_pool(isp, ch, POOL_PREVIEW))
+			return POOL_PREVIEW;
+	}
+	return POOLS_PER_CHAN;
+}
+
 static void isp_service_buf_t2h(struct t8010_isp *isp)
 {
 	struct isp_chan *c = isp->buf_t2h;
@@ -775,12 +907,12 @@ static void isp_service_buf_t2h(struct t8010_isp *isp)
 				isp_spare_check(isp, requeue, &nr);
 				continue;
 			}
-			if (b->pool % POOLS_PER_CHAN == POOL_META)
+			if (isp_pool_kind(isp, b->pool, NULL) == POOL_META)
 				isp_parse_meta(isp, b);
 			/* a stopping stream takes its metadata buffers back for good */
 			if (isp->hold || (isp->streaming && isp->streaming->stopping))
 				continue;
-			if (b->pool % POOLS_PER_CHAN == POOL_PREVIEW) {
+			if (isp_pool_kind(isp, b->pool, NULL) == POOL_PREVIEW) {
 				/* keep the newest frame, requeue the one before */
 				if (isp->latest >= 0 && nr < BUF_MSG_MAX)
 					requeue[nr++] = isp->latest;
@@ -1032,13 +1164,18 @@ static u32 isp_refclk_rd(struct t8010_isp *isp, unsigned int n)
 	return n < isp->soc->n_refclk ? readl(isp->refclk + 4 * n) : 0;
 }
 
+static u32 isp_refclk_cfg(struct t8010_isp *isp)
+{
+	return isp->soc->bringup ? READ_ONCE(s8000_refclk) : REFCLK_CFG;
+}
+
 static void isp_refclk(struct t8010_isp *isp, unsigned int n, bool on)
 {
 	void __iomem *r = isp->refclk + 4 * n;
 	u32 v = readl(r);
 
 	if (on)
-		v = (v & REFCLK_KEEP) | REFCLK_CFG;
+		v = (v & REFCLK_KEEP) | isp_refclk_cfg(isp);
 	else
 		v &= ~REFCLK_EN;
 	writel(v, r);
@@ -1089,9 +1226,12 @@ static int isp_power_on(struct t8010_isp *isp)
 	isp_wr(isp, ISP_IRQ_ENABLE, 0);
 	isp_wr(isp, ISP_IRQ_CLEAR, isp_rd(isp, ISP_IRQ_PENDING));
 	enable_irq(isp->irq);
-	dev_dbg(isp->dev, "on: version %#x, CPU control %#x, refclk %#x %#x %#x\n",
+	isp_note(isp, "on: version %#x, CPU control %#x, refclk %#x %#x %#x\n",
 		isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL), isp_refclk_rd(isp, 0),
 		isp_refclk_rd(isp, 1), isp_refclk_rd(isp, 2));
+	if (isp->soc->version && isp_rd(isp, ISP_VERSION) >> 16 != isp->soc->version)
+		dev_warn(isp->dev, "ISP version %#x, expected %u\n", isp_rd(isp, ISP_VERSION),
+			 isp->soc->version);
 
 	/* the sensors: reference clocks, strobe supply, out of shutdown */
 	for (i = 0; i < isp->soc->n_refclk; i++)
@@ -1100,7 +1240,11 @@ static int isp_power_on(struct t8010_isp *isp)
 		isp_wr(isp, ISP_REFCLK_EN(0), 0);
 		isp_wr(isp, ISP_REFCLK_EN(2), 0);
 	}
-	isp_pins(isp, isp->pin_func ? isp->pin_func : 1);
+	isp_pins(isp, isp->pin_func ? isp->pin_func :
+		 isp->soc->bringup ? READ_ONCE(s8000_pin_func) : 1);
+	if (isp->soc->bringup)
+		dev_info(isp->dev, "reference clocks %#x %#x, pads function %u\n",
+			 isp_refclk_rd(isp, 0), isp_refclk_rd(isp, 1), isp->pin_func);
 	usleep_range(1000, 2000);
 	gpiod_set_value_cansleep(isp->strobe, 1);
 	for (i = 0; i < 3; i++) {
@@ -1122,6 +1266,9 @@ static void isp_stop_cpu(struct t8010_isp *isp)
 		isp_wr(isp, isp->soc->pmu_gates[i], 0xffff);
 	for (i = 0; i < 3; i++)
 		isp_wr(isp, ISP_CPU_IRQMASK(i), 0xffffffff);
+	if (isp->soc->stop_drain)
+		for (i = 0; i < 8; i++)
+			isp_rd(isp, isp->soc->stop_drain);
 	msleep(50);
 }
 
@@ -1198,6 +1345,60 @@ static int isp_wait_gpio(struct t8010_isp *isp, unsigned int n, u32 want, const 
 	return 0;
 }
 
+/* bring-up: the scratch registers at each step of the handshake */
+static void isp_log_gpios(struct t8010_isp *isp, const char *step)
+{
+	if (isp->soc->bringup)
+		dev_info(isp->dev, "%s: GPIO %#x %#x %#x %#x %#x %#x %#x %#x\n", step,
+			 isp_rd(isp, ISP_GPIO(0)), isp_rd(isp, ISP_GPIO(1)),
+			 isp_rd(isp, ISP_GPIO(2)), isp_rd(isp, ISP_GPIO(3)),
+			 isp_rd(isp, ISP_GPIO(4)), isp_rd(isp, ISP_GPIO(5)),
+			 isp_rd(isp, ISP_GPIO(6)), isp_rd(isp, ISP_GPIO(7)));
+}
+
+/*
+ * Bring-up: a channel's buffer pools, logged; its metadata and frame pool
+ * ids (types 0 and 1) and metadata size are kept. The firmware reports as
+ * many records as +0xc asks for ("Not all the supported pools are
+ * reported!" with 0).
+ */
+static void isp_pool_config(struct t8010_isp *isp, u32 ch)
+{
+	unsigned int i;
+	u32 *buf;
+	int ret;
+
+	buf = kzalloc(POOL_CONFIG_LEN, GFP_KERNEL);
+	if (!buf)
+		return;
+	buf[1] = CMD_CH_POOL_CONFIG_GET;
+	buf[2] = ch;
+	buf[3] = POOL_RECORDS;
+	ret = isp_cmd(isp, isp->io, buf, POOL_CONFIG_LEN, POOL_CONFIG_LEN, 5000);
+	dev_info(isp->dev, "channel %u: CH_BUFFER_POOL_CONFIG_GET %d, status %#x\n", ch, ret,
+		 buf[1] >> 16);
+	for (i = 0; !ret && i < POOL_RECORDS; i++) {
+		const u8 *r = (u8 *)buf + 0x10 + 0x10 * i;
+		u16 type = get_unaligned_le16(r), id = get_unaligned_le16(r + 2);
+		u32 size = get_unaligned_le32(r + 8);
+
+		if (!memchr_inv(r, 0, 0x10))
+			continue;
+		dev_info(isp->dev, "channel %u pool %u: type %u id %u count %u size %#x: %*ph\n",
+			 ch, i, type, id, get_unaligned_le16(r + 6), size, 0x10, r);
+		if (ch >= MAX_CAM_CHANS || type > POOL_PREVIEW)
+			continue;
+		isp->pool_id[ch][type] = id;
+		if (type == POOL_META && size && size <= SZ_1M)
+			isp->meta_size[ch] = size;
+	}
+	kfree(buf);
+	if (ch < MAX_CAM_CHANS)
+		dev_info(isp->dev, "channel %u: metadata pool %u (%#x bytes), frames pool %u\n", ch,
+			 isp_pool(isp, ch, POOL_META), isp_meta_size(isp, ch),
+			 isp_pool(isp, ch, POOL_PREVIEW));
+}
+
 static struct isp_chan *isp_find_chan(struct t8010_isp *isp, const char *name)
 {
 	unsigned int i;
@@ -1240,8 +1441,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	memset(isp->win, 0, fw_size + IPC_SIZE);
 	memcpy(isp->win, fw->data, fw->size);
 	release_firmware(fw);
-	dev_dbg(isp->dev, "%s: %zu MB window at %pad\n", fw_name, isp->win_size >> 20,
-		&isp->win_iova);
+	isp_note(isp, "%s: %zu MB window at %pad\n", fw_name, isp->win_size >> 20,
+		 &isp->win_iova);
 	if (isp->win_iova < SZ_2G) {	/* a bypassed access must not hit RAM */
 		ret = -ERANGE;
 		goto fail;
@@ -1260,6 +1461,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		isp_stop_cpu(isp);
 	for (i = 0; i < 8; i++)
 		isp_wr(isp, ISP_GPIO(i), 0);
+	for (i = 0; i < isp->soc->n_pre_boot; i++)
+		isp_wr(isp, isp->soc->pre_boot[i].off, isp->soc->pre_boot[i].val);
 
 	/* The DART driver sets the SMMU in front of dart-isp to translate. */
 
@@ -1275,11 +1478,12 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	ret = isp_wait_gpio(isp, 7, MAGIC_WAKE, "wake");
 	if (ret)
 		goto fail;
+	isp_log_gpios(isp, "wake");
 	n_chan = isp_rd(isp, ISP_GPIO(0));
 	ipc_size = isp_rd(isp, ISP_GPIO(1)) + 1;
 	heap_size = isp_rd(isp, ISP_GPIO(3));
-	dev_dbg(isp->dev, "awake: %u channels, IPC %#x, heap %#x (GPIO2 %#x, GPIO4 %#x)\n",
-		n_chan, ipc_size, heap_size, isp_rd(isp, ISP_GPIO(2)), isp_rd(isp, ISP_GPIO(4)));
+	isp_note(isp, "awake: %u channels, IPC %#x, heap %#x (GPIO2 %#x, GPIO4 %#x)\n",
+		 n_chan, ipc_size, heap_size, isp_rd(isp, ISP_GPIO(2)), isp_rd(isp, ISP_GPIO(4)));
 	if (!n_chan || n_chan > MAX_CHANS || ipc_size > IPC_SIZE - 0x1000) {
 		ret = -EINVAL;
 		goto fail;
@@ -1301,7 +1505,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	args[3] = max_t(size_t, isp->win_size, FW_WINDOW) - fw_size;	/* shared memory */
 	args[4] = heap_rel;
 	args[5] = heap ? ALIGN(max_t(u32, heap_size, 0x1000), PAGE_SIZE) : 0;
-	args[6] = isp->platform_id;
+	args[6] = isp->soc->bringup && READ_ONCE(s8000_platform_id) ?
+		  READ_ONCE(s8000_platform_id) : isp->platform_id;
 	args[0xf] = 0xc;
 	/* pairs with the firmware's read of the arguments after MAGIC_ARGS */
 	wmb();
@@ -1311,6 +1516,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	ret = isp_wait_gpio(isp, 7, MAGIC_WAKE, "channel table");
 	if (ret)
 		goto fail;
+	isp_log_gpios(isp, "channel table");
 	table_rel = isp_rd(isp, ISP_GPIO(0));
 	for (i = 0; i < n_chan; i++) {
 		u8 *e = isp_ptr(isp, table_rel + 0x100 * i, 0x100);
@@ -1327,8 +1533,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		c->rel = *(u32 *)(e + 0x4c);
 		c->ring = isp_ptr(isp, c->rel, c->num * SLOT_SIZE);
 		c->cursor = 0;
-		dev_dbg(isp->dev, "channel %-12s type %u src %u slots %u at %#x, slot 0: %*ph\n",
-			c->name, c->type, c->src, c->num, c->rel, 12, c->ring);
+		isp_note(isp, "channel %-12s type %u src %u slots %u at %#x, slot 0: %*ph\n",
+			 c->name, c->type, c->src, c->num, c->rel, 12, c->ring);
 		if (!c->ring || !c->num || c->src > 31) {
 			ret = -EINVAL;
 			goto fail;
@@ -1357,6 +1563,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		dev_err(isp->dev, "no ack of the channel table (GPIO3 %#x)\n", i);
 		goto fail;
 	}
+	isp_log_gpios(isp, "table acked");
 
 	isp->terminal = isp_find_chan(isp, "TERMINAL");
 	isp->io = isp_find_chan(isp, "IO");
@@ -1376,24 +1583,34 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	isp_wr(isp, ISP_IRQ_ENABLE, 0xf);
 	WRITE_ONCE(isp->booted, true);
 	schedule_delayed_work(&isp->poll, msecs_to_jiffies(200));
-	dev_dbg(isp->dev, "booted\n");
+	isp_note(isp, "booted\n");
+	if (isp->soc->bringup)
+		isp_pool_defaults(isp);
 
 	/* logging on, start, what is there */
 	{
 		u32 one = 1, reply[64], chans, ch;
+		unsigned int o;
 
 		isp_cmd_simple(isp, 0x4, 0xc, &one, 1, NULL);		/* PRINT_ENABLE */
 		isp_cmd_simple(isp, 0x0, 0x8, NULL, 0, NULL);		/* START */
 		if (!isp_cmd_simple(isp, 0x3, 0x1c, NULL, 0, reply)) {	/* CONFIG_GET */
-			dev_dbg(isp->dev, "config: %*ph\n", 0x1c, reply);
-			chans = min(reply[3], 8U);
+			isp_note(isp, "config: %*ph\n", 0x1c, reply);
+			chans = min_t(u32, reply[3], MAX_CAM_CHANS);
 			for (ch = 0; ch < chans; ch++) {
 				if (isp_cmd_simple(isp, CMD_CH_INFO_GET, 200, &ch, 1, reply))
 					continue;
-				dev_dbg(isp->dev, "channel %u: present %#x, sensor %#x\n", ch,
-					reply[0x60 / 4], reply[0x20 / 4]);
-				if (reply[0x60 / 4])
+				isp_note(isp, "channel %u: present %#x, sensor %#x\n", ch,
+					 reply[0x60 / 4], reply[0x20 / 4]);
+				/* not at info level: it holds the camera module's serial number */
+				if (isp->soc->bringup)
+					for (o = 0; o < 200; o += 32)
+						dev_dbg(isp->dev, "channel %u info +%#04x: %*ph\n",
+							ch, o, min(32U, 200 - o), (u8 *)reply + o);
+				if (reply[0x60 / 4] && isp->soc->cameras)
 					isp_auto_setfile(isp, ch, reply);
+				if (reply[0x60 / 4] && isp->soc->bringup)
+					isp_pool_config(isp, ch);
 			}
 		}
 	}
@@ -3367,13 +3584,15 @@ static const struct file_operations isp_setfile_fops = {
 
 /*
  * "POOL COUNT PLANE0 [PLANE1]": allocate COUNT buffers of PLANE0 (+ PLANE1)
- * bytes for pool POOL and queue them; "hold 1" stops requeueing returned
+ * bytes for pool POOL and queue them (on the A9 PLANE0 0 for the metadata
+ * pool is the firmware's metadata size); "hold 1" stops requeueing returned
  * buffers (the newest preview frame stays readable), "hold 0" resumes.
  */
 static ssize_t isp_queue_write(struct file *f, const char __user *ubuf, size_t len, loff_t *pos)
 {
 	struct t8010_isp *isp = file_inode(f)->i_private;
 	unsigned int pool, count, p0, p1 = 0, idx[BUF_MSG_MAX], i, n = 0;
+	u32 ch;
 	char buf[64];
 	int ret = 0;
 
@@ -3387,8 +3606,14 @@ static ssize_t isp_queue_write(struct file *f, const char __user *ubuf, size_t l
 		isp->hold = i;
 		goto out;
 	}
-	if (sscanf(buf, "%u %u %u %u", &pool, &count, &p0, &p1) < 3 || !count ||
-	    count > BUF_MSG_MAX || !p0) {
+	if (sscanf(buf, "%u %u %u %u", &pool, &count, &p0, &p1) < 3) {
+		ret = -EINVAL;
+		goto out;
+	}
+	/* bring-up: a metadata buffer of size 0 is the firmware's size */
+	if (!p0 && isp->soc->bringup && isp_pool_kind(isp, pool, &ch) == POOL_META)
+		p0 = isp_meta_size(isp, ch);
+	if (!count || count > BUF_MSG_MAX || !p0) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3532,7 +3757,7 @@ static int isp_probe(struct platform_device *pdev)
 	debugfs_create_file("frame", 0400, isp->dbg, isp, &isp_frame_fops);
 	debugfs_create_file("setfile", 0200, isp->dbg, isp, &isp_setfile_fops);
 
-	isp->irq = platform_get_irq(pdev, 0);
+	isp->irq = platform_get_irq(pdev, isp->soc->bringup ? s8000_irq_index : 0);
 	if (isp->irq < 0)
 		return isp->irq;
 	ret = devm_request_threaded_irq(dev, isp->irq, NULL, isp_irq_thread,
@@ -3540,6 +3765,16 @@ static int isp_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_debugfs;
 
+	if (!isp->soc->cameras) {
+		isp_pool_defaults(isp);
+		dev_info(dev, "%u power domains, platform %#x, %s, irq %d; debugfs %s/\n",
+			 isp->pds->num_pds, isp->platform_id, isp->fw_default, isp->irq,
+			 isp->soc->name);
+		dev_info(dev, "s8000_refclk %#x, s8000_pin_func %u, s8000_irq_index %u, s8000_meta_pool %d, s8000_preview_pool %d, s8000_meta_size %d, s8000_platform_id %#x\n",
+			 s8000_refclk, s8000_pin_func, s8000_irq_index, s8000_meta_pool,
+			 s8000_preview_pool, s8000_meta_size, s8000_platform_id);
+		return 0;
+	}
 	for (i = 0; i < ARRAY_SIZE(isp->video); i++) {
 		ret = isp_video_register(isp, i);
 		if (!ret)
@@ -3574,10 +3809,12 @@ static void isp_remove(struct platform_device *pdev)
 	struct t8010_isp *isp = platform_get_drvdata(pdev);
 	unsigned int i;
 
-	led_classdev_unregister(&isp->torch_led);	/* turns the torch off */
-	isp_set_torch(isp, 0);
-	for (i = 0; i < ARRAY_SIZE(isp->video); i++)
-		isp_camera_unregister(&isp->video[i]);
+	if (isp->soc->cameras) {
+		led_classdev_unregister(&isp->torch_led);	/* turns the torch off */
+		isp_set_torch(isp, 0);
+		for (i = 0; i < ARRAY_SIZE(isp->video); i++)
+			isp_camera_unregister(&isp->video[i]);
+	}
 	debugfs_remove_recursive(isp->dbg);
 	cancel_delayed_work_sync(&isp->off_work);
 	mutex_lock(&isp->lock);
@@ -3628,10 +3865,42 @@ static const struct isp_soc isp_t8010 = {
 	.refclk_en = true,
 	.rails = isp_t8010_rails,
 	.n_rails = ARRAY_SIZE(isp_t8010_rails),
+	.cameras = true,
+};
+
+/* the A8's layout: 0x24-0x40 and 0x48-0x64, busy at 0x44 and 0x68 */
+static const u16 isp_s8000_pmu_gates[] = {
+	0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40,
+	0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64,
+};
+static const char * const isp_s8000_rails[] = { "cam-avdd", "cam-avdd2", "cam0" };
+/* iOS's version 5 path (AppleH6CamIn) */
+static const struct isp_reg_val isp_s8000_pre_boot[] = {
+	{ 0x20, 0x80550034 }, { 0x10080c, 0x60000001 }, { 0x100040, 0x000f0401 },
+};
+
+static const struct isp_soc isp_s8000 = {
+	.name = "s8000-isp",
+	.fw_name = "apple/isp-s8000.bin",
+	.fw_size = 0x400000,
+	.lo_end = 0x22000,		/* first window: 0..0x22000 */
+	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
+	.pmu_gates = isp_s8000_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
+	.pmu_busy = { 0x44, 0x68 },
+	.n_refclk = 2,
+	.rails = isp_s8000_rails,
+	.n_rails = ARRAY_SIZE(isp_s8000_rails),
+	.version = 5,
+	.pre_boot = isp_s8000_pre_boot,
+	.n_pre_boot = ARRAY_SIZE(isp_s8000_pre_boot),
+	.stop_drain = 0x10081c,
+	.bringup = true,
 };
 
 static const struct of_device_id isp_of_match[] = {
 	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
+	{ .compatible = "apple,s8000-isp", .data = &isp_s8000 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, isp_of_match);
@@ -3647,6 +3916,6 @@ static struct platform_driver isp_driver = {
 };
 module_platform_driver(isp_driver);
 
-MODULE_DESCRIPTION("Apple A10 (T8010) camera ISP, bring-up");
+MODULE_DESCRIPTION("Apple A9 (S8000) and A10 (T8010) camera ISP, bring-up");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_IMPORT_NS("DMA_BUF");
