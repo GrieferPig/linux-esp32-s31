@@ -52,6 +52,7 @@ struct esp_dma2d_jpeg_cfg {
 	enum esp_dma2d_mb_size mb_size;
 	enum esp_dma2d_rx_csc rx_csc;
 	u8 rx_post_scramble;		/* 0=210 (BGR), 1=201 (RGB565), 5=012 (RGB888) */
+	bool rx_full_range;		/* P4 JPEG full-range YCbCr input */
 	u32 *rx_bytes_out;		/* optional: filled on RX EOF with actual 1D RX bytes */
 };
 

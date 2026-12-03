@@ -22,7 +22,7 @@
 
 #include "../../../dma/espressif-dma2d.h"
 
-/* TRM ch.40 PPA — SRM and Blend/Fill registers (IDF hw_ver1/soc/ppa_reg.h). */
+/* TRM rev1.3 ch.35 PPA — SRM and Blend/Fill registers (IDF hw_ver1). */
 #define PPA_IRQ_CLEAR		0x1c
 #define PPA_SRM_IRQS		(BIT(0) | BIT(2))
 #define PPA_BLEND_IRQS		(BIT(1) | BIT(3))
@@ -436,6 +436,17 @@ static int ppa_pixfmt_info(u32 pixfmt, u8 *cm, u8 *pbyte, u8 *bpp)
 	}
 }
 
+static void ppa_blend_start(struct ppa_device *ppa, u32 mode)
+{
+	/*
+	 * TRM rev1.3 ch.35.7.4–5 — program BLEND_EN and the operation
+	 * before strobing BLEND_TRANS_MODE_UPDATE (IDF ppa_ll_blend_start()).
+	 */
+	writel(mode | PPA_BLEND_EN, ppa->base + PPA_BLEND_TRANS_MODE);
+	writel(mode | PPA_BLEND_EN | PPA_BLEND_MODE_UPDATE,
+	       ppa->base + PPA_BLEND_TRANS_MODE);
+}
+
 /* TRM ch.40 PPA / IDF ppa_fill.c: solid ROI fill via BLEND engine + RX 2D-DMA. */
 static int ppa_do_fill(struct ppa_device *ppa, const struct esp_ppa_fill_req *req)
 {
@@ -524,8 +535,7 @@ static int ppa_do_fill(struct ppa_device *ppa, const struct esp_ppa_fill_req *re
 	writel(FIELD_PREP(PPA_BLEND_HB, req->block_w) |
 	       FIELD_PREP(PPA_BLEND_VB, req->block_h),
 	       ppa->base + PPA_BLEND_TX_SIZE);
-	writel(PPA_BLEND_FILL_EN | PPA_BLEND_EN | PPA_BLEND_MODE_UPDATE,
-	       ppa->base + PPA_BLEND_TRANS_MODE);
+	ppa_blend_start(ppa, PPA_BLEND_FILL_EN);
 
 	if (!wait_for_completion_timeout(&ppa->dma_done, msecs_to_jiffies(PPA_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
@@ -706,8 +716,7 @@ static int ppa_do_blend(struct ppa_device *ppa, const struct esp_ppa_blend_req *
 	writel(0x00ffffff, ppa->base + PPA_CK_FG_LOW);
 	writel(0x00000000, ppa->base + PPA_CK_FG_HIGH);
 	writel(0x00000000, ppa->base + PPA_CK_DEFAULT);
-	writel(PPA_BLEND_EN | PPA_BLEND_MODE_UPDATE,
-	       ppa->base + PPA_BLEND_TRANS_MODE);
+	ppa_blend_start(ppa, 0);
 
 	if (!wait_for_completion_timeout(&ppa->dma_done, msecs_to_jiffies(PPA_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;

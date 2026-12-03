@@ -4,6 +4,8 @@
  * overwriting dequeued buffers. Read-only NOMMU mmap and blocking read/DQBUF.
  * Sensor settings: Espressif esp-video-components 48c1892af113 (Apache-2.0).
  */
+#include <linux/clk.h>
+#include <linux/reset.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/i2c.h>
@@ -26,6 +28,8 @@
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-memops.h>
 #include <media/videobuf2-v4l2.h>
+
+#include "esp32p4-isp.h"
 
 #define WIDTH 800
 #define HEIGHT 640
@@ -80,10 +84,8 @@ struct p4_cam {
 
 #define P4_CSI_BUS_CLOCKS        0x18
 #define P4_CSI_DPHY_CLOCK        0x3c
-#define P4_CSI_ISP_CLOCK         0xa8
-#define P4_CSI_ISP_DIV           0xac
 #define P4_CSI_RESETS            0xc0
-#define P4_CSI_RESET_MASK        (BIT(27) | BIT(28) | BIT(29))
+#define P4_CSI_RESET_MASK        (BIT(27) | BIT(28))
 
 #define CSI_N_LANES              0x04
 #define CSI_RESETN               0x08
@@ -115,6 +117,8 @@ struct p4_cam {
                                   BIT(13) | BIT(10) | BIT(6))
 #define ISP_MIPI_DATA_EN         BIT(0)
 #define ISP_ENABLE               BIT(1)
+#define ISP_CSI_CONFIG		(GENMASK(31, 24) | BIT(13) | BIT(10) | BIT(6) | \
+				 ISP_ENABLE | ISP_MIPI_DATA_EN)
 
 /* VDMA channel 0 is reserved for display. */
 #define CSI_DMA_CH               1
@@ -178,13 +182,8 @@ static int csi_receiver_init(struct p4_cam *cam)
     /* Configure only CSI clocks and resets. The DSI driver owns VDMA global
      * configuration and the shared 2.5 V MIPI supply on this board.
      */
-    csi_update(cam->clkrst + P4_CSI_BUS_CLOCKS, BIT(10) | BIT(11),
-               BIT(10) | BIT(11));
+	csi_update(cam->clkrst + P4_CSI_BUS_CLOCKS, BIT(11), BIT(11));
     csi_update(cam->clkrst + P4_CSI_DPHY_CLOCK, GENMASK(4, 2), BIT(4));
-    /* ISP functional clock is PLL_F240M / 3. */
-    csi_update(cam->clkrst + P4_CSI_ISP_CLOCK, GENMASK(25, 23), BIT(23));
-    csi_update(cam->clkrst + P4_CSI_ISP_DIV, GENMASK(7, 0), 2);
-    csi_update(cam->clkrst + P4_CSI_ISP_CLOCK, BIT(25), BIT(25));
     csi_update(cam->clkrst + P4_CSI_RESETS, P4_CSI_RESET_MASK,
                P4_CSI_RESET_MASK);
     csi_update(cam->clkrst + P4_CSI_RESETS, P4_CSI_RESET_MASK, 0);
@@ -227,13 +226,13 @@ static int csi_receiver_init(struct p4_cam *cam)
     writel(0, bridge + CSI_BRG_INT_ENA);
     writel(U32_MAX, bridge + CSI_BRG_INT_CLR);
 
-    csi_update(isp + ISP_CLK_EN, BIT(0), BIT(0));
-    writel(0, isp + ISP_CNTL);
+	esp32p4_isp_update_bits(isp + ISP_CLK_EN, BIT(0), BIT(0));
     writel(0, isp + ISP_INT_ENA);
     writel(U32_MAX, isp + ISP_INT_CLR);
     writel(BIT(27) | ((WIDTH - 1) << 12) | (HEIGHT - 1),
            isp + ISP_FRAME_CFG); /* GBRG */
-    writel(ISP_RGB565 | ISP_MIPI_DATA_EN | ISP_ENABLE, isp + ISP_CNTL);
+	esp32p4_isp_update_bits(isp + ISP_CNTL, ISP_CSI_CONFIG,
+			       ISP_RGB565 | ISP_MIPI_DATA_EN | ISP_ENABLE);
 
     csi_dma_configure(cam);
     return 0;
@@ -255,7 +254,7 @@ static void csi_receiver_stop(struct p4_cam *cam)
         dev_err_ratelimited(&cam->client->dev, "CSI VDMA channel did not stop\n");
     writel(U32_MAX, &ch->int_clr0.val);
     writel(0, cam->bridge + CSI_BRG_ENABLE);
-    writel(0, cam->isp + ISP_CNTL);
+	esp32p4_isp_update_bits(cam->isp + ISP_CNTL, ISP_ENABLE | ISP_MIPI_DATA_EN, 0);
     writel(0, cam->host + CSI_RESETN);
     cam->receiver_on = false;
 }
@@ -599,30 +598,45 @@ static void release_video(struct video_device *vdev)
  */
 static int camera_link_display(struct device *dev)
 {
-    struct device_node *np;
-    struct platform_device *supplier;
-    struct device_link *link;
+	struct device_node *np;
+	struct platform_device *supplier;
+	struct device_link *link;
+	int ret = -EPROBE_DEFER;
 
-    np = of_parse_phandle(dev->of_node, "espressif,mipi-supplier", 0);
-    if (!np)
-        return -EINVAL;
-    supplier = of_find_device_by_node(np);
-    of_node_put(np);
-    if (!supplier)
-        return -EPROBE_DEFER;
+	np = of_parse_phandle(dev->of_node, "espressif,mipi-supplier", 0);
+	if (!np)
+		return -EINVAL;
+	supplier = of_find_device_by_node(np);
+	of_node_put(np);
+	if (!supplier)
+		return -EPROBE_DEFER;
 
-    link = device_link_add(dev, &supplier->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
-    put_device(&supplier->dev);
-    if (!link)
-        return -EINVAL;
-    if (READ_ONCE(link->status) != DL_STATE_CONSUMER_PROBE)
-        return -EPROBE_DEFER;
-    return 0;
+	/* A managed link can report CONSUMER_PROBE while the display is
+	 * still probing. Its MIPI rail and VDMA must already be initialized.
+	 */
+	if (!device_trylock(&supplier->dev))
+		goto put_supplier;
+	if (!device_is_bound(&supplier->dev))
+		goto unlock_supplier;
+
+	link = device_link_add(dev, &supplier->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	if (!link)
+		ret = -EINVAL;
+	else if (READ_ONCE(link->status) == DL_STATE_CONSUMER_PROBE)
+		ret = 0;
+
+unlock_supplier:
+	device_unlock(&supplier->dev);
+put_supplier:
+	put_device(&supplier->dev);
+	return ret;
 }
 
 static int camera_probe(struct i2c_client *client)
 {
     struct device_node *pool;
+	struct reset_control *isp_reset;
+	struct clk *isp_clk;
     struct resource res;
     struct p4_cam *cam;
     int high, low, ret;
@@ -632,6 +646,19 @@ static int camera_probe(struct i2c_client *client)
     mutex_init(&cam->mutex); spin_lock_init(&cam->lock); INIT_LIST_HEAD(&cam->pending);
     ret=camera_link_display(&client->dev);
     if (ret) goto free;
+	isp_clk = devm_clk_get_enabled(&client->dev, NULL);
+	if (IS_ERR(isp_clk)) {
+		ret = PTR_ERR(isp_clk);
+		goto free;
+	}
+	isp_reset = devm_reset_control_get_shared(&client->dev, NULL);
+	if (IS_ERR(isp_reset)) {
+		ret = PTR_ERR(isp_reset);
+		goto free;
+	}
+	ret = reset_control_reset(isp_reset);
+	if (ret)
+		goto free;
     cam->host=devm_ioremap(&client->dev, P4_CSI_HOST_BASE, 0x800);
     cam->bridge=devm_ioremap(&client->dev, P4_CSI_BRIDGE_BASE, 0x800);
     cam->isp=devm_ioremap(&client->dev, P4_CSI_ISP_BASE, 0x1000);
