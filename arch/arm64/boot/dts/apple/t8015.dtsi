@@ -248,6 +248,15 @@
 #endif
 	};
 
+	/*
+	 * The GPU's performance states (Fender power states 1 and 2, ADT sgx
+	 * gpu-num-perf-states). Left empty: without entries the driver runs
+	 * the GPU in its fastest state.
+	 */
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -708,6 +717,39 @@
 		 * region-size). The ADT lists its interrupts as 151, 150, 153,
 		 * 152, the order it lists the SMC's 210, 209, 212, 211 in.
 		 */
+		/*
+		 * The G10P GPU: RGX, the Fender power and boot block, and the
+		 * GFX-KF coprocessor (A7IOP) that runs its firmware. The
+		 * coprocessor is booted out of a PMGR reset of ps_gfx.
+		 */
+		gpu: gpu@204000000 {
+			compatible = "apple,t8015-gpu";
+			reg = <0x2 0x04000000 0x0 0x100000>,
+			      <0x2 0x04d00000 0x0 0x20000>,
+			      <0x2 0x04d20000 0x0 0x4000>;
+			reg-names = "rgx", "fender", "iop";
+			mboxes = <&gpu_mbox>;
+			power-domains = <&ps_gfx>;
+			resets = <&ps_gfx>;
+			operating-points-v2 = <&gpu_opp>;
+			firmware-name = "apple/gfx-t8015.bin";
+		};
+
+		/* ADT interrupts [260, 259, 262, 261], in the AOP's pairing */
+		gpu_mbox: mbox@204d28000 {
+			compatible = "apple,t8015-asc-mailbox";
+			reg = <0x2 0x04d28000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 259 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 260 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 261 IRQ_TYPE_LEVEL_HIGH>,
+				<AIC_IRQ 262 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+				"recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_gfx>;
+		};
+
 		aop: aop@234800000 {
 			compatible = "apple,t8015-aop";
 			reg = <0x2 0x34800000 0x0 0x4000>,
