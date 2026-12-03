@@ -8,6 +8,7 @@
 #include <linux/backlight.h>
 #include <linux/device.h>
 #include <linux/io.h>
+#include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
@@ -110,12 +111,21 @@ static int apple_pmic_bl_probe(struct platform_device *dev)
 	if (IS_ERR(bl))
 		return PTR_ERR(bl);
 
-	platform_set_drvdata(dev, data);
+	platform_set_drvdata(dev, bl);
 
 	level = apple_pmic_bl_get_brightness(bl);
 	bl->props.brightness = level < 0 ? max : min_t(int, level, max);
 
 	return 0;
+}
+
+static void apple_pmic_bl_shutdown(struct platform_device *dev)
+{
+	/* A kexec'd kernel takes the level over */
+	if (system_state == SYSTEM_RESTART)
+		return;
+
+	backlight_disable(platform_get_drvdata(dev));
 }
 
 static const struct of_device_id apple_pmic_bl_of_match[] = {
@@ -132,6 +142,7 @@ static struct platform_driver apple_pmic_bl_driver = {
 		.of_match_table = apple_pmic_bl_of_match
 	},
 	.probe		= apple_pmic_bl_probe,
+	.shutdown	= apple_pmic_bl_shutdown,
 };
 
 module_platform_driver(apple_pmic_bl_driver);
