@@ -1368,6 +1368,12 @@ static struct snd_soc_jack_pin cs42l71_jack_pins[] = {
 #define CS42L71_JACK_DEBOUNCE_MS	200	/* contacts bounce for ~50 ms */
 #define CS42L71_IRQ_STORM	50	/* interrupts per second */
 #define CS42L71_HTD_PRESENT	0x100077
+/*
+ * The jack work reads the codec over SPI, so it runs on a freezable
+ * workqueue: system sleep holds it from the freezer until every device is
+ * back. On system_wq a poll can run between the device phases, when the
+ * SPI controller's power domain is already off.
+ */
 #define CS42L71_JACK_POLL_MS	500
 
 static int cs42l71_htd_on(struct cs42l71 *cs)
@@ -1573,8 +1579,8 @@ static void cs42l71_jack_work(struct work_struct *work)
 
 	cs42l71_jack_update(cs);
 	if (cs->polling)
-		schedule_delayed_work(&cs->jack_work,
-				      msecs_to_jiffies(CS42L71_JACK_POLL_MS));
+		queue_delayed_work(system_freezable_wq, &cs->jack_work,
+				   msecs_to_jiffies(CS42L71_JACK_POLL_MS));
 }
 
 static irqreturn_t cs42l71_irq(int irq, void *data)
@@ -1598,7 +1604,7 @@ static irqreturn_t cs42l71_irq(int irq, void *data)
 			 st1);
 		disable_irq_nosync(irq);
 		cs->polling = true;
-		schedule_delayed_work(&cs->jack_work, 0);
+		queue_delayed_work(system_freezable_wq, &cs->jack_work, 0);
 		return IRQ_HANDLED;
 	}
 
@@ -1606,7 +1612,7 @@ static irqreturn_t cs42l71_irq(int irq, void *data)
 		return IRQ_NONE;
 	/* read 0x100077 once the contacts have settled */
 	if (st1 & CS42L71_HTD_PLUG)
-		mod_delayed_work(system_percpu_wq, &cs->jack_work,
+		mod_delayed_work(system_freezable_wq, &cs->jack_work,
 				 msecs_to_jiffies(CS42L71_JACK_DEBOUNCE_MS));
 	/* the centre button (status2 bit 0 pressed, bit 1 released) */
 	if (cs->jack_type == SND_JACK_HEADSET && (st2 & 0x03)) {
@@ -1809,7 +1815,7 @@ static int cs42l71_component_probe(struct snd_soc_component *component)
 	}
 
 	/* the first state is read here; the interrupt reports changes */
-	schedule_delayed_work(&cs->jack_work, 0);
+	queue_delayed_work(system_freezable_wq, &cs->jack_work, 0);
 	return 0;
 }
 
