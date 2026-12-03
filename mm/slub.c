@@ -5044,6 +5044,11 @@ static void *subslab_alloc(struct kmem_cache *s, gfp_t gfpflags)
 		goto init_slot;
 	}
 
+	if (unlikely(!allow_spin)) {
+		spin_unlock_irqrestore(&subslab_lock, flags);
+		return ERR_PTR(-EBUSY);
+	}
+
 	spin_unlock_irqrestore(&subslab_lock, flags);
 
 	{
@@ -5052,10 +5057,7 @@ static void *subslab_alloc(struct kmem_cache *s, gfp_t gfpflags)
 
 		if (unlikely(alloc_gfp & GFP_SLAB_BUG_MASK))
 			alloc_gfp = kmalloc_fix_flags(alloc_gfp);
-		if (unlikely(!allow_spin))
-			folio = (struct folio *)alloc_frozen_pages_nolock(0, NUMA_NO_NODE, 0);
-		else
-			folio = (struct folio *)alloc_frozen_pages(alloc_gfp, 0);
+		folio = (struct folio *)alloc_frozen_pages(alloc_gfp, 0);
 		if (!folio)
 			return NULL;
 
@@ -5073,17 +5075,7 @@ static void *subslab_alloc(struct kmem_cache *s, gfp_t gfpflags)
 		BUG_ON(!subslab_find_fit(0, nunits, align_units, &idx));
 		carrier->used_bm = GENMASK(nunits - 1, 0) << idx;
 
-		if (allow_spin) {
-			spin_lock_irqsave(&subslab_lock, flags);
-		} else if (!spin_trylock_irqsave(&subslab_lock, flags)) {
-			folio->mapping = NULL;
-			__folio_clear_slab(folio);
-			mod_node_page_state(folio_pgdat(folio),
-					    NR_SLAB_UNRECLAIMABLE_B, -PAGE_SIZE);
-			atomic_dec(&subslab_carriers_live);
-			free_frozen_pages(&folio->page, 0);
-			return ERR_PTR(-EBUSY);
-		}
+		spin_lock_irqsave(&subslab_lock, flags);
 		if (carrier->used_bm != SUBSLAB_FULL_BM)
 			list_add_tail(&carrier->lru, &subslab_avail_carriers);
 	}
@@ -8496,6 +8488,35 @@ void __kmem_obj_info(struct kmem_obj_info *kpp, void *object, struct slab *slab)
 	kpp->kp_slab_cache = s;
 	base = slab_address(slab);
 	objp0 = kasan_reset_tag(object);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (unlikely(esp32p4_is_subslab(slab))) {
+		const struct subslab_carrier *c = slab_to_carrier(slab);
+
+		kpp->kp_data_offset = 0;
+		if (objp0 < (const void *)c + SUBSLAB_SIZE ||
+		    objp0 >= (const void *)c + PAGE_SIZE) {
+			kpp->kp_slab_cache = NULL;
+			kpp->kp_objp = (void *)c;
+			return;
+		}
+		{
+			unsigned int idx = subslab_ptr_idx(c, objp0);
+			const void *slot_base = (const void *)c +
+						((idx + 1) << SUBSLAB_SHIFT);
+
+			s = READ_ONCE(c->slots[idx].cache);
+			kpp->kp_slab_cache = s;
+			if (s && s->size) {
+				objnr = ((unsigned long)objp0 -
+					 (unsigned long)slot_base) / s->size;
+				kpp->kp_objp = (void *)slot_base + objnr * s->size;
+			} else {
+				kpp->kp_objp = (void *)slot_base;
+			}
+		}
+		return;
+	}
+#endif
 #ifdef CONFIG_SLUB_DEBUG
 	objp = restore_red_left(s, objp0);
 #else
@@ -8619,9 +8640,21 @@ void __check_heap_object(const void *ptr, unsigned long n,
 	/* Find object and usable object size. */
 #ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
 	if (unlikely(esp32p4_is_subslab(slab))) {
-		s = esp32p4_subslab_obj_cache(slab, ptr);
-		offset = (unsigned long)ptr & (SUBSLAB_SIZE - 1);
-		offset %= s->size;
+		const struct subslab_carrier *c = slab_to_carrier(slab);
+		unsigned int idx;
+		const void *slot_base;
+
+		if (ptr < (const void *)c + SUBSLAB_SIZE ||
+		    ptr >= (const void *)c + PAGE_SIZE)
+			usercopy_abort("SLUB subslab pointer out of bounds",
+				       NULL, to_user, 0, n);
+		idx = subslab_ptr_idx(c, ptr);
+		slot_base = (const void *)c + ((idx + 1) << SUBSLAB_SHIFT);
+		s = READ_ONCE(c->slots[idx].cache);
+		if (!s || !s->size)
+			usercopy_abort("SLUB subslab slot inactive",
+				       NULL, to_user, 0, n);
+		offset = ((unsigned long)ptr - (unsigned long)slot_base) % s->size;
 		goto check_offset;
 	}
 #endif

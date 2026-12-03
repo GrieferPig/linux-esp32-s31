@@ -279,6 +279,7 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 	struct esp32p4_rom_flashchip *chip;
 	struct esp32p4_flash *flash;
 	struct resource *res;
+	bool read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
 	u32 device_id = 0;
 	int ret;
 
@@ -295,6 +296,9 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 				     "Flash MMU resource must be 0x%08x..0x%08x\n",
 				     ESP32P4_FLASH_XIP_BASE,
 				     ESP32P4_FLASH_XIP_BASE + ESP32P4_FLASH_XIP_SIZE);
+
+	if (read_only)
+		goto map_flash;
 
 	esp32p4_cache_sync_for_exec((unsigned long)esp32p4_flash_park_ram,
 				    (unsigned long)esp32p4_flash_ram_end);
@@ -329,6 +333,7 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "failed to unlock SPI flash\n");
 
+map_flash:
 	/* Kernel XIP text resides inside 0x40000000..0x41000000 in iomem_resource. */
 	flash->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
 	if (!flash->base)
@@ -337,6 +342,8 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 
 	flash->mtd.type = MTD_NORFLASH;
 	flash->mtd.flags = MTD_CAP_NORFLASH;
+	if (read_only)
+		flash->mtd.flags = (flash->mtd.flags & ~MTD_WRITEABLE) | MTD_NO_ERASE;
 	flash->mtd.size = resource_size(res);
 	/* JFFS2 requires an 8 KiB minimum erase block on this NOR. */
 	flash->mtd.erasesize = SZ_8K;
@@ -345,8 +352,10 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 	flash->mtd._read = esp32p4_flash_read;
 	flash->mtd._point = esp32p4_flash_point;
 	flash->mtd._unpoint = esp32p4_flash_unpoint;
-	flash->mtd._write = esp32p4_flash_write;
-	flash->mtd._erase = esp32p4_flash_erase;
+	if (!read_only) {
+		flash->mtd._write = esp32p4_flash_write;
+		flash->mtd._erase = esp32p4_flash_erase;
+	}
 	flash->mtd.owner = THIS_MODULE;
 	flash->mtd.dev.parent = &pdev->dev;
 	flash->mtd.name = dev_name(&pdev->dev);
@@ -358,8 +367,9 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "failed to register MTD device\n");
 
 	platform_set_drvdata(pdev, flash);
-	dev_info(&pdev->dev, "registered %llu KiB writable XIP Flash MTD window\n",
-		 (unsigned long long)(flash->mtd.size / SZ_1K));
+	dev_info(&pdev->dev, "registered %llu KiB %s XIP Flash MTD window\n",
+		 (unsigned long long)(flash->mtd.size / SZ_1K),
+		 read_only ? "read-only" : "writable");
 	return 0;
 }
 

@@ -2023,7 +2023,7 @@ static void pcpu_balance_populated(void)
 	 */
 retry_pop:
 	if (pcpu_atomic_alloc_failed) {
-		nr_to_pop = PCPU_EMPTY_POP_PAGES_HIGH;
+		nr_to_pop = max(1, PCPU_EMPTY_POP_PAGES_HIGH);
 		/* best effort anyway, don't worry about synchronization */
 		pcpu_atomic_alloc_failed = false;
 	} else {

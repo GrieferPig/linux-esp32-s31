@@ -155,21 +155,40 @@ static void esp32s3_acm_put_char(struct uart_port *port, u8 c)
 	esp32s3_acm_write(port, USB_SERIAL_JTAG_EP1_REG, c);
 }
 
+static unsigned long esp32s3_acm_drop_until[UART_NR];
+static bool esp32s3_acm_dropping[UART_NR];
+
 static bool esp32s3_acm_wait_tx_fifo(struct uart_port *port)
 {
-	unsigned int tries = 100;
+	unsigned int idx = port->line < UART_NR ? port->line : 0;
+	unsigned int tries = 400;
 
 	/*
 	 * TRM ch.56 USB Serial/JTAG Controller: SERIAL_IN_EP_DATA_FREE is 0
 	 * when the 64-byte IN EP1 buffer is full or awaits USB host IN tokens.
-	 * Console writes run with IRQs disabled, so poll briefly with udelay
-	 * and drop output if no USB host is draining EP1.
+	 * Wait >1 USB Full-Speed frame (4 ms) when a host may be present, and
+	 * back off briefly if no host drained EP1 to avoid stalling IRQs.
 	 */
+	if (esp32s3_acm_tx_fifo_free(port)) {
+		WRITE_ONCE(esp32s3_acm_dropping[idx], false);
+		return true;
+	}
+	if (!oops_in_progress && system_state == SYSTEM_RUNNING &&
+	    READ_ONCE(esp32s3_acm_dropping[idx]) &&
+	    time_before(jiffies, READ_ONCE(esp32s3_acm_drop_until[idx])))
+		return false;
 	while (!esp32s3_acm_tx_fifo_free(port)) {
-		if (!tries--)
+		if (!tries--) {
+			if (!oops_in_progress && system_state == SYSTEM_RUNNING) {
+				WRITE_ONCE(esp32s3_acm_drop_until[idx],
+					   jiffies + msecs_to_jiffies(250));
+				WRITE_ONCE(esp32s3_acm_dropping[idx], true);
+			}
 			return false;
+		}
 		udelay(10);
 	}
+	WRITE_ONCE(esp32s3_acm_dropping[idx], false);
 	return true;
 }
 

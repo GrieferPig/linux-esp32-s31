@@ -1085,17 +1085,30 @@ out_free_interp:
 
 			if (!p4_flash_phys ||
 			    p4_flash_phys < P4_MMU_FLASH_XIP_START ||
+			    pt0->p_offset != 0 ||
+			    pt0->p_filesz > pt0->p_memsz ||
+			    pt1->p_filesz > pt1->p_memsz ||
+			    pt0->p_memsz > P4_MMU_FLASH_XIP_END - p4_flash_phys ||
 			    PAGE_ALIGN(pt0->p_memsz) > P4_MMU_FLASH_XIP_END - p4_flash_phys) {
 				retval = -ENOEXEC;
 				goto out_free_dentry;
 			}
 			p4_split_xip = true;
 			p4_data_va = p4_flash_phys + P4_XIP_DATA_OFFSET;
-			p4_pack_rw = (pt1->p_memsz <= SZ_32K &&
-				      (pt1->p_vaddr & ~PAGE_MASK) == 0 &&
-				      (bprm->vma->vm_end - bprm->p) <= SZ_8K &&
-				      p4_data_va >= P4_MMU_USER_START + PAGE_SIZE &&
-				      p4_data_va + PAGE_SIZE <= P4_MMU_USER_END);
+			{
+				unsigned long arg_bytes = bprm->vma->vm_end - bprm->p;
+				u64 tbl_bytes = ((u64)(unsigned int)bprm->argc +
+						 (u64)(unsigned int)bprm->envc + 64ULL) *
+						sizeof(unsigned long);
+				p4_pack_rw = (pt1->p_memsz <= SZ_32K &&
+					      (pt1->p_vaddr & ~PAGE_MASK) == 0 &&
+					      arg_bytes <= SZ_8K &&
+					      tbl_bytes <= SZ_8K &&
+					      pt1->p_memsz + arg_bytes + (unsigned long)tbl_bytes +
+					      SZ_8K <= PAGE_SIZE &&
+					      p4_data_va >= P4_MMU_USER_START + PAGE_SIZE &&
+					      p4_data_va + PAGE_SIZE <= P4_MMU_USER_END);
+			}
 		}
 	}
 

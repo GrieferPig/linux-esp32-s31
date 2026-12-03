@@ -898,8 +898,11 @@ static int cramfs_block_locate(struct inode *inode, u32 blkidx, u32 maxblock,
 
 	if (block_len &&
 	    unlikely(block_len > 2 * PAGE_SIZE ||
-		     (uncompressed && block_len > PAGE_SIZE))) {
-		pr_err("bad data blocksize %u\n", block_len);
+		     (uncompressed && block_len > PAGE_SIZE) ||
+		     block_len > CRAMFS_SB(sb)->size ||
+		     block_start > CRAMFS_SB(sb)->size - block_len)) {
+		pr_err("bad data blocksize %u (start %u, image %lu)\n",
+		       block_len, block_start, CRAMFS_SB(sb)->size);
 		return -EIO;
 	}
 
@@ -1000,6 +1003,8 @@ static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
 					  &uncompressed);
 		if (err) {
 			mutex_unlock(&read_mutex);
+			if (total)
+				iocb->ki_pos = pos;
 			return total ? total : err;
 		}
 
@@ -1032,8 +1037,11 @@ static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
 				tmp_folio = folio_alloc(GFP_KERNEL, 0);
 				tmp_buf = tmp_folio ? folio_address(tmp_folio) : NULL;
 			}
-			if (!tmp_buf)
+			if (!tmp_buf) {
+				if (total)
+					iocb->ki_pos = pos;
 				return total ? total : -ENOMEM;
+			}
 
 			mutex_lock(&read_mutex);
 			bytes_filled = cramfs_uncompress_block(tmp_buf, alloc_len,
@@ -1046,6 +1054,8 @@ static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
 					folio_put(tmp_folio);
 				else
 					kfree(tmp_buf);
+				if (total)
+					iocb->ki_pos = pos;
 				return total ? total : bytes_filled;
 			}
 			if (off_in_blk < bytes_filled) {
