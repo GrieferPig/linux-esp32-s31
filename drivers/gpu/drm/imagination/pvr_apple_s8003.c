@@ -262,12 +262,28 @@ struct s8003_vm;
  * image layout, init builders, boot stream, start, stop and kicks); these
  * are the differences, and the A7's power manager's.
  */
+/* One PMGR store of the A8X's pre-power sequence: the word must read @old, then @val (under @mask) */
+struct t7001_pmgr_store {
+	u32 off, old, val, mask;
+};
+
 struct t7000_soc {
 	const char *border_fw;		/* BorderColorTable: Apple's 0x800 bytes */
 	u32 ps_gfx;			/* the GPU's power-state word in the PMGR */
 	bool ps_domain;			/* that word is a Linux power domain's (A7) */
 	u32 pll, pll_lock;		/* the GPU PLL's lock bit in the PMGR */
 	bool a8_globals;		/* perf records, voltage manager, SOC_TVM (A8) */
+	/*
+	 * A8X: the PMGR stores that come before the GPU's power domain is
+	 * switched on (in the order the bring-up module proved on the J81) and
+	 * the checks around them. The driver then owns the power state (no
+	 * power-domains in the node): t7000_ps_set() sets AUTO_PM_EN, bit 28.
+	 */
+	const struct t7001_pmgr_store *pmgr_prep;
+	unsigned int nr_pmgr_prep;
+	u32 pmgr_dwi;			/* the DWI domain's power state word: 0xff before the stores */
+	u32 tvm_status;			/* SOC_TVM's status word: 1 once the enable took */
+
 	u32 bridge_reg, bridge_val;	/* the first bridge's one store */
 	bool bridges_from_dt;		/* the bridge stores are the node's apple,bridge-settings rows (A8X) */
 	const u32 *platform_38;		/* PLATFORM +0x38: the CSC block, 30 words */
@@ -379,6 +395,8 @@ struct s8003_variant {
 
 	int (*init)(struct pvr_apple *apple);
 	void (*image_configure)(struct pvr_apple_s8003 *s);
+	int (*prepare)(struct pvr_apple *apple);	/* last step of the probe, after every refusal: the GPU is still off */
+	bool no_jobs;			/* the firmware boots, but the job records are not this firmware's yet */
 	int (*map)(struct pvr_apple *apple);
 	void (*unmap)(struct pvr_apple *apple);
 	void (*init_build)(struct pvr_apple *apple, u32 q);
@@ -3617,7 +3635,7 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	layout->mmu_gen = offsetof(struct s8003_idle, mmu_gen);
 	layout->event_consumer = offsetof(struct s8003_idle, event_consumer);
 	layout->event_producer = offsetof(struct s8003_idle, event_producer);
-	return 0;
+	return v->prepare ? v->prepare(apple) : 0;
 }
 
 /*
@@ -3747,6 +3765,11 @@ static int pvr_apple_s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 
+	if (s->v->no_jobs) {
+		dev_warn_once(apple_dev(apple), "%s: no jobs until the firmware's own records\n",
+			      s->v->name);
+		return -EOPNOTSUPP;
+	}
 	return s->v->prepare_job(apple, job);
 }
 
@@ -4487,15 +4510,46 @@ static const struct t7000_soc t7000_soc_a7 = {
  * Provisional: the bridge store, the chip info (Orchard's kernelcache values,
  * unproven) and the 3D record words are completed with the SoC's own patches.
  */
+/*
+ * The A8X's PMGR stores before its power domain goes on, in the order the
+ * bring-up module ran them on the J81 (the old values are what iBoot leaves):
+ * the two PLL words, the five memory-controller bank enables, the clock
+ * gating enable and the SoC voltage manager enable. Whether each is needed
+ * was never ablated.
+ */
+#define T7001_MCC_BANK			BIT(31)
+#define T7001_MCC_CMP			0xbfffffffu	/* bit 30 may change by itself */
+static const struct t7001_pmgr_store t7001_pmgr_prep[] = {
+	{ 0x1008, 0x80480348, 0x40480348, ~0u },
+	{ 0x4008, 0x88480348, 0x48480348, ~0u },
+	{ 0x22000, 0x00000000, 0x00000000 | T7001_MCC_BANK, T7001_MCC_CMP },
+	{ 0x22090, 0x09070300, 0x09070300 | T7001_MCC_BANK, T7001_MCC_CMP },
+	{ 0x220a0, 0x09040300, 0x09040300 | T7001_MCC_BANK, T7001_MCC_CMP },
+	{ 0x220b0, 0x09060300, 0x09060300 | T7001_MCC_BANK, T7001_MCC_CMP },
+	{ 0x22130, 0x09040300, 0x09040300 | T7001_MCC_BANK, T7001_MCC_CMP },
+	{ 0x32000, 0, 1, ~0u },		/* T7000_PMGR_MISC_ACG */
+	{ 0x2d000, 0, 1, ~0u },		/* T7000_PMGR_SOC_TVM */
+};
+
 static const u32 t7001_mhz[9] = { 0, 365, 450, 500, 550, 182, 225, 250, 275 };
 
 static const struct t7000_soc t7000_soc_a8x = {
-	.border_fw = T7000_BORDER_FW,
+	.border_fw = "apple/gfx-t7001-border.bin",	/* AGXG4G's own 0x800-byte table */
 	.ps_gfx = T7000_PMGR_PS_GFX,
+	/*
+	 * The driver owns the power state, as on the A8 (no power-domains in the
+	 * node): genpd would switch the domain on when the device attaches, before
+	 * the probe and before t7001_pmgr_prepare(), which the J81 never ran.
+	 */
+	.ps_domain = false,
 	.pll = T7000_PMGR_PLL5,
 	.pll_lock = T7000_PLL_LOCKED,
-	.a8_globals = true,
+	.a8_globals = false,		/* no A8 perf records at 0x1c000 known on the A8X */
 	.bridges_from_dt = true,
+	.pmgr_prep = t7001_pmgr_prep,
+	.nr_pmgr_prep = ARRAY_SIZE(t7001_pmgr_prep),
+	.pmgr_dwi = 0x20120,
+	.tvm_status = 0x2d100,
 	.mhz = t7001_mhz,
 	.nr_mhz = ARRAY_SIZE(t7001_mhz),
 	.perf_states = 4,
@@ -4925,6 +4979,61 @@ static void t7000_bridges(struct pvr_apple_s8003 *s)
 		writel(t7000_bridge11[i], s->bridges + 0x80000 + 4 * i);
 }
 
+/*
+ * The A8X's pre-power sequence (see t7001_pmgr_prep): run at the end of the
+ * probe, once the firmware's hash and layout are accepted, while the GPU's
+ * power domain is still off. A word that is neither the expected old value
+ * nor the new one refuses the probe before anything is written. A second run
+ * (probe deferred and repeated) finds the new values and writes nothing.
+ */
+static int t7001_pmgr_prepare(struct pvr_apple *apple)
+{
+	struct device *dev = apple_dev(apple);
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	const struct t7000_soc *soc = s->v->soc;
+	unsigned int i, t;
+	u32 cur;
+
+	if (pmgr_read(s, soc->pmgr_dwi) != 0xff)
+		return dev_err_probe(dev, -ENODEV, "the DWI power domain is not on: %#x\n",
+				     pmgr_read(s, soc->pmgr_dwi));
+	if (FIELD_GET(T7000_PS_ACTUAL, pmgr_read(s, soc->ps_gfx)))
+		return dev_err_probe(dev, -EBUSY, "the GPU is powered already: %#x\n",
+				     pmgr_read(s, soc->ps_gfx));
+	for (i = 0; i < soc->nr_pmgr_prep; i++) {
+		const struct t7001_pmgr_store *st = &soc->pmgr_prep[i];
+
+		cur = pmgr_read(s, st->off);
+		if ((cur & st->mask) == (st->val & st->mask))
+			continue;
+		if (cur != st->old)
+			return dev_err_probe(dev, -EBUSY, "PMGR %#x reads %#x, expected %#x\n",
+					     st->off, cur, st->old);
+	}
+	for (i = 0; i < soc->nr_pmgr_prep; i++) {
+		const struct t7001_pmgr_store *st = &soc->pmgr_prep[i];
+
+		if ((pmgr_read(s, st->off) & st->mask) == (st->val & st->mask))
+			continue;
+		writel(st->val, s->pmgr + st->off);
+		mb();
+		usleep_range(500, 1500);
+		cur = pmgr_read(s, st->off);
+		if ((cur & st->mask) != (st->val & st->mask))
+			return dev_err_probe(dev, -EIO, "PMGR %#x: wrote %#x, reads %#x\n", st->off,
+					     st->val, cur);
+	}
+	for (t = 0; t < 100 && pmgr_read(s, soc->tvm_status) != 1; t++)
+		udelay(10);
+	if (pmgr_read(s, soc->tvm_status) != 1)
+		return dev_err_probe(dev, -EIO, "SoC voltage manager status %#x\n",
+				     pmgr_read(s, soc->tvm_status));
+	if (pmgr_read(s, soc->pmgr_dwi) != 0xff)
+		return dev_err_probe(dev, -ENODEV, "the DWI power domain was lost\n");
+	dev_dbg(dev, "%s: PMGR prepared for the power domain\n", s->v->name);
+	return 0;
+}
+
 static int t7000_wake_fender(struct pvr_apple *apple);
 
 /*
@@ -4990,7 +5099,7 @@ static int t7000_boot(struct pvr_apple *apple)
 		dev_err(apple_dev(apple), "the GPU is powered already: not touched\n");
 		return -EBUSY;
 	}
-	for (n = 1; n <= 3; n++) {
+	for (n = 1; s->v->soc->a8_globals && n <= 3; n++) {
 		if (!(pmgr_read(s, T7000_PMGR_GPU_TABLE + 0x10 * n) & T7000_GPU_TABLE_VALID)) {
 			dev_err(apple_dev(apple), "GPU performance record %u not valid\n", n);
 			return -EIO;
@@ -7409,6 +7518,8 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.soc = &t7000_soc_a8x,
 	.fws = t7001_fw_layouts,
 	.nr_fws = ARRAY_SIZE(t7001_fw_layouts),
+	.prepare = t7001_pmgr_prepare,
+	.no_jobs = true,			/* until the A9-form TA/3D/compute records (the A8's would reach a 19H394 firmware) */
 	.page_size = SZ_4K,
 	.image_layout = t7000_ldr_layout,	/* image size, segments, core memory */
 	.root_size = T7000_ROOT_SIZE,
