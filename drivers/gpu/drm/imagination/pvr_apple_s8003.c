@@ -269,6 +269,7 @@ struct t7000_soc {
 	u32 pll, pll_lock;		/* the GPU PLL's lock bit in the PMGR */
 	bool a8_globals;		/* perf records, voltage manager, SOC_TVM (A8) */
 	u32 bridge_reg, bridge_val;	/* the first bridge's one store */
+	bool bridges_from_dt;		/* the bridge stores are the node's apple,bridge-settings rows (A8X) */
 	const u32 *platform_38;		/* PLATFORM +0x38: the CSC block, 30 words */
 	const u32 *mhz, *mv;		/* the ADT's perf-states, @nr_mhz rows; @mv may be NULL */
 	unsigned int nr_mhz;
@@ -624,6 +625,8 @@ struct pvr_apple_s8003 {
 	/* The A8's (T7000_*) */
 	void __iomem *pmgr;		/* the power manager: GPU power state, PLL5 */
 	void __iomem *bridges;		/* the GPU's two bus bridges */
+	u32 (*bridge_set)[2];		/* A8X: the node's {offset, value} bridge stores */
+	unsigned int nr_bridge_set;
 	u8 *border;			/* BorderColorTable's contents (firmware file) */
 	u32 chip_info[3];		/* PLATFORM +0x300..+0x308, from the core's ID */
 	u32 mhz[7], mv[7];		/* PLATFORM +0x314, +0x354: the performance rows */
@@ -4491,8 +4494,7 @@ static const struct t7000_soc t7000_soc_a8x = {
 	.pll = T7000_PMGR_PLL5,
 	.pll_lock = T7000_PLL_LOCKED,
 	.a8_globals = true,
-	.bridge_reg = 0x18,
-	.bridge_val = 0x80010004,
+	.bridges_from_dt = true,
 	.mhz = t7001_mhz,
 	.nr_mhz = ARRAY_SIZE(t7001_mhz),
 	.perf_states = 4,
@@ -4897,6 +4899,9 @@ static bool t7000_ps_on(struct pvr_apple_s8003 *s)
  * Apple's bridge settings for the GPU (0x84a0098, from the ADT): one store to
  * bridge 10, 32 to bridge 11, after the GPU powers on.
  */
+#define T7001_BRIDGES_SIZE		0xc1000	/* the "bridges" region the node maps: the second bridge's table is at +0xc0000 */
+#define T7001_BRIDGE_ROWS_MAX		128u
+
 static const u32 t7000_bridge11[32] = {
 	0x007c7c01, 0x007c7c01, 0x007c7c01, 0x007c7901, 0x007c7901, 0x007c7c01, 0x007c7c01,
 	0x007c7c01, 0x007c7c01, 0x007c7c01, 0x007c7c01, 0x007c7c01, 0x006c6901, 0x007c7901,
@@ -4909,6 +4914,11 @@ static void t7000_bridges(struct pvr_apple_s8003 *s)
 {
 	unsigned int i;
 
+	if (s->v->soc->bridges_from_dt) {
+		for (i = 0; i < s->nr_bridge_set; i++)
+			writel(s->bridge_set[i][1], s->bridges + s->bridge_set[i][0]);
+		return;
+	}
 	writel(s->v->soc->bridge_val, s->bridges + s->v->soc->bridge_reg);
 	for (i = 0; i < ARRAY_SIZE(t7000_bridge11); i++)
 		writel(t7000_bridge11[i], s->bridges + 0x80000 + 4 * i);
@@ -7201,6 +7211,29 @@ static int t7000_init(struct pvr_apple *apple)
 	s->bridges = t7000_ioremap(dev, "bridges");
 	if (!s->pmgr || !s->bridges)
 		return dev_err_probe(dev, -EINVAL, "no power manager or bridge registers\n");
+
+	if (s->v->soc->bridges_from_dt) {
+		struct resource *res = platform_get_resource_byname(to_platform_device(dev),
+								    IORESOURCE_MEM, "bridges");
+		struct device_node *np = dev->of_node;
+		int n = of_property_count_u32_elems(np, "apple,bridge-settings");
+		u32 bsize = res ? min_t(resource_size_t, resource_size(res), T7001_BRIDGES_SIZE) : 0;
+		unsigned int i;
+
+		if (n <= 0 || n % 2 || n / 2 > T7001_BRIDGE_ROWS_MAX)
+			return dev_err_probe(dev, -EINVAL, "bad or missing apple,bridge-settings\n");
+		s->nr_bridge_set = n / 2;
+		s->bridge_set = devm_kcalloc(dev, s->nr_bridge_set, sizeof(*s->bridge_set), GFP_KERNEL);
+		if (!s->bridge_set)
+			return -ENOMEM;
+		err = of_property_read_u32_array(np, "apple,bridge-settings", &s->bridge_set[0][0], n);
+		if (err)
+			return dev_err_probe(dev, err, "apple,bridge-settings\n");
+		for (i = 0; i < s->nr_bridge_set; i++)
+			if (s->bridge_set[i][0] % 4 || bsize < 4 || s->bridge_set[i][0] > bsize - 4)
+				return dev_err_probe(dev, -EINVAL, "apple,bridge-settings row %u: offset %#x\n",
+						     i, s->bridge_set[i][0]);
+	}
 
 	err = request_firmware(&border, s->v->soc->border_fw, dev);
 	if (err)
