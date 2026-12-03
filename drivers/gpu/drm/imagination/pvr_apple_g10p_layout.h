@@ -33,6 +33,12 @@ void pvr_apple_g10p_build(u8 *win, u64 win_pa, u8 *heap, u64 heap_pa, u64 gpu_ro
 
 /* GPU virtual addresses the compute command and its CDM arguments use */
 #define PVR_APPLE_G10P_GPU_DATA	0x200000ull	/* stream at +0, PDS HALT at +0x1000 */
+/*
+ * The 4 GiB window USC code and ESL programs are addressed in by 32 bits
+ * (P+0x10/+0x18, the CDM record's word 1, LoadShader): powervr's USC code
+ * heap (PVR_APPLE_USCCODE_HEAP_BASE), so that userspace can place them.
+ */
+#define PVR_APPLE_G10P_CODE_BASE	0x2c00000000ull
 void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_state);
 /* A geometry (TA) job; see pvr_apple_g10p_write_ta_job() */
 /*

@@ -437,12 +437,13 @@ static void build_device_context(u8 *heap, u64 win_pa, u64 heap_pa, u64 gpu_root
 	/*
 	 * GPU address windows, read from the AGXG10P kext (kext stp/str block):
 	 * 0x1400000000, 0xffc00000, 0x1100000000, 0x1100000000, 0x18ffff8000.
-	 * These are not the A10 values.
+	 * These are not the A10 values. The two code windows (+0x10, +0x18)
+	 * are powervr's USC code heap instead of the kext's 0x1100000000.
 	 */
 	wr64(heap, HEAP_P + 0x00, 0x1400000000ull);
 	wr64(heap, HEAP_P + 0x08, 0xffc00000ull);
-	wr64(heap, HEAP_P + 0x10, 0x1100000000ull);
-	wr64(heap, HEAP_P + 0x18, 0x1100000000ull);
+	wr64(heap, HEAP_P + 0x10, PVR_APPLE_G10P_CODE_BASE);
+	wr64(heap, HEAP_P + 0x18, PVR_APPLE_G10P_CODE_BASE);
 	wr64(heap, HEAP_P + 0x20, 0x18ffff8000ull);
 
 	io_entry(heap, IO_HOST_RAM, win_pa, PVR_APPLE_G10P_WINDOW_ALLOC, 0);

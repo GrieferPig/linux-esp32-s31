@@ -10,8 +10,8 @@
  * domain, which stays on by itself (auto-enable): every boot pulses it.
  *
  * The init data (pvr_apple_g10p_layout.c) follow the G10P firmware, not the
- * A10's. Jobs are not supported yet: the firmware is booted, takes the init
- * data and its doorbell, and no context is created on it.
+ * A10's. It runs compute jobs from any VM; geometry and fragment jobs are
+ * not written yet.
  *
  * Messages, AGX endpoints:
  *   0x20  init: 0x81 << 48 | physical address of the init page
@@ -198,6 +198,8 @@ static int pvr_apple_t8015_init(struct pvr_apple *apple)
 		return dev_err_probe(dev, -EINVAL, "firmware window %pad not 16 KiB aligned\n",
 				     &t->win_dma);
 	t->win_next = PVR_APPLE_G10P_FW_RUNTIME;
+
+	BUILD_BUG_ON(PVR_APPLE_G10P_CODE_BASE != PVR_APPLE_USCCODE_HEAP_BASE);
 
 	/* The firmware writes into its image while it runs: the copy is for a reset */
 	err = pvr_apple_fw_load(apple, PVR_APPLE_G10P_FW_RUNTIME);
