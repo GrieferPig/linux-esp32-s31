@@ -1711,6 +1711,62 @@ static const struct s8000_mca_hw t8011_mca_hw = {
 	.sio_trigger = 0xac,
 };
 
+/*
+ * S8001 (A9X) headphone I2S link (MCA0 -> CS42L83): MCA version 4,
+ * clock provider from AP NCO 0, stereo S32_LE playback.
+ */
+static const struct s8000_mca_hw s8001_i2s_mca_hw = {
+	.version = 4,
+	.regs = &mca_v4_regs,
+	.clock_provider = true,
+	.clocks_at_prepare = true,
+	.dai_format = SND_SOC_DAIFMT_I2S,
+	.channels = 2,
+	.slots = 2,
+	.tx_slots = 0x3,
+	.tx_cfg = 0x133,
+	.rx_cfg = 0x137,
+	.rx_slots = 0x3,
+	.formats = SNDRV_PCM_FMTBIT_S32_LE,
+	.frame_flags = MCA_FRAME_DUTY | MCA_FRAME_FMT,
+	.attenuation = 1,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0xcc,
+	.sio_trigger = 0xac,
+};
+
+/*
+ * S8001 (A9X) quad-speaker TDM link (MCA2 -> 4x MAX98721): MCA version 4,
+ * clock provider from AP NCO 2, 8 x 16-bit slots padded to a 256-BCLK frame
+ * (MAX98721 M98925_DAI_BSEL_256), slots 0..3 active (ADT rx mask 0xf).
+ */
+static const struct s8000_mca_hw s8001_tdm_mca_hw = {
+	.version = 4,
+	.regs = &mca_v4_regs,
+	.clock_provider = true,
+	.dai_format = SND_SOC_DAIFMT_DSP_A,
+	.channels = 4,
+	.slots = 8,
+	.frame_bits = 256,
+	.tx_slots = 0x0f,
+	.tx_cfg = 0x133,
+	.rx_cfg = 0x137,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.frame_flags = MCA_FRAME_POL,
+	.sync_bits = 16,
+	.stream_irqs = MCA_IRQ_FRAME_ERROR,
+	.attenuation = 4,
+	.mclk_ctl = 0x58,
+	.mclk_rate = 12000000,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0xcc,
+	.sio_trigger = 0xac,
+};
+
 static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s5l8960x-mca", .data = &s5l8960x_mca_hw },
 	{ .compatible = "apple,s5l8960x-mca-provider", .data = &s5l8960x_provider_mca_hw },
@@ -1718,6 +1774,8 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s8000-mca", .data = &s8000_mca_hw },
 	{ .compatible = "apple,s8000-mca-codec", .data = &s8000_codec_mca_hw },
 	{ .compatible = "apple,s8000-mca-tdm", .data = &s8000_tdm_mca_hw },
+	{ .compatible = "apple,s8001-mca-i2s", .data = &s8001_i2s_mca_hw },
+	{ .compatible = "apple,s8001-mca-tdm", .data = &s8001_tdm_mca_hw },
 	{ .compatible = "apple,t7001-mca", .data = &t7001_mca_hw },
 	{ .compatible = "apple,t8011-mca", .data = &t8011_mca_hw },
 	{ .compatible = "apple,t8010-mca", .data = &t8010_mca_hw },
