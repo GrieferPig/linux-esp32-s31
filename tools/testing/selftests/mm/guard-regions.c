@@ -1683,12 +1683,17 @@ TEST_F(guard_regions, map_private)
 
 		/*
 		 * Assert that shared mappings in the MAP_PRIVATE mapping match
-		 * the shared mapping.
+		 * the shared mapping. Stage via a heap buffer to avoid
+		 * single-writer alias thrashing across simultaneous pointers.
 		 */
 		if (i < 5 || i % 2 == 0) {
 			char *ptr_s = &ptr_shared[i * page_size];
+			char *tmp = malloc(page_size);
 
-			ASSERT_EQ(memcmp(ptr, ptr_s, page_size), 0);
+			ASSERT_NE(tmp, NULL);
+			memcpy(tmp, ptr_s, page_size);
+			ASSERT_EQ(memcmp(ptr, tmp, page_size), 0);
+			free(tmp);
 			continue;
 		}
 
@@ -2056,8 +2061,8 @@ TEST_F(guard_regions, pagemap)
 	/* Read from pagemap, and assert no guard regions are detected. */
 	for (i = 0; i < 10; i++) {
 		char *ptr_p = &ptr[i * page_size];
-		unsigned long entry = pagemap_get_entry(proc_fd, ptr_p);
-		unsigned long masked = entry & PM_GUARD_REGION;
+		uint64_t entry = pagemap_get_entry(proc_fd, ptr_p);
+		uint64_t masked = entry & PM_GUARD_REGION;
 
 		ASSERT_EQ(masked, 0);
 	}
@@ -2072,8 +2077,8 @@ TEST_F(guard_regions, pagemap)
 	/* Re-read from pagemap, and assert guard regions are detected. */
 	for (i = 0; i < 10; i++) {
 		char *ptr_p = &ptr[i * page_size];
-		unsigned long entry = pagemap_get_entry(proc_fd, ptr_p);
-		unsigned long masked = entry & PM_GUARD_REGION;
+		uint64_t entry = pagemap_get_entry(proc_fd, ptr_p);
+		uint64_t masked = entry & PM_GUARD_REGION;
 
 		ASSERT_EQ(masked, i % 2 == 0 ? PM_GUARD_REGION : 0);
 	}
