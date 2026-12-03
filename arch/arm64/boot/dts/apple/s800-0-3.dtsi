@@ -120,6 +120,51 @@
 		};
 
 		/*
+		 * The camera ISP ("H8", ADT isp, the same on every A9 board): a
+		 * CPU of its own running Apple's firmware. Its window is 0x140000
+		 * bytes with dart-isp and its SMMU at 0x22000-0x27fff.
+		 * "pmgr-refclk" are the sensors' two reference clock controls in
+		 * the PMGR. The board files add the rails, pins and GPIOs.
+		 */
+		isp: isp@205b00000 {
+			compatible = "apple,s8000-isp";
+			reg = <0x2 0x05b00000 0x0 0x22000>,
+			      <0x2 0x05b28000 0x0 0x118000>,
+			      <0x2 0x0e040210 0x0 0x8>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 92 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 93 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 94 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 95 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>, <&ps_isp_sens0>, <&ps_isp_sens1>;
+			power-domain-names = "sys", "sens0", "sens1";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT dart-isp: the camera ISP's DART and the SMMU in front of
+		 * it, which the DART's one interrupt covers. Both go off with
+		 * the ISP.
+		 */
+		dart_isp: iommu@205b22000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x05b22000 0x0 0x2000>,
+			      <0x2 0x05b24000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 96 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT disp0 ("adbe0,s8000"), the same on every A9 board, as is
 		 * dart-disp0. The pipe reads through dart-disp0, which iBoot leaves
 		 * in bypass. The board files add the panel link: its power domain,
