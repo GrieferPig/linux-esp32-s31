@@ -660,9 +660,13 @@ static void pvr_apple_switch_vm(struct pvr_apple *apple, struct pvr_vm_context *
 	lockdep_assert_held(&apple->submit_lock);
 	if (root == apple->vm_root)
 		return;
-	*(__le64 *)(apple->heap + apple->layout.mmu_root) = cpu_to_le64(root);
-	pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING_CONTEXT, 0);
-	pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING, (u32)(root >> 12));
+	if (apple->chip->switch_vm) {
+		apple->chip->switch_vm(apple, root);
+	} else {
+		*(__le64 *)(apple->heap + apple->layout.mmu_root) = cpu_to_le64(root);
+		pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING_CONTEXT, 0);
+		pvr_cr_write32(pvr_dev, ROGUE_CR_MMU_CBASE_MAPPING, (u32)(root >> 12));
+	}
 	gen = (__le32 *)(apple->heap + apple->layout.mmu_gen);
 	*gen = cpu_to_le32(le32_to_cpu(*gen) + 0x400000);	/* full invalidation */
 	wmb();

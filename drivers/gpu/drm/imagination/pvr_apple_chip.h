@@ -340,6 +340,9 @@ struct pvr_apple {
  * @vm_scenes: How many scenes of this VM the firmware may hold now, at most
  *	@scenes. Called in atomic context.
  * @mmu_flush: Page tables of some VM changed. May be called in atomic context.
+ * @switch_vm: Load page-table root @root for GPU context 0, in place of the
+ *	&pvr_apple_layout.mmu_root and MMU_CBASE writes; the GPU is idle and
+ *	submit_lock held. The generation bump stays generic. Optional.
  *
  * A chip with neither @write_compute nor @submit takes no jobs: its firmware
  * is started and stopped, no context is created on it
@@ -412,6 +415,7 @@ struct pvr_apple_chip {
 	 */
 	bool (*joint)(struct pvr_apple *apple);
 	void (*mmu_flush)(struct pvr_apple *apple);
+	void (*switch_vm)(struct pvr_apple *apple, dma_addr_t root);
 	/* Acknowledge the firmware's interrupt at its source; hard IRQ context */
 	void (*irq_ack)(struct pvr_apple *apple);
 	/* The chip's own lines of debugfs apple_jobs */

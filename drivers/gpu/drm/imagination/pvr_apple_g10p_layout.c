@@ -958,6 +958,17 @@ u32 pvr_apple_g10p_ta_stamp_offset(void)
 	return HEAP_STAMP + 0x10;
 }
 
+/*
+ * GPU context 0's page-table root, where the firmware loads it from at
+ * power-up (fw 0x19abe: root[0] of T+0x914c into RGX +0x17030/+0x17038)
+ * and P+0x162c, which its power manager copies (fw 0x1c290).
+ */
+void pvr_apple_g10p_set_root(u8 *heap, u64 root)
+{
+	wr64(heap, HEAP_MMU_CTX, root);
+	wr64(heap, HEAP_P + 0x162c, root);
+}
+
 u32 pvr_apple_g10p_mmu_root_offset(void)
 {
 	return HEAP_P + 0x162c;	/* context-0 GPU page-table root; see build_device_context() */

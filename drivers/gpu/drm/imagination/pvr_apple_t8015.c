@@ -36,6 +36,19 @@
 #include <linux/sizes.h>
 #include <linux/soc/apple/rtkit.h>
 
+/*
+ * MMU registers the firmware drives, also written by the host with the GPU
+ * idle and powered:
+ *  - +0x17020: invalidation, level | context << 3 (fw 0x19cd4: 4 = all
+ *    levels, 2, 1), polled until the level bits clear;
+ *  - +0x17030/+0x17038: context index, then that context's root PFN (fw
+ *    0x19abe, at power-up).
+ */
+#define G10P_RGX_MMU_INVAL		0x17020
+#define G10P_MMU_INVAL_ALL		BIT(2)
+#define G10P_RGX_MMU_CONTEXT		0x17030
+#define G10P_RGX_MMU_ROOT		0x17038
+
 #define APPLE_EP_AGX_INIT		0x20
 #define APPLE_EP_AGX_DOORBELL		0x21
 #define APPLE_MSG_INIT			(0x81ull << 48)
@@ -191,9 +204,7 @@ static int pvr_apple_t8015_init(struct pvr_apple *apple)
 	/*
 	 * Compute only. The geometry and fragment stamps are where the G10P
 	 * layout puts them, so that reading them sees 0, not heap word 0.
-	 * How G10P takes a new page-table root is not known yet:
-	 * pvr_apple_t8015_prepare_job() keeps every job on the VM already
-	 * loaded, so pvr_apple_switch_vm() does not run.
+	 * A new page-table root goes through pvr_apple_t8015_switch_vm().
 	 */
 	layout->stamp[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_stamp_offset();
 	layout->stamp[APPLE_ENGINE_GEOM] = pvr_apple_g10p_ta_stamp_offset();
@@ -365,19 +376,46 @@ static void pvr_apple_t8015_write_compute(struct pvr_apple *apple, u32 seq, u64 
 	pvr_apple_g10p_write_compute_job(apple->heap, seq, stream, ctx_state);
 }
 
-/*
- * The firmware takes context 0's page-table root from the T+0x914c array
- * at init; how it is told of a new root later is not known on G10P. Take
- * no job that would need another VM (pvr_apple_switch_vm()), nor any
- * geometry or fragment job.
- */
+/* Compute jobs only: the G10P geometry and fragment commands are not written yet */
 static int pvr_apple_t8015_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 {
 	if (job->type != DRM_PVR_JOB_TYPE_COMPUTE)
 		return -EOPNOTSUPP;
-	if (pvr_vm_get_page_table_root_addr(job->ctx->vm_ctx) != apple->vm_root)
-		return -EOPNOTSUPP;
 	return 0;
+}
+
+/* Fender in a running perf state, no transition: RGX may be accessed */
+static bool pvr_apple_t8015_rgx_up(struct pvr_apple *apple)
+{
+	u32 ctrl = readl(apple->fender + FENDER_CTRL);
+	u32 power = readl(apple->fender + FENDER_POWER_STATE);
+	u32 state = power & 0xf;
+
+	return !(ctrl & BIT(29)) && !(power & FENDER_POWER_REQUEST) && state &&
+	       state <= FENDER_PERF_STATE_MAX;
+}
+
+/*
+ * GPU context 0 onto @root. The firmware loads every context's root from
+ * T+0x914c at power-up (fw 0x19abe); powered, write what it would then,
+ * and invalidate all levels of context 0 as its generation check does
+ * (fw 0x19cd4). The generic generation bump follows.
+ */
+static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
+{
+	struct pvr_device *pvr_dev = apple->pvr_dev;
+	u32 inval;
+
+	pvr_apple_g10p_set_root(apple->heap, root);
+	wmb();
+	if (!pvr_apple_t8015_rgx_up(apple))
+		return;
+	pvr_cr_write32(pvr_dev, G10P_RGX_MMU_CONTEXT, 0);
+	pvr_cr_write32(pvr_dev, G10P_RGX_MMU_ROOT, (u32)(root >> 12));
+	pvr_cr_write32(pvr_dev, G10P_RGX_MMU_INVAL, G10P_MMU_INVAL_ALL);
+	if (read_poll_timeout_atomic(pvr_cr_read32, inval, !(inval & G10P_MMU_INVAL_ALL), 1,
+				     10000, false, pvr_dev, G10P_RGX_MMU_INVAL))
+		dev_err(apple_dev(apple), "GPU MMU invalidation did not complete: %#x\n", inval);
 }
 
 /* The G10P event ring is not mapped yet: completions are read from the stamps */
@@ -400,4 +438,5 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.write_compute = pvr_apple_t8015_write_compute,
 	.prepare_job = pvr_apple_t8015_prepare_job,
 	.events = pvr_apple_t8015_events,
+	.switch_vm = pvr_apple_t8015_switch_vm,
 };
