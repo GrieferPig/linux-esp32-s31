@@ -384,6 +384,7 @@ struct s8003_variant {
 	const struct s8003_object_size *objects;
 	unsigned int nr_objects;
 	u32 ring_ctl_size;		/* one lane's ring indices */
+	u32 log_lanes;			/* LOG lanes the host reads and discards (lane n at n * ring_ctl_size) */
 	u32 slots;			/* the firmware's slots for VMs */
 	u32 slot_first;			/* the first slot the host may use */
 	unsigned int vm_slots;		/* a VM's slots: 2 (geometry and compute, fragment) or 1 */
@@ -1391,11 +1392,23 @@ static int s8003_drain(struct pvr_apple *apple, bool *alive)
 	int err = 0;
 
 	guard(mutex)(&s->event_lock);
-	for (lane = 0; lane < 4 && !err; lane++)
+	for (lane = 0; lane < s->v->log_lanes && !err; lane++)
 		err = s8003_ring_discard(s8003_object(s, S8003_LOG_CTL) +
 					 lane * s->v->ring_ctl_size);
 	if (err)
 		return err;
+	if (s->v->log_lanes < 4) {	/* the stride is unknown: the first post beyond lane 0 reveals it */
+		const u8 *log = s8003_object(s, S8003_LOG_CTL);
+		unsigned int off;
+
+		for (off = 0x20; off < 4 * s->v->ring_ctl_size; off += 4)
+			if (get_unaligned_le32(log + off)) {
+				dev_warn_once(apple_dev(apple),
+					      "LOG control word %#x is %#x: lanes 1-3 are in use, set the ring-control lane stride (T7001_RING_CTL_SIZE: +0x30 would be 0x20, +0x40 would be 0x30)\n",
+					      off, get_unaligned_le32(log + off));
+				break;
+			}
+	}
 
 	consumer = ring_read(ctl, S8003_RING_CONSUMER);
 	producer = ring_read(ctl, S8003_RING_PRODUCER);
@@ -3943,7 +3956,17 @@ static const struct s8003_object_size s8003_objects_a8[] = {
  * 0x4c and the 8-slot tables the A8's, PLATFORM its own. Its image and ring
  * lanes: see T7001_*.
  */
-#define T7001_RING_CTL_SIZE		T7000_RING_CTL_SIZE	/* unknown: 0x20 or 0x30, lanes 1-3 unmeasured */
+/*
+ * The A8X's ring-control lane stride is unknown: 0x20 (the A9's) or 0x30 (the
+ * A8's), the stride at which the firmware reads LOG lanes 1-3 (firmware code,
+ * not in the LDR). The objects are sized with the larger value, so either
+ * stride fits (LOG_CTL is 4 x 0x30 = 0xc0 bytes), and the host reads and
+ * discards LOG lane 0 only (log_lanes = 1), which sits at the same place in
+ * both: a read of the J81's LOG control after rendering showed lane 0's
+ * indices at +0x00 and +0x10 and nothing at +0x30 or +0x40, i.e. lanes 1-3
+ * never posted. Set log_lanes = 4 once the stride is measured.
+ */
+#define T7001_RING_CTL_SIZE		0x30
 
 static const struct s8003_object_size s8003_objects_a8x[] = {
 	{ S8003_INIT, false, 0x1490 },
@@ -7072,7 +7095,7 @@ static void t7000_irq_checked(struct pvr_apple *apple, unsigned int retired, boo
 		}
 	}
 	s->t7000_ev_cursor = cursor;
-	for (lane = 0; lane < 4 && !rings; lane++) {
+	for (lane = 0; lane < s->v->log_lanes && !rings; lane++) {
 		u8 *log = s8003_object(s, S8003_LOG_CTL) + lane * s->v->ring_ctl_size;
 
 		rings = ring_read(log, S8003_RING_CONSUMER) != ring_read(log, S8003_RING_PRODUCER);
@@ -7384,6 +7407,7 @@ static const struct s8003_variant s8003_variant_a9 = {
 	.objects = s8003_objects_a9,
 	.nr_objects = ARRAY_SIZE(s8003_objects_a9),
 	.ring_ctl_size = S8003_RING_CTL_SIZE,
+	.log_lanes = 4,
 	.slots = S8003_SLOTS,
 	.slot_first = S8003_SLOT_FIRST,
 	.vm_slots = 2,
@@ -7433,6 +7457,7 @@ static const struct s8003_variant s8003_variant_a8 = {
 	.objects = s8003_objects_a8,
 	.nr_objects = ARRAY_SIZE(s8003_objects_a8),
 	.ring_ctl_size = T7000_RING_CTL_SIZE,
+	.log_lanes = 4,
 	.slots = T7000_SLOTS,
 	.slot_first = T7000_SLOT_FIRST,
 	.vm_slots = 1,
@@ -7479,6 +7504,7 @@ static const struct s8003_variant s8003_variant_a7 = {
 	.objects = s8003_objects_a8,
 	.nr_objects = ARRAY_SIZE(s8003_objects_a8),
 	.ring_ctl_size = T7000_RING_CTL_SIZE,
+	.log_lanes = 4,
 	.slots = T7000_SLOTS,
 	.slot_first = T7000_SLOT_FIRST,
 	.vm_slots = 1,
@@ -7532,6 +7558,7 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.objects = s8003_objects_a8x,
 	.nr_objects = ARRAY_SIZE(s8003_objects_a8x),
 	.ring_ctl_size = T7001_RING_CTL_SIZE,
+	.log_lanes = 1,
 	.slots = T7000_SLOTS,
 	.slot_first = T7000_SLOT_FIRST,
 	.vm_slots = 1,
