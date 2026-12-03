@@ -155,20 +155,52 @@ static void esp32s3_acm_put_char(struct uart_port *port, u8 c)
 	esp32s3_acm_write(port, USB_SERIAL_JTAG_EP1_REG, c);
 }
 
+static unsigned long esp32s3_acm_drop_until[UART_NR];
+static bool esp32s3_acm_dropping[UART_NR];
+
+static bool esp32s3_acm_wait_tx_fifo(struct uart_port *port)
+{
+	unsigned int idx = port->line < UART_NR ? port->line : 0;
+	unsigned int tries = 400;
+
+	/*
+	 * TRM ch.56 USB Serial/JTAG Controller: SERIAL_IN_EP_DATA_FREE is 0
+	 * when the 64-byte IN EP1 buffer is full or awaits USB host IN tokens.
+	 * Wait >1 USB Full-Speed frame (4 ms) when a host may be present, and
+	 * back off briefly if no host drained EP1 to avoid stalling IRQs.
+	 */
+	if (esp32s3_acm_tx_fifo_free(port)) {
+		WRITE_ONCE(esp32s3_acm_dropping[idx], false);
+		return true;
+	}
+	if (!oops_in_progress && system_state == SYSTEM_RUNNING &&
+	    READ_ONCE(esp32s3_acm_dropping[idx]) &&
+	    time_before(jiffies, READ_ONCE(esp32s3_acm_drop_until[idx])))
+		return false;
+	while (!esp32s3_acm_tx_fifo_free(port)) {
+		if (!tries--) {
+			if (!oops_in_progress && system_state == SYSTEM_RUNNING) {
+				WRITE_ONCE(esp32s3_acm_drop_until[idx],
+					   jiffies + msecs_to_jiffies(250));
+				WRITE_ONCE(esp32s3_acm_dropping[idx], true);
+			}
+			return false;
+		}
+		udelay(10);
+	}
+	WRITE_ONCE(esp32s3_acm_dropping[idx], false);
+	return true;
+}
+
+#ifdef CONFIG_CONSOLE_POLL
 static void esp32s3_acm_put_char_sync(struct uart_port *port, u8 c)
 {
-	unsigned long timeout = jiffies + HZ;
-
-	while (!esp32s3_acm_tx_fifo_free(port)) {
-		if (time_after(jiffies, timeout)) {
-			dev_warn(port->dev, "timeout waiting for TX FIFO\n");
-			return;
-		}
-		cpu_relax();
-	}
+	if (!esp32s3_acm_wait_tx_fifo(port))
+		return;
 	esp32s3_acm_put_char(port, c);
 	esp32s3_acm_push(port);
 }
+#endif
 
 static void esp32s3_acm_enable_tx_irq(struct uart_port *port)
 {
@@ -327,7 +359,22 @@ static const struct uart_ops esp32s3_acm_pops = {
 static void esp32s3_acm_string_write(struct uart_port *port, const char *s,
 				     unsigned int count)
 {
-	uart_console_write(port, s, count, esp32s3_acm_put_char_sync);
+	unsigned int i, written = 0;
+
+	for (i = 0; i < count; i++, s++) {
+		if (*s == '\n') {
+			if (!esp32s3_acm_wait_tx_fifo(port))
+				return;
+			esp32s3_acm_put_char(port, '\r');
+			written++;
+		}
+		if (!esp32s3_acm_wait_tx_fifo(port))
+			return;
+		esp32s3_acm_put_char(port, *s);
+		written++;
+	}
+	if (written)
+		esp32s3_acm_push(port);
 }
 
 static void
@@ -365,7 +412,7 @@ static void esp32s3_acm_earlycon_write(struct console *con, const char *s,
 {
 	struct earlycon_device *dev = con->data;
 
-	uart_console_write(&dev->port, s, n, esp32s3_acm_put_char_sync);
+	esp32s3_acm_string_write(&dev->port, s, n);
 }
 
 #ifdef CONFIG_CONSOLE_POLL
