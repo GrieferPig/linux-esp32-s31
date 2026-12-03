@@ -227,6 +227,12 @@
 			};
 		};
 	};
+
+	/* The PMIC powers the board off; the charger can keep it on. */
+	poweroff {
+		compatible = "apple,d2089-poweroff";
+		power-supplies = <&tristar_charger>;
+	};
 };
 
 &i2c2 {
