@@ -277,8 +277,12 @@ static int pvr_apple_t8010_start(struct pvr_apple *apple)
 		dev_err(dev, "GFX firmware did not accept init data\n");
 		return err;
 	}
-	dev_info(dev, "GFX firmware initialized (window %pad, heap %pad)\n", &t->win_dma,
-		 &t->heap_dma);
+	/* Runtime PM starts the firmware again on every resume: log the first start only */
+	if (apple->fw_ready)
+		dev_dbg(dev, "GFX firmware restarted\n");
+	else
+		dev_info(dev, "GFX firmware initialized (window %pad, heap %pad)\n", &t->win_dma,
+			 &t->heap_dma);
 	return 0;
 }
 
