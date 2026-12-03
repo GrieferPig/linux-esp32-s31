@@ -415,6 +415,7 @@ struct s8003_variant {
 	int (*init)(struct pvr_apple *apple);
 	void (*image_configure)(struct pvr_apple_s8003 *s);
 	int (*prepare)(struct pvr_apple *apple);	/* last step of the probe, after every refusal: the GPU is still off */
+	void (*dc_report)(struct pvr_apple *apple, u32 slot);	/* a device-control command was not taken: log the state */
 	u32 jobs;			/* BIT(DRM_PVR_JOB_TYPE_*) the variant takes: 0 = every type */
 	int (*map)(struct pvr_apple *apple);
 	void (*unmap)(struct pvr_apple *apple);
@@ -1899,6 +1900,8 @@ static int s8003_slots_load(struct pvr_apple *apple, const u32 *slot, u64 root, 
 	err = s8003_device_control(apple, cmd, n);
 	if (err)
 		dev_err(apple_dev(apple), "GFX firmware slot load failed: %d\n", err);
+	if (err && s->v->dc_report)
+		s->v->dc_report(apple, slot[0]);
 	/* The firmware must copy the tag we held stable while loading the root. */
 	for (e = 0; e < n && !err; e++) {
 		u32 seen = get32(s8003_object(s, S8003_TAG_SEEN) + 4 * slot[e]);
@@ -2643,7 +2646,7 @@ static u8 *useq_put(u8 *out, const u32 *words, unsigned int n)
  */
 static void s8003_job_write(struct pvr_apple_s8003 *s, u8 *p, u32 addr, u32 global, u32 pm,
 			    u32 pm_id, u32 slot, bool frag, u32 seq, u32 wait_stamp, u32 wait_seq,
-			    bool pm_record, u64 gpu_ticks)
+			    bool pm_record, u64 gpu_ticks, bool op_f)
 {
 	struct s8003_job_slot at = s8003_slot_of(seq, frag);
 	u32 w = addr + at.w, record = pm + S8003_PM_RECORD;
@@ -2686,20 +2689,41 @@ static void s8003_job_write(struct pvr_apple_s8003 *s, u8 *p, u32 addr, u32 glob
 	put32(work + (frag ? 0x8a0 : 0x544), seq);
 
 	if (frag) {
+		/*
+		 * The A8X's 19H394 firmware retires the 3D through the stamp block at
+		 * record +0x878: the A9 form's block sits at +0x888, so its
+		 * store went to a zero address. Apple's start/finish words point 0x10
+		 * lower too (W+0x868), at a word that must stay 0 (op 0x26 branches on it).
+		 */
+		const u32 w87c = get32(work + 0x87c), w884 = get32(work + 0x884);
+		const u32 stamp_at = op_f ? w + 0x868 : w + 0x878;
 		const u32 start[] = {
 			0x25, w + 0x3a0, w + 0x58, record, global + 0x724, w + 0x7f0, w + 0x7f4,
-			w + 0x878, addr, w, slot, 0, pm_id, get32(work + 0x800), 0, 1, w + 0x6d8,
-			get32(work + 0x87c), get32(work + 0x884), 0, seq,
+			stamp_at, addr, w, slot, 0, pm_id, get32(work + 0x800), 0, 1, w + 0x6d8,
+			w87c, w884, 0, seq,
 		};
+		const u32 op_f_words[] = { 0xf, global + 0x724, 0x14 };
 		const u32 finish[] = {
-			0x26, seq, stamp + 4, seq, record, pm, 1, global + 0x724, w + 0x878,
-			w + 0x7f0, addr, w, slot, w + 0x6d8, 0, get32(work + 0x87c),
-			get32(work + 0x884), (u32)-0x104,
+			0x26, seq, stamp + 4, seq, record, pm, 1, global + 0x724, stamp_at,
+			w + 0x7f0, addr, w, slot, w + 0x6d8, 0, w87c,
+			w884, (u32)-(0x104 + (op_f ? 4 * ARRAY_SIZE(op_f_words) : 0)),
 		};
 
+		if (op_f) {
+			put32(work + 0x868, 0);
+			put32(work + 0x878, stamp);
+			put32(work + 0x87c, stamp + 4);
+			put32(work + 0x880, seq);
+		}
 		useq = useq_put(useq, start, ARRAY_SIZE(start));
 		useq = useq_put(useq, time_start, ARRAY_SIZE(time_start));
-		useq = useq_put(useq, s8003_3d_wait, ARRAY_SIZE(s8003_3d_wait));
+		if (op_f) {	/* the A8X: Apple's 19H394 list has {0xf, the 3D object + 0x724, 0x14} right after {0x201, 0x138204, 0x10} (the A9's list lacks them) */
+			useq = useq_put(useq, s8003_3d_wait, 3);
+			useq = useq_put(useq, op_f_words, ARRAY_SIZE(op_f_words));
+			useq = useq_put(useq, s8003_3d_wait + 3, ARRAY_SIZE(s8003_3d_wait) - 3);
+		} else {
+			useq = useq_put(useq, s8003_3d_wait, ARRAY_SIZE(s8003_3d_wait));
+		}
 		useq = useq_put(useq, time_end, ARRAY_SIZE(time_end));
 		useq = useq_put(useq, finish, ARRAY_SIZE(finish));
 	} else {
@@ -3244,7 +3268,7 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 			s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[0], false,
 			seq, s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4,
-			pm_record ? 0 : pm->rec_seq, pm_record, gpu_ticks);
+			pm_record ? 0 : pm->rec_seq, pm_record, gpu_ticks, false);
 	if (pm_record)
 		pm->rec_seq = seq;
 	pm->hwrt = job->hwrt;
@@ -3304,7 +3328,7 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 			s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[1], true, seq,
 			s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4, pm->ta_seq, true,
-			gpu_ticks);
+			gpu_ticks, false);
 	pm->td_seq = seq;
 	WRITE_ONCE(s->set_frag[pm->set], seq);
 	apple->frag_seq = seq;
@@ -6432,15 +6456,101 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 
 	seq = apple->ta_seq + 1;
 	s8003_fill_ta(p + s8003_slot_of(seq, false).w, job->cmd, job->hwrt, &rt);
-	s8003_job_write(p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL),
+	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
-			vm->slot[0], false, seq, addr + S8003_CH_STAMP + 4, 0, true);
+			vm->slot[0], false, seq, addr + S8003_CH_STAMP + 4, 0, true, 0, false);
 	vm->t7000.open = true;
 	vm->t7000.hwrt = job->hwrt;
 	vm->t7000.ta_seq = seq;
 	vm->t7000.rgn_addr = job->hwrt->data.rgn_header_dev_addr;
 	apple->ta_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_GEOM, (2 * seq) % S8003_CH_ENTRIES);
+	return seq;
+}
+
+/*
+ * The A8X's 3D record: the A9's fill (s8003_fill_3d) with what the 19H394
+ * firmware's 3D needs on the J81:
+ *  - the render targets' PBE register words from the Rogue command, two
+ *    qwords per target at +0x158 (soc->pbe_3d; the A9's record has none: the
+ *    A8's copies at +0x4c0 and +0x540 are not in this form);
+ *  - EVENT_PIXEL_PDS_INFO (+0x3bc, RGX 0x628) with usc_sr_size (bits 9-14)
+ *    doubled: the core counts it at twice the unit Mesa's A8 word has (0x202
+ *    stalls even a clear, 0x402 renders; it is Apple's A9-family rule);
+ *  - RGX 0xfd8 (+0x3c8) is half the A9's count: 4 at width 2 (1-5 render,
+ *    0 and 8 stall; the widths 4 and 8 are inferred);
+ *  - the output partition words (+0x108..+0x150) are zero: the A9's six
+ *    partition slots land in other registers of the A8X's loader.
+ */
+static int t7001_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_apple_g5p_cmd_frag *cmd,
+			 const struct pvr_hwrt_data *hwrt, const struct s8003_rt *rt)
+{
+	const struct pvr_apple_g5p_frag_regs *g = &cmd->g5p;
+	unsigned int i;
+	int err;
+
+	err = s8003_fill_3d(w, cmd, hwrt, rt);
+	if (err)
+		return err;
+	for (i = 0; i < 8; i++) {
+		put64(w + soc->pbe_3d + i * 16, cmd->cmd.regs.pbe_word[i][0]);
+		put64(w + soc->pbe_3d + 8 + i * 16, cmd->cmd.regs.pbe_word[i][1]);
+	}
+	/* the A9's partition words (+0x108..+0x130) and zls[5] (+0x138) land in the A8X loader's 0xe020[6..7] / 0xe080[0..4]: Apple's kext form is 0 outside partition mode */
+	memset(w + 0x108, 0, 0x50);
+	/* usc_sr_size (bits 9-14) counted at twice the unit: 0x202 -> 0x402; the other fields, as the undocumented bits 15 and up, stay */
+	put32(w + 0x3bc, (g->eot[2] & ~(0x3fu << 9)) | (((((g->eot[2] >> 9) & 0x3f) * 2) & 0x3f) << 9));
+	put32(w + 0x3c8, max(1u, 0x2000u / ((g->pixel_output_width ?: 2) << 10)));	/* half the A9's count: 4 at width 2 */
+	return 0;
+}
+
+/*
+ * The A8X's fragment job: its scene's geometry job was submitted before it
+ * (the A8's pairing: vm->t7000.open and the data set). The A9's 3D record,
+ * microsequence and barrier (s8003_job_write, frag = true: CMD_WAIT on the
+ * TA's finish stamp) on the A8's bookkeeping.
+ */
+static int t7001_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struct pvr_job *job)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u32 addr = s8003_channel_addr(s, APPLE_ENGINE_FRAG);
+	u32 ta_addr = s8003_channel_addr(s, APPLE_ENGINE_GEOM);
+	u8 *p = s8003_channel(s, APPLE_ENGINE_FRAG);
+	u64 t0 = arch_timer_read_counter(), t2;
+	struct s8003_rt rt;
+	u32 seq;
+	int err;
+
+	if (!vm->t7000.open || vm->t7000.hwrt != job->hwrt || vm->t7000.built != s->gen)
+		return s8003_submit_error(apple, vm, "fragment", -ECANCELED, S8003_REFUSED_NO_GEOM,
+					   "its geometry job failed or was not submitted");
+	err = s8003_rt_derive(job->hwrt->hwrt_dataset, &rt);
+	if (err)
+		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_RT,
+					  "rt derive");
+	if (apple->frag_seq)
+		err = s8003_wait_done(apple, APPLE_ENGINE_FRAG, apple->frag_seq - 1);
+	if (err)
+		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_SLOT_WAIT,
+					  "record slot wait");
+	t2 = arch_timer_read_counter();
+	err = t7000_publish_check(apple, APPLE_ENGINE_FRAG);
+	if (err)
+		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_PUBLISH,
+					  "publish");
+	t7000_submit_times(s, APPLE_ENGINE_FRAG, t0, t0, t2);
+
+	seq = apple->frag_seq + 1;
+	err = t7001_fill_3d(p + s8003_slot_of(seq, true).w, s->v->soc, job->cmd, job->hwrt, &rt);
+	if (err)
+		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_FILL,
+					  "3D record fill");
+	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
+			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
+			vm->slot[0], true, seq, ta_addr + S8003_CH_STAMP + 4, vm->t7000.ta_seq, true, 0, true);
+	vm->t7000.open = false;
+	apple->frag_seq = seq;
+	t7000_publish(apple, APPLE_ENGINE_FRAG, (2 * seq) % S8003_CH_ENTRIES);
 	return seq;
 }
 
@@ -7866,6 +7976,49 @@ static const struct s8003_variant s8003_variant_a7 = {
 };
 
 /*
+ * A device-control command was not taken (the firmware stopped serving its
+ * rings): the DC ring and the slot's tags, the engines'
+ * objects (+0x724 the 3D engine busy/idle words, +0x734 busy, +0x77c flag,
+ * +0x830 the TA's), CONTROL's counters, then the hang report. Read-only.
+ */
+static void t7001_dc_report(struct pvr_apple *apple, u32 slot)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u8 *dc = s8003_object(s, S8003_DC_CTL), *ring = s8003_object(s, S8003_DC_RING);
+	u8 *control = s8003_object(s, S8003_CONTROL);
+	u32 producer = ring_read(dc, S8003_RING_PRODUCER);
+	u32 prev = (producer + APPLE_RING_ENTRIES - 1) % APPLE_RING_ENTRIES;
+	unsigned int e;
+
+	dev_err(apple_dev(apple), "DC: consumer %u producer %u, entry %u %*ph, entry %u %*ph\n",
+		ring_read(dc, S8003_RING_CONSUMER), producer, prev, 16, ring + prev * S8003_DC_SIZE,
+		(prev + APPLE_RING_ENTRIES - 1) % APPLE_RING_ENTRIES, 16,
+		ring + ((prev + APPLE_RING_ENTRIES - 1) % APPLE_RING_ENTRIES) * S8003_DC_SIZE);
+	dev_err(apple_dev(apple), "DC: slot %u tag host %#x seen %#x, root %#llx; CONTROL +0x20 %#x +0x1020 %#x +0x1024 %#x\n",
+		slot, get32(s8003_object(s, S8003_TAG_HOST) + 4 * slot),
+		get32(s8003_object(s, S8003_TAG_SEEN) + 4 * slot),
+		le64_to_cpu(*(__le64 *)(s8003_object(s, S8003_MMU_ROOT) + 8 * slot)),
+		get32(control + 0x20), get32(control + 0x1020), get32(control + 0x1024));
+	for (e = 0; e < 3; e++) {
+		u8 *obj = s8003_object(s, S8003_CHANNEL + e);
+
+		dev_err(apple_dev(apple), "DC: object %#x +0x724 %#x +0x728 %#x +0x72c %#x +0x734 %#x +0x75c %#x +0x77c %#x +0x830 %#x\n",
+			S8003_CHANNEL + e, get32(obj + 0x724), get32(obj + 0x728), get32(obj + 0x72c),
+			get32(obj + 0x734), get32(obj + 0x75c), get32(obj + 0x77c), get32(obj + 0x830));
+	}
+	{	/* the DM0 gate inputs and the last 3D record's tail */
+		u8 *pol = s8003_object(s, S8003_POLICY), *o4b = s8003_object(s, 0x4b);
+		u8 *w = s8003_channel(s, APPLE_ENGINE_FRAG) + T7000_RCH_W;
+
+		dev_err(apple_dev(apple), "DC: POLICY +8 %#x +0xc %#x +0x34 %#x; CONTROL +0x1c %#x; obj4b %*ph\n",
+			get32(pol + 8), get32(pol + 0xc), get32(pol + 0x34), get32(control + 0x1c),
+			40, o4b);
+		dev_err(apple_dev(apple), "DC: 3D tail +0x868 %*ph\n", 0x58, w + 0x868);
+	}
+	t7000_report_hang(apple);
+}
+
+/*
  * The A8X: the A8's SoC steps, boot and objects in the kernel VM, the A9's
  * INIT, CONTROL, POLICY and channels, its own PLATFORM (t7001_init_chip()).
  * Its jobs take the A9's record and PM control forms.
@@ -7876,7 +8029,8 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.fws = t7001_fw_layouts,
 	.nr_fws = ARRAY_SIZE(t7001_fw_layouts),
 	.prepare = t7001_pmgr_prepare,
-	.jobs = BIT(DRM_PVR_JOB_TYPE_COMPUTE) | BIT(DRM_PVR_JOB_TYPE_GEOMETRY),	/* the A9-form compute and TA records; fragment follows (the A8's forms would reach a 19H394 firmware) */
+	.dc_report = t7001_dc_report,
+	.jobs = BIT(DRM_PVR_JOB_TYPE_COMPUTE) | BIT(DRM_PVR_JOB_TYPE_GEOMETRY) | BIT(DRM_PVR_JOB_TYPE_FRAGMENT),	/* the A9-form compute, TA and 3D records (the A8's forms would reach a 19H394 firmware) */
 	.page_size = SZ_4K,
 	.image_layout = t7000_ldr_layout,	/* image size, segments, core memory */
 	.root_size = T7000_ROOT_SIZE,
@@ -7914,7 +8068,7 @@ static const struct s8003_variant s8003_variant_a8x = {
 	.engine_done = t7000_engine_done,
 	.prepare_job = t7000_prepare_job,
 	.submit_geom = t7001_submit_geom,
-	.submit_frag = t7000_submit_frag,
+	.submit_frag = t7001_submit_frag,
 	.submit_compute = t7001_submit_compute,
 	.report_hang = t7000_report_hang,
 	.event_fault = t7000_event_fault,
