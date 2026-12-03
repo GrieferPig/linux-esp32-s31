@@ -46,6 +46,8 @@ allOf:
         compatible:
           enum:
             - apple,s8000-mca-tdm
+            - apple,s8001-mca-i2s
+            - apple,s8001-mca-tdm
             - apple,t7001-mca
             - apple,t8010-mca
             - apple,t8010-mca-i2s
@@ -84,6 +86,8 @@ properties:
       - apple,s8000-mca
       - apple,s8000-mca-codec
       - apple,s8000-mca-tdm
+      - apple,s8001-mca-i2s
+      - apple,s8001-mca-tdm
       - apple,t7001-mca
       - apple,t8010-mca
       - apple,t8010-mca-codec
