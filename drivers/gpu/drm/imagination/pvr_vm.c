@@ -21,13 +21,18 @@
 #include <linux/err.h>
 #include <linux/errno.h>
 #include <linux/gfp_types.h>
+#include <linux/jiffies.h>
 #include <linux/kref.h>
 #include <linux/list.h>
 #include <linux/lockdep.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
 #include <linux/scatterlist.h>
+#include <linux/spinlock.h>
 #include <linux/stddef.h>
+
+/* LRU order is reclaim policy only; refresh at most this often per VM. */
+#define PVR_VM_LRU_REFRESH_JIFFIES msecs_to_jiffies(250)
 
 /**
  * DOC: Memory context
@@ -57,6 +62,11 @@ struct pvr_vm_context {
 
 	/* Latest published job retirement, updated under lock when checking idle. */
 	ktime_t last_retired;
+
+	/* jiffies after which a submit refreshes LRU recency of all VM BOs. */
+	unsigned long lru_next;
+	/* Latched by pvr_vm_submit_lock(): this submit locks every VM BO. */
+	bool submit_lock_all;
 
 	/**
 	 * @pins: Ranges that map and unmap requests must leave alone, as
@@ -629,6 +639,7 @@ pvr_vm_create_context(struct pvr_device *pvr_dev, bool is_userspace_context)
 
 	mutex_init(&vm_ctx->lock);
 	vm_ctx->last_retired = ktime_get();
+	vm_ctx->lru_next = jiffies;
 	INIT_LIST_HEAD(&vm_ctx->pins);
 	kref_init(&vm_ctx->ref_count);
 	atomic_inc(&pvr_dev->live.vm_ctxs);	/* until pvr_vm_context_release() */
@@ -1641,6 +1652,10 @@ bool pvr_vm_evict_bo(struct drm_gem_object *obj, unsigned int idle_ms,
 			*reason = 10;
 			goto unlock;
 		}
+		/* Submit's fast path relies on evict-list adds happening only
+		 * under vm->lock (pvr_vm_has_evicted()).
+		 */
+		lockdep_assert_held(&vm->lock);
 		/* On any partial failure keep pages and validate all cleared VAs. */
 		if (!vm_bo->evicted)
 			drm_gpuvm_bo_evict(vm_bo, true);
@@ -1674,9 +1689,25 @@ unlock:
 	return success;
 }
 
+/* Adds happen only in pvr_vm_evict_bo() with @lock held, so an empty list
+ * stays empty while the caller holds @lock.
+ */
+static bool pvr_vm_has_evicted(struct pvr_vm_context *vm)
+{
+	bool ret;
+
+	lockdep_assert_held(&vm->lock);
+	spin_lock(&vm->gpuvm_mgr.evict.lock);
+	ret = !list_empty(&vm->gpuvm_mgr.evict.list);
+	spin_unlock(&vm->gpuvm_mgr.evict.lock);
+	return ret;
+}
+
 int pvr_vm_submit_lock(struct pvr_vm_context *vm, struct mutex *nest)
 {
 	mutex_lock_nest_lock(&vm->lock, nest);
+	vm->submit_lock_all = time_after_eq(jiffies, vm->lru_next) ||
+			      pvr_vm_has_evicted(vm);
 	return 0;
 }
 
@@ -1692,9 +1723,11 @@ void pvr_vm_submit_unlock(struct pvr_vm_context *vm)
 int pvr_vm_prepare_objects(struct pvr_vm_context *vm, struct drm_exec *exec)
 {
 	lockdep_assert_held(&vm->lock);
-	/* PowerVR does not register extobjs. Prepare its actual VA tree instead. */
+	if (!vm->submit_lock_all)
+		return 0;
+	/* Restore or LRU refresh: lock the actual VA tree (no extobjs). */
 	return drm_gpuvm_prepare_range(&vm->gpuvm_mgr, exec, 0,
-				      vm->gpuvm_mgr.mm_range, 0);
+				       vm->gpuvm_mgr.mm_range, 0);
 }
 
 static int pvr_vm_bo_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
@@ -1745,6 +1778,12 @@ int pvr_vm_validate(struct pvr_vm_context *vm, struct drm_exec *exec)
 	int err;
 
 	lockdep_assert_held(&vm->lock);
+	if (!vm->submit_lock_all) {
+		/* Invariant: nothing was evicted, and nothing can be while we hold @lock. */
+		if (WARN_ON_ONCE(pvr_vm_has_evicted(vm)))
+			return -ENOMEM;
+		return 0;
+	}
 	err = drm_gpuvm_validate(&vm->gpuvm_mgr, exec);
 	if (err) {
 		atomic64_inc(&vm->pvr_dev->gem_reclaim.restore_fail);
@@ -1753,5 +1792,8 @@ int pvr_vm_validate(struct pvr_vm_context *vm, struct drm_exec *exec)
 	drm_gpuvm_for_each_va(va, &vm->gpuvm_mgr)
 		if (va->gem.obj)
 			pvr_gem_lru_update_locked(gem_to_pvr_gem(va->gem.obj));
+	vm->lru_next = jiffies + PVR_VM_LRU_REFRESH_JIFFIES;
+	/* Nothing after validation needs BO reservations (only VM, ctx, hwrt). */
+	vm->submit_lock_all = false;
 	return 0;
 }

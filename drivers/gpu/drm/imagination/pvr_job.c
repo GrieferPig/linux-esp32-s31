@@ -813,6 +813,7 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 		vms[vm_count++] = vm;
 	}
 
+	/* BOs are locked only when the VM has evicted mappings or an LRU refresh is due (pvr_vm_submit_lock()). */
 	err = prepare_job_resvs_for_each(&exec, job_data, args->jobs.count,
 					 !pvr_device_is_apple(pvr_dev));
 	if (err)
