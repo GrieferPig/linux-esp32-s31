@@ -182,12 +182,18 @@ static void __init p4_cache_early_init(const void *fdt)
 		if (esp32p4_retained_entry_valid(cam_inv))
 			camera_invalidate = (p4_cache_fn)(unsigned long)cam_inv;
 	}
-	/* Default .data value is already v1 before the first possible trap.
-	 * Only this retained revision103 handoff is reconstructed. Never switch
-	 * to an unverified CSR bank before a later IRQ probe rejects the DT. */
-	if (rev != 103)
-		panic("P4 cache setup requires chip revision 1.3");
-	esp32p4_clic_rev1 = 1;
+	/*
+	 * ESP-IDF soc/esp32p4/include/soc/clic_reg.h & interrupt_reg.h:
+	 * rev1.3 (103) uses legacy CLIC (MINTSTATUS=0x346, MMIO threshold);
+	 * rev3.x (300..399) uses standard CLIC (MINTSTATUS=0xfb1, CSR 0x347).
+	 * Cache sync registers (0x3ff10098) are unchanged across hw_ver1/hw_ver3.
+	 */
+	if (rev == 103)
+		esp32p4_clic_rev1 = 1;
+	else if (rev >= 300 && rev < 400)
+		esp32p4_clic_rev1 = 0;
+	else
+		panic("P4 cache setup requires chip revision 1.3 or 3.x (got %u)", rev);
 	dma_cache_alignment = P4_DMA_CACHE_ALIGN;
 	riscv_noncoherent_register_cache_ops(&p4_dma_cache_ops);
 	riscv_noncoherent_supported();

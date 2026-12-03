@@ -352,11 +352,11 @@ static int __init p4_irq_init(struct device_node *node,
 	chosen = of_find_node_by_path("/chosen");
 	ret = of_property_read_u32(chosen, "espressif,chip-revision", &revision);
 	of_node_put(chosen);
-	if (ret || revision != 103) {
-		pr_err("requires an explicit, verified revision 1.3 firmware handoff\n");
+	if (ret || (revision != 103 && (revision < 300 || revision >= 400))) {
+		pr_err("requires an explicit, verified revision 1.3 or 3.x firmware handoff\n");
 		return -ENODEV;
 	}
-	esp32p4_clic_rev1 = 1;
+	esp32p4_clic_rev1 = (revision == 103);
 	p4_clic = of_iomap(node, 0);
 	p4_matrix = of_iomap(node, 1);
 	p4_ipi = of_iomap(node, 2);
@@ -384,7 +384,8 @@ static int __init p4_irq_init(struct device_node *node,
 		return ret ?: -EINVAL;
 	riscv_ipi_set_virq_range(ret, P4_IPI_COUNT);
 #endif
-	pr_info("revision 1.3, hart-relative CLIC, two hardware IPI doorbells\n");
+	pr_info("revision %u.%u, hart-relative CLIC, two hardware IPI doorbells\n",
+		revision / 100, revision % 100);
 	return 0;
 }
 IRQCHIP_DECLARE(esp32p4, "espressif,esp32p4-interrupt-controller", p4_irq_init);
