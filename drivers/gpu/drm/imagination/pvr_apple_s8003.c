@@ -1909,8 +1909,24 @@ static int pvr_apple_s8003_vm_init(struct pvr_apple *apple, struct pvr_vm_contex
 }
 
 /*
+ * A VM's second PM set gives it a second scene: its next geometry job no
+ * longer waits for its last fragment job to finish. Apple keeps many
+ * scenes per work queue (one PM pool per queue, a 256-entry TA ring). With
+ * the shared pools (apple_pm_shared) a set costs no pool memory, so a VM
+ * takes its second set when it has a scene in flight at the next geometry
+ * job, while S8003_PM_SPARE_SETS stay free for new VMs' first scene.
+ */
+#define S8003_PM_SPARE_SETS	2
+static unsigned int s8003_pm_scene2 = 1;
+module_param_named(apple_pm_scene2, s8003_pm_scene2, uint, 0644);
+MODULE_PARM_DESC(apple_pm_scene2,
+		 "Apple A9: a VM's second PM set: 0 = while fewer than half are taken, 1 = on demand while 2 stay free (default 1)");
+
+static bool s8003_pm_idle(struct pvr_apple *apple, const struct s8003_pm *pm);
+
+/*
  * How many scenes of a VM the firmware may hold: as many as the VM has PM
- * sets. Reserve the first here, and the second while more than half remain.
+ * sets. Reserve the first here, and the second as apple_pm_scene2 says.
  * IOCTL context: arming counts only sets whose resources are fully ready.
  */
 static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
@@ -1931,8 +1947,22 @@ static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
 			n++;
 			continue;
 		}
-		if (i && bitmap_weight(s->sets, S8003_PM_SETS) >= S8003_PM_SETS / 2)
-			break;
+		if (i) {
+			unsigned int taken = bitmap_weight(s->sets, S8003_PM_SETS);
+
+			/* A private pool per set costs up to 16 MiB: keep the half rule then */
+			if (!READ_ONCE(s8003_pm_scene2)) {
+				if (taken >= S8003_PM_SETS / 2)
+					break;
+			} else {
+				if (taken + S8003_PM_SPARE_SETS >= S8003_PM_SETS)
+					break;
+				/* On demand: only while the first scene is still in flight */
+				if (vm->pm[0].set < 0 || !vm->pm[0].ready ||
+				    s8003_pm_idle(apple, &vm->pm[0]))
+					break;
+			}
+		}
 		/* In turn: the PM may still write a set a VM gave back */
 		set = find_next_zero_bit(s->sets, S8003_PM_SETS, s->next_set);
 		if (set >= S8003_PM_SETS)
