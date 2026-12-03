@@ -194,6 +194,27 @@ static const struct regulator_desc apple_adelyn_touch_core = {
 };
 
 /*
+ * Antigua (D2255, iPhone 6s): the cameras' rails, enable-only like the
+ * Adelyn's. The 6s's ADT names cam_avdd_ldo pmuL(0x208), LDO index 8, and
+ * cam0_ldo pmuL(0x215), LDO index 21; iOS 19H422's LDO table (see below)
+ * gives register 0x311 and register 0x306, each with enable mask 0x01.
+ */
+#define APPLE_ANTIGUA_CAM_RAIL(_id, _name, _reg)			\
+static const struct regulator_desc apple_antigua_##_id = {		\
+	.name = _name,							\
+	.ops = &apple_pmic_touch_regulator_ops,				\
+	.type = REGULATOR_VOLTAGE,					\
+	.owner = THIS_MODULE,						\
+	.enable_reg = _reg,						\
+	.enable_mask = 0x01,						\
+	.enable_val = 0x01,						\
+	.disable_val = 0,						\
+}
+
+APPLE_ANTIGUA_CAM_RAIL(cam_avdd, "antigua-cam-avdd", 0x311);
+APPLE_ANTIGUA_CAM_RAIL(cam0, "antigua-cam0", 0x306);
+
+/*
  * Antigua (D2255, iPhone 6s/6s Plus) pmuL(0x219): LDO index 25, enable-only,
  * through register 0x319 bit 0 (iOS 19H422 LDO table 0xfffffff0059cc58e,
  * _setLDO 0xfffffff0069337f4). iOS turns it off when the PMU driver starts
@@ -457,6 +478,14 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,adelyn-touch-core-regulator",
 		.data = &apple_adelyn_touch_core,
+	},
+	{
+		.compatible = "apple,antigua-cam-avdd-regulator",
+		.data = &apple_antigua_cam_avdd,
+	},
+	{
+		.compatible = "apple,antigua-cam0-regulator",
+		.data = &apple_antigua_cam0,
 	},
 	{
 		.compatible = "apple,antigua-touch-core-regulator",
