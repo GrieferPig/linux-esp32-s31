@@ -126,6 +126,26 @@
 			#performance-domain-cells = <0>;
 		};
 
+		/*
+		 * The camera ISP's DART and the SMMU in front of it (ADT dart-isp,
+		 * the same on every A7 board); the DART's one interrupt covers both.
+		 */
+		dart_isp: iommu@205b22000 {
+			compatible = "apple,s5l8960x-dart";
+			reg = <0x2 0x05b22000 0x0 0x2000>,
+			      <0x2 0x05b24000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 40 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0000>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
 		ans: block@208040000 {
 			compatible = "apple,s5l8960x-ans";
 			reg = <0x2 0x08040000 0x0 0x1000>;
