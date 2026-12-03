@@ -154,7 +154,7 @@ static void __init p4_cache_early_init(const void *fdt)
 	u32 wb = 0;
 	u32 rev = p4_fdt_u32(fdt, chosen, "espressif,chip-revision");
 
-	/* The retained callback receives physical addresses under NOMMU.
+	/* The retained callback receives identity-mapped physical addresses.
 	 * Trust one bounded DT RAM bank, not a fixed legacy 16 MiB ceiling. */
 	if (!reg || reg_len != 2 * sizeof(*reg) ||
 	    fdt_address_cells(fdt, 0) != 1 || fdt_size_cells(fdt, 0) != 1 ||
