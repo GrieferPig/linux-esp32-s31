@@ -265,8 +265,10 @@ struct t7000_soc {
 	bool a8_globals;		/* perf records, voltage manager, SOC_TVM (A8) */
 	u32 bridge_reg, bridge_val;	/* the first bridge's one store */
 	const u32 *platform_38;		/* PLATFORM +0x38: the CSC block, 30 words */
-	const u32 *mhz, *mv;		/* the ADT's perf-states, 7 rows, without an OPP table */
-	u32 perf_count;			/* PLATFORM +0x310 */
+	const u32 *mhz, *mv;		/* the ADT's perf-states, @nr_mhz rows; @mv may be NULL */
+	unsigned int nr_mhz;
+	u32 perf_states;		/* the full-clock states: PLATFORM perf_hi */
+	u32 perf_count;			/* PLATFORM perf_count */
 	bool fence;			/* a FenceBuffer named to the firmware */
 	bool slc;			/* SLC_CTRL_MISC and 0x3808 in the boot stream */
 	u32 rev_major;			/* CORE_REVISION[23:16] */
@@ -302,6 +304,12 @@ struct t7000_fw_layout {
 	const u8 (*sha256)[SHA256_DIGEST_SIZE]; /* the LDR files known to have this layout */
 	unsigned int nr_sha256;
 	bool fallback;			/* an LDR file nobody listed gets this layout */
+	/*
+	 * PLATFORM's single words (flags, small constants), {offset, value};
+	 * names per offset in the entry.
+	 */
+	const u32 (*plat_flags)[2];
+	unsigned int nr_plat_flags;
 	/* INIT */
 	u32 init_objects;		/* the object list: CHANNEL x3, POLICY, 0x4b */
 	u32 init_tail;			/* the tail: 0x4e, 0x4c, PLATFORM, TAG_SEEN, 0x4f */
@@ -309,11 +317,11 @@ struct t7000_fw_layout {
 	/* PLATFORM */
 	u32 plat_border;		/* the BorderColorTable pointer */
 	u32 plat_pio;			/* the PIO window table, 4 x {phys, META address, size} */
-	u32 plat_chip_info;		/* three words: major class, minor class, cores */
+	u32 plat_chip_info;		/* three words: major class, minor class, cores; 0: none */
 	u32 plat_perf_hi;		/* the highest performance state */
 	u32 plat_perf_count;		/* the number of performance states */
 	u32 plat_mhz;			/* the MHz table */
-	u32 plat_mv;			/* the mV table */
+	u32 plat_mv;			/* the mV table; 0: none */
 	u32 plat_irq;			/* the host interrupt: AIC word, bit, time offset */
 	u32 plat_thread;		/* the second thread's entry: pc, then sp */
 	u32 plat_fence;			/* the FenceBuffer pointer */
@@ -368,6 +376,10 @@ struct s8003_variant {
 	int (*map)(struct pvr_apple *apple);
 	void (*unmap)(struct pvr_apple *apple);
 	void (*init_build)(struct pvr_apple *apple, u32 q);
+	/* s8003_init_build(): the words the chip's firmware has its own layout for (PLATFORM) */
+	void (*init_chip)(struct pvr_apple *apple);
+	u32 coremem, coremem_size;	/* core memory's contents in the image (s8003_init_build()) */
+	u32 perf_states;		/* the governor's states above 0 (s8003_init_pins()) */
 	void (*channels_init)(struct pvr_apple_s8003 *s);
 	int (*boot)(struct pvr_apple *apple);
 	int (*release)(struct pvr_apple *apple, u32 q);
@@ -872,19 +884,14 @@ static void s8003_image_configure(struct pvr_apple_s8003 *s)
  * changes the state and never powers the core off while idle: the host does
  * that (runtime PM).
  */
-static void s8003_init_perf(struct pvr_apple_s8003 *s, u32 q)
+static const u32 s8003_mhz[] = { 0, 340, 474, 550, 723 };
+
+static void s8003_init_pins(struct pvr_apple_s8003 *s, u32 q)
 {
-	static const u32 mhz[] = { 0, 340, 474, 550, 723 };
-	u8 *platform = s8003_object(s, S8003_PLATFORM);
 	u8 *control = s8003_object(s, S8003_CONTROL);
 	u8 *policy = s8003_object(s, S8003_POLICY);
-	u32 top = 100 * (ARRAY_SIZE(mhz) - 1), pin = 100 * q;
-	unsigned int i;
+	u32 top = 100 * s->v->perf_states, pin = 100 * q;
 
-	put32(platform + 0x710, ARRAY_SIZE(mhz) - 1);
-	put32(platform + 0x714, ARRAY_SIZE(mhz));
-	for (i = 0; i < ARRAY_SIZE(mhz); i++)
-		put32(platform + 0x718 + 4 * i, mhz[i]);
 	put32(control + 0x1028, 3348);		/* power envelope, mW */
 	put32(control + 0x102c, pin);		/* floor */
 	put32(control + 0x1030, top);
@@ -906,26 +913,10 @@ static void s8003_init_perf(struct pvr_apple_s8003 *s, u32 q)
 	}
 }
 
-/*
- * The root and shared memory as the firmware finds it when it starts: where
- * its objects are, the registers it may use, the interrupt it raises, its
- * thread, and empty rings. What Apple's kext fills from the platform's power
- * policy beyond s8003_init_perf() stays zero.
- */
-static void s8003_init_build(struct pvr_apple *apple, u32 q)
+/* The A9's PLATFORM, its clock table and CONTROL +0x104c */
+static void s8003_init_chip(struct pvr_apple *apple)
 {
-	static const u8 rings[] = {
-		S8003_WORK_CTL, S8003_WORK_RING, S8003_WORK_CTL + 4, S8003_WORK_RING + 4,
-		S8003_WORK_CTL + 8, S8003_WORK_RING + 8, S8003_DC_CTL, S8003_DC_RING,
-		S8003_EVENT_CTL, S8003_EVENTS, S8003_LOG_CTL, S8003_LOGS,
-		S8003_STATS_CTL, S8003_STATS, S8003_TRACE_CTL, S8003_TRACE,
-	};
-	static const u8 objects[] = {
-		S8003_CHANNEL, S8003_CHANNEL + 1, S8003_CHANNEL + 2, S8003_POLICY, 0x4b,
-	};
-	static const u8 tail[] = { 0x4e, 0x4c, S8003_PLATFORM, 0x85, 0x4f };
 	struct pvr_apple_s8003 *s = apple->chip_data;
-	const struct s8003_layout *layout = &s->layout;
 	const struct {
 		u64 phys;
 		u32 addr;
@@ -937,36 +928,8 @@ static void s8003_init_build(struct pvr_apple *apple, u32 q)
 		  s8003_meta_addr(S8003_PIO_VA + S8003_PIO_AIC + AIC_SW_SET), 0x4000 },
 		{ s->rgx_phys, 0, 0x20000 },
 	};
-	u8 *init, *platform, *policy, *control;
-	u64 now = arch_timer_read_counter();
+	u8 *platform = s8003_object(s, S8003_PLATFORM);
 	unsigned int i;
-
-	memset(s->root.map, 0, S8003_ROOT_SIZE);
-	memset(s->shared.map, 0, S8003_SHARED_SIZE);
-	init = s8003_object(s, S8003_INIT);
-	platform = s8003_object(s, S8003_PLATFORM);
-	policy = s8003_object(s, S8003_POLICY);
-	control = s8003_object(s, S8003_CONTROL);
-
-	for (i = 0; i < ARRAY_SIZE(rings); i++)
-		put32(init + 4 * i, s8003_object_addr(layout, rings[i]));
-	for (i = 0; i < ARRAY_SIZE(objects); i++)
-		put32(init + 0x64 + 4 * i, s8003_object_addr(layout, objects[i]));
-	for (i = 0; i < ARRAY_SIZE(tail); i++)
-		put32(init + 0x44c + 4 * i, s8003_object_addr(layout, tail[i]));
-	for (i = 0; i < 3; i++) {
-		u8 *channel = s8003_object(s, S8003_CHANNEL + i);
-		u32 addr = s8003_object_addr(layout, S8003_CHANNEL + i);
-
-		put32(channel + 4, addr);
-		put32(channel + 12, addr + 8);
-	}
-	put32(s8003_object(s, S8003_CHANNEL + 1) + 0x778, 0xffffffff);
-	/* Core memory's contents: uncached address, GPU address, size */
-	put32(init + 0x480,
-	      (lower_32_bits(S8003_IMAGE_VA + S8003_IMAGE_COREMEM) + 0x40000000) | 0x40000000);
-	put64(init + 0x484, S8003_IMAGE_VA + S8003_IMAGE_COREMEM);
-	put32(init + 0x48c, S8003_IMAGE_COREMEM_SIZE);
 
 	put64(platform, 0x600000000ull);
 	put64(platform + 8, 0xffc00000);
@@ -998,6 +961,64 @@ static void s8003_init_build(struct pvr_apple *apple, u32 q)
 	put64(platform + 0x774, S8003_IMAGE_VA);
 	put64(platform + 0x77c, 0x300000);
 	/* +0x784: what the firmware adds to the AIC's time; Linux counts from it */
+	put32(platform + 0x710, ARRAY_SIZE(s8003_mhz) - 1);
+	put32(platform + 0x714, ARRAY_SIZE(s8003_mhz));
+	for (i = 0; i < ARRAY_SIZE(s8003_mhz); i++)
+		put32(platform + 0x718 + 4 * i, s8003_mhz[i]);
+
+	put32(s8003_object(s, S8003_CONTROL) + 0x104c, 1);
+}
+
+/*
+ * The root and shared memory as the firmware finds it when it starts: where
+ * its objects are, the registers it may use, the interrupt it raises, its
+ * thread, and empty rings. What Apple's kext fills from the platform's power
+ * policy beyond s8003_init_pins() stays zero.
+ */
+static void s8003_init_build(struct pvr_apple *apple, u32 q)
+{
+	static const u8 rings[] = {
+		S8003_WORK_CTL, S8003_WORK_RING, S8003_WORK_CTL + 4, S8003_WORK_RING + 4,
+		S8003_WORK_CTL + 8, S8003_WORK_RING + 8, S8003_DC_CTL, S8003_DC_RING,
+		S8003_EVENT_CTL, S8003_EVENTS, S8003_LOG_CTL, S8003_LOGS,
+		S8003_STATS_CTL, S8003_STATS, S8003_TRACE_CTL, S8003_TRACE,
+	};
+	static const u8 objects[] = {
+		S8003_CHANNEL, S8003_CHANNEL + 1, S8003_CHANNEL + 2, S8003_POLICY, 0x4b,
+	};
+	static const u8 tail[] = { 0x4e, 0x4c, S8003_PLATFORM, 0x85, 0x4f };
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	const struct s8003_variant *v = s->v;
+	const struct s8003_layout *layout = &s->layout;
+	u8 *init, *policy, *control;
+	u64 now = arch_timer_read_counter();
+	unsigned int i;
+
+	memset(s->root.map, 0, v->root_size);
+	memset(s->shared.map, 0, v->shared_size);
+	init = s8003_object(s, S8003_INIT);
+	policy = s8003_object(s, S8003_POLICY);
+	control = s8003_object(s, S8003_CONTROL);
+
+	for (i = 0; i < ARRAY_SIZE(rings); i++)
+		put32(init + 4 * i, s8003_object_addr(layout, rings[i]));
+	for (i = 0; i < ARRAY_SIZE(objects); i++)
+		put32(init + 0x64 + 4 * i, s8003_object_addr(layout, objects[i]));
+	for (i = 0; i < ARRAY_SIZE(tail); i++)
+		put32(init + 0x44c + 4 * i, s8003_object_addr(layout, tail[i]));
+	for (i = 0; i < 3; i++) {
+		u8 *channel = s8003_object(s, S8003_CHANNEL + i);
+		u32 addr = s8003_object_addr(layout, S8003_CHANNEL + i);
+
+		put32(channel + 4, addr);
+		put32(channel + 12, addr + 8);
+	}
+	put32(s8003_object(s, S8003_CHANNEL + 1) + 0x778, 0xffffffff);
+	/* Core memory's contents: uncached address, GPU address, size */
+	put32(init + 0x480,
+	      (lower_32_bits(S8003_IMAGE_VA + v->coremem) + 0x40000000) | 0x40000000);
+	put64(init + 0x484, S8003_IMAGE_VA + v->coremem);
+	put32(init + 0x48c, v->coremem_size);
 
 	put64(policy + 8, 0x400000000ull);
 	put64(policy + 0x10, 0x3f800000);
@@ -1009,11 +1030,11 @@ static void s8003_init_build(struct pvr_apple *apple, u32 q)
 	put32(control + 0x30, 1);
 	put32(control + 0x1044, s8003_object_addr(layout, 0x84));
 	put32(control + 0x1048, s8003_object_addr(layout, S8003_MMU_ROOT));
-	put32(control + 0x104c, 1);
 	put64(s8003_object(s, S8003_MMU_ROOT),
 	      pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx));
 
-	s8003_init_perf(s, q);
+	s8003_init_pins(s, q);
+	v->init_chip(apple);
 }
 
 static void s8003_mem_fini(struct pvr_apple *apple, struct s8003_mem *mem)
@@ -3869,6 +3890,49 @@ static const struct s8003_object_size s8003_objects_a8[] = {
 	{ S8003_MMU_ROOT, true, 0x40 },
 };
 
+/*
+ * The A8X's (19H394) objects: INIT, POLICY and CONTROL have the A9's sizes,
+ * 0x4c and the 8-slot tables the A8's, PLATFORM its own. Its image and ring
+ * lanes: see T7001_*.
+ */
+#define T7001_IMAGE_SIZE		0	/* TBD: the private layout table (patches 3-4) */
+#define T7001_IMAGE_COREMEM		0	/* TBD: where patch 4 places core memory */
+#define T7001_IMAGE_COREMEM_SIZE	0	/* TBD: the LDR's core-memory section */
+#define T7001_RING_CTL_SIZE		T7000_RING_CTL_SIZE	/* unknown: 0x20 or 0x30, lanes 1-3 unmeasured */
+
+static const struct s8003_object_size s8003_objects_a8x[] = {
+	{ S8003_INIT, false, 0x1490 },
+	{ S8003_CHANNEL, false, 0x990 },
+	{ S8003_CHANNEL + 1, false, 0x8e0 },
+	{ S8003_CHANNEL + 2, false, 0x8c0 },
+	{ S8003_POLICY, false, 0x938 },
+	{ 0x4b, false, 0x28 },
+	{ 0x4c, false, 0x10 },
+	{ S8003_PLATFORM, false, 0x318 },
+	{ 0x4e, false, 0x84 },
+	{ S8003_TAG_SEEN, false, 0x20 },
+	{ S8003_CONTROL, true, 0x2058 },
+	{ S8003_EVENT_CTL, true, T7001_RING_CTL_SIZE },
+	{ S8003_LOG_CTL, true, 4 * T7001_RING_CTL_SIZE },
+	{ S8003_STATS_CTL, true, T7001_RING_CTL_SIZE },
+	{ S8003_TRACE_CTL, true, T7001_RING_CTL_SIZE },
+	{ S8003_EVENTS, true, 0x2c00 },
+	{ S8003_LOGS, true, 0xb000 },
+	{ 0x4f, true, 0x36000 },
+	{ S8003_STATS, true, 0x2c00 },
+	{ S8003_TRACE, true, 0x2400 },
+	{ S8003_WORK_CTL, true, T7001_RING_CTL_SIZE },
+	{ S8003_WORK_CTL + 4, true, T7001_RING_CTL_SIZE },
+	{ S8003_WORK_CTL + 8, true, T7001_RING_CTL_SIZE },
+	{ S8003_DC_CTL, true, T7001_RING_CTL_SIZE },
+	{ S8003_WORK_RING, true, 0x1400 },
+	{ S8003_WORK_RING + 4, true, 0x1400 },
+	{ S8003_WORK_RING + 8, true, 0x1400 },
+	{ S8003_DC_RING, true, 0x1400 },
+	{ S8003_TAG_HOST, true, 0x20 },
+	{ S8003_MMU_ROOT, true, 0x40 },
+};
+
 /* The image's segments: META address (bit 31 clear), size, offset in the image */
 static const struct {
 	u32 base, size, offset;
@@ -4101,12 +4165,34 @@ static const u8 t7000_fw_g4p_b0_sha256[][SHA256_DIGEST_SIZE] = {
 	{ 0x44, 0x81, 0x67, 0x30, 0x09, 0x8c, 0x99, 0x12, 0x41, 0x90, 0xc8, 0xe4, 0x93, 0x3d, 0xdb, 0xac, 0x6b, 0x1b, 0x50, 0xeb, 0x86, 0x55, 0x5e, 0x88, 0x6d, 0xa5, 0x67, 0xa2, 0x4d, 0xc0, 0xeb, 0x88 },
 };
 
+/* g4p_b0's PLATFORM words, names from the A8's kext (P4) */
+static const u32 t7000_plat_flags_g4p_b0[][2] = {
+	{ 0x250, 1 },		/* Fender boot */
+	{ 0x254, 1 },		/* gpu_lockup_detection */
+	{ 0x258, 1 },		/* PIO supported */
+	{ 0x274, 1 },		/* agf_timeslice */
+	{ 0x278, 1 },
+	{ 0x27c, 1 },		/* agf_timer */
+	{ 0x280, 1000 * 0x18 },	/* agf_timer_period, 24 MHz ticks */
+	{ 0x284, 0x10 },
+	{ 0x290, 1 },		/* agf_dwb */
+	{ 0x294, 1 },		/* agf_itr_cache */
+	{ 0x29c, 1 },		/* agf_deferred_opaque */
+	{ 0x2b4, 0x1f },	/* agf_max_tiles_per_pipe */
+	{ 0x2dc, 1 },		/* agf_frg_vce_inval */
+	{ 0x4c8, 0xffff },	/* agf_gtp_ks */
+	{ 0x4cc, 7 },		/* agf_frg_ks */
+	{ 0x4d0, 7 },		/* agf_compute_ks */
+};
+
 /* The A8's firmware: AGXG4P 133.6 from iOS 12.4 (g4p_b0), the layout the driver always had */
 static const struct t7000_fw_layout t7000_fw_g4p_b0 = {
 	.build = "g4p_b0",
 	.sha256 = t7000_fw_g4p_b0_sha256,
 	.nr_sha256 = ARRAY_SIZE(t7000_fw_g4p_b0_sha256),
 	.fallback = true,
+	.plat_flags = t7000_plat_flags_g4p_b0,
+	.nr_plat_flags = ARRAY_SIZE(t7000_plat_flags_g4p_b0),
 	.init_objects = 0x88,
 	.init_tail = 0x470,
 	.init_coremem = 0x4a4,
@@ -4130,8 +4216,54 @@ static const struct t7000_fw_layout t7000_fw_g4p_b0 = {
 	.ctl_mmu_root = 0xd12,
 };
 
+/*
+ * The A8X's firmware: AGXG4G from iPadOS 15.8.5 (19H394). Its INIT, CONTROL
+ * and POLICY are the A9's (s8003_init_build()); PLATFORM keeps the A8's
+ * fields in a shorter object (0x318 bytes): no mV table and no chip info
+ * (+0x300 is the image's VA). The words without a name have none yet for
+ * this build: the values are the ones the A8X's firmware ran with.
+ */
+static const u32 t7000_plat_flags_g4g_19h394[][2] = {
+	{ 0x250, 1 },		/* Fender boot (the A8's +0x250) */
+	{ 0x258, 1 },		/* PIO supported (the A8's +0x258) */
+	{ 0x26c, 1 },		/* agf_timeslice? (the A8's +0x274 - 8; inferred) */
+	{ 0x270, 1 },
+	{ 0x274, 1 },		/* agf_timer? (the A8's +0x27c - 8; inferred) */
+	{ 0x288, 1 },
+};
+
+/* The A8X's LDR: AGXG4G of iPadOS 15.8.5 (19H394). No fallback: any other file is refused. */
+static const u8 t7000_fw_g4g_19h394_sha256[][SHA256_DIGEST_SIZE] = {
+	{ 0x55, 0x01, 0x8c, 0x7e, 0xac, 0xef, 0x95, 0x0f, 0xf4, 0x38, 0x46, 0x1f, 0x79, 0xac, 0x65, 0x13, 0xe5, 0x0b, 0x0c, 0x85, 0x28, 0xb1, 0x91, 0xe8, 0xe0, 0x64, 0xdf, 0xae, 0x40, 0x09, 0x2c, 0x2f },
+};
+
+static const struct t7000_fw_layout t7000_fw_g4g_19h394 = {
+	.build = "g4g 19H394",
+	.sha256 = t7000_fw_g4g_19h394_sha256,
+	.nr_sha256 = ARRAY_SIZE(t7000_fw_g4g_19h394_sha256),
+	.plat_flags = t7000_plat_flags_g4g_19h394,
+	.nr_plat_flags = ARRAY_SIZE(t7000_plat_flags_g4g_19h394),
+	/* INIT and CONTROL: written by s8003_init_build(), at the A9's offsets */
+	.plat_border = 0x1b8,
+	.plat_pio = 0x1c0,
+	.plat_chip_info = 0,	/* unknown in this build */
+	.plat_perf_hi = 0x29c,
+	.plat_perf_count = 0x2a0,
+	.plat_mhz = 0x2a4,
+	.plat_mv = 0,		/* none */
+	.plat_irq = 0x2e4,
+	.plat_thread = 0x2f0,
+	.plat_fence = 0x2f8,
+	.plat_image_va = 0x300,
+	.plat_vm_ptr = 0x308,
+};
+
 static const struct t7000_fw_layout *const t7000_fw_layouts[] = {
 	&t7000_fw_g4p_b0,
+};
+
+static const struct t7000_fw_layout *const t7001_fw_layouts[] = {
+	&t7000_fw_g4g_19h394,
 };
 
 /*
@@ -4173,6 +4305,8 @@ static const struct t7000_soc t7000_soc_a8 = {
 	.platform_38 = t7000_platform_38,
 	.mhz = t7000_mhz,
 	.mv = t7000_mv,
+	.nr_mhz = ARRAY_SIZE(t7000_mhz),
+	.perf_states = 3,
 	.perf_count = 16,
 	.fence = true,
 	.slc = true,
@@ -4208,6 +4342,8 @@ static const struct t7000_soc t7000_soc_a7 = {
 	.platform_38 = s5l8960x_platform_38,
 	.mhz = s5l8960x_mhz,
 	.mv = s5l8960x_mv,
+	.nr_mhz = ARRAY_SIZE(s5l8960x_mhz),
+	.perf_states = 3,
 	.perf_count = 7,
 	.rev_major = 1,
 	.chip_info = { 1, 4, 4 },
@@ -4216,6 +4352,38 @@ static const struct t7000_soc t7000_soc_a7 = {
 	/* J71: geometry jobs and a clear-only render ran with these (28 Nov) */
 	.te_psg = 0x00020000,
 	.pbe_3d = 0xd8,
+};
+
+/*
+ * The A8X (T7001, iPad Air 2): the A8's power state, PLL and boot steps; its
+ * core is revision 7.5 (CORE_REVISION 0x00070500) and its firmware (AGXG4G)
+ * has four full-clock performance states (365, 450, 500 and 550 MHz) and the
+ * same four at half clock. The mV are fused per device and left to the DT
+ * (@mv NULL); the CSC block is not written (nothing uses the YUV path yet).
+ * Provisional: the bridge store, the chip info (Orchard's kernelcache values,
+ * unproven) and the 3D record words are completed with the SoC's own patches.
+ */
+static const u32 t7001_mhz[9] = { 0, 365, 450, 500, 550, 182, 225, 250, 275 };
+
+static const struct t7000_soc t7000_soc_a8x = {
+	.border_fw = T7000_BORDER_FW,
+	.ps_gfx = T7000_PMGR_PS_GFX,
+	.pll = T7000_PMGR_PLL5,
+	.pll_lock = T7000_PLL_LOCKED,
+	.a8_globals = true,
+	.bridge_reg = 0x18,
+	.bridge_val = 0x80010004,
+	.mhz = t7001_mhz,
+	.nr_mhz = ARRAY_SIZE(t7001_mhz),
+	.perf_states = 4,
+	.perf_count = 16,
+	.fence = true,
+	.slc = true,
+	.rev_major = 7,
+	.chip_info = { 3, 2, 8 },
+	.settle_ms = 100,
+	.te_psg = 0x00020000,
+	.pbe_3d = 0x158,
 };
 
 /*
@@ -4259,20 +4427,9 @@ static void t7000_perf_range(const struct t7000_soc *soc, u32 q, u32 *pmin, u32 
  * pinned (Apple: state 1, 0x846eb10). CONTROL +0xcd0..+0xcd8, the
  * performance controller's inputs, stay zero as in Apple's live CONTROL.
  */
-static void t7000_init_build(struct pvr_apple *apple, u32 q)
+static void t7000_platform_build(struct pvr_apple *apple)
 {
-	static const u8 rings[] = {
-		S8003_WORK_CTL, S8003_WORK_RING, S8003_WORK_CTL + 4, S8003_WORK_RING + 4,
-		S8003_WORK_CTL + 8, S8003_WORK_RING + 8, S8003_DC_CTL, S8003_DC_RING,
-		S8003_EVENT_CTL, S8003_EVENTS, S8003_LOG_CTL, S8003_LOGS,
-		S8003_STATS_CTL, S8003_STATS, S8003_TRACE_CTL, S8003_TRACE,
-	};
-	static const u8 objects[] = {
-		S8003_CHANNEL, S8003_CHANNEL + 1, S8003_CHANNEL + 2, S8003_POLICY, 0x4b,
-	};
-	static const u8 tail[] = { 0x4e, 0x4c, S8003_PLATFORM, S8003_TAG_SEEN, 0x4f };
 	struct pvr_apple_s8003 *s = apple->chip_data;
-	const struct s8003_layout *layout = &s->layout;
 	const struct {
 		u64 phys;
 		u32 addr;
@@ -4288,17 +4445,105 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 	};
 	const struct t7000_soc *soc = s->v->soc;
 	const struct t7000_fw_layout *fw = s->fwlay;
-	u8 *init, *platform, *policy, *control, *o4c;
+	u8 *platform = s8003_object(s, S8003_PLATFORM);
+	u8 *o4c = s8003_object(s, 0x4c);
+	unsigned int i;
+
+	/* The heaps' bases (DAT 0x712f910): +0x20/+0x28 is the PDS and USC execution base */
+	put64(platform + 0x00, 0x500000000ull);
+	put64(platform + 0x08, 0x600000000ull);
+	put64(platform + 0x10, 0x100000000ull);
+	put64(platform + 0x18, 0x100000000ull);
+	put64(platform + 0x20, 0x300000000ull);
+	put64(platform + 0x28, 0x300000000ull);
+	if (soc->platform_38)
+		for (i = 0; i < ARRAY_SIZE(t7000_platform_38); i++)
+			put32(platform + 0x38 + 4 * i, soc->platform_38[i]);
+	for (i = 0; i < ARRAY_SIZE(pio); i++) {
+		u8 *entry = platform + fw->plat_pio + 16 * i;
+
+		put64(entry, pio[i].phys);
+		put32(entry + 8, pio[i].addr);
+		put32(entry + 12, pio[i].size);
+	}
+	for (i = 0; i < fw->nr_plat_flags; i++)
+		put32(platform + fw->plat_flags[i][0], fw->plat_flags[i][1]);
+	/* chip info {major class, minor class, cores}: the A8's {2, 4, 4} */
+	if (fw->plat_chip_info)
+		for (i = 0; i < 3; i++)
+			put32(platform + fw->plat_chip_info + 4 * i,
+			      s->chip_info[0] ? s->chip_info[i] : soc->chip_info[i]);
+	put32(platform + fw->plat_perf_hi, soc->perf_states);	/* the highest performance state */
+	put32(platform + fw->plat_perf_count, soc->perf_count);
+	for (i = 0; i < soc->nr_mhz; i++) {
+		put32(platform + fw->plat_mhz + 4 * i, s->mhz[i]);
+		if (fw->plat_mv)
+			put32(platform + fw->plat_mv + 4 * i, s->mv[i]);
+	}
+	/* The interrupt to the host: its word and bit among the AIC's software sets (P4 0x10, 0x400) */
+	put32(platform + fw->plat_irq, 4 * (s->irq / 32));
+	put32(platform + fw->plat_irq + 4, BIT(s->irq % 32));
+	put32(platform + fw->plat_irq + 8, AIC_TIME & 0xfff);	/* in the time window */
+	put32(platform + fw->plat_thread, s->thread_pc);
+	put32(platform + fw->plat_thread + 4, s->thread_sp);
+	put64(platform + fw->plat_image_va, S8003_IMAGE_VA);
+	put64(platform + fw->plat_vm_ptr, 0x700000000ull);	/* DAT 0x712fab8 */
+
+	/* The hardware objects, fresh, and their names */
+	for (i = 0; i < T7000_HW_OBJS; i++)
+		memset(s->hwobj[i].map, 0, T7000_HWOBJ_SIZE);
+	memcpy(s->hwobj[T7000_HW_BORDER].map, s->border, T7000_BORDER_SIZE);
+	if (s->a7_scratch.map)
+		memset(s->a7_scratch.map, 0, PVR_DEVICE_PAGE_SIZE);
+	put64(platform + 0x30, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_YUV]);
+	put64(platform + fw->plat_border, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_BORDER]);
+	put64(o4c, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_BRN44455]);
+	if (soc->fence) {
+		put64(platform + fw->plat_fence, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_FENCE]);
+		put64(o4c + 8, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_FENCE]);
+	}
+}
+
+/*
+ * The A8X: s8003_init_build() writes INIT, CONTROL and POLICY at the A9's
+ * offsets, then this the A8-shaped PLATFORM and POLICY's two words the A9
+ * has none of (19H394's boot path: the state count x 100).
+ */
+static void t7001_init_chip(struct pvr_apple *apple)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	u8 *policy = s8003_object(s, S8003_POLICY);
+
+	t7000_platform_build(apple);
+	put32(policy + 0x6fc, 100 * s->v->perf_states);
+	put32(policy + 0x7cc, 100 * s->v->perf_states);
+}
+
+static void t7000_init_build(struct pvr_apple *apple, u32 q)
+{
+	static const u8 rings[] = {
+		S8003_WORK_CTL, S8003_WORK_RING, S8003_WORK_CTL + 4, S8003_WORK_RING + 4,
+		S8003_WORK_CTL + 8, S8003_WORK_RING + 8, S8003_DC_CTL, S8003_DC_RING,
+		S8003_EVENT_CTL, S8003_EVENTS, S8003_LOG_CTL, S8003_LOGS,
+		S8003_STATS_CTL, S8003_STATS, S8003_TRACE_CTL, S8003_TRACE,
+	};
+	static const u8 objects[] = {
+		S8003_CHANNEL, S8003_CHANNEL + 1, S8003_CHANNEL + 2, S8003_POLICY, 0x4b,
+	};
+	static const u8 tail[] = { 0x4e, 0x4c, S8003_PLATFORM, S8003_TAG_SEEN, 0x4f };
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	const struct s8003_layout *layout = &s->layout;
+	const struct t7000_soc *soc = s->v->soc;
+	const struct t7000_fw_layout *fw = s->fwlay;
+	u8 *init, *policy, *control;
 	u32 pmin, pmax;
 	unsigned int i;
 
 	memset(s->root.map, 0, T7000_ROOT_SIZE);
 	memset(s->shared.map, 0, T7000_SHARED_SIZE);
 	init = s8003_object(s, S8003_INIT);
-	platform = s8003_object(s, S8003_PLATFORM);
 	policy = s8003_object(s, S8003_POLICY);
 	control = s8003_object(s, S8003_CONTROL);
-	o4c = s8003_object(s, 0x4c);
 
 	for (i = 0; i < ARRAY_SIZE(rings); i++)
 		put32(init + 4 * i, s8003_object_addr(layout, rings[i]));
@@ -4318,57 +4563,6 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 		put32(channel + 4, addr);
 		put32(channel + 12, addr + 8);
 	}
-
-	/* The heaps' bases (DAT 0x712f910): +0x20/+0x28 is the PDS and USC execution base */
-	put64(platform + 0x00, 0x500000000ull);
-	put64(platform + 0x08, 0x600000000ull);
-	put64(platform + 0x10, 0x100000000ull);
-	put64(platform + 0x18, 0x100000000ull);
-	put64(platform + 0x20, 0x300000000ull);
-	put64(platform + 0x28, 0x300000000ull);
-	for (i = 0; i < ARRAY_SIZE(t7000_platform_38); i++)
-		put32(platform + 0x38 + 4 * i, soc->platform_38[i]);
-	for (i = 0; i < ARRAY_SIZE(pio); i++) {
-		u8 *entry = platform + fw->plat_pio + 16 * i;
-
-		put64(entry, pio[i].phys);
-		put32(entry + 8, pio[i].addr);
-		put32(entry + 12, pio[i].size);
-	}
-	put32(platform + 0x250, 1);	/* Fender boot */
-	put32(platform + 0x254, 1);	/* gpu_lockup_detection */
-	put32(platform + 0x258, 1);	/* PIO supported */
-	put32(platform + 0x274, 1);	/* agf_timeslice */
-	put32(platform + 0x278, 1);
-	put32(platform + 0x27c, 1);	/* agf_timer */
-	put32(platform + 0x280, 1000 * 0x18);	/* agf_timer_period, 24 MHz ticks */
-	put32(platform + 0x284, 0x10);
-	put32(platform + 0x290, 1);	/* agf_dwb */
-	put32(platform + 0x294, 1);	/* agf_itr_cache */
-	put32(platform + 0x29c, 1);	/* agf_deferred_opaque */
-	put32(platform + 0x2b4, 0x1f);	/* agf_max_tiles_per_pipe */
-	put32(platform + 0x2dc, 1);	/* agf_frg_vce_inval */
-	/* chip info {major class, minor class, cores}: the A8's {2, 4, 4} */
-	for (i = 0; i < 3; i++)
-		put32(platform + fw->plat_chip_info + 4 * i,
-		      s->chip_info[0] ? s->chip_info[i] : soc->chip_info[i]);
-	put32(platform + fw->plat_perf_hi, 3);	/* the highest performance state */
-	put32(platform + fw->plat_perf_count, soc->perf_count);
-	for (i = 0; i < ARRAY_SIZE(s->mhz); i++) {
-		put32(platform + fw->plat_mhz + 4 * i, s->mhz[i]);
-		put32(platform + fw->plat_mv + 4 * i, s->mv[i]);
-	}
-	/* The interrupt to the host: its word and bit among the AIC's software sets (P4 0x10, 0x400) */
-	put32(platform + fw->plat_irq, 4 * (s->irq / 32));
-	put32(platform + fw->plat_irq + 4, BIT(s->irq % 32));
-	put32(platform + fw->plat_irq + 8, AIC_TIME & 0xfff);	/* in the time window */
-	put32(platform + fw->plat_thread, s->thread_pc);
-	put32(platform + fw->plat_thread + 4, s->thread_sp);
-	put64(platform + fw->plat_image_va, S8003_IMAGE_VA);
-	put64(platform + fw->plat_vm_ptr, 0x700000000ull);	/* DAT 0x712fab8 */
-	put32(platform + 0x4c8, 0xffff);	/* agf_gtp_ks */
-	put32(platform + 0x4cc, 7);		/* agf_frg_ks */
-	put32(platform + 0x4d0, 7);		/* agf_compute_ks */
 
 	put32(policy + 0x04, 0x10);
 	put64(policy + 0x10, 0x3f800000);
@@ -4394,19 +4588,7 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 	put64(s8003_object(s, S8003_MMU_ROOT),
 	      pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx));
 
-	/* The hardware objects, fresh, and their names */
-	for (i = 0; i < T7000_HW_OBJS; i++)
-		memset(s->hwobj[i].map, 0, T7000_HWOBJ_SIZE);
-	memcpy(s->hwobj[T7000_HW_BORDER].map, s->border, T7000_BORDER_SIZE);
-	if (s->a7_scratch.map)
-		memset(s->a7_scratch.map, 0, PVR_DEVICE_PAGE_SIZE);
-	put64(platform + 0x30, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_YUV]);
-	put64(platform + fw->plat_border, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_BORDER]);
-	put64(o4c, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_BRN44455]);
-	if (soc->fence) {
-		put64(platform + fw->plat_fence, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_FENCE]);
-		put64(o4c + 8, T7000_HWOBJ_VA + t7000_hwobj_offset[T7000_HW_FENCE]);
-	}
+	t7000_platform_build(apple);
 }
 
 /*
@@ -6839,8 +7021,10 @@ static int t7000_perf_rows(struct pvr_apple_s8003 *s)
 	const struct t7000_soc *soc = s->v->soc;
 	unsigned int level;
 
-	memcpy(s->mhz, soc->mhz, sizeof(s->mhz));
-	memcpy(s->mv, soc->mv, sizeof(s->mv));
+	/* the SoC's rows (A8: 7, A8X: fewer, and no mV table); the A7's come from the OPP table below */
+	memcpy(s->mhz, soc->mhz, min_t(size_t, soc->nr_mhz, ARRAY_SIZE(s->mhz)) * sizeof(*s->mhz));
+	if (soc->mv)
+		memcpy(s->mv, soc->mv, min_t(size_t, soc->nr_mhz, ARRAY_SIZE(s->mv)) * sizeof(*s->mv));
 	if (!of_property_present(dev->of_node, "operating-points-v2"))
 		return 0;
 
@@ -6944,6 +7128,10 @@ static const struct s8003_variant s8003_variant_a9 = {
 	.map = s8003_map,
 	.unmap = s8003_unmap,
 	.init_build = s8003_init_build,
+	.init_chip = s8003_init_chip,
+	.coremem = S8003_IMAGE_COREMEM,
+	.coremem_size = S8003_IMAGE_COREMEM_SIZE,
+	.perf_states = ARRAY_SIZE(s8003_mhz) - 1,
 	.channels_init = s8003_channels_init,
 	.boot = s8003_boot,
 	.release = s8003_release,
@@ -7041,6 +7229,60 @@ static const struct s8003_variant s8003_variant_a7 = {
 	.idle = t7000_idle,
 	.doorbell = t7000_doorbell,
 	.first_command = s8003_first_command,	/* the A7 took it on every boot (J71) */
+	.no_alive = t7000_no_alive,
+	.vm_map = t7000_vm_map,
+	.vm_put = t7000_vm_put,
+	.vm_unmap = t7000_vm_unmap,
+	.engine_done = t7000_engine_done,
+	.prepare_job = t7000_prepare_job,
+	.submit_geom = t7000_submit_geom,
+	.submit_frag = t7000_submit_frag,
+	.submit_compute = t7000_submit_compute,
+	.report_hang = t7000_report_hang,
+	.event_fault = t7000_event_fault,
+};
+
+/*
+ * The A8X: the A8's SoC steps, boot and objects in the kernel VM, the A9's
+ * INIT, CONTROL, POLICY and channels, its own PLATFORM (t7001_init_chip()).
+ * Its jobs take the A9's record and PM control forms.
+ */
+static const struct s8003_variant s8003_variant_a8x = {
+	.name = "A8X",
+	.soc = &t7000_soc_a8x,			/* patch 7 */
+	.fws = t7001_fw_layouts,
+	.nr_fws = ARRAY_SIZE(t7001_fw_layouts),
+	.page_size = SZ_4K,
+	.image_size = T7001_IMAGE_SIZE,
+	.root_size = T7000_ROOT_SIZE,
+	.shared_size = T7000_SHARED_SIZE,
+	.root_objects_end = T7000_ROOT_OBJECTS_END,
+	.shared_objects_end = T7000_SHARED_OBJECTS_END,
+	.objects = s8003_objects_a8x,
+	.nr_objects = ARRAY_SIZE(s8003_objects_a8x),
+	.ring_ctl_size = T7001_RING_CTL_SIZE,
+	.slots = T7000_SLOTS,
+	.slot_first = T7000_SLOT_FIRST,
+	.vm_slots = 1,
+	.channel = { T7000_TA_CHANNEL, T7000_3D_CHANNEL, T7000_CU_CHANNEL },
+	.channels_root = true,
+	.ldr_conf_count = S8003_LDR_CONF_MAX,
+	.ldr = &t7000_ldr_target,
+	.init = t7000_init,
+	.image_configure = t7000_image_configure,
+	.map = t7000_map,
+	.unmap = t7000_unmap,
+	.init_build = s8003_init_build,
+	.init_chip = t7001_init_chip,
+	.coremem = T7001_IMAGE_COREMEM,
+	.coremem_size = T7001_IMAGE_COREMEM_SIZE,
+	.perf_states = 4,
+	.channels_init = s8003_channels_init,
+	.boot = t7000_boot,
+	.release = t7000_release,
+	.core_off = t7000_core_off,
+	.idle = t7000_idle,
+	.doorbell = t7000_doorbell,
 	.no_alive = t7000_no_alive,
 	.vm_map = t7000_vm_map,
 	.vm_put = t7000_vm_put,
