@@ -30,6 +30,8 @@ properties:
       - apple,adelyn-cam0-regulator
       - apple,adelyn-touch-core-regulator
       - apple,angel-touch-analog-regulator
+      - apple,antigua-cam-avdd-regulator
+      - apple,antigua-cam0-regulator
       - apple,antigua-touch-core-regulator
       - apple,august-touch-analog-regulator
       - apple,chestnut-touch-hv-regulator
