@@ -4,20 +4,22 @@
 $id: http://devicetree.org/schemas/media/apple,t8010-isp.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A10 camera ISP
+title: Apple A9 and A10 camera ISP
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  The A10's camera image signal processor, a CPU of its own that runs
-  Apple's firmware and drives the camera sensors. The host loads the
+  The A9's and A10's camera image signal processor, a CPU of its own that
+  runs Apple's firmware and drives the camera sensors. The host loads the
   firmware into a window behind the ISP's DART, powers the sensors and talks
   to the firmware through rings in shared memory.
 
 properties:
   compatible:
-    const: apple,t8010-isp
+    enum:
+      - apple,s8000-isp
+      - apple,t8010-isp
 
   reg:
     items:
@@ -32,23 +34,16 @@ properties:
       - const: pmgr-refclk
 
   interrupts:
-    maxItems: 1
+    minItems: 1
+    maxItems: 4
 
   power-domains:
+    minItems: 3
     maxItems: 10
 
   power-domain-names:
-    items:
-      - const: sys
-      - const: sens0
-      - const: sens1
-      - const: sens2
-      - const: rsts0
-      - const: rsts1
-      - const: vis
-      - const: be
-      - const: pearl
-      - const: dprx
+    minItems: 3
+    maxItems: 10
 
   iommus:
     maxItems: 4
@@ -85,7 +80,7 @@ properties:
   apple,platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: the board's camera platform, which selects the firmware's
-      sensor setup (0x90 on the iPhone 7)
+      sensor setup (0x88 on the iPhone 6s, 0x90 on the iPhone 7)
 
   firmware-name:
     maxItems: 1
@@ -98,6 +93,43 @@ required:
   - power-domains
   - power-domain-names
   - iommus
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: apple,s8000-isp
+    then:
+      properties:
+        interrupts:
+          description: the ISP's four interrupts; the driver takes one
+        power-domains:
+          maxItems: 3
+        power-domain-names:
+          items:
+            - const: sys
+            - const: sens0
+            - const: sens1
+        cam-avdd3-supply: false
+        tele-shutdown-gpios: false
+    else:
+      properties:
+        interrupts:
+          maxItems: 1
+        power-domains:
+          minItems: 10
+        power-domain-names:
+          items:
+            - const: sys
+            - const: sens0
+            - const: sens1
+            - const: sens2
+            - const: rsts0
+            - const: rsts1
+            - const: vis
+            - const: be
+            - const: pearl
+            - const: dprx
 
 additionalProperties: false
 
