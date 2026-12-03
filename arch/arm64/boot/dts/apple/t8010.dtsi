@@ -899,19 +899,27 @@
 				     <AIC_IRQ 47 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 48 IRQ_TYPE_LEVEL_HIGH>;
 
-			/* The camera sensors' reference clocks: rear (66), front (72) */
+			/*
+			 * The camera sensors' reference clocks: rear (66),
+			 * telephoto (70) and front (72). Every iPhone 7 and 7
+			 * Plus ADT lists all three as the ISP's extclk pads,
+			 * including the boards without a telephoto.
+			 */
 			isp_refclk_gpio: isp-refclk-gpio-pins {
 				pinmux = <APPLE_PINMUX(66, 0)>,
+					 <APPLE_PINMUX(70, 0)>,
 					 <APPLE_PINMUX(72, 0)>;
 			};
 
 			isp_refclk_f1: isp-refclk-f1-pins {
 				pinmux = <APPLE_PINMUX(66, 1)>,
+					 <APPLE_PINMUX(70, 1)>,
 					 <APPLE_PINMUX(72, 1)>;
 			};
 
 			isp_refclk_f2: isp-refclk-f2-pins {
 				pinmux = <APPLE_PINMUX(66, 2)>,
+					 <APPLE_PINMUX(70, 2)>,
 					 <APPLE_PINMUX(72, 2)>;
 			};
 
