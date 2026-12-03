@@ -166,13 +166,8 @@ allOf:
     then:
       required:
         - reg-names
-        - interrupt-names
       properties:
         reg-names:
-          minItems: 2
-        interrupts:
-          minItems: 2
-        interrupt-names:
           minItems: 2
 
   - if:
@@ -180,9 +175,17 @@ allOf:
         interrupts:
           minItems: 2
     then:
+      required:
+        - interrupt-names
       properties:
         reg:
           minItems: 2
+        interrupt-names:
+          minItems: 2
+    else:
+      properties:
+        interrupt-names:
+          maxItems: 1
 
 additionalProperties: false
 
