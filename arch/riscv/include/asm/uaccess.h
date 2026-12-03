@@ -486,8 +486,11 @@ static inline void user_access_restore(unsigned long enabled) { }
 	unsigned long __a = (unsigned long)(addr);				\
 	unsigned long __s = (unsigned long)(size);				\
 	(__s == 0) ? (__a <= P4_MMU_USER_END) :					\
-		(__a >= P4_MMU_USER_START && __a <= P4_MMU_USER_END &&		\
-		 __s <= P4_MMU_USER_END - __a);					\
+		((__a >= P4_MMU_USER_START && __a <= P4_MMU_USER_END &&		\
+		  __s <= P4_MMU_USER_END - __a) ||				\
+		 (__a >= P4_MMU_FLASH_XIP_START &&				\
+		  __a <= P4_MMU_FLASH_XIP_END &&				\
+		  __s <= P4_MMU_FLASH_XIP_END - __a));				\
 })
 
 static inline __must_check unsigned long

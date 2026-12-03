@@ -21,6 +21,7 @@ struct esp32p4_mmu_ctx {
 	u32 map_gen;
 	u32 perm_gen;
 	struct p4_pmp_perm_map perm_map;
+	struct p4_pmp_perm_map xip_perm_map;
 	DECLARE_BITMAP(va_resv_bm, P4_MMU_USER_SLOTS);
 	unsigned long stack_top;
 	u16 stack_resv_start;
@@ -40,6 +41,7 @@ int esp32p4_mmu_init_new_context(struct task_struct *tsk, struct mm_struct *mm);
 void esp32p4_mmu_destroy_context(struct mm_struct *mm);
 int esp32p4_mmu_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm);
 void esp32p4_mmu_exit_mmap(struct mm_struct *mm);
+void esp32p4_mmu_note_packed_stack(struct mm_struct *mm, unsigned long page_va);
 unsigned long esp32p4_mmu_stack_top(void);
 unsigned long esp32p4_mmu_et_dyn_base(void);
 void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
@@ -63,9 +65,14 @@ void esp32p4_mmu_flush_tlb_range(struct mm_struct *mm, unsigned long start,
 				 unsigned long end);
 void esp32p4_mmu_flush_tlb_kernel_range(unsigned long start, unsigned long end);
 
-/* Compact PGD allocation */
+/* Compact PGD & 4 KiB PTE allocation */
 void *esp32p4_pgd_alloc(void);
 void esp32p4_pgd_free(void *pgd);
+void *esp32p4_pte_alloc_one(struct mm_struct *mm);
+void *esp32p4_pte_alloc_one_kernel(void);
+void esp32p4_pte_free(struct mm_struct *mm, void *pte);
+void esp32p4_pte_free_kernel(void *pte);
+void esp32p4_pte_free_raw(void *table);
 
 /* Complete M-mode uaccess & futex atomics */
 unsigned long esp32p4_mmu_copy_from_user(void *to, const void __user *from,

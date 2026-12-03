@@ -127,6 +127,7 @@ static u16 p4_va_slot_refcnt[P4_MMU_USER_SLOTS];
 
 /* Compact slab caches for software page tables */
 static struct kmem_cache *p4_pgd_cache;
+static struct kmem_cache *p4_pte_cache;
 static struct kmem_cache *p4_ctx_cache;
 
 /* Telemetry counters exposed at /proc/p4mmu_stats */
@@ -759,10 +760,10 @@ static bool p4_pmp_apply_range_locked(struct p4_cpu_state *state,
 	return !plan.already_exact;
 }
 
-static bool p4_pmp_slot_covered_locked(const struct p4_pmp_table_state *t,
-				       u32 uslot, u32 *next_slot)
+static bool p4_pmp_addr_covered_locked(const struct p4_pmp_table_state *t,
+				       u32 ap_base, u32 uslot, u32 *next_slot)
 {
-	u32 va = P4_MMU_USER_START + (uslot << PAGE_SHIFT);
+	u32 va = ap_base + (uslot << PAGE_SHIFT);
 	u32 bm = t->valid_bm;
 
 	while (bm) {
@@ -770,8 +771,8 @@ static bool p4_pmp_slot_covered_locked(const struct p4_pmp_table_state *t,
 
 		bm &= ~(1U << i);
 		if (p4_pmp_addr_in_range(va, t->base[i], t->size[i])) {
-			if (next_slot)
-				*next_slot = ((t->base[i] - P4_MMU_USER_START) +
+			if (next_slot && t->base[i] >= ap_base)
+				*next_slot = ((t->base[i] - ap_base) +
 					      t->size[i]) >> PAGE_SHIFT;
 			return true;
 		}
@@ -779,10 +780,16 @@ static bool p4_pmp_slot_covered_locked(const struct p4_pmp_table_state *t,
 	return false;
 }
 
-static inline u8 p4_pmp_slot_perms_locked(const struct p4_pmp_table_state *t,
-					   u32 uslot)
+static bool p4_pmp_slot_covered_locked(const struct p4_pmp_table_state *t,
+				       u32 uslot, u32 *next_slot)
 {
-	u32 va = P4_MMU_USER_START + (uslot << PAGE_SHIFT);
+	return p4_pmp_addr_covered_locked(t, P4_MMU_USER_START, uslot, next_slot);
+}
+
+static inline u8 p4_pmp_addr_perms_locked(const struct p4_pmp_table_state *t,
+					   u32 ap_base, u32 uslot)
+{
+	u32 va = ap_base + (uslot << PAGE_SHIFT);
 	u32 bm = t->valid_bm;
 
 	while (bm) {
@@ -793,6 +800,12 @@ static inline u8 p4_pmp_slot_perms_locked(const struct p4_pmp_table_state *t,
 			return t->perms[i];
 	}
 	return 0;
+}
+
+static inline u8 p4_pmp_slot_perms_locked(const struct p4_pmp_table_state *t,
+					   u32 uslot)
+{
+	return p4_pmp_addr_perms_locked(t, P4_MMU_USER_START, uslot);
 }
 
 static const struct p4_pmp_perm_map *
@@ -819,24 +832,42 @@ p4_pmp_effective_map_locked(const struct esp32p4_mmu_ctx *ctx)
 
 /*
  * Program per-hart dynamic PMP slots from ctx using shared maximal-NAPOT
- * coalescing, prioritizing hint_slot/PC/SP before sweeping the aperture.
+ * coalescing, prioritizing hint_slot/xip_hint_slot/PC/SP before sweeping apertures.
  */
 static void p4_pmp_load_ctx_locked(unsigned int cpu, struct esp32p4_mmu_ctx *ctx,
-				   u32 hint_slot, unsigned long keep_pc,
-				   unsigned long keep_sp)
+				   u32 hint_slot, u32 xip_hint_slot,
+				   unsigned long keep_pc, unsigned long keep_sp)
 {
 	struct p4_cpu_state *state = &p4_cpus[cpu];
 	const struct p4_pmp_perm_map *eff_map;
 	struct p4_pmp_range range;
-	u32 seeds[3];
-	int nr_seeds = 0, i;
-	u32 s = 0, bm;
+	u32 seeds[3], xseeds[2];
+	int nr_seeds = 0, nr_xseeds = 0, i;
+	u32 s = 0, xs = 0, bm;
 
 	p4_pmp_clear_dyn(cpu);
 	if (!ctx)
 		return;
 
 	eff_map = p4_pmp_effective_map_locked(ctx);
+
+	if (xip_hint_slot < P4_MMU_FLASH_XIP_SLOTS)
+		xseeds[nr_xseeds++] = xip_hint_slot;
+	if (p4_pmp_addr_in_range((u32)keep_pc, P4_MMU_FLASH_XIP_START,
+				 P4_MMU_FLASH_XIP_END - P4_MMU_FLASH_XIP_START))
+		xseeds[nr_xseeds++] = ((u32)keep_pc - P4_MMU_FLASH_XIP_START) >> PAGE_SHIFT;
+	for (i = 0; i < nr_xseeds &&
+		    state->pmp_table.used < state->pmp_table.nr_slots; i++) {
+		if (!p4_pmp_addr_covered_locked(&state->pmp_table,
+						P4_MMU_FLASH_XIP_START,
+						xseeds[i], NULL) &&
+		    p4_pmp_select_range(&ctx->xip_perm_map,
+					P4_MMU_FLASH_XIP_START,
+					P4_MMU_FLASH_XIP_SLOTS, PAGE_SHIFT,
+					xseeds[i], &range))
+			p4_pmp_apply_range_locked(state, &range, keep_pc, keep_sp,
+						  false, 0);
+	}
 
 	if (hint_slot < P4_MMU_USER_SLOTS)
 		seeds[nr_seeds++] = hint_slot;
@@ -855,6 +886,30 @@ static void p4_pmp_load_ctx_locked(unsigned int cpu, struct esp32p4_mmu_ctx *ctx
 					seeds[i], &range))
 			p4_pmp_apply_range_locked(state, &range, keep_pc, keep_sp,
 						  false, 0);
+	}
+
+	while (xs < P4_MMU_FLASH_XIP_SLOTS &&
+	       state->pmp_table.used < state->pmp_table.nr_slots) {
+		u32 jump = xs + 1U;
+
+		xs = find_next_bit((const unsigned long *)ctx->xip_perm_map.present,
+				   P4_MMU_FLASH_XIP_SLOTS, xs);
+		if (xs >= P4_MMU_FLASH_XIP_SLOTS)
+			break;
+		if (p4_pmp_addr_covered_locked(&state->pmp_table,
+					       P4_MMU_FLASH_XIP_START, xs, &jump)) {
+			xs = jump;
+			continue;
+		}
+		if (!p4_pmp_select_range(&ctx->xip_perm_map,
+					 P4_MMU_FLASH_XIP_START,
+					 P4_MMU_FLASH_XIP_SLOTS, PAGE_SHIFT,
+					 xs, &range)) {
+			xs++;
+			continue;
+		}
+		p4_pmp_apply_range_locked(state, &range, keep_pc, keep_sp, false, 0);
+		xs = range.start_slot + range.nr_slots;
 	}
 
 	while (s < P4_MMU_USER_SLOTS &&
@@ -906,6 +961,27 @@ static bool p4_pmp_refill_coalesced_locked(unsigned int cpu,
 	eff_map = p4_pmp_effective_map_locked(ctx);
 	if (!p4_pmp_select_range(eff_map, P4_MMU_USER_START,
 				 P4_MMU_USER_SLOTS, PAGE_SHIFT, uslot, &range))
+		return false;
+
+	p4_pmp_apply_range_locked(state, &range, keep_pc, keep_sp, true, t0);
+	return true;
+}
+
+static bool p4_pmp_refill_xip_locked(unsigned int cpu,
+				     struct esp32p4_mmu_ctx *ctx,
+				     u32 xslot, unsigned long keep_pc,
+				     unsigned long keep_sp)
+{
+	struct p4_cpu_state *state = &p4_cpus[cpu];
+	struct p4_pmp_range range;
+	u32 t0 = (u32)csr_read(CSR_CYCLE);
+
+	lockdep_assert_held(&ctx->lock);
+	lockdep_assert_held(&p4_hw_lock);
+
+	if (!p4_pmp_select_range(&ctx->xip_perm_map, P4_MMU_FLASH_XIP_START,
+				 P4_MMU_FLASH_XIP_SLOTS, PAGE_SHIFT,
+				 xslot, &range))
 		return false;
 
 	p4_pmp_apply_range_locked(state, &range, keep_pc, keep_sp, true, t0);
@@ -1045,7 +1121,8 @@ static bool p4_peer_conflicts_locked(unsigned int peer,
 
 	if (!p4_cpu_has_grants_locked(peer) || !pctx)
 		return false;
-	if (!p4_slot_matches_perms_locked(slot, ctx->slot_phys[slot],
+	if (slot < P4_MMU_USER_SLOTS &&
+	    !p4_slot_matches_perms_locked(slot, ctx->slot_phys[slot],
 					  p4_pmp_perm_map_get(&ctx->perm_map, slot))) {
 		u16 phys = ctx->slot_phys[slot];
 		bool want_write = !!(p4_pmp_perm_map_get(&ctx->perm_map, slot) & P4_PMP_W);
@@ -1093,8 +1170,8 @@ static int p4_wait_for_quiesce(unsigned int cpu)
 	return -ETIMEDOUT;
 }
 
-static int p4_admit_mm_txn(struct mm_struct *mm, u32 slot, u8 need_perm,
-			   unsigned long pc, unsigned long sp)
+static int p4_admit_mm_txn(struct mm_struct *mm, u32 slot, u32 xip_slot,
+			   u8 need_perm, unsigned long pc, unsigned long sp)
 {
 	struct esp32p4_mmu_ctx *ctx = READ_ONCE(mm->context.p4_mmu);
 	unsigned long flags, s;
@@ -1110,14 +1187,21 @@ retry:
 	cpu = get_cpu();
 	raw_spin_lock_irqsave(&ctx->lock, flags);
 	raw_spin_lock(&p4_hw_lock);
-	if (!(p4_pmp_perm_map_get(&ctx->perm_map, slot) & need_perm)) {
+	if (slot < P4_MMU_USER_SLOTS) {
+		if (!(p4_pmp_perm_map_get(&ctx->perm_map, slot) & need_perm)) {
+			ret = -EAGAIN;
+			goto out;
+		}
+	} else if (xip_slot >= P4_MMU_FLASH_XIP_SLOTS ||
+		   !(p4_pmp_perm_map_get(&ctx->xip_perm_map, xip_slot) & need_perm)) {
 		ret = -EAGAIN;
 		goto out;
 	}
 
 	if (cpumask_test_cpu(cpu, &p4_pending_harts))
 		p4_quiesce_local_locked(cpu);
-	if (p4_write_claim_blocks_slot_locked(ctx->slot_phys[slot], slot)) {
+	if (slot < P4_MMU_USER_SLOTS &&
+	    p4_write_claim_blocks_slot_locked(ctx->slot_phys[slot], slot)) {
 		atomic_inc(&st_write_claim_yields);
 		ret = -EAGAIN;
 		goto out;
@@ -1148,10 +1232,12 @@ retry:
 	} else {
 		atomic_inc(&st_mapping_txns);
 		p4_pmp_clear_dyn(cpu);
-		ret = p4_hw_user_map_locked(slot, ctx->slot_phys[slot],
-					    !!(p4_pmp_perm_map_get(&ctx->perm_map, slot) & P4_PMP_W));
-		if (ret)
-			goto revoke;
+		if (slot < P4_MMU_USER_SLOTS) {
+			ret = p4_hw_user_map_locked(slot, ctx->slot_phys[slot],
+						    !!(p4_pmp_perm_map_get(&ctx->perm_map, slot) & P4_PMP_W));
+			if (ret)
+				goto revoke;
+		}
 
 		/* Never move or displace a conflicting alias just to prefill a non-faulting VA. */
 		for_each_set_bit(s, (const unsigned long *)ctx->perm_map.present,
@@ -1175,7 +1261,7 @@ retry:
 		}
 		asm volatile("fence.i" ::: "memory");
 	}
-	p4_pmp_load_ctx_locked(cpu, ctx, slot, pc, sp);
+	p4_pmp_load_ctx_locked(cpu, ctx, slot, xip_slot, pc, sp);
 	p4_cpus[cpu].state = P4_CPU_ADMITTED;
 	p4_cpus[cpu].admitted_mm = mm;
 	p4_cpus[cpu].admitted_ctx = ctx;
@@ -1609,7 +1695,8 @@ void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 		if (new_admission)
 			p4_cpus[cpu].lease_until =
 				ktime_add_us(ktime_get(), P4_ADMISSION_LEASE_US);
-		p4_pmp_load_ctx_locked(cpu, ctx, P4_MMU_USER_SLOTS, 0, 0);
+		p4_pmp_load_ctx_locked(cpu, ctx, P4_MMU_USER_SLOTS,
+				       P4_MMU_FLASH_XIP_SLOTS, 0, 0);
 		p4_cpus[cpu].state = P4_CPU_ADMITTED;
 		p4_cpus[cpu].admitted_mm = next;
 		p4_cpus[cpu].admitted_ctx = ctx;
@@ -1740,11 +1827,33 @@ void esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long addr,
 		esp32p4_mmu_update_kernel_pte(addr, pte_raw);
 		return;
 	}
-	if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END)
-		return;
 
 	ctx = READ_ONCE(mm->context.p4_mmu);
 	if (!ctx)
+		return;
+
+	if (addr >= P4_MMU_FLASH_XIP_START && addr < P4_MMU_FLASH_XIP_END) {
+		u32 xslot = (u32)((addr - P4_MMU_FLASH_XIP_START) >> PAGE_SHIFT);
+
+		raw_spin_lock_irqsave(&ctx->lock, flags);
+		if ((pte_raw & _PAGE_PRESENT) && (pte_raw & _PAGE_USER) &&
+		    !(pte_raw & _PAGE_WRITE) &&
+		    (__page_val_to_pfn(pte_raw) << PAGE_SHIFT) == (addr & PAGE_MASK) &&
+		    (perms = p4_pte_to_pmp_perms(pte_raw)) != 0) {
+			u8 old_perms = p4_pmp_perm_map_get(&ctx->xip_perm_map, xslot);
+
+			if (old_perms != perms)
+				WRITE_ONCE(ctx->perm_gen, ctx->perm_gen + 1U);
+			p4_pmp_perm_map_set(&ctx->xip_perm_map, xslot, true, perms);
+		} else if (p4_pmp_perm_map_test(&ctx->xip_perm_map, xslot)) {
+			p4_pmp_perm_map_set(&ctx->xip_perm_map, xslot, false, 0);
+			WRITE_ONCE(ctx->perm_gen, ctx->perm_gen + 1U);
+		}
+		raw_spin_unlock_irqrestore(&ctx->lock, flags);
+		return;
+	}
+
+	if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END)
 		return;
 
 	uslot = (u32)((addr - P4_MMU_USER_START) >> PAGE_SHIFT);
@@ -1838,14 +1947,18 @@ void esp32p4_mmu_flush_tlb_range(struct mm_struct *mm, unsigned long start,
 				 unsigned long end)
 {
 	unsigned int first, end_slot;
+	unsigned long orig_start = start, orig_end = end;
 
 	atomic_inc(&st_tlb_flushes);
 	if (!mm || mm == &init_mm) {
 		esp32p4_mmu_flush_tlb_kernel_range(start, end);
 		return;
 	}
-	start = max(start, P4_MMU_USER_START);
-	end = min(end, P4_MMU_USER_END);
+	if (orig_start < P4_MMU_FLASH_XIP_END &&
+	    orig_end > P4_MMU_FLASH_XIP_START)
+		p4_flush_user_slots(mm, P4_MMU_USER_SLOTS, P4_MMU_USER_SLOTS);
+	start = max(orig_start, P4_MMU_USER_START);
+	end = min(orig_end, P4_MMU_USER_END);
 	if (start < end) {
 		struct esp32p4_mmu_ctx *ctx = READ_ONCE(mm->context.p4_mmu);
 
@@ -1920,10 +2033,6 @@ bool esp32p4_mmu_handle_fault(struct pt_regs *regs)
 
 	atomic_inc(&st_page_faults);
 
-	/* Strict aperture enforcement: kernel/alias/MMIO faults are immediate SIGSEGV */
-	if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END)
-		return false;
-
 	ctx = READ_ONCE(mm->context.p4_mmu);
 	if (!ctx)
 		return false;
@@ -1940,6 +2049,112 @@ bool esp32p4_mmu_handle_fault(struct pt_regs *regs)
 	} else {
 		return false;
 	}
+
+	/* 1:1 Read-only Flash XIP rootfs aperture */
+	if (addr >= P4_MMU_FLASH_XIP_START && addr < P4_MMU_FLASH_XIP_END) {
+		u32 xslot, admit_xslot;
+
+		if (need_perm == P4_PMP_W)
+			return false;
+
+		xslot = (u32)((addr - P4_MMU_FLASH_XIP_START) >> PAGE_SHIFT);
+		admit_xslot = xslot;
+
+		cpu = get_cpu();
+		raw_spin_lock_irqsave(&ctx->lock, flags);
+		perms = p4_pmp_perm_map_get(&ctx->xip_perm_map, xslot);
+		if (perms & need_perm) {
+			raw_spin_lock(&p4_hw_lock);
+			if (cpumask_empty(&p4_pending_harts) &&
+			    p4_cpus[cpu].state == P4_CPU_ADMITTED &&
+			    p4_cpus[cpu].admitted_mm == mm &&
+			    p4_cpus[cpu].admitted_map_gen == ctx->map_gen &&
+			    p4_cpus[cpu].admitted_perm_gen == ctx->perm_gen &&
+			    test_bit(xslot, (const unsigned long *)ctx->xip_perm_map.present)) {
+				u32 refill_xslot = xslot;
+
+				if (p4_pmp_addr_perms_locked(&p4_cpus[cpu].pmp_table,
+							     P4_MMU_FLASH_XIP_START,
+							     xslot) & need_perm) {
+					if ((addr & ~PAGE_MASK) >= PAGE_SIZE - 8 &&
+					    xslot + 1U < P4_MMU_FLASH_XIP_SLOTS) {
+						u8 nperms = p4_pmp_perm_map_get(&ctx->xip_perm_map,
+										  xslot + 1U);
+
+						if (!(nperms & need_perm)) {
+							raw_spin_unlock(&p4_hw_lock);
+							raw_spin_unlock_irqrestore(&ctx->lock, flags);
+							put_cpu();
+							addr = (addr & PAGE_MASK) + PAGE_SIZE;
+							xslot++;
+							admit_xslot = xslot;
+							goto slow_fault_xip;
+						}
+						if (p4_pmp_addr_perms_locked(&p4_cpus[cpu].pmp_table,
+									     P4_MMU_FLASH_XIP_START,
+									     xslot + 1U) & need_perm) {
+							refill_xslot = P4_MMU_FLASH_XIP_SLOTS;
+						} else {
+							refill_xslot = xslot + 1U;
+						}
+					} else {
+						refill_xslot = P4_MMU_FLASH_XIP_SLOTS;
+					}
+				}
+				if (refill_xslot >= P4_MMU_FLASH_XIP_SLOTS) {
+					raw_spin_unlock(&p4_hw_lock);
+					raw_spin_unlock_irqrestore(&ctx->lock, flags);
+					put_cpu();
+					return false;
+				}
+				p4_pmp_refill_xip_locked(cpu, ctx, refill_xslot,
+							 regs->epc, regs->sp);
+				raw_spin_unlock(&p4_hw_lock);
+				raw_spin_unlock_irqrestore(&ctx->lock, flags);
+				put_cpu();
+				atomic_inc(&st_pmp_fast_faults);
+				return true;
+			}
+			raw_spin_unlock(&p4_hw_lock);
+			raw_spin_unlock_irqrestore(&ctx->lock, flags);
+			put_cpu();
+
+			ret = p4_admit_mm_txn(mm, P4_MMU_USER_SLOTS, admit_xslot,
+					      need_perm, regs->epc, regs->sp);
+			switch (ret) {
+			case 0:
+				atomic_inc(&st_pmp_fast_faults);
+				return true;
+			case -EAGAIN:
+			case -ETIMEDOUT:
+				return true;
+			default:
+				return false;
+			}
+		}
+		raw_spin_unlock_irqrestore(&ctx->lock, flags);
+		put_cpu();
+
+slow_fault_xip:
+		regs->badaddr = addr;
+		regs->cause = pg_cause;
+		handle_page_fault(regs);
+		regs->cause = orig_cause;
+		regs->badaddr = orig_badaddr;
+
+		raw_spin_lock_irqsave(&ctx->lock, flags);
+		need_mm_fault = (p4_pmp_perm_map_get(&ctx->xip_perm_map, admit_xslot) & need_perm) != 0;
+		raw_spin_unlock_irqrestore(&ctx->lock, flags);
+
+		if (need_mm_fault)
+			p4_admit_mm_txn(mm, P4_MMU_USER_SLOTS, admit_xslot,
+					need_perm, regs->epc, regs->sp);
+		return true;
+	}
+
+	/* Strict aperture enforcement: kernel/alias/MMIO faults are immediate SIGSEGV */
+	if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END)
+		return false;
 
 	uslot = (u32)((addr - P4_MMU_USER_START) >> PAGE_SHIFT);
 	admit_slot = uslot;
@@ -2012,7 +2227,8 @@ need_admit:
 		raw_spin_unlock_irqrestore(&ctx->lock, flags);
 		put_cpu();
 
-		ret = p4_admit_mm_txn(mm, admit_slot, need_perm, regs->epc, regs->sp);
+		ret = p4_admit_mm_txn(mm, admit_slot, P4_MMU_FLASH_XIP_SLOTS,
+				      need_perm, regs->epc, regs->sp);
 		switch (ret) {
 		case 0:
 			atomic_inc(&st_pmp_fast_faults);
@@ -2047,7 +2263,8 @@ slow_fault:
 	raw_spin_unlock_irqrestore(&ctx->lock, flags);
 
 	if (need_mm_fault)
-		p4_admit_mm_txn(mm, admit_slot, need_perm, regs->epc, regs->sp);
+		p4_admit_mm_txn(mm, admit_slot, P4_MMU_FLASH_XIP_SLOTS,
+				need_perm, regs->epc, regs->sp);
 	/* handle_page_fault() already delivered SIGSEGV/SIGBUS on error */
 	return true;
 }
@@ -2382,12 +2599,59 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 	if (!n)
 		return 0;
 	atomic_inc(&st_uaccess_calls);
-	if (!mm || uaddr < P4_MMU_USER_START || uaddr >= P4_MMU_USER_END ||
-	    n > P4_MMU_USER_END - uaddr) {
+	if (!mm) {
 		atomic_inc(&st_uaccess_faults);
 		return n;
 	}
 	ctx = READ_ONCE(mm->context.p4_mmu);
+
+	/* 1:1 Read-only Flash XIP rootfs aperture */
+	if (uaddr >= P4_MMU_FLASH_XIP_START && uaddr < P4_MMU_FLASH_XIP_END) {
+		if (write || n > P4_MMU_FLASH_XIP_END - uaddr || !ctx) {
+			atomic_inc(&st_uaccess_faults);
+			return n;
+		}
+		while (rem > 0) {
+			unsigned long chunk = min_t(unsigned long, rem,
+						    PAGE_SIZE - (uaddr & ~PAGE_MASK));
+			unsigned int xslot = (uaddr - P4_MMU_FLASH_XIP_START) >> PAGE_SHIFT;
+			bool can_sleep = !faulthandler_disabled() && !in_atomic() && !irqs_disabled();
+			bool faulted_chunk = false;
+			unsigned long flags;
+			bool ok = false;
+
+			for (;;) {
+				raw_spin_lock_irqsave(&ctx->lock, flags);
+				ok = p4_pmp_perm_map_test(&ctx->xip_perm_map, xslot) &&
+				     (p4_pmp_perm_map_get(&ctx->xip_perm_map, xslot) & P4_PMP_R);
+				if (ok) {
+					p4_uaccess_copy_bytes(kbuf, (void *)uaddr, chunk, 0);
+					raw_spin_unlock_irqrestore(&ctx->lock, flags);
+					break;
+				}
+				raw_spin_unlock_irqrestore(&ctx->lock, flags);
+				if (!can_sleep || faulted_chunk) {
+					atomic_inc(&st_uaccess_faults);
+					return rem;
+				}
+				if (p4_fault_in_user_page(mm, uaddr, false) != 0) {
+					atomic_inc(&st_uaccess_faults);
+					return rem;
+				}
+				faulted_chunk = true;
+			}
+			kbuf = (u8 *)kbuf + chunk;
+			uaddr += chunk;
+			rem -= chunk;
+		}
+		return 0;
+	}
+
+	if (uaddr < P4_MMU_USER_START || uaddr >= P4_MMU_USER_END ||
+	    n > P4_MMU_USER_END - uaddr) {
+		atomic_inc(&st_uaccess_faults);
+		return n;
+	}
 
 	while (rem > 0) {
 		unsigned long chunk = min_t(unsigned long, rem,
@@ -2839,6 +3103,32 @@ void arch_pick_mmap_layout(struct mm_struct *mm, const struct rlimit *rlim_stack
 		atomic_inc(&st_va_overlap_fallbacks);
 }
 
+void esp32p4_mmu_note_packed_stack(struct mm_struct *mm, unsigned long page_va)
+{
+	struct esp32p4_mmu_ctx *ctx = mm ? READ_ONCE(mm->context.p4_mmu) : NULL;
+	unsigned long flags;
+	unsigned int slot;
+
+	if (!ctx || page_va < P4_MMU_USER_START ||
+	    page_va + PAGE_SIZE > P4_MMU_USER_END)
+		return;
+
+	slot = (page_va - P4_MMU_USER_START) >> PAGE_SHIFT;
+	raw_spin_lock_irqsave(&p4_va_lock, flags);
+	if (ctx->stack_resv_nr) {
+		p4_va_release_slots_locked(ctx, ctx->stack_resv_start,
+					   ctx->stack_resv_nr);
+		ctx->stack_resv_start = 0;
+		ctx->stack_resv_nr = 0;
+	}
+	p4_va_reserve_slots_locked(ctx, slot, 1);
+	ctx->stack_resv_start = slot;
+	ctx->stack_resv_nr = 1;
+	ctx->stack_top = page_va + PAGE_SIZE;
+	ctx->layout_ready = true;
+	raw_spin_unlock_irqrestore(&p4_va_lock, flags);
+}
+
 unsigned long esp32p4_mmu_stack_top(void)
 {
 	struct mm_struct *mm = current->mm;
@@ -2888,6 +3178,12 @@ static unsigned long p4_get_unmapped_area_common(struct file *filp,
 		len_slots = 1;
 
 	if (flags & MAP_FIXED) {
+		if (addr >= P4_MMU_FLASH_XIP_START && addr < P4_MMU_FLASH_XIP_END) {
+			if (!filp || (vm_flags & VM_WRITE) ||
+			    len > P4_MMU_FLASH_XIP_END - addr)
+				return -EINVAL;
+			return addr;
+		}
 		if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END ||
 		    len > P4_MMU_USER_END - addr)
 			return -EINVAL;
@@ -3006,6 +3302,39 @@ void esp32p4_pgd_free(void *pgd)
 	kmem_cache_free(p4_pgd_cache, pgd);
 }
 
+void *esp32p4_pte_alloc_one(struct mm_struct *mm)
+{
+	return kmem_cache_zalloc(p4_pte_cache, GFP_KERNEL);
+}
+
+void *esp32p4_pte_alloc_one_kernel(void)
+{
+	if (likely(p4_pte_cache))
+		return kmem_cache_zalloc(p4_pte_cache, GFP_KERNEL);
+	return (void *)__get_free_pages(GFP_KERNEL | __GFP_ZERO, 0);
+}
+
+void esp32p4_pte_free_raw(void *table)
+{
+	if (!table)
+		return;
+	if (unlikely(!p4_pte_cache || !folio_test_slab(virt_to_folio(table)))) {
+		free_page((unsigned long)table);
+		return;
+	}
+	kmem_cache_free(p4_pte_cache, table);
+}
+
+void esp32p4_pte_free(struct mm_struct *mm, void *pte)
+{
+	esp32p4_pte_free_raw(pte);
+}
+
+void esp32p4_pte_free_kernel(void *pte)
+{
+	esp32p4_pte_free_raw(pte);
+}
+
 /* ---- Scheduler Compatibility Queries (M4 Dual-Core Support) ---- */
 
 bool esp32p4_mmu_task_compatible_with_cpu(struct task_struct *p, int cpu)
@@ -3114,6 +3443,9 @@ void __init pgtable_cache_init(void)
 {
 	p4_pgd_cache = kmem_cache_create("p4_pgd", PTRS_PER_PGD * sizeof(pgd_t),
 					 PTRS_PER_PGD * sizeof(pgd_t),
+					 SLAB_PANIC, NULL);
+	p4_pte_cache = kmem_cache_create("p4_pte", PTRS_PER_PTE * sizeof(pte_t),
+					 PTRS_PER_PTE * sizeof(pte_t),
 					 SLAB_PANIC, NULL);
 	p4_ctx_cache = kmem_cache_create("p4_mmu_ctx", sizeof(struct esp32p4_mmu_ctx),
 					 0, SLAB_PANIC, NULL);

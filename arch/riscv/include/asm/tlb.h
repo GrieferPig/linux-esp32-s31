@@ -10,6 +10,15 @@ struct mmu_gather;
 
 static void tlb_flush(struct mmu_gather *tlb);
 
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#define __HAVE_ARCH_TLB_REMOVE_TABLE
+static inline void __tlb_remove_table(void *table)
+{
+	esp32p4_pte_free_raw(table);
+}
+#endif
+
 #define tlb_flush tlb_flush
 #include <asm-generic/tlb.h>
 

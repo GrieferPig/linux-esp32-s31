@@ -275,6 +275,15 @@ config RANDOM_KMALLOC_CACHES
 	  limited degree of memory and CPU overhead that relates to hardware and
 	  system workload.
 
+config ESP32P4_SLUB_SUBPAGE
+	bool "Pack small SLUB caches into 4 KiB sub-slabs on 64 KiB page systems"
+	depends on ESP32P4_MMU && SLUB_TINY && !SLUB_DEBUG && !KASAN && !KFENCE && !MEMCG
+	default y
+	help
+	  On ESP32-P4 with 64 KiB hardware MMU pages, pack small SLUB caches
+	  (<= 4 KiB) into 4 KiB sub-slabs inside shared 64 KiB carrier pages
+	  instead of dedicating an entire 64 KiB page per cache partial slab.
+
 endmenu # Slab allocator options
 
 config SHUFFLE_PAGE_ALLOCATOR

@@ -153,6 +153,16 @@ SYSCALL_DEFINE1(brk, unsigned long, brk)
 			      mm->end_data, mm->start_data))
 		goto out;
 
+#ifdef CONFIG_ESP32P4_MMU
+	if ((mm->start_brk & PAGE_MASK) == ((mm->start_stack - 1) & PAGE_MASK)) {
+		unsigned long cap = min((mm->start_brk & PAGE_MASK) + SZ_32K,
+					mm->start_stack - SZ_16K);
+
+		if (brk > cap)
+			goto out;
+	}
+#endif
+
 	newbrk = PAGE_ALIGN(brk);
 	oldbrk = PAGE_ALIGN(mm->brk);
 	if (oldbrk == newbrk) {

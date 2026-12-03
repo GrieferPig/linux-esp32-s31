@@ -75,7 +75,11 @@ typedef struct {
 	unsigned long pgprot;
 } pgprot_t;
 
+#ifdef CONFIG_ESP32P4_MMU
+typedef pte_t *pgtable_t;
+#else
 typedef struct page *pgtable_t;
+#endif
 
 #define pte_val(x)	((x).pte)
 #define pgd_val(x)	((x).pgd)

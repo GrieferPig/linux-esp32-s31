@@ -15,18 +15,90 @@
 #endif
 
 #ifdef CONFIG_MMU
-#ifdef CONFIG_ESP32P4_MMU
-#define __HAVE_ARCH_PGD_FREE
+static inline void sync_kernel_mappings(pgd_t *pgd)
+{
+	memcpy(pgd + USER_PTRS_PER_PGD,
+	       init_mm.pgd + USER_PTRS_PER_PGD,
+	       (PTRS_PER_PGD - USER_PTRS_PER_PGD) * sizeof(pgd_t));
+
+#ifdef CONFIG_ESP32S31_RADIO_SMODE
+	/* Immutable supervisor-only identity windows must survive every mm
+	 * switch, including peripheral access from an interrupted user task.
+	 * User allocation and teardown exclude these root slots. */
+	{
+		unsigned int i;
+
+		for (i = 0; i < S31_RADIO_WINDOW_COUNT; i++) {
+			unsigned long idx = pgd_index(s31_radio_window_base[i]);
+
+			pgd[idx] = init_mm.pgd[idx];
+		}
+	}
 #endif
-#define __HAVE_ARCH_PUD_FREE
-#include <asm-generic/pgalloc.h>
+}
 
 #ifdef CONFIG_ESP32P4_MMU
+#define GFP_PGTABLE_KERNEL	(GFP_KERNEL | __GFP_ZERO)
+#define GFP_PGTABLE_USER	(GFP_PGTABLE_KERNEL | __GFP_ACCOUNT)
+
+static inline pgd_t *pgd_alloc(struct mm_struct *mm)
+{
+	pgd_t *pgd = (pgd_t *)esp32p4_pgd_alloc();
+
+	if (likely(pgd != NULL))
+		sync_kernel_mappings(pgd);
+	return pgd;
+}
+
 static inline void pgd_free(struct mm_struct *mm, pgd_t *pgd)
 {
 	esp32p4_pgd_free(pgd);
 }
-#endif
+
+static inline pte_t *pte_alloc_one_kernel(struct mm_struct *mm)
+{
+	return (pte_t *)esp32p4_pte_alloc_one_kernel();
+}
+
+static inline void pte_free_kernel(struct mm_struct *mm, pte_t *pte)
+{
+	esp32p4_pte_free_kernel(pte);
+}
+
+static inline pgtable_t pte_alloc_one(struct mm_struct *mm)
+{
+	return (pgtable_t)esp32p4_pte_alloc_one(mm);
+}
+
+static inline void pte_free(struct mm_struct *mm, pgtable_t pte)
+{
+	esp32p4_pte_free(mm, pte);
+}
+
+static inline void pmd_populate_kernel(struct mm_struct *mm,
+	pmd_t *pmd, pte_t *pte)
+{
+	unsigned long pfn4k = __pa(pte) >> 12;
+
+	set_pmd(pmd, __pmd((pfn4k << _PAGE_PFN_SHIFT) | _PAGE_TABLE));
+}
+
+static inline void pmd_populate(struct mm_struct *mm,
+	pmd_t *pmd, pgtable_t pte)
+{
+	unsigned long pfn4k = __pa(pte) >> 12;
+
+	set_pmd(pmd, __pmd((pfn4k << _PAGE_PFN_SHIFT) | _PAGE_TABLE));
+}
+
+static inline void __pte_free_tlb(struct mmu_gather *tlb, pgtable_t pte,
+				  unsigned long addr)
+{
+	tlb_remove_table(tlb, pte);
+}
+#else /* !CONFIG_ESP32P4_MMU */
+#define __HAVE_ARCH_PUD_FREE
+#include <asm-generic/pgalloc.h>
 
 static inline void pmd_populate_kernel(struct mm_struct *mm,
 	pmd_t *pmd, pte_t *pte)
@@ -114,37 +186,11 @@ static inline void __p4d_free_tlb(struct mmu_gather *tlb, p4d_t *p4d,
 }
 #endif /* __PAGETABLE_PMD_FOLDED */
 
-static inline void sync_kernel_mappings(pgd_t *pgd)
-{
-	memcpy(pgd + USER_PTRS_PER_PGD,
-	       init_mm.pgd + USER_PTRS_PER_PGD,
-	       (PTRS_PER_PGD - USER_PTRS_PER_PGD) * sizeof(pgd_t));
-
-#ifdef CONFIG_ESP32S31_RADIO_SMODE
-	/* Immutable supervisor-only identity windows must survive every mm
-	 * switch, including peripheral access from an interrupted user task.
-	 * User allocation and teardown exclude these root slots. */
-	{
-		unsigned int i;
-
-		for (i = 0; i < S31_RADIO_WINDOW_COUNT; i++) {
-			unsigned long idx = pgd_index(s31_radio_window_base[i]);
-
-			pgd[idx] = init_mm.pgd[idx];
-		}
-	}
-#endif
-}
-
 static inline pgd_t *pgd_alloc(struct mm_struct *mm)
 {
 	pgd_t *pgd;
 
-#ifdef CONFIG_ESP32P4_MMU
-	pgd = (pgd_t *)esp32p4_pgd_alloc();
-#else
 	pgd = __pgd_alloc(mm, 0);
-#endif
 	if (likely(pgd != NULL)) {
 		/* Copy kernel mappings */
 		sync_kernel_mappings(pgd);
@@ -167,6 +213,7 @@ static inline void __pte_free_tlb(struct mmu_gather *tlb, pgtable_t pte,
 {
 	tlb_remove_ptdesc(tlb, page_ptdesc(pte));
 }
+#endif /* CONFIG_ESP32P4_MMU */
 #endif /* CONFIG_MMU */
 
 #endif /* _ASM_RISCV_PGALLOC_H */
