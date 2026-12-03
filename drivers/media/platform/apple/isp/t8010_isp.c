@@ -62,12 +62,10 @@
 #include <media/videobuf2-v4l2.h>
 
 /*
- * ISP registers (offsets in the 0x140000 window; the DART and SMMU at
- * 0x28000-0x2ffff are not ours)
+ * ISP registers (offsets in the 0x140000 window; the DART and SMMU, at
+ * 0x28000-0x2ffff on the A10, are not ours). The PMU gates and their busy
+ * registers (outstanding transactions) are per SoC, see struct isp_soc.
  */
-#define ISP_PMU_GATE(n)		(0x14 + 4 * (n))	/* 0x14 0x18, 0x20 0x24 */
-#define ISP_PMU_BUSY0		0x1c	/* outstanding transactions */
-#define ISP_PMU_BUSY1		0x28
 #define ISP_CLOCKS_ON		0x20080	/* written 1 once the clocks are on */
 #define ISP_IRQ_PENDING		0x40100	/* bit n: ring "src" n */
 #define ISP_IRQ_ENABLE		0x40104
@@ -83,14 +81,10 @@
 #define  CPU_RUN		0x30
 #define ISP_CPU_IRQMASK(n)	(0x100a00 + 4 * (n))
 
-#define ISP_LO_END		0x28000		/* first window: 0..0x28000 */
-#define ISP_HI_START		0x30000		/* second window: 0x30000..0x140000 */
-
 #define MAGIC_WAKE		0x8042006
 #define MAGIC_ARGS		0xf7fbdff9
 #define MAGIC_WARM		0xfeedbabe
 
-#define FW_SIZE			0x600000	/* the firmware buffer: image + its BSS */
 #define IPC_SIZE		0x18000
 #define FW_WINDOW		0x10000000	/* what the firmware can address */
 #define WIN_MB			192	/* the window's size in MB, unless a mode needs more */
@@ -156,6 +150,21 @@
 #define REFCLK_EN		BIT(31)
 
 enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
+
+/* what differs between the ISPs this driver runs */
+struct isp_soc {
+	const char *name;		/* the debugfs directory */
+	const char *fw_name;		/* without "firmware-name" */
+	u32 fw_size;			/* the firmware buffer: image + its BSS */
+	u32 lo_end, hi_start;		/* the register windows below and above the DART */
+	const u16 *pmu_gates;		/* written 0xffff to stop the CPU, 0 when parked */
+	unsigned int n_pmu_gates;
+	u16 pmu_busy[2];		/* outstanding transactions */
+	unsigned int n_refclk;		/* the sensors' reference clocks (PMGR) */
+	bool refclk_en;			/* ISP_REFCLK_EN 0 and 2 written 0 at power-on */
+	const char * const *rails;
+	unsigned int n_rails;
+};
 
 /* first-fit allocator over part of the window, units of 1 << order bytes */
 struct isp_heap {
@@ -268,6 +277,7 @@ struct isp_vbuf {
 
 struct t8010_isp {
 	struct device *dev;
+	const struct isp_soc *soc;
 	void __iomem *lo, *hi, *refclk;
 	struct regulator_bulk_data rails[4];
 	struct gpio_desc *shutdown[3];		/* rear, tele, front */
@@ -327,19 +337,21 @@ struct t8010_isp {
 	struct led_classdev torch_led;
 };
 
+static void __iomem *isp_reg(struct t8010_isp *isp, u32 off)
+{
+	if (off < isp->soc->lo_end)
+		return isp->lo + off;
+	return isp->hi + off - isp->soc->hi_start;
+}
+
 static u32 isp_rd(struct t8010_isp *isp, u32 off)
 {
-	if (off < ISP_LO_END)
-		return readl(isp->lo + off);
-	return readl(isp->hi + off - ISP_HI_START);
+	return readl(isp_reg(isp, off));
 }
 
 static void isp_wr(struct t8010_isp *isp, u32 off, u32 val)
 {
-	if (off < ISP_LO_END)
-		writel(val, isp->lo + off);
-	else
-		writel(val, isp->hi + off - ISP_HI_START);
+	writel(val, isp_reg(isp, off));
 }
 
 /* memory in the window */
@@ -989,23 +1001,22 @@ static void isp_post(struct t8010_isp *isp, struct isp_chan *c, u16 op, u32 len)
  */
 static bool isp_power_down_fw(struct t8010_isp *isp)
 {
+	unsigned int i;
 	u32 v;
 
 	isp_cmd_simple(isp, CMD_STOP, 8, NULL, 0, NULL);
 	isp_wr(isp, ISP_GPIO(0), MAGIC_ARGS);
 	isp_post(isp, isp->io, CMD_POWER_DOWN, 8);
-	if (readx_poll_timeout(readl, isp->hi + ISP_GPIO(0) - ISP_HI_START, v,
+	if (readx_poll_timeout(readl, isp_reg(isp, ISP_GPIO(0)), v,
 			       v == MAGIC_WAKE, 1000, 1000000)) {
 		dev_warn(isp->dev, "no answer to POWER_DOWN (GPIO0 %#x)\n", v);
 		return false;
 	}
 	usleep_range(10000, 11000);
-	isp_wr(isp, ISP_PMU_GATE(0), 0);
-	isp_wr(isp, ISP_PMU_GATE(1), 0);
-	isp_wr(isp, ISP_PMU_GATE(3), 0);
-	isp_wr(isp, ISP_PMU_GATE(4), 0);
-	if (readl_poll_timeout(isp->lo + ISP_PMU_BUSY0, v, !v, 1000, 100000) ||
-	    readl_poll_timeout(isp->lo + ISP_PMU_BUSY1, v, !v, 1000, 100000))
+	for (i = 0; i < isp->soc->n_pmu_gates; i++)
+		isp_wr(isp, isp->soc->pmu_gates[i], 0);
+	if (readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[0]), v, !v, 1000, 100000) ||
+	    readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[1]), v, !v, 1000, 100000))
 		dev_warn(isp->dev, "ISP transactions still pending\n");
 	isp_wr(isp, ISP_IRQ_ENABLE, 0);
 	isp_wr(isp, ISP_GPIO(1), MAGIC_WARM);	/* the next boot halts the CPU first */
@@ -1015,7 +1026,11 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 
 /* power */
 
-static const char * const isp_rail_names[] = { "cam-avdd", "cam-avdd2", "cam-avdd3", "cam0" };
+/* a reference clock's register, 0 for one the SoC does not have */
+static u32 isp_refclk_rd(struct t8010_isp *isp, unsigned int n)
+{
+	return n < isp->soc->n_refclk ? readl(isp->refclk + 4 * n) : 0;
+}
 
 static void isp_refclk(struct t8010_isp *isp, unsigned int n, bool on)
 {
@@ -1047,7 +1062,7 @@ static int isp_power_on(struct t8010_isp *isp)
 	ret = pm_runtime_resume_and_get(isp->dev);
 	if (ret < 0)
 		return ret;
-	for (i = 0; i < ARRAY_SIZE(isp->rails); i++) {
+	for (i = 0; i < isp->soc->n_rails; i++) {
 		ret = regulator_enable(isp->rails[i].consumer);
 		if (ret) {
 			while (i--)
@@ -1063,7 +1078,7 @@ static int isp_power_on(struct t8010_isp *isp)
 			dev_err(isp->dev, "power domain %u: %d\n", i, ret);
 			while (i--)
 				pm_runtime_put_sync(isp->pds->pd_devs[i]);
-			for (i = ARRAY_SIZE(isp->rails); i--; )
+			for (i = isp->soc->n_rails; i--; )
 				regulator_disable(isp->rails[i].consumer);
 			pm_runtime_put_sync(isp->dev);
 			return ret;
@@ -1075,14 +1090,16 @@ static int isp_power_on(struct t8010_isp *isp)
 	isp_wr(isp, ISP_IRQ_CLEAR, isp_rd(isp, ISP_IRQ_PENDING));
 	enable_irq(isp->irq);
 	dev_dbg(isp->dev, "on: version %#x, CPU control %#x, refclk %#x %#x %#x\n",
-		isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL), readl(isp->refclk),
-		readl(isp->refclk + 4), readl(isp->refclk + 8));
+		isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL), isp_refclk_rd(isp, 0),
+		isp_refclk_rd(isp, 1), isp_refclk_rd(isp, 2));
 
 	/* the sensors: reference clocks, strobe supply, out of shutdown */
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < isp->soc->n_refclk; i++)
 		isp_refclk(isp, i, true);
-	isp_wr(isp, ISP_REFCLK_EN(0), 0);
-	isp_wr(isp, ISP_REFCLK_EN(2), 0);
+	if (isp->soc->refclk_en) {
+		isp_wr(isp, ISP_REFCLK_EN(0), 0);
+		isp_wr(isp, ISP_REFCLK_EN(2), 0);
+	}
 	isp_pins(isp, isp->pin_func ? isp->pin_func : 1);
 	usleep_range(1000, 2000);
 	gpiod_set_value_cansleep(isp->strobe, 1);
@@ -1101,8 +1118,8 @@ static void isp_stop_cpu(struct t8010_isp *isp)
 	isp_wr(isp, ISP_IRQ_ENABLE, 0);
 	isp_wr(isp, ISP_CPU_CTRL, 0);
 	msleep(50);
-	for (i = 0; i < 4; i++)
-		isp_wr(isp, ISP_PMU_GATE(i < 2 ? i : i + 1), 0xffff);
+	for (i = 0; i < isp->soc->n_pmu_gates; i++)
+		isp_wr(isp, isp->soc->pmu_gates[i], 0xffff);
 	for (i = 0; i < 3; i++)
 		isp_wr(isp, ISP_CPU_IRQMASK(i), 0xffffffff);
 	msleep(50);
@@ -1152,11 +1169,11 @@ static void isp_power_off(struct t8010_isp *isp)
 		gpiod_set_value_cansleep(isp->shutdown[i], 0);
 	gpiod_set_value_cansleep(isp->strobe, 0);
 	isp_pins(isp, 0);
-	for (i = 0; i < 3; i++)
+	for (i = 0; i < isp->soc->n_refclk; i++)
 		isp_refclk(isp, i, false);
 	for (i = isp->pds->num_pds - 1; i >= 0; i--)
 		pm_runtime_put_sync(isp->pds->pd_devs[i]);
-	for (i = ARRAY_SIZE(isp->rails) - 1; i >= 0; i--)
+	for (i = isp->soc->n_rails - 1; i >= 0; i--)
 		regulator_disable(isp->rails[i].consumer);
 	isp->powered = false;
 	pm_runtime_put_sync(isp->dev);	/* the window is gone: dart-isp may go down */
@@ -1194,6 +1211,7 @@ static struct isp_chan *isp_find_chan(struct t8010_isp *isp, const char *name)
 
 static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 {
+	u32 fw_size = isp->soc->fw_size;
 	const struct firmware *fw;
 	u32 n_chan, ipc_size, heap_size, rel, heap_rel = 0, table_rel, *args, args_rel;
 	void *heap = NULL;
@@ -1207,7 +1225,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	ret = request_firmware(&fw, fw_name, isp->dev);
 	if (ret)
 		return ret;
-	if (fw->size > FW_SIZE) {
+	if (fw->size > fw_size) {
 		release_firmware(fw);
 		return -EFBIG;
 	}
@@ -1219,7 +1237,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		release_firmware(fw);
 		return -ENOMEM;
 	}
-	memset(isp->win, 0, FW_SIZE + IPC_SIZE);
+	memset(isp->win, 0, fw_size + IPC_SIZE);
 	memcpy(isp->win, fw->data, fw->size);
 	release_firmware(fw);
 	dev_dbg(isp->dev, "%s: %zu MB window at %pad\n", fw_name, isp->win_size >> 20,
@@ -1229,10 +1247,10 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		goto fail;
 	}
 
-	ret = isp_heap_init(&isp->ipc_heap, FW_SIZE, IPC_SIZE, 6);
+	ret = isp_heap_init(&isp->ipc_heap, fw_size, IPC_SIZE, 6);
 	if (!ret)
-		ret = isp_heap_init(&isp->heap, FW_SIZE + IPC_SIZE,
-				    isp->win_size - FW_SIZE - IPC_SIZE, PAGE_SHIFT);
+		ret = isp_heap_init(&isp->heap, fw_size + IPC_SIZE,
+				    isp->win_size - fw_size - IPC_SIZE, PAGE_SHIFT);
 	if (ret)
 		goto fail;
 	ret = -ENOMEM;
@@ -1279,8 +1297,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		goto fail;
 	args[0] = lower_32_bits(isp->win_iova);
 	args[1] = rel;
-	args[2] = FW_SIZE;
-	args[3] = max_t(size_t, isp->win_size, FW_WINDOW) - FW_SIZE;	/* shared memory */
+	args[2] = fw_size;
+	args[3] = max_t(size_t, isp->win_size, FW_WINDOW) - fw_size;	/* shared memory */
 	args[4] = heap_rel;
 	args[5] = heap ? ALIGN(max_t(u32, heap_size, 0x1000), PAGE_SIZE) : 0;
 	args[6] = isp->platform_id;
@@ -1333,7 +1351,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	/* pairs with the firmware's read of the rings after MAGIC_WAKE */
 	wmb();
 	isp_wr(isp, ISP_GPIO(3), MAGIC_WAKE);
-	ret = readx_poll_timeout(readl, isp->hi + ISP_GPIO(3) - ISP_HI_START, i, !i,
+	ret = readx_poll_timeout(readl, isp_reg(isp, ISP_GPIO(3)), i, !i,
 				 10000, 10000000);
 	if (ret) {
 		dev_err(isp->dev, "no ack of the channel table (GPIO3 %#x)\n", i);
@@ -3255,8 +3273,10 @@ static int isp_regs_show(struct seq_file *m, void *unused)
 	mutex_lock(&isp->lock);
 	seq_printf(m, "powered %d booted %d window %pad + %zu MB, pins function %u\n",
 		   isp->powered, isp->booted, &isp->win_iova, isp->win_size >> 20, isp->pin_func);
-	seq_printf(m, "refclk %08x %08x %08x\n", readl(isp->refclk), readl(isp->refclk + 4),
-		   readl(isp->refclk + 8));
+	seq_puts(m, "refclk");
+	for (i = 0; i < isp->soc->n_refclk; i++)
+		seq_printf(m, " %08x", isp_refclk_rd(isp, i));
+	seq_putc(m, '\n');
 	if (isp->powered) {
 		seq_printf(m, "version %08x cpu %08x base %08x irq pending %08x enable %08x\n",
 			   isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL),
@@ -3447,6 +3467,7 @@ static int isp_probe(struct platform_device *pdev)
 	if (!isp)
 		return -ENOMEM;
 	isp->dev = dev;
+	isp->soc = of_device_get_match_data(dev);
 	isp->latest = -1;
 	mutex_init(&isp->lock);
 	mutex_init(&isp->torch_lock);
@@ -3468,9 +3489,9 @@ static int isp_probe(struct platform_device *pdev)
 	if (!isp->refclk)
 		return -ENOMEM;
 
-	for (i = 0; i < ARRAY_SIZE(isp->rails); i++)
-		isp->rails[i].supply = isp_rail_names[i];
-	ret = devm_regulator_bulk_get(dev, ARRAY_SIZE(isp->rails), isp->rails);
+	for (i = 0; i < isp->soc->n_rails; i++)
+		isp->rails[i].supply = isp->soc->rails[i];
+	ret = devm_regulator_bulk_get(dev, isp->soc->n_rails, isp->rails);
 	if (ret)
 		return dev_err_probe(dev, ret, "no camera rails\n");
 	for (i = 0; i < ARRAY_SIZE(gpios); i++) {
@@ -3492,7 +3513,7 @@ static int isp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret ? ret : -ENODEV, "no power domains\n");
 	of_property_read_u32(dev->of_node, "apple,platform-id", &isp->platform_id);
 	if (of_property_read_string(dev->of_node, "firmware-name", &isp->fw_default))
-		isp->fw_default = "apple/isp-t8010.bin";
+		isp->fw_default = isp->soc->fw_name;
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
@@ -3500,7 +3521,7 @@ static int isp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	isp->dbg = debugfs_create_dir("t8010-isp", NULL);
+	isp->dbg = debugfs_create_dir(isp->soc->name, NULL);
 	debugfs_create_file("power", 0200, isp->dbg, isp, &isp_power_fops);
 	debugfs_create_file("boot", 0200, isp->dbg, isp, &isp_boot_fops);
 	debugfs_create_file("cmd", 0200, isp->dbg, isp, &isp_cmd_fops);
@@ -3534,10 +3555,10 @@ static int isp_probe(struct platform_device *pdev)
 	ret = led_classdev_register(dev, &isp->torch_led);
 	if (ret)
 		goto err_cameras;
-	dev_info(dev, "%u power domains, platform %#x; %s and %s; debugfs t8010-isp/\n",
+	dev_info(dev, "%u power domains, platform %#x; %s and %s; debugfs %s/\n",
 		 isp->pds->num_pds, isp->platform_id,
 		 video_device_node_name(&isp->video[0].vdev),
-		 video_device_node_name(&isp->video[1].vdev));
+		 video_device_node_name(&isp->video[1].vdev), isp->soc->name);
 	return 0;
 
 err_cameras:
@@ -3591,8 +3612,26 @@ static int isp_suspend(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(isp_pm_ops, isp_suspend, NULL);
 
+static const u16 isp_t8010_pmu_gates[] = { 0x14, 0x18, 0x20, 0x24 };
+static const char * const isp_t8010_rails[] = { "cam-avdd", "cam-avdd2", "cam-avdd3", "cam0" };
+
+static const struct isp_soc isp_t8010 = {
+	.name = "t8010-isp",
+	.fw_name = "apple/isp-t8010.bin",
+	.fw_size = 0x600000,
+	.lo_end = 0x28000,		/* first window: 0..0x28000 */
+	.hi_start = 0x30000,		/* second window: 0x30000..0x140000 */
+	.pmu_gates = isp_t8010_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_t8010_pmu_gates),
+	.pmu_busy = { 0x1c, 0x28 },
+	.n_refclk = 3,
+	.refclk_en = true,
+	.rails = isp_t8010_rails,
+	.n_rails = ARRAY_SIZE(isp_t8010_rails),
+};
+
 static const struct of_device_id isp_of_match[] = {
-	{ .compatible = "apple,t8010-isp" },
+	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, isp_of_match);
