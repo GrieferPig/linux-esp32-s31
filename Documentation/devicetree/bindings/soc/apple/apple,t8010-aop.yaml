@@ -251,6 +251,7 @@ patternProperties:
       compatible:
         enum:
           - apple,s8000-aop-accel
+          - apple,s8000-aop-compass
           - apple,s8000-aop-gyro
           - apple,s8000-aop-pressure
           - apple,t8010-aop-accel
