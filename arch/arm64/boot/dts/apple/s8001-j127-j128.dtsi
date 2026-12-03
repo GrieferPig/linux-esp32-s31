@@ -9,6 +9,69 @@
  * Copyright (c) 2026, Nick Chan <towinchenmi@gmail.com>
  */
 
+/ {
+	aliases {
+		als0 = &als0;
+	};
+};
+
+&aop {
+	firmware-name = "apple/aop-ipad6b.bin", "apple/aop-ipad6b-ext.bin";
+	status = "okay";
+};
+
+/*
+ * ADT accel-orientation is diag(-1, -1, -1), matching the iPad 5: the AOP
+ * reports the accelerometer in its sensor frame, which is the device frame
+ * negated, so iio-sensor-proxy needs Z flipped.
+ */
+&aop_accel {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "-1";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+/* The two CT709 ambient light sensors; m1n1 copies the calibration to als0. */
+&i2c3 {
+	status = "okay";
+
+	/* Calibration records: orientation 6 for 0x29, 5 for 0x39 (J127/J128). */
+	als0: light-sensor@29 {
+		compatible = "apple,ct709";
+		reg = <0x29>;
+		apple,als-orientation = <6>;
+	};
+
+	light-sensor@39 {
+		compatible = "apple,ct709";
+		reg = <0x39>;
+		apple,als-orientation = <5>;
+	};
+};
+
+&spi3 {
+	status = "okay";
+};
+
+&touchclk {
+	status = "okay";
+};
+
+/*
+ * Both boards' ADT name the controller multi-touch,j127, personality K1F19,1
+ * (multi-touch hid-merge-personality).
+ */
+&touchscreen {
+	compatible = "apple,j127-touchscreen";
+	firmware-name = "apple/j127-touch-K1F19,1.z2fw";
+	touchscreen-size-x = <1536>;
+	touchscreen-size-y = <2048>;
+};
+
 &pmic0 {
 	backlight@b00 {
 		compatible = "apple,aria-pmic-bl";

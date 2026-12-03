@@ -16,7 +16,17 @@
 		bluetooth0 = &bluetooth;
 		serial3 = &serial3;
 		serial5 = &serial5;
+		touchscreen0 = &touchscreen;
 		wifi0 = &wifi;
+	};
+
+	/* ADT spi3/multi-touch function-power_ana: AP GPIO 137 (10 ms delay) */
+	touch_analog: regulator-touch-analog {
+		compatible = "regulator-fixed";
+		regulator-name = "touch-analog";
+		gpio = <&pinctrl_ap 137 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <10000>;
 	};
 
 	/* ADT uart2/wlan function-reg_on: TCA7408 GPIO 1 */
@@ -154,6 +164,15 @@
 			 <APPLE_PINMUX(92, 1)>;
 	};
 
+	/* ADT spi3/multi-touch function-display_sync: AP GPIO 84, function 3 */
+	touch_sync_active: touch-sync-active-pins {
+		pinmux = <APPLE_PINMUX(84, 3)>;
+	};
+
+	touch_sync_inactive: touch-sync-inactive-pins {
+		pinmux = <APPLE_PINMUX(84, 0)>;
+	};
+
 	/* Port 2 CLKREQ# (ADT pci-bridge2 function-clkreq) */
 	wifi_clkreq: wifi-clkreq-pins {
 		pinmux = <APPLE_PINMUX(106, 1)>;
@@ -199,6 +218,26 @@
 		battery: fuel-gauge {
 			compatible = "ti,bq27540-hdq";
 		};
+	};
+};
+
+&spi3 {
+	cs-gpios = <&pinctrl_ap 169 GPIO_ACTIVE_LOW>;
+
+	/* The K1 controller; boards give its compatible, firmware and panel size. */
+	touchscreen: touchscreen@0 {
+		reg = <0>;
+		spi-max-frequency = <24390243>;
+		spi-cpha;
+		spi-cpol;
+		interrupts-extended = <&pinctrl_ap 208 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl_ap 210 GPIO_ACTIVE_LOW>;
+		power-ldo-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_HIGH>;
+		ana-supply = <&touch_analog>;
+		clocks = <&touchclk>;
+		pinctrl-names = "display-sync-active", "display-sync-inactive";
+		pinctrl-0 = <&touch_sync_active>;
+		pinctrl-1 = <&touch_sync_inactive>;
 	};
 };
 

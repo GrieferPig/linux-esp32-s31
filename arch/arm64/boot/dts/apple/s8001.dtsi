@@ -25,7 +25,21 @@
 		clock-output-names = "clkref";
 	};
 
+	/* ADT arm-io clock-frequencies[0x30] for spi3 clock-id 0x130. */
+	spi3_nclk: clock-spi3-nclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "spi3-nclk";
+	};
+
 	cpus {
+		/*
+		 * PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S8000): lets
+		 * secondary cores go offline and be started again through
+		 * m1n1 (smp_spin_table.c), which kexec needs with both cores up.
+		 */
+		apple,cpu-start = <0x2 0x0e0d4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 
@@ -123,6 +137,18 @@
 			compatible = "apple,s8000-cluster-cpufreq", "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x02220000 0 0x1000>;
 			#performance-domain-cells = <0>;
+		};
+
+		spi3: spi@20a08c000 {
+			compatible = "apple,s8000-spi", "apple,spi";
+			reg = <0x2 0x0a08c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi3_nclk>;
+			power-domains = <&ps_spi3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		serial0: serial@20a0c0000 {
@@ -299,6 +325,17 @@
 			#size-cells = <1>;
 
 			reg = <0x2 0xe000000 0 0x8c000>;
+
+			/* AppleS8001PMGR touch reference clock at offset 0x78000. */
+			touchclk: clock-controller@78000 {
+				compatible = "apple,s8000-touch-clock", "apple,t8010-touch-clock";
+				reg = <0x78000 0x8>;
+				#clock-cells = <0>;
+				clocks = <&clkref>;
+				clock-output-names = "touchclk";
+				clock-frequency = <24000000>;
+				status = "disabled";
+			};
 		};
 
 		aic: interrupt-controller@20e100000 {
@@ -398,6 +435,47 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 4 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		aop: aop@210800000 {
+			compatible = "apple,s8000-aop";
+			reg = <0x2 0x10800000 0x0 0x4000>,
+			      <0x2 0x10000600 0x0 0x4>,
+			      <0x2 0x10e00000 0x0 0x9b000>;
+			reg-names = "akf", "control", "sram";
+			mboxes = <&aop_mbox>;
+			mbox-names = "mbox";
+			status = "disabled";
+
+			aop_accel: accel {
+				compatible = "apple,s8000-aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,s8000-aop-gyro";
+			};
+
+			aop_compass: compass {
+				compatible = "apple,s8000-aop-compass";
+			};
+
+			aop_pressure: pressure {
+				compatible = "apple,s8000-aop-pressure";
+			};
+		};
+
+		aop_mbox: mbox@210804000 {
+			compatible = "apple,s8000-a7iop-mailbox", "apple,t8010-a7iop-mailbox";
+			reg = <0x2 0x10804000 0x0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 145 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 146 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 147 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 148 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
 		};
 
 		/*

@@ -785,7 +785,7 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "aop";
-		power-domains = <&ps_aop_cpu &ps_aop_filter &ps_aop_busif>;
+		power-domains = <&ps_aop_busif &ps_aop_cpu &ps_aop_filter>;
 		apple,always-on; /* Always on processor */
 	};
 
@@ -803,6 +803,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "aop_gpio";
+		power-domains = <&ps_aop>;
+		apple,always-on; /* The running AOP firmware uses its GPIOs */
 	};
 
 	ps_aop_cpu: power-controller@80040 {
