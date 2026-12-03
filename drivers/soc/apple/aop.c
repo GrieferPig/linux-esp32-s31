@@ -1165,19 +1165,38 @@ static int apple_aop_send_epic(struct apple_aop_ep *ep, u32 channel, u16 subtype
 	rptr = apple_aop_ring_read(ep, ring, 1);
 	wptr = apple_aop_ring_read(ep, ring, 2);
 	dma_rmb();
-	if (rptr >= ring->size || wptr >= ring->size || total + sizeof(qe) > ring->size)
-		return -EINVAL;
-
-	if (total > ring->size - wptr - sizeof(qe))
-		wptr = 0;
 	used = ALIGN(sizeof(qe) + total, ring->block);
-	if (rptr > wptr ? wptr + used >= rptr : wptr + used >= ring->size + rptr)
-		return -EBUSY;
+	if (rptr >= ring->size || wptr >= ring->size || wptr % ring->block ||
+	    used >= ring->size)
+		return -EINVAL;
 
 	qe.magic = cpu_to_le32(AFK_QE_MAGIC_IOP);
 	qe.size = cpu_to_le32(total);
 	qe.channel = cpu_to_le32(channel);
 	qe.type = cpu_to_le32(EPIC_TYPE_NOTIFY);
+
+	if (wptr + used > ring->size) {
+		/*
+		 * The entry does not fit before the end: it goes to offset 0,
+		 * and the reader must learn that from a header left at the old
+		 * position, whose size it finds too large for the space there
+		 * (the AOP firmware's reader, 0x0101a2e8, asserts on a header
+		 * of size 0, iop_ringbuffer.h:778). Only possible once the
+		 * reader is not ahead, and the entry must end before it.
+		 */
+		if (rptr > wptr || used >= rptr)
+			return -EBUSY;
+		if (ring->size - wptr >= sizeof(qe))
+			memcpy(ep->buf + base + wptr, &qe, sizeof(qe));
+		dev_dbg(ep->aop->dev, "endpoint 0x%02x: request wraps at 0x%zx of 0x%zx\n",
+			ep->index, wptr, ring->size);
+		wptr = 0;
+	} else if (rptr > wptr ? wptr + used >= rptr :
+		   wptr + used == ring->size && rptr == 0) {
+		/* An entry that reached the reader would look like an empty ring */
+		return -EBUSY;
+	}
+
 	memcpy(ep->buf + base + wptr, &qe, sizeof(qe));
 	memcpy(ep->buf + base + wptr + sizeof(qe), &hdr, sizeof(hdr));
 	memcpy(ep->buf + base + wptr + sizeof(qe) + sizeof(hdr), data, len);
