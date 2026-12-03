@@ -54,6 +54,7 @@ void esp32p4_mmu_flush_dcache_folio(unsigned long pfn, unsigned int nr_pages);
 void esp32p4_mmu_flush_icache_user_page(struct vm_area_struct *vma,
 					struct page *pg, unsigned long addr,
 					unsigned long len);
+void esp32p4_mmu_sync_user_icache(void);
 
 /* Software PTE -> hardware MMU / PMP synchronization hooks */
 void esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long addr,

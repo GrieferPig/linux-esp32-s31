@@ -445,14 +445,23 @@ static struct page *p4_resident_page(u16 phys_page)
 	return pfn_to_page(PFN_DOWN(P4_MMU_PSRAM_BASE) + phys_page);
 }
 
+static void p4_revoke_local_locked(unsigned int cpu);
+static bool p4_cpu_grants_slot_locked(unsigned int cpu, unsigned int slot);
+
 static int p4_hw_user_unmap_locked(u32 slot)
 {
 	u32 va = P4_MMU_USER_START + (slot << PAGE_SHIFT);
+	unsigned int cpu = smp_processor_id();
 	u16 phys_page;
 	int ret;
 
 	if (!test_bit(slot, p4_hw_installed_bm))
 		return 0;
+	if (p4_cpu_has_grants_locked(cpu) &&
+	    p4_cpu_grants_slot_locked(cpu, slot)) {
+		p4_revoke_local_locked(cpu);
+		asm volatile("fence.i" ::: "memory");
+	}
 	ret = p4_cache_wb_inval_va(va, PAGE_SIZE);
 	if (ret)
 		return ret;
@@ -700,6 +709,24 @@ void esp32p4_mmu_flush_icache_user_page(struct vm_area_struct *vma,
 	}
 }
 EXPORT_SYMBOL(esp32p4_mmu_flush_icache_user_page);
+
+void esp32p4_mmu_sync_user_icache(void)
+{
+	unsigned long flags;
+	unsigned int s;
+
+	raw_spin_lock_irqsave(&p4_hw_lock, flags);
+	for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
+		u32 va = P4_MMU_USER_START + (s << PAGE_SHIFT);
+		bool wb = test_bit(s, p4_hw_installed_writable);
+
+		if (esp32p4_vm_cache_sync_exec(va, PAGE_SIZE, wb))
+			atomic_inc(&st_cache_errors);
+	}
+	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+	asm volatile("fence.i" ::: "memory");
+}
+EXPORT_SYMBOL(esp32p4_mmu_sync_user_icache);
 
 /*
  * Shared coalesced PMP range programmer (load + fault refill).
@@ -2473,14 +2500,18 @@ static int p4_uaccess_prepare_write_phys_locked(u16 phys_page, unsigned long add
 		if (s == keep || p4_hw_installed_phys[s] != phys_page)
 			continue;
 		for_each_online_cpu(peer) {
-			if (peer != smp_processor_id() &&
-			    p4_cpu_has_grants_locked(peer) &&
-			    p4_cpu_grants_slot_locked(peer, s)) {
-				p4_request_quiesce_locked(peer);
-				if (first_peer < 0)
-					first_peer = (int)peer;
-				peer_active = true;
+			if (!p4_cpu_has_grants_locked(peer) ||
+			    !p4_cpu_grants_slot_locked(peer, s))
+				continue;
+			if (peer == smp_processor_id()) {
+				p4_revoke_local_locked(peer);
+				asm volatile("fence.i" ::: "memory");
+				continue;
 			}
+			p4_request_quiesce_locked(peer);
+			if (first_peer < 0)
+				first_peer = (int)peer;
+			peer_active = true;
 		}
 		if (peer_active)
 			__set_bit(s, p4_pending_unmaps);

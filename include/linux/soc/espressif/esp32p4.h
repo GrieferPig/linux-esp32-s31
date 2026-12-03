@@ -22,5 +22,6 @@ int esp32p4_display_cache_writeback(u32 start, u32 size);
 int esp32p4_camera_cache_invalidate(u32 start, u32 size);
 int esp32p4_vm_cache_wb_inval(u32 start, u32 size);
 int esp32p4_vm_cache_invalidate(u32 start, u32 size);
+int esp32p4_vm_cache_sync_exec(u32 start, u32 size, bool wb_data);
 int esp32p4_flash_cache_invalidate(u32 start, u32 size);
 #endif
