@@ -385,6 +385,8 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	pvr_dev->apple = apple;
 	err = devm_mutex_init(dev, &apple->submit_lock);
 	if (!err)
+		err = devm_mutex_init(dev, &apple->wb_lock);
+	if (!err)
 		err = devm_mutex_init(dev, &apple->perf_lock);
 	if (!err)
 		err = devm_mutex_init(dev, &apple->devfreq_lock);
@@ -1020,14 +1022,38 @@ int pvr_apple_wait_idle(struct pvr_apple *apple, unsigned int timeout_us)
  * a negative error. May sleep: for a free job slot, and before switching GPU
  * context 0 to another VM until that VM's jobs have retired.
  */
+/*
+ * &pvr_apple_chip.write_out for the compute jobs completed so far, once
+ * each: from the completion check before their fences signal, and before
+ * the next compute job starts.
+ */
+static void pvr_apple_write_out(struct pvr_apple *apple)
+{
+	u32 done;
+	int err;
+
+	mutex_lock(&apple->wb_lock);
+	done = pvr_apple_completed_seq(apple);
+	if ((s32)(done - apple->wb_seq) > 0) {
+		err = apple->chip->write_out(apple);
+		if (err)
+			dev_warn_ratelimited(apple_dev(apple),
+					     "write-out after compute job %u failed: %d\n", done, err);
+		WRITE_ONCE(apple->wb_seq, done);
+	}
+	mutex_unlock(&apple->wb_lock);
+}
+
 static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx,
 				    u64 stream, u64 ctx_state)
 {
+	/* with a host write-out, no compute job may run during it */
+	unsigned int slots = apple->chip->write_out ? 1 : apple->chip->compute_slots;
 	u32 seq;
 	int err;
 
 	mutex_lock(&apple->submit_lock);
-	err = pvr_apple_wait(apple, apple->last_seq - (apple->chip->compute_slots - 1), 5000000);
+	err = pvr_apple_wait(apple, apple->last_seq - (slots - 1), 5000000);
 	if (!err && pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
 		err = pvr_apple_wait_idle(apple, 5000000);
 	if (err) {
@@ -1035,6 +1061,8 @@ static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_conte
 			pvr_apple_completed_seq(apple) + 1);
 		goto out_unlock;
 	}
+	if (apple->chip->write_out)
+		pvr_apple_write_out(apple);
 	pvr_apple_switch_vm(apple, vm_ctx);
 	seq = ++apple->last_seq;
 	apple->chip->write_compute(apple, seq, stream, ctx_state);
@@ -1541,6 +1569,8 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 		pvr_apple_ack_events(apple);
 	if (atomic_xchg(&apple->fault_pending, 0))
 		pvr_apple_fault_pending(apple);
+	if (apple->chip->write_out && !list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
+		pvr_apple_write_out(apple);
 	spin_lock_irq(&apple->fence_lock);
 	now = ktime_get();
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
@@ -1558,6 +1588,10 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 			if ((s32)(retired - done) < 0)
 				done = retired;
 		}
+		/* a compute job's fence waits for its write-out */
+		if (engine == APPLE_ENGINE_COMPUTE && apple->chip->write_out &&
+		    (s32)(done - READ_ONCE(apple->wb_seq)) > 0)
+			done = READ_ONCE(apple->wb_seq);
 		list_for_each_entry_safe(fence, tmp, &apple->pending[engine], node) {
 			if ((s32)(done - (u32)fence->base.seqno) < 0)
 				break;
@@ -2212,6 +2246,7 @@ static int pvr_apple_fw_start(struct pvr_apple *apple)
 {
 	apple->vm_root = pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx);
 	apple->last_seq = 0;
+	WRITE_ONCE(apple->wb_seq, 0);
 	apple->ta_seq = 0;
 	apple->frag_seq = 0;
 	apple->frag_events = 0;

@@ -49,6 +49,14 @@
 #define G10P_RGX_MMU_CONTEXT		0x17030
 #define G10P_RGX_MMU_ROOT		0x17038
 
+/*
+ * Cache command and status. The GPU holds shader stores until 0x40 writes
+ * them out; 0x20 alone wedges the cache unit, so it is never sent.
+ */
+#define G10P_RGX_CACHE_CMD		0x18030
+#define G10P_RGX_CACHE_STATUS		0x18038
+#define G10P_CACHE_WRITE_OUT		0x40
+
 #define APPLE_EP_AGX_INIT		0x20
 #define APPLE_EP_AGX_DOORBELL		0x21
 #define APPLE_MSG_INIT			(0x81ull << 48)
@@ -418,6 +426,27 @@ static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
 		dev_err(apple_dev(apple), "GPU MMU invalidation did not complete: %#x\n", inval);
 }
 
+/*
+ * The stores of a finished compute job are not in memory until the host
+ * sends cache command 0x40: wait for the status' bit 0, then 2 ms, as the
+ * data can land after it.
+ */
+static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
+{
+	struct pvr_device *pvr_dev = apple->pvr_dev;
+	u64 status;
+	int err;
+
+	if (!pvr_apple_t8015_rgx_up(apple))
+		return -EAGAIN;
+	pvr_cr_write32(pvr_dev, G10P_RGX_CACHE_CMD, G10P_CACHE_WRITE_OUT);
+	udelay(10);
+	err = read_poll_timeout(pvr_cr_read64, status, status & 1, 10, 10000, false, pvr_dev,
+				G10P_RGX_CACHE_STATUS);
+	usleep_range(2000, 2500);
+	return err;
+}
+
 /* The G10P event ring is not mapped yet: completions are read from the stamps */
 static void pvr_apple_t8015_events(struct pvr_apple *apple)
 {
@@ -439,4 +468,5 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.prepare_job = pvr_apple_t8015_prepare_job,
 	.events = pvr_apple_t8015_events,
 	.switch_vm = pvr_apple_t8015_switch_vm,
+	.write_out = pvr_apple_t8015_write_out,
 };

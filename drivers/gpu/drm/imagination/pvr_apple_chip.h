@@ -110,6 +110,8 @@ struct pvr_apple {
 	ktime_t gate_off;		/* last successful runtime power-off */
 
 	struct mutex submit_lock;	/* job slots, rings, producer index, GPU VM */
+	struct mutex wb_lock;		/* &pvr_apple_chip.write_out and wb_seq */
+	u32 wb_seq;			/* compute jobs written out, up to this stamp */
 	u32 last_seq;			/* last submitted compute job */
 	u32 ta_seq;			/* last submitted geometry job */
 	u32 frag_seq;			/* last submitted fragment job */
@@ -343,6 +345,9 @@ struct pvr_apple {
  * @switch_vm: Load page-table root @root for GPU context 0, in place of the
  *	&pvr_apple_layout.mmu_root and MMU_CBASE writes; the GPU is idle and
  *	submit_lock held. The generation bump stays generic. Optional.
+ * @write_out: Make the stores of the compute jobs completed so far visible
+ *	to the host, before their fences signal. Sleeps; no compute job runs
+ *	(a chip with it keeps one compute job in flight). Optional.
  *
  * A chip with neither @write_compute nor @submit takes no jobs: its firmware
  * is started and stopped, no context is created on it
@@ -416,6 +421,7 @@ struct pvr_apple_chip {
 	bool (*joint)(struct pvr_apple *apple);
 	void (*mmu_flush)(struct pvr_apple *apple);
 	void (*switch_vm)(struct pvr_apple *apple, dma_addr_t root);
+	int (*write_out)(struct pvr_apple *apple);
 	/* Acknowledge the firmware's interrupt at its source; hard IRQ context */
 	void (*irq_ack)(struct pvr_apple *apple);
 	/* The chip's own lines of debugfs apple_jobs */
