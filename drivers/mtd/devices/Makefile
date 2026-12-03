@@ -20,6 +20,7 @@ obj-$(CONFIG_MTD_ST_SPI_FSM)    += st_spi_fsm.o
 obj-$(CONFIG_MTD_POWERNV_FLASH)	+= powernv_flash.o
 obj-$(CONFIG_MTD_INTEL_DG)	+= mtd_intel_dg.o
 obj-$(CONFIG_MTD_ESP32S31_FLASH)	+= esp32s31_flash.o
+obj-$(CONFIG_MTD_ESP32P4_FLASH)		+= esp32p4_flash.o
 
 
 CFLAGS_docg3.o			+= -I$(src)

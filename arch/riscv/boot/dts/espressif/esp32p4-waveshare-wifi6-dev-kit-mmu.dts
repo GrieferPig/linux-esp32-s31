@@ -14,11 +14,19 @@
 };
 
 /*
- * The inherited CSI driver requires NOMMU. Its fixed DMA pool can remain
- * available to Linux in this native-MMU profile.
+ * Keep the optional CSI camera and its fixed DMA pool disabled in the
+ * default profile so PSRAM stays available to Linux.
  * TRM ch.34 CSI Bridge: CSI_BRIG_CSI_EN_REG.CSI_BRIG_CSI_BRIG_EN.
  */
 &{/soc/i2c@500c5000/camera@36} {
+	status = "disabled";
+};
+
+&p4_fb {
+	status = "disabled";
+};
+
+&{/reserved-memory/framebuffer@49000000} {
 	status = "disabled";
 };
 

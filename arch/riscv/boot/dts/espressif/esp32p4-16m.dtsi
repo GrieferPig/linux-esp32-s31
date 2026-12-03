@@ -3,7 +3,7 @@
 / {
 	chosen {
 		espressif,chip-revision = <0x67>;
-		bootargs = "clk_ignore_unused root=/dev/mtdblock0 ro";
+		bootargs = "clk_ignore_unused slub_max_order=0 console=ttyS0,115200n8 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 
 	memory@48000000 {
@@ -22,14 +22,58 @@
 		};
 	};
 
-	/* TRM ch.9, External Memory Address Mapping: SPL maps the SPI NOR window.
-	 * Keep the bootloader, kernel and DTB outside this read-only MTD device.
-	 */
-	rootfs@40c00000 {
-		compatible = "mtd-rom";
-		linux,mtd-name = "rootfs";
-		/* Leave the last MiB of NOR available for persistent data. */
-		reg = <0x40c00000 0x00300000>;
-		bank-width = <1>;
+	/* TRM ch.9, External Memory Address Mapping: SPL maps the full 16 MiB SPI NOR window. */
+	flash: flash@40000000 {
+		compatible = "espressif,esp32p4-flash-mtd";
+		reg = <0x40000000 0x01000000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@2000 {
+				label = "spl";
+				reg = <0x002000 0x0ee000>;
+				read-only;
+			};
+
+			partition@f0000 {
+				label = "fit-header";
+				reg = <0x0f0000 0x010000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "u-boot";
+				reg = <0x100000 0x100000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "linux";
+				reg = <0x200000 0x900000>;
+				read-only;
+			};
+
+			partition@b00000 {
+				label = "dtb";
+				reg = <0xb00000 0x010000>;
+				read-only;
+			};
+
+			partition@b10000 {
+				label = "rootfs";
+				reg = <0xb10000 0x370000>;
+				read-only;
+			};
+
+			partition@e80000 {
+				label = "persist";
+				reg = <0xe80000 0x180000>;
+			};
+		};
 	};
 };

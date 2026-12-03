@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "framebuffer";
+	espressif,resource-claims = "framebuffer";
+};
+
+&p4_fb {
+	status = "okay";
+};
+
+&{/reserved-memory/framebuffer@49000000} {
+	status = "okay";
+};
