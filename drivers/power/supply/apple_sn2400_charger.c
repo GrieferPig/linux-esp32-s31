@@ -89,6 +89,24 @@ module_param(control, int, 0644);
 MODULE_PARM_DESC(control,
 		 "Charger control: -1 = follow the DT (default), 0 = read-only, 1 = run the charging policy");
 
+/*
+ * Charge limit, opt-in: with VBUS present, battery charging stops at the end
+ * threshold (the charge current limit 0x0d goes to 0; the input still
+ * powers the phone, so the battery is neither charged nor drained) and
+ * resumes below the start threshold. A lithium-ion cell kept full ages
+ * faster; iOS calls this optimized charging. The thresholds are added to
+ * the monitored battery's power supply as charge_control_{start,end}_threshold,
+ * where UPower and desktop battery settings look for them. Off by default
+ * (end 100); these parameters set the values at probe.
+ */
+static unsigned int charge_end = 100;
+module_param(charge_end, uint, 0444);
+MODULE_PARM_DESC(charge_end, "Stop charging at this battery percentage (default 100 = no limit)");
+
+static unsigned int charge_start = 75;
+module_param(charge_start, uint, 0444);
+MODULE_PARM_DESC(charge_start, "Resume charging below this battery percentage (default 75; at most the end)");
+
 enum sn2400_thermal_level {
 	SN2400_THERMAL_NORMAL,
 	SN2400_THERMAL_REDUCED,
@@ -146,6 +164,11 @@ struct sn2400_charger {
 	unsigned long thermal_checked;
 	unsigned long temp_read_at;
 	bool temp_read;
+	/* Charge limit: thresholds in percent, and whether it holds now */
+	unsigned int charge_start, charge_end;
+	bool charge_held;
+	/* The thresholds are registered on the gauge's power supply */
+	bool charge_ext;
 };
 
 static int sn2400_read_adc(struct sn2400_charger *charger,
@@ -419,6 +442,92 @@ static int sn2400_match_gauge(struct power_supply *psy, void *data)
 	return 1;
 }
 
+static const enum power_supply_property sn2400_charge_limit_props[] = {
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+};
+
+static int sn2400_charge_limit_get(struct power_supply *psy,
+				   const struct power_supply_ext *ext,
+				   void *data, enum power_supply_property psp,
+				   union power_supply_propval *val)
+{
+	struct sn2400_charger *charger = data;
+
+	mutex_lock(&charger->lock);
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
+		val->intval = charger->charge_start;
+	else
+		val->intval = charger->charge_end;
+	mutex_unlock(&charger->lock);
+	return 0;
+}
+
+static int sn2400_charge_limit_set(struct power_supply *psy,
+				   const struct power_supply_ext *ext,
+				   void *data, enum power_supply_property psp,
+				   const union power_supply_propval *val)
+{
+	struct sn2400_charger *charger = data;
+
+	if (val->intval < 0 || val->intval > 100)
+		return -EINVAL;
+
+	/* The start applies up to the end: either may be written first. */
+	mutex_lock(&charger->lock);
+	if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
+		charger->charge_start = val->intval;
+	else
+		charger->charge_end = val->intval;
+	if (!charger->stopped)
+		mod_delayed_work(system_percpu_wq, &charger->work, 0);
+	mutex_unlock(&charger->lock);
+	return 0;
+}
+
+static int sn2400_charge_limit_writeable(struct power_supply *psy,
+					 const struct power_supply_ext *ext,
+					 void *data, enum power_supply_property psp)
+{
+	return 1;
+}
+
+static const struct power_supply_ext sn2400_charge_limit_ext = {
+	.name = "apple-sn2400-charge-limit",
+	.properties = sn2400_charge_limit_props,
+	.num_properties = ARRAY_SIZE(sn2400_charge_limit_props),
+	.get_property = sn2400_charge_limit_get,
+	.set_property = sn2400_charge_limit_set,
+	.property_is_writeable = sn2400_charge_limit_writeable,
+};
+
+static void sn2400_charge_limit_unregister(void *data)
+{
+	struct sn2400_charger *charger = data;
+
+	power_supply_unregister_extension(charger->gauge, &sn2400_charge_limit_ext);
+}
+
+/* The thresholds on the gauge's power supply, once it is found */
+static void sn2400_charge_limit_register(struct sn2400_charger *charger)
+{
+	int ret;
+
+	if (charger->charge_ext || !charger->gauge || !charger->control)
+		return;
+	charger->charge_ext = true;
+	ret = power_supply_register_extension(charger->gauge,
+					      &sn2400_charge_limit_ext,
+					      charger->dev, charger);
+	if (!ret)
+		ret = devm_add_action_or_reset(charger->dev,
+					       sn2400_charge_limit_unregister,
+					       charger);
+	if (ret)
+		dev_warn(charger->dev, "no charge limit on %s: %pe\n",
+			 charger->gauge->desc->name, ERR_PTR(ret));
+}
+
 /*
  * Follow the battery temperature: the gauge is found once it has registered,
  * and read every SN2400_THERMAL_POLL_MS. Returns whether the level changed.
@@ -442,6 +551,7 @@ static bool sn2400_update_thermal(struct sn2400_charger *charger)
 		power_supply_for_each_psy(&match, sn2400_match_gauge);
 		charger->gauge = match.psy;
 	}
+	sn2400_charge_limit_register(charger);
 	if (charger->gauge)
 		ret = power_supply_get_property(charger->gauge,
 						POWER_SUPPLY_PROP_TEMP, &val);
@@ -533,6 +643,60 @@ static int sn2400_lower_input_limit(struct sn2400_charger *charger,
 	return ret;
 }
 
+/* Program the battery charge current: none while held, else the limit. */
+static int sn2400_write_charge_limit(struct sn2400_charger *charger, bool held)
+{
+	return regmap_write(charger->regmap, SN2400_REG_CHARGE_LIMIT,
+			    held ? 0 : charger->max_charge_ua /
+				       SN2400_INPUT_REG_STEP_UA);
+}
+
+/*
+ * Hold or release the charge from the gauge's capacity, read with the
+ * temperature (the gauge is found by sn2400_update_thermal()).
+ */
+static int sn2400_update_hold(struct sn2400_charger *charger)
+{
+	union power_supply_propval val = { .intval = -1 };
+	unsigned int start, end;
+	bool held;
+	int ret;
+
+	mutex_lock(&charger->lock);
+	end = charger->charge_end;
+	start = min(charger->charge_start, end);
+	held = charger->charge_held;
+	mutex_unlock(&charger->lock);
+
+	if (end >= 100) {
+		held = false;
+	} else if (charger->gauge &&
+		   !power_supply_get_property(charger->gauge,
+					      POWER_SUPPLY_PROP_CAPACITY, &val)) {
+		if (val.intval >= end)
+			held = true;
+		else if (val.intval < start)
+			held = false;
+	}
+	if (held == charger->charge_held)
+		return 0;
+
+	ret = sn2400_write_charge_limit(charger, held);
+	if (ret)
+		return ret;
+	mutex_lock(&charger->lock);
+	charger->charge_held = held;
+	mutex_unlock(&charger->lock);
+	if (held)
+		dev_info(charger->dev, "battery at %d %%: charging held (charge limit %u..%u %%)\n",
+			 val.intval, start, end);
+	else
+		dev_info(charger->dev, "charging resumed (charge limit %u..%u %%)\n",
+			 start, end);
+	power_supply_changed(charger->psy);
+	return 0;
+}
+
 static void sn2400_charger_work(struct work_struct *work)
 {
 	struct sn2400_charger *charger =
@@ -593,6 +757,10 @@ static void sn2400_charger_work(struct work_struct *work)
 		sn2400_cache(charger, 0, status, 0, 0, 0);
 		goto out_schedule;
 	}
+
+	ret = sn2400_update_hold(charger);
+	if (ret)
+		goto fail_safe;
 
 	/* The USB host or the battery temperature lowered the cap: follow it at once. */
 	if (charger->state != SN2400_FOLDBACK_IDLE &&
@@ -782,7 +950,8 @@ static int sn2400_charger_get_property(struct power_supply *psy,
 			break;
 		if (!(charger->status & SN2400_STATUS_VBUS))
 			val->intval = POWER_SUPPLY_STATUS_DISCHARGING;
-		else if (charger->status & SN2400_STATUS_CHARGING)
+		else if ((charger->status & SN2400_STATUS_CHARGING) &&
+			 !charger->charge_held)
 			val->intval = POWER_SUPPLY_STATUS_CHARGING;
 		else
 			val->intval = POWER_SUPPLY_STATUS_NOT_CHARGING;
@@ -902,6 +1071,10 @@ static int sn2400_charger_stop(struct sn2400_charger *charger)
 
 	if (!charger->control)
 		return 0;
+
+	/* Whatever runs next (a kexec'd kernel, iBoot) finds full charging. */
+	if (charger->charge_held && !sn2400_write_charge_limit(charger, false))
+		charger->charge_held = false;
 
 	ret = sn2400_disable_input(charger);
 	mutex_lock(&charger->lock);
@@ -1097,6 +1270,8 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 	psy_config.drv_data = charger;
 	psy_config.fwnode = dev_fwnode(&pdev->dev);
 	psy_config.no_wakeup_source = true;
+	charger->charge_end = min(charge_end, 100u);
+	charger->charge_start = min(charge_start, 100u);
 	charger->psy = devm_power_supply_register(&pdev->dev,
 						  &sn2400_charger_desc,
 						 &psy_config);
