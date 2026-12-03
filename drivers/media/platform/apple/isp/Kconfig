@@ -10,7 +10,8 @@ config VIDEO_APPLE_T8010_ISP
 	  its own that runs Apple's ISP firmware (apple/isp-t8010.bin): a V4L2
 	  capture device per camera, the flash as a torch LED, and a debugfs
 	  interface to the firmware for bring-up. The A9's ISP
-	  (apple/isp-s8000.bin) has only the debugfs interface so far.
+	  (apple/isp-s8000.bin) has capture devices without camera controls
+	  and no torch LED so far.
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called t8010_isp.
