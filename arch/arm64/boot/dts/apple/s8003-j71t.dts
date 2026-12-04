@@ -22,3 +22,27 @@
 &wifi {
 	brcm,board-type = "apple,feara";
 };
+
+/*
+ * The iPad 5 is a much larger heat spreader than the iPhone 6s the S8003
+ * trips were tuned on. iOS acts on the die only at the 100 C alarm iBoot
+ * programs (its die loop), and handles sustained heat with power budgets.
+ * Throttle the CPU and GPU only from 100 C here; hot at 103 C, critical
+ * shutdown at 105 C. Aquarium (500 fish, 5 min): 80 C trips give ~50 fps
+ * with the CPU swinging 300-1800 MHz; 100 C trips hold 60 fps at full
+ * clocks with the die reaching ~98 C.
+ */
+&soc0_passive { temperature = <100000>; };
+&soc0_gpu { temperature = <100000>; };
+&soc0_cpu { temperature = <100000>; };
+&soc1_passive { temperature = <100000>; };
+&soc1_gpu { temperature = <100000>; };
+&soc1_cpu { temperature = <100000>; };
+&tcc2_passive { temperature = <100000>; };
+
+&{/thermal-zones/soc0-thermal/trips/hot} { temperature = <103000>; };
+&{/thermal-zones/soc1-thermal/trips/hot} { temperature = <103000>; };
+&{/thermal-zones/tcc2-thermal/trips/hot} { temperature = <103000>; };
+&{/thermal-zones/soc0-thermal/trips/critical} { temperature = <105000>; };
+&{/thermal-zones/soc1-thermal/trips/critical} { temperature = <105000>; };
+&{/thermal-zones/tcc2-thermal/trips/critical} { temperature = <105000>; };
