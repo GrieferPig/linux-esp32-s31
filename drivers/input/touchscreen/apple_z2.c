@@ -6042,6 +6042,21 @@ static const struct apple_z2_chip_info apple_z2_n61_info = {
 };
 
 /*
+ * The iPhone 5s (N51 and N53, which ship the same N51.mtprops) has the
+ * N61's generation-1 runtime: its iOS 12.5.8 personality "C1,N51"
+ * (C1F57,3) is AppleMultitouchN1SPI with the N61's calibration download
+ * (0x10009000) and proximity (0x10009600) addresses, fll-mval 6099,
+ * ref-clk-div 2, clk32 enable and execute address 0x10003400.
+ */
+static const struct apple_z2_chip_info apple_z2_n51_info = {
+	.name = "iPhone 5s Touchscreen",
+	.variant = APPLE_Z2_VARIANT_N61,
+	.cs_setup_us = 1000,
+	.cs_hold_us = 1000,
+	.cs_inactive_us = 1000,
+};
+
+/*
  * The N56 shares the N61's generation-1 runtime protocol, its SPI chip
  * select timings and its calibration addresses; only the panel (and with
  * it the digitizer) is bigger. Its mtprops personality is C1F5A,1.
@@ -6595,6 +6610,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,d201-touchscreen", .data = &apple_z2_iphone8_gsm_info },
 	{ .compatible = "apple,d79-touchscreen", .data = &apple_z2_d79_info },
 	{ .compatible = "apple,d21-touchscreen", .data = &apple_z2_iphone8_plus_info },
+	{ .compatible = "apple,n51-touchscreen", .data = &apple_z2_n51_info },
 	{ .compatible = "apple,n61-touchscreen", .data = &apple_z2_n61_info },
 	{ .compatible = "apple,n56-touchscreen", .data = &apple_z2_n56_info },
 	{ .compatible = "apple,n102-touchscreen", .data = &apple_z2_n102_info },
@@ -6629,6 +6645,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "d201-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_gsm_info },
 	{ .name = "d79-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d79_info },
 	{ .name = "d21-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_plus_info },
+	{ .name = "n51-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n51_info },
 	{ .name = "n61-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n61_info },
 	{ .name = "n56-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n56_info },
 	{ .name = "n102-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n102_info },
