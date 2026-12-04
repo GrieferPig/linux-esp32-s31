@@ -70,6 +70,8 @@ properties:
     maxItems: 1
   tele-shutdown-gpios:
     maxItems: 1
+    description: the telephoto camera's shutdown line, on the boards that
+      have a telephoto camera (the iPhone 7 Plus) only
   front-shutdown-gpios:
     maxItems: 1
 
@@ -80,7 +82,8 @@ properties:
   apple,platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: the board's camera platform, which selects the firmware's
-      sensor setup (0x88 on the iPhone 6s, 0x90 on the iPhone 7)
+      sensor setup (0x88 on the iPhone 6s, 0x90 on the iPhone 7, 0x91 on
+      the iPhone 7 Plus)
 
   firmware-name:
     maxItems: 1
