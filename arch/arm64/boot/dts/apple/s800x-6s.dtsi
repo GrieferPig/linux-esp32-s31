@@ -261,6 +261,8 @@
 		clock-names = "mclk";
 		interrupts-extended = <&pinctrl_ap 139 IRQ_TYPE_LEVEL_LOW>;
 		cirrus,ldo-pulldown-gpios = <&pmu_gpio 12 GPIO_ACTIVE_HIGH>;
+		/* ADT rx-receiver, no function-pdm_rx_control */
+		cirrus,analog-receiver;
 		#sound-dai-cells = <0>;
 	};
 };
