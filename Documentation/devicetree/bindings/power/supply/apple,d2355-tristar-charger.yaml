@@ -10,10 +10,10 @@ maintainers:
   - Henrik Klee <henrik@goat-code.com>
 
 description: |
-  The D2355 sets the Lightning input current on the iPad Pro 12.9-inch (2017).
-  A Tristar port controller identifies the attached source using the ADC in the
-  August PMIC. The charger controls the role of the USB device controller while
-  identifying the source.
+  The D2355 sets the Lightning input current on the iPad Pro 9.7-inch (2016)
+  and iPad Pro 12.9-inch (2017). A Tristar port controller identifies the
+  attached source using the ADC in the Aria or August PMIC. The charger
+  controls the role of the USB device controller while identifying the source.
 
 allOf:
   - $ref: power-supply.yaml#
@@ -32,7 +32,7 @@ properties:
     items:
       - description: Charger status register bank.
       - description: Charger control register bank.
-      - description: ADC register bank in the August PMIC.
+      - description: ADC register bank in the Aria or August PMIC.
 
   reg-names:
     items:
@@ -43,7 +43,7 @@ properties:
   interrupts-extended:
     items:
       - description: D2355 parent-line notification.
-      - description: August ADC conversion complete.
+      - description: Aria or August ADC conversion complete.
       - description: D2355 source event 40.
       - description: D2355 source event 42.
       - description: D2355 source event 53.
@@ -54,7 +54,15 @@ properties:
 
   apple,adc-pmic:
     $ref: /schemas/types.yaml#/definitions/phandle
-    description: The August PMIC providing the ADC registers.
+    description: The Aria or August PMIC providing the ADC registers.
+
+  apple,usb-input-limit-calibration:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 24
+    maxItems: 24
+    description:
+      This unit's low-voltage input-current calibration, the ADT's /charger
+      usb-input-limit-calibration, filled in by the boot loader.
 
   apple,usb-input-limit-calibration-hv:
     $ref: /schemas/types.yaml#/definitions/uint8-array
