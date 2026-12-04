@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Apple iPhone 11 Pro Max (D431)
+ */
+/dts-v1/;
+
+#include "t8030.dtsi"
+#include "t8030-common.dtsi"
+#include "t8030-iphone.dtsi"
+#include "t8030-iphone11.dtsi"
+
+/ {
+	compatible = "apple,d431", "apple,t8030", "apple,arm-platform";
+	model = "Apple iPhone 11 Pro Max";
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		stdout-path = "serial0:115200n8";
+
+		framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by loader */
+
+			/* Format properties will be added by loader */
+			status = "disabled";
+		};
+	};
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,tala";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,tala";
+};
+
+/* Firmware/D431_Multitouch.im4p; the panel's 1242 x 2688 pixels */
+&touchscreen {
+	compatible = "apple,d431-touchscreen", "apple,d421-touchscreen";
+	firmware-name = "apple/d431-touch";
+	touchscreen-size-x = <1242>;
+	touchscreen-size-y = <2688>;
+};
