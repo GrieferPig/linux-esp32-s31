@@ -19,6 +19,10 @@ description: |
   currently supported; direction switching and PMU event interrupts are not.
   Boards must reserve lines that must remain under firmware control.
 
+  The Aria D2257 used with the Apple A9X has 22 GPIOs whose input levels are
+  read as on the D2365 and latches 248 PMU events (31 bytes at 0x140/0x1c0),
+  with GPIO line N being event 0x30 + N.
+
   The August D2400 used with the Apple A10X has 16 GPIOs whose input
   levels are read as on the D2365; its line configuration is not known, so
   they are inputs as the boot firmware set them up. It latches 256 PMU
@@ -56,6 +60,7 @@ properties:
       - apple,d2186-pmic-gpio
       - apple,d2207-pmic-gpio
       - apple,d2255-pmic-gpio
+      - apple,d2257-pmic-gpio
       - apple,d2333-pmic-gpio
       - apple,d2355-pmic-gpio
       - apple,d2365-pmic-gpio
@@ -165,6 +170,7 @@ allOf:
       properties:
         compatible:
           enum:
+            - apple,d2257-pmic-gpio
             - apple,d2365-pmic-gpio
             - apple,d2400-pmic-gpio
     then:
