@@ -51,6 +51,15 @@ static const struct apple_wifi_pwrctrl_data apple_bcm4350_wifi_data = {
 	.stabilization_delay_ms = 100,
 };
 
+/*
+ * BCM4378 (A13 iPhones): REG_ON, the SMC's gP11 function, then 50 ms before
+ * the link, as Project Cascadia waits on the iPhone 11. The ADTs give the
+ * module no DEVICE_WAKE line.
+ */
+static const struct apple_wifi_pwrctrl_data apple_bcm4378_wifi_data = {
+	.stabilization_delay_ms = 50,
+};
+
 static void apple_wifi_step_delay(const struct apple_wifi_pwrctrl *wifi)
 {
 	if (wifi->data->step_delay_min_us)
@@ -187,7 +196,8 @@ static int apple_wifi_pwrctrl_probe(struct platform_device *pdev)
 	if (!wifi->data)
 		return dev_err_probe(dev, -EINVAL, "missing match data\n");
 
-	wifi->device_wake = devm_gpiod_get(dev, "device-wake", GPIOD_OUT_LOW);
+	wifi->device_wake = devm_gpiod_get_optional(dev, "device-wake",
+						     GPIOD_OUT_LOW);
 	if (IS_ERR(wifi->device_wake))
 		return dev_err_probe(dev, PTR_ERR(wifi->device_wake),
 				     "failed to get device-wake GPIO\n");
@@ -237,6 +247,10 @@ static const struct of_device_id apple_wifi_pwrctrl_of_match[] = {
 	{
 		.compatible = "pci14e4,440a",
 		.data = &apple_j172_wifi_data,
+	},
+	{
+		.compatible = "pci14e4,4425",
+		.data = &apple_bcm4378_wifi_data,
 	},
 	{
 		.compatible = "pci14e4,47ab",
