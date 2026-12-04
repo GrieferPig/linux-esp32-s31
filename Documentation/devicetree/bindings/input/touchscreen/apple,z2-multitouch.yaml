@@ -37,6 +37,7 @@ properties:
           - apple,d20-touchscreen
           - apple,d201-touchscreen
           - apple,d21-touchscreen
+          - apple,d79-touchscreen
           - apple,n61-touchscreen
           - apple,n102-touchscreen
           - apple,n66-touchscreen
@@ -77,6 +78,12 @@ properties:
 
   core-supply:
     description: Core supply for the touchscreen controller
+
+  power-ldo-supply:
+    description:
+      Digital-core supply of the iPhone 8 generation's controller, the
+      ADT's function-power_ldo, where a regulator provides it rather than
+      the driver's own SMC call
 
   display-sync-gpios:
     maxItems: 1
@@ -488,6 +495,19 @@ allOf:
       required:
         - clocks
         - hv-supply
+        - spi-cpha
+        - spi-cpol
+        - apple,z2-no-init-ack
+
+  - if:
+      properties:
+        compatible:
+          const: apple,d79-touchscreen
+    then:
+      required:
+        - clocks
+        - hv-supply
+        - power-ldo-supply
         - spi-cpha
         - spi-cpol
         - apple,z2-no-init-ack
