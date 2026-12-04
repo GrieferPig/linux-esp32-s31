@@ -54,6 +54,8 @@ struct apple_rtkit {
 	char *syslog_msg_buffer;
 	size_t syslog_n_entries;
 	size_t syslog_msg_size;
+	u32 syslog_last_hash;		/* the last message printed, to fold repeats */
+	unsigned int syslog_repeats;
 
 	struct workqueue_struct *wq;
 };

@@ -4,6 +4,7 @@
  * Copyright (C) The Asahi Linux Contributors
  */
 
+#include <linux/crc32.h>
 #include "rtkit-internal.h"
 
 enum {
@@ -522,6 +523,26 @@ static void apple_rtkit_syslog_rx_log(struct apple_rtkit *rtk, u64 msg)
 		msglen--;
 
 	rtk->syslog_msg_buffer[msglen] = 0;
+
+	/*
+	 * Fold repeats, as syslogd does: some firmware says the same thing
+	 * every second for as long as it holds (the iPhone's SMC: "battery.cpp:
+	 * ... Battery OverCharged: 1" while on the cable at 100 %).
+	 */
+	{
+		u32 hash = crc32(0, log_context, strlen(log_context));
+
+		hash = crc32(hash, rtk->syslog_msg_buffer, msglen);
+		if (hash == rtk->syslog_last_hash) {
+			rtk->syslog_repeats++;
+			goto done;
+		}
+		if (rtk->syslog_repeats)
+			dev_info(rtk->dev, "RTKit: syslog: last message repeated %u times\n",
+				 rtk->syslog_repeats);
+		rtk->syslog_last_hash = hash;
+		rtk->syslog_repeats = 0;
+	}
 	dev_info(rtk->dev, "RTKit: syslog message: %s: %s\n", log_context,
 		 rtk->syslog_msg_buffer);
 
