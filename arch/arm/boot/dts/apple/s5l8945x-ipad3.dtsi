@@ -276,6 +276,28 @@
 				pins = "gpio80", "gpio81";
 				function = "periph";
 			};
+
+			/* Camera sensor clock pins: ADT isp function-sensor_extclk
+			 * (0x0e00 = 112, rear) and _extclk2 (0x0e02 = 114, front). */
+			camera_clk_pins: camera-clk-pins {
+				pins = "gpio112", "gpio114";
+				function = "periph";
+			};
+
+			camera_clk_idle: camera-clk-idle {
+				pins = "gpio112", "gpio114";
+				function = "gpio";
+			};
+		};
+
+		/* HPERF-ISP (ADT device-clocks entry 50, ps_idx 0x13): parent of
+		 * both ISP (gate 0x70) and DART-RT (gate 0x6f). */
+		isp_ps: isp-ps@f10104c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10104c 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "isp_ps";
 		};
 
 		/* SPI1's power-state switch. The pmgr node's device-clocks
@@ -473,6 +495,16 @@
 					reg = <0xd3>;
 					apple,enable-reg = <0xd5>;
 					apple,wled-enables = <0x3f>;
+				};
+
+				/* ADT isp function-power_enable 0x30a: LDO index 10.
+				 * The AppleD1974PMU LDO table gives enable register
+				 * 0x24 bit 0x80 (voltage register 0x3b). */
+				camera_ldo: camera_ldo@24 {
+					compatible = "apple,pmu-pwrsw";
+					reg = <0x24>;
+					mask = <0x80>;
+					enable = <0x80>;
 				};
 			};
 
@@ -686,6 +718,31 @@
 				apple,host-ready-gpios = <&gpio 70 0>;
 				apple,device-ready-gpios = <&gpio 66 0>;
 			};
+		};
+
+		/*
+		 * H4 camera ISP (ADT /arm-io/isp, "isp,s5l8945x", "isp,s5l8940x")
+		 * and its IOMMU (/arm-io/dart-rt, irq 117): rear 5 MP + front VGA.
+		 * GPIOs from ADT: sensor_shutdown 0xd07 = 111 (active low),
+		 * sensor_shutdown2 0xe01 = 113 (active low), sensor_reset
+		 * 0x1207 = 151 (active high to release reset).
+		 */
+		isp: isp@a000000 {
+			compatible = "apple,s5l8940x-isp";
+			reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
+			      <0xf10104c 0x4>;
+			reg-names = "isp", "dart", "ps";
+			interrupts = <7>, <117>;
+			interrupt-names = "isp", "dart";
+			clocks = <&isp_ps>;
+			vdd-supply = <&camera_ldo>;
+			pinctrl-names = "active", "idle";
+			pinctrl-0 = <&camera_clk_pins>;
+			pinctrl-1 = <&camera_clk_idle>;
+			rear-enable-gpios = <&gpio 111 1>;
+			front-enable-gpios = <&gpio 113 1>;
+			rear-reset-gpios = <&gpio 151 0>;
+			apple,sensor-type = <8>;
 		};
 	};
 };
