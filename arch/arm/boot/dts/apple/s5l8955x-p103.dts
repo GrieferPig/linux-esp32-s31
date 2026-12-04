@@ -23,3 +23,32 @@
 		bootargs = "console=tty0 console=ttyGS0,115200 rdinit=/init panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:03:00:01 g_cdc.dev_addr=02:10:5a:03:00:02";
 	};
 };
+
+/*
+ * The NAND, read-only (S5L8950X policy): iBoot's DDR interface as it is
+ * left, CE0 of each bus.  The boot chain lives in the same NAND
+ * (boot-from-nand 1), so nothing may write it.
+ */
+&fmi0_ps {
+	status = "okay";
+};
+
+&fmi0_bch_ps {
+	status = "okay";
+};
+
+&fmi1_ps {
+	status = "okay";
+};
+
+&fmi1_bch_ps {
+	status = "okay";
+};
+
+&fmi_dll_ps {
+	status = "okay";
+};
+
+&nand {
+	status = "okay";
+};
