@@ -45,7 +45,14 @@
 #define PMGR_BASE 0x20e000000ULL
 #define USB_COMPLEX 0x20c900000ULL	/* ADT usb-complex reg, usb_widget at +1c/3c/5c/7c */
 #define GPIO_BASE 0x20e300000ULL
-#define PMU_GPIO3 0x403		/* D2089 GPIO3 configuration: radio reset */
+/* The iPads' radio reset: D2089 (pmic@3c) GPIO3. A board names another with
+ * apple,pmu-reset = <&pmic LINE>; Apple's D2045 and D2089 drivers both
+ * configure GPIO n at register 0x400 | n (n <= 15).
+ */
+#define PMU_GPIO_BASE 0x400
+#define PMU_GPIO_LINES 16
+#define J72_PMU_PATH "/soc/i2c@20a110000/pmic@3c"
+#define J72_PMU_LINE 3
 /* The BCM43241 boot ROM: AppleBCMWLANBusInterfaceHSICShim's "4324" personality */
 #define RADIO_PID 0xbd1c
 
@@ -74,6 +81,9 @@ struct a7_wlan_board {
 	unsigned int port;		/* EHCI root port of the radio */
 	u32 host_ready_gpio, device_ready_gpio;
 	u16 usb_pid;			/* 0a5c:xxxx boot ROM identity */
+	u32 rom_chip;			/* the boot ROM's chip ID (apple,rom-chip) */
+	struct device_node *pmu_np;	/* the PMIC holding the radio reset */
+	u32 pmu_reg;			/* its GPIO configuration register */
 };
 
 static struct a7_wlan_board radio;
@@ -192,21 +202,18 @@ static int ready_window(void __iomem *gpio, u32 expected_host, u32 *samples, u32
 static int exact_pmic(struct device *dev, const void *expected)
 {
  struct i2c_client *client = i2c_verify_client(dev);
- return client && client->addr == 0x3c && dev->of_node == expected &&
-        of_device_is_compatible(dev->of_node, "apple,anya-pmic");
+ return client && dev->of_node == expected &&
+        of_device_is_compatible(dev->of_node, "apple,i2c-pmic");
 }
 
 static int acquire_pmu(void)
 {
- struct device_node *node = of_find_node_by_path("/soc/i2c@20a110000/pmic@3c");
- if (!node) return -ENODEV;
- pmic = bus_find_device(&i2c_bus_type, NULL, node, exact_pmic);
- of_node_put(node);
+ pmic = bus_find_device(&i2c_bus_type, NULL, board->pmu_np, exact_pmic);
  if (!pmic) return -ENODEV;
  pmu_map = dev_get_regmap(pmic, NULL);
  if (!pmic->driver || !pmu_map || regmap_get_val_bytes(pmu_map) != 1)
   return -ENODEV;
- return regmap_read_bypassed(pmu_map, PMU_GPIO3, &pmu_before);
+ return regmap_read_bypassed(pmu_map, board->pmu_reg, &pmu_before);
 }
 module_param(confirm_native, bool, 0400);
 
@@ -376,9 +383,9 @@ static bool rom_identity_ok(void)
 	if (rom_result || radio_vid != 0x0a5c || radio_pid != board->usb_pid)
 		return false;
 	/* The ADT names the chipset ('wifi-chipset' 4324); the rest is J72's. */
-	if (rom_words[0] != J72_ROM_CHIP) {
-		pr_warn(DRV_NAME ": %s ROM chip %04x is not the ADT 4324\n",
-			board->name, rom_words[0]);
+	if (rom_words[0] != board->rom_chip) {
+		pr_warn(DRV_NAME ": %s ROM chip %04x is not the device tree's %04x\n",
+			board->name, rom_words[0], board->rom_chip);
 		return false;
 	}
 	observe("ROM revision", rom_words[1], J72_ROM_REV);
@@ -428,7 +435,31 @@ static int radio_from_dt(void)
 	radio.phy_base = phy_res.start;
 	radio.ehci_base = ehci_res.start;
 	radio.ehci_irq = cell[1];
+	/* The boot ROM's USB product ID: bd1c on the iPads, bd21 on the 5s. */
 	radio.usb_pid = RADIO_PID;
+	if (!of_property_read_u32(node, "apple,usb-pid", &cell[0])) {
+		if (!cell[0] || cell[0] > 0xffff)
+			goto out;
+		radio.usb_pid = cell[0];
+	}
+	/* The ADT's 'wifi-chipset': 4324 on the iPads, 43342 on the iPhone 5s. */
+	radio.rom_chip = J72_ROM_CHIP;
+	of_property_read_u32(node, "apple,rom-chip", &radio.rom_chip);
+	if (of_property_present(node, "apple,pmu-reset")) {
+		struct of_phandle_args reset;
+
+		if (of_parse_phandle_with_fixed_args(node, "apple,pmu-reset", 1, 0, &reset))
+			goto out;
+		radio.pmu_np = reset.np;
+		if (reset.args[0] >= PMU_GPIO_LINES)
+			goto out;
+		radio.pmu_reg = PMU_GPIO_BASE | reset.args[0];
+	} else {
+		radio.pmu_np = of_find_node_by_path(J72_PMU_PATH);
+		radio.pmu_reg = PMU_GPIO_BASE | J72_PMU_LINE;
+	}
+	if (!radio.pmu_np)
+		goto out;
 	ret = 0;
 out:
 	of_node_put(node);
@@ -545,7 +576,7 @@ static int __init observer_init(void)
     host_ready_before = host_ready_reg(gpio);
     device_ready_before = readl(gpio + board->device_ready_gpio * 4);
     /* The reset write 0b is only known from the 09 baseline. */
-    if (!gate("PMU GPIO3", pmu_before, J72_PMU_RESET) ||
+    if (!gate("PMU reset", pmu_before, J72_PMU_RESET) ||
         !observe("HOST_READY config", host_ready_before, J72_HOST_READY_CFG) ||
         !observe("DEVICE_READY config", device_ready_before & ~1U, J72_DEVICE_READY_CFG)) {
         result = -EPROTO;
@@ -618,9 +649,9 @@ static int __init observer_init(void)
     /* Known full byte avoids consulting a potentially cached RMW value.
      * Exact native function yields0b from our required raw baseline09.
      */
-    result = regmap_write(pmu_map, PMU_GPIO3, 0x0b);
+    result = regmap_write(pmu_map, board->pmu_reg, 0x0b);
     if (result) goto cleanup;
-    result = regmap_read_bypassed(pmu_map, PMU_GPIO3, &pmu_released);
+    result = regmap_read_bypassed(pmu_map, board->pmu_reg, &pmu_released);
     if (result) goto cleanup;
     if (pmu_released != 0x0b) {
         result = -EIO;
@@ -704,8 +735,8 @@ static int cleanup_session(void)
         goto out;
     }
     if (reset_touched) {
-        int reset_ret = regmap_write(pmu_map, PMU_GPIO3, pmu_before);
-        int read_ret = regmap_read_bypassed(pmu_map, PMU_GPIO3, &pmu_after);
+        int reset_ret = regmap_write(pmu_map, board->pmu_reg, pmu_before);
+        int read_ret = regmap_read_bypassed(pmu_map, board->pmu_reg, &pmu_after);
         reset_restored = !reset_ret && !read_ret && pmu_after == pmu_before;
         if (!reset_restored) {
             result = -EIO;
