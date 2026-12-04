@@ -20,34 +20,3 @@
 &touchscreen {
 	firmware-name = "apple/j81-fwstart.z2fw";
 };
-
-/*
- * The display pipe takes the 1536x2048 eDP panel over from simpledrm. No
- * panel supply (apple,lcd-ldo-gpios) is given on purpose: with it the
- * driver would drive the DisplayPort transmitter's AUX channel and link
- * training with the A9's register offsets, which are not verified for the
- * A8X's "displayport,t7000", and would power-cycle a panel it sees as dark
- * at boot. Without it the link and the panel stay as iBoot left them, and
- * the panel stays on in system sleep.
- */
-&disp0 {
-	status = "okay";
-};
-
-/*
- * The display pipe's scanout buffers and the fbdev console buffer come
- * from CMA, 12 MiB each at 1536x2048 XRGB8888. The 16 MiB default holds
- * only the console buffer. 64 MiB holds it, two or three scanout
- * buffers and, with dart_scanout=1, the 12 MiB self-check pattern.
- * A cma= on the command line overrides this node.
- */
-&{/reserved-memory} {
-	cma: linux,cma {
-		compatible = "shared-dma-pool";
-		reusable;
-		/* TODO verify: 64 MiB is enough for the compositor later */
-		size = <0x0 0x4000000>;
-		alignment = <0x0 0x2000000>;
-		linux,cma-default;
-	};
-};
