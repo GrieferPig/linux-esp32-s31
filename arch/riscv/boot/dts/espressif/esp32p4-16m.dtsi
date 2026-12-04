@@ -3,7 +3,7 @@
 / {
 	chosen {
 		espressif,chip-revision = <0x67>;
-		bootargs = "clk_ignore_unused slub_max_order=0 console=ttyS0,115200n8 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
+		bootargs = "slub_max_order=0 console=ttyS0,115200n8 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 
 	memory@48000000 {
@@ -36,6 +36,7 @@
 		compatible = "espressif,esp32p4-flash-mtd";
 		memory-region = <&p4_nor_sram>;
 		reg = <0x40000000 0x01000000>;
+		clocks = <&periphclk ESP32P4_CLK_FLASH>;
 		#address-cells = <1>;
 		#size-cells = <1>;
 

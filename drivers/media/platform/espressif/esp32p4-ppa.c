@@ -357,9 +357,6 @@ static const struct v4l2_file_operations ppa_fops = {
 	.poll = v4l2_m2m_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
-#ifndef CONFIG_MMU
-	.get_unmapped_area = v4l2_m2m_get_unmapped_area,
-#endif
 };
 
 static int ppa_scale_ctrl(struct ppa_context *ctx, u32 *config)

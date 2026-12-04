@@ -24,6 +24,17 @@
 			width = <0x2d0>;
 			reg = <0x49000000 0x1c2000>;
 			compatible = "espressif,esp32p4-idf-framebuffer";
+			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
+				 <&periphclk ESP32P4_CLK_VDMA>,
+				 <&periphclk ESP32P4_CLK_DSI_PHY>,
+				 <&periphclk ESP32P4_CLK_DSI_DPI>;
+			clock-names = "bus", "vdma", "phy", "dpi";
+			/* TRM ch.12 PERI_CLK_CTRL02/03: PHY 20 MHz, DPI 240 / 3. */
+			assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
+					  <&periphclk ESP32P4_CLK_DSI_DPI>;
+			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
+						 <&periphclk ESP32P4_CLK_PLL_F240M>;
+			assigned-clock-rates = <0>, <80000000>;
 		};
 	};
 
@@ -464,11 +475,6 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 		clock-frequency = <50000000>;
 	};
 
-	pll_f160m: clock-160m {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <160000000>;
-	};
 };
 
 &p4_pinctrl {
@@ -519,11 +525,13 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 };
 
 &periphclk {
-	/delete-property/ status;
 	espressif,lpperi = <&lpperi>;
 	reg = <0x500e6000 0x100>, <0x5011104c 0x4>,
-	      <0x50111040 0x4>, <0x500e514c 0x4>, <0x50111000 0x4>;
-	clocks = <&xtal>, <&pll_f160m>, <&rmii_ref>, <&parlio_rx_pad>;
+	      <0x50111040 0x4>, <0x500e514c 0x4>,
+	      <0x50111000 0x4>, <0x50111044 0x4>,
+		      <0x50124000 0x3c>, <0x5012d04c 0x4>;
+	clocks = <&xtal>, <&rmii_ref>, <&parlio_rx_pad>;
+	clock-names = "xtal", "rmii-ref", "parlio-rx";
 };
 
 &{/soc} {
@@ -549,6 +557,8 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	usb@50000000 {
 		compatible = "espressif,esp32p4-dwc2";
 		reg = <0x50000000 0x1000>;
+		clocks = <&periphclk ESP32P4_CLK_USBHS>;
+		clock-names = "otg";
 		interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
 		interrupts = <93 4>;
 		phys = <&usb_phy>;
@@ -596,6 +606,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	/* TRM ch.10 eFuse Controller - RD_MAC_SYS0 through RD_MAC_SYS1. */
 	efuse@5012d044 {
 		compatible = "espressif,esp32p4-efuse";
+		clocks = <&periphclk ESP32P4_CLK_LP_EFUSE>;
 		reg = <0x5012d044 0x30>;
 		read-only;
 
@@ -745,6 +756,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	analog_i2c: analog-i2c@50124000 {
 		compatible = "espressif,esp32p4-analog-i2c";
 		reg = <0x50124000 0x3c>;
+		clocks = <&periphclk ESP32P4_CLK_ANA_I2C>;
 		espressif,lpperi = <&lpperi>;
 		analog-supply = <&analog_power>;
 	};
@@ -1062,4 +1074,57 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 &mwdt1 {
 	/delete-property/ status;
 	timeout-sec = <30>;
+};
+
+/ {
+	chosen {
+		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
+		stdout-path = "usbserial0:115200n8";
+	};
+};
+
+&{/memory@48000000} {
+	/* TRM ch.9.3.3.1 System and Memory - external RAM address window. */
+	reg = <0x48000000 0x02000000>;
+};
+
+/*
+ * Keep the optional CSI camera and its fixed DMA pool disabled in the
+ * default profile so PSRAM stays available to Linux.
+ * TRM ch.34 CSI Bridge: CSI_BRIG_CSI_EN_REG.CSI_BRIG_CSI_BRIG_EN.
+ */
+&{/soc/i2c@500c5000/camera@36} {
+	status = "disabled";
+};
+
+&p4_fb {
+	memory-region = <&p4_fb_buf>;
+	status = "disabled";
+};
+
+&p4_fb_buf {
+	reg = <0x49000000 0x1d0000>;
+	status = "disabled";
+};
+
+&camera_buffers {
+	status = "disabled";
+};
+
+/ {
+	chosen {
+		espressif,linear-psram-limit = <0x00800000>;
+	};
+};
+
+&{/memory@48000000} {
+	reg = <0x48000000 0x02000000>;
+};
+
+&h264_ref {
+	compatible = "espressif,esp32p4-h264-reference";
+};
+
+&p4_dma {
+	espressif,esp32p4-dma-sram;
 };

@@ -17,8 +17,9 @@
 		     "espressif,esp32p4-generic", "espressif,esp32p4";
 
 	chosen {
-		/* Sole USB Type-C port connects to CH343 -> UART0 (serial0). */
+		/* TRM ch.46 UART — sole USB Type-C port connects to CH343 -> UART0 (serial0). */
 		stdout-path = "serial0:115200n8";
+		bootargs = "slub_max_order=0 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 
 	aliases {
@@ -36,11 +37,6 @@
 		watchdog1 = &mwdt1;
 	};
 
-	pll_f160m: clock-160m {
-		compatible = "fixed-clock";
-		#clock-cells = <0>;
-		clock-frequency = <160000000>;
-	};
 
 	board_5v: regulator-board-5v {
 		compatible = "regulator-fixed";
@@ -320,6 +316,8 @@
 	usb@50000000 {
 		compatible = "espressif,esp32p4-dwc2";
 		reg = <0x50000000 0x1000>;
+		clocks = <&periphclk ESP32P4_CLK_USBHS>;
+		clock-names = "otg";
 		interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
 		interrupts = <93 4>;
 		phys = <&usb_phy>;
@@ -366,6 +364,7 @@
 	/* TRM ch.10 eFuse Controller — RD_MAC_SYS0 through ADC calibration blocks. */
 	efuse@5012d044 {
 		compatible = "espressif,esp32p4-efuse";
+		clocks = <&periphclk ESP32P4_CLK_LP_EFUSE>;
 		reg = <0x5012d044 0x30>;
 		read-only;
 
@@ -467,6 +466,7 @@
 	analog_i2c: analog-i2c@50124000 {
 		compatible = "espressif,esp32p4-analog-i2c";
 		reg = <0x50124000 0x3c>;
+		clocks = <&periphclk ESP32P4_CLK_ANA_I2C>;
 		espressif,lpperi = <&lpperi>;
 		analog-supply = <&analog_power>;
 	};
@@ -653,11 +653,13 @@
 };
 
 &periphclk {
-	/delete-property/ status;
 	espressif,lpperi = <&lpperi>;
 	reg = <0x500e6000 0x100>, <0x5011104c 0x4>,
-	      <0x50111040 0x4>, <0x500e514c 0x4>, <0x50111000 0x4>;
-	clocks = <&xtal>, <&pll_f160m>;
+	      <0x50111040 0x4>, <0x500e514c 0x4>,
+	      <0x50111000 0x4>, <0x50111044 0x4>,
+		      <0x50124000 0x3c>, <0x5012d04c 0x4>;
+	clocks = <&xtal>;
+	clock-names = "xtal";
 };
 
 &{/soc/jpeg@50086000} {
@@ -704,4 +706,13 @@
 &mwdt1 {
 	/delete-property/ status;
 	timeout-sec = <30>;
+};
+
+/*
+ * TRM ch.56 USB Serial/JTAG — sole Type-C port on Waveshare ESP32-P4-Pico is
+ * wired to the CH343 UART0 bridge, so disable USB Serial/JTAG to keep UART0
+ * as the only serial port.
+ */
+&usb_serial_jtag {
+	status = "disabled";
 };

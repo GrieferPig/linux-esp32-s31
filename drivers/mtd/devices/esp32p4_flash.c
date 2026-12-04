@@ -4,6 +4,8 @@
  * unchanged. A qualified part uses SPI1 commands from retained SRAM for
  * writes, erases, and reads above the XIP window.
  */
+
+#include <linux/clk.h>
 #include <linux/cpu.h>
 #include <linux/io.h>
 #include <linux/irqflags.h>
@@ -313,9 +315,15 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 {
 	struct esp32p4_flash *flash;
 	struct resource *res;
+	struct clk *clk;
 	bool use_worker, read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
 	u32 device_id, physical_size, mapped_size;
 	int ret;
+
+	clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
+	if (IS_ERR(clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(clk),
+				     "failed to enable flash clock\n");
 
 	flash = devm_kzalloc(&pdev->dev, sizeof(*flash), GFP_KERNEL);
 	if (!flash)

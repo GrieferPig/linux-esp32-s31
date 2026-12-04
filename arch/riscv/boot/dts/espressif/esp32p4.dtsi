@@ -25,6 +25,7 @@
 
 		cpu@0 {
 			device_type = "cpu";
+			clocks = <&periphclk ESP32P4_CLK_CPU>;
 			compatible = "espressif,esp32p4-cpu\0riscv";
 			reg = <0x00>;
 			status = "okay";
@@ -36,6 +37,7 @@
 
 		cpu@1 {
 			device_type = "cpu";
+			clocks = <&periphclk ESP32P4_CLK_CPU>;
 			compatible = "espressif,esp32p4-cpu\0riscv";
 			reg = <0x01>;
 			status = "okay";
@@ -62,6 +64,7 @@
 		usb_serial_jtag: serial@500d2000 {
 		compatible = "espressif,esp32p4-usb-serial-jtag";
 		reg = <0x500d2000 0x1000>;
+		clocks = <&periphclk ESP32P4_CLK_USB_DEVICE>;
 		interrupt-parent = <0x01>;
 		interrupts = <22 4>;
 		status = "okay";
@@ -79,6 +82,7 @@
 		timer@500e2000 {
 			compatible = "espressif,esp32p4-systimer";
 			reg = <0x500e2000 0x1000 0x500e6000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_SYSTIMER>;
 			interrupt-parent = <0x01>;
 			interrupts = <0x35 0x04 0x36 0x04>;
 		};
@@ -86,7 +90,7 @@
 		serial@500ca000 {
 			compatible = "espressif,esp32p4-uart";
 			reg = <0x500ca000 0x1000>;
-			clocks = <&xtal>;
+			clocks = <&periphclk ESP32P4_CLK_UART0>;
 			interrupt-parent = <0x01>;
 			interrupts = <0x1f 0x04>;
 			status = "okay";
@@ -104,11 +108,15 @@
 
 		periphclk: clock-controller@500e6000 {
 			compatible = "espressif,esp32p4-rev1-peripheral-clock";
-			reg = <0x500e6000 0x100>;
+			reg = <0x500e6000 0x100>, <0x5011104c 0x4>,
+			      <0x50111040 0x4>, <0x500e514c 0x4>,
+			      <0x50111000 0x4>, <0x50111044 0x4>,
+		      <0x50124000 0x3c>, <0x5012d04c 0x4>;
+			espressif,lpperi = <&lpperi>;
 			clocks = <&xtal>;
+			clock-names = "xtal";
 			#clock-cells = <1>;
 			#reset-cells = <1>;
-			status = "disabled";
 		};
 
 		/* TRM ch.58 TWAI, Classic CAN controllers. Assign board pins to enable. */
@@ -197,7 +205,14 @@
 		rtc_counter: counter@50112000 {
 			compatible = "espressif,esp32p4-rtc-timer";
 			reg = <0x50112000 0x400>;
+			clocks = <&periphclk ESP32P4_CLK_RTC_TIMER>;
 			status = "disabled";
+		};
+
+		/* TRM ch.12 Reset and Clock — LPPERI_CLK_EN, RESET_EN and ADC_CTRL. */
+		lpperi: syscon@50120000 {
+			compatible = "espressif,esp32p4-lpperi", "syscon";
+			reg = <0x50120000 0x100>;
 		};
 
 		/* TRM ch.18 TIMG - T0CONFIG through T1LOAD, before watchdog registers. */

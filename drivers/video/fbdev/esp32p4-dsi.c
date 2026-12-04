@@ -52,6 +52,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/clk.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gcd.h>
@@ -232,6 +233,7 @@ static const struct soc_mipi_dsi_phy_pll_range dsi_phy_pll_ranges[] = {
 };
 
 struct esp32p4_dsi {
+	struct clk_bulk_data *clocks;
 	struct device *dev;
 	dma_addr_t fb_dma;
 	u32 width;
@@ -556,45 +558,8 @@ static void dsi_enable_bus_clocks(struct esp32p4_dsi *dsi)
 {
 	void __iomem *rst = dsi->clkrst + HP_SYS_HP_RST_EN0;
 
-	/* APB clock for the DSI host/bridge and both GDMA clocks. */
-	dsi_update_bits(dsi->clkrst + HP_SYS_SOC_CLK_CTRL1,
-			HP_SYS_DSI_SYS_CLK_EN | HP_SYS_GDMA_SYS_CLK_EN,
-			HP_SYS_DSI_SYS_CLK_EN | HP_SYS_GDMA_SYS_CLK_EN);
-	dsi_update_bits(dsi->clkrst + HP_SYS_SOC_CLK_CTRL0,
-			HP_SYS_GDMA_CPU_CLK_EN, HP_SYS_GDMA_CPU_CLK_EN);
-
 	dsi_reset_pulse(rst, HP_SYS_DSI_BRG_RST_EN);
 	dsi_reset_pulse(rst, HP_SYS_GDMA_RST_EN);
-}
-
-static void dsi_enable_phy_clocks(struct esp32p4_dsi *dsi)
-{
-	/*
-	 * PHY configuration clock and PHY PLL reference: PLL_F20M (clk_src_sel
-	 * = 0), divider 1.  That is what esp_lcd_new_dsi_bus() selects on this
-	 * silicon, so the PLL factors are computed against 20 MHz.
-	 * TODO(verify): pre-v3.0 silicon uses PERI_CLK_CTRL02 bit 31:30 for the
-	 * PLL reference source and a different divider layout.
-	 */
-	/* PHY PLL reference source: PLL_F20M (clk_src_sel == 0). */
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL02, GENMASK(31, 30), 0);
-	/* PHY configuration clock (bit 0) and PLL reference clock (bit 1). */
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL03,
-			BIT(0) | BIT(1), BIT(0) | BIT(1));
-}
-
-static void dsi_enable_dpi_clock(struct esp32p4_dsi *dsi)
-{
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL03,
-			GENMASK(15, 5),
-			dsi_field_prep(DSI_DPI_CLK_SRC_SEL, GENMASK(6, 5)) |
-			BIT(7) |
-			dsi_field_prep(dsi->dpi_div - 1, GENMASK(15, 8)));
-}
-
-static void dsi_disable_dpi_clock(struct esp32p4_dsi *dsi)
-{
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL03, BIT(7), 0);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1146,7 +1111,6 @@ static int dsi_dpi_init(struct esp32p4_dsi *dsi)
 	dsi->dpi_div = DSI_DPI_CLK_DIV;
 	dsi->dpi_real_uhz = div_u64((u64)dsi->dpi_src_mhz * 1000000,
 				    dsi->dpi_div);
-	dsi_enable_dpi_clock(dsi);
 
 	/* mipi_dsi_host_ll_dpi_* configuration. */
 	host->dpi_vcid.dpi_vcid = 0;
@@ -1648,7 +1612,14 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		return ERR_PTR(-ENOMEM);
 
 	dsi->dev = dev;
-	/* All CPU access and cache maintenance are owned by the fb driver. */
+	/*
+	 * Keep DSI, VDMA and PLL_F20M referenced through clk_disable_unused().
+	 * Devres releases the clocks on probe failure and remove.
+	 */
+	ret = devm_clk_bulk_get_all_enabled(dev, &dsi->clocks);
+	if (ret < 0)
+		return ERR_PTR(ret);
+	/* CPU access and cache maintenance are owned by the fb driver. */
 	dsi->fb_dma = cfg->fb_dma;
 	dsi->width = cfg->width;
 	dsi->height = cfg->height;
@@ -1759,7 +1730,6 @@ int esp32p4_dsi_probe(struct esp32p4_dsi *dsi)
 	}
 
 	dsi_enable_bus_clocks(dsi);
-	dsi_enable_phy_clocks(dsi);
 
 	ret = dsi_host_init(dsi);
 	if (ret)
@@ -1859,7 +1829,6 @@ void esp32p4_dsi_destroy(struct esp32p4_dsi *dsi)
 	if (dsi->hw_ready) {
 		esp32p4_dsi_stop(dsi);
 		dsi->bridge->en.dsi_en = 0;
-		dsi_disable_dpi_clock(dsi);
 	}
 	dsi_ldo_disable(dsi);
 

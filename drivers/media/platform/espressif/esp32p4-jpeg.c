@@ -57,7 +57,6 @@
 #define JPEG_DC1_MIN		0x80
 #define JPEG_AC1_MIN		0x84
 
-#define JPEG_FSM_RST		BIT(0)
 #define JPEG_START		BIT(1)
 #define JPEG_FF_CHECK_EN	BIT(3)
 #define JPEG_SAMPLE_SEL		GENMASK(5, 4)
@@ -70,7 +69,6 @@
 #define JPEG_DECODE_TIMEOUT_DEFAULT 32
 #define JPEG_SOFT_RST		BIT(24)
 #define JPEG_FIFO_RST		BIT(25)
-#define JPEG_PIXEL_REV		BIT(26)
 #define JPEG_TAILER_EN		BIT(27)
 #define JPEG_DECODE		BIT(31)
 
@@ -477,9 +475,6 @@ static const struct v4l2_file_operations jpeg_fops = {
 	.poll = v4l2_m2m_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
-#ifndef CONFIG_MMU
-	.get_unmapped_area = v4l2_m2m_get_unmapped_area,
-#endif
 };
 
 static int jpeg_huffman_tables(const struct v4l2_jpeg_header *header,
