@@ -464,6 +464,35 @@
 			clock-output-names = "i2s0_ps";
 		};
 
+		/* PowerVR SGX543MP4 power states: GFX_SYS-CLK (index 0x09)
+		 * and GFX-CLK (index 0x0a), enabled in this order by apple-sgx. */
+		gfx_sys_ps: gfx-sys-ps@f101024 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101024 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "gfx_sys_ps";
+		};
+
+		gfx_ps: gfx-ps@f101028 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101028 0x4>;
+			clocks = <&uart_clk>;
+			clock-output-names = "gfx_ps";
+		};
+
+		/* PowerVR SGX543MP4 (ADT /arm-io/sgx, "gpu,s5l8945x", IRQ 49):
+		 * six 16 KiB register banks (broadcast, master, cores 0..3). */
+		sgx: gpu@5100000 {
+			compatible = "apple,s5l8940x-sgx";
+			reg = <0x5100000 0x18000>;
+			interrupts = <49>;
+			clocks = <&gfx_sys_ps>, <&gfx_ps>;
+			clock-names = "gfx_sys", "gfx";
+			apple,brn-31195;
+		};
+
 		/*
 		 * The audio port (sound/soc/apple/s5l-audio.c; docs/research/
 		 * j1-a5x.md): I2S0 sends the samples as clock master, 2 x 16
@@ -753,18 +782,17 @@
 		};
 
 		/*
-		 * Display pipeline, recorded and left off. The mini's node
-		 * here is MIPI-DSI. This ADT's panel is eDP (edp@9500000,
-		 * max 4 lanes) fed by CLCD, with a highland-park block at
-		 * 0xb020000 that the mini does not have. simpledrm can reuse
-		 * iBoot's scanout once its base is known; it cannot be copied
-		 * from the mini's 768x1024 region at 0x9f6fc000.
+		 * Display controller (ADT /arm-io/clcd, "clcd,s5l8945x",
+		 * 0x3a100000-0x3a107000, IRQs 43 and 42): iBoot leaves it
+		 * scanning out the boot framebuffer into eDP.  apple-sgx KMS
+		 * uses window 0 (+0x44 layer 0 base) and window 1 (+0x54
+		 * scanline counter) for zero-copy direct scanout, matching
+		 * k93 and p105.
 		 */
-		clcd: display-controller@a100000 {
+		clcd: display-controller@a104000 {
 			compatible = "apple,s5l8940x-clcd";
-			reg = <0xa100000 0x7000>;
+			reg = <0xa104000 0x1000>, <0x9200000 0x1000>;
 			interrupts = <43 42>;
-			status = "disabled";
 		};
 
 		otgphy: phy@6000000 {
