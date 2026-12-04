@@ -76,14 +76,5 @@
 
 /* The cameras: rear 12 MP, front 7 MP */
 &isp {
-	cam-avdd-supply = <&cam_avdd>;
-	cam-avdd2-supply = <&cam_avdd2>;
-	cam-avdd3-supply = <&cam_avdd3>;
-	cam0-supply = <&cam0>;
-	rear-shutdown-gpios = <&pinctrl_ap 65 GPIO_ACTIVE_HIGH>;
-	front-shutdown-gpios = <&pinctrl_ap 43 GPIO_ACTIVE_HIGH>;
-	strobe-gpios = <&pinctrl_ap 176 GPIO_ACTIVE_HIGH>;
 	apple,platform-id = <0x90>;
-	firmware-name = "apple/isp-t8010.bin";
-	status = "okay";
 };

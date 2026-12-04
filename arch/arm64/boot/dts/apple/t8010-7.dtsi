@@ -50,6 +50,23 @@
 	status = "okay";
 };
 
+/*
+ * The cameras: rear 12 MP and front 7 MP on every iPhone 7 and 7 Plus,
+ * wired the same (ADT isp). The 7 Plus adds its telephoto camera's shutdown
+ * line; each board sets its camera platform (the ADT's sensor-type).
+ */
+&isp {
+	cam-avdd-supply = <&cam_avdd>;
+	cam-avdd2-supply = <&cam_avdd2>;
+	cam-avdd3-supply = <&cam_avdd3>;
+	cam0-supply = <&cam0>;
+	rear-shutdown-gpios = <&pinctrl_ap 65 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 43 GPIO_ACTIVE_HIGH>;
+	strobe-gpios = <&pinctrl_ap 176 GPIO_ACTIVE_HIGH>;
+	firmware-name = "apple/isp-t8010.bin";
+	status = "okay";
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0_fe &ps_disp0_be &ps_mipi_dsi>;
 };

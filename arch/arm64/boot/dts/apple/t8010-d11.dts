@@ -65,3 +65,9 @@
 	touchscreen-size-x = <1080>;
 	touchscreen-size-y = <1920>;
 };
+
+/* The cameras: rear 12 MP, telephoto 12 MP, front 7 MP */
+&isp {
+	tele-shutdown-gpios = <&pinctrl_ap 69 GPIO_ACTIVE_HIGH>;
+	apple,platform-id = <0x91>;
+};
