@@ -485,7 +485,7 @@
 		/* PowerVR SGX543MP4 (ADT /arm-io/sgx, "gpu,s5l8945x", IRQ 49):
 		 * six 16 KiB register banks (broadcast, master, cores 0..3). */
 		sgx: gpu@5100000 {
-			compatible = "apple,s5l8940x-sgx";
+			compatible = "apple,s5l8945x-sgx", "apple,s5l8940x-sgx";
 			reg = <0x5100000 0x18000>;
 			interrupts = <49>;
 			clocks = <&gfx_sys_ps>, <&gfx_ps>;
@@ -790,7 +790,7 @@
 		 * k93 and p105.
 		 */
 		clcd: display-controller@a104000 {
-			compatible = "apple,s5l8940x-clcd";
+			compatible = "apple,s5l8945x-clcd", "apple,s5l8940x-clcd";
 			reg = <0xa104000 0x1000>, <0x9200000 0x1000>;
 			interrupts = <43 42>;
 		};
