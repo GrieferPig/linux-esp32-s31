@@ -66,11 +66,25 @@ static const struct brcmf_firmware_mapping brcmf_usb_fwnames[] = {
 };
 
 /* The HSIC radio's firmware is per board, because Apple's TRX for it carries
- * the module NVRAM of that board: brcm/brcmfmac43241-<board>-usb.bin, where
+ * the module NVRAM of that board: brcm/brcmfmac<chip>-<board>-usb.bin, where
  * <board> is the machine's first compatible without its "apple," prefix
- * (brcmfmac43241-j72-usb.bin on the J72).
+ * (brcmfmac43241-j72-usb.bin on the J72, brcmfmac43342-n51-usb.bin on the
+ * iPhone 5s).
  */
-#define BRCMF_USB_HSIC_FW_FMT	BRCMF_FW_DEFAULT_PATH "brcmfmac43241-%s-usb"
+#define BRCMF_USB_HSIC_FW_FMT	BRCMF_FW_DEFAULT_PATH "brcmfmac%s-%s-usb"
+
+/* The HSIC radios: the boot ROM's chip ID, the firmware's chip name and the
+ * largest RAM the ROM may report. The A7 iPads' BCM43241 reports 0x4324
+ * (J72 measured: rev 6, 0x90000 bytes at 0x60000000).
+ */
+static const struct brcmf_usb_hsic_chip {
+	u32 chip;
+	const char *name;
+	u32 max_ramsize;
+} brcmf_usb_hsic_chips[] = {
+	{ BRCM_CC_43241_CHIP_ID, "43241", 0x90000 },
+	{ BRCM_CC_43342_CHIP_ID, "43342", 0x90000 },	/* iPhone 5s */
+};
 
 /* Measured on J72; the reference on every board. */
 #define BRCMF_USB_HSIC_ROM_REV		6
@@ -80,6 +94,8 @@ static const struct brcmf_firmware_mapping brcmf_usb_fwnames[] = {
 /* Cascadia: the iPad mini 1's BCM4334 on HSIC, as both its boot ROM and
  * Apple's firmware enumerate ("M=HEIN m=2.6 V=t", bcdDevice 0.01). */
 #define BRCM_USB_APPLE_HSIC_DEVICE_ID	0xbd1c
+/* The iPhone 5s BCM43342 boot ROM. */
+#define BRCM_USB_APPLE_HSIC_43342_DEVICE_ID	0xbd21
 /* Cascadia: how long that firmware gets to start before its bus is reset */
 #define BRCMF_USB_HSIC_BOOT_WAIT	500	/* in unit of ms */
 
@@ -185,6 +201,7 @@ struct brcmf_usbdev_info {
 	struct usb_device *usbdev;
 	bool hsic_reenum;	/* Cascadia: firmware started, reset the bus */
 	u32 hsic_ramsize;	/* ROM-reported RAM, bounds the HSIC image */
+	const struct brcmf_usb_hsic_chip *hsic_chip;
 	struct device *dev;
 	struct completion dev_init_done;
 
@@ -854,7 +871,8 @@ static bool brcmf_usb_hsic_radio(struct usb_device *udev)
 	bool described;
 
 	if (le16_to_cpu(udev->descriptor.idVendor) != BRCM_USB_VENDOR_ID_BROADCOM ||
-	    le16_to_cpu(udev->descriptor.idProduct) != BRCM_USB_APPLE_HSIC_DEVICE_ID)
+	    (le16_to_cpu(udev->descriptor.idProduct) != BRCM_USB_APPLE_HSIC_DEVICE_ID &&
+	     le16_to_cpu(udev->descriptor.idProduct) != BRCM_USB_APPLE_HSIC_43342_DEVICE_ID))
 		return false;
 	np = of_find_compatible_node(NULL, NULL, "apple,s5l8960x-hsic-wlan");
 	described = np && of_device_is_available(np);
@@ -956,21 +974,27 @@ static int brcmf_usb_hsic_rom(struct brcmf_usbdev_info *devinfo,
 {
 	u32 chipid = le32_to_cpu(id->chip), chiprev = le32_to_cpu(id->chiprev);
 	u32 ramsize = le32_to_cpu(id->ramsize), remap = le32_to_cpu(id->remapbase);
+	unsigned int i;
 	bool j72 = chiprev == BRCMF_USB_HSIC_ROM_REV &&
 		   ramsize == BRCMF_USB_HSIC_ROM_RAMSIZE &&
 		   remap == BRCMF_USB_HSIC_ROM_REMAP;
 
 	if (chipid == BRCMF_POSTBOOT_ID)
 		return 0;
-	/* Every A7 board's ADT names the chipset 4324. */
-	if (chipid != BRCM_CC_43241_CHIP_ID)
+	for (i = 0; i < ARRAY_SIZE(brcmf_usb_hsic_chips); i++)
+		if (brcmf_usb_hsic_chips[i].chip == chipid)
+			devinfo->hsic_chip = &brcmf_usb_hsic_chips[i];
+	if (!devinfo->hsic_chip) {
+		brcmf_err("HSIC ROM chip %#x rev %u ram %#x remap %#x is not known\n",
+			  chipid, chiprev, ramsize, remap);
 		return -ENODEV;
+	}
 	if (!j72)
 		brcmf_info("HSIC ROM rev %u ram %#x remap %#x, J72 measured rev %u ram %#x remap %#x\n",
 			   chiprev, ramsize, remap, BRCMF_USB_HSIC_ROM_REV,
 			   BRCMF_USB_HSIC_ROM_RAMSIZE, BRCMF_USB_HSIC_ROM_REMAP);
 	/* chiprev selects the firmware by BIT(chiprev) */
-	if (chiprev >= 32 || !ramsize || ramsize > BRCMF_USB_HSIC_ROM_RAMSIZE)
+	if (chiprev >= 32 || !ramsize || ramsize > devinfo->hsic_chip->max_ramsize)
 		return -ENODEV;
 	devinfo->hsic_ramsize = ramsize;
 	return 0;
@@ -989,7 +1013,8 @@ static int brcmf_usb_dlneeded(struct brcmf_usbdev_info *devinfo)
  if (brcmf_usb_is_hsic(devinfo)) {
   ret = brcmf_usb_hsic_rom(devinfo, &id);
   if (ret) return ret;
-  devinfo->bus_pub.devid = BRCM_CC_43241_CHIP_ID;
+  devinfo->bus_pub.devid = devinfo->hsic_chip ? devinfo->hsic_chip->chip :
+				 BRCM_CC_43241_CHIP_ID;
   devinfo->bus_pub.chiprev = chiprev;
  }
  if (chipid == BRCMF_POSTBOOT_ID) {
@@ -1474,7 +1499,7 @@ brcmf_usb_prepare_fw_request(struct brcmf_usbdev_info *devinfo)
 	};
 	char hsic_base[BRCMF_FW_NAME_LEN];
 	struct brcmf_firmware_mapping hsic_fwnames[] = {
-		{ BRCM_CC_43241_CHIP_ID, 0xFFFFFFFF, hsic_base },
+		{ devinfo->bus_pub.devid, 0xFFFFFFFF, hsic_base },
 	};
 	bool hsic = brcmf_usb_is_hsic(devinfo);
 
@@ -1485,7 +1510,8 @@ brcmf_usb_prepare_fw_request(struct brcmf_usbdev_info *devinfo)
 			return NULL;
 		if (strstarts(board, "apple,"))
 			board += strlen("apple,");
-		snprintf(hsic_base, sizeof(hsic_base), BRCMF_USB_HSIC_FW_FMT, board);
+		snprintf(hsic_base, sizeof(hsic_base), BRCMF_USB_HSIC_FW_FMT,
+			 devinfo->hsic_chip ? devinfo->hsic_chip->name : "43241", board);
 	}
 	fwreq = brcmf_fw_alloc_request(devinfo->bus_pub.devid,
 				       devinfo->bus_pub.chiprev,
@@ -1621,7 +1647,8 @@ brcmf_usb_probe(struct usb_interface *intf, const struct usb_device_id *id)
 	u8 endpoint_num, ep;
 
  if (le16_to_cpu(usb->descriptor.idVendor) == BRCM_USB_VENDOR_ID_BROADCOM &&
-     le16_to_cpu(usb->descriptor.idProduct) == BRCM_USB_APPLE_HSIC_DEVICE_ID &&
+     (le16_to_cpu(usb->descriptor.idProduct) == BRCM_USB_APPLE_HSIC_DEVICE_ID ||
+      le16_to_cpu(usb->descriptor.idProduct) == BRCM_USB_APPLE_HSIC_43342_DEVICE_ID) &&
      (!brcmf_usb_hsic_radio(usb) || !hsic_bind)) return -ENODEV;
 
 	if (!id) {
@@ -1831,6 +1858,7 @@ static const struct usb_device_id brcmf_usb_devid_table[] = {
 	BRCMF_USB_DEVICE(BRCM_USB_43242_DEVICE_ID),
 	BRCMF_USB_DEVICE(BRCM_USB_43569_DEVICE_ID),
 	BRCMF_USB_DEVICE(BRCM_USB_APPLE_HSIC_DEVICE_ID),	/* Cascadia */
+	BRCMF_USB_DEVICE(BRCM_USB_APPLE_HSIC_43342_DEVICE_ID),	/* iPhone 5s */
 	LINKSYS_USB_DEVICE(BRCM_USB_43235_LINKSYS_DEVICE_ID),
 	CYPRESS_USB_DEVICE(CY_USB_4373_DEVICE_ID),
 	{ USB_DEVICE(BRCM_USB_VENDOR_ID_LG, BRCM_USB_43242_LG_DEVICE_ID) },
