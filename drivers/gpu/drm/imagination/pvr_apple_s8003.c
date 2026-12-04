@@ -504,9 +504,10 @@ struct pvr_apple_s8003 {
 	DECLARE_BITMAP(slots, S8003_SLOTS);
 	DECLARE_BITMAP(parked, S8003_SLOTS);	/* left on @park_vm's tables */
 	u32 next_slot;
-	spinlock_t set_lock;		/* @sets, @next_set, &s8003_pm.set */
+	spinlock_t set_lock;		/* @sets, @next_set, @pm_scene2, &s8003_pm.set */
 	DECLARE_BITMAP(sets, S8003_PM_SETS);
 	u32 next_set;
+	unsigned int pm_scene2;		/* VMs holding a second set */
 	atomic64_t pm_pool_bytes;	/* bytes in live PM pool objects */
 	struct mutex pm_shared_lock;	/* creating pm_shared[] */
 	struct {
@@ -1911,22 +1912,23 @@ static int pvr_apple_s8003_vm_init(struct pvr_apple *apple, struct pvr_vm_contex
 /*
  * A VM's second PM set gives it a second scene: its next geometry job no
  * longer waits for its last fragment job to finish. Apple keeps many
- * scenes per work queue (one PM pool per queue, a 256-entry TA ring). With
- * the shared pools (apple_pm_shared) a set costs no pool memory, so a VM
- * takes its second set when it has a scene in flight at the next geometry
- * job, while S8003_PM_SPARE_SETS stay free for new VMs' first scene.
+ * scenes per work queue (one PM pool per queue, a 256-entry TA ring). The
+ * pools are shared, so a set costs no pool memory: a VM takes its second
+ * set when it has a scene in flight at its next geometry job.
+ *
+ * A VM keeps its sets until it goes, so at most S8003_PM_SCENE2_MAX VMs
+ * hold a second set at a time. Every other set stays free for a new VM's
+ * first scene: at least S8003_PM_SETS - S8003_PM_SCENE2_MAX (9) VMs can
+ * draw at once, as many as when a second set went only while fewer than
+ * half of the sets were taken.
  */
-#define S8003_PM_SPARE_SETS	2
-static unsigned int s8003_pm_scene2 = 1;
-module_param_named(apple_pm_scene2, s8003_pm_scene2, uint, 0644);
-MODULE_PARM_DESC(apple_pm_scene2,
-		 "Apple A9: a VM's second PM set: 0 = while fewer than half are taken, 1 = on demand while 2 stay free (default 1)");
+#define S8003_PM_SCENE2_MAX	(S8003_PM_SETS / 4)
 
 static bool s8003_pm_idle(struct pvr_apple *apple, const struct s8003_pm *pm);
 
 /*
  * How many scenes of a VM the firmware may hold: as many as the VM has PM
- * sets. Reserve the first here, and the second as apple_pm_scene2 says.
+ * sets. Reserve the first here, and the second on demand (S8003_PM_SCENE2_MAX).
  * IOCTL context: arming counts only sets whose resources are fully ready.
  */
 static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
@@ -1948,20 +1950,12 @@ static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
 			continue;
 		}
 		if (i) {
-			unsigned int taken = bitmap_weight(s->sets, S8003_PM_SETS);
-
-			/* A private pool per set costs up to 16 MiB: keep the half rule then */
-			if (!READ_ONCE(s8003_pm_scene2)) {
-				if (taken >= S8003_PM_SETS / 2)
-					break;
-			} else {
-				if (taken + S8003_PM_SPARE_SETS >= S8003_PM_SETS)
-					break;
-				/* On demand: only while the first scene is still in flight */
-				if (vm->pm[0].set < 0 || !vm->pm[0].ready ||
-				    s8003_pm_idle(apple, &vm->pm[0]))
-					break;
-			}
+			if (s->pm_scene2 >= S8003_PM_SCENE2_MAX)
+				break;
+			/* On demand: only while the first scene is still in flight */
+			if (vm->pm[0].set < 0 || !vm->pm[0].ready ||
+			    s8003_pm_idle(apple, &vm->pm[0]))
+				break;
 		}
 		/* In turn: the PM may still write a set a VM gave back */
 		set = find_next_zero_bit(s->sets, S8003_PM_SETS, s->next_set);
@@ -1972,6 +1966,8 @@ static unsigned int s8003_vm_reserve_sets(struct pvr_apple *apple,
 		__set_bit(set, s->sets);
 		s->next_set = (set + 1) % S8003_PM_SETS;
 		vm->pm[i].set = set;
+		if (i)
+			s->pm_scene2++;
 		n++;
 	}
 	spin_unlock_irqrestore(&s->set_lock, flags);
@@ -2001,8 +1997,11 @@ static void s8003_pm_put(struct pvr_apple_s8003 *s, struct s8003_pm *pm, unsigne
 	unsigned long flags;
 
 	spin_lock_irqsave(&s->set_lock, flags);
-	if (pm->set >= 0)
+	if (pm->set >= 0) {
 		__clear_bit(pm->set, s->sets);
+		if (idx)
+			s->pm_scene2--;
+	}
 	spin_unlock_irqrestore(&s->set_lock, flags);
 	if (pm->pool) {
 		if (pm->shared) {
