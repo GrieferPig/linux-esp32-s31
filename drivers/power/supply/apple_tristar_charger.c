@@ -218,6 +218,7 @@ static const struct tristar_pmic tristar_d2355 = {
 #define TRISTAR_VBUS_MAX_MV		5500
 #define TRISTAR_VBUS_DROOP_MV		4500
 #define TRISTAR_VBUS_FAULT_MV		4350
+#define TRISTAR_VBUS_READ_RETRIES	3
 
 enum tristar_phase {
 	TRISTAR_EMPTY,
@@ -261,6 +262,7 @@ struct tristar_charger {
 	unsigned int max_ma;
 	struct iio_channel *vbus;
 	unsigned int vbus_limit_ma;
+	unsigned int vbus_read_errors;
 	bool vbus_fault;
 
 	/* Serializes policy state and PMIC/Tristar sequences. */
@@ -937,6 +939,7 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	tristar_set_usb(chg, false);
 	chg->present = true;
 	chg->vbus_limit_ma = 0;
+	chg->vbus_read_errors = 0;
 	chg->vbus_fault = false;
 	chg->phase = TRISTAR_SETTLING;
 	chg->attach_ns = now;
@@ -1288,7 +1291,7 @@ static void tristar_poll(struct work_struct *work)
 	struct tristar_charger *chg = container_of(to_delayed_work(work),
 						   struct tristar_charger, poll_work);
 	unsigned int status, old_code;
-	bool old_online, old_present, old_usb_on;
+	bool old_online, old_present, old_usb_on, vbus_hold = false;
 	u64 now = ktime_get_ns(), line_ns;
 
 	mutex_lock(&chg->lock);
@@ -1314,6 +1317,7 @@ static void tristar_poll(struct work_struct *work)
 			chg->source[0] = '\0';
 			chg->source_ma = 0;
 			chg->vbus_limit_ma = 0;
+			chg->vbus_read_errors = 0;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			if (tristar_set_code(chg, chg->chip->handoff_code))
@@ -1343,24 +1347,41 @@ static void tristar_poll(struct work_struct *work)
 			int mv, ret;
 
 			ret = iio_read_channel_processed(chg->vbus, &mv);
-			if (!ret && chg->phase == TRISTAR_RAMPING)
-				dev_dbg(chg->dev, "VBUS %d mV at %u mA (target %u mA)\n",
-					mv, cur_ma, target_ma);
-			if (ret || mv < TRISTAR_VBUS_FAULT_MV || mv > TRISTAR_VBUS_MAX_MV) {
-				chg->vbus_fault = true;
-				chg->phase = TRISTAR_FAULT;
-				dev_warn(chg->dev, "VBUS guard tripped (sample %d mV, error %d)\n",
-					 ret ? 0 : mv, ret);
-			} else if (mv < TRISTAR_VBUS_DROOP_MV) {
-				unsigned int limit_ma = cur_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
-							cur_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
+			if (ret) {
+				if (++chg->vbus_read_errors >= TRISTAR_VBUS_READ_RETRIES) {
+					chg->vbus_fault = true;
+					chg->phase = TRISTAR_FAULT;
+					dev_warn(chg->dev,
+						 "VBUS guard tripped (sample 0 mV, error %d after %u attempts)\n",
+						 ret, chg->vbus_read_errors);
+				} else {
+					dev_dbg(chg->dev,
+						"VBUS read error %d (%u/%u), holding step\n",
+						ret, chg->vbus_read_errors,
+						TRISTAR_VBUS_READ_RETRIES);
+					vbus_hold = true;
+				}
+			} else {
+				chg->vbus_read_errors = 0;
+				if (chg->phase == TRISTAR_RAMPING)
+					dev_dbg(chg->dev, "VBUS %d mV at %u mA (target %u mA)\n",
+						mv, cur_ma, target_ma);
+				if (mv < TRISTAR_VBUS_FAULT_MV || mv > TRISTAR_VBUS_MAX_MV) {
+					chg->vbus_fault = true;
+					chg->phase = TRISTAR_FAULT;
+					dev_warn(chg->dev, "VBUS guard tripped (sample %d mV, error 0)\n",
+						 mv);
+				} else if (mv < TRISTAR_VBUS_DROOP_MV) {
+					unsigned int limit_ma = cur_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
+								cur_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
 
-				chg->vbus_limit_ma = limit_ma;
-				chg->target_code = tristar_target_code(chg);
-				tristar_withdraw(chg, chg->target_code);
-				chg->phase = TRISTAR_CHARGING;
-				dev_info(chg->dev, "VBUS droop (%d mV at %u mA); capping input to %u mA\n",
-					 mv, cur_ma, tristar_code_ma(chg, chg->target_code));
+					chg->vbus_limit_ma = limit_ma;
+					chg->target_code = tristar_target_code(chg);
+					tristar_withdraw(chg, chg->target_code);
+					chg->phase = TRISTAR_CHARGING;
+					dev_info(chg->dev, "VBUS droop (%d mV at %u mA); capping input to %u mA\n",
+						 mv, cur_ma, tristar_code_ma(chg, chg->target_code));
+				}
 			}
 		}
 	}
@@ -1397,7 +1418,8 @@ static void tristar_poll(struct work_struct *work)
 			tristar_run_identification(chg, now);
 		break;
 	case TRISTAR_RAMPING:
-		tristar_ramp_step(chg, now);
+		if (!vbus_hold)
+			tristar_ramp_step(chg, now);
 		break;
 	case TRISTAR_CHARGING:
 		tristar_guard(chg, now);
