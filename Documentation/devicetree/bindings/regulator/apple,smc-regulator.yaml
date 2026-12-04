@@ -10,7 +10,7 @@ maintainers:
   - Dugs <dugahol@protonmail.com>
 
 description:
-  On the A11 and A12 iPhones the SMC switches some peripheral supplies on
+  On the A11 to A13 iPhones the SMC switches some peripheral supplies on
   and off. Which supplies exist depends on the SMC firmware, so the
   compatible selects them; each one is described by a child node named
   after it.
@@ -20,6 +20,7 @@ properties:
     enum:
       - apple,t8015-smc-regulator
       - apple,t8020-smc-regulator
+      - apple,t8030-smc-regulator
 
 patternProperties:
   "^mesa-(1v8|3v0)$":
@@ -36,6 +37,12 @@ patternProperties:
       Touch controller core, analog and LDO supplies, and the switch of the
       touch controller's clock
 
+  "^wlan-reg-on$":
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    description: Wi-Fi and Bluetooth module power (WL_REG_ON)
+
 required:
   - compatible
 
@@ -47,9 +54,17 @@ allOf:
     then:
       patternProperties:
         "^touch-(core|clock|ana|ldo)$": false
+        "^wlan-reg-on$": false
     else:
       patternProperties:
         "^mesa-(1v8|3v0)$": false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8020-smc-regulator
+    then:
+      patternProperties:
+        "^wlan-reg-on$": false
 
 additionalProperties: false
 
