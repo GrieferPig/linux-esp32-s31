@@ -98,6 +98,12 @@ static const u8 ro_ops[][2] = {
 	{ 0xff, 0x00 },		/* NAND reset (SDR bring-up) */
 	{ 0xef, 0x00 },		/* set feature: only via sdr_set_power() */
 	{ 0xe7, 0x00 },		/* set feature confirm */
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE)
+	{ 0x8a, 0x00 },		/* PPN program: only via ro_lane_program() */
+	{ 0x17, 0x00 },		/* PPN program confirm */
+	{ 0x6a, 0xd7 },		/* PPN block erase: only via ro_lane_erase() */
+	{ 0x79, 0x00 },		/* PPN mutation status */
+#endif
 };
 
 enum ro_mode { RO_UNKNOWN, RO_NONE, RO_DDR, RO_SDR };
@@ -128,6 +134,9 @@ struct ro {
 	u32 ce_bitmap;
 	const struct ro_geom *geom;
 	bool set_power_ok;
+	bool program_ok;
+	bool erase_ok;
+	bool failed;
 	struct mutex lock;
 	u8 *res;
 	size_t res_len;
@@ -152,6 +161,12 @@ static int ro_cmd_write(struct ro *ro, struct ro_bus *b, u8 op, u8 op2)
 	int i;
 
 	if (op == 0xef && !ro->set_power_ok)
+		goto refuse;
+	if ((op == 0x8a || op == 0x17) && !ro->program_ok)
+		goto refuse;
+	if (op == 0x6a && !ro->erase_ok)
+		goto refuse;
+	if (op == 0x79 && !ro->program_ok && !ro->erase_ok)
 		goto refuse;
 	for (i = 0; i < ARRAY_SIZE(ro_ops); i++)
 		if (ro_ops[i][0] == op && ro_ops[i][1] == op2) {
@@ -992,6 +1007,312 @@ static int ro_ppn_read(void *priv, unsigned int bus, unsigned int cau, unsigned 
 	return ret;
 }
 
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE)
+static void ro_join(u8 *raw, const u8 *data, const u8 *oob)
+{
+	int c;
+
+	for (c = 0; c < J2A_CHUNKS; c++) {
+		u8 *dst = raw + c * J2A_CHUNK_RAW;
+		const u8 *src = data + c * 4096;
+
+		memcpy(dst, src, J2A_CHUNK_LO);
+		memcpy(dst + J2A_CHUNK_LO, oob + c * J2A_CHUNK_META, J2A_CHUNK_META);
+		memcpy(dst + J2A_CHUNK_LO + J2A_CHUNK_META, src + J2A_CHUNK_LO,
+		       4096 - J2A_CHUNK_LO);
+	}
+}
+
+static int ro_sdr_transmit(struct ro *ro, struct ro_bus *b, const u8 *raw, u32 len)
+{
+	unsigned int sector, word;
+	int ret;
+
+	for (sector = 0; sector < len / RO_SDR_SECTOR; sector++) {
+		const u8 *p = raw + sector * RO_SDR_SECTOR;
+
+		if (!(sector % 4)) {
+			ro_sdr_clear(b);
+			writel(5, b->fmi + FMI_CONFIG);
+			writel(RO_SDR_SECTOR << 8 | 4, b->fmi + FMI_PIO_CONFIG);
+			writel(5, b->fmi + FMI_CONTROL);
+		}
+		ret = ro_sdr_fifo(ro, b);
+		if (ret)
+			return ret;
+		for (word = 0; word < RO_SDR_SECTOR; word += 4)
+			writel(get_unaligned_le32(p + word), b->fmi + FMI_DATA);
+		if (sector % 4 == 3) {
+			ret = ro_wait(ro, b->fmi, FMI_STATUS, 2, 2);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
+static int ro_ddr_data_in(struct ro *ro, struct ro_bus *b, const u8 *buf, u32 len)
+{
+	u32 off, i, v;
+	int ret;
+
+	if (!len || len & 3)
+		return -EINVAL;
+	for (off = 0; off < len; ) {
+		u32 bytes = min_t(u32, len - off, 0x400);
+
+		writel(5, b->fmi + FMI_CONFIG);
+		writel((bytes << 8 & 0x7fc00) | 1, b->fmi + FMI_PIO_CONFIG);
+		writel(5, b->fmi + FMI_CONTROL);
+		ret = readl_poll_timeout(b->fmi + FMI_DMA_STATUS, v, v & 0x18, 0, 100000);
+		if (ret)
+			return ret;
+		for (i = 0; i < bytes; i += 4)
+			writel(get_unaligned_le32(buf + off + i), b->fmi + FMI_DATA);
+		ret = ro_wait(ro, b->fmi, FMI_STATUS, 2, 2);
+		if (ret)
+			return ret;
+		off += bytes;
+	}
+	return 0;
+}
+
+static int ro_program_status(u8 st)
+{
+	if (!(st & BIT(6)) || (st & (BIT(0) | BIT(4))))
+		return -EIO;
+	return 0;
+}
+
+/* One 64 GB PPN 1.3 page program; caller holds ro->lock. */
+static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page,
+			   const u8 *expected)
+{
+	const struct ro_geom *g = ro->geom;
+	unsigned int bus = lane & 1, idx = lane >> 1;
+	unsigned int ce, cau;
+	struct ro_bus *b = &ro->bus[bus];
+	u32 row, on, if_ctrl;
+	u8 st = 0;
+	int ret;
+
+	if (ro->failed)
+		return -EIO;
+	if (g != &ro_geoms[1] || lane >= g->lanes)
+		return -EINVAL;
+	ce = idx / g->caus;
+	cau = idx % g->caus;
+	/* Protect block 0 and the top 32 bootstrap/VFL/factory blocks (2032..2063). */
+	if (!block || block >= g->blocks - 32)
+		return -EPERM;
+	if (page >= g->pages || !ro_ce_ok(ro, bus, ce))
+		return -EINVAL;
+
+	/* Verify target page is truly erased before putting 0x8a on the bus. */
+	ret = ro_lane_page(ro, lane, false, block, page, ro_mtd_raw, &st);
+	if (ret)
+		return ret;
+	if (st != PPN_ST_ERASED || memchr_inv(ro_mtd_raw, 0xff, J2A_RAW))
+		return -EEXIST;
+
+	row = page | block << g->page_bits | cau << (g->page_bits + g->block_bits);
+	ro->program_ok = true;
+	if (b->mode == RO_SDR) {
+		ro_sdr_reset(b);
+		writel(1u << ce, b->fmc + FMC_CE_CTRL);
+		ro_sdr_clear(b);
+		ret = ro_cmd_addr(ro, b, 0x8a, row, g->row_bytes);
+		if (!ret)
+			ret = ro_sdr_transmit(ro, b, expected, J2A_RAW);
+		if (!ret)
+			ret = ro_cmd1(ro, b, 0x17);
+		if (!ret)
+			ret = ro_cmd1(ro, b, 0x79);
+		if (!ret)
+			ret = ro_sdr_poll(ro, b, &st);
+		if (!ret)
+			ret = ro_program_status(st);
+		writel(0, b->fmc + FMC_CE_CTRL);
+		ro_sdr_reset(b);
+	} else if (b->mode == RO_DDR) {
+		on = readl(b->fmc + FMC_ON);
+		if_ctrl = readl(b->fmc + FMC_IF_CTRL);
+		if (on != FMC_ON_DDR) {
+			ret = -EIO;
+		} else {
+			writel(1u << ce, b->fmc + FMC_CE_CTRL);
+			ro_clear_irqs(b);
+			ret = ro_cmd_addr(ro, b, 0x8a, row, g->row_bytes);
+			if (!ret)
+				ret = ro_ddr_data_in(ro, b, expected, J2A_RAW);
+			if (!ret)
+				ret = ro_cmd1(ro, b, 0x17);
+			if (!ret)
+				ret = ro_cmd1(ro, b, 0x79);
+			if (!ret)
+				ret = ro_ddr_poll(ro, b, &st);
+			if (!ret)
+				ret = ro_program_status(st);
+			writel(0, b->fmc + FMC_CE_CTRL);
+			writel(6, b->fmi + FMI_CONTROL);
+			writel(on, b->fmc + FMC_ON);
+			writel(if_ctrl, b->fmc + FMC_IF_CTRL);
+		}
+	} else {
+		ret = -ENODEV;
+	}
+	ro->program_ok = false;
+	if (ret) {
+		ro->failed = true;
+		dev_err(ro->dev, "PPN program lane %u blk %u pg %u row 0x%06x: st 0x%02x err %d\n",
+			lane, block, page, row, st, ret);
+		return ret;
+	}
+
+	/* Mandatory byte-for-byte readback verification. */
+	ret = ro_lane_page(ro, lane, false, block, page, ro_mtd_raw, &st);
+	if (ret || st != PPN_ST_GOOD || memcmp(ro_mtd_raw, expected, J2A_RAW)) {
+		ro->failed = true;
+		ret = ret ? ret : -EIO;
+		dev_err(ro->dev, "PPN readback lane %u blk %u pg %u: st 0x%02x err %d\n",
+			lane, block, page, st, ret);
+		return ret;
+	}
+	return 0;
+}
+
+static int ro_ppn_program(void *priv, unsigned int bus, unsigned int cau,
+			  unsigned int block, unsigned int page,
+			  const u8 *data, const u8 *oob)
+{
+	struct ro *ro = priv;
+	u8 *expected;
+	int ret;
+
+	if (!ro->geom || ro->geom != &ro_geoms[1] || bus > 1 ||
+	    cau >= ro->geom->lanes / 2 || !data || !oob)
+		return -EINVAL;
+	expected = kmalloc(J2A_RAW, GFP_KERNEL);
+	if (!expected)
+		return -ENOMEM;
+	ro_join(expected, data, oob);
+	mutex_lock(&ro->lock);
+	ret = ro_lane_program(ro, bus + 2 * cau, block, page, expected);
+	mutex_unlock(&ro->lock);
+	kfree(expected);
+	return ret;
+}
+
+/* One 64 GB PPN 1.3 block erase; caller holds ro->lock. */
+static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
+{
+	const struct ro_geom *g = ro->geom;
+	unsigned int bus = lane & 1, idx = lane >> 1;
+	unsigned int ce, cau, page;
+	struct ro_bus *b = &ro->bus[bus];
+	u32 row, on, if_ctrl;
+	u8 queued = 0, completed = 0, st = 0;
+	int ret;
+
+	if (ro->failed)
+		return -EIO;
+	if (g != &ro_geoms[1] || lane >= g->lanes)
+		return -EINVAL;
+	ce = idx / g->caus;
+	cau = idx % g->caus;
+	/* Protect block 0 and the top 32 bootstrap/VFL/factory blocks (2032..2063). */
+	if (!block || block >= g->blocks - 32)
+		return -EPERM;
+	if (!ro_ce_ok(ro, bus, ce))
+		return -EINVAL;
+
+	row = block << g->page_bits | cau << (g->page_bits + g->block_bits);
+	ro->erase_ok = true;
+	if (b->mode == RO_SDR) {
+		ro_sdr_reset(b);
+		writel(1u << ce, b->fmc + FMC_CE_CTRL);
+		ro_sdr_clear(b);
+		ret = ro_cmd_addr_cmd(ro, b, 0x6a, 0xd7, row, g->row_bytes);
+		if (!ret)
+			ret = ro_cmd1(ro, b, 0x79);
+		if (!ret)
+			ret = ro_sdr_poll(ro, b, &queued);
+		if (!ret)
+			ret = ro_sdr_status(ro, b, &completed);
+		if (!ret)
+			ret = ro_cmd1(ro, b, 0x77);
+		writel(0, b->fmc + FMC_CE_CTRL);
+		ro_sdr_reset(b);
+	} else if (b->mode == RO_DDR) {
+		on = readl(b->fmc + FMC_ON);
+		if_ctrl = readl(b->fmc + FMC_IF_CTRL);
+		if (on != FMC_ON_DDR) {
+			ret = -EIO;
+		} else {
+			writel(1u << ce, b->fmc + FMC_CE_CTRL);
+			ro_clear_irqs(b);
+			ret = ro_cmd_addr_cmd(ro, b, 0x6a, 0xd7, row, g->row_bytes);
+			if (!ret)
+				ret = ro_cmd1(ro, b, 0x79);
+			if (!ret)
+				ret = ro_ddr_poll(ro, b, &queued);
+			if (!ret)
+				ret = ro_ddr_status(ro, b, &completed);
+			if (!ret)
+				ret = ro_cmd1(ro, b, 0x77);
+			writel(0, b->fmc + FMC_CE_CTRL);
+			writel(6, b->fmi + FMI_CONTROL);
+			writel(on, b->fmc + FMC_ON);
+			writel(if_ctrl, b->fmc + FMC_IF_CTRL);
+		}
+	} else {
+		ret = -ENODEV;
+	}
+	ro->erase_ok = false;
+	/*
+	 * CMD 79 returns NAND mutation/queue status: on PPN 1.3 (64 GB j2a),
+	 * erase queue status returns 0x64 (BIT(6) ready, BIT(0)|BIT(4) clear),
+	 * followed by 0x77 0x7d completion status 0x40 (PPN_ST_GOOD).
+	 */
+	if (!ret && (ro_program_status(queued) || completed != PPN_ST_GOOD))
+		ret = -EIO;
+	if (ret) {
+		ro->failed = true;
+		dev_err(ro->dev, "PPN erase lane %u blk %u row 0x%06x: q 0x%02x c 0x%02x err %d\n",
+			lane, block, row, queued, completed, ret);
+		return ret;
+	}
+
+	/* Verify every page of the erased block reads back erased (0x49 + all 0xff). */
+	for (page = 0; page < g->pages; page++) {
+		ret = ro_lane_page(ro, lane, false, block, page, ro_mtd_raw, &st);
+		if (ret || st != PPN_ST_ERASED || memchr_inv(ro_mtd_raw, 0xff, J2A_RAW)) {
+			ro->failed = true;
+			ret = ret ? ret : -EIO;
+			dev_err(ro->dev, "PPN erase readback lane %u blk %u pg %u: st 0x%02x err %d\n",
+				lane, block, page, st, ret);
+			return ret;
+		}
+	}
+	return 0;
+}
+
+static int ro_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
+			unsigned int block)
+{
+	struct ro *ro = priv;
+	int ret;
+
+	if (!ro->geom || ro->geom != &ro_geoms[1] || bus > 1 ||
+	    cau >= ro->geom->lanes / 2)
+		return -EINVAL;
+	mutex_lock(&ro->lock);
+	ret = ro_lane_erase(ro, bus + 2 * cau, block);
+	mutex_unlock(&ro->lock);
+	return ret;
+}
+#endif
+
 static int ro_sftl_init(struct ro *ro)
 {
 	struct apple_ppn provider = {
@@ -1002,12 +1323,23 @@ static int ro_sftl_init(struct ro *ro)
 	struct platform_device *pdev;
 
 	apple_ppn_access_init(&ro_ppn_access);
-	ro_ppn_ops.read_page = ro_ppn_read;	/* and nothing else: the disk stays read-only */
+	ro_ppn_ops.read_page = ro_ppn_read;
+	ro_ppn_ops.program_page = NULL;
+	ro_ppn_ops.erase_block = NULL;
+#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE)
+	if (ro->geom == &ro_geoms[1]) {
+		ro_ppn_ops.program_page = ro_ppn_program;
+		ro_ppn_ops.erase_block = ro_ppn_erase;
+	}
+#endif
 	pdev = platform_device_register_data(ro->dev, "apple-sftl", PLATFORM_DEVID_AUTO,
 					     &provider, sizeof(provider));
 	if (IS_ERR(pdev))
 		return PTR_ERR(pdev);
-	dev_info(ro->dev, "read-only PPN provider registered for the SFTL\n");
+	dev_info(ro->dev, "%s PPN provider registered for the SFTL\n",
+		 ro_ppn_ops.program_page ?
+		 (ro_ppn_ops.erase_block ? "fenced 64 GB write+erase" : "fenced 64 GB write-capable") :
+		 "read-only");
 	return 0;
 }
 #else
