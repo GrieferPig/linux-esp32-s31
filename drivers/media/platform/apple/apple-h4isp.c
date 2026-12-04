@@ -222,6 +222,14 @@ static const struct h4isp_size h4isp_9726_sizes[] = {	/* the iPad 2's rear */
 	{ 640, 360, 2, false, 0x1df8 },		/* 640x360, 29.97 fps */
 };
 
+/* iPad 3 (J1/J2/J2A, sensor-type 8): 5 MP rear sensor (OV5651, 0x5651) */
+static const struct h4isp_size h4isp_5651_sizes[] = {
+	{ 1280, 720, 0, false, 0x1df8 },	/* of 1296x976, 720p */
+	{ 1280, 960, 0, false, 0x1df8 },	/* of 1296x976, 4:3 */
+	{ 1920, 1080, 1, false, 0x1df8 },	/* of 2048x1152, 1080p */
+	{ 2592, 1936, 2, false, 0x0f00 },	/* of 2604x1952, 5 MP */
+};
+
 static const struct h4isp_size h4isp_7739_sizes[] = {	/* the iPad 2's front */
 	{ 640, 480, 0, false, 0x1df5 },		/* of 656x488, 29.96 fps */
 };
@@ -265,6 +273,7 @@ static const struct h4isp_sensor h4isp_sensor_table[] = {
 	{ 0x7739, ISP_MIPI_DEFAULT, h4isp_7739_sizes, ARRAY_SIZE(h4isp_7739_sizes) },
 	{ 0x5690, 0xe01, h4isp_5690_sizes, ARRAY_SIZE(h4isp_5690_sizes) },
 	{ 0x9760, 0xe01, h4isp_9760_sizes, ARRAY_SIZE(h4isp_9760_sizes) },
+	{ 0x5651, ISP_MIPI_DEFAULT, h4isp_5651_sizes, ARRAY_SIZE(h4isp_5651_sizes) },
 };
 
 /* the iPad 2's, for a device tree without apple,sensors */
@@ -339,6 +348,7 @@ struct h4isp {
 	struct pinctrl_state *pins_active;
 	struct pinctrl_state *pins_idle;
 	struct gpio_desc *enable[H4ISP_CAMS];
+	struct gpio_desc *reset[H4ISP_CAMS];
 	u32 sensor_type;
 	u32 dt_sensor[H4ISP_CAMS];	/* the sensors the device tree names */
 
@@ -942,12 +952,16 @@ static void h4isp_sensors(struct h4isp *isp, bool on)
 		if (isp->pins_active)
 			pinctrl_select_state(isp->pinctrl, isp->pins_active);
 		usleep_range(1000, 2000);
-		for (i = 0; i < H4ISP_CAMS; i++)
+		for (i = 0; i < H4ISP_CAMS; i++) {
 			gpiod_set_value_cansleep(isp->enable[i], 1);
+			gpiod_set_value_cansleep(isp->reset[i], 1);
+		}
 		usleep_range(5000, 6000);
 	} else {
-		for (i = 0; i < H4ISP_CAMS; i++)
+		for (i = 0; i < H4ISP_CAMS; i++) {
 			gpiod_set_value_cansleep(isp->enable[i], 0);
+			gpiod_set_value_cansleep(isp->reset[i], 0);
+		}
 		if (isp->pins_idle)
 			pinctrl_select_state(isp->pinctrl, isp->pins_idle);
 	}
@@ -1227,14 +1241,14 @@ static int __h4isp_power_up(struct h4isp *isp)
 	enable_irq(isp->irq);
 	isp->irq_enabled = true;
 
-	ret = h4isp_cmd_ch(isp, CMD_START, 0, 8);
-	if (ret)
-		goto err;
 	if (fw_log) {
 		memset(p, 0, sizeof(p));
 		p[2] = 1;
 		h4isp_cmd(isp, CMD_PRINT_ENABLE, p, 0xc, 1000);
 	}
+	ret = h4isp_cmd_ch(isp, CMD_START, 0, 8);
+	if (ret)
+		goto err;
 	if (!READ_ONCE(isp->irq_works)) {
 		dev_warn(isp->dev, "no interrupt from the ISP: polling it\n");
 		schedule_delayed_work(&isp->poll, 1);
@@ -2215,9 +2229,18 @@ static int h4isp_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(isp->focus), "no focus supply\n");
 		isp->focus = NULL;
 	}
+	isp->reset[0] = devm_gpiod_get_optional(dev, "rear-reset", GPIOD_OUT_LOW);
+	if (IS_ERR(isp->reset[0]))
+		return dev_err_probe(dev, PTR_ERR(isp->reset[0]), "no rear reset\n");
+	isp->reset[1] = devm_gpiod_get_optional(dev, "front-reset", GPIOD_OUT_LOW);
+	if (IS_ERR(isp->reset[1]))
+		return dev_err_probe(dev, PTR_ERR(isp->reset[1]), "no front reset\n");
 	isp->sensor_type = 6;
 	of_property_read_u32(dev->of_node, "apple,sensor-type", &isp->sensor_type);
 	memcpy(isp->dt_sensor, h4isp_default_sensors, sizeof(isp->dt_sensor));
+	/* the iPad 3 (sensor type 8) has the 5 MP rear sensor */
+	if (isp->sensor_type == 8)
+		isp->dt_sensor[0] = 0x5651;
 	of_property_read_u32_array(dev->of_node, "apple,sensors", isp->dt_sensor, H4ISP_CAMS);
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
