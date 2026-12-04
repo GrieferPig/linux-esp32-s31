@@ -2196,6 +2196,22 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 	}
 	if (!ret)
 		ret = isp_cmd_simple(isp, CMD_CH_START, 0xc, &ch, 1, NULL);
+	if (!ret) {
+		/*
+		 * AE's rate: from the preset's down to half of it, so that a dim
+		 * scene gets a longer exposure, as iOS's camera preview does. With
+		 * the firmware's default, the front camera's morning-light frames
+		 * stayed at a mean of 42 of 255; with the floor lowered, AE took
+		 * longer exposures and they rose. The floor goes down first, so it
+		 * never stands above the cap.
+		 */
+		u32 low[2] = { ch, m->max_fps * 128 }, cap[2] = { ch, m->max_fps * 256 };
+
+		if (isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, low, 2, NULL) ||
+		    isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, cap, 2, NULL))
+			dev_warn(isp->dev, "channel %u: AE rate %u..%u fps not taken\n", ch,
+				 m->max_fps / 2, m->max_fps);
+	}
 	return ret;
 }
 
