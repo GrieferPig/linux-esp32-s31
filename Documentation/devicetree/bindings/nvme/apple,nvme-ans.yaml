@@ -72,6 +72,24 @@ properties:
 
       The SART address filter is documented in iommu/apple,sart.yaml.
 
+  apple,write-ranges:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    maxItems: 4
+    items:
+      items:
+        - description: namespace id
+        - description: first LBA, upper 32 bits
+        - description: first LBA, lower 32 bits
+        - description: number of LBAs, upper 32 bits; 0 with the lower
+            half means to the end of the namespace
+        - description: number of LBAs, lower 32 bits
+    description:
+      The only LBA ranges the operating system may write, trim or zero.
+      Every other write, and every admin command that changes the storage
+      (formatting, sanitizing, firmware, namespace management, vendor
+      commands), is refused. Without this property namespace 1 is writable
+      in full and the others are read-only.
+
 if:
   properties:
     compatible:
