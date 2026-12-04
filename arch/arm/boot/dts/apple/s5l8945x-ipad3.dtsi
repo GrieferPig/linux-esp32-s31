@@ -725,7 +725,7 @@
 		 * and its IOMMU (/arm-io/dart-rt, irq 117): rear 5 MP + front VGA.
 		 * GPIOs from ADT: sensor_shutdown 0xd07 = 111 (active low),
 		 * sensor_shutdown2 0xe01 = 113 (active low), sensor_reset
-		 * 0x1207 = 151 (active high to release reset).
+		 * 0x1207 = 151 (active low: driven high to release reset).
 		 */
 		isp: isp@a000000 {
 			compatible = "apple,s5l8940x-isp";
@@ -741,7 +741,7 @@
 			pinctrl-1 = <&camera_clk_idle>;
 			rear-enable-gpios = <&gpio 111 1>;
 			front-enable-gpios = <&gpio 113 1>;
-			rear-reset-gpios = <&gpio 151 0>;
+			rear-reset-gpios = <&gpio 151 1>;
 			apple,sensor-type = <8>;
 		};
 	};
