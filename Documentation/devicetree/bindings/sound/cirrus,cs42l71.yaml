@@ -44,6 +44,13 @@ properties:
       The PMU line that pulls the codec's digital LDO down; driven low
       before the codec is used.
 
+  cirrus,analog-receiver:
+    type: boolean
+    description:
+      The earpiece is wired to the codec's analog receiver (RX) output.
+      Without this property the receiver signal leaves the codec as PDM
+      for an external amplifier.
+
   '#sound-dai-cells':
     const: 0
 
