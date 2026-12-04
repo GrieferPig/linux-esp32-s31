@@ -33,3 +33,69 @@
 &bluetooth0 {
 	brcm,board-type = "apple,fiti";
 };
+
+/*
+ * Touch (ADT /arm-io/spi1/multi-touch, "hid-transport,spi", personality
+ * C1F5D,5, the iPhone 8's controller generation): chip select AP GPIO 95,
+ * reset AP GPIO 197, interrupt AP GPIO 133. Its analog supply is the
+ * Chestnut display PMU at I2C0 0x27 (function-power_ana = dpLE(0x302)), its
+ * core supply the SMC's rBK3 function (function-power_ldo, 0x5020000) and
+ * its reference the PMGR touch clock at 32768 Hz (function-clock_enable =
+ * TCLK(8, 0x100, 0x8000)). The panel has the iPhone 8's 750 x 1334 pixels.
+ */
+/ {
+	aliases {
+		touchscreen0 = &touchscreen;
+	};
+};
+
+&smc {
+	regulators {
+		/* ADT multi-touch function-power_ldo = pKW4('rBK3', 0x5020000) */
+		touch_core: touch-core {
+			regulator-name = "touch-core";
+		};
+	};
+};
+
+&i2c0 {
+	status = "okay";
+
+	display-pmu@27 {
+		compatible = "apple,chestnut-pmic";
+		reg = <0x27>;
+
+		touch_hv: regulator-touch-hv {
+			compatible = "apple,chestnut-touch-hv-regulator";
+			regulator-name = "touch-hv";
+		};
+	};
+};
+
+&touchclk {
+	clock-frequency = <32768>;
+};
+
+&spi1 {
+	cs-gpios = <&pinctrl_ap 95 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,d79-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <3000000>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		/* ADT multi-touch interrupts = <0x85 0x1>: AP GPIO 133, level low */
+		interrupts-extended = <&pinctrl_ap 133 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_ap 197 GPIO_ACTIVE_LOW>;
+		hv-supply = <&touch_hv>;
+		power-ldo-supply = <&touch_core>;
+		clocks = <&touchclk>;
+		firmware-name = "apple/dfrmtfw-d79-c1f5d-5.bin";
+		apple,firmware-prefix = "apple/dfrmtfw-d79";
+		touchscreen-size-x = <750>;
+		touchscreen-size-y = <1334>;
+	};
+};
