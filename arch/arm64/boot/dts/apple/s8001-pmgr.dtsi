@@ -74,6 +74,13 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "dwi";
+		/*
+		 * Carries CPU/GPU DVFS voltage requests to the PMIC: with it
+		 * off, VDD_CPU cannot ramp back up after schedutil drops to a
+		 * low OPP and the SoC hangs at boot. J127/J128 use I2C
+		 * backlight so nothing else holds ps_dwi.
+		 */
+		apple,always-on;
 	};
 
 	ps_gpio: power-controller@80118 {
