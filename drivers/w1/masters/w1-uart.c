@@ -496,9 +496,6 @@ static int w1_uart_hdq_xfer(struct w1_uart_device *w1dev, u8 command,
 		return -ESHUTDOWN;
 	if (!w1_uart_hdq_command_allowed(w1dev, command))
 		return -EACCES;
-	if (w1dev->hdq_budget_ms)
-		w1dev->hdq_deadline = jiffies +
-			msecs_to_jiffies(w1dev->hdq_budget_ms);
 
 	if (w1dev->hdq_mux) {
 		ret = mux_state_select(w1dev->hdq_mux);
@@ -515,10 +512,15 @@ static int w1_uart_hdq_xfer(struct w1_uart_device *w1dev, u8 command,
 	/*
 	 * Retry a lost cycle: the gauge's response window is long over after
 	 * the timeout, and the next break resynchronizes its HDQ state.
+	 * Bound each attempt independently so a first-try timeout does not
+	 * starve the retries.
 	 */
 	for (try = 0; try < tries; try++) {
+		if (w1dev->hdq_budget_ms)
+			w1dev->hdq_deadline = jiffies +
+				msecs_to_jiffies(w1dev->hdq_budget_ms);
 		ret = w1_uart_hdq_xfer_once(w1dev);
-		if (ret != -ETIMEDOUT || w1dev->hdq_fail_stop)
+		if (ret != -ETIMEDOUT)
 			break;
 		dev_dbg(&w1dev->serdev->dev,
 			"HDQ command %02x timed out (try %u/%u)\n",
@@ -533,7 +535,15 @@ static int w1_uart_hdq_xfer(struct w1_uart_device *w1dev, u8 command,
 		}
 	}
 
-	w1_uart_hdq_stop_on_error(w1dev, "read", ret);
+	if (ret == -ETIMEDOUT) {
+		if (w1dev->hdq_fail_stop)
+			dev_warn_ratelimited(&w1dev->serdev->dev,
+					     "HDQ read %02x timed out after %u %s\n",
+					     command, tries,
+					     tries == 1 ? "try" : "tries");
+	} else {
+		w1_uart_hdq_stop_on_error(w1dev, "read", ret);
+	}
 	return ret;
 }
 
