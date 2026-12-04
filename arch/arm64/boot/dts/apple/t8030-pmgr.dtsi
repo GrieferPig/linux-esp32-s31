@@ -6,6 +6,23 @@
  */
 
 &pmgr {
+	/*
+	 * The touch controller's reference clock. iOS's ApplePMGR drives it
+	 * through the per-chip register table AppleT8030PMGR sets up: entry 1,
+	 * PMGR offset 0x78000, as on the A10 to A12, in the T8010 block's
+	 * format (disable bit 31, enable bit 19, busy bit 18, a 10-bit divider
+	 * of the 24 MHz reference). Boards set the rate their ADT's
+	 * function-clock_enable asks for.
+	 */
+	touchclk: clock-controller@78000 {
+		compatible = "apple,t8030-touch-clock", "apple,t8010-touch-clock";
+		reg = <0x78000 0x8>;
+		#clock-cells = <0>;
+		clocks = <&clkref>;
+		clock-output-names = "touchclk";
+		clock-frequency = <24000000>;
+	};
+
 	ps_usb: power-controller@802e8 {
 		compatible = "apple,t8030-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -65,6 +82,16 @@
 		power-domains = <&ps_sio_busif>;
 	};
 
+	ps_i2c0: power-controller@801a0 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x801a0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "i2c0";
+		power-domains = <&ps_sio>;
+	};
+
 	ps_i2c2: power-controller@801b0 {
 		compatible = "apple,t8030-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -92,6 +119,16 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "spi1";
+		power-domains = <&ps_spi_p>;
+	};
+
+	ps_spi3: power-controller@80208 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80208 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "spi3";
 		power-domains = <&ps_spi_p>;
 	};
 };

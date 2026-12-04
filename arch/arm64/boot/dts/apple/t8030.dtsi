@@ -319,6 +319,18 @@
 			};
 		};
 
+		i2c0: i2c@235010000 {
+			compatible = "apple,t8030-i2c", "apple,i2c";
+			reg = <0x2 0x35010000 0x0 0x1000>;
+			clocks = <&clkref>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 457 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		i2c2: i2c@235018000 {
 			compatible = "apple,t8030-i2c", "apple,i2c";
 			reg = <0x2 0x35018000 0x0 0x1000>;
@@ -339,6 +351,19 @@
 			interrupts = <AIC_IRQ 445 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>;
 			power-domains = <&ps_spi1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi3: spi@23510c000 {
+			compatible = "apple,t8030-spi", "apple,t8010-spi",
+				     "apple,spi";
+			reg = <0x2 0x3510c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_spi3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
