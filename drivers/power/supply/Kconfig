@@ -272,13 +272,19 @@ config BATTERY_APPLE_HDQ
 	  capacities and cycle count, as the "battery" power supply.
 
 config CHARGER_APPLE_PMU
-	tristate "Apple iPad mini 1 USB input current limit (D1946 PMU)"
+	tristate "Apple Dialog PMU adaptive USB charger (D1946/D1974)"
 	depends on MFD_APPLE_PMU_I2C && POWER_SUPPLY
+	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+	depends on PHY_APPLE_S5L_USB || !PHY_APPLE_S5L_USB
 	help
-	  Raises the D1946 PMU's USB input current limit (register 0x3d) the
-	  way iBEC does, so the iPad mini 1 charges under Linux. The driver
-	  is armed by default; apple_pmu_charger.armed=0 on the kernel
-	  command line disables writes.
+	  Adaptive USB input current limit driver for Apple Dialog PMUs
+	  (D1946 on iPad 2/mini 1, D1974 on iPad 3).  Identifies attached
+	  sources via USB PHY D+/D- monitoring (Apple BrickID, BC1.2 DCP)
+	  and USB device controller vbus_draw (SDP and Apple host current
+	  grants), ramps the input current limit with VBUS sag backoff and
+	  battery thermal derating, and drops back to 100 mA on unplug or
+	  source swaps.  apple_pmu_charger.armed=0 on the kernel command
+	  line disables PMU input-limit writes.
 
 config BATTERY_BQ27XXX
 	tristate "BQ27xxx battery driver"
