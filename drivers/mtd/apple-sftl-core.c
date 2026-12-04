@@ -140,10 +140,32 @@ static const struct sftl_geometry sftl_32gb = {
 	.degrade_remnants = true, .lpp = 2, .reused_names = true, .moved_epochs = true,
 };
 
+/*
+ * 64 GB PPN 1.3 with 12H321 (iOS 8.4.1) on the media, an iPad3,3, measured
+ * read-only: four packages of four CAUs (CE0 and CE1 on both buses), 16 lanes
+ * (lane = bus + 2 * (4 * CE + CAU)), 2064 blocks of 256 pages of 8 KiB (two
+ * 4 KiB logical pages per physical page). 2057 superblocks; the VFL in block
+ * 2061 of lanes 0-7 (group 0 lanes 0-3, group 1 lanes 4-7, 128 SLC pages);
+ * 15625000 exported and 16 hidden logical pages. Reads only: no writer,
+ * reclamation or VFL rotation.
+ */
+static const struct sftl_geometry sftl_64gb_8k = {
+	.buses = 2, .caus = 8, .lanes = 16, .blocks = 2064, .pages = 256,
+	.subblocks = 2057, .vfl_pages = 128, .vfl_first = 2057,
+	.bootstrap = { 2061 }, .nr_bootstrap = 1,
+	.map_batch = 16,
+	.disk_pages = 15625000, .lpages = 15625016,
+	.summary_sequences = true, .degrade_remnants = true,
+	.hidden_tail_type2 = true, .lpp = 2,
+	.reused_names = true, .moved_epochs = true,
+	.older_epoch_subtype1 = true,
+};
+
 static const struct sftl_geometry *const sftl_geometries[] = {
 	&sftl_64gb,
 	&sftl_16gb,
 	&sftl_32gb,
+	&sftl_64gb_8k,
 };
 
 struct sftl_run {
