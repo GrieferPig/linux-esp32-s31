@@ -222,6 +222,14 @@ static int pvr_apple_t8015_init(struct pvr_apple *apple)
 	layout->producer[APPLE_ENGINE_COMPUTE] = pvr_apple_g10p_compute_producer();
 	layout->mmu_root = pvr_apple_g10p_mmu_root_offset();
 	layout->mmu_gen = pvr_apple_g10p_mmu_gen_offset();
+	/*
+	 * The firmware posts an event per completed job and spins while its
+	 * 256-entry event ring is full: the common code acknowledges them.
+	 */
+	layout->event_consumer = pvr_apple_g10p_event_consumer();
+	layout->event_producer = pvr_apple_g10p_event_producer();
+	layout->events = pvr_apple_g10p_event_entry(0);
+	layout->event_size = pvr_apple_g10p_event_entry(1) - layout->events;
 	return 0;
 }
 
@@ -453,11 +461,6 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 	return err;
 }
 
-/* The G10P event ring is not mapped yet: completions are read from the stamps */
-static void pvr_apple_t8015_events(struct pvr_apple *apple)
-{
-}
-
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
@@ -472,7 +475,6 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.kick = pvr_apple_t8015_kick,
 	.write_compute = pvr_apple_t8015_write_compute,
 	.prepare_job = pvr_apple_t8015_prepare_job,
-	.events = pvr_apple_t8015_events,
 	.switch_vm = pvr_apple_t8015_switch_vm,
 	.write_out = pvr_apple_t8015_write_out,
 };

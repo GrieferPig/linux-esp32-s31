@@ -46,6 +46,9 @@ u32 pvr_apple_g10p_3d_stamp_offset(void);
 u32 pvr_apple_g10p_mmu_root_offset(void);
 void pvr_apple_g10p_set_root(u8 *heap, u64 root);
 u32 pvr_apple_g10p_mmu_gen_offset(void);
+u32 pvr_apple_g10p_event_consumer(void);
+u32 pvr_apple_g10p_event_producer(void);
+u32 pvr_apple_g10p_event_entry(unsigned int i);
 u32 pvr_apple_g10p_init_offset(void);
 u32 pvr_apple_g10p_compute_producer(void);
 /*
