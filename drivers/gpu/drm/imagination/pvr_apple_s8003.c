@@ -120,7 +120,7 @@
 #define S8003_IMAGE_SIZE		0x30000
 /*
  * The root memory: its objects, then, in the Apple layout, the job channels
- * (s8003_ch_uncached), at the same offsets from one another as in the shared
+ * (pvr_apple_s8003_init()), at the same offsets from one another as in the shared
  * memory.
  */
 #define S8003_ROOT_SIZE			0x14000
@@ -145,7 +145,7 @@
 #define S8003_PM_SETS			12
 #define S8003_PM_SET_SIZE		(3 * PVR_DEVICE_PAGE_SIZE)
 #define S8003_PM_SETS_VA		(S8003_SHARED_VA + S8003_SHARED_SIZE)
-/* The PM sets in the Apple layout (s8003_pm_uncached): in META's uncached window */
+/* The PM sets in the Apple layout (pvr_apple_s8003_init()): in META's uncached window */
 #define S8003_PM_SETS_ROOT_VA		(S8003_ROOT_VA + SZ_1M)
 #define S8003_PM_RECORD			0x80
 #define S8003_PM_BLOCK_SIZE		SZ_128K	/* eight pages of the pool */
@@ -1509,30 +1509,6 @@ static void s8003_channels_init(struct pvr_apple_s8003 *s)
 /* How often s8003_touch() runs while the firmware works for the host */
 #define S8003_TOUCH_US			1000
 
-/*
- * Where the firmware reaches the A9's job records and PM sets. Apple's kext
- * gives the firmware every per-job object through META's uncached window: on
- * the iPad 5 under iOS, the channel states are at 0x43200000, a TA's W at
- * 0x43230e80, its PM record at 0x43469880, the stamps at 0x43438000. The A8
- * and A7 keep their channels there too. Through the cached window (both 0,
- * the earlier A9 layout) a job's finish that comes within ~300 us of a
- * doorbell waits for the firmware ~200 us longer than iOS's does, and the
- * firmware's writes need s8003_touch() to be seen. Read once, when the GPU is
- * probed.
- */
-static bool s8003_ch_uncached = true;
-module_param_named(apple_ch_uncached, s8003_ch_uncached, bool, 0444);
-MODULE_PARM_DESC(apple_ch_uncached,
-		 "A9: job channels (records, microsequences, rings, stamps) in the firmware's uncached window, as Apple's (default 1)");
-
-static bool s8003_pm_uncached = true;
-module_param_named(apple_pm_uncached, s8003_pm_uncached, bool, 0444);
-MODULE_PARM_DESC(apple_pm_uncached, "A9: PM sets in the firmware's uncached window, as Apple's (default 1)");
-
-static bool s8003_touch_on = true;
-module_param_named(apple_touch, s8003_touch_on, bool, 0644);
-MODULE_PARM_DESC(apple_touch, "A9: read the firmware's memory every millisecond while it works (default 1)");
-
 static u32 pvr_apple_s8003_engine_done(struct pvr_apple *apple, enum pvr_apple_engine engine);
 
 /*
@@ -1608,7 +1584,7 @@ static void pvr_apple_s8003_events(struct pvr_apple *apple)
 	if (!READ_ONCE(apple->booted) || !s->shared.map)
 		return;
 	/* An eighth early, so that a check every S8003_TOUCH_US always touches */
-	if (s->v->touch && READ_ONCE(s8003_touch_on) &&
+	if (s->v->touch &&
 	    ktime_us_delta(now, READ_ONCE(s->touched)) + S8003_TOUCH_US / 8 >= S8003_TOUCH_US) {
 		WRITE_ONCE(s->touched, now);
 		s8003_touch(s);
@@ -3424,9 +3400,17 @@ static int pvr_apple_s8003_init(struct pvr_apple *apple)
 	apple->chip_data = s;
 	s->apple = apple;
 	s->v = v;
-	s->ch_root = v->channels_root || (v->root_channel[0] && s8003_ch_uncached);
-	s->pm_sets_va = v->root_channel[0] && s8003_pm_uncached ? S8003_PM_SETS_ROOT_VA :
-								     S8003_PM_SETS_VA;
+	/*
+	 * Where the firmware reaches the A9's job records and PM sets. Apple's
+	 * kext gives the firmware every per-job object through META's uncached
+	 * window: on the iPad 5 under iOS, the channel states are at 0x43200000,
+	 * a TA's W at 0x43230e80, its PM record at 0x43469880, the stamps at
+	 * 0x43438000. The A8 and A7 keep their channels there too. Through the
+	 * cached window a job's finish that comes within ~300 us of a doorbell
+	 * waits for the firmware ~200 us longer than iOS's does.
+	 */
+	s->ch_root = v->channels_root || v->root_channel[0];
+	s->pm_sets_va = v->root_channel[0] ? S8003_PM_SETS_ROOT_VA : S8003_PM_SETS_VA;
 	INIT_DELAYED_WORK(&s->drain_work, s8003_drain_work);
 	spin_lock_init(&s->tag_lock);
 	spin_lock_init(&s->set_lock);
