@@ -221,6 +221,32 @@
 			#address-cells = <1>;
 			#size-cells = <1>;
 
+			/*
+			 * The PCIe reference clock and IMX, APCIE's parent, from
+			 * the ADT's apcie clock-gates. A full iBoot leaves them
+			 * on; a boot through a patched iBSS does not, and the
+			 * PCIe DART's first register read is an SError.
+			 */
+			ps_pcie_ref: power-controller@80178 {
+				compatible = "apple,t8030-pmgr-pwrstate",
+					     "apple,t8103-pmgr-pwrstate";
+				reg = <0x80178 4>;
+				#power-domain-cells = <0>;
+				#reset-cells = <0>;
+				label = "pcie_ref";
+			};
+
+			ps_imx: power-controller@802d0 {
+				compatible = "apple,t8030-pmgr-pwrstate",
+					     "apple,t8103-pmgr-pwrstate";
+				reg = <0x802d0 4>;
+				#power-domain-cells = <0>;
+				#reset-cells = <0>;
+				label = "imx";
+				/* The NVMe, iOS's disk too, sits behind it. */
+				apple,always-on;
+			};
+
 			ps_apcie: power-controller@80378 {
 				compatible = "apple,t8030-pmgr-pwrstate",
 					     "apple,t8103-pmgr-pwrstate";
@@ -228,6 +254,7 @@
 				#power-domain-cells = <0>;
 				#reset-cells = <0>;
 				label = "apcie";
+				power-domains = <&ps_imx>;
 			};
 
 			ps_apcie_gp: power-controller@80380 {
@@ -237,7 +264,7 @@
 				#power-domain-cells = <0>;
 				#reset-cells = <0>;
 				label = "apcie_gp";
-				power-domains = <&ps_apcie>;
+				power-domains = <&ps_apcie>, <&ps_pcie_ref>;
 			};
 
 			ps_ans2: power-controller@80388 {
