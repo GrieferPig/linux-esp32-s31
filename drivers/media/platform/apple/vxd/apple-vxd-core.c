@@ -6,8 +6,8 @@
  *
  * Probe powers the vdec domain, maps the 1 MiB register window, reads the
  * core identity and asks for the DEVA firmware file. The V4L2 decoder is
- * registered once that file is loaded, and the firmware boots on the first
- * open of the video node (apple-vxd-fw.c).
+ * registered once that file is loaded; the firmware boots on demand when a
+ * decode job runs and is torn down on runtime suspend (apple-vxd-fw.c).
  */
 
 #include <linux/delay.h>
@@ -32,6 +32,7 @@ static void vxd_job_return(struct apple_vxd_dev *vxd, struct vb2_v4l2_buffer *sr
 
 	v4l2_m2m_buf_done(dst, state);
 	v4l2_m2m_buf_done(src, state);
+	pm_runtime_mark_last_busy(vxd->dev);
 	pm_runtime_put_autosuspend(vxd->dev);
 }
 
@@ -342,6 +343,7 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 	 */
 	if ((id >> VXD_CORE_ID_MAJOR_SH) <= 6) {
 		dev_err(vxd->dev, "MSVDX is unsupported (coreId %#x)\n", id);
+		pm_runtime_mark_last_busy(vxd->dev);
 		pm_runtime_put_autosuspend(vxd->dev);
 		return -ENODEV;
 	}
@@ -370,6 +372,7 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 		vxd->mtx_mem_size, vxd->mmu_40bit, vxd->mmu_tiling_ctx,
 		vxd->pipe_status);
 
+	pm_runtime_mark_last_busy(vxd->dev);
 	pm_runtime_put_autosuspend(vxd->dev);
 	return 0;
 }
@@ -414,8 +417,15 @@ static int apple_vxd_runtime_resume(struct device *dev)
 	return 0;
 }
 
+/*
+ * Tear down the MTX firmware before genpd removes power from vdec; the next
+ * decode job will cold-boot it from the kept firmware image.
+ */
 static int apple_vxd_runtime_suspend(struct device *dev)
 {
+	struct apple_vxd_dev *vxd = dev_get_drvdata(dev);
+
+	apple_vxd_fw_cleanup(vxd);
 	return 0;
 }
 
@@ -593,7 +603,7 @@ static int apple_vxd_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	pm_runtime_set_autosuspend_delay(&pdev->dev, 100);
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
 	pm_runtime_use_autosuspend(&pdev->dev);
 	pm_runtime_enable(&pdev->dev);
 

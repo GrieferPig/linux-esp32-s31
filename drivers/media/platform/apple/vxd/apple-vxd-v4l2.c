@@ -842,6 +842,7 @@ static void apple_vxd_device_run(void *priv)
 	wait_event_timeout(vxd->job_wq,
 			   (job = apple_vxd_job_reserve(ctx, run.src, run.dst)), HZ);
 	if (!job) {
+		pm_runtime_mark_last_busy(vxd->dev);
 		pm_runtime_put_autosuspend(vxd->dev);
 		goto fail;
 	}
@@ -974,16 +975,10 @@ static int apple_vxd_open(struct file *filp)
 	int ret;
 
 	/*
-	 * The DEVA firmware boots on the first open, from the image loaded
-	 * before this node was registered, and keeps running (and the block
-	 * powered) until the driver is unbound or the system sleeps. Later
-	 * opens find it running; after a sleep, the next open or job boots it
-	 * again.
+	 * Do not power on the block or boot the DEVA firmware on open: udev
+	 * and media frameworks open the video node just to query capabilities.
+	 * device_run() resumes the domain and boots the firmware on demand.
 	 */
-	ret = apple_vxd_boot_firmware(vxd);
-	if (ret)
-		return ret;
-
 	ctx = kzalloc_obj(*ctx);
 	if (!ctx)
 		return -ENOMEM;

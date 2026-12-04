@@ -21,7 +21,6 @@
 #include <linux/firmware.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
-#include <linux/pm_runtime.h>
 #include <linux/slab.h>
 
 #include "apple-vxd.h"
@@ -310,13 +309,8 @@ int apple_vxd_boot_firmware(struct apple_vxd_dev *vxd)
 		return ret;
 	}
 
-	ret = pm_runtime_resume_and_get(vxd->dev);
-	if (ret) {
-		mutex_unlock(&vxd->power_lock);
-		return ret;
-	}
-
 	/*
+	 * Caller holds a runtime PM reference, so the vdec domain is powered.
 	 * AllocateFirmwareBuffer [E]: a 4-byte-aligned coherent buffer of
 	 * blob_size, GART-mapped (the MTX fetches through its own MMU).  The
 	 * image was loaded and checked before the video node was registered
@@ -330,7 +324,7 @@ int apple_vxd_boot_firmware(struct apple_vxd_dev *vxd)
 					   &vxd->fw_dma, GFP_KERNEL);
 	if (!vxd->fw_vaddr) {
 		ret = -ENOMEM;
-		goto out_put;
+		goto out_unlock;
 	}
 
 	/* Device VA = low 32 bits of the DMA address (identity GART). */
@@ -393,8 +387,9 @@ int apple_vxd_boot_firmware(struct apple_vxd_dev *vxd)
 		goto out_cmdbufs;
 
 	/*
-	 * The MTX runs from here on: keep the image, its mapping and the PM
-	 * reference until apple_vxd_fw_cleanup(), whatever the mailbox does.
+	 * The MTX runs from here on: keep the image and its mapping until
+	 * apple_vxd_fw_cleanup() (on runtime/system suspend or unbind),
+	 * whatever the mailbox does.
 	 */
 	vxd->fw_loaded = true;
 
@@ -417,18 +412,14 @@ out_unmap:
 out_fwbuf:
 	dma_free_coherent(vxd->dev, vxd->fw_size, vxd->fw_vaddr, vxd->fw_dma);
 	vxd->fw_vaddr = NULL;
-out_put:
-	pm_runtime_put_autosuspend(vxd->dev);
+out_unlock:
 	mutex_unlock(&vxd->power_lock);
 	return ret;
 }
 
 void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd)
 {
-	bool was_loaded;
-
 	mutex_lock(&vxd->power_lock);
-	was_loaded = vxd->fw_loaded;
 	/* IRQ off and every fence waiter woken before the buffers go. */
 	apple_vxd_mbox_stop(vxd);
 	apple_vxd_cmdbufs_fini(vxd);
@@ -441,16 +432,13 @@ void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd)
 	vxd->fw_loaded = false;
 	vxd->hw_ready = false;
 	mutex_unlock(&vxd->power_lock);
-
-	if (was_loaded)
-		pm_runtime_put_autosuspend(vxd->dev);
 }
 
 /*
  * The firmware file is in (or is not there): the decoder becomes visible to
  * userspace only now and only with a usable image, so that a registered
  * video node can always be opened.  The image is kept until the driver is
- * unbound; the MTX still boots from it on the first open.
+ * unbound; the MTX boots from it on demand when a decode job runs.
  */
 static void apple_vxd_fw_ready(const struct firmware *fw, void *context)
 {
