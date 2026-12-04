@@ -32,7 +32,6 @@ static void vxd_job_return(struct apple_vxd_dev *vxd, struct vb2_v4l2_buffer *sr
 
 	v4l2_m2m_buf_done(dst, state);
 	v4l2_m2m_buf_done(src, state);
-	pm_runtime_mark_last_busy(vxd->dev);
 	pm_runtime_put_autosuspend(vxd->dev);
 }
 
@@ -343,7 +342,6 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 	 */
 	if ((id >> VXD_CORE_ID_MAJOR_SH) <= 6) {
 		dev_err(vxd->dev, "MSVDX is unsupported (coreId %#x)\n", id);
-		pm_runtime_mark_last_busy(vxd->dev);
 		pm_runtime_put_autosuspend(vxd->dev);
 		return -ENODEV;
 	}
@@ -372,7 +370,6 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 		vxd->mtx_mem_size, vxd->mmu_40bit, vxd->mmu_tiling_ctx,
 		vxd->pipe_status);
 
-	pm_runtime_mark_last_busy(vxd->dev);
 	pm_runtime_put_autosuspend(vxd->dev);
 	return 0;
 }

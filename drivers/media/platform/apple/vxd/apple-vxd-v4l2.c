@@ -842,7 +842,6 @@ static void apple_vxd_device_run(void *priv)
 	wait_event_timeout(vxd->job_wq,
 			   (job = apple_vxd_job_reserve(ctx, run.src, run.dst)), HZ);
 	if (!job) {
-		pm_runtime_mark_last_busy(vxd->dev);
 		pm_runtime_put_autosuspend(vxd->dev);
 		goto fail;
 	}
