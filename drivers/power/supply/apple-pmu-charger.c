@@ -780,10 +780,26 @@ static void pmu_chg_work(struct work_struct *w)
 	/*
 	 * Steady state: if the PMU dropped ilim back to 0x02, it was either a
 	 * VBUS sag on the current charger or a fast unplug/replug within one
-	 * poll interval.  Re-identify so a stale grant never carries across a
-	 * swap; if the same dedicated source returns, apply sag backoff.
+	 * poll interval.
+	 *
+	 * During a USB host session (a computer or hub port) it is a sag: an
+	 * unplug ends the session through vbus_draw(0) before this runs. Step
+	 * the host-port limit down and keep it there until unplug; never drop
+	 * the USB link for it, USB serial and SSH run over it. A board that
+	 * cannot detect sources has nothing to re-identify either.
 	 */
-	if (is_armed && cur == ILIM_MIN_CODE && c->last_written > ILIM_MIN_CODE) {
+	if (is_armed && cur == ILIM_MIN_CODE && c->last_written > ILIM_MIN_CODE &&
+	    (c->usb_enumerated || !pmu_chg_can_detect(c))) {
+		pmu_chg_sagged(c, c->last_written);
+		c->last_written = ILIM_MIN_CODE;
+		changed = true;
+	} else if (is_armed && cur == ILIM_MIN_CODE &&
+		   c->last_written > ILIM_MIN_CODE) {
+		/*
+		 * A dedicated source: re-identify so a stale grant never
+		 * carries across a swap; if the same source returns, apply
+		 * sag backoff.
+		 */
 		enum power_supply_usb_type prev_type = c->usb_type;
 		unsigned int prev_source = c->source_ma;
 		u8 sagged_at = c->last_written;
