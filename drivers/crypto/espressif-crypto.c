@@ -88,6 +88,8 @@
 #define S31_ECC_VERIFY_RESULT	BIT(29)
 /* TRM ch.22 SYSREG - HP_ECC_PD_CTRL memory power-down bits. */
 #define P4_ECC_MEM_PD		(BIT(2) | BIT(0))
+/* eFuse RD_MAC_SYS_2: wafer major at bit 23 and bits [5:4]. */
+#define P4_EFUSE_RD_MAC_SYS_2	0x5012d04c
 
 #define S31_ECC_MODE_POINT_MUL		0
 #define S31_ECC_MODE_VERIFY_THEN_POINT_MUL	3
@@ -125,6 +127,7 @@ struct esp_crypto_variant {
 
 struct s31_crypto_dev {
 	const struct esp_crypto_variant *variant;
+	const struct esp_ecc_layout *ecc_layout;
 	struct device *dev;
 	void __iomem *base;
 	void __iomem *rsa;
@@ -944,7 +947,7 @@ static int s31_ecc_point_mul(struct s31_crypto_dev *dev, unsigned int bytes,
 	u8 py_le[S31_ECC_MAX_BYTES] = { };
 	u8 qx_le[S31_ECC_MAX_BYTES];
 	u8 qy_le[S31_ECC_MAX_BYTES];
-	const struct esp_ecc_layout *layout = dev->variant->ecc_layout;
+	const struct esp_ecc_layout *layout = dev->ecc_layout;
 	void __iomem *ecc = dev->ecc;
 	unsigned long flags;
 	u32 value;
@@ -1131,12 +1134,21 @@ static const struct esp_ecc_layout s31_ecc_layout = {
  * TRM ch.29 ECC - the rev1.3 banks are 32 bytes and CURVE_MODE has one bit.
  * Use the hw_ver1 KEY_LENGTH, WORK_MODE and SECURITY_MODE positions.
  */
-static const struct esp_ecc_layout p4_ecc_layout = {
+static const struct esp_ecc_layout p4_ecc_hw_ver1_layout = {
 	.px = 0x120,
 	.py = 0x140,
 	.mem_bytes = 32,
 	.work_mode_shift = 4,
 	.security_mode = BIT(8),
+};
+
+/* ESP-IDF esp32p4/register/hw_ver3/soc/ecc_mult_reg.h (v3.x). */
+static const struct esp_ecc_layout p4_ecc_hw_ver3_layout = {
+	.px = 0x130,
+	.py = 0x160,
+	.mem_bytes = 48,
+	.work_mode_shift = 5,
+	.security_mode = BIT(9),
 };
 
 static int esp_crypto_asymmetric_selftest(struct s31_crypto_dev *dev)
@@ -1174,7 +1186,8 @@ static int esp_crypto_asymmetric_selftest(struct s31_crypto_dev *dev)
 	if (ret || memcmp(qx, s31_p256_gx, sizeof(qx)) ||
 	    memcmp(qy, s31_p256_gy, sizeof(qy)))
 		goto fail;
-	if (dev->variant->ecc_layout->mem_bytes < sizeof(scalar384))
+	/* Wider operand banks do not imply an advertised P-384 provider. */
+	if (dev->variant->num_ecdh < 2)
 		goto out;
 	scalar384[47] = 1;
 	ret = s31_ecc_point_mul(dev, sizeof(scalar384), scalar384, s31_p384_gx,
@@ -1212,7 +1225,6 @@ static const struct esp_crypto_variant esp32p4_crypto = {
 	.rsa = &p4_rsa_alg,
 	.ecdh = p4_ecdh_algs,
 	.num_ecdh = ARRAY_SIZE(p4_ecdh_algs),
-	.ecc_layout = &p4_ecc_layout,
 };
 
 static const struct esp_crypto_variant esp32p4_aes_sha = {
@@ -1247,12 +1259,33 @@ static int s31_crypto_setup(struct platform_device *pdev,
 	return 0;
 }
 
+static int p4_crypto_select_ecc_layout(struct s31_crypto_dev *dev)
+{
+	void __iomem *efuse;
+	u32 reg, major;
+
+	efuse = ioremap(P4_EFUSE_RD_MAC_SYS_2, sizeof(reg));
+	if (!efuse)
+		return dev_err_probe(dev->dev, -ENOMEM,
+				     "cannot map ECC silicon revision register\n");
+
+	reg = readl(efuse);
+	iounmap(efuse);
+	major = (((reg >> 23) & 1) << 2) | ((reg >> 4) & 3);
+
+	/* ESP-IDF components/soc/CMakeLists.txt selects hw_ver3 for v3.x. */
+	dev->ecc_layout = major >= 3 ? &p4_ecc_hw_ver3_layout :
+				      &p4_ecc_hw_ver1_layout;
+
+	return 0;
+}
+
 static int p4_crypto_setup(struct platform_device *pdev,
 			   struct s31_crypto_dev *dev)
 {
 	struct clk_bulk_data *clocks;
 	void __iomem *ecc_power;
-	int count;
+	int count, ret;
 
 	count = devm_clk_bulk_get_all_enabled(dev->dev, &clocks);
 	if (count < 0)
@@ -1264,6 +1297,10 @@ static int p4_crypto_setup(struct platform_device *pdev,
 	writel(0, dev->base + P4_AES_DMA_ENABLE);
 	if (!dev->variant->rsa)
 		return 0;
+
+	ret = p4_crypto_select_ecc_layout(dev);
+	if (ret)
+		return ret;
 
 	dev->rsa = devm_platform_ioremap_resource_byname(pdev, "rsa");
 	if (IS_ERR(dev->rsa))
@@ -1296,6 +1333,7 @@ static int s31_crypto_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	dev->dev = &pdev->dev;
 	dev->variant = variant;
+	dev->ecc_layout = variant->ecc_layout;
 	dev->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(dev->base))
 		return PTR_ERR(dev->base);

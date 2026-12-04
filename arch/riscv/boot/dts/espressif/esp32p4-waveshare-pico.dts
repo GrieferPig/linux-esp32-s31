@@ -89,17 +89,30 @@
  * rev3.x. Place the coherent DMA pool in the reclaimed SPL window at 0x8ff6b000.
  */
 &{/reserved-memory} {
+	/*
+	 * TRM H.264 Encoder: TX1/RX5 use HP L2MEM for the reference ring.
+	 * Reuse the U-Boot proper window after Linux handoff, below the
+	 * SPL/coherent DMA pool and outside the NOR SRAM and cache banks.
+	 */
+	h264_ref: video-buffer@8ff54000 {
+		compatible = "espressif,esp32p4-h264-reference";
+		reg = <0x8ff54000 0x17000>;
+		no-map;
+	};
+
 	p4_dma: dma-pool@8ff6b000 {
 		compatible = "shared-dma-pool";
 		reg = <0x8ff6b000 0x11000>;
 		no-map;
 		linux,dma-default;
+		espressif,esp32p4-dma-sram;
 	};
 };
 
 &{/soc} {
 	dma-noncoherent;
 	dma-ranges = <0x48000000 0x48000000 0x04000000>,
+		     <0x4ff54000 0x8ff54000 0x17000>,
 		     <0x4ff6b000 0x8ff6b000 0x11000>;
 
 	p4_pinctrl: pinctrl@500e0000 {
@@ -671,6 +684,7 @@
 };
 
 &h264 {
+	memory-region = <&h264_ref>;
 	status = "okay";
 };
 
