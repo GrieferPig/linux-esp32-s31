@@ -258,6 +258,7 @@ static int tristar_d2355_prepare(struct tristar_charger *chg)
 }
 
 static const struct tristar_chip_info tristar_d2355_chip = {
+	.input_sag = tristar_vbus_sag,
 	.prepare = tristar_d2355_prepare,
 	.pack_allows = tristar_d2355_pack_allows,
 	.status_size = 10,
