@@ -47,6 +47,17 @@
 
 &i2c0 {
 	status = "okay";
+
+	/*
+	 * Dialog D2018 (ADT "pmu,d2018").  GPIOs only, at 0x68 + n
+	 * (apple-pmu-i2c.c).  No interrupts and no power-off here yet.
+	 */
+	pmu: pmu@3c {
+		compatible = "apple,pmu-d2018";
+		reg = <0x3c>;
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
 };
 
 &i2c1 {
@@ -61,9 +72,23 @@
 &i2c2 {
 	status = "okay";
 
+	/*
+	 * Measured on a P103 (raw, about 1000 per g): upright portrait +y,
+	 * Home on the left +x, flat screen up -z.  Linux wants +x when the
+	 * right edge points up and +z screen up: x and z are reversed.
+	 */
 	accelerometer@19 {
 		compatible = "st,lis331dlh-accel";
 		reg = <0x19>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "1", "0",
+			       "0", "0", "-1";
+	};
+
+	/* ADT "gyro,ap3gdl"; answers WHO_AM_I 0xd3, the L3G4200D's. */
+	gyroscope@68 {
+		compatible = "st,l3g4200d-gyro";
+		reg = <0x68>;
 	};
 };
 
