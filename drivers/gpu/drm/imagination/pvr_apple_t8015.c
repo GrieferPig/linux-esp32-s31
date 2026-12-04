@@ -53,9 +53,10 @@
  * The MMU's fault status, as the AGXG10P kext decodes it for its "BIF page
  * fault" report (kext 0x41e48): bit 0 valid, bits 1..3 reason (3: PM
  * protected), bit 4 read, bits 5..6 page-table level, bits 8..15 requester,
- * bits 16..20 MMU context, and the 40-bit address in 64-byte units from
- * bit 24. The firmware reads it and +0x11108 (bit 0 fault, bits 2..3 type)
- * in its page-fault handler.
+ * bits 16..20 MMU context, and bits 30..63 the address's bits 6..39: the
+ * address is the value shifted right by 24, its low 6 bits cleared. The
+ * firmware reads it and +0x11108 (bit 0 fault, bits 2..3 type) in its
+ * page-fault handler.
  */
 #define G10P_RGX_MMU_FAULT		0x17040
 #define G10P_RGX_FAULT_STATUS		0x11108
@@ -376,6 +377,12 @@ static void pvr_apple_t8015_restore_image(struct pvr_apple *apple)
 	memset(t->win, 0, pvr_apple_g10p_init_offset());
 	memcpy(t->win, apple->fw_image, apple->fw_size);
 	t->win_next = PVR_APPLE_G10P_FW_RUNTIME;
+	/*
+	 * And no fault on record: pvr_apple_fw_start() clears &pvr_apple.fault
+	 * before start() zeroes the heap, and a check in between must not see
+	 * the old firmware's fault.
+	 */
+	WRITE_ONCE(*(__le32 *)(apple->heap + pvr_apple_g10p_fault_record()), 0);
 	wmb();
 }
 

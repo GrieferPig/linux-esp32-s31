@@ -630,9 +630,9 @@ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_sta
 /*
  * The firmware's event ring: it posts an event per completion at the
  * producer index (+0x20) and spins while the ring is full, i.e. while its
- * next index equals the host's consumer index (+0x00).
+ * next index equals the host's consumer index (+0x00). Each event is
+ * 0x24 bytes; this is event @i (0-255).
  */
-/* Event @i (0-255) of the firmware's event ring: 0x24 bytes */
 u32 pvr_apple_g10p_event_entry(unsigned int i)
 {
 	return HEAP_EVENT_ENTRIES + 0x24 * (i % RING_ENTRIES);
