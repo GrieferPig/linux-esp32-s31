@@ -251,6 +251,8 @@ struct simpledrm_device {
 	unsigned int scan_width, scan_height;
 	unsigned int zoom;
 	u32 *row;
+	/* one turned tile, SIMPLEDRM_TILE squared, for the NEON copy */
+	u32 *tile;
 
 	/* memory management */
 	struct iosys_map screen_base;
@@ -631,6 +633,16 @@ static int simpledrm_primary_plane_helper_atomic_check(struct drm_plane *plane,
 
 #define SIMPLEDRM_TILE 32
 
+#if IS_BUILTIN(CONFIG_DRM_SIMPLEDRM) && IS_ENABLED(CONFIG_ARM) && \
+	IS_ENABLED(CONFIG_KERNEL_MODE_NEON)
+#include <asm/neon.h>
+#include <asm/simd.h>
+#include "simpledrm_neon.h"
+#define SIMPLEDRM_NEON 1
+#else
+#define SIMPLEDRM_NEON 0
+#endif
+
 /*
  * A turned scanout can also be presented at a fraction of its size, each
  * pixel then copied as a ZOOM x ZOOM block: compositors and clients without a
@@ -662,6 +674,28 @@ static void simpledrm_blit_rotated(struct simpledrm_device *sdev, const u8 *src,
 		for (tx = clip->x1; tx < clip->x2; tx += SIMPLEDRM_TILE) {
 			unsigned int x2 = min_t(unsigned int, tx + SIMPLEDRM_TILE, clip->x2);
 
+#if SIMPLEDRM_NEON
+			/* the common case, unzoomed and turned 90, in 4x4 blocks */
+			if (z == 1 && sdev->rotation == 90 && sdev->tile && !((x2 - tx) & 3) &&
+			    !(count & 3) && may_use_simd()) {
+				unsigned int r;
+
+				kernel_neon_begin();
+				simpledrm_neon_turn90_tile(sdev->tile, SIMPLEDRM_TILE,
+							   src + ty * src_pitch + tx * 4, src_pitch,
+							   x2 - tx, count);
+				kernel_neon_end();
+				for (r = 0; r < x2 - tx; r++) {
+					size_t off = (tx + r) * sdev->pitch +
+						     (sdev->scan_width - y2) * 4;
+
+					iosys_map_memcpy_to(&sdev->screen_base, off,
+							    sdev->tile + r * SIMPLEDRM_TILE,
+							    count * 4);
+				}
+				continue;
+			}
+#endif
 			for (x = tx; x < x2; x++) {
 				const u8 *px = src + x * 4;
 				long step = src_pitch;
@@ -962,6 +996,8 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 		sdev->rotation = 0;
 	}
 	if (sdev->rotation) {
+		sdev->tile = devm_kmalloc_array(&pdev->dev, SIMPLEDRM_TILE * SIMPLEDRM_TILE,
+						sizeof(u32), GFP_KERNEL);
 		sdev->row = devm_kmalloc_array(&pdev->dev, max(width, height), sizeof(u32),
 					       GFP_KERNEL);
 		if (!sdev->row)
