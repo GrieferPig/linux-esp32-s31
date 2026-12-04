@@ -291,12 +291,17 @@
 &i2c2 {
 	status = "okay";
 
+	/*
+	 * The headphone jack codec, /arm-io/i2c2/audio-codec in the ADT.
+	 * Tip sense is inverted, as on Apple's other CS42L83 boards.
+	 */
 	jack_codec: audio-codec@48 {
 		compatible = "cirrus,cs42l83";
 		reg = <0x48>;
 		reset-gpios = <&pinctrl_ap 67 GPIO_ACTIVE_HIGH>;
 		interrupts-extended = <&pinctrl_ap 50 IRQ_TYPE_LEVEL_LOW>;
 		#sound-dai-cells = <0>;
+		cirrus,ts-inv = <1>;
 		sound-name-prefix = "Jack";
 	};
 };
