@@ -107,15 +107,11 @@
 		stride = <8192>;
 		format = "x8r8g8b8";
 		/*
-		 * The panel is portrait and scans out 2048 x 1536, turned:
-		 * simpledrm presents 1536 x 2048 and turns each damaged
-		 * rectangle as it copies it, so that compositors and fbcon
-		 * render unrotated: upright pixel (x, y) at scanout
-		 * (2047 - y, x), the turn fbcon=rotate:1 used to draw on
-		 * simplefb.  The touchscreen's axes are already the upright
-		 * ones.
+		 * No "rotation": match apple-sgx KMS's native 2048 x 1536
+		 * landscape scanout (Home on left), as s5l8940x-k93.dts does,
+		 * so simpledrm, apple-sgx, touch@0 (touchscreen-swapped-x-y),
+		 * and accelerometer@19 (mount-matrix) all share the same axes.
 		 */
-		rotation = <90>;
 	};
 
 	reserved-memory {
@@ -729,6 +725,15 @@
 			accelerometer@19 {
 				compatible = "st,lis331dlh-accel";
 				reg = <0x19>;
+				/*
+				 * ADT /arm-io/i2c2/accelerometer orientation is
+				 * diag(1, -1, 1) in iOS portrait axes; turned
+				 * to the 2048x1536 landscape scanout (Home on
+				 * left) and IIO gravity sign.
+				 */
+				mount-matrix = "0", "-1", "0",
+					       "-1", "0", "0",
+					       "0", "0", "-1";
 			};
 
 			als@39 {
@@ -771,12 +776,11 @@
 				 * (measured: driven high the chip never enters HBPP).
 				 * The boot tool drives it via HXT_IOC_SET_DL. */
 				download-gpios = <&gpio 166 1>;
-				/* The panel's y grows bottom to top.  Measured on an
-				 * iPad3,3 (J2A), whose Z2 firmware is byte-identical to
-				 * this board's J1.mtprops: without this property the
-				 * top-left corner read (28, 3947), with it (94, 156).
-				 * The P105 sets it too. */
-				touchscreen-inverted-y;
+				/* The digitizer is portrait with y growing bottom
+				 * to top (measured on J2A), and the scanout is
+				 * landscape with Home on left: screen x = y,
+				 * screen y = x, matching s5l8940x-k93.dts. */
+				touchscreen-swapped-x-y;
 				clocks = <&uart_clk>;
 			};
 		};
