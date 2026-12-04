@@ -1,0 +1,49 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * What the iPhone 11, 11 Pro and 11 Pro Max share beyond the other A13
+ * iPhones.
+ *
+ * Touch (ADT /arm-io/spi1/multi-touch, "gen-mt-decider", hbpp-version
+ * 0x103): on SPI1 with chip select AP GPIO 95 (function-enable_cs) and reset
+ * AP GPIO 197 (function-reset), its interrupt AOP GPIO 34, level low
+ * (function-set_int_config, group 6). Its core supply and the enable of its
+ * clock are switched by the SMC (function-power_ldo, function-clock_enable).
+ * Each board adds what else powers it, names its firmware and gives the
+ * panel's size; m1n1 passes the unit's calibration and firmware personality
+ * through touchscreen0.
+ */
+
+/ {
+	aliases {
+		touchscreen0 = &touchscreen;
+	};
+};
+
+&smc {
+	regulators {
+		/* ADT multi-touch function-power_ldo = pKW4('rBK3', 0x5020000) */
+		touch_core: touch-core {
+			regulator-name = "touch-core";
+		};
+
+		/* ADT multi-touch function-clock_enable = pKW4('gP00', 0x8000000) */
+		touch_clken: touch-clock {
+			regulator-name = "touch-clock";
+		};
+	};
+};
+
+&spi1 {
+	cs-gpios = <&pinctrl_ap 95 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		reset-gpios = <&pinctrl_ap 197 GPIO_ACTIVE_LOW>;
+		core-supply = <&touch_core>;
+		clken-supply = <&touch_clken>;
+		/* ADT multi-touch interrupts = <0x22 0x06000001>: pin 34, group 6, level low */
+		interrupts-extended = <&pinctrl_aop 34 IRQ_TYPE_LEVEL_LOW>;
+	};
+};

@@ -4,6 +4,7 @@
 #include "t8030.dtsi"
 #include "t8030-common.dtsi"
 #include "t8030-iphone.dtsi"
+#include "t8030-iphone11.dtsi"
 
 / {
 	compatible = "apple,n104", "apple,t8030", "apple,arm-platform";
@@ -32,4 +33,32 @@
 
 &bluetooth0 {
 	brcm,board-type = "apple,moana";
+};
+
+/*
+ * The touch controller's analog supply: the ADT multi-touch node's
+ * function-power_ana = dpLE(0x302) on the Chestnut display PMU at I2C2 0x27
+ * (/arm-io/i2c2/display-pmu), register 0x05 bit 0x10, as on the A9 iPhones.
+ */
+&i2c2 {
+	status = "okay";
+
+	display-pmu@27 {
+		compatible = "apple,chestnut-pmic";
+		reg = <0x27>;
+
+		touch_hv: regulator-touch-hv {
+			compatible = "apple,chestnut-touch-hv-regulator";
+			regulator-name = "touch-hv";
+		};
+	};
+};
+
+/* Firmware/N104_Multitouch.im4p; the panel's 828 x 1792 pixels */
+&touchscreen {
+	compatible = "apple,n104-touchscreen";
+	hv-supply = <&touch_hv>;
+	firmware-name = "apple/n104-touch";
+	touchscreen-size-x = <828>;
+	touchscreen-size-y = <1792>;
 };

@@ -9,6 +9,7 @@
 #include "t8030.dtsi"
 #include "t8030-common.dtsi"
 #include "t8030-iphone.dtsi"
+#include "t8030-iphone11.dtsi"
 
 / {
 	compatible = "apple,d421", "apple,t8030", "apple,arm-platform";
@@ -53,4 +54,12 @@
 
 &bluetooth0 {
 	brcm,board-type = "apple,hei";
+};
+
+/* Firmware/D421_Multitouch.im4p; the panel's 1125 x 2436 pixels */
+&touchscreen {
+	compatible = "apple,d421-touchscreen";
+	firmware-name = "apple/d421-touch";
+	touchscreen-size-x = <1125>;
+	touchscreen-size-y = <2436>;
 };
