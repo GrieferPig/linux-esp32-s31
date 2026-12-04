@@ -38,6 +38,7 @@ properties:
           - apple,d201-touchscreen
           - apple,d21-touchscreen
           - apple,d79-touchscreen
+          - apple,n51-touchscreen
           - apple,n61-touchscreen
           - apple,n102-touchscreen
           - apple,n66-touchscreen
@@ -416,6 +417,7 @@ allOf:
             - apple,j127-touchscreen
             - apple,j207-touchscreen
             - apple,j208-touchscreen
+            - apple,n51-touchscreen
             - apple,n61-touchscreen
             - apple,n102-touchscreen
             - apple,n66-touchscreen
@@ -515,7 +517,9 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,n61-touchscreen
+          enum:
+            - apple,n51-touchscreen
+            - apple,n61-touchscreen
     then:
       properties:
         apple,z2-cal-blob:
