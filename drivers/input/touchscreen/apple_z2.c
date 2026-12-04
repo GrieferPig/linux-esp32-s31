@@ -6011,6 +6011,19 @@ static const struct apple_z2_chip_info apple_z2_iphone8_gsm_info = {
 	.variant = APPLE_Z2_VARIANT_D201,
 };
 
+/*
+ * The iPhone SE (2nd generation) has the iPhone 8's controller generation
+ * (ADT hid-merge-personality C1F5D,5 next to the iPhone 8's C1F5D,3 and ,4;
+ * its MTFW speaks Z2) and its supplies: Chestnut function-power_ana and the
+ * SMC's rBK3 function-power_ldo with the same code. Its ADT names the SPI
+ * transport hid-transport,spi where the iPhone 8's is hid-transport,k1; it
+ * runs on the iPhone 8 backend until a device shows what that changes.
+ */
+static const struct apple_z2_chip_info apple_z2_d79_info = {
+	.name = "iPhone12,8 Touchscreen",
+	.variant = APPLE_Z2_VARIANT_D20,
+};
+
 static bool apple_z2_spi_uses_d21_backend(struct spi_device *spi)
 {
 	const struct apple_z2_chip_info *info = spi_get_device_match_data(spi);
@@ -6580,6 +6593,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,d101-touchscreen", .data = &apple_z2_d101_info },
 	{ .compatible = "apple,d20-touchscreen", .data = &apple_z2_iphone8_global_info },
 	{ .compatible = "apple,d201-touchscreen", .data = &apple_z2_iphone8_gsm_info },
+	{ .compatible = "apple,d79-touchscreen", .data = &apple_z2_d79_info },
 	{ .compatible = "apple,d21-touchscreen", .data = &apple_z2_iphone8_plus_info },
 	{ .compatible = "apple,n61-touchscreen", .data = &apple_z2_n61_info },
 	{ .compatible = "apple,n56-touchscreen", .data = &apple_z2_n56_info },
@@ -6613,6 +6627,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "d101-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d101_info },
 	{ .name = "d20-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_global_info },
 	{ .name = "d201-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_gsm_info },
+	{ .name = "d79-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d79_info },
 	{ .name = "d21-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_iphone8_plus_info },
 	{ .name = "n61-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n61_info },
 	{ .name = "n56-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_n56_info },
