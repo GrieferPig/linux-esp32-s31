@@ -7,7 +7,7 @@
 
 /*
  * The A13 devices have a Lightning port: the DWC3 is a fixed high-speed
- * peripheral. D421, N104 and D79 carry the same PHY tunables.
+ * peripheral. D421, N104, D79, J181 and J182 carry the same PHY tunables.
  */
 &usb2phy {
 	apple,cfg0-device = <0x27373bf3>;

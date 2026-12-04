@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Apple iPad (Cellular, 9th generation), iPad12,2 (J182)
+ */
+/dts-v1/;
+
+#include "t8030-ipad9.dtsi"
+
+/ {
+	compatible = "apple,j182", "apple,t8030", "apple,arm-platform";
+	model = "Apple iPad (Cellular, 9th generation)";
+};

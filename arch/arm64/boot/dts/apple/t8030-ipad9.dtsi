@@ -1,0 +1,34 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * Apple iPad (9th generation)
+ *
+ * Parts common to the iPad 9 (Wi-Fi, J181) and (Cellular, J182), from
+ * Apple's device trees (j181ap, j182ap): the shared A13 parts, with the same
+ * USB PHY tunables as the A13 iPhones.
+ *
+ * Its Wi-Fi (a BCM4355 on PCIe port 0 with a UART control link, REG_ON
+ * pKW4('gP05', 0)) and its touch (SPI3, K1F19,12, the PMGR touch clock at
+ * 24 MHz, supplies rLDd and rBK3) follow.
+ */
+
+#include "t8030.dtsi"
+#include "t8030-common.dtsi"
+
+/ {
+	chassis-type = "tablet";
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+		stdout-path = "serial0:115200n8";
+
+		framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by loader */
+
+			/* Format properties will be added by loader */
+			status = "disabled";
+		};
+	};
+};
