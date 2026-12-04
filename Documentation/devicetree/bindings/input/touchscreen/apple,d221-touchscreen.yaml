@@ -4,14 +4,16 @@
 $id: http://devicetree.org/schemas/input/touchscreen/apple,d221-touchscreen.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple iPhone X, XS and XR HIDSPI touchscreens
+title: Apple iPhone X, XS, XR and 11 HIDSPI touchscreens
 
 maintainers:
   - Eduardo Martins <eduardo@martins.ws>
 
 description:
-  The touch controllers of the iPhone X and XS (ADT "hid-transport,k1") and the
-  iPhone XR (ADT "hid-transport,spi") on an SPI bus. They start in an HBPP
+  The touch controllers of the iPhone X and XS (ADT "hid-transport,k1"), the
+  iPhone XR (ADT "hid-transport,spi") and the iPhone 11, 11 Pro and 11 Pro Max
+  (ADT "gen-mt-decider") on an SPI bus. The 11 Pro and Pro Max, with OLED
+  panels, have no analog supply from a display PMU. They start in an HBPP
   bootloader that loads the firmware from the host, then report touches over
   Apple's HIDSPI transport. The per-unit calibrations come from the ADT's
   multi-touch node; the bootloader copies them through the touchscreen0
@@ -39,16 +41,38 @@ allOf:
         ana-supply: false
         clocks: false
       required:
-        - hv-supply
         - core-supply
         - clken-supply
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,n104-touchscreen
+              - apple,n841-touchscreen
+    then:
+      required:
+        - hv-supply
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,d421-touchscreen
+    then:
+      properties:
+        hv-supply: false
 
 properties:
   compatible:
     oneOf:
       - enum:
           - apple,d221-touchscreen
+          - apple,d421-touchscreen
+          - apple,n104-touchscreen
           - apple,n841-touchscreen
+      - items:
+          - const: apple,d431-touchscreen
+          - const: apple,d421-touchscreen
       - items:
           - enum:
               - apple,d321-touchscreen
