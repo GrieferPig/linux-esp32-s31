@@ -1290,6 +1290,30 @@ static const struct apple_pmic_gpio_info d2255_gpio_info = {
 	.output_update_mask = BIT(4) | BIT(3) | BIT(0),
 };
 
+/*
+ * Aria/D2257 (A9X): 31 event bytes at 0x140/0x1c0 (248 events),
+ * GPIO line N is event 0x30 + N, and ADC completion is event 184 (0xb8).
+ */
+static const struct apple_pmic_event_info d2257_event_info = {
+	.status_base = 0x140,
+	.mask_base = 0x1c0,
+	.bytes = 31,
+	.gpio_event = 0x30,
+};
+
+/*
+ * D2257 has 22 GPIOs whose input levels sit at 0x186, eight lines per byte,
+ * as on the D2333, D2365 and D2400. Leave direction and output setup to the
+ * boot firmware for now.
+ */
+static const struct apple_pmic_gpio_info d2257_gpio_info = {
+	.label = "d2257-pmic-gpio",
+	.ngpio = 22,
+	.input_base = 0x186,
+	.input_only = true,
+	.events = &d2257_event_info,
+};
+
 static const struct apple_pmic_gpio_info d2333_gpio_info = {
 	.label = "d2333-pmic-gpio",
 	.ngpio = ARRAY_SIZE(d2333_gpio_config_regs),
@@ -1414,6 +1438,10 @@ static const struct of_device_id d2365_gpio_of_match[] = {
 	{
 		.compatible = "apple,d2255-pmic-gpio",
 		.data = &d2255_gpio_info,
+	},
+	{
+		.compatible = "apple,d2257-pmic-gpio",
+		.data = &d2257_gpio_info,
 	},
 	{
 		.compatible = "apple,d2333-pmic-gpio",
