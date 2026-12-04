@@ -382,8 +382,10 @@ struct adbe {
 	u32 next_stride;
 	u32 next_format;
 	bool next_dirty;
-	/* Commit tail only. */
+	/* Commit tail only: the layer the last packet put on screen. */
 	u32 cur_base;
+	u32 cur_stride;
+	u32 cur_format;
 	bool boot_black;
 
 	/* Protected by drm.event_lock. */
@@ -701,6 +703,8 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 			  jiffies + msecs_to_jiffies(ADBE_FLIP_TIMEOUT_MS));
 
 	adbe->cur_base = base;
+	adbe->cur_stride = stride;
+	adbe->cur_format = format;
 	return 0;
 }
 
@@ -745,6 +749,8 @@ static void adbe_park_pipe(struct adbe *adbe)
 		spin_unlock_irqrestore(&adbe->drm.event_lock, flags);
 	}
 	adbe->cur_base = adbe->boot_base;
+	adbe->cur_stride = adbe->boot_stride;
+	adbe->cur_format = adbe->boot_format;
 }
 
 /*
@@ -1056,6 +1062,7 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 {
 	struct adbe *adbe = to_adbe(crtc->dev);
 	struct drm_pending_vblank_event *event = crtc->state->event;
+	bool cm_changed = false;
 	unsigned long flags;
 
 	crtc->state->event = NULL;
@@ -1064,12 +1071,19 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 			adbe_prc_load(adbe, crtc->state->gamma_lut);
 		if (adbe->has_cm) {
 			adbe_cm_set(adbe, crtc->state->ctm);
-			adbe->next_dirty = true;	/* the matrix goes in a packet */
+			cm_changed = true;
 		}
 	}
 	if (adbe->next_dirty) {
 		adbe->next_dirty = false;
 		adbe_kick(adbe, adbe->next_format, adbe->next_base, adbe->next_stride, &event);
+	} else if (cm_changed) {
+		/*
+		 * The matrix goes in a packet, which also carries the layer.
+		 * Without a plane update in this commit, repeat the layer on
+		 * screen: the boot framebuffer before the first frame.
+		 */
+		adbe_kick(adbe, adbe->cur_format, adbe->cur_base, adbe->cur_stride, &event);
 	}
 	if (!event)
 		return;
@@ -2192,6 +2206,8 @@ static int adbe_adopt(struct adbe *adbe)
 	adbe->boot_base1 = readl(adbe->regs + ADP_BASE + 4);
 	adbe->boot_stride1 = readl(adbe->regs + ADP_STRIDE + 4);
 	adbe->cur_base = base;
+	adbe->cur_stride = stride;
+	adbe->cur_format = adbe->boot_format;
 	adbe->bus_offset = adbe->boot.start - (base & ~ADBE_ADDR_TAG);
 	adbe->saved_inten = readl(adbe->regs + ADP_INTEN);
 
