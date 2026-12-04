@@ -108,10 +108,9 @@
 	};
 };
 
-/* The G6430: firmware boot, commands and runtime PM run on the J71 */
+/* The S5L8965X's G6430 */
 &gpu {
 	compatible = "apple,s5l8965x-gpu", "apple,s5l8960x-gpu";
-	status = "okay";
 };
 
 &framebuffer0 {

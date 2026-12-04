@@ -19,6 +19,10 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 
+	aliases {
+		gpu = &gpu;	/* the bootloader fills its OPP table */
+	};
+
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -89,6 +93,17 @@
 		};
 	};
 
+	/*
+	 * The GPU's performance states. The bootloader (m1n1) fills one entry
+	 * per powered state from the Apple device tree's sgx node: opp-hz,
+	 * opp-microvolt and opp-level, the state number the GPU's power
+	 * controller takes. iBoot sets them per chip, so they differ between
+	 * units of one board. The table stays empty without it.
+	 */
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -100,7 +115,8 @@
 		 * The G6430 (Apple's G3). Registers, interrupts and power
 		 * gate as Apple's device trees give them (sgx, gpu,s5l8960x):
 		 * the fifth interrupt is the firmware's, the second
-		 * meta-sw-interrupt tuple. On for the boards it was run on.
+		 * meta-sw-interrupt tuple. On for every A7 board: each has the
+		 * GPU, and its firmware comes from the board's own iOS.
 		 */
 		gpu: gpu@201000000 {
 			compatible = "apple,s5l8960x-gpu";
@@ -116,8 +132,8 @@
 				     <AIC_IRQ 86 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 87 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 88 IRQ_TYPE_LEVEL_HIGH>;
+			operating-points-v2 = <&gpu_opp>;
 			firmware-name = "apple/gfx-s5l8960x.bin";
-			status = "disabled";
 		};
 
 		cpufreq: performance-controller@202220000 {
