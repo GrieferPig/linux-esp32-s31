@@ -3614,6 +3614,9 @@ void dwc2_hsotg_core_disconnect(struct dwc2_hsotg *hsotg)
 
 void dwc2_hsotg_core_connect(struct dwc2_hsotg *hsotg)
 {
+	/* A held soft role switch keeps the pull-up off until USB_ROLE_DEVICE */
+	if (hsotg->role_sw_hold)
+		return;
 	/* remove the soft-disconnect and let's go */
 	if (!hsotg->role_sw || (dwc2_readl(hsotg, GOTGCTL) & GOTGCTL_BSESVLD))
 		dwc2_clear_bit(hsotg, DCTL, DCTL_SFTDISCON);
