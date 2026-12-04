@@ -852,7 +852,6 @@
 		 * domain on; the driver holds them before it evicts simpledrm.
 		 * It takes over only boot formats it keeps as they are (the
 		 * iPad 8's 8-bit word); elsewhere simpledrm stays.
-		 * disp0_hilo is left out: it is a virtual alias of ppp (dr1408).
 		 */
 		disp0: display-pipe@230000000 {
 			compatible = "apple,t8020-display-pipe";
@@ -862,9 +861,9 @@
 			power-domains = <&ps_disp0_busif>, <&ps_disp0_fe>,
 					<&ps_disp0_be>, <&ps_disp0_gp0>,
 					<&ps_disp0_gp1>, <&ps_disp0_ppp>,
-					<&ps_mipi_dsi>;
+					<&ps_disp0_hilo>, <&ps_mipi_dsi>;
 			power-domain-names = "busif", "fe", "be", "gp0", "gp1",
-					     "ppp", "mipi";
+					     "ppp", "hilo", "mipi";
 		};
 
 		/*

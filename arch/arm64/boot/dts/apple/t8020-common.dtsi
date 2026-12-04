@@ -29,7 +29,7 @@
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
-			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_ppp>;
+			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_hilo &ps_disp0_ppp>;
 			/* Format properties will be added by loader */
 			status = "disabled";
 		};
@@ -60,6 +60,16 @@
 };
 
 &ps_mipi_dsi {
+	apple,always-on;
+	apple,manual-pm;
+};
+
+/*
+ * Nothing else uses disp0_hilo, so without this it goes off as unused right
+ * after boot: on the iPhone XS Max the pipe then stalls and the panel shows
+ * solid red.
+ */
+&ps_disp0_hilo {
 	apple,always-on;
 	apple,manual-pm;
 };
