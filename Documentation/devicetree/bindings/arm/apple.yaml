@@ -85,6 +85,7 @@ description: |
   Devices based on the "A13" SoC:
 
   - iPhone 11 Pro
+  - iPhone 11 Pro Max
   - iPhone SE (2nd generation)
   - iPhone 11
 
@@ -337,6 +338,7 @@ properties:
         items:
           - enum:
               - apple,d421 # iPhone 11 Pro
+              - apple,d431 # iPhone 11 Pro Max
               - apple,d79 # iPhone SE (2nd generation)
               - apple,n104 # iPhone 11
           - const: apple,t8030
