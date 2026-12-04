@@ -231,7 +231,7 @@
 			/* The boot loader adds this unit's ADT calibration table. */
 			/* A conservative window, not Apple's production limits. */
 			apple,pack-limits = <150 350 3400000 4200000 (-2000000) 2000000>;
-			/* 1.5 A only while the Lightning VBUS reads 4.75-5.5 V. */
+			/* Up to 1.5 A while Lightning VBUS stays in the 5 V window. */
 			input-current-limit-microamp = <1500000>;
 			io-channels = <&orion_vbus 0>;
 			io-channel-names = "vbus";
@@ -509,8 +509,9 @@
 	};
 };
 
-/* The Lightning charger sets the data role once the source is known. */
+/* The Lightning charger sets the data role and receives the USB host budget. */
 &usb2dev {
+	usb-psy-name = "lightning";
 	usb-role-switch;
 
 	port {
