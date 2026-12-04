@@ -1,0 +1,58 @@
+// SPDX-License-Identifier: GPL-2.0-only OR MIT
+/*
+ * What the A13 iPhones share: the iPhone 11, 11 Pro, 11 Pro Max and SE
+ * (2nd generation).
+ *
+ * Wi-Fi and Bluetooth (ADT /arm-io/apcie/pci-bridge2/wlan and
+ * bluetooth-pcie, "wlan-pcie,bcm4378"): one BCM4378 module on PCIe port 2,
+ * Wi-Fi function 0, Bluetooth function 1, CLKREQ# on AP GPIO 33 and PERST#
+ * on 35. Its power (WL_REG_ON) is the amfm node's function-reg_on =
+ * pKW4('gP11', 0), switched by the SMC; a full iBoot leaves it on, a boot
+ * through a patched iBSS does not. Each board names its module, the ADT's
+ * /arm-io/wlan module-instance.
+ */
+
+/ {
+	aliases {
+		bluetooth0 = &bluetooth0;
+		wifi0 = &wifi0;
+	};
+};
+
+&smc {
+	regulators {
+		compatible = "apple,t8030-smc-regulator";
+
+		wlan_reg_on: wlan-reg-on {
+			regulator-name = "wlan-reg-on";
+		};
+	};
+};
+
+&pcie_dart2 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&port02 {
+	bus-range = <1 1>;
+
+	wifi0: wifi@0,0 {
+		compatible = "pci14e4,4425";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+		vdd-supply = <&wlan_reg_on>;
+		/* To be filled by the loader */
+		local-mac-address = [00 00 00 00 00 00];
+		apple,antenna-sku = "XX";
+	};
+
+	bluetooth0: bluetooth@0,1 {
+		compatible = "pci14e4,5f69";
+		reg = <0x10100 0x0 0x0 0x0 0x0>;
+		/* To be filled by the loader */
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};

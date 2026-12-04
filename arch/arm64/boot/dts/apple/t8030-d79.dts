@@ -3,6 +3,7 @@
 
 #include "t8030.dtsi"
 #include "t8030-common.dtsi"
+#include "t8030-iphone.dtsi"
 
 / {
 	compatible = "apple,d79", "apple,t8030", "apple,arm-platform";
@@ -22,4 +23,13 @@
 			status = "disabled";
 		};
 	};
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,fiti";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,fiti";
 };
