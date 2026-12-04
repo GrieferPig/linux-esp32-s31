@@ -2752,11 +2752,6 @@ static bool pvr_apple_s8003_vm_evictable(struct pvr_apple *apple,
 	return true;
 }
 
-static bool s8003_pm_shared_param = true;
-module_param_named(apple_pm_shared, s8003_pm_shared_param, bool, 0644);
-MODULE_PARM_DESC(apple_pm_shared,
-		 "Apple A9: one PM pool per set index for all VMs (default 1); read when a set first gets a pool");
-
 static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
@@ -2773,9 +2768,9 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   READ_ONCE(s->gpu_jobs[0]), READ_ONCE(s->gpu_jobs[1]),
 		   READ_ONCE(s->gpu_zero[0]), READ_ONCE(s->gpu_zero[1]));
 	mutex_lock(&apple->submit_lock);
-	seq_printf(m, "a9 pm pools bytes %lld shared %d (pools %u x %u blocks) guard_waits %lld\n",
-		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s8003_pm_shared_param),
-		   READ_ONCE(s->pm_shared_count), S8003_PM_BLOCKS_MAX,
+	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
+		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
+		   S8003_PM_BLOCKS_MAX,
 		   atomic64_read(&s->pm_guard_waits));
 	xa_for_each(&s->vms, index, vm) {
 		for (i = 0; i < ARRAY_SIZE(vm->pm); i++) {
@@ -2908,7 +2903,7 @@ static int s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 			mutex_unlock(&apple->submit_lock);
 		}
 		mutex_lock(&apple->submit_lock);
-		if (!pm->pool && !pm->next_pool && READ_ONCE(s8003_pm_shared_param)) {
+		if (!pm->pool && !pm->next_pool) {
 			mutex_unlock(&apple->submit_lock);
 			err = s8003_pm_shared_get(apple, i);
 			if (err)
@@ -3016,6 +3011,13 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 		return s8003_submit_error(apple, vm, "geometry", -EBUSY, S8003_REFUSED_PM,
 					  "no PM set");
 
+	/*
+	 * The VMs' sets of one index share a pool: wait until the scene of the
+	 * pool's previous user is done. This relies on a scene's geometry and
+	 * fragment jobs being armed in one submission: the job dependencies then
+	 * order this geometry job after the previous VM's fragment job, so a
+	 * scene with td_seq still 0 has no fragment job that could come later.
+	 */
 	if (pm->shared) {
 		unsigned int idx = pm - vm->pm;
 		const struct s8003_pm *user = s->pm_shared[idx].user;
