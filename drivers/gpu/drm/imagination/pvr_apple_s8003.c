@@ -68,11 +68,13 @@
 #include <linux/of_address.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
+#include <linux/units.h>
 #include <linux/workqueue.h>
 #include <linux/xarray.h>
 
@@ -262,7 +264,7 @@ struct t7000_soc {
 	bool a8_globals;		/* perf records, voltage manager, SOC_TVM (A8) */
 	u32 bridge_reg, bridge_val;	/* the first bridge's one store */
 	const u32 *platform_38;		/* PLATFORM +0x38: the CSC block, 30 words */
-	const u32 *mhz, *mv;		/* the ADT's perf-states, 7 rows */
+	const u32 *mhz, *mv;		/* the ADT's perf-states, 7 rows, without an OPP table */
 	u32 perf_count;			/* PLATFORM +0x310 */
 	bool fence;			/* a FenceBuffer named to the firmware */
 	bool slc;			/* SLC_CTRL_MISC and 0x3808 in the boot stream */
@@ -555,6 +557,7 @@ struct pvr_apple_s8003 {
 	void __iomem *bridges;		/* the GPU's two bus bridges */
 	u8 *border;			/* BorderColorTable's contents (firmware file) */
 	u32 chip_info[3];		/* PLATFORM +0x300..+0x308, from the core's ID */
+	u32 mhz[7], mv[7];		/* PLATFORM +0x314, +0x354: the performance rows */
 	struct s8003_mem hwobj[4];	/* the hardware objects at 0x8_00000000 */
 	struct s8003_mem a7_scratch;	/* the A7's: GPU VA 0xff_ffff_f000 */
 	bool t7000_pio_mapped;
@@ -3967,7 +3970,11 @@ static const u32 s5l8960x_platform_38[] = {
 	0x00000200, 0x1e740319, 0x0fa00200, 0x00a80f10, 0x03b60200, 0x1e250000,
 };
 
-/* The J71's live ADT sgx perf-states (7 rows of {Hz, mV}; iBoot fills them) */
+/*
+ * The J71's live ADT sgx perf-states (7 rows of {Hz, mV}; iBoot fills them
+ * per chip): the S5L8965X's rows when the bootloader left its OPP table
+ * empty (t7000_perf_rows())
+ */
 static const u32 s5l8960x_mhz[7] = { 0, 330, 390, 450, 165, 195, 225 };
 static const u32 s5l8960x_mv[7] = { 600, 871, 937, 1000, 871, 937, 1000 };
 
@@ -4162,9 +4169,9 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 		      s->chip_info[0] ? s->chip_info[i] : soc->chip_info[i]);
 	put32(platform + 0x30c, 3);	/* the highest performance state */
 	put32(platform + 0x310, soc->perf_count);
-	for (i = 0; i < ARRAY_SIZE(t7000_mhz); i++) {
-		put32(platform + 0x314 + 4 * i, soc->mhz[i]);
-		put32(platform + 0x354 + 4 * i, soc->mv[i]);
+	for (i = 0; i < ARRAY_SIZE(s->mhz); i++) {
+		put32(platform + 0x314 + 4 * i, s->mhz[i]);
+		put32(platform + 0x354 + 4 * i, s->mv[i]);
 	}
 	/* The interrupt to the host: its word and bit among the AIC's software sets (P4 0x10, 0x400) */
 	put32(platform + 0x494, 4 * (s->irq / 32));
@@ -6631,6 +6638,58 @@ static void __iomem *t7000_ioremap(struct device *dev, const char *name)
 }
 
 /*
+ * The performance rows the firmware is told (PLATFORM +0x314, +0x354): MHz
+ * and mV of states 1-6, state 0 being off. iBoot sets them per chip: four
+ * iPad mini 2 (J85) units gave four sets, up to 66 mV apart. With an OPP
+ * table in the device tree, m1n1 fills it at each boot from the Apple
+ * device tree's sgx perf-states, and the rows come from it. An empty table
+ * (an older m1n1) stops the GPU rather than guess a unit's voltages, except
+ * on the S5L8965X (iPad Air), which ran the J71's rows before it had a
+ * table and keeps them. Without a table, the SoC's rows (A8).
+ */
+static int t7000_perf_rows(struct pvr_apple_s8003 *s)
+{
+	struct device *dev = apple_dev(s->apple);
+	const struct t7000_soc *soc = s->v->soc;
+	unsigned int level;
+
+	memcpy(s->mhz, soc->mhz, sizeof(s->mhz));
+	memcpy(s->mv, soc->mv, sizeof(s->mv));
+	if (!of_property_present(dev->of_node, "operating-points-v2"))
+		return 0;
+
+	if (dev_pm_opp_get_opp_count(dev) <= 0) {
+		if (of_device_is_compatible(dev->of_node, "apple,s5l8965x-gpu")) {
+			dev_warn(dev, "GPU performance table empty (m1n1 too old): the J71's rows\n");
+			return 0;
+		}
+		return dev_err_probe(dev, -ENODEV,
+				     "GPU performance table empty: m1n1 too old to fill it, GPU not started\n");
+	}
+
+	for (level = 1; level < ARRAY_SIZE(s->mhz); level++) {
+		struct dev_pm_opp *opp = dev_pm_opp_find_level_exact(dev, level);
+		unsigned long hz, uv;
+
+		if (IS_ERR(opp))
+			return dev_err_probe(dev, PTR_ERR(opp),
+					     "GPU performance table: no state %u\n", level);
+		hz = dev_pm_opp_get_freq(opp);
+		uv = dev_pm_opp_get_voltage(opp);
+		dev_pm_opp_put(opp);
+		if (hz < 100 * HZ_PER_MHZ || hz > 600 * HZ_PER_MHZ || hz % HZ_PER_MHZ ||
+		    uv < 500000 || uv > 1200000 || uv % 1000)
+			return dev_err_probe(dev, -EINVAL,
+					     "GPU performance state %u: %lu Hz, %lu uV out of range\n",
+					     level, hz, uv);
+		s->mhz[level] = hz / HZ_PER_MHZ;
+		s->mv[level] = uv / 1000;
+	}
+	dev_info(dev, "GPU performance rows from this boot's OPP table\n");
+	return 0;
+}
+
+/*
  * The power manager's and the bridges' registers, and BorderColorTable's
  * contents: 0x800 bytes of the kext's data (0xfffffff0088f1460), shipped
  * beside the firmware. Without them the GPU is not started: the firmware
@@ -6642,6 +6701,10 @@ static int t7000_init(struct pvr_apple *apple)
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	const struct firmware *border;
 	int err;
+
+	err = t7000_perf_rows(s);
+	if (err)
+		return err;
 
 	s->pmgr = t7000_ioremap(dev, "pmgr");
 	s->bridges = t7000_ioremap(dev, "bridges");

@@ -413,6 +413,12 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	if (IS_ERR(apple->fender))
 		return PTR_ERR(apple->fender);
 
+	/*
+	 * Before init, which may read the chip's rows from it, and before
+	 * powering on: power_on() requests the fastest state.
+	 */
+	pvr_apple_opp_init(apple);
+
 	err = apple->chip->init(apple);
 	if (err)
 		return err;
@@ -426,9 +432,6 @@ static int pvr_apple_power_init(struct pvr_device *pvr_dev)
 	err = devm_add_action(dev, pvr_apple_stop_firmware, apple);
 	if (err)
 		return err;
-
-	/* Before powering on: power_on() requests the fastest state */
-	pvr_apple_opp_init(apple);
 
 	/*
 	 * Each runtime resume boots the firmware again: idle for longer than
