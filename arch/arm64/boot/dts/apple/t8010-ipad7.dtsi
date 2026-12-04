@@ -38,6 +38,10 @@
 	charge-full-design-microamp-hours = <8557000>;
 };
 
+/*
+ * SPI3's bus clock as measured on a J172 (8815e1007546): 55.384615 MHz,
+ * not the 61.5 MHz the other T8010 boards run their SPI buses from.
+ */
 &spi3_nclk {
 	clock-frequency = <55384615>;
 };
