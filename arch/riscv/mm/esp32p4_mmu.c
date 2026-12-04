@@ -17,6 +17,7 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/slab.h>
+#include <linux/sizes.h>
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/smp.h>
@@ -32,6 +33,9 @@
 #include <linux/proc_fs.h>
 #include <linux/seq_file.h>
 #include <linux/memblock.h>
+#include <linux/libfdt.h>
+#include <linux/of.h>
+#include <linux/of_fdt.h>
 #include <linux/notifier.h>
 #include <linux/oom.h>
 #include <linux/vmstat.h>
@@ -93,6 +97,31 @@ static DEFINE_MUTEX(p4_txn_mutex);
 static DEFINE_RAW_SPINLOCK(p4_hw_lock);
 
 static struct p4_cpu_state p4_cpus[NR_CPUS];
+static unsigned int p4_pmp_hw_slots __ro_after_init;
+static atomic_t st_pmp_extended_grants = ATOMIC_INIT(0);
+
+/* eFuse RD_MAC_SYS_2: wafer major at bit 23 and bits [5:4], minor [3:0]. */
+#define P4_EFUSE_RD_MAC_SYS_2	0x5012d04cUL
+
+static unsigned int __init p4_pmp_detect_slots(void)
+{
+	u32 reg = readl((void __iomem *)P4_EFUSE_RD_MAC_SYS_2);
+	u32 major = (((reg >> 23) & 1U) << 2) | ((reg >> 4) & 3U);
+	u32 rev = major * 100 + (reg & 0xf);
+	unsigned int slots;
+
+	/* ESP32-P4 Chip Revision v3.x User Guide: v3 adds 16 PMP entries. */
+	if (rev == 103)
+		slots = P4_PMP_LEGACY_SLOTS;
+	else if (major == 3)
+		slots = P4_PMP_SLOTS;
+	else
+		panic("esp32p4-mmu: unsupported PMP silicon revision v%u.%u\n",
+		      major, rev % 100);
+	pr_info("esp32p4-mmu: silicon v%u.%u, %u PMP entries per hart\n",
+		major, rev % 100, slots);
+	return slots;
+}
 #define P4_MMU_LINEAR_SLOTS	(P4_MMU_LINEAR_SIZE >> P4_MMU_SLOT_SHIFT)
 static DECLARE_BITMAP(p4_hw_installed_bm, P4_MMU_USER_SLOTS);
 static DECLARE_BITMAP(p4_hw_installed_writable, P4_MMU_USER_SLOTS);
@@ -182,25 +211,43 @@ static inline u32 p4_pmp_napot(u32 base, u32 size)
 
 static inline void p4_write_pmpaddr(int idx, u32 val)
 {
+#define P4_WRITE_PMPADDR(n) case n: csr_write(CSR_PMPADDR0 + n, val); break
 	switch (idx) {
-	case 0:  asm volatile("csrw pmpaddr0,  %0" :: "r"(val)); break;
-	case 1:  asm volatile("csrw pmpaddr1,  %0" :: "r"(val)); break;
-	case 2:  asm volatile("csrw pmpaddr2,  %0" :: "r"(val)); break;
-	case 3:  asm volatile("csrw pmpaddr3,  %0" :: "r"(val)); break;
-	case 4:  asm volatile("csrw pmpaddr4,  %0" :: "r"(val)); break;
-	case 5:  asm volatile("csrw pmpaddr5,  %0" :: "r"(val)); break;
-	case 6:  asm volatile("csrw pmpaddr6,  %0" :: "r"(val)); break;
-	case 7:  asm volatile("csrw pmpaddr7,  %0" :: "r"(val)); break;
-	case 8:  asm volatile("csrw pmpaddr8,  %0" :: "r"(val)); break;
-	case 9:  asm volatile("csrw pmpaddr9,  %0" :: "r"(val)); break;
-	case 10: asm volatile("csrw pmpaddr10, %0" :: "r"(val)); break;
-	case 11: asm volatile("csrw pmpaddr11, %0" :: "r"(val)); break;
-	case 12: asm volatile("csrw pmpaddr12, %0" :: "r"(val)); break;
-	case 13: asm volatile("csrw pmpaddr13, %0" :: "r"(val)); break;
-	case 14: asm volatile("csrw pmpaddr14, %0" :: "r"(val)); break;
-	case 15: asm volatile("csrw pmpaddr15, %0" :: "r"(val)); break;
+	P4_WRITE_PMPADDR(0);
+	P4_WRITE_PMPADDR(1);
+	P4_WRITE_PMPADDR(2);
+	P4_WRITE_PMPADDR(3);
+	P4_WRITE_PMPADDR(4);
+	P4_WRITE_PMPADDR(5);
+	P4_WRITE_PMPADDR(6);
+	P4_WRITE_PMPADDR(7);
+	P4_WRITE_PMPADDR(8);
+	P4_WRITE_PMPADDR(9);
+	P4_WRITE_PMPADDR(10);
+	P4_WRITE_PMPADDR(11);
+	P4_WRITE_PMPADDR(12);
+	P4_WRITE_PMPADDR(13);
+	P4_WRITE_PMPADDR(14);
+	P4_WRITE_PMPADDR(15);
+	P4_WRITE_PMPADDR(16);
+	P4_WRITE_PMPADDR(17);
+	P4_WRITE_PMPADDR(18);
+	P4_WRITE_PMPADDR(19);
+	P4_WRITE_PMPADDR(20);
+	P4_WRITE_PMPADDR(21);
+	P4_WRITE_PMPADDR(22);
+	P4_WRITE_PMPADDR(23);
+	P4_WRITE_PMPADDR(24);
+	P4_WRITE_PMPADDR(25);
+	P4_WRITE_PMPADDR(26);
+	P4_WRITE_PMPADDR(27);
+	P4_WRITE_PMPADDR(28);
+	P4_WRITE_PMPADDR(29);
+	P4_WRITE_PMPADDR(30);
+	P4_WRITE_PMPADDR(31);
 	default: break;
 	}
+#undef P4_WRITE_PMPADDR
 }
 
 static u32 p4_read_pmpaddr(unsigned int slot)
@@ -223,6 +270,22 @@ static u32 p4_read_pmpaddr(unsigned int slot)
 	P4_READ_PMPADDR(13);
 	P4_READ_PMPADDR(14);
 	P4_READ_PMPADDR(15);
+	P4_READ_PMPADDR(16);
+	P4_READ_PMPADDR(17);
+	P4_READ_PMPADDR(18);
+	P4_READ_PMPADDR(19);
+	P4_READ_PMPADDR(20);
+	P4_READ_PMPADDR(21);
+	P4_READ_PMPADDR(22);
+	P4_READ_PMPADDR(23);
+	P4_READ_PMPADDR(24);
+	P4_READ_PMPADDR(25);
+	P4_READ_PMPADDR(26);
+	P4_READ_PMPADDR(27);
+	P4_READ_PMPADDR(28);
+	P4_READ_PMPADDR(29);
+	P4_READ_PMPADDR(30);
+	P4_READ_PMPADDR(31);
 	default: return 0;
 	}
 #undef P4_READ_PMPADDR
@@ -237,6 +300,10 @@ static inline u32 p4_read_pmpcfg(int word)
 	case 1: asm volatile("csrr %0, pmpcfg1" : "=r"(v)); break;
 	case 2: asm volatile("csrr %0, pmpcfg2" : "=r"(v)); break;
 	case 3: asm volatile("csrr %0, pmpcfg3" : "=r"(v)); break;
+	case 4: asm volatile("csrr %0, pmpcfg4" : "=r"(v)); break;
+	case 5: asm volatile("csrr %0, pmpcfg5" : "=r"(v)); break;
+	case 6: asm volatile("csrr %0, pmpcfg6" : "=r"(v)); break;
+	case 7: asm volatile("csrr %0, pmpcfg7" : "=r"(v)); break;
 	default: break;
 	}
 	return v;
@@ -249,6 +316,10 @@ static inline void p4_write_pmpcfg(int word, u32 val)
 	case 1: asm volatile("csrw pmpcfg1, %0" :: "r"(val)); break;
 	case 2: asm volatile("csrw pmpcfg2, %0" :: "r"(val)); break;
 	case 3: asm volatile("csrw pmpcfg3, %0" :: "r"(val)); break;
+	case 4: asm volatile("csrw pmpcfg4, %0" :: "r"(val)); break;
+	case 5: asm volatile("csrw pmpcfg5, %0" :: "r"(val)); break;
+	case 6: asm volatile("csrw pmpcfg6, %0" :: "r"(val)); break;
+	case 7: asm volatile("csrw pmpcfg7, %0" :: "r"(val)); break;
 	default: break;
 	}
 }
@@ -279,6 +350,8 @@ static void p4_pmp_set(int idx, u32 pmpaddr, u8 cfg)
 	cur |= ((u32)cfg << shift);
 	p4_write_pmpaddr(idx, pmpaddr);
 	p4_write_pmpcfg(word, cur);
+	if (idx >= P4_PMP_LEGACY_SLOTS && cfg)
+		atomic_inc(&st_pmp_extended_grants);
 }
 
 static void p4_pmp_clear_dyn(unsigned int cpu)
@@ -286,7 +359,7 @@ static void p4_pmp_clear_dyn(unsigned int cpu)
 	struct p4_cpu_state *state = &p4_cpus[cpu];
 	unsigned int word;
 
-	for (word = 0; word < P4_PMP_CFG_WORDS; word++)
+	for (word = 0; word < p4_pmp_hw_slots / 4; word++)
 		p4_write_pmpcfg(word, state->pmp_cfg_static[word]);
 
 	p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots);
@@ -299,7 +372,7 @@ static void p4_pmp_init_cpu(unsigned int cpu)
 	const u8 rx = P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X;
 	u32 tramp = (u32)(unsigned long)esp32p4_sigreturn_trampoline;
 	u32 napot = p4_pmp_napot(tramp, P4_PMP_GRANULE);
-	unsigned long available = GENMASK(P4_PMP_SLOTS - 1, 0);
+	unsigned long available = GENMASK(p4_pmp_hw_slots - 1, 0);
 	unsigned long slot, sig_slot;
 	unsigned int word;
 
@@ -308,7 +381,7 @@ static void p4_pmp_init_cpu(unsigned int cpu)
 	 * The bootloader owns any L or XL locked entries. A locked TOR entry
 	 * also fixes the preceding pmpaddr as lower bound.
 	 */
-	for (word = 0; word < P4_PMP_CFG_WORDS; word++) {
+	for (word = 0; word < p4_pmp_hw_slots / 4; word++) {
 		u32 cfg = p4_read_pmpcfg(word);
 		unsigned int index;
 
@@ -342,9 +415,10 @@ static void p4_pmp_init_cpu(unsigned int cpu)
 		panic("ESP32-P4 MMU: CPU%u PMP trampoline readback failed", cpu);
 
 	state->pmp_nr_slots = 0;
-	for_each_set_bit(slot, &available, P4_PMP_SLOTS)
+	for_each_set_bit(slot, &available, p4_pmp_hw_slots)
 		state->pmp_slots[state->pmp_nr_slots++] = slot;
 	p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots);
+	pr_info("esp32p4-mmu: CPU%u: %u dynamic PMP slots\n", cpu, state->pmp_nr_slots);
 
 	asm volatile("fence iorw, iorw" ::: "memory");
 }
@@ -381,6 +455,247 @@ static int p4_cache_wb_inval_va(u32 va, u32 size)
 		atomic_inc(&st_cache_errors);
 	return ret;
 }
+
+/*
+ * The boot DT describes physical PSRAM before memblock is capped. Media
+ * ranges beyond the cap have no struct page and cannot enter the buddy
+ * allocator, the user aperture, or vmalloc. Drivers claim a dedicated DT
+ * no-map resource first and retain that claim until DMA and CPU access end.
+ * Use its own numeric VA slot, not an alias in the user/vmalloc apertures.
+ */
+static phys_addr_t p4_media_ram_end __ro_after_init;
+static phys_addr_t p4_media_linear_end __ro_after_init;
+static phys_addr_t p4_boot_ram_size __initdata;
+static phys_addr_t p4_boot_highmem_start __initdata;
+static unsigned long p4_kernel_va_bm[BITS_TO_LONGS(P4_MMU_USER_SLOTS)] __ro_after_init;
+static unsigned long p4_media_va_bm[BITS_TO_LONGS(P4_MMU_USER_SLOTS)] __ro_after_init;
+
+static bool p4_user_range_usable(unsigned long addr, unsigned long len)
+{
+	return addr >= P4_MMU_USER_START && addr < P4_MMU_USER_END &&
+	       len <= P4_MMU_USER_END - addr &&
+	       !esp32p4_mmu_user_va_reserved(addr, len);
+}
+
+bool esp32p4_mmu_user_va_reserved(unsigned long addr, unsigned long len)
+{
+	unsigned long start, end;
+
+	if (!len || addr >= P4_MMU_USER_END)
+		return false;
+	end = addr + min(len, P4_MMU_USER_END - addr);
+	if (end <= P4_MMU_USER_START)
+		return false;
+	start = (max(addr, P4_MMU_USER_START) - P4_MMU_USER_START) >> PAGE_SHIFT;
+	end = PAGE_ALIGN(end - P4_MMU_USER_START) >> PAGE_SHIFT;
+	return find_next_bit(p4_kernel_va_bm, end, start) < end;
+}
+
+static void __init p4_va_mark_boot_range(unsigned long *bm, u64 base, u64 size)
+{
+	u64 hi = min_t(u64, base + size, P4_MMU_USER_END);
+	u64 lo = max_t(u64, base, P4_MMU_USER_START);
+	unsigned int first, last;
+
+	if (!size || lo >= hi)
+		return;
+	first = (lo - P4_MMU_USER_START) >> PAGE_SHIFT;
+	last = PAGE_ALIGN((unsigned long)(hi - P4_MMU_USER_START)) >> PAGE_SHIFT;
+	bitmap_set(bm, first, last - first);
+}
+
+static void __init p4_va_setup_kernel_holes(phys_addr_t ram_end)
+{
+	int node, reserved;
+	unsigned int ac, sc, cells;
+	struct memblock_region *r;
+	const void *fdt = initial_boot_params;
+
+	if (ram_end == P4_MMU_SCRATCH_START && IS_ENABLED(CONFIG_HIGHMEM)) {
+		p4_va_mark_boot_range(p4_kernel_va_bm, P4_MMU_SCRATCH_START, PAGE_SIZE);
+		p4_va_mark_boot_range(p4_kernel_va_bm, P4_MMU_PKMAP_START,
+				      P4_MMU_KMAP_END - P4_MMU_PKMAP_START);
+	} else {
+		/*
+		 * Expansion is for the 8 MiB split. On full-linear boots keep
+		 * direct RAM, larger linear caps and media-only identity VA out.
+		 */
+		p4_va_mark_boot_range(p4_kernel_va_bm, P4_MMU_USER_START,
+				      P4_MMU_LINEAR_END - P4_MMU_USER_START);
+	}
+
+	/* Include physical reservations that came from the FDT header or bootmem. */
+	for_each_reserved_mem_region(r)
+		p4_va_mark_boot_range(p4_kernel_va_bm, r->base, r->size);
+	for_each_mem_region(r)
+		if (memblock_is_nomap(r))
+			p4_va_mark_boot_range(p4_kernel_va_bm, r->base, r->size);
+
+	if (!fdt)
+		return;
+	reserved = fdt_path_offset(fdt, "/reserved-memory");
+	if (reserved < 0)
+		return;
+	ac = fdt_address_cells(fdt, reserved);
+	sc = fdt_size_cells(fdt, reserved);
+	if (!ac || ac > 2 || !sc || sc > 2) {
+		/* Never issue grants for unclassified PSRAM aliases. */
+		p4_va_mark_boot_range(p4_kernel_va_bm, P4_MMU_USER_START,
+				      P4_MMU_LINEAR_END - P4_MMU_USER_START);
+		return;
+	}
+	cells = ac + sc;
+	fdt_for_each_subnode(node, fdt, reserved) {
+		const fdt32_t *reg;
+		const char *status;
+		bool nomap;
+		int n, pos, len;
+
+		status = fdt_getprop(fdt, node, "status", &len);
+		if (status && !((len == 5 && !memcmp(status, "okay", 5)) ||
+				(len == 3 && !memcmp(status, "ok", 3))))
+			continue;
+		reg = fdt_getprop(fdt, node, "reg", &n);
+		if (!reg || n < cells * sizeof(*reg) || n % (cells * sizeof(*reg)))
+			continue;
+		nomap = !!fdt_get_property(fdt, node, "no-map", NULL);
+		for (pos = 0; pos < n / sizeof(*reg); pos += cells) {
+			u64 phys = of_read_number(reg + pos, ac);
+			u64 size = of_read_number(reg + pos + ac, sc);
+
+			/* Saturate before addition, then intersect with the aperture. */
+			size = min(size, U64_MAX - phys);
+			p4_va_mark_boot_range(p4_kernel_va_bm, phys, size);
+			if (nomap)
+				p4_va_mark_boot_range(p4_media_va_bm, phys, size);
+		}
+	}
+}
+
+static bool p4_media_va_reserved(phys_addr_t base, size_t size)
+{
+	unsigned int first, end;
+
+	if (base < P4_MMU_USER_START || base >= P4_MMU_USER_END ||
+	    size > P4_MMU_USER_END - base)
+		return false;
+	first = (base - P4_MMU_USER_START) >> PAGE_SHIFT;
+	end = first + (size >> PAGE_SHIFT);
+	return find_next_zero_bit(p4_media_va_bm, end, first) >= end;
+}
+
+phys_addr_t __init esp32p4_boot_psram_size(void)
+{
+	return p4_boot_ram_size;
+}
+
+phys_addr_t __init esp32p4_highmem_linear_end(void)
+{
+	return p4_boot_highmem_start;
+}
+
+static bool p4_has_linear_page(phys_addr_t pa)
+{
+	return pa >= P4_MMU_PSRAM_BASE && pa < p4_media_linear_end;
+}
+
+static int p4_sync_linear_page(phys_addr_t pa)
+{
+	return p4_has_linear_page(pa) ? p4_cache_wb_inval_va(pa, PAGE_SIZE) : 0;
+}
+
+
+void __init esp32p4_mmu_prepare_ram(phys_addr_t *limit)
+{
+	const fdt32_t *prop;
+	phys_addr_t end = memblock_end_of_DRAM();
+	int chosen, len;
+
+	p4_boot_ram_size = end - P4_MMU_PSRAM_BASE;
+	end = min_t(phys_addr_t, end, P4_MMU_LINEAR_END);
+	if (end > P4_MMU_PSRAM_BASE &&
+	    memblock_is_region_memory(P4_MMU_PSRAM_BASE, end - P4_MMU_PSRAM_BASE))
+		p4_media_ram_end = end;
+
+	if (!initial_boot_params)
+		return;
+	chosen = fdt_path_offset(initial_boot_params, "/chosen");
+	prop = fdt_getprop(initial_boot_params, chosen,
+			  "espressif,linear-psram-limit", &len);
+	if (prop && len == sizeof(*prop)) {
+		u32 size = fdt32_to_cpu(*prop);
+
+		if (IS_ENABLED(CONFIG_HIGHMEM) && size == SZ_8M &&
+		    *limit > size && p4_media_ram_end > P4_MMU_SCRATCH_START) {
+			p4_boot_highmem_start = P4_MMU_SCRATCH_START;
+			return;
+		}
+		if (size >= SZ_8M && size <= P4_MMU_LINEAR_SIZE &&
+		    IS_ALIGNED(size, PAGE_SIZE))
+			*limit = min_t(phys_addr_t, *limit, size);
+	}
+}
+
+bool esp32p4_mmu_media_is_high(phys_addr_t base, size_t size)
+{
+	return size && IS_ALIGNED(base, PAGE_SIZE) &&
+		IS_ALIGNED(size, PAGE_SIZE) && base >= p4_media_linear_end &&
+		(p4_media_linear_end != P4_MMU_SCRATCH_START || base >= P4_MMU_KMAP_END) &&
+		base < p4_media_ram_end && size <= p4_media_ram_end - base &&
+		p4_media_va_reserved(base, size);
+}
+EXPORT_SYMBOL_GPL(esp32p4_mmu_media_is_high);
+
+int esp32p4_mmu_map_media(phys_addr_t base, size_t size)
+{
+	unsigned long flags;
+	u32 slot, first, end;
+	int ret = 0;
+
+	if (!esp32p4_mmu_media_is_high(base, size))
+		return -EINVAL;
+
+	first = (base - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT;
+	end = first + (size >> PAGE_SHIFT);
+	raw_spin_lock_irqsave(&p4_hw_lock, flags);
+	for (slot = first; slot < end; slot++) {
+		writel(slot, P4_MMU_ITEM_INDEX);
+		if (readl(P4_MMU_ITEM_CONTENT) & P4_MMU_VALID_BIT) {
+			ret = -EBUSY;
+			goto out;
+		}
+	}
+	for (slot = first; slot < end; slot++)
+		p4_hw_mmu_write_slot(slot, slot);
+
+	ret = esp32p4_vm_cache_invalidate(base, size);
+	if (ret)
+		for (slot = first; slot < end; slot++)
+			p4_hw_mmu_clear_slot(slot);
+out:
+	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(esp32p4_mmu_map_media);
+
+void esp32p4_mmu_unmap_media(phys_addr_t base, size_t size)
+{
+	unsigned long flags;
+	u32 slot, first, end;
+
+	if (WARN_ON_ONCE(!esp32p4_mmu_media_is_high(base, size)))
+		return;
+
+	/* The pixels are disposable. Do not write stale CPU lines over DMA. */
+	first = (base - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT;
+	end = first + (size >> PAGE_SHIFT);
+	raw_spin_lock_irqsave(&p4_hw_lock, flags);
+	WARN_ON_ONCE(esp32p4_vm_cache_invalidate(base, size));
+	for (slot = first; slot < end; slot++)
+		p4_hw_mmu_clear_slot(slot);
+	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+}
+EXPORT_SYMBOL_GPL(esp32p4_mmu_unmap_media);
 
 static bool p4_slot_matches_locked(u32 slot, u16 phys_page)
 {
@@ -445,14 +760,23 @@ static struct page *p4_resident_page(u16 phys_page)
 	return pfn_to_page(PFN_DOWN(P4_MMU_PSRAM_BASE) + phys_page);
 }
 
+static void p4_revoke_local_locked(unsigned int cpu);
+static bool p4_cpu_grants_slot_locked(unsigned int cpu, unsigned int slot);
+
 static int p4_hw_user_unmap_locked(u32 slot)
 {
 	u32 va = P4_MMU_USER_START + (slot << PAGE_SHIFT);
+	unsigned int cpu = smp_processor_id();
 	u16 phys_page;
 	int ret;
 
 	if (!test_bit(slot, p4_hw_installed_bm))
 		return 0;
+	if (p4_cpu_has_grants_locked(cpu) &&
+	    p4_cpu_grants_slot_locked(cpu, slot)) {
+		p4_revoke_local_locked(cpu);
+		asm volatile("fence.i" ::: "memory");
+	}
 	ret = p4_cache_wb_inval_va(va, PAGE_SIZE);
 	if (ret)
 		return ret;
@@ -475,11 +799,14 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 	u32 va = P4_MMU_USER_START + (slot << PAGE_SHIFT);
 	u32 linear = P4_MMU_PSRAM_BASE + ((u32)phys_page << PAGE_SHIFT);
 	struct page *page = p4_resident_page(phys_page);
-	bool already_mapped = p4_slot_matches_locked(slot, phys_page);
+	bool already_mapped;
 	bool had_ro_alias = false;
 	unsigned int s;
 	int ret;
 
+	if (WARN_ON_ONCE(slot >= P4_MMU_USER_SLOTS || test_bit(slot, p4_kernel_va_bm)))
+		return -EFAULT;
+	already_mapped = p4_slot_matches_locked(slot, phys_page);
 	if (already_mapped && (!writable || test_bit(slot, p4_hw_installed_writable)))
 		return 0;
 
@@ -511,7 +838,7 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 
 	if (already_mapped) {
 		/* Upgrading an existing RO slot to writable after alias eviction. */
-		ret = p4_cache_wb_inval_va(linear, PAGE_SIZE);
+		ret = p4_sync_linear_page(linear);
 		if (ret)
 			goto put;
 		if (phys_page < P4_MMU_LINEAR_SLOTS)
@@ -532,7 +859,7 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 	    test_bit(phys_page, p4_phys_linear_clean_bm)) {
 		atomic_inc(&st_linear_clean_skips);
 	} else {
-		ret = p4_cache_wb_inval_va(linear, PAGE_SIZE);
+		ret = p4_sync_linear_page(linear);
 		if (ret)
 			goto put;
 		if (phys_page < P4_MMU_LINEAR_SLOTS)
@@ -670,7 +997,7 @@ void esp32p4_mmu_flush_dcache_folio(unsigned long pfn, unsigned int nr_pages)
 						     ((u32)s << PAGE_SHIFT),
 						     PAGE_SIZE);
 		}
-		p4_cache_wb_inval_va(linear, PAGE_SIZE);
+		p4_sync_linear_page(linear);
 		for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
 			if (p4_hw_installed_phys[s] == phys_page)
 				esp32p4_vm_cache_invalidate(P4_MMU_USER_START +
@@ -694,12 +1021,30 @@ void esp32p4_mmu_flush_icache_user_page(struct vm_area_struct *vma,
 		esp32p4_mmu_flush_dcache_folio(page_to_pfn(pg), 1);
 		pa = page_to_phys(pg);
 		if (pa >= ESP32P4_RAM_START &&
-		    pa + PAGE_SIZE <= ESP32P4_RAM_START + P4_MMU_LINEAR_SIZE)
+		    p4_has_linear_page(pa))
 			esp32p4_flush_icache_range((unsigned long)pa,
 						   (unsigned long)pa + PAGE_SIZE);
 	}
 }
 EXPORT_SYMBOL(esp32p4_mmu_flush_icache_user_page);
+
+void esp32p4_mmu_sync_user_icache(void)
+{
+	unsigned long flags;
+	unsigned int s;
+
+	raw_spin_lock_irqsave(&p4_hw_lock, flags);
+	for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
+		u32 va = P4_MMU_USER_START + (s << PAGE_SHIFT);
+		bool wb = test_bit(s, p4_hw_installed_writable);
+
+		if (esp32p4_vm_cache_sync_exec(va, PAGE_SIZE, wb))
+			atomic_inc(&st_cache_errors);
+	}
+	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+	asm volatile("fence.i" ::: "memory");
+}
+EXPORT_SYMBOL(esp32p4_mmu_sync_user_icache);
 
 /*
  * Shared coalesced PMP range programmer (load + fault refill).
@@ -1314,6 +1659,8 @@ static void p4_va_reserve_slots_locked(struct esp32p4_mmu_ctx *ctx,
 
 	lockdep_assert_held(&p4_va_lock);
 	for (s = start; s < end; s++) {
+		if (test_bit(s, p4_kernel_va_bm))
+			continue;
 		if (!__test_and_set_bit(s, ctx->va_resv_bm))
 			p4_va_slot_refcnt[s]++;
 	}
@@ -1383,6 +1730,8 @@ static void p4_va_build_vma_bitmap(struct mm_struct *mm, unsigned long *bm,
 
 		p4_va_mark_range(bm, start, end);
 	}
+	if (with_gaps)
+		bitmap_or(bm, bm, p4_kernel_va_bm, P4_MMU_USER_SLOTS);
 }
 
 static void p4_va_sync_mm_resv(struct mm_struct *mm, struct esp32p4_mmu_ctx *ctx)
@@ -1409,6 +1758,7 @@ static void p4_va_sync_mm_resv(struct mm_struct *mm, struct esp32p4_mmu_ctx *ctx
 		bitmap_set(want, ctx->brk_resv_start,
 			   min_t(unsigned int, ctx->brk_resv_nr,
 				 P4_MMU_USER_SLOTS - ctx->brk_resv_start));
+	bitmap_andnot(want, want, p4_kernel_va_bm, P4_MMU_USER_SLOTS);
 	for (s = 0; s < P4_MMU_USER_SLOTS; s++) {
 		bool had = test_bit(s, ctx->va_resv_bm);
 		bool need = test_bit(s, want);
@@ -1433,12 +1783,14 @@ static bool p4_va_range_mm_free(const unsigned long *mm_used_bm,
 	return find_next_bit(mm_used_bm, s + nr, s) >= s + nr;
 }
 
-static bool p4_va_find_range_locked(const unsigned long *mm_used_bm,
-				    unsigned int min_slot, unsigned int max_slot,
-				    unsigned int nr, bool topdown,
-				    unsigned int *out_slot, bool *out_disjoint)
+static bool p4_va_find_aligned_range_locked(const unsigned long *mm_used_bm,
+					    unsigned int min_slot, unsigned int max_slot,
+					    unsigned int nr, unsigned int align,
+					    unsigned int residue, bool topdown,
+					    unsigned int *out_slot, bool *out_disjoint)
 {
 	unsigned int best_slot = 0, best_max = UINT_MAX, best_sum = UINT_MAX;
+	unsigned int first, last, mask = align - 1;
 	bool found = false;
 	unsigned int s, k;
 
@@ -1446,103 +1798,57 @@ static bool p4_va_find_range_locked(const unsigned long *mm_used_bm,
 	if (!nr || max_slot <= min_slot || nr > max_slot - min_slot)
 		return false;
 
-	/* Pass 1: look for a completely disjoint run (refcnt == 0). */
-	if (!topdown) {
-		for (s = min_slot; s <= max_slot - nr; ) {
-			if (!p4_va_range_mm_free(mm_used_bm, s, nr)) {
-				s = find_next_bit(mm_used_bm, s + nr, s);
-				s = find_next_zero_bit(mm_used_bm, max_slot, s);
-				continue;
-			}
-			for (k = 0; k < nr; k++) {
-				if (p4_va_slot_refcnt[s + k] != 0)
-					break;
-			}
-			if (k == nr) {
-				*out_slot = s;
-				*out_disjoint = true;
-				return true;
-			}
-			s += k + 1;
-		}
-	} else {
-		s = max_slot - nr;
-		while (true) {
-			if (p4_va_range_mm_free(mm_used_bm, s, nr)) {
-				for (k = 0; k < nr; k++) {
-					if (p4_va_slot_refcnt[s + k] != 0)
-						break;
-				}
-				if (k == nr) {
-					*out_slot = s;
-					*out_disjoint = true;
-					return true;
-				}
-			}
-			if (s == min_slot)
-				break;
-			s--;
-		}
-	}
+	if (!mm_used_bm)
+		mm_used_bm = p4_kernel_va_bm;
 
-	/* Pass 2: best-effort fallback — minimize peak refcnt, then sum refcnt. */
-	if (!topdown) {
-		for (s = min_slot; s <= max_slot - nr; s++) {
-			unsigned int mx = 0, sum = 0;
+	/* The first slot of a legal range must have the requested alignment residue. */
+	first = min_slot + ((residue - min_slot) & mask);
+	last = max_slot - nr;
+	if (first > last)
+		return false;
+	last -= (last - residue) & mask;
 
-			if (!p4_va_range_mm_free(mm_used_bm, s, nr))
-				continue;
+	/* First zero-overlap range wins. Otherwise minimize peak, then sum. */
+	for (s = topdown ? last : first; ; s = topdown ? s - align : s + align) {
+		unsigned int mx = 0, sum = 0;
+
+		if (p4_va_range_mm_free(mm_used_bm, s, nr)) {
 			for (k = 0; k < nr; k++) {
 				unsigned int r = p4_va_slot_refcnt[s + k];
 
-				if (r > mx)
-					mx = r;
+				mx = max(mx, r);
 				sum += r;
+				if (mx > best_max || (mx == best_max && sum >= best_sum))
+					break;
 			}
-			if (!found || mx < best_max ||
-			    (mx == best_max && sum < best_sum)) {
-				found = true;
+			if (k == nr) {
 				best_slot = s;
 				best_max = mx;
 				best_sum = sum;
-				if (best_max == 0)
+				found = true;
+				if (!mx)
 					break;
 			}
 		}
-	} else {
-		s = max_slot - nr;
-		while (true) {
-			if (p4_va_range_mm_free(mm_used_bm, s, nr)) {
-				unsigned int mx = 0, sum = 0;
-
-				for (k = 0; k < nr; k++) {
-					unsigned int r = p4_va_slot_refcnt[s + k];
-
-					if (r > mx)
-						mx = r;
-					sum += r;
-				}
-				if (!found || mx < best_max ||
-				    (mx == best_max && sum < best_sum)) {
-					found = true;
-					best_slot = s;
-					best_max = mx;
-					best_sum = sum;
-					if (best_max == 0)
-						break;
-				}
-			}
-			if (s == min_slot)
-				break;
-			s--;
-		}
+		if (s == (topdown ? first : last))
+			break;
 	}
 
 	if (!found)
 		return false;
 	*out_slot = best_slot;
-	*out_disjoint = false;
+	*out_disjoint = !best_max;
 	return true;
+}
+
+static bool p4_va_find_range_locked(const unsigned long *mm_used_bm,
+				    unsigned int min_slot, unsigned int max_slot,
+				    unsigned int nr, bool topdown,
+				    unsigned int *out_slot, bool *out_disjoint)
+{
+	return p4_va_find_aligned_range_locked(mm_used_bm, min_slot, max_slot,
+					      nr, 1, 0, topdown, out_slot,
+					      out_disjoint);
 }
 
 /* ---- Context Lifecycle & switch_mm ---- */
@@ -1768,7 +2074,10 @@ void esp32p4_mmu_update_kernel_pte(unsigned long addr, unsigned long pte_raw)
 	u16 phys_page = 0;
 	int ret = 0;
 
-	if (addr < P4_MMU_VMALLOC_START || addr >= P4_MMU_VMALLOC_END)
+	if ((addr < P4_MMU_VMALLOC_START || addr >= P4_MMU_VMALLOC_END) &&
+	    !(IS_ENABLED(CONFIG_HIGHMEM) &&
+	      p4_media_linear_end == P4_MMU_SCRATCH_START &&
+	      addr >= P4_MMU_PKMAP_START && addr < P4_MMU_KMAP_END))
 		return;
 	if (pte_raw & _PAGE_PRESENT) {
 		if (!p4_pfn_to_psram_page(__page_val_to_pfn(pte_raw), &phys_page))
@@ -1801,8 +2110,8 @@ void esp32p4_mmu_update_kernel_pte(unsigned long addr, unsigned long pte_raw)
 		p4_hw_mmu_clear_slot(hw_slot);
 		goto out;
 	}
-	ret = p4_cache_wb_inval_va(P4_MMU_PSRAM_BASE +
-				   ((u32)phys_page << PAGE_SHIFT), PAGE_SIZE);
+	ret = p4_sync_linear_page(P4_MMU_PSRAM_BASE +
+				  ((u32)phys_page << PAGE_SHIFT));
 	if (ret)
 		goto out;
 	p4_hw_mmu_write_slot(hw_slot, phys_page);
@@ -1853,7 +2162,7 @@ void esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long addr,
 		return;
 	}
 
-	if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END)
+	if (!p4_user_range_usable(addr, 1))
 		return;
 
 	uslot = (u32)((addr - P4_MMU_USER_START) >> PAGE_SHIFT);
@@ -2153,7 +2462,7 @@ slow_fault_xip:
 	}
 
 	/* Strict aperture enforcement: kernel/alias/MMIO faults are immediate SIGSEGV */
-	if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END)
+	if (!p4_user_range_usable(addr, 1))
 		return false;
 
 	uslot = (u32)((addr - P4_MMU_USER_START) >> PAGE_SHIFT);
@@ -2315,7 +2624,7 @@ static int p4_resolve_user_page(struct mm_struct *mm, unsigned long uaddr,
 	int faulted = 0;
 
 retry:
-	if (uaddr < P4_MMU_USER_START || uaddr >= P4_MMU_USER_END)
+	if (!p4_user_range_usable(uaddr, 1))
 		return -EFAULT;
 
 	/*
@@ -2357,7 +2666,9 @@ retry:
 										   pte_val(pte) == pte_val(ptep_get(ptep)))) {
 										rcu_read_unlock();
 										*out_page = pg;
-										*out_kaddr = page_address(pg) + (uaddr & ~PAGE_MASK);
+										*out_kaddr = page_address(pg);
+									if (*out_kaddr)
+										*out_kaddr += offset_in_page(uaddr);
 										return 0;
 									}
 									folio_put(folio);
@@ -2473,14 +2784,18 @@ static int p4_uaccess_prepare_write_phys_locked(u16 phys_page, unsigned long add
 		if (s == keep || p4_hw_installed_phys[s] != phys_page)
 			continue;
 		for_each_online_cpu(peer) {
-			if (peer != smp_processor_id() &&
-			    p4_cpu_has_grants_locked(peer) &&
-			    p4_cpu_grants_slot_locked(peer, s)) {
-				p4_request_quiesce_locked(peer);
-				if (first_peer < 0)
-					first_peer = (int)peer;
-				peer_active = true;
+			if (!p4_cpu_has_grants_locked(peer) ||
+			    !p4_cpu_grants_slot_locked(peer, s))
+				continue;
+			if (peer == smp_processor_id()) {
+				p4_revoke_local_locked(peer);
+				asm volatile("fence.i" ::: "memory");
+				continue;
 			}
+			p4_request_quiesce_locked(peer);
+			if (first_peer < 0)
+				first_peer = (int)peer;
+			peer_active = true;
 		}
 		if (peer_active)
 			__set_bit(s, p4_pending_unmaps);
@@ -2508,21 +2823,19 @@ static int p4_uaccess_prepare_write_locked(struct page *page, unsigned long addr
 void copy_user_highpage(struct page *to, struct page *from,
 			unsigned long addr, struct vm_area_struct *vma)
 {
-	void *dest = page_address(to);
-	void *src = page_address(from);
+	void *dest = kmap_local_page(to);
+	void *fallback = kmap_local_page(from);
+	void *src;
 	unsigned long flags;
 
-	/*
-	 * TRM ch.9.3.3.1-3 System and Memory: the PSRAM remap can leave
-	 * dirty user data absent from the cached linear alias. Keep the
-	 * resident translation stable while copying the COW source.
-	 */
 	raw_spin_lock_irqsave(&p4_hw_lock, flags);
-	src = p4_uaccess_alias_locked(from, addr & PAGE_MASK, src, false);
+	src = p4_uaccess_alias_locked(from, addr & PAGE_MASK, fallback, false);
 	memcpy(dest, src, PAGE_SIZE);
 	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
-	esp32p4_mmu_clear_linear_clean(page_to_pfn(to));
 	kmsan_unpoison_memory(dest, PAGE_SIZE);
+	kunmap_local(fallback);
+	kunmap_local(dest);
+	esp32p4_mmu_clear_linear_clean(page_to_pfn(to));
 }
 
 static __always_inline void p4_uaccess_copy_bytes(void *kbuf, void *uptr,
@@ -2585,6 +2898,64 @@ static __always_inline void p4_uaccess_copy_bytes(void *kbuf, void *uptr,
 			memset(uptr, 0, chunk);
 		}
 	}
+}
+
+/* One kernel-only fallback slot, used only while holding p4_hw_lock. */
+static int p4_user_ptr_locked(u16 phys_page, unsigned long addr, bool write,
+			      void **ptr, bool *scratch)
+{
+	phys_addr_t pa = P4_MMU_PSRAM_BASE + ((u32)phys_page << PAGE_SHIFT);
+	const u32 va = P4_MMU_SCRATCH_START;
+	const u32 slot = (va - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT;
+	void *linear = NULL;
+	int ret;
+
+	lockdep_assert_held(&p4_hw_lock);
+	*scratch = false;
+	if (p4_has_linear_page(pa))
+		linear = (void *)(unsigned long)(pa + offset_in_page(addr));
+	*ptr = p4_uaccess_alias_phys_locked(phys_page, addr, linear, write);
+	if (*ptr)
+		return 0;
+	if (!IS_ENABLED(CONFIG_HIGHMEM) || p4_media_linear_end != va)
+		return -EFAULT;
+	p4_hw_mmu_write_slot(slot, phys_page);
+	ret = esp32p4_vm_cache_invalidate(va, PAGE_SIZE);
+	if (ret) {
+		p4_hw_mmu_clear_slot(slot);
+		return ret;
+	}
+	*scratch = true;
+	*ptr = (void *)(unsigned long)(va + offset_in_page(addr));
+	return 0;
+}
+
+static void p4_user_ptr_release_locked(bool scratch)
+{
+	const u32 va = P4_MMU_SCRATCH_START;
+	int ret;
+
+	if (!scratch)
+		return;
+	ret = p4_cache_wb_inval_va(va, PAGE_SIZE);
+	if (ret)
+		panic("esp32p4-mmu: temporary user page cache sync failed: %d", ret);
+	p4_hw_mmu_clear_slot((va - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT);
+}
+
+static int p4_copy_psram_locked(void *kbuf, u16 phys_page, unsigned long addr,
+				unsigned long count, int mode)
+{
+	void *ptr;
+	bool scratch;
+	int ret;
+
+	ret = p4_user_ptr_locked(phys_page, addr, mode != 0, &ptr, &scratch);
+	if (ret)
+		return ret;
+	p4_uaccess_copy_bytes(kbuf, ptr, count, mode);
+	p4_user_ptr_release_locked(scratch);
+	return 0;
 }
 
 static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
@@ -2662,6 +3033,12 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 		void *kaddr = NULL;
 		unsigned long flags;
 		u16 phys_page;
+		int ret = 0;
+
+		if (test_bit(slot, p4_kernel_va_bm)) {
+			atomic_inc(&st_uaccess_faults);
+			return rem;
+		}
 
 		if (ctx) {
 			unsigned int cpu;
@@ -2714,14 +3091,11 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 						p4_wait_for_quiesce((unsigned int)peer_wait);
 						continue;
 					}
-					kaddr = (void *)(P4_MMU_PSRAM_BASE +
-							 ((u32)phys_page << PAGE_SHIFT) +
-							 offset_in_page(uaddr));
-					kaddr = p4_uaccess_alias_phys_locked(phys_page, uaddr,
-									     kaddr, write);
-					p4_uaccess_copy_bytes(kbuf, kaddr, chunk, mode);
+					ret = p4_copy_psram_locked(kbuf, phys_page, uaddr, chunk, mode);
 					raw_spin_unlock(&p4_hw_lock);
 					raw_spin_unlock_irqrestore(&ctx->lock, flags);
+					if (ret)
+						return rem;
 					goto next_chunk;
 				}
 				raw_spin_unlock_irqrestore(&ctx->lock, flags);
@@ -2774,17 +3148,22 @@ static unsigned long p4_uaccess_common(void *kbuf, unsigned long uaddr,
 				atomic_inc(&st_uaccess_faults);
 				return rem;
 			}
-			kaddr = p4_uaccess_alias_phys_locked(phys_page, uaddr, kaddr, write);
-			p4_uaccess_copy_bytes(kbuf, kaddr, chunk, mode);
+			ret = p4_copy_psram_locked(kbuf, phys_page, uaddr, chunk, mode);
 			raw_spin_unlock(&p4_hw_lock);
 			raw_spin_unlock_irqrestore(&ctx->lock, flags);
 		} else {
-			kaddr = p4_uaccess_alias_locked(pg, uaddr, kaddr, write);
-			p4_uaccess_copy_bytes(kbuf, kaddr, chunk, mode);
+			if (p4_pfn_to_psram_page(page_to_pfn(pg), &phys_page))
+				ret = p4_copy_psram_locked(kbuf, phys_page, uaddr, chunk, mode);
+			else if (kaddr)
+				p4_uaccess_copy_bytes(kbuf, kaddr, chunk, mode);
+			else
+				ret = -EFAULT;
 			raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 		}
 
 		put_page(pg);
+		if (ret)
+			return rem;
 next_chunk:
 		if (kbuf)
 			kbuf = (u8 *)kbuf + chunk;
@@ -2923,12 +3302,13 @@ static int p4_futex_acquire_write_locked(struct mm_struct *mm,
 					 unsigned long addr,
 					 struct esp32p4_mmu_ctx **out_ctx,
 					 unsigned long *out_flags,
-					 u32 **out_kp)
+					 u32 **out_kp, bool *scratch)
 {
 	struct esp32p4_mmu_ctx *ctx = READ_ONCE(mm->context.p4_mmu);
 	unsigned int slot = (addr - P4_MMU_USER_START) >> PAGE_SHIFT;
 	u16 phys_page;
-	void *linear;
+	void *ptr;
+	int ret;
 	unsigned long flags;
 
 	if (!ctx)
@@ -2947,9 +3327,13 @@ static int p4_futex_acquire_write_locked(struct mm_struct *mm,
 		raw_spin_unlock_irqrestore(&ctx->lock, flags);
 		return -EAGAIN;
 	}
-	linear = (void *)(P4_MMU_PSRAM_BASE + ((u32)phys_page << PAGE_SHIFT) +
-			  offset_in_page(addr));
-	*out_kp = p4_uaccess_alias_phys_locked(phys_page, addr, linear, true);
+	ret = p4_user_ptr_locked(phys_page, addr, true, &ptr, scratch);
+	if (ret) {
+		raw_spin_unlock(&p4_hw_lock);
+		raw_spin_unlock_irqrestore(&ctx->lock, flags);
+		return ret;
+	}
+	*out_kp = ptr;
 	*out_ctx = ctx;
 	*out_flags = flags;
 	return 0;
@@ -2962,13 +3346,14 @@ int esp32p4_mmu_futex_atomic_op(int op, int oparg, int *oval, u32 __user *uaddr)
 	struct esp32p4_mmu_ctx *ctx = NULL;
 	u32 *kp;
 	unsigned long flags;
+	bool scratch;
 	int oldval = 0, ret = 0;
 
 	if (!mm || (addr & 3UL) || addr < P4_MMU_USER_START ||
 	    addr > P4_MMU_USER_END - sizeof(u32))
 		return -EFAULT;
 
-	ret = p4_futex_acquire_write_locked(mm, addr, &ctx, &flags, &kp);
+	ret = p4_futex_acquire_write_locked(mm, addr, &ctx, &flags, &kp, &scratch);
 	if (ret)
 		return ret;
 
@@ -2992,6 +3377,7 @@ int esp32p4_mmu_futex_atomic_op(int op, int oparg, int *oval, u32 __user *uaddr)
 		ret = -ENOSYS;
 		break;
 	}
+	p4_user_ptr_release_locked(scratch);
 	raw_spin_unlock(&p4_hw_lock);
 	raw_spin_unlock_irqrestore(&ctx->lock, flags);
 	if (!ret)
@@ -3006,6 +3392,7 @@ int esp32p4_mmu_futex_cmpxchg(u32 *uval, u32 __user *uaddr, u32 oldval, u32 newv
 	struct esp32p4_mmu_ctx *ctx = NULL;
 	u32 *kp, val;
 	uintptr_t tmp;
+	bool scratch;
 	unsigned long flags;
 	int ret;
 
@@ -3013,7 +3400,7 @@ int esp32p4_mmu_futex_cmpxchg(u32 *uval, u32 __user *uaddr, u32 oldval, u32 newv
 	    addr > P4_MMU_USER_END - sizeof(u32))
 		return -EFAULT;
 
-	ret = p4_futex_acquire_write_locked(mm, addr, &ctx, &flags, &kp);
+	ret = p4_futex_acquire_write_locked(mm, addr, &ctx, &flags, &kp, &scratch);
 	if (ret)
 		return ret;
 
@@ -3026,6 +3413,7 @@ int esp32p4_mmu_futex_cmpxchg(u32 *uval, u32 __user *uaddr, u32 oldval, u32 newv
 		: [v] "=&r"(val), [t] "=&r"(tmp)
 		: [p] "r"(kp), [ov] "Jr"((long)(int)oldval), [nv] "Jr"(newval)
 		: "memory");
+	p4_user_ptr_release_locked(scratch);
 	raw_spin_unlock(&p4_hw_lock);
 	raw_spin_unlock_irqrestore(&ctx->lock, flags);
 	*uval = val;
@@ -3103,32 +3491,6 @@ void arch_pick_mmap_layout(struct mm_struct *mm, const struct rlimit *rlim_stack
 		atomic_inc(&st_va_overlap_fallbacks);
 }
 
-void esp32p4_mmu_note_packed_stack(struct mm_struct *mm, unsigned long page_va)
-{
-	struct esp32p4_mmu_ctx *ctx = mm ? READ_ONCE(mm->context.p4_mmu) : NULL;
-	unsigned long flags;
-	unsigned int slot;
-
-	if (!ctx || page_va < P4_MMU_USER_START ||
-	    page_va + PAGE_SIZE > P4_MMU_USER_END)
-		return;
-
-	slot = (page_va - P4_MMU_USER_START) >> PAGE_SHIFT;
-	raw_spin_lock_irqsave(&p4_va_lock, flags);
-	if (ctx->stack_resv_nr) {
-		p4_va_release_slots_locked(ctx, ctx->stack_resv_start,
-					   ctx->stack_resv_nr);
-		ctx->stack_resv_start = 0;
-		ctx->stack_resv_nr = 0;
-	}
-	p4_va_reserve_slots_locked(ctx, slot, 1);
-	ctx->stack_resv_start = slot;
-	ctx->stack_resv_nr = 1;
-	ctx->stack_top = page_va + PAGE_SIZE;
-	ctx->layout_ready = true;
-	raw_spin_unlock_irqrestore(&p4_va_lock, flags);
-}
-
 unsigned long esp32p4_mmu_stack_top(void)
 {
 	struct mm_struct *mm = current->mm;
@@ -3139,20 +3501,76 @@ unsigned long esp32p4_mmu_stack_top(void)
 	return P4_MMU_USER_END;
 }
 
-unsigned long esp32p4_mmu_et_dyn_base(void)
+/*
+ * Pick the first PT_LOAD's page-aligned address. Its offset modulo alignment
+ * must match the first PT_LOAD vaddr so every segment retains its alignment.
+ * exec serializes construction of this mm. Reserve the chosen whole image
+ * under the same lock as mmap so other mms see the ownership immediately.
+ */
+unsigned long esp32p4_mmu_elf_dyn_addr(unsigned long first_vaddr,
+				      unsigned long len, unsigned long alignment,
+				      bool reserve_brk)
 {
+	struct mm_struct *mm = current->mm;
+	struct esp32p4_mmu_ctx *ctx = READ_ONCE(mm->context.p4_mmu);
+	DECLARE_BITMAP(mm_used_bm, P4_MMU_USER_SLOTS);
+	unsigned int nr, align, residue, s, with_brk, headroom = 0;
+	bool disjoint, brk_disjoint = false, found, found_brk = false;
 	unsigned long flags;
-	unsigned int s = 0;
-	bool disjoint = false;
 
+	if (!ctx || !len || len > P4_MMU_USER_END - P4_MMU_USER_START)
+		return -ENOMEM;
+
+	alignment = max_t(unsigned long, alignment, PAGE_SIZE);
+	if (!is_power_of_2(alignment))
+		return -EINVAL;
+	nr = PAGE_ALIGN(len) >> PAGE_SHIFT;
+	align = alignment >> PAGE_SHIFT;
+	residue = ((first_vaddr - P4_MMU_USER_START) & (alignment - 1)) >>
+		  PAGE_SHIFT;
+
+	mmap_read_lock(mm);
+	p4_va_build_vma_bitmap(mm, mm_used_bm, true);
 	raw_spin_lock_irqsave(&p4_va_lock, flags);
-	if (p4_va_find_range_locked(NULL, 0, P4_MMU_USER_SLOTS, 16, false,
-				    &s, &disjoint) && disjoint) {
-		raw_spin_unlock_irqrestore(&p4_va_lock, flags);
-		return P4_MMU_USER_START + ((unsigned long)s << PAGE_SHIFT);
+	if (ctx->brk_resv_nr)
+		bitmap_set(mm_used_bm, ctx->brk_resv_start, ctx->brk_resv_nr);
+
+	if (reserve_brk)
+		found_brk = p4_va_find_aligned_range_locked(mm_used_bm, 0,
+				P4_MMU_USER_SLOTS, nr + P4_VA_BRK_HEADROOM_SLOTS,
+				align, residue, false, &with_brk, &brk_disjoint);
+	if (found_brk && brk_disjoint) {
+		s = with_brk;
+		disjoint = true;
+		found = true;
+	} else {
+		found = p4_va_find_aligned_range_locked(mm_used_bm, 0,
+				P4_MMU_USER_SLOTS, nr, align, residue, false,
+				&s, &disjoint);
+	}
+	if (found) {
+		/*
+		 * Optional future brk room must not force an otherwise avoidable
+		 * overlap or replace the minimum-overlap image under pressure.
+		 */
+		if (found_brk && s == with_brk)
+			headroom = P4_VA_BRK_HEADROOM_SLOTS;
+		p4_va_reserve_slots_locked(ctx, s, nr + headroom);
+		if (headroom) {
+			ctx->brk_resv_start = s + nr;
+			ctx->brk_resv_nr = headroom;
+		}
 	}
 	raw_spin_unlock_irqrestore(&p4_va_lock, flags);
-	return _AC(0x4A100000, UL);
+	mmap_read_unlock(mm);
+	if (!found)
+		return -ENOMEM;
+
+	if (disjoint)
+		atomic_inc(&st_va_disjoint_allocs);
+	else
+		atomic_inc(&st_va_overlap_fallbacks);
+	return P4_MMU_USER_START + ((unsigned long)s << PAGE_SHIFT);
 }
 
 static unsigned long p4_get_unmapped_area_common(struct file *filp,
@@ -3184,8 +3602,7 @@ static unsigned long p4_get_unmapped_area_common(struct file *filp,
 				return -EINVAL;
 			return addr;
 		}
-		if (addr < P4_MMU_USER_START || addr >= P4_MMU_USER_END ||
-		    len > P4_MMU_USER_END - addr)
+		if (!p4_user_range_usable(addr, len ?: PAGE_SIZE))
 			return -EINVAL;
 		if (ctx && (!(flags & MAP_FIXED_NOREPLACE) ||
 			    !find_vma_intersection(mm, addr, addr + PAGE_ALIGN(len)))) {
@@ -3202,6 +3619,8 @@ static unsigned long p4_get_unmapped_area_common(struct file *filp,
 		p4_va_sync_mm_resv(mm, ctx);
 
 	p4_va_build_vma_bitmap(mm, mm_used_bm, true);
+	if (ctx && ctx->brk_resv_nr)
+		bitmap_set(mm_used_bm, ctx->brk_resv_start, ctx->brk_resv_nr);
 
 	if (addr) {
 		addr = PAGE_ALIGN(addr);
@@ -3233,25 +3652,6 @@ static unsigned long p4_get_unmapped_area_common(struct file *filp,
 	}
 
 	raw_spin_lock_irqsave(&p4_va_lock, irq_flags);
-	if (current->in_execve && filp &&
-	    len_slots + P4_VA_BRK_HEADROOM_SLOTS <= P4_MMU_USER_SLOTS &&
-	    p4_va_find_range_locked(mm_used_bm, 0, P4_MMU_USER_SLOTS,
-				    len_slots + P4_VA_BRK_HEADROOM_SLOTS,
-				    false, &s, &disjoint) &&
-	    disjoint) {
-		if (ctx) {
-			if (ctx->brk_resv_nr)
-				p4_va_release_slots_locked(ctx, ctx->brk_resv_start,
-							   ctx->brk_resv_nr);
-			p4_va_reserve_slots_locked(ctx, s,
-						   len_slots + P4_VA_BRK_HEADROOM_SLOTS);
-			ctx->brk_resv_start = s + len_slots;
-			ctx->brk_resv_nr = P4_VA_BRK_HEADROOM_SLOTS;
-		}
-		raw_spin_unlock_irqrestore(&p4_va_lock, irq_flags);
-		atomic_inc(&st_va_disjoint_allocs);
-		return P4_MMU_USER_START + ((unsigned long)s << PAGE_SHIFT);
-	}
 
 	if (!p4_va_find_range_locked(mm_used_bm, 0, P4_MMU_USER_SLOTS,
 				     len_slots, topdown, &s, &disjoint)) {
@@ -3389,14 +3789,20 @@ void esp32p4_mmu_record_sched_pick(bool compat_pick)
 
 /* ---- Boot Initialization & /proc/p4mmu_stats ---- */
 
+#ifdef CONFIG_HIGHMEM
+static pte_t p4_pkmap_entries[LAST_PKMAP];
+#endif
+
 void __init esp32p4_mmu_init_boot(void)
 {
 	phys_addr_t ram_start = memblock_start_of_DRAM();
-	phys_addr_t ram_end = memblock_end_of_DRAM();
+	phys_addr_t ram_end = PFN_PHYS(max_low_pfn);
 	u32 pwr, s, linear_slots;
 
 	static_assert(PAGE_SHIFT == P4_MMU_SLOT_SHIFT);
 	static_assert(sizeof(unsigned long) == sizeof(u32));
+	static_assert(P4_MMU_USER_SLOTS <= P4_PMP_MAX_SLOTS_CAP);
+	static_assert(P4_MMU_USER_SLOTS <= U16_MAX);
 	/*
 	 * Retain the standard 1 MiB stack guard with the 64 KiB PSRAM
 	 * pages used by the mapping in TRM ch.7.3.3.1. Command-line
@@ -3408,6 +3814,11 @@ void __init esp32p4_mmu_init_boot(void)
 		panic("esp32p4-mmu: unsupported PSRAM range [%pa, %pa)\n",
 		      &ram_start, &ram_end);
 	linear_slots = (ram_end - ram_start) >> PAGE_SHIFT;
+	p4_media_linear_end = ram_end;
+	p4_va_setup_kernel_holes(ram_end);
+#ifdef CONFIG_HIGHMEM
+	pkmap_page_table = p4_pkmap_entries;
+#endif
 
 	/* Configure MSPI0 PSRAM MMU for 64 KiB pages, powered up */
 	pwr = *P4_MMU_POWER_CTRL;
@@ -3430,6 +3841,7 @@ void __init esp32p4_mmu_init_boot(void)
 	bitmap_zero(p4_hw_installed_writable, P4_MMU_USER_SLOTS);
 	memset(p4_phys_alias_cnt, 0, sizeof(p4_phys_alias_cnt));
 	bitmap_zero(p4_phys_linear_clean_bm, P4_MMU_LINEAR_SLOTS);
+	p4_pmp_hw_slots = p4_pmp_detect_slots();
 	p4_pmp_init_cpu(0);
 
 	pr_info("esp32p4-mmu: %u MiB linear PSRAM, %u identity slots, 64 KiB pages\n",
@@ -3500,9 +3912,27 @@ static int p4mmu_stats_show(struct seq_file *m, void *v)
 		hist[o] = st_pmp_order_hist[o];
 	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 
+	seq_printf(m, "user_va_slots=%lu\n", P4_MMU_USER_SLOTS);
+	seq_printf(m, "user_va_usable_slots=%lu\n", P4_MMU_USER_SLOTS -
+		   bitmap_weight(p4_kernel_va_bm, P4_MMU_USER_SLOTS));
+	seq_printf(m, "user_mm_ctx_bytes=%zu\n", sizeof(struct esp32p4_mmu_ctx));
+	for (s = 0; s < P4_MMU_USER_SLOTS; ) {
+		unsigned int end;
+
+		s = find_next_zero_bit(p4_kernel_va_bm, P4_MMU_USER_SLOTS, s);
+		if (s == P4_MMU_USER_SLOTS)
+			break;
+		end = find_next_bit(p4_kernel_va_bm, P4_MMU_USER_SLOTS, s);
+		seq_printf(m, "user_va_window=%#lx-%#lx\n",
+			   P4_MMU_USER_START + ((unsigned long)s << PAGE_SHIFT),
+			   P4_MMU_USER_START + ((unsigned long)end << PAGE_SHIFT));
+		s = end;
+	}
 	seq_printf(m, "switch_mm=%d\n", atomic_read(&st_switch_mm));
 	seq_printf(m, "fastpath_same_mm=%d\n", atomic_read(&st_fastpath_same_mm));
 	seq_printf(m, "fastpath_unchanged_map=%d\n", atomic_read(&st_fastpath_unchanged_map));
+	seq_printf(m, "pmp_hw_slots=%u\n", p4_pmp_hw_slots);
+	seq_printf(m, "pmp_extended_grants=%d\n", atomic_read(&st_pmp_extended_grants));
 	seq_printf(m, "pmp_loads=%d\n", atomic_read(&st_pmp_loads));
 	seq_printf(m, "pmp_refills=%d\n", atomic_read(&st_pmp_refills));
 	seq_printf(m, "mmu_writes=%d\n", atomic_read(&st_mmu_writes));
@@ -3647,6 +4077,25 @@ late_initcall(p4_mmu_register_oom_notifier);
 /* ---- Required Linux MMU arch symbols for M-mode ESP32-P4 ---- */
 #include <linux/binfmts.h>
 #include <asm/fixmap.h>
+#ifdef CONFIG_HIGHMEM
+#include <asm/highmem.h>
+
+static pte_t p4_local_entries[KM_MAX_IDX * NR_CPUS];
+
+bool esp32p4_kmap_addr_is_linear(unsigned long addr)
+{
+	/* With a larger linear window, these addresses are not kmap slots. */
+	return p4_has_linear_page(addr);
+}
+
+pte_t *esp32p4_kmap_pte(unsigned long addr)
+{
+	unsigned long i = (P4_MMU_KMAP_END - addr) / PAGE_SIZE - 1;
+
+	VM_BUG_ON(i >= ARRAY_SIZE(p4_local_entries));
+	return &p4_local_entries[i];
+}
+#endif
 
 pgprot_t vm_get_page_prot(vm_flags_t vm_flags)
 {

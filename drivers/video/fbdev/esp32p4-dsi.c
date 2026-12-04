@@ -73,8 +73,6 @@
 
 #include "esp32p4-dsi-panel.h"
 
-#include <linux/soc/espressif/esp32p4.h>
-
 #define P4_DSI_FB_COMPAT	"espressif,esp32p4-idf-framebuffer"
 
 /* CACHE_LL_L2MEM_NON_CACHE_ADDR() for internal SRAM on this SoC. */
@@ -235,7 +233,7 @@ static const struct soc_mipi_dsi_phy_pll_range dsi_phy_pll_ranges[] = {
 
 struct esp32p4_dsi {
 	struct device *dev;
-	phys_addr_t fb_phys;
+	dma_addr_t fb_dma;
 	u32 width;
 	u32 height;
 
@@ -1272,7 +1270,7 @@ static void dsi_dma_channel_config(struct esp32p4_dsi *dsi)
 	ch->int_clr0.val = UINT_MAX;
 }
 
-/* The descriptor is written through the SRAM non-cache alias. */
+/* Retained SRAM uses its uncached alias; otherwise the DMA API owns coherency. */
 static struct esp32p4_dsi_lli *dsi_lli_view(struct esp32p4_dsi *dsi)
 {
 	if (!dsi->lli_in_sram)
@@ -1312,7 +1310,7 @@ static void dsi_dma_program(struct esp32p4_dsi *dsi)
 		 * every block boundary. Leave block completion disabled so the
 		 * next frame can start without the CPU servicing an interrupt.
 		 */
-		ch->sar0.val = lower_32_bits(dsi->fb_phys);
+		ch->sar0.val = lower_32_bits(dsi->fb_dma);
 		ch->dar0.val = DSI_BRIDGE_MEM_BASE;
 		ch->block_ts0.val = dsi->block_size - 1;
 		ch->ctl0.val = ctl0.val;
@@ -1324,7 +1322,7 @@ static void dsi_dma_program(struct esp32p4_dsi *dsi)
 
 	lli = dsi_lli_view(dsi);
 	memset(lli, 0, sizeof(*lli));
-	lli->sar_lo.sar0 = lower_32_bits(dsi->fb_phys);
+	lli->sar_lo.sar0 = lower_32_bits(dsi->fb_dma);
 	lli->dar_lo.dar0 = DSI_BRIDGE_MEM_BASE;
 	lli->block_ts_lo.block_ts = dsi->block_size - 1;
 	lli->ctrl_lo.val = ctl0.val;
@@ -1393,9 +1391,6 @@ static void dsi_lli_rearm(struct esp32p4_dsi *dsi)
 	lli->ctrl_hi.shadowreg_or_lli_last = 1;
 	lli->ctrl_hi.shadowreg_or_lli_valid = 1;
 	dma_wmb();
-	if (!dsi->lli_in_sram)
-		esp32p4_display_cache_writeback((u32)dsi->lli_dma,
-						(u32)sizeof(*lli));
 
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].llp0.lms = DSI_GDMA_MASTER_PORT_MEMORY;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].llp0.loc0 =
@@ -1417,14 +1412,8 @@ static int dsi_stream_on(struct esp32p4_dsi *dsi)
 	/* Drop any bridge event left by command-mode initialization. */
 	dsi->bridge->int_clr.val = UINT_MAX;
 
-	/* Blank the buffer while the channel is idle so no stale pixels appear. */
-	if (dsi->fb_phys) {
-		size_t bytes = (size_t)dsi->width * dsi->height * 2;
-
-		memset((void *)(uintptr_t)dsi->fb_phys, 0, bytes);
-		esp32p4_display_cache_writeback((u32)dsi->fb_phys, (u32)bytes);
-	}
-
+	/* The framebuffer driver writes back the initial frame before start. */
+	dma_wmb();
 	/* Clear and arm the events before the channel can complete a block. */
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_clr0.val = UINT_MAX;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_st_ena0.val = events;
@@ -1646,11 +1635,12 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 	u64 frame_bytes;
 	int ret;
 
-	if (!dev || !cfg || !cfg->fb_phys || !cfg->width || !cfg->height)
+	if (!dev || !cfg || !cfg->fb_dma || !cfg->width || !cfg->height)
 		return ERR_PTR(-EINVAL);
 
 	frame_bytes = (u64)cfg->width * cfg->height * 2;
-	if (frame_bytes > SIZE_MAX)
+	if ((cfg->fb_dma & 7) || cfg->fb_dma > U32_MAX ||
+	    frame_bytes > (u64)U32_MAX + 1 - cfg->fb_dma)
 		return ERR_PTR(-EINVAL);
 
 	dsi = devm_kzalloc(dev, sizeof(*dsi), GFP_KERNEL);
@@ -1658,12 +1648,8 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		return ERR_PTR(-ENOMEM);
 
 	dsi->dev = dev;
-	/*
-	 * TODO(verify): cache maintenance for the RGB565 framebuffer is the fb
-	 * driver's responsibility; the VDMA reads it through the memory port and
-	 * this driver never flushes or invalidates it.
-	 */
-	dsi->fb_phys = cfg->fb_phys;
+	/* All CPU access and cache maintenance are owned by the fb driver. */
+	dsi->fb_dma = cfg->fb_dma;
 	dsi->width = cfg->width;
 	dsi->height = cfg->height;
 	spin_lock_init(&dsi->lock);

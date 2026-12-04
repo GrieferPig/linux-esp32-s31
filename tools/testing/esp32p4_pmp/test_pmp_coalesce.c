@@ -167,10 +167,11 @@ static void decode_napot(uint32_t pmpaddr, uint32_t *out_base, uint32_t *out_siz
 	*out_size = size;
 }
 
-/* Full RISC-V 16-entry PMP hardware model with firmware locks & trampoline */
+/* RISC-V PMP model with 16 or 32 entries, firmware locks and trampoline. */
 struct pmp_hw_model {
 	uint32_t pmpaddr[P4_PMP_SLOTS];
 	uint8_t pmpcfg[P4_PMP_SLOTS];
+	uint32_t nr_slots;
 	uint32_t static_mask;
 	uint8_t dyn_slots[P4_PMP_DYN_MAX];
 	uint32_t nr_dyn;
@@ -184,9 +185,10 @@ struct pmp_hw_model {
 #define TRAMP_BASE       0x40210000U
 #define TRAMP_SIZE       P4_PMP_GRANULE
 
-static void hw_model_init(struct pmp_hw_model *hw)
+static void hw_model_init(struct pmp_hw_model *hw, uint32_t nr_slots)
 {
 	memset(hw, 0, sizeof(*hw));
+	hw->nr_slots = nr_slots;
 	/* Slot 0: firmware L=1 NAPOT */
 	hw->pmpaddr[0] = p4_pmp_napot_addr(FW_LOCKED_BASE, FW_LOCKED_SIZE);
 	hw->pmpcfg[0] = P4_PMP_L | P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X;
@@ -200,7 +202,7 @@ static void hw_model_init(struct pmp_hw_model *hw)
 	hw->pmpcfg[3] = P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X;
 	hw->static_mask = (1U << 0) | (1U << 1) | (1U << 2) | (1U << 3);
 	hw->nr_dyn = 0;
-	for (uint32_t i = 4; i < P4_PMP_SLOTS; i++)
+	for (uint32_t i = 4; i < hw->nr_slots; i++)
 		hw->dyn_slots[hw->nr_dyn++] = (uint8_t)i;
 	p4_pmp_table_reset(&hw->tbl, hw->nr_dyn);
 }
@@ -281,7 +283,7 @@ static void hw_load_ctx(struct pmp_hw_model *hw, const struct p4_pmp_perm_map *p
 static bool hw_pmp_lookup(const struct pmp_hw_model *hw, uint32_t addr,
 			  uint8_t *out_perms, int *out_slot)
 {
-	for (uint32_t i = 0; i < P4_PMP_SLOTS; i++) {
+	for (uint32_t i = 0; i < hw->nr_slots; i++) {
 		uint8_t cfg = hw->pmpcfg[i];
 		uint8_t mode = cfg & P4_PMP_A_MASK;
 
@@ -565,7 +567,50 @@ static void test_randomized_full_aperture(uint32_t num_cases)
 	printf("]\n");
 }
 
-static void test_stateful_hw_fuzz(uint32_t ops_per_policy)
+/* Check the production-sized permission planes at every slot and around
+ * the scratch, kmap, boot DTB, camera and framebuffer fixture carveouts.
+ */
+static void test_widened_aperture(void)
+{
+	const uint32_t start = 0x48800000U, end = 0x4bc00000U;
+	const uint32_t slots = (end - start) / PAGE_SIZE_16;
+	static const uint32_t holes[][2] = {
+		{ 0x48800000U, 0x48810000U },
+		{ 0x48900000U, 0x48f10000U },
+		{ 0x49000000U, 0x491d0000U },
+		{ 0x49300000U, 0x49600000U },
+	};
+	struct ref_ctx rc;
+	struct p4_pmp_perm_map map;
+
+	assert(slots == P4_PMP_MAX_SLOTS_CAP);
+	ctx_zero(&rc, &map);
+	for (uint32_t s = 0; s < slots; s++) {
+		uint32_t addr = start + (s << PAGE_SHIFT_16);
+		bool present = true;
+
+		for (uint32_t h = 0; h < sizeof(holes) / sizeof(holes[0]); h++)
+			if (addr >= holes[h][0] && addr < holes[h][1])
+				present = false;
+		ctx_set_slot(&rc, &map, s, present, P4_PMP_R | P4_PMP_W,
+			     (uint16_t)(s % 512U));
+	}
+	for (uint32_t s = 0; s < slots; s++) {
+		struct p4_pmp_range range;
+		bool ok = p4_pmp_select_range(&map, start, slots, PAGE_SHIFT_16,
+					      s, &range);
+
+		verify_select_against_oracle(&rc, &map, start, slots, s, NULL);
+		assert(ok == rc.present[s]);
+		if (ok)
+			for (uint32_t n = range.start_slot;
+			     n < range.start_slot + range.nr_slots; n++)
+				assert(rc.present[n]);
+	}
+	printf("WIDENED_APERTURE_HOLES PASS slots=%u\n", slots);
+}
+
+static void test_stateful_hw_fuzz(uint32_t ops_per_policy, uint32_t nr_slots)
 {
 	static const uint8_t perm_lut[3] = {
 		P4_PMP_R,
@@ -578,7 +623,7 @@ static void test_stateful_hw_fuzz(uint32_t ops_per_policy)
 
 	for (int pol = 0; pol < P4_PMP_EVICT_NR; pol++) {
 		ctx_zero(&rc, &pmap);
-		hw_model_init(&hw);
+		hw_model_init(&hw, nr_slots);
 
 		/* Seed realistic process: text + data + big mmap + stack */
 		for (uint32_t s = 0; s < 8U; s++)
@@ -690,7 +735,7 @@ static void test_stateful_hw_fuzz(uint32_t ops_per_policy)
 	       P4_PMP_EVICT_NR, ops_per_policy);
 }
 
-static void sim_eviction_policies(void)
+static void sim_eviction_policies(uint32_t nr_slots)
 {
 	struct ref_ctx rc;
 	struct p4_pmp_perm_map pmap;
@@ -711,7 +756,7 @@ static void sim_eviction_policies(void)
 		uint32_t refills = 0, evictions = 0, evicted_pages = 0;
 		uint32_t access_seq = 0;
 
-		hw_model_init(&hw);
+		hw_model_init(&hw, nr_slots);
 		hw_load_ctx(&hw, &pmap, 64U, 0, 0, (enum p4_pmp_evict_policy)pol);
 		rng_state = 0xdeadbeefULL;
 
@@ -768,9 +813,14 @@ static void sim_eviction_policies(void)
 int main(void)
 {
 	test_exhaustive_small();
+	test_widened_aperture();
 	test_randomized_full_aperture(1500000U);
-	test_stateful_hw_fuzz(50000U);
-	sim_eviction_policies();
+	for (uint32_t slots = P4_PMP_LEGACY_SLOTS; slots <= P4_PMP_SLOTS;
+	     slots += P4_PMP_LEGACY_SLOTS) {
+		printf("PMP hardware model: %u entries\n", slots);
+		test_stateful_hw_fuzz(50000U, slots);
+		sim_eviction_policies(slots);
+	}
 	printf("ALL HOST PROPERTY TESTS PASSED\n");
 	return 0;
 }

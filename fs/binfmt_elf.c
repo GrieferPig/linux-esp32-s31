@@ -49,9 +49,6 @@
 #include <linux/rseq.h>
 #include <asm/param.h>
 #include <asm/page.h>
-#ifdef CONFIG_ESP32P4_MMU
-#include <asm/esp32p4_mmu.h>
-#endif
 
 #ifndef ELF_COMPAT
 #define ELF_COMPAT 0
@@ -166,11 +163,7 @@ static int padzero(unsigned long address)
 static int
 create_elf_tables(struct linux_binprm *bprm, const struct elfhdr *exec,
 		unsigned long interp_load_addr,
-		unsigned long e_entry, unsigned long phdr_addr
-#ifdef CONFIG_ESP32P4_MMU
-		, bool p4_pack_rw
-#endif
-		)
+		unsigned long e_entry, unsigned long phdr_addr)
 {
 	struct mm_struct *mm = current->mm;
 	unsigned long p = bprm->p;
@@ -196,19 +189,7 @@ create_elf_tables(struct linux_binprm *bprm, const struct elfhdr *exec,
 	 * thing we can do is to shuffle the initial stack for them.
 	 */
 
-#ifdef CONFIG_ESP32P4_MMU
-	if (p4_pack_rw) {
-		/* Keep initial SP near the top of the 64 KiB packed RW+stack page. */
-		if (!(current->personality & ADDR_NO_RANDOMIZE) &&
-		    randomize_va_space)
-			p -= get_random_u32_below(SZ_4K);
-		p &= ~0xfUL;
-	} else {
-		p = arch_align_stack(p);
-	}
-#else
 	p = arch_align_stack(p);
-#endif
 
 	/*
 	 * If this architecture has a platform capability string, copy it
@@ -700,10 +681,27 @@ static unsigned long load_elf_interp(struct elfhdr *interp_elf_ex,
 			unsigned long k, map_addr;
 
 			vaddr = eppnt->p_vaddr;
-			if (interp_elf_ex->e_type == ET_EXEC || load_addr_set)
+			if (interp_elf_ex->e_type == ET_EXEC || load_addr_set) {
 				elf_type |= MAP_FIXED;
-			else if (no_base && interp_elf_ex->e_type == ET_DYN)
+#ifdef arch_elf_dyn_map_addr
+			} else {
+				unsigned long alignment;
+
+				alignment = maximum_alignment(interp_elf_phdata,
+							      interp_elf_ex->e_phnum);
+				map_addr = arch_elf_dyn_map_addr(ELF_PAGESTART(vaddr),
+								total_size, alignment, false);
+				if (IS_ERR_VALUE(map_addr)) {
+					error = map_addr;
+					goto out;
+				}
+				load_addr = map_addr - ELF_PAGESTART(vaddr);
+				elf_type |= MAP_FIXED_NOREPLACE;
+#else
+			} else if (no_base && interp_elf_ex->e_type == ET_DYN) {
 				load_addr = -vaddr;
+#endif
+			}
 
 			map_addr = elf_load(interpreter, load_addr + vaddr,
 					eppnt, elf_prot, elf_type, total_size);
@@ -1042,92 +1040,12 @@ out_free_interp:
 
 	setup_new_exec(bprm);
 
-#ifdef CONFIG_ESP32P4_MMU
-	bool p4_split_xip = false;
-	bool p4_pack_rw = false;
-	unsigned long p4_flash_phys = 0;
-	unsigned long p4_data_va = 0;
-
-	if (!interpreter && elf_ex->e_type == ET_DYN) {
-		const struct elf_phdr *pt0 = NULL, *pt1 = NULL;
-		int nloads = 0;
-
-		for (i = 0, elf_ppnt = elf_phdata;
-		     i < elf_ex->e_phnum; i++, elf_ppnt++) {
-			if (elf_ppnt->p_type != PT_LOAD)
-				continue;
-			if (nloads == 0)
-				pt0 = elf_ppnt;
-			else if (nloads == 1)
-				pt1 = elf_ppnt;
-			nloads++;
-		}
-		if (nloads == 2 && pt0 && pt1 &&
-		    pt0->p_vaddr == 0 && !(pt0->p_flags & PF_W) &&
-		    pt1->p_vaddr == P4_XIP_DATA_OFFSET &&
-		    (pt1->p_flags & PF_W) && PAGE_ALIGNED(pt1->p_offset)) {
-			unsigned long probe_va = vm_mmap(bprm->file, 0, PAGE_SIZE,
-							 PROT_READ, MAP_PRIVATE, 0);
-			if (BAD_ADDR(probe_va)) {
-				retval = IS_ERR_VALUE(probe_va) ?
-					(int)probe_va : -EINVAL;
-				goto out_free_dentry;
-			}
-			mmap_read_lock(current->mm);
-			{
-				struct vm_area_struct *pvma = vma_lookup(current->mm, probe_va);
-
-				if (pvma && (pvma->vm_flags & VM_PFNMAP))
-					p4_flash_phys = (unsigned long)(pvma->vm_pgoff << PAGE_SHIFT);
-			}
-			mmap_read_unlock(current->mm);
-			vm_munmap(probe_va, PAGE_SIZE);
-
-			if (!p4_flash_phys ||
-			    p4_flash_phys < P4_MMU_FLASH_XIP_START ||
-			    pt0->p_offset != 0 ||
-			    pt0->p_filesz > pt0->p_memsz ||
-			    pt1->p_filesz > pt1->p_memsz ||
-			    pt0->p_memsz > P4_MMU_FLASH_XIP_END - p4_flash_phys ||
-			    PAGE_ALIGN(pt0->p_memsz) > P4_MMU_FLASH_XIP_END - p4_flash_phys) {
-				retval = -ENOEXEC;
-				goto out_free_dentry;
-			}
-			p4_split_xip = true;
-			p4_data_va = p4_flash_phys + P4_XIP_DATA_OFFSET;
-			{
-				unsigned long arg_bytes = bprm->vma->vm_end - bprm->p;
-				u64 tbl_bytes = ((u64)(unsigned int)bprm->argc +
-						 (u64)(unsigned int)bprm->envc + 64ULL) *
-						sizeof(unsigned long);
-				p4_pack_rw = (pt1->p_memsz <= SZ_32K &&
-					      (pt1->p_vaddr & ~PAGE_MASK) == 0 &&
-					      arg_bytes <= SZ_8K &&
-					      tbl_bytes <= SZ_8K &&
-					      pt1->p_memsz + arg_bytes + (unsigned long)tbl_bytes +
-					      SZ_8K <= PAGE_SIZE &&
-					      p4_data_va >= P4_MMU_USER_START + PAGE_SIZE &&
-					      p4_data_va + PAGE_SIZE <= P4_MMU_USER_END);
-			}
-		}
-	}
-
-	retval = setup_arg_pages(bprm,
-				 p4_pack_rw ? (p4_data_va + PAGE_SIZE) :
-					      randomize_stack_top(STACK_TOP),
-				 executable_stack);
-	if (retval < 0)
-		goto out_free_dentry;
-	if (p4_pack_rw)
-		esp32p4_mmu_note_packed_stack(current->mm, p4_data_va);
-#else
 	/* Do this so that we can load the interpreter, if need be.  We will
 	   change some of these later */
 	retval = setup_arg_pages(bprm, randomize_stack_top(STACK_TOP),
 				 executable_stack);
 	if (retval < 0)
 		goto out_free_dentry;
-#endif
 
 	elf_brk = 0;
 
@@ -1161,14 +1079,7 @@ out_free_interp:
 		 * MAP_FIXED_NOREPLACE in the once-per-binary logic following.
 		 */
 		if (!first_pt_load) {
-#ifdef CONFIG_ESP32P4_MMU
-			if (p4_split_xip)
-				elf_flags |= MAP_FIXED_NOREPLACE;
-			else
-				elf_flags |= MAP_FIXED;
-#else
 			elf_flags |= MAP_FIXED;
-#endif
 		} else if (elf_ex->e_type == ET_EXEC) {
 			/*
 			 * This logic is run once for the first LOAD Program
@@ -1177,13 +1088,6 @@ out_free_interp:
 			 */
 			elf_flags |= MAP_FIXED_NOREPLACE;
 		} else if (elf_ex->e_type == ET_DYN) {
-#ifdef CONFIG_ESP32P4_MMU
-			if (p4_split_xip) {
-				load_bias = ELF_PAGESTART(p4_flash_phys - vaddr);
-				elf_flags |= MAP_FIXED_NOREPLACE;
-				goto load_elf_seg;
-			}
-#endif
 			/*
 			 * This logic is run once for the first LOAD Program
 			 * Header for ET_DYN binaries to calculate the
@@ -1248,6 +1152,16 @@ out_free_interp:
 			 * See below for "brk" handling details, which is
 			 * also affected by program vs loader and ASLR.
 			 */
+#ifdef arch_elf_dyn_map_addr
+			load_bias = arch_elf_dyn_map_addr(ELF_PAGESTART(vaddr),
+							total_size, alignment, true);
+			if (IS_ERR_VALUE(load_bias)) {
+				retval = load_bias;
+				goto out_free_dentry;
+			}
+			load_bias -= ELF_PAGESTART(vaddr);
+			elf_flags |= MAP_FIXED_NOREPLACE;
+#else
 			if (interpreter) {
 				/* On ET_DYN with PT_INTERP, we do the ASLR. */
 				load_bias = ELF_ET_DYN_BASE;
@@ -1296,47 +1210,9 @@ out_free_interp:
 			 * is then page aligned.
 			 */
 			load_bias = ELF_PAGESTART(load_bias - vaddr);
+#endif
 		}
 
-#ifdef CONFIG_ESP32P4_MMU
-load_elf_seg:
-		if (p4_pack_rw && !first_pt_load) {
-			unsigned long k_left = elf_ppnt->p_filesz;
-			loff_t fpos = elf_ppnt->p_offset;
-			unsigned long u_dst = p4_data_va;
-			void *kbuf = kmalloc(SZ_4K, GFP_KERNEL);
-
-			if (!kbuf) {
-				retval = -ENOMEM;
-				goto out_free_dentry;
-			}
-			while (k_left) {
-				size_t step = min_t(unsigned long, k_left, SZ_4K);
-				ssize_t nread = kernel_read(bprm->file, kbuf, step, &fpos);
-
-				if (nread != step) {
-					kfree(kbuf);
-					retval = nread < 0 ? nread : -EIO;
-					goto out_free_dentry;
-				}
-				if (copy_to_user((void __user *)u_dst, kbuf, step)) {
-					kfree(kbuf);
-					retval = -EFAULT;
-					goto out_free_dentry;
-				}
-				u_dst += step;
-				k_left -= step;
-			}
-			kfree(kbuf);
-			if (elf_ppnt->p_memsz > elf_ppnt->p_filesz &&
-			    clear_user((void __user *)(p4_data_va + elf_ppnt->p_filesz),
-				       elf_ppnt->p_memsz - elf_ppnt->p_filesz)) {
-				retval = -EFAULT;
-				goto out_free_dentry;
-			}
-			error = p4_data_va;
-		} else
-#endif
 		error = elf_load(bprm->file, load_bias + vaddr, elf_ppnt,
 				elf_prot, elf_flags, total_size);
 		if (BAD_ADDR(error)) {
@@ -1446,11 +1322,7 @@ load_elf_seg:
 #endif /* ARCH_HAS_SETUP_ADDITIONAL_PAGES */
 
 	retval = create_elf_tables(bprm, elf_ex, interp_load_addr,
-				   e_entry, phdr_addr
-#ifdef CONFIG_ESP32P4_MMU
-				   , p4_pack_rw
-#endif
-				   );
+				   e_entry, phdr_addr);
 	if (retval < 0)
 		goto out;
 
@@ -1476,6 +1348,7 @@ load_elf_seg:
 	 * In the CONFIG_COMPAT_BRK case, though, everything is turned
 	 * off because we're not allowed to move the brk at all.
 	 */
+#ifdef ELF_ET_DYN_BASE
 	if (!IS_ENABLED(CONFIG_COMPAT_BRK) &&
 	    IS_ENABLED(CONFIG_ARCH_HAS_ELF_RANDOMIZE) &&
 	    elf_ex->e_type == ET_DYN && !interpreter) {
@@ -1483,18 +1356,7 @@ load_elf_seg:
 		/* This counts as moving the brk, so let brk(2) know. */
 		brk_moved = true;
 	}
-#ifdef CONFIG_ESP32P4_MMU
-	if (p4_pack_rw) {
-		unsigned long inline_brk = ALIGN(elf_brk, 16);
-
-		if (inline_brk + SZ_8K <= p4_data_va + SZ_32K)
-			mm->start_brk = mm->brk = inline_brk;
-		else
-			mm->start_brk = mm->brk = p4_data_va + PAGE_SIZE;
-	} else {
-		mm->start_brk = mm->brk = ALIGN(elf_brk, 16);
-	}
-#else
+#endif
 	mm->start_brk = mm->brk = ELF_PAGEALIGN(elf_brk);
 
 	if ((current->flags & PF_RANDOMIZE) && snapshot_randomize_va_space > 1) {
@@ -1508,7 +1370,6 @@ load_elf_seg:
 		mm->brk = mm->start_brk = arch_randomize_brk(mm);
 		brk_moved = true;
 	}
-#endif
 
 #ifdef compat_brk_randomized
 	if (brk_moved)

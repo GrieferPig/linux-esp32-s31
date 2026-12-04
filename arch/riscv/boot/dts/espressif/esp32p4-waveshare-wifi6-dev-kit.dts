@@ -28,7 +28,7 @@
 	};
 
 	reserved-memory {
-		framebuffer@49000000 {
+		p4_fb_buf: framebuffer@49000000 {
 			no-map;
 			reg = <0x49000000 0x1c2000>;
 		};

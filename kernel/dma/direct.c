@@ -204,6 +204,7 @@ void *dma_direct_alloc(struct device *dev, size_t size,
 		dma_addr_t *dma_handle, gfp_t gfp, unsigned long attrs)
 {
 	bool remap = false, set_uncached = false;
+	size_t requested_size = size;
 	struct page *page;
 	void *ret;
 
@@ -226,7 +227,7 @@ void *dma_direct_alloc(struct device *dev, size_t size,
 		 * non-coherent devices.
 		 */
 		if (IS_ENABLED(CONFIG_DMA_GLOBAL_POOL))
-			return dma_alloc_from_global_coherent(dev, size,
+			return dma_alloc_from_global_coherent(dev, requested_size,
 					dma_handle);
 
 		/*
@@ -310,9 +311,7 @@ out_leak_pages:
 void dma_direct_free(struct device *dev, size_t size,
 		void *cpu_addr, dma_addr_t dma_addr, unsigned long attrs)
 {
-	unsigned int page_order = get_order(size);
-
-	if ((attrs & DMA_ATTR_NO_KERNEL_MAPPING) &&
+		if ((attrs & DMA_ATTR_NO_KERNEL_MAPPING) &&
 	    !force_dma_unencrypted(dev) && !is_swiotlb_for_alloc(dev)) {
 		/* cpu_addr is a struct page cookie, not a kernel address */
 		dma_free_contiguous(dev, cpu_addr, size);
@@ -328,7 +327,7 @@ void dma_direct_free(struct device *dev, size_t size,
 
 	if (IS_ENABLED(CONFIG_DMA_GLOBAL_POOL) &&
 	    !dev_is_dma_coherent(dev)) {
-		if (!dma_release_from_global_coherent(page_order, cpu_addr))
+		if (!dma_release_from_global_coherent_size(size, cpu_addr))
 			WARN_ON_ONCE(1);
 		return;
 	}

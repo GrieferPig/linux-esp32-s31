@@ -9,11 +9,13 @@
 #include <linux/module.h>
 #include <linux/dma-direct.h>
 #include <linux/dma-map-ops.h>
+#include "direct.h"
 
 struct dma_coherent_mem {
 	void		*virt_base;
 	dma_addr_t	device_base;
-	unsigned long	pfn_base;
+	phys_addr_t	phys_base;
+	unsigned int	shift;
 	int		size;
 	unsigned long	*bitmap;
 	spinlock_t	spinlock;
@@ -31,18 +33,20 @@ static inline dma_addr_t dma_get_device_base(struct device *dev,
 					     struct dma_coherent_mem * mem)
 {
 	if (mem->use_dev_dma_pfn_offset)
-		return phys_to_dma(dev, PFN_PHYS(mem->pfn_base));
+		return phys_to_dma(dev, mem->phys_base);
 	return mem->device_base;
 }
 
 static struct dma_coherent_mem *dma_init_coherent_memory(phys_addr_t phys_addr,
-		dma_addr_t device_addr, size_t size, bool use_dma_pfn_offset)
+		dma_addr_t device_addr, size_t size, bool use_dma_pfn_offset, unsigned int shift)
 {
 	struct dma_coherent_mem *dma_mem;
-	int pages = size >> PAGE_SHIFT;
+	int pages = size >> shift;
 	void *mem_base;
 
-	if (!size)
+	if (!pages || (shift < PAGE_SHIFT &&
+	    (!IS_ALIGNED(phys_addr, 1UL << shift) ||
+	     !IS_ALIGNED(size, 1UL << shift))))
 		return ERR_PTR(-EINVAL);
 
 	mem_base = memremap(phys_addr, size, MEMREMAP_WC);
@@ -58,7 +62,8 @@ static struct dma_coherent_mem *dma_init_coherent_memory(phys_addr_t phys_addr,
 
 	dma_mem->virt_base = mem_base;
 	dma_mem->device_base = device_addr;
-	dma_mem->pfn_base = PFN_DOWN(phys_addr);
+	dma_mem->phys_base = phys_addr;
+	dma_mem->shift = shift;
 	dma_mem->size = pages;
 	dma_mem->use_dev_dma_pfn_offset = use_dma_pfn_offset;
 	spin_lock_init(&dma_mem->spinlock);
@@ -120,7 +125,7 @@ int dma_declare_coherent_memory(struct device *dev, phys_addr_t phys_addr,
 	struct dma_coherent_mem *mem;
 	int ret;
 
-	mem = dma_init_coherent_memory(phys_addr, device_addr, size, false);
+	mem = dma_init_coherent_memory(phys_addr, device_addr, size, false, PAGE_SHIFT);
 	if (IS_ERR(mem))
 		return PTR_ERR(mem);
 
@@ -142,14 +147,14 @@ static void *__dma_alloc_from_coherent(struct device *dev,
 				       struct dma_coherent_mem *mem,
 				       ssize_t size, dma_addr_t *dma_handle)
 {
-	int order = get_order(size);
+	int order = order_base_2(DIV_ROUND_UP(size, 1UL << mem->shift));
 	unsigned long flags;
 	int pageno;
 	void *ret;
 
 	spin_lock_irqsave(&mem->spinlock, flags);
 
-	if (unlikely(size > ((dma_addr_t)mem->size << PAGE_SHIFT)))
+	if (unlikely(size > ((dma_addr_t)mem->size << mem->shift)))
 		goto err;
 
 	pageno = bitmap_find_free_region(mem->bitmap, mem->size, order);
@@ -160,8 +165,18 @@ static void *__dma_alloc_from_coherent(struct device *dev,
 	 * Memory was found in the coherent area.
 	 */
 	*dma_handle = dma_get_device_base(dev, mem) +
-			((dma_addr_t)pageno << PAGE_SHIFT);
-	ret = mem->virt_base + ((dma_addr_t)pageno << PAGE_SHIFT);
+			((dma_addr_t)pageno << mem->shift);
+	if (mem->shift < PAGE_SHIFT && dev) {
+		dma_addr_t end, limit = min_not_zero(dev->coherent_dma_mask,
+						      dev->bus_dma_limit);
+
+		if (check_add_overflow(*dma_handle, (dma_addr_t)size - 1, &end) ||
+		    end > limit) {
+			bitmap_release_region(mem->bitmap, pageno, order);
+			goto err;
+		}
+	}
+	ret = mem->virt_base + ((dma_addr_t)pageno << mem->shift);
 	spin_unlock_irqrestore(&mem->spinlock, flags);
 	memset(ret, 0, size);
 	return ret;
@@ -200,8 +215,8 @@ static int __dma_release_from_coherent(struct dma_coherent_mem *mem,
 				       int order, void *vaddr)
 {
 	if (mem && vaddr >= mem->virt_base && vaddr <
-		   (mem->virt_base + ((dma_addr_t)mem->size << PAGE_SHIFT))) {
-		int page = (vaddr - mem->virt_base) >> PAGE_SHIFT;
+		   (mem->virt_base + ((dma_addr_t)mem->size << mem->shift))) {
+		int page = (vaddr - mem->virt_base) >> mem->shift;
 		unsigned long flags;
 
 		spin_lock_irqsave(&mem->spinlock, flags);
@@ -235,15 +250,16 @@ static int __dma_mmap_from_coherent(struct dma_coherent_mem *mem,
 		struct vm_area_struct *vma, void *vaddr, size_t size, int *ret)
 {
 	if (mem && vaddr >= mem->virt_base && vaddr + size <=
-		   (mem->virt_base + ((dma_addr_t)mem->size << PAGE_SHIFT))) {
+		   (mem->virt_base + ((dma_addr_t)mem->size << mem->shift))) {
 		unsigned long off = vma->vm_pgoff;
-		int start = (vaddr - mem->virt_base) >> PAGE_SHIFT;
+		int start = (vaddr - mem->virt_base) >> mem->shift;
 		unsigned long user_count = vma_pages(vma);
 		int count = PAGE_ALIGN(size) >> PAGE_SHIFT;
 
 		*ret = -ENXIO;
-		if (off < count && user_count <= count - off) {
-			unsigned long pfn = mem->pfn_base + start + off;
+		if (mem->shift == PAGE_SHIFT && PAGE_ALIGNED(mem->phys_base) &&
+		    off < count && user_count <= count - off) {
+			unsigned long pfn = PFN_DOWN(mem->phys_base) + start + off;
 			*ret = remap_pfn_range(vma, vma->vm_start, pfn,
 					       user_count << PAGE_SHIFT,
 					       vma->vm_page_prot);
@@ -284,18 +300,28 @@ void *dma_alloc_from_global_coherent(struct device *dev, ssize_t size,
 {
 	if (!dma_coherent_default_memory)
 		return NULL;
+	if (dma_coherent_default_memory->shift == PAGE_SHIFT)
+		size = PAGE_ALIGN(size);
 
 	return __dma_alloc_from_coherent(dev, dma_coherent_default_memory, size,
 					 dma_handle);
 }
 
-int dma_release_from_global_coherent(int order, void *vaddr)
+int dma_release_from_global_coherent_size(size_t size, void *vaddr)
 {
+	unsigned int shift;
+
 	if (!dma_coherent_default_memory)
 		return 0;
 
-	return __dma_release_from_coherent(dma_coherent_default_memory, order,
-			vaddr);
+	shift = dma_coherent_default_memory->shift;
+	return __dma_release_from_coherent(dma_coherent_default_memory,
+			order_base_2(DIV_ROUND_UP(size, 1UL << shift)), vaddr);
+}
+
+int dma_release_from_global_coherent(int order, void *vaddr)
+{
+	return dma_release_from_global_coherent_size(PAGE_SIZE << order, vaddr);
 }
 
 int dma_mmap_from_global_coherent(struct vm_area_struct *vma, void *vaddr,
@@ -308,16 +334,21 @@ int dma_mmap_from_global_coherent(struct vm_area_struct *vma, void *vaddr,
 					vaddr, size, ret);
 }
 
-int dma_init_global_coherent(phys_addr_t phys_addr, size_t size)
+static int dma_init_global_coherent_shift(phys_addr_t phys_addr, size_t size,
+					 unsigned int shift)
 {
 	struct dma_coherent_mem *mem;
 
-	mem = dma_init_coherent_memory(phys_addr, phys_addr, size, true);
+	mem = dma_init_coherent_memory(phys_addr, phys_addr, size, true, shift);
 	if (IS_ERR(mem))
 		return PTR_ERR(mem);
 	dma_coherent_default_memory = mem;
 	pr_info("DMA: default coherent area is set\n");
 	return 0;
+}
+int dma_init_global_coherent(phys_addr_t phys_addr, size_t size)
+{
+	return dma_init_global_coherent_shift(phys_addr, size, PAGE_SHIFT);
 }
 #endif /* CONFIG_DMA_GLOBAL_POOL */
 
@@ -332,6 +363,7 @@ int dma_init_global_coherent(phys_addr_t phys_addr, size_t size)
 #ifdef CONFIG_DMA_GLOBAL_POOL
 static phys_addr_t dma_reserved_default_memory_base __initdata;
 static phys_addr_t dma_reserved_default_memory_size __initdata;
+static unsigned int dma_reserved_default_shift __initdata = PAGE_SHIFT;
 #endif
 
 static int rmem_dma_device_init(struct reserved_mem *rmem, struct device *dev)
@@ -340,7 +372,7 @@ static int rmem_dma_device_init(struct reserved_mem *rmem, struct device *dev)
 
 	if (!mem) {
 		mem = dma_init_coherent_memory(rmem->base, rmem->base,
-					       rmem->size, true);
+					       rmem->size, true, PAGE_SHIFT);
 		if (IS_ERR(mem))
 			return PTR_ERR(mem);
 		rmem->priv = mem;
@@ -387,6 +419,8 @@ static int __init rmem_dma_setup(struct reserved_mem *rmem)
 		     "Reserved memory: region for default DMA coherent area is redefined\n");
 		dma_reserved_default_memory_base = rmem->base;
 		dma_reserved_default_memory_size = rmem->size;
+		dma_reserved_default_shift = IS_ENABLED(CONFIG_ESP32P4_MMU) &&
+			of_get_flat_dt_prop(node, "espressif,esp32p4-dma-sram", NULL) ? 12 : PAGE_SHIFT;
 	}
 #endif
 
@@ -401,8 +435,8 @@ static int __init dma_init_reserved_memory(void)
 {
 	if (!dma_reserved_default_memory_size)
 		return -ENOMEM;
-	return dma_init_global_coherent(dma_reserved_default_memory_base,
-					dma_reserved_default_memory_size);
+	return dma_init_global_coherent_shift(dma_reserved_default_memory_base,
+				dma_reserved_default_memory_size, dma_reserved_default_shift);
 }
 core_initcall(dma_init_reserved_memory);
 #endif /* CONFIG_DMA_GLOBAL_POOL */

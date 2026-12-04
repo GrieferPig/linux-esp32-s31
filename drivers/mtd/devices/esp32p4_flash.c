@@ -1,16 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MTD access to the ESP32-P4 bootloader-provided Flash MMU window.
- *
- * TRM ch.9 System and Memory / ch.47 SPI Controller: MSPI0 maps SPI NOR flash
- * into 0x40000000..0x41000000, while SPI1 issues program/erase commands.
- * While SPI1 accesses flash, both harts execute strictly from PSRAM/ROM with
- * IRQs disabled so no flash XIP instruction fetch or data read reaches MSPI0.
+ * MTD access to ESP32-P4 NOR. The boot-provided lower XIP window remains
+ * unchanged. A qualified part uses SPI1 commands from retained SRAM for
+ * writes, erases, and reads above the XIP window.
  */
-
 #include <linux/cpu.h>
 #include <linux/io.h>
 #include <linux/irqflags.h>
+#include <linux/ktime.h>
+#include <linux/of_address.h>
 #include <linux/module.h>
 #include <linux/mtd/mtd.h>
 #include <linux/mutex.h>
@@ -21,151 +19,214 @@
 #include <linux/smp.h>
 #include <linux/soc/espressif/esp32p4.h>
 
-/* P4 rev1.3 mask ROM SPI flash entry points (esp32p4.rom.ld). */
-#define ESP32P4_ROM_SPIFLASH_ERASE_SECTOR	0x4fc0014cU
-#define ESP32P4_ROM_SPIFLASH_WRITE		0x4fc00154U
-#define ESP32P4_ROM_SPIFLASH_UNLOCK		0x4fc0015cU
-#define ESP32P4_ROM_SPIFLASH_CONFIG_PARAM	0x4fc00168U
-#define ESP32P4_ROM_SPIFLASH_LEGACY_DATA	0x4ffbffe8U
+#include "esp32_flash_geometry.h"
+
+#define P4_EFUSE_RD_REPEAT_DATA1	0x5012d034U
+#define P4_EFUSE_RD_REPEAT_ERR1	0x5012d180U
+#define P4_EFUSE_CRYPT_COUNT	GENMASK(20, 18)
+#define P4_L2_CACHE_CTRL	0x3ff10270U
+#define P4_L2_SHUT_DMA		BIT(4)
+#define P4_SPI1_DDR_CTRL	0x5008d0d4U
+#define P4_SPI1_DDR_EN		BIT(0)
+#define P4_NOR_GD25Q128		0xc84018U
+#define P4_NOR_GD25Q256		0xc84019U
+
+/* On-chip SRAM not used by either revision's 256 KiB L2 allocation. */
+#define P4_RAM_START		0x4ff7d000u
+#define P4_RAM_BUS		0x8ff7d000u
+#define P4_RAM_SIZE		0x3000u
+#define P4_RAM_PARK_OFFSET	0x30u
+#define P4_RAM_CALL_OFFSET	0x1000u
+#define P4_RAM_STACK(cpu)	(P4_RAM_BUS + ((cpu) ? 0x3000u : 0x2000u))
+#define P4_RAM_FIFO		64u
+
+struct p4_ram_call {
+	u32 entered, release, exited;
+	u32 opcode, address, length;
+	u8 data[P4_RAM_FIFO];
+};
+
+extern char p4_ram_blob_start[], p4_ram_blob_end[];
+asm(".pushsection .rodata.p4_nor_sram, \"a\"\n"
+    ".global p4_ram_blob_start, p4_ram_blob_end\n"
+    "p4_ram_blob_start:\n"
+    ".incbin \"" "drivers/mtd/devices/p4-ram-worker.bin" "\"\n"
+    "p4_ram_blob_end:\n"
+    ".popsection\n");
+
+static inline struct p4_ram_call *p4_ram_req(void)
+{
+	return (void *)(P4_RAM_BUS + P4_RAM_CALL_OFFSET);
+}
+
+static bool p4_ram_probe(struct device *dev, u32 jedec)
+{
+	struct device_node *np;
+	struct resource res;
+	u32 crypt_count, rev;
+	bool valid;
+
+	/* GD25Q256 variants use dedicated 4-byte opcodes; density is not
+	 * evidence that an unrelated 32 MiB chip supports them.
+	 */
+	if ((jedec != P4_NOR_GD25Q128 && jedec != P4_NOR_GD25Q256) ||
+	    of_property_read_u32(of_chosen, "espressif,chip-revision", &rev) ||
+	    (rev != 103 && (rev < 300 || rev > 302)))
+		return false;
+	/* Use both chips' data/error eFuse fields. Raw SPI does not implement
+	 * inline decryption. DDR and L2-backed DMA must never enter this path.
+	 */
+	crypt_count = readl((void __iomem *)P4_EFUSE_RD_REPEAT_DATA1) &
+		      P4_EFUSE_CRYPT_COUNT;
+	if ((hweight32(crypt_count) & 1) ||
+	    (readl((void __iomem *)P4_EFUSE_RD_REPEAT_ERR1) & P4_EFUSE_CRYPT_COUNT) ||
+	    !(readl((void __iomem *)P4_L2_CACHE_CTRL) & P4_L2_SHUT_DMA) ||
+	    (readl((void __iomem *)P4_SPI1_DDR_CTRL) & P4_SPI1_DDR_EN))
+		return false;
+	np = of_parse_phandle(dev->of_node, "memory-region", 0);
+	if (!np)
+		return false;
+	valid = !of_address_to_resource(np, 0, &res) &&
+		res.start == P4_RAM_BUS && resource_size(&res) == P4_RAM_SIZE &&
+		of_property_read_bool(np, "no-map");
+	of_node_put(np);
+	if (!valid || p4_ram_blob_end - p4_ram_blob_start > SZ_4K)
+		return false;
+	memcpy_toio((void __iomem *)P4_RAM_BUS, p4_ram_blob_start,
+		    p4_ram_blob_end - p4_ram_blob_start);
+	memset_io((void __iomem *)p4_ram_req(), 0, sizeof(*p4_ram_req()));
+	mb();
+	dev_info(dev, "SPI1 SRAM command worker ready\n");
+	return true;
+}
+
+static void p4_ram_peer(void *unused)
+{
+	void (*park)(struct p4_ram_call *, unsigned long) =
+		(void *)(P4_RAM_START + P4_RAM_PARK_OFFSET);
+
+	asm volatile("fence.i" ::: "memory");
+	park(p4_ram_req(), P4_RAM_STACK(raw_smp_processor_id()));
+}
+
+static int p4_ram_access(u32 op, u32 addr, u8 *data, u32 len)
+{
+	int (*enter)(struct p4_ram_call *, unsigned long) = (void *)P4_RAM_START;
+	struct p4_ram_call *req = p4_ram_req();
+	unsigned long flags;
+	bool queued = false;
+	int cpu, peer, ret = 0;
+	u64 deadline;
+
+	cpus_read_lock();
+	cpu = get_cpu();
+	peer = cpu ^ 1;
+	if (READ_ONCE(req->release) && !READ_ONCE(req->exited)) {
+		ret = -EBUSY;
+		goto out;
+	}
+	WRITE_ONCE(req->entered, 0);
+	WRITE_ONCE(req->release, 0);
+	WRITE_ONCE(req->exited, 0);
+	req->opcode = op;
+	req->address = addr;
+	req->length = len;
+	if (op == 0x12 || op == 0x02) {
+		memset(req->data, 0xff, sizeof(req->data));
+		memcpy(req->data, data, len);
+	}
+	mb();
+	if (peer < nr_cpu_ids && cpu_online(peer)) {
+		ret = smp_call_function_single(peer, p4_ram_peer, NULL, false);
+		if (ret)
+			goto out;
+		queued = true;
+		deadline = ktime_get_mono_fast_ns() + 100 * NSEC_PER_MSEC;
+		while (!READ_ONCE(req->entered)) {
+			if (ktime_get_mono_fast_ns() >= deadline) {
+				ret = -ETIMEDOUT;
+				goto release;
+			}
+			cpu_relax();
+		}
+	}
+	local_irq_save(flags);
+	asm volatile("fence.i" ::: "memory");
+	ret = enter(req, P4_RAM_STACK(cpu));
+	/* Restore the cache before unpark, and do not let the peer observe
+	 * stale lower NOR XIP lines after a program or erase.
+	 */
+	if (op != 0x13 && addr < SZ_16M) {
+		int cache_ret = esp32p4_flash_cache_invalidate(0x40000000U + addr,
+							      len ? len : SZ_4K);
+
+		if (!ret)
+			ret = cache_ret;
+	}
+	local_irq_restore(flags);
+	if (!ret && op == 0x13)
+		memcpy(data, req->data, len);
+release:
+	if (queued) {
+		WRITE_ONCE(req->release, 1);
+		mb();
+		if (READ_ONCE(req->entered)) {
+			deadline = ktime_get_mono_fast_ns() + 100 * NSEC_PER_MSEC;
+			while (!READ_ONCE(req->exited) &&
+			       ktime_get_mono_fast_ns() < deadline)
+				cpu_relax();
+			if (!READ_ONCE(req->exited) && !ret)
+				ret = -ETIMEDOUT;
+		}
+	}
+out:
+	put_cpu();
+	cpus_read_unlock();
+	return ret;
+}
 
 #define ESP32P4_FLASH_XIP_BASE			0x40000000U
 #define ESP32P4_FLASH_XIP_SIZE			0x01000000U
-#define ESP32P4_FLASH_BLOCK_SIZE		SZ_64K
-#define ESP32P4_FLASH_SECTOR_SIZE		SZ_4K
-#define ESP32P4_FLASH_PAGE_SIZE			256U
-#define ESP32P4_FLASH_STATUS_MASK		0xffffU
-#define ESP32P4_FLASH_WRITE_SIZE		32
-
-/* Matches esp_rom_spiflash_chip_t in IDF esp_rom_spiflash.h (head of rom_spiflash_legacy_data). */
-struct esp32p4_rom_flashchip {
-	u32 device_id;
-	u32 chip_size;
-	u32 block_size;
-	u32 sector_size;
-	u32 page_size;
-	u32 status_mask;
-};
-
 struct esp32p4_flash {
 	void __iomem *base;
 	phys_addr_t phys_base;
 	struct mtd_info mtd;
 	struct mutex lock;
+	u32 mapped_size;
 };
-
-/*
- * Park and ROM-call trampolines live in .data (PSRAM) so neither CPU fetches
- * from Flash XIP while SPI1 is programming or erasing.
- */
-static volatile u32 p4_park_state[2];
-
-extern void esp32p4_flash_park_ram(volatile u32 *state);
-extern int esp32p4_flash_rom_call_ram(u32 fn, u32 a0, u32 a1, u32 a2,
-				      u32 a3, u32 a4, u32 a5);
-extern char esp32p4_flash_ram_end[];
-
-asm(
-".pushsection .data..p4_flash_ram, \"awx\", @progbits\n"
-".balign 4\n"
-"esp32p4_flash_park_ram:\n"
-"	li	t0, 1\n"
-"	fence	iorw, iorw\n"
-"	sw	t0, 0(a0)\n"
-"	fence	iorw, iorw\n"
-"1:\n"
-"	lw	t1, 4(a0)\n"
-"	beqz	t1, 1b\n"
-"	fence	iorw, iorw\n"
-"	ret\n"
-"\n"
-"esp32p4_flash_rom_call_ram:\n"
-"	addi	sp, sp, -16\n"
-"	sw	ra, 12(sp)\n"
-"	mv	t0, a0\n"
-"	mv	a0, a1\n"
-"	mv	a1, a2\n"
-"	mv	a2, a3\n"
-"	mv	a3, a4\n"
-"	mv	a4, a5\n"
-"	mv	a5, a6\n"
-"	jalr	t0\n"
-"	lw	ra, 12(sp)\n"
-"	addi	sp, sp, 16\n"
-"	ret\n"
-"esp32p4_flash_ram_end:\n"
-".popsection\n"
-);
-
-static void esp32p4_flash_park_peer(void *unused)
-{
-	esp32p4_flash_park_ram(p4_park_state);
-}
-
-static int esp32p4_flash_rom_op6(u32 fn, u32 a0, u32 a1, u32 a2,
-				   u32 a3, u32 a4, u32 a5)
-{
-	unsigned long flags;
-	int cpu, peer, err = 0;
-	bool parked = false;
-	int ret;
-
-	cpus_read_lock();
-	cpu = get_cpu();
-	peer = cpu ^ 1;
-
-	if (peer < nr_cpu_ids && cpu_online(peer)) {
-		WRITE_ONCE(p4_park_state[0], 0);
-		WRITE_ONCE(p4_park_state[1], 0);
-		smp_mb();
-		err = smp_call_function_single(peer, esp32p4_flash_park_peer,
-					       NULL, false);
-		if (err) {
-			put_cpu();
-			cpus_read_unlock();
-			return err;
-		}
-		while (!READ_ONCE(p4_park_state[0]))
-			cpu_relax();
-		parked = true;
-	}
-
-	local_irq_save(flags);
-	ret = esp32p4_flash_rom_call_ram(fn, a0, a1, a2, a3, a4, a5);
-	local_irq_restore(flags);
-
-	if (parked) {
-		smp_mb();
-		WRITE_ONCE(p4_park_state[1], 1);
-	}
-
-	put_cpu();
-	cpus_read_unlock();
-	if (ret) {
-		pr_err_ratelimited("esp32p4-flash: ROM fn %#x(%#x, %#x, %#x) failed: %d\n",
-				   fn, a0, a1, a2, ret);
-		return ret == 2 ? -ETIMEDOUT : -EIO;
-	}
-	return 0;
-}
-
-static int esp32p4_flash_rom_op(u32 fn, u32 a0, u32 a1, u32 a2)
-{
-	return esp32p4_flash_rom_op6(fn, a0, a1, a2, 0, 0, 0);
-}
 
 static int esp32p4_flash_read(struct mtd_info *mtd, loff_t from, size_t len,
 			      size_t *retlen, u_char *buf)
 {
 	struct esp32p4_flash *flash = container_of(mtd, struct esp32p4_flash, mtd);
+	u32 bytes;
+	int ret = 0;
 
-	if (from < 0 || from >= mtd->size || len > mtd->size - from)
+	if (from < 0 || from > mtd->size || len > mtd->size - from)
 		return -EINVAL;
 
 	mutex_lock(&flash->lock);
-	memcpy_fromio(buf, flash->base + from, len);
+	if (from < flash->mapped_size) {
+		bytes = min_t(size_t, len, flash->mapped_size - from);
+		memcpy_fromio(buf, flash->base + from, bytes);
+		from += bytes;
+		buf += bytes;
+		len -= bytes;
+		*retlen += bytes;
+	}
+	while (len) {
+		bytes = min_t(size_t, len, P4_RAM_FIFO);
+		ret = p4_ram_access(0x13, from, buf, bytes);
+		if (ret)
+			break;
+		from += bytes;
+		buf += bytes;
+		len -= bytes;
+		*retlen += bytes;
+		cond_resched();
+	}
 	mutex_unlock(&flash->lock);
-	*retlen = len;
-	return 0;
+	return ret;
 }
 
 /*
@@ -179,7 +240,7 @@ static int esp32p4_flash_point(struct mtd_info *mtd, loff_t from, size_t len,
 {
 	struct esp32p4_flash *flash = container_of(mtd, struct esp32p4_flash, mtd);
 
-	if (from < 0 || from >= mtd->size || len > mtd->size - from)
+	if (from < 0 || from >= flash->mapped_size || len > flash->mapped_size - from)
 		return -EINVAL;
 
 	*virt = (void __force *)(flash->base + from);
@@ -195,45 +256,30 @@ static int esp32p4_flash_unpoint(struct mtd_info *mtd, loff_t from, size_t len)
 }
 
 static int esp32p4_flash_write(struct mtd_info *mtd, loff_t to, size_t len,
-			       size_t *retlen, const u_char *buf)
+			      size_t *retlen, const u_char *buf)
 {
 	struct esp32p4_flash *flash = container_of(mtd, struct esp32p4_flash, mtd);
-	u8 *write_buf;
 	int ret = 0;
 
-	if (to < 0 || to >= mtd->size || len > mtd->size - to)
+	if (to < 0 || to > mtd->size || len > mtd->size - to)
 		return -EINVAL;
-
-	write_buf = kmalloc(ESP32P4_FLASH_WRITE_SIZE + 3, GFP_KERNEL);
-	if (!write_buf)
-		return -ENOMEM;
 
 	mutex_lock(&flash->lock);
 	while (len) {
-		u32 aligned_to = round_down((u32)to, 4);
-		u32 head = (u32)to - aligned_to;
-		u32 bytes = min_t(size_t, len, ESP32P4_FLASH_WRITE_SIZE - head);
-		u32 write_len = round_up(head + bytes, 4);
+		u32 bytes = min_t(size_t, len, P4_RAM_FIFO);
 
-		memcpy_fromio(write_buf, flash->base + aligned_to, write_len);
-		memcpy(write_buf + head, buf, bytes);
-
-		ret = esp32p4_flash_rom_op(ESP32P4_ROM_SPIFLASH_WRITE,
-					   aligned_to, (u32)(unsigned long)write_buf,
-					   write_len);
-		if (ret)
-			break;
-		ret = esp32p4_flash_cache_invalidate(flash->phys_base + aligned_to,
-						   write_len);
+		bytes = min_t(u32, bytes, 256 - (to & 255));
+		ret = p4_ram_access(to >= flash->mapped_size ? 0x12 : 0x02,
+				    to, (u8 *)buf, bytes);
 		if (ret)
 			break;
 		to += bytes;
 		buf += bytes;
 		len -= bytes;
 		*retlen += bytes;
+		cond_resched();
 	}
 	mutex_unlock(&flash->lock);
-	kfree(write_buf);
 	return ret;
 }
 
@@ -243,44 +289,32 @@ static int esp32p4_flash_erase(struct mtd_info *mtd, struct erase_info *instr)
 	u64 offset = instr->addr, len = instr->len;
 	int ret = 0;
 
-	if (!len || (offset & (mtd->erasesize - 1)) || (len & (mtd->erasesize - 1)))
+	if (!len || offset >= mtd->size || len > mtd->size - offset ||
+	    (offset & (mtd->erasesize - 1)) || (len & (mtd->erasesize - 1)))
 		return -EINVAL;
 
 	mutex_lock(&flash->lock);
 	while (len) {
-		u32 s, sectors = mtd->erasesize / ESP32P4_FLASH_SECTOR_SIZE;
-		u32 first_sector = (u32)offset / ESP32P4_FLASH_SECTOR_SIZE;
-
-		for (s = 0; s < sectors; s++) {
-			ret = esp32p4_flash_rom_op(ESP32P4_ROM_SPIFLASH_ERASE_SECTOR,
-						   first_sector + s, 0, 0);
-			if (ret) {
-				instr->fail_addr = offset;
-				goto out;
-			}
-		}
-		ret = esp32p4_flash_cache_invalidate(flash->phys_base + offset,
-						   mtd->erasesize);
+		ret = p4_ram_access(offset >= flash->mapped_size ? 0x21 : 0x20,
+				    offset, NULL, 0);
 		if (ret) {
 			instr->fail_addr = offset;
 			break;
 		}
-		offset += mtd->erasesize;
-		len -= mtd->erasesize;
+		offset += SZ_4K;
+		len -= SZ_4K;
 		cond_resched();
 	}
-out:
 	mutex_unlock(&flash->lock);
 	return ret;
 }
 
 static int esp32p4_flash_probe(struct platform_device *pdev)
 {
-	struct esp32p4_rom_flashchip *chip;
 	struct esp32p4_flash *flash;
 	struct resource *res;
-	bool read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
-	u32 device_id = 0;
+	bool use_worker, read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
+	u32 device_id, physical_size, mapped_size;
 	int ret;
 
 	flash = devm_kzalloc(&pdev->dev, sizeof(*flash), GFP_KERNEL);
@@ -297,45 +331,26 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 				     ESP32P4_FLASH_XIP_BASE,
 				     ESP32P4_FLASH_XIP_BASE + ESP32P4_FLASH_XIP_SIZE);
 
-	if (read_only)
-		goto map_flash;
+	/* The SPL issues RDID from SRAM and passes it in /chosen. */
+	ret = of_property_read_u32(of_chosen, "espressif,flash-jedec-id", &device_id);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "missing SPL JEDEC ID\n");
+	physical_size = esp32_flash_jedec_size(device_id);
+	if (!physical_size)
+		return dev_err_probe(&pdev->dev, -ENODEV, "unsupported JEDEC ID %#x\n",
+				     device_id);
+	mapped_size = min_t(u32, physical_size, resource_size(res));
+	dev_info(&pdev->dev, "JEDEC %06x: %u KiB physical, %u KiB XIP-accessible\n",
+		 device_id, physical_size / SZ_1K, mapped_size / SZ_1K);
 
-	esp32p4_cache_sync_for_exec((unsigned long)esp32p4_flash_park_ram,
-				    (unsigned long)esp32p4_flash_ram_end);
-
-	/*
-	 * IDF bootloader_flash_config_esp32p4.c update_flash_config() refreshes
-	 * rom_spiflash_legacy_data->chip via esp_rom_spiflash_config_param().
-	 * Without it, the mask ROM defaults chip_size below 16 MiB and rejects
-	 * erase/write at high offsets such as /persist (0xe80000..0x1000000).
-	 */
-	chip = *(struct esp32p4_rom_flashchip * volatile *)(unsigned long)ESP32P4_ROM_SPIFLASH_LEGACY_DATA;
-	if (chip) {
-		device_id = chip->device_id;
-		dev_info(&pdev->dev,
-			 "ROM flashchip pre-config: id=%#08x size=%#x\n",
-			 chip->device_id, chip->chip_size);
-	} else {
-		dev_warn(&pdev->dev, "ROM flashchip legacy pointer is NULL\n");
+	use_worker = p4_ram_probe(&pdev->dev, device_id);
+	if (!use_worker && !read_only) {
+		dev_warn(&pdev->dev, "raw SPI1 unavailable; keeping the mapped NOR read-only\n");
+		read_only = true;
 	}
 
-	ret = esp32p4_flash_rom_op6(ESP32P4_ROM_SPIFLASH_CONFIG_PARAM,
-				    device_id, ESP32P4_FLASH_XIP_SIZE,
-				    ESP32P4_FLASH_BLOCK_SIZE,
-				    ESP32P4_FLASH_SECTOR_SIZE,
-				    ESP32P4_FLASH_PAGE_SIZE,
-				    ESP32P4_FLASH_STATUS_MASK);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret,
-				     "failed to configure ROM flash parameters\n");
-
-	ret = esp32p4_flash_rom_op(ESP32P4_ROM_SPIFLASH_UNLOCK, 0, 0, 0);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret, "failed to unlock SPI flash\n");
-
-map_flash:
 	/* Kernel XIP text resides inside 0x40000000..0x41000000 in iomem_resource. */
-	flash->base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	flash->base = devm_ioremap(&pdev->dev, res->start, mapped_size);
 	if (!flash->base)
 		return -ENOMEM;
 	flash->phys_base = res->start;
@@ -344,9 +359,10 @@ map_flash:
 	flash->mtd.flags = MTD_CAP_NORFLASH;
 	if (read_only)
 		flash->mtd.flags = (flash->mtd.flags & ~MTD_WRITEABLE) | MTD_NO_ERASE;
-	flash->mtd.size = resource_size(res);
-	/* JFFS2 requires an 8 KiB minimum erase block on this NOR. */
-	flash->mtd.erasesize = SZ_8K;
+	flash->mapped_size = mapped_size;
+	flash->mtd.size = use_worker && device_id == P4_NOR_GD25Q256 ?
+			  physical_size : mapped_size;
+	flash->mtd.erasesize = SZ_4K;
 	flash->mtd.writesize = 1;
 	flash->mtd.writebufsize = 1;
 	flash->mtd._read = esp32p4_flash_read;
@@ -367,7 +383,7 @@ map_flash:
 		return dev_err_probe(&pdev->dev, ret, "failed to register MTD device\n");
 
 	platform_set_drvdata(pdev, flash);
-	dev_info(&pdev->dev, "registered %llu KiB %s XIP Flash MTD window\n",
+	dev_info(&pdev->dev, "registered %llu KiB %s Flash MTD\n",
 		 (unsigned long long)(flash->mtd.size / SZ_1K),
 		 read_only ? "read-only" : "writable");
 	return 0;

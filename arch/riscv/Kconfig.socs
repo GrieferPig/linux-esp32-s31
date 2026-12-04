@@ -129,7 +129,7 @@ config ESP32P4_XIP
 config ESP32P4_XIP_PHYS_ADDR
 	hex
 	depends on ESP32P4_XIP
-	default 0x40200000
+	default 0x40400000
 
 config ESP32P4_MMU
 	def_bool y
@@ -140,6 +140,15 @@ config ESP32P4_MMU
 	help
 	  Use 64 KiB Linux pages with the shared PSRAM remapper and per-hart
 	  PMP protection. Runtime counters are available in /proc/p4mmu_stats.
+
+config HIGHMEM
+	bool "ESP32-P4 high PSRAM for anonymous memory (experimental)"
+	depends on ESP32P4_MMU && (!SMP || NR_CPUS <= 2)
+	select KMAP_LOCAL
+	help
+	  On DTs limiting the identity mapping to 8 MiB, keep the
+	  remaining non-reserved PSRAM as high memory for anonymous pages.
+	  Do not choose this option for a production board yet.
 
 config SOC_ESP32S31
 	bool "Espressif ESP32-S31 SoC"

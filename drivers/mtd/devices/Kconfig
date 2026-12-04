@@ -19,10 +19,10 @@ config MTD_ESP32P4_FLASH
 	bool "Espressif ESP32-P4 flash XIP window"
 	depends on SOC_ESP32P4 && OF
 	help
-	  Expose the 16 MiB SPI flash XIP window mapped by the ESP32-P4 SPL as a
-	  writable MTD NOR device with fixed DT partitions. Writes and erases
-	  park the peer core in PSRAM and call the ROM Flash API from PSRAM
-	  before invalidating L1D and L2 caches.
+	  Expose the SPI flash XIP window mapped by the ESP32-P4 SPL as an
+	  MTD NOR device with fixed DT partitions. The internal SRAM worker
+	  handles reads beyond XIP on qualified chips, and writes and erases
+	  while both cores are safely isolated from the external cache.
 
 config MTD_PMC551
 	tristate "Ramix PMC551 PCI Mezzanine RAM card support"

@@ -41,16 +41,17 @@ typedef int32_t s32;
 #define P4_PMP_XL		0x40U
 #define P4_PMP_L		0x80U
 
-#define P4_PMP_SLOTS		16U
+#define P4_PMP_LEGACY_SLOTS	16U
+#define P4_PMP_SLOTS		32U
 #define P4_PMP_CFG_WORDS	(P4_PMP_SLOTS / 4U)
 #define P4_PMP_DYN_MAX		(P4_PMP_SLOTS - 1U)
 #define P4_PMP_GRANULE		128U
 
-#define P4_PMP_MAX_SLOTS_CAP	512U
-#define P4_PMP_WORDS		14U /* ceil(448 / 32) words */
-#define P4_PMP_MAX_ORDER	8U  /* 2^8 * 64 KiB = 16 MiB max NAPOT inside 28 MiB */
+#define P4_PMP_MAX_SLOTS_CAP	832U
+#define P4_PMP_WORDS		((P4_PMP_MAX_SLOTS_CAP + 31U) / 32U)
+#define P4_PMP_MAX_ORDER	8U  /* largest aligned range in 0x48800000..0x4bbfffff */
 
-/* Planar 448-slot permission bitmaps: 14 * 4 * 4 = 224 bytes per mm_struct. */
+/* Present and R/W/X planes, including absent bits for kernel VA holes. */
 struct p4_pmp_perm_map {
 	u32 present[P4_PMP_WORDS];
 	u32 perm_r[P4_PMP_WORDS];

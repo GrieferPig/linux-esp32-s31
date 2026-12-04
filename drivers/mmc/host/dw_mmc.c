@@ -19,6 +19,7 @@
 #include <linux/ioport.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
+#include <linux/sizes.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/prandom.h>
@@ -60,7 +61,10 @@
 				 SDMMC_IDMAC_INT_FBE | SDMMC_IDMAC_INT_RI | \
 				 SDMMC_IDMAC_INT_TI)
 
-#define DESC_RING_BUF_SZ	PAGE_SIZE
+static unsigned int dw_mci_ring_bytes(const struct dw_mci *host)
+{
+	return host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE ? SZ_4K : PAGE_SIZE;
+}
 
 struct idmac_desc_64addr {
 	u32		des0;	/* Control Descriptor */
@@ -119,14 +123,14 @@ static void dw_mci_idmac_sync_for_cpu(struct dw_mci *host)
 {
 	if (dw_mci_idmac_desc_noncoherent(host))
 		dma_sync_single_for_cpu(host->dev, host->sg_dma,
-					DESC_RING_BUF_SZ, DMA_BIDIRECTIONAL);
+					dw_mci_ring_bytes(host), DMA_BIDIRECTIONAL);
 }
 
 static void dw_mci_idmac_sync_for_device(struct dw_mci *host)
 {
 	if (dw_mci_idmac_desc_noncoherent(host))
 		dma_sync_single_for_device(host->dev, host->sg_dma,
-					   DESC_RING_BUF_SZ, DMA_BIDIRECTIONAL);
+					   dw_mci_ring_bytes(host), DMA_BIDIRECTIONAL);
 }
 
 static void dw_mci_idmac_sync_desc_for_cpu(struct dw_mci *host,
@@ -146,7 +150,7 @@ static void dw_mci_idmac_unmap(void *data)
 {
 	struct dw_mci *host = data;
 
-	dma_unmap_single(host->dev, host->sg_dma, DESC_RING_BUF_SZ,
+	dma_unmap_single(host->dev, host->sg_dma, dw_mci_ring_bytes(host),
 			 DMA_BIDIRECTIONAL);
 }
 
@@ -569,13 +573,13 @@ static int dw_mci_idmac_init(struct dw_mci *host)
 
 	/* dma_map_single() initially hands the ring to the device. */
 	dw_mci_idmac_sync_for_cpu(host);
-	memset(host->sg_cpu, 0, DESC_RING_BUF_SZ);
+	memset(host->sg_cpu, 0, dw_mci_ring_bytes(host));
 
 	if (host->dma_64bit_address == 1) {
 		struct idmac_desc_64addr *p;
 		/* Number of descriptors in the ring buffer */
 		host->ring_size =
-			DESC_RING_BUF_SZ / (sizeof(struct idmac_desc_64addr) * 4);
+			dw_mci_ring_bytes(host) / (sizeof(struct idmac_desc_64addr) * 4);
 
 		/* Forward link the descriptor list */
 		for (i = 0, p = host->sg_cpu; i < host->ring_size - 1;
@@ -602,7 +606,7 @@ static int dw_mci_idmac_init(struct dw_mci *host)
 		struct idmac_desc *p;
 		/* Number of descriptors in the ring buffer */
 		host->ring_size =
-			DESC_RING_BUF_SZ / (sizeof(struct idmac_desc) * 4);
+			dw_mci_ring_bytes(host) / (sizeof(struct idmac_desc) * 4);
 
 		/* Forward link the descriptor list */
 		for (i = 0, p = host->sg_cpu;
@@ -3404,7 +3408,8 @@ static void dw_mci_init_dma(struct dw_mci *host)
 		* Check ADDR_CONFIG bit in HCON to find
 		* IDMAC address bus width
 		*/
-		addr_config = SDMMC_GET_ADDR_CONFIG(mci_readl(host, HCON));
+		addr_config = host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE ? 0 :
+			SDMMC_GET_ADDR_CONFIG(mci_readl(host, HCON));
 
 		if (addr_config == 1) {
 			/* host supports IDMAC in 64-bit address mode */
@@ -3428,11 +3433,11 @@ static void dw_mci_init_dma(struct dw_mci *host)
 		 * streaming mapping for the descriptor ring.
 		 */
 		if (dw_mci_idmac_desc_noncoherent(host)) {
-			host->sg_cpu = devm_kzalloc(dev, DESC_RING_BUF_SZ,
+			host->sg_cpu = devm_kzalloc(dev, dw_mci_ring_bytes(host),
 						    GFP_KERNEL);
 			if (host->sg_cpu) {
 				host->sg_dma = dma_map_single(dev, host->sg_cpu,
-							      DESC_RING_BUF_SZ,
+							      dw_mci_ring_bytes(host),
 							      DMA_BIDIRECTIONAL);
 				if (dma_mapping_error(dev, host->sg_dma)) {
 					host->sg_cpu = NULL;
@@ -3445,7 +3450,7 @@ static void dw_mci_init_dma(struct dw_mci *host)
 			}
 		} else {
 			host->sg_cpu = dmam_alloc_coherent(dev,
-							   DESC_RING_BUF_SZ,
+							   dw_mci_ring_bytes(host),
 							   &host->sg_dma,
 							   GFP_KERNEL);
 		}
@@ -3776,7 +3781,8 @@ int dw_mci_probe(struct dw_mci *host)
 	 * Get the host data width - this assumes that HCON has been set with
 	 * the correct values.
 	 */
-	i = SDMMC_GET_HDATA_WIDTH(mci_readl(host, HCON));
+	i = host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE ? 1 :
+		SDMMC_GET_HDATA_WIDTH(mci_readl(host, HCON));
 	if (!i) {
 		host->push_data = dw_mci_push_data16;
 		host->pull_data = dw_mci_pull_data16;
@@ -3823,7 +3829,9 @@ int dw_mci_probe(struct dw_mci *host)
 	 * FIFO threshold settings  RxMark  = fifo_size / 2 - 1,
 	 *                          Tx Mark = fifo_size / 2 DMA Size = 8
 	 */
-	if (!host->pdata->fifo_depth) {
+	if (host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE) {
+		fifo_size = 512;
+	} else if (!host->pdata->fifo_depth) {
 		/*
 		 * Power-on value of RX_WMark is FIFO_DEPTH-1, but this may
 		 * have been overwritten by the bootloader, just like we're

@@ -209,12 +209,14 @@ struct mtd_debug_info {
  *
  * This struct is embedded in mtd_info and contains partition-specific
  * properties/fields.
+ * @grouped_erase: require whole logical erase groups
  */
 struct mtd_part {
 	struct list_head node;
 	u64 offset;
 	u64 size;
 	u32 flags;
+	bool grouped_erase;
 };
 
 /**

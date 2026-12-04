@@ -1198,7 +1198,9 @@ static inline struct folio *folio_prealloc(struct mm_struct *src_mm,
 	if (need_zero)
 		new_folio = vma_alloc_zeroed_movable_folio(vma, addr);
 	else
-		new_folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE, 0, vma, addr);
+		new_folio = vma_alloc_folio(GFP_HIGHUSER_MOVABLE |
+				     (IS_ENABLED(CONFIG_ESP32P4_MMU) ? __GFP_HIGHMEM : 0),
+				     0, vma, addr);
 
 	if (!new_folio)
 		return NULL;

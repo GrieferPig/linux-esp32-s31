@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* P4 rev103 OV5647 CSI/ISP capture. Fixed 800x640 RGB565, IRQ-driven VB2.
  * Two reserved 1MiB slots plus an independent discard slot prevent DMA from
- * overwriting dequeued buffers. Read-only NOMMU mmap and blocking read/DQBUF.
+ * overwriting dequeued buffers. NOMMU supports read-only mmap and blocking
+ * read/DQBUF. Native MMU supports read() without userspace DMA aliases.
  * Sensor settings: Espressif esp-video-components 48c1892af113 (Apache-2.0).
  */
 #include <linux/clk.h>
@@ -13,12 +14,14 @@
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/ioport.h>
+#include <linux/memblock.h>
 #include <linux/of_address.h>
 #include <linux/mm.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/refcount.h>
 #include <linux/slab.h>
 #include <linux/soc/espressif/esp32p4.h>
@@ -28,6 +31,9 @@
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-memops.h>
 #include <media/videobuf2-v4l2.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 
 #include "esp32p4-isp.h"
 
@@ -37,6 +43,7 @@
 #define BASE 0x49300000U
 #define SLOT 0x100000U
 #define DISCARD 2
+#define POOL_SIZE (3 * SLOT)
 struct p4_sensor_reg { u16 reg; u8 value; };
 #include "ov5647_800x640.h"
 struct p4_cam;
@@ -60,8 +67,11 @@ struct p4_cam {
     struct list_head pending;
     struct p4_buf *active;
     unsigned long allocated;
+    phys_addr_t pool_start;
+    void *pool_vaddr;
     u32 sequence, dropped, errors, frames;
     bool running, disconnected;
+    bool high_pool;
     int irq;
     void __iomem *host, *bridge, *isp, *clkrst;
     dw_gdma_dev_t __iomem *dma;
@@ -161,7 +171,7 @@ static void csi_dma_arm(struct p4_cam *cam, unsigned int slot)
 {
     volatile dmac_channel_reg_t __iomem *ch = &cam->dma->ch[CSI_DMA_CH];
 
-    writel(BASE + slot * SLOT, &ch->dar0.val);
+    writel(lower_32_bits(cam->pool_start + slot * SLOT), &ch->dar0.val);
     writel(0, &ch->dar1.val);
     /*
      * The bridge is the flow controller. Its EOF ends the RGB565 transfer.
@@ -261,10 +271,21 @@ static void csi_receiver_stop(struct p4_cam *cam)
 
 static inline struct p4_buf *to_buf(struct vb2_buffer *vb)
 { return container_of(to_vb2_v4l2_buffer(vb), struct p4_buf, vb); }
-static u32 buffer_address(struct p4_buf *buf)
+static int buffer_invalidate(struct vb2_buffer *vb)
 {
-    struct p4_mem *m = buf->vb.vb2_buf.planes[0].mem_priv;
-    return BASE + m->slot * SLOT;
+    struct p4_mem *m = vb->planes[0].mem_priv;
+
+    /*
+     * The CPU only reads this memory; never write back cache lines over
+     * a completed DMA transfer. Native MMU read() copies from the pool's
+     * identity mapping, so there are no userspace aliases to invalidate.
+     */
+    if (IS_ENABLED(CONFIG_ESP32P4_MMU))
+        return esp32p4_vm_cache_invalidate((unsigned long)m->cam->pool_vaddr +
+                                           m->slot * SLOT, BYTES);
+
+    return esp32p4_camera_cache_invalidate(m->cam->pool_start + m->slot * SLOT,
+                                          BYTES);
 }
 static int sensor_write(struct p4_cam *cam, u16 reg, u8 val)
 {
@@ -329,7 +350,14 @@ static void mem_put(void *priv)
 {
     struct p4_mem *m=priv;
     if (refcount_dec_and_test(&m->refs)) {
-        clear_bit(m->slot, &m->cam->allocated);
+        struct p4_cam *cam = m->cam;
+
+        clear_bit(m->slot, &cam->allocated);
+#ifdef CONFIG_ESP32P4_MMU
+        /* Native MMU has no userspace mmap; vb2 serializes alloc and put. */
+        if (cam->high_pool && !cam->allocated)
+            esp32p4_mmu_unmap_media(cam->pool_start, POOL_SIZE);
+#endif
         kfree(m);
     }
 }
@@ -338,12 +366,25 @@ static void *mem_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long 
     struct p4_cam *cam=vb2_get_drv_priv(vb->vb2_queue);
     struct p4_mem *m;
     unsigned int slot;
-    if (size != BYTES) return ERR_PTR(-EINVAL);
+#ifdef CONFIG_ESP32P4_MMU
+    int ret;
+#endif
+    if (size != PAGE_ALIGN(BYTES) || size > SLOT) return ERR_PTR(-EINVAL);
     m=kzalloc(sizeof(*m), GFP_KERNEL);
     if (!m) return ERR_PTR(-ENOMEM);
     for (slot=0; slot<2; slot++)
         if (!test_and_set_bit(slot, &cam->allocated)) break;
     if (slot==2) { kfree(m); return ERR_PTR(-ENOMEM); }
+#ifdef CONFIG_ESP32P4_MMU
+    if (cam->high_pool && cam->allocated == BIT(slot)) {
+        ret = esp32p4_mmu_map_media(cam->pool_start, POOL_SIZE);
+        if (ret) {
+            clear_bit(slot, &cam->allocated);
+            kfree(m);
+            return ERR_PTR(ret);
+        }
+    }
+#endif
     m->cam=cam; m->slot=slot;
     refcount_set(&m->refs, 1);
     m->handler.refcount=&m->refs;
@@ -353,10 +394,11 @@ static void *mem_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long 
 static void *mem_vaddr(struct vb2_buffer *vb, void *priv)
 {
     struct p4_mem *m=priv;
-    return (void *)(unsigned long)(BASE+m->slot*SLOT);
+    return m->cam->pool_vaddr + m->slot * SLOT;
 }
 static unsigned int mem_users(void *priv)
 { return refcount_read(&((struct p4_mem *)priv)->refs); }
+#ifndef CONFIG_MMU
 static int mem_mmap(void *priv, struct vm_area_struct *vma)
 {
     struct p4_mem *m=priv;
@@ -371,9 +413,13 @@ static int mem_mmap(void *priv, struct vm_area_struct *vma)
     vma->vm_ops->open(vma);
     return 0;
 }
+#endif
 static const struct vb2_mem_ops memory_ops = {
     .alloc=mem_alloc, .put=mem_put, .vaddr=mem_vaddr,
-    .num_users=mem_users, .mmap=mem_mmap,
+    .num_users=mem_users,
+#ifndef CONFIG_MMU
+    .mmap=mem_mmap,
+#endif
 };
 static int setup(struct vb2_queue *q, unsigned int *nb, unsigned int *np,
                  unsigned int sizes[], struct device *devs[])
@@ -387,14 +433,14 @@ static int prepare(struct vb2_buffer *vb)
 {
     int ret;
     if (vb2_plane_size(vb, 0)<BYTES) return -EINVAL;
-    ret=esp32p4_camera_cache_invalidate(buffer_address(to_buf(vb)), BYTES);
+    ret=buffer_invalidate(vb);
     if (ret) return ret;
     vb2_set_plane_payload(vb, 0, BYTES);
     return 0;
 }
 static void finish(struct vb2_buffer *vb)
 {
-    if (esp32p4_camera_cache_invalidate(buffer_address(to_buf(vb)), BYTES)) {
+    if (vb->state == VB2_BUF_STATE_ERROR || buffer_invalidate(vb)) {
         vb2_set_plane_payload(vb, 0, 0);
         to_vb2_v4l2_buffer(vb)->flags |= V4L2_BUF_FLAG_ERROR;
     }
@@ -576,20 +622,24 @@ static const struct v4l2_ioctl_ops ioctl_ops = {
     .vidioc_g_fmt_vid_cap=format, .vidioc_try_fmt_vid_cap=format,
     .vidioc_s_fmt_vid_cap=setfmt, .vidioc_enum_framesizes=framesize,
     .vidioc_enum_input=input_enum, .vidioc_g_input=input_get, .vidioc_s_input=input_set,
+#ifndef CONFIG_MMU
     .vidioc_reqbufs=vb2_ioctl_reqbufs, .vidioc_querybuf=vb2_ioctl_querybuf,
     .vidioc_qbuf=vb2_ioctl_qbuf, .vidioc_dqbuf=vb2_ioctl_dqbuf,
     .vidioc_streamon=vb2_ioctl_streamon, .vidioc_streamoff=vb2_ioctl_streamoff,
+#endif
 };
 static const struct v4l2_file_operations file_ops = {
     .owner=THIS_MODULE, .open=v4l2_fh_open, .release=vb2_fop_release,
     .read=vb2_fop_read, .poll=vb2_fop_poll, .unlocked_ioctl=video_ioctl2,
+#ifndef CONFIG_MMU
     .mmap=vb2_fop_mmap, .get_unmapped_area=vb2_fop_get_unmapped_area,
+#endif
 };
 static void release_video(struct video_device *vdev)
 {
     struct p4_cam *cam=container_of(vdev, struct p4_cam, video);
     v4l2_device_unregister(&cam->v4l2);
-    release_mem_region(BASE, SLOT*3);
+    release_mem_region(cam->pool_start, POOL_SIZE);
     kfree(cam);
 }
 /*
@@ -632,12 +682,61 @@ put_supplier:
 	return ret;
 }
 
+static int camera_request_pool(struct p4_cam *cam)
+{
+    struct device *dev = &cam->client->dev;
+    struct device_node *pool;
+    struct resource res;
+    int ret;
+
+    pool = of_parse_phandle(dev->of_node, "memory-region", 0);
+    if (!pool)
+        return -EINVAL;
+
+#ifdef CONFIG_ESP32P4_MMU
+    /* A DT no-map resource is required for both low and high pools. */
+    if (!of_property_read_bool(pool, "no-map"))
+        ret = -EINVAL;
+    else
+        ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
+#else
+    ret = of_address_to_resource(pool, 0, &res);
+#endif
+    of_node_put(pool);
+    if (ret)
+        return ret;
+
+    if (resource_size(&res) != POOL_SIZE)
+        return -EINVAL;
+#ifdef CONFIG_ESP32P4_MMU
+    cam->high_pool = esp32p4_mmu_media_is_high(res.start, POOL_SIZE);
+    if (!cam->high_pool) {
+        if (!IS_ALIGNED(res.start, PAGE_SIZE) ||
+            res.start < P4_MMU_PSRAM_BASE || PFN_DOWN(res.end) >= max_low_pfn)
+            return dev_err_probe(dev, -EINVAL,
+                                 "CSI DMA pool %pR outside available PSRAM\n", &res);
+        if (region_intersects(res.start, POOL_SIZE,
+                              IORESOURCE_MEM | IORESOURCE_EXCLUSIVE,
+                              IORES_DESC_NONE) != REGION_INTERSECTS)
+            return dev_err_probe(dev, -EINVAL,
+                                 "CSI DMA pool %pR not reserved at boot\n", &res);
+    }
+#else
+    if (res.start != BASE)
+        return -EINVAL;
+#endif
+    if (!request_mem_region(res.start, POOL_SIZE, "espressif-csi"))
+        return -EBUSY;
+
+    cam->pool_start = res.start;
+    cam->pool_vaddr = (void *)(unsigned long)res.start;
+    return 0;
+}
+
 static int camera_probe(struct i2c_client *client)
 {
-    struct device_node *pool;
 	struct reset_control *isp_reset;
 	struct clk *isp_clk;
-    struct resource res;
     struct p4_cam *cam;
     int high, low, ret;
     cam=kzalloc(sizeof(*cam), GFP_KERNEL);
@@ -675,15 +774,13 @@ static int camera_probe(struct i2c_client *client)
     if ((high<<8 | low)!=0x5647) { ret=-ENODEV; goto free; }
     ret=sensor_write(cam, 0x0100, 0);
     if (ret) goto free;
-    pool=of_parse_phandle(client->dev.of_node, "memory-region", 0);
-    ret=pool ? of_address_to_resource(pool, 0, &res) : -EINVAL;
-    of_node_put(pool);
-    if (ret || res.start!=BASE || resource_size(&res)!=3*SLOT) { ret=-EINVAL; goto free; }
-    if (!request_mem_region(BASE, SLOT*3, "espressif-csi")) { ret=-EBUSY; goto free; }
+    ret = camera_request_pool(cam);
+    if (ret) goto free;
     ret=v4l2_device_register(&client->dev, &cam->v4l2);
     if (ret) goto release_region;
     cam->queue=(struct vb2_queue){
-        .type=V4L2_BUF_TYPE_VIDEO_CAPTURE, .io_modes=VB2_MMAP|VB2_READ,
+        .type=V4L2_BUF_TYPE_VIDEO_CAPTURE,
+        .io_modes=VB2_READ | (IS_ENABLED(CONFIG_MMU) ? 0 : VB2_MMAP),
         .drv_priv=cam, .buf_struct_size=sizeof(struct p4_buf),
         .ops=&queue_ops, .mem_ops=&memory_ops, .lock=&cam->mutex,
         .timestamp_flags=V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC,
@@ -694,7 +791,8 @@ static int camera_probe(struct i2c_client *client)
     cam->video=(struct video_device){
         .fops=&file_ops, .ioctl_ops=&ioctl_ops, .v4l2_dev=&cam->v4l2,
         .queue=&cam->queue, .lock=&cam->mutex, .release=release_video,
-        .device_caps=V4L2_CAP_VIDEO_CAPTURE|V4L2_CAP_STREAMING|V4L2_CAP_READWRITE,
+        .device_caps=V4L2_CAP_VIDEO_CAPTURE | V4L2_CAP_READWRITE |
+                     (IS_ENABLED(CONFIG_MMU) ? 0 : V4L2_CAP_STREAMING),
     };
     strscpy(cam->video.name, "P4 OV5647", sizeof(cam->video.name));
     video_set_drvdata(&cam->video, cam);
@@ -708,7 +806,7 @@ static int camera_probe(struct i2c_client *client)
 unregister:
     v4l2_device_unregister(&cam->v4l2);
 release_region:
-    release_mem_region(BASE, SLOT*3);
+    release_mem_region(cam->pool_start, POOL_SIZE);
 free:
     kfree(cam); return dev_err_probe(&client->dev, ret, "camera probe failed\n");
 }

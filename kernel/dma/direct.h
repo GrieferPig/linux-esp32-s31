@@ -6,6 +6,15 @@
  */
 #ifndef _KERNEL_DMA_DIRECT_H
 #define _KERNEL_DMA_DIRECT_H
+#ifdef CONFIG_DMA_GLOBAL_POOL
+int dma_release_from_global_coherent_size(size_t size, void *vaddr);
+#else
+static inline int dma_release_from_global_coherent_size(size_t size, void *vaddr)
+{
+	return 0;
+}
+#endif
+
 
 #include <linux/dma-direct.h>
 #include <linux/memremap.h>

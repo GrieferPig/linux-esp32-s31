@@ -24,6 +24,9 @@
 #include <linux/execmem.h>
 
 #include <asm/alternative.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 #include <asm/fixmap.h>
 #include <asm/io.h>
 #include <asm/kasan.h>
@@ -96,6 +99,9 @@ static void __init zone_sizes_init(void)
 	max_zone_pfns[ZONE_DMA32] = PFN_DOWN(dma32_phys_limit);
 #endif
 	max_zone_pfns[ZONE_NORMAL] = max_low_pfn;
+#ifdef CONFIG_HIGHMEM
+	max_zone_pfns[ZONE_HIGHMEM] = max_pfn;
+#endif
 
 	free_area_init(max_zone_pfns);
 }
@@ -239,6 +245,11 @@ static void __init setup_bootmem(void)
 	else
 		vmlinux_start = __pa_symbol(&_start);
 
+#ifdef CONFIG_ESP32P4_MMU
+	esp32p4_mmu_prepare_ram(&memory_limit);
+	if (esp32p4_highmem_linear_end())
+		memblock_set_current_limit(esp32p4_highmem_linear_end());
+#endif
 	memblock_enforce_memory_limit(memory_limit);
 
 	/*
@@ -304,6 +315,10 @@ static void __init setup_bootmem(void)
 	phys_ram_end = memblock_end_of_DRAM();
 	min_low_pfn = PFN_UP(phys_ram_base);
 	max_low_pfn = max_pfn = PFN_DOWN(phys_ram_end);
+#ifdef CONFIG_ESP32P4_MMU
+	if (esp32p4_highmem_linear_end())
+		max_low_pfn = min(max_pfn, PFN_DOWN(esp32p4_highmem_linear_end()));
+#endif
 
 	dma32_phys_limit = min(4UL * SZ_1G, (unsigned long)PFN_PHYS(max_low_pfn));
 
@@ -315,6 +330,31 @@ static void __init setup_bootmem(void)
 	 * reserved region.
 	 */
 	early_init_fdt_scan_reserved_mem();
+
+#ifdef CONFIG_ESP32P4_MMU
+	/*
+	 * SPL hands off the FDT above the bottom of PSRAM. A small mem=
+	 * limit can remove that identity slot when setup_vm_final runs.
+	 * Keep the verified bytes in online RAM until unflattening.
+	 */
+	if (dtb_early_va && initial_boot_params) {
+		size_t size = fdt_totalsize(dtb_early_va);
+
+		if (dtb_early_pa + size > PFN_PHYS(max_low_pfn) ||
+		    !memblock_is_region_memory(dtb_early_pa, size)) {
+			phys_addr_t pa = memblock_phys_alloc_range(size, 8,
+					PFN_PHYS(min_low_pfn), PFN_PHYS(max_low_pfn));
+
+			if (!pa)
+				panic("esp32p4-mmu: cannot retain the boot FDT in online RAM");
+			memcpy(__va(pa), dtb_early_va, size);
+			dtb_early_va = __va(pa);
+			dtb_early_pa = pa;
+			initial_boot_params = dtb_early_va;
+			initial_boot_params_pa = pa;
+		}
+	}
+#endif
 
 	/*
 	 * If DTB is built in, no need to reserve its memblock.
@@ -369,7 +409,6 @@ static void __init relocate_kernel(void)
 #endif /* CONFIG_RELOCATABLE */
 
 #ifdef CONFIG_ESP32P4_MMU
-#include <asm/esp32p4_mmu.h>
 pgd_t swapper_pg_dir[PTRS_PER_PGD] __aligned(256);
 EXPORT_SYMBOL(swapper_pg_dir);
 void __init setup_vm(uintptr_t dtb_pa)
@@ -379,6 +418,7 @@ void __init setup_vm(uintptr_t dtb_pa)
 	kernel_map.va_pa_offset = 0;
 	kernel_map.virt_addr = (uintptr_t)_start;
 	kernel_map.phys_addr = (uintptr_t)_start;
+	memory_limit = P4_MMU_LINEAR_SIZE;
 }
 static void __init setup_vm_final(void)
 {

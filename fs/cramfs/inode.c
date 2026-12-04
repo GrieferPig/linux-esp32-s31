@@ -26,6 +26,7 @@
 #include <linux/fs_context.h>
 #include <linux/slab.h>
 #include <linux/vfs.h>
+#include <linux/vmalloc.h>
 #include <linux/mutex.h>
 #include <linux/uio.h>
 #include <uapi/linux/cramfs_fs.h>
@@ -45,6 +46,7 @@ struct cramfs_sb_info {
 	void *linear_virt_addr;
 	resource_size_t linear_phys_addr;
 	size_t mtd_point_size;
+	bool blk_cache_acquired;
 };
 
 static inline struct cramfs_sb_info *CRAMFS_SB(struct super_block *sb)
@@ -193,7 +195,8 @@ static struct inode *get_cramfs_inode(struct super_block *sb,
 #define BLKS_PER_BUF		(1 << BLKS_PER_BUF_SHIFT)
 #define BUFFER_SIZE		(BLKS_PER_BUF*PAGE_SIZE)
 
-static unsigned char read_buffers[READ_BUFFERS][BUFFER_SIZE];
+static unsigned char (*read_buffers)[BUFFER_SIZE];
+static unsigned int blk_cache_users;
 static unsigned buffer_blocknr[READ_BUFFERS];
 static struct super_block *buffer_dev[READ_BUFFERS];
 static int next_buffer;
@@ -520,6 +523,19 @@ static void cramfs_kill_sb(struct super_block *sb)
 		put_mtd_device(sb->s_mtd);
 		sb->s_mtd = NULL;
 	} else if (IS_ENABLED(CONFIG_CRAMFS_BLOCKDEV) && sb->s_bdev) {
+		if (sbi && sbi->blk_cache_acquired) {
+			int i;
+
+			mutex_lock(&read_mutex);
+			for (i = 0; i < READ_BUFFERS; i++)
+				if (buffer_dev[i] == sb)
+					buffer_dev[i] = NULL;
+			if (--blk_cache_users == 0) {
+				vfree(read_buffers);
+				read_buffers = NULL;
+			}
+			mutex_unlock(&read_mutex);
+		}
 		sync_blockdev(sb->s_bdev);
 		bdev_fput(sb->s_bdev_file);
 	}
@@ -641,9 +657,19 @@ static int cramfs_blkdev_fill_super(struct super_block *sb, struct fs_context *f
 		return -ENOMEM;
 	sb->s_fs_info = sbi;
 
-	/* Invalidate the read buffers on mount: think disk change.. */
+	/* NOR XIP mounts never need these block-device read buffers. */
+	mutex_lock(&read_mutex);
+	if (!read_buffers)
+		read_buffers = vmalloc(READ_BUFFERS * BUFFER_SIZE);
+	if (!read_buffers) {
+		mutex_unlock(&read_mutex);
+		return -ENOMEM;
+	}
+	blk_cache_users++;
+	sbi->blk_cache_acquired = true;
 	for (i = 0; i < READ_BUFFERS; i++)
-		buffer_blocknr[i] = -1;
+		buffer_dev[i] = NULL;
+	mutex_unlock(&read_mutex);
 
 	err = cramfs_read_super(sb, fc, &super);
 	if (err)

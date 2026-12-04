@@ -153,7 +153,7 @@ static int dw_mci_esp32p4_priv_init(struct dw_mci *host)
 	if (ret)
 		return ret;
 
-	host->quirks |= DW_MMC_QUIRK_SDIO_EDGE_IRQ;
+	host->quirks |= DW_MMC_QUIRK_SDIO_EDGE_IRQ | DW_MMC_QUIRK_ESP32P4_PROFILE;
 	return 0;
 }
 

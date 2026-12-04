@@ -8,6 +8,9 @@
 #include "vma.h"
 #ifdef CONFIG_ESP32S31_RADIO_SMODE
 #include <asm/esp32s31_radio_map.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 #endif
 
 struct mmap_state {
@@ -3087,6 +3090,12 @@ int expand_downwards(struct vm_area_struct *vma, unsigned long address)
 #ifdef CONFIG_ESP32S31_RADIO_SMODE
 	if (address < vma->vm_start &&
 	    s31_radio_reserved_range(address, vma->vm_start - address, NULL, NULL))
+		return -ENOMEM;
+#endif
+#ifdef CONFIG_ESP32P4_MMU
+	if (address < P4_MMU_USER_START ||
+	    (address < vma->vm_start &&
+	     esp32p4_mmu_user_va_reserved(address, vma->vm_start - address)))
 		return -ENOMEM;
 #endif
 	if (address < mmap_min_addr || address < FIRST_USER_ADDRESS)

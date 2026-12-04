@@ -34,16 +34,21 @@ struct esp32p4_mmu_ctx {
 
 extern const u32 esp32p4_sigreturn_trampoline[];
 
+void __init esp32p4_mmu_prepare_ram(phys_addr_t *limit);
+phys_addr_t __init esp32p4_boot_psram_size(void);
+phys_addr_t __init esp32p4_highmem_linear_end(void);
 void __init esp32p4_mmu_init_boot(void);
+bool esp32p4_mmu_user_va_reserved(unsigned long addr, unsigned long len);
+int esp32p4_mmu_map_media(phys_addr_t base, size_t size);
+void esp32p4_mmu_unmap_media(phys_addr_t base, size_t size);
+bool esp32p4_mmu_media_is_high(phys_addr_t base, size_t size);
 void esp32p4_mmu_init_secondary_cpu(void);
 
 int esp32p4_mmu_init_new_context(struct task_struct *tsk, struct mm_struct *mm);
 void esp32p4_mmu_destroy_context(struct mm_struct *mm);
 int esp32p4_mmu_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm);
 void esp32p4_mmu_exit_mmap(struct mm_struct *mm);
-void esp32p4_mmu_note_packed_stack(struct mm_struct *mm, unsigned long page_va);
 unsigned long esp32p4_mmu_stack_top(void);
-unsigned long esp32p4_mmu_et_dyn_base(void);
 void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 			   unsigned int cpu);
 void esp32p4_mmu_user_return_check(void);
@@ -54,6 +59,7 @@ void esp32p4_mmu_flush_dcache_folio(unsigned long pfn, unsigned int nr_pages);
 void esp32p4_mmu_flush_icache_user_page(struct vm_area_struct *vma,
 					struct page *pg, unsigned long addr,
 					unsigned long len);
+void esp32p4_mmu_sync_user_icache(void);
 
 /* Software PTE -> hardware MMU / PMP synchronization hooks */
 void esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long addr,

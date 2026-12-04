@@ -17,7 +17,7 @@ struct esp32p4_dsi;
 
 /* Resource description filled by the platform glue (fb driver). */
 struct esp32p4_dsi_config {
-	phys_addr_t fb_phys;	/* physical address of the RGB565 framebuffer */
+	dma_addr_t fb_dma;	/* VDMA bus address of the RGB565 framebuffer */
 	u32 width;		/* active width in pixels */
 	u32 height;		/* active height in lines */
 };

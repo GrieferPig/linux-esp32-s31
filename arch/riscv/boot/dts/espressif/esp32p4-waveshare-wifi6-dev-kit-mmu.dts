@@ -5,6 +5,7 @@
 	chosen {
 		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
 		stdout-path = "usbserial0:115200n8";
+		espressif,linear-psram-limit = <0x00800000>;
 	};
 };
 
@@ -14,8 +15,9 @@
 };
 
 /*
- * The inherited CSI driver requires NOMMU. Its fixed DMA pool can remain
- * available to Linux in this native-MMU profile.
+ * Fixed media pools stay opt-in on MMU builds. Only enable a consumer
+ * alongside its reserved pool. The buffers are outside the 8 MiB
+ * linear allocation window and acquire CPU mappings at runtime.
  * TRM ch.34 CSI Bridge: CSI_BRIG_CSI_EN_REG.CSI_BRIG_CSI_BRIG_EN.
  */
 &{/soc/i2c@500c5000/camera@36} {
@@ -23,13 +25,23 @@
 };
 
 &p4_fb {
+	memory-region = <&p4_fb_buf>;
 	status = "disabled";
 };
 
-&{/reserved-memory/framebuffer@49000000} {
+&p4_fb_buf {
+	reg = <0x49000000 0x1d0000>;
 	status = "disabled";
 };
 
 &camera_buffers {
 	status = "disabled";
+};
+
+&h264_ref {
+	compatible = "espressif,esp32p4-h264-reference";
+};
+
+&p4_dma {
+	espressif,esp32p4-dma-sram;
 };

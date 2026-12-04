@@ -15,6 +15,7 @@
  */
 
 #include <linux/mm.h>
+#include <linux/memblock.h>
 #include <linux/sched.h>
 #include <linux/kernel_stat.h>
 #include <linux/swap.h>
@@ -192,7 +193,10 @@ static void __folio_batch_add_and_move(struct folio_batch __percpu *fbatch,
 		local_lock(&cpu_fbatches.lock);
 
 	if (!folio_batch_add(this_cpu_ptr(fbatch), folio) ||
-			!folio_may_be_lru_cached(folio) || lru_cache_disabled())
+			!folio_may_be_lru_cached(folio) || lru_cache_disabled() ||
+			(IS_ENABLED(CONFIG_ESP32P4_MMU) && move_fn == lru_add &&
+			 max_low_pfn - min_low_pfn <= 256 &&
+			 folio_batch_count(this_cpu_ptr(fbatch)) >= 4))
 		folio_batch_move_lru(this_cpu_ptr(fbatch), move_fn);
 
 	if (disable_irq)

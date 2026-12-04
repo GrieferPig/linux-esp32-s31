@@ -1801,21 +1801,29 @@ config FB_ESP32S31_I80
 
 config FB_ESP32P4_DSI
 	bool "ESP32-P4 MIPI DSI controller and panel bring-up"
-	depends on FB && OF && SOC_ESP32P4 && !MMU
+	depends on FB && OF && SOC_ESP32P4
+	depends on !MMU || (ESP32P4_MMU && ESP32P4_XIP)
+	depends on I2C && GPIOLIB && BACKLIGHT_CLASS_DEVICE
 	help
 	  Program the ESP32-P4 MIPI DSI host, DPHY and DSI bridge, run the panel
 	  power/reset/initialisation sequence over the panel's I2C MCU and DCS, and
-	  feed the scanout from a VDMA link list. Used by the ESP32-P4 framebuffer
-	  driver, which supplies the RGB565 scanout buffer.
+	  feed scanout through VDMA. Used by the ESP32-P4 framebuffer driver,
+	  which supplies the RGB565 scanout buffer.
 
 config FB_ESP32P4
-	bool "ESP32-P4 retained IDF DSI framebuffer"
-	depends on FB && OF && SOC_ESP32P4 && !MMU
+	bool "ESP32-P4 fixed PSRAM DSI framebuffer"
+	depends on FB && OF && SOC_ESP32P4
+	depends on !MMU || (ESP32P4_MMU && ESP32P4_XIP && OF_RESERVED_MEM)
+	depends on I2C && GPIOLIB && BACKLIGHT_CLASS_DEVICE
+	select FB_ESP32P4_DSI
 	select FB_SYSMEM_HELPERS
 	help
 	  Use the fixed RGB565 framebuffer and drive the ESP32-P4 DSI scanout from
 	  the kernel. Provides fbdev and framebuffer console drawing with bounded,
-	  serialized cache writeback. Direct mmap is disabled.
+	  serialized cache writeback. On MMU builds, the framebuffer needs a
+	  dedicated page-aligned DT reservation in PSRAM. High PSRAM is
+	  mapped only for the lifetime of the framebuffer.
+	  Direct mmap is disabled.
 
 config FB_SIMPLE
 	tristate "Simple framebuffer support"

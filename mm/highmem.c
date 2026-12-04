@@ -169,6 +169,11 @@ struct page *__kmap_to_page(void *vaddr)
 	unsigned long addr = (unsigned long)vaddr;
 	int i;
 
+#ifdef arch_kmap_addr_is_linear
+	if (arch_kmap_addr_is_linear(addr))
+		return virt_to_page(vaddr);
+#endif
+
 	/* kmap() mappings */
 	if (WARN_ON_ONCE(addr >= PKMAP_ADDR(0) &&
 			 addr < PKMAP_ADDR(LAST_PKMAP)))
@@ -531,10 +536,15 @@ static inline bool kmap_high_unmap_local(unsigned long vaddr)
 	return false;
 }
 
+#ifndef arch_kmap_local_get_pte
 static pte_t *__kmap_pte;
+#endif
 
 static pte_t *kmap_get_pte(unsigned long vaddr, int idx)
 {
+#ifdef arch_kmap_local_get_pte
+	return arch_kmap_local_get_pte(vaddr);
+#else
 	if (IS_ENABLED(CONFIG_KMAP_LOCAL_NON_LINEAR_PTE_ARRAY))
 		/*
 		 * Set by the arch if __kmap_pte[-idx] does not produce
@@ -544,6 +554,7 @@ static pte_t *kmap_get_pte(unsigned long vaddr, int idx)
 	if (!__kmap_pte)
 		__kmap_pte = virt_to_kpte(__fix_to_virt(FIX_KMAP_BEGIN));
 	return &__kmap_pte[-idx];
+#endif
 }
 
 void *__kmap_local_pfn_prot(unsigned long pfn, pgprot_t prot)
@@ -598,6 +609,11 @@ void kunmap_local_indexed(const void *vaddr)
 	unsigned long addr = (unsigned long) vaddr & PAGE_MASK;
 	pte_t *kmap_pte;
 	int idx;
+
+#ifdef arch_kmap_addr_is_linear
+	if (arch_kmap_addr_is_linear(addr))
+		return;
+#endif
 
 	if (addr < __fix_to_virt(FIX_KMAP_END) ||
 	    addr > __fix_to_virt(FIX_KMAP_BEGIN)) {

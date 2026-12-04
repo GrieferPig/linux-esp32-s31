@@ -96,7 +96,30 @@ static u64 notrace p4_read_counter_locked(void)
 	return p4_last_counter;
 }
 
-static u64 notrace p4_read_counter(void)
+static u64 notrace p4_sched_clock(void)
+{
+	unsigned long flags;
+	u64 value;
+
+	if (unlikely(in_nmi()))
+		return p4_cached_counter();
+	/*
+	 * sched_clock is called under scheduler/timer locks and noinstr paths.
+	 * Use arch_spin_trylock with the latch cache fallback like S31 so a
+	 * concurrent lock holder cannot stall or trigger lockdep recursion.
+	 */
+	flags = arch_local_irq_save();
+	if (arch_spin_trylock(&p4_timer_lock.raw_lock)) {
+		value = p4_read_counter_locked();
+		arch_spin_unlock(&p4_timer_lock.raw_lock);
+	} else {
+		value = p4_cached_counter();
+	}
+	arch_local_irq_restore(flags);
+	return value;
+}
+
+static u64 p4_clocksource_read(struct clocksource *cs)
 {
 	unsigned long flags;
 	u64 value;
@@ -109,11 +132,6 @@ static u64 notrace p4_read_counter(void)
 	return value;
 }
 
-static u64 p4_clocksource_read(struct clocksource *cs)
-{
-	return p4_read_counter();
-}
-
 static struct clocksource p4_clocksource = {
 	.name = "esp32p4-systimer",
 	.rating = 300,
@@ -122,19 +140,32 @@ static struct clocksource p4_clocksource = {
 	.flags = CLOCK_SOURCE_IS_CONTINUOUS,
 };
 
+static void p4_timer_disarm_locked(unsigned int hart, bool disable_int)
+{
+	u32 val;
+
+	/* TRM ch.17 System Timer — SYSTIMER_CONF_REG.SYSTIMER_TARGETx_WORK_EN /
+	 * SYSTIMER_INT_CLR_REG: stop the comparator and read back CONF/INT_ST
+	 * before unlocking so the APB clear settles across clock domains. */
+	val = readl(p4_timer + P4_CONF);
+	writel(val & ~P4_TARGET_EN(hart), p4_timer + P4_CONF);
+	(void)readl(p4_timer + P4_CONF);
+	if (disable_int) {
+		val = readl(p4_timer + P4_INT_ENA);
+		writel(val & ~BIT(hart), p4_timer + P4_INT_ENA);
+	}
+	writel(BIT(hart), p4_timer + P4_INT_CLR);
+	(void)readl(p4_timer + P4_INT_ST);
+}
+
 static int p4_event_shutdown(struct clock_event_device *ce)
 {
 	struct p4_timer_event *event = container_of(ce, struct p4_timer_event, ce);
 	unsigned int hart = event->hart;
 	unsigned long flags;
-	u32 val;
 
 	raw_spin_lock_irqsave(&p4_timer_lock, flags);
-	val = readl(p4_timer + P4_CONF);
-	writel(val & ~P4_TARGET_EN(hart), p4_timer + P4_CONF);
-	val = readl(p4_timer + P4_INT_ENA);
-	writel(val & ~BIT(hart), p4_timer + P4_INT_ENA);
-	writel(BIT(hart), p4_timer + P4_INT_CLR);
+	p4_timer_disarm_locked(hart, true);
 	raw_spin_unlock_irqrestore(&p4_timer_lock, flags);
 	return 0;
 }
@@ -148,11 +179,10 @@ static int p4_event_next(unsigned long delta, struct clock_event_device *ce)
 	u32 val;
 
 	raw_spin_lock_irqsave(&p4_timer_lock, flags);
-	val = readl(p4_timer + P4_CONF);
-	writel(val & ~P4_TARGET_EN(hart), p4_timer + P4_CONF);
-	writel(BIT(hart), p4_timer + P4_INT_CLR);
-	target = (p4_read_counter_locked() + delta) & CLOCKSOURCE_MASK(52);
-	writel(target >> 32, p4_timer + P4_TARGET_HI(hart));
+	p4_timer_disarm_locked(hart, true);
+	target = (p4_read_counter_locked() + max_t(unsigned long, delta, 2)) &
+		 CLOCKSOURCE_MASK(52);
+	writel((target >> 32) & P4_COUNTER_HI_MASK, p4_timer + P4_TARGET_HI(hart));
 	writel((u32)target, p4_timer + P4_TARGET_LO(hart));
 	/* Unit 0, one-shot mode. Latch the comparator after writing both words. */
 	writel(0, p4_timer + P4_TARGET_CONF(hart));
@@ -170,16 +200,13 @@ static irqreturn_t p4_timer_interrupt(int irq, void *dev_id)
 	struct p4_timer_event *event = dev_id;
 	unsigned int hart = event->hart;
 	unsigned long flags;
-	u32 val;
 
 	raw_spin_lock_irqsave(&p4_timer_lock, flags);
 	if (!(readl(p4_timer + P4_INT_ST) & BIT(hart))) {
 		raw_spin_unlock_irqrestore(&p4_timer_lock, flags);
 		return IRQ_NONE;
 	}
-	val = readl(p4_timer + P4_CONF);
-	writel(val & ~P4_TARGET_EN(hart), p4_timer + P4_CONF);
-	writel(BIT(hart), p4_timer + P4_INT_CLR);
+	p4_timer_disarm_locked(hart, false);
 	raw_spin_unlock_irqrestore(&p4_timer_lock, flags);
 	event->ce.event_handler(&event->ce);
 	return IRQ_HANDLED;
@@ -268,7 +295,7 @@ static int __init p4_timer_init(struct device_node *node)
 	ret = clocksource_register_hz(&p4_clocksource, P4_TIMER_RATE);
 	if (ret)
 		return ret;
-	sched_clock_register(p4_read_counter, 52, P4_TIMER_RATE);
+	sched_clock_register(p4_sched_clock, 52, P4_TIMER_RATE);
 	ret = cpuhp_setup_state(CPUHP_AP_RISCV_TIMER_STARTING,
 				"clockevents/esp32p4:starting",
 				p4_timer_starting_cpu, NULL);
