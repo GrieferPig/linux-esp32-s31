@@ -83,9 +83,15 @@
 	status = "okay";
 };
 
-/* The panel link is MIPI DSI (ADT mipi-dsim), as the boot framebuffer has it */
+/*
+ * The panel link is MIPI DSI (ADT mipi-dsim), as the boot framebuffer has it.
+ * The backlight goes off and on with the pipe. It does not hold up the pipe's
+ * probe: the driver looks it up when the pipe is next enabled or disabled.
+ */
 &disp0 {
 	power-domains = <&ps_disp0>, <&ps_mipi_dsi>;
+	backlight = <&dwi_bl>;
+	post-init-providers = <&dwi_bl>;
 };
 
 /*
