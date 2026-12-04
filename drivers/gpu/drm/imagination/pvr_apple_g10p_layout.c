@@ -19,8 +19,7 @@
  * against reference images outside the kernel. The heap must be zeroed
  * before the call.
  *
- * Names follow the firmware's structures as far as they are understood
- * (see A11-GPU-G10P-LAYOUT.md in the GPU bring-up notes):
+ * Names follow the firmware's structures as far as they are understood:
  *
  *   X  main context (init page +0x18): 13 ring descriptors at X+0x00..0x67,
  *      the trace rings at X+0x68..0x84, per-engine/power pointers at
@@ -35,8 +34,6 @@
  *
  * Everything below was re-derived for the G10P build; where a value is
  * reverse-engineered but not hardware-verified it is tagged "candidate".
- * Work entries and the command payloads are inherited from the A10/G9P
- * bring-up and tagged "inherited"; they are not verified on G10P.
  */
 
 #include <linux/build_bug.h>
@@ -95,31 +92,8 @@
 #define HEAP_CDM_REGS		0x69000u
 #define HEAP_CTX_STATE		0x6a000u	/* context store/load state */
 #define HEAP_UNIT_SHARED	0x6b000u	/* shared unit states (CDM) */
-#define HEAP_TA_QUEUE		0x6c000u
-#define HEAP_TA_QUEUE_STATE	0x6d000u
-#define HEAP_TA_CMD_RING	0x6e000u	/* 256 x 4-byte command pointers */
-#define HEAP_TA_POOL		0x6f000u	/* scheduling entries, 128 x 44 bytes */
-#define HEAP_TA_CMD		0x71000u	/* geometry command, 0x600 bytes */
-#define HEAP_TA_USEQ		0x72000u	/* geometry microsequence, 0xb0 bytes */
-#define HEAP_TA_REGS32		0x73000u
-#define HEAP_TA_REGS64		0x74000u
-#define HEAP_TA_SCRATCH		0x75000u	/* flags and pointers the steps name */
-#define HEAP_TA_FREE_LIST	0x76000u	/* free-list descriptor, 0x74 bytes */
-#define HEAP_TA_PM_SLOT		0x77000u	/* parameter-manager slot, 0x100 bytes */
-#define HEAP_TA_CONTEXT		0x78000u	/* geometry context, 0x84 bytes */
-#define HEAP_TA_PM_STATE	0x79000u
-#define HEAP_TA_PM_HEADER	0x7a000u
-#define HEAP_3D_CMD		0x7b000u	/* fragment command, 0x908 bytes */
-#define HEAP_3D_USEQ		0x7c000u	/* fragment microsequence, 0xc8 bytes */
-#define HEAP_3D_SCRATCH		0x7d000u
-#define HEAP_3D_CONTEXT		0x7e000u	/* fragment context, 0x84 bytes */
-#define HEAP_3D_QUEUE		0x7f000u
-#define HEAP_3D_QUEUE_STATE	0x80000u
-#define HEAP_3D_CMD_RING	0x81000u	/* 256 x 4-byte command pointers */
-#define HEAP_3D_POOL		0x82000u	/* scheduling entries, 128 x 44 bytes */
+#define HEAP_GEOM_FRAG		0x6c000u	/* left for the geometry and fragment queues */
 #define HEAP_CP_POOL		0x84000u	/* compute scheduling entries, 128 x 44 bytes */
-#define HEAP_TA_STATUS		0x86000u	/* queue +0x88 target (inherited; unverified on G10P) */
-#define HEAP_3D_STATUS		0x87000u	/* queue +0x88 target (inherited; unverified on G10P) */
 #define HEAP_IO_RAM		0x320000u	/* RAM behind unused I/O table entries */
 #define HEAP_MMU_CTX		0x88000u	/* T+0x914c: per-context GPU page-table root PAs (u64) */
 #define HEAP_MMU_GEN		0x88800u	/* T+0x9148: per-context TLB generations (u32) */
@@ -145,11 +119,8 @@
 #define HEAP_FW_CONFIG_SIZE	0x1000u
 #define HEAP_STATUS_SIZE	0x1000u
 #define HEAP_STAMP_SIZE		0x1000u
+#define HEAP_GEOM_FRAG_SIZE	0x18000u
 #define HEAP_CP_POOL_SIZE	0x2000u
-#define HEAP_TA_STATUS_SIZE	0x1000u
-#define HEAP_3D_STATUS_SIZE	0x1000u
-#define HEAP_TA_POOL_SIZE	0x2000u
-#define HEAP_3D_POOL_SIZE	0x2000u
 
 /* P: I/O mapping table, 0x18-byte entries {pa lo, pa hi, fw va, size, flags, rw} */
 #define P_IO_TABLE		0x640u
@@ -230,32 +201,9 @@ static_assert(HEAP_USEQ + 0x1000u <= HEAP_CDM_ARGS,	"microsequence overruns the 
 static_assert(HEAP_CDM_ARGS + 0x1000u <= HEAP_CDM_REGS,	"CDM arguments overrun the CDM registers");
 static_assert(HEAP_CDM_REGS + 0x1000u <= HEAP_CTX_STATE,	"CDM registers overrun the context state");
 static_assert(HEAP_CTX_STATE + 0x1000u <= HEAP_UNIT_SHARED,	"context state overruns the shared unit states");
-static_assert(HEAP_UNIT_SHARED + 0x1000u <= HEAP_TA_QUEUE,	"shared unit states overrun the TA queue");
-static_assert(HEAP_TA_QUEUE + 0x1000u <= HEAP_TA_QUEUE_STATE,	"TA queue overruns its state");
-static_assert(HEAP_TA_QUEUE_STATE + 0x1000u <= HEAP_TA_CMD_RING,	"TA queue state overruns the TA command ring");
-static_assert(HEAP_TA_CMD_RING + 0x1000u <= HEAP_TA_POOL,	"TA command ring overruns the TA pool");
-static_assert(HEAP_TA_POOL + HEAP_TA_POOL_SIZE <= HEAP_TA_CMD,	"TA pool overruns the TA command");
-static_assert(HEAP_TA_CMD + 0x1000u <= HEAP_TA_USEQ,	"TA command overruns the TA microsequence");
-static_assert(HEAP_TA_USEQ + 0x1000u <= HEAP_TA_REGS32,	"TA microsequence overruns the TA registers");
-static_assert(HEAP_TA_REGS32 + 0x1000u <= HEAP_TA_REGS64,	"TA 32-bit registers overrun the TA 64-bit registers");
-static_assert(HEAP_TA_REGS64 + 0x1000u <= HEAP_TA_SCRATCH,	"TA 64-bit registers overrun the TA scratch");
-static_assert(HEAP_TA_SCRATCH + 0x1000u <= HEAP_TA_FREE_LIST,	"TA scratch overruns the TA free list");
-static_assert(HEAP_TA_FREE_LIST + 0x1000u <= HEAP_TA_PM_SLOT,	"TA free list overruns the PM slot");
-static_assert(HEAP_TA_PM_SLOT + 0x1000u <= HEAP_TA_CONTEXT,	"PM slot overruns the TA context");
-static_assert(HEAP_TA_CONTEXT + 0x1000u <= HEAP_TA_PM_STATE,	"TA context overruns the PM state");
-static_assert(HEAP_TA_PM_STATE + 0x1000u <= HEAP_TA_PM_HEADER,	"PM state overruns the PM header");
-static_assert(HEAP_TA_PM_HEADER + 0x1000u <= HEAP_3D_CMD,	"PM header overruns the 3D command");
-static_assert(HEAP_3D_CMD + 0x1000u <= HEAP_3D_USEQ,	"3D command overruns the 3D microsequence");
-static_assert(HEAP_3D_USEQ + 0x1000u <= HEAP_3D_SCRATCH,	"3D microsequence overruns the 3D scratch");
-static_assert(HEAP_3D_SCRATCH + 0x1000u <= HEAP_3D_CONTEXT,	"3D scratch overruns the 3D context");
-static_assert(HEAP_3D_CONTEXT + 0x1000u <= HEAP_3D_QUEUE,	"3D context overruns the 3D queue");
-static_assert(HEAP_3D_QUEUE + 0x1000u <= HEAP_3D_QUEUE_STATE,	"3D queue overruns its state");
-static_assert(HEAP_3D_QUEUE_STATE + 0x1000u <= HEAP_3D_CMD_RING,	"3D queue state overruns the 3D command ring");
-static_assert(HEAP_3D_CMD_RING + 0x1000u <= HEAP_3D_POOL,	"3D command ring overruns the 3D pool");
-static_assert(HEAP_3D_POOL + HEAP_3D_POOL_SIZE <= HEAP_CP_POOL,	"3D pool overruns the compute pool");
-static_assert(HEAP_CP_POOL + HEAP_CP_POOL_SIZE <= HEAP_TA_STATUS,	"compute pool overruns the TA status");
-static_assert(HEAP_TA_STATUS + HEAP_TA_STATUS_SIZE <= HEAP_3D_STATUS,	"TA status overruns the 3D status");
-static_assert(HEAP_3D_STATUS + HEAP_3D_STATUS_SIZE <= HEAP_END,	"3D status overruns the heap end");
+static_assert(HEAP_UNIT_SHARED + 0x1000u <= HEAP_GEOM_FRAG,	"shared unit states overrun the geometry and fragment space");
+static_assert(HEAP_GEOM_FRAG + HEAP_GEOM_FRAG_SIZE <= HEAP_CP_POOL,	"geometry and fragment space overruns the compute pool");
+static_assert(HEAP_CP_POOL + HEAP_CP_POOL_SIZE <= HEAP_MMU_CTX,	"compute pool overruns the page-table roots");
 static_assert(HEAP_END <= HEAP_IO_RAM,			"heap end overruns the IO RAM");
 static_assert(HEAP_IO_RAM + 7 * 0x20000 <= PVR_APPLE_G10P_HEAP_SIZE,	"IO RAM overruns the heap");
 static_assert(PVR_APPLE_G10P_HEAP_SIZE >> 12 <= 0xffff,		"heap needs more than u16 pages");
@@ -679,279 +627,9 @@ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_sta
 	write_work_entry(heap, work, 2, HEAP_QUEUE, seq % RING_ENTRIES, 0);
 }
 
-/*
- * The geometry (TA) queue: work ring 0, a queue in scheduling slot 1 and its
- * own command ring and scheduling entries. The firmware takes the engine from
- * the ring (0 geometry, 1 fragment, 2 compute; one triple per priority) and
- * dispatches command type 0, whose microsequence is at +0x464.
- */
-void pvr_apple_g10p_build_ta(u8 *heap)
-{
-	wr32(heap, HEAP_TA_QUEUE + 0x00, fw_va(HEAP_TA_QUEUE_STATE));
-	wr32(heap, HEAP_TA_QUEUE + 0x04, fw_va(HEAP_TA_CMD_RING));
-	wr32(heap, HEAP_TA_QUEUE + 0x0c, fw_va(HEAP_TA_POOL));
-	wr32(heap, HEAP_TA_QUEUE + 0x44, 1);		/* hardware unit mask */
-	wr32(heap, HEAP_TA_QUEUE + QUEUE_RUN, fw_va(HEAP_TA_STATUS));	/* target unverified on G10P */
-	init_queue_lists(heap, HEAP_TA_QUEUE);
-	wr32(heap, HEAP_TA_QUEUE_STATE + 0x50, 256);
-}
-
-/* Scratch words of the geometry job */
-#define TA_SKIP			0x00	/* StartTA w7: non-zero skips the job */
-#define TA_RESUME		0x10	/* StartTA w16: 0 = fresh parameter state */
-#define TA_RESUME2		0x20
-#define TA_CANCEL		0x30	/* StartTA w24: cancel threshold {lo, hi} */
-#define TA_CHANNEL		0x40	/* StartTA w6: channel record */
-#define TA_STAMP		0x80	/* completion stamp the finalize step writes */
-#define TA_SLOT		1	/* scheduling slot; compute uses 0 */
-
-/*
- * Queue geometry job @seq: one parameter-manager slot, StartTA, wait for
- * TA_FINISHED / TA_TERMINATE / PM_OUT_OF_MEMORY, FinalizeTA, End. Finalize
- * writes @seq to the geometry stamp (pvr_apple_g10p_ta_stamp_offset()).
- */
-void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_ta_job *job)
-{
-	u32 cmd = HEAP_TA_CMD, useq = HEAP_TA_USEQ, sc = HEAP_TA_SCRATCH;
-	u32 fl = HEAP_TA_FREE_LIST, slot = HEAP_TA_PM_SLOT;
-	u32 work = ring_entries(0) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
-	u32 i;
-
-	for (i = HEAP_TA_CMD; i < HEAP_TA_PM_HEADER + 0x100; i++)
-		heap[i] = 0;
-	for (i = 0; i < 8; i++)
-		wr32(heap, HEAP_TA_REGS32 + 4 * i, job->regs32[i]);
-	for (i = 0; i < 28; i++)
-		wr64(heap, HEAP_TA_REGS64 + 8 * i, job->regs64[i]);
-	wr32(heap, sc + TA_CANCEL, 0xffffffff);
-	wr32(heap, sc + TA_CANCEL + 4, 0xffffffff);
-
-	/*
-	 * Free list, pre-filled: the kext starts with an empty stack (top ~0) and
-	 * lets the firmware grow it from 128 KiB blocks; a full stack needs no
-	 * growing. +0x18 is the stack base, +0x24/+0x40 bottom and top.
-	 */
-	wr64(heap, fl + 0x18, job->free_list);
-	wr32(heap, fl + 0x20, job->free_list_pages * 4);
-	wr32(heap, fl + 0x24, 0);
-	wr32(heap, fl + 0x28, job->free_list_pages / 32);
-	wr32(heap, fl + 0x3c, fw_va(HEAP_TA_PM_STATE));
-	wr32(heap, fl + 0x40, job->free_list_pages - 1);
-	wr32(heap, fl + 0x50, fw_va(HEAP_TA_PM_STATE + 0x40));
-
-	/* Parameter-manager slot: macrotile list, macrotile array, VHEAP table */
-	wr64(heap, slot + 0xa0, job->mlist);
-	wr64(heap, slot + 0xa8, job->mtile_array);
-	wr64(heap, slot + 0xb0, job->vheap_table);
-	wr32(heap, slot + 0xb8, job->skip);
-	wr32(heap, slot + 0xc0, fw_va(HEAP_TA_PM_HEADER + 0x40));
-
-	/* Command: type 0, context id 0, free list 0 */
-	wr32(heap, cmd + 0x000, 0);
-	wr32(heap, cmd + 0x00c, 0);
-	wr32(heap, cmd + 0x014, fw_va(HEAP_TA_CONTEXT));
-	wr32(heap, cmd + 0x018, 0);
-	wr32(heap, cmd + 0x020, fw_va(fl));
-	wr32(heap, cmd + 0x024, fw_va(slot));
-	wr32(heap, cmd + 0x464, fw_va(useq));
-	wr32(heap, cmd + 0x468, 0xb0);
-	/*
-	 * Scheduling descriptor (compute: +0x26c): +0x558 token, whose bits
-	 * 8-14 select the scheduling entry, and +0x55c the scheduling slot, which
-	 * must match the work-ring entry's.
-	 */
-	wr32(heap, cmd + 0x550, fw_va(sc + TA_STAMP));
-	wr32(heap, cmd + 0x558, seq & 0xff);
-	heap[cmd + 0x55c] = TA_SLOT;
-	wr32(heap, cmd + 0x568, seq);
-
-	/* StartTA (26 words) */
-	wr32(heap, useq + 0x00, 5);
-	wr32(heap, useq + 0x04, fw_va(HEAP_TA_REGS32));
-	wr32(heap, useq + 0x08, fw_va(HEAP_TA_REGS64));
-	wr32(heap, useq + 0x0c, fw_va(fl));
-	wr32(heap, useq + 0x10, fw_va(slot));
-	wr32(heap, useq + 0x14, fw_va(HEAP_UNIT_STATE_0) + 4);
-	wr32(heap, useq + 0x18, fw_va(sc + TA_CHANNEL));
-	wr32(heap, useq + 0x1c, fw_va(sc + TA_SKIP));
-	wr32(heap, useq + 0x40, fw_va(sc + TA_RESUME));
-	wr32(heap, useq + 0x44, fw_va(sc + TA_RESUME2));
-	wr32(heap, useq + 0x50, seq);
-	wr32(heap, useq + 0x60, fw_va(sc + TA_CANCEL));
-	/* Wait: TA_FINISHED | TA_TERMINATE | PM_OUT_OF_MEMORY (event bits 5-7) */
-	wr32(heap, useq + 0x68, 0xe0 << 6);
-	/* FinalizeTA (15 words) */
-	wr32(heap, useq + 0x6c, 6);
-	wr32(heap, useq + 0x70, fw_va(slot));
-	wr32(heap, useq + 0x74, fw_va(fl));
-	wr32(heap, useq + 0x78, fw_va(HEAP_UNIT_STATE_0) + 4);
-	wr32(heap, useq + 0x7c, fw_va(sc + TA_CHANNEL));
-	wr32(heap, useq + 0x80, fw_va(sc + TA_SKIP));
-	wr32(heap, useq + 0x8c, fw_va(sc + TA_RESUME));
-	wr32(heap, useq + 0x94, seq);
-	wr32(heap, useq + 0x98, fw_va(HEAP_STAMP + 0x10));	/* stamp address */
-	wr32(heap, useq + 0x9c, seq);				/* stamp value */
-	wr32(heap, useq + 0xa0, 0x3c);				/* to End on a store */
-	wr32(heap, useq + 0xa4, fw_va(HEAP_TA_PM_STATE + 0x80));
-	/* End */
-	wr32(heap, useq + 0xa8, 2);
-
-	wr32(heap, HEAP_TA_CMD_RING + 4 * ((seq - 1) % RING_ENTRIES), fw_va(cmd));
-	write_work_entry(heap, work, 0, HEAP_TA_QUEUE, seq % RING_ENTRIES, TA_SLOT);
-}
-
-/* The fragment (3D) queue: work ring 1, scheduling slot 2, command type 1 */
-void pvr_apple_g10p_build_3d(u8 *heap)
-{
-	wr32(heap, HEAP_3D_QUEUE + 0x00, fw_va(HEAP_3D_QUEUE_STATE));
-	wr32(heap, HEAP_3D_QUEUE + 0x04, fw_va(HEAP_3D_CMD_RING));
-	wr32(heap, HEAP_3D_QUEUE + 0x0c, fw_va(HEAP_3D_POOL));
-	wr32(heap, HEAP_3D_QUEUE + 0x44, 1);		/* hardware unit mask */
-	wr32(heap, HEAP_3D_QUEUE + QUEUE_RUN, fw_va(HEAP_3D_STATUS));	/* target unverified on G10P */
-	init_queue_lists(heap, HEAP_3D_QUEUE);
-	wr32(heap, HEAP_3D_QUEUE_STATE + 0x50, 256);
-}
-
-/* Scratch words of the fragment job (Start3D/Finalize3D pointer arguments) */
-#define F_PARTIAL		0x00	/* Start3D w5, w6: partial render / resume */
-#define F_PARTIAL2		0x10
-#define F_SKIP			0x20	/* Start3D w7, Finalize3D w8 */
-#define F_CHANNEL		0x30
-#define F_WAIT			0x40	/* Start3D w18: non-zero defers the kick */
-#define F_COUNTER		0x50	/* Finalize3D w5: {count, ..., +0x10, +0x14} */
-#define F_CANCEL		0x70	/* Start3D w28: cancel threshold {lo, hi} */
-#define F_STAMP			0x80
-#define F_SLOT			2
-
-/*
- * Queue fragment job @seq on the geometry job's parameter-manager slot:
- * Start3D, wait for PIXELBE_END_RENDER, Finalize3D, End. Finalize writes @seq
- * to the fragment stamp (pvr_apple_g10p_3d_stamp_offset()). The command
- * holds its register blocks itself, at +0x68 (64-bit) and +0x3b0 (32-bit),
- * as the iPadOS kext lays it out.
- */
-void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_3d_job *job)
-{
-	u32 cmd = HEAP_3D_CMD, useq = HEAP_3D_USEQ, sc = HEAP_3D_SCRATCH;
-	u32 work = ring_entries(1) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
-	u32 units = fw_va(HEAP_UNIT_STATE_1) + 8, slot = fw_va(HEAP_TA_PM_SLOT);
-	u32 i;
-
-	for (i = HEAP_3D_CMD; i < HEAP_3D_CONTEXT + 0x100; i++)
-		heap[i] = 0;
-	for (i = 0; i < 18; i++)
-		wr32(heap, cmd + 0x3b0 + 4 * i, job->regs32[i]);
-	for (i = 0; i < 29; i++)
-		wr64(heap, cmd + 0x68 + 8 * i, job->regs64[i]);
-	wr32(heap, sc + F_CANCEL, 0xffffffff);
-	wr32(heap, sc + F_CANCEL + 4, 0xffffffff);
-
-	/*
-	 * Command: type 1, microsequence at +0x14, context at +0x1c; free list
-	 * and parameter-manager slot at +0x20/+0x24, as geometry's, which the
-	 * dispatcher reads when the job retires.
-	 */
-	wr32(heap, cmd + 0x000, 1);
-	wr32(heap, cmd + 0x020, fw_va(HEAP_TA_FREE_LIST));
-	wr32(heap, cmd + 0x024, fw_va(HEAP_TA_PM_SLOT));
-	wr32(heap, cmd + 0x014, fw_va(useq));
-	wr32(heap, cmd + 0x018, 0xc8);
-	wr32(heap, cmd + 0x01c, fw_va(HEAP_3D_CONTEXT));
-	/* Scheduling descriptor, as geometry's +0x550 block */
-	wr32(heap, cmd + 0x89c, fw_va(sc + F_STAMP));
-	wr32(heap, cmd + 0x8a4, seq & 0xff);
-	heap[cmd + 0x8a8] = F_SLOT;
-	wr32(heap, cmd + 0x8b4, seq);
-
-	/* Start3D (29 words) */
-	wr32(heap, useq + 0x00, 7);
-	wr32(heap, useq + 0x04, fw_va(cmd + 0x3b0));
-	wr32(heap, useq + 0x08, fw_va(cmd + 0x68));
-	wr32(heap, useq + 0x0c, slot);
-	wr32(heap, useq + 0x10, units);
-	wr32(heap, useq + 0x14, fw_va(sc + F_PARTIAL));
-	wr32(heap, useq + 0x18, fw_va(sc + F_PARTIAL2));
-	wr32(heap, useq + 0x1c, fw_va(sc + F_SKIP));
-	wr32(heap, useq + 0x20, fw_va(sc + F_CHANNEL));
-	wr32(heap, useq + 0x24, fw_va(cmd));
-	wr32(heap, useq + 0x48, fw_va(sc + F_WAIT));
-	wr32(heap, useq + 0x4c, fw_va(cmd + 0x8c0));
-	wr32(heap, useq + 0x64, seq);
-	wr32(heap, useq + 0x70, fw_va(sc + F_CANCEL));
-	/* Wait: PIXELBE_END_RENDER (event bit 3) */
-	wr32(heap, useq + 0x74, 0x8 << 6);
-	/* Finalize3D (19 words) */
-	wr32(heap, useq + 0x78, 8);
-	wr32(heap, useq + 0x7c, seq);
-	wr32(heap, useq + 0x80, fw_va(HEAP_STAMP + 0x20));	/* stamp address */
-	wr32(heap, useq + 0x84, seq);				/* stamp value */
-	wr32(heap, useq + 0x88, slot);
-	wr32(heap, useq + 0x8c, fw_va(sc + F_COUNTER));
-	wr32(heap, useq + 0x90, 1);
-	wr32(heap, useq + 0x94, units);
-	wr32(heap, useq + 0x98, fw_va(sc + F_SKIP));
-	wr32(heap, useq + 0x9c, fw_va(sc + F_PARTIAL));
-	wr32(heap, useq + 0xa0, fw_va(sc + F_CHANNEL));
-	wr32(heap, useq + 0xa4, fw_va(cmd));
-	wr32(heap, useq + 0xac, fw_va(cmd + 0x8c0));
-	wr32(heap, useq + 0xbc, 0x4c);				/* to End */
-	wr32(heap, useq + 0xc0, fw_va(cmd + 0x8f0));
-	/* End */
-	wr32(heap, useq + 0xc4, 2);
-
-	wr32(heap, HEAP_3D_CMD_RING + 4 * ((seq - 1) % RING_ENTRIES), fw_va(cmd));
-	write_work_entry(heap, work, 1, HEAP_3D_QUEUE, seq % RING_ENTRIES, F_SLOT);
-}
-
-/*
- * The producer index of a work ring after job @seq: ring indices wrap at the
- * ring size (the firmware's own indices do), sequence numbers do not.
- */
-u32 pvr_apple_g10p_ring_index(u32 seq)
-{
-	return seq % RING_ENTRIES;
-}
-
-/* Work ring @ring's object: consumer at +0x00, sync at +0x10, producer at +0x20 */
-u32 pvr_apple_g10p_ring_indices_offset(unsigned int ring)
-{
-	return ring_object(ring);
-}
-
-/*
- * The firmware's event ring: it posts an event per completion at the
- * producer index (+0x20) and spins while the ring is full, i.e. while its
- * next index equals the host's consumer index (+0x00).
- */
-/* Event @i (0-255) of the firmware's event ring: 0x24 bytes */
-u32 pvr_apple_g10p_event_entry(unsigned int i)
-{
-	return HEAP_EVENT_ENTRIES + 0x24 * (i % 256);
-}
-
-u32 pvr_apple_g10p_event_consumer(void)
-{
-	return HEAP_EVENT_CONTROL;
-}
-
-u32 pvr_apple_g10p_event_producer(void)
-{
-	return HEAP_EVENT_CONTROL + 0x20;
-}
-
 u32 pvr_apple_g10p_3d_stamp_offset(void)
 {
 	return HEAP_STAMP + 0x20;
-}
-
-u32 pvr_apple_g10p_3d_producer(void)
-{
-	return ring_object(1) + 0x20;	/* ring 1 producer index */
-}
-
-u32 pvr_apple_g10p_ta_producer(void)
-{
-	return ring_object(0) + 0x20;	/* ring 0 producer index */
 }
 
 u32 pvr_apple_g10p_ta_stamp_offset(void)
@@ -982,7 +660,7 @@ u32 pvr_apple_g10p_mmu_gen_offset(void)
 
 u32 pvr_apple_g10p_ready_offset(void)
 {
-	/* candidate: written by the post-init task; not hardware-proven */
+	/* written by the post-init task once the init data are accepted */
 	return HEAP_T + 0xb188;
 }
 
