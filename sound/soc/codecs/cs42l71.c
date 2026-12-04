@@ -1518,7 +1518,7 @@ static irqreturn_t cs42l71_irq(int irq, void *data)
 /* Read-only view of the detect registers, to decode the plug bits. */
 static int cs42l71_jack_regs_show(struct seq_file *m, void *unused)
 {
-	struct cs42l71 *cs = dev_get_drvdata(m->private);
+	struct cs42l71 *cs = m->private;
 	static const u32 regs[] = { 0x010009, 0x01000a, 0x01000b, 0x01000c,
 				    0x03000c, 0x03000d, 0x110025, 0x140009,
 				    0x330000, 0x330008 };
@@ -1537,6 +1537,12 @@ static int cs42l71_jack_regs_show(struct seq_file *m, void *unused)
 			seq_printf(m, "%06x: %02x\n", regs[i], v);
 	mutex_unlock(&cs->lock);
 	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(cs42l71_jack_regs);
+
+static void cs42l71_debugfs_remove(void *dentry)
+{
+	debugfs_remove(dentry);
 }
 
 /*
@@ -1718,6 +1724,7 @@ static void cs42l71_mclk_off(void *data)
 static int cs42l71_probe(struct spi_device *spi)
 {
 	struct cs42l71 *cs;
+	struct dentry *dbg;
 	u8 id[CS42L71_ID_REGS] = { };
 	bool have_ctl5;
 	u8 ctl5;
@@ -1800,8 +1807,11 @@ static int cs42l71_probe(struct spi_device *spi)
 	if (ret)
 		return dev_err_probe(cs->dev, ret, "register init failed\n");
 
-	debugfs_create_devm_seqfile(cs->dev, "cs42l71-jack-regs", NULL,
-				    cs42l71_jack_regs_show);
+	/* in the debugfs root like the other two, and gone again on unbind */
+	dbg = debugfs_create_file("cs42l71-jack-regs", 0400, NULL, cs, &cs42l71_jack_regs_fops);
+	ret = devm_add_action_or_reset(cs->dev, cs42l71_debugfs_remove, dbg);
+	if (ret)
+		return ret;
 
 	cs->hp_vol = CS42L71_HP_VOL_DEFAULT;
 	cs->rcv_vol = CS42L71_RCV_VOL_DEFAULT;
