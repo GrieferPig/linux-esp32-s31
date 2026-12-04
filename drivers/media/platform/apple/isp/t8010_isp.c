@@ -31,8 +31,8 @@
  * reference clocks and three rails, and it needs three writes before its
  * CPU starts. Its buffer pools follow the A8's numbering, per channel, and
  * it streams with the A8's setup. Its cameras (rear channel 0, front
- * channel 1) are V4L2 devices too, NV12 at the firmware's rate and without
- * controls or set-files so far; debugfs is s8000-isp/.
+ * channel 1) are V4L2 devices too, NV12 at the firmware's rate, with the
+ * rear's torch as the only controls; debugfs is s8000-isp/.
  */
 
 #include <linux/bitfield.h>
@@ -212,10 +212,14 @@ struct isp_soc {
 	const struct isp_cam *cams;	/* in video node order */
 	unsigned int n_cams;
 	/*
-	 * What is known on the A10 only: 3A, frame-rate and torch controls
-	 * (with the torch LED), set-files, the metadata's layout, YUYV output
+	 * What is known on the A10 only: 3A and frame-rate controls,
+	 * set-files, the metadata's layout, YUYV output
 	 */
 	bool controls;
+	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
+	u32 torch_max;
+	/* the firmware's level for each step 1..torch_max; NULL: the step itself */
+	const u32 *torch_levels;
 	/*
 	 * The A8's stream setup (A9): buffer recycling and the crop, output
 	 * range 1, SIF format {3, 1}, the buffers queued before CH_START
@@ -3027,8 +3031,19 @@ static const struct v4l2_file_operations isp_fops = {
  * LM3566 drivers over its own I2C, so it runs while the torch is on, streaming
  * or not. @level 1-255 of the firmware's 50 mA per driver (255: 98 mA in all,
  * by CH_LED_TORCH_CURRENTS_GET), 0 off. From the rear camera's flash controls
- * and the "white:flash" LED.
+ * and the "white:flash" LED. The A9's firmware takes the same commands, the
+ * level at +0xc too, but in sixths of the module's calibrated torch current:
+ * levels 1-5 scale it, 6 and above give all of it. Its flash driver's enable
+ * is the strobe GPIO.
  */
+
+/*
+ * The A9's torch steps: the drivers' current only changes at levels 1, 3, 5
+ * and 6 (22, 46, 68 and 94 mA in all, by CH_LED_TORCH_CURRENTS_GET on an N66);
+ * 2 and 4 give the same current as the level below them.
+ */
+static const u32 isp_s8000_torch_levels[] = { 1, 3, 5, 6 };
+
 static int isp_set_torch(struct t8010_isp *isp, u32 level)
 {
 	u32 was;
@@ -3044,10 +3059,13 @@ static int isp_set_torch(struct t8010_isp *isp, u32 level)
 			goto out;
 	}
 	mutex_lock(&isp->lock);
-	if (level)
-		ret = isp_ch_cmd(isp, 0, CMD_CH_TORCH_ON, 0x10, &level, 1);
-	else
+	if (level) {
+		u32 fw = isp->soc->torch_levels ? isp->soc->torch_levels[level - 1] : level;
+
+		ret = isp_ch_cmd(isp, 0, CMD_CH_TORCH_ON, 0x10, &fw, 1);
+	} else {
 		isp_ch_cmd(isp, 0, CMD_CH_TORCH_OFF, 0xc, NULL, 0);
+	}
 	mutex_unlock(&isp->lock);
 	if (ret) {
 		if (!was)
@@ -3234,6 +3252,19 @@ static const struct v4l2_ctrl_config isp_hfr_ctrl = {
 	.min = 0, .max = 1, .step = 1, .def = 0,
 };
 
+/* the rear camera's torch: TORCH turns it on, at the intensity (1 to the SoC's top) */
+static void isp_torch_ctrls(struct isp_video *v)
+{
+	u32 max = v->isp->soc->torch_max;
+
+	v->led_mode = v4l2_ctrl_new_std_menu(&v->ctrls, &isp_ctrl_ops, V4L2_CID_FLASH_LED_MODE,
+					     V4L2_FLASH_LED_MODE_TORCH,
+					     BIT(V4L2_FLASH_LED_MODE_FLASH),
+					     V4L2_FLASH_LED_MODE_NONE);
+	v->torch = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_FLASH_TORCH_INTENSITY,
+				     1, max, 1, DIV_ROUND_UP(max, 2));
+}
+
 /* the A10's controls: sensor rotation, 3A, the rear's focus and torch, sizes and rates */
 static int isp_video_ctrls(struct isp_video *v)
 {
@@ -3277,13 +3308,7 @@ static int isp_video_ctrls(struct isp_video *v)
 						 V4L2_AUTO_FOCUS_STATUS_FAILED, 0, 0);
 	}
 	if (cam->torch) {	/* the rear camera: the flash, high frame rates */
-		v->led_mode = v4l2_ctrl_new_std_menu(&v->ctrls, &isp_ctrl_ops,
-						     V4L2_CID_FLASH_LED_MODE,
-						     V4L2_FLASH_LED_MODE_TORCH,
-						     BIT(V4L2_FLASH_LED_MODE_FLASH),
-						     V4L2_FLASH_LED_MODE_NONE);
-		v->torch = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops,
-					     V4L2_CID_FLASH_TORCH_INTENSITY, 1, 255, 1, 128);
+		isp_torch_ctrls(v);
 		v4l2_ctrl_new_custom(&v->ctrls, &isp_hfr_ctrl, NULL);
 	}
 	v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
@@ -3349,7 +3374,13 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 			       V4L2_CAMERA_ORIENTATION_EXTERNAL, 0,
 			       cam->front ? V4L2_CAMERA_ORIENTATION_FRONT :
 					    V4L2_CAMERA_ORIENTATION_BACK);
-	ret = isp->soc->controls ? isp_video_ctrls(v) : v->ctrls.error;
+	if (isp->soc->controls) {
+		ret = isp_video_ctrls(v);
+	} else {
+		if (cam->torch && isp->soc->torch_max)	/* the A9: the torch only */
+			isp_torch_ctrls(v);
+		ret = v->ctrls.error;
+	}
 	if (ret)
 		return ret;
 
@@ -3973,10 +4004,10 @@ static int isp_probe(struct platform_device *pdev)
 	}
 	/* desktop torch toggles look for a "*:flash" LED */
 	isp->torch_led.name = "white:flash";
-	isp->torch_led.max_brightness = 255;
+	isp->torch_led.max_brightness = isp->soc->torch_max;
 	isp->torch_led.brightness_set_blocking = isp_torch_led_set;
 	isp->torch_led.flags = LED_CORE_SUSPENDRESUME;
-	ret = isp->soc->controls ? led_classdev_register(dev, &isp->torch_led) : 0;
+	ret = isp->soc->torch_max ? led_classdev_register(dev, &isp->torch_led) : 0;
 	if (ret)
 		goto err_cameras;
 	dev_info(dev, "%u power domains, platform %#x; debugfs %s/\n",
@@ -3999,7 +4030,7 @@ static void isp_remove(struct platform_device *pdev)
 	struct t8010_isp *isp = platform_get_drvdata(pdev);
 	unsigned int i;
 
-	if (isp->soc->controls) {
+	if (isp->soc->torch_max) {
 		led_classdev_unregister(&isp->torch_led);	/* turns the torch off */
 		isp_set_torch(isp, 0);
 	}
@@ -4073,6 +4104,7 @@ static const struct isp_soc isp_t8010 = {
 	.cams = isp_t8010_cams,
 	.n_cams = ARRAY_SIZE(isp_t8010_cams),
 	.controls = true,
+	.torch_max = 255,
 };
 
 /* the A8's layout: 0x24-0x40 and 0x48-0x64, busy at 0x44 and 0x68 */
@@ -4117,6 +4149,8 @@ static const struct isp_soc isp_s8000 = {
 	.cams = isp_s8000_cams,
 	.n_cams = ARRAY_SIZE(isp_s8000_cams),
 	.a8_stream = true,
+	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
+	.torch_levels = isp_s8000_torch_levels,
 	/* the 6s: pools 1 and 2 on channel 0, 16 and 17 on channel 1 */
 	.chan_pools = 15,
 	.meta_pool = 1,
