@@ -8,6 +8,7 @@
  * IRQs disabled so no flash XIP instruction fetch or data read reaches MSPI0.
  */
 
+#include <linux/clk.h>
 #include <linux/cpu.h>
 #include <linux/io.h>
 #include <linux/irqflags.h>
@@ -279,9 +280,15 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 	struct esp32p4_rom_flashchip *chip;
 	struct esp32p4_flash *flash;
 	struct resource *res;
+	struct clk *clk;
 	bool read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
 	u32 device_id = 0;
 	int ret;
+
+	clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
+	if (IS_ERR(clk))
+		return dev_err_probe(&pdev->dev, PTR_ERR(clk),
+				     "failed to enable flash clock\n");
 
 	flash = devm_kzalloc(&pdev->dev, sizeof(*flash), GFP_KERNEL);
 	if (!flash)
