@@ -559,6 +559,26 @@
 					mask = <0x80>;
 					enable = <0x80>;
 				};
+
+				/*
+				 * D1974 USB charger: input current limit at 0x3e,
+				 * VBUS online at 0x0b bit 3, 12-bit ADC at 0x44..0x46
+				 * (ch 6 wired to otgphyctrl0 DMON), ceiling 2400 mA
+				 * per ADT /charger usb-input-limit-max 0x960.
+				 */
+				charger@3e {
+					compatible = "apple,pmu-d1974-charger";
+					reg = <0x3e>;
+					phys = <&otgphy 0>;
+					phy-names = "dmon";
+					input-current-limit-microamp = <2400000>;
+
+					port {
+						charger_usb_role: endpoint {
+							remote-endpoint = <&dwc2_role_sw>;
+						};
+					};
+				};
 			};
 
 			/*
@@ -726,10 +746,18 @@
 			phys = <&otgphy 0>;
 			phy-names = "usb2-phy";
 			dr_mode = "peripheral";
+			usb-role-switch;
+			usb-psy-name = "apple-pmu-usb";
 			g-rx-fifo-size = <512>;
 			g-np-tx-fifo-size = <128>;
 			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
 			status = "okay";
+
+			port {
+				dwc2_role_sw: endpoint {
+					remote-endpoint = <&charger_usb_role>;
+				};
+			};
 		};
 
 		/*
