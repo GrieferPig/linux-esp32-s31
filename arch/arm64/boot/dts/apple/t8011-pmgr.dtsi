@@ -87,12 +87,19 @@
 		apple,always-on; /* Core device */
 	};
 
+	/*
+	 * DWI carries the voltage manager's requests to the PMIC: with it
+	 * off the GPU rail never comes up and the first RGX access hangs the
+	 * bus. iBoot and iPadOS keep it on; the boot chain can hand it over
+	 * off, so this turns it on at probe.
+	 */
 	ps_dwi: power-controller@80110 {
 		compatible = "apple,t8010-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x80110 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "dwi";
+		apple,always-on;
 	};
 
 	ps_gpio: power-controller@80118 {
