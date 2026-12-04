@@ -253,8 +253,8 @@ static bool sgx_kms_over(struct apple_sgx_kms *kms, const struct drm_plane_state
  * same), the overlay blended over it in the same job.  Its edges go out to
  * 16 pixels in the framebuffer's x, and in its y too when that is the
  * screen's x.  Under ov_lock. */
-static void sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state *state,
-			 const struct drm_rect *clip)
+static int sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state *state,
+			const struct drm_rect *clip)
 {
 	struct drm_framebuffer *fb = state->fb;
 	unsigned int rot = ilog2(state->rotation & DRM_MODE_ROTATE_MASK);
@@ -272,7 +272,7 @@ static void sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state
 		r.y2 = round_up(r.y2, SGX_KMS_ALIGN_PX);
 	}
 	if (!drm_rect_intersect(&r, &src))
-		return;
+		return 0;
 	/* where it lands: the plane's source turned onto the screen */
 	on = r;
 	drm_rect_translate(&on, -sx, -sy);
@@ -283,6 +283,7 @@ static void sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state
 				sgx_kms_over(kms, state, &r, &over) ? &over : NULL);
 	if (ret)
 		drm_err_ratelimited(fb->dev, "the 2D engine's copy to the screen: %d\n", ret);
+	return ret;
 }
 
 /* The VBI on while anyone wants it: vblanks, or a base to write; the
@@ -369,7 +370,9 @@ static bool sgx_kms_direct(struct apple_sgx_kms *kms, const struct drm_plane_sta
 }
 
 /* Back to copies: the whole plane onto the boot framebuffer, then the
- * layer pointed at it once the copy is done.  Under ov_lock. */
+ * layer pointed at it once the copy is done.  A copy that failed (the 2D
+ * engine down: no microkernel) leaves the layer where it is: the boot
+ * framebuffer still holds what the bootloader drew.  Under ov_lock. */
 static void sgx_kms_to_boot(struct apple_sgx_kms *kms, const struct drm_plane_state *state)
 {
 	struct drm_rect all = drm_plane_state_src(state);
@@ -378,8 +381,10 @@ static void sgx_kms_to_boot(struct apple_sgx_kms *kms, const struct drm_plane_st
 	all.y1 >>= 16;
 	all.x2 >>= 16;
 	all.y2 >>= 16;
-	sgx_kms_show(kms, state, &all);
-	apple_sgx_blt_sync(kms->sgx);
+	if (sgx_kms_show(kms, state, &all))
+		return;
+	if (apple_sgx_blt_sync(kms->sgx))
+		return;
 	sgx_kms_point(kms, kms->boot_pa);
 }
 
@@ -398,7 +403,9 @@ static void sgx_kms_update(struct drm_simple_display_pipe *pipe,
 	if (!state->fb || !state->visible || !pipe->crtc.state->active)
 		return;
 	mutex_lock(&kms->ov_lock);
-	if (state->fb != old_state->fb && sgx_kms_direct(kms, state, &pa)) {
+	/* (the same framebuffer again, e.g. a commit that changes only the
+	 * output's transform, stays pointed at; no copy) */
+	if (sgx_kms_direct(kms, state, &pa)) {
 		sgx_kms_point(kms, pa);
 		kms->n_pointed++;
 	} else if (kms->clcd && kms->shown != kms->boot_pa) {
