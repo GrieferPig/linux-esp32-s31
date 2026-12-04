@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Apple HIDSPI touchscreens: iPhone X and XS ("hid-transport,k1") and iPhone XR
- * ("hid-transport,spi").
+ * Apple HIDSPI touchscreens: iPhone X and XS ("hid-transport,k1"), iPhone XR
+ * ("hid-transport,spi") and iPhone 11, 11 Pro and 11 Pro Max ("gen-mt-decider").
  *
  * The controller starts in its HBPP bootloader. The host loads the firmware
  * with HBPP packets, following the steps of Apple's MTFW personality
@@ -149,6 +149,10 @@ struct apple_hidspi_finger {
  *	same packet again and keeps its interrupt line asserted
  * @polled: the firmware repeats its newest packet on every read and its
  *	interrupt line announces none: no interrupt is used, a thread reads
+ * @touch_report: the input report with the fingers; 0: TOUCH_REPORT
+ * @fingers_offset: where the finger records start in it; 0: FINGERS_OFFSET
+ * @finger_bytes: the field at NUM_FINGERS_OFFSET is a little-endian u32
+ *	count of finger bytes, not a u8 count of fingers
  * @max_x: largest X reported, unless the device tree gives the size
  * @max_y: largest Y reported, unless the device tree gives the size
  * @min_sx: left edge of the sensor, if the firmware sends no surface descriptor
@@ -170,6 +174,9 @@ struct ahts_variant {
 	u8 idle_fill;
 	bool read_ack;
 	bool polled;
+	u8 touch_report;
+	u8 fingers_offset;
+	bool finger_bytes;
 	unsigned int max_x, max_y;
 	s16 min_sx, max_sx, min_sy, max_sy;
 };
@@ -795,18 +802,23 @@ static bool ahts_finger_missed(struct apple_hidspi_ts *ts,
 
 static void ahts_touch(struct apple_hidspi_ts *ts, const u8 *pl, size_t len)
 {
+	const struct ahts_variant *v = ts->variant;
+	size_t off = v->fingers_offset ?: FINGERS_OFFSET;
 	const struct apple_hidspi_finger *f;
 	struct input_dev *input = ts->input;
 	unsigned int on = 0;
 	bool missed = false;
 	int i, nf;
 
-	if (!ts->input_ready || len <= NUM_FINGERS_OFFSET)
+	if (!ts->input_ready || len < NUM_FINGERS_OFFSET + 4 || len < off)
 		return;
-	nf = pl[NUM_FINGERS_OFFSET];
-	if (len < FINGERS_OFFSET || nf > (len - FINGERS_OFFSET) / sizeof(*f))
+	if (v->finger_bytes)
+		nf = get_unaligned_le32(pl + NUM_FINGERS_OFFSET) / sizeof(*f);
+	else
+		nf = pl[NUM_FINGERS_OFFSET];
+	if (nf > (len - off) / sizeof(*f))
 		return;
-	f = (const struct apple_hidspi_finger *)(pl + FINGERS_OFFSET);
+	f = (const struct apple_hidspi_finger *)(pl + off);
 	if (nf)
 		dev_dbg(&ts->spi->dev, "frame: %d fingers, id %u state %u x %d y %d\n",
 			nf, f->finger, f->state, (s16)le16_to_cpu(f->abs_x),
@@ -917,7 +929,8 @@ static void ahts_handle(struct apple_hidspi_ts *ts)
 	    m[1] == SURFACE_REPORT && m[8] == SURFACE_REPORT)
 		ahts_surface(ts, m + 9, mlen - 1);
 	else if (p[0] == HIDSPI_READ && p[1] == HIDSPI_DEV_TOUCH &&
-		 m[0] == HIDSPI_MSG_INPUT && m[1] == TOUCH_REPORT)
+		 m[0] == HIDSPI_MSG_INPUT &&
+		 m[1] == (ts->variant->touch_report ?: TOUCH_REPORT))
 		ahts_touch(ts, m + 8, mlen);
 }
 
@@ -1312,12 +1325,79 @@ static const struct ahts_variant ahts_n841 = {
 	.max_sy = 13739,
 };
 
+/*
+ * iPhone 11, 11 Pro, 11 Pro Max. Their ADTs' multi-touch node: hbpp-version
+ * 0x103; on the iPhone 11 the XR's supplies (function-power_ana on the
+ * Chestnut display PMU, function-power_ldo and function-clock_enable switched
+ * by the SMC).
+ * From Project Cascadia's driver, which runs the iPhone 11's controller:
+ * the XR's bootloader blobs, acknowledge wait, CS delay, status stage, 0xff
+ * while reading and an interrupt line that does not move; touches arrive on
+ * interface 0 as report 0x75, whose finger records, apple_z2's 30 bytes,
+ * start at byte 32, after a u32 count of their bytes at 16.
+ */
+static const struct ahts_variant ahts_n104 = {
+	.name = "Apple iPhone 11 Touchscreen",
+	.supplies = { "hv", "core", "clken" },
+	.hbpp_mode = SPI_MODE_3,
+	.hbpp_version = 0x103,
+	.hbpp_chunk = 0x3f0,
+	.hbpp_ack_delay_ms = 20,
+	.reset_settle_ms = 30,
+	.cs_delay_us = 300,
+	.status_stage = true,
+	.idle_fill = 0xff,
+	.read_ack = true,
+	.polled = true,
+	.touch_report = 0x75,
+	.fingers_offset = 32,
+	.finger_bytes = true,
+	.max_x = 827,
+	.max_y = 1791,
+	/*
+	 * The XR's surface, an LCD of the same size: Cascadia's corners on
+	 * the iPhone 11 (fingers a few mm in, left ~214-310, right
+	 * ~5640-5770, bottom ~228, top ~13170-13420) lie inside it.
+	 */
+	.min_sx = -226,
+	.max_sx = 6223,
+	.min_sy = -228,
+	.max_sy = 13739,
+};
+
+/*
+ * iPhone 11 Pro and Pro Max: the iPhone 11's controller behind an OLED
+ * panel. Their ADTs give no function-power_ana, only the core supply and the
+ * clock enable; the panels differ.
+ */
+static const struct ahts_variant ahts_d421 = {
+	.name = "Apple iPhone 11 Pro Touchscreen",
+	.supplies = { "core", "clken" },
+	.hbpp_mode = SPI_MODE_3,
+	.hbpp_version = 0x103,
+	.hbpp_chunk = 0x3f0,
+	.hbpp_ack_delay_ms = 20,
+	.reset_settle_ms = 30,
+	.cs_delay_us = 300,
+	.status_stage = true,
+	.idle_fill = 0xff,
+	.read_ack = true,
+	.polled = true,
+	.touch_report = 0x75,
+	.fingers_offset = 32,
+	.finger_bytes = true,
+	.max_x = 1124,
+	.max_y = 2435,
+};
+
 static const struct of_device_id ahts_of_match[] = {
 	{ .compatible = "apple,d221-touchscreen", .data = &ahts_d221 },
 	{ .compatible = "apple,n841-touchscreen", .data = &ahts_n841 },
 	{ .compatible = "apple,d321-touchscreen", .data = &ahts_xs },
 	{ .compatible = "apple,d331-touchscreen", .data = &ahts_xs },
 	{ .compatible = "apple,d331p-touchscreen", .data = &ahts_xs },
+	{ .compatible = "apple,n104-touchscreen", .data = &ahts_n104 },
+	{ .compatible = "apple,d421-touchscreen", .data = &ahts_d421 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ahts_of_match);
