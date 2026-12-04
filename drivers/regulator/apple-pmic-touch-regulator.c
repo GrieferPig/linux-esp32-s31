@@ -147,6 +147,23 @@ static const struct regulator_desc apple_august_touch_analog = {
 	.disable_val = 0,
 };
 
+/*
+ * Amber (D2045, A7 iPhone 5s) pmuL(0x20e): LDO index 14. In iOS 12.5.8
+ * (16H88), AppleD2045PMU::_setLDO at 0xfffffff008441950 indexes 12-byte
+ * entries at 0xfffffff0070aa494; entry 14 enables with register 0x85 bit 1
+ * (read/modify/write), an enable-only switch with no voltage field.
+ */
+static const struct regulator_desc apple_amber_touch_core = {
+	.name = "amber-touch-core",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x02,
+	.enable_val = 0x02,
+	.disable_val = 0,
+};
+
 static const struct regulator_desc apple_d2186_touch_core = {
 	.name = "d2186-touch-core",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -454,6 +471,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,august-touch-analog-regulator",
 		.data = &apple_august_touch_analog,
+	},
+	{
+		.compatible = "apple,amber-touch-core-regulator",
+		.data = &apple_amber_touch_core,
 	},
 	{
 		.compatible = "apple,d2186-touch-core-regulator",
