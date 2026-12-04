@@ -795,17 +795,6 @@
 		 * driver adopts that mode. The display DART (dart-disp0) stays
 		 * in bypass until the driver maps and verifies translated scanout.
 		 */
-		/*
-		 * The iPhones' LCD, behind the MIPI DSI host that iBoot sets
-		 * up: only its sleep control
-		 */
-		lcd: panel@206600000 {
-			compatible = "apple,t8010-lcd";
-			reg = <0x2 0x06600000 0x0 0x1000>;
-			power-domains = <&ps_mipi_dsi>;
-			status = "disabled";
-		};
-
 		disp0: display-controller@206200000 {
 			compatible = "apple,t8010-display-pipe", "apple,s8000-display-pipe";
 			reg = <0x2 0x06200000 0x0 0x9000>,
@@ -846,6 +835,17 @@
 			apple,error-reflector = /bits/ 64 <0x20fffc000>;
 			apple,fetch-config = <0x000e0303>;
 			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		/*
+		 * The iPhones' LCD, behind the MIPI DSI host that iBoot sets
+		 * up: only its sleep control
+		 */
+		lcd: panel@206600000 {
+			compatible = "apple,t8010-lcd";
+			reg = <0x2 0x06600000 0x0 0x1000>;
+			power-domains = <&ps_mipi_dsi>;
 			status = "disabled";
 		};
 
