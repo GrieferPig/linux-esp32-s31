@@ -49,6 +49,7 @@
 #include <linux/printk.h>
 #include <linux/reboot.h>
 #include <linux/seq_file.h>
+#include <linux/suspend.h>
 #include <linux/sched_clock.h>
 #include <linux/watchdog.h>
 
@@ -493,6 +494,27 @@ static struct watchdog_device apple_wdt_wdd = {
 	.max_timeout	= U32_MAX / APPLE_WDT_REF_HZ,	/* 178 s */
 };
 
+static int apple_wdt_pm_notify(struct notifier_block *nb, unsigned long action,
+			       void *data)
+{
+	if (!wdt_base || !watchdog_hw_running(&apple_wdt_wdd))
+		return NOTIFY_DONE;
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+		apple_wdt_stop(&apple_wdt_wdd);
+		break;
+	case PM_POST_SUSPEND:
+		apple_wdt_start(&apple_wdt_wdd);
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static struct notifier_block apple_wdt_pm_nb = {
+	.notifier_call = apple_wdt_pm_notify,
+};
+
 static int __init apple_wdt_watchdog_init(void)
 {
 	u32 ctrl;
@@ -521,6 +543,7 @@ static int __init apple_wdt_watchdog_init(void)
 	}
 	pr_info("watchdog: armed, %u s, petted by the kernel until userspace opens /dev/watchdog (boot CTRL %#x)\n",
 		apple_wdt_wdd.timeout, ctrl);
+	register_pm_notifier(&apple_wdt_pm_nb);
 	debugfs_create_file("state", 0444, debugfs_create_dir("apple-wdt", NULL), NULL,
 			    &apple_wdt_state_fops);
 	return 0;
