@@ -130,3 +130,10 @@ config ARM_QCOM_SPM_CPUIDLE
 	  The Subsystem Power Manager (SPM) controls low power modes for the
 	  CPU and L2 cores. It interface with various system drivers to put
 	  the cores in low power modes.
+
+config ARM_APPLE_S5L_CPUIDLE
+	bool "CPU Idle Driver for Apple 32-bit S5L SoCs"
+	depends on (ARCH_APPLE_S5L || COMPILE_TEST) && ARM && !ARM64
+	help
+	  Select this to enable WFI and suspend-to-idle (s2idle) CPU idle
+	  states on 32-bit Apple S5L894x/S5L895x SoCs.
