@@ -23,3 +23,54 @@
 		};
 	};
 };
+
+/*
+ * Wi-Fi and Bluetooth: one BCM4378 module ("moana") on PCIe port 2, Wi-Fi
+ * function 0, Bluetooth function 1, as on D421. The module's power
+ * (WL_REG_ON) is the ADT's /amfm function-reg_on, SMC GPIO key gP11. A
+ * full iBoot leaves it on, a boot through a patched iBSS does not.
+ */
+/ {
+	aliases {
+		bluetooth0 = &bluetooth0;
+		wifi0 = &wifi0;
+	};
+
+	wlan_vdd: regulator-wlan-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-vdd";
+		gpio = <&smc_gpio 0x11 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <50000>;
+	};
+};
+
+&pcie_dart2 {
+	status = "okay";
+};
+
+&pcie0 {
+	status = "okay";
+};
+
+&port02 {
+	bus-range = <1 1>;
+
+	wifi0: wifi@0,0 {
+		compatible = "pci14e4,4425";
+		reg = <0x10000 0x0 0x0 0x0 0x0>;
+		vdd-supply = <&wlan_vdd>;
+		/* To be filled by the loader */
+		local-mac-address = [00 00 00 00 00 00];
+		apple,antenna-sku = "XX";
+		brcm,board-type = "apple,moana";
+	};
+
+	bluetooth0: bluetooth@0,1 {
+		compatible = "pci14e4,5f69";
+		reg = <0x10100 0x0 0x0 0x0 0x0>;
+		/* To be filled by the loader */
+		local-bd-address = [00 00 00 00 00 00];
+		brcm,board-type = "apple,moana";
+	};
+};
