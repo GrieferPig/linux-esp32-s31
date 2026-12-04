@@ -26,6 +26,7 @@
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/iopoll.h>
+#include <linux/jiffies.h>
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/module.h>
@@ -174,9 +175,15 @@
 
 /* Service properties */
 #define APPLE_AOP_PROPERTY_MAX		128
+#define APPLE_AOP_PROP_REPORT_INTERVAL	0x00
+#define APPLE_AOP_PROP_BATCH_INTERVAL	0x16
 #define APPLE_AOP_PROP_CALIBRATION	0x3d
+#define APPLE_AOP_PROP_RAW_INTERVAL	0x5c
 #define APPLE_AOP_CALIBRATION_PARTIAL	1
 #define APPLE_AOP_CALIBRATION_COMPLETE	2
+
+#define APPLE_AOP_STREAM_WAIT_MIN_MS	500U
+#define APPLE_AOP_STREAM_IDLE_MIN_MS	2000U
 
 struct afk_qe_header {
 	__le32 magic;
@@ -1317,6 +1324,270 @@ int apple_aop_calibrate(const struct apple_aop_service *service, struct device *
 	return apple_aop_set_property(service, APPLE_AOP_PROP_CALIBRATION, &state, sizeof(state));
 }
 EXPORT_SYMBOL_GPL(apple_aop_calibrate);
+
+static int apple_aop_stream_set_u32(struct apple_aop_stream *stream, u32 key, u32 value)
+{
+	__le32 le = cpu_to_le32(value);
+
+	return apple_aop_set_property(stream->service, key, &le, sizeof(le));
+}
+
+static unsigned int apple_aop_stream_wait_ms(u32 interval_us)
+{
+	return max(APPLE_AOP_STREAM_WAIT_MIN_MS, 2 * (interval_us / USEC_PER_MSEC));
+}
+
+static unsigned int apple_aop_stream_idle_ms(u32 interval_us)
+{
+	/* Leave a full second past two sample periods so 1 Hz reads do not race. */
+	return max(APPLE_AOP_STREAM_IDLE_MIN_MS,
+		   2 * (interval_us / USEC_PER_MSEC) + 1000U);
+}
+
+static void apple_aop_stream_arm_idle_locked(struct apple_aop_stream *stream)
+{
+	unsigned long delay = msecs_to_jiffies(apple_aop_stream_idle_ms(stream->interval_us));
+
+	stream->idle_deadline = jiffies + delay;
+	mod_delayed_work(system_dfl_wq, &stream->idle_work, delay);
+}
+
+static int apple_aop_stream_start_locked(struct apple_aop_stream *stream, u32 interval_us)
+{
+	u32 prev_interval = stream->interval_us;
+	bool was_streaming = stream->streaming;
+	int ret;
+
+	ret = apple_aop_stream_set_u32(stream, APPLE_AOP_PROP_BATCH_INTERVAL, interval_us);
+	if (ret)
+		return ret;
+
+	ret = apple_aop_stream_set_u32(stream, APPLE_AOP_PROP_RAW_INTERVAL,
+				       stream->raw_stream ? interval_us : 0);
+	if (ret)
+		goto restore_batch;
+
+	ret = apple_aop_stream_set_u32(stream, APPLE_AOP_PROP_REPORT_INTERVAL, interval_us);
+	if (ret)
+		goto restore_raw;
+
+	stream->interval_us = interval_us;
+	stream->streaming = true;
+	return 0;
+
+restore_raw:
+	if (was_streaming)
+		apple_aop_stream_set_u32(stream, APPLE_AOP_PROP_RAW_INTERVAL,
+					 stream->raw_stream ? prev_interval : 0);
+restore_batch:
+	if (was_streaming)
+		apple_aop_stream_set_u32(stream, APPLE_AOP_PROP_BATCH_INTERVAL, prev_interval);
+	return ret;
+}
+
+static int apple_aop_stream_stop_locked(struct apple_aop_stream *stream)
+{
+	unsigned long flags;
+	int ret;
+
+	ret = apple_aop_stream_set_u32(stream, APPLE_AOP_PROP_REPORT_INTERVAL, 0);
+	if (ret)
+		return ret;
+
+	stream->streaming = false;
+	spin_lock_irqsave(&stream->sample_lock, flags);
+	stream->have_sample = false;
+	reinit_completion(&stream->sample_ready);
+	spin_unlock_irqrestore(&stream->sample_lock, flags);
+	return 0;
+}
+
+static void apple_aop_stream_idle_work(struct work_struct *work)
+{
+	struct apple_aop_stream *stream = container_of(work, struct apple_aop_stream,
+						       idle_work.work);
+
+	mutex_lock(&stream->lock);
+	if (!stream->buffer_active && !stream->waiters && stream->streaming &&
+	    time_after_eq(jiffies, stream->idle_deadline))
+		apple_aop_stream_stop_locked(stream);
+	mutex_unlock(&stream->lock);
+}
+
+void apple_aop_stream_init(struct apple_aop_stream *stream,
+			   const struct apple_aop_service *service,
+			   u32 default_interval_us, bool raw_stream)
+{
+	stream->service = service;
+	stream->raw_stream = raw_stream;
+	stream->interval_us = default_interval_us;
+	stream->streaming = false;
+	stream->buffer_active = false;
+	stream->push_enabled = false;
+	stream->waiters = 0;
+	stream->idle_deadline = 0;
+	stream->have_sample = false;
+	mutex_init(&stream->lock);
+	mutex_init(&stream->push_lock);
+	spin_lock_init(&stream->sample_lock);
+	init_completion(&stream->sample_ready);
+	INIT_DELAYED_WORK(&stream->idle_work, apple_aop_stream_idle_work);
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_init);
+
+void apple_aop_stream_stop(struct apple_aop_stream *stream)
+{
+	cancel_delayed_work_sync(&stream->idle_work);
+	mutex_lock(&stream->lock);
+	mutex_lock(&stream->push_lock);
+	stream->push_enabled = false;
+	mutex_unlock(&stream->push_lock);
+	stream->buffer_active = false;
+	if (stream->streaming)
+		apple_aop_stream_stop_locked(stream);
+	mutex_unlock(&stream->lock);
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_stop);
+
+int apple_aop_stream_sample_get(struct apple_aop_stream *stream)
+{
+	unsigned long flags;
+	unsigned long start;
+	bool need_wait = false;
+	unsigned int wait_ms;
+	int ret = 0;
+
+	mutex_lock(&stream->lock);
+	stream->waiters++;
+	cancel_delayed_work(&stream->idle_work);
+	wait_ms = apple_aop_stream_wait_ms(stream->interval_us);
+	if (!stream->streaming) {
+		spin_lock_irqsave(&stream->sample_lock, flags);
+		stream->have_sample = false;
+		reinit_completion(&stream->sample_ready);
+		spin_unlock_irqrestore(&stream->sample_lock, flags);
+
+		ret = apple_aop_stream_start_locked(stream, stream->interval_us);
+		if (ret)
+			goto out_err;
+		need_wait = true;
+	} else {
+		spin_lock_irqsave(&stream->sample_lock, flags);
+		need_wait = !stream->have_sample;
+		spin_unlock_irqrestore(&stream->sample_lock, flags);
+	}
+	start = jiffies;
+	mutex_unlock(&stream->lock);
+
+	if (need_wait) {
+		for (;;) {
+			unsigned long deadline = start + msecs_to_jiffies(wait_ms);
+			unsigned long timeout = time_before(jiffies, deadline) ?
+						deadline - jiffies : 0;
+			long rem;
+
+			if (!timeout) {
+				ret = -EAGAIN;
+				break;
+			}
+			rem = wait_for_completion_interruptible_timeout(&stream->sample_ready,
+									timeout);
+			if (rem > 0 || completion_done(&stream->sample_ready))
+				break;
+			if (rem < 0) {
+				ret = rem;
+				break;
+			}
+			mutex_lock(&stream->lock);
+			wait_ms = apple_aop_stream_wait_ms(stream->interval_us);
+			mutex_unlock(&stream->lock);
+		}
+	}
+
+	if (!ret)
+		return 0;
+
+	mutex_lock(&stream->lock);
+out_err:
+	stream->waiters--;
+	if (!stream->buffer_active && !stream->waiters && stream->streaming)
+		apple_aop_stream_arm_idle_locked(stream);
+	mutex_unlock(&stream->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_sample_get);
+
+void apple_aop_stream_sample_put(struct apple_aop_stream *stream)
+{
+	mutex_lock(&stream->lock);
+	stream->waiters--;
+	if (!stream->buffer_active && !stream->waiters && stream->streaming)
+		apple_aop_stream_arm_idle_locked(stream);
+	mutex_unlock(&stream->lock);
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_sample_put);
+
+int apple_aop_stream_buffer_enable(struct apple_aop_stream *stream)
+{
+	int ret = 0;
+
+	mutex_lock(&stream->lock);
+	if (!stream->streaming)
+		ret = apple_aop_stream_start_locked(stream, stream->interval_us);
+	if (!ret) {
+		cancel_delayed_work(&stream->idle_work);
+		stream->buffer_active = true;
+		mutex_lock(&stream->push_lock);
+		stream->push_enabled = true;
+		mutex_unlock(&stream->push_lock);
+	}
+	mutex_unlock(&stream->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_buffer_enable);
+
+void apple_aop_stream_buffer_disable(struct apple_aop_stream *stream)
+{
+	mutex_lock(&stream->lock);
+	mutex_lock(&stream->push_lock);
+	stream->push_enabled = false;
+	mutex_unlock(&stream->push_lock);
+	stream->buffer_active = false;
+	if (stream->streaming && !stream->waiters) {
+		if (apple_aop_stream_stop_locked(stream))
+			apple_aop_stream_arm_idle_locked(stream);
+	}
+	mutex_unlock(&stream->lock);
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_buffer_disable);
+
+u32 apple_aop_stream_get_interval(struct apple_aop_stream *stream)
+{
+	u32 interval_us;
+
+	mutex_lock(&stream->lock);
+	interval_us = stream->interval_us;
+	mutex_unlock(&stream->lock);
+	return interval_us;
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_get_interval);
+
+int apple_aop_stream_set_interval(struct apple_aop_stream *stream, u32 interval_us)
+{
+	int ret = 0;
+
+	mutex_lock(&stream->lock);
+	if (stream->streaming) {
+		ret = apple_aop_stream_start_locked(stream, interval_us);
+		if (!ret && !stream->buffer_active && !stream->waiters)
+			apple_aop_stream_arm_idle_locked(stream);
+	} else {
+		stream->interval_us = interval_us;
+	}
+	mutex_unlock(&stream->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_set_interval);
 
 /* Driver */
 

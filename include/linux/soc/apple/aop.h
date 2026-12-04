@@ -5,7 +5,11 @@
 #ifndef _LINUX_SOC_APPLE_AOP_H_
 #define _LINUX_SOC_APPLE_AOP_H_
 
+#include <linux/completion.h>
+#include <linux/mutex.h>
+#include <linux/spinlock.h>
 #include <linux/types.h>
+#include <linux/workqueue.h>
 
 struct device;
 
@@ -76,5 +80,62 @@ struct apple_aop_calibration {
  */
 int apple_aop_calibrate(const struct apple_aop_service *service, struct device *dev,
 			const struct apple_aop_calibration *cal, unsigned int count);
+
+/*
+ * On-demand report streaming state shared by the AOP IIO sensor drivers.
+ * The sensor stays silent until a sysfs read or an enabled IIO buffer asks
+ * for samples, and stops again once the buffer is disabled or idle.
+ */
+struct apple_aop_stream {
+	const struct apple_aop_service *service;
+	bool raw_stream;
+
+	struct mutex lock; /* interval_us, streaming, buffer_active, waiters, idle_deadline */
+	u32 interval_us;
+	bool streaming;
+	bool buffer_active;
+	unsigned int waiters;
+	unsigned long idle_deadline;
+	struct delayed_work idle_work;
+
+	struct mutex push_lock; /* serializes push_enabled with IIO buffer delivery */
+	bool push_enabled;
+
+	spinlock_t sample_lock; /* have_sample, plus driver's sample fields */
+	bool have_sample;
+	struct completion sample_ready;
+};
+
+void apple_aop_stream_init(struct apple_aop_stream *stream,
+			   const struct apple_aop_service *service,
+			   u32 default_interval_us, bool raw_stream);
+void apple_aop_stream_stop(struct apple_aop_stream *stream);
+int apple_aop_stream_sample_get(struct apple_aop_stream *stream);
+void apple_aop_stream_sample_put(struct apple_aop_stream *stream);
+int apple_aop_stream_buffer_enable(struct apple_aop_stream *stream);
+void apple_aop_stream_buffer_disable(struct apple_aop_stream *stream);
+u32 apple_aop_stream_get_interval(struct apple_aop_stream *stream);
+int apple_aop_stream_set_interval(struct apple_aop_stream *stream, u32 interval_us);
+
+/* Caller holds stream->sample_lock after updating its sample fields. */
+static inline void apple_aop_stream_sample_ready(struct apple_aop_stream *stream)
+{
+	stream->have_sample = true;
+	complete_all(&stream->sample_ready);
+}
+
+static inline bool apple_aop_stream_push_begin(struct apple_aop_stream *stream)
+{
+	mutex_lock(&stream->push_lock);
+	if (stream->push_enabled)
+		return true;
+	mutex_unlock(&stream->push_lock);
+	return false;
+}
+
+static inline void apple_aop_stream_push_end(struct apple_aop_stream *stream)
+{
+	mutex_unlock(&stream->push_lock);
+}
 
 #endif /* _LINUX_SOC_APPLE_AOP_H_ */
