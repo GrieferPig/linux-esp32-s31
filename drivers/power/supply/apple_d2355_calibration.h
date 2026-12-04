@@ -10,6 +10,7 @@
 
 #define D2355_CAL_POINTS 5
 #define D2355_CAL_RANGES 4
+#define D2355_CAL_LV_BYTES 24
 #define D2355_CAL_HV_BYTES 84
 #define D2355_CAL_ONE 65536
 
@@ -41,6 +42,35 @@ static inline int d2355_calibration_parse_hv(const void *data, size_t len,
 				return -EINVAL;
 			parsed.measured[range][point] = word;
 		}
+	}
+	*cal = parsed;
+	return 0;
+}
+
+/*
+ * Low-voltage 24-byte format (A9X iPad Pro 9.7-inch): 5 Q16.16 measured
+ * points for range 0 followed by the trailing format selector word.
+ */
+static inline int d2355_calibration_parse_lv(const void *data, size_t len,
+					   struct d2355_calibration *cal)
+{
+	struct d2355_calibration parsed = {};
+	const u8 *bytes = data;
+	unsigned int point;
+	u32 word;
+
+	if (!data || !cal || len != D2355_CAL_LV_BYTES)
+		return -EINVAL;
+	parsed.selector = get_unaligned_le32(bytes + 4 * D2355_CAL_POINTS);
+	if (parsed.selector < 1 || parsed.selector > 3)
+		return -EINVAL;
+	for (point = 0; point < D2355_CAL_POINTS; point++) {
+		word = get_unaligned_le32(bytes + 4 * point);
+		if (!word || word > S32_MAX)
+			return -EINVAL;
+		if (point && word <= (u32)parsed.measured[0][point - 1])
+			return -EINVAL;
+		parsed.measured[0][point] = word;
 	}
 	*cal = parsed;
 	return 0;

@@ -237,9 +237,14 @@ static int tristar_d2355_prepare(struct tristar_charger *chg)
 		return -EINVAL;
 	/* The unit's ADT /charger table, copied by the boot loader */
 	table = of_get_property(dev->of_node, "apple,usb-input-limit-calibration-hv", &len);
-	if (!table)
-		return -ENOENT;
-	ret = d2355_calibration_parse_hv(table, len, &hw->calibration);
+	if (table) {
+		ret = d2355_calibration_parse_hv(table, len, &hw->calibration);
+	} else {
+		table = of_get_property(dev->of_node, "apple,usb-input-limit-calibration", &len);
+		if (!table)
+			return -ENOENT;
+		ret = d2355_calibration_parse_lv(table, len, &hw->calibration);
+	}
 	if (ret)
 		return ret;
 	np = of_parse_phandle(dev->of_node, "apple,adc-pmic", 0);
