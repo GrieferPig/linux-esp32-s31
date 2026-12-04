@@ -23,3 +23,47 @@
 		bootargs = "console=tty0 console=ttyGS0,115200 rdinit=/init panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:03:00:01 g_cdc.dev_addr=02:10:5a:03:00:02";
 	};
 };
+
+/*
+ * I2C, from P103's ADT: i2c0 has the Dialog D2018 PMU (0x3c), the Tristar
+ * port controller (0x1a) and two CS35L19 speaker amplifiers (0x40, 0x41);
+ * i2c1 the AK8975B compass (0x0e) and an AD7147A proximity sensor (0x2c);
+ * i2c2 the LIS331DLH accelerometer (0x19), a TSL2581 light sensor (0x39)
+ * and the AP3GDL gyroscope (0x68).  Only the accelerometer and the compass
+ * have nodes for now; the others are left to userspace (i2c-dev) until
+ * their drivers are checked against this board.
+ */
+&i2c0_ps {
+	status = "okay";
+};
+
+&i2c1_ps {
+	status = "okay";
+};
+
+&i2c2_ps {
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+};
+
+&i2c1 {
+	status = "okay";
+
+	compass@e {
+		compatible = "asahi-kasei,ak8975";
+		reg = <0x0e>;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	accelerometer@19 {
+		compatible = "st,lis331dlh-accel";
+		reg = <0x19>;
+	};
+};
+
