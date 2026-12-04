@@ -28,7 +28,8 @@ description: |
   and the power manager's GFX power domain, plus, as the A8's, the power
   manager's registers (its global clock gating enable and the GPU's PLL)
   and the two bus bridges, whose settings the driver writes as Apple's
-  power manager does.
+  power manager does. The S5L8965X, the iPad Air's variant of the A7, has
+  the same GPU and takes its own compatible before the A7's.
 
 properties:
   compatible:
@@ -40,6 +41,9 @@ properties:
       - items:
           - const: apple,s8000-gpu
           - const: apple,s8003-gpu
+      - items:
+          - const: apple,s5l8965x-gpu
+          - const: apple,s5l8960x-gpu
 
   reg:
     minItems: 2
@@ -72,7 +76,12 @@ properties:
   power-domains:
     maxItems: 1
 
-  operating-points-v2: true
+  operating-points-v2:
+    description:
+      The GPU's performance states, one entry per powered state with its
+      opp-hz, opp-microvolt and opp-level, the state number Fender takes.
+      Apple's bootloader sets them per chip; the bootloader that starts
+      Linux (m1n1) fills an empty table from them.
 
   firmware-name:
     maxItems: 1
@@ -101,7 +110,8 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,s5l8960x-gpu
+          contains:
+            const: apple,s5l8960x-gpu
     then:
       properties:
         reg:
