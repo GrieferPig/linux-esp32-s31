@@ -648,6 +648,16 @@ u32 pvr_apple_g10p_event_producer(void)
 	return HEAP_EVENT_CONTROL + 0x20;
 }
 
+/*
+ * The firmware's page-fault handler (fw 0x4c60..0x4f4e) records a fault in
+ * the scheduler block (X+0xf0): +0x2c = 1 and the fault's class at +0x30
+ * (2: its context is the running compute job's, RGX +0x10200).
+ */
+u32 pvr_apple_g10p_fault_record(void)
+{
+	return HEAP_SCHEDULER + 0x2c;
+}
+
 u32 pvr_apple_g10p_3d_stamp_offset(void)
 {
 	return HEAP_STAMP + 0x20;

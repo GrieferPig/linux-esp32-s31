@@ -326,6 +326,9 @@ struct pvr_apple {
  * @max_power_state: Highest state licensed for fault capture; optional.
  * @report_fault: Capture the MMU fault state after a firmware fault, in place
  *	of the licence-checked bank read (pvr_apple_report_mmu_fault()); optional.
+ * @fault_recorded: Whether the firmware recorded a fault in memory since it
+ *	started: the completion check then faults the job at once instead of
+ *	waiting for its timeout. Optional.
  * @debugfs_show: More lines for debugfs apple_jobs; optional.
  * @debugfs_reset: Zero the chip's statistics with apple_jobs'; optional.
  * @job_retired: Job @seq of @engine left the pending list, under fence_lock
@@ -401,6 +404,7 @@ struct pvr_apple_chip {
 	void (*write_frag)(struct pvr_apple *apple, u32 seq, const void *hw);
 	void (*report_hang)(struct pvr_apple *apple);
 	void (*report_fault)(struct pvr_apple *apple);
+	bool (*fault_recorded)(struct pvr_apple *apple);
 	void (*debugfs_show)(struct pvr_apple *apple, struct seq_file *s);
 	void (*debugfs_reset)(struct pvr_apple *apple);
 	void (*job_retired)(struct pvr_apple *apple, enum pvr_apple_engine engine, u32 seq);

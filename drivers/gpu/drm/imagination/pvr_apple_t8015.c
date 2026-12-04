@@ -50,6 +50,17 @@
 #define G10P_RGX_MMU_ROOT		0x17038
 
 /*
+ * The MMU's fault status, as the AGXG10P kext decodes it for its "BIF page
+ * fault" report (kext 0x41e48): bit 0 valid, bits 1..3 reason (3: PM
+ * protected), bit 4 read, bits 5..6 page-table level, bits 8..15 requester,
+ * bits 16..20 MMU context, and the 40-bit address in 64-byte units from
+ * bit 24. The firmware reads it and +0x11108 (bit 0 fault, bits 2..3 type)
+ * in its page-fault handler.
+ */
+#define G10P_RGX_MMU_FAULT		0x17040
+#define G10P_RGX_FAULT_STATUS		0x11108
+
+/*
  * Cache command and status. The GPU holds shader stores until 0x40 writes
  * them out; 0x20 alone wedges the cache unit, so it is never sent.
  */
@@ -398,6 +409,42 @@ static void pvr_apple_t8015_write_compute(struct pvr_apple *apple, u32 seq, u64 
 	pvr_apple_g10p_write_compute_job(apple->heap, seq, stream, ctx_state);
 }
 
+/*
+ * Log the MMU fault the GPU latched, if any, and the firmware's record of
+ * it. A faulting job does not finish; the firmware records the fault in
+ * memory (pvr_apple_t8015_fault_recorded()) and posts an event of type 4.
+ */
+static void pvr_apple_t8015_report_fault(struct pvr_apple *apple)
+{
+	u64 v = pvr_cr_read64(apple->pvr_dev, G10P_RGX_MMU_FAULT);
+	u32 status = pvr_cr_read32(apple->pvr_dev, G10P_RGX_FAULT_STATUS);
+	u32 rec = pvr_apple_g10p_fault_record();
+
+	if (!(v & 1)) {
+		dev_warn(apple_dev(apple),
+			 "no GPU MMU fault latched (status %#x, firmware record %u class %u)\n",
+			 status, heap_read32(apple, rec), heap_read32(apple, rec + 4));
+		return;
+	}
+	dev_warn(apple_dev(apple),
+		 "GPU MMU fault: %s va=%#llx reason=%llu level=%llu requester=%#llx context=%llu (status %#x, firmware record %u class %u)\n",
+		 v & BIT(4) ? "read" : "write", (v >> 24) & 0xffffffffc0ull, (v >> 1) & 7,
+		 (v >> 5) & 3, (v >> 8) & 0xff, (v >> 16) & 0x1f, status,
+		 heap_read32(apple, rec), heap_read32(apple, rec + 4));
+}
+
+/* A job that timed out: its fault, unless the fault was caught and logged */
+static void pvr_apple_t8015_report_hang(struct pvr_apple *apple)
+{
+	if (!READ_ONCE(apple->fault))
+		pvr_apple_t8015_report_fault(apple);
+}
+
+static bool pvr_apple_t8015_fault_recorded(struct pvr_apple *apple)
+{
+	return heap_read32(apple, pvr_apple_g10p_fault_record()) != 0;
+}
+
 /* Compute jobs only: the G10P geometry and fragment commands are not written yet */
 static int pvr_apple_t8015_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 {
@@ -477,4 +524,7 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.prepare_job = pvr_apple_t8015_prepare_job,
 	.switch_vm = pvr_apple_t8015_switch_vm,
 	.write_out = pvr_apple_t8015_write_out,
+	.report_hang = pvr_apple_t8015_report_hang,
+	.report_fault = pvr_apple_t8015_report_fault,
+	.fault_recorded = pvr_apple_t8015_fault_recorded,
 };

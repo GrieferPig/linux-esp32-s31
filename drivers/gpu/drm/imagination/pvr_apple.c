@@ -1576,6 +1576,9 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 	atomic64_inc(&apple->polls);
 	if (!apple->chip->events)
 		pvr_apple_ack_events(apple);
+	if (apple->chip->fault_recorded && !READ_ONCE(apple->fault) &&
+	    apple->chip->fault_recorded(apple))
+		pvr_apple_firmware_fault(apple);
 	if (atomic_xchg(&apple->fault_pending, 0))
 		pvr_apple_fault_pending(apple);
 	if (apple->chip->write_out && !list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))

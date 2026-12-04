@@ -49,6 +49,7 @@ u32 pvr_apple_g10p_mmu_gen_offset(void);
 u32 pvr_apple_g10p_event_consumer(void);
 u32 pvr_apple_g10p_event_producer(void);
 u32 pvr_apple_g10p_event_entry(unsigned int i);
+u32 pvr_apple_g10p_fault_record(void);
 u32 pvr_apple_g10p_init_offset(void);
 u32 pvr_apple_g10p_compute_producer(void);
 /*
