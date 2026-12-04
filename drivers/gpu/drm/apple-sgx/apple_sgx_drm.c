@@ -1209,9 +1209,16 @@ static int sgx_open(struct drm_device *drm, struct drm_file *file)
 	struct apple_sgx_file *fpriv;
 	int ret;
 
-	/* with autoboot off, the first client starts the microkernel */
+	/*
+	 * With autoboot off, the first client starts the microkernel.  So does
+	 * the first client after an autoboot that found no firmware: a built-in
+	 * driver probes before the root filesystem, where the firmware is, is
+	 * mounted.  (Not under other clients: a boot rebuilds the queues.)
+	 */
 	flush_work(&sgx->boot_work);
-	if (!apple_sgx_up(sgx) && !READ_ONCE(sgx->boot_result))
+	if (!apple_sgx_up(sgx) && (!READ_ONCE(sgx->boot_result) ||
+				   (READ_ONCE(sgx->boot_result) == -ENOENT &&
+				    !apple_sgx_drm_busy(sgx))))
 		apple_sgx_restart(sgx);
 
 	fpriv = kzalloc(sizeof(*fpriv), GFP_KERNEL);
