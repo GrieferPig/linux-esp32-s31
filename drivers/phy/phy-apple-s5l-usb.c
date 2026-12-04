@@ -13,6 +13,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/phy/apple-s5l-usb.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
@@ -35,6 +36,12 @@
 #define OPHYUNK1_OTG_ENABLE		BIT(1)
 #define OPHY_UOTGTUNE1			0x40
 #define OPHY_UOTGTUNE2			0x44
+#define OPHY_DMON			0x48
+#define OPHY_DMON_MASK			0x7e06
+#define OPHY_DMON_DP			0x0002
+#define OPHY_DMON_DM			0x0004
+#define OPHY_DMON_BC12_DCD		0x6602
+#define OPHY_DMON_BC12_PRIMARY		0x1e04
 #define OPHY_UOTGTUNE1_DEVICE		0x549
 #define OPHY_UOTGTUNE1_S5L8950X_DEVICE	0x749
 #define OPHY_UOTGTUNE2_DEVICE		0x2ff3
@@ -117,6 +124,7 @@
 
 struct s5l_usbphy_soc_data {
 	bool cold_init;
+	bool dmon_bc12;		/* phy-version >= 4: BC1.2 DMON modes in +0x48 */
 	u32 pmgr_uperf;
 	u32 pmgr_usb_otg;
 	u32 pmgr_usbreg;
@@ -158,6 +166,7 @@ static const struct s5l_usbphy_soc_data s5l8942x_usbphy_data = {
  */
 static const struct s5l_usbphy_soc_data s5l8950x_usbphy_data = {
 	.cold_init = true,
+	.dmon_bc12 = true,
 	.pmgr_uperf = 0x1084,
 	.pmgr_usb_otg = 0x1088,
 	.pmgr_usbreg = 0x109c,
@@ -182,6 +191,7 @@ static const struct s5l_usbphy_soc_data s5l8950x_usbphy_data = {
  */
 static const struct s5l_usbphy_soc_data s5l8955x_usbphy_data = {
 	.cold_init = false,
+	.dmon_bc12 = true,
 	.pmgr_uperf = 0x1084,
 	.pmgr_usb_otg = 0x1088,
 	.pmgr_usbreg = 0x109c,
@@ -547,6 +557,67 @@ static const struct phy_ops s5l_usbphy_ops = {
 	.power_off = s5l_usbphy_power_off,
 	.owner     = THIS_MODULE,
 };
+
+/*
+ * Route USB D+/D- (and, on phy-version >= 4, BC1.2 test sources) to the PMU
+ * ADC via otgphyctrl +0x48 (AppleS5L8930XUSBPhy DMON).  Callers must only
+ * enable a monitor mode when no USB host session is active, and must always
+ * restore APPLE_S5L_USBPHY_DMON_OFF after sampling.
+ */
+int apple_s5l_usbphy_set_dmon(struct phy *phy,
+			      enum apple_s5l_usbphy_dmon_mode mode)
+{
+	struct s5l_usbphy *p;
+	u32 val, bits;
+	int ret = 0;
+
+	if (!phy || phy->ops != &s5l_usbphy_ops)
+		return -EINVAL;
+
+	p = phy_get_drvdata(phy);
+	switch (mode) {
+	case APPLE_S5L_USBPHY_DMON_OFF:
+		bits = 0;
+		break;
+	case APPLE_S5L_USBPHY_DMON_DP:
+		bits = OPHY_DMON_DP;
+		break;
+	case APPLE_S5L_USBPHY_DMON_DM:
+		bits = OPHY_DMON_DM;
+		break;
+	case APPLE_S5L_USBPHY_DMON_BC12_DCD:
+		if (!p->data || !p->data->dmon_bc12)
+			return -EOPNOTSUPP;
+		bits = OPHY_DMON_BC12_DCD;
+		break;
+	case APPLE_S5L_USBPHY_DMON_BC12_PRIMARY:
+		if (!p->data || !p->data->dmon_bc12)
+			return -EOPNOTSUPP;
+		bits = OPHY_DMON_BC12_PRIMARY;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	mutex_lock(&p->lock);
+	if (!p->init_users) {
+		ret = s5l_pmgr_on(p, p->data->pmgr_usb_otg);
+		if (ret)
+			goto out;
+		if (p->data->cold_init) {
+			ret = s5l_pmgr_on(p, p->data->pmgr_usbreg);
+			if (ret)
+				goto out;
+		}
+	}
+	val = readl(p->base + OPHY_DMON);
+	val = (val & ~OPHY_DMON_MASK) | bits;
+	writel(val, p->base + OPHY_DMON);
+out:
+	mutex_unlock(&p->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_s5l_usbphy_set_dmon);
 
 static int s5l_hostphy_power_on(struct phy *phy)
 {
