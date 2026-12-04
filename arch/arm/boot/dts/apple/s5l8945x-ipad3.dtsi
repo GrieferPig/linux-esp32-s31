@@ -164,6 +164,42 @@
 		};
 	};
 
+	/*
+	 * The L2: a PL310 (CACHE_ID 0x4100c4c5, 1 MB, 16 ways; AUX 0x02070000 as
+	 * iBoot leaves it) and Apple's CIF beside it (ADT pl310 reg[1]), which
+	 * mach-apple/apple.c programs before the enable bit for any
+	 * "arm,pl310-cache" node, as on the P105. iBoot leaves the L2 off here
+	 * too (CTRL 0, both latencies at the reset 0x777): everything past the
+	 * 32 KB L1 went to DRAM (81-164 ns from 64 KiB to 1 MiB, memcpy 340 MB/s).
+	 *
+	 * Latencies: the J1 and J2A ADTs give tag and data 0x110, i.e. <2 2 1>
+	 * cycles, but on the A5X that corrupts reads (the SFTL's checks failed
+	 * with -EBADMSG at boot) and <3 3 1> hung the kernel. <4 4 2> passed
+	 * two threads x 120 s of write, copy and verify over 16 MiB (166 passes,
+	 * 0 errors) and every boot since; the reset <8 8 8> is safe and slower
+	 * (256 KiB memcpy 864 against 1522 MB/s, 1 MiB latency 74 against 39 ns).
+	 *
+	 * The rest as the ADT has it and as the P105 runs it (auxiliary-features
+	 * 0x72100000, power-features 0x2): shared-override, no full line of zeros,
+	 * dynamic clock gating without standby, and the ADT's prefetch-features
+	 * 0x30000000: data (bit 28) and instruction (bit 29) prefetch.
+	 */
+	l2: cache-controller@3e000000 {
+		compatible = "arm,pl310-cache";
+		reg = <0x3e000000 0x1000>, <0x3fd00000 0x2000>;
+		cache-unified;
+		cache-level = <2>;
+		arm,tag-latency = <4 4 2>;
+		arm,data-latency = <4 4 2>;
+		arm,shared-override;
+		arm,full-line-zero-disable;
+		arm,dynamic-clock-gating = <1>;
+		arm,standby-mode = <0>;
+		prefetch-data = <1>;
+		prefetch-instr = <1>;
+		status = "okay";
+	};
+
 	uart_clk: clock-24000000 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
