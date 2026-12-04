@@ -45,6 +45,31 @@ properties:
     minimum: 1
     description: The EHCI root port of the radio
 
+  apple,pmu-reset:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    items:
+      - items:
+          - description: The PMIC whose GPIO resets the radio
+          - description: That PMIC GPIO line (0 to 15)
+            maximum: 15
+    description:
+      The radio's reset, the ADT wlan node's function-device_reset. Without
+      it, the reset is GPIO 3 of the D2089 at I2C 0x3c, as on the A7 iPads.
+
+  apple,rom-chip:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The chip ID the radio's boot ROM reports (the ADT's /product
+      wifi-chipset), 43342 on the iPhone 5s. Without it, 0x4324 (the
+      iPads' BCM43241).
+
+  apple,usb-pid:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 0xffff
+    description:
+      The USB product ID (vendor 0a5c) of the radio's boot ROM: 0xbd21 on the
+      iPhone 5s. Without it, 0xbd1c (the iPads' BCM43241).
+
   host-ready-gpios:
     maxItems: 1
     description: HOST_READY, driven by the host
