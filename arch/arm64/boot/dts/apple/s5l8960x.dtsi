@@ -129,6 +129,8 @@
 		/*
 		 * The camera ISP's DART and the SMMU in front of it (ADT dart-isp,
 		 * the same on every A7 board); the DART's one interrupt covers both.
+		 * Apple's ADT leaves it to the camera driver to power up, so it is
+		 * enabled together with the ISP once that is described.
 		 */
 		dart_isp: iommu@205b22000 {
 			compatible = "apple,s5l8960x-dart";
@@ -143,7 +145,7 @@
 			apple,error-reflector = /bits/ 64 <0x20ffff000>;
 			apple,fetch-config = <0x000e0000>;
 			apple,diag-config = <0x00000100>;
-			status = "okay";
+			status = "disabled";
 		};
 
 		ans: block@208040000 {
