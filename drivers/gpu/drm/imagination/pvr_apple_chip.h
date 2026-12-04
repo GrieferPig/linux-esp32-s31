@@ -243,6 +243,9 @@ struct pvr_apple {
  * struct pvr_apple_chip - One chip's firmware processor, memory layout and jobs
  * @fw_name: Firmware file, unless the device tree names one (firmware-name).
  * @perf_state_max: Fastest Fender power state, used without an OPP table.
+ * @fixed_perf_state: Stay in @perf_state_max even with an OPP table: the
+ *	table only describes the states; the host changes none (no devfreq,
+ *	no cooling device).
  * @compute_slots: Compute jobs the firmware's memory holds at a time.
  * @render_job_size: Bytes @prepare_geom and @prepare_frag fill.
  * @geom_stream: How a geometry job's command stream from userspace is decoded.
@@ -361,6 +364,7 @@ struct pvr_apple {
 struct pvr_apple_chip {
 	const char *fw_name;
 	u32 perf_state_max;
+	bool fixed_perf_state;
 	u32 compute_slots;
 	size_t render_job_size;
 	const struct pvr_stream_cmd_defs *geom_stream;
