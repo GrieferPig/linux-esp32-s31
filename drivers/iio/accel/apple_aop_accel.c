@@ -18,9 +18,11 @@
  * in the sensor's frame; the board's mount-matrix maps it.
  */
 
+#include <linux/completion.h>
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/mutex.h>
@@ -29,6 +31,7 @@
 #include <linux/soc/apple/aop.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define AOP_PROP_REPORT_INTERVAL	0x00
 #define AOP_PROP_BATCH_INTERVAL		0x16
@@ -41,6 +44,7 @@
 #define AOP_ACCEL_DEFAULT_US		100000	/* 10 Hz */
 #define AOP_ACCEL_MIN_US		10000	/* 100 Hz */
 #define AOP_ACCEL_MAX_US		1000000	/* 1 Hz */
+#define AOP_ACCEL_IDLE_MS		2000
 
 /* 9.80665 m/s^2 / 65536 */
 #define AOP_ACCEL_SCALE_NANO		149637
@@ -56,12 +60,16 @@ struct apple_aop_accel {
 	const struct apple_aop_service *service;
 	struct iio_mount_matrix orientation;
 
-	struct mutex lock; /* interval */
+	struct mutex lock; /* interval, streaming, buffer_active */
 	u32 interval_us;
+	bool streaming;
+	bool buffer_active;
+	struct delayed_work idle_work;
 
 	spinlock_t sample_lock; /* sample, have_sample */
 	s32 sample[3];
 	bool have_sample;
+	struct completion sample_ready;
 
 	IIO_DECLARE_BUFFER_WITH_TS(s32, scan, 3);
 };
@@ -88,6 +96,73 @@ static int apple_aop_accel_set_interval(struct apple_aop_accel *accel, u32 inter
 			return ret;
 	}
 	accel->interval_us = interval_us;
+	accel->streaming = true;
+	return 0;
+}
+
+static void apple_aop_accel_stop_streaming(struct apple_aop_accel *accel)
+{
+	unsigned long flags;
+
+	apple_aop_accel_set_property(accel, AOP_PROP_REPORT_INTERVAL, 0);
+	accel->streaming = false;
+	spin_lock_irqsave(&accel->sample_lock, flags);
+	accel->have_sample = false;
+	reinit_completion(&accel->sample_ready);
+	spin_unlock_irqrestore(&accel->sample_lock, flags);
+}
+
+static void apple_aop_accel_idle_work(struct work_struct *work)
+{
+	struct apple_aop_accel *accel = container_of(work, struct apple_aop_accel,
+						     idle_work.work);
+
+	mutex_lock(&accel->lock);
+	if (!accel->buffer_active && accel->streaming)
+		apple_aop_accel_stop_streaming(accel);
+	mutex_unlock(&accel->lock);
+}
+
+static int apple_aop_accel_ensure_sample(struct apple_aop_accel *accel)
+{
+	unsigned long flags;
+	bool need_wait = false;
+	unsigned int wait_ms;
+	int ret = 0;
+
+	mutex_lock(&accel->lock);
+	wait_ms = max(500U, 2 * (accel->interval_us / USEC_PER_MSEC));
+	if (!accel->streaming) {
+		spin_lock_irqsave(&accel->sample_lock, flags);
+		accel->have_sample = false;
+		reinit_completion(&accel->sample_ready);
+		spin_unlock_irqrestore(&accel->sample_lock, flags);
+
+		ret = apple_aop_accel_set_interval(accel, accel->interval_us);
+		if (ret) {
+			mutex_unlock(&accel->lock);
+			return ret;
+		}
+		need_wait = true;
+	} else {
+		spin_lock_irqsave(&accel->sample_lock, flags);
+		need_wait = !accel->have_sample;
+		spin_unlock_irqrestore(&accel->sample_lock, flags);
+	}
+	if (!accel->buffer_active)
+		mod_delayed_work(system_dfl_wq, &accel->idle_work,
+				 msecs_to_jiffies(AOP_ACCEL_IDLE_MS));
+	mutex_unlock(&accel->lock);
+
+	if (need_wait) {
+		long rem = wait_for_completion_interruptible_timeout(
+				&accel->sample_ready, msecs_to_jiffies(wait_ms));
+		if (rem < 0)
+			return rem;
+		if (!rem)
+			return -EAGAIN;
+	}
+
 	return 0;
 }
 
@@ -105,6 +180,7 @@ static void apple_aop_accel_report(void *cookie, u16 subtype, const void *data, 
 	for (i = 0; i < 3; i++)
 		accel->sample[i] = get_unaligned_le32(data + AOP_MOTION_XYZ + 4 * i);
 	accel->have_sample = true;
+	complete_all(&accel->sample_ready);
 	spin_unlock_irqrestore(&accel->sample_lock, flags);
 
 	if (iio_buffer_enabled(indio_dev)) {
@@ -124,6 +200,9 @@ static int apple_aop_accel_read_raw(struct iio_dev *indio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
+		ret = apple_aop_accel_ensure_sample(accel);
+		if (ret)
+			return ret;
 		spin_lock_irqsave(&accel->sample_lock, flags);
 		*val = accel->sample[chan->scan_index];
 		ret = accel->have_sample ? IIO_VAL_INT : -EAGAIN;
@@ -166,7 +245,12 @@ static int apple_aop_accel_write_raw(struct iio_dev *indio_dev,
 			   AOP_ACCEL_MIN_US, AOP_ACCEL_MAX_US);
 
 	mutex_lock(&accel->lock);
-	ret = apple_aop_accel_set_interval(accel, interval);
+	if (accel->streaming) {
+		ret = apple_aop_accel_set_interval(accel, interval);
+	} else {
+		accel->interval_us = interval;
+		ret = 0;
+	}
 	mutex_unlock(&accel->lock);
 	return ret;
 }
@@ -225,11 +309,48 @@ static const struct apple_aop_calibration apple_aop_accel_calibration[] = {
 	{ "apple,accel-interrupt-calibration", 0x19, 3 },
 };
 
+static int apple_aop_accel_buffer_postenable(struct iio_dev *indio_dev)
+{
+	struct apple_aop_accel *accel = iio_priv(indio_dev);
+	int ret = 0;
+
+	mutex_lock(&accel->lock);
+	accel->buffer_active = true;
+	cancel_delayed_work(&accel->idle_work);
+	if (!accel->streaming)
+		ret = apple_aop_accel_set_interval(accel, accel->interval_us);
+	if (ret)
+		accel->buffer_active = false;
+	mutex_unlock(&accel->lock);
+	return ret;
+}
+
+static int apple_aop_accel_buffer_predisable(struct iio_dev *indio_dev)
+{
+	struct apple_aop_accel *accel = iio_priv(indio_dev);
+
+	mutex_lock(&accel->lock);
+	accel->buffer_active = false;
+	if (accel->streaming)
+		apple_aop_accel_stop_streaming(accel);
+	mutex_unlock(&accel->lock);
+	return 0;
+}
+
+static const struct iio_buffer_setup_ops apple_aop_accel_buffer_ops = {
+	.postenable = apple_aop_accel_buffer_postenable,
+	.predisable = apple_aop_accel_buffer_predisable,
+};
+
 static void apple_aop_accel_stop(void *data)
 {
 	struct apple_aop_accel *accel = data;
 
-	apple_aop_accel_set_property(accel, AOP_PROP_REPORT_INTERVAL, 0);
+	cancel_delayed_work_sync(&accel->idle_work);
+	mutex_lock(&accel->lock);
+	if (accel->streaming)
+		apple_aop_accel_stop_streaming(accel);
+	mutex_unlock(&accel->lock);
 	apple_aop_unlisten(accel->service);
 }
 
@@ -251,8 +372,11 @@ static int apple_aop_accel_probe(struct platform_device *pdev)
 	accel->dev = dev;
 	accel->hw = device_get_match_data(dev);
 	accel->service = service;
+	accel->interval_us = AOP_ACCEL_DEFAULT_US;
 	mutex_init(&accel->lock);
 	spin_lock_init(&accel->sample_lock);
+	init_completion(&accel->sample_ready);
+	INIT_DELAYED_WORK(&accel->idle_work, apple_aop_accel_idle_work);
 
 	ret = iio_read_mount_matrix(dev, &accel->orientation);
 	if (ret)
@@ -265,7 +389,7 @@ static int apple_aop_accel_probe(struct platform_device *pdev)
 	indio_dev->num_channels = ARRAY_SIZE(apple_aop_accel_channels);
 	indio_dev->modes = INDIO_DIRECT_MODE;
 
-	ret = devm_iio_kfifo_buffer_setup(dev, indio_dev, NULL);
+	ret = devm_iio_kfifo_buffer_setup(dev, indio_dev, &apple_aop_accel_buffer_ops);
 	if (ret)
 		return ret;
 
@@ -281,12 +405,6 @@ static int apple_aop_accel_probe(struct platform_device *pdev)
 				  ARRAY_SIZE(apple_aop_accel_calibration));
 	if (ret)
 		dev_warn(dev, "calibration state not set: %d\n", ret);
-
-	ret = apple_aop_accel_set_interval(accel, AOP_ACCEL_DEFAULT_US);
-	if (ret) {
-		apple_aop_unlisten(service);
-		return dev_err_probe(dev, ret, "failed to start reports\n");
-	}
 
 	ret = devm_add_action_or_reset(dev, apple_aop_accel_stop, accel);
 	if (ret)

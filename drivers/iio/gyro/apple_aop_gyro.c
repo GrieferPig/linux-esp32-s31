@@ -13,9 +13,11 @@
  *  18  s32 temperature (unit unknown, not exported)
  */
 
+#include <linux/completion.h>
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
+#include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
@@ -24,6 +26,7 @@
 #include <linux/soc/apple/aop.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define AOP_PROP_REPORT_INTERVAL	0x00
 #define AOP_PROP_BATCH_INTERVAL		0x16
@@ -36,6 +39,7 @@
 #define AOP_GYRO_DEFAULT_US		100000	/* 10 Hz */
 #define AOP_GYRO_MIN_US			10000	/* 100 Hz */
 #define AOP_GYRO_MAX_US			1000000	/* 1 Hz */
+#define AOP_GYRO_IDLE_MS		2000
 
 /* pi / 180 rad/s / 65536 = 1171270 / 2^42 rad/s */
 #define AOP_GYRO_SCALE			1171270
@@ -46,12 +50,16 @@ struct apple_aop_gyro {
 	const struct apple_aop_service *service;
 	struct iio_mount_matrix orientation;
 
-	struct mutex lock; /* interval */
+	struct mutex lock; /* interval, streaming, buffer_active */
 	u32 interval_us;
+	bool streaming;
+	bool buffer_active;
+	struct delayed_work idle_work;
 
 	spinlock_t sample_lock; /* sample, have_sample */
 	s32 sample[3];
 	bool have_sample;
+	struct completion sample_ready;
 
 	IIO_DECLARE_BUFFER_WITH_TS(s32, scan, 3);
 };
@@ -73,9 +81,77 @@ static int apple_aop_gyro_set_interval(struct apple_aop_gyro *gyro, u32 interval
 		ret = apple_aop_gyro_set_u32(gyro, AOP_PROP_RAW_INTERVAL, 0);
 	if (!ret)
 		ret = apple_aop_gyro_set_u32(gyro, AOP_PROP_REPORT_INTERVAL, interval_us);
-	if (!ret)
+	if (!ret) {
 		gyro->interval_us = interval_us;
+		gyro->streaming = true;
+	}
 	return ret;
+}
+
+static void apple_aop_gyro_stop_streaming(struct apple_aop_gyro *gyro)
+{
+	unsigned long flags;
+
+	apple_aop_gyro_set_u32(gyro, AOP_PROP_REPORT_INTERVAL, 0);
+	gyro->streaming = false;
+	spin_lock_irqsave(&gyro->sample_lock, flags);
+	gyro->have_sample = false;
+	reinit_completion(&gyro->sample_ready);
+	spin_unlock_irqrestore(&gyro->sample_lock, flags);
+}
+
+static void apple_aop_gyro_idle_work(struct work_struct *work)
+{
+	struct apple_aop_gyro *gyro = container_of(work, struct apple_aop_gyro,
+						   idle_work.work);
+
+	mutex_lock(&gyro->lock);
+	if (!gyro->buffer_active && gyro->streaming)
+		apple_aop_gyro_stop_streaming(gyro);
+	mutex_unlock(&gyro->lock);
+}
+
+static int apple_aop_gyro_ensure_sample(struct apple_aop_gyro *gyro)
+{
+	unsigned long flags;
+	bool need_wait = false;
+	unsigned int wait_ms;
+	int ret = 0;
+
+	mutex_lock(&gyro->lock);
+	wait_ms = max(500U, 2 * (gyro->interval_us / USEC_PER_MSEC));
+	if (!gyro->streaming) {
+		spin_lock_irqsave(&gyro->sample_lock, flags);
+		gyro->have_sample = false;
+		reinit_completion(&gyro->sample_ready);
+		spin_unlock_irqrestore(&gyro->sample_lock, flags);
+
+		ret = apple_aop_gyro_set_interval(gyro, gyro->interval_us);
+		if (ret) {
+			mutex_unlock(&gyro->lock);
+			return ret;
+		}
+		need_wait = true;
+	} else {
+		spin_lock_irqsave(&gyro->sample_lock, flags);
+		need_wait = !gyro->have_sample;
+		spin_unlock_irqrestore(&gyro->sample_lock, flags);
+	}
+	if (!gyro->buffer_active)
+		mod_delayed_work(system_dfl_wq, &gyro->idle_work,
+				 msecs_to_jiffies(AOP_GYRO_IDLE_MS));
+	mutex_unlock(&gyro->lock);
+
+	if (need_wait) {
+		long rem = wait_for_completion_interruptible_timeout(
+				&gyro->sample_ready, msecs_to_jiffies(wait_ms));
+		if (rem < 0)
+			return rem;
+		if (!rem)
+			return -EAGAIN;
+	}
+
+	return 0;
 }
 
 static void apple_aop_gyro_report(void *cookie, u16 subtype, const void *data, size_t len)
@@ -92,6 +168,7 @@ static void apple_aop_gyro_report(void *cookie, u16 subtype, const void *data, s
 	for (i = 0; i < 3; i++)
 		gyro->sample[i] = get_unaligned_le32(data + AOP_GYRO_XYZ + 4 * i);
 	gyro->have_sample = true;
+	complete_all(&gyro->sample_ready);
 	spin_unlock_irqrestore(&gyro->sample_lock, flags);
 
 	if (iio_buffer_enabled(indio_dev)) {
@@ -111,6 +188,9 @@ static int apple_aop_gyro_read_raw(struct iio_dev *indio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
+		ret = apple_aop_gyro_ensure_sample(gyro);
+		if (ret)
+			return ret;
 		spin_lock_irqsave(&gyro->sample_lock, flags);
 		*val = gyro->sample[chan->scan_index];
 		ret = gyro->have_sample ? IIO_VAL_INT : -EAGAIN;
@@ -153,7 +233,12 @@ static int apple_aop_gyro_write_raw(struct iio_dev *indio_dev,
 			   AOP_GYRO_MIN_US, AOP_GYRO_MAX_US);
 
 	mutex_lock(&gyro->lock);
-	ret = apple_aop_gyro_set_interval(gyro, interval);
+	if (gyro->streaming) {
+		ret = apple_aop_gyro_set_interval(gyro, interval);
+	} else {
+		gyro->interval_us = interval;
+		ret = 0;
+	}
 	mutex_unlock(&gyro->lock);
 	return ret;
 }
@@ -212,11 +297,48 @@ static const struct apple_aop_calibration apple_aop_gyro_calibration[] = {
 	{ "apple,gyro-trim-calibration", 0x20, 0 },
 };
 
+static int apple_aop_gyro_buffer_postenable(struct iio_dev *indio_dev)
+{
+	struct apple_aop_gyro *gyro = iio_priv(indio_dev);
+	int ret = 0;
+
+	mutex_lock(&gyro->lock);
+	gyro->buffer_active = true;
+	cancel_delayed_work(&gyro->idle_work);
+	if (!gyro->streaming)
+		ret = apple_aop_gyro_set_interval(gyro, gyro->interval_us);
+	if (ret)
+		gyro->buffer_active = false;
+	mutex_unlock(&gyro->lock);
+	return ret;
+}
+
+static int apple_aop_gyro_buffer_predisable(struct iio_dev *indio_dev)
+{
+	struct apple_aop_gyro *gyro = iio_priv(indio_dev);
+
+	mutex_lock(&gyro->lock);
+	gyro->buffer_active = false;
+	if (gyro->streaming)
+		apple_aop_gyro_stop_streaming(gyro);
+	mutex_unlock(&gyro->lock);
+	return 0;
+}
+
+static const struct iio_buffer_setup_ops apple_aop_gyro_buffer_ops = {
+	.postenable = apple_aop_gyro_buffer_postenable,
+	.predisable = apple_aop_gyro_buffer_predisable,
+};
+
 static void apple_aop_gyro_stop(void *data)
 {
 	struct apple_aop_gyro *gyro = data;
 
-	apple_aop_gyro_set_u32(gyro, AOP_PROP_REPORT_INTERVAL, 0);
+	cancel_delayed_work_sync(&gyro->idle_work);
+	mutex_lock(&gyro->lock);
+	if (gyro->streaming)
+		apple_aop_gyro_stop_streaming(gyro);
+	mutex_unlock(&gyro->lock);
 	apple_aop_unlisten(gyro->service);
 }
 
@@ -237,8 +359,11 @@ static int apple_aop_gyro_probe(struct platform_device *pdev)
 	gyro = iio_priv(indio_dev);
 	gyro->dev = dev;
 	gyro->service = service;
+	gyro->interval_us = AOP_GYRO_DEFAULT_US;
 	mutex_init(&gyro->lock);
 	spin_lock_init(&gyro->sample_lock);
+	init_completion(&gyro->sample_ready);
+	INIT_DELAYED_WORK(&gyro->idle_work, apple_aop_gyro_idle_work);
 
 	ret = iio_read_mount_matrix(dev, &gyro->orientation);
 	if (ret)
@@ -251,7 +376,7 @@ static int apple_aop_gyro_probe(struct platform_device *pdev)
 	indio_dev->num_channels = ARRAY_SIZE(apple_aop_gyro_channels);
 	indio_dev->modes = INDIO_DIRECT_MODE;
 
-	ret = devm_iio_kfifo_buffer_setup(dev, indio_dev, NULL);
+	ret = devm_iio_kfifo_buffer_setup(dev, indio_dev, &apple_aop_gyro_buffer_ops);
 	if (ret)
 		return ret;
 
@@ -261,11 +386,9 @@ static int apple_aop_gyro_probe(struct platform_device *pdev)
 
 	ret = apple_aop_calibrate(service, dev, apple_aop_gyro_calibration,
 				  ARRAY_SIZE(apple_aop_gyro_calibration));
-	if (!ret)
-		ret = apple_aop_gyro_set_interval(gyro, AOP_GYRO_DEFAULT_US);
 	if (ret) {
 		apple_aop_unlisten(service);
-		return dev_err_probe(dev, ret, "failed to start reports\n");
+		return dev_err_probe(dev, ret, "failed to calibrate\n");
 	}
 
 	ret = devm_add_action_or_reset(dev, apple_aop_gyro_stop, gyro);

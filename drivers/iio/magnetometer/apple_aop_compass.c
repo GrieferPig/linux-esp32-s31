@@ -23,9 +23,11 @@
  * sensitivity matrix the firmware reports the field uncorrected.
  */
 
+#include <linux/completion.h>
 #include <linux/iio/buffer.h>
 #include <linux/iio/iio.h>
 #include <linux/iio/kfifo_buf.h>
+#include <linux/jiffies.h>
 #include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
@@ -34,6 +36,7 @@
 #include <linux/soc/apple/aop.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
+#include <linux/workqueue.h>
 
 #define AOP_PROP_REPORT_INTERVAL	0x00
 #define AOP_PROP_BATCH_INTERVAL		0x16
@@ -46,6 +49,7 @@
 #define AOP_COMPASS_DEFAULT_US		100000	/* 10 Hz */
 #define AOP_COMPASS_MIN_US		10000	/* 100 Hz */
 #define AOP_COMPASS_MAX_US		1000000	/* 1 Hz */
+#define AOP_COMPASS_IDLE_MS		2000
 
 /* 1/65536 microtesla = 1/6553600 gauss */
 #define AOP_COMPASS_SCALE_DIV		6553600
@@ -55,12 +59,16 @@ struct apple_aop_compass {
 	const struct apple_aop_service *service;
 	struct iio_mount_matrix orientation;
 
-	struct mutex lock; /* interval */
+	struct mutex lock; /* interval, streaming, buffer_active */
 	u32 interval_us;
+	bool streaming;
+	bool buffer_active;
+	struct delayed_work idle_work;
 
 	spinlock_t sample_lock; /* sample, have_sample */
 	s32 sample[3];
 	bool have_sample;
+	struct completion sample_ready;
 
 	IIO_DECLARE_BUFFER_WITH_TS(s32, scan, 3);
 };
@@ -82,9 +90,77 @@ static int apple_aop_compass_set_interval(struct apple_aop_compass *compass, u32
 		ret = apple_aop_compass_set_u32(compass, AOP_PROP_RAW_INTERVAL, 0);
 	if (!ret)
 		ret = apple_aop_compass_set_u32(compass, AOP_PROP_REPORT_INTERVAL, interval_us);
-	if (!ret)
+	if (!ret) {
 		compass->interval_us = interval_us;
+		compass->streaming = true;
+	}
 	return ret;
+}
+
+static void apple_aop_compass_stop_streaming(struct apple_aop_compass *compass)
+{
+	unsigned long flags;
+
+	apple_aop_compass_set_u32(compass, AOP_PROP_REPORT_INTERVAL, 0);
+	compass->streaming = false;
+	spin_lock_irqsave(&compass->sample_lock, flags);
+	compass->have_sample = false;
+	reinit_completion(&compass->sample_ready);
+	spin_unlock_irqrestore(&compass->sample_lock, flags);
+}
+
+static void apple_aop_compass_idle_work(struct work_struct *work)
+{
+	struct apple_aop_compass *compass =
+		container_of(work, struct apple_aop_compass, idle_work.work);
+
+	mutex_lock(&compass->lock);
+	if (!compass->buffer_active && compass->streaming)
+		apple_aop_compass_stop_streaming(compass);
+	mutex_unlock(&compass->lock);
+}
+
+static int apple_aop_compass_ensure_sample(struct apple_aop_compass *compass)
+{
+	unsigned long flags;
+	bool need_wait = false;
+	unsigned int wait_ms;
+	int ret = 0;
+
+	mutex_lock(&compass->lock);
+	wait_ms = max(500U, 2 * (compass->interval_us / USEC_PER_MSEC));
+	if (!compass->streaming) {
+		spin_lock_irqsave(&compass->sample_lock, flags);
+		compass->have_sample = false;
+		reinit_completion(&compass->sample_ready);
+		spin_unlock_irqrestore(&compass->sample_lock, flags);
+
+		ret = apple_aop_compass_set_interval(compass, compass->interval_us);
+		if (ret) {
+			mutex_unlock(&compass->lock);
+			return ret;
+		}
+		need_wait = true;
+	} else {
+		spin_lock_irqsave(&compass->sample_lock, flags);
+		need_wait = !compass->have_sample;
+		spin_unlock_irqrestore(&compass->sample_lock, flags);
+	}
+	if (!compass->buffer_active)
+		mod_delayed_work(system_dfl_wq, &compass->idle_work,
+				 msecs_to_jiffies(AOP_COMPASS_IDLE_MS));
+	mutex_unlock(&compass->lock);
+
+	if (need_wait) {
+		long rem = wait_for_completion_interruptible_timeout(
+				&compass->sample_ready, msecs_to_jiffies(wait_ms));
+		if (rem < 0)
+			return rem;
+		if (!rem)
+			return -EAGAIN;
+	}
+
+	return 0;
 }
 
 static void apple_aop_compass_report(void *cookie, u16 subtype, const void *data, size_t len)
@@ -101,6 +177,7 @@ static void apple_aop_compass_report(void *cookie, u16 subtype, const void *data
 	for (i = 0; i < 3; i++)
 		compass->sample[i] = get_unaligned_le32(data + AOP_COMPASS_XYZ + 4 * i);
 	compass->have_sample = true;
+	complete_all(&compass->sample_ready);
 	spin_unlock_irqrestore(&compass->sample_lock, flags);
 
 	if (iio_buffer_enabled(indio_dev)) {
@@ -120,6 +197,9 @@ static int apple_aop_compass_read_raw(struct iio_dev *indio_dev,
 
 	switch (mask) {
 	case IIO_CHAN_INFO_RAW:
+		ret = apple_aop_compass_ensure_sample(compass);
+		if (ret)
+			return ret;
 		spin_lock_irqsave(&compass->sample_lock, flags);
 		*val = compass->sample[chan->scan_index];
 		ret = compass->have_sample ? IIO_VAL_INT : -EAGAIN;
@@ -162,7 +242,12 @@ static int apple_aop_compass_write_raw(struct iio_dev *indio_dev,
 			   AOP_COMPASS_MIN_US, AOP_COMPASS_MAX_US);
 
 	mutex_lock(&compass->lock);
-	ret = apple_aop_compass_set_interval(compass, interval);
+	if (compass->streaming) {
+		ret = apple_aop_compass_set_interval(compass, interval);
+	} else {
+		compass->interval_us = interval;
+		ret = 0;
+	}
 	mutex_unlock(&compass->lock);
 	return ret;
 }
@@ -220,11 +305,48 @@ static const struct apple_aop_calibration apple_aop_compass_calibration[] = {
 	{ "apple,compass-sens-calibration", 0x1d, 0 },
 };
 
+static int apple_aop_compass_buffer_postenable(struct iio_dev *indio_dev)
+{
+	struct apple_aop_compass *compass = iio_priv(indio_dev);
+	int ret = 0;
+
+	mutex_lock(&compass->lock);
+	compass->buffer_active = true;
+	cancel_delayed_work(&compass->idle_work);
+	if (!compass->streaming)
+		ret = apple_aop_compass_set_interval(compass, compass->interval_us);
+	if (ret)
+		compass->buffer_active = false;
+	mutex_unlock(&compass->lock);
+	return ret;
+}
+
+static int apple_aop_compass_buffer_predisable(struct iio_dev *indio_dev)
+{
+	struct apple_aop_compass *compass = iio_priv(indio_dev);
+
+	mutex_lock(&compass->lock);
+	compass->buffer_active = false;
+	if (compass->streaming)
+		apple_aop_compass_stop_streaming(compass);
+	mutex_unlock(&compass->lock);
+	return 0;
+}
+
+static const struct iio_buffer_setup_ops apple_aop_compass_buffer_ops = {
+	.postenable = apple_aop_compass_buffer_postenable,
+	.predisable = apple_aop_compass_buffer_predisable,
+};
+
 static void apple_aop_compass_stop(void *data)
 {
 	struct apple_aop_compass *compass = data;
 
-	apple_aop_compass_set_u32(compass, AOP_PROP_REPORT_INTERVAL, 0);
+	cancel_delayed_work_sync(&compass->idle_work);
+	mutex_lock(&compass->lock);
+	if (compass->streaming)
+		apple_aop_compass_stop_streaming(compass);
+	mutex_unlock(&compass->lock);
 	apple_aop_unlisten(compass->service);
 }
 
@@ -245,8 +367,11 @@ static int apple_aop_compass_probe(struct platform_device *pdev)
 	compass = iio_priv(indio_dev);
 	compass->dev = dev;
 	compass->service = service;
+	compass->interval_us = AOP_COMPASS_DEFAULT_US;
 	mutex_init(&compass->lock);
 	spin_lock_init(&compass->sample_lock);
+	init_completion(&compass->sample_ready);
+	INIT_DELAYED_WORK(&compass->idle_work, apple_aop_compass_idle_work);
 
 	ret = iio_read_mount_matrix(dev, &compass->orientation);
 	if (ret)
@@ -259,7 +384,7 @@ static int apple_aop_compass_probe(struct platform_device *pdev)
 	indio_dev->num_channels = ARRAY_SIZE(apple_aop_compass_channels);
 	indio_dev->modes = INDIO_DIRECT_MODE;
 
-	ret = devm_iio_kfifo_buffer_setup(dev, indio_dev, NULL);
+	ret = devm_iio_kfifo_buffer_setup(dev, indio_dev, &apple_aop_compass_buffer_ops);
 	if (ret)
 		return ret;
 
@@ -271,12 +396,6 @@ static int apple_aop_compass_probe(struct platform_device *pdev)
 				  ARRAY_SIZE(apple_aop_compass_calibration));
 	if (ret)
 		dev_warn(dev, "calibration state not set: %d\n", ret);
-
-	ret = apple_aop_compass_set_interval(compass, AOP_COMPASS_DEFAULT_US);
-	if (ret) {
-		apple_aop_unlisten(service);
-		return dev_err_probe(dev, ret, "failed to start reports\n");
-	}
 
 	ret = devm_add_action_or_reset(dev, apple_aop_compass_stop, compass);
 	if (ret)
