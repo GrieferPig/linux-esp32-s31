@@ -711,13 +711,6 @@
 		};
 
 		/*
-		 * The Always-On Processor, from the ADT's aop node (iop,t8015,
-		 * rtbuddy-v2): its control registers, the mailbox at the same
-		 * +0x8000 as the SMC's, and its SRAM (the nub's region-base and
-		 * region-size). The ADT lists its interrupts as 151, 150, 153,
-		 * 152, the order it lists the SMC's 210, 209, 212, 211 in.
-		 */
-		/*
 		 * The G10P GPU: RGX, the Fender power and boot block, and the
 		 * GFX-KF coprocessor (A7IOP) that runs its firmware. The
 		 * coprocessor is booted out of a PMGR reset of ps_gfx.
@@ -750,6 +743,13 @@
 			power-domains = <&ps_gfx>;
 		};
 
+		/*
+		 * The Always-On Processor, from the ADT's aop node (iop,t8015,
+		 * rtbuddy-v2): its control registers, the mailbox at the same
+		 * +0x8000 as the SMC's, and its SRAM (the nub's region-base and
+		 * region-size). The ADT lists its interrupts as 151, 150, 153,
+		 * 152, the order it lists the SMC's 210, 209, 212, 211 in.
+		 */
 		aop: aop@234800000 {
 			compatible = "apple,t8015-aop";
 			reg = <0x2 0x34800000 0x0 0x4000>,
