@@ -279,6 +279,7 @@ struct tristar_charger {
 	struct iio_channel *vbus;
 	unsigned int sag_limit_ma;	/* input cap found by sag, 0 for none */
 	unsigned int vbus_read_errors;
+	bool sag_seen;			/* one sag sample, awaiting a second */
 	bool input_fault;
 
 	/* Serializes policy state and PMIC/Tristar sequences. */
@@ -957,6 +958,7 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	chg->present = true;
 	chg->sag_limit_ma = 0;
 	chg->vbus_read_errors = 0;
+	chg->sag_seen = false;
 	chg->input_fault = false;
 	chg->phase = TRISTAR_SETTLING;
 	chg->attach_ns = now;
@@ -1138,20 +1140,30 @@ static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg)
 /*
  * Ask the chip how the source holds up while there is a grant worth
  * watching: a fault falls back, a sag backs off one step and caps the input
- * for this attachment. Returns true when the ramp or guard must not go on
- * this time. Caller holds lock.
+ * for this attachment. A sag must show in two samples in a row before the
+ * limit is lowered, as the SN2400 driver's foldback debounce does: a single
+ * low sample during a load step must not cost the attachment its current.
+ * Returns true when the ramp or guard must not go on this time. Caller
+ * holds lock.
  */
 static bool tristar_check_sag(struct tristar_charger *chg)
 {
 	unsigned int cur_ma = tristar_code_ma(chg, chg->code);
 	unsigned int fallback_ma = tristar_code_ma(chg, chg->chip->fallback_code);
+	enum tristar_sag sag;
 
 	if (!chg->chip->input_sag || chg->input_fault)
 		return false;
 	if (cur_ma <= fallback_ma && tristar_code_ma(chg, chg->target_code) <= 1000)
 		return false;
 
-	switch (chg->chip->input_sag(chg)) {
+	sag = chg->chip->input_sag(chg);
+	if (sag == TRISTAR_SAG_DROOP && !chg->sag_seen) {
+		chg->sag_seen = true;
+		return true;
+	}
+	chg->sag_seen = false;
+	switch (sag) {
 	case TRISTAR_SAG_NONE:
 		return false;
 	case TRISTAR_SAG_UNSURE:
@@ -1418,6 +1430,7 @@ static void tristar_poll(struct work_struct *work)
 			chg->source_ma = 0;
 			chg->sag_limit_ma = 0;
 			chg->vbus_read_errors = 0;
+			chg->sag_seen = false;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			if (tristar_set_code(chg, chg->chip->handoff_code))
