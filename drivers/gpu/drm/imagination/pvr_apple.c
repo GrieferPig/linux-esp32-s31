@@ -2599,9 +2599,21 @@ void pvr_apple_device_info_init(struct pvr_device *pvr_dev)
 	/*
 	 * The A7 (S5L8960X, BVNC 1.70.4.3) has 4 clusters (CORE_ID); with 6,
 	 * the GPU info reported 2 phantoms and Mesa's Rogue render path, which
-	 * expects one on a 4-cluster core, refused to record a draw.
+	 * expects one on a 4-cluster core, refused to record a draw. The A10X
+	 * (T8011, 13.7.12.2) has 12: Mesa takes three phantoms from that, one
+	 * per pipe of its G9G firmware.
 	 */
-	pvr_dev->features.num_clusters = pvr_dev->gpu_id.b == 1 ? 4 : 6;
+	switch (pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id)) {
+	case PVR_PACKED_BVNC(1, 70, 4, 3):	/* A7 */
+		pvr_dev->features.num_clusters = 4;
+		break;
+	case PVR_PACKED_BVNC(13, 7, 12, 2):	/* A10X */
+		pvr_dev->features.num_clusters = 12;
+		break;
+	default:
+		pvr_dev->features.num_clusters = 6;
+		break;
+	}
 	pvr_dev->features.has_phys_bus_width = true;
 	pvr_dev->features.phys_bus_width = 40;
 	pvr_dev->features.has_virtual_address_space_bits = true;

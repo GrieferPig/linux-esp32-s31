@@ -362,6 +362,7 @@ struct pvr_apple_t8010_regs {
 };
 
 static const struct pvr_apple_t8010_regs pvr_apple_t8010_regs = { .clusters = 6, .pipes = 2 };
+static const struct pvr_apple_t8010_regs pvr_apple_t8011_regs = { .clusters = 12, .pipes = 3 };
 
 #define APPLE_EXT_CLUSTERS	6
 
@@ -466,11 +467,25 @@ static void pvr_apple_t8010_prepare_geom(void *hw, struct pvr_job *job)
 	pvr_apple_geom_job_init(&render->ta, job->cmd, job->hwrt, &pvr_apple_t8010_regs);
 }
 
+static void pvr_apple_t8011_prepare_geom(void *hw, struct pvr_job *job)
+{
+	union pvr_apple_t8010_render_job *render = hw;
+
+	pvr_apple_geom_job_init(&render->ta, job->cmd, job->hwrt, &pvr_apple_t8011_regs);
+}
+
 static void pvr_apple_t8010_prepare_frag(void *hw, struct pvr_job *job)
 {
 	union pvr_apple_t8010_render_job *render = hw;
 
 	pvr_apple_frag_job_init(&render->frag, job->cmd, job->hwrt, &pvr_apple_t8010_regs);
+}
+
+static void pvr_apple_t8011_prepare_frag(void *hw, struct pvr_job *job)
+{
+	union pvr_apple_t8010_render_job *render = hw;
+
+	pvr_apple_frag_job_init(&render->frag, job->cmd, job->hwrt, &pvr_apple_t8011_regs);
 }
 
 static void pvr_apple_t8010_write_geom(struct pvr_apple *apple, u32 seq, const void *hw)
@@ -523,3 +538,34 @@ const struct pvr_apple_chip pvr_apple_chip_t8010 = {
 	.report_hang = pvr_apple_t8010_report_hang,
 };
 
+/*
+ * The A10X (T8011): the A10's register windows and RTKit build, with its own
+ * G9G firmware (AGXFirmwareKextG9GRTBuddy).
+ */
+const struct pvr_apple_chip pvr_apple_chip_t8011 = {
+	.fw_name = "apple/gfx-t8011.bin",
+	/* Its data ends at 0x8ff04 (start-up literal at 0x470), 0x1000 past the A10's */
+	.fw_runtime = 0x90000,
+	.perf_state_max = 4,	/* live ADT sgx: 426, 616, 848 and 1086 MHz */
+	.compute_slots = APPLE_JOB_SLOTS,
+	.render_job_size = sizeof(union pvr_apple_t8010_render_job),
+	.geom_stream = &pvr_apple_cmd_geom_stream,
+	.frag_stream = &pvr_apple_cmd_frag_stream,
+	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_APPLE,
+	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_APPLE_REGS,
+	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_APPLE,
+	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_APPLE_REGS,
+	.init = pvr_apple_t8010_init,
+	.boot = pvr_apple_t8010_boot,
+	.start = pvr_apple_t8010_start,
+	.stop = pvr_apple_t8010_stop,
+	.idle = pvr_apple_t8010_idle,
+	.restore_image = pvr_apple_t8010_restore_image,
+	.kick = pvr_apple_t8010_kick,
+	.write_compute = pvr_apple_t8010_write_compute,
+	.prepare_geom = pvr_apple_t8011_prepare_geom,
+	.prepare_frag = pvr_apple_t8011_prepare_frag,
+	.write_geom = pvr_apple_t8010_write_geom,
+	.write_frag = pvr_apple_t8010_write_frag,
+	.report_hang = pvr_apple_t8010_report_hang,
+};

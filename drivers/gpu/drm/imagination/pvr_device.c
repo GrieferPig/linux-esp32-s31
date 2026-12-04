@@ -547,6 +547,7 @@ pvr_gpu_support_level(const struct pvr_gpu_id *gpu_id)
 		return PVR_GPU_SUPPORTED;
 
 	case PVR_PACKED_BVNC(1, 70, 4, 3):	/* Apple A7 (S5L8960X), the J71's */
+	case PVR_PACKED_BVNC(13, 7, 12, 2):	/* Apple A10X (T8011) */
 		return PVR_GPU_EXPERIMENTAL;
 
 	default:

@@ -30,6 +30,7 @@ extern const struct pvr_apple_chip pvr_apple_chip_s5l8960x;
 extern const struct pvr_apple_chip pvr_apple_chip_s8003;
 extern const struct pvr_apple_chip pvr_apple_chip_t7000;
 extern const struct pvr_apple_chip pvr_apple_chip_t8010;
+extern const struct pvr_apple_chip pvr_apple_chip_t8011;
 extern const struct pvr_apple_chip pvr_apple_chip_t8015;
 
 /*

@@ -1554,6 +1554,12 @@ static const struct pvr_device_data pvr_device_data_apple = {
 	.apple_chip = &pvr_apple_chip_t8010,
 };
 
+static const struct pvr_device_data pvr_device_data_apple_t8011 = {
+	.pwr_ops = &pvr_power_sequence_ops_apple,
+	.apple_fw = true,
+	.apple_chip = &pvr_apple_chip_t8011,
+};
+
 static const struct pvr_device_data pvr_device_data_apple_t8015 = {
 	.pwr_ops = &pvr_power_sequence_ops_apple,
 	.apple_fw = true,
@@ -1588,6 +1594,10 @@ static const struct of_device_id dt_match[] = {
 	{
 		.compatible = "apple,t8010-gpu",
 		.data = &pvr_device_data_apple,
+	},
+	{
+		.compatible = "apple,t8011-gpu",
+		.data = &pvr_device_data_apple_t8011,
 	},
 	{
 		.compatible = "apple,t8015-gpu",
