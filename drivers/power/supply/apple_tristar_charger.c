@@ -64,6 +64,18 @@
 #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
 #define TRISTAR_CHG_ADC_START		BIT(7)	/* D2207 ADC control */
 #define TRISTAR_CHG_ADC_LATCH		GENMASK(7, 3)	/* D2207 ADC control + 1 */
+#define D2365_CHARGE_CURRENT		0xa08
+#define D2365_CHARGE_CURRENT_CAP	0xa0c
+#define D2365_CHARGE_CURRENT_STEP_MA	50
+
+/* Raw little-endian apple,charge-currents records from the ADT. */
+struct tristar_charge_band {
+	__le16 lo, hi;	/* signed hundredths of a degree Celsius, inclusive */
+	__le32 count;
+	struct {
+		__le16 vmax_mv, ma;
+	} tiers[];
+} __packed;
 
 struct tristar_charger;
 struct tristar_pack;
@@ -327,6 +339,9 @@ struct tristar_charger {
 	u64 step_ns;		/* last ramp step, 0: the ramp has not started */
 	u64 step_wait_ns;	/* before the next step up */
 	u64 guard_ns;
+	const struct tristar_charge_band *bands, *bands_end, *band;
+	unsigned int boot_charge_code, charge_cap;
+	bool charge_verified;
 	unsigned int epoch_seen;
 	/* Lightning accessory policy, on boards with a role switch */
 	struct tristar_accessory *acc;
@@ -420,6 +435,116 @@ struct tristar_pack {
 	bool full;
 };
 
+static const struct tristar_charge_band *tristar_next_band(const struct tristar_charge_band *band)
+{
+	return (const void *)&band->tiers[le32_to_cpu(band->count)];
+}
+
+static bool tristar_valid_bands(const struct tristar_charge_band *band, size_t len)
+{
+	int prev_hi = S16_MIN;
+
+	while (len >= sizeof(*band)) {
+		unsigned int n = le32_to_cpu(band->count), i;
+		int lo = (s16)le16_to_cpu(band->lo);
+		int hi = (s16)le16_to_cpu(band->hi);
+		size_t size = struct_size(band, tiers, n);
+
+		if (!n || n > 5 || size > len || lo < prev_hi || hi < lo)
+			return false;
+		for (i = 1; i < n; i++)
+			if (le16_to_cpu(band->tiers[i].vmax_mv) <=
+			    le16_to_cpu(band->tiers[i - 1].vmax_mv))
+				return false;
+		prev_hi = hi;
+		len -= size;
+		band = tristar_next_band(band);
+	}
+	return len == 0;
+}
+
+static void tristar_init_charge_current(struct tristar_charger *chg)
+{
+	const struct tristar_charge_band *bands;
+	int len, ret;
+
+	if (chg->pmic != &tristar_d2365)
+		return;
+	bands = of_get_property(chg->dev->of_node, "apple,charge-currents", &len);
+	if (!bands || len <= 0 || !tristar_valid_bands(bands, len))
+		return;
+	ret = regmap_read(chg->regmap, D2365_CHARGE_CURRENT, &chg->boot_charge_code);
+	if (ret) {
+		dev_warn(chg->dev, "boot charge current unreadable (%d), keeping input temperature guard\n",
+			 ret);
+		return;
+	}
+	if (regmap_read(chg->regmap, D2365_CHARGE_CURRENT_CAP, &chg->charge_cap))
+		chg->charge_cap = 0x1f;	/* iOS attachCharger read-error default */
+	chg->charge_cap &= GENMASK(5, 0);
+	chg->bands = bands;
+	chg->bands_end = (const void *)((const u8 *)bands + len);
+}
+
+static bool tristar_band_contains(const struct tristar_charge_band *band, s64 temp)
+{
+	return temp >= (s16)le16_to_cpu(band->lo) && temp <= (s16)le16_to_cpu(band->hi);
+}
+
+static unsigned int tristar_charge_ma(struct tristar_charger *chg, int temp, int mv)
+{
+	const struct tristar_charge_band *band = chg->band;
+	s64 centidegrees = (s64)temp * 10;
+	unsigned int i;
+
+	/* At a shared endpoint iOS keeps the last matching band. */
+	if (!band || !tristar_band_contains(band, centidegrees)) {
+		for (band = chg->bands; band != chg->bands_end; band = tristar_next_band(band))
+			if (tristar_band_contains(band, centidegrees))
+				break;
+		chg->band = band == chg->bands_end ? NULL : band;
+	}
+	if (!chg->band)
+		return 0;
+	for (i = 0; i < le32_to_cpu(band->count); i++)
+		if (mv <= le16_to_cpu(band->tiers[i].vmax_mv))
+			return le16_to_cpu(band->tiers[i].ma);
+	return 0;
+}
+
+static int tristar_set_charge_code(struct tristar_charger *chg, unsigned int code, bool *changed)
+{
+	unsigned int hw;
+	int ret;
+
+	ret = regmap_read(chg->regmap, D2365_CHARGE_CURRENT, &hw);
+	if (ret || hw == code)
+		return ret;
+	ret = regmap_write(chg->regmap, D2365_CHARGE_CURRENT, code);
+	if (!ret)
+		ret = regmap_read(chg->regmap, D2365_CHARGE_CURRENT, &hw);
+	if (!ret && hw != code)
+		ret = -EIO;
+	if (!ret && changed)
+		*changed = true;
+	return ret;
+}
+
+static int tristar_update_charge_current(struct tristar_charger *chg, const struct tristar_pack *pack)
+{
+	int mv = pack->voltage_uv / 1000;
+	unsigned int ma = tristar_charge_ma(chg, pack->temp, mv);
+	unsigned int code = min(ma / D2365_CHARGE_CURRENT_STEP_MA, chg->charge_cap);
+	bool changed = false;
+	int ret;
+
+	ret = tristar_set_charge_code(chg, code, &changed);
+	if (changed)
+		dev_info(chg->dev, "charge current %u mA (temp %d dC, vbat %d mV)\n",
+			 code * D2365_CHARGE_CURRENT_STEP_MA, pack->temp, mv);
+	return ret;
+}
+
 static int tristar_read_pack(struct tristar_charger *chg, struct tristar_pack *pack)
 {
 	struct power_supply *battery = power_supply_get_by_name("battery");
@@ -472,7 +597,7 @@ static bool tristar_pack_allows_grant(struct tristar_charger *chg, const struct 
 {
 	if (chg->chip->pack_allows)
 		return chg->chip->pack_allows(chg, pack);
-	return pack->temp >= 50 && pack->temp <= 400 &&
+	return (chg->bands ? chg->charge_verified : pack->temp >= 50 && pack->temp <= 400) &&
 	       pack->voltage_uv >= 3200000 && pack->voltage_uv <= 4350000 &&
 	       pack->current_ua <= 3000000;
 }
@@ -1309,14 +1434,26 @@ static void tristar_guard(struct tristar_charger *chg, u64 now)
 	if (now - chg->guard_ns < NSEC_PER_SEC)
 		return;
 	chg->guard_ns = now;
-	tristar_check_limit(chg);
-	if (chg->phase != TRISTAR_CHARGING)
+	if (chg->phase == TRISTAR_CHARGING)
+		tristar_check_limit(chg);
+	if (!chg->bands && chg->phase != TRISTAR_CHARGING)
 		return;
 	if (tristar_read_pack(chg, &pack)) {
-		if (chg->chip->require_pack_telemetry)
+		chg->charge_verified = false;
+		if (chg->bands || chg->chip->require_pack_telemetry)
 			tristar_withdraw(chg, chg->chip->fallback_code);
 		return;
 	}
+	if (chg->bands) {
+		chg->charge_verified = !tristar_update_charge_current(chg, &pack);
+		if (!chg->charge_verified) {
+			tristar_withdraw(chg, chg->chip->fallback_code);
+			dev_err_ratelimited(chg->dev, "battery charge-current limit unverified\n");
+			return;
+		}
+	}
+	if (chg->phase != TRISTAR_CHARGING)
+		return;
 	if (chg->code > chg->chip->fallback_code && !tristar_pack_allows_grant(chg, &pack)) {
 		tristar_withdraw(chg, chg->chip->fallback_code);
 		dev_warn(chg->dev, "battery outside the charging window; holding the fallback\n");
@@ -1500,6 +1637,8 @@ static void tristar_poll(struct work_struct *work)
 		break;
 	}
 again:
+	if (chg->bands && chg->phase != TRISTAR_CHARGING)
+		tristar_guard(chg, now);
 	ramp_delay = tristar_ramp_delay(chg, now);
 	tristar_accessory_report(chg->acc, chg->usb_ma, chg->phase == TRISTAR_FAULT);
 	{
@@ -1819,6 +1958,8 @@ static void tristar_stop(struct tristar_charger *chg, const char *reason)
 	mutex_lock(&chg->lock);
 	if (tristar_set_code(chg, chg->chip->handoff_code))
 		dev_crit(chg->dev, "%s: handoff restore failed\n", reason);
+	if (chg->bands && tristar_set_charge_code(chg, chg->boot_charge_code, NULL))
+		dev_crit(chg->dev, "%s: battery charge-current restore failed\n", reason);
 	/* Without this driver nothing holds USB data off. */
 	tristar_set_usb(chg, true);
 	mutex_unlock(&chg->lock);
@@ -1960,6 +2101,8 @@ static int tristar_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to read the input-current limit\n");
 	chg->code = code;
+
+	tristar_init_charge_current(chg);
 
 	config.drv_data = chg;
 	config.fwnode = dev_fwnode(dev);
