@@ -3,6 +3,7 @@
 
 #include <linux/init.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/esp32s31-radio.h>
 #include <linux/of.h>
 #include <linux/pm.h>
@@ -17,11 +18,24 @@ const char s31_radio_modinfo_anchor[] __used __section(".modinfo") =
 static bool s31_radio_started;
 static bool s31_radio_suspended;
 static bool s31_radio_hmac_registered;
+static DEFINE_MUTEX(s31_radio_lifetime_lock);
+static unsigned long s31_radio_active_roles;
+static struct device *s31_radio_device;
+static bool s31_radio_removing;
 static u32 s31_radio_configured_features;
+static u32 s31_radio_generation;
+
+u32 esp32s31_radio_get_generation(void)
+{
+	return READ_ONCE(s31_radio_generation);
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_get_generation);
+static struct platform_device *s31_wifi_child;
+static struct platform_device *s31_bt_child;
 static char *s31_radio_mode = "combo";
 static bool s31_radio_direct_hci = true;
 module_param_named(mode, s31_radio_mode, charp, 0400);
-MODULE_PARM_DESC(mode, "radio profile: wifi, bt, or combo");
+MODULE_PARM_DESC(mode, "radio profile: wifi, bt, wpan, or combo");
 module_param_named(direct_hci, s31_radio_direct_hci, bool, 0400);
 MODULE_PARM_DESC(direct_hci, "expose /dev/s31-hci instead of Linux hci0");
 
@@ -33,6 +47,9 @@ static int s31_radio_parse_mode(bool *enable_wifi, bool *enable_bt)
 	} else if (!strcmp(s31_radio_mode, "bt")) {
 		*enable_wifi = false;
 		*enable_bt = true;
+	} else if (!strcmp(s31_radio_mode, "wpan")) {
+		*enable_wifi = false;
+		*enable_bt = false;
 	} else if (!strcmp(s31_radio_mode, "combo")) {
 		*enable_wifi = true;
 		*enable_bt = true;
@@ -42,6 +59,136 @@ static int s31_radio_parse_mode(bool *enable_wifi, bool *enable_bt)
 	return 0;
 }
 
+static void s31_radio_enable_hmac(struct device *dev)
+{
+	int ret;
+
+	if (!s31_radio_fw_sha256_enable() || s31_radio_hmac_registered)
+		return;
+	ret = s31_radio_hmac_register();
+	if (ret) {
+		s31_radio_fw_sha256_disable();
+		dev_warn(dev, "can't register hardware HMAC: %d\n", ret);
+	} else {
+		s31_radio_hmac_registered = true;
+	}
+}
+
+static int s31_radio_start_locked(struct device *dev)
+{
+	bool wifi = s31_radio_configured_features & S31_RADIO_FEATURE_WIFI;
+	bool bt = s31_radio_configured_features & S31_RADIO_FEATURE_BLUETOOTH;
+	int ret;
+
+	ret = s31_radio_fw_reset();
+	if (ret)
+		return ret;
+
+	/* Establish the power lease before publishing the init task: its
+	 * post-IDF reclaim uses the same PMU lock. */
+	s31_linux_pmu_radio_vote(true);
+	ret = s31_radio_runtime_init(wifi, bt);
+	if (ret)
+		goto release_power;
+	s31_radio_started = true;
+	ret = s31_radio_runtime_wait_ready();
+	if (ret) {
+		s31_radio_runtime_shutdown();
+		s31_radio_started = false;
+		goto release_power;
+	}
+	WRITE_ONCE(s31_radio_generation, s31_radio_generation + 1);
+	s31_radio_enable_hmac(dev);
+	dev_info(dev, "radio core ABI %u mode=%s direct_hci=%u ready\n",
+		 ESP32S31_RADIO_CORE_ABI_VERSION, s31_radio_mode, s31_radio_direct_hci);
+	return 0;
+
+release_power:
+	s31_linux_pmu_radio_vote(false);
+	return ret;
+}
+
+static int s31_radio_stop_locked(void)
+{
+	int ret;
+
+	if (!s31_radio_started)
+		return 0;
+	if (s31_radio_hmac_registered)
+		s31_radio_fw_sha256_disable();
+	ret = s31_radio_runtime_shutdown();
+	s31_radio_started = false;
+	s31_linux_pmu_radio_vote(false);
+	return ret;
+}
+
+int esp32s31_radio_role_get(enum esp32s31_radio_role role)
+{
+	unsigned long needed = 0, active;
+	int ret;
+
+	if (role <= ESP32S31_RADIO_COMMON || role >= ESP32S31_RADIO_ROLES)
+		return -EINVAL;
+	mutex_lock(&s31_radio_lifetime_lock);
+	if (!s31_radio_device || s31_radio_removing || s31_radio_suspended) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+	if (s31_radio_configured_features & S31_RADIO_FEATURE_WIFI)
+		needed |= BIT(ESP32S31_RADIO_WIFI);
+	if (s31_radio_configured_features & S31_RADIO_FEATURE_BLUETOOTH)
+		needed |= BIT(ESP32S31_RADIO_BT);
+	if (role != ESP32S31_RADIO_WPAN && !(needed & BIT(role))) {
+		ret = -ENODEV;
+		goto out;
+	}
+	if (s31_radio_active_roles & BIT(role)) {
+		ret = -EBUSY;
+		goto out;
+	}
+
+	active = s31_radio_active_roles | BIT(role);
+	if (role == ESP32S31_RADIO_WPAN && !s31_radio_started &&
+	    (active & needed) != needed) {
+		ret = -EPROBE_DEFER;
+		goto out;
+	}
+
+	ret = s31_radio_fw_attach(role);
+	if (ret)
+		goto out;
+	if (!s31_radio_started && (active & needed) == needed) {
+		ret = s31_radio_start_locked(s31_radio_device);
+		if (ret)
+			goto out;
+	}
+	s31_radio_active_roles = active;
+
+out:
+	mutex_unlock(&s31_radio_lifetime_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_role_get);
+
+void esp32s31_radio_role_put(enum esp32s31_radio_role role)
+{
+	mutex_lock(&s31_radio_lifetime_lock);
+	if (WARN_ON_ONCE(role <= ESP32S31_RADIO_COMMON ||
+			 role >= ESP32S31_RADIO_ROLES ||
+			 !(s31_radio_active_roles & BIT(role))))
+		goto out;
+	s31_radio_active_roles &= ~BIT(role);
+	/* The closed controllers still own callback addresses until their
+	 * shared runtime has joined the owners. Do not hot-unmap a role while
+	 * a sibling is active. The platform remove path retires all mappings. */
+	if (!s31_radio_active_roles && s31_radio_stop_locked())
+		dev_warn(s31_radio_device, "radio shutdown reported an error\n");
+
+out:
+	mutex_unlock(&s31_radio_lifetime_lock);
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_role_put);
+
 static int esp32s31_radio_probe(struct platform_device *pdev)
 {
 	bool enable_bt, enable_wifi;
@@ -49,190 +196,135 @@ static int esp32s31_radio_probe(struct platform_device *pdev)
 
 	ret = s31_radio_parse_mode(&enable_wifi, &enable_bt);
 	if (ret)
-		return dev_err_probe(&pdev->dev, ret,
-				     "invalid mode=%s (expected wifi, bt, or combo)\n",
-				     s31_radio_mode);
-	if (s31_radio_started)
-		return dev_err_probe(&pdev->dev, -EBUSY,
-				     "radio runtime already started\n");
+		return dev_err_probe(&pdev->dev, ret, "invalid radio mode=%s\n", s31_radio_mode);
+
+	if ((enable_wifi && !IS_ENABLED(CONFIG_ESP32S31_WIFI)) ||
+	    (enable_bt && !IS_ENABLED(CONFIG_BT_ESP32S31)))
+		return dev_err_probe(&pdev->dev, -ENODEV, "radio profile has no built frontend\n");
+
+	mutex_lock(&s31_radio_lifetime_lock);
+	if (s31_radio_device) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+	ret = s31_radio_fw_load(&pdev->dev);
+	if (ret)
+		goto unlock;
+	if ((enable_wifi && !s31_radio_fw_present(ESP32S31_RADIO_WIFI)) ||
+	    (enable_bt && !s31_radio_fw_present(ESP32S31_RADIO_BT)) ||
+	    (!enable_wifi && !enable_bt && !s31_radio_fw_present(ESP32S31_RADIO_WPAN))) {
+		s31_radio_fw_unload();
+		ret = dev_err_probe(&pdev->dev, -ENOENT, "S31P image missing for radio profile\n");
+		goto unlock;
+	}
 
 	s31_radio_configured_features =
 		(enable_wifi ? S31_RADIO_FEATURE_WIFI : 0) |
 		(enable_bt ? S31_RADIO_FEATURE_BLUETOOTH : 0);
-	ret = s31_radio_fw_load(&pdev->dev);
-	if (ret)
-		goto clear_core;
-	/* Establish the power lease before publishing the init task: its
-	 * post-IDF reclaim uses the same PMU lock. */
-	s31_linux_pmu_radio_vote(true);
-	ret = s31_radio_runtime_init(enable_wifi, enable_bt);
-	if (ret)
-		goto release_power;
-	s31_radio_started = true;
-	if (enable_wifi) {
-		ret = s31_radio_wifi_frontend_init(&pdev->dev);
-		if (ret)
-			goto stop_runtime;
-	}
-	if (enable_bt) {
-		ret = s31_radio_btdm_frontend_init(&pdev->dev,
-						   s31_radio_direct_hci);
-		if (ret)
-			goto detach_wifi;
-	}
-	if (s31_radio_fw_sha256_enable() && !s31_radio_hmac_registered) {
-		ret = s31_radio_hmac_register();
-		if (ret) {
-			s31_radio_fw_sha256_disable();
-			dev_warn(&pdev->dev, "can't register hardware HMAC: %d\n", ret);
-		} else {
-			s31_radio_hmac_registered = true;
+	s31_radio_device = &pdev->dev;
+	s31_radio_removing = false;
+	mutex_unlock(&s31_radio_lifetime_lock);
+
+	if (enable_wifi && IS_ENABLED(CONFIG_ESP32S31_WIFI)) {
+		s31_wifi_child = platform_device_register_data(&pdev->dev, "esp32s31-wifi",
+							       PLATFORM_DEVID_NONE, NULL, 0);
+		if (IS_ERR(s31_wifi_child)) {
+			ret = PTR_ERR(s31_wifi_child);
+			s31_wifi_child = NULL;
+			goto unload;
 		}
 	}
-	dev_info(&pdev->dev, "single module ABI %u mode=%s direct_hci=%u ready for:%s%s\n",
-		 ESP32S31_RADIO_CORE_ABI_VERSION,
-		 s31_radio_mode, s31_radio_direct_hci,
-		 enable_wifi ? " wifi" : "", enable_bt ? " bluetooth" : "");
+	if (enable_bt && IS_ENABLED(CONFIG_BT_ESP32S31)) {
+		s31_bt_child = platform_device_register_data(&pdev->dev, "esp32s31-bt",
+							     PLATFORM_DEVID_NONE,
+							     &s31_radio_direct_hci,
+							     sizeof(s31_radio_direct_hci));
+		if (IS_ERR(s31_bt_child)) {
+			ret = PTR_ERR(s31_bt_child);
+			s31_bt_child = NULL;
+			goto detach_wifi;
+		}
+	}
 	return 0;
 
 detach_wifi:
-	if (enable_wifi)
-		s31_radio_wifi_frontend_exit();
-stop_runtime:
-	s31_radio_started = false;
-	s31_radio_runtime_shutdown();
-release_power:
-	s31_linux_pmu_radio_vote(false);
-	s31_radio_fw_unload();
-clear_core:
+	platform_device_unregister(s31_wifi_child);
+	s31_wifi_child = NULL;
+unload:
+	mutex_lock(&s31_radio_lifetime_lock);
+	s31_radio_stop_locked();
+	s31_radio_device = NULL;
 	s31_radio_configured_features = 0;
+	s31_radio_fw_unload();
+unlock:
+	mutex_unlock(&s31_radio_lifetime_lock);
 	return ret;
 }
 
 static void esp32s31_radio_remove(struct platform_device *pdev)
 {
-	if (s31_radio_hmac_registered)
-		s31_radio_fw_sha256_disable();
+	mutex_lock(&s31_radio_lifetime_lock);
+	s31_radio_removing = true;
+	mutex_unlock(&s31_radio_lifetime_lock);
+	/* Retire children and WPAN's supplier link while the runtime is live. */
+	platform_device_unregister(s31_bt_child);
+	s31_bt_child = NULL;
+	platform_device_unregister(s31_wifi_child);
+	s31_wifi_child = NULL;
 
-	/* Unregister while command admission and the payload are still alive.
-	 * ieee80211_unregister_hw invokes .stop for an active interface; its
-	 * synchronous stop must finish before terminal shutdown closes the
-	 * command queue and retires the radio domain. suspend() may return
-	 * -EBUSY and therefore cannot substitute for this producer drain. */
-	if (s31_radio_configured_features & S31_RADIO_FEATURE_BLUETOOTH)
-		s31_radio_btdm_frontend_exit();
-	if (s31_radio_configured_features & S31_RADIO_FEATURE_WIFI)
-		s31_radio_wifi_frontend_exit();
-	if (s31_radio_started)
-		s31_radio_runtime_shutdown();
+	mutex_lock(&s31_radio_lifetime_lock);
+	if (s31_radio_stop_locked())
+		dev_warn(&pdev->dev, "radio shutdown reported an error\n");
+	s31_radio_fw_unload();
 	s31_radio_started = false;
 	s31_radio_suspended = false;
-	s31_linux_pmu_radio_vote(false);
-	s31_radio_fw_unload();
 	s31_radio_configured_features = 0;
+	s31_radio_active_roles = 0;
+	s31_radio_device = NULL;
+	mutex_unlock(&s31_radio_lifetime_lock);
 }
 
 static int esp32s31_radio_resume(struct device *dev)
 {
-	bool wifi = s31_radio_configured_features & S31_RADIO_FEATURE_WIFI;
-	bool bt = s31_radio_configured_features & S31_RADIO_FEATURE_BLUETOOTH;
-	int ret;
+	int ret = 0;
 
-	if (!s31_radio_suspended)
-		return 0;
-	ret = s31_radio_fw_reset();
-	if (ret)
-		return ret;
-	s31_linux_pmu_radio_vote(true);
-	ret = s31_radio_runtime_init(wifi, bt);
-	if (ret)
-		goto power_down;
-	s31_radio_started = true;
-	ret = s31_radio_runtime_wait_ready();
-	if (!ret && wifi)
-		ret = s31_radio_wifi_frontend_resume();
-	if (!ret && bt)
-		ret = s31_radio_btdm_frontend_resume();
-	if (ret) {
-		/* Re-detach any frontend already restored before freeing rings. */
-		if (wifi)
-			s31_radio_wifi_frontend_suspend();
-		if (bt)
-			s31_radio_btdm_frontend_suspend();
-		s31_radio_runtime_shutdown();
-		s31_radio_started = false;
-		goto power_down;
+	mutex_lock(&s31_radio_lifetime_lock);
+	if (s31_radio_suspended) {
+		if (s31_radio_active_roles)
+			ret = s31_radio_start_locked(dev);
+		if (!ret)
+			s31_radio_suspended = false;
 	}
-	if (s31_radio_hmac_registered)
-		s31_radio_fw_sha256_enable();
-	s31_radio_suspended = false;
-	dev_info(dev, "radio runtime restored; wireless links reconnect after suspend\n");
-	return 0;
-power_down:
-	s31_linux_pmu_radio_vote(false);
-	return dev_err_probe(dev, ret, "radio resume failed; interfaces remain detached\n");
+	mutex_unlock(&s31_radio_lifetime_lock);
+	if (ret)
+		dev_err(dev, "radio resume failed; interfaces remain detached: %d\n", ret);
+	return ret;
 }
 
 static int esp32s31_radio_suspend(struct device *dev)
 {
-	bool wifi = s31_radio_configured_features & S31_RADIO_FEATURE_WIFI;
-	bool bt = s31_radio_configured_features & S31_RADIO_FEATURE_BLUETOOTH;
 	int ret, recover;
 
-	if (!s31_radio_started)
-		return 0;
-
-	/* The wiphy child quiesces mac80211 before parent suspend and replays it
-	 * after parent resume. Check that ordering before retiring the runtime. */
-	if (wifi) {
-		ret = s31_radio_wifi_frontend_suspend();
-		if (ret)
-			return ret;
-	}
-	if (bt) {
-		ret = s31_radio_btdm_frontend_suspend();
-		if (ret) {
-			if (wifi) {
-				recover = s31_radio_wifi_frontend_resume();
-				if (recover)
-					dev_err(dev, "Wi-Fi suspend rollback failed: %d\n",
-						recover);
-			}
-			return ret;
-		}
-	}
-	/* Deinit the closed MAC/controller, stop all compatibility tasks, remove
-	 * device IRQs, and free DMA rings before allowing APPWR to remove power.
-	 * Keep frontend objects and the pristine payload data for warm restart. */
-	if (s31_radio_hmac_registered)
-		s31_radio_fw_sha256_disable();
-	ret = s31_radio_runtime_shutdown();
-	s31_radio_started = false;
+	mutex_lock(&s31_radio_lifetime_lock);
+	/* The frontend children and WPAN device link quiesce before the core. */
+	ret = s31_radio_stop_locked();
 	s31_radio_suspended = true;
-	if (ret) {
-		recover = esp32s31_radio_resume(dev);
+	if (ret && s31_radio_active_roles) {
+		recover = s31_radio_start_locked(dev);
 		if (recover)
 			dev_err(dev, "radio rollback also failed: %d\n", recover);
-		return -EIO;
+		else
+			s31_radio_suspended = false;
 	}
-		s31_linux_pmu_radio_vote(false);
-	return 0;
+	mutex_unlock(&s31_radio_lifetime_lock);
+	return ret;
 }
 
 static void esp32s31_radio_shutdown(struct platform_device *pdev)
 {
-
-	if (s31_radio_started) {
-		if (s31_radio_configured_features & S31_RADIO_FEATURE_WIFI)
-			s31_radio_wifi_frontend_suspend();
-		if (s31_radio_configured_features & S31_RADIO_FEATURE_BLUETOOTH)
-			s31_radio_btdm_frontend_suspend();
-		if (s31_radio_hmac_registered)
-			s31_radio_fw_sha256_disable();
-		s31_radio_runtime_shutdown();
-		s31_radio_started = false;
-		s31_linux_pmu_radio_vote(false);
-	}
+	mutex_lock(&s31_radio_lifetime_lock);
+	s31_radio_stop_locked();
+	mutex_unlock(&s31_radio_lifetime_lock);
 }
 
 static DEFINE_SIMPLE_DEV_PM_OPS(esp32s31_radio_pm_ops,
@@ -268,7 +360,7 @@ static void __exit esp32s31_radio_exit(void)
 }
 module_exit(esp32s31_radio_exit);
 
-MODULE_DESCRIPTION("ESP32-S31 reloadable Wi-Fi/Bluetooth radio module");
+MODULE_DESCRIPTION("ESP32-S31 shared firmware, PHY and radio runtime");
 MODULE_AUTHOR("S31 Linux contributors");
 MODULE_LICENSE("GPL v2");
 MODULE_VERSION("4");

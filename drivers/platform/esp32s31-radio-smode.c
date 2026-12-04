@@ -29,6 +29,7 @@
 #include <linux/slab.h>
 #include <linux/skbuff.h>
 #include <linux/spinlock.h>
+#include <linux/srcu.h>
 #include <linux/string.h>
 #include <linux/thread_info.h>
 #include <linux/timekeeping.h>
@@ -808,6 +809,9 @@ static bool s31_hci_tx_room_ready;
 static DEFINE_SPINLOCK(s31_hci_lock);
 /* Protected by s31_hci_lock; reopening requires fresh runtime rings. */
 static bool s31_hci_rx_accepting;
+/* Sleepable HCI callbacks can run on the Linux control/dispatcher tasks.
+ * Closing registration must join them before a frontend can be unloaded. */
+DEFINE_STATIC_SRCU(s31_hci_srcu);
 static const struct esp32s31_radio_hci_ops *s31_hci_ops;
 static void *s31_hci_context;
 
@@ -2185,7 +2189,6 @@ void s31_radio_vhci_send_available(void)
 int s31_radio_vhci_receive(u8 *frame, u16 length)
 {
 	const struct esp32s31_radio_hci_ops *ops;
-	void *context;
 	bool was_empty, native_rx;
 	unsigned long flags;
 	unsigned int next, tail;
@@ -2193,11 +2196,9 @@ int s31_radio_vhci_receive(u8 *frame, u16 length)
  if (!frame || !length || length > S31_HCI_FRAME_SIZE)
   return -EINVAL;
  spin_lock_irqsave(&s31_hci_lock, flags);
-	if (!s31_hci_rx_accepting) {
-		/* The host transport is detached and its controller generation is
-		 * being destroyed. These events cannot return credits to a live
-		 * host; resume reports Hardware Error before accepting new commands. */
-
+	if (!s31_hci_rx_accepting || !s31_hci_ops) {
+		/* An unloaded or suspended host cannot consume events. Do not
+		 * fill its ring with stale traffic from the shared controller. */
 		spin_unlock_irqrestore(&s31_hci_lock, flags);
 		return 0;
 	}
@@ -2214,12 +2215,10 @@ int s31_radio_vhci_receive(u8 *frame, u16 length)
 	memcpy(s31_hci_rx[s31_hci_rx_head].data, frame, length);
 	smp_store_release(&s31_hci_rx_head, next);
 	ops = s31_hci_ops;
-	context = s31_hci_context;
 	native_rx = ops && ops->receive;
-	spin_unlock_irqrestore(&s31_hci_lock, flags);
-
 	if (was_empty && ops && ops->rx_ready)
-		ops->rx_ready(context);
+		ops->rx_ready(s31_hci_context);
+	spin_unlock_irqrestore(&s31_hci_lock, flags);
 	/* Native HCI has no independent userspace reader. Queue its existing
 	 * Linux consumer on the first non-event packet rather than waiting for
 	 * a controller event or timer. Events use the latency-sensitive path
@@ -2275,11 +2274,16 @@ int s31_radio_wifi_receive_zerocopy(u8 *frame, void *eb, u16 length)
 
 static unsigned int s31_radio_wifi_rx_occupancy(void)
 {
-	const struct esp32s31_radio_wifi_ops *ops = READ_ONCE(s31_wifi_ops);
+	const struct esp32s31_radio_wifi_ops *ops;
 	unsigned int head = smp_load_acquire(&s31_wifi_rx_head);
 	unsigned int tail = READ_ONCE(s31_wifi_rx_tail);
+	bool direct;
 
-	if (ops && ops->rx_copy)
+	rcu_read_lock();
+	ops = smp_load_acquire(&s31_wifi_ops);
+	direct = ops && ops->rx_copy;
+	rcu_read_unlock();
+	if (direct)
 		return atomic_read(&s31_wifi_rx_direct_pending);
 	return head >= tail ? head - tail : S31_WIFI_RX_SLOTS - tail + head;
 }
@@ -2328,6 +2332,7 @@ static void s31_radio_hci_process_tx(void)
 {
 #if IS_ENABLED(CONFIG_BT_ESP32S31)
 	bool freed = false, credit_stalled = false;
+	unsigned long flags;
 	unsigned int budget = s31_hci_tx_slots;
 
 	/* CPU1 producers may refill concurrently; bound one service pass. */
@@ -2386,10 +2391,13 @@ static void s31_radio_hci_process_tx(void)
 	 * newly available TX space.  Its callback only wakes the shared poll wait
 	 * queue, so this remains harmless for the kernel HCI frontend, whose
 	 * receive callback does not provide rx_ready(). */
-	if (freed)
+	if (freed) {
 		s31_hci_tx_room_ready = true;
-	if (freed && s31_hci_ops && s31_hci_ops->rx_ready)
-		s31_hci_ops->rx_ready(s31_hci_context);
+		spin_lock_irqsave(&s31_hci_lock, flags);
+		if (s31_hci_ops && s31_hci_ops->rx_ready)
+			s31_hci_ops->rx_ready(s31_hci_context);
+		spin_unlock_irqrestore(&s31_hci_lock, flags);
+	}
 #endif
 }
 
@@ -2404,6 +2412,7 @@ static void s31_radio_hci_deliver_rx(void)
 		struct s31_hci_frame *frame;
 		void *context;
 		unsigned long flags;
+		int cookie;
 
 		/* Continuous A2DP can keep the direct-HCI ring nonempty indefinitely.
 		 * Deliver a bounded batch, then return to the blob for Wi-Fi RX/TX and
@@ -2412,9 +2421,11 @@ static void s31_radio_hci_deliver_rx(void)
 		if (!budget--)
 			break;
 
+		cookie = srcu_read_lock(&s31_hci_srcu);
 		spin_lock_irqsave(&s31_hci_lock, flags);
-		if (s31_hci_rx_tail == s31_hci_rx_head) {
+		if (!s31_hci_rx_accepting || s31_hci_rx_tail == s31_hci_rx_head) {
 			spin_unlock_irqrestore(&s31_hci_lock, flags);
+			srcu_read_unlock(&s31_hci_srcu, cookie);
 			break;
 		}
 		ops = s31_hci_ops;
@@ -2423,6 +2434,7 @@ static void s31_radio_hci_deliver_rx(void)
 			  s31_radio_sram_linux_alias(s31_hci_rx))[s31_hci_rx_tail];
 		if (!ops || !ops->receive) {
 			spin_unlock_irqrestore(&s31_hci_lock, flags);
+			srcu_read_unlock(&s31_hci_srcu, cookie);
 			break;
 		}
 		spin_unlock_irqrestore(&s31_hci_lock, flags);
@@ -2431,6 +2443,7 @@ static void s31_radio_hci_deliver_rx(void)
 		/* Publish the completed copy before the producer may reuse this slot. */
 		smp_store_release(&s31_hci_rx_tail,
 				  (s31_hci_rx_tail + 1) & (s31_hci_rx_slots - 1));
+		srcu_read_unlock(&s31_hci_srcu, cookie);
 	}
 }
 
@@ -2445,7 +2458,9 @@ void s31_radio_wifi_scan_complete(const struct esp32s31_radio_wifi_ap *aps,
 
 static void s31_radio_wifi_deliver_scan(void)
 {
-	if (!s31_wifi_scan_ready || !s31_wifi_ops)
+	const struct esp32s31_radio_wifi_ops *ops = smp_load_acquire(&s31_wifi_ops);
+
+	if (!s31_wifi_scan_ready || !ops)
 		return;
 	s31_wifi_scan_ready = false;
 	s31_wifi_scan_inflight = false;
@@ -2453,8 +2468,8 @@ static void s31_radio_wifi_deliver_scan(void)
 	 * cold request before publishing final completion. No idle SRAM reserve. */
 	s31_radio_sram_free(s31_wifi_scan_params);
 	s31_wifi_scan_params = NULL;
-	s31_wifi_ops->scan_complete(s31_wifi_context, s31_wifi_scan_status,
-				    NULL, s31_wifi_scan_count);
+	ops->scan_complete(s31_wifi_context, s31_wifi_scan_status,
+			   NULL, s31_wifi_scan_count);
 }
 
 /* Bound each native pass so TX batching cannot monopolize the owner. */
@@ -2466,16 +2481,19 @@ static void s31_radio_hci_notify_tx_ready(void)
 	const struct esp32s31_radio_hci_ops *ops;
 	void *context;
 	unsigned long flags;
+	int cookie;
+
 	if (!s31_hci_tx_room_ready)
 		return;
 	s31_hci_tx_room_ready = false;
+	cookie = srcu_read_lock(&s31_hci_srcu);
 	spin_lock_irqsave(&s31_hci_lock, flags);
 	ops = s31_hci_ops;
 	context = s31_hci_context;
 	spin_unlock_irqrestore(&s31_hci_lock, flags);
-	/* Runtime shutdown joins this executor before frontend/device release. */
 	if (ops && ops->tx_ready)
 		ops->tx_ready(context);
+	srcu_read_unlock(&s31_hci_srcu, cookie);
 }
 
 static void s31_radio_wifi_tx_wait_publish(unsigned int resource, unsigned int generation)
@@ -2777,7 +2795,7 @@ unsigned long s31_radio_softmac_tx_copy(void *opaque)
  unsigned long destination;
 
  if (!request)
-  return IS_ENABLED(CONFIG_ESP32S31_WIFI_SOFTMAC) ? S31_SOFTMAC_TX_BATCH_ABI : 0;
+  return IS_ENABLED(CONFIG_ESP32S31_WIFI) ? S31_SOFTMAC_TX_BATCH_ABI : 0;
  if (in_interrupt() || current != READ_ONCE(s31_tx_attempt_owner) ||
      raw_smp_processor_id() != 0 || !s31_wifi_tx)
   return 0;
@@ -3360,13 +3378,17 @@ void esp32s31_radio_hci_unregister(const struct esp32s31_radio_hci_ops *ops,
 				   void *context)
 {
 	unsigned long flags;
+	bool registered = false;
 
 	spin_lock_irqsave(&s31_hci_lock, flags);
 	if (s31_hci_ops == ops && s31_hci_context == context) {
 		s31_hci_ops = NULL;
 		s31_hci_context = NULL;
+		registered = true;
 	}
 	spin_unlock_irqrestore(&s31_hci_lock, flags);
+	if (registered)
+		synchronize_srcu(&s31_hci_srcu);
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_hci_unregister);
 
@@ -3537,15 +3559,16 @@ int esp32s31_radio_hci_dequeue(u8 *data, size_t capacity)
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_hci_dequeue);
 
-void s31_radio_hci_rx_quiesce(void)
+static void s31_radio_hci_rx_quiesce(void)
 {
 	unsigned long flags;
 
 	spin_lock_irqsave(&s31_hci_lock, flags);
 	s31_hci_rx_accepting = false;
-
-	s31_hci_rx_tail = s31_hci_rx_head;
 	spin_unlock_irqrestore(&s31_hci_lock, flags);
+	/* Wait for an HCI callback that still holds a slot before clearing it. */
+	synchronize_srcu(&s31_hci_srcu);
+	esp32s31_radio_hci_purge();
 }
 
 void esp32s31_radio_hci_purge(void)
@@ -4303,10 +4326,11 @@ static bool s31_radio_hci_rx_deliverable(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&s31_hci_lock, flags);
-	pending = READ_ONCE(s31_hci_rx_tail) != smp_load_acquire(&s31_hci_rx_head);
 	ops = s31_hci_ops;
+	pending = s31_hci_rx_accepting && ops && ops->receive &&
+		  READ_ONCE(s31_hci_rx_tail) != smp_load_acquire(&s31_hci_rx_head);
 	spin_unlock_irqrestore(&s31_hci_lock, flags);
-	return pending && ops && ops->receive;
+	return pending;
 }
 
 /* A bounded Linux control pass; vendor execution belongs to the managed
@@ -4504,8 +4528,10 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 
 	atomic_set(&s31_radio_immediate_pending, 0);
 	WRITE_ONCE(s31_hci_tx_blocked_on_credit, false);
-	WRITE_ONCE(s31_wifi_init_result, enable_wifi ? -EINPROGRESS : 0);
-	WRITE_ONCE(s31_bt_init_result, enable_bt ? -EINPROGRESS : 0);
+	/* Both results stay pending until the shared runtime has prepared
+	 * the clocks and coexistence, even for a WPAN-only generation. */
+	WRITE_ONCE(s31_wifi_init_result, -EINPROGRESS);
+	WRITE_ONCE(s31_bt_init_result, -EINPROGRESS);
 
 #ifdef CONFIG_ESP32S31_RADIO_BLOBS
 	#ifdef MODULE
@@ -4593,11 +4619,13 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 			s31_radio_sram_alloc(sizeof(*s31_wifi_connect_params));
 		s31_wifi_disconnect_reason =
 			s31_radio_sram_alloc(sizeof(*s31_wifi_disconnect_reason));
-		s31_wifi_control_buffer = s31_radio_sram_alloc(sizeof(*s31_wifi_control_buffer));
 	}
-	if ((enable_bt && (!s31_hci_rx || !s31_hci_tx)) ||
+	/* The serialized wire also carries common security and WPAN requests. */
+	s31_wifi_control_buffer = s31_radio_sram_alloc(sizeof(*s31_wifi_control_buffer));
+	if (!s31_wifi_control_buffer ||
+	    (enable_bt && (!s31_hci_rx || !s31_hci_tx)) ||
 	    (enable_wifi && (!s31_wifi_tx || !s31_wifi_connect_params ||
-			     !s31_wifi_disconnect_reason || !s31_wifi_control_buffer))) {
+			     !s31_wifi_disconnect_reason))) {
 		pr_err("esp32s31-radio: cannot allocate blob buffers in SRAM\n");
 		ret = -ENOMEM;
 		goto free_rings;

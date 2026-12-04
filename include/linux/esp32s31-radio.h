@@ -14,6 +14,17 @@ void esp32s31_radio_idle_poll_set(bool active);
 
 #define ESP32S31_RADIO_CORE_ABI_VERSION	1U
 
+enum esp32s31_radio_role {
+	ESP32S31_RADIO_COMMON,
+	ESP32S31_RADIO_WIFI,
+	ESP32S31_RADIO_BT,
+	ESP32S31_RADIO_WPAN,
+	ESP32S31_RADIO_ROLES,
+};
+
+int esp32s31_radio_role_get(enum esp32s31_radio_role role);
+void esp32s31_radio_role_put(enum esp32s31_radio_role role);
+
 enum esp32s31_radio_state {
 	ESP32S31_RADIO_OFFLINE,
 	ESP32S31_RADIO_STARTING,
@@ -25,6 +36,7 @@ enum esp32s31_radio_state {
 
 struct esp32s31_radio_hci_ops {
 	void (*receive)(void *context, const u8 *frame, size_t length);
+	/* IRQ-safe wake only; called with the HCI RX ring lock held. */
 	void (*rx_ready)(void *context);
 	/* Owner callback after SRAM/foreign context is restored to Linux. */
 	void (*tx_ready)(void *context);
@@ -103,8 +115,8 @@ int esp32s31_radio_hci_dequeue(u8 *frame, size_t capacity);
 int esp32s31_radio_hci_peek(const u8 **frame, size_t *length);
 void esp32s31_radio_hci_consume(void);
 void esp32s31_radio_hci_purge(void);
-/* Close RX admission only when retiring the controller generation. */
-void s31_radio_hci_rx_quiesce(void);
+/* A retained transport uses this to distinguish PM rollback from reset. */
+u32 esp32s31_radio_get_generation(void);
 int esp32s31_radio_wifi_register(const struct esp32s31_radio_wifi_ops *ops,
 				 void *context);
 void esp32s31_radio_wifi_unregister(const struct esp32s31_radio_wifi_ops *ops,
@@ -150,14 +162,4 @@ void esp32s31_radio_wifi_rx_complete(void);
 int esp32s31_radio_wifi_rx_dequeue(u8 *frame, size_t capacity);
 int esp32s31_radio_bt_enable(void);
 int esp32s31_radio_bt_disable(void);
-/* Integrated frontend lifecycle, owned by the common platform module. */
-int s31_radio_wifi_frontend_init(struct device *parent);
-void s31_radio_wifi_frontend_exit(void);
-int s31_radio_wifi_frontend_suspend(void);
-int s31_radio_wifi_frontend_resume(void);
-int s31_radio_btdm_frontend_init(struct device *parent, bool direct_hci);
-void s31_radio_btdm_frontend_exit(void);
-int s31_radio_btdm_frontend_suspend(void);
-int s31_radio_btdm_frontend_resume(void);
-
 #endif /* _LINUX_ESP32S31_RADIO_H */
