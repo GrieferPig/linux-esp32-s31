@@ -366,6 +366,8 @@ struct pvr_apple {
  */
 struct pvr_apple_chip {
 	const char *fw_name;
+	/* End of the image and its runtime data in the window; 0: PVR_APPLE_FW_RUNTIME */
+	u32 fw_runtime;
 	u32 perf_state_max;
 	bool fixed_perf_state;
 	u32 compute_slots;

@@ -151,6 +151,12 @@ static void pvr_apple_set_window(struct pvr_apple *apple)
 	writel(1, t->iop + IOP_WINDOW_ENABLE);
 }
 
+/* Where the RTKit buffers may start: after the image and its data */
+static u32 pvr_apple_t8010_fw_runtime(struct pvr_apple *apple)
+{
+	return apple->chip->fw_runtime ?: PVR_APPLE_FW_RUNTIME;
+}
+
 static int pvr_apple_t8010_init(struct pvr_apple *apple)
 {
 	struct device *dev = apple_dev(apple);
@@ -179,10 +185,10 @@ static int pvr_apple_t8010_init(struct pvr_apple *apple)
 	if (!IS_ALIGNED(t->win_dma, SZ_16K))
 		return dev_err_probe(dev, -EINVAL, "firmware window %pad not 16 KiB aligned\n",
 				     &t->win_dma);
-	t->win_next = PVR_APPLE_FW_RUNTIME;
+	t->win_next = pvr_apple_t8010_fw_runtime(apple);
 
 	/* The firmware writes into its image while it runs: the copy is for a reset */
-	err = pvr_apple_fw_load(apple, PVR_APPLE_FW_RUNTIME);
+	err = pvr_apple_fw_load(apple, pvr_apple_t8010_fw_runtime(apple));
 	if (err)
 		return err;
 	memcpy(t->win, apple->fw_image, apple->fw_size);
@@ -323,7 +329,7 @@ static void pvr_apple_t8010_restore_image(struct pvr_apple *apple)
 	/* The window as at probe: the image, zeroes after it, RTKit buffers anew */
 	memset(t->win, 0, pvr_apple_layout_init_offset());
 	memcpy(t->win, apple->fw_image, apple->fw_size);
-	t->win_next = PVR_APPLE_FW_RUNTIME;
+	t->win_next = pvr_apple_t8010_fw_runtime(apple);
 	wmb();
 }
 
