@@ -27,6 +27,7 @@
 
 #include <linux/array_size.h>
 #include <linux/bug.h>
+#include <linux/minmax.h>
 #include <linux/printk.h>
 
 #define FW_VA_HEAP		0x00100000u	/* heap descriptor 0 */
@@ -524,7 +525,8 @@ void pvr_apple_layout_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_ta_
 		heap[i] = 0;
 	for (i = 0; i < 8; i++)
 		wr32(heap, regs32 + 4 * i, job->regs32[i]);
-	for (i = 0; i < 28; i++)
+	/* At most 0x100 bytes: the cancel block follows at +0x900 */
+	for (i = 0; i < min_t(u32, job->regs64_count, 0x100 / 8); i++)
 		wr64(heap, regs64 + 8 * i, job->regs64[i]);
 	wr32(heap, sc + TA_CANCEL, 0xffffffff);
 	wr32(heap, sc + TA_CANCEL + 4, 0xffffffff);
@@ -651,7 +653,8 @@ void pvr_apple_layout_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_3d_
 		heap[i] = 0;
 	for (i = 0; i < 18; i++)
 		wr32(heap, cmd + 0x3b0 + 4 * i, job->regs32[i]);
-	for (i = 0; i < 29; i++)
+	/* Up to 0x3b0, where the 32-bit block starts */
+	for (i = 0; i < min_t(u32, job->regs64_count, (0x3b0 - 0x68) / 8); i++)
 		wr64(heap, cmd + 0x68 + 8 * i, job->regs64[i]);
 	wr32(heap, sc + F_CANCEL, 0xffffffff);
 	wr32(heap, sc + F_CANCEL + 4, 0xffffffff);

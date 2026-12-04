@@ -21,9 +21,18 @@ void pvr_apple_layout_build(u8 *win, u64 win_pa, u8 *heap, u64 heap_pa, u64 gpu_
 #define PVR_APPLE_GPU_DATA	0x200000ull	/* stream at +0, PDS HALT at +0x1000 */
 void pvr_apple_layout_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_state);
 /* A geometry (TA) job; see pvr_apple_layout_write_ta_job() */
+/*
+ * The register blocks' largest sizes: the A10X's G9G firmware loads its
+ * per-cluster registers for 12 clusters and 0xfc0 for three pipes.
+ */
+#define PVR_APPLE_TA_REGS64_MAX		34
+#define PVR_APPLE_3D_REGS64_MAX		42
+
 struct pvr_apple_ta_job {
 	u32 regs32[8];		/* RGX 0xc78, 0xc88, 0xc98, 0xc18, 0xc08, 0xc10, 0xc20, 0xc28 */
-	u64 regs64[28];		/* RGX 0xc90 ... 0x408, 0xf058 ... 0xf040, 0x11030 x 6 */
+	/* RGX 0xc90 ... 0x408, 0xf058 ... 0xf040, 0x11030 per cluster (6 or 12) */
+	u64 regs64[PVR_APPLE_TA_REGS64_MAX];
+	u32 regs64_count;	/* words StartTA loads: 28 on the A10, 34 on the A10X */
 	u64 free_list;		/* GPU address of the free stack (u32 page numbers) */
 	u32 free_list_pages;
 	u64 mlist, mtile_array, vheap_table;
@@ -41,7 +50,9 @@ u32 pvr_apple_layout_ta_pm_state_offset(void);
 /* A fragment (3D) job; see pvr_apple_layout_write_3d_job() */
 struct pvr_apple_3d_job {
 	u32 regs32[18];		/* RGX 0xf18, 0xf80, 0xf88, -, 0x6d0, 0x618 ... 0x11f8 */
-	u64 regs64[29];		/* RGX 0xfa8 ... 0xf30, 0x11020 x 6, 0x11080 x 6, 0xfd0 */
+	/* RGX 0xfa8 ... 0xf30, 0x11020 and 0x11080 per cluster, 0xfd0 */
+	u64 regs64[PVR_APPLE_3D_REGS64_MAX];
+	u32 regs64_count;	/* words Start3D loads: 29 on the A10, 42 on the A10X */
 };
 
 void pvr_apple_layout_build_3d(u8 *heap);
