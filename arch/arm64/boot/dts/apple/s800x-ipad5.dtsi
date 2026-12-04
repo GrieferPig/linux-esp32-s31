@@ -133,6 +133,8 @@
 /* ADT /backlight function-backlight_enable is the LP8559's ("bklE"). */
 &dwi_bl {
 	apple,led-driver = <&backlight_led>;
+	/* iOS AppleARMBacklight at full brightness with the 16 mA calibration fallback. */
+	max-brightness = <1973>;
 };
 
 &framebuffer0 {
