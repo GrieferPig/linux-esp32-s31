@@ -941,8 +941,9 @@ static void h4isp_flush_pending(struct h4isp *isp, struct h4isp_cam *cam)
 
 /*
  * The sensors (iOS's EnableSensor): their clock pins to the peripheral
- * function, 1 ms, each sensor's enable, 5 ms.  Off, the reverse, the clock
- * pins driven low as iBoot leaves them.
+ * function, 1 ms, each sensor's enable and its reset (if it has one)
+ * deasserted, 5 ms.  Off, the reverse: enable off, reset asserted, the
+ * clock pins driven low as iBoot leaves them.
  */
 static void h4isp_sensors(struct h4isp *isp, bool on)
 {
@@ -954,13 +955,13 @@ static void h4isp_sensors(struct h4isp *isp, bool on)
 		usleep_range(1000, 2000);
 		for (i = 0; i < H4ISP_CAMS; i++) {
 			gpiod_set_value_cansleep(isp->enable[i], 1);
-			gpiod_set_value_cansleep(isp->reset[i], 1);
+			gpiod_set_value_cansleep(isp->reset[i], 0);
 		}
 		usleep_range(5000, 6000);
 	} else {
 		for (i = 0; i < H4ISP_CAMS; i++) {
 			gpiod_set_value_cansleep(isp->enable[i], 0);
-			gpiod_set_value_cansleep(isp->reset[i], 0);
+			gpiod_set_value_cansleep(isp->reset[i], 1);
 		}
 		if (isp->pins_idle)
 			pinctrl_select_state(isp->pinctrl, isp->pins_idle);
@@ -2229,10 +2230,10 @@ static int h4isp_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(isp->focus), "no focus supply\n");
 		isp->focus = NULL;
 	}
-	isp->reset[0] = devm_gpiod_get_optional(dev, "rear-reset", GPIOD_OUT_LOW);
+	isp->reset[0] = devm_gpiod_get_optional(dev, "rear-reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(isp->reset[0]))
 		return dev_err_probe(dev, PTR_ERR(isp->reset[0]), "no rear reset\n");
-	isp->reset[1] = devm_gpiod_get_optional(dev, "front-reset", GPIOD_OUT_LOW);
+	isp->reset[1] = devm_gpiod_get_optional(dev, "front-reset", GPIOD_OUT_HIGH);
 	if (IS_ERR(isp->reset[1]))
 		return dev_err_probe(dev, PTR_ERR(isp->reset[1]), "no front reset\n");
 	isp->sensor_type = 6;
