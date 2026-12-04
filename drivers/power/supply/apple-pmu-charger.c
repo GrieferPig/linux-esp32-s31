@@ -845,7 +845,7 @@ out:
 	mutex_unlock(&c->lock);
 	if (changed)
 		power_supply_changed(c->psy);
-	schedule_delayed_work(&c->work, msecs_to_jiffies(poll_ms));
+	queue_delayed_work(system_freezable_wq, &c->work, msecs_to_jiffies(poll_ms));
 }
 
 static int pmu_chg_get(struct power_supply *psy, enum power_supply_property psp,
@@ -921,7 +921,7 @@ static int pmu_chg_set(struct power_supply *psy, enum power_supply_property psp,
 
 	if (changed) {
 		power_supply_changed(psy);
-		mod_delayed_work(system_wq, &c->work, 0);
+		mod_delayed_work(system_freezable_wq, &c->work, 0);
 	}
 	return 0;
 }
@@ -1023,7 +1023,8 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 	/* Identify immediately when VBUS is already present at probe. */
-	schedule_delayed_work(&c->work, c->online ? 0 : msecs_to_jiffies(POLL_OFFLINE_MS));
+	queue_delayed_work(system_freezable_wq, &c->work,
+			   c->online ? 0 : msecs_to_jiffies(POLL_OFFLINE_MS));
 
 	dev_info(&pdev->dev,
 		 "%s: 0x%02x = 0x%02x (%u mA) at probe, status0 0x%02x (VBUS %s), max %u mA, %s\n",
