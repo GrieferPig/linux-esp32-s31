@@ -209,6 +209,15 @@ static const struct tristar_pmic tristar_d2355 = {
 #define TRISTAR_EVENT_DEBOUNCE_MS	50
 /* More source events than this per second means something is stuck. */
 #define TRISTAR_IRQ_STORM		200
+/*
+ * Lightning VBUS telemetry bounds (mV) for low-voltage (5 V) charging:
+ * overvoltage (> 5.5 V, e.g. high-voltage PD) and severe brownout (< 4.35 V)
+ * fault to the fallback; normal cable/adapter droop below 4.5 V caps the
+ * input current by backing off a step instead of terminating charging.
+ */
+#define TRISTAR_VBUS_MAX_MV		5500
+#define TRISTAR_VBUS_DROOP_MV		4500
+#define TRISTAR_VBUS_FAULT_MV		4350
 
 enum tristar_phase {
 	TRISTAR_EMPTY,
@@ -251,6 +260,7 @@ struct tristar_charger {
 	u32 adc_base;
 	unsigned int max_ma;
 	struct iio_channel *vbus;
+	unsigned int vbus_limit_ma;
 	bool vbus_fault;
 
 	/* Serializes policy state and PMIC/Tristar sequences. */
@@ -884,14 +894,16 @@ static void tristar_set_usb(struct tristar_charger *chg, bool on)
 	}
 }
 
-/* The highest grant the source allows, up to the board maximum. */
+/* The highest grant the source allows, up to the board and VBUS maximums. */
 static unsigned int tristar_target_code(struct tristar_charger *chg)
 {
 	unsigned int ma = max(chg->source_ma, tristar_usb_ma(chg));
+	unsigned int cap = chg->vbus_limit_ma ?
+			   min(chg->max_ma, chg->vbus_limit_ma) : chg->max_ma;
 
 	if (ma <= tristar_code_ma(chg, chg->chip->fallback_code))
 		return chg->chip->fallback_code;
-	return tristar_ma_code(chg, min(ma, chg->max_ma));
+	return tristar_ma_code(chg, min(ma, cap));
 }
 
 /* Follow a changed allowance once the source is identified. Caller holds lock. */
@@ -924,6 +936,7 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	/* Before anything else: a host must not start a session yet. */
 	tristar_set_usb(chg, false);
 	chg->present = true;
+	chg->vbus_limit_ma = 0;
 	chg->vbus_fault = false;
 	chg->phase = TRISTAR_SETTLING;
 	chg->attach_ns = now;
@@ -1300,6 +1313,7 @@ static void tristar_poll(struct work_struct *work)
 			chg->phase = TRISTAR_EMPTY;
 			chg->source[0] = '\0';
 			chg->source_ma = 0;
+			chg->vbus_limit_ma = 0;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			if (tristar_set_code(chg, chg->chip->handoff_code))
@@ -1320,16 +1334,34 @@ static void tristar_poll(struct work_struct *work)
 		goto again;
 	}
 	if (IS_REACHABLE(CONFIG_IIO) && chg->vbus && !chg->vbus_fault &&
-	    (chg->phase == TRISTAR_RAMPING || chg->phase == TRISTAR_CHARGING) &&
-	    tristar_code_ma(chg, chg->target_code) > 1000) {
-		int mv, ret;
+	    (chg->phase == TRISTAR_RAMPING || chg->phase == TRISTAR_CHARGING)) {
+		unsigned int cur_ma = tristar_code_ma(chg, chg->code);
+		unsigned int target_ma = tristar_code_ma(chg, chg->target_code);
+		unsigned int fallback_ma = tristar_code_ma(chg, chg->chip->fallback_code);
 
-		ret = iio_read_channel_processed(chg->vbus, &mv);
-		if (ret || mv < 4750 || mv > 5500) {
-			chg->vbus_fault = true;
-			chg->phase = TRISTAR_FAULT;
-			dev_warn(chg->dev, "VBUS guard tripped (sample %d mV, error %d)\n",
-				 ret ? 0 : mv, ret);
+		if (cur_ma > fallback_ma || target_ma > 1000) {
+			int mv, ret;
+
+			ret = iio_read_channel_processed(chg->vbus, &mv);
+			if (!ret && chg->phase == TRISTAR_RAMPING)
+				dev_dbg(chg->dev, "VBUS %d mV at %u mA (target %u mA)\n",
+					mv, cur_ma, target_ma);
+			if (ret || mv < TRISTAR_VBUS_FAULT_MV || mv > TRISTAR_VBUS_MAX_MV) {
+				chg->vbus_fault = true;
+				chg->phase = TRISTAR_FAULT;
+				dev_warn(chg->dev, "VBUS guard tripped (sample %d mV, error %d)\n",
+					 ret ? 0 : mv, ret);
+			} else if (mv < TRISTAR_VBUS_DROOP_MV) {
+				unsigned int limit_ma = cur_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
+							cur_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
+
+				chg->vbus_limit_ma = limit_ma;
+				chg->target_code = tristar_target_code(chg);
+				tristar_withdraw(chg, chg->target_code);
+				chg->phase = TRISTAR_CHARGING;
+				dev_info(chg->dev, "VBUS droop (%d mV at %u mA); capping input to %u mA\n",
+					 mv, cur_ma, tristar_code_ma(chg, chg->target_code));
+			}
 		}
 	}
 	if (chg->vbus_fault)
