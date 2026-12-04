@@ -66,7 +66,7 @@
 &i2c0 {
 	status = "okay";
 
-	pmic@74 {
+	pmu: pmic@74 {
 		compatible = "apple,amber-pmic", "apple,i2c-pmic";
 		reg = <0x74>;
 		#address-cells = <1>;
@@ -140,6 +140,32 @@
 		firmware-name = "apple/n51-fwstart.z2fw";
 		touchscreen-size-x = <640>;
 		touchscreen-size-y = <1136>;
+	};
+};
+
+/ {
+	/*
+	 * The BCM43342 Wi-Fi radio on HSIC (the N51 ADT's
+	 * /arm-io/usb-complex/usb-ehci1/wlan, module 'chardonnay', /product
+	 * wifi-chipset 43342): EHCI1 root port 1, its HSIC PHY at usb-complex
+	 * +0x60, HOST_READY on GPIO 166, DEVICE_READY on GPIO 167 and the
+	 * reset on the D2045's GPIO 10 (function-device_reset), as on the iPad
+	 * mini 2 but for the pins and the PMIC. Its boot ROM enumerates as
+	 * 0a5c:bd21 (N51, 2026-12-04). apple-a7-wlan owns it.
+	 */
+	wifi@20c000060 {
+		compatible = "apple,s5l8960x-hsic-wlan";
+		reg = <0x2 0x0c000060 0x0 0x10>, <0x2 0x0c400000 0x0 0x10000>;
+		reg-names = "phy", "ehci";
+		interrupt-parent = <&aic>;
+		interrupts = <AIC_IRQ 165 IRQ_TYPE_LEVEL_HIGH>;
+		power-domains = <&ps_hsic2_phy>;
+		apple,ehci-port = <1>;
+		apple,pmu-reset = <&pmu 10>;
+		apple,rom-chip = <43342>;
+		apple,usb-pid = <0xbd21>;
+		host-ready-gpios = <&pinctrl 166 GPIO_ACTIVE_HIGH>;
+		device-ready-gpios = <&pinctrl 167 GPIO_ACTIVE_HIGH>;
 	};
 };
 
