@@ -941,9 +941,9 @@ static void h4isp_flush_pending(struct h4isp *isp, struct h4isp_cam *cam)
 
 /*
  * The sensors (iOS's EnableSensor): their clock pins to the peripheral
- * function, 1 ms, each sensor's enable and its reset (if it has one)
- * deasserted, 5 ms.  Off, the reverse: enable off, reset asserted, the
- * clock pins driven low as iBoot leaves them.
+ * function, 1 ms, each sensor's enable, and where a sensor has a reset
+ * line, 1 ms and its reset deasserted, 5 ms.  Off, the reverse: enables
+ * off, resets asserted, the clock pins driven low as iBoot leaves them.
  */
 static void h4isp_sensors(struct h4isp *isp, bool on)
 {
@@ -953,9 +953,12 @@ static void h4isp_sensors(struct h4isp *isp, bool on)
 		if (isp->pins_active)
 			pinctrl_select_state(isp->pinctrl, isp->pins_active);
 		usleep_range(1000, 2000);
-		for (i = 0; i < H4ISP_CAMS; i++) {
+		for (i = 0; i < H4ISP_CAMS; i++)
 			gpiod_set_value_cansleep(isp->enable[i], 1);
-			gpiod_set_value_cansleep(isp->reset[i], 0);
+		if (isp->reset[0] || isp->reset[1]) {
+			usleep_range(1000, 2000);
+			for (i = 0; i < H4ISP_CAMS; i++)
+				gpiod_set_value_cansleep(isp->reset[i], 0);
 		}
 		usleep_range(5000, 6000);
 	} else {
