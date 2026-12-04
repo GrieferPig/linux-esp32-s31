@@ -4683,11 +4683,11 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 				if (apple_z2_is_k1(z2))
 					msleep(100);
 				error = apple_z2_read_device_info_locked(z2);
-				/* J71b: stay masked until its first reports are read. */
-				if (apple_z2_is_j71b(z2) || apple_z2_is_k1(z2))
-					z2->upload_irq_masked = true;
-				else
-					apple_z2_irq_on(z2);
+				/*
+				 * Stay masked until the controller is woken
+				 * (iPads) or its first reports are read (K1).
+				 */
+				z2->upload_irq_masked = true;
 				if (error)
 					return error;
 			}
@@ -4794,22 +4794,21 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		return 0;
 
 	/*
-	 * J71b: the interrupt stays masked until the controller has been
-	 * woken. Touches before that are not delivered as frames: every data
-	 * phase answers with another header, and after the wake the
-	 * controller stopped interrupting for good. On a wake from sleep the
-	 * screen is lit while this runs, so the first taps come here. With
-	 * the level interrupt masked they wait in the controller instead.
+	 * The interrupt stays masked until the controller has been woken.
+	 * On a wake from sleep the screen is lit while this runs, so the
+	 * first taps come here. On the J71b, touches read before the wake
+	 * were not delivered as frames: every data phase answered with
+	 * another header, and after the wake the controller stopped
+	 * interrupting for good. The iPad 7 shows the same dead touch after
+	 * resume, and the iPad 8 shares its boot sequence. Masked, the touches
+	 * wait in the controller instead; an edge seen meanwhile is replayed
+	 * when the interrupt is enabled.
 	 * The J71b takes the wake command at once; the J172 sequence waits.
 	 */
 	if (!apple_z2_is_j71b(z2))
 		msleep(2260);
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
-	if (!error && apple_z2_is_j71b(z2) && z2->upload_irq_masked) {
-		z2->upload_irq_masked = false;
-		apple_z2_irq_on(z2);
-	}
 	if (!error && apple_z2_is_j171a(z2)) {
 		/*
 		 * Control replies can still be queued at the handoff, and an
@@ -4818,6 +4817,10 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		z2->runtime_resync = true;
 		z2->booted = true;
 		error = apple_z2_read_packet(z2);
+	}
+	if (!error && z2->upload_irq_masked) {
+		z2->upload_irq_masked = false;
+		apple_z2_irq_on(z2);
 	}
 	mutex_unlock(&z2->io_lock);
 	return error;
