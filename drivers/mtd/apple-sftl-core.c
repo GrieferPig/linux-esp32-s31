@@ -2566,6 +2566,56 @@ static int sftl_block_blank(struct apple_sftl *sftl, u32 block, unsigned long de
 	return 0;
 }
 
+static bool sftl_block_mapped(struct apple_sftl *sftl, u32 block)
+{
+	u32 stride = sftl_stride(sftl);
+	struct rb_node *node;
+
+	for (node = rb_first(&sftl->runs); node; node = rb_next(node)) {
+		const struct sftl_run *run = rb_entry(node, struct sftl_run, node);
+		u32 first, last;
+
+		if (run->provider == SFTL_UNMAPPED)
+			continue;
+		first = run->provider / stride;
+		last = (run->provider + run->end - run->start - 1) / stride;
+		if (block >= first && block <= last)
+			return true;
+	}
+	return false;
+}
+
+static int sftl_blank_ends(struct apple_sftl *sftl, u32 block, bool *blank)
+{
+	u32 capacity = sftl_slots(sftl, sftl->lanes[block]);
+	u32 ring = hweight16(sftl->lanes[block]) * sftl->lpp;
+	u32 pos;
+	unsigned int chunk;
+	int ret;
+
+	*blank = false;
+	if (!ring || capacity < ring)
+		return 0;
+	for (pos = 0; pos < ring; pos += sftl->lpp) {
+		ret = sftl_read_address(sftl, block * sftl_stride(sftl) + pos, &chunk);
+		if (ret)
+			return ret;
+		if (!sftl_erased(sftl->page, sftl->psize) ||
+		    !sftl_erased(sftl->oob, sftl->osize))
+			return 0;
+	}
+	for (pos = capacity - ring; pos < capacity; pos += sftl->lpp) {
+		ret = sftl_read_address(sftl, block * sftl_stride(sftl) + pos, &chunk);
+		if (ret)
+			return ret;
+		if (!sftl_erased(sftl->page, sftl->psize) ||
+		    !sftl_erased(sftl->oob, sftl->osize))
+			return 0;
+	}
+	*blank = true;
+	return 0;
+}
+
 static bool sftl_closed_candidate(struct apple_sftl *sftl, u32 block)
 {
 	return sftl->checkpoint_start && test_bit(block, sftl->old_closed) &&
@@ -2600,6 +2650,63 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 	}
 	ret = sftl_block_blank(sftl, block, deadline, &blank);
 	return ret ? ret : (blank ? 0 : -EBADMSG);
+}
+
+/*
+ * On 12H321 native media, blank DIRTY_FREE (role 9) superblocks hold no live
+ * pages and are erased before reuse, leaving iOS's native CLEAN_FREE pool alone.
+ */
+static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
+				  unsigned long deadline)
+{
+	u32 block, best;
+	bool blank;
+	int ret;
+
+	if (!sftl->geo->fenced_write || !sftl->native_context ||
+	    sftl->vfl_degraded || sftl->context_degraded ||
+	    !sftl->ppn->ops->erase_block)
+		return -ENOSPC;
+	for (;;) {
+		best = U32_MAX;
+		for (block = 1; block < sftl->geo->vfl_first; block++) {
+			if (sftl->roles[block] != SFTL_DIRTY_FREE ||
+			    !sftl->lanes[block] || sftl->wear[block] == 0xffff ||
+			    test_bit(block, sftl->used) ||
+			    test_bit(block, sftl->reserved) ||
+			    test_bit(block, sftl->vfl_reserved) ||
+			    test_bit(block, sftl->unknown_lane_flags) ||
+			    test_bit(block, sftl->checkpoint_used) ||
+			    test_bit(block, sftl->old_closed))
+				continue;
+			if (best != U32_MAX && sftl->wear[block] >= sftl->wear[best])
+				continue;
+			if (sftl_block_mapped(sftl, block))
+				continue;
+			best = block;
+		}
+		if (best == U32_MAX)
+			return -ENOSPC;
+		__set_bit(best, sftl->used);
+		ret = sftl_blank_ends(sftl, best, &blank);
+		if (ret) {
+			sftl->failed = true;
+			return ret;
+		}
+		if (!blank)
+			continue;
+		ret = sftl_erase_verified(sftl, best, deadline);
+		if (ret) {
+			sftl->failed = true;
+			return ret;
+		}
+		sftl->roles[best] = SFTL_CLEAN_FREE;
+		sftl->wear[best]++;
+		dev_info(sftl->ppn->dev, "reclaimed blank dirty-free block %u (wear %u)\n",
+			 best, sftl->wear[best]);
+		*claimed = best;
+		return 0;
+	}
 }
 
 static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
@@ -3243,7 +3350,14 @@ static int sftl_claim_data_block(struct apple_sftl *sftl, bool compact, const u3
 			return ret;
 		}
 	} else {
-		ret = sftl_take_blank(sftl, &block, deadline);
+		if (!compact && sftl->geo->fenced_write && sftl->native_context &&
+		    sftl->ppn->ops->erase_block) {
+			ret = sftl_reuse_blank_dirty(sftl, &block, deadline);
+			if (ret == -ENOSPC && !sftl->failed)
+				ret = sftl_take_blank(sftl, &block, deadline);
+		} else {
+			ret = sftl_take_blank(sftl, &block, deadline);
+		}
 		if (ret == -ENOSPC && !sftl->failed)
 			ret = sftl_reclaim_retired(sftl, &block, deadline);
 		if (ret)
