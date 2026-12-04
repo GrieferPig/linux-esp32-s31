@@ -30,6 +30,7 @@ properties:
               - apple,t8011-touch-clock
               - apple,t8015-touch-clock
               - apple,t8020-touch-clock
+              - apple,t8030-touch-clock
           - const: apple,t8010-touch-clock
 
   reg:
