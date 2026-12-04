@@ -1,0 +1,127 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/gpu/apple,t8010-gpu.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T8010 (A10) and T8015 (A11) GPU
+
+maintainers:
+  - Dugs <dugahol@protonmail.com>
+
+description: |
+  The A10's GPU is a PowerVR Rogue core behind Apple's "Fender" power and
+  control block, as on the A9 (apple,s8003-gpu). Its firmware does not run
+  on the core itself: it runs on "gfx-kf", an A7IOP coprocessor next to
+  Fender, and speaks RTKit to the host through a mailbox. The host boots
+  the coprocessor by programming the firmware's memory window into Fender
+  and the coprocessor's registers; the firmware then powers the Rogue core
+  through Fender's power state.
+
+  The A11's GPU (Apple's G10P) has the same three register blocks and is
+  booted the same way, through an ASC mailbox. Its coprocessor only starts
+  cleanly out of a power manager reset of the GPU's power domain, so its
+  node also names that reset.
+
+properties:
+  compatible:
+    enum:
+      - apple,t8010-gpu
+      - apple,t8015-gpu
+
+  reg:
+    items:
+      - description: The Rogue core's registers
+      - description: Fender
+      - description: The firmware coprocessor's registers
+
+  reg-names:
+    items:
+      - const: rgx
+      - const: fender
+      - const: iop
+
+  mboxes:
+    maxItems: 1
+    description: The coprocessor's mailbox, which carries RTKit.
+
+  power-domains:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+    description:
+      The GPU's power domain, pulsed before every boot of the coprocessor
+      (A11).
+
+  operating-points-v2:
+    description:
+      The GPU's performance states, one entry per powered state with its
+      opp-hz, opp-microvolt and opp-level, the state number Fender takes.
+      Apple's bootloader sets them per chip; the bootloader that starts
+      Linux (m1n1) fills an empty table from them.
+
+  firmware-name:
+    maxItems: 1
+    description:
+      The firmware file, Apple's RTKit image for the coprocessor from the
+      device's own kernelcache.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - mboxes
+  - power-domains
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          const: apple,t8015-gpu
+    then:
+      required:
+        - resets
+    else:
+      properties:
+        resets: false
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        gpu@201000000 {
+            compatible = "apple,t8010-gpu";
+            reg = <0x2 0x01000000 0x0 0x100000>,
+                  <0x2 0x01d00000 0x0 0x5000>,
+                  <0x2 0x01d20000 0x0 0x4000>;
+            reg-names = "rgx", "fender", "iop";
+            mboxes = <&gpu_mbox>;
+            power-domains = <&ps_gfx>;
+            operating-points-v2 = <&gpu_opp>;
+            firmware-name = "apple/gfx-t8010.bin";
+        };
+    };
+
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        gpu@204000000 {
+            compatible = "apple,t8015-gpu";
+            reg = <0x2 0x04000000 0x0 0x100000>,
+                  <0x2 0x04d00000 0x0 0x20000>,
+                  <0x2 0x04d20000 0x0 0x4000>;
+            reg-names = "rgx", "fender", "iop";
+            mboxes = <&gpu_mbox>;
+            power-domains = <&ps_gfx>;
+            resets = <&ps_gfx>;
+            operating-points-v2 = <&gpu_opp>;
+            firmware-name = "apple/gfx-t8015.bin";
+        };
+    };
