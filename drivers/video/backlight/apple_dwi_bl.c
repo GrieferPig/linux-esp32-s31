@@ -217,6 +217,7 @@ static int dwi_bl_probe(struct platform_device *dev)
 	struct backlight_device *bl;
 	struct backlight_properties props;
 	struct resource *res;
+	u32 max_brightness;
 	int ret;
 
 	dwi_bl = devm_kzalloc_obj(&dev->dev, *dwi_bl);
@@ -239,6 +240,9 @@ static int dwi_bl_probe(struct platform_device *dev)
 	memset(&props, 0, sizeof(struct backlight_properties));
 	props.type = BACKLIGHT_PLATFORM;
 	props.max_brightness = DWI_BL_MAX_BRIGHTNESS;
+	if (!of_property_read_u32(dev->dev.of_node, "max-brightness", &max_brightness) &&
+	    max_brightness && max_brightness <= DWI_BL_MAX_BRIGHTNESS)
+		props.max_brightness = max_brightness;
 	props.scale = BACKLIGHT_SCALE_LINEAR;
 
 	bl = devm_backlight_device_register(&dev->dev, dev->name, &dev->dev,
@@ -249,6 +253,10 @@ static int dwi_bl_probe(struct platform_device *dev)
 	platform_set_drvdata(dev, dwi_bl);
 
 	bl->props.brightness = dwi_bl_get_brightness(bl);
+	if (bl->props.brightness > props.max_brightness) {
+		bl->props.brightness = props.max_brightness;
+		return backlight_update_status(bl);
+	}
 	/* A level from the boot loader or a previous kernel is meant to be seen. */
 	if (bl->props.brightness)
 		dwi_bl_led_enable(bl, true);
