@@ -23,3 +23,15 @@
 &wifi {
 	brcm,board-type = "apple,feara";
 };
+
+/*
+ * The ADT charger node's battery charge-current table, byte for byte (J71t,
+ * iOS 16.7.10): three temperature bands (centi-degrees C) of three voltage
+ * tiers each (mV, mA). iOS charges 10-45 C and lowers the current by
+ * temperature and voltage instead of cutting the USB input.
+ */
+&tristar_charger {
+	apple,charge-currents = [e8 03 dc 05 03 00 00 00 04 10 f5 03 68 10 f5 03 ff ff f5 03
+				 dc 05 d0 07 03 00 00 00 04 10 e4 09 68 10 e9 07 ff ff f5 03
+				 d0 07 94 11 03 00 00 00 04 10 e4 09 68 10 e4 09 ff ff e9 07];
+};
