@@ -1063,3 +1063,36 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	/delete-property/ status;
 	timeout-sec = <30>;
 };
+
+/ {
+	chosen {
+		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
+		stdout-path = "usbserial0:115200n8";
+	};
+};
+
+&{/memory@48000000} {
+	/* TRM ch.9.3.3.1 System and Memory - external RAM address window. */
+	reg = <0x48000000 0x02000000>;
+};
+
+/*
+ * Keep the optional CSI camera and its fixed DMA pool disabled in the
+ * default profile so PSRAM stays available to Linux.
+ * TRM ch.34 CSI Bridge: CSI_BRIG_CSI_EN_REG.CSI_BRIG_CSI_BRIG_EN.
+ */
+&{/soc/i2c@500c5000/camera@36} {
+	status = "disabled";
+};
+
+&p4_fb {
+	status = "disabled";
+};
+
+&{/reserved-memory/framebuffer@49000000} {
+	status = "disabled";
+};
+
+&camera_buffers {
+	status = "disabled";
+};

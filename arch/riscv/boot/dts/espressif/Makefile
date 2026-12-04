@@ -50,11 +50,11 @@ dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-radio-bluetooth.dtbo
 dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-radio-combo.dtbo
 dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-lp.dtbo
 
-dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-waveshare-pico-mmu.dtb
-DTC_FLAGS_esp32p4-waveshare-pico-mmu := -@
-dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-generic-mmu.dtb esp32p4-waveshare-wifi6-dev-kit-mmu.dtb
-DTC_FLAGS_esp32p4-generic-mmu := -@
-DTC_FLAGS_esp32p4-waveshare-wifi6-dev-kit-mmu := -@
+dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-waveshare-pico.dtb
+DTC_FLAGS_esp32p4-waveshare-pico := -@
+dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-generic.dtb esp32p4-waveshare-wifi6-dev-kit.dtb
+DTC_FLAGS_esp32p4-generic := -@
+DTC_FLAGS_esp32p4-waveshare-wifi6-dev-kit := -@
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-uart1.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-uart2.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-uart3.dtbo

@@ -17,8 +17,9 @@
 		     "espressif,esp32p4-generic", "espressif,esp32p4";
 
 	chosen {
-		/* Sole USB Type-C port connects to CH343 -> UART0 (serial0). */
+		/* TRM ch.46 UART — sole USB Type-C port connects to CH343 -> UART0 (serial0). */
 		stdout-path = "serial0:115200n8";
+		bootargs = "clk_ignore_unused slub_max_order=0 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 
 	aliases {
@@ -704,4 +705,13 @@
 &mwdt1 {
 	/delete-property/ status;
 	timeout-sec = <30>;
+};
+
+/*
+ * TRM ch.56 USB Serial/JTAG — sole Type-C port on Waveshare ESP32-P4-Pico is
+ * wired to the CH343 UART0 bridge, so disable USB Serial/JTAG to keep UART0
+ * as the only serial port.
+ */
+&usb_serial_jtag {
+	status = "disabled";
 };
