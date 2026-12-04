@@ -58,6 +58,14 @@
 
 #define APPLE_ANS_T8103_MAX_PEND_CMDS_CTRL 0x1210
 
+/*
+ * Probably a chicken bit: while it is set, the A13 fails every command with
+ * a zero PRP, including those that use no data, as BAD_CMD or
+ * NULL_PRP_PTR_ERR in the coprocessor's syslog.
+ */
+#define APPLE_ANS_UNKNOWN_CTRL	 0x24008
+#define APPLE_ANS_PRP_NULL_CHECK BIT(11)
+
 #define APPLE_ANS_BOOT_STATUS	 0x1300
 #define APPLE_ANS_BOOT_STATUS_OK 0xde71ce55
 
@@ -130,7 +138,13 @@ struct apple_nvmmu_tcb {
 	__le64 prp1;
 	__le64 prp2;
 	u8 _unk2[16];
-	u8 aes_iv[8];
+	union {
+		u8 aes_iv[8];
+		struct {
+			__le32 cdw14;
+			__le32 cdw15;
+		};
+	};
 	u8 _aes_unk[64];
 };
 
@@ -194,6 +208,9 @@ struct apple_nvme_iod {
 	int nents; /* Used in scatterlist */
 	dma_addr_t first_dma;
 	unsigned int dma_len; /* length of single DMA segment mapping */
+	dma_addr_t sart_data_addr;
+	size_t sart_data_size;
+	bool sart_data_mapped;
 	struct scatterlist *sg;
 };
 
@@ -222,6 +239,28 @@ struct apple_nvme_hw {
 	 * A11 and the M1 family run without them.
 	 */
 	bool sart_filters_queues;
+	/*
+	 * The step a SART entry's address and size go in. 0 is 4K, enough
+	 * for the A12; the A13's entries go in 16K.
+	 */
+	u32 sart_granule;
+	/*
+	 * The SART filters each request's data as well. With only a few
+	 * entries left after the queues and RTKit buffers, a request maps a
+	 * single segment and only io_queue_depth of them are in flight; the
+	 * queue structures share one entry per queue.
+	 */
+	bool sart_filters_data;
+	/* IO tag set depth, reserved admin tags included; 0 is the default. */
+	u32 io_queue_depth;
+	/*
+	 * The translation block mirrors the command: its first word carries
+	 * the opcode and command id with the DMA direction, the block takes
+	 * CDW14/15 as well, and writing that first word last publishes it.
+	 */
+	bool tcb_mirrors_command;
+	/* Clear APPLE_ANS_PRP_NULL_CHECK before the controller runs. */
+	bool clear_prp_null_check;
 };
 
 struct apple_nvme {
@@ -290,10 +329,25 @@ static void apple_nvme_rtkit_crashed(void *cookie, const void *crashlog, size_t 
 	nvme_reset_ctrl(&anv->ctrl);
 }
 
+static size_t apple_nvme_sart_granule(struct apple_nvme *anv)
+{
+	return anv->hw->sart_granule ?: SZ_4K;
+}
+
+/* Where entries go in a coarser step, buffers fill whole steps. */
+static size_t apple_nvme_sart_size(struct apple_nvme *anv, size_t size)
+{
+	if (!anv->hw->sart_granule)
+		return size;
+
+	return ALIGN(size, anv->hw->sart_granule);
+}
+
 static int apple_nvme_sart_dma_setup(void *cookie,
 				     struct apple_rtkit_shmem *bfr)
 {
 	struct apple_nvme *anv = cookie;
+	size_t alloc_size;
 	int ret;
 
 	if (bfr->iova)
@@ -301,14 +355,15 @@ static int apple_nvme_sart_dma_setup(void *cookie,
 	if (!bfr->size)
 		return -EINVAL;
 
+	alloc_size = apple_nvme_sart_size(anv, bfr->size);
 	bfr->buffer =
-		dma_alloc_coherent(anv->dev, bfr->size, &bfr->iova, GFP_KERNEL);
+		dma_alloc_coherent(anv->dev, alloc_size, &bfr->iova, GFP_KERNEL);
 	if (!bfr->buffer)
 		return -ENOMEM;
 
-	ret = apple_sart_add_allowed_region(anv->sart, bfr->iova, bfr->size);
+	ret = apple_sart_add_allowed_region(anv->sart, bfr->iova, alloc_size);
 	if (ret) {
-		dma_free_coherent(anv->dev, bfr->size, bfr->buffer, bfr->iova);
+		dma_free_coherent(anv->dev, alloc_size, bfr->buffer, bfr->iova);
 		bfr->buffer = NULL;
 		return -ENOMEM;
 	}
@@ -320,9 +375,10 @@ static void apple_nvme_sart_dma_destroy(void *cookie,
 					struct apple_rtkit_shmem *bfr)
 {
 	struct apple_nvme *anv = cookie;
+	size_t alloc_size = apple_nvme_sart_size(anv, bfr->size);
 
-	apple_sart_remove_allowed_region(anv->sart, bfr->iova, bfr->size);
-	dma_free_coherent(anv->dev, bfr->size, bfr->buffer, bfr->iova);
+	apple_sart_remove_allowed_region(anv->sart, bfr->iova, alloc_size);
+	dma_free_coherent(anv->dev, alloc_size, bfr->buffer, bfr->iova);
 }
 
 static const struct apple_rtkit_ops apple_nvme_rtkit_ops = {
@@ -361,6 +417,47 @@ static void apple_nvmmu_fill_tcb(struct apple_nvme_queue *q,
 		tcb->dma_flags = APPLE_ANS_TCB_DMA_FROM_DEVICE;
 }
 
+static u32 apple_nvmmu_tcb_word0(struct nvme_command *cmd)
+{
+	u32 word0 = le32_to_cpu(*(__le32 *)cmd);
+
+	word0 &= ~((APPLE_ANS_TCB_DMA_FROM_DEVICE |
+		    APPLE_ANS_TCB_DMA_TO_DEVICE) << 8);
+	if (nvme_is_write(cmd))
+		word0 |= APPLE_ANS_TCB_DMA_TO_DEVICE << 8;
+	else
+		word0 |= APPLE_ANS_TCB_DMA_FROM_DEVICE << 8;
+
+	return word0;
+}
+
+/* Fill all but the first word, which apple_nvmmu_publish_tcb() writes. */
+static void apple_nvmmu_fill_tcb_mirror(struct apple_nvme_queue *q,
+					struct nvme_command *cmd,
+					unsigned int slot)
+{
+	struct apple_nvmmu_tcb *tcb = &q->tcbs[slot];
+
+	WRITE_ONCE(*(__le32 *)tcb, 0);
+	memset((u8 *)tcb + sizeof(__le32), 0, sizeof(*tcb) - sizeof(__le32));
+	tcb->length = cmd->rw.length;
+	tcb->prp1 = cmd->common.dptr.prp1;
+	tcb->prp2 = cmd->common.dptr.prp2;
+	tcb->cdw14 = ((__le32 *)cmd)[14];
+	tcb->cdw15 = ((__le32 *)cmd)[15];
+}
+
+static void apple_nvmmu_publish_tcb(struct apple_nvme_queue *q,
+				    struct nvme_command *cmd,
+				    unsigned int slot)
+{
+	/* Make every other field visible before the first word. */
+	dma_wmb();
+	WRITE_ONCE(*(__le32 *)&q->tcbs[slot],
+		   cpu_to_le32(apple_nvmmu_tcb_word0(cmd)));
+	dma_wmb();
+}
+
 static void apple_nvme_submit_cmd_ring(struct apple_nvme_queue *q,
 				  struct nvme_command *cmd)
 {
@@ -379,7 +476,9 @@ static void apple_nvme_submit_cmd_ring(struct apple_nvme_queue *q,
 	 * "duplicate tag error for tag 24576" on the third admin command, so
 	 * the firmware keeps its own record of outstanding tags.
 	 */
-	if (anv->hw->has_nvmmu)
+	if (anv->hw->tcb_mirrors_command)
+		apple_nvmmu_fill_tcb_mirror(q, cmd, q->sq_tail);
+	else if (anv->hw->has_nvmmu)
 		apple_nvmmu_fill_tcb(q, cmd, q->sq_tail);
 
 	if (q->is_adminq || anv->hw->has_nvmmu)
@@ -387,6 +486,9 @@ static void apple_nvme_submit_cmd_ring(struct apple_nvme_queue *q,
 	else
 		memcpy((void *)q->sqes + (q->sq_tail << APPLE_NVME_IOSQES),
 			cmd, sizeof(*cmd));
+
+	if (anv->hw->tcb_mirrors_command)
+		apple_nvmmu_publish_tcb(q, cmd, q->sq_tail);
 
 	if (++q->sq_tail == apple_nvme_queue_depth(q))
 		q->sq_tail = 0;
@@ -460,9 +562,46 @@ static void apple_nvme_free_prps(struct apple_nvme *anv, struct request *req)
 	}
 }
 
+static int apple_nvme_sart_map_data(struct apple_nvme *anv,
+				    struct apple_nvme_iod *iod,
+				    dma_addr_t dma_addr, size_t size)
+{
+	size_t granule = apple_nvme_sart_granule(anv);
+	dma_addr_t start;
+	size_t len;
+	int ret;
+
+	if (!anv->hw->sart_filters_data)
+		return 0;
+
+	start = ALIGN_DOWN(dma_addr, granule);
+	len = ALIGN(dma_addr + size, granule) - start;
+	ret = apple_sart_add_allowed_region(anv->sart, start, len);
+	if (ret)
+		return ret;
+
+	iod->sart_data_addr = start;
+	iod->sart_data_size = len;
+	iod->sart_data_mapped = true;
+	return 0;
+}
+
+static void apple_nvme_sart_unmap_data(struct apple_nvme *anv,
+				       struct apple_nvme_iod *iod)
+{
+	if (!iod->sart_data_mapped)
+		return;
+
+	apple_sart_remove_allowed_region(anv->sart, iod->sart_data_addr,
+					 iod->sart_data_size);
+	iod->sart_data_mapped = false;
+}
+
 static void apple_nvme_unmap_data(struct apple_nvme *anv, struct request *req)
 {
 	struct apple_nvme_iod *iod = blk_mq_rq_to_pdu(req);
+
+	apple_nvme_sart_unmap_data(anv, iod);
 
 	if (iod->dma_len) {
 		dma_unmap_page(anv->dev, iod->first_dma, iod->dma_len,
@@ -603,6 +742,13 @@ static blk_status_t apple_nvme_setup_prp_simple(struct apple_nvme *anv,
 		return BLK_STS_RESOURCE;
 	iod->dma_len = bv->bv_len;
 
+	if (apple_nvme_sart_map_data(anv, iod, iod->first_dma, bv->bv_len)) {
+		dma_unmap_page(anv->dev, iod->first_dma, iod->dma_len,
+			       rq_dma_dir(req));
+		iod->dma_len = 0;
+		return BLK_STS_RESOURCE;
+	}
+
 	cmnd->dptr.prp1 = cpu_to_le64(iod->first_dma);
 	if (bv->bv_len > first_prp_len)
 		cmnd->dptr.prp2 = cpu_to_le64(iod->first_dma + first_prp_len);
@@ -639,11 +785,19 @@ static blk_status_t apple_nvme_map_data(struct apple_nvme *anv,
 	if (!nr_mapped)
 		goto out_free_sg;
 
+	if (anv->hw->sart_filters_data &&
+	    (nr_mapped != 1 ||
+	     apple_nvme_sart_map_data(anv, iod, sg_dma_address(iod->sg),
+				      sg_dma_len(iod->sg))))
+		goto out_unmap_sg;
+
 	ret = apple_nvme_setup_prps(anv, req, &cmnd->rw);
 	if (ret != BLK_STS_OK)
-		goto out_unmap_sg;
+		goto out_unmap_sart;
 	return BLK_STS_OK;
 
+out_unmap_sart:
+	apple_nvme_sart_unmap_data(anv, iod);
 out_unmap_sg:
 	dma_unmap_sg(anv->dev, iod->sg, iod->nents, rq_dma_dir(req));
 out_free_sg:
@@ -849,6 +1003,7 @@ static blk_status_t apple_nvme_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	iod->npages = -1;
 	iod->nents = 0;
+	iod->sart_data_mapped = false;
 
 	/*
 	 * We should not need to do this, but we're still using this to
@@ -1190,7 +1345,10 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	 */
 	anv->ctrl.max_hw_sectors = min_t(u32, NVME_MAX_KB_SZ << 1,
 					 dma_max_mapping_size(anv->dev) >> 9);
-	anv->ctrl.max_segments = NVME_MAX_SEGS;
+	if (anv->hw->sart_filters_data)
+		anv->ctrl.max_segments = 1;
+	else
+		anv->ctrl.max_segments = NVME_MAX_SEGS;
 
 	dma_set_max_seg_size(anv->dev, 0xffffffff);
 
@@ -1216,6 +1374,11 @@ static void apple_nvme_reset_work(struct work_struct *work)
 		writel(anv->hw->nvmmu_tcbs - 1,
 			anv->mmio_nvme + APPLE_NVMMU_NUM_TCBS);
 	}
+
+	if (anv->hw->clear_prp_null_check)
+		writel(readl(anv->mmio_nvme + APPLE_ANS_UNKNOWN_CTRL) &
+			~APPLE_ANS_PRP_NULL_CHECK,
+			anv->mmio_nvme + APPLE_ANS_UNKNOWN_CTRL);
 
 	/* Setup the admin queue */
 	aqa = APPLE_NVME_AQ_DEPTH - 1;
@@ -1430,7 +1593,10 @@ static int apple_nvme_alloc_tagsets(struct apple_nvme *anv)
 	 * must be marked as reserved in the IO queue.
 	 */
 	anv->tagset.reserved_tags = APPLE_NVME_AQ_DEPTH;
-	anv->tagset.queue_depth = anv->hw->max_queue_depth - 1;
+	if (anv->hw->io_queue_depth)
+		anv->tagset.queue_depth = anv->hw->io_queue_depth;
+	else
+		anv->tagset.queue_depth = anv->hw->max_queue_depth - 1;
 	anv->tagset.timeout = NVME_IO_TIMEOUT;
 	anv->tagset.numa_node = NUMA_NO_NODE;
 	anv->tagset.cmd_size = sizeof(struct apple_nvme_iod);
@@ -1452,18 +1618,53 @@ static int apple_nvme_alloc_tagsets(struct apple_nvme *anv)
 
 /*
  * Where the SART is all that stands between ANS and memory, a queue needs an
- * entry of its own, rounded out to 4K, or the firmware's fetch from it fails.
+ * entry of its own, rounded out to the SART's step, or the firmware's fetch
+ * from it fails.
  */
 static int apple_nvme_sart_allow(struct apple_nvme *anv, dma_addr_t addr,
 				 size_t size)
 {
-	dma_addr_t start = ALIGN_DOWN(addr, SZ_4K);
+	size_t granule = apple_nvme_sart_granule(anv);
+	dma_addr_t start = ALIGN_DOWN(addr, granule);
 
 	if (!anv->hw->sart_filters_queues)
 		return 0;
 
 	return apple_sart_add_allowed_region(anv->sart, start,
-					     ALIGN(addr + size, SZ_4K) - start);
+					     ALIGN(addr + size, granule) - start);
+}
+
+/*
+ * Where SART entries are scarce, one coherent allocation holds a queue's
+ * completions, submissions and translation blocks, each starting on a SART
+ * step, so the queue takes a single entry.
+ */
+static int apple_nvme_queue_alloc_shared(struct apple_nvme *anv,
+					 struct apple_nvme_queue *q,
+					 size_t cq_size, size_t sq_size,
+					 size_t tcb_size)
+{
+	size_t cq_alloc = apple_nvme_sart_size(anv, cq_size);
+	size_t sq_alloc = apple_nvme_sart_size(anv, sq_size);
+	size_t tcb_alloc = apple_nvme_sart_size(anv, tcb_size);
+	dma_addr_t dma;
+	void *mem;
+
+	mem = dmam_alloc_coherent(anv->dev, cq_alloc + sq_alloc + tcb_alloc,
+				  &dma, GFP_KERNEL);
+	if (!mem)
+		return -ENOMEM;
+
+	q->cqes = mem;
+	q->cq_dma_addr = dma;
+	q->sqes = mem + cq_alloc;
+	q->sq_dma_addr = dma + cq_alloc;
+	if (tcb_size) {
+		q->tcbs = mem + cq_alloc + sq_alloc;
+		q->tcb_dma_addr = dma + cq_alloc + sq_alloc;
+	}
+
+	return apple_nvme_sart_allow(anv, dma, cq_alloc + sq_alloc + tcb_alloc);
 }
 
 static int apple_nvme_queue_alloc(struct apple_nvme *anv,
@@ -1472,6 +1673,17 @@ static int apple_nvme_queue_alloc(struct apple_nvme *anv,
 	unsigned int depth = apple_nvme_queue_depth(q);
 	size_t iosq_size;
 	int ret;
+
+	if (anv->hw->sart_filters_data) {
+		/* Only parts with an NVMMU and 64 byte entries get here. */
+		ret = apple_nvme_queue_alloc_shared(anv, q,
+			depth * sizeof(struct nvme_completion),
+			depth * sizeof(struct nvme_command),
+			anv->hw->nvmmu_tcbs * sizeof(struct apple_nvmmu_tcb));
+		if (ret)
+			return ret;
+		goto out;
+	}
 
 	q->cqes = dmam_alloc_coherent(anv->dev,
 				      depth * sizeof(struct nvme_completion),
@@ -1522,6 +1734,7 @@ static int apple_nvme_queue_alloc(struct apple_nvme *anv,
 			return ret;
 	}
 
+out:
 	/*
 	 * initialize phase to make sure the allocated and empty memory
 	 * doesn't look like a full cq already.
@@ -1855,6 +2068,24 @@ static const struct apple_nvme_hw apple_nvme_t8020_hw = {
 	.sart_filters_queues = true,
 };
 
+/*
+ * The A13: the A12's NVMMU and ring queues, behind a SART that works in 16K
+ * steps and filters request data too. Four IO requests and one admin
+ * command fit in the entries left after the queues and RTKit buffers.
+ */
+static const struct apple_nvme_hw apple_nvme_t8030_hw = {
+	.has_nvmmu = true,
+	.has_linear_sq = false,
+	.max_queue_depth = 16,
+	.nvmmu_tcbs = 64,
+	.sart_filters_queues = true,
+	.sart_granule = SZ_16K,
+	.sart_filters_data = true,
+	.io_queue_depth = APPLE_NVME_AQ_DEPTH + 4,
+	.tcb_mirrors_command = true,
+	.clear_prp_null_check = true,
+};
+
 static const struct apple_nvme_hw apple_nvme_t8103_hw = {
 	.has_nvmmu = true,
 	.has_linear_sq = true,
@@ -1874,6 +2105,7 @@ static const struct apple_nvme_hw apple_nvme_t8132_hw = {
 static const struct of_device_id apple_nvme_of_match[] = {
 	{ .compatible = "apple,t8015-nvme-ans2", .data = &apple_nvme_t8015_hw },
 	{ .compatible = "apple,t8020-nvme-ans2", .data = &apple_nvme_t8020_hw },
+	{ .compatible = "apple,t8030-nvme-ans2", .data = &apple_nvme_t8030_hw },
 	{ .compatible = "apple,t8103-nvme-ans2", .data = &apple_nvme_t8103_hw },
 	{ .compatible = "apple,t8132-nvme-ans2", .data = &apple_nvme_t8132_hw },
 	{ .compatible = "apple,nvme-ans2", .data = &apple_nvme_t8103_hw },
