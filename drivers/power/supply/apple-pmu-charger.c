@@ -26,6 +26,11 @@
  *    backoff (0x02 readback -> step down 8 codes) as a safety net, and
  *    derating to 100 mA above 45 C (or on missing battery temperature) until
  *    below 40 C.
+ *  - A board without the data monitor PHY ("dmon" in phys) has no way to
+ *    tell sources apart, so it keeps the fixed 1000 mA target the driver
+ *    always gave it (iBEC's value for a charger it does not know; a Mac's
+ *    port gave it without a sag), with the same sag backoff, instead of
+ *    the 500 mA fallback for unidentified sources.
  *
  * Register write rules:
  *  - Only the chip's input-limit register (ilim_reg) and, during ADC
@@ -89,6 +94,7 @@
 #define ILIM_STEP_MS		10
 #define ILIM_HANDOFF_MA		100
 #define ILIM_FALLBACK_MA	500
+#define ILIM_UNDETECTED_MA	1000	/* no D+/D- wiring: the fixed target */
 #define ILIM_BC12_DCP_MA	1500
 
 #define ATTACH_SETTLE_MS	50
@@ -368,6 +374,12 @@ clear:
 	return ret;
 }
 
+/* Whether the board is wired for D+/D- source detection. */
+static bool pmu_chg_can_detect(const struct pmu_chg *c)
+{
+	return c->dmon_phy && c->chip->adc.ctl_reg;
+}
+
 /* Sample one USB data-monitor mode through the S5L PHY + PMU ADC. */
 static int pmu_chg_measure_dmon(struct pmu_chg *c,
 				enum apple_s5l_usbphy_dmon_mode mode,
@@ -376,7 +388,7 @@ static int pmu_chg_measure_dmon(struct pmu_chg *c,
 {
 	int ret;
 
-	if (!c->dmon_phy || !c->chip->adc.ctl_reg)
+	if (!pmu_chg_can_detect(c))
 		return -EOPNOTSUPP;
 
 	ret = apple_s5l_usbphy_set_dmon(c->dmon_phy, mode);
@@ -505,7 +517,7 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 	 * Hold USB pull-up off while measuring D+/D- so the 1.5 kOhm D+
 	 * pull-up does not distort Apple BrickID voltage dividers.
 	 */
-	if (c->dmon_phy && c->chip->adc.ctl_reg) {
+	if (pmu_chg_can_detect(c)) {
 		pmu_chg_set_usb(c, false);
 		msleep(ATTACH_SETTLE_MS);
 
@@ -558,6 +570,19 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 	/* No BrickID or hardware BC1.2: release USB so a host can enumerate. */
 	pmu_chg_set_usb(c, true);
 	c->identified = true;
+
+	/*
+	 * Without D+/D- wiring nothing here can tell a charger from a host
+	 * port, and the 1.5 s check below would end at the 500 mA fallback on
+	 * every source. Keep the fixed target such boards always had; a source
+	 * that cannot give it sags and gets the usual backoff.
+	 */
+	if (!pmu_chg_can_detect(c)) {
+		c->source_ma = min_t(unsigned int, ILIM_UNDETECTED_MA,
+				     pmu_chg_max_ma(c));
+		dev_info(c->dev, "source: not detectable on this board, %u mA\n",
+			 c->source_ma);
+	}
 }
 
 /*
@@ -580,7 +605,7 @@ static bool pmu_chg_check_no_host(struct pmu_chg *c)
 
 	c->dcp_checked = true;
 
-	if (c->dmon_phy && c->chip->adc.ctl_reg) {
+	if (pmu_chg_can_detect(c)) {
 		ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DM,
 					   DMON_SETTLE_MS, &dm_mv);
 		if (!ret && dm_mv >= SHORTED_DCP_DM_MV) {
@@ -860,7 +885,9 @@ static int pmu_chg_set(struct power_supply *psy, enum power_supply_property psp,
 		c->dcp_checked = true;
 		if (c->usb_type == POWER_SUPPLY_USB_TYPE_UNKNOWN) {
 			c->usb_type = POWER_SUPPLY_USB_TYPE_SDP;
-			c->source_ma = 0;
+			/* Undetectable boards keep their fixed target. */
+			if (pmu_chg_can_detect(c))
+				c->source_ma = 0;
 			changed = true;
 		}
 	} else if (report_ma == 0) {
