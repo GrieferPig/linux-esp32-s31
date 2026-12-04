@@ -186,6 +186,7 @@
 			gpios = <&gpio 36 1>;
 			linux,code = <172>;	/* KEY_HOMEPAGE */
 			debounce-interval = <20>;
+			wakeup-source;
 		};
 
 		hold {
@@ -193,6 +194,7 @@
 			gpios = <&gpio 37 1>;
 			linux,code = <116>;	/* KEY_POWER */
 			debounce-interval = <20>;
+			wakeup-source;
 		};
 
 		volume-up {
