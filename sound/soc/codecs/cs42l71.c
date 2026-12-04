@@ -1450,12 +1450,19 @@ static void cs42l71_jack_update(struct cs42l71 *cs)
 		else
 			cs42l71_htd_idle(cs);
 	}
+	cs->jack_type = type;
+	mutex_unlock(&cs->lock);
+
 	dev_info(cs->dev, "%s (0x100077 = %#04x)\n",
 		 !present ? "unplugged" :
 		 type == SND_JACK_HEADSET ? "headset with mic" : "headphones",
 		 v);
-	cs->jack_type = type;
+	/*
+	 * Outside cs->lock: the report syncs DAPM under the card's dapm_mutex,
+	 * and DAPM events of this codec take cs->lock under that mutex.
+	 */
 	snd_soc_jack_report(&cs->jack, type, SND_JACK_HEADSET | SND_JACK_BTN_0);
+	return;
 out:
 	mutex_unlock(&cs->lock);
 }
