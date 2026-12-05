@@ -23,21 +23,8 @@
 		als0 = &als0;
 		aop = &aop;
 		bluetooth0 = &bluetooth;
-		nvme-hmb = &nvme_hmb;
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi;
-	};
-
-	reserved-memory {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		/* The boot loader fills this from the ADT's sart-region. */
-		nvme_hmb: nvme-hmb@0 {
-			reg = <0 0 0 0>;
-			no-map;
-		};
 	};
 
 	/* WLAN REG_ON is the D2401's GPIO 1 (ADT wlan function-reg_on). */
@@ -366,16 +353,11 @@
 	status = "okay";
 };
 
-&pcie0_dart0 {
-	status = "okay";
-};
-
 &pcie0_dart2 {
 	status = "okay";
 };
 
 &pcie0 {
-	apple,nvme-hmb = <&nvme_hmb>;
 	/* Storage is bus 1, Wi-Fi bus 2, each behind its own DART. */
 	iommu-map = <0x100 &pcie0_dart0 0 0x0 0x80000000 0x0 0x3c000000 1>,
 		    <0x200 &pcie0_dart2 0 0x0 0x80000000 0x0 0x3ffff000 1>;
@@ -383,19 +365,6 @@
 	pinctrl-0 = <&storage_clkreq>, <&wifi_clkreq>;
 	pinctrl-names = "default";
 	status = "okay";
-
-	pci@0,0 {
-		device_type = "pci";
-		reg = <0x0 0x0 0x0 0x0 0x0>;
-		bus-range = <1 1>;
-		max-link-speed = <3>;
-		reset-gpios = <&pinctrl_ap 10 GPIO_ACTIVE_LOW>;
-		apple,manual-availability-iommu = <&pcie0_dart0 0>;
-
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges;
-	};
 
 	/* ADT pci-bridge2: MSI vectors 16-19, 2.5 GT/s. */
 	pci@2,0 {
@@ -431,10 +400,6 @@
 	bluetooth_uart3_pins: bluetooth-uart3-pins {
 		pinmux = <APPLE_PINMUX(145, 1)>,
 			 <APPLE_PINMUX(147, 1)>;
-	};
-
-	storage_clkreq: storage-clkreq-pins {
-		pinmux = <APPLE_PINMUX(13, 1)>;
 	};
 
 	wifi_clkreq: wifi-clkreq-pins {

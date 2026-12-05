@@ -10,6 +10,7 @@
 / {
 	aliases {
 		ausbphy0 = &ausbphy0; /* Used by loader */
+		nvme-hmb = &nvme_hmb;
 		serial0 = &serial0;
 	};
 
@@ -39,7 +40,11 @@
 		#size-cells = <2>;
 		ranges;
 
-		/* To be filled by loader */
+		/* The boot loader fills this from the ADT's sart-region. */
+		nvme_hmb: nvme-hmb@0 {
+			reg = <0 0 0 0>;
+			no-map;
+		};
 	};
 };
 
@@ -85,6 +90,39 @@
 
 &serial0 {
 	status = "okay";
+};
+
+/*
+ * Storage: the ANS NVMe endpoint on root port 0, the same on every A10X
+ * board (ADT apcie/pci-bridge0: PERST# GPIO 10, CLKREQ# GPIO 13, 8 GT/s).
+ * Boards turn the root complex on with their own iommu-map and CLKREQ#
+ * pins, which list every port they use.
+ */
+&pcie0 {
+	apple,nvme-hmb = <&nvme_hmb>;
+
+	pci@0,0 {
+		device_type = "pci";
+		reg = <0x0 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		max-link-speed = <3>;
+		reset-gpios = <&pinctrl_ap 10 GPIO_ACTIVE_LOW>;
+		apple,manual-availability-iommu = <&pcie0_dart0 0>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+	};
+};
+
+&pcie0_dart0 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	storage_clkreq: storage-clkreq-pins {
+		pinmux = <APPLE_PINMUX(13, 1)>;
+	};
 };
 
 /* The boot loader set up the display; nothing restores it after power loss. */
