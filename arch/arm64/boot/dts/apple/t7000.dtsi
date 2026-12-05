@@ -26,6 +26,17 @@
 		clock-output-names = "clkref";
 	};
 
+	/*
+	 * The NCO's reference. Its rate is in the clock-frequencies table that
+	 * iBoot fills in (the NCO's first clock-id, 0x10b); the IPSW ADT leaves
+	 * it 0, so each board sets it.
+	 */
+	nco_clkref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-output-names = "nco_ref";
+	};
+
 	spi1_clk: clock-spi1 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -236,6 +247,57 @@
 			status = "disabled";
 		};
 
+		/* ADT i2s-switch,t7000: AppleAE2I2SSwitch3, as on T7001 and S8000 */
+		i2s_switch: syscon@20a003000 {
+			compatible = "apple,t7001-i2s-switch", "syscon";
+			reg = <0x2 0x0a003000 0x0 0x1000>;
+			status = "disabled";
+		};
+
+		/*
+		 * MCA0: ADT mca,t7000, mca-version 1, the headset/microphone
+		 * codec link: i2s-switch aud0 to pin0, SmartIO 0x28 TX / 0x29 RX,
+		 * MCLK word at 0x20a002000.
+		 */
+		mca0: mca@20a0a0000 {
+			compatible = "apple,s5l8960x-mca";
+			reg = <0x2 0x0a0a0000 0x0 0x4000>,
+			      <0x2 0x0a002000 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 169 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca0>;
+			dmas = <&sio 0x28>, <&sio 0x29>;
+			dma-names = "tx", "rx";
+			apple,i2s-switch = <&i2s_switch 0 0>;
+			#clock-cells = <0>;
+			clock-output-names = "mca0-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * MCA2: ADT mca,t7000, mca-version 1, the speaker amplifier
+		 * link: i2s-switch aud2 to pin2, SmartIO 0x2c TX, MCLK word
+		 * at 0x20a002008.
+		 */
+		mca2: mca@20a0a8000 {
+			compatible = "apple,s5l8960x-mca-tdm";
+			reg = <0x2 0x0a0a8000 0x0 0x4000>,
+			      <0x2 0x0a002008 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 171 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca2>;
+			dmas = <&sio 0x2c>;
+			dma-names = "tx";
+			apple,i2s-switch = <&i2s_switch 2 2>;
+			#clock-cells = <0>;
+			clock-output-names = "mca2-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
 		serial0: serial@20a0c0000 {
 			compatible = "apple,s5l-uart";
 			reg = <0x2 0x0a0c0000 0x0 0x4000>;
@@ -366,6 +428,22 @@
 			status = "disabled";
 		};
 
+		sio: dma-controller@20ae00000 {
+			compatible = "apple,t7000-sio";
+			reg = <0x2 0x0ae00000 0x0 0x2000>;
+			reg-names = "a7iop";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 149 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 148 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 151 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 150 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_sio>;
+			firmware-name = "apple/t7000-smartio.bin";
+			dma-channels = <64>;
+			#dma-cells = <1>;
+			status = "disabled";
+		};
+
 		bus@20c000000 {
 			compatible = "apple,t7000-usb-complex", "apple,s5l8960x-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
@@ -434,6 +512,18 @@
 			#size-cells = <1>;
 
 			reg = <0x2 0xe000000 0 0x24000>;
+		};
+
+		/*
+		 * Five channels 0x1000 apart (MCA0-4 use 0..4). Disabled: the
+		 * reference rate is per board (nco_clkref).
+		 */
+		nco: clock-controller@20e011000 {
+			compatible = "apple,t7001-nco";
+			reg = <0x2 0x0e011000 0x0 0x5000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+			status = "disabled";
 		};
 
 		wdt: watchdog@20e027000 {
