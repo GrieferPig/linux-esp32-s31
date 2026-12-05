@@ -276,6 +276,23 @@
 		};
 
 		/*
+		 * UART2, the link to the iPhone 5s's M7 motion coprocessor
+		 * (Apple's /arm-io/uart2, which carries the oscar node on the
+		 * N51), disabled until a board enables it.
+		 */
+		serial2: serial@20a0a8000 {
+			compatible = "apple,s5l-uart";
+			reg = <0x2 0x0a0a8000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 142 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart2>;
+			status = "disabled";
+		};
+
+		/*
 		 * UART4, the link to the M7 motion coprocessor (Apple's
 		 * /arm-io/uart4, which carries the oscar node, the same on
 		 * every A7 iPad), disabled until a board enables it.
@@ -632,6 +649,12 @@
 			 * the pin after it, as on UART1. UART4 has no flow
 			 * control (ADT no-flow-control).
 			 */
+			/* TX and RX; the ADT's uart2 has no-flow-control. */
+			uart2_pins: uart2-pins {
+				pinmux = <APPLE_PINMUX(36, 1)>,
+					 <APPLE_PINMUX(37, 1)>;
+			};
+
 			uart4_pins: uart4-pins {
 				pinmux = <APPLE_PINMUX(64, 1)>,
 					 <APPLE_PINMUX(65, 1)>;
