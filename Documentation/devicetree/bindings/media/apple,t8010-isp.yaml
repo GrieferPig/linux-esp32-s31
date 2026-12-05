@@ -4,13 +4,13 @@
 $id: http://devicetree.org/schemas/media/apple,t8010-isp.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A9 and A10 camera ISP
+title: Apple A7, A9 and A10 camera ISP
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  The A9's and A10's camera image signal processor, a CPU of its own that
+  The A7's, A9's and A10's camera image signal processor, a CPU of its own that
   runs Apple's firmware and drives the camera sensors. The host loads the
   firmware into a window behind the ISP's DART, powers the sensors and talks
   to the firmware through rings in shared memory.
@@ -18,6 +18,7 @@ description:
 properties:
   compatible:
     enum:
+      - apple,s5l8960x-isp
       - apple,s8000-isp
       - apple,t8010-isp
 
@@ -83,8 +84,8 @@ properties:
   apple,platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: the board's camera platform, which selects the firmware's
-      sensor setup (0x88 on the iPhone 6s, 0x90 on the iPhone 7, 0x91 on
-      the iPhone 7 Plus)
+      sensor setup (0x30 on the iPad mini 2, 0x88 on the iPhone 6s, 0x90 on
+      the iPhone 7, 0x91 on the iPhone 7 Plus)
 
   firmware-name:
     maxItems: 1
@@ -102,7 +103,9 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,s8000-isp
+          enum:
+            - apple,s5l8960x-isp
+            - apple,s8000-isp
     then:
       properties:
         interrupts:
