@@ -521,10 +521,11 @@ static bool apple_dart_s5l8960x_smmu_tcr_matches(struct apple_dart *dart, u32 si
 {
 	u32 smmu;
 
-	if (!dart->smmu)
+	/* the SMMU has four streams, also behind a DART with more */
+	if (!dart->smmu || sid >= DART_S5L8960X_MAX_STREAMS)
 		return true;
 	smmu = readl(dart->smmu + DART_S5L8960X_SMMU_TCR) >> (sid * 8);
-	return !((smmu ^ apple_dart_s5l8960x_read_tcr(dart, sid)) & BIT(7));
+	return !((smmu ^ dart->hw->read_tcr(dart, sid)) & BIT(7));
 }
 
 static void apple_dart_s5l8960x_write_tcr(struct apple_dart *dart, u32 sid, u32 val)
@@ -565,6 +566,30 @@ static u32 apple_dart_t8020_read_tcr(struct apple_dart *dart, u32 sid)
 static void apple_dart_t8020_write_tcr(struct apple_dart *dart, u32 sid, u32 val)
 {
 	writel(val, dart->regs + DART_TCR(dart, sid));
+}
+
+/*
+ * A T8015 DART can sit behind an SMMU of the S5L8960X kind (dart-isp). iOS's
+ * AppleT8015DART enables a stream in the DART first and in the SMMU second;
+ * a stream the SMMU does not translate reaches memory untranslated.
+ */
+static void apple_dart_t8015_write_tcr(struct apple_dart *dart, u32 sid, u32 val)
+{
+	u32 shift = sid * DART_S5L8960X_TCR_BITS_PER_STREAM;
+	unsigned long flags;
+	u32 tcr;
+
+	writel(val, dart->regs + DART_TCR(dart, sid));
+	if (!dart->smmu || sid >= DART_S5L8960X_MAX_STREAMS)
+		return;
+
+	spin_lock_irqsave(&dart->tcr_lock, flags);
+	readl(dart->regs + DART_TCR(dart, sid));
+	tcr = readl(dart->smmu + DART_S5L8960X_SMMU_TCR);
+	tcr &= ~(0x80U << shift);
+	tcr |= (val & 0x80U) << shift;
+	writel(tcr, dart->smmu + DART_S5L8960X_SMMU_TCR);
+	spin_unlock_irqrestore(&dart->tcr_lock, flags);
 }
 
 static void apple_dart_hw_disable_dma(struct apple_dart_stream_map *stream_map)
@@ -788,6 +813,9 @@ static void apple_dart_t8015_set_configs(struct apple_dart *dart)
 		writel(dart->diag_config, dart->regs + DART_T8015_DIAG_CONFIG);
 	if (dart->has_fetch_config)
 		writel(dart->fetch_config, dart->regs + DART_T8015_FETCH_CONFIG);
+	if (dart->smmu && dart->has_error_reflector)
+		writel(dart->error_reflector,
+		       dart->smmu + DART_S5L8960X_SMMU_REFLECTOR);
 }
 
 /* Page tables and IOVA window of the S5L8960X family */
@@ -2112,7 +2140,7 @@ static int apple_dart_probe(struct platform_device *pdev)
 		return -EINVAL;
 	}
 
-	if (dart->hw->type == DART_S5L8960X) {
+	if (apple_dart_s5l8960x_family(dart)) {
 		smmu_res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "smmu");
 		if (smmu_res) {
 			dart->smmu = devm_ioremap_resource(dev, smmu_res);
@@ -2317,7 +2345,7 @@ static const struct apple_dart_hw apple_dart_hw_t8015 = {
 	.irq_handler = apple_dart_t8020_irq,
 	.invalidate_tlb = apple_dart_t8015_hw_invalidate_tlb,
 	.read_tcr = apple_dart_t8020_read_tcr,
-	.write_tcr = apple_dart_t8020_write_tcr,
+	.write_tcr = apple_dart_t8015_write_tcr,
 	.oas = 36,
 	.fmt = APPLE_DART,
 	.max_sid_count = 16,
