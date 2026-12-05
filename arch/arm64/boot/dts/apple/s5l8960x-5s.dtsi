@@ -169,6 +169,24 @@
 	};
 };
 
+/*
+ * The battery gauge on UART5's HDQ line: a BQ27540 by Apple's device tree
+ * (/arm-io/uart5/gas-gauge, gas-gauge,bq27540), as on the A7 iPads. Apple's
+ * gauge firmware there answers with the BQ27545 register layout, which the
+ * J72 entry reads; the driver only reads the gauge.
+ */
+&serial5 {
+	status = "okay";
+
+	onewire {
+		compatible = "ti,hdq-uart";
+
+		fuel-gauge {
+			compatible = "apple,j72-bq27545", "ti,bq27545-hdq";
+		};
+	};
+};
+
 /* The boot loader set up the display; nothing restores it after power loss. */
 &ps_disp0 {
 	apple,always-on;
