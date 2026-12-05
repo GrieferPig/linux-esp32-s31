@@ -198,7 +198,14 @@
 	touchscreen: touchscreen@0 {
 		compatible = "apple,j171a-touchscreen";
 		reg = <0>;
-		spi-max-frequency = <24000000>;
+		/*
+		 * SPI3 runs from the 24 MHz reference, so K1F19,9's 24 MHz
+		 * gives the smallest divider, 12 MHz on the wire: with a finger
+		 * down, reads pick up stray 1 bits and one-bit slips, and the
+		 * controller ends up answering only zeros. Divider 9 reads
+		 * cleanly.
+		 */
+		spi-max-frequency = <2666667>;
 		spi-cpol;
 		spi-cpha;
 		apple,z2-no-init-ack;
