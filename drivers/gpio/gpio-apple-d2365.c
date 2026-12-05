@@ -120,6 +120,16 @@
  */
 #define D2089_NGPIO		17
 
+/*
+ * D2045 (iPhone 5s), as iOS 12 AppleD2045PMU accesses it: the D2089's code
+ * with a smaller block. The interrupt handler reads the 12 bytes at 0x50
+ * and start masks the 12 bytes at 0x70 (AppleD2045PMU::start, mov w3,#0xc);
+ * ADC conversion complete is event 89. The configuration byte of line n
+ * (0-15) is 0x400 + n, with the D2089's bit layout.
+ */
+#define D2045_EVENT_BYTES	12
+#define D2045_NGPIO		16
+
 #define D2365_GPIO_SPLIT		18
 #define D2365_GPIO_CFG_0_17	0x900
 #define D2365_GPIO_CFG_18_23	0x8bd
@@ -1186,6 +1196,25 @@ static const struct apple_pmic_gpio_info d2089_gpio_info = {
 	.events = &d2089_event_info,
 };
 
+static const struct apple_pmic_event_info d2045_event_info = {
+	.status_base = D2089_EVENTS,
+	.mask_base = D2089_EVENT_MASK,
+	.bytes = D2045_EVENT_BYTES,
+};
+
+static const struct apple_pmic_gpio_info d2045_gpio_info = {
+	.label = "d2045-pmic-gpio",
+	.ngpio = D2045_NGPIO,
+	.input_base = 0x63,
+	.value_mask = D2207_GPIO_VALUE,
+	.direction_mask = D2207_GPIO_MODE_MASK,
+	.input_mode = D2207_GPIO_INPUT,
+	.output_mode = D2207_GPIO_OUTPUT,
+	.inputs_from_mode = true,
+	.config_reg = d2207_gpio_config_reg,
+	.events = &d2045_event_info,
+};
+
 static const struct apple_pmic_event_info d2186_event_info = {
 	.status_base = D2186_EVENTS,
 	.mask_base = D2186_EVENT_MASK,
@@ -1330,6 +1359,10 @@ static const struct apple_pmic_gpio_info d2401_gpio_info = {
 };
 
 static const struct of_device_id d2365_gpio_of_match[] = {
+	{
+		.compatible = "apple,d2045-pmic-gpio",
+		.data = &d2045_gpio_info,
+	},
 	{
 		.compatible = "apple,d2089-pmic-gpio",
 		.data = &d2089_gpio_info,
