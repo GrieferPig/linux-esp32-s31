@@ -274,6 +274,36 @@ APPLE_ANTIGUA_CAM_RAIL(cam_avdd, "antigua-cam-avdd", 0x311);
 APPLE_ANTIGUA_CAM_RAIL(cam0, "antigua-cam0", 0x306);
 
 /*
+ * Autumn (D2401, iPad Pro 2 / A10X): the cameras' rails, enable-only, bit 0
+ * of their LDO enable registers (iPadOS 17.7.11 21H461 AppleD2401PMU::_setLDO
+ * LDO table at 0xfffffff005596094):
+ *   cam1_ldo        pmuL(0x208) -> LDO9  -> 0x304
+ *   cam_avdd_ldo    pmuL(0x210) -> LDO17 -> 0x307
+ *   cam0_ldo        pmuL(0x211) -> LDO18 -> 0x308
+ *   sphere_svdd_ldo pmuL(0x212) -> LDO19 -> 0x309
+ *   cam_avdd_ldo2   pmuL(0x214) -> LDO21 -> 0x30b
+ *   focus_ldo       pmuL(0x21f) -> LDO32 -> 0x302
+ */
+#define APPLE_AUTUMN_CAM_RAIL(_id, _name, _reg)				\
+static const struct regulator_desc apple_autumn_##_id = {		\
+	.name = _name,							\
+	.ops = &apple_pmic_touch_regulator_ops,				\
+	.type = REGULATOR_VOLTAGE,					\
+	.owner = THIS_MODULE,						\
+	.enable_reg = _reg,						\
+	.enable_mask = 0x01,						\
+	.enable_val = 0x01,						\
+	.disable_val = 0,						\
+}
+
+APPLE_AUTUMN_CAM_RAIL(cam_avdd, "autumn-cam-avdd", 0x307);
+APPLE_AUTUMN_CAM_RAIL(cam_avdd2, "autumn-cam-avdd2", 0x30b);
+APPLE_AUTUMN_CAM_RAIL(cam0, "autumn-cam0", 0x308);
+APPLE_AUTUMN_CAM_RAIL(cam1, "autumn-cam1", 0x304);
+APPLE_AUTUMN_CAM_RAIL(cam_focus, "autumn-cam-focus", 0x302);
+APPLE_AUTUMN_CAM_RAIL(cam_sphere, "autumn-cam-sphere", 0x309);
+
+/*
  * Antigua (D2255, iPhone 6s/6s Plus) pmuL(0x219): LDO index 25, enable-only,
  * through register 0x319 bit 0 (iOS 19H422 LDO table 0xfffffff0059cc58e,
  * _setLDO 0xfffffff0069337f4). iOS turns it off when the PMU driver starts
@@ -513,6 +543,30 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,august-touch-analog-regulator",
 		.data = &apple_august_touch_analog,
+	},
+	{
+		.compatible = "apple,autumn-cam-avdd-regulator",
+		.data = &apple_autumn_cam_avdd,
+	},
+	{
+		.compatible = "apple,autumn-cam-avdd2-regulator",
+		.data = &apple_autumn_cam_avdd2,
+	},
+	{
+		.compatible = "apple,autumn-cam0-regulator",
+		.data = &apple_autumn_cam0,
+	},
+	{
+		.compatible = "apple,autumn-cam1-regulator",
+		.data = &apple_autumn_cam1,
+	},
+	{
+		.compatible = "apple,autumn-cam-focus-regulator",
+		.data = &apple_autumn_cam_focus,
+	},
+	{
+		.compatible = "apple,autumn-cam-sphere-regulator",
+		.data = &apple_autumn_cam_sphere,
 	},
 	{
 		.compatible = "apple,amber-touch-core-regulator",
