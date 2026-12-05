@@ -573,3 +573,41 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+/*
+ * The cameras (ADT isp, the same on the J85, J86 and J87): the rear and
+ * front sensors' shutdown lines (function-sensor_shutdown and _shutdown2)
+ * and their reference clock pads (function-sensor_extclk and _extclk2). The
+ * ADT names no camera supplies. The .dts files add the platform id.
+ */
+&pinctrl {
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(89, 0)>,
+			 <APPLE_PINMUX(93, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(89, 1)>,
+			 <APPLE_PINMUX(93, 1)>;
+	};
+
+	isp_refclk_f2: isp-refclk-f2-pins {
+		pinmux = <APPLE_PINMUX(89, 2)>,
+			 <APPLE_PINMUX(93, 2)>;
+	};
+};
+
+&isp {
+	rear-shutdown-gpios = <&pinctrl 88 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl 92 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-s5l8960x.bin";
+	status = "okay";
+};
+
+&dart_isp {
+	status = "okay";
+};

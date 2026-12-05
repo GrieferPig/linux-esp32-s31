@@ -12,3 +12,8 @@
 	compatible = "apple,j85", "apple,s5l8960x", "apple,arm-platform";
 	model = "Apple iPad mini 2 (Wi-Fi)";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x30>;
+};
