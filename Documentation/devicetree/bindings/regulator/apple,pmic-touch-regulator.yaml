@@ -34,6 +34,9 @@ properties:
       - apple,amber-oscar-io-regulator
       - apple,amber-oscar-sensors-regulator
       - apple,amber-touch-core-regulator
+      - apple,angel-cam-avdd-regulator
+      - apple,angel-cam-focus-regulator
+      - apple,angel-cam0-regulator
       - apple,angel-touch-analog-regulator
       - apple,antigua-cam-avdd-regulator
       - apple,antigua-cam0-regulator
