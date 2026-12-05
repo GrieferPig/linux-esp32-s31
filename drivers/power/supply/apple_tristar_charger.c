@@ -59,6 +59,7 @@
 #include <linux/workqueue.h>
 
 #include "apple_tristar_accessory.h"
+#include "apple_tristar_idbus.h"
 
 /* PMIC connection state: bit 0 is "connected" on every PMIC */
 #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
@@ -370,6 +371,8 @@ struct tristar_charger {
 	unsigned int epoch_seen;
 	/* Lightning accessory policy, on boards with a role switch */
 	struct tristar_accessory *acc;
+	/* ID-bus GetID ran for this attachment (boards without chg->acc) */
+	bool id_read;
 	/* USB data is on, but the device controller is held off for a USB host role. */
 	bool usb_held;
 };
@@ -1156,6 +1159,7 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	chg->source_ma = 0;
 	chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 	chg->cable_known = false;
+	chg->id_read = false;
 	chg->epoch_seen = atomic_read(&chg->epoch);
 	WRITE_ONCE(chg->line_ns, 0);
 	if (tristar_set_code(chg, chg->chip->attach_code))
@@ -1250,12 +1254,27 @@ static void tristar_run_identification(struct tristar_charger *chg, u64 now)
 		return;
 	}
 	/*
-	 * iOS measures the data lines only on the USB route that the digital
-	 * ID selects. While the accessory policy reads that ID, leave the mux
-	 * alone, but never beyond the hold.
+	 * iOS reads the cable's digital ID on every attach before touching the
+	 * data lines, then samples only the route the ID selects. Boards with
+	 * an accessory policy do that through chg->acc; on all other boards,
+	 * issue one GetID here so the Tristar's capability window is populated
+	 * before tristar_identify() reads it. Session-time re-reads take the
+	 * tristar_reconfirm() path above and never touch the ID bus.
 	 */
-	if (!expired && tristar_accessory_identifying(chg->acc))
-		return;
+	if (chg->acc) {
+		if (!expired && tristar_accessory_identifying(chg->acc))
+			return;
+	} else if (!chg->id_read) {
+		struct tristar_idbus ib = { .client = chg->tristar };
+		u8 id[TRISTAR_IDBUS_ID_LEN];
+		int id_ret;
+
+		chg->id_read = true;
+		id_ret = tristar_idbus_identify(&ib, id);
+		memzero_explicit(id, sizeof(id));
+		if (id_ret && id_ret != -ENODEV)
+			dev_dbg(chg->dev, "ID-bus GetID before identification: %d\n", id_ret);
+	}
 	ret = tristar_identify(chg, &id);
 	if (ret == -EUCLEAN) {
 		tristar_mux_fault(chg);
@@ -1632,6 +1651,7 @@ static void tristar_poll(struct work_struct *work)
 			chg->sag_limit_ma = 0;
 			chg->vbus_read_errors = 0;
 			chg->sag_seen = false;
+			chg->id_read = false;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
 			if (tristar_set_code(chg, chg->chip->handoff_code))
