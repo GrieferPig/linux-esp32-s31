@@ -459,14 +459,22 @@ static int tristar_read_pack(struct tristar_charger *chg, struct tristar_pack *p
 	return ret;
 }
 
-/* Grants above the fallback are allowed only inside these pack limits. */
+/*
+ * Grants above the fallback are allowed only inside these pack limits.
+ *
+ * Only the charge current is bounded. A discharge current is the system's
+ * own load: more input can only make it smaller, never larger. Bounding it
+ * locks the charger at the fallback under a heavy load, because the fallback
+ * leaves the pack carrying the whole load and so keeps the current out of
+ * the window.
+ */
 static bool tristar_pack_allows_grant(struct tristar_charger *chg, const struct tristar_pack *pack)
 {
 	if (chg->chip->pack_allows)
 		return chg->chip->pack_allows(chg, pack);
 	return pack->temp >= 50 && pack->temp <= 400 &&
 	       pack->voltage_uv >= 3200000 && pack->voltage_uv <= 4350000 &&
-	       pack->current_ua >= -3000000 && pack->current_ua <= 3000000;
+	       pack->current_ua <= 3000000;
 }
 
 /* ---- Tristar ---- */

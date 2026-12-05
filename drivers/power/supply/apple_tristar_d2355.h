@@ -194,11 +194,15 @@ static bool tristar_d2355_pack_allows(struct tristar_charger *chg,
 {
 	struct tristar_d2355 *hw = chg->chip_data;
 
-	/* The gauge's full flag remains valid when the pack supplies power. */
+	/*
+	 * The gauge's full flag remains valid when the pack supplies power.
+	 * Only the charge current is bounded: a discharge is the system's own
+	 * load, which more input only reduces (see tristar_pack_allows_grant()).
+	 */
 	return !pack->full &&
 	       pack->temp >= hw->pack_limits[0] && pack->temp <= hw->pack_limits[1] &&
 	       pack->voltage_uv >= hw->pack_limits[2] && pack->voltage_uv <= hw->pack_limits[3] &&
-	       pack->current_ua >= hw->pack_limits[4] && pack->current_ua <= hw->pack_limits[5];
+	       pack->current_ua <= hw->pack_limits[5];
 }
 
 static int tristar_d2355_prepare(struct tristar_charger *chg)
