@@ -633,6 +633,125 @@
 				pinmux = <APPLE_PINMUX(184, 1)>,
 					 <APPLE_PINMUX(183, 1)>;
 			};
+
+			/*
+			 * The camera sensors' pads, which the ISP drives while it
+			 * runs: the reset lines (ADT isp, function-sensor_reset0
+			 * to 4: 198, 202, 185, 186, 187) and the reference clocks
+			 * (function-sensor_extclk, 2 and 3: 199, 203, 205).
+			 */
+			isp_sensor_gpio: isp-sensor-gpio-pins {
+				pinmux = <APPLE_PINMUX(198, 0)>,
+					 <APPLE_PINMUX(202, 0)>,
+					 <APPLE_PINMUX(185, 0)>,
+					 <APPLE_PINMUX(186, 0)>,
+					 <APPLE_PINMUX(187, 0)>,
+					 <APPLE_PINMUX(199, 0)>,
+					 <APPLE_PINMUX(203, 0)>,
+					 <APPLE_PINMUX(205, 0)>;
+			};
+
+			isp_sensor_f1: isp-sensor-f1-pins {
+				pinmux = <APPLE_PINMUX(198, 1)>,
+					 <APPLE_PINMUX(202, 1)>,
+					 <APPLE_PINMUX(185, 1)>,
+					 <APPLE_PINMUX(186, 1)>,
+					 <APPLE_PINMUX(187, 1)>,
+					 <APPLE_PINMUX(199, 1)>,
+					 <APPLE_PINMUX(203, 1)>,
+					 <APPLE_PINMUX(205, 1)>;
+			};
+
+			isp_sensor_f2: isp-sensor-f2-pins {
+				pinmux = <APPLE_PINMUX(198, 2)>,
+					 <APPLE_PINMUX(202, 2)>,
+					 <APPLE_PINMUX(185, 2)>,
+					 <APPLE_PINMUX(186, 2)>,
+					 <APPLE_PINMUX(187, 2)>,
+					 <APPLE_PINMUX(199, 2)>,
+					 <APPLE_PINMUX(203, 2)>,
+					 <APPLE_PINMUX(205, 2)>;
+			};
+		};
+
+		/*
+		 * The camera ISP ("H10"): a CPU of its own running Apple's
+		 * firmware. Its window is 0x3681000 bytes with dart-isp, its SMMU
+		 * and its address filter at 0x3288000-0x3293fff. "pmgr-refclk"
+		 * are the sensors' reference clock controls in the PMGR.
+		 */
+		isp: isp@20f000000 {
+			compatible = "apple,t8015-isp";
+			reg = <0x2 0x0f000000 0x0 0x3288000>,
+			      <0x2 0x12294000 0x0 0x3ed000>,
+			      <0x2 0x32040210 0x0 0xc>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 114 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_sys>, <&ps_ispsens0>, <&ps_ispsens1>,
+					<&ps_ispsens2>, <&ps_isp_rsts0>, <&ps_isp_rsts1>,
+					<&ps_isp_vis>, <&ps_isp_be>, <&ps_isp_pearl>, <&ps_dprx>,
+					<&ps_isp_cnv>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2", "rsts0",
+					     "rsts1", "vis", "be", "pearl", "dprx", "cnv";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>,
+				 <&dart_isp 4>, <&dart_isp 5>, <&dart_isp 6>, <&dart_isp 7>,
+				 <&dart_isp 8>, <&dart_isp 9>, <&dart_isp 10>, <&dart_isp 11>,
+				 <&dart_isp 12>, <&dart_isp 13>, <&dart_isp 14>, <&dart_isp 15>,
+				 <&dart_isp_dapf 0>, <&dart_isp_dapf 1>, <&dart_isp_dapf 2>,
+				 <&dart_isp_dapf 3>, <&dart_isp_dapf 4>, <&dart_isp_dapf 5>,
+				 <&dart_isp_dapf 6>, <&dart_isp_dapf 7>, <&dart_isp_dapf 8>,
+				 <&dart_isp_dapf 9>, <&dart_isp_dapf 10>, <&dart_isp_dapf 11>,
+				 <&dart_isp_dapf 12>, <&dart_isp_dapf 13>, <&dart_isp_dapf 14>,
+				 <&dart_isp_dapf 15>;
+			pinctrl-names = "default", "func1", "func2";
+			pinctrl-0 = <&isp_sensor_gpio>;
+			pinctrl-1 = <&isp_sensor_f1>;
+			pinctrl-2 = <&isp_sensor_f2>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP's DART and the SMMU in front of it (ADT
+		 * dart-isp: DART, DAPF at 0x212290000, SMMU). Both go off with
+		 * the ISP.
+		 */
+		dart_isp: iommu@212288000 {
+			compatible = "apple,t8015-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x12288000 0x0 0x4000>,
+			      <0x2 0x1228c000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 118 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 119 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_isp_sys>;
+			apple,error-reflector = /bits/ 64 <0x233ffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x80000100>;
+			apple,ignore-read-faults;
+			apple,runtime-pm;
+			status = "disabled";
+		};
+
+		/*
+		 * The second DART of ADT dart-isp ("DAPF"), in front of other
+		 * masters of the same ISP: it takes the same tables as the first.
+		 */
+		dart_isp_dapf: iommu@212290000 {
+			compatible = "apple,t8015-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x12290000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 118 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_sys>;
+			apple,error-reflector = /bits/ 64 <0x233ffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x80000100>;
+			apple,ignore-read-faults;
+			apple,runtime-pm;
+			status = "disabled";
 		};
 
 		pinctrl_aop: pinctrl@2340f0000 {
