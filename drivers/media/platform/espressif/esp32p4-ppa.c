@@ -110,6 +110,7 @@ struct ppa_context {
 	struct v4l2_ctrl *vflip;
 	struct v4l2_pix_format source;
 	struct v4l2_pix_format target;
+	struct v4l2_rect compose;
 };
 
 static struct ppa_context *ppa_context(struct file *file)
@@ -130,7 +131,8 @@ static void ppa_bound_format(struct v4l2_pix_format *pix)
 	pix->height = clamp_t(u32, pix->height, PPA_MIN_DIMENSION, PPA_MAX_DIMENSION);
 	pix->pixelformat = V4L2_PIX_FMT_RGB565;
 	pix->field = V4L2_FIELD_NONE;
-	pix->bytesperline = pix->width * sizeof(u16);
+	pix->bytesperline = clamp_t(u32, ALIGN_DOWN(pix->bytesperline, 4),
+				    pix->width * sizeof(u16), PPA_MAX_DIMENSION * 2);
 	pix->sizeimage = pix->bytesperline * pix->height;
 	pix->colorspace = V4L2_COLORSPACE_SRGB;
 	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
@@ -177,6 +179,53 @@ static int ppa_set_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
 		return -EBUSY;
 	ppa_bound_format(&fmt->fmt.pix);
 	*ppa_format(ctx, fmt->type) = fmt->fmt.pix;
+	if (fmt->type == V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		ctx->compose = (struct v4l2_rect) {
+			.width = ctx->target.width, .height = ctx->target.height,
+		};
+	return 0;
+}
+
+static int ppa_g_selection(struct file *file, void *fh, struct v4l2_selection *sel)
+{
+	struct ppa_context *ctx = ppa_context(file);
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_CAPTURE)
+		return -EINVAL;
+	switch (sel->target) {
+	case V4L2_SEL_TGT_COMPOSE:
+		sel->r = ctx->compose;
+		return 0;
+	case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+	case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+		sel->r = (struct v4l2_rect) {
+			.width = ctx->target.width, .height = ctx->target.height,
+		};
+		return 0;
+	default:
+		return -EINVAL;
+	}
+}
+
+static int ppa_s_selection(struct file *file, void *fh, struct v4l2_selection *sel)
+{
+	struct ppa_context *ctx = ppa_context(file);
+	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
+	const struct v4l2_rect *r = &sel->r;
+
+	if (sel->type != V4L2_BUF_TYPE_VIDEO_CAPTURE ||
+	    sel->target != V4L2_SEL_TGT_COMPOSE || sel->flags ||
+	    r->left < 0 || r->top < 0 || !r->width || !r->height ||
+	    ((r->left | r->width) & 1) ||
+	    r->width > ctx->target.width || r->height > ctx->target.height ||
+	    r->left > ctx->target.width - r->width ||
+	    r->top > ctx->target.height - r->height)
+		return -EINVAL;
+	if (vb2_is_busy(v4l2_m2m_get_src_vq(m2m)) ||
+	    vb2_is_busy(v4l2_m2m_get_dst_vq(m2m)))
+		return -EBUSY;
+
+	ctx->compose = *r;
 	return 0;
 }
 
@@ -203,6 +252,8 @@ static const struct v4l2_ioctl_ops ppa_ioctl_ops = {
 	.vidioc_g_fmt_vid_out = ppa_get_fmt,
 	.vidioc_s_fmt_vid_cap = ppa_set_fmt,
 	.vidioc_s_fmt_vid_out = ppa_set_fmt,
+	.vidioc_g_selection = ppa_g_selection,
+	.vidioc_s_selection = ppa_s_selection,
 	.vidioc_reqbufs = ppa_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
@@ -278,7 +329,7 @@ static int ppa_queue_init(void *data, struct vb2_queue *src, struct vb2_queue *d
 
 	*src = (struct vb2_queue) {
 		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
-		.io_modes = VB2_MMAP | VB2_USERPTR,
+		.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF,
 		.drv_priv = ctx,
 		.buf_struct_size = sizeof(struct v4l2_m2m_buffer),
 		.ops = &ppa_queue_ops,
@@ -311,6 +362,9 @@ static int ppa_open(struct file *file)
 	ctx->source.height = 240;
 	ppa_bound_format(&ctx->source);
 	ctx->target = ctx->source;
+	ctx->compose = (struct v4l2_rect) {
+		.width = ctx->target.width, .height = ctx->target.height,
+	};
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	file->private_data = &ctx->fh;
 
@@ -362,7 +416,7 @@ static const struct v4l2_file_operations ppa_fops = {
 static int ppa_scale_ctrl(struct ppa_context *ctx, u32 *config)
 {
 	unsigned int rotation = v4l2_ctrl_g_ctrl(ctx->rotate) / 90;
-	unsigned int width = ctx->target.width, height = ctx->target.height;
+	unsigned int width = ctx->compose.width, height = ctx->compose.height;
 	unsigned int x, y;
 
 	if (rotation & 1)
@@ -776,12 +830,17 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 	struct ppa_device *ppa = ctx->ppa;
 	struct esp_dma2d_image source = {
 		.address = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0),
-		.width = ctx->source.width,
+		.width = ctx->source.bytesperline / 2,
+		.block_width = ctx->source.width,
 		.height = ctx->source.height,
 	};
 	struct esp_dma2d_image target = {
 		.address = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0),
-		.width = ctx->target.width,
+		.width = ctx->target.bytesperline / 2,
+		.block_width = ctx->compose.width,
+		.block_height = ctx->compose.height,
+		.x = ctx->compose.left,
+		.y = ctx->compose.top,
 		.height = ctx->target.height,
 	};
 	struct dma_async_tx_descriptor *desc;
@@ -790,6 +849,9 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 	u32 config, error;
 	int ret;
 
+	if ((u64)source.address < (u64)target.address + ctx->target.sizeimage &&
+	    (u64)target.address < (u64)source.address + ctx->source.sizeimage)
+		return -EINVAL;
 	ret = ppa_scale_ctrl(ctx, &config);
 	if (ret)
 		return ret;
@@ -797,25 +859,31 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 	chan = dma_request_chan(ppa->dev, "srm");
 	if (IS_ERR(chan)) {
 		ret = PTR_ERR(chan);
+		dev_err_ratelimited(ppa->dev, "SRM DMA channel: %d\n", ret);
 		goto unlock_hw;
 	}
 	ret = clk_prepare_enable(ppa->clk);
-	if (ret)
+	if (ret) {
+		dev_err_ratelimited(ppa->dev, "SRM clock: %d\n", ret);
 		goto release_channel;
+	}
 	/*
 	 * TRM ch.40.7.1–2: initialize the accelerator before configuring
 	 * SRM. In particular, rotation changes must clear its prior block
 	 * dimensions before associating the next pair of DMA descriptors.
 	 */
 	ret = reset_control_reset(ppa->reset);
-	if (ret)
+	if (ret) {
+		dev_err_ratelimited(ppa->dev, "SRM reset: %d\n", ret);
 		goto release;
+	}
 	writel(PPA_REG_CLK, ppa->base + PPA_REG_CONF);
 
 	desc = esp_dma2d_prep_ppa_srm(chan, &source, &target,
 				     DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
 	if (!desc) {
 		ret = -EIO;
+		dev_err_ratelimited(ppa->dev, "SRM DMA preparation failed\n");
 		goto release;
 	}
 	reinit_completion(&ppa->dma_done);
@@ -852,6 +920,7 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 			dev_err(ppa->dev, "failed to stop 2D DMA: %d\n", stop);
 	}
 
+
 release:
 	clk_disable_unprepare(ppa->clk);
 release_channel:
@@ -874,8 +943,10 @@ static void ppa_worker(struct work_struct *work)
 		ret = ppa_process(ctx, src, dst);
 	if (!ret)
 		v4l2_m2m_buf_copy_metadata(src, dst, true);
-	else
+	else {
+		dev_err_ratelimited(ppa->dev, "m2m job failed: %d\n", ret);
 		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
+	}
 	v4l2_m2m_buf_done_and_job_finish(ppa->m2m, m2m,
 					ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
@@ -920,6 +991,10 @@ static int ppa_probe(struct platform_device *pdev)
 	if (IS_ERR(reset))
 		return PTR_ERR(reset);
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+	if (ret)
+		return ret;
+	/* Imported camera and scanout surfaces are contiguous DMA spans. */
+	ret = vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
 

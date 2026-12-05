@@ -9,6 +9,9 @@
 #include <linux/reset.h>
 #include <linux/bitfield.h>
 #include <linux/delay.h>
+#include <linux/dma-buf.h>
+#include <linux/dma-mapping.h>
+#include <linux/scatterlist.h>
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -477,9 +480,104 @@ static int mem_mmap(void *priv, struct vm_area_struct *vma)
     return 0;
 }
 #endif
+#ifdef CONFIG_ESP32P4_MMU
+static struct sg_table *csi_map_dmabuf(struct dma_buf_attachment *attachment,
+                                     enum dma_data_direction dir)
+{
+    struct p4_mem *m = attachment->dmabuf->priv;
+    unsigned long pfn = PHYS_PFN(m->cam->pool_start + m->slot * SLOT);
+    struct sg_table *sgt;
+    unsigned int i;
+    int ret;
+
+    if (dir != DMA_TO_DEVICE)
+        return ERR_PTR(-EPERM);
+    for (i = 0; i < PFN_UP(BYTES); i++)
+        if (!pfn_valid(pfn + i) || !PageReserved(pfn_to_page(pfn + i)))
+            return ERR_PTR(-EINVAL);
+
+    sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
+    if (!sgt)
+        return ERR_PTR(-ENOMEM);
+    ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
+    if (ret)
+        goto free_table;
+    sg_set_page(sgt->sgl, pfn_to_page(pfn), PAGE_ALIGN(BYTES), 0);
+    /*
+     * CSI owns these permanently reserved PSRAM pages and invalidates
+     * their CPU aliases before handing a frame back to the consumer.
+     * Importers may only read the physical image.
+     */
+    ret = dma_map_sgtable(attachment->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
+    if (!ret)
+        return sgt;
+    sg_free_table(sgt);
+free_table:
+    kfree(sgt);
+    return ERR_PTR(ret);
+}
+
+static void csi_unmap_dmabuf(struct dma_buf_attachment *attachment,
+                            struct sg_table *sgt, enum dma_data_direction dir)
+{
+    dma_unmap_sgtable(attachment->dev, sgt, dir, DMA_ATTR_SKIP_CPU_SYNC);
+    sg_free_table(sgt);
+    kfree(sgt);
+}
+
+static int csi_mmap_dmabuf(struct dma_buf *dmabuf, struct vm_area_struct *vma)
+{
+    return mem_mmap(dmabuf->priv, vma);
+}
+
+static void csi_release_dmabuf(struct dma_buf *dmabuf)
+{
+    struct p4_mem *m = dmabuf->priv;
+    struct device *video = &m->cam->video.dev;
+
+    mem_put(m);
+    put_device(video);
+}
+
+static const struct dma_buf_ops csi_dmabuf_ops = {
+    .map_dma_buf = csi_map_dmabuf,
+    .unmap_dma_buf = csi_unmap_dmabuf,
+    .mmap = csi_mmap_dmabuf,
+    .release = csi_release_dmabuf,
+};
+
+static struct dma_buf *csi_get_dmabuf(struct vb2_buffer *vb, void *priv,
+                                    unsigned long flags)
+{
+    struct p4_mem *m = priv;
+    DEFINE_DMA_BUF_EXPORT_INFO(exp);
+    struct dma_buf *dmabuf;
+
+    if (!m->cam->can_mmap || (flags & O_ACCMODE) != O_RDONLY)
+        return ERR_PTR(-EINVAL);
+
+    exp.ops = &csi_dmabuf_ops;
+    exp.size = PAGE_ALIGN(BYTES);
+    exp.flags = O_RDONLY;
+    exp.priv = m;
+    get_device(&m->cam->video.dev);
+    refcount_inc(&m->refs);
+    dmabuf = dma_buf_export(&exp);
+    if (IS_ERR(dmabuf)) {
+        struct device *video = &m->cam->video.dev;
+
+        mem_put(m);
+        put_device(video);
+    }
+    return dmabuf;
+}
+#endif
 static const struct vb2_mem_ops memory_ops = {
     .alloc=mem_alloc, .put=mem_put, .vaddr=mem_vaddr,
     .num_users=mem_users,
+#ifdef CONFIG_ESP32P4_MMU
+    .get_dmabuf=csi_get_dmabuf,
+#endif
 #if !defined(CONFIG_MMU) || defined(CONFIG_ESP32P4_MMU)
     .mmap=mem_mmap,
 #endif
@@ -687,6 +785,9 @@ static const struct v4l2_ioctl_ops ioctl_ops = {
     .vidioc_enum_input=input_enum, .vidioc_g_input=input_get, .vidioc_s_input=input_set,
 #if !defined(CONFIG_MMU) || defined(CONFIG_ESP32P4_MMU)
     .vidioc_reqbufs=vb2_ioctl_reqbufs, .vidioc_querybuf=vb2_ioctl_querybuf,
+#ifdef CONFIG_ESP32P4_MMU
+    .vidioc_expbuf=vb2_ioctl_expbuf,
+#endif
     .vidioc_qbuf=vb2_ioctl_qbuf, .vidioc_dqbuf=vb2_ioctl_dqbuf,
     .vidioc_streamon=vb2_ioctl_streamon, .vidioc_streamoff=vb2_ioctl_streamoff,
 #endif
@@ -903,3 +1004,7 @@ static struct i2c_driver camera_driver = {
 module_i2c_driver(camera_driver);
 MODULE_LICENSE("GPL");
 MODULE_DESCRIPTION("ESP32-P4 IRQ-driven OV5647 CSI ISP capture");
+
+#ifdef CONFIG_ESP32P4_MMU
+MODULE_IMPORT_NS("DMA_BUF");
+#endif

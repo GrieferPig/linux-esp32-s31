@@ -8,6 +8,10 @@ struct esp_dma2d_image {
 	dma_addr_t address;
 	u16 width;
 	u16 height;
+	u16 block_width;
+	u16 block_height;
+	u16 x;
+	u16 y;
 };
 
 /* ESP32-P4 TRM ch.40, Table 40.5-4 and Table 40.5-5. */
