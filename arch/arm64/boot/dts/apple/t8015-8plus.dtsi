@@ -92,6 +92,14 @@
 	status = "okay";
 };
 
+&dart_isp {
+	status = "okay";
+};
+
+&dart_isp_dapf {
+	status = "okay";
+};
+
 /*
  * ADT spi2/audio-codec: chip select AP GPIO 67 (function-spi_cs0), reset
  * AOP GPIO 32, active low (function-reset).
@@ -176,4 +184,17 @@
 			};
 		};
 	};
+};
+
+/*
+ * The cameras: rear 12 MP, telephoto 12 MP and front 7 MP (ADT isp,
+ * sensor-type 0xa1). Their rails come from the camera PMU, which the ISP's
+ * firmware programs once its reset line (function-anselpmu_reset) is released.
+ */
+&isp {
+	pmu-reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_HIGH>;
+	apple,platform-id = <0xa1>;
+	apple,telephoto;
+	firmware-name = "apple/isp-t8015-d21.bin";
+	status = "okay";
 };
