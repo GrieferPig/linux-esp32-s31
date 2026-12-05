@@ -124,6 +124,7 @@ struct tristar_chip_info {
  */
 static const struct tristar_chip_info tristar_d2365_chip;
 static const struct tristar_chip_info tristar_d2355_chip;
+static const struct tristar_chip_info tristar_d2045_chip;
 
 struct tristar_pmic {
 	const struct tristar_chip_info *chip;
@@ -134,6 +135,7 @@ struct tristar_pmic {
 	u8 adc_start;		/* written to the ADC bank to start a conversion */
 	u8 adc_result;		/* ADC bank: two result bytes */
 	bool adc_rearm;		/* clear the start bit and latch after a read */
+	u8 adc_latch;		/* ADC control + 1 bits cleared on rearm, 0: bits 7:3 */
 	unsigned int plug_event; /* the event that latches on plug and unplug */
 };
 
@@ -188,6 +190,29 @@ static const struct tristar_pmic tristar_d2089 = {
 	.adc_start = TRISTAR_CHG_ADC_START | 6,
 	.adc_result = 0x02,
 	.adc_rearm = true,
+	.plug_event = 0,
+};
+
+/*
+ * D2045 (iPhone 5s), from iOS 12 AppleD2045PMUPowerSource, which is the
+ * D2089's code with other constants: the same status bank at 0x60
+ * (connected 0x60 bit 0, a new connection bit 3, charger state 0x62), the
+ * same limit byte at 0x4c0 and ADC at 0x500. The limit encoding differs
+ * (tristar_d2045_code_ma) and rearm clears ADC control + 1 bits 7:1
+ * (and w8,w8,#1). Lightning detect is ADC channel 6, from the N51 ADT
+ * tristar function-brick_id_voltage. ADC done is event 89; the plug event
+ * is event 0.
+ */
+static const struct tristar_pmic tristar_d2045 = {
+	.chip = &tristar_d2045_chip,
+	.connected = 0x00,
+	.connected_new = BIT(3),
+	.status = 0x02,
+	.input_limit = 0x00,
+	.adc_start = TRISTAR_CHG_ADC_START | 6,
+	.adc_result = 0x02,
+	.adc_rearm = true,
+	.adc_latch = GENMASK(7, 1),
 	.plug_event = 0,
 };
 
@@ -392,6 +417,37 @@ static const struct tristar_chip_info tristar_d2365_chip = {
 	.handoff_code = TRISTAR_CHG_HANDOFF_CODE,
 	.attach_code = TRISTAR_CHG_HANDOFF_CODE,
 	.fallback_code = TRISTAR_CHG_FALLBACK_CODE,
+};
+
+/*
+ * D2045: mA = code * 10 + 70, 70 to 2620 mA. iOS 12 AppleD2045PMUPowerSource
+ * computes the code as (mA * 10 - 700) / 100 and treats 0xff as 2620 mA;
+ * iBoot's 100 mA is code 3 (its handler compares the limit with 3).
+ */
+static unsigned int tristar_d2045_code_ma(struct tristar_charger *chg, unsigned int code)
+{
+	return code * 10 + 70;
+}
+
+/* Round down: quantization must never exceed a permitted current. */
+static unsigned int tristar_d2045_ma_code(struct tristar_charger *chg, unsigned int ma)
+{
+	return ma <= 70 ? 0 : min((ma - 70) / 10, 0xffU);
+}
+
+#define TRISTAR_D2045_HANDOFF_CODE	0x03	/* 100 mA */
+#define TRISTAR_D2045_FALLBACK_CODE	0x2b	/* 500 mA */
+
+static const struct tristar_chip_info tristar_d2045_chip = {
+	.adc_error_mask = 0x80,
+	.read_limit = tristar_d2365_read_limit,
+	.write_limit = tristar_d2365_write_limit,
+	.code_ma = tristar_d2045_code_ma,
+	.ma_code = tristar_d2045_ma_code,
+	.read_status = tristar_d2365_read_status,
+	.handoff_code = TRISTAR_D2045_HANDOFF_CODE,
+	.attach_code = TRISTAR_D2045_HANDOFF_CODE,
+	.fallback_code = TRISTAR_D2045_FALLBACK_CODE,
 };
 
 static unsigned int tristar_code_ma(struct tristar_charger *chg, unsigned int code)
@@ -771,7 +827,7 @@ static int tristar_adc_mv(struct tristar_charger *chg, unsigned int epoch,
 					 TRISTAR_CHG_ADC_START, 0);
 		if (!ret)
 			ret = regmap_update_bits(chg->adc_regmap, chg->adc_base + 1,
-						 TRISTAR_CHG_ADC_LATCH, 0);
+						 chg->pmic->adc_latch ?: TRISTAR_CHG_ADC_LATCH, 0);
 	}
 	if (ret)
 		return ret;
@@ -2279,6 +2335,7 @@ static const struct dev_pm_ops tristar_pm_ops = {
 };
 
 static const struct of_device_id tristar_of_match[] = {
+	{ .compatible = "apple,d2045-tristar-charger", .data = &tristar_d2045 },
 	{ .compatible = "apple,d2089-tristar-charger", .data = &tristar_d2089 },
 	{ .compatible = "apple,d2207-tristar-charger", .data = &tristar_d2207 },
 	{ .compatible = "apple,tristar-charger", .data = &tristar_d2365 },
