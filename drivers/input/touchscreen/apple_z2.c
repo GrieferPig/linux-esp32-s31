@@ -271,6 +271,8 @@ struct apple_z2_n1_info {
  * @upload_hz:		firmware upload clock, if above the device's
  * @hbpp_blob_max:	most payload bytes the bootloader takes per data
  *			packet; 0 for no limit
+ * @surface_wait_ms:	time the firmware needs after the ready interrupt
+ *			before it reports its surface descriptor
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -283,6 +285,7 @@ struct apple_z2_chip_info {
 	bool shifted_reply_header;
 	unsigned int upload_hz;	/* firmware upload clock, if above the device's */
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
+	unsigned int surface_wait_ms;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -2348,6 +2351,9 @@ static int apple_z2_j172_init_reads_locked(struct apple_z2 *z2)
 	u16 surface_len;
 	unsigned int i;
 	int error;
+
+	if (z2->info->surface_wait_ms)
+		msleep(z2->info->surface_wait_ms);
 
 	error = apple_z2_read_report_info_locked(z2, APPLE_Z2_REPORT_SURFACE,
 						 &status, &surface_len, "d9");
@@ -5967,6 +5973,12 @@ static const struct apple_z2_chip_info apple_z2_j171a_info = {
 	.name = "iPad 8 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_J171A,
 	.hbpp_blob_max = 0x3f0,
+	/*
+	 * Right after the ready interrupt the surface descriptor comes back
+	 * as zeros (valid header and checksum). iOS gives the firmware a
+	 * 500 ms "Normal Boot" time before it talks to it.
+	 */
+	.surface_wait_ms = 600,
 };
 
 static const struct apple_z2_chip_info apple_z2_d11_info = {
