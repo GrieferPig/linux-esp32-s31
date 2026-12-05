@@ -569,6 +569,7 @@ struct pvr_apple_s8003 {
 	/* The A8: the smallest PM pool a stall taught; the VM of the last geometry job */
 	u32 t7000_pm_floor;
 	struct s8003_vm *t7000_geom_vm;
+	struct s8003_vm *t7000_frag_vm;	/* the last fragment record's VM (submit_lock) */
 	bool t7000_mmu_arm;		/* a lockup event came from the MMU-fault arm */
 	/*
 	 * The A8's job timeline (debugfs apple_jobs), per engine: the system
@@ -2022,6 +2023,8 @@ static void pvr_apple_s8003_vm_fini(struct pvr_apple *apple, struct pvr_vm_conte
 		s->pm_last = NULL;
 	if (s->t7000_geom_vm == vm)
 		s->t7000_geom_vm = NULL;
+	if (s->t7000_frag_vm == vm)
+		s->t7000_frag_vm = NULL;
 	if (s->pm_prev == vm)
 		s->pm_prev = NULL;
 	s8003_wb_sets_update(s);
@@ -2729,6 +2732,30 @@ static bool pvr_apple_s8003_vm_evictable(struct pvr_apple *apple,
 		if (!s8003_pm_idle(apple, &vm->pm[i]))
 			return false;
 	return true;
+}
+
+/*
+ * The A7's and A8's veto. Their jobs go through t7000_submit_geom() and
+ * t7000_submit_frag(), which keep no PM sets in vm->pm[]: S8003's check
+ * would find every VM idle. A stopped firmware reads no VM, and its next
+ * start knows none (s8003_jobs_reset()). A running one may read three:
+ * a VM with an open scene (its geometry job submitted, its fragment job
+ * not), the last geometry job's, and the last fragment record's, which a
+ * partial render in any later geometry job replays until that job's own
+ * fragment job is written. Everything else this check leaves to
+ * pvr_vm_evict_bo(): the VM's jobs done and a quiet period.
+ */
+static bool t7000_vm_evictable(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	struct s8003_vm *vm = xa_load(&s->vms, (unsigned long)vm_ctx);
+
+	lockdep_assert_held(&apple->submit_lock);
+	if (!vm || READ_ONCE(apple->fault))
+		return false;
+	if (!apple->booted || vm->attached != s->gen)
+		return true;
+	return !vm->t7000.open && s->t7000_geom_vm != vm && s->t7000_frag_vm != vm;
 }
 
 static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
@@ -6017,6 +6044,7 @@ static int t7000_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	put32(p + T7000_RCH_RING + ring * 4, addr + cmd_off);
 	put32(p + T7000_RCH_RING + ((ring + 1) % T7000_RCH_ENTRIES) * 4, j.w);
 	s->t7000_frag_w = w_off;
+	s->t7000_frag_vm = vm;
 
 	vm->t7000.open = false;
 	apple->frag_seq = seq;
@@ -7075,6 +7103,7 @@ const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	.events = pvr_apple_s8003_events,
 	.vm_init = pvr_apple_s8003_vm_init,
 	.vm_fini = pvr_apple_s8003_vm_fini,
+	.vm_evictable = t7000_vm_evictable,
 	.mmu_flush = pvr_apple_s8003_mmu_flush,
 	.irq_ack = pvr_apple_s8003_irq_ack,
 };
