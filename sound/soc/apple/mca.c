@@ -132,6 +132,17 @@
 
 #define MAX_NCLUSTERS	6
 
+struct mca_hw {
+	unsigned long stride;
+	/* The A12's way of running the clusters (see mca_data.t8020) */
+	bool t8020;
+	/*
+	 * A11: MCLK generator N passes NCO channel N on (its PMGR word comes
+	 * up as 0x80100000 with source 5 + N); the NCO makes the 12 MHz.
+	 */
+	bool mck_nco;
+};
+
 #define APPLE_MCA_FMTBITS (SNDRV_PCM_FMTBIT_S16_LE | \
 			   SNDRV_PCM_FMTBIT_S24_LE | \
 			   SNDRV_PCM_FMTBIT_S32_LE)
@@ -159,7 +170,6 @@ struct mca_cluster {
 	/* A12 consumer: the cluster whose sync generator each direction uses */
 	struct mca_cluster *sync_cl[SNDRV_PCM_STREAM_LAST + 1];
 	struct device_link *sync_link[SNDRV_PCM_STREAM_LAST + 1];
-
 	unsigned int bclk_ratio;
 
 	/* Masks etc. picked up via the set_tdm_slot method */
@@ -187,6 +197,7 @@ struct mca_data {
 	 * (iOS, captured during playback with the codec as clock provider).
 	 */
 	bool t8020;
+	const struct mca_hw *hw;
 
 	/* A12: PMGR's MCLK generator words, one per generator (MCK0-5) */
 	void __iomem *mck_base;
@@ -213,6 +224,7 @@ struct mca_mclk {
 #define MCK_BUSY		BIT(30)
 #define MCK_12MHZ		0x8a101000	/* as iOS writes it */
 #define MCK_DISABLED		0x00101000
+#define MCK_RATE		12000000
 #define PORT_MCLK_OUT		BIT(0)
 #define PORT_MCLK_GEN		GENMASK(2, 0)	/* generator + 1 */
 
@@ -863,7 +875,13 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 		writel_relaxed(FIELD_PREP(MCLK_CONF_DIV, 0x1),
 			       cl->base + REG_MCLK_CONF);
 
-		ret = clk_set_rate(cl->clk_parent, bclk_ratio * samp_rate);
+		/*
+		 * A11: a clock consumer leaves its NCO alone, which may be
+		 * making the codec's or the amplifier's MCLK.
+		 */
+		ret = 0;
+		if (cl->clk_provider || !mca->hw->mck_nco)
+			ret = clk_set_rate(cl->clk_parent, bclk_ratio * samp_rate);
 		if (ret) {
 			dev_err(mca->dev, "cluster %d: unable to set clock parent: %d\n",
 				cl->no, ret);
@@ -1317,7 +1335,20 @@ static int mca_mclk_prepare(struct clk_hw *hw)
 			goto err;
 		}
 	}
-	ret = mca_mck_write(m, MCK_12MHZ);
+	if (mca->hw->mck_nco) {
+		struct clk *nco = mca->clusters[m->gen].clk_parent;
+
+		ret = clk_set_rate(nco, MCK_RATE);
+		if (!ret)
+			ret = clk_prepare_enable(nco);
+		if (ret)
+			goto err;
+		ret = mca_mck_write(m, readl(mca->mck_base + 4 * m->gen) | MCK_ENABLE);
+		if (ret)
+			clk_disable_unprepare(nco);
+	} else {
+		ret = mca_mck_write(m, MCK_12MHZ);
+	}
 	if (ret)
 		goto err;
 	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
@@ -1338,14 +1369,17 @@ static void mca_mclk_unprepare(struct clk_hw *hw)
 
 	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, 0);
 	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, 0);
-	mca_mck_write(m, MCK_DISABLED);
+	if (mca->hw->mck_nco)
+		clk_disable_unprepare(mca->clusters[m->gen].clk_parent);
+	else
+		mca_mck_write(m, MCK_DISABLED);
 	for (i = 0; i < mca->nclusters; i++)
 		device_link_del(m->links[i]);
 }
 
 static unsigned long mca_mclk_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
 {
-	return 12000000;
+	return MCK_RATE;
 }
 
 static const struct clk_ops mca_mclk_ops = {
@@ -1400,7 +1434,8 @@ static int mca_register_mclks(struct mca_data *mca, struct platform_device *pdev
 
 		of_property_read_u32_index(dev->of_node, "apple,mclk-outputs", 2 * i, &m->pin);
 		of_property_read_u32_index(dev->of_node, "apple,mclk-outputs", 2 * i + 1, &m->gen);
-		if (m->pin >= mca->nclusters || 4 * (m->gen + 1) > resource_size(res))
+		if (m->pin >= mca->nclusters || m->gen >= mca->nclusters ||
+		    4 * (m->gen + 1) > resource_size(res))
 			return dev_err_probe(dev, -EINVAL, "bad MCLK output %u/%u\n",
 					     m->pin, m->gen);
 		m->mca = mca;
@@ -1418,6 +1453,26 @@ static int mca_register_mclks(struct mca_data *mca, struct platform_device *pdev
 	return devm_of_clk_add_hw_provider(dev, mca_mclk_get, mca);
 }
 
+static const struct mca_hw mca_generic_hw = {
+	.stride = CLUSTER_STRIDE,
+};
+
+static const struct mca_hw mca_t8020_hw = {
+	.stride = T8020_CLUSTER_STRIDE,
+	.t8020 = true,
+};
+
+/*
+ * The A11 (T8015): the M1's register spacing (ADT /arm-io/mca0..5 reg, 0x4000
+ * apart), run as the A12's: SmartIO DMA channels named by the ADT, PMGR MCLK
+ * generators (ADT mca-switch reg[2]) and the codec's bit clock on a port.
+ */
+static const struct mca_hw mca_t8015_hw = {
+	.stride = CLUSTER_STRIDE,
+	.t8020 = true,
+	.mck_nco = true,
+};
+
 static int apple_mca_probe(struct platform_device *pdev)
 {
 	struct mca_data *mca;
@@ -1426,12 +1481,12 @@ static int apple_mca_probe(struct platform_device *pdev)
 	struct resource *res;
 	void __iomem *base;
 	int nclusters;
+	const struct mca_hw *hw;
 	unsigned long stride;
 	int ret, i;
 
-	stride = (unsigned long)device_get_match_data(&pdev->dev);
-	if (!stride)
-		stride = CLUSTER_STRIDE;
+	hw = device_get_match_data(&pdev->dev);
+	stride = hw ? hw->stride : CLUSTER_STRIDE;
 
 	base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(base))
@@ -1445,7 +1500,8 @@ static int apple_mca_probe(struct platform_device *pdev)
 	if (!mca)
 		return -ENOMEM;
 	mca->dev = &pdev->dev;
-	mca->t8020 = stride == T8020_CLUSTER_STRIDE;
+	mca->hw = hw ?: &mca_generic_hw;
+	mca->t8020 = mca->hw->t8020;
 	mca->nclusters = nclusters;
 	mutex_init(&mca->port_mutex);
 	platform_set_drvdata(pdev, mca);
@@ -1591,7 +1647,8 @@ static void apple_mca_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id apple_mca_of_match[] = {
-	{ .compatible = "apple,t8020-mca", .data = (void *)T8020_CLUSTER_STRIDE },
+	{ .compatible = "apple,t8020-mca", .data = &mca_t8020_hw },
+	{ .compatible = "apple,t8015-mca", .data = &mca_t8015_hw },
 	{ .compatible = "apple,t8103-mca", },
 	{ .compatible = "apple,mca", },
 	{}
