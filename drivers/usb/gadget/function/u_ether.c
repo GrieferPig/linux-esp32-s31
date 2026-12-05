@@ -1150,6 +1150,15 @@ struct net_device *gether_connect(struct gether *link)
 
 		spin_lock(&dev->lock);
 		dev->port_usb = link;
+		/*
+		 * A link that the host has just selected is not suspended.
+		 * gether_suspend() sets is_suspend even while no link is up,
+		 * and a function's disable callback (ecm_disable()) skips
+		 * gether_disconnect(), which would clear it, when the data
+		 * endpoints were never enabled: a stale flag here would hold
+		 * every packet in eth_start_xmit() until a bus resume.
+		 */
+		link->is_suspend = false;
 		if (netif_running(dev->net)) {
 			if (link->open)
 				link->open(link);
