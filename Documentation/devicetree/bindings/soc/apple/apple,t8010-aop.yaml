@@ -181,8 +181,8 @@ properties:
     description:
       The firmware's audio service. On the A10 and A10X it generates the
       clock of the PDM microphones, which the application processor's PDM
-      controller records from. On the A12 it generates the audio codec's
-      24 MHz second master clock and, where the firmware runs a speaker
+      controller records from. On the A11 and A12 it generates the audio
+      codec's 24 MHz second master clock and, where the firmware runs a speaker
       amplifier, switches that amplifier.
     properties:
       compatible:
@@ -191,7 +191,9 @@ properties:
           - items:
               - const: apple,t8011-aop-audio
               - const: apple,t8010-aop-audio
-          - const: apple,t8020-aop-audio
+          - enum:
+              - apple,t8015-aop-audio
+              - apple,t8020-aop-audio
 
       "#clock-cells":
         const: 0
@@ -213,13 +215,22 @@ properties:
       the 12 MHz MCLK of the top speaker's amplifier and the Maggie FPGA
       (clock 0) and the FPGA's enable (clock 1), and drives the bottom
       speaker's and the Taptic Engine's amplifiers, which sit on the AOP's
-      own I2C bus.
+      own I2C bus. On the iPhone 8 it drives the bottom speaker's amplifier,
+      which listens on the audio codec's bus.
     properties:
       compatible:
-        const: apple,t8010-aop-spuapp
+        enum:
+          - apple,t8010-aop-spuapp
+          - apple,t8015-aop-spuapp
 
       "#clock-cells":
         const: 1
+
+      "#sound-dai-cells":
+        const: 0
+        description:
+          The bottom speaker's amplifier as a DAI, where it takes its
+          samples from a codec's bus that a sound card describes.
 
       apple,btmspk-config:
         $ref: /schemas/types.yaml#/definitions/uint8-array
