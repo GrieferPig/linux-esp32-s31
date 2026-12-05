@@ -338,7 +338,9 @@ static int aop_audio_probe(struct platform_device *pdev)
 	/* The A10X firmware takes the clock as a direct command. */
 	audio->direct_clock = of_device_is_compatible(dev->of_node,
 						       "apple,t8011-aop-audio");
-	audio->t8020 = of_device_is_compatible(dev->of_node, "apple,t8020-aop-audio");
+	/* The A11's firmware clocks the iPhone 8's codec the same way. */
+	audio->t8020 = of_device_is_compatible(dev->of_node, "apple,t8020-aop-audio") ||
+		       of_device_is_compatible(dev->of_node, "apple,t8015-aop-audio");
 
 	if (!audio->direct_clock) {
 		u32 target = audio->t8020 ? AOP_AUDIO_DEV_MCA0 : AOP_AUDIO_DEV_PDM0;
@@ -347,7 +349,13 @@ static int aop_audio_probe(struct platform_device *pdev)
 		aop_audio_hdr(&attach.hdr, AOP_AUDIO_CALL_ATTACH, sizeof(attach));
 		ret = aop_audio_call(audio, &attach, sizeof(attach),
 				     audio->t8020 ? "attach mca0" : "attach pdm0");
-		if (ret)
+		/*
+		 * The firmware refuses a second attach and knows no detach: a
+		 * device attached by an earlier bind of this driver stays so.
+		 */
+		if (ret == -EIO && audio->t8020)
+			dev_dbg(dev, "mca0 was attached before\n");
+		else if (ret)
 			return ret;
 	}
 	if (audio->t8020) {
@@ -382,6 +390,7 @@ static int aop_audio_probe(struct platform_device *pdev)
 
 static const struct of_device_id aop_audio_of_match[] = {
 	{ .compatible = "apple,t8010-aop-audio" },
+	{ .compatible = "apple,t8015-aop-audio" },
 	{ .compatible = "apple,t8020-aop-audio" },
 	{}
 };
