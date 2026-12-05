@@ -33,6 +33,7 @@ struct pvr_apple_ta_job {
 	/* RGX 0xc90 ... 0x408, 0xf058 ... 0xf040, 0x11030 per cluster (6 or 12) */
 	u64 regs64[PVR_APPLE_TA_REGS64_MAX];
 	u32 regs64_count;	/* words StartTA loads: 28 on the A10, 34 on the A10X */
+	u32 regs64_offset;	/* the 64-bit block's place in the job record */
 	u64 free_list;		/* GPU address of the free stack (u32 page numbers) */
 	u32 free_list_pages;
 	u64 mlist, mtile_array, vheap_table;

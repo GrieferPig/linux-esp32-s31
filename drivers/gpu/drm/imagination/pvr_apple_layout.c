@@ -514,10 +514,10 @@ void pvr_apple_layout_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_ta_
 {
 	u32 base = HEAP_TA_JOBS + ((seq - 1) % JOBS_TA) * JOB_TA_STRIDE;
 	u32 cmd = base, useq = base + 0x600, sc = base + 0x900, ctx = base + 0xa00;
-	u32 regs32 = base + 0x700, regs64 = base + 0x800;
+	u32 regs32 = base + 0x700, regs64 = base + job->regs64_offset;
 	u32 fl = HEAP_TA_FREE_LIST, slot = HEAP_TA_PM_SLOT;
 	u32 work = HEAP_TA_RING + ((seq - 1) % RING_ENTRIES) * WORK_ENTRY_SIZE;
-	u32 i;
+	u32 i, n;
 
 	for (i = base; i < base + JOB_TA_STRIDE; i++)
 		heap[i] = 0;
@@ -525,8 +525,11 @@ void pvr_apple_layout_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_ta_
 		heap[i] = 0;
 	for (i = 0; i < 8; i++)
 		wr32(heap, regs32 + 4 * i, job->regs32[i]);
-	/* At most 0x100 bytes: the cancel block follows at +0x900 */
-	for (i = 0; i < min_t(u32, job->regs64_count, 0x100 / 8); i++)
+	/* The 64-bit block sits after the 32-bit one and ends before +0x900 */
+	n = job->regs64_count;
+	if (WARN_ON_ONCE(job->regs64_offset < 0x720 || job->regs64_offset + 8 * n > 0x900))
+		n = 0;
+	for (i = 0; i < n; i++)
 		wr64(heap, regs64 + 8 * i, job->regs64[i]);
 	wr32(heap, sc + TA_CANCEL, 0xffffffff);
 	wr32(heap, sc + TA_CANCEL + 4, 0xffffffff);

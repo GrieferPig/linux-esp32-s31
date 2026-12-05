@@ -359,10 +359,20 @@ static void pvr_apple_t8010_write_compute(struct pvr_apple *apple, u32 seq, u64 
 struct pvr_apple_t8010_regs {
 	unsigned int clusters;
 	unsigned int pipes;
+	/*
+	 * StartTA's 64-bit block in the geometry job record, which the
+	 * firmware takes by pointer: the A10's 28 words fit at +0x800, before
+	 * the scratch words at +0x900; the A10X's 34 do not, and go to +0x780.
+	 */
+	u32 ta_regs64;
 };
 
-static const struct pvr_apple_t8010_regs pvr_apple_t8010_regs = { .clusters = 6, .pipes = 2 };
-static const struct pvr_apple_t8010_regs pvr_apple_t8011_regs = { .clusters = 12, .pipes = 3 };
+static const struct pvr_apple_t8010_regs pvr_apple_t8010_regs = {
+	.clusters = 6, .pipes = 2, .ta_regs64 = 0x800,
+};
+static const struct pvr_apple_t8010_regs pvr_apple_t8011_regs = {
+	.clusters = 12, .pipes = 3, .ta_regs64 = 0x780,
+};
 
 #define APPLE_EXT_CLUSTERS	6
 
@@ -400,6 +410,7 @@ static void pvr_apple_geom_job_init(struct pvr_apple_ta_job *ta, const struct pv
 	for (unsigned int i = 0; i < layout->clusters; i++)
 		ta->regs64[22 + i] = apple->cluster[i % APPLE_EXT_CLUSTERS];	/* 0x11030 */
 	ta->regs64_count = 22 + layout->clusters;
+	ta->regs64_offset = layout->ta_regs64;
 
 	mutex_lock(&fl->lock);
 	offset = (u64)(fl->max_pages - fl->current_pages) * sizeof(u32);
