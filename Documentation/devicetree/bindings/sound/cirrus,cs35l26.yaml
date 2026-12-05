@@ -13,9 +13,10 @@ description: |
   Boosted speaker amplifier with a PDM and a TDM input, on I2C. The iPhone
   7 uses one for its top speaker, which is also its earpiece: the PDM
   input takes the headset codec's receiver output, and the TDM input the
-  top speaker's slot of the loudspeaker frame. The amplifier has no DAI of
-  its own; a sound card connects its PDMIN and TDMIN inputs and its SPK
-  output by name.
+  top speaker's slot of the loudspeaker frame. There a sound card connects
+  its PDMIN and TDMIN inputs and its SPK output by name. The iPhone 8 Plus
+  uses one on its audio codec's bus, as a DAI with Apple's speaker
+  configuration.
 
 allOf:
   - $ref: dai-common.yaml#
@@ -35,6 +36,21 @@ properties:
 
   clock-names:
     const: mclk
+
+  "#sound-dai-cells":
+    const: 0
+    description:
+      The amplifier's TDM input as a DAI, for a card that gives it its
+      slot (the iPhone 8 Plus). Without it the card connects the inputs
+      by name.
+
+  apple,speaker-config:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 14
+    maxItems: 14
+    description:
+      The amplifier's setup, the speaker-config of its node in the Apple
+      device tree; volume, boost and the patches Apple's driver applies.
 
 required:
   - compatible
