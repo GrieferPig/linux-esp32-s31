@@ -284,10 +284,11 @@
 		gpio-controller;
 		#gpio-cells = <2>;
 		/*
-		 * No line is exposed yet: they stay as iBoot left them, among
-		 * them the Wi-Fi reset (10, by the ADT wlan node).
+		 * Of the 16 lines only the Bluetooth power enable (8) is
+		 * exposed. The others stay as iBoot left them, among them the
+		 * Wi-Fi reset (10, by the ADT wlan node).
 		 */
-		gpio-reserved-ranges = <0 16>;
+		gpio-reserved-ranges = <0 8>, <9 7>;
 	};
 
 	/*
@@ -332,6 +333,38 @@
 			0xaa 0x30 0x02 0x70 0x6a 0x80 0x30 0x1e 0x02 0x04
 			0x14 0x89 0x8a 0x10 0x73 0x03 0x05 0xd0 0x04 0x40>;
 		#sound-dai-cells = <0>;
+	};
+};
+
+/*
+ * The BCM43342A1's Bluetooth on UART1, from the bluetooth node below
+ * /arm-io/uart1 in the N51 device tree: the A7 iPads' node (compatible
+ * bluetooth,n88, transport-encoding 3, transport-speed 3 Mbit/s), with the
+ * power enable on the D2045's GPIO 8 and BT_WAKE on AP GPIO 9. The
+ * controller starts at 115,200 baud, where the Patchram loads; hci_bcm then
+ * switches the link to 1.5 Mbit/s, as on the iPad Air. m1n1 adds the device
+ * address through the bluetooth0 alias.
+ */
+/ {
+	aliases {
+		bluetooth0 = &bluetooth;
+		serial1 = &serial1;
+		serial5 = &serial5;
+	};
+};
+
+&serial1 {
+	pinctrl-0 = <&uart1_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "apple,n51-bcm43342a1-bt";
+		current-speed = <115200>;
+		max-speed = <1500000>;
+		shutdown-gpios = <&pmu_events 8 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl 9 GPIO_ACTIVE_HIGH>;
 	};
 };
 
