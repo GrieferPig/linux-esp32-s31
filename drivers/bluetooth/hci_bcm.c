@@ -2030,6 +2030,17 @@ static struct bcm_device_data bcm4324b5_a7_device_data = {
 };
 
 /*
+ * The iPhone 5s BCM43342A1 sets the same reserved event-type bits as the
+ * A7 iPads' BCM4324B5 (0x10, 0x13, 0x14, 0x20, 0x23 seen), and it has no
+ * address of its own: it answers with a fixed 43:34:... placeholder, so the
+ * unit's address comes from the loader.
+ */
+static struct bcm_device_data bcm43342a1_n51_device_data = {
+	.fixup_le_adv_report_evt_type = true,
+	.use_bdaddr_property = true,
+};
+
+/*
  * The BCM4357 of the A12 iPhones (ADT module-instance yodak on the iPhone
  * XR): its firmware lists LE Set Extended Scan Parameters among its
  * commands and then fails it, so nothing is ever found, and it sets
@@ -2070,6 +2081,12 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	  .data = &bcm4355_j172_device_data },
 	/* The iPad Air 2 BCM4350C2 runs the plain sequence at 115,200 baud. */
 	{ .compatible = "apple,j81-bcm4350c2-bt" },
+	/*
+	 * The iPhone 5s BCM43342A1: the plain sequence, Patchram at 115,200
+	 * baud, as the A7 iPads' BCM4324B5; the loader's address.
+	 */
+	{ .compatible = "apple,n51-bcm43342a1-bt",
+	  .data = &bcm43342a1_n51_device_data },
 	/* The iPhone 6s Plus BCM4350C5, as the iPad Air 2's C2 so far. */
 	{ .compatible = "apple,n66-bcm4350c5-bt" },
 	/* The iPhone SE BCM43452 uses the plain sequence at 115,200 baud. */
