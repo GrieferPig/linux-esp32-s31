@@ -164,6 +164,48 @@ static const struct regulator_desc apple_amber_touch_core = {
 	.disable_val = 0,
 };
 
+/*
+ * D2045 supplies of the iPhone 5s's M7 (Apple's /arm-io/uart2/oscar), from
+ * the same iOS 12.5.8 AppleD2045PMU LDO table: oscar_power1 pmuL(0x20f),
+ * entry 15, is register 0x85 bit 2 and oscar_power2 pmuL(0x211), entry 17,
+ * register 0x85 bit 5, enable-only switches as on the D2089; sensor_power
+ * pmuL(0x203), entry 3 (LDO4), is register 0x82 bit 4. Only the M7 uses LDO4
+ * in the N51 device tree. As on the D2089, only the enable is driven: the
+ * LDO keeps the voltage iBoot set.
+ */
+static const struct regulator_desc apple_amber_oscar_core = {
+	.name = "amber-oscar-core",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x04,
+	.enable_val = 0x04,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_amber_oscar_io = {
+	.name = "amber-oscar-io",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x20,
+	.enable_val = 0x20,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_amber_oscar_sensors = {
+	.name = "amber-oscar-sensors",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x82,
+	.enable_mask = 0x10,
+	.enable_val = 0x10,
+	.disable_val = 0,
+};
+
 static const struct regulator_desc apple_d2186_touch_core = {
 	.name = "d2186-touch-core",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -475,6 +517,18 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,amber-touch-core-regulator",
 		.data = &apple_amber_touch_core,
+	},
+	{
+		.compatible = "apple,amber-oscar-core-regulator",
+		.data = &apple_amber_oscar_core,
+	},
+	{
+		.compatible = "apple,amber-oscar-io-regulator",
+		.data = &apple_amber_oscar_io,
+	},
+	{
+		.compatible = "apple,amber-oscar-sensors-regulator",
+		.data = &apple_amber_oscar_sensors,
 	},
 	{
 		.compatible = "apple,d2186-touch-core-regulator",
