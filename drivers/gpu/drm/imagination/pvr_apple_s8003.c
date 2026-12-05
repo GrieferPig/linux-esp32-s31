@@ -3763,6 +3763,7 @@ static int pvr_apple_s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *
 
 /* The core this driver boots: CORE_REVISION major 3, minor 10 (readChipInfo 0x8479d14) */
 #define T7000_CORE_REVISION		0x00030a00
+#define T7001_CORE_REVISION		0x00070500	/* the A8X's (19H394), as the module reads it */
 
 /* The power manager's registers, from its base (ApplePMGR) */
 #define T7000_PMGR_PLL5			0x5004	/* the GPU's PLL: bit 30 locked */
@@ -5058,6 +5059,8 @@ static bool t7000_rev_ok(struct pvr_apple_s8003 *s, u32 rev)
 
 	if (s->v->soc->rev_major == 3)
 		return rev == T7000_CORE_REVISION;
+	if (s->v->soc->rev_major == 7)
+		return rev == T7001_CORE_REVISION;
 	return FIELD_GET(GENMASK(23, 16), rev) == 1 && !(rev & 0xff0000ff) &&
 	       (minor == 0x32 || minor == 0x41 || minor == 0x46);
 }
@@ -5098,8 +5101,8 @@ static int pvr_apple_t7000_read_gpu_id(struct pvr_apple *apple, struct pvr_gpu_i
 		return -ENODEV;
 	}
 	/* readChipInfo: {2, 4} on the A8; {1, 3} or {1, 4} (minor 0x46) on the A7; the cores */
-	s->chip_info[0] = s->v->soc->rev_major == 3 ? 2 : 1;
-	s->chip_info[1] = s->v->soc->rev_major == 3 ? 4 :
+	s->chip_info[0] = s->v->soc->rev_major == 3 ? 2 : s->v->soc->rev_major == 7 ? s->v->soc->chip_info[0] : 1;
+	s->chip_info[1] = s->v->soc->rev_major == 3 ? 4 : s->v->soc->rev_major == 7 ? s->v->soc->chip_info[1] :
 			  FIELD_GET(GENMASK(15, 8), rev) == 0x46 ? 4 : 3;
 	s->chip_info[2] = FIELD_GET(GENMASK(15, 8), id);
 	dev_info(apple_dev(apple), "%s GPU: CORE_REVISION %#010x CORE_ID %#010x\n", s->v->name,
@@ -7403,7 +7406,7 @@ static const struct s8003_variant s8003_variant_a7 = {
  */
 static const struct s8003_variant s8003_variant_a8x = {
 	.name = "A8X",
-	.soc = &t7000_soc_a8x,			/* patch 7 */
+	.soc = &t7000_soc_a8x,
 	.fws = t7001_fw_layouts,
 	.nr_fws = ARRAY_SIZE(t7001_fw_layouts),
 	.page_size = SZ_4K,
@@ -7452,6 +7455,8 @@ static const struct s8003_variant *s8003_variant_of(const struct pvr_apple_chip 
 {
 	if (chip == &pvr_apple_chip_t7000)
 		return &s8003_variant_a8;
+	if (chip == &pvr_apple_chip_t7001)
+		return &s8003_variant_a8x;
 	if (chip == &pvr_apple_chip_s5l8960x)
 		return &s8003_variant_a7;
 	return &s8003_variant_a9;
@@ -7544,60 +7549,73 @@ static const struct drm_pvr_heap t7000_heaps[] = {
  * of its states, and the host pins it there (PLATFORM, CONTROL). Jobs take
  * the A9's command streams: the A8's records hold the same registers.
  */
+#define T7000_CHIP_COMMON \
+	.perf_state_max = 1, \
+	.geom_stream = &pvr_apple_g5p_cmd_geom_stream, \
+	.frag_stream = &pvr_apple_g5p_cmd_frag_stream, \
+	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_G5P, \
+	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_G5P_REGS, \
+	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_G5P, \
+	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G5P_REGS, \
+	.compute_stream = &pvr_apple_g5p_cmd_compute_stream, \
+	.own_pm_pages = true, \
+	/* Keep the core awake across consecutive 60 Hz (16.7 ms) frames. */ \
+	.gate_off_ms = 40, \
+	/* \
+	 * A firmware boot takes ~500 ms on the A8: stay on across reading \
+	 * pauses rather than stall the next touch. \
+	 */ \
+	.autosuspend_ms = 10000, \
+	.wait_deadline = true, \
+	.fault_skips_done = true, \
+	.irq_thread = true, \
+	/* \
+	 * Between the firmware's interrupts the completion check runs every \
+	 * 250 us while jobs are pending: the A9's 1 ms was a sixth of an A8 \
+	 * compute job's wall clock. Memory only: the stamps and the rings. \
+	 */ \
+	.irq_poll_us = 250, \
+	.heaps = t7000_heaps, \
+	.read_gpu_id = pvr_apple_t7000_read_gpu_id, \
+	.report_fault = t7000_report_fault, \
+	.debugfs_show = t7000_debugfs_show, \
+	.debugfs_reset = t7000_debugfs_reset, \
+	.job_retired = t7000_job_retired, \
+	.poll_us = t7000_poll_us, \
+	.recheck_us = t7000_recheck_us, \
+	.irq_checked = t7000_irq_checked, \
+	.joint = t7000_joint, \
+	.init = pvr_apple_s8003_init, \
+	.boot = pvr_apple_s8003_boot, \
+	.start = pvr_apple_s8003_start, \
+	.stop = pvr_apple_s8003_stop, \
+	.idle = pvr_apple_s8003_idle, \
+	.fini = pvr_apple_s8003_fini, \
+	.restore_image = pvr_apple_s8003_restore_image, \
+	.report_hang = pvr_apple_s8003_report_hang, \
+	.prepare_job = pvr_apple_s8003_prepare_job, \
+	.submit = pvr_apple_s8003_submit, \
+	.engine_done = pvr_apple_s8003_engine_done, \
+	.events = pvr_apple_s8003_events, \
+	.vm_init = pvr_apple_s8003_vm_init, \
+	.vm_fini = pvr_apple_s8003_vm_fini, \
+	.mmu_flush = pvr_apple_s8003_mmu_flush, \
+	.irq_ack = pvr_apple_s8003_irq_ack,
+
 const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 	.fw_name = "apple/gfx-t7000.bin",
-	.perf_state_max = 1,
-	.geom_stream = &pvr_apple_g5p_cmd_geom_stream,
-	.frag_stream = &pvr_apple_g5p_cmd_frag_stream,
-	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_G5P,
-	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_G5P_REGS,
-	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_G5P,
-	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G5P_REGS,
-	.compute_stream = &pvr_apple_g5p_cmd_compute_stream,
-	.own_pm_pages = true,
-	/* Keep the core awake across consecutive 60 Hz (16.7 ms) frames. */
-	.gate_off_ms = 40,
+	T7000_CHIP_COMMON
 	/*
-	 * A firmware boot takes ~500 ms on the A8: stay on across reading
-	 * pauses rather than stall the next touch.
+	 * Only the A8's fragment job records the last fragment memory the
+	 * eviction veto relies on (t7000_frag_vm); the A8X's does not yet.
 	 */
-	.autosuspend_ms = 10000,
-	.wait_deadline = true,
-	.fault_skips_done = true,
-	.irq_thread = true,
-	/*
-	 * Between the firmware's interrupts the completion check runs every
-	 * 250 us while jobs are pending: the A9's 1 ms was a sixth of an A8
-	 * compute job's wall clock. Memory only: the stamps and the rings.
-	 */
-	.irq_poll_us = 250,
-	.heaps = t7000_heaps,
-	.read_gpu_id = pvr_apple_t7000_read_gpu_id,
-	.report_fault = t7000_report_fault,
-	.debugfs_show = t7000_debugfs_show,
-	.debugfs_reset = t7000_debugfs_reset,
-	.job_retired = t7000_job_retired,
-	.poll_us = t7000_poll_us,
-	.recheck_us = t7000_recheck_us,
-	.irq_checked = t7000_irq_checked,
-	.joint = t7000_joint,
-	.init = pvr_apple_s8003_init,
-	.boot = pvr_apple_s8003_boot,
-	.start = pvr_apple_s8003_start,
-	.stop = pvr_apple_s8003_stop,
-	.idle = pvr_apple_s8003_idle,
-	.fini = pvr_apple_s8003_fini,
-	.restore_image = pvr_apple_s8003_restore_image,
-	.report_hang = pvr_apple_s8003_report_hang,
-	.prepare_job = pvr_apple_s8003_prepare_job,
-	.submit = pvr_apple_s8003_submit,
-	.engine_done = pvr_apple_s8003_engine_done,
-	.events = pvr_apple_s8003_events,
-	.vm_init = pvr_apple_s8003_vm_init,
-	.vm_fini = pvr_apple_s8003_vm_fini,
 	.vm_evictable = t7000_vm_evictable,
-	.mmu_flush = pvr_apple_s8003_mmu_flush,
-	.irq_ack = pvr_apple_s8003_irq_ack,
+};
+
+/* The A8X: the A8's chip with its own firmware file (variant: s8003_variant_a8x) */
+const struct pvr_apple_chip pvr_apple_chip_t7001 = {
+	.fw_name = "apple/gfx-t7001.bin",
+	T7000_CHIP_COMMON
 };
 
 /*
