@@ -4,16 +4,16 @@
 $id: http://devicetree.org/schemas/media/apple,t8010-isp.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A7, A9 and A10 camera ISP
+title: Apple A7, A9, A10 and A10X camera ISP
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  The A7's, A9's and A10's camera image signal processor, a CPU of its own that
-  runs Apple's firmware and drives the camera sensors. The host loads the
-  firmware into a window behind the ISP's DART, powers the sensors and talks
-  to the firmware through rings in shared memory.
+  The A7's, A9's, A10's and A10X's camera image signal processor, a CPU of its
+  own that runs Apple's firmware and drives the camera sensors. The host loads
+  the firmware into a window behind the ISP's DART, powers the sensors and
+  talks to the firmware through rings in shared memory.
 
 properties:
   compatible:
@@ -21,6 +21,7 @@ properties:
       - apple,s5l8960x-isp
       - apple,s8000-isp
       - apple,t8010-isp
+      - apple,t8011-isp
 
   reg:
     items:
@@ -66,6 +67,9 @@ properties:
   cam-avdd2-supply: true
   cam-avdd3-supply: true
   cam0-supply: true
+  cam1-supply: true
+  focus-supply: true
+  sphere-svdd-supply: true
 
   rear-shutdown-gpios:
     maxItems: 1
@@ -79,13 +83,14 @@ properties:
   strobe-gpios:
     maxItems: 1
     description: the flash's supply enable, on the boards that have a flash
-      (the iPhones) only; the torch exists only with it
+      (the iPhones and iPad Pro 2 models) only; the torch exists only with it
 
   apple,platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: the board's camera platform, which selects the firmware's
       sensor setup (0x30 on the iPad mini 2, 0x88 on the iPhone 6s, 0x90 on
-      the iPhone 7, 0x91 on the iPhone 7 Plus)
+      the iPhone 7, 0x91 on the iPhone 7 Plus, 0x95/0x96/0x9c/0x9d on the A10X
+      iPad Pro 2 models)
 
   firmware-name:
     maxItems: 1
@@ -118,6 +123,9 @@ allOf:
             - const: sens0
             - const: sens1
         cam-avdd3-supply: false
+        cam1-supply: false
+        focus-supply: false
+        sphere-svdd-supply: false
         tele-shutdown-gpios: false
     else:
       properties:
@@ -137,6 +145,23 @@ allOf:
             - const: be
             - const: pearl
             - const: dprx
+  - if:
+      properties:
+        compatible:
+          const: apple,t8010-isp
+    then:
+      properties:
+        cam1-supply: false
+        focus-supply: false
+        sphere-svdd-supply: false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8011-isp
+    then:
+      properties:
+        cam-avdd3-supply: false
+        tele-shutdown-gpios: false
 
 additionalProperties: false
 
