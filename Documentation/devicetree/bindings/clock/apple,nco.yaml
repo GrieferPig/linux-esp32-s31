@@ -21,6 +21,9 @@ properties:
   compatible:
     oneOf:
       - const: apple,t7001-nco
+      - items:
+          - const: apple,s5l8960x-nco
+          - const: apple,t7001-nco
       - const: apple,t8010-nco
       - items:
           - enum:
