@@ -294,6 +294,9 @@ void dwc2_drd_suspend(struct dwc2_hsotg *hsotg)
 {
 	u32 gintsts, gintmsk;
 
+	if (dwc2_drd_soft_role(hsotg))
+		return;
+
 	if (hsotg->role_sw && !hsotg->params.external_id_pin_ctl) {
 		gintmsk = dwc2_readl(hsotg, GINTMSK);
 		gintmsk &= ~GINTSTS_CONIDSTSCHNG;
@@ -309,6 +312,11 @@ void dwc2_drd_resume(struct dwc2_hsotg *hsotg)
 	enum usb_role role;
 
 	if (hsotg->role_sw) {
+		if (dwc2_drd_soft_role(hsotg)) {
+			dwc2_force_mode(hsotg, false);
+			return;
+		}
+
 		/* get last known role (as the get ops isn't implemented by this driver) */
 		role = usb_role_switch_get_role(hsotg->role_sw);
 
