@@ -30,6 +30,17 @@
 		clock-output-names = "clkref";
 	};
 
+	/*
+	 * The NCO's reference, as on T7001: iBoot fills its rate into the
+	 * clock-frequencies table and the IPSW ADT leaves it 0, so each
+	 * board sets it.
+	 */
+	nco_clkref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-output-names = "nco_ref";
+	};
+
 	spi1_clk: clock-spi1 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -337,6 +348,28 @@
 			status = "disabled";
 		};
 
+		/*
+		 * MCA2: Apple's mca,s5l8960x, mca-version 1, the speaker link of
+		 * the iPhone 5s: i2s-switch aud2 to pin2, SmartIO 0x2c TX, its
+		 * MCLK word at 0x20a002008.
+		 */
+		mca2: mca@20a0c8000 {
+			compatible = "apple,s5l8960x-mca-tdm";
+			reg = <0x2 0x0a0c8000 0x0 0x4000>,
+			      <0x2 0x0a002008 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 149 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca2>;
+			dmas = <&sio 0x2c>;
+			dma-names = "tx";
+			apple,i2s-switch = <&i2s_switch 2 2>;
+			#clock-cells = <0>;
+			clock-output-names = "mca2-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
 		i2c0: i2c@20a110000 {
 			compatible = "apple,s5l8960x-i2c", "apple,i2c";
 			reg = <0x2 0x0a110000 0x0 0x1000>;
@@ -487,6 +520,19 @@
 			#size-cells = <1>;
 
 			reg = <0x2 0xe000000 0 0x24000>;
+		};
+
+		/*
+		 * Five channels 0x1000 apart, as on T7001. Disabled: the reference
+		 * rate is per board (nco_clkref), and a board without it set has
+		 * no usable NCO.
+		 */
+		nco: clock-controller@20e011000 {
+			compatible = "apple,s5l8960x-nco", "apple,t7001-nco";
+			reg = <0x2 0x0e011000 0x0 0x5000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+			status = "disabled";
 		};
 
 		wdt: watchdog@20e027000 {
