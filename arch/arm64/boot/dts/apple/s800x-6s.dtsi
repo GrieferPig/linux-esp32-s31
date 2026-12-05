@@ -154,6 +154,7 @@
 			reset-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_LOW>;
 			reset-detect-gpios = <&pinctrl_ap 121 GPIO_ACTIVE_LOW>;
 			coredump-gpios = <&pinctrl_ap 147 GPIO_ACTIVE_HIGH>;
+			memory-region = <&baseband_iova_low>;
 		};
 	};
 };
@@ -451,4 +452,20 @@
 
 &dart_isp {
 	status = "okay";
+};
+
+/ {
+	reserved-memory {
+		/*
+		 * The Mav13 only takes DMA addresses inside its 16 MiB MHI window
+		 * (pci_generic: the top of its DART aperture, 0xbefff000..
+		 * 0xbfffefff); a transfer buffer mapped below it fails with
+		 * BAD_TRE and the channel dies. Keep the rest of the aperture out
+		 * of its IOVA space, as iOS's DART VM limits do.
+		 */
+		baseband_iova_low: baseband-iova-low {
+			/* PCI child address: phys.hi (32-bit memory space), mid, lo; 2 size cells */
+			iommu-addresses = <&baseband 0x02000000 0x0 0x80000000 0x0 0x3efff000>;
+		};
+	};
 };
