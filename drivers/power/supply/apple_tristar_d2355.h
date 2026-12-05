@@ -3,15 +3,41 @@
 #include "apple_d2355_current.h"
 
 #define D2355_TRISTAR_STATUS_ONLINE	0x42
+/*
+ * D2355 hardware input-limit collapse (iOS 16.7.16 AppleD2355PMUPowerSource::
+ * handleInterrupt): when a verified limit >= 200 mA (raw >= 0x14) collapses
+ * the source, the D2355 drops control_base + 0xb (0x44e) to 0x0a (100 mA)
+ * while status[1] (0x81) bit 7 stays set.
+ */
+#define D2355_IIN_COLLAPSE_MIN_RAW	0x14
+#define D2355_IIN_COLLAPSE_RAW		0x0a
 
 struct tristar_d2355 {
 	struct d2355_calibration calibration;
 	struct mutex io_lock;
 	s32 pack_limits[6];
 	unsigned int requested;
+	unsigned int collapse_ma;
 	u8 raw, control;
 	bool verified, fault;
 };
+
+/* Caller holds hw->io_lock. */
+static bool tristar_d2355_hw_collapsed(struct tristar_charger *chg)
+{
+	struct tristar_d2355 *hw = chg->chip_data;
+	unsigned int control, raw, status1;
+
+	if (!hw->verified || hw->raw < D2355_IIN_COLLAPSE_MIN_RAW ||
+	    (hw->control & BIT(2)))
+		return false;
+	if (regmap_read(chg->regmap, chg->control_base, &control) ||
+	    regmap_read(chg->regmap, chg->control_base + 0xb, &raw) ||
+	    regmap_read(chg->regmap, chg->status_base + 1, &status1))
+		return false;
+	return !(control & BIT(2)) && raw == D2355_IIN_COLLAPSE_RAW &&
+	       (status1 & BIT(7));
+}
 
 static int tristar_d2355_disable(struct tristar_charger *chg)
 {
@@ -119,6 +145,16 @@ static int tristar_d2355_write_limit(struct tristar_charger *chg, unsigned int c
 			ret = -ERANGE;
 			goto out;
 		}
+	}
+	if (!code) {
+		hw->collapse_ma = 0;
+	} else if (code <= chg->chip->fallback_code &&
+		   tristar_d2355_hw_collapsed(chg)) {
+		unsigned int ma = hw->requested * 10;
+
+		hw->collapse_ma = hw->collapse_ma ? min(hw->collapse_ma, ma) : ma;
+		dev_dbg(chg->dev, "D2355 collapsed input limit at %u mA before withdrawal\n",
+			ma);
 	}
 	hw->verified = false;
 	ret = tristar_d2355_disable(chg);
@@ -266,8 +302,32 @@ static int tristar_d2355_prepare(struct tristar_charger *chg)
 	return 0;
 }
 
+static enum tristar_sag tristar_d2355_input_sag(struct tristar_charger *chg,
+						unsigned int *at_ma)
+{
+	struct tristar_d2355 *hw = chg->chip_data;
+	enum tristar_sag sag = tristar_vbus_sag(chg, at_ma);
+
+	if (sag != TRISTAR_SAG_NONE)
+		return sag;
+
+	mutex_lock(&hw->io_lock);
+	if (hw->collapse_ma) {
+		*at_ma = hw->collapse_ma;
+		if (chg->sag_seen)
+			hw->collapse_ma = 0;
+		sag = TRISTAR_SAG_DROOP;
+	} else if (tristar_d2355_hw_collapsed(chg)) {
+		dev_dbg(chg->dev, "D2355 collapsed input limit at %u mA\n",
+			hw->requested * 10);
+		sag = TRISTAR_SAG_DROOP;
+	}
+	mutex_unlock(&hw->io_lock);
+	return sag;
+}
+
 static const struct tristar_chip_info tristar_d2355_chip = {
-	.input_sag = tristar_vbus_sag,
+	.input_sag = tristar_d2355_input_sag,
 	.prepare = tristar_d2355_prepare,
 	.pack_allows = tristar_d2355_pack_allows,
 	.status_size = 10,

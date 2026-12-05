@@ -89,16 +89,20 @@ enum tristar_sag {
 	TRISTAR_SAG_FAULT,	/* outside the safe range: fall back */
 };
 
-static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg);
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg,
+					 unsigned int *at_ma);
 
 /* Keep shared charging policy independent of the PMIC input-limit registers. */
 struct tristar_chip_info {
 	/*
 	 * Optional: tell input sag while a grant is above the fallback or
 	 * aims above 1 A. A board with a VBUS ADC reads it; one without
-	 * could report the PMIC's input-collapse state instead.
+	 * could report the PMIC's input-collapse state instead. @at_ma starts
+	 * as the current grant and may be overridden when the chip caught the
+	 * collapse before withdrawal.
 	 */
-	enum tristar_sag (*input_sag)(struct tristar_charger *chg);
+	enum tristar_sag (*input_sag)(struct tristar_charger *chg,
+				      unsigned int *at_ma);
 	int (*prepare)(struct tristar_charger *chg);
 	bool (*pack_allows)(struct tristar_charger *chg, const struct tristar_pack *pack);
 	unsigned int status_size, control_size;
@@ -1312,7 +1316,8 @@ static bool tristar_debouncing(struct tristar_charger *chg, u64 now)
  * whose PMIC samples it. A failed read holds the step a few times before it
  * counts as a fault.
  */
-static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg)
+static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg,
+					 unsigned int *at_ma)
 {
 	int mv, ret;
 
@@ -1357,6 +1362,7 @@ static enum tristar_sag tristar_vbus_sag(struct tristar_charger *chg)
 static bool tristar_check_sag(struct tristar_charger *chg)
 {
 	unsigned int cur_ma = tristar_code_ma(chg, chg->code);
+	unsigned int sag_ma = cur_ma;
 	unsigned int fallback_ma = tristar_code_ma(chg, chg->chip->fallback_code);
 	enum tristar_sag sag;
 
@@ -1365,7 +1371,7 @@ static bool tristar_check_sag(struct tristar_charger *chg)
 	if (cur_ma <= fallback_ma && tristar_code_ma(chg, chg->target_code) <= 1000)
 		return false;
 
-	sag = chg->chip->input_sag(chg);
+	sag = chg->chip->input_sag(chg, &sag_ma);
 	if (sag == TRISTAR_SAG_DROOP && !chg->sag_seen) {
 		chg->sag_seen = true;
 		return true;
@@ -1383,13 +1389,17 @@ static bool tristar_check_sag(struct tristar_charger *chg)
 		dev_warn(chg->dev, "input guard tripped; holding the fallback\n");
 		return true;
 	case TRISTAR_SAG_DROOP:
-		chg->sag_limit_ma = cur_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
-				    cur_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
+		chg->sag_limit_ma = sag_ma > fallback_ma + TRISTAR_RAMP_STEP_MA ?
+				    sag_ma - TRISTAR_RAMP_STEP_MA : fallback_ma;
 		chg->target_code = tristar_target_code(chg);
-		tristar_withdraw(chg, chg->target_code);
-		chg->phase = TRISTAR_CHARGING;
+		if (chg->code > chg->target_code) {
+			tristar_withdraw(chg, chg->target_code);
+			chg->phase = TRISTAR_CHARGING;
+		} else if (chg->code == chg->target_code) {
+			chg->phase = TRISTAR_CHARGING;
+		}
 		dev_info(chg->dev, "input sags at %u mA; capping input to %u mA\n",
-			 cur_ma, tristar_code_ma(chg, chg->target_code));
+			 sag_ma, tristar_code_ma(chg, chg->target_code));
 		return true;
 	}
 	return false;
@@ -1726,7 +1736,7 @@ again:
 		 */
 		if (chg->nirqs > TRISTAR_IRQ_SOURCE &&
 		    (chg->phase == TRISTAR_EMPTY || chg->phase == TRISTAR_CHARGING) &&
-		    !ramp_delay && !READ_ONCE(chg->line_ns))
+		    !ramp_delay && !chg->sag_seen && !READ_ONCE(chg->line_ns))
 			poll_ms = TRISTAR_IDLE_POLL_MS;
 		mod_delayed_work(chg->wq, &chg->poll_work,
 				 msecs_to_jiffies(poll_ms));
