@@ -34,7 +34,9 @@ description: |
   iPad Air to its codec, which provides the bit and frame clocks as on the
   A9; apple,s5l8960x-mca-tdm the playback-only speaker link (TDM) of the
   iPad mini 2, a consumer of the clocks of its amplifiers, to which it
-  supplies MCLK.
+  supplies MCLK; apple,s5l8960x-mca-provider the I2S link of the iPhone 5s
+  to its codec, which is a consumer: the MCA drives the bit and frame clocks
+  from an AP NCO channel and supplies MCLK.
   The T8011 speaker link appends padding clocks after its 16-bit slots.
 
 allOf:
@@ -54,6 +56,17 @@ allOf:
           maxItems: 1
         dma-names:
           maxItems: 1
+  - if:
+      properties:
+        compatible:
+          enum:
+            - apple,s5l8960x-mca-provider
+            - apple,s8000-mca-tdm
+            - apple,t7001-mca
+            - apple,t8010-mca
+            - apple,t8010-mca-i2s
+            - apple,t8011-mca
+    then:
       required:
         - clocks
         - clock-names
@@ -66,6 +79,7 @@ properties:
   compatible:
     enum:
       - apple,s5l8960x-mca
+      - apple,s5l8960x-mca-provider
       - apple,s5l8960x-mca-tdm
       - apple,s8000-mca
       - apple,s8000-mca-codec
@@ -80,8 +94,8 @@ properties:
   clocks:
     maxItems: 1
     description:
-      AP NCO channel supplying the bitclock (T7001, T8010 and T8011). On T7001 the
-      MCA divides it by two.
+      AP NCO channel supplying the bitclock (the S5L8960X provider link, T7001,
+      T8010 and T8011). On T7001 the MCA divides it by two.
 
   clock-names:
     const: bitclk
