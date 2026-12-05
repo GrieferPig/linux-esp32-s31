@@ -20,12 +20,14 @@ struct esp32p4_dsi_config {
 	dma_addr_t fb_dma;	/* VDMA bus address of the RGB565 framebuffer */
 	u32 width;		/* active width in pixels */
 	u32 height;		/* active height in lines */
+	bool frame_flip;	/* re-arm with the next address at frame done */
 };
 
 struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 				       const struct esp32p4_dsi_config *cfg);
 int esp32p4_dsi_probe(struct esp32p4_dsi *dsi);
 int esp32p4_dsi_start(struct esp32p4_dsi *dsi);
+int esp32p4_dsi_queue_frame(struct esp32p4_dsi *dsi, dma_addr_t dma);
 /* Release the panel reset line and set brightness after the stream is on. */
 int esp32p4_dsi_late_init(struct esp32p4_dsi *dsi);
 

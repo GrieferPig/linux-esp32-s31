@@ -237,6 +237,8 @@ struct esp32p4_dsi {
 	struct clk_bulk_data *clocks;
 	struct device *dev;
 	dma_addr_t fb_dma;
+	dma_addr_t pending_dma;
+	bool frame_flip;
 	u32 width;
 	u32 height;
 
@@ -1204,6 +1206,11 @@ static int dsi_dma_reset(struct esp32p4_dsi *dsi)
 	return 0;
 }
 
+static bool dsi_autoreload(const struct esp32p4_dsi *dsi)
+{
+	return IS_ENABLED(CONFIG_ESP32P4_XIP) && !dsi->frame_flip;
+}
+
 static void dsi_dma_channel_config(struct esp32p4_dsi *dsi)
 {
 	dmac_channel_reg_t *ch =
@@ -1211,7 +1218,7 @@ static void dsi_dma_channel_config(struct esp32p4_dsi *dsi)
 
 	/* Memory -> peripheral, DMA as flow controller. */
 	ch->cfg1.tt_fc = 1;
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP)) {
+	if (dsi_autoreload(dsi)) {
 		ch->cfg0.src_multblk_type = DSI_DMA_MULTBLK_RELOAD;
 		ch->cfg0.dst_multblk_type = DSI_DMA_MULTBLK_RELOAD;
 	} else {
@@ -1267,7 +1274,7 @@ static void dsi_dma_program(struct esp32p4_dsi *dsi)
 	};
 	struct esp32p4_dsi_lli *lli;
 
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP)) {
+	if (dsi_autoreload(dsi)) {
 		dmac_channel_reg_t *ch =
 			(dmac_channel_reg_t *)&dsi->gdma->ch[DSI_GDMA_CHANNEL];
 
@@ -1329,7 +1336,7 @@ static int dsi_dma_init(struct esp32p4_dsi *dsi)
 
 	dev_info(dsi->dev, "VDMA channel %d, %llu bytes, %u x 64-bit (%s)\n",
 		 DSI_GDMA_CHANNEL, frame_bytes, block_size,
-		 IS_ENABLED(CONFIG_ESP32P4_XIP) ? "address reload" :
+		 dsi_autoreload(dsi) ? "address reload" :
 							"linked list");
 	return 0;
 }
@@ -1349,7 +1356,7 @@ static void dsi_channel_enable(struct esp32p4_dsi *dsi)
 }
 
 /*
- * Re-arm the legacy single LLI. VDMA clears its valid bit on descriptor
+ * Re-arm the single LLI. VDMA clears its valid bit on descriptor
  * writeback, so it must be set before every enable.
  * See mipi_dsi_dma_trans_done_cb() in esp_lcd_panel_dpi.c.
  */
@@ -1357,6 +1364,7 @@ static void dsi_lli_rearm(struct esp32p4_dsi *dsi)
 {
 	struct esp32p4_dsi_lli *lli = dsi_lli_view(dsi);
 
+	lli->sar_lo.sar0 = lower_32_bits(dsi->fb_dma);
 	lli->ctrl_hi.shadowreg_or_lli_last = 1;
 	lli->ctrl_hi.shadowreg_or_lli_valid = 1;
 	dma_wmb();
@@ -1375,7 +1383,7 @@ static int dsi_stream_on(struct esp32p4_dsi *dsi)
 	u32 depth;
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_ESP32P4_XIP))
+	if (!dsi_autoreload(dsi))
 		events |= DSI_DMA_EVENT_FRAME_DONE;
 
 	/* Drop any bridge event left by command-mode initialization. */
@@ -1388,7 +1396,7 @@ static int dsi_stream_on(struct esp32p4_dsi *dsi)
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_st_ena0.val = events;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_sig_ena0.val = events;
 	dsi_dma_program(dsi);
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP))
+	if (dsi_autoreload(dsi))
 		dsi_channel_enable(dsi);
 	else
 		dsi_lli_rearm(dsi);
@@ -1440,6 +1448,27 @@ out:
 	return ret;
 }
 
+int esp32p4_dsi_queue_frame(struct esp32p4_dsi *dsi, dma_addr_t dma)
+{
+	unsigned long flags;
+	u64 bytes = (u64)dsi->width * dsi->height * 2;
+	int ret = 0;
+
+	if (!dsi->frame_flip || !dma || (dma & 7) || dma > U32_MAX ||
+	    bytes > (u64)U32_MAX + 1 - dma)
+		return -EINVAL;
+
+	spin_lock_irqsave(&dsi->lock, flags);
+	if (dsi->fatal)
+		ret = -EIO;
+	else if (dsi->started)
+		dsi->pending_dma = dma;
+	else
+		dsi->fb_dma = dma;
+	spin_unlock_irqrestore(&dsi->lock, flags);
+	return ret;
+}
+
 void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
 {
 	unsigned long flags;
@@ -1460,6 +1489,7 @@ void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
 		dma_wmb();
 	}
 	dsi->started = false;
+	dsi->pending_dma = 0;
 	spin_unlock_irqrestore(&dsi->lock, flags);
 }
 
@@ -1490,11 +1520,19 @@ static int dsi_handle_irq_locked(struct esp32p4_dsi *dsi)
 		return -EIO;
 	}
 
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP) ||
+	if (dsi_autoreload(dsi) ||
 	    !(status & DSI_DMA_EVENT_FRAME_DONE))
 		return 0;
 
-	/* Restore the legacy descriptor after VDMA writes it back. */
+	/*
+	 * The preceding frame's buffer is no longer read by VDMA. Update
+	 * the descriptor only now, then restart scanout (ESP-IDF DPI's
+	 * mipi_dsi_dma_trans_done_cb follows the same frame boundary).
+	 */
+	if (dsi->pending_dma) {
+		dsi->fb_dma = dsi->pending_dma;
+		dsi->pending_dma = 0;
+	}
 	dsi_lli_rearm(dsi);
 	ret = 1;
 
@@ -1626,6 +1664,7 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		return ERR_PTR(ret);
 	/* CPU access and cache maintenance are owned by the fb driver. */
 	dsi->fb_dma = cfg->fb_dma;
+	dsi->frame_flip = cfg->frame_flip;
 	dsi->width = cfg->width;
 	dsi->height = cfg->height;
 	spin_lock_init(&dsi->lock);
@@ -1669,7 +1708,7 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		}
 	}
 
-	if (!IS_ENABLED(CONFIG_ESP32P4_XIP)) {
+	if (!dsi_autoreload(dsi)) {
 		struct device_node *fb_node;
 		u32 lli_addr = 0;
 
@@ -1677,7 +1716,8 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		if (ret)
 			goto err_mcu;
 
-		fb_node = of_get_compatible_child(of_chosen, P4_DSI_FB_COMPAT);
+		fb_node = dsi->frame_flip ? NULL :
+			of_get_compatible_child(of_chosen, P4_DSI_FB_COMPAT);
 		if (fb_node) {
 			of_property_read_u32(fb_node, "espressif,dsi-lli",
 					     &lli_addr);

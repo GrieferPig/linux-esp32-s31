@@ -76,3 +76,5 @@ dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-twai0.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-twai1.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-twai2.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-framebuffer.dtbo
+
+dtb-$(CONFIG_DRM_ESP32P4_DSI) += esp32p4-devkit-dsi-kms.dtbo

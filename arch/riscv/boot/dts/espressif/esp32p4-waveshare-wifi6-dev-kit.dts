@@ -49,6 +49,12 @@
 			reg = <0x49200000 0xe1000>;
 		};
 
+		p4_kms_buffers: scanout-buffers@49600000 {
+			no-map;
+			reg = <0x49600000 0x570000>;
+			status = "disabled";
+		};
+
 		camera_buffers: camera-buffers@49300000 {
 			no-map;
 			reg = <0x49300000 0x300000>;
@@ -1128,3 +1134,5 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 &p4_dma {
 	espressif,esp32p4-dma-sram;
 };
+
+p4_kms_intc: &{/soc/interrupt-controller@20800000} {};

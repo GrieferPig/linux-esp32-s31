@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+/plugin/;
+
+#include <dt-bindings/clock/esp32p4-peripheral-clock.h>
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/ {
+	compatible = "waveshare,esp32p4-wifi6-dev-kit-touch-display-2";
+	espressif,overlay-name = "devkit-dsi-kms";
+	espressif,resource-claims = "framebuffer";
+};
+
+&p4_fb {
+	status = "disabled";
+};
+
+&p4_fb_buf {
+	status = "disabled";
+};
+
+&p4_kms_buffers {
+	status = "okay";
+};
+
+
+&{/soc} {
+	#address-cells = <1>;
+	#size-cells = <1>;
+
+	p4_kms_fabric: mipi-fabric@50081000 {
+		compatible = "espressif,esp32p4-mipi-fabric";
+		reg = <0x50081000 0x500>, <0x501151c0 0x8>, <0x5012d04c 0x8>;
+		reg-names = "vdma", "ldo", "efuse-cal";
+		clocks = <&periphclk ESP32P4_CLK_VDMA>;
+		resets = <&periphclk ESP32P4_RST_VDMA>;
+	};
+
+	display-controller@500a0000 {
+		compatible = "espressif,esp32p4-dsi-kms";
+		reg = <0x500a0000 0x1000>;
+		interrupt-parent = <&p4_kms_intc>;
+		interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
+		espressif,mipi-supplier = <&p4_kms_fabric>;
+		clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
+			 <&periphclk ESP32P4_CLK_DSI_PHY>,
+			 <&periphclk ESP32P4_CLK_DSI_DPI>;
+		clock-names = "bus", "phy", "dpi";
+		assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
+				  <&periphclk ESP32P4_CLK_DSI_DPI>;
+		assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
+					 <&periphclk ESP32P4_CLK_PLL_F240M>;
+		assigned-clock-rates = <0>, <80000000>;
+		reset-gpios = <&panel_mcu 0 GPIO_ACTIVE_LOW>;
+		backlight = <&panel_backlight>;
+		memory-region = <&p4_kms_buffers>;
+	};
+};
+
+&{/soc/i2c@500c5000/camera@36} {
+	espressif,mipi-supplier = <&p4_kms_fabric>;
+};

@@ -1825,6 +1825,22 @@ config FB_ESP32P4
 	  mapped only for the lifetime of the framebuffer.
 	  Direct mmap is disabled.
 
+config DRM_ESP32P4_DSI
+	bool "ESP32-P4 DSI atomic modesetting"
+	depends on DRM=y && FB && OF && OF_RESERVED_MEM && SOC_ESP32P4
+	depends on ESP32P4_MMU && ESP32P4_XIP && !FB_ESP32P4
+	depends on I2C && GPIOLIB && BACKLIGHT_CLASS_DEVICE
+	select FB_ESP32P4_DSI
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_CLIENT_SELECTION
+	select GENERIC_ALLOCATOR
+	help
+	  Drive the ESP32-P4 Touch Display 2 using DRM/KMS, PRIME export and
+	  frame-boundary page flips. Requires the boot-time scanout PSRAM
+	  reservation containing three full RGB565 frames. DRM fbdev emulation
+	  can provide the framebuffer console; the fbdev-only driver must be off.
+
 config FB_SIMPLE
 	tristate "Simple framebuffer support"
 	depends on FB
