@@ -154,10 +154,33 @@
 		};
 
 		/*
+		 * ADT isp ("isp,s5l8960x"), the same on every A7 board: the
+		 * camera ISP's registers below and above its DART, and the
+		 * sensors' reference clocks in the PMGR. The board files add the
+		 * pins, the shutdown GPIOs and the platform id.
+		 */
+		isp: isp@205b00000 {
+			compatible = "apple,s5l8960x-isp";
+			reg = <0x2 0x05b00000 0x0 0x22000>,
+			      <0x2 0x05b28000 0x0 0x118000>,
+			      <0x2 0x0e010210 0x0 0x8>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 36 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 37 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 38 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 39 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>, <&ps_ispsens0>, <&ps_ispsens1>;
+			power-domain-names = "sys", "sens0", "sens1";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+			status = "disabled";
+		};
+
+		/*
 		 * The camera ISP's DART and the SMMU in front of it (ADT dart-isp,
 		 * the same on every A7 board); the DART's one interrupt covers both.
-		 * Apple's ADT leaves it to the camera driver to power up, so it is
-		 * enabled together with the ISP once that is described.
+		 * Apple's ADT leaves it to the camera driver to power up, so the
+		 * boards enable it together with the ISP.
 		 */
 		dart_isp: iommu@205b22000 {
 			compatible = "apple,s5l8960x-dart";
