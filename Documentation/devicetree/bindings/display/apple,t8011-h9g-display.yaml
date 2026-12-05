@@ -21,8 +21,46 @@ properties:
   reg:
     maxItems: 1
 
+  panel-timing:
+    $ref: /schemas/display/panel/panel-timing.yaml#
+    description: |
+      Native progressive active-scanout timing of the attached internal
+      panel (two active subframes, i.e. the 120 Hz base scanout). The active
+      resolution is matched against simple-framebuffer and half the total
+      vertical line count (lines per subframe) is verified against the
+      running H9G boot scanout; pixel clock, total horizontal pixels and
+      subframe line count are used to derive the alternate H9G cadence
+      modes. Where individual porch and sync pulse splits have not yet been
+      measured from hardware, total blanking may be carried in the front
+      porch with zero sync length and back porch (not literal zero-width
+      hardware pulses).
+
 required:
   - compatible
   - reg
 
 additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        display-controller@206000000 {
+            compatible = "apple,t8011-h9g-display";
+            reg = <0x2 0x06000000 0x0 0xe0000>;
+
+            panel-timing {
+                clock-frequency = <517107000>;
+                hactive = <1668>;
+                vactive = <2224>;
+                hfront-porch = <62>;
+                hback-porch = <18>;
+                hsync-len = <8>;
+                vfront-porch = <230>;
+                vback-porch = <0>;
+                vsync-len = <0>;
+            };
+        };
+    };
