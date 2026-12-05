@@ -44,6 +44,13 @@
 #define CTRL_AUTOINC	0x40
 
 #define POLLS		10
+/*
+ * Once the codec runs on MCLK (12 MHz) instead of its oscillator, its SPI
+ * bridge no longer keeps up with a 12 MHz bus: reads return the byte of the
+ * read before, and the start fails at random. At a third of MCLK it is exact.
+ */
+#define CS42L75_MAX_SPI_HZ	4000000
+
 struct cs42l75 {
 	struct clk *mclk, *mclk2;
 	struct spi_device *spi;
@@ -764,6 +771,13 @@ static int cs42l75_probe(struct spi_device *spi)
 	cs->mclk2 = devm_clk_get(dev, "mclk2");
 	if (IS_ERR(cs->mclk2))
 		return dev_err_probe(dev, PTR_ERR(cs->mclk2), "MCLK2\n");
+
+	if (spi->max_speed_hz > CS42L75_MAX_SPI_HZ) {
+		spi->max_speed_hz = CS42L75_MAX_SPI_HZ;
+		ret = spi_setup(spi);
+		if (ret)
+			return dev_err_probe(dev, ret, "SPI setup\n");
+	}
 
 	/*
 	 * The speaker path runs through the CLP, which drives ASP1, the
