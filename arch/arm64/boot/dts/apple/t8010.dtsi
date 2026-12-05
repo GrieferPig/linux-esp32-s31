@@ -783,6 +783,13 @@
 				reg = <0x0 0x0 0x0 0x0 0x0>;
 				reset-gpios = <&pinctrl_ap 12 GPIO_ACTIVE_LOW>;
 				clkreq-gpios = <&pinctrl_ap 16 GPIO_ACTIVE_LOW>;
+				/*
+				 * Port 0 keeps CLKREQ# in software GPIO input
+				 * mode rather than hardware PCIe pinmux, so
+				 * block L1 PM Substates (L1.1/L1.2) while
+				 * still allowing ASPM L1.
+				 */
+				aspm-no-l1ss;
 
 				#address-cells = <3>;
 				#size-cells = <2>;
