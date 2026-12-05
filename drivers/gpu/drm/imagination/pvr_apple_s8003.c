@@ -7041,6 +7041,7 @@ const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	.compute_stream = &pvr_apple_g5p_cmd_compute_stream,
 	.own_pm_pages = true,
 	.gate_off_ms = 10,
+	.autosuspend_ms = 10000,
 	.wait_deadline = true,
 	.fault_skips_done = true,
 	.irq_thread = true,
