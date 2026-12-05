@@ -6504,6 +6504,14 @@ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x56b0, aspm_l1_acceptable_latency
 DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x56b1, aspm_l1_acceptable_latency);
 DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x56c0, aspm_l1_acceptable_latency);
 DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x56c1, aspm_l1_acceptable_latency);
+
+/*
+ * Apple S3E (ANS) NVMe controllers (106b:2002) advertise an L1 acceptable
+ * latency of <32us (0x5) in DevCap while pairing exclusively with Apple
+ * H8/H9 root ports that report <64us (0x6) L1 exit latency, preventing
+ * ASPM L1 from being enabled despite the controller supporting L1/L1SS.
+ */
+DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_APPLE, 0x2002, aspm_l1_acceptable_latency);
 #endif
 
 #ifdef CONFIG_PCIE_DPC
