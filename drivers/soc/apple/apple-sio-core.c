@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple S8000/T8010 SmartIO coprocessor driver
+ * Apple S8000/T8010/T8015 SmartIO coprocessor driver
  *
  * Copyright (C) 2026 Paul Praschl
  */
@@ -48,6 +48,22 @@ struct apple_sio_regs {
 	u32 time_lo;
 	u32 time_hi;
 	u32 mbox;		/* base of the mailbox registers below */
+	/* Mailbox registers, relative to mbox */
+	u32 mask_set;
+	u32 mask_clear;
+	u32 tx_status;
+	u32 tx_message;
+	u32 rx_status;
+	u32 rx_message;
+	/*
+	 * V4 (T8015): the ASC wrapper's mailbox. A message is two 64-bit
+	 * words, SmartIO's in the first and zero in the second
+	 * (AppleSmartIO::sendMessage), and each FIFO event has its own
+	 * interrupt line, which AppleA7IOPV4 never masks in the block.
+	 */
+	bool wide;
+	bool no_mask;
+	bool no_irq_status;
 	bool mirror;		/* V2: mask writes are mirrored at 0xc00/0xc04 */
 	bool legacy_status;	/* V2: an older IRQ status at 0xb84 */
 	bool enable_tx;		/* V1: the AP enables the A2I FIFO itself */
@@ -64,13 +80,11 @@ struct apple_sio_regs {
 #define APPLE_SIO_MASK_SET_MIRROR	0x0c00
 #define APPLE_SIO_MASK_CLEAR_MIRROR	0x0c04
 
-/* Mailbox registers, relative to apple_sio_regs.mbox */
-#define APPLE_SIO_MASK_SET		0x00
-#define APPLE_SIO_MASK_CLEAR		0x04
-#define APPLE_SIO_TX_STATUS		0x08
-#define APPLE_SIO_TX_MESSAGE		0x10
-#define APPLE_SIO_RX_STATUS		0x20
-#define APPLE_SIO_RX_MESSAGE		0x38
+/* The A7IOP mailbox registers, relative to apple_sio_regs.mbox */
+#define APPLE_SIO_A7IOP_MBOX \
+	.mask_set = 0x00, .mask_clear = 0x04, .tx_status = 0x08, \
+	.tx_message = 0x10, .rx_status = 0x20, .rx_message = 0x38
+
 
 static const struct apple_sio_regs apple_sio_regs_v2 = {
 	.remap_ap_lo = 0x08,
@@ -84,6 +98,7 @@ static const struct apple_sio_regs apple_sio_regs_v2 = {
 	.time_lo = 0xc030,
 	.time_hi = 0xc038,
 	.mbox = 0x4000,
+	APPLE_SIO_A7IOP_MBOX,
 	.mirror = true,
 	.legacy_status = true,
 };
@@ -100,6 +115,7 @@ static const struct apple_sio_regs apple_sio_regs_v1 = {
 	.time_lo = 0x810,
 	.time_hi = 0x818,
 	.mbox = 0x1000,
+	APPLE_SIO_A7IOP_MBOX,
 	.enable_tx = true,
 };
 
@@ -115,8 +131,39 @@ static const struct apple_sio_regs apple_sio_regs_s5l8960x = {
 	.time_lo = 0x810,
 	.time_hi = 0x818,
 	.mbox = 0x1000,
+	APPLE_SIO_A7IOP_MBOX,
 	.tx_no_enable = true,
 	.remap_off_first = true,
+};
+
+/*
+ * AppleA7IOPV4 (the A11's "iop,t8015" wrapper): the remap window and CPU
+ * control of V2, the timebase at 0x10030 and the mailbox at 0x8000 with
+ * its control words at 0x108 (inbox) and 0x10c (outbox) and its FIFOs at
+ * 0x800 and 0x830.
+ */
+static const struct apple_sio_regs apple_sio_regs_v4 = {
+	.remap_ap_lo = 0x08,
+	.remap_ap_hi = 0x10,
+	.remap_iop_lo = 0x18,
+	.remap_iop_hi = 0x20,
+	.remap_size_lo = 0x28,
+	.remap_size_hi = 0x30,
+	.remap_enable = 0x38,
+	.cpu_control = 0x44,
+	.time_lo = 0x10030,
+	.time_hi = 0x10038,
+	.mbox = 0x8000,
+	.mask_set = 0x100,
+	.mask_clear = 0x104,
+	.tx_status = 0x108,
+	.tx_message = 0x800,
+	.rx_status = 0x10c,
+	.rx_message = 0x830,
+	.wide = true,
+	.no_mask = true,
+	.no_irq_status = true,
+	.tx_no_enable = true,
 };
 
 #define APPLE_SIO_MBOX_ENABLE		BIT(0)
@@ -350,10 +397,27 @@ void apple_sio_desc0_free(struct apple_sio *sio, u32 first_slot,
 }
 EXPORT_SYMBOL_GPL(apple_sio_desc0_free);
 
-static bool apple_sio_can_read(u32 status)
+static bool apple_sio_can_read(struct apple_sio *sio, u32 status)
 {
-	return (status & APPLE_SIO_MBOX_ENABLE) &&
+	return (sio->regs->wide || (status & APPLE_SIO_MBOX_ENABLE)) &&
 	       !(status & (APPLE_SIO_MBOX_ERROR | APPLE_SIO_MBOX_EMPTY));
+}
+
+static u64 apple_sio_read_message(struct apple_sio *sio)
+{
+	u64 message = readq_relaxed(sio->mbox + sio->regs->rx_message);
+
+	/* The second word takes the message off the FIFO */
+	if (sio->regs->wide)
+		readq_relaxed(sio->mbox + sio->regs->rx_message + 8);
+	return message;
+}
+
+static void apple_sio_write_message(struct apple_sio *sio, u64 message)
+{
+	writeq_relaxed(message, sio->mbox + sio->regs->tx_message);
+	if (sio->regs->wide)
+		writeq_relaxed(0, sio->mbox + sio->regs->tx_message + 8);
 }
 
 static bool apple_sio_can_write(struct apple_sio *sio, u32 status)
@@ -444,15 +508,15 @@ static irqreturn_t apple_sio_irq(int irq, void *data)
 	if (sio->regs->legacy_status)
 		sio->last_irq_legacy =
 			readl_relaxed(sio->base + APPLE_SIO_IRQ_STATUS_LEGACY);
-	sio->last_irq = readl_relaxed(sio->base + APPLE_SIO_IRQ_STATUS);
+	if (!sio->regs->no_irq_status)
+		sio->last_irq = readl_relaxed(sio->base + APPLE_SIO_IRQ_STATUS);
 	while (count < APPLE_SIO_RX_DRAIN_LIMIT) {
-		status = readl_relaxed(sio->mbox + APPLE_SIO_RX_STATUS);
+		status = readl_relaxed(sio->mbox + sio->regs->rx_status);
 		sio->last_rx_status = status;
-		if (!apple_sio_can_read(status))
+		if (!apple_sio_can_read(sio, status))
 			break;
 
-		sio->last_rx_message =
-			readq_relaxed(sio->mbox + APPLE_SIO_RX_MESSAGE);
+		sio->last_rx_message = apple_sio_read_message(sio);
 		apple_sio_dispatch(sio, sio->last_rx_message);
 		count++;
 	}
@@ -475,7 +539,7 @@ static int apple_sio_send(struct apple_sio *sio, u64 message)
 		goto out_unlock;
 	}
 
-	ret = readl_poll_timeout(sio->mbox + APPLE_SIO_TX_STATUS, status,
+	ret = readl_poll_timeout(sio->mbox + sio->regs->tx_status, status,
 				 apple_sio_can_write(sio, status), 10,
 				 APPLE_SIO_TX_TIMEOUT_US);
 	if (ret)
@@ -487,7 +551,7 @@ static int apple_sio_send(struct apple_sio *sio, u64 message)
 		goto out_hw_unlock;
 	}
 
-	status = readl_relaxed(sio->mbox + APPLE_SIO_TX_STATUS);
+	status = readl_relaxed(sio->mbox + sio->regs->tx_status);
 	if (!apple_sio_can_write(sio, status)) {
 		ret = -EBUSY;
 		goto out_hw_unlock;
@@ -495,7 +559,7 @@ static int apple_sio_send(struct apple_sio *sio, u64 message)
 
 	dma_wmb();
 	sio->last_tx_message = message;
-	writeq_relaxed(message, sio->mbox + APPLE_SIO_TX_MESSAGE);
+	apple_sio_write_message(sio, message);
 
 out_hw_unlock:
 	spin_unlock_irqrestore(&sio->tx_hw_lock, flags);
@@ -516,7 +580,7 @@ static int apple_sio_send_atomic(struct apple_sio *sio, u64 message)
 		goto out_unlock;
 	}
 
-	status = readl_relaxed(sio->mbox + APPLE_SIO_TX_STATUS);
+	status = readl_relaxed(sio->mbox + sio->regs->tx_status);
 	sio->last_tx_status = status;
 	if (!apple_sio_can_write(sio, status)) {
 		ret = -EBUSY;
@@ -525,7 +589,7 @@ static int apple_sio_send_atomic(struct apple_sio *sio, u64 message)
 
 	dma_wmb();
 	sio->last_tx_message = message;
-	writeq_relaxed(message, sio->mbox + APPLE_SIO_TX_MESSAGE);
+	apple_sio_write_message(sio, message);
 
 out_unlock:
 	spin_unlock_irqrestore(&sio->tx_hw_lock, flags);
@@ -939,23 +1003,25 @@ static int apple_sio_start(struct apple_sio *sio, const char *firmware_name)
 	writel(upper_32_bits(dma), sio->base + sio->regs->remap_ap_hi);
 	writel(1, sio->base + sio->regs->remap_enable);
 
-	/* Mask everything, then unmask inbox-empty and outbox-not-empty. */
-	writel(0x1111, sio->mbox + APPLE_SIO_MASK_SET);
-	if (sio->regs->mirror)
-		writel(0x1111, sio->base + APPLE_SIO_MASK_SET_MIRROR);
-	writel(1, sio->mbox + APPLE_SIO_MASK_CLEAR);
-	if (sio->regs->mirror)
-		writel(1, sio->base + APPLE_SIO_MASK_CLEAR_MIRROR);
-	writel(0x1000, sio->mbox + APPLE_SIO_MASK_CLEAR);
-	if (sio->regs->mirror)
-		writel(0x1000, sio->base + APPLE_SIO_MASK_CLEAR_MIRROR);
-	status = readl(sio->mbox + APPLE_SIO_RX_STATUS);
+	if (!sio->regs->no_mask) {
+		/* Mask everything, then unmask inbox-empty and outbox-not-empty. */
+		writel(0x1111, sio->mbox + sio->regs->mask_set);
+		if (sio->regs->mirror)
+			writel(0x1111, sio->base + APPLE_SIO_MASK_SET_MIRROR);
+		writel(1, sio->mbox + sio->regs->mask_clear);
+		if (sio->regs->mirror)
+			writel(1, sio->base + APPLE_SIO_MASK_CLEAR_MIRROR);
+		writel(0x1000, sio->mbox + sio->regs->mask_clear);
+		if (sio->regs->mirror)
+			writel(0x1000, sio->base + APPLE_SIO_MASK_CLEAR_MIRROR);
+	}
+	status = readl(sio->mbox + sio->regs->rx_status);
 	writel(status | APPLE_SIO_MBOX_ENABLE,
-	       sio->mbox + APPLE_SIO_RX_STATUS);
+	       sio->mbox + sio->regs->rx_status);
 	if (sio->regs->enable_tx) {
-		status = readl(sio->mbox + APPLE_SIO_TX_STATUS);
+		status = readl(sio->mbox + sio->regs->tx_status);
 		writel(status | APPLE_SIO_MBOX_ENABLE,
-		       sio->mbox + APPLE_SIO_TX_STATUS);
+		       sio->mbox + sio->regs->tx_status);
 	}
 
 	control = readl(sio->base + APPLE_SIO_TIME_CONTROL);
@@ -1259,6 +1325,20 @@ static const struct apple_sio_hw apple_sio_s5l8960x_hw = {
 };
 
 /*
+ * The A11's MCA endpoints (ADT dma-channels of the iPhone 8 Plus): clusters
+ * 0 to 4, a TX and an RX for each half.
+ */
+static const struct apple_sio_dma_range apple_sio_t8015_dma_ranges[] = {
+	{ 0x28, 0x3b },
+};
+
+static const struct apple_sio_hw apple_sio_t8015_hw = {
+	.regs = &apple_sio_regs_v4,
+	.dma_ranges = apple_sio_t8015_dma_ranges,
+	.num_dma_ranges = ARRAY_SIZE(apple_sio_t8015_dma_ranges),
+};
+
+/*
  * The A10X's audio endpoints (ADT dma-channels of the iPad Pro 2 boards):
  * MCA2 transmit and receive, MCA4 transmit, PDM receive.
  */
@@ -1279,6 +1359,7 @@ static const struct of_device_id apple_sio_of_match[] = {
 	{ .compatible = "apple,t7000-sio", .data = &apple_sio_t7000_hw },
 	{ .compatible = "apple,s8000-sio", .data = &apple_sio_s8000_hw },
 	{ .compatible = "apple,t8010-sio", .data = &apple_sio_t8010_hw },
+	{ .compatible = "apple,t8015-sio", .data = &apple_sio_t8015_hw },
 	{ .compatible = "apple,t8011-sio", .data = &apple_sio_t8011_hw },
 	{}
 };
