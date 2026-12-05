@@ -31,6 +31,11 @@
 	simple-audio-card,name = "J207 Headphones";
 };
 
+/* Rear 12 MP and front 7 MP cameras (ADT isp sensor-type 0x9c). */
+&isp {
+	apple,platform-id = <0x9c>;
+};
+
 &speakers {
 	simple-audio-card,name = "J207 Speakers";
 };

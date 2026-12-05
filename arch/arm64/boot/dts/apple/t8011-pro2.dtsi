@@ -277,6 +277,63 @@
 		#gpio-cells = <2>;
 		gpio-reserved-ranges = <2 18>;
 	};
+
+	cam_avdd: regulator-cam-avdd {
+		compatible = "apple,autumn-cam-avdd-regulator";
+		regulator-name = "cam-avdd";
+	};
+
+	cam_avdd2: regulator-cam-avdd2 {
+		compatible = "apple,autumn-cam-avdd2-regulator";
+		regulator-name = "cam-avdd2";
+	};
+
+	cam0: regulator-cam0 {
+		compatible = "apple,autumn-cam0-regulator";
+		regulator-name = "cam0";
+	};
+
+	cam1: regulator-cam1 {
+		compatible = "apple,autumn-cam1-regulator";
+		regulator-name = "cam1";
+	};
+
+	cam_focus: regulator-cam-focus {
+		compatible = "apple,autumn-cam-focus-regulator";
+		regulator-name = "cam-focus";
+	};
+
+	cam_sphere: regulator-cam-sphere {
+		compatible = "apple,autumn-cam-sphere-regulator";
+		regulator-name = "cam-sphere";
+	};
+};
+
+&dart_isp {
+	status = "okay";
+};
+
+/*
+ * The cameras: rear 12 MP and front 7 MP, wired identically across all four
+ * A10X iPad Pro 2 models (J120, J121, J207, J208 ADTs). Each board sets its
+ * ADT sensor-type as apple,platform-id.
+ */
+&isp {
+	cam-avdd-supply = <&cam_avdd>;
+	cam-avdd2-supply = <&cam_avdd2>;
+	cam0-supply = <&cam0>;
+	cam1-supply = <&cam1>;
+	focus-supply = <&cam_focus>;
+	sphere-svdd-supply = <&cam_sphere>;
+	rear-shutdown-gpios = <&pinctrl_ap 37 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 41 GPIO_ACTIVE_HIGH>;
+	strobe-gpios = <&pinctrl_ap 63 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-t8011.bin";
+	status = "okay";
 };
 
 &i2c2 {
@@ -422,6 +479,22 @@
 		pinmux = <APPLE_PINMUX(207, 0)>,
 			 <APPLE_PINMUX(206, 0)>,
 			 <APPLE_PINMUX(205, 0)>;
+	};
+
+	/* Camera sensor reference clock pads (ADT sensor_extclk 38, sensor_extclk2 42). */
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(38, 0)>,
+			 <APPLE_PINMUX(42, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(38, 1)>,
+			 <APPLE_PINMUX(42, 1)>;
+	};
+
+	isp_refclk_f2: isp-refclk-f2-pins {
+		pinmux = <APPLE_PINMUX(38, 2)>,
+			 <APPLE_PINMUX(42, 2)>;
 	};
 };
 

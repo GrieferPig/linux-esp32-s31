@@ -384,6 +384,49 @@
 		};
 
 		/*
+		 * The camera ISP (ADT /arm-io/isp): an H9 ISP matching T8010's
+		 * layout at 0x205a00000 (interrupts 105..108, the A10's minus 3),
+		 * with dart-isp and its SMMU at +0x28000..+0x2ffff. "pmgr-refclk"
+		 * are the sensors' reference clock controls in the PMGR.
+		 */
+		isp: isp@205a00000 {
+			compatible = "apple,t8011-isp";
+			reg = <0x2 0x05a00000 0x0 0x28000>,
+			      <0x2 0x05a30000 0x0 0x110000>,
+			      <0x2 0x0e040210 0x0 0xc>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 105 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_sys>, <&ps_isp_sens0>, <&ps_isp_sens1>,
+					<&ps_isp_sens2>, <&ps_isp_rsts0>, <&ps_isp_rsts1>,
+					<&ps_isp_vis>, <&ps_isp_be>, <&ps_isp_pearl>, <&ps_dprx>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2", "rsts0",
+					     "rsts1", "vis", "be", "pearl", "dprx";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP's DART and the SMMU in front of it (ADT
+		 * /arm-io/dart-isp, interrupt 109, the A10's minus 3).
+		 */
+		dart_isp: iommu@205a28000 {
+			compatible = "apple,t8011-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x05a28000 0x0 0x4000>,
+			      <0x2 0x05a2c000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 109 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		/*
 		 * The H9G display pipe. Only its registers are described: the
 		 * boot framebuffer names it so that the boot scanout cadence
 		 * can be switched (simpledrm).

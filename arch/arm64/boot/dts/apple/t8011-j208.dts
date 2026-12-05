@@ -31,6 +31,11 @@
 	simple-audio-card,name = "J208 Headphones";
 };
 
+/* Rear 12 MP and front 7 MP cameras (ADT isp sensor-type 0x9d). */
+&isp {
+	apple,platform-id = <0x9d>;
+};
+
 &speakers {
 	simple-audio-card,name = "J208 Speakers";
 };
