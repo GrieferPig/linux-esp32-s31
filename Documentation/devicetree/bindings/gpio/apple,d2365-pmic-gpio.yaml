@@ -42,7 +42,7 @@ description: |
   has 17 GPIO lines configured as on the D2207 (lines 0-16); its node may
   also be a GPIO controller, whose lines are not mapped to their events.
 
-  Interrupt 104 (D2186), 112 (D2089, D2207) or 240 (D2365), one past the
+  Interrupt 96 (D2045), 104 (D2186), 112 (D2089, D2207) or 240 (D2365), one past the
   last event, is the event line itself. Its consumers run on every
   assertion of the line, before the event block is read, so that a consumer
   can act before the I2C read that tells which event it was (the Lightning
@@ -51,6 +51,7 @@ description: |
 properties:
   compatible:
     enum:
+      - apple,d2045-pmic-gpio
       - apple,d2089-pmic-gpio
       - apple,d2186-pmic-gpio
       - apple,d2207-pmic-gpio
@@ -108,6 +109,7 @@ allOf:
       properties:
         compatible:
           enum:
+            - apple,d2045-pmic-gpio
             - apple,d2089-pmic-gpio
             - apple,d2355-pmic-gpio
     then:
