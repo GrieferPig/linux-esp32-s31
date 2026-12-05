@@ -42,6 +42,9 @@
 /* The top speaker's slot in the loudspeaker frame (slot 1) */
 #define CS35L26_TDM_SLOT_TOP	0x24
 
+#define CS35L26_CFG_LEN		14
+#define CS35L26_BST_PATCHED	0x3a	/* the boost voltage that needs patch B first */
+
 #define CS35L26_MONITOR_ADDR	0x21
 #define CS35L26_MONITOR_STANDBY	0x02
 
@@ -53,6 +56,15 @@ struct cs35l26 {
 	struct mutex lock;	/* the power state below */
 	bool on;
 	bool tdm;		/* on with the TDM input (speaker), else PDM (earpiece) */
+	/*
+	 * Apple's speaker-config for the board ("apple,speaker-config"), which
+	 * iOS's AppleCS35L26Amp takes the amplifier's setup from: 0 volume
+	 * (0x16), 1 and 2 registers 0x17 and 0x1e, 7-10 registers 0x3a-0x3d,
+	 * 11 the boost voltage (0x1d), 12 whether the setup needs patch A.
+	 */
+	u8 cfg[CS35L26_CFG_LEN];
+	bool has_cfg;
+	u8 rx_slot;		/* TDM_RX_SLOT's value, from set_tdm_slot */
 };
 
 static int cs35l26_write(struct cs35l26 *amp, u8 reg, u8 val)
@@ -109,7 +121,8 @@ static void cs35l26_sleep(struct cs35l26 *amp)
 
 static void cs35l26_monitor_standby(struct cs35l26 *amp)
 {
-	if (amp->monitor)
+	/* The iPhone 8's monitor (an AD81006) does not answer while idle */
+	if (amp->monitor && !amp->has_cfg)
 		i2c_smbus_write_byte_data(amp->monitor, 0x00, CS35L26_MONITOR_STANDBY);
 }
 
@@ -139,6 +152,60 @@ static int cs35l26_pdm_on(struct cs35l26 *amp)
 	return 0;
 }
 
+/*
+ * The TDM input as iOS sets it up from a board's speaker-config, without the
+ * voltage and current sense slots (nothing reads them here).
+ */
+static int cs35l26_tdm_on_cfg(struct cs35l26 *amp)
+{
+	static const u8 off[][2] = {
+		{ 0x52, 0x80 }, { 0x53, 0x80 }, { 0x54, 0x80 }, { 0x55, 0x80 },
+		{ 0x56, 0x80 }, { 0x57, 0x80 }, { 0x58, 0x80 }, { 0x59, 0x80 },
+		{ 0x61, 0x80 }, { 0x5a, 0x00 }, { 0x5b, 0x00 }, { 0x5c, 0x00 }, { 0x5d, 0x00 },
+	};
+	static const u8 patch_a[][2] = {
+		{ 0x7f, 0x99 }, { 0x00, 0x99 }, { 0x6b, 0x9c }, { 0x00, 0x00 }, { 0x7f, 0x00 },
+	};
+	static const u8 patch_b[][2] = {
+		{ 0x7f, 0x99 }, { 0x00, 0x99 }, { 0x19, 0x42 }, { 0x62, 0x50 },
+		{ 0x00, 0x00 }, { 0x7f, 0x00 },
+	};
+	const u8 *c = amp->cfg;
+	const u8 seq1[][2] = {
+		{ 0x1e, c[2] }, { 0x17, c[1] }, { 0x15, 0x00 },
+		{ 0x3a, c[7] }, { 0x3b, c[8] }, { 0x3c, c[9] }, { 0x3d, c[10] },
+	};
+	const u8 seq2[][2] = {
+		{ CS35L26_TDM_RX_SLOT, amp->rx_slot ?: CS35L26_TDM_SLOT_TOP },
+		{ 0x5f, 0x80 }, { 0x60, 0x80 },
+		{ CS35L26_PWR_CTL3, 0x3c }, { 0x16, c[0] }, { CS35L26_PWR_CTL1, 0x00 },
+		{ CS35L26_PWR_CTL2, 0xc8 },
+	};
+	int ret;
+
+	ret = cs35l26_wake(amp);
+	if (ret)
+		return ret;
+	ret = cs35l26_write_seq(amp, seq1, ARRAY_SIZE(seq1)) ?:
+	      cs35l26_write_seq(amp, off, ARRAY_SIZE(off));
+	if (!ret && c[12])
+		ret = cs35l26_write_seq(amp, patch_a, ARRAY_SIZE(patch_a));
+	if (!ret)
+		ret = cs35l26_write_seq(amp, seq2, ARRAY_SIZE(seq2));
+	if (ret) {
+		cs35l26_sleep(amp);
+		return ret;
+	}
+	fsleep(8000);
+	if (c[11] == CS35L26_BST_PATCHED)
+		cs35l26_write_seq(amp, patch_b, ARRAY_SIZE(patch_b));
+	cs35l26_write(amp, CS35L26_BST_VOL, c[11]);
+	cs35l26_clear_status(amp);
+	amp->on = true;
+	amp->tdm = true;
+	return 0;
+}
+
 /* The TDM input: the top speaker's slot of the loudspeaker frame */
 static int cs35l26_tdm_on(struct cs35l26 *amp)
 {
@@ -156,6 +223,9 @@ static int cs35l26_tdm_on(struct cs35l26 *amp)
 		{ CS35L26_PWR_CTL2, 0xc8 },
 	};
 	int ret;
+
+	if (amp->has_cfg)
+		return cs35l26_tdm_on_cfg(amp);
 
 	ret = cs35l26_wake(amp);
 	if (ret)
@@ -263,6 +333,64 @@ static const struct snd_soc_component_driver cs35l26_component = {
 	.endianness = 1,
 };
 
+/*
+ * As a codec of a speaker card (the iPhone 8, where the amplifier sits on the
+ * CS42L75's bus): the stream switches the TDM input on, and the card gives
+ * the amplifier's slot. iOS writes the slot's first byte in the frame, with
+ * the slot's width in bytes above it.
+ */
+static int cs35l26_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
+				unsigned int rx_mask, int slots, int slot_width)
+{
+	struct cs35l26 *amp = snd_soc_component_get_drvdata(dai->component);
+	unsigned int bytes = slot_width / 8, slot;
+
+	if (!rx_mask || !bytes || bytes > 4)
+		return -EINVAL;
+	slot = __ffs(rx_mask);
+	if (slot * bytes > 0x1f)
+		return -EINVAL;
+	amp->rx_slot = slot ? (((bytes << 5) + 0xe0) | (slot * bytes)) & 0xff : 0xc0;
+	return 0;
+}
+
+static const struct snd_soc_dai_ops cs35l26_dai_ops = {
+	.set_tdm_slot = cs35l26_set_tdm_slot,
+};
+
+static struct snd_soc_dai_driver cs35l26_dai = {
+	.name = "cs35l26-tdm",
+	.playback = {
+		.stream_name = "Playback",
+		.channels_min = 1,
+		.channels_max = 16,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+	.ops = &cs35l26_dai_ops,
+};
+
+static const struct snd_soc_dapm_widget cs35l26_dai_widgets[] = {
+	SND_SOC_DAPM_AIF_IN("TDM RX", "Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_OUT_DRV_E("TDM Amp", SND_SOC_NOPM, 0, 0, NULL, 0, cs35l26_tdm_event,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_OUTPUT("SPK"),
+};
+
+static const struct snd_soc_dapm_route cs35l26_dai_routes[] = {
+	{ "TDM Amp", NULL, "TDM RX" },
+	{ "SPK", NULL, "TDM Amp" },
+};
+
+static const struct snd_soc_component_driver cs35l26_dai_component = {
+	.name = "cs35l26",
+	.dapm_widgets = cs35l26_dai_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(cs35l26_dai_widgets),
+	.dapm_routes = cs35l26_dai_routes,
+	.num_dapm_routes = ARRAY_SIZE(cs35l26_dai_routes),
+	.endianness = 1,
+};
+
 static int cs35l26_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
@@ -299,6 +427,16 @@ static int cs35l26_probe(struct i2c_client *i2c)
 	if (IS_ERR(amp->monitor))
 		amp->monitor = NULL;
 
+	if (of_property_present(dev->of_node, "apple,speaker-config")) {
+		if (of_property_read_u8_array(dev->of_node, "apple,speaker-config", amp->cfg,
+					      CS35L26_CFG_LEN))
+			return dev_err_probe(dev, -EINVAL, "apple,speaker-config\n");
+		amp->has_cfg = true;
+	}
+
+	if (of_property_present(dev->of_node, "#sound-dai-cells"))
+		return devm_snd_soc_register_component(dev, &cs35l26_dai_component,
+						       &cs35l26_dai, 1);
 	return devm_snd_soc_register_component(dev, &cs35l26_component, NULL, 0);
 }
 
