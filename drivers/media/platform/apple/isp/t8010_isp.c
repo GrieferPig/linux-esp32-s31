@@ -84,10 +84,7 @@
 #define ISP_REFCLK_EN(n)	(0xc0214 + 0x20 * (n))
 #define ISP_DOORBELL		0xc0500
 #define ISP_IRQ_CLEAR		0xc050c
-#define ISP_CPU_BASE		0x100008
-#define ISP_CPU_MASK		0x100028
-#define ISP_CPU_CTRL		0x100044	/* 0x30 run, 0 stop */
-#define  CPU_RUN		0x30
+#define ISP_CPU_BASE		0x100008	/* then the CPU's window and control, see isp_cpu */
 #define ISP_CPU_IRQMASK(n)	(0x100a00 + 4 * (n))
 
 #define MAGIC_WAKE		0x8042006
@@ -189,15 +186,27 @@ struct isp_cam {
 	unsigned int n_modes;
 };
 
+/*
+ * The ISP CPU's registers after ISP_CPU_BASE: written 0 (zero), the window's
+ * address mask (mask, 0xfffff000) and the control register (ctrl: run to
+ * start, 0 to stop; it reads 0 while stopped).
+ */
+struct isp_cpu {
+	u32 zero[6];
+	unsigned int n_zero;
+	u32 mask, ctrl, run;
+};
+
 /* what differs between the ISPs this driver runs */
 struct isp_soc {
 	const char *name;		/* the debugfs directory */
 	const char *fw_name;		/* without "firmware-name" */
 	u32 fw_size;			/* the firmware buffer: image + its BSS */
 	u32 lo_end, hi_start;		/* the register windows below and above the DART */
-	const u16 *pmu_gates;		/* written 0xffff to stop the CPU, 0 when parked */
+	const u32 *pmu_gates;		/* written 0xffff to stop the CPU, 0 when parked */
 	unsigned int n_pmu_gates;
 	u16 pmu_busy[2];		/* outstanding transactions */
+	const struct isp_cpu *cpu;
 	unsigned int n_refclk;		/* the sensors' reference clocks (PMGR) */
 	bool refclk_en;			/* ISP_REFCLK_EN 0 and 2 written 0 at power-on */
 	const char * const *rails;
@@ -1247,7 +1256,7 @@ static int isp_power_on(struct t8010_isp *isp)
 	isp_wr(isp, ISP_IRQ_CLEAR, isp_rd(isp, ISP_IRQ_PENDING));
 	enable_irq(isp->irq);
 	dev_dbg(isp->dev, "on: version %#x, CPU control %#x, refclk %#x %#x %#x\n",
-		isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL), isp_refclk_rd(isp, 0),
+		isp_rd(isp, ISP_VERSION), isp_rd(isp, isp->soc->cpu->ctrl), isp_refclk_rd(isp, 0),
 		isp_refclk_rd(isp, 1), isp_refclk_rd(isp, 2));
 	if (isp->soc->version && isp_rd(isp, ISP_VERSION) >> 16 != isp->soc->version)
 		dev_warn(isp->dev, "ISP version %#x, expected %u\n", isp_rd(isp, ISP_VERSION),
@@ -1278,7 +1287,7 @@ static void isp_stop_cpu(struct t8010_isp *isp)
 	unsigned int i;
 
 	isp_wr(isp, ISP_IRQ_ENABLE, 0);
-	isp_wr(isp, ISP_CPU_CTRL, 0);
+	isp_wr(isp, isp->soc->cpu->ctrl, 0);
 	msleep(50);
 	for (i = 0; i < isp->soc->n_pmu_gates; i++)
 		isp_wr(isp, isp->soc->pmu_gates[i], 0xffff);
@@ -1429,6 +1438,7 @@ static struct isp_chan *isp_find_chan(struct t8010_isp *isp, const char *name)
 
 static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 {
+	const struct isp_cpu *cpu = isp->soc->cpu;
 	u32 fw_size = isp->soc->fw_size;
 	const struct firmware *fw;
 	u32 n_chan, ipc_size, heap_size, rel, heap_rel = 0, table_rel, *args, args_rel;
@@ -1474,7 +1484,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	ret = -ENOMEM;
 
 	/* the ISP may still run a previous firmware: stop it */
-	if (isp_rd(isp, ISP_CPU_CTRL) || isp_rd(isp, ISP_GPIO(1)) == MAGIC_WARM)
+	if (isp_rd(isp, cpu->ctrl) || isp_rd(isp, ISP_GPIO(1)) == MAGIC_WARM)
 		isp_stop_cpu(isp);
 	for (i = 0; i < 8; i++)
 		isp_wr(isp, ISP_GPIO(i), 0);
@@ -1484,13 +1494,10 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	/* The DART driver sets the SMMU in front of dart-isp to translate. */
 
 	isp_wr(isp, ISP_CPU_BASE, lower_32_bits(isp->win_iova));
-	isp_wr(isp, 0x100010, 0);
-	isp_wr(isp, 0x100018, 0);
-	isp_wr(isp, 0x100020, 0);
-	isp_wr(isp, ISP_CPU_MASK, 0xfffff000);
-	isp_wr(isp, 0x100030, 0);
-	isp_wr(isp, 0x10003c, 0);
-	isp_wr(isp, ISP_CPU_CTRL, CPU_RUN);
+	for (i = 0; i < cpu->n_zero; i++)
+		isp_wr(isp, cpu->zero[i], 0);
+	isp_wr(isp, cpu->mask, 0xfffff000);
+	isp_wr(isp, cpu->ctrl, cpu->run);
 
 	ret = isp_wait_gpio(isp, 7, MAGIC_WAKE, "wake");
 	if (ret)
@@ -3728,7 +3735,7 @@ static int isp_regs_show(struct seq_file *m, void *unused)
 	seq_putc(m, '\n');
 	if (isp->powered) {
 		seq_printf(m, "version %08x cpu %08x base %08x irq pending %08x enable %08x\n",
-			   isp_rd(isp, ISP_VERSION), isp_rd(isp, ISP_CPU_CTRL),
+			   isp_rd(isp, ISP_VERSION), isp_rd(isp, isp->soc->cpu->ctrl),
 			   isp_rd(isp, ISP_CPU_BASE), isp_rd(isp, ISP_IRQ_PENDING),
 			   isp_rd(isp, ISP_IRQ_ENABLE));
 		seq_puts(m, "gpio");
@@ -4080,7 +4087,13 @@ static int isp_suspend(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(isp_pm_ops, isp_suspend, NULL);
 
-static const u16 isp_t8010_pmu_gates[] = { 0x14, 0x18, 0x20, 0x24 };
+/* the A9's and A10's CPU window */
+static const struct isp_cpu isp_cpu_a9 = {
+	.zero = { 0x100010, 0x100018, 0x100020, 0x100030, 0x10003c }, .n_zero = 5,
+	.mask = 0x100028, .ctrl = 0x100044, .run = 0x30,
+};
+
+static const u32 isp_t8010_pmu_gates[] = { 0x14, 0x18, 0x20, 0x24 };
 static const char * const isp_t8010_rails[] = { "cam-avdd", "cam-avdd2", "cam-avdd3", "cam0" };
 
 /* the telephoto shares the rear camera's modes */
@@ -4105,6 +4118,7 @@ static const struct isp_soc isp_t8010 = {
 	.pmu_gates = isp_t8010_pmu_gates,
 	.n_pmu_gates = ARRAY_SIZE(isp_t8010_pmu_gates),
 	.pmu_busy = { 0x1c, 0x28 },
+	.cpu = &isp_cpu_a9,
 	.n_refclk = 3,
 	.refclk_en = true,
 	.refclk_cfg = REFCLK_CFG,
@@ -4118,7 +4132,7 @@ static const struct isp_soc isp_t8010 = {
 };
 
 /* the A8's layout: 0x24-0x40 and 0x48-0x64, busy at 0x44 and 0x68 */
-static const u16 isp_s8000_pmu_gates[] = {
+static const u32 isp_s8000_pmu_gates[] = {
 	0x24, 0x28, 0x2c, 0x30, 0x34, 0x38, 0x3c, 0x40,
 	0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64,
 };
@@ -4147,6 +4161,7 @@ static const struct isp_soc isp_s8000 = {
 	.pmu_gates = isp_s8000_pmu_gates,
 	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
 	.pmu_busy = { 0x44, 0x68 },
+	.cpu = &isp_cpu_a9,
 	.n_refclk = 2,
 	.refclk_cfg = 0x81000018,	/* ADT byte 0x58: source 1, divider 24 */
 	.rails = isp_s8000_rails,
