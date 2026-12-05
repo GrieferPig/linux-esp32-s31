@@ -44,7 +44,6 @@
 #define CTRL_AUTOINC	0x40
 
 #define POLLS		10
-
 struct cs42l75 {
 	struct clk *mclk, *mclk2;
 	struct spi_device *spi;
@@ -52,6 +51,7 @@ struct cs42l75 {
 	struct mutex lock;
 	u8 ctrl;
 	u8 tx[64], rx[64];
+	bool mclk2_on;
 };
 
 static int cs42l75_xfer(struct cs42l75 *cs, size_t len)
@@ -272,7 +272,7 @@ static int cs42l75_wake(struct cs42l75 *cs)
 		gpiod_set_value_cansleep(cs->reset, 1);
 		usleep_range(10000, 11000);
 		gpiod_set_value_cansleep(cs->reset, 0);
-		usleep_range(1000, 1100);
+		usleep_range(5000, 6000);
 	}
 	cs->ctrl = 0;
 
@@ -494,7 +494,6 @@ static int cs42l75_clp_boot(struct cs42l75 *cs)
 	static const u8 booted[] = { 2, 3, 4, 5 }, bit4[] = { 0x10 };
 	const struct firmware *fw;
 	const u8 *p, *end;
-	bool mclk2_on = false;
 	u8 r, st;
 	u32 n, i;
 	int ret;
@@ -511,11 +510,6 @@ static int cs42l75_clp_boot(struct cs42l75 *cs)
 	n = get_unaligned_le32(p + 4);
 	p += 8;
 
-	/* the AOP's 24 MHz MCLK2, which the CLP's clock doubler runs from */
-	ret = clk_prepare_enable(cs->mclk2);
-	if (ret)
-		goto out;
-	mclk2_on = true;
 	/* halt and prepare the DSP for the download (iOS's sequence) */
 	ret = cs42l75_update(cs, 0x010001, 0x1c, 0x00) ?:
 	      cs42l75_update(cs, 0x010001, 0x20, 0x20) ?:
@@ -570,8 +564,6 @@ static int cs42l75_clp_boot(struct cs42l75 *cs)
 	      cs42l75_update(cs, 0x010001, 0x07, 0x02) ?:
 	      cs42l75_update(cs, 0x010001, 0x10, 0x10);
 out:
-	if (ret && mclk2_on)
-		clk_disable_unprepare(cs->mclk2);
 	release_firmware(fw);
 	return ret;
 }
@@ -733,6 +725,19 @@ static struct snd_soc_dai_driver cs42l75_dai = {
 	},
 };
 
+/* Into reset and the clocks off: the next bind starts from scratch */
+static void cs42l75_remove(struct spi_device *spi)
+{
+	struct cs42l75 *cs = spi_get_drvdata(spi);
+
+	if (cs->reset)
+		gpiod_set_value_cansleep(cs->reset, 1);
+	if (cs->mclk2_on)
+		clk_disable_unprepare(cs->mclk2);
+	cs->mclk2_on = false;
+	clk_disable_unprepare(cs->mclk);
+}
+
 static int cs42l75_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -752,7 +757,7 @@ static int cs42l75_probe(struct spi_device *spi)
 	if (IS_ERR(cs->reset))
 		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
 	/* MCLK1, which the codec runs on once it leaves its oscillator */
-	cs->mclk = devm_clk_get_enabled(dev, "mclk");
+	cs->mclk = devm_clk_get(dev, "mclk");
 	if (IS_ERR(cs->mclk))
 		return dev_err_probe(dev, PTR_ERR(cs->mclk), "MCLK\n");
 	/* MCLK2, for the CLP's clock doubler */
@@ -763,39 +768,57 @@ static int cs42l75_probe(struct spi_device *spi)
 	/*
 	 * The speaker path runs through the CLP, which drives ASP1, the
 	 * amplifiers' bus; it takes its firmware once the codec runs on MCLK
-	 * with its power up. Right after boot the codec has been seen to lose
-	 * the bus as it leaves its oscillator for MCLK, and the CLP not to
-	 * boot (state 08) when the codec starts right after the AOP, whose
-	 * MCLK2 it needs: a reset and another start bring both up.
+	 * with its power up, and its clock doubler runs from the AOP's MCLK2.
 	 */
+	ret = clk_prepare_enable(cs->mclk);
+	if (ret)
+		return dev_err_probe(dev, ret, "MCLK\n");
+
 	for (try = 0; try < 3; try++) {
-		if (try)
-			msleep(200);
+		if (try) {
+			gpiod_set_value_cansleep(cs->reset, 1);
+			msleep(100);
+		}
 		ret = cs42l75_wake(cs);
-		if (ret)
-			return dev_err_probe(dev, ret, "no CS42L75\n");
+		if (ret) {
+			dev_err(dev, "no CS42L75\n");
+			break;
+		}
 		ret = cs42l75_run(cs, cs42l75_power_ops, ARRAY_SIZE(cs42l75_power_ops));
 		if (ret) {
-			dev_dbg(dev, "codec start failed (%d), starting again\n", ret);
+			dev_info(dev, "codec start failed (%d), starting again\n", ret);
 			continue;
 		}
+		if (!cs->mclk2_on) {
+			ret = clk_prepare_enable(cs->mclk2);
+			if (ret)
+				break;
+			cs->mclk2_on = true;
+		}
 		ret = cs42l75_clp_boot(cs);
-		if (ret != -ETIMEDOUT)
+		if (ret == -ETIMEDOUT) {
+			dev_info(dev, "CLP did not boot, starting the codec again\n");
+			continue;
+		}
+		if (ret)
 			break;
-		dev_info(dev, "CLP did not boot, starting the codec again\n");
+		ret = cs42l75_run(cs, cs42l75_speaker_ops, ARRAY_SIZE(cs42l75_speaker_ops));
+		if (ret) {
+			dev_err(dev, "speaker path\n");
+			break;
+		}
+		/* with its port set up, the CLP runs (state 2, as iOS plays) */
+		if (!cs42l75_poll(cs, 0x02001a, 0x0f, running, 1, 20, &st))
+			break;
+		dev_info(dev, "CLP not running (state %02x), starting the codec again\n", st);
+		ret = -ETIMEDOUT;
 	}
-	if (ret)
+	if (!ret)
+		ret = devm_snd_soc_register_component(dev, &cs42l75_component, &cs42l75_dai, 1);
+	if (ret) {
+		cs42l75_remove(spi);
 		return dev_err_probe(dev, ret, "codec start (%s)\n", CLP_FW_NAME);
-	ret = cs42l75_run(cs, cs42l75_speaker_ops, ARRAY_SIZE(cs42l75_speaker_ops));
-	if (ret)
-		return dev_err_probe(dev, ret, "speaker path\n");
-	/* with its port set up, the CLP runs (state 2, as iOS plays) */
-	if (cs42l75_poll(cs, 0x02001a, 0x0f, running, 1, 20, &st))
-		dev_warn(dev, "CLP not running (state %02x)\n", st);
-
-	ret = devm_snd_soc_register_component(dev, &cs42l75_component, &cs42l75_dai, 1);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to register the codec\n");
+	}
 	return 0;
 }
 
@@ -817,6 +840,7 @@ static struct spi_driver cs42l75_driver = {
 		.of_match_table = cs42l75_of_match,
 	},
 	.probe = cs42l75_probe,
+	.remove = cs42l75_remove,
 	.id_table = cs42l75_id,
 };
 module_spi_driver(cs42l75_driver);
