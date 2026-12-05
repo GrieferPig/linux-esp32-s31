@@ -429,11 +429,23 @@
 		reset-gpios = <&pinctrl 38 GPIO_ACTIVE_LOW>;
 		/*
 		 * Apple keeps the accelerometer and gyroscope rotations in
-		 * each unit's syscfg (ARot, GRot), not in the device tree.
-		 * Identity until measured on an N51.
+		 * each unit's syscfg (ARot, GRot), not in the device tree;
+		 * these were measured on an N51. The accelerometer read
+		 * z = -1 g flat with the screen up, +1 g with the screen
+		 * down, y = +0.7 g upright with Home down (leaning back),
+		 * x = -1 g on its side with Home on the right and +1 g with
+		 * Home on the left: x as on the A7 iPads, y and z reversed.
+		 * The gyroscope is a chip of its own: a quarter turn
+		 * counterclockwise seen from above, flat and screen up, gave
+		 * -96 degrees on its z, and standing it up on its Home end
+		 * from flat gave -87 degrees on its y, so its x and y are
+		 * swapped and its z reversed. The compass is not measured yet.
 		 */
 		mount-matrix = "1", "0", "0",
-			       "0", "1", "0",
-			       "0", "0", "1";
+			       "0", "-1", "0",
+			       "0", "0", "-1";
+		gyro-mount-matrix = "0", "1", "0",
+				    "1", "0", "0",
+				    "0", "0", "-1";
 	};
 };
