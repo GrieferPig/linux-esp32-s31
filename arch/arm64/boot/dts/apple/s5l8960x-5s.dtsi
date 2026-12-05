@@ -187,6 +187,76 @@
 	};
 };
 
+/*
+ * Lightning charging, at the D2045's registers as iOS 12
+ * AppleD2045PMUPowerSource uses them: connection and charger state at
+ * 0x60, the input-current limit at 0x4c0, the ADC at 0x500, as on the
+ * D2089 of the A7 iPads, with the D2045's own limit encoding.
+ */
+&{/soc/i2c@20a110000/pmic@74} {
+	/*
+	 * The PMU event line, from the ADT pmu node: AP GPIO 15. The D2045
+	 * has 12 event bytes, so the line itself is interrupt 96.
+	 */
+	pmu_events: interrupt-controller {
+		compatible = "apple,d2045-pmic-gpio";
+		interrupt-controller;
+		#interrupt-cells = <2>;
+		interrupts-extended = <&pinctrl 15 IRQ_TYPE_LEVEL_LOW>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		/*
+		 * No line is exposed yet: they stay as iBoot left them, among
+		 * them the Wi-Fi reset (10, by the ADT wlan node).
+		 */
+		gpio-reserved-ranges = <0 16>;
+	};
+
+	/*
+	 * The maximum is the USB 2.0 port's 500 mA, the driver's fallback,
+	 * until withdrawal is measured on this board (charging bring-up
+	 * order); the ADT names no input maximum for the N51.
+	 */
+	tristar_charger: charger@60 {
+		compatible = "apple,d2045-tristar-charger";
+		reg = <0x60 0x0d>, <0x4c0 0x01>, <0x500 0x04>;
+		reg-names = "status", "control", "adc";
+		interrupt-parent = <&pmu_events>;
+		/* The PMU line, ADC done and the plug event (event 0). */
+		interrupts = <96 IRQ_TYPE_EDGE_RISING>,
+			     <89 IRQ_TYPE_EDGE_RISING>,
+			     <0 IRQ_TYPE_EDGE_RISING>;
+		apple,tristar = <&tristar>;
+		input-current-limit-microamp = <500000>;
+
+		port {
+			tristar_charger_usb: endpoint {
+				remote-endpoint = <&usbdev_role>;
+			};
+		};
+	};
+};
+
+&i2c0 {
+	/* The Lightning port controller, from the ADT i2c0/tristar node. */
+	tristar: port-controller@1a {
+		compatible = "nxp,cbtl1610";
+		reg = <0x1a>;
+	};
+};
+
+/* Tell the Lightning charger what the USB host allows. */
+&usbdev {
+	usb-psy-name = "lightning";
+	usb-role-switch;
+
+	port {
+		usbdev_role: endpoint {
+			remote-endpoint = <&tristar_charger_usb>;
+		};
+	};
+};
+
 /* The boot loader set up the display; nothing restores it after power loss. */
 &ps_disp0 {
 	apple,always-on;
