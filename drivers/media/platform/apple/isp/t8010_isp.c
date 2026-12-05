@@ -2656,22 +2656,25 @@ static int isp_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned
 {
 	struct isp_video *v = vb2_get_drv_priv(q);
 	struct t8010_isp *isp = v->isp;
-	unsigned long size = PAGE_ALIGN(v->fmt.sizeimage), avail, max, reserve;
+	unsigned long fmt_size = PAGE_ALIGN(v->fmt.sizeimage);
+	unsigned long buf_size, avail, max, reserve;
+	unsigned int existing = vb2_get_num_buffers(q);
 	unsigned int min_req = max(2U, q->min_reqbufs_allocation);
 	int ret;
 
 	if (*nplanes && sizes[0] < v->fmt.sizeimage)
 		return -EINVAL;
+	buf_size = PAGE_ALIGN((unsigned long)(*nplanes ? sizes[0] : v->fmt.sizeimage));
 	if (!v->has_ref) {
 		unsigned int win_mb = v->mode->win_mb;
 
-		if (isp_yuyv(v->fmt.pixelformat)) {
+		if (isp_yuyv(v->fmt.pixelformat) && win_mb > WIN_MB) {
 			unsigned long nv12 = PAGE_ALIGN((unsigned long)v->fmt.width *
 							v->fmt.height * 3 / 2);
 
-			if (size > nv12)
+			if (fmt_size > nv12)
 				win_mb += ALIGN(DIV_ROUND_UP((SPARE_BUFS + min_req) *
-							     (size - nv12), SZ_1M), 16);
+							     (fmt_size - nv12), SZ_1M), 16);
 		}
 		ret = isp_get(isp, win_mb);
 		if (ret)
@@ -2685,13 +2688,24 @@ static int isp_queue_setup(struct vb2_queue *q, unsigned int *nbuffers, unsigned
 	 * leave room for the raw buffers the firmware asks for at the start (a
 	 * failed allocation hangs it) and for the spare frame buffer
 	 */
-	reserve = ((unsigned long)v->mode->raw_mb << 20) + SPARE_BUFS * size;
-	max = avail > reserve ? (avail - reserve) / size : 0;
-	max = min_t(unsigned long, max, MAX_FRAMES - min(vb2_get_num_buffers(q), MAX_FRAMES));
-	if (max < (*nplanes ? 1 : min_req))
-		return -ENOMEM;
-	*nbuffers = min_t(unsigned long, *nbuffers, max);
-	if (!*nplanes) {
+	reserve = ((unsigned long)v->mode->raw_mb << 20) + SPARE_BUFS * fmt_size;
+	max = avail > reserve ? (avail - reserve) / buf_size : 0;
+	max = min_t(unsigned long, max, MAX_FRAMES - min(existing, MAX_FRAMES));
+	if (*nplanes) {
+		if (max < 1)
+			return -ENOMEM;
+		*nbuffers = min_t(unsigned long, *nbuffers, max);
+	} else if (existing) {
+		/* vb2_core_reqbufs() re-checking a partial allocation */
+		if (existing < min_req || avail < reserve)
+			return -ENOMEM;
+		*nbuffers = min(*nbuffers, existing);
+		*nplanes = 1;
+		sizes[0] = v->fmt.sizeimage;
+	} else {
+		if (max < min_req)
+			return -ENOMEM;
+		*nbuffers = min_t(unsigned long, *nbuffers, max);
 		*nplanes = 1;
 		sizes[0] = v->fmt.sizeimage;
 	}
