@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple TV 4K (1st Generation), J105a, AppleTV6,2 (A1482)
+ * Apple TV 4K (1st Generation), J105a, AppleTV6,2 (A1842)
  * Copyright (c) 2024, Nick Chan <towinchenmi@gmail.com>
+ *
+ * Board wiring from the J105aAP device tree of tvOS 14.0.2 (18J411):
+ * storage on root port 0 (t8011-common.dtsi), gigabit Ethernet on root
+ * port 2, the BCM4357 Wi-Fi on root port 3 and its Bluetooth half on
+ * UART4. The picture leaves through DisplayPort and an MCDP29xx
+ * DisplayPort-to-HDMI converter that the boot loader sets up; Linux keeps
+ * the boot framebuffer. There is no battery, panel, touch or speaker.
  */
 
 /dts-v1/;
@@ -13,4 +20,154 @@
 	compatible = "apple,j105a", "apple,t8011", "apple,arm-platform";
 	model = "Apple TV 4K (1st Generation)";
 	chassis-type = "television";
+
+	aliases {
+		bluetooth0 = &bluetooth; /* m1n1 adds the unit's device address */
+		ethernet0 = &ethernet;
+		wifi0 = &wifi; /* m1n1 sets the board type from module-instance */
+	};
+
+	/* ADT uart3/wlan function-reg_on: D2401 GPIO 0. */
+	wlan_vdd: regulator-wlan-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-vdd";
+		gpio = <&autumn_gpio 0 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+/*
+ * GPIO 0 (WLAN REG_ON) and 3 (Bluetooth power_enable) are driven; the rest
+ * stay with the firmware. The iPad Pro 2 drives other lines of the same
+ * PMIC, so each board lists its own.
+ */
+&autumn_pmic {
+	/* Its only child here has no register range. */
+	/delete-property/ #address-cells;
+	/delete-property/ #size-cells;
+
+	autumn_gpio: gpio {
+		compatible = "apple,d2401-pmic-gpio";
+		gpio-controller;
+		#gpio-cells = <2>;
+		gpio-reserved-ranges = <1 2>, <4 16>;
+	};
+};
+
+&pcie0_dart2 {
+	status = "okay";
+};
+
+&pcie0_dart3 {
+	status = "okay";
+};
+
+&pcie0 {
+	/* Storage is bus 1, Ethernet bus 2, Wi-Fi bus 3, each behind its own DART. */
+	iommu-map = <0x100 &pcie0_dart0 0 0x0 0x80000000 0x0 0x3c000000 1>,
+		    /*
+		     * The BCM57762 limits coherent DMA to 31 bits (tg3,
+		     * ASIC_REV_57766), so its DART window sits below 2 GiB
+		     * instead of at iOS's 0x80000000.
+		     */
+		    <0x200 &pcie0_dart2 0 0x0 0x40000000 0x0 0x3ffff000 1>,
+		    <0x300 &pcie0_dart3 0 0x0 0x80000000 0x0 0x3ffff000 1>;
+	iommu-map-mask = <0xff00>;
+	pinctrl-0 = <&storage_clkreq>, <&ethernet_clkreq>, <&wifi_clkreq>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	/* ADT pci-bridge2: PERST# GPIO 100, CLKREQ# 101, MSI 16-19, 2.5 GT/s. */
+	pci@2,0 {
+		device_type = "pci";
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		bus-range = <2 2>;
+		max-link-speed = <1>;
+		reset-gpios = <&pinctrl_ap 100 GPIO_ACTIVE_LOW>;
+		apple,msi-vector-range = <16 4>;
+		apple,manual-availability-iommu = <&pcie0_dart2 0>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		/* ADT lan0: Broadcom (tvOS AppleEthernetBroadcomCaesar) */
+		ethernet: ethernet@0,0 {
+			reg = <0x20000 0x0 0x0 0x0 0x0>;
+			/* To be filled by the loader from the ADT's local-mac-address */
+			local-mac-address = [00 00 00 00 00 00];
+		};
+	};
+
+	/*
+	 * ADT pci-bridge3: PERST# GPIO 12, CLKREQ# 15, device wake GPIO 106,
+	 * MSI 20-23, 5 GT/s.
+	 */
+	pci@3,0 {
+		device_type = "pci";
+		reg = <0x1800 0x0 0x0 0x0 0x0>;
+		bus-range = <3 3>;
+		max-link-speed = <2>;
+		reset-gpios = <&pinctrl_ap 12 GPIO_ACTIVE_LOW>;
+		apple,msi-vector-range = <20 4>;
+		apple,manual-availability-iommu = <&pcie0_dart3 0>;
+		apple,endpoint-power-after-link-setup;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		/* ADT uart3/wlan: BCM4357, module-instance dory */
+		wifi: wifi@0,0 {
+			compatible = "pci14e4,440a";
+			reg = <0x30000 0x0 0x0 0x0 0x0>;
+			device-wake-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_HIGH>;
+			vdd-supply = <&wlan_vdd>;
+			local-mac-address = [00 00 00 00 00 00]; /* To be filled by loader */
+			brcm,board-type = "apple,dory";
+			brcm,ccode-map-trivial;
+		};
+	};
+};
+
+&pinctrl_ap {
+	ethernet_clkreq: ethernet-clkreq-pins {
+		pinmux = <APPLE_PINMUX(101, 1)>;
+	};
+
+	wifi_clkreq: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(15, 1)>;
+	};
+
+	/*
+	 * The ADT's uart4 function-tx (GPIO 4, RX next) and function-rts
+	 * (GPIO 6, CTS next).
+	 */
+	bluetooth_uart4_pins: bluetooth-uart4-pins {
+		pinmux = <APPLE_PINMUX(4, 1)>,
+			 <APPLE_PINMUX(5, 1)>,
+			 <APPLE_PINMUX(6, 1)>,
+			 <APPLE_PINMUX(7, 1)>;
+	};
+};
+
+/*
+ * Bluetooth: the BCM4357's Bluetooth half on UART4 (ADT uart4/bluetooth,
+ * transport-speed 3000000). Power is D2401 GPIO 3, BT_WAKE AP GPIO 65.
+ */
+&serial4 {
+	pinctrl-0 = <&bluetooth_uart4_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "brcm,bcm4357-bt";
+		local-bd-address = [00 00 00 00 00 00]; /* To be filled by loader */
+		current-speed = <115200>;
+		max-speed = <3000000>;
+		shutdown-gpios = <&autumn_gpio 3 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl_ap 65 GPIO_ACTIVE_HIGH>;
+		apple,wlan = <&wifi>;
+	};
 };
