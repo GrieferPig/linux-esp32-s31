@@ -40,6 +40,7 @@ properties:
               - apple,j81-tristar-charger
               - apple,j96-tristar-charger
           - const: apple,d2207-tristar-charger
+      - const: apple,d2045-tristar-charger
       - const: apple,d2089-tristar-charger
 
   reg:
