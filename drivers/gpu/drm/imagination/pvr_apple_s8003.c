@@ -3327,6 +3327,8 @@ static void s8003_jobs_reset(struct pvr_apple_s8003 *s)
 	WRITE_ONCE(s->apple->fault, false);
 	memset(s->set_geom, 0, sizeof(s->set_geom));
 	memset(s->set_frag, 0, sizeof(s->set_frag));
+	/* No fragment record yet: the second one (T7000_RCH_SLOT1) is not zeroed */
+	s->t7000_frag_w = 0;
 	if (s->pmsets.map)
 		memset(s->pmsets.map, 0, s->pmsets.size);
 	s->v->channels_init(s);
