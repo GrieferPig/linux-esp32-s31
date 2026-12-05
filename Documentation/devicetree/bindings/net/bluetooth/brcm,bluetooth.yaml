@@ -39,6 +39,7 @@ properties:
       - enum:
           - apple,d21-bcm4357b1-bt
           - apple,j81-bcm4350c2-bt
+          - apple,n51-bcm43342a1-bt
           - apple,n66-bcm4350c5-bt
           - apple,n69-bcm43452-bt
           - apple,n102-bcm4345b1-bt
