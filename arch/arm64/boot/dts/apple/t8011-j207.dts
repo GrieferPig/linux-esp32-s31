@@ -27,6 +27,24 @@
 	compatible = "apple,j207-bcm4355c0-bt", "brcm,bcm4355c0-bt";
 };
 
+&h9g_display {
+	panel-timing {
+		/*
+		 * 10.5-inch iPad Pro 2 native 120 Hz active scanout (two
+		 * 1227-line subframes, htotal 1756, vtotal 2454).
+		 */
+		clock-frequency = <517107000>;
+		hactive = <1668>;
+		vactive = <2224>;
+		hfront-porch = <62>;
+		hback-porch = <18>;
+		hsync-len = <8>;
+		vfront-porch = <230>;
+		vback-porch = <0>;
+		vsync-len = <0>;
+	};
+};
+
 &headphones {
 	simple-audio-card,name = "J207 Headphones";
 };

@@ -27,6 +27,25 @@
 	compatible = "apple,j120-bcm4355c0-bt", "brcm,bcm4355c0-bt";
 };
 
+&h9g_display {
+	panel-timing {
+		/*
+		 * 12.9-inch iPad Pro 2 native 120 Hz active scanout (two
+		 * 1497-line subframes). Only total blanking (htotal 2088,
+		 * vtotal 2994) is known, carried in the front porches.
+		 */
+		clock-frequency = <750001000>;
+		hactive = <2048>;
+		vactive = <2732>;
+		hfront-porch = <40>;
+		hback-porch = <0>;
+		hsync-len = <0>;
+		vfront-porch = <262>;
+		vback-porch = <0>;
+		vsync-len = <0>;
+	};
+};
+
 &headphones {
 	simple-audio-card,name = "J120 Headphones";
 };
