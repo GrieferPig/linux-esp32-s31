@@ -13,6 +13,7 @@
 #include <linux/of_platform.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_runtime.h>
 
 /* S5L8960X remap registers */
@@ -63,6 +64,7 @@ struct apple_usbcomplex {
 	const struct apple_usbcomplex_hw *hw;
 	u32 hi_bits;
 	int num_clks;
+	bool initialized;
 };
 
 static u32 apple_usbcomplex_remap_reg_value_s5l8960x(u32 hi_bits)
@@ -77,37 +79,69 @@ static u32 apple_usbcomplex_remap_reg_value_t8011(u32 hi_bits)
 		| USBX_REMAP_EN1_T8011 | USBX_REMAP_EN2_T8011;
 }
 
-static void apple_usbcomplex_enable_t8011(void __iomem *base) {
-	writel(USBX_CTL_EN_T8011, base + USBX_CTL_T8011);
-};
+static bool apple_usbcomplex_is_initialized(struct apple_usbcomplex *complex)
+{
+	if (complex->hw->enable)
+		return readl(complex->base + USBX_CTL_T8011) == USBX_CTL_EN_T8011;
 
-static void apple_usbcomplex_init(struct apple_usbcomplex *complex) {
+	return readl(complex->base + complex->hw->remap_regs[0]) ==
+	       complex->hw->remap_reg_value(complex->hi_bits);
+}
+
+static void apple_usbcomplex_enable_t8011(void __iomem *base)
+{
+	writel(USBX_CTL_EN_T8011, base + USBX_CTL_T8011);
+}
+
+static void apple_usbcomplex_init(struct apple_usbcomplex *complex)
+{
+	u32 remap_val = complex->hw->remap_reg_value(complex->hi_bits);
+	unsigned int i;
+
 	if (complex->hw->enable)
 		complex->hw->enable(complex->base);
 
-	u32 remap_val = complex->hw->remap_reg_value(complex->hi_bits);
+	for (i = 0; i < ARRAY_SIZE(complex->hw->remap_regs); i++) {
+		u32 reg = complex->hw->remap_regs[i];
 
-	for (int i = 0; i < sizeof(complex->hw->remap_regs)/sizeof(u32); i++) {
-		if (complex->hw->remap_regs[i])
-			writel(remap_val, complex->base + complex->hw->remap_regs[i]);
+		if (reg)
+			writel(remap_val, complex->base + reg);
 	}
 
-	for (int i = 0; i < sizeof(complex->hw->hi_remap_regs)/sizeof(u32); i++) {
-		if (complex->hw->hi_remap_regs[i])
-			writel(remap_val, complex->hi_remap_regs + complex->hw->hi_remap_regs[i]);
+	if (!complex->hi_remap_regs)
+		goto out;
+
+	for (i = 0; i < ARRAY_SIZE(complex->hw->hi_remap_regs); i++) {
+		u32 reg = complex->hw->hi_remap_regs[i];
+
+		if (reg)
+			writel(remap_val, complex->hi_remap_regs + reg);
 	}
-};
+out:
+	complex->initialized = true;
+}
+
+static void apple_usbcomplex_pm_put(void *data)
+{
+	pm_runtime_put_sync(data);
+}
+
+static void apple_usbcomplex_clk_disable(void *data)
+{
+	struct apple_usbcomplex *complex = data;
+
+	clk_bulk_disable_unprepare(complex->num_clks, complex->clks);
+}
 
 static int apple_usbcomplex_probe(struct platform_device *pdev)
 {
-	const struct device *dev = &pdev->dev;
-	const struct of_dev_auxdata *lookup = dev_get_platdata(dev);
+	struct device *dev = &pdev->dev;
 	struct device_node *np = dev->of_node;
 	struct resource *res;
 	struct of_range_parser parser;
 	struct of_range range;
 	struct apple_usbcomplex *complex;
-	int num_reg, ret;
+	int ret;
 
 	ret = of_dma_range_parser_init(&parser, np);
 
@@ -121,53 +155,87 @@ static int apple_usbcomplex_probe(struct platform_device *pdev)
 		break;
 	}
 
-	num_reg = of_address_count(np);
-
-	complex = devm_kzalloc(&pdev->dev, sizeof(*complex), GFP_KERNEL);
-
+	complex = devm_kzalloc(dev, sizeof(*complex), GFP_KERNEL);
 	if (!complex)
 		return -ENOMEM;
 
-        complex->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
-        if (IS_ERR(complex->base))
-                return PTR_ERR(complex->base);
-	if (num_reg > 1) {
+	complex->hw = of_device_get_match_data(dev);
+	if (!complex->hw)
+		return -ENODEV;
+
+	complex->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
+	if (IS_ERR(complex->base))
+		return PTR_ERR(complex->base);
+	if (complex->hw->hi_remap_regs[0]) {
 		complex->hi_remap_regs = devm_platform_get_and_ioremap_resource(pdev, 1, &res);
 		if (IS_ERR(complex->hi_remap_regs))
 			return PTR_ERR(complex->hi_remap_regs);
 	}
 
-	complex->hw = of_device_get_match_data(&pdev->dev);
-	if (!complex->hw)
-		return -ENODEV;
-
-	complex->num_clks = devm_clk_bulk_get_all(&pdev->dev, &complex->clks);
+	complex->num_clks = devm_clk_bulk_get_all(dev, &complex->clks);
 	if (complex->num_clks < 0)
-		return dev_err_probe(&pdev->dev, complex->num_clks, "failed to get clocks\n");
+		return dev_err_probe(dev, complex->num_clks, "failed to get clocks\n");
 
 	complex->hi_bits = FIELD_GET(USBX_REMAP_ADDR_MASK, range.cpu_addr);
 
-	dev_set_drvdata(&pdev->dev, complex);
+	dev_set_drvdata(dev, complex);
 
-	pm_runtime_enable(&pdev->dev);
+	ret = devm_pm_runtime_enable(dev);
+	if (ret)
+		return ret;
 
-	apple_usbcomplex_init(complex);
+	ret = pm_runtime_resume_and_get(dev);
+	if (ret)
+		return ret;
 
-	if (np)
-		of_platform_populate(np, NULL, lookup, &pdev->dev);
+	ret = devm_add_action_or_reset(dev, apple_usbcomplex_pm_put, dev);
+	if (ret)
+		return ret;
+
+	if (!IS_ENABLED(CONFIG_PM)) {
+		ret = clk_bulk_prepare_enable(complex->num_clks, complex->clks);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, apple_usbcomplex_clk_disable, complex);
+		if (ret)
+			return ret;
+		apple_usbcomplex_init(complex);
+	}
+
+	return devm_of_platform_populate(dev);
+}
+
+static int apple_usbcomplex_runtime_suspend(struct device *dev)
+{
+	struct apple_usbcomplex *complex = dev_get_drvdata(dev);
+
+	clk_bulk_disable_unprepare(complex->num_clks, complex->clks);
 
 	return 0;
 }
 
-static void apple_usbcomplex_remove(struct platform_device *pdev)
+static int apple_usbcomplex_runtime_resume(struct device *dev)
 {
-	const void *data = of_device_get_match_data(&pdev->dev);
+	struct apple_usbcomplex *complex = dev_get_drvdata(dev);
+	int ret;
 
-	if (device_has_driver_override(&pdev->dev) || data)
-		return;
+	ret = clk_bulk_prepare_enable(complex->num_clks, complex->clks);
+	if (ret) {
+		dev_err(dev, "failed to enable clocks: %d\n", ret);
+		return ret;
+	}
 
-	pm_runtime_disable(&pdev->dev);
+	if (!complex->initialized || !apple_usbcomplex_is_initialized(complex))
+		apple_usbcomplex_init(complex);
+
+	return 0;
 }
+
+static const struct dev_pm_ops apple_usbcomplex_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
+	RUNTIME_PM_OPS(apple_usbcomplex_runtime_suspend,
+		       apple_usbcomplex_runtime_resume, NULL)
+};
 
 static const struct apple_usbcomplex_hw s5l8960x_usbcomplex = {
 	.remap_regs = {
@@ -214,10 +282,10 @@ MODULE_DEVICE_TABLE(of, apple_usbcomplex_of_match);
 
 static struct platform_driver apple_usbcomplex_driver = {
 	.probe = apple_usbcomplex_probe,
-	.remove = apple_usbcomplex_remove,
 	.driver = {
 		.name = "apple-usb-complex",
 		.of_match_table = apple_usbcomplex_of_match,
+		.pm = pm_ptr(&apple_usbcomplex_pm_ops),
 	},
 };
 
