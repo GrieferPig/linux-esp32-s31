@@ -11,11 +11,12 @@ maintainers:
 
 description:
   Fixed supply switches, for the touchscreens and other parts such as the
-  iPhone 7's cameras, provided by the D2089, D2186, D2207, Adelyn,
-  Angel, August, Chestnut and Acorn PMICs. The compatible identifies both the PMIC and the physical supply;
-  register layout is an implementation detail of the regulator driver. The
-  D2089 also switches the supplies of the A7 iPads' M7 motion coprocessor,
-  and the D2207 those of the iPad Air 2's M8.
+  iPhone 7's and iPad Pro 2's cameras, provided by the D2089, D2186, D2207,
+  Adelyn, Angel, August, Autumn, Chestnut and Acorn PMICs. The compatible
+  identifies both the PMIC and the physical supply; register layout is an
+  implementation detail of the regulator driver. The D2089 also switches the
+  supplies of the A7 iPads' M7 motion coprocessor, and the D2207 those of
+  the iPad Air 2's M8.
 
 allOf:
   - $ref: regulator.yaml#
@@ -38,6 +39,12 @@ properties:
       - apple,antigua-cam0-regulator
       - apple,antigua-touch-core-regulator
       - apple,august-touch-analog-regulator
+      - apple,autumn-cam-avdd-regulator
+      - apple,autumn-cam-avdd2-regulator
+      - apple,autumn-cam-focus-regulator
+      - apple,autumn-cam-sphere-regulator
+      - apple,autumn-cam0-regulator
+      - apple,autumn-cam1-regulator
       - apple,chestnut-touch-hv-regulator
       - apple,d2089-oscar-clk32-regulator
       - apple,d2089-oscar-core-regulator
