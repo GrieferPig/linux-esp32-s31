@@ -110,6 +110,10 @@ static struct inode *get_cramfs_inode(struct super_block *sb,
 	case S_IFREG:
 		inode->i_fop = &generic_ro_fops;
 		inode->i_data.a_ops = &cramfs_aops;
+		/* P4 regular-file folios are read through local mappings. */
+		if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM))
+			mapping_set_gfp_mask(inode->i_mapping,
+				mapping_gfp_mask(inode->i_mapping) | __GFP_HIGHMEM);
 		if (IS_ENABLED(CONFIG_CRAMFS_MTD) &&
 		    CRAMFS_SB(sb)->flags & CRAMFS_FLAG_EXT_BLOCK_POINTERS &&
 		    CRAMFS_SB(sb)->linear_phys_addr)

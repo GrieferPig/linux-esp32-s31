@@ -185,10 +185,7 @@ static int jffs2_create(struct mnt_idmap *idmap, struct inode *dir_i,
 		return PTR_ERR(inode);
 	}
 
-	inode->i_op = &jffs2_file_inode_operations;
-	inode->i_fop = &jffs2_file_operations;
-	inode->i_mapping->a_ops = &jffs2_file_address_operations;
-	inode->i_mapping->nrpages = 0;
+	jffs2_init_file_inode(inode);
 
 	f = JFFS2_INODE_INFO(inode);
 	dir_f = JFFS2_INODE_INFO(dir_i);

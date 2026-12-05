@@ -49,7 +49,7 @@ int jffs2_fsync(struct file *filp, loff_t start, loff_t end, int datasync)
 	return 0;
 }
 
-const struct file_operations jffs2_file_operations =
+static const struct file_operations jffs2_file_operations =
 {
 	.llseek =	generic_file_llseek,
 	.open =		generic_file_open,
@@ -72,12 +72,30 @@ const struct inode_operations jffs2_file_inode_operations =
 	.listxattr =	jffs2_listxattr,
 };
 
-const struct address_space_operations jffs2_file_address_operations =
+static const struct address_space_operations jffs2_file_address_operations =
 {
 	.read_folio =	jffs2_read_folio,
 	.write_begin =	jffs2_write_begin,
 	.write_end =	jffs2_write_end,
 };
+
+void jffs2_init_file_inode(struct inode *inode)
+{
+	struct address_space *mapping = inode->i_mapping;
+
+	inode->i_op = &jffs2_file_inode_operations;
+	inode->i_fop = &jffs2_file_operations;
+	mapping->a_ops = &jffs2_file_address_operations;
+	mapping->nrpages = 0;
+	/*
+	 * P4 normally keeps file folios in the linear PSRAM zone. JFFS2
+	 * maps regular file folios locally for read, write and GC, so they
+	 * can live outside that zone.
+	 */
+	if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM))
+		mapping_set_gfp_mask(mapping, mapping_gfp_mask(mapping) |
+				     __GFP_HIGHMEM);
+}
 
 static int jffs2_do_readpage_nolock(struct inode *inode, struct folio *folio)
 {

@@ -151,9 +151,8 @@ extern const struct file_operations jffs2_dir_operations;
 extern const struct inode_operations jffs2_dir_inode_operations;
 
 /* file.c */
-extern const struct file_operations jffs2_file_operations;
 extern const struct inode_operations jffs2_file_inode_operations;
-extern const struct address_space_operations jffs2_file_address_operations;
+void jffs2_init_file_inode(struct inode *inode);
 int jffs2_fsync(struct file *, loff_t, loff_t, int);
 int __jffs2_read_folio(struct file *file, struct folio *folio);
 

@@ -56,7 +56,7 @@ static int shmem_p4_promote(struct inode *inode, bool mark_no_inline)
 {
 	struct shmem_inode_info *info = SHMEM_I(inode);
 	struct folio *folio = NULL;
-	void *old = NULL;
+	void *old = NULL, *dst;
 	loff_t isize;
 	size_t copy_len;
 	int err;
@@ -74,14 +74,14 @@ static int shmem_p4_promote(struct inode *inode, bool mark_no_inline)
 	if (err)
 		return err;
 
+	dst = kmap_local_folio(folio, 0);
 	spin_lock(&info->lock);
 	if (info->p4_small_buf) {
 		copy_len = min_t(size_t, i_size_read(inode), info->p4_small_cap);
 		if (copy_len)
-			memcpy(folio_address(folio), info->p4_small_buf, copy_len);
+			memcpy(dst, info->p4_small_buf, copy_len);
 		if (copy_len < folio_size(folio))
-			memset(folio_address(folio) + copy_len, 0,
-			       folio_size(folio) - copy_len);
+			memset(dst + copy_len, 0, folio_size(folio) - copy_len);
 		old = info->p4_small_buf;
 		info->p4_small_buf = NULL;
 		info->p4_small_cap = 0;
@@ -89,6 +89,9 @@ static int shmem_p4_promote(struct inode *inode, bool mark_no_inline)
 		folio_mark_dirty(folio);
 	}
 	spin_unlock(&info->lock);
+	kunmap_local(dst);
+	if (old)
+		flush_dcache_folio(folio);
 
 	folio_unlock(folio);
 	folio_put(folio);
@@ -3181,6 +3184,15 @@ static struct inode *__shmem_get_inode(struct mnt_idmap *idmap,
 		break;
 	case S_IFREG:
 		inode->i_mapping->a_ops = &shmem_aops;
+		/*
+		 * P4 named tmpfs files can use local folio mappings. Do not
+		 * change the placement contract for kernel shmem APIs.
+		 */
+		if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM) &&
+		    dir && !(sb->s_flags & SB_KERNMOUNT))
+			mapping_set_gfp_mask(inode->i_mapping,
+					     mapping_gfp_mask(inode->i_mapping) |
+					     __GFP_HIGHMEM);
 		inode->i_op = &shmem_inode_operations;
 		inode->i_fop = &shmem_file_operations;
 		mpol_shared_policy_init(&info->policy,
@@ -3690,14 +3702,17 @@ static ssize_t shmem_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 				ret = shmem_get_folio(inode, 0, pos + copied,
 						      &folio, SGP_WRITE);
 				if (!ret) {
-					memcpy(folio_address(folio) + pos,
-					       staging, copied);
+					void *dst = kmap_local_folio(folio, pos);
+
+					memcpy(dst, staging, copied);
+					kunmap_local(dst);
 					if (pos + copied > inode->i_size)
 						i_size_write(inode, pos + copied);
 					if (!folio_test_uptodate(folio)) {
 						folio_zero_segment(folio, 0, pos);
 						folio_mark_uptodate(folio);
 					}
+					flush_dcache_folio(folio);
 					folio_mark_dirty(folio);
 					folio_unlock(folio);
 					folio_put(folio);
