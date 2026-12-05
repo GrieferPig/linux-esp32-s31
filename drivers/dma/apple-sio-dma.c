@@ -30,6 +30,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_dma.h>
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
@@ -92,6 +93,9 @@ struct sio_dma_chan {
 	u8 endpoint;
 	struct apple_sio_dma_config cfg;
 	bool cfg_dirty;
+	/* The endpoint's record from apple,dma-configs, for clients without one */
+	bool has_dt_record;
+	struct apple_sio_dma_config dt_record;
 	struct sio_dma_desc *active;
 	unsigned int inflight;
 	bool stopping;
@@ -630,10 +634,13 @@ static int sio_dma_slave_config(struct dma_chan *c,
 	if (!sio_dma_dir_ok(sc->direction))
 		return -EINVAL;
 
-	if (sc->peripheral_config) {
-		if (sc->peripheral_size != sizeof(cfg))
+	if (sc->peripheral_config || chan->has_dt_record) {
+		if (!sc->peripheral_config)
+			cfg = chan->dt_record;
+		else if (sc->peripheral_size != sizeof(cfg))
 			return -EINVAL;
-		memcpy(&cfg, sc->peripheral_config, sizeof(cfg));
+		else
+			memcpy(&cfg, sc->peripheral_config, sizeof(cfg));
 		if (cfg.fifo <= cfg.trigger)
 			return -EINVAL;
 		if (!cfg.limit) {
@@ -709,6 +716,47 @@ static void sio_dma_notify(void *data, u64 message)
 		dev_dbg(chan->host->dev, "ep %#x: unexpected message %#llx\n",
 			chan->endpoint, message);
 	}
+}
+
+/*
+ * apple,dma-configs = <endpoint xfer timeout fifo trigger word5 word6 0>, ...:
+ * the shim records of endpoints whose client passes none (the cluster MCA
+ * of the A11), from the board's ADT dma-channels.
+ */
+static int sio_dma_parse_configs(struct sio_dma *host, struct device_node *np)
+{
+	int n, i, k;
+
+	n = of_property_count_u32_elems(np, "apple,dma-configs");
+	if (n == -EINVAL)
+		return 0;
+	if (n < 0 || n % 8)
+		return dev_err_probe(host->dev, -EINVAL, "bad apple,dma-configs\n");
+
+	for (i = 0; i < n; i += 8) {
+		struct sio_dma_chan *chan = NULL;
+		u32 w[8];
+
+		for (k = 0; k < 8; k++)
+			of_property_read_u32_index(np, "apple,dma-configs", i + k, &w[k]);
+		for (k = 0; k < host->nchans; k++)
+			if (host->chans[k].endpoint == w[0])
+				chan = &host->chans[k];
+		if (!chan)
+			return dev_err_probe(host->dev, -EINVAL,
+					     "apple,dma-configs: endpoint %#x\n", w[0]);
+		if (chan->has_dt_record)
+			continue;
+		if (w[3] <= w[4])
+			return dev_err_probe(host->dev, -EINVAL,
+					     "apple,dma-configs: endpoint %#x FIFO\n", w[0]);
+		chan->dt_record = (struct apple_sio_dma_config){
+			.xfer = w[1], .timeout = w[2], .fifo = w[3], .trigger = w[4],
+			.word5 = w[5], .word7 = w[6],
+		};
+		chan->has_dt_record = true;
+	}
+	return 0;
 }
 
 static int sio_dma_probe(struct platform_device *pdev)
@@ -788,6 +836,10 @@ static int sio_dma_probe(struct platform_device *pdev)
 				     chan);
 	}
 
+	ret = sio_dma_parse_configs(host, pdev->dev.parent->of_node);
+	if (ret)
+		goto err_notify_quiet;
+
 	ret = dma_async_device_register(dma);
 	if (ret)
 		goto err_notify;
@@ -802,10 +854,12 @@ static int sio_dma_probe(struct platform_device *pdev)
 	return 0;
 
 err_notify:
+	dev_err_probe(&pdev->dev, ret, "failed to register DMA device\n");
+err_notify_quiet:
 	for (i = 0; i < host->nchans; i++)
 		apple_sio_set_notify(host->sio, host->chans[i].endpoint, NULL,
 				     NULL);
-	return dev_err_probe(&pdev->dev, ret, "failed to register DMA device\n");
+	return ret;
 }
 
 static void sio_dma_remove(struct platform_device *pdev)
