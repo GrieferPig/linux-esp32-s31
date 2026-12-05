@@ -38,6 +38,7 @@
 #include <linux/soc/apple/aop-spuapp.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
+#include <sound/soc.h>
 
 #define SPUAPP_PROP_MCLK		0xd0
 #define SPUAPP_PROP_MAGGIE		0xd1
@@ -234,6 +235,68 @@ struct apple_spuapp *devm_apple_spuapp_get(struct device *dev)
 }
 EXPORT_SYMBOL_GPL(devm_apple_spuapp_get);
 
+#if IS_REACHABLE(CONFIG_SND_SOC)
+/*
+ * The iPhone 8's bottom speaker amplifier listens on the bus of the CS42L75
+ * codec, next to the top one; a speaker card takes it as a codec DAI (the
+ * node's #sound-dai-cells) and the stream switches it on.
+ */
+static int spuapp_btm_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kcontrol,
+			    int event)
+{
+	struct apple_spuapp *sp =
+		snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+
+	if (SND_SOC_DAPM_EVENT_ON(event))
+		return apple_spuapp_amp_state(sp, "btmspk", APPLE_SPUAPP_AMP_PLAY);
+	apple_spuapp_amp_state(sp, "btmspk", APPLE_SPUAPP_AMP_OFF);
+	return 0;
+}
+
+static const struct snd_soc_dapm_widget spuapp_btm_widgets[] = {
+	SND_SOC_DAPM_AIF_IN("RX", "Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_OUT_DRV_E("Bottom Amp", SND_SOC_NOPM, 0, 0, NULL, 0, spuapp_btm_event,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_OUTPUT("SPK"),
+};
+
+static const struct snd_soc_dapm_route spuapp_btm_routes[] = {
+	{ "Bottom Amp", NULL, "RX" },
+	{ "SPK", NULL, "Bottom Amp" },
+};
+
+static const struct snd_soc_component_driver spuapp_btm_component = {
+	.dapm_widgets = spuapp_btm_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(spuapp_btm_widgets),
+	.dapm_routes = spuapp_btm_routes,
+	.num_dapm_routes = ARRAY_SIZE(spuapp_btm_routes),
+};
+
+/* The amplifier's slot is in its configuration, which the AOP applies */
+static struct snd_soc_dai_driver spuapp_btm_dai = {
+	.name = "spuapp-btmspk",
+	.playback = {
+		.stream_name = "Playback",
+		.channels_min = 1,
+		.channels_max = 16,
+		.rates = SNDRV_PCM_RATE_48000,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	},
+};
+
+static int spuapp_register_amp(struct device *dev)
+{
+	if (!of_property_present(dev->of_node, "#sound-dai-cells"))
+		return 0;
+	return devm_snd_soc_register_component(dev, &spuapp_btm_component, &spuapp_btm_dai, 1);
+}
+#else
+static int spuapp_register_amp(struct device *dev)
+{
+	return 0;
+}
+#endif
+
 static int apple_spuapp_probe(struct platform_device *pdev)
 {
 	const struct apple_aop_service *service = dev_get_platdata(&pdev->dev);
@@ -300,11 +363,15 @@ static int apple_spuapp_probe(struct platform_device *pdev)
 	}
 
 	platform_set_drvdata(pdev, sp);
+	ret = spuapp_register_amp(dev);
+	if (ret)
+		return dev_err_probe(dev, ret, "failed to register the amplifier\n");
 	return devm_of_clk_add_hw_provider(dev, of_clk_hw_onecell_get, sp->clk_data);
 }
 
 static const struct of_device_id apple_spuapp_of_match[] = {
 	{ .compatible = "apple,t8010-aop-spuapp" },
+	{ .compatible = "apple,t8015-aop-spuapp" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_spuapp_of_match);
