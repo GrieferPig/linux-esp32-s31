@@ -390,3 +390,50 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+/*
+ * The M7 motion coprocessor on UART2 (the N51 ADT's /arm-io/uart2/oscar),
+ * with the accelerometer, gyroscope and compass behind it. Its supplies
+ * are D2045 switches (ADT oscar_power1, oscar_power2 and sensor_power),
+ * its reset is AP GPIO 38, active low (ADT flags 0x1). The ADT names no
+ * 32 kHz clock function for it, as on the iPad Air. It runs the same
+ * firmware image as the A7 iPads (AOFB-27~91224, byte for byte).
+ */
+&{/soc/i2c@20a110000/pmic@74} {
+	oscar_core: regulator-oscar-core {
+		compatible = "apple,amber-oscar-core-regulator";
+		regulator-name = "oscar-core";
+	};
+
+	oscar_io: regulator-oscar-io {
+		compatible = "apple,amber-oscar-io-regulator";
+		regulator-name = "oscar-io";
+	};
+
+	oscar_sensors: regulator-oscar-sensors {
+		compatible = "apple,amber-oscar-sensors-regulator";
+		regulator-name = "oscar-sensors";
+	};
+};
+
+&serial2 {
+	status = "okay";
+	pinctrl-0 = <&uart2_pins>;
+	pinctrl-names = "default";
+
+	motion-coprocessor {
+		compatible = "apple,s5l8960x-oscar";
+		core-supply = <&oscar_core>;
+		io-supply = <&oscar_io>;
+		sensors-supply = <&oscar_sensors>;
+		reset-gpios = <&pinctrl 38 GPIO_ACTIVE_LOW>;
+		/*
+		 * Apple keeps the accelerometer and gyroscope rotations in
+		 * each unit's syscfg (ARot, GRot), not in the device tree.
+		 * Identity until measured on an N51.
+		 */
+		mount-matrix = "1", "0", "0",
+			       "0", "1", "0",
+			       "0", "0", "1";
+	};
+};
