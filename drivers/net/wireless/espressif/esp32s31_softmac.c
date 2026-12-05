@@ -3,7 +3,9 @@
 #include <linux/etherdevice.h>
 #include <linux/esp32s31-radio.h>
 #include <linux/workqueue.h>
-#include <linux/moduleparam.h>
+#include <linux/module.h>
+#include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/mutex.h>
 #include <linux/cpu.h>
 #include <linux/completion.h>
@@ -69,6 +71,16 @@ static const bool sm_he_tx = true;
 
 static const bool sm_rx_ba = true;
 
+/* Legacy group RX only; the normal CCMP pairwise/HE path is unchanged. */
+static bool sm_group_tkip;
+module_param_named(group_tkip, sm_group_tkip, bool, 0400);
+MODULE_PARM_DESC(group_tkip, "experimental native TKIP group RX (requires matched radio payload)");
+
+static const u32 sm_ciphers[] = {
+	WLAN_CIPHER_SUITE_CCMP,
+	WLAN_CIPHER_SUITE_TKIP,
+};
+
 static const bool sm_hw_ccmp = true;
 
 static const bool sm_hw_tx_ccmp = true;
@@ -114,6 +126,7 @@ struct sm_rx {
 	s8 signal;
 	u8 rate;
 	u8 encoding, phy_flags;
+	u8 tkip_keyidx, tkip_token;
 	struct sk_buff *skb;
 };
 struct sm_pending {
@@ -145,6 +158,11 @@ struct s31_sm {
 	u8 rx_ba_tid[4];
 	u8 rx_ba_mask;
 	u8 tx_key_generation;
+	u8 tkip_generation;
+	u8 tkip_tokens[S31_SOFTMAC_GTK_SLOTS];
+	u8 tkip_publish_tokens[S31_SOFTMAC_GTK_SLOTS];
+	struct wiphy_work tkip_publish;
+	bool tkip_group_rx;
 
 	/* lock protects overlapping wake callbacks and the final flush. */
 	u32 txq_batch_users;
@@ -877,6 +895,8 @@ static void sm_rx_status(struct ieee80211_rx_status *status, const struct sm_rx 
 	status->rate_idx = rx->rate;
  if (rx->phy_flags & S31_SOFTMAC_RX_CCMP_VALID)
   status->flag |= RX_FLAG_DECRYPTED | RX_FLAG_MIC_STRIPPED;
+ if (rx->phy_flags & S31_SOFTMAC_RX_TKIP_VALID)
+  status->flag |= RX_FLAG_DECRYPTED | RX_FLAG_ICV_STRIPPED;
  /* Retain CCMP IV and omit RX_FLAG_PN_VALIDATED: mac80211 verifies RX
   * replay counters even when the MAC provides CCMP encryption/decryption. */
 	if (!rx->encoding) return;
@@ -1073,6 +1093,12 @@ static int __aligned(64) sm_napi_poll(struct napi_struct *napi, int budget)
      skb = deliver_skb[i];
      if (!skb)
       continue;
+     if (rx_batch[i].tkip_token &&
+         rx_batch[i].tkip_token !=
+         smp_load_acquire(&sm->tkip_tokens[rx_batch[i].tkip_keyidx])) {
+      dev_kfree_skb_any(skb);
+      continue;
+     }
      hdr = (void *)skb->data;
      /* The pre-RCU removal callback withdraws this hint before mac80211's
       * grace period. Unknown senders retain normal mac80211 lookup. */
@@ -1257,10 +1283,39 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
 		   channel >= 1 && channel <= ARRAY_SIZE(sm->channels)) {
 		u8 rate = meta.rate_index;
 		u8 encoding = meta.encoding, phy_flags = meta.flags;
+		u8 tkip_keyidx = 0, tkip_token = 0;
 
 		if (!borrowed)
 			frame += sizeof(struct s31_softmac_rx_header);
 		length -= sizeof(struct s31_softmac_rx_header);
+		if (phy_flags & S31_SOFTMAC_RX_TKIP_VALID) {
+			const struct ieee80211_hdr *hdr = (const void *)frame;
+			unsigned int hdrlen = ieee80211_hdrlen(hdr->frame_control);
+			const u8 *iv;
+
+			if (!sm->tkip_group_rx || !sm->associated ||
+			    (phy_flags & S31_SOFTMAC_RX_CCMP_VALID) ||
+			    !ieee80211_is_data_present(hdr->frame_control) ||
+			    !ieee80211_has_protected(hdr->frame_control) ||
+			    !ieee80211_has_fromds(hdr->frame_control) ||
+			    ieee80211_has_tods(hdr->frame_control) ||
+			    (ieee80211_has_morefrags(hdr->frame_control) ||
+			     (hdr->seq_ctrl & cpu_to_le16(IEEE80211_SCTL_FRAG))) ||
+			    !is_multicast_ether_addr(hdr->addr1) ||
+			    !ether_addr_equal(hdr->addr2, sm->bssid) ||
+			    length < hdrlen + S31_SOFTMAC_TKIP_IV_LEN +
+					      S31_SOFTMAC_TKIP_MIC_LEN ||
+			    !meta.reserved)
+				goto out;
+			iv = frame + hdrlen;
+			if ((iv[3] & 0x3f) != 0x20 ||
+			    iv[1] != ((iv[0] | 0x20) & 0x7f))
+				goto out;
+			tkip_keyidx = iv[3] >> 6;
+			tkip_token = meta.reserved;
+			if (tkip_token != smp_load_acquire(&sm->tkip_tokens[tkip_keyidx]))
+				goto out;
+		}
 
         {
          const struct ieee80211_hdr *hdr = (const void *)frame;
@@ -1335,6 +1390,8 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
 		sm->rx[sm->head].rate = rate;
 		sm->rx[sm->head].encoding = encoding;
 		sm->rx[sm->head].phy_flags = phy_flags;
+		sm->rx[sm->head].tkip_keyidx = tkip_keyidx;
+		sm->rx[sm->head].tkip_token = tkip_token;
 		if (ieee80211_hdrlen(get_unaligned((const __le16 *)frame)) & 2)
 			skb_reserve(sm->rx[sm->head].skb, 2);
 
@@ -1574,8 +1631,13 @@ static void sm_stop(struct ieee80211_hw *hw, bool suspend)
 	 * uniqueness to this retired hardware lifetime, rather than exhausting
 	 * the seven-bit space after127 otherwise successful hardware restarts.
 	 * A failed stop retains the generation and its ownership protection. */
-	if (!READ_ONCE(sm->tx_drain_error) && READ_ONCE(sm->tx_native_stopped))
+	memset(sm->tkip_tokens, 0, sizeof(sm->tkip_tokens));
+	memset(sm->tkip_publish_tokens, 0, sizeof(sm->tkip_publish_tokens));
+	wiphy_work_cancel(hw->wiphy, &sm->tkip_publish);
+	if (!READ_ONCE(sm->tx_drain_error) && READ_ONCE(sm->tx_native_stopped)) {
 		sm->tx_key_generation = 0;
+		sm->tkip_generation = 0;
+	}
 	if (sm->tx_gate_stopped) {
 		sm->tx_gate_stopped = false;
 		ieee80211_wake_queues(hw);
@@ -1604,6 +1666,14 @@ static void __aligned(64) sm_tx_inner(struct ieee80211_hw *hw, struct ieee80211_
 	bool request_ba = false;
 	struct ieee80211_tx_info *txinfo = IEEE80211_SKB_CB(skb);
 	u8 key_token = txinfo->control.hw_key ? txinfo->control.hw_key->hw_key_idx : 0;
+
+	/* A station normally sends even Ethernet multicast via its AP/PTK
+	 * (unicast RA). Under no circumstances send a TKIP GTK TX lease. */
+	if (sm->tkip_group_rx && unlikely(txinfo->control.hw_key &&
+		     txinfo->control.hw_key->cipher == WLAN_CIPHER_SUITE_TKIP)) {
+		sm_status(sm, skb, false, 1, 0);
+		return;
+	}
 	{
 		u32 basic = txinfo->control.vif ?
 			READ_ONCE(txinfo->control.vif->bss_conf.basic_rates) : 0;
@@ -1837,6 +1907,34 @@ static void sm_mgd_complete_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vi
  spin_unlock_irqrestore(&sm->lock, flags);
  flush_work(&sm->filter_io);
 }
+/* Invalidate the RX bridge before changing the hardware key. The NAPI
+ * token check and mac80211 RX dispatch are in one RCU read section; join
+ * an in-progress dispatch before mac80211 changes its key object. */
+static void sm_tkip_retire(struct s31_sm *sm, unsigned int keyidx)
+{
+	sm->tkip_publish_tokens[keyidx] = 0;
+	if (smp_load_acquire(&sm->tkip_tokens[keyidx])) {
+		smp_store_release(&sm->tkip_tokens[keyidx], 0);
+		synchronize_net();
+	}
+}
+
+/* SET_KEY runs before mac80211 publishes its RCU key pointer. Make the
+ * new native RX token visible only after mac80211 drops the wiphy mutex. */
+static void sm_tkip_publish(struct wiphy *wiphy, struct wiphy_work *work)
+{
+	struct s31_sm *sm = container_of(work, struct s31_sm, tkip_publish);
+	unsigned int idx;
+
+	for (idx = 0; idx < S31_SOFTMAC_GTK_SLOTS; idx++) {
+		if (sm->tkip_publish_tokens[idx]) {
+			smp_store_release(&sm->tkip_tokens[idx],
+					  sm->tkip_publish_tokens[idx]);
+			sm->tkip_publish_tokens[idx] = 0;
+		}
+	}
+}
+
 static void sm_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
                            struct ieee80211_bss_conf *info, u64 changed)
 {
@@ -1868,8 +1966,12 @@ static void sm_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
   struct s31_wifi_control ctl = { .operation = S31_WIFI_SOFTMAC_RX_KEY_DEL, .length = 16 };
   /* Software TX keys do not receive DISABLE_KEY callbacks. Disassociation
    * therefore explicitly retires all RX-only hardware slots. */
-  for (ctl.field = 0; ctl.field < 5; ctl.field++)
-   if (esp32s31_radio_wifi_control(&ctl)) pr_warn("esp32s31-softmac: RX key retirement failed\n");
+  for (ctl.field = 0; ctl.field < 5; ctl.field++) {
+   if (ctl.field < S31_SOFTMAC_GTK_SLOTS)
+    sm_tkip_retire(sm, ctl.field);
+   if (esp32s31_radio_wifi_control(&ctl))
+    pr_warn("esp32s31-softmac: RX key retirement failed\n");
+  }
  }
  if (sm_he && READ_ONCE(sm->running) &&
      (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID | BSS_CHANGED_HE_BSS_COLOR))) {
@@ -2175,6 +2277,59 @@ static int sm_rts(struct ieee80211_hw *hw, int radio_idx, u32 threshold)
 	return threshold == IEEE80211_MAX_RTS_THRESHOLD ? 0 : -EOPNOTSUPP;
 }
 
+static int sm_tkip_key(struct s31_sm *sm, enum set_key_cmd cmd,
+		       struct ieee80211_vif *vif,
+		       const struct ieee80211_key_conf *key)
+{
+	struct s31_wifi_control ctl = {};
+	unsigned int keyidx = key->keyidx;
+	u8 token = 0;
+	int ret;
+
+	if (!sm->tkip_group_rx || vif->type != NL80211_IFTYPE_STATION ||
+	    (key->flags & IEEE80211_KEY_FLAG_PAIRWISE) ||
+	    keyidx >= S31_SOFTMAC_GTK_SLOTS ||
+	    key->keylen != WLAN_KEY_LEN_TKIP)
+		return -EOPNOTSUPP;
+
+	if (cmd == SET_KEY) {
+		if (sm->tkip_generation == S31_SOFTMAC_TKIP_TOKEN_MAX)
+			return -ENOSPC;
+		if (!is_valid_ether_addr(vif->cfg.ap_addr))
+			return -EINVAL;
+		token = ++sm->tkip_generation;
+		ctl.operation = S31_WIFI_SOFTMAC_RX_KEY_ADD;
+		ctl.offset = keyidx;
+		ctl.total = S31_SOFTMAC_KEY_RX_TKIP;
+		ctl.beacon_interval = token;
+		ether_addr_copy(ctl.mac, vif->cfg.ap_addr);
+		memcpy(ctl.data, key->key, S31_SOFTMAC_TKIP_TK_LEN);
+	} else if (cmd == DISABLE_KEY) {
+		if (!sm->tkip_publish_tokens[keyidx] &&
+		    !smp_load_acquire(&sm->tkip_tokens[keyidx]))
+			return 0;
+		ctl.operation = S31_WIFI_SOFTMAC_RX_KEY_DEL;
+	} else {
+		return -EINVAL;
+	}
+
+	sm_tkip_retire(sm, keyidx);
+	ctl.field = keyidx;
+	ctl.length = S31_SOFTMAC_TKIP_TK_LEN;
+	ret = esp32s31_radio_wifi_control(&ctl);
+	memzero_explicit(&ctl, sizeof(ctl));
+	if (ret)
+		return ret < 0 ? ret : -EIO;
+
+	if (token) {
+		sm->tkip_publish_tokens[keyidx] = token;
+		wiphy_work_queue(sm->hw->wiphy, &sm->tkip_publish);
+	}
+	/* Keep the driver's DISABLE_KEY and replacement callbacks. The
+	 * matching TX guard rejects this RX-only key rather than doing TX. */
+	return 0;
+}
+
 static int sm_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		  struct ieee80211_vif *vif, struct ieee80211_sta *sta,
 		  struct ieee80211_key_conf *key)
@@ -2185,6 +2340,8 @@ static int sm_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	bool tx_offload = sm_hw_tx_ccmp && pairwise;
 	u8 token = 0;
 	int ret;
+	if (key->cipher == WLAN_CIPHER_SUITE_TKIP)
+		return sm_tkip_key(sm, cmd, vif, key);
 	if (key->cipher != WLAN_CIPHER_SUITE_CCMP)
 		return -EOPNOTSUPP;
 	/* Reusing a token while old plaintext may still be queued is unsafe.
@@ -2198,6 +2355,8 @@ static int sm_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 		ctl.operation = cmd == DISABLE_KEY ? S31_WIFI_SOFTMAC_RX_KEY_DEL :
 			S31_WIFI_SOFTMAC_RX_KEY_ADD;
 		ctl.field = pairwise ? 4 : key->keyidx;
+		if (!pairwise)
+			sm_tkip_retire(sm, ctl.field);
 		ctl.offset = key->keyidx;
 		ctl.length = key->keylen;
 		ctl.total = (sm_hw_ccmp || sm_hw_tx_ccmp) ? S31_SOFTMAC_KEY_RX_CCMP : 0;
@@ -2320,6 +2479,20 @@ static void sm_register(struct work_struct *work)
 	if (ret)
 		goto failed;
 	SET_IEEE80211_PERM_ADDR(sm->hw, mac);
+	if (sm_group_tkip) {
+		const struct s31_wifi_control ctl = {
+			.operation = S31_WIFI_SOFTMAC_RX_TKIP_CAP,
+		};
+
+		ret = esp32s31_radio_wifi_control(&ctl);
+		if (!ret) {
+			sm->tkip_group_rx = true;
+			sm->hw->wiphy->n_cipher_suites = ARRAY_SIZE(sm_ciphers);
+		} else {
+			dev_warn(wiphy_dev(sm->hw->wiphy),
+				 "radio lacks native TKIP group RX (%d); keeping CCMP only\n", ret);
+		}
+	}
 	ret = ieee80211_register_hw(sm->hw);
 	if (ret)
 		goto failed;
@@ -2333,14 +2506,27 @@ failed:
 		sm->radio_registered = false;
 	}
 }
-int s31_radio_wifi_frontend_init(struct device *parent)
+static void s31_wifi_release_role(void *unused)
+{
+	esp32s31_radio_role_put(ESP32S31_RADIO_WIFI);
+}
+
+static int s31_wifi_probe(struct platform_device *pdev)
 {
 	struct ieee80211_hw *hw;
 	struct s31_sm *sm;
 	unsigned int i;
+	int ret;
 
 	if (esp32s31_radio_is_disabled())
 		return 0;
+	ret = esp32s31_radio_role_get(ESP32S31_RADIO_WIFI);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Wi-Fi XIP role unavailable\n");
+	ret = devm_add_action_or_reset(&pdev->dev, s31_wifi_release_role, NULL);
+	if (ret)
+		return ret;
+
 	hw = ieee80211_alloc_hw(sizeof(*sm), &sm_ops);
 	if (!hw)
 		return -ENOMEM;
@@ -2386,6 +2572,7 @@ int s31_radio_wifi_frontend_init(struct device *parent)
  INIT_WORK(&sm->filter_io, sm_filter_io);
 	INIT_DELAYED_WORK(&sm->timer, sm_timer);
 	INIT_DELAYED_WORK(&sm->register_work, sm_register);
+	wiphy_work_init(&sm->tkip_publish, sm_tkip_publish);
 	for (i = 0; i < ARRAY_SIZE(sm->channels); i++) {
 		sm->channels[i].band = NL80211_BAND_2GHZ;
 		sm->channels[i].hw_value = i + 1;
@@ -2467,12 +2654,9 @@ int s31_radio_wifi_frontend_init(struct device *parent)
 	 * A failed pairwise hardware install must not silently select it too. */
 	ieee80211_hw_set(hw, SW_CRYPTO_CONTROL);
 
-	{
-		static const u32 ciphers[] = { WLAN_CIPHER_SUITE_CCMP };
-		hw->wiphy->cipher_suites = ciphers;
-		hw->wiphy->n_cipher_suites = ARRAY_SIZE(ciphers);
-	}
-	SET_IEEE80211_DEV(hw, parent);
+	hw->wiphy->cipher_suites = sm_ciphers;
+	hw->wiphy->n_cipher_suites = 1;
+	SET_IEEE80211_DEV(hw, &pdev->dev);
 
 	mutex_lock(&s31_sm_frontend_mutex);
 	s31_sm_frontend = sm;
@@ -2480,7 +2664,7 @@ int s31_radio_wifi_frontend_init(struct device *parent)
 	schedule_delayed_work(&sm->register_work, 0);
 	return 0;
 }
-void s31_radio_wifi_frontend_exit(void)
+static void s31_wifi_remove(struct platform_device *pdev)
 {
 	struct s31_sm *sm;
 	unsigned int i;
@@ -2510,13 +2694,26 @@ void s31_radio_wifi_frontend_exit(void)
 
 	ieee80211_free_hw(sm->hw);
 }
-int s31_radio_wifi_frontend_suspend(void)
+static int s31_wifi_suspend(struct device *dev)
 {
 	/* The wiphy child's PM callback stops mac80211 before the parent radio
 	 * resets. Refuse an out-of-order reset while its producer is still live. */
 	return s31_sm_frontend && READ_ONCE(s31_sm_frontend->running) ? -EBUSY : 0;
 }
-int s31_radio_wifi_frontend_resume(void)
-{
-	return 0;
-}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s31_wifi_pm, s31_wifi_suspend, NULL);
+
+static struct platform_driver s31_wifi_driver = {
+	.probe = s31_wifi_probe,
+	.remove = s31_wifi_remove,
+	.shutdown = s31_wifi_remove,
+	.driver = {
+		.name = "esp32s31-wifi",
+		.pm = pm_sleep_ptr(&s31_wifi_pm),
+	},
+};
+module_platform_driver(s31_wifi_driver);
+
+MODULE_ALIAS("platform:esp32s31-wifi");
+MODULE_DESCRIPTION("ESP32-S31 mac80211 Wi-Fi frontend");
+MODULE_LICENSE("GPL");

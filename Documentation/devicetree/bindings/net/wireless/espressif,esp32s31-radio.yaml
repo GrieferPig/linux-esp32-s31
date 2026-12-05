@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/net/wireless/espressif,esp32s31-radio.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Espressif ESP32-S31 integrated Wi-Fi and Bluetooth radio
+title: Espressif ESP32-S31 integrated Wi-Fi, Bluetooth and IEEE 802.15.4 radio
 
 maintainers:
   - S31 Linux contributors <s31-linux@localhost>
@@ -12,7 +12,9 @@ maintainers:
 description: |
   Shared ESP32-S31 radio runtime with independently selectable Wi-Fi and
   Bluetooth frontends. The parent and at least one child are enabled by a
-  board overlay before the integrated radio module is loaded.
+  board overlay before the integrated radio module is loaded. The immutable
+  root image contains the prelinked radio role images as uncompressed,
+  contiguous CramFS blocks. The flash packer describes those extents below.
 
 properties:
   compatible:
@@ -23,6 +25,22 @@ properties:
   '#size-cells':
     const: 1
   ranges: true
+
+  espressif,cramfs-xip-extents:
+    description:
+      Packer-generated role extents in the read-only rootfs MTD partition,
+      each tuple contains the role, absolute byte offset from SPI NOR base,
+      and page-rounded extent size in bytes. Each offset and size is 4 KiB
+      aligned. Roles 0 through 3 identify common, Wi-Fi, Bluetooth and
+      IEEE 802.15.4 respectively. Role 0 is mandatory for a radio image.
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    minItems: 1
+    maxItems: 4
+    items:
+      items:
+        - enum: [0, 1, 2, 3]
+        - minimum: 0
+        - minimum: 8192
   status: true
 
   wifi:

@@ -14,28 +14,22 @@ config ESP32S31_RADIO_SMODE_DRIVER
 	tristate "ESP32-S31 S-mode radio runtime"
 	depends on ESP32S31_RADIO_SMODE
 	depends on ESP32S31_COPROC_CONTEXT && FPU
-	depends on SMP && PREEMPTION
-	depends on BT && WLAN
+	depends on SMP && PREEMPTION && MTD
+	depends on m
 	select FUTEX
 	select RT_MUTEXES
 	select ESP32S31_RADIO_SCHEDULER
-	select CFG80211
 	select CRYPTO_HASH
 	select CRYPTO_LIB_SHA256
 	help
-	  Build the reloadable esp32s31-radio.ko. It owns the shared PHY, SRAM,
-	  clocks and interrupts and exposes cfg80211 plus direct HCI from one
-	  module. mode=wifi, mode=bt, or mode=combo selects the runtime profile.
+	  Build the reloadable esp32s31-radio.ko. It loads the payload and owns
+	  the shared PHY, SRAM, clocks and interrupts for independent Wi-Fi,
+	  Bluetooth and IEEE 802.15.4 drivers. mode=wifi, mode=bt, or
+	  mode=combo selects the firmware runtime profile; mode=wpan starts the
+	  common runtime with the IEEE 802.15.4 frontend alone.
 	  Native persistent contexts, PI mutexes and radio scheduling are
 	  mandatory; no legacy execution backend is provided. The prelinked
 	  ESP-IDF closure runs from its fixed flash-XIP slot.
-
-config ESP32S31_WIFI_SOFTMAC
-	bool
-	depends on ESP32S31_RADIO_SMODE_DRIVER && MAC80211
-	default y
-	help
-	  Native mac80211 frontend on the simplified Linux radio runtime.
 
 config ESP32S31_RADIO_XIP
 	bool

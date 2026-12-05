@@ -7,7 +7,11 @@ config WLAN_VENDOR_ESPRESSIF
 if WLAN_VENDOR_ESPRESSIF
 
 config ESP32S31_WIFI
-	bool
-	default y if ESP32S31_RADIO_SMODE_DRIVER
+	tristate "Espressif ESP32-S31 Wi-Fi"
+	depends on ESP32S31_RADIO_SMODE_DRIVER && MAC80211
+	default m
+	help
+	  Native mac80211 frontend using the ESP32-S31 radio core.
+	  The module is named esp32s31_wifi.
 
 endif

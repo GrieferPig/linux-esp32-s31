@@ -53,6 +53,7 @@ enum s31_wifi_control_op {
 	S31_RADIO_ECDSA_VERIFY = 35,
 	S31_RADIO_DS_CAP = 36,
 	S31_RADIO_DS_SIGN = 37,
+	S31_WIFI_SOFTMAC_RX_TKIP_CAP = 38,
 	S31_RADIO_WPAN_CAP = 48,
 	S31_RADIO_WPAN_START = 49,
 	S31_RADIO_WPAN_STOP = 50,
@@ -192,6 +193,16 @@ enum s31_radio_ds_status {
 #define S31_SOFTMAC_TX_HT_RATE 0x80U /* TX status rate: low three bits are MCS. */
 #define S31_SOFTMAC_KEY_RX_CCMP 1U
 #define S31_SOFTMAC_KEY_TX_CCMP 2U /* Pairwise slot 4 only. */
+/* Group-only ADD: data holds the 16-byte temporal key (not Michael keys);
+ * offset is the 802.11 key ID and beacon_interval is an 8-bit RX token.
+ * DEL may still use the existing generic slot-delete request. */
+#define S31_SOFTMAC_KEY_RX_TKIP 4U
+#define S31_SOFTMAC_TKIP_TK_LEN 16U
+#define S31_SOFTMAC_TKIP_IV_LEN 8U
+#define S31_SOFTMAC_TKIP_ICV_LEN 4U
+#define S31_SOFTMAC_TKIP_MIC_LEN 8U
+#define S31_SOFTMAC_GTK_SLOTS 4U
+#define S31_SOFTMAC_TKIP_TOKEN_MAX 255U
 #define S31_SOFTMAC_TX_MAC_CCMP 1U /* Bit0: Linux IV/PN, plaintext, no MIC tail. */
 
 /* Cookie values, never pointers. Native little endian on the RV32 bridge. */
@@ -216,12 +227,13 @@ struct s31_softmac_tx_copy {
 	uint32_t destination;
 	uint32_t length;
 };
-#define S31_SOFTMAC_RX_CCMP_VALID (1U << 4) /* Decrypted and MIC stripped; PN retained. */
+#define S31_SOFTMAC_RX_CCMP_VALID (1U << 4) /* CCMP MIC stripped; PN retained. */
+#define S31_SOFTMAC_RX_TKIP_VALID (1U << 5) /* ICV stripped; IV/TSC and Michael retained. */
 struct s31_softmac_rx_header {
 	uint8_t rate_index;
 	uint8_t encoding; /* 0=legacy, 1=HT, 2=HE SU; rate_index is MCS for HT/HE. */
-	uint8_t flags; /* bit0=HT short GI, bit1=40MHz, bits2..3=HE GI enum, bit4=validated CCMP RX. */
-	uint8_t reserved;
+	uint8_t flags; /* bits0..3=PHY, bit4=CCMP RX, bit5=TKIP RX. */
+	uint8_t reserved; /* Nonzero group-key token only for TKIP RX. */
 };
 /* Borrowed native DMA frame. Valid only during the synchronous receive_aux
  * callback; the Linux consumer must copy before returning and never retain it.

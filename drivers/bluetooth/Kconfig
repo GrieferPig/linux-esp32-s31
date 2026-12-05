@@ -4,8 +4,12 @@ menu "Bluetooth device drivers"
 	depends on BT
 
 config BT_ESP32S31
-	bool
-	default y if ESP32S31_RADIO_SMODE_DRIVER
+	tristate "Espressif ESP32-S31 Bluetooth controller"
+	depends on ESP32S31_RADIO_SMODE_DRIVER
+	default m
+	help
+	  Linux HCI or direct H4 host interface using the ESP32-S31 radio core.
+	  The module is named esp32s31_bt.
 
 config BT_INTEL
 	tristate
