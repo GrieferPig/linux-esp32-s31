@@ -133,6 +133,7 @@
 #define ESP32P4_RST_ISP		34
 #define ESP32P4_RST_H264	35
 #define ESP32P4_RST_UART0	36
-#define ESP32P4_RST_NR		37
+#define ESP32P4_RST_VDMA	37
+#define ESP32P4_RST_NR		38
 
 #endif

@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/espressif,esp32p4-mipi-fabric.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Espressif ESP32-P4 MIPI CSI/DSI shared fabric
+
+maintainers:
+  - Espressif Linux contributors <linux-kernel@vger.kernel.org>
+
+description: |
+  The CSI receiver and DSI transmitter share one VDMA global controller
+  and the LDO3 2.5 V MIPI PHY supply. Each keeps its own DMA channel. A media
+  consumer references the fabric with espressif,mipi-supplier; the driver
+  enables these shared resources independently of optional attached modules.
+
+properties:
+  compatible:
+    const: espressif,esp32p4-mipi-fabric
+  reg:
+    items:
+      - description: VDMA global and channel registers
+      - description: LDO3 PMU control and calibration registers
+      - description: Read-only eFuse MAC_SYS2 and MAC_SYS3 calibration words
+  reg-names:
+    items:
+      - const: vdma
+      - const: ldo
+      - const: efuse-cal
+  clocks:
+    maxItems: 1
+  resets:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - resets
+
+additionalProperties: false

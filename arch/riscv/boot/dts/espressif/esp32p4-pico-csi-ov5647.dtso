@@ -1,0 +1,18 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "waveshare,esp32p4-pico";
+	/* Boot-time only: Linux must reserve the DMA pool before boot. */
+	espressif,overlay-name = "pico-csi-ov5647";
+	espressif,resource-claims = "pico-csi-sensor";
+};
+
+&pico_ov5647 {
+	status = "okay";
+};
+
+&pico_csi_buffers {
+	status = "okay";
+};

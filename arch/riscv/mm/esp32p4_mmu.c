@@ -938,6 +938,46 @@ static inline bool p4_write_claim_blocks_slot_locked(u16 phys_page, u32 slot)
 	return true;
 }
 
+/*
+ * DMA has updated a reserved read-only media buffer. Invalidate the
+ * kernel identity mapping and each installed userspace alias without
+ * writing back old CPU cache lines over the DMA result.
+ */
+int esp32p4_mmu_invalidate_media(phys_addr_t base, size_t size)
+{
+	unsigned long flags;
+	unsigned int slot, first, end;
+	int ret;
+
+	if (!esp32p4_mmu_media_is_high(base, size))
+		return -EINVAL;
+	first = (base - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT;
+	end = first + (size >> PAGE_SHIFT);
+
+	raw_spin_lock_irqsave(&p4_hw_lock, flags);
+	ret = esp32p4_vm_cache_invalidate(base, size);
+	if (ret)
+		goto out;
+	for_each_set_bit(slot, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
+		unsigned int page = p4_hw_installed_phys[slot];
+
+		if (page < first || page >= end)
+			continue;
+		if (WARN_ON_ONCE(test_bit(slot, p4_hw_installed_writable))) {
+			ret = -EPERM;
+			break;
+		}
+		ret = esp32p4_vm_cache_invalidate(P4_MMU_USER_START +
+						  (slot << PAGE_SHIFT), PAGE_SIZE);
+		if (ret)
+			break;
+	}
+out:
+	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(esp32p4_mmu_invalidate_media);
+
 void esp32p4_mmu_clear_linear_clean(unsigned long pfn)
 {
 	u16 phys_page;

@@ -2353,6 +2353,10 @@ static int p4_reset(struct reset_controller_dev *rcdev, unsigned long id)
 		reg = HP_RST0;
 		bit = HP_DMA2D_RESET;
 		break;
+	case ESP32P4_RST_VDMA:
+		reg = HP_RST0;
+		bit = BIT(21); /* HP_SYS_CLKRST HP_RST_EN0.DW_GDMA_RST_EN */
+		break;
 	case ESP32P4_RST_AXI_GDMA:
 		reg = HP_RST0;
 		bit = HP_AXI_PDMA_RESET;

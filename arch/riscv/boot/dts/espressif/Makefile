@@ -52,6 +52,8 @@ dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-lp.dtbo
 
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-waveshare-pico.dtb
 DTC_FLAGS_esp32p4-waveshare-pico := -@
+dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-pico-dsi-td2.dtbo
+dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-pico-csi-ov5647.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-generic.dtb esp32p4-waveshare-wifi6-dev-kit.dtb
 DTC_FLAGS_esp32p4-generic := -@
 DTC_FLAGS_esp32p4-waveshare-wifi6-dev-kit := -@

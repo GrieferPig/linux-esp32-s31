@@ -64,6 +64,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/soc/espressif/esp32p4-mipi.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
@@ -263,6 +264,7 @@ struct esp32p4_dsi {
 	bool started;
 	bool fatal;
 	bool ldo_on;
+	bool fabric_managed;
 	bool hw_ready;
 	bool lli_in_sram;
 	u32 block_size;
@@ -559,7 +561,8 @@ static void dsi_enable_bus_clocks(struct esp32p4_dsi *dsi)
 	void __iomem *rst = dsi->clkrst + HP_SYS_HP_RST_EN0;
 
 	dsi_reset_pulse(rst, HP_SYS_DSI_BRG_RST_EN);
-	dsi_reset_pulse(rst, HP_SYS_GDMA_RST_EN);
+	if (!dsi->fabric_managed)
+		dsi_reset_pulse(rst, HP_SYS_GDMA_RST_EN);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1313,10 +1316,12 @@ static int dsi_dma_init(struct esp32p4_dsi *dsi)
 		return -EINVAL;
 	}
 
-	ret = dsi_dma_reset(dsi);
-	if (ret) {
-		dev_err(dsi->dev, "DW-GDMA reset timed out\n");
-		return ret;
+	if (!dsi->fabric_managed) {
+		ret = dsi_dma_reset(dsi);
+		if (ret) {
+			dev_err(dsi->dev, "DW-GDMA reset timed out\n");
+			return ret;
+		}
 	}
 
 	dsi->block_size = block_size;
@@ -1723,11 +1728,13 @@ int esp32p4_dsi_probe(struct esp32p4_dsi *dsi)
 	 * Wake the panel controller while the PHY is still quiet: once the PLL is
 	 * locked and the clock lane runs in HS it stops acknowledging on I2C.
 	 */
-	ret = dsi_ldo_enable(dsi, 2500);
-	if (ret) {
-		dev_err(dsi->dev, "PHY LDO enable failed: %d\n", ret);
-		return ret;
-	}
+	ret = devm_esp32p4_mipi_fabric_get(dsi->dev);
+	if (!ret)
+		dsi->fabric_managed = true;
+	else if (ret == -ENOENT)
+		ret = dsi_ldo_enable(dsi, 2500);
+	if (ret)
+		return dev_err_probe(dsi->dev, ret, "MIPI fabric power\n");
 
 	dsi_enable_bus_clocks(dsi);
 

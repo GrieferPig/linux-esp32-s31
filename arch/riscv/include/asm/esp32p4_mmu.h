@@ -41,6 +41,7 @@ void __init esp32p4_mmu_init_boot(void);
 bool esp32p4_mmu_user_va_reserved(unsigned long addr, unsigned long len);
 int esp32p4_mmu_map_media(phys_addr_t base, size_t size);
 void esp32p4_mmu_unmap_media(phys_addr_t base, size_t size);
+int esp32p4_mmu_invalidate_media(phys_addr_t base, size_t size);
 bool esp32p4_mmu_media_is_high(phys_addr_t base, size_t size);
 void esp32p4_mmu_init_secondary_cpu(void);
 

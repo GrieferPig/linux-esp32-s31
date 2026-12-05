@@ -1,0 +1,93 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/espressif,esp32p4-lcdcam.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Espressif ESP32-P4 parallel LCD and DVP camera controller
+
+maintainers:
+  - Espressif Linux Port Maintainers <linux-riscv@espressif.com>
+
+description: |
+  LCD_CAM has separate AXI GDMA transmit (parallel RGB) and receive (DVP)
+  request lines. A panel timing configures parallel RGB. In the absence of
+  a panel timing the node configures a DVP receiver.
+
+properties:
+  compatible:
+    const: espressif,esp32p4-lcdcam
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  clocks:
+    items:
+      - description: Parallel LCD clock
+      - description: DVP camera clock
+
+  clock-names:
+    items:
+      - const: lcd
+      - const: cam
+
+  resets:
+    maxItems: 1
+
+  dmas:
+    items:
+      - description: AXI GDMA transmit request for LCD0
+      - description: AXI GDMA receive request for CAM0
+
+  dma-names:
+    items:
+      - const: tx
+      - const: rx
+
+  bus-width:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [8, 16]
+    default: 8
+    description: Number of parallel DVP data lines.
+
+  panel-timing:
+    $ref: /schemas/display/panel/panel-timing.yaml#
+
+  espressif,enable-cam:
+    type: boolean
+    description: Enable DVP also when a parallel LCD panel is configured.
+
+  memory-region:
+    maxItems: 1
+    description: |
+      Exclusive DVP payload pool, required when DVP is active with a split
+      P4 Linux PSRAM mapping. Required also for parallel RGB on the same split mapping. Reference a fixed reserved-memory child with
+      no-map, within the installed upper PSRAM, outside the kernel linear
+      mapping and kernel scratch, PKMAP and kmap apertures. Both base and
+      length must be 64 KiB aligned. Never overlap the saved boot DTB, a
+      framebuffer, CSI, or another reserved region. Do not describe the
+      carve-out on boards where DVP is disabled.
+      Size the pool as at least two times the per-buffer size rounded up
+      to 64 KiB. For RGB565, YUYV and UYVY, use width times height times 2
+      bytes per buffer. For JPEG use max(width times height, 65536).
+      For example, 128 by 96 RGB565 needs 128 KiB for two buffers;
+      320 by 240 RGB565 needs 384 KiB for two. Larger queues need more
+      room. For parallel RGB add the framebuffer rounded up to 64 KiB;
+      when both modes are enabled size their shared pool for both simultaneously.
+      When a buffer is allocated, the driver maps the corresponding
+      extents of this pool only; descriptor memory is separate.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - clocks
+  - clock-names
+  - resets
+  - dmas
+  - dma-names
+
+additionalProperties: false
