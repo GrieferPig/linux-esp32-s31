@@ -77,7 +77,8 @@ properties:
 
   strobe-gpios:
     maxItems: 1
-    description: the flash's supply enable
+    description: the flash's supply enable, on the boards that have a flash
+      (the iPhones) only; the torch exists only with it
 
   apple,platform-id:
     $ref: /schemas/types.yaml#/definitions/uint32
