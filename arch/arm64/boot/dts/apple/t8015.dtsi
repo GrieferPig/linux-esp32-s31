@@ -26,6 +26,18 @@
 		clock-output-names = "clkref";
 	};
 
+	/*
+	 * The NCOs' input 0: 900 MHz (entries 0x5e to 0x62 of the ADT's
+	 * /arm-io clock-frequencies; measured on an iPhone 8 Plus from the
+	 * codec's frame rate).
+	 */
+	nco_clkref: clock-ref-nco {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <900000000>;
+		clock-output-names = "nco_ref";
+	};
+
 	cpus {
 		#address-cells = <2>;
 		#size-cells = <0>;
@@ -344,6 +356,18 @@
 			status = "disabled";
 		};
 
+		spi2: spi@22e408000 {
+			compatible = "apple,t8015-spi", "apple,t8010-spi", "apple,spi";
+			reg = <0x2 0x2e408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 293 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			power-domains = <&ps_spi2>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		spi3: spi@22e40c000 {
 			compatible = "apple,t8015-spi", "apple,t8010-spi", "apple,spi";
 			reg = <0x2 0x2e40c000 0x0 0x4000>;
@@ -353,6 +377,59 @@
 			power-domains = <&ps_spi3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * SmartIO, the coprocessor that moves the MCA's samples (ADT
+		 * /arm-io/sio, "iop,t8015"): the A10's firmware protocol in the
+		 * A11's coprocessor wrapper (AppleA7IOPV4), whose mailbox takes
+		 * two words a message. The channel number is the firmware
+		 * endpoint of the ADT's dma-channels entries. Linux loads its
+		 * firmware, which iOS carries in AppleT8015SmartIO. The
+		 * interrupts are in the ADT's order; the third signals a message.
+		 */
+		sio: dma-controller@22ee00000 {
+			compatible = "apple,t8015-sio";
+			reg = <0x2 0x2ee00000 0x0 0x20000>;
+			reg-names = "a7iop";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 309 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 308 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 311 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 310 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_sio>;
+			firmware-name = "apple/t8015-smartio.bin";
+			#dma-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/mca0..5 and mca-switch: the clusters 0x4000 apart
+		 * and their DMA adapters 0x8000 apart, as on the M1, with the
+		 * A12's MCLK generator words in the PMGR (ADT mca-switch
+		 * reg[2]). The NCO has four channels (ADT nco clock-ids);
+		 * clusters 4 and 5 list the last only to fill their places.
+		 */
+		mca: i2s@22ea00000 {
+			compatible = "apple,t8015-mca";
+			reg = <0x2 0x2ea00000 0x0 0x18000>,
+			      <0x2 0x2eb00000 0x0 0x30000>,
+			      <0x2 0x32040098 0x0 0x18>;
+			#clock-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 295 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 296 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 297 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 298 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 299 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 300 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&nco 0>, <&nco 1>, <&nco 2>, <&nco 3>,
+				 <&nco 3>, <&nco 3>;
+			power-domains = <&ps_sio>, <&ps_mca0>, <&ps_mca1>,
+					<&ps_mca2>, <&ps_mca3>, <&ps_mca4>,
+					<&ps_mca5>;
+			#sound-dai-cells = <1>;
 			status = "disabled";
 		};
 
@@ -506,6 +583,15 @@
 			power-domains = <&ps_pmp>;
 		};
 
+
+		/* The NCO block of the A10 and A12, at the same PMGR offset (ADT nco) */
+		nco: clock-controller@232044000 {
+			compatible = "apple,t8015-nco", "apple,t8010-nco";
+			reg = <0x2 0x32044000 0x0 0x14000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+			status = "disabled";
+		};
 
 		pinctrl_ap: pinctrl@233100000 {
 			compatible = "apple,t8015-pinctrl", "apple,pinctrl";
@@ -782,6 +868,30 @@
 			 */
 			aop_compass: compass {
 				compatible = "apple,t8015-aop-compass";
+			};
+
+			/*
+			 * The audio service: the 24 MHz second master clock of
+			 * the audio codec (ADT function-external_24mhz_mclk,
+			 * "mckE" of its "mca0" device), as on the A12.
+			 */
+			aop_audio: aop-audio {
+				compatible = "apple,t8015-aop-audio";
+				#clock-cells = <0>;
+				status = "disabled";
+			};
+
+			/*
+			 * The SPUApp service drives the bottom speaker's
+			 * amplifier ("btmspk"), as on the iPhone 7; a board
+			 * gives its configuration (ADT SPUApp,
+			 * spkamp-config_btmspk).
+			 */
+			aop_spuapp: spuapp {
+				compatible = "apple,t8015-aop-spuapp";
+				#clock-cells = <1>;
+				#sound-dai-cells = <0>;
+				status = "disabled";
 			};
 		};
 
