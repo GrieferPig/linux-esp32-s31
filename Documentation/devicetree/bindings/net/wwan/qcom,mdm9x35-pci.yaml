@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/wwan/qcom,mdm9x35-pci.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Qualcomm MDM9x35 PCIe modem in the Apple iPhone 6s and 6s Plus
+
+maintainers:
+  - Jeroen Trappers <jeroen.trappers@gmail.com>
+
+description:
+  The baseband of the iPhone 6s and 6s Plus, a Qualcomm MDM9x35-class
+  modem (Apple "Mav13") on an apcie port. It talks MHI over PCIe once it is
+  powered, which the board does with GPIOs in a fixed order before the link
+  trains. The node describes the PCIe function and those lines.
+
+properties:
+  compatible:
+    const: pci17cb,300
+
+  reg:
+    maxItems: 1
+
+  vbat-supply:
+    description: The battery rail feeding the modem.
+
+  bb-on-gpios:
+    maxItems: 1
+    description: Main power enable (PMU GPIO).
+
+  radio-on-gpios:
+    maxItems: 1
+    description: Power key, pulsed to start the modem.
+
+  reset-gpios:
+    maxItems: 1
+    description: Reset line, read back to see the modem come out of reset.
+
+  reset-detect-gpios:
+    maxItems: 1
+    description: Input reporting a modem-initiated reset.
+
+  coredump-gpios:
+    maxItems: 1
+    description: Output asking the modem for a crash dump.
+
+  ldo-gpios:
+    maxItems: 1
+    description: Optional enable of an extra modem LDO.
+
+  memory-region:
+    maxItems: 1
+    description:
+      An IOVA-only reserved-memory region (iommu-addresses) that keeps the
+      device's DMA addresses inside the window the modem accepts.
+
+required:
+  - compatible
+  - reg
+  - vbat-supply
+  - bb-on-gpios
+  - radio-on-gpios
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    pcie {
+        #address-cells = <3>;
+        #size-cells = <2>;
+
+        pcie@2,0 {
+            device_type = "pci";
+            reg = <0x1000 0x0 0x0 0x0 0x0>;
+            bus-range = <3 3>;
+            #address-cells = <3>;
+            #size-cells = <2>;
+            ranges;
+
+            modem@0,0 {
+                compatible = "pci17cb,300";
+                reg = <0x30000 0x0 0x0 0x0 0x0>;
+                vbat-supply = <&vbat>;
+                bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+                radio-on-gpios = <&pinctrl_ap 140 GPIO_ACTIVE_LOW>;
+                reset-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_LOW>;
+                reset-detect-gpios = <&pinctrl_ap 121 GPIO_ACTIVE_LOW>;
+                coredump-gpios = <&pinctrl_ap 147 GPIO_ACTIVE_HIGH>;
+            };
+        };
+    };
