@@ -85,6 +85,7 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_CS42L51_I2C
 	imply SND_SOC_CS42L52
 	imply SND_SOC_CS42L56
+	imply SND_SOC_CS42L67
 	imply SND_SOC_CS42L71
 	imply SND_SOC_CS42L73
 	imply SND_SOC_CS42L81
@@ -1061,6 +1062,15 @@ config SND_SOC_CS42L51_I2C
 config SND_SOC_CS42L52
 	tristate "Cirrus Logic CS42L52 CODEC"
 	depends on I2C && INPUT
+
+config SND_SOC_CS42L67
+	tristate "Cirrus Logic CS42L67 CODEC (SPI)"
+	depends on SPI_MASTER
+	help
+	  Enable support for the Cirrus Logic CS42L67, the audio codec of
+	  the iPhone 5s, on SPI. Only its microphone capture path is
+	  supported: the built-in microphone on AIN1 through ADC1A, out on
+	  the XSP serial port as I2S, with the codec a clock consumer.
 
 config SND_SOC_CS42L56
 	tristate "Cirrus Logic CS42L56 CODEC"
