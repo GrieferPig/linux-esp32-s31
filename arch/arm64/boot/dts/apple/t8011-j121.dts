@@ -15,6 +15,14 @@
 	model = "Apple iPad Pro 2 (12.9-inch) (Cellular)";
 };
 
+/*
+ * iOS stops at the ADT's calibratedMaxCurrent (22.0 mA, 600 nits), which
+ * its milliAmps2DACTablePart2 maps to 2004; the register goes to 25 mA.
+ */
+&backlight {
+	max-brightness = <2004>;
+};
+
 &bluetooth {
 	compatible = "apple,j121-bcm4355c0-bt", "brcm,bcm4355c0-bt";
 };

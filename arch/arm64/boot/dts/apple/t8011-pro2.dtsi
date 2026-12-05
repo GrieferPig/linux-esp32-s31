@@ -169,7 +169,11 @@
 		compatible = "apple,j120-cover-switch";
 	};
 
-	backlight@b00 {
+	/*
+	 * The panel LEDs. Each board limits the level to the one iOS stops
+	 * at, which depends on its panel.
+	 */
+	backlight: backlight@b00 {
 		compatible = "apple,august-pmic-bl", "apple,aria-pmic-bl";
 		reg = <0xb00 0x2>;
 	};
