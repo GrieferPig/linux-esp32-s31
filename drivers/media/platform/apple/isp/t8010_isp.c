@@ -202,6 +202,13 @@ struct isp_cpu {
 	u32 mask, ctrl, run;
 };
 
+/* a board whose cameras differ from its SoC's phones: by the platform id */
+struct isp_board {
+	u32 platform_id;
+	const struct isp_cam *cams;
+	unsigned int n_cams;
+};
+
 /* what differs between the ISPs this driver runs */
 struct isp_soc {
 	const char *name;		/* the debugfs directory */
@@ -227,6 +234,8 @@ struct isp_soc {
 	const struct isp_cam *cams;	/* in video node order */
 	unsigned int n_cams;
 	u16 win_pad_mb;			/* extra window (MB) for larger firmware heap */
+	const struct isp_board *boards;	/* other cameras, by platform id */
+	unsigned int n_boards;
 	/*
 	 * What is known on the A10 only: 3A and frame-rate controls,
 	 * set-files, the metadata's layout, YUYV output
@@ -416,7 +425,7 @@ struct t8010_isp {
 	struct dentry *dbg;
 	int irq;
 
-	struct isp_video video[3];	/* the cameras the board has, in soc->cams order */
+	struct isp_video video[3];	/* the cameras the board has, in cams order */
 	unsigned int n_video;
 	struct isp_video *streaming;
 	unsigned int users;		/* queues holding the firmware */
@@ -1805,6 +1814,28 @@ static const struct isp_mode isp_s8000_front_modes[] = {
 	S8000_FRONT(1024, 768, 3, 2592, 1936, 224, 96),
 	S8000_FRONT(640, 480, 3, 2592, 1936, 224, 96),
 	S8000_FRONT(2592, 1936, 3, 2592, 1936, 224, 96),
+};
+
+/*
+ * The iPad 7 (J171, platform 0x28): an 8 MP rear and a 1.2 MP front camera.
+ * The presets are the firmware's sensor mode tables for the sensors the
+ * iPad's capabilities fit (1080p at 30 fps, 720p slow motion at 120 fps):
+ * rear (sensor 0x229) 0 3272x2456 and 1 3272x1844 at 30 fps, 2 1636x924
+ * binned at 120 and 3 1636x1228 binned at 60; front (OV9762) 0 1280x960
+ * and 1 1376x776 at 30. The raw buffers are 10-bit packed as on the phones.
+ */
+static const struct isp_mode isp_j171_rear_modes[] = {
+	{ 1920, 1080, 1, 30, 192, 48 }, { 1280, 720, 2, 120, 192, 24 },
+	{ 640, 360, 2, 120, 192, 24 }, { 1600, 1200, 3, 60, 192, 24 },
+	{ 1024, 768, 3, 60, 192, 24 }, { 640, 480, 3, 60, 192, 24 },
+	/* full resolution, 8 MP */
+	{ 3264, 2448, 0, 30, 288, 72 },
+};
+
+static const struct isp_mode isp_j171_front_modes[] = {
+	{ 1280, 720, 1, 30, 192, 24 }, { 640, 360, 1, 30, 192, 24 },
+	{ 1280, 960, 0, 30, 192, 24 }, { 1024, 768, 0, 30, 192, 24 },
+	{ 640, 480, 0, 30, 192, 24 },
 };
 
 static const unsigned int isp_rates[] = { 240, 120, 60, 30, 15 };
@@ -3965,9 +3996,10 @@ static int isp_probe(struct platform_device *pdev)
 	static const char * const pin_states[] = { "default", "func1", "func2" };
 	static const char * const gpios[] = { "rear-shutdown", "tele-shutdown", "front-shutdown" };
 	struct dev_pm_domain_attach_data pd_data = { .pd_flags = PD_FLAG_NO_DEV_LINK };
+	const struct isp_cam *cams;
 	struct t8010_isp *isp;
 	struct resource *res;
-	unsigned int i;
+	unsigned int i, n_cams;
 	int ret;
 
 	isp = devm_kzalloc(dev, sizeof(*isp), GFP_KERNEL);
@@ -4052,8 +4084,15 @@ static int isp_probe(struct platform_device *pdev)
 
 	if (isp->soc->chan_pools)
 		isp_pool_defaults(isp);
-	for (i = 0; i < isp->soc->n_cams; i++) {
-		const struct isp_cam *cam = &isp->soc->cams[i];
+	cams = isp->soc->cams;
+	n_cams = isp->soc->n_cams;
+	for (i = 0; i < isp->soc->n_boards; i++)
+		if (isp->soc->boards[i].platform_id == isp->platform_id) {
+			cams = isp->soc->boards[i].cams;
+			n_cams = isp->soc->boards[i].n_cams;
+		}
+	for (i = 0; i < n_cams; i++) {
+		const struct isp_cam *cam = &cams[i];
 
 		if (cam->optional && !isp->shutdown[cam->shutdown])
 			continue;	/* not on this board */
@@ -4161,6 +4200,24 @@ static const struct isp_cam isp_t8010_cams[] = {
 	  .modes = isp_front_modes, .n_modes = ARRAY_SIZE(isp_front_modes) },
 };
 
+/*
+ * The iPad 7: its front camera is wired where the 7 Plus has its telephoto
+ * (the ADT's second shutdown line and clock pad), so it is channel 1.
+ */
+static const struct isp_cam isp_j171_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .af = true, .torch = true,
+	  .modes = isp_j171_rear_modes, .n_modes = ARRAY_SIZE(isp_j171_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2,
+	  .front = true,
+	  .modes = isp_j171_front_modes, .n_modes = ARRAY_SIZE(isp_j171_front_modes) },
+};
+
+/* the boards whose cameras differ from their SoC's phones */
+static const struct isp_board isp_t8010_boards[] = {
+	{ 0x28, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },
+};
+
 static const struct isp_soc isp_t8010 = {
 	.name = "t8010-isp",
 	.fw_name = "apple/isp-t8010.bin",
@@ -4179,6 +4236,8 @@ static const struct isp_soc isp_t8010 = {
 	.model = "T8010",
 	.cams = isp_t8010_cams,
 	.n_cams = ARRAY_SIZE(isp_t8010_cams),
+	.boards = isp_t8010_boards,
+	.n_boards = ARRAY_SIZE(isp_t8010_boards),
 	.controls = true,
 	.torch_max = 255,
 };
