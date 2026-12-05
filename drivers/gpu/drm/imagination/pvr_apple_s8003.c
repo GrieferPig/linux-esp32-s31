@@ -7039,6 +7039,7 @@ const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 	.events = pvr_apple_s8003_events,
 	.vm_init = pvr_apple_s8003_vm_init,
 	.vm_fini = pvr_apple_s8003_vm_fini,
+	.vm_evictable = t7000_vm_evictable,
 	.mmu_flush = pvr_apple_s8003_mmu_flush,
 	.irq_ack = pvr_apple_s8003_irq_ack,
 };
