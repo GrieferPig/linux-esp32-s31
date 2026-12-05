@@ -138,6 +138,8 @@ struct apple_spi_hw {
 	bool pio_only;
 	/* S5L8960X: start before TXDATA; AUTO_TX is receive-only. */
 	bool s5l8960x;
+	/* A12: descriptor DMA without word bit 0 of the descriptor setup. */
+	bool dma_cfg_no_bit0;
 	unsigned int min_clk_div;
 	u32 default_word_delay;
 	u32 cfg_base;
@@ -467,8 +469,11 @@ static u32 apple_spi_t8010_dma_config(struct apple_spi *spi,
 {
 	u32 cfg = apple_spi_t8010_config(spi, device, bits_per_word, true);
 
-	return (cfg & ~APPLE_SPI_T8010_DESC_CFG_DEFAULT) |
-	       FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_DMA);
+	cfg &= ~APPLE_SPI_T8010_DESC_CFG_DEFAULT;
+	if (spi->hw->dma_cfg_no_bit0)
+		cfg &= ~BIT(0);
+
+	return cfg | FIELD_PREP(APPLE_SPI_CFG_MODE, APPLE_SPI_CFG_MODE_DMA);
 }
 
 static bool apple_spi_t8010_can_dma(struct spi_controller *ctlr,
@@ -1436,6 +1441,21 @@ static const struct apple_spi_hw apple_spi_hw_t8010 = {
 	.cfg_base = APPLE_SPI_CFG_T8010_BASE,
 };
 
+static const struct apple_spi_hw apple_spi_hw_t8020 = {
+	.legacy_status = true,
+	.has_descriptor_dma = true,
+	/*
+	 * The word bits of the short-command descriptor setup (0x0f) include
+	 * bit 0, which the A12's DMA configuration in iOS never sets. With
+	 * it, a SmartIO DMA write on the iPad 8's SPI3 never completes
+	 * (mode 3, 8 bit: iOS writes 0x10405e, not 0x10405f). The A10
+	 * boards upload their touch firmware over DMA with the bit set.
+	 */
+	.dma_cfg_no_bit0 = true,
+	.min_clk_div = 2,
+	.cfg_base = APPLE_SPI_CFG_T8010_BASE,
+};
+
 static const struct apple_spi_hw apple_spi_hw_t8011 = {
 	.legacy_status = true,
 	.has_descriptor_dma = true,
@@ -1460,6 +1480,7 @@ static const struct of_device_id apple_spi_of_match[] = {
 	{ .compatible = "apple,t7000-spi", .data = &apple_spi_hw_t7000, },
 	{ .compatible = "apple,s8000-spi", .data = &apple_spi_hw_s8000, },
 	{ .compatible = "apple,t8011-spi", .data = &apple_spi_hw_t8011, },
+	{ .compatible = "apple,t8020-spi", .data = &apple_spi_hw_t8020, },
 	{ .compatible = "apple,t8010-spi", .data = &apple_spi_hw_t8010, },
 	{ .compatible = "apple,t8103-spi", .data = &apple_spi_hw_default, },
 	{ .compatible = "apple,spi", .data = &apple_spi_hw_default, },
