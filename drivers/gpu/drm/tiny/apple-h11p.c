@@ -452,6 +452,11 @@ static const struct dev_pm_domain_attach_data apple_h11p_pd_data = {
 	.pd_flags = PD_FLAG_DEV_LINK_ON,
 };
 
+static void apple_h11p_unmap(void *base)
+{
+	iounmap((void __iomem __force *)base);
+}
+
 static void __iomem *apple_h11p_map(struct platform_device *pdev,
 				    const char *name)
 {
@@ -461,7 +466,15 @@ static void __iomem *apple_h11p_map(struct platform_device *pdev,
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, name);
 	if (!res)
 		return IOMEM_ERR_PTR(-EINVAL);
-	base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	/* The bus is nonposted-mmio: a posted write here resets the SoC. */
+	if (res->flags & IORESOURCE_MEM_NONPOSTED) {
+		base = ioremap_np(res->start, resource_size(res));
+		if (base && devm_add_action_or_reset(&pdev->dev, apple_h11p_unmap,
+						     (void __force *)base))
+			return IOMEM_ERR_PTR(-ENOMEM);
+	} else {
+		base = devm_ioremap(&pdev->dev, res->start, resource_size(res));
+	}
 	return base ?: IOMEM_ERR_PTR(-ENOMEM);
 }
 
