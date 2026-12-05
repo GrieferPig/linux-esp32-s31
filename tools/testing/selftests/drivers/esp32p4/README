@@ -1,0 +1,49 @@
+ESP32-P4 CSI/PPA/DSI zero-copy HIL test
+====================================
+
+Use the ESP32-P4 Waveshare WiFi6 Dev Kit with OV5647 and Touch Display 2 and
+CONFIG_DRM_ESP32P4_DSI. Start from the normal P4 defconfig and merge
+arch/riscv/configs/esp32p4_dsi_kms.config. Enable the camera and display
+device tree nodes and their boot-time PSRAM reservations. The devkit-dsi-kms overlay switches
+scanout to three 720x1280 RGB565 PSRAM objects: two for page flips and one
+for the standard DRM fbdev console. It does not alter camera reservation.
+
+Compile against this kernel's exported UAPI. Use -fPIE -static-pie and
+-Wl,-z,max-page-size=65536 -Wl,-z,common-page-size=65536 for P4 Linux. On the target, as DRM master:
+
+  media-zerocopy /dev/videoCSI /dev/videoPPA /dev/dri/card0
+
+Use the video node names reported by media-ctl/v4l2-ctl or sysfs. The test
+uses two CSI buffers and exports them read-only through VIDIOC_EXPBUF.
+PPA imports the camera buffer and the offscreen DRM buffer and scales
+800x640 to 700x560 at (10, 360) on the 720x1280 canvas. It waits for both
+PPA buffers to dequeue before returning the source to CSI and commits a
+nonblocking atomic change of the primary plane's FB_ID. Only after the
+matching DRM_EVENT_FLIP_COMPLETE may the next PPA job write the old scanout
+buffer. No full-frame userspace read, mmap or copy is used.
+
+A pass requires 60 successful captured, scaled and flipped frames with
+matching, progressing DRM events. Inspect moving video and margins on the
+display as a separate visual test. The DRM fbdev console is a separate client
+and its shadow updates do not run down the camera preview path.
+
+
+Validation on Waveshare ESP32-P4 WiFi6 Dev Kit, rev1.3, 16 MiB NOR and
+32 MiB PSRAM, with OV5647 and Raspberry Pi Touch Display 2:
+
+  MEDIA_ZEROCOPY_PASS frames=60 elapsed_us=6250068 mean_ppa_us=78268
+  mean_flip_us=20957 drm_sequence=651
+
+The above is the wrapped final status from the physical COM9 run. The
+camera-to-PPA import smoke test separately passed on this real board and
+in esp-emulator 1.3.0; it moved a 1024000-byte camera frame into a 64000-byte
+PPA capture surface and checked that the local output changed. Emulator DSI
+binding was not tested end-to-end because the simulated PWM backlight
+supplier returns -ENXIO. Three ordinary V4L2 MMAP synthetic compares passed
+in the emulator but showed mismatches on the board; those CPU-mapped buffers
+are separate from the verified DMA-BUF pipeline and remain under investigation.
+
+Kernel SHA-256:
+  e53c64ab2393ad5ee0d9daab84e1190523e8f09cef3d51497c97c576af46def1
+COM9 16 MiB full image SHA-256:
+  178f1ab33edd8043783a6ccf96db483a2a9c0ffed1323c59a7a514be38e7f365
