@@ -1519,17 +1519,23 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		ret = -EINVAL;
 		goto fail;
 	}
-	if (!isp_alloc(isp, &isp->ipc_heap, ALIGN(ipc_size, 64), &rel))
+	if (!isp_alloc(isp, &isp->ipc_heap, ALIGN(ipc_size, 64), &rel)) {
+		ret = -ENOMEM;
 		goto fail;
+	}
 	if (heap_size) {
 		heap = isp_alloc(isp, &isp->heap, ALIGN(max_t(u32, heap_size, 0x1000), PAGE_SIZE),
 				 &heap_rel);
-		if (!heap)
+		if (!heap) {
+			ret = -ENOMEM;
 			goto fail;
+		}
 	}
 	args = isp_alloc(isp, &isp->ipc_heap, 0x80, &args_rel);
-	if (!args)
+	if (!args) {
+		ret = -ENOMEM;
 		goto fail;
+	}
 	args[0] = lower_32_bits(isp->win_iova);
 	args[1] = rel;
 	args[2] = fw_size;
@@ -1608,8 +1614,10 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	}
 	isp->buf_msgs = isp_alloc(isp, &isp->heap, isp->buf_h2t->num * BUF_MSG_SIZE,
 				  &isp->buf_msgs_rel);
-	if (!isp->buf_msgs)
+	if (!isp->buf_msgs) {
+		ret = -ENOMEM;
 		goto fail;
+	}
 	isp_wr(isp, ISP_IRQ_ENABLE, 0xf);
 	WRITE_ONCE(isp->booted, true);
 	schedule_delayed_work(&isp->poll, msecs_to_jiffies(200));
@@ -3992,6 +4000,10 @@ static int isp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	isp->irq = platform_get_irq(pdev, 0);
+	if (isp->irq < 0)
+		return isp->irq;
+
 	isp->dbg = debugfs_create_dir(isp->soc->name, NULL);
 	debugfs_create_file("power", 0200, isp->dbg, isp, &isp_power_fops);
 	debugfs_create_file("boot", 0200, isp->dbg, isp, &isp_boot_fops);
@@ -4002,10 +4014,6 @@ static int isp_probe(struct platform_device *pdev)
 	debugfs_create_file("queue", 0200, isp->dbg, isp, &isp_queue_fops);
 	debugfs_create_file("frame", 0400, isp->dbg, isp, &isp_frame_fops);
 	debugfs_create_file("setfile", 0200, isp->dbg, isp, &isp_setfile_fops);
-
-	isp->irq = platform_get_irq(pdev, 0);
-	if (isp->irq < 0)
-		return isp->irq;
 	ret = devm_request_threaded_irq(dev, isp->irq, NULL, isp_irq_thread,
 					IRQF_ONESHOT | IRQF_NO_AUTOEN, dev_name(dev), isp);
 	if (ret)
