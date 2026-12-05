@@ -3044,6 +3044,15 @@ static const struct v4l2_file_operations isp_fops = {
  */
 static const u32 isp_s8000_torch_levels[] = { 1, 3, 5, 6 };
 
+/*
+ * Only a board with a flash has the torch: its DT wires the flash's enable
+ * (strobe-gpios). The iPads with these ISPs have no flash and no torch.
+ */
+static bool isp_has_torch(struct t8010_isp *isp)
+{
+	return isp->soc->torch_max && isp->strobe;
+}
+
 static int isp_set_torch(struct t8010_isp *isp, u32 level)
 {
 	u32 was;
@@ -3308,7 +3317,8 @@ static int isp_video_ctrls(struct isp_video *v)
 						 V4L2_AUTO_FOCUS_STATUS_FAILED, 0, 0);
 	}
 	if (cam->torch) {	/* the rear camera: the flash, high frame rates */
-		isp_torch_ctrls(v);
+		if (isp_has_torch(v->isp))
+			isp_torch_ctrls(v);
 		v4l2_ctrl_new_custom(&v->ctrls, &isp_hfr_ctrl, NULL);
 	}
 	v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
@@ -3377,7 +3387,7 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	if (isp->soc->controls) {
 		ret = isp_video_ctrls(v);
 	} else {
-		if (cam->torch && isp->soc->torch_max)	/* the A9: the torch only */
+		if (cam->torch && isp_has_torch(isp))	/* the A9: the torch only */
 			isp_torch_ctrls(v);
 		ret = v->ctrls.error;
 	}
@@ -4007,7 +4017,7 @@ static int isp_probe(struct platform_device *pdev)
 	isp->torch_led.max_brightness = isp->soc->torch_max;
 	isp->torch_led.brightness_set_blocking = isp_torch_led_set;
 	isp->torch_led.flags = LED_CORE_SUSPENDRESUME;
-	ret = isp->soc->torch_max ? led_classdev_register(dev, &isp->torch_led) : 0;
+	ret = isp_has_torch(isp) ? led_classdev_register(dev, &isp->torch_led) : 0;
 	if (ret)
 		goto err_cameras;
 	dev_info(dev, "%u power domains, platform %#x; debugfs %s/\n",
@@ -4030,7 +4040,7 @@ static void isp_remove(struct platform_device *pdev)
 	struct t8010_isp *isp = platform_get_drvdata(pdev);
 	unsigned int i;
 
-	if (isp->soc->torch_max) {
+	if (isp_has_torch(isp)) {
 		led_classdev_unregister(&isp->torch_led);	/* turns the torch off */
 		isp_set_torch(isp, 0);
 	}
