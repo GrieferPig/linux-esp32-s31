@@ -467,7 +467,7 @@ static struct file *alloc_file(const char *name, unsigned int flags)
 					(flags >> MFD_HUGE_SHIFT) &
 					MFD_HUGE_MASK);
 	} else {
-		file = shmem_file_setup(name, 0, VM_NORESERVE);
+		file = shmem_user_file_setup(name, 0, VM_NORESERVE, false);
 	}
 	if (IS_ERR(file))
 		return file;

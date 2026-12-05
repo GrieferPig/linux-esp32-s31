@@ -45,6 +45,18 @@
 
 static struct vfsmount *shm_mnt __ro_after_init;
 
+/*
+ * These folios back ordinary userspace data. Keep explicit kernel shmem
+ * clients on the directly mapped allocation path.
+ */
+static void shmem_user_enable_highmem(struct inode *inode)
+{
+	if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM))
+		mapping_set_gfp_mask(inode->i_mapping,
+				     mapping_gfp_mask(inode->i_mapping) |
+				     __GFP_HIGHMEM);
+}
+
 #ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
 #define SHMEM_P4_SMALL_MAX	SZ_32K
 
@@ -3188,11 +3200,8 @@ static struct inode *__shmem_get_inode(struct mnt_idmap *idmap,
 		 * P4 named tmpfs files can use local folio mappings. Do not
 		 * change the placement contract for kernel shmem APIs.
 		 */
-		if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM) &&
-		    dir && !(sb->s_flags & SB_KERNMOUNT))
-			mapping_set_gfp_mask(inode->i_mapping,
-					     mapping_gfp_mask(inode->i_mapping) |
-					     __GFP_HIGHMEM);
+		if (dir && !(sb->s_flags & SB_KERNMOUNT))
+			shmem_user_enable_highmem(inode);
 		inode->i_op = &shmem_inode_operations;
 		inode->i_fop = &shmem_file_operations;
 		mpol_shared_policy_init(&info->policy,
@@ -6145,6 +6154,26 @@ struct file *shmem_file_setup(const char *name, loff_t size, unsigned long flags
 }
 EXPORT_SYMBOL_GPL(shmem_file_setup);
 
+#if defined(CONFIG_ESP32P4_MMU) && defined(CONFIG_HIGHMEM)
+/*
+ * Create a shmem inode for an object whose data is owned by userspace,
+ * including objects on the internal mount. File-security handling is
+ * independent of placement: callers with independent LSM checks can keep
+ * S_PRIVATE, exactly as in shmem_kernel_file_setup().
+ */
+struct file *shmem_user_file_setup(const char *name, loff_t size,
+				   unsigned long flags, bool skip_inode_lsm)
+{
+	struct file *file;
+
+	file = __shmem_file_setup(shm_mnt, name, size, flags,
+				  skip_inode_lsm ? S_PRIVATE : 0);
+	if (!IS_ERR(file))
+		shmem_user_enable_highmem(file_inode(file));
+	return file;
+}
+#endif
+
 /**
  * shmem_file_setup_with_mnt - get an unlinked file living in tmpfs
  * @mnt: the tmpfs mount where the file will be created
@@ -6174,7 +6203,7 @@ int shmem_zero_setup(struct vm_area_struct *vma)
 	 * accessible to the user through its mapping, use S_PRIVATE flag to
 	 * bypass file security, in the same way as shmem_kernel_file_setup().
 	 */
-	file = shmem_kernel_file_setup("dev/zero", size, vma->vm_flags);
+	file = shmem_user_file_setup("dev/zero", size, vma->vm_flags, true);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 

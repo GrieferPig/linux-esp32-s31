@@ -97,6 +97,19 @@ extern struct file *shmem_file_setup(const char *name,
 					loff_t size, unsigned long flags);
 extern struct file *shmem_kernel_file_setup(const char *name, loff_t size,
 					    unsigned long flags);
+#if defined(CONFIG_ESP32P4_MMU) && defined(CONFIG_HIGHMEM)
+extern struct file *shmem_user_file_setup(const char *name, loff_t size,
+					   unsigned long flags,
+					   bool skip_inode_lsm);
+#else
+static inline struct file *shmem_user_file_setup(const char *name, loff_t size,
+						  unsigned long flags,
+						  bool skip_inode_lsm)
+{
+	return skip_inode_lsm ? shmem_kernel_file_setup(name, size, flags) :
+				shmem_file_setup(name, size, flags);
+}
+#endif
 extern struct file *shmem_file_setup_with_mnt(struct vfsmount *mnt,
 		const char *name, loff_t size, unsigned long flags);
 extern int shmem_zero_setup(struct vm_area_struct *);
