@@ -1611,6 +1611,36 @@ static const struct s8000_mca_hw s5l8960x_mca_hw = {
 };
 
 /*
+ * S5L8960X (A7) MCA0 as the clock provider: the iPhone 5s (N51) microphone
+ * link. The CS42L67 is a consumer of SCLK and LRCK, so the MCA drives both
+ * from the NCO, and the frame sync is inverted (MCA_FRAME_POL). Everything
+ * else is the J72 link above.
+ */
+static const struct s8000_mca_hw s5l8960x_provider_mca_hw = {
+	.version = 1,
+	.clock_provider = true,
+	.no_irq = true,
+	.regs = &mca_v1_regs,
+	.dai_format = SND_SOC_DAIFMT_I2S,
+	.v1_ctl = MCA_V1_XX_CTL_A7,
+	.channels = 2,
+	.slots = 2,
+	.tx_slots = 0x3,
+	.tx_cfg = 0x10b,
+	.rx_cfg = 0x109,
+	.rx_slots = 0x3,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.frame_flags = MCA_FRAME_DUTY | MCA_FRAME_FMT | MCA_FRAME_POL,
+	.mclk_ctl = 0x58,
+	.mclk_rate = 12000000,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0xcc,
+	.sio_trigger = 0xac,
+};
+
+/*
  * S5L8960X (A7) MCA1 TX, the speaker link of the iPad mini 2 (J85), from
  * the ADT's /arm-io/mca1/audio-speaker0 iisConfig (iOS 12.5.8 16H88):
  *
@@ -1683,6 +1713,7 @@ static const struct s8000_mca_hw t8011_mca_hw = {
 
 static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s5l8960x-mca", .data = &s5l8960x_mca_hw },
+	{ .compatible = "apple,s5l8960x-mca-provider", .data = &s5l8960x_provider_mca_hw },
 	{ .compatible = "apple,s5l8960x-mca-tdm", .data = &s5l8960x_tdm_mca_hw },
 	{ .compatible = "apple,s8000-mca", .data = &s8000_mca_hw },
 	{ .compatible = "apple,s8000-mca-codec", .data = &s8000_codec_mca_hw },
