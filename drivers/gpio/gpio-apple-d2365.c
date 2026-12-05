@@ -195,6 +195,12 @@ struct apple_pmic_gpio_info {
 	bool preserve_boot_direction;
 	/* Any mode other than input_mode is a boot-configured output. */
 	bool output_any_mode;
+	/*
+	 * A mode a boot path that never powered the line leaves it in, which
+	 * direction_output() may turn into output_mode (D2401, see below).
+	 */
+	unsigned int idle_mode;
+	bool has_idle_mode;
 	/* No known configuration registers: inputs read at input_base only. */
 	bool input_only;
 	/*
@@ -991,6 +997,18 @@ static int apple_pmic_gpio_set_boot_output(struct apple_pmic_gpio *gpio,
 	ret = regmap_read(gpio->regmap, info->config_reg(offset), &config);
 	if (ret)
 		return ret;
+	if (info->has_idle_mode &&
+	    (config & info->direction_mask) == info->idle_mode) {
+		dev_dbg(gpio->chip.parent,
+			"line %u config %#04x, claimed as output, level %d\n",
+			offset, config, !!value);
+		return regmap_update_bits(gpio->regmap,
+					  info->config_reg(offset),
+					  info->direction_mask |
+					  info->value_mask,
+					  info->output_mode |
+					  (value ? info->value_mask : 0));
+	}
 	if (!apple_pmic_gpio_is_boot_output(info, config))
 		return -EOPNOTSUPP;
 
@@ -1341,6 +1359,10 @@ static const struct apple_pmic_gpio_info d2365_gpio_info = {
  * Autumn/D2401 has 20 GPIOs with linear, two-byte configuration slots.
  * J120 radio enables inherit mode 0x80. Direction switching is not established;
  * preserve that mode, reject other modes and leave the PMU event block alone.
+ * On J105a booted through checkm8, the Wi-Fi enable (line 0) and Bluetooth
+ * power (line 3) are left at mode 0x40 (config 0x40 0x08). Writing mode 0x80
+ * there made the BCM4357's Bluetooth answer on UART4, so a line in mode 0x40
+ * is claimed as an output in mode 0x80 when a consumer asks for one.
  */
 static unsigned int d2401_gpio_config_reg(unsigned int offset)
 {
@@ -1353,6 +1375,8 @@ static const struct apple_pmic_gpio_info d2401_gpio_info = {
 	.value_mask = BIT(0),
 	.direction_mask = GENMASK(7, 6),
 	.output_mode = BIT(7),
+	.idle_mode = BIT(6),
+	.has_idle_mode = true,
 	.config_reg = d2401_gpio_config_reg,
 	.preserve_boot_direction = true,
 	.output_update_mask = BIT(4) | BIT(3) | BIT(0),
