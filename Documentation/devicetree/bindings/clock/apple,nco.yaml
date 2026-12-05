@@ -28,6 +28,7 @@ properties:
       - items:
           - enum:
               - apple,s8000-nco
+              - apple,t8015-nco
               - apple,t8020-nco
           - const: apple,t8010-nco
       - items:
