@@ -479,6 +479,19 @@
 			status = "disabled";
 		};
 
+		serial4: serial@20a0d0000 {
+			compatible = "apple,t8010-uart", "apple,s5l-uart";
+			reg = <0x2 0x0a0d0000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>;
+			/* Use the bootloader-enabled clocks for now. */
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart4>;
+			status = "disabled";
+		};
+
 		serial5: serial@20a0d4000 {
 			compatible = "apple,t8010-uart", "apple,s5l-uart";
 			reg = <0x2 0x0a0d4000 0x0 0x4000>;
@@ -510,6 +523,19 @@
 			reg = <0x6 0x03008000 0x0 0x4000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 277 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_pcie>;
+			#iommu-cells = <5>;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		pcie0_dart3: iommu@604008000 {
+			compatible = "apple,t8011-dart", "apple,s5l8960x-dart";
+			reg = <0x6 0x04008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 280 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_pcie>;
 			#iommu-cells = <5>;
 			apple,error-reflector = /bits/ 64 <0x20fffc000>;
