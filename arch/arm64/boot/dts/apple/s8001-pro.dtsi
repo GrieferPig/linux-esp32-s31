@@ -73,11 +73,28 @@
 &i2c0 {
 	status = "okay";
 
+	/* ADT i2c0/tristar (tristar,cbtl1610 at 0x1a) on J98a/J99a/J127/J128. */
+	tristar: port-controller@1a {
+		compatible = "nxp,cbtl1610";
+		reg = <0x1a>;
+	};
+
 	pmic0: pmic@3c {
 		compatible = "apple,aria-pmic", "apple,i2c-pmic";
 		reg = <0x3c>;
 		#address-cells = <1>;
 		#size-cells = <1>;
+
+		/* ADT i2c0/pmu (pmu,d2257, AP GPIO 215) on J98a/J99a/J127/J128. */
+		aria_gpio: gpio {
+			compatible = "apple,d2257-pmic-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <215 IRQ_TYPE_LEVEL_LOW>;
+		};
 
 		rtc@500 {
 			compatible = "apple,aria-pmic-rtc", "apple,antigua-pmic-rtc";

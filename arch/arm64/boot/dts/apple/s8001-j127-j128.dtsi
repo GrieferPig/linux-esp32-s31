@@ -35,6 +35,53 @@
 	status = "okay";
 };
 
+&i2c0 {
+	/*
+	 * D2355 Lightning charger PMU (ADT i2c0/usb-charger): PMU events come
+	 * on AP GPIO 211; the Aria PMIC's ADC samples the Tristar's lines
+	 * (conversion complete is Aria event 184).
+	 */
+	d2355_pmic: pmic@75 {
+		compatible = "apple,d2355-pmic", "apple,i2c-pmic";
+		reg = <0x75>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		d2355_events: gpio {
+			compatible = "apple,d2355-pmic-gpio";
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <211 IRQ_TYPE_LEVEL_LOW>;
+		};
+
+		tristar_charger: charger@80 {
+			compatible = "apple,d2355-tristar-charger";
+			reg = <0x80 0x0a>, <0x443 0x0c>, <0x4000 0x03>;
+			reg-names = "status", "control", "adc";
+			/* The PMU line, Aria ADC done, then the source events. */
+			interrupts-extended = <&d2355_events 80 IRQ_TYPE_EDGE_RISING>,
+					      <&aria_gpio 184 IRQ_TYPE_EDGE_RISING>,
+					      <&d2355_events 40 IRQ_TYPE_EDGE_RISING>,
+					      <&d2355_events 42 IRQ_TYPE_EDGE_RISING>,
+					      <&d2355_events 53 IRQ_TYPE_EDGE_RISING>;
+			apple,tristar = <&tristar>;
+			apple,adc-pmic = <&pmic0>;
+			/* The boot loader adds this unit's 24-byte ADT calibration table. */
+			/* A conservative window, not Apple's production limits. */
+			apple,pack-limits = <150 350 3400000 4200000 (-2000000) 2000000>;
+			/* ADT /charger usb-input-limit-max = 2400 (iPadOS 16.7.16 20H392, J127/J128). */
+			input-current-limit-microamp = <2400000>;
+
+			port {
+				charger_usb: endpoint {
+					remote-endpoint = <&usbdev_role>;
+				};
+			};
+		};
+	};
+};
+
 /* The two CT709 ambient light sensors; m1n1 copies the calibration to als0. */
 &i2c3 {
 	status = "okay";
@@ -71,7 +118,6 @@
 	touchscreen-size-x = <1536>;
 	touchscreen-size-y = <2048>;
 };
-
 &pmic0 {
 	backlight@b00 {
 		compatible = "apple,aria-pmic-bl";
@@ -85,6 +131,18 @@
  */
 &bluetooth {
 	compatible = "apple,s8001-bcm4355b3-bt";
+};
+
+/* The Lightning charger sets the data role once the source is known. */
+&usbdev {
+	usb-psy-name = "lightning";
+	usb-role-switch;
+
+	port {
+		usbdev_role: endpoint {
+			remote-endpoint = <&charger_usb>;
+		};
+	};
 };
 
 &wifi {
