@@ -340,6 +340,30 @@ static const struct regulator_desc apple_angel_touch_analog = {
 };
 
 /*
+ * Angel (D2365, iPad 7): the cameras' rails, enable-only like the Adelyn's.
+ * The J171's ADT names cam_avdd_ldo pmuL(0x20c), LDO index 12, cam0_ldo
+ * pmuL(0x208), index 8, and focus_ldo pmuL(0x30a), index 10. iPadOS 17.7's
+ * (21H16) D2365 LDO table, 12-byte entries at 0xfffffff0059a04da, gives
+ * registers 0x316, 0x313 and 0x315, each with enable mask 0x01; its entry 31
+ * is the 0x31c of the touchscreen supply above.
+ */
+#define APPLE_ANGEL_CAM_RAIL(_id, _name, _reg)				\
+static const struct regulator_desc apple_angel_##_id = {		\
+	.name = _name,							\
+	.ops = &apple_pmic_touch_regulator_ops,				\
+	.type = REGULATOR_VOLTAGE,					\
+	.owner = THIS_MODULE,						\
+	.enable_reg = _reg,						\
+	.enable_mask = 0x01,						\
+	.enable_val = 0x01,						\
+	.disable_val = 0,						\
+}
+
+APPLE_ANGEL_CAM_RAIL(cam_avdd, "angel-cam-avdd", 0x316);
+APPLE_ANGEL_CAM_RAIL(cam0, "angel-cam0", 0x313);
+APPLE_ANGEL_CAM_RAIL(cam_focus, "angel-cam-focus", 0x315);
+
+/*
  * D2207 (Arabela, iPad Air 2) pmuL(0x20e): LDO index 14, enable-only, at
  * register 0x84 bit 2 (iOS LDO table 0xfffffff005a98774, setLDO
  * 0xfffffff006cec138). LDOs 14 to 16 share bits 0 and 1 of the register,
@@ -623,6 +647,18 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,angel-touch-analog-regulator",
 		.data = &apple_angel_touch_analog,
+	},
+	{
+		.compatible = "apple,angel-cam-avdd-regulator",
+		.data = &apple_angel_cam_avdd,
+	},
+	{
+		.compatible = "apple,angel-cam0-regulator",
+		.data = &apple_angel_cam0,
+	},
+	{
+		.compatible = "apple,angel-cam-focus-regulator",
+		.data = &apple_angel_cam_focus,
 	},
 	{
 		.compatible = "apple,d2207-touch-analog-regulator",
