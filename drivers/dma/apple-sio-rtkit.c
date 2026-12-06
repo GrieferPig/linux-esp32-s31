@@ -1272,6 +1272,26 @@ static void sio_remove(struct platform_device *pdev)
 	of_dma_controller_free(pdev->dev.of_node);
 }
 
+/*
+ * A channel's configuration lives in its shim, and system sleep switches off
+ * the power domains the shims sit in (the MCA's audio shim with "audio"),
+ * while the firmware stays up and does not program a shim again on its own.
+ * Have the next slave config of each channel send MSG_CONFIGURE again;
+ * without it a transfer after resume is accepted and never moves data.
+ */
+static int sio_resume(struct device *dev)
+{
+	struct sio_data *sio = dev_get_drvdata(dev);
+	int i;
+
+	for (i = 0; i < sio->nchannels; i++)
+		sio->channels[i].configured = false;
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sio_pm_ops, NULL, sio_resume);
+
 static const struct of_device_id sio_of_match[] = {
 	{ .compatible = "apple,sio", },
 	{ }
@@ -1282,6 +1302,7 @@ static struct platform_driver apple_sio_driver = {
 	.driver = {
 		.name = "apple-sio-rtkit",
 		.of_match_table = sio_of_match,
+		.pm = pm_sleep_ptr(&sio_pm_ops),
 	},
 	.probe = sio_probe,
 	.remove = sio_remove,
