@@ -911,6 +911,9 @@ int apple_sftl_rotate_vfl(struct apple_sftl *sftl, const struct apple_sftl_vfl_o
 		goto out;
 	cold->ppn = sftl->ppn;
 	cold->geo = sftl->geo;
+	cold->lpp = sftl->lpp;
+	cold->psize = sftl->psize;
+	cold->osize = sftl->osize;
 	cold->page = sftl->page;
 	ret = sftl_vfl(cold);
 	if (ret)
