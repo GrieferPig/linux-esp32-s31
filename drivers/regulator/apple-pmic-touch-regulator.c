@@ -510,7 +510,11 @@ static const struct regulator_desc apple_acorn_touch_analog = {
 	.enable_val = 0x06,
 	.disable_val = 0x40,
 	.enable_time = 20000,
-	.off_on_delay = 1000000,
+	/*
+	 * The old 1 s delay had no documented basis. The pulldown discharges
+	 * the rail on disable; use 100 ms until that time is measured.
+	 */
+	.off_on_delay = 100000,
 };
 
 static int apple_pmic_touch_regulator_probe(struct platform_device *pdev)
