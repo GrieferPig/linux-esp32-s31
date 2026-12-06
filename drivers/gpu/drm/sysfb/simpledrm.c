@@ -249,6 +249,7 @@ struct simpledrm_device {
 #if defined CONFIG_OF && defined CONFIG_REGULATOR
 	unsigned int regulator_count;
 	struct regulator **regulators;
+	bool regulators_off_in_sleep;
 #endif
 	/* power-domains */
 #if defined CONFIG_OF && defined CONFIG_PM_GENERIC_DOMAINS
@@ -461,6 +462,7 @@ static int simpledrm_device_init_regulators(struct simpledrm_device *sdev)
 		sdev->regulators[i++] = regulator;
 	}
 	sdev->regulator_count = i;
+	sdev->regulators_off_in_sleep = of_device_is_compatible(of_node, "apple,simple-framebuffer");
 
 	return devm_add_action_or_reset(&pdev->dev,
 					simpledrm_device_release_regulators,
@@ -476,10 +478,51 @@ err:
 	}
 	return ret;
 }
+
+/*
+ * On Apple devices the panel supply (the ADT's lcd_ldo) goes off in system
+ * sleep, as it does on iOS. The display pipe keeps scanning out the
+ * framebuffer, so the panel picks the stream up again once its supply is
+ * back. Other platforms keep their supplies on over sleep, as before.
+ */
+static void simpledrm_device_suspend_regulators(struct simpledrm_device *sdev)
+{
+	unsigned int i;
+
+	if (!sdev->regulators_off_in_sleep)
+		return;
+
+	for (i = sdev->regulator_count; i--; )
+		regulator_disable(sdev->regulators[i]);
+}
+
+static void simpledrm_device_resume_regulators(struct simpledrm_device *sdev)
+{
+	struct drm_device *dev = &sdev->sysfb.dev;
+	unsigned int i;
+	int ret;
+
+	if (!sdev->regulators_off_in_sleep)
+		return;
+
+	for (i = 0; i < sdev->regulator_count; ++i) {
+		ret = regulator_enable(sdev->regulators[i]);
+		if (ret)
+			drm_err(dev, "failed to enable regulator %u: %d\n", i, ret);
+	}
+}
 #else
 static int simpledrm_device_init_regulators(struct simpledrm_device *sdev)
 {
 	return 0;
+}
+
+static void simpledrm_device_suspend_regulators(struct simpledrm_device *sdev)
+{
+}
+
+static void simpledrm_device_resume_regulators(struct simpledrm_device *sdev)
+{
 }
 #endif
 
@@ -1199,14 +1242,23 @@ static int simpledrm_pm_suspend(struct device *dev)
 {
 	struct simpledrm_device *sdev = dev_get_drvdata(dev);
 	struct drm_device *drm = &sdev->sysfb.dev;
+	int ret;
 
-	return drm_mode_config_helper_suspend(drm);
+	ret = drm_mode_config_helper_suspend(drm);
+	if (ret)
+		return ret;
+
+	simpledrm_device_suspend_regulators(sdev);
+
+	return 0;
 }
 
 static int simpledrm_pm_resume(struct device *dev)
 {
 	struct simpledrm_device *sdev = dev_get_drvdata(dev);
 	struct drm_device *drm = &sdev->sysfb.dev;
+
+	simpledrm_device_resume_regulators(sdev);
 
 	return drm_mode_config_helper_resume(drm);
 }
