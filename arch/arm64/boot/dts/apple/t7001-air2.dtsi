@@ -360,6 +360,63 @@
 	status = "okay";
 };
 
+/*
+ * The built-in microphones, the same in the J81 and J82 device trees: the
+ * headset codec, a CS42L81 on SPI1 (/arm-io/spi1/audio-codec, chip select
+ * GPIO 157), sends its two digital microphones to MCA0
+ * (/arm-io/mca0/audio-codec, the A7 iPads' iisConfig: I2S, two 16-bit
+ * slots, the codec drives the clocks from MCA0's 12 MHz MCLK). Unlike on
+ * the A7 iPads the second one is on DMIC2B (dmic1a-intmic "imic",
+ * dmic2b-intmic "smic"). The SPI reg is the A7 iPads', so the control
+ * port runs at their 100 kHz.
+ *
+ * The codec drives no speakers (the MAX98721s do), so the card is capture
+ * only. The headphone output, the headset microphone, the jack switches
+ * and the codec interrupt are not described.
+ */
+&spi1 {
+	cs-gpios = <&pinctrl 157 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	cs42l81: audio-codec@0 {
+		compatible = "cirrus,cs42l81";
+		reg = <0>;
+		spi-max-frequency = <100000>;
+		clocks = <&mca0>;
+		clock-names = "mclk";
+		cirrus,dmic2b-mic;
+		#sound-dai-cells = <0>;
+	};
+};
+
+/* The microphone link: MCA0 to pad 0 (ADT function-i2s_route aud0 -> pin0) */
+&mca0 {
+	status = "okay";
+};
+
+/ {
+	sound-mics {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPad Air 2 Microphones";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&mics_codec_dai>;
+		simple-audio-card,frame-master = <&mics_codec_dai>;
+		simple-audio-card,widgets = "Microphone", "Internal Mic";
+		simple-audio-card,routing = "DMIC1A", "Internal Mic",
+					    "DMIC2B", "Internal Mic";
+		/* no playback stream: nothing can power the codec's outputs */
+		capture-only;
+
+		simple-audio-card,cpu {
+			sound-dai = <&mca0>;
+		};
+
+		mics_codec_dai: simple-audio-card,codec {
+			sound-dai = <&cs42l81>;
+		};
+	};
+};
+
 /* The speaker link: MCA3 to pad 3 (ADT function-i2s_route aud3 -> pin3) */
 &mca3 {
 	apple,i2s-switch = <&i2s_switch 3 3>;
