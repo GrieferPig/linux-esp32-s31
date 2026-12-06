@@ -15,6 +15,7 @@
 #include <linux/sched.h>
 #include <linux/sched/signal.h>
 #include <linux/kthread.h>
+#include <linux/suspend.h>
 #include <linux/io.h>
 #include <linux/random.h>
 #include <linux/unaligned.h>
@@ -43,6 +44,8 @@
 #include "chip.h"
 #include "core.h"
 #include "common.h"
+#include "fwil.h"
+#include "fwil_types.h"
 
 
 enum brcmf_pcie_state {
@@ -359,6 +362,7 @@ struct brcmf_pciedev_info {
 	bool mbdata_completed;
 	bool reload_on_resume;
 	bool reload_queued;
+	bool verify_on_resume;
 	bool irq_allocated;
 	bool wowl_enabled;
 	u8 dma_idx_sz;
@@ -2836,6 +2840,29 @@ static void brcmf_pcie_reload_work(struct work_struct *work)
 	bus = dev_get_drvdata(&pdev->dev);
 	if (bus)
 		bus->bus_priv.pcie->devinfo->reload_queued = false;
+	if (bus && bus->bus_priv.pcie->devinfo->verify_on_resume) {
+		struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
+		struct brcmf_if *ifp = bus->drvr ? bus->drvr->iflist[0] : NULL;
+		u32 ver;
+		int ret;
+
+		/*
+		 * The firmware was left running over sleep. If resume brought
+		 * the bus back, it has to answer a command; if not, load it
+		 * again.
+		 */
+		devinfo->verify_on_resume = false;
+		if (ifp && devinfo->state == BRCMFMAC_PCIE_STATE_UP &&
+		    bus->state == BRCMF_BUS_UP) {
+			ret = brcmf_fil_cmd_int_get(ifp, BRCMF_C_GET_VERSION,
+						    &ver);
+			brcmf_dbg(PCIE, "firmware check after sleep: %d\n", ret);
+			if (ret) {
+				brcmf_info("firmware lost over sleep, loading it again\n");
+				devinfo->reload_on_resume = true;
+			}
+		}
+	}
 	if (bus && bus->bus_priv.pcie->devinfo->reload_on_resume) {
 		struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
 
@@ -2852,7 +2879,11 @@ static void brcmf_pcie_reload_work(struct work_struct *work)
 	kfree(r);
 }
 
-static int brcmf_pcie_pm_enter_D3(struct device *dev)
+/*
+ * keep_running: leave a firmware that does not acknowledge D3 running, as
+ * s2idle does not cut power to it. Other sleep states, which may, stop it.
+ */
+static int brcmf_pcie_pm_enter(struct device *dev, bool keep_running)
 {
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_bus *bus;
@@ -2874,32 +2905,50 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
 
 	devinfo->mbdata_completed = false;
-	if (devinfo->ci->chip != brcmf_pcie_d3_unacked_chip) {
-		brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D3_INFORM);
-		wait_event_timeout(devinfo->mbdata_resp_wait,
-				   devinfo->mbdata_completed,
-				   BRCMF_PCIE_MBDATA_TIMEOUT);
-		if (!devinfo->mbdata_completed)
+	devinfo->verify_on_resume = false;
+	if (!brcmf_pcie_d3_unacked(devinfo)) {
+		int ret = brcmf_pcie_send_mb_data(devinfo,
+						  BRCMF_H2D_HOST_D3_INFORM);
+
+		if (!ret)
+			wait_event_timeout(devinfo->mbdata_resp_wait,
+					   devinfo->mbdata_completed,
+					   BRCMF_PCIE_MBDATA_TIMEOUT);
+		/* Only a delivered inform that went unanswered counts. */
+		if (!ret && !devinfo->mbdata_completed)
 			brcmf_pcie_d3_unacked_chip = devinfo->ci->chip;
 	}
 	if (!devinfo->mbdata_completed) {
-		/*
-		 * Some firmware (the BCM4357 in the iPhone XR) never
-		 * acknowledges HOST_D3_INFORM. Rather than refusing to
-		 * sleep, stop WLAN so it cannot write to host memory
-		 * while we sleep, and load its firmware again on resume,
-		 * the path a chip reset over sleep already takes. A stopped
-		 * chip cannot wake the host, so wake-on-WLAN is lost for
-		 * this sleep.
-		 */
-		if (devinfo->wowl_enabled)
-			brcmf_err(bus, "No D3 acknowledge, sleeping without wake-on-WLAN\n");
-		brcmf_dbg(PCIE, "no D3 acknowledge, stopping WLAN for sleep\n");
-		brcmf_pcie_intr_disable(devinfo);
-		brcmf_pcie_halt_wlan(devinfo);
-		if (!brcmf_pcie_has_sibling(devinfo))
-			brcmf_pcie_watchdog_reset(devinfo);
-		devinfo->reload_on_resume = true;
+		if (keep_running && brcmf_pcie_d3_unacked(devinfo)) {
+			/*
+			 * The firmware keeps running without the acknowledge
+			 * (the BCM4377 in the iPhone XS Max). Stop its
+			 * interrupts and leave it, so as not to re-create the
+			 * wiphy on resume; brcmf_pcie_pm_complete() checks
+			 * that it still answers.
+			 */
+			brcmf_dbg(PCIE, "no D3 acknowledge, keeping firmware running\n");
+			brcmf_pcie_intr_disable(devinfo);
+			devinfo->verify_on_resume = true;
+		} else {
+			/*
+			 * Some firmware (the BCM4357 in the iPhone XR) never
+			 * acknowledges HOST_D3_INFORM. Rather than refusing to
+			 * sleep, stop WLAN so it cannot write to host memory
+			 * while we sleep, and load its firmware again on
+			 * resume, the path a chip reset over sleep already
+			 * takes. A stopped chip cannot wake the host, so
+			 * wake-on-WLAN is lost for this sleep.
+			 */
+			if (devinfo->wowl_enabled)
+				brcmf_err(bus, "No D3 acknowledge, sleeping without wake-on-WLAN\n");
+			brcmf_dbg(PCIE, "no D3 acknowledge, stopping WLAN for sleep\n");
+			brcmf_pcie_intr_disable(devinfo);
+			brcmf_pcie_halt_wlan(devinfo);
+			if (!brcmf_pcie_has_sibling(devinfo))
+				brcmf_pcie_watchdog_reset(devinfo);
+			devinfo->reload_on_resume = true;
+		}
 	}
 
 	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
@@ -2928,6 +2977,7 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	 */
 	if (!pci_device_is_present(devinfo->pdev)) {
 		brcmf_err(bus, "device lost over suspend, staying down\n");
+		devinfo->verify_on_resume = false;
 		return -ENODEV;
 	}
 
@@ -2942,8 +2992,13 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	if (devinfo->reload_on_resume)
 		return 0;
 
-	/* Check if device is still up and running, if so we are ready */
-	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
+	/*
+	 * Check if device is still up and running, if so we are ready.
+	 * Firmware left running over sleep is resumed whatever the mask says,
+	 * and checked in brcmf_pcie_pm_complete().
+	 */
+	if (devinfo->verify_on_resume ||
+	    brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
 		/*
 		 * The firmware that skips the D3 acknowledge was also seen not
@@ -2974,6 +3029,8 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	}
 
 cleanup:
+	brcmf_info("device did not wake after sleep, loading firmware again\n");
+	devinfo->verify_on_resume = false;
 	brcmf_chip_detach(devinfo->ci);
 	devinfo->ci = NULL;
 	pdev = devinfo->pdev;
@@ -3000,7 +3057,8 @@ static void brcmf_pcie_pm_complete(struct device *dev)
 	if (!bus)
 		return;
 	devinfo = bus->bus_priv.pcie->devinfo;
-	if (!devinfo->reload_on_resume || devinfo->reload_queued)
+	if (!(devinfo->reload_on_resume || devinfo->verify_on_resume) ||
+	    devinfo->reload_queued)
 		return;
 	r = kzalloc(sizeof(*r), GFP_KERNEL);
 	if (!r)
@@ -3011,11 +3069,22 @@ static void brcmf_pcie_pm_complete(struct device *dev)
 	queue_work(system_dfl_wq, &r->work);
 }
 
+static int brcmf_pcie_pm_suspend(struct device *dev)
+{
+	return brcmf_pcie_pm_enter(dev,
+				   pm_suspend_target_state == PM_SUSPEND_TO_IDLE);
+}
+
+static int brcmf_pcie_pm_freeze(struct device *dev)
+{
+	return brcmf_pcie_pm_enter(dev, false);
+}
+
 static const struct dev_pm_ops brcmf_pciedrvr_pm = {
-	.suspend = brcmf_pcie_pm_enter_D3,
+	.suspend = brcmf_pcie_pm_suspend,
 	.resume = brcmf_pcie_pm_leave_D3,
 	.complete = brcmf_pcie_pm_complete,
-	.freeze = brcmf_pcie_pm_enter_D3,
+	.freeze = brcmf_pcie_pm_freeze,
 	.restore = brcmf_pcie_pm_leave_D3,
 };
 
