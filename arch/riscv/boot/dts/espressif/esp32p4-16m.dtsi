@@ -17,11 +17,11 @@
 		ranges;
 
 		/* 256 KiB L2 on v1.3 and v3.x leaves this shared HP SRAM
-		 * span above the SPL handoff and the Pico coherent DMA pool.
+		 * span above the SPL handoff and the shared coherent DMA pool.
 		 * Use its uncached bus alias for the mailbox and stacks.
 		 */
 		p4_nor_sram: nor-work@8ff7d000 {
-			reg = <0x8ff7d000 0x3000>;
+			reg = <ESP32P4_NOR_WORK_BASE ESP32P4_NOR_WORK_SIZE>;
 			no-map;
 		};
 

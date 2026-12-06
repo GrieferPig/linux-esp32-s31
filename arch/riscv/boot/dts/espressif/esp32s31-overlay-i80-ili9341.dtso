@@ -13,34 +13,24 @@
 	espressif,resource-claims = "lcdcam", "axi-gdma-pair0";
 };
 
-&{/soc} {
-	#address-cells = <1>;
-	#size-cells = <1>;
-
-	lcd@20396000 {
-		compatible = "espressif,esp32s31-i80-ili9341";
-		reg = <0x20396000 0x1000>, <0x2058714c 0x0c>;
-		reg-names = "lcdcam", "clkrst";
-		interrupt-parent = <&intmtx>;
-		interrupts = <13 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkc ESP32S31_CLK_PLL_F160>, <&clkc ESP32S31_CLK_PLL_F120>;
-		clock-names = "lcd", "core";
-		clock-frequency = <13333334>;
-		dmas = <&axi_gdma 0 0>;
-		dma-names = "tx";
-		pinctrl-names = "default", "touch-detect", "touch-x",
-				"touch-x-reverse", "touch-y", "touch-y-reverse";
-		pinctrl-0 = <&lcd_i80_pins>;
-		pinctrl-1 = <&touch_wr_idle &touch_detect>;
-		pinctrl-2 = <&touch_wr_idle &touch_x>;
-		pinctrl-3 = <&touch_wr_idle &touch_x_reverse>;
-		pinctrl-4 = <&touch_wr_idle &touch_y>;
-		pinctrl-5 = <&touch_wr_idle &touch_y_reverse>;
-		io-channels = <&adc 0>, <&adc 1>;
-		io-channel-names = "gpio42", "gpio43";
-		reset-gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
-		rd-gpios = <&gpio 36 GPIO_ACTIVE_LOW>;
-	};
+&lcd {
+	compatible = "espressif,esp32s31-i80-ili9341";
+	clock-frequency = <13333334>;
+	dmas = <&axi_gdma 0 0>;
+	dma-names = "tx";
+	pinctrl-names = "default", "touch-detect", "touch-x",
+			"touch-x-reverse", "touch-y", "touch-y-reverse";
+	pinctrl-0 = <&lcd_i80_pins>;
+	pinctrl-1 = <&touch_wr_idle &touch_detect>;
+	pinctrl-2 = <&touch_wr_idle &touch_x>;
+	pinctrl-3 = <&touch_wr_idle &touch_x_reverse>;
+	pinctrl-4 = <&touch_wr_idle &touch_y>;
+	pinctrl-5 = <&touch_wr_idle &touch_y_reverse>;
+	io-channels = <&adc 0>, <&adc 1>;
+	io-channel-names = "gpio42", "gpio43";
+	reset-gpios = <&gpio 3 GPIO_ACTIVE_LOW>;
+	rd-gpios = <&gpio 36 GPIO_ACTIVE_LOW>;
+	status = "okay";
 };
 
 &gpio {

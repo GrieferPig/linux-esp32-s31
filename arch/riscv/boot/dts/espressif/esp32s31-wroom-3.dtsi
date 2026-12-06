@@ -32,3 +32,16 @@
 		};
 	};
 };
+
+/* The WROOM-3 module includes the radio and antenna. */
+&radio {
+	status = "okay";
+};
+
+&wifi {
+	status = "okay";
+};
+
+&bluetooth {
+	status = "okay";
+};

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 
 #include <dt-bindings/clock/esp32p4-peripheral-clock.h>
+#include <dt-bindings/interrupt-controller/irq.h>
 
 / {
 	compatible = "espressif,esp32p4";
@@ -15,7 +16,16 @@
 
 	aliases {
 		usbserial0 = &usb_serial_jtag;
-		serial0 = "/soc/serial@500ca000";
+		serial0 = &uart0;
+		i2c1 = &i2c1;
+		spi2 = &gpspi2;
+		spi3 = &gpspi3;
+		spi4 = &lp_spi;
+		serial1 = &uart1;
+		serial2 = &uart2;
+		serial3 = &uart3;
+		serial4 = &uart4;
+		serial5 = &lp_uart;
 	};
 
 	cpus {
@@ -62,15 +72,15 @@
 		ranges;
 
 		usb_serial_jtag: serial@500d2000 {
-		compatible = "espressif,esp32p4-usb-serial-jtag";
-		reg = <0x500d2000 0x1000>;
-		clocks = <&periphclk ESP32P4_CLK_USB_DEVICE>;
-		interrupt-parent = <0x01>;
-		interrupts = <22 4>;
-		status = "okay";
-	};
+			compatible = "espressif,esp32p4-usb-serial-jtag";
+			reg = <0x500d2000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_USB_DEVICE>;
+			interrupt-parent = <0x01>;
+			interrupts = <22 4>;
+			status = "okay";
+		};
 
-	interrupt-controller@20800000 {
+		intc: interrupt-controller@20800000 {
 			compatible = "espressif,esp32p4-interrupt-controller";
 			reg = <0x20800000 0x12000 0x500d6000 0x1000 0x500e5000 0x1000>;
 			interrupt-controller;
@@ -87,7 +97,7 @@
 			interrupts = <0x35 0x04 0x36 0x04>;
 		};
 
-		serial@500ca000 {
+		uart0: serial@500ca000 {
 			compatible = "espressif,esp32p4-uart";
 			reg = <0x500ca000 0x1000>;
 			clocks = <&periphclk ESP32P4_CLK_UART0>;
@@ -97,10 +107,15 @@
 		};
 
 		i2c1: i2c@500c5000 {
-			compatible = "espressif,esp32p4-idf-i2c";
-			reg = <0x500c5000 0x1000>;
+			compatible = "espressif,esp32p4-rev1-i2c";
+			reg = <0x500c5000 0x100>;
 			interrupt-parent = <0x01>;
 			interrupts = <45 4>;
+			clocks = <&periphclk ESP32P4_CLK_I2C1>;
+			resets = <&periphclk ESP32P4_RST_I2C1>;
+			pinctrl-0 = <&pins_i2c1>;
+			pinctrl-names = "default";
+			clock-frequency = <100000>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -299,6 +314,629 @@
 			interrupts = <126 4>;
 			clocks = <&periphclk ESP32P4_CLK_H264>;
 			resets = <&periphclk ESP32P4_RST_H264>;
+			status = "disabled";
+		};
+
+		i2c0: i2c@500c4000 {
+			compatible = "espressif,esp32p4-rev1-i2c";
+			reg = <0x500c4000 0x100>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <44 4>;
+			clocks = <&periphclk ESP32P4_CLK_I2C0>;
+			resets = <&periphclk ESP32P4_RST_I2C0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_i2c0>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		p4_pinctrl: pinctrl@500e0000 {
+			compatible = "waveshare,esp32p4-wifi6-dev-kit-peripheral-pinctrl";
+			reg = <0x500e0000 0x700>, <0x500e1000 0x100>,
+			      <0x5012a000 0x200>, <0x5012b000 0x100>;
+			clocks = <&periphclk ESP32P4_CLK_IOMUX>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&p4_pinctrl 0 0 57>;
+			/*
+			 * Waveshare schematic sheet 1, U10: expose the header
+			 * GPIOs and the GPIO53 amplifier enable. Keep the
+			 * crystal, codec/MIPI I2C, CH343, boot strap, SD and
+			 * unrouted pads out of the GPIO userspace namespace.
+			 */
+
+			pins_i2c0: i2c0-pins {
+				function = "i2c0";
+			};
+
+			pins_i2c1: i2c1-pins {
+				function = "i2c1";
+			};
+
+			pins_sdmmc0: sdmmc0-pins {
+				function = "sdmmc0";
+			};
+
+			pins_i2s0: i2s0-pins {
+				function = "i2s0";
+			};
+
+			pins_i2s1: i2s1-pins {
+				function = "i2s1";
+			};
+
+			pins_i2s2: i2s2-pins {
+				function = "i2s2";
+			};
+
+			pins_pcnt0: pcnt0-pins {
+				function = "pcnt0";
+			};
+
+			pins_ledc0: ledc0-pins {
+				function = "ledc0";
+			};
+
+			pins_mcpwm0: mcpwm0-pins {
+				function = "mcpwm0";
+			};
+
+			pins_mcpwm1: mcpwm1-pins {
+				function = "mcpwm1";
+			};
+
+			pins_uart1: uart1-pins {
+				function = "uart1";
+			};
+
+			pins_uart2: uart2-pins {
+				function = "uart2";
+			};
+
+			pins_uart3: uart3-pins {
+				function = "uart3";
+			};
+
+			pins_uart4: uart4-pins {
+				function = "uart4";
+			};
+
+			pins_gpspi2: gpspi2-pins {
+				function = "gpspi2";
+			};
+
+			pins_gpspi3: gpspi3-pins {
+				function = "gpspi3";
+			};
+
+			pins_lp_i2c: lp-i2c-pins {
+				function = "lp-i2c";
+			};
+
+			pins_usbfs_device: usbfs-device-pins {
+				function = "usbfs-device";
+			};
+
+			pins_lp_uart: lp-uart-pins {
+				function = "lp-uart";
+			};
+
+			pins_lp_spi: lp-spi-pins {
+				function = "lp-spi";
+			};
+
+			pins_adc1_header: adc1-header-pins {
+				function = "adc1-header";
+			};
+			pins_sdmmc1: sdmmc1-pins {
+				function = "sdmmc1";
+			};
+			pins_emac_rmii: emac-rmii-pins {
+				function = "emac-rmii";
+			};
+			pins_emac_mdio: emac-mdio-pins {
+				function = "emac-mdio";
+			};
+			pins_rmt_loopback: rmt-loopback-pins {
+				function = "rmt-loopback";
+			};
+			pins_twai0_loopback: twai0-loopback-pins {
+				function = "twai0-loopback";
+			};
+			pins_twai1_loopback: twai1-loopback-pins {
+				function = "twai1-loopback";
+			};
+			pins_twai2_loopback: twai2-loopback-pins {
+				function = "twai2-loopback";
+			};
+			pins_i3c_master: i3c-master-pins {
+				function = "i3c-master";
+			};
+			pins_parlio_loop: parlio-loopback-pins {
+				function = "parlio-loopback";
+			};
+		};
+
+		gpspi2: spi@500d0000 {
+			compatible = "espressif,esp32p4-rev1-gpspi";
+			reg = <0x500d0000 0x100>;
+			clocks = <&periphclk ESP32P4_CLK_GPSPI2>;
+			resets = <&periphclk ESP32P4_RST_GPSPI2>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <25 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-0 = <&pins_gpspi2>;
+			pinctrl-names = "default";
+			num-cs = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		gpspi3: spi@500d1000 {
+			compatible = "espressif,esp32p4-rev1-gpspi";
+			reg = <0x500d1000 0x100>;
+			clocks = <&periphclk ESP32P4_CLK_GPSPI3>;
+			resets = <&periphclk ESP32P4_RST_GPSPI3>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <26 IRQ_TYPE_LEVEL_HIGH>;
+			pinctrl-0 = <&pins_gpspi3>;
+			pinctrl-names = "default";
+			num-cs = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		uart1: serial@500cb000 {
+			compatible = "espressif,esp32p4-uart";
+			reg = <0x500cb000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <32 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&periphclk ESP32P4_CLK_UART1>;
+			resets = <&periphclk ESP32P4_RST_UART1>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_uart1>;
+			status = "disabled";
+		};
+
+		uart2: serial@500cc000 {
+			compatible = "espressif,esp32p4-uart";
+			reg = <0x500cc000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <33 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&periphclk ESP32P4_CLK_UART2>;
+			resets = <&periphclk ESP32P4_RST_UART2>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_uart2>;
+			status = "disabled";
+		};
+
+		uart3: serial@500cd000 {
+			compatible = "espressif,esp32p4-uart";
+			reg = <0x500cd000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <34 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&periphclk ESP32P4_CLK_UART3>;
+			resets = <&periphclk ESP32P4_RST_UART3>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_uart3>;
+			status = "disabled";
+		};
+
+		uart4: serial@500ce000 {
+			compatible = "espressif,esp32p4-uart";
+			reg = <0x500ce000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <35 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&periphclk ESP32P4_CLK_UART4>;
+			resets = <&periphclk ESP32P4_RST_UART4>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_uart4>;
+			status = "disabled";
+		};
+
+		sd_vdd: regulator@501151d8 {
+			compatible = "espressif,esp32p4-vo4-bypass";
+			reg = <0x501151d8 0x4>;
+			regulator-name = "SD1_VDD";
+			regulator-min-microvolt = <3300000>;
+			regulator-max-microvolt = <3300000>;
+			status = "disabled";
+		};
+
+		usb_phy: phy@5009c000 {
+			compatible = "espressif,esp32p4-rev1-usb-phy";
+			reg = <0x5009c000 0x20>, <0x500e515c 0x4>;
+			reg-names = "utmi", "phy-ctrl";
+			espressif,otg-clkrst = <&usb_clkrst>;
+			clocks = <&periphclk ESP32P4_CLK_USBHS>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		usbhs: usb@50000000 {
+			compatible = "espressif,esp32p4-dwc2";
+			reg = <0x50000000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_USBHS>;
+			clock-names = "otg";
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <93 4>;
+			phys = <&usb_phy>;
+			phy-names = "usb2-phy";
+			dr_mode = "host";
+			status = "disabled";
+		};
+
+		usb_clkrst: syscon@50111048 {
+			compatible = "espressif,esp32p4-usb-clkrst", "syscon";
+			reg = <0x50111048 0x4>;
+		};
+
+		usbfs_phy: phy@50080000 {
+			compatible = "espressif,esp32p4-rev1-usb-fs-phy";
+			reg = <0x50080000 0x4>, <0x50111044 0x4>, <0x50110100 0x4>;
+			reg-names = "wrap", "phy-clock", "phy-route";
+			clocks = <&periphclk ESP32P4_CLK_USBFS>;
+			espressif,otg-clkrst = <&usb_clkrst>;
+			espressif,phy-index = <0>;
+			espressif,shared-serial-jtag = <&usb_serial_jtag>;
+			#phy-cells = <0>;
+			status = "disabled";
+		};
+
+		usbfs: usb@50040000 {
+			compatible = "espressif,esp32p4-fs-dwc2";
+			reg = <0x50040000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <103 4>;
+			phys = <&usbfs_phy>;
+			phy-names = "usb2-phy";
+			maximum-speed = "full-speed";
+			dr_mode = "peripheral";
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_usbfs_device>;
+			g-rx-fifo-size = <64>;
+			g-np-tx-fifo-size = <16>;
+			g-tx-fifo-size = <32 32 16 16>;
+			status = "disabled";
+		};
+
+		efuse: efuse@5012d044 {
+			compatible = "espressif,esp32p4-efuse";
+			clocks = <&periphclk ESP32P4_CLK_LP_EFUSE>;
+			reg = <0x5012d044 0x30>;
+			read-only;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				factory_mac: mac-address@0 {
+					compatible = "mac-base";
+					#nvmem-cell-cells = <1>;
+					reg = <0 6>;
+				};
+
+				adc_otp_version: version@9 {
+					reg = <0x09 1>;
+					bits = <0 5>;
+				};
+
+				adc1_offset: adc1-offset@28 {
+					reg = <0x28 2>;
+					bits = <0 10>;
+				};
+
+				adc2_offset: adc2-offset@2d {
+					reg = <0x2d 2>;
+					bits = <0 10>;
+				};
+			};
+		};
+
+		emac: ethernet@50098000 {
+			compatible = "espressif,esp32p4-dwmac";
+			reg = <0x50098000 0x2000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <92 4>, <91 4>, <90 4>;
+			interrupt-names = "macirq", "eth_wake_irq", "eth_lpi";
+			clocks = <&periphclk ESP32P4_CLK_EMAC>,
+				 <&periphclk ESP32P4_CLK_EMAC_RMII>,
+				 <&periphclk ESP32P4_CLK_EMAC_PTP>;
+			clock-names = "stmmaceth", "rmii", "ptp_ref";
+			pinctrl-0 = <&pins_emac_rmii &pins_emac_mdio>;
+			pinctrl-names = "default";
+			phy-mode = "rmii";
+			/* P4 has no native Wi-Fi or Bluetooth MAC address allocation. */
+			nvmem-cells = <&factory_mac 0>;
+			nvmem-cell-names = "mac-address";
+			max-speed = <100>;
+			snps,clk-csr = <4>;
+			/* TRM ch.57 EMAC - the AHB master aligns subsequent bursts. */
+			snps,aal;
+			snps,pbl = <32>;
+			snps,no-pbl-x8;
+			status = "disabled";
+		};
+
+		crypto: crypto@50090000 {
+			compatible = "espressif,esp32p4-crypto";
+			reg = <0x50090000 0x2000>, <0x50092000 0x1000>,
+			      <0x50093000 0x1000>, <0x500e51d4 0x4>;
+			reg-names = "aes-sha", "rsa", "ecc", "ecc-power";
+			clocks = <&periphclk ESP32P4_CLK_AES_SHA>,
+				 <&periphclk ESP32P4_CLK_RSA>,
+				 <&periphclk ESP32P4_CLK_ECC>;
+			clock-names = "aes-sha", "rsa", "ecc";
+			status = "disabled";
+		};
+
+		mcpwm0: pwm@500c0000 {
+			compatible = "espressif,esp32p4-mcpwm";
+			reg = <0x500c0000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_MCPWM0>;
+			resets = <&periphclk ESP32P4_RST_MCPWM0>;
+			#pwm-cells = <3>;
+			status = "disabled";
+		};
+
+		mcpwm1: pwm@500c1000 {
+			compatible = "espressif,esp32p4-mcpwm";
+			reg = <0x500c1000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_MCPWM1>;
+			resets = <&periphclk ESP32P4_RST_MCPWM1>;
+			#pwm-cells = <3>;
+			status = "disabled";
+		};
+
+		ledc: pwm@500d3000 {
+			compatible = "espressif,esp32p4-ledc";
+			reg = <0x500d3000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_LEDC>;
+			resets = <&periphclk ESP32P4_RST_LEDC>;
+			#pwm-cells = <3>;
+			status = "disabled";
+		};
+
+		analog_power: regulator@5011515c {
+			compatible = "espressif,esp32p4-ana-i2c";
+			reg = <0x5011515c 0x4>;
+			regulator-name = "p4-sar-analog";
+			status = "disabled";
+		};
+
+		lp_i2c: i2c@50122000 {
+			compatible = "espressif,esp32p4-lp-i2c";
+			reg = <0x50122000 0x100>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <11 4>;
+			clocks = <&periphclk ESP32P4_CLK_LP_I2C>;
+			resets = <&periphclk ESP32P4_RST_LP_I2C>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_lp_i2c>;
+			clock-frequency = <100000>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		analog_i2c: analog-i2c@50124000 {
+			compatible = "espressif,esp32p4-analog-i2c";
+			reg = <0x50124000 0x3c>;
+			clocks = <&periphclk ESP32P4_CLK_ANA_I2C>;
+			espressif,lpperi = <&lpperi>;
+			analog-supply = <&analog_power>;
+			status = "disabled";
+		};
+
+		p4_adc: adc@50127000 {
+			compatible = "espressif,esp32p4-lp-adc";
+			reg = <0x50127000 0x100>, <0x500de000 0x100>;
+			reg-names = "lp", "hp";
+			clocks = <&periphclk ESP32P4_CLK_ADC>;
+			resets = <&periphclk ESP32P4_RST_ADC>;
+			dmas = <&ahb_dma 2 8>;
+			dma-names = "rx";
+			espressif,lpperi = <&lpperi>;
+			espressif,adc-inputs = <4 5 6 7>;
+			espressif,analog-i2c = <&analog_i2c>;
+			nvmem-cells = <&adc_otp_version>, <&adc1_offset>, <&adc2_offset>;
+			nvmem-cell-names = "otp-version", "adc1-offset", "adc2-offset";
+			analog-supply = <&analog_power>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_adc1_header>;
+			status = "disabled";
+		};
+
+		tsens: temperature-sensor@5012f000 {
+			compatible = "espressif,esp32p4-tsens";
+			reg = <0x5012f000 0x2c>;
+			reg-names = "tsens";
+			espressif,analog-i2c = <&analog_i2c>;
+			espressif,lpperi = <&lpperi>;
+			analog-supply = <&analog_power>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <15 4>;
+			status = "disabled";
+		};
+
+		pcnt: counter@500c9000 {
+			compatible = "espressif,esp32p4-pcnt";
+			reg = <0x500c9000 0x100>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <111 4>;
+			clocks = <&periphclk ESP32P4_CLK_PCNT>;
+			resets = <&periphclk ESP32P4_RST_PCNT>;
+			pinctrl-0 = <&pins_pcnt0>;
+			pinctrl-names = "default";
+			status = "disabled";
+		};
+
+		lp_uart: serial@50121000 {
+			compatible = "espressif,esp32p4-lp-uart";
+			reg = <0x50121000 0x100>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <16 4>;
+			clocks = <&periphclk ESP32P4_CLK_LP_UART>;
+			resets = <&periphclk ESP32P4_RST_LP_UART>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_lp_uart>;
+			status = "disabled";
+		};
+
+		lp_spi: spi@50123000 {
+			compatible = "espressif,esp32p4-rev1-lp-spi";
+			reg = <0x50123000 0x100>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <13 4>;
+			clocks = <&periphclk ESP32P4_CLK_LP_SPI>;
+			resets = <&periphclk ESP32P4_RST_LP_SPI>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_lp_spi>;
+			num-cs = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2s0: i2s@500c6000 {
+			compatible = "espressif,esp32p4-i2s";
+			reg = <0x500c6000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_I2S0>;
+			resets = <&periphclk ESP32P4_RST_I2S0>;
+			dmas = <&ahb_dma 1 3>, <&ahb_dma 0 3>;
+			dma-names = "tx", "rx";
+			pinctrl-0 = <&pins_i2s0>;
+			pinctrl-names = "default";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		i2s1: i2s@500c7000 {
+			compatible = "espressif,esp32p4-i2s";
+			reg = <0x500c7000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_I2S1>;
+			resets = <&periphclk ESP32P4_RST_I2S1>;
+			dmas = <&ahb_dma 1 4>, <&ahb_dma 0 4>;
+			dma-names = "tx", "rx";
+			pinctrl-0 = <&pins_i2s1>;
+			pinctrl-names = "default";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		i2s2: i2s@500c8000 {
+			compatible = "espressif,esp32p4-i2s";
+			reg = <0x500c8000 0x1000>;
+			clocks = <&periphclk ESP32P4_CLK_I2S2>;
+			resets = <&periphclk ESP32P4_RST_I2S2>;
+			dmas = <&ahb_dma 1 5>, <&ahb_dma 0 5>;
+			dma-names = "tx", "rx";
+			pinctrl-0 = <&pins_i2s2>;
+			pinctrl-names = "default";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		sdmmc: mmc@50083000 {
+			compatible = "espressif,esp32p4-dw-mshc";
+			reg = <0x50083000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <23 4>;
+			clocks = <&periphclk ESP32P4_CLK_SDMMC>,
+				 <&periphclk ESP32P4_CLK_SDMMC>;
+			clock-names = "biu", "ciu";
+			assigned-clocks = <&periphclk ESP32P4_CLK_SDMMC>;
+			assigned-clock-rates = <40000000>;
+			pinctrl-0 = <&pins_sdmmc0>;
+			pinctrl-names = "default";
+			espressif,num-slots = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i3c0: i3c@500da000 {
+			compatible = "espressif,esp32p4-i3c";
+			reg = <0x500da000 0x200>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <101 4>;
+			clocks = <&periphclk ESP32P4_CLK_I3C>;
+			resets = <&periphclk ESP32P4_RST_I3C>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_i3c_master>;
+			i3c-scl-hz = <10000000>;
+			#address-cells = <3>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		parlio: parallel-io@500cf000 {
+			compatible = "espressif,esp32p4-parlio";
+			reg = <0x500cf000 0x400>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <113 4>, <114 4>;
+			interrupt-names = "rx", "tx";
+			clocks = <&periphclk ESP32P4_CLK_PARLIO_BUS>,
+				 <&periphclk ESP32P4_CLK_PARLIO_RX>,
+				 <&periphclk ESP32P4_CLK_PARLIO_TX>,
+				 <&xtal>;
+			clock-names = "bus", "rx", "tx", "xtal";
+			resets = <&periphclk ESP32P4_RST_PARLIO_BUS>,
+				 <&periphclk ESP32P4_RST_PARLIO_RX>,
+				 <&periphclk ESP32P4_RST_PARLIO_TX>;
+			reset-names = "bus", "rx", "tx";
+			dmas = <&axi_dma 2 3>, <&axi_dma 1 3>;
+			dma-names = "rx", "tx";
+			pinctrl-names = "default";
+			pinctrl-0 = <&pins_parlio_loop>;
+			espressif,data-width = <4>;
+			clock-frequency = <1000000>;
+			status = "disabled";
+		};
+
+		mipi_fabric: mipi-fabric@50081000 {
+			compatible = "espressif,esp32p4-mipi-fabric";
+			reg = <0x50081000 0x500>, <0x501151c0 0x8>,
+			      <0x5012d04c 0x8>;
+			reg-names = "vdma", "ldo", "efuse-cal";
+			clocks = <&periphclk ESP32P4_CLK_VDMA>;
+			resets = <&periphclk ESP32P4_RST_VDMA>;
+			status = "disabled";
+		};
+
+		/* TRM ch.38 MIPI DSI — board panel supplies and timings are optional. */
+		dsi: display-controller@500a0000 {
+			compatible = "espressif,esp32p4-dsi-kms";
+			reg = <0x500a0000 0x1000>;
+			interrupt-parent = <&intc>;
+			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
+			espressif,mipi-supplier = <&mipi_fabric>;
+			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
+				 <&periphclk ESP32P4_CLK_DSI_PHY>,
+				 <&periphclk ESP32P4_CLK_DSI_DPI>;
+			clock-names = "bus", "phy", "dpi";
+			assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
+					  <&periphclk ESP32P4_CLK_DSI_DPI>;
+			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
+						 <&periphclk ESP32P4_CLK_PLL_F240M>;
+			assigned-clock-rates = <0>, <80000000>;
+			status = "disabled";
+		};
+
+		/* TRM ch.40 Pixel-Processing Accelerator. */
+		ppa: pixel-processor@50087000 {
+			compatible = "espressif,esp32p4-ppa";
+			reg = <0x50087000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <96 4>;
+			clocks = <&periphclk ESP32P4_CLK_PPA>;
+			resets = <&periphclk ESP32P4_RST_PPA>;
+			dmas = <&dma2d 0>, <&dma2d 1>;
+			dma-names = "srm", "fg";
 			status = "disabled";
 		};
 	};

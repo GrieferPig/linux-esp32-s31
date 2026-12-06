@@ -24,19 +24,17 @@
 #define P4_MMU_USER_END		P4_MMU_VMALLOC_START
 #define P4_MMU_USER_SLOT_BASE	((P4_MMU_USER_START - P4_MMU_PSRAM_BASE) >> P4_MMU_SLOT_SHIFT)
 #define P4_MMU_USER_SLOTS	((P4_MMU_USER_END - P4_MMU_USER_START) >> P4_MMU_SLOT_SHIFT)
+#define P4_MMU_USER_SLOT_CAP	((P4_MMU_VMALLOC_START_HEADLESS - P4_MMU_USER_START) >> P4_MMU_SLOT_SHIFT)
 
 /*
  * Reserve kernel VA, not physical PSRAM. An active display may need a
  * framebuffer alias and DRM's fbdev client can also have a shadow.
  * Keep the tested high addresses for GDMA zeroing, scratch and kmap.
  */
-#if defined(CONFIG_DRM_ESP32P4_DSI)
-#define P4_MMU_VMALLOC_START	_AC(0x4b800000, UL)
-#elif defined(CONFIG_FB_ESP32P4)
-#define P4_MMU_VMALLOC_START	_AC(0x4ba00000, UL)
-#else
-#define P4_MMU_VMALLOC_START	_AC(0x4bc00000, UL)
-#endif
+#define P4_MMU_VMALLOC_START_DRM		_AC(0x4b800000, UL)
+#define P4_MMU_VMALLOC_START_FB		_AC(0x4ba00000, UL)
+#define P4_MMU_VMALLOC_START_HEADLESS	_AC(0x4bc00000, UL)
+#define P4_MMU_VMALLOC_START		esp32p4_vmalloc_start
 #define P4_MMU_VMALLOC_END	_AC(0x4bd60000, UL)
 #define P4_MMU_ZERO_DMA_VA	_AC(0x4bd60000, UL)
 #define P4_MMU_SCRATCH_START	_AC(0x4bd70000, UL)
@@ -55,6 +53,8 @@
 #define P4_MMU_FLASH_XIP_SLOTS	((P4_MMU_FLASH_XIP_END - P4_MMU_FLASH_XIP_START) >> P4_MMU_SLOT_SHIFT)
 
 #if defined(CONFIG_ESP32P4_MMU) && !defined(__ASSEMBLER__)
+extern unsigned long esp32p4_vmalloc_start;
+
 struct page;
 struct vm_area_struct;
 

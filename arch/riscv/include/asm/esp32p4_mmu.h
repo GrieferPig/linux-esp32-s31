@@ -17,10 +17,10 @@ struct pt_regs;
 struct vm_area_struct;
 struct task_struct;
 
-/* Compact per-mm metadata for the remappable user aperture (1132 B on RV32). */
+/* Per-mm metadata for the remappable user aperture. */
 struct esp32p4_mmu_ctx {
-	DECLARE_BITMAP(trusted_user_bm, P4_MMU_USER_SLOTS);
-	DECLARE_BITMAP(vma_write_bm, P4_MMU_USER_SLOTS);
+	DECLARE_BITMAP(trusted_user_bm, P4_MMU_USER_SLOT_CAP);
+	DECLARE_BITMAP(vma_write_bm, P4_MMU_USER_SLOT_CAP);
 	raw_spinlock_t lock;
 	u32 map_gen;
 	u32 perm_gen;
@@ -28,7 +28,7 @@ struct esp32p4_mmu_ctx {
 	struct p4_pmp_perm_map xip_perm_map;
 	bool xip_cap_cached;
 	bool xip_cap_allowed;
-	DECLARE_BITMAP(va_resv_bm, P4_MMU_USER_SLOTS);
+	DECLARE_BITMAP(va_resv_bm, P4_MMU_USER_SLOT_CAP);
 	unsigned long stack_top;
 	u16 stack_resv_start;
 	u16 stack_resv_nr;
@@ -36,7 +36,7 @@ struct esp32p4_mmu_ctx {
 	u16 brk_resv_nr;
 	bool layout_ready;
 	bool effective_map_valid; /* protected by lock */
-	u16 slot_phys[P4_MMU_USER_SLOTS];
+	u16 slot_phys[P4_MMU_USER_SLOT_CAP];
 };
 
 extern const u32 esp32p4_sigreturn_trampoline[];

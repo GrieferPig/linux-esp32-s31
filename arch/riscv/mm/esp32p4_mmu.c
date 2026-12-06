@@ -136,7 +136,7 @@ struct p4_cpu_state {
 	struct p4_pmp_table_state pmp_table;
 	u32 pmp_cfg_static[P4_PMP_CFG_WORDS];
 	struct p4_pmac_gap_plan pmac_gap[P4_PMAC_GAP_NR];
-	DECLARE_BITMAP(pmac_gap_scanned, P4_MMU_USER_SLOTS);
+	DECLARE_BITMAP(pmac_gap_scanned, P4_MMU_USER_SLOT_CAP);
 	const struct esp32p4_mmu_ctx *pmac_scan_ctx;
 	u32 pmac_scan_map_gen, pmac_scan_perm_gen, pmac_scan_hw_gen;
 	u8 pmp_nr_slots;
@@ -146,9 +146,9 @@ struct p4_cpu_state {
 	struct p4_trusted_entry trusted_guard_plan[P4_PMP_DYN_MAX];
 	u64 trusted_since_ns, trusted_active_ns;
 	struct esp32p4_mmu_ctx *trusted_peer_ctx;
-	DECLARE_BITMAP(trusted_covered, P4_MMU_USER_SLOTS);
-	DECLARE_BITMAP(trusted_ro, P4_MMU_USER_SLOTS);
-	DECLARE_BITMAP(trusted_deny, P4_MMU_USER_SLOTS);
+	DECLARE_BITMAP(trusted_covered, P4_MMU_USER_SLOT_CAP);
+	DECLARE_BITMAP(trusted_ro, P4_MMU_USER_SLOT_CAP);
+	DECLARE_BITMAP(trusted_deny, P4_MMU_USER_SLOT_CAP);
 	ktime_t lease_until;
 };
 
@@ -316,10 +316,10 @@ static unsigned int __init p4_pmp_detect_slots(void)
 	return slots;
 }
 #define P4_MMU_LINEAR_SLOTS	(P4_MMU_LINEAR_SIZE >> P4_MMU_SLOT_SHIFT)
-static DECLARE_BITMAP(p4_hw_installed_bm, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_hw_verified_bm, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_hw_installed_writable, P4_MMU_USER_SLOTS);
-static u16 p4_hw_installed_phys[P4_MMU_USER_SLOTS];
+static DECLARE_BITMAP(p4_hw_installed_bm, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_hw_verified_bm, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_hw_installed_writable, P4_MMU_USER_SLOT_CAP);
+static u16 p4_hw_installed_phys[P4_MMU_USER_SLOT_CAP];
 static u16 p4_phys_alias_cnt[P4_MMU_LINEAR_SLOTS];
 static DECLARE_BITMAP(p4_phys_linear_clean_bm, P4_MMU_LINEAR_SLOTS);
 static u16 p4_write_claim_phys;
@@ -350,12 +350,12 @@ static u32 p4_pmp_seed_for_cpu(unsigned int cpu)
 #define P4_WITHDRAW_TIMEOUT_US	50000
 #define P4_ADMISSION_LEASE_US	1000
 
-static DECLARE_BITMAP(p4_pending_unmaps, P4_MMU_USER_SLOTS);
+static DECLARE_BITMAP(p4_pending_unmaps, P4_MMU_USER_SLOT_CAP);
 static cpumask_t p4_pending_harts;
 
 /* Global VA slot reservation tracker (leaf lock: never take ctx->lock or p4_hw_lock inside) */
 static DEFINE_RAW_SPINLOCK(p4_va_lock);
-static u16 p4_va_slot_refcnt[P4_MMU_USER_SLOTS];
+static u16 p4_va_slot_refcnt[P4_MMU_USER_SLOT_CAP];
 #define P4_VA_STACK_SLOTS		4U	/* 256 KiB per process stack */
 #define P4_VA_STACK_MIN_SLOTS		2U	/* 128 KiB tight-fit fallback */
 #define P4_VA_STACK_MIN_BASE		128U	/* Keep bottom 8 MiB for ELF + guard */
@@ -781,9 +781,9 @@ static phys_addr_t p4_media_ram_end __ro_after_init;
 static phys_addr_t p4_media_linear_end __ro_after_init;
 static phys_addr_t p4_boot_ram_size __initdata;
 static phys_addr_t p4_boot_highmem_start __initdata;
-static unsigned long p4_kernel_va_bm[BITS_TO_LONGS(P4_MMU_USER_SLOTS)] __ro_after_init;
-static unsigned long p4_media_va_bm[BITS_TO_LONGS(P4_MMU_USER_SLOTS)] __ro_after_init;
-static DECLARE_BITMAP(p4_media_active_bm, P4_MMU_USER_SLOTS);
+static unsigned long p4_kernel_va_bm[BITS_TO_LONGS(P4_MMU_USER_SLOT_CAP)] __ro_after_init;
+static unsigned long p4_media_va_bm[BITS_TO_LONGS(P4_MMU_USER_SLOT_CAP)] __ro_after_init;
+static DECLARE_BITMAP(p4_media_active_bm, P4_MMU_USER_SLOT_CAP);
 
 static bool p4_user_range_usable(unsigned long addr, unsigned long len)
 {
@@ -3275,8 +3275,8 @@ static void p4_va_build_vma_bitmap(struct mm_struct *mm, unsigned long *bm,
 
 static void p4_va_sync_mm_resv(struct mm_struct *mm, struct esp32p4_mmu_ctx *ctx)
 {
-	DECLARE_BITMAP(want, P4_MMU_USER_SLOTS);
-	DECLARE_BITMAP(pte_bm, P4_MMU_USER_SLOTS);
+	DECLARE_BITMAP(want, P4_MMU_USER_SLOT_CAP);
+	DECLARE_BITMAP(pte_bm, P4_MMU_USER_SLOT_CAP);
 	unsigned long flags;
 	unsigned int s;
 
@@ -3928,7 +3928,7 @@ void esp32p4_mmu_flush_tlb_range(struct mm_struct *mm, unsigned long start,
 		p4_flush_user_slots(mm, first, end_slot);
 
 		if (ctx && !(mm == current->mm && current->in_execve)) {
-			DECLARE_BITMAP(present_bm, P4_MMU_USER_SLOTS);
+			DECLARE_BITMAP(present_bm, P4_MMU_USER_SLOT_CAP);
 			unsigned long flags;
 			unsigned int s;
 
@@ -5203,7 +5203,7 @@ unsigned long esp32p4_mmu_elf_dyn_addr(unsigned long first_vaddr,
 {
 	struct mm_struct *mm = current->mm;
 	struct esp32p4_mmu_ctx *ctx = READ_ONCE(mm->context.p4_mmu);
-	DECLARE_BITMAP(mm_used_bm, P4_MMU_USER_SLOTS);
+	DECLARE_BITMAP(mm_used_bm, P4_MMU_USER_SLOT_CAP);
 	unsigned int nr, align, residue, s, with_brk, headroom = 0;
 	bool disjoint, brk_disjoint = false, found, found_brk = false;
 	unsigned long flags;
@@ -5285,7 +5285,7 @@ static unsigned long p4_get_unmapped_area_common(struct file *filp,
 {
 	struct mm_struct *mm = current->mm;
 	struct esp32p4_mmu_ctx *ctx = mm ? READ_ONCE(mm->context.p4_mmu) : NULL;
-	DECLARE_BITMAP(mm_used_bm, P4_MMU_USER_SLOTS);
+	DECLARE_BITMAP(mm_used_bm, P4_MMU_USER_SLOT_CAP);
 	unsigned int len_slots, s = 0;
 	unsigned long irq_flags;
 	bool disjoint = false;
@@ -5539,6 +5539,59 @@ static void __init p4_init_sync_fault_bus(void)
 				  P4_MSPI0_MMU_ERR_RESP) == P4_MSPI0_MMU_ERR_RESP;
 }
 
+unsigned long esp32p4_vmalloc_start __ro_after_init = P4_MMU_VMALLOC_START_HEADLESS;
+EXPORT_SYMBOL(esp32p4_vmalloc_start);
+
+/* Match status semantics of of_device_is_available(), including ancestors. */
+static bool __init p4_boot_node_available(const void *fdt, int node)
+{
+	do {
+		int len;
+		const char *status = fdt_getprop(fdt, node, "status", &len);
+
+		if (status &&
+		    !(len == sizeof("okay") && !memcmp(status, "okay", len)) &&
+		    !(len == sizeof("ok") && !memcmp(status, "ok", len)))
+			return false;
+
+		if (!node)
+			return true;
+		node = fdt_parent_offset(fdt, node);
+	} while (node >= 0);
+
+	return false;
+}
+
+static bool __init p4_boot_has_display(const void *fdt, const char *compatible)
+{
+	int node = -1;
+
+	/* No usable boot FDT: retain the full kernel aperture conservatively. */
+	if (!fdt)
+		return true;
+
+	while ((node = fdt_node_offset_by_compatible(fdt, node, compatible)) >= 0)
+		if (p4_boot_node_available(fdt, node))
+			return true;
+
+	return false;
+}
+
+static void __init p4_init_va_split(void)
+{
+	/*
+	 * Use the effective tree supplied by the bootloader, including any
+	 * bootloader-applied overlays. Do not move the boundary after boot:
+	 * the kernel vmap allocator and userspace may be using either side.
+	 */
+	if (IS_ENABLED(CONFIG_DRM_ESP32P4_DSI) &&
+	    p4_boot_has_display(initial_boot_params, "espressif,esp32p4-dsi-kms"))
+		esp32p4_vmalloc_start = P4_MMU_VMALLOC_START_DRM;
+	else if (IS_ENABLED(CONFIG_FB_ESP32P4) &&
+		 p4_boot_has_display(initial_boot_params, "espressif,esp32p4-idf-framebuffer"))
+		esp32p4_vmalloc_start = P4_MMU_VMALLOC_START_FB;
+}
+
 void __init esp32p4_mmu_init_boot(void)
 {
 	phys_addr_t ram_start = memblock_start_of_DRAM();
@@ -5547,9 +5600,11 @@ void __init esp32p4_mmu_init_boot(void)
 
 	static_assert(PAGE_SHIFT == P4_MMU_SLOT_SHIFT);
 	static_assert(sizeof(unsigned long) == sizeof(u32));
-	static_assert(P4_MMU_USER_SLOTS <= P4_PMP_MAX_SLOTS_CAP);
-	static_assert(P4_MMU_USER_SLOTS <= U16_MAX);
-	static_assert(P4_MMU_USER_END <= P4_MMU_VMALLOC_START);
+	static_assert(P4_MMU_USER_SLOT_CAP <= P4_PMP_MAX_SLOTS_CAP);
+	static_assert(P4_MMU_USER_SLOT_CAP <= U16_MAX);
+	static_assert(P4_MMU_VMALLOC_START_DRM < P4_MMU_VMALLOC_START_FB);
+	static_assert(P4_MMU_VMALLOC_START_FB < P4_MMU_VMALLOC_START_HEADLESS);
+	static_assert(P4_MMU_VMALLOC_START_HEADLESS < P4_MMU_VMALLOC_END);
 	static_assert(P4_MMU_VMALLOC_END <= P4_MMU_SCRATCH_START);
 	static_assert(P4_MMU_SCRATCH_START + PAGE_SIZE <= P4_MMU_PKMAP_START);
 	static_assert(P4_MMU_PKMAP_END <= P4_MMU_KMAP_START);
@@ -5568,6 +5623,7 @@ void __init esp32p4_mmu_init_boot(void)
 		      &ram_start, &ram_end);
 	linear_slots = (ram_end - ram_start) >> PAGE_SHIFT;
 	p4_media_linear_end = ram_end;
+	p4_init_va_split();
 	p4_va_setup_kernel_holes(ram_end);
 #ifdef CONFIG_HIGHMEM
 	pkmap_page_table = p4_pkmap_entries;

@@ -61,6 +61,13 @@
 };
 
 &gpio {
+	coreboard_rmt: rmt-pins {
+		led-pins {
+			pinmux = <ESP32S31_MATRIX_OUT(60, 246, 0)>;
+			drive-strength = <20>;
+		};
+	};
+
 	coreboard_i2c0: i2c0-pins {
 		scl-pins {
 			espressif,route-name = "i2c0.scl";
@@ -132,10 +139,6 @@
 	status = "okay";
 };
 
-&cam {
-	status = "okay";
-};
-
 &cordic {
 	status = "okay";
 };
@@ -153,5 +156,16 @@
 };
 
 &rmt {
+	pinctrl-0 = <&coreboard_rmt>;
+	status = "okay";
+};
+
+&dma2d {
+	status = "okay";
+};
+
+/* The board routes the high-speed OTG port to a host Type-A connector. */
+&usb_otghs {
+	dr_mode = "host";
 	status = "okay";
 };

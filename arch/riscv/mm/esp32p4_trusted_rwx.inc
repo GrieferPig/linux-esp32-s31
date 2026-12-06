@@ -12,14 +12,14 @@
 /* Scratch, used only with p4_hw_lock held. */
 static const struct p4_pmp_perm_map p4_trusted_empty_map;
 static struct p4_trusted_entry p4_trusted_plan[P4_PMP_DYN_MAX];
-static DECLARE_BITMAP(p4_t_valid, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_t_cow, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_t_cow_file, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_t_cow_zero, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_t_cow_anon, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_t_cow_other, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_t_media_deny, P4_MMU_USER_SLOTS);
-static DECLARE_BITMAP(p4_t_foreign, P4_MMU_USER_SLOTS);
+static DECLARE_BITMAP(p4_t_valid, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_t_cow, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_t_cow_file, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_t_cow_zero, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_t_cow_anon, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_t_cow_other, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_t_media_deny, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_t_foreign, P4_MMU_USER_SLOT_CAP);
 
 enum p4_trusted_slot_class {
 	P4_TSLOT_NONE = 0,
@@ -97,7 +97,7 @@ static __p4_sram_text bool p4_trusted_program(struct p4_cpu_state *state, unsign
  * NAPOT entries cannot supply that bound. The two-state recurrence tracks
  * whether the previous run ended with TOR; a gap always needs a new anchor.
  */
-#define P4_TRUSTED_PLAN_INF (2 * P4_MMU_USER_SLOTS + 1)
+#define P4_TRUSTED_PLAN_INF (2 * P4_MMU_USER_SLOT_CAP + 1)
 #define P4_TRUSTED_PLAN_SAMPLES 32
 
 struct p4_trusted_run {
@@ -111,7 +111,7 @@ struct p4_trusted_sample {
 	u16 kernel, holes, unknown, zero, anon_shared, file, other_ro;
 };
 
-static struct p4_trusted_run p4_trusted_runs[P4_MMU_USER_SLOTS];
+static struct p4_trusted_run p4_trusted_runs[P4_MMU_USER_SLOT_CAP];
 static struct p4_trusted_sample p4_trusted_samples[P4_TRUSTED_PLAN_SAMPLES];
 static unsigned int p4_trusted_samples_total;
 static u64 p4_trusted_paired_plans, p4_trusted_paired_old_fails;

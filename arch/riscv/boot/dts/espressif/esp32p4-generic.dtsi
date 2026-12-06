@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
 
+#include <dt-bindings/memory/esp32p4-l2mem.h>
 #include "esp32p4.dtsi"
 
 / {
@@ -11,3 +12,27 @@
 };
 
 #include "esp32p4-16m.dtsi"
+
+/*
+ * TRM ch.9: the 256 KiB L2 cache leaves the middle HP L2MEM bank
+ * usable on rev1.3 and rev3.x. Linux reuses the U-Boot/SPL memory
+ * after handoff. 0x8ff... is the uncached alias of 0x4ff....
+ * Keep the DMA window outside the kernel linker hot-text section.
+ */
+&{/reserved-memory} {
+	p4_dma: dma-pool@8ff6b000 {
+		compatible = "shared-dma-pool";
+		reg = <ESP32P4_DMA_BASE ESP32P4_DMA_SIZE>;
+		no-map;
+		linux,dma-default;
+		espressif,esp32p4-dma-sram;
+	};
+};
+
+#define ESP32P4_SOC_DMA_RANGES <0x48000000 0x48000000 0x04000000>, \
+			       <(ESP32P4_DMA_BASE - ESP32P4_L2MEM_BUS_ALIAS) ESP32P4_DMA_BASE ESP32P4_DMA_SIZE>
+
+&{/soc} {
+	dma-noncoherent;
+	dma-ranges = ESP32P4_SOC_DMA_RANGES;
+};

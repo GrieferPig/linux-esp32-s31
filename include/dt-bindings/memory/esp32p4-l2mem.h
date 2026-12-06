@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause) */
+#ifndef _DT_BINDINGS_MEMORY_ESP32P4_L2MEM_H
+#define _DT_BINDINGS_MEMORY_ESP32P4_L2MEM_H
+
+/* TRM ch.9: common middle HP L2MEM bank in 256 KiB L2-cache mode. */
+#define ESP32P4_SRAM_TEXT_BASE	0x4ff40000
+#define ESP32P4_L2MEM_BUS_ALIAS	0x40000000
+#define ESP32P4_DMA_BASE	0x8ff6b000
+#define ESP32P4_DMA_SIZE	0x8000
+#define ESP32P4_NOR_WORK_BASE	0x8ff7d000
+#define ESP32P4_NOR_WORK_SIZE	0x3000
+
+#endif

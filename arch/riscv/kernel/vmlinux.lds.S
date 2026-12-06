@@ -13,6 +13,7 @@
 
 #include <asm/pgtable.h>
 #ifdef CONFIG_ESP32P4_XIP
+#include <dt-bindings/memory/esp32p4-l2mem.h>
 #define LOAD_OFFSET CONFIG_ESP32P4_XIP_PHYS_ADDR
 #define RO_AFTER_INIT_DATA
 #else
@@ -219,12 +220,12 @@ SECTIONS
 #ifdef CONFIG_ESP32P4_XIP
 	/*
 	 * Place hot P4 MMU text in cached HP L2MEM SRAM (TRM ch.9 System and Memory:
-	 * HP L2MEM cached alias 0x4ff00000..0x4ff7ffff; 0x4ff40000..0x4ff7d000 is
-	 * free before nor-work@8ff7d000). Packed after initialized data in xipImage
+	 * The CPU alias of the DMA pool must not overlap this section).
+	 * The same layout constants are used by the P4 DTS. Packed after initialized data in xipImage
 	 * and copied to SRAM by hart 0 in head.S before kernel init.
 	 */
 	__p4_sram_text_load = ALIGN(__esp32p4_data_load + (_edata - __init_begin), 4);
-	.p4_sram.text 0x4ff40000 : AT(__p4_sram_text_load - CONFIG_ESP32P4_XIP_PHYS_ADDR) {
+	.p4_sram.text ESP32P4_SRAM_TEXT_BASE : AT(__p4_sram_text_load - CONFIG_ESP32P4_XIP_PHYS_ADDR) {
 		__p4_sram_text_start = .;
 		*(.p4_sram.text)
 		*arch/riscv/lib/memcpy.o(TEXT_MAIN)
@@ -245,8 +246,10 @@ SECTIONS
 		. = ALIGN(4);
 		__p4_sram_text_end = .;
 	}
-	ASSERT(__p4_sram_text_end <= 0x4ff7d000,
-	       "P4 SRAM hot text exceeds free HP L2MEM window (0x4ff40000..0x4ff7d000)")
+	ASSERT(__p4_sram_text_end <= ESP32P4_DMA_BASE - ESP32P4_L2MEM_BUS_ALIAS,
+	       "P4 SRAM hot text overlaps the DMA pool")
+	ASSERT(ESP32P4_DMA_BASE + ESP32P4_DMA_SIZE <= ESP32P4_NOR_WORK_BASE,
+	       "P4 DMA pool overlaps the NOR workspace")
 	. = _edata;
 	__esp32p4_xip_size = ABSOLUTE((__p4_sram_text_load - _start) +
 				      (__p4_sram_text_end - __p4_sram_text_start));
