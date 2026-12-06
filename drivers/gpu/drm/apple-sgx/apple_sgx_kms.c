@@ -925,6 +925,10 @@ static void sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *
 
 	if (!np)
 		return;
+	if (!of_device_is_available(np)) {
+		of_node_put(np);
+		return;
+	}
 	kms->clcd = of_iomap(np, 0);
 	kms->clcd_pos = of_iomap(np, 1);
 	if (kms->clcd && kms->clcd_pos && readl(kms->clcd + SGX_CLCD_L0_BASE) == fb->start &&
