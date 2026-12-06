@@ -79,6 +79,17 @@
 #define PVR_STREAM_EXTHDR_GEOM_G5P_VALID PVR_STREAM_EXTHDR_GEOM_G5P_REGS
 
 /*
+ * Stream extension header - Geometry, Apple A11 (G10P): the StartTA registers
+ * beyond the Rogue command, HWRT dataset and free list
+ * (struct pvr_apple_g10p_geom_regs). Required on the A11.
+ */
+#define PVR_STREAM_EXTHDR_TYPE_GEOM_G10P 3U
+
+#define PVR_STREAM_EXTHDR_GEOM_G10P_REGS BIT(0U)
+
+#define PVR_STREAM_EXTHDR_GEOM_G10P_VALID PVR_STREAM_EXTHDR_GEOM_G10P_REGS
+
+/*
  * Stream extension header - Fragment 0
  */
 #define PVR_STREAM_EXTHDR_TYPE_FRAG0 0U
@@ -107,6 +118,17 @@
 #define PVR_STREAM_EXTHDR_FRAG_G5P_REGS BIT(0U)
 
 #define PVR_STREAM_EXTHDR_FRAG_G5P_VALID PVR_STREAM_EXTHDR_FRAG_G5P_REGS
+
+/*
+ * Stream extension header - Fragment, Apple A11 (G10P): the Start3D registers
+ * beyond the Rogue command and HWRT dataset
+ * (struct pvr_apple_g10p_frag_regs). Required on the A11.
+ */
+#define PVR_STREAM_EXTHDR_TYPE_FRAG_G10P 3U
+
+#define PVR_STREAM_EXTHDR_FRAG_G10P_REGS BIT(0U)
+
+#define PVR_STREAM_EXTHDR_FRAG_G10P_VALID PVR_STREAM_EXTHDR_FRAG_G10P_REGS
 
 /*
  * Stream extension header - Compute 0

@@ -166,6 +166,54 @@ struct pvr_apple_g5p_cmd_compute {
 	struct pvr_apple_g5p_compute_regs g5p;
 };
 
+/*
+ * Apple A11 (T8015, G10P): geometry registers of StartTA beyond the Rogue
+ * command, the HWRT dataset and the free list
+ * (PVR_STREAM_EXTHDR_TYPE_GEOM_G10P).
+ */
+struct pvr_apple_g10p_geom_regs {
+	u64 wclamp;			/* regs64[1]: W-clamp pair */
+	u64 tile_mode;			/* regs64[4]: tile mode (0xa000: 32x32, 1 sample) */
+	u64 sample_pos;			/* regs64[5]: sample positions (0x88) */
+	u64 ctx_state[2];		/* regs64[6..7]: context state buffers */
+	u64 vdm_call_stack;		/* regs64[9]: VDM call stack */
+	u64 units[3];			/* cmd +0x88: per-unit buffers (addr | size<<1 | 1) */
+	u64 fl_buf[2];			/* free list +0x38 / +0x58 scratch buffers */
+	u64 r64_0;			/* regs64[0] */
+	u64 r64_8;			/* regs64[8] */
+	u32 r_10130;			/* regs32[1] */
+	u32 padding;
+};
+
+struct pvr_apple_g10p_cmd_geom {
+	struct rogue_fwif_cmd_geom cmd;
+	struct pvr_apple_g10p_geom_regs g10p;
+};
+
+/*
+ * Apple A11 (T8015, G10P): fragment registers of Start3D beyond the Rogue
+ * command and the HWRT dataset (PVR_STREAM_EXTHDR_TYPE_FRAG_G10P).
+ */
+struct pvr_apple_g10p_frag_regs {
+	u64 tile_mode;			/* f64[0] (0x10008): tile mode (0xa000: 32x32) */
+	u64 bg[2];			/* f64[1..2] (0x15368/0x15370): background header, ESL */
+	u64 sample_pos;			/* f64[3] (0x10018): sample positions (0x88) */
+	u64 r_15048;			/* f64[8] (0x15048): render target height<<32 | width */
+	u64 r_15328[4];			/* f64[12..15] (0x15328..0x15340) */
+	u64 isp_rgn;			/* f64[17] (0x16048): (5 * mx * my) >> 2 */
+	u64 r_10038;			/* f64[18] (0x10038) */
+	u64 units[3];			/* cmd +0x100: per-unit buffers */
+	u32 eot[2];			/* f32[0..1] (0x15378/0x15380): end-of-tile header, ESL */
+	u32 line[6];			/* f32[2..7] (0x15120..0x15148): line rasterization */
+	u32 tib;			/* f32[9] (0x11f70): tilebuffer size units */
+	u32 r_15358;			/* f32[12] (0x15358): kext constant (0x1f) */
+};
+
+struct pvr_apple_g10p_cmd_frag {
+	struct rogue_fwif_cmd_frag cmd;
+	struct pvr_apple_g10p_frag_regs g10p;
+};
+
 /* The ioctls whose time debugfs apple_jobs shows (pvr_apple_ioctl_time()) */
 enum pvr_apple_ioctl {
 	APPLE_IOCTL_CREATE_BO,

@@ -584,3 +584,102 @@ const struct pvr_stream_cmd_defs pvr_apple_g5p_cmd_compute_stream = {
 
 	.dest_size = sizeof(struct pvr_apple_g5p_cmd_compute),
 };
+
+/*
+ * Apple A11 (T8015, G10P): the Rogue geometry and fragment commands followed
+ * by the StartTA / Start3D registers that the Rogue command and HWRT dataset
+ * do not carry.
+ */
+static const struct pvr_stream_def pvr_apple_g10p_geom_regs_stream[] = {
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.wclamp, 64),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.tile_mode, 64),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.sample_pos, 64),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_geom, g10p.ctx_state),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.vdm_call_stack, 64),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_geom, g10p.units),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_geom, g10p.fl_buf),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.r64_0, 64),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.r64_8, 64),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_geom, g10p.r_10130, 32),
+};
+
+static const struct pvr_stream_ext_def pvr_apple_g10p_geom_ext_streams[] = {
+	{
+		.stream = pvr_apple_g10p_geom_regs_stream,
+		.stream_len = ARRAY_SIZE(pvr_apple_g10p_geom_regs_stream),
+		.header_mask = PVR_STREAM_EXTHDR_GEOM_G10P_REGS,
+	},
+};
+
+static const struct pvr_stream_ext_header pvr_apple_g10p_geom_ext_headers[] = {
+	[PVR_STREAM_EXTHDR_TYPE_GEOM0] = {
+		.ext_streams = cmd_geom_ext_streams_0,
+		.ext_streams_num = ARRAY_SIZE(cmd_geom_ext_streams_0),
+		.valid_mask = PVR_STREAM_EXTHDR_GEOM0_VALID,
+	},
+	[PVR_STREAM_EXTHDR_TYPE_GEOM_G10P] = {
+		.ext_streams = pvr_apple_g10p_geom_ext_streams,
+		.ext_streams_num = ARRAY_SIZE(pvr_apple_g10p_geom_ext_streams),
+		.valid_mask = PVR_STREAM_EXTHDR_GEOM_G10P_VALID,
+	},
+};
+
+const struct pvr_stream_cmd_defs pvr_apple_g10p_cmd_geom_stream = {
+	.type = PVR_STREAM_TYPE_GEOM,
+
+	.main_stream = rogue_fwif_cmd_geom_stream,
+	.main_stream_len = ARRAY_SIZE(rogue_fwif_cmd_geom_stream),
+
+	.ext_nr_headers = ARRAY_SIZE(pvr_apple_g10p_geom_ext_headers),
+	.ext_headers = pvr_apple_g10p_geom_ext_headers,
+
+	.dest_size = sizeof(struct pvr_apple_g10p_cmd_geom),
+};
+
+static const struct pvr_stream_def pvr_apple_g10p_frag_regs_stream[] = {
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.tile_mode, 64),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.bg),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.sample_pos, 64),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.r_15048, 64),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.r_15328),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.isp_rgn, 64),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.r_10038, 64),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.units),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.eot),
+	PVR_STREAM_DEF_ARRAY(pvr_apple_g10p_cmd_frag, g10p.line),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.tib, 32),
+	PVR_STREAM_DEF(pvr_apple_g10p_cmd_frag, g10p.r_15358, 32),
+};
+
+static const struct pvr_stream_ext_def pvr_apple_g10p_frag_ext_streams[] = {
+	{
+		.stream = pvr_apple_g10p_frag_regs_stream,
+		.stream_len = ARRAY_SIZE(pvr_apple_g10p_frag_regs_stream),
+		.header_mask = PVR_STREAM_EXTHDR_FRAG_G10P_REGS,
+	},
+};
+
+static const struct pvr_stream_ext_header pvr_apple_g10p_frag_ext_headers[] = {
+	[PVR_STREAM_EXTHDR_TYPE_FRAG0] = {
+		.ext_streams = cmd_frag_ext_streams_0,
+		.ext_streams_num = ARRAY_SIZE(cmd_frag_ext_streams_0),
+		.valid_mask = PVR_STREAM_EXTHDR_FRAG0_VALID,
+	},
+	[PVR_STREAM_EXTHDR_TYPE_FRAG_G10P] = {
+		.ext_streams = pvr_apple_g10p_frag_ext_streams,
+		.ext_streams_num = ARRAY_SIZE(pvr_apple_g10p_frag_ext_streams),
+		.valid_mask = PVR_STREAM_EXTHDR_FRAG_G10P_VALID,
+	},
+};
+
+const struct pvr_stream_cmd_defs pvr_apple_g10p_cmd_frag_stream = {
+	.type = PVR_STREAM_TYPE_FRAG,
+
+	.main_stream = rogue_fwif_cmd_frag_stream,
+	.main_stream_len = ARRAY_SIZE(rogue_fwif_cmd_frag_stream),
+
+	.ext_nr_headers = ARRAY_SIZE(pvr_apple_g10p_frag_ext_headers),
+	.ext_headers = pvr_apple_g10p_frag_ext_headers,
+
+	.dest_size = sizeof(struct pvr_apple_g10p_cmd_frag),
+};
