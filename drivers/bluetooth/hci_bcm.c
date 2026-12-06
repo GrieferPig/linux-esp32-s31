@@ -128,6 +128,7 @@ struct bcm_apple_data {
  * @irq: interrupt triggered by HOST_WAKE_BT pin
  * @irq_active_low: whether @irq is active low
  * @irq_acquired: flag to show if IRQ handler has been assigned
+ * @irq_wake_enabled: whether @irq is currently armed for system wake
  * @hu: pointer to HCI UART controller struct,
  *	used to disable flow control during runtime suspend and system sleep
  * @is_suspended: whether flow control is currently disabled
@@ -150,6 +151,8 @@ struct bcm_apple_data {
  *	board comes with modules from several vendors
  * @apple_data: validated unit identity and Apple radio setup data
  * @power_off_on_close: power-cycle the controller across HCI opens
+ * @serdev_closed: serdev port is closed or closing (protected by
+ *	bcm_device_lock)
  * @hci_open: original serdev HCI open callback
  * @hci_close: original serdev HCI close callback
  */
@@ -182,6 +185,7 @@ struct bcm_device {
 	int			irq;
 	bool			irq_active_low;
 	bool			irq_acquired;
+	bool			irq_wake_enabled;
 
 #ifdef CONFIG_PM
 	struct hci_uart		*hu;
@@ -197,6 +201,7 @@ struct bcm_device {
 	bool			broken_ext_create_conn;
 	bool			use_bdaddr_property;
 	bool			power_off_on_close;
+	bool			serdev_closed;
 	int			(*hci_open)(struct hci_dev *hdev);
 	int			(*hci_close)(struct hci_dev *hdev);
 	bool			no_uart_clock_set;
@@ -602,6 +607,39 @@ err_unset_hu:
 	return err;
 }
 
+static void bcm_disable_irq_wake(struct bcm_device *bdev)
+{
+	int err;
+
+	if (!bdev->irq_wake_enabled)
+		return;
+
+	err = disable_irq_wake(bdev->irq);
+	if (err) {
+		dev_warn(bdev->dev, "failed to disable irq wake: %d\n", err);
+		return;
+	}
+
+	bdev->irq_wake_enabled = false;
+	bt_dev_dbg(bdev, "BCM irq: disabled");
+}
+
+static void bcm_free_irq(struct bcm_device *bdev)
+{
+	if (!IS_ENABLED(CONFIG_PM))
+		return;
+
+	bcm_disable_irq_wake(bdev);
+	if (!bdev->irq_acquired)
+		return;
+
+	devm_free_irq(bdev->dev, bdev->irq, bdev);
+	bdev->irq_acquired = false;
+	device_init_wakeup(bdev->dev, false);
+	pm_runtime_dont_use_autosuspend(bdev->dev);
+	pm_runtime_disable(bdev->dev);
+}
+
 static int bcm_close(struct hci_uart *hu)
 {
 	struct bcm_data *bcm = hu->priv;
@@ -623,12 +661,7 @@ static int bcm_close(struct hci_uart *hu)
 	}
 
 	if (bdev) {
-		if (IS_ENABLED(CONFIG_PM) && bdev->irq_acquired) {
-			devm_free_irq(bdev->dev, bdev->irq, bdev);
-			device_init_wakeup(bdev->dev, false);
-			pm_runtime_dont_use_autosuspend(bdev->dev);
-			pm_runtime_disable(bdev->dev);
-		}
+		bcm_free_irq(bdev);
 
 		err = bcm_gpio_set_power(bdev, false);
 		if (err)
@@ -671,6 +704,8 @@ static int bcm_apple_hci_open(struct hci_dev *hdev)
 
 	mutex_lock(&bcm_device_lock);
 	err = dev->res_enabled ? 0 : bcm_gpio_set_power(dev, true);
+	if (!err)
+		dev->serdev_closed = false;
 	mutex_unlock(&bcm_device_lock);
 	if (err) {
 		close_err = dev->hci_close(hdev);
@@ -689,12 +724,22 @@ static int bcm_apple_hci_close(struct hci_dev *hdev)
 	struct bcm_device *dev = bcm->dev;
 	int err;
 
+	mutex_lock(&bcm_device_lock);
+	dev->serdev_closed = true;
+	bcm_free_irq(dev);
+#ifdef CONFIG_PM
+	dev->is_suspended = false;
+#endif
+	mutex_unlock(&bcm_device_lock);
+
 	err = dev->hci_close(hdev);
 	if (err)
 		return err;
 
 	mutex_lock(&bcm_device_lock);
 	err = dev->res_enabled ? bcm_gpio_set_power(dev, false) : 0;
+	if (!err)
+		pm_runtime_set_suspended(dev->dev);
 	mutex_unlock(&bcm_device_lock);
 	if (err)
 		bt_dev_err(hdev, "Failed to power off controller: %d", err);
@@ -1043,6 +1088,20 @@ static int bcm_resume_device(struct device *dev)
 #endif
 
 #ifdef CONFIG_PM_SLEEP
+static bool bcm_device_active(struct bcm_device *bdev)
+{
+	if (!bdev->hu)
+		return false;
+
+	if (bdev->hu->serdev &&
+	    (bdev->serdev_closed ||
+	     !test_bit(HCI_UART_PROTO_READY, &bdev->hu->flags) ||
+	     !bdev->res_enabled))
+		return false;
+
+	return true;
+}
+
 /* suspend callback */
 static int bcm_suspend(struct device *dev)
 {
@@ -1059,16 +1118,19 @@ static int bcm_suspend(struct device *dev)
 	 */
 	mutex_lock(&bcm_device_lock);
 
-	if (!bdev->hu)
+	if (!bcm_device_active(bdev))
 		goto unlock;
 
 	if (pm_runtime_active(dev))
 		bcm_suspend_device(dev);
 
-	if (device_may_wakeup(dev) && bdev->irq > 0) {
+	if (bdev->irq_acquired && !bdev->irq_wake_enabled &&
+	    device_may_wakeup(dev) && bdev->irq > 0) {
 		error = enable_irq_wake(bdev->irq);
-		if (!error)
+		if (!error) {
+			bdev->irq_wake_enabled = true;
 			bt_dev_dbg(bdev, "BCM irq: enabled");
+		}
 	}
 
 unlock:
@@ -1081,7 +1143,7 @@ unlock:
 static int bcm_resume(struct device *dev)
 {
 	struct bcm_device *bdev = dev_get_drvdata(dev);
-	int err = 0;
+	int err;
 
 	bt_dev_dbg(bdev, "resume: is_suspended %d", bdev->is_suspended);
 
@@ -1093,24 +1155,20 @@ static int bcm_resume(struct device *dev)
 	 */
 	mutex_lock(&bcm_device_lock);
 
-	if (!bdev->hu)
+	if (!bcm_device_active(bdev))
 		goto unlock;
 
-	if (device_may_wakeup(dev) && bdev->irq > 0) {
-		disable_irq_wake(bdev->irq);
-		bt_dev_dbg(bdev, "BCM irq: disabled");
-	}
+	bcm_disable_irq_wake(bdev);
 
 	err = bcm_resume_device(dev);
-
-unlock:
-	mutex_unlock(&bcm_device_lock);
-
 	if (!err) {
 		pm_runtime_disable(dev);
 		pm_runtime_set_active(dev);
 		pm_runtime_enable(dev);
 	}
+
+unlock:
+	mutex_unlock(&bcm_device_lock);
 
 	return 0;
 }
