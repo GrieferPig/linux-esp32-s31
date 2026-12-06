@@ -735,6 +735,14 @@
 				compatible = "apple,t8010-aop-gyro";
 			};
 
+			aop_compass: compass {
+				compatible = "apple,t8020-aop-compass", "apple,t8015-aop-compass";
+			};
+
+			aop_pressure: pressure {
+				compatible = "apple,t8020-aop-pressure", "apple,t8010-aop-pressure";
+			};
+
 			/*
 			 * The link to the SMC. iBoot reserves the last 8 KiB of
 			 * the AOP's SRAM for its rings (smc-shared-region-base/

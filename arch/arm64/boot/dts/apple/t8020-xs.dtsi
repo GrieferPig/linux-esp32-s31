@@ -17,6 +17,7 @@
 		/* m1n1 fills MAC addresses, antenna SKU and calibration through these */
 		wifi0 = &wifi0;
 		bluetooth0 = &bluetooth0;
+		aop = &aop; /* m1n1 passes the AOP its boot arguments and calibration */
 	};
 
 	/*
@@ -92,32 +93,16 @@
 };
 
 /*
- * Sensors on the AOP's I2C masters, driven from Linux while the AOP stays
- * stopped (these boards do not run its firmware): the CT721 light sensor
- * on i2cm0, the HSCDTD602A compass and the BMP284 barometer on i2cm1, at
- * the addresses the AOP firmware uses.
+ * The AOP runs its firmware (Firmware/AOP/aopfw-iphone11aop) and owns its I2C
+ * masters with the light sensor, compass and barometer on them; Linux reads
+ * the sensors through its services.
  */
-&aop_i2c0 {
+&aop {
+	firmware-name = "apple/aop-iphone11.bin";
+	apple,aop-memory-alignment = <0x80>;
+	apple,has-baseband;
+	apple,pmu-arc-reset;
 	status = "okay";
-
-	light-sensor@29 {
-		compatible = "apple,ct721";
-		reg = <0x29>;
-	};
-};
-
-&aop_i2c1 {
-	status = "okay";
-
-	magnetometer@e {
-		compatible = "alps,hscdtd602a";
-		reg = <0x0e>;
-	};
-
-	pressure@76 {
-		compatible = "bosch,bmp284";
-		reg = <0x76>;
-	};
 };
 
 /* Input and battery rails, 48.16 fixed point ("ioft") */
@@ -199,4 +184,22 @@
 		ana-supply = <&touch_ana>;
 		clocks = <&touchclk>;
 	};
+};
+
+/*
+ * Measured on an iPhone XS Max, as on the iPhone XR: upright y = -1 g, on
+ * its left side x = -1 g, flat screen up z = -1 g; iio-sensor-proxy takes
+ * upright as negative y and needs z flipped. The gyroscope reads turns
+ * about z while flat with z positive, as the XR's.
+ */
+&aop_accel {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "-1";
+};
+
+&aop_gyro {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "1";
 };
