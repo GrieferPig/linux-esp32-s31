@@ -834,6 +834,19 @@
 		};
 
 		/*
+		 * The OLED phones' brightness: the panel takes MIPI DCS 0x51 with an
+		 * 11-bit level, sent through the generic packet registers of the DSI
+		 * host (mipi_dsi below, same window). Only a board without a driver on
+		 * mipi_dsi enables it.
+		 */
+		dsi_bl: backlight@230400000 {
+			compatible = "apple,t8020-dsi-bl", "apple,dsi-bl";
+			reg = <0x2 0x30400000 0x0 0x100>;
+			power-domains = <&ps_mipi_dsi>;
+			status = "disabled";
+		};
+
+		/*
 		 * The backlight level goes out over DWI. Only the devices
 		 * with an LCD have a backlight on it; the OLED phones set
 		 * their brightness at the panel.

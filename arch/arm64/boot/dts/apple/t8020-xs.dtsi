@@ -144,6 +144,17 @@
 };
 
 /*
+ * The OLED panel's brightness (ADT /backlight: DBVMax 2047, DBVMin 139),
+ * as on the iPhone X; iBoot leaves it at 740.
+ */
+&dsi_bl {
+	max-brightness = <2047>;
+	apple,min-dbv = <139>;
+	default-brightness-level = <740>;
+	status = "okay";
+};
+
+/*
  * Touch (ADT /arm-io/spi1/multi-touch, "hid-transport,k1", hbpp-version
  * 0x105): the iPhone X's controller, on SPI1 with chip select AP GPIO 67
  * (function-enable_cs), reset AP GPIO 5 (function-reset), its interrupt AOP

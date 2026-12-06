@@ -25,6 +25,7 @@ properties:
     items:
       - enum:
           - apple,t8015-dsi-bl
+          - apple,t8020-dsi-bl
       - const: apple,dsi-bl
 
   reg:
