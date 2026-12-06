@@ -1821,6 +1821,20 @@ static const struct isp_mode isp_s8000_front_modes[] = {
 };
 
 /*
+ * The iPhone SE (N69/N69u, platform 0x84): the 6s's 12 MP rear camera
+ * and a 1.2 MP front camera (OV9762, presets 1 1376x776 and 0 1280x960
+ * at 30 fps).
+ */
+static const struct isp_mode isp_s8000_se_front_modes[] = {
+	S8000_FRONT(1280, 720, 1, 1376, 776, 192, 32),
+	S8000_FRONT(640, 360, 1, 1376, 776, 192, 32),
+	S8000_FRONT(1376, 776, 1, 1376, 776, 192, 32, .unlisted = true),
+	S8000_FRONT(1280, 960, 0, 1280, 960, 192, 32),
+	S8000_FRONT(1024, 768, 0, 1280, 960, 192, 32),
+	S8000_FRONT(640, 480, 0, 1280, 960, 192, 32),
+};
+
+/*
  * The iPad 7 (J171, platform 0x28; J172, 0x29): an 8 MP rear and a 1.2 MP
  * front camera.
  * The presets are the firmware's sensor mode tables for the sensors the
@@ -4300,6 +4314,20 @@ static const struct isp_cam isp_s8000_cams[] = {
 	  .modes = isp_s8000_front_modes, .n_modes = ARRAY_SIZE(isp_s8000_front_modes) },
 };
 
+static const struct isp_cam isp_s8000_se_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .af = true, .torch = true,
+	  .modes = isp_s8000_rear_modes, .n_modes = ARRAY_SIZE(isp_s8000_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2,
+	  .front = true,
+	  .modes = isp_s8000_se_front_modes,
+	  .n_modes = ARRAY_SIZE(isp_s8000_se_front_modes) },
+};
+
+static const struct isp_board isp_s8000_boards[] = {
+	{ 0x84, isp_s8000_se_cams, ARRAY_SIZE(isp_s8000_se_cams) },
+};
+
 static const struct isp_soc isp_s8000 = {
 	.name = "s8000-isp",
 	.fw_name = "apple/isp-s8000.bin",
@@ -4321,6 +4349,8 @@ static const struct isp_soc isp_s8000 = {
 	.model = "S8000",
 	.cams = isp_s8000_cams,
 	.n_cams = ARRAY_SIZE(isp_s8000_cams),
+	.boards = isp_s8000_boards,
+	.n_boards = ARRAY_SIZE(isp_s8000_boards),
 	.a8_stream = true,
 	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
 	.torch_levels = isp_s8000_torch_levels,
