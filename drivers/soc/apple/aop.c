@@ -1450,6 +1450,49 @@ void apple_aop_stream_stop(struct apple_aop_stream *stream)
 }
 EXPORT_SYMBOL_GPL(apple_aop_stream_stop);
 
+void apple_aop_stream_suspend(struct apple_aop_stream *stream)
+{
+	int ret;
+
+	cancel_delayed_work_sync(&stream->idle_work);
+	mutex_lock(&stream->lock);
+	mutex_lock(&stream->push_lock);
+	stream->push_enabled = false;
+	mutex_unlock(&stream->push_lock);
+
+	if (stream->streaming) {
+		ret = apple_aop_stream_stop_locked(stream);
+		if (ret)
+			dev_warn(stream->service->aop->dev,
+				 "service %s: failed to stop stream on suspend: %d\n",
+				 stream->service->name, ret);
+	}
+	mutex_unlock(&stream->lock);
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_suspend);
+
+void apple_aop_stream_resume(struct apple_aop_stream *stream)
+{
+	int ret = 0;
+
+	mutex_lock(&stream->lock);
+	if (stream->buffer_active) {
+		if (!stream->streaming)
+			ret = apple_aop_stream_start_locked(stream, stream->interval_us);
+		if (ret)
+			dev_warn(stream->service->aop->dev,
+				 "service %s: failed to restart stream on resume: %d\n",
+				 stream->service->name, ret);
+		mutex_lock(&stream->push_lock);
+		stream->push_enabled = true;
+		mutex_unlock(&stream->push_lock);
+	} else if (stream->streaming && !stream->waiters) {
+		apple_aop_stream_arm_idle_locked(stream);
+	}
+	mutex_unlock(&stream->lock);
+}
+EXPORT_SYMBOL_GPL(apple_aop_stream_resume);
+
 int apple_aop_stream_sample_get(struct apple_aop_stream *stream)
 {
 	unsigned long flags;

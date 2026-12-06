@@ -110,6 +110,8 @@ void apple_aop_stream_init(struct apple_aop_stream *stream,
 			   const struct apple_aop_service *service,
 			   u32 default_interval_us, bool raw_stream);
 void apple_aop_stream_stop(struct apple_aop_stream *stream);
+void apple_aop_stream_suspend(struct apple_aop_stream *stream);
+void apple_aop_stream_resume(struct apple_aop_stream *stream);
 int apple_aop_stream_sample_get(struct apple_aop_stream *stream);
 void apple_aop_stream_sample_put(struct apple_aop_stream *stream);
 int apple_aop_stream_buffer_enable(struct apple_aop_stream *stream);
