@@ -20,3 +20,8 @@
 &touchscreen {
 	firmware-name = "apple/j82-fwstart.z2fw";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x3c>;
+};
