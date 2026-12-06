@@ -275,7 +275,7 @@ patternProperties:
         description: The sensor's mounting rotation in the device.
 
     patternProperties:
-      "^apple,(low-temp-accel-offset|(accel|gyro)-(sensitivity|interrupt)-calibration|(accel|gyro)-range-sensitivity-cal|gyro-trim-calibration|pressure-(offset-calibration|accel-sensitivity|heater-resistance))$":
+      "^apple,(low-temp-accel-offset|(accel|gyro)-(sensitivity|interrupt)-calibration|(accel|gyro)-range-sensitivity-cal|gyro-trim-calibration|pressure-(offset-calibration|accel-sensitivity|heater-resistance)|compass-(calibration|orientation|sens-calibration))$":
         $ref: /schemas/types.yaml#/definitions/uint8-array
         maxItems: 64
         description:
