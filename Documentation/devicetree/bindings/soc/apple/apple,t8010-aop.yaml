@@ -254,25 +254,53 @@ properties:
     additionalProperties: false
 
 patternProperties:
-  "^(accel|gyro|compass|pressure)$":
+  "^(accel|gyro|compass|pressure|als)$":
     type: object
     description:
       A sensor served by the AOP firmware, named like the firmware's service.
     properties:
       compatible:
-        enum:
-          - apple,s8000-aop-accel
-          - apple,s8000-aop-compass
-          - apple,s8000-aop-gyro
-          - apple,s8000-aop-pressure
-          - apple,t8010-aop-accel
-          - apple,t8010-aop-gyro
-          - apple,t8010-aop-compass
-          - apple,t8010-aop-pressure
-          - apple,t8015-aop-compass
+        oneOf:
+          - enum:
+              - apple,s8000-aop-accel
+              - apple,s8000-aop-compass
+              - apple,s8000-aop-gyro
+              - apple,s8000-aop-pressure
+              - apple,t8010-aop-accel
+              - apple,t8010-aop-gyro
+              - apple,t8010-aop-compass
+              - apple,t8010-aop-pressure
+              - apple,t8015-aop-compass
+              - apple,t8020-aop-als
+          - items:
+              - const: apple,t8020-aop-compass
+              - const: apple,t8015-aop-compass
+          - items:
+              - const: apple,t8020-aop-pressure
+              - const: apple,t8010-aop-pressure
+
+      apple,als-calibration:
+        $ref: /schemas/types.yaml#/definitions/uint8-array
+        maxItems: 1024
+        description:
+          The unit's light sensor calibration from the Apple device tree.
+          No bootloader sets this property on A12 devices yet. The driver
+          hands the calibration to the firmware as a property of the als
+          service.
 
       mount-matrix:
         description: The sensor's mounting rotation in the device.
+
+    allOf:
+      - if:
+          properties:
+            compatible:
+              not:
+                contains:
+                  const: apple,t8020-aop-als
+        then:
+          properties:
+            apple,als-calibration: false
 
     patternProperties:
       "^apple,(low-temp-accel-offset|(accel|gyro)-(sensitivity|interrupt)-calibration|(accel|gyro)-range-sensitivity-cal|gyro-trim-calibration|pressure-(offset-calibration|accel-sensitivity|heater-resistance)|compass-(calibration|orientation|sens-calibration))$":
