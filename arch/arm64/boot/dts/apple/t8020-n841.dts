@@ -95,99 +95,22 @@
 			regulator-boot-on;
 		};
 	};
-
-	/*
-	 * The top speaker's amplifier, ADT i2c2/audio-speaker-top
-	 * ("audio-control,cs35l27"). Its reset, AP GPIO 136, is encoded in
-	 * the ADT like the touch controller's active-low reset. Its
-	 * interrupt is AP GPIO 131; the level-low type is the Cirrus
-	 * amplifiers' open-drain IRQ (inferred), and the driver does not use
-	 * it yet. MCLK and the TDM link come from MCA cluster 2 (mca2a), whose
-	 * bit clock at 250 per frame is the 12 MHz MCLK.
-	 */
-	speaker_top: amplifier@40 {
-		compatible = "cirrus,cs35l27";
-		reg = <0x40>;
-		reset-gpios = <&pinctrl_ap 136 GPIO_ACTIVE_LOW>;
-		interrupt-parent = <&pinctrl_ap>;
-		interrupts = <131 IRQ_TYPE_LEVEL_LOW>;
-		clocks = <&mca 2>;
-		clock-names = "mclk";
-		#sound-dai-cells = <0>;
-		sound-name-prefix = "Top";
-	};
 };
 
-/* The shim records of the endpoints in use (ADT mca2/mca2a dma-channels) */
-&sio {
-	apple,dma-configs = <0x30 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
-			    <0x31 0x21 0x0 0x240 0x180 0x0 0x0 0x0>,
-			    /* ADT mca1a: the microphone's receive channel */
-			    <0x2d 0x21 0x0 0x4b0 0x300 0x0 0x0 0x0>;
+/* The AOP firmware comes from the IPSW (Firmware/AOP/aopfw-iphone11baop). */
+&aop {
+	firmware-name = "apple/aop-iphone11b.bin";
+	/* From the ADT's iop-aop-nub; iBoot passes them to the firmware */
+	apple,aop-memory-alignment = <0x80>;
+	apple,has-baseband;
+	apple,pmu-arc-reset;
+	status = "okay";
 };
 
-/* mca2a's SmartIO endpoints (ADT mca2/mca2a dma-channels) */
-&mca {
-	dmas = <&sio 0x30>, <&sio 0x2d>;
-	dma-names = "tx2a", "rx1a";
-	/*
-	 * ADT mclk-config: the codec (mca1a) on pin 0 from generator 1, the
-	 * amplifier (mca2a) on pin 2 from generator 2
-	 */
-	apple,mclk-outputs = <0 1>, <2 2>;
-};
+#include "t8020-iphone-audio.dtsi"
 
-/ {
-	/*
-	 * The speakers on MCA cluster 2 as iOS runs them (ADT mca2a
-	 * audio-speaker-top): 48 kHz, 12 MHz bit clock (250 a frame), 16-bit
-	 * TDM slots; the top amplifier plays slot 1 (slot-config). The
-	 * switch routes cluster 2's TxA to pin 0 (ADT i2sR tx.4 -> pin0),
-	 * which is port 0, the back end.
-	 */
-	sound {
-		compatible = "apple,t8020-speakers";
-		model = "iPhone XR Speakers";
-		apple,bclk-ratio = <250>;
-		/* 15 slots of 16 bits in the 250-clock frame, as iOS's MCA counts them */
-		apple,tdm-slots = <15>;
-		apple,tdm-slot-width = <16>;
-		/* The CS42L75 drives ASP3's clocks, as iOS runs it */
-		apple,codec-clock-provider;
-
-		cpu {
-			sound-dai = <&mca 8>, <&mca 0>;
-			/* ADT mca2a: slots 12 and 13 (the codec's ASP3 RX ch 8/9) */
-			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 0>;
-		};
-
-		codec {
-			/* the top amplifier (slot 1 of the codec's bus), the AOP's bottom one */
-			sound-dai = <&speaker_top>, <&aop_audio>;
-			dai-tdm-slot-rx-mask = <0 1 0 0>;
-		};
-
-		/*
-		 * The microphones, as iOS records: the codec's ASP2 on switch
-		 * port 4 into cluster 1, 24-bit in slots 0-3 (ADC1-4) of a 96-clock
-		 * frame: 0 main (bottom left), 1 rear (camera), 2 front (earpiece),
-		 * 3 by the loudspeaker; a mono capture takes the main microphone.
-		 */
-		mic {
-			apple,bclk-ratio = <96>;
-			apple,tdm-slots = <4>;
-			apple,tdm-slot-width = <24>;
-
-			cpu {
-				sound-dai = <&mca 7>, <&mca 4>;
-				dai-tdm-slot-rx-mask = <1 1 1 1>;
-			};
-
-			codec {
-				sound-dai = <&audio_codec>;
-			};
-		};
-	};
+&sound {
+	model = "iPhone XR Speakers";
 };
 
 &smc {
@@ -338,26 +261,6 @@
 	};
 };
 
-/* The AOP firmware comes from the IPSW (Firmware/AOP/aopfw-iphone11baop). */
-&aop {
-	firmware-name = "apple/aop-iphone11b.bin";
-	/* From the ADT's iop-aop-nub; iBoot passes them to the firmware */
-	apple,aop-memory-alignment = <0x80>;
-	apple,has-baseband;
-	apple,pmu-arc-reset;
-	/* the bottom speaker amplifier's MCLK, which the AOP locks to at its start */
-	clocks = <&mca 2>;
-	status = "okay";
-
-	/* The AOP's audio service: the codec's 24 MHz MCLK2 (ADT mckE) */
-	aop_audio: aop-audio {
-		compatible = "apple,t8020-aop-audio";
-		#clock-cells = <0>;
-		/* the bottom speaker amplifier, which the AOP runs */
-		#sound-dai-cells = <0>;
-	};
-};
-
 /*
  * Measured on an iPhone XR: the accelerometer reports gravity on the device's
  * axes, as on the iPhone 8 Plus: upright y = -1 g, on its left side x = -1 g,
@@ -374,22 +277,4 @@
 	mount-matrix = "1", "0", "0",
 		       "0", "1", "0",
 		       "0", "0", "1";
-};
-
-/* The audio codec, between the SoC and the speaker amplifiers (ADT spi3/audio-codec) */
-&spi3 {
-	cs-gpios = <&pinctrl_ap 51 GPIO_ACTIVE_LOW>;
-	status = "okay";
-
-	audio_codec: codec@0 {
-		compatible = "cirrus,cs42l75";
-		reg = <0>;
-		spi-max-frequency = <12000000>;
-		spi-cs-setup-delay-ns = <20000>;
-		spi-cs-hold-delay-ns = <20000>;
-		reset-gpios = <&pinctrl_aop 20 GPIO_ACTIVE_LOW>;
-		clocks = <&mca 0>, <&aop_audio>;
-		clock-names = "mclk", "mclk2";
-		#sound-dai-cells = <0>;
-	};
 };
