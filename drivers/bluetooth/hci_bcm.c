@@ -26,6 +26,7 @@
 #include <linux/dmi.h>
 #include <linux/pm_runtime.h>
 #include <linux/serdev.h>
+#include <linux/workqueue.h>
 
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
@@ -149,6 +150,9 @@ struct bcm_apple_data {
  * @max_autobaud_speed: max baudrate supported by device in autobaud mode
  * @fw_variant: module vendor whose Patchram this controller needs, if the
  *	board comes with modules from several vendors
+ * @fw_variant_pending: the Wi-Fi node may still record the module vendor
+ * @wlan: Wi-Fi node watched for the module vendor, if it was unknown at probe
+ * @wlan_nb: device tree change notifier for @wlan
  * @apple_data: validated unit identity and Apple radio setup data
  * @power_off_on_close: power-cycle the controller across HCI opens
  * @serdev_closed: serdev port is closed or closing (protected by
@@ -210,6 +214,9 @@ struct bcm_device {
 	u8			pcm_int_params[5];
 	u32			max_autobaud_speed;
 	const char		*fw_variant;
+	bool			fw_variant_pending;
+	struct device_node	*wlan;
+	struct notifier_block	wlan_nb;
 };
 
 /* generic bcm uart resources */
@@ -1514,8 +1521,10 @@ static int bcm_acpi_probe(struct bcm_device *dev)
  * from one of several vendors, and each vendor's module needs its own
  * Patchram. Only the Wi-Fi function can tell which module this is: brcmfmac
  * reads the vendor from the chip's OTP and records it in its device tree
- * node. Wait for that while the Wi-Fi driver may still probe; without it,
- * the generic Patchram names are used as before.
+ * node. Wait for that while the Wi-Fi driver may still probe. When brcmfmac
+ * is a module, it often loads only after the deferred probe timeout, so go
+ * on with the generic Patchram names, and probe again once the vendor shows
+ * up.
  */
 static const struct {
 	const char *otp;
@@ -1526,45 +1535,161 @@ static const struct {
 	{ "u", "USI" },
 };
 
-static int bcm_of_get_fw_variant(struct bcm_device *bdev)
+static const char *bcm_apple_module_vendor(const char *otp)
 {
-	struct device_node *wlan;
-	const char *vendor;
-	int i, err;
+	int i;
 
-	wlan = of_parse_phandle(bdev->dev->of_node, "apple,wlan", 0);
-	if (!wlan)
-		return 0;
+	for (i = 0; i < ARRAY_SIZE(bcm_apple_module_vendors); i++) {
+		if (!strcmp(otp, bcm_apple_module_vendors[i].otp))
+			return bcm_apple_module_vendors[i].name;
+	}
 
-	if (!of_device_is_available(wlan)) {
-		of_node_put(wlan);
+	return NULL;
+}
+
+struct bcm_reprobe {
+	struct device *dev;
+	struct work_struct work;
+};
+
+static struct serdev_device_driver bcm_serdev_driver;
+
+static void bcm_reprobe_worker(struct work_struct *work)
+{
+	struct bcm_reprobe *reprobe =
+		container_of(work, struct bcm_reprobe, work);
+	struct device *dev = reprobe->dev;
+	struct bcm_device *bdev;
+	int err;
+
+	/*
+	 * Unregistering the HCI device stops its event processing before it
+	 * waits for the power-on work, so a setup still queued or running
+	 * then stalls until its command times out. Let the initial setup,
+	 * and any open in progress, finish first.
+	 */
+	device_lock(dev);
+	bdev = dev->driver == &bcm_serdev_driver.driver ?
+	       dev_get_drvdata(dev) : NULL;
+	if (bdev && test_bit(HCI_UART_REGISTERED, &bdev->serdev_hu.flags)) {
+		struct hci_dev *hdev = bdev->serdev_hu.hdev;
+
+		flush_work(&hdev->power_on);
+		hci_req_sync_lock(hdev);
+		hci_req_sync_unlock(hdev);
+	}
+	device_unlock(dev);
+
+	err = device_reprobe(dev);
+	if (err && err != -EPROBE_DEFER)
+		dev_err(dev, "Reprobe error %d\n", err);
+
+	put_device(dev);
+	kfree(reprobe);
+	module_put(THIS_MODULE);
+}
+
+static int bcm_wlan_notify(struct notifier_block *nb, unsigned long action,
+			   void *arg)
+{
+	struct bcm_device *bdev = container_of(nb, struct bcm_device, wlan_nb);
+	struct of_reconfig_data *rd = arg;
+	struct bcm_reprobe *reprobe;
+	const char *vendor, *name;
+
+	if (action != OF_RECONFIG_ADD_PROPERTY || rd->dn != bdev->wlan ||
+	    strcmp(rd->prop->name, "apple,module-vendor"))
+		return NOTIFY_DONE;
+
+	if (of_property_read_string(rd->dn, "apple,module-vendor", &vendor))
+		return NOTIFY_DONE;
+
+	name = bcm_apple_module_vendor(vendor);
+	if (!name)
+		return NOTIFY_DONE;
+
+	/* The notifier may still run while this module is being unloaded. */
+	if (!try_module_get(THIS_MODULE))
+		return NOTIFY_DONE;
+
+	/* Probing again picks the Patchram and regulatory table for it. */
+	reprobe = kzalloc_obj(*reprobe);
+	if (!reprobe) {
+		module_put(THIS_MODULE);
+		return NOTIFY_DONE;
+	}
+
+	dev_info(bdev->dev, "Wi-Fi module vendor %s known now, probing again\n",
+		 name);
+	reprobe->dev = get_device(bdev->dev);
+	INIT_WORK(&reprobe->work, bcm_reprobe_worker);
+	schedule_work(&reprobe->work);
+
+	return NOTIFY_OK;
+}
+
+static void bcm_wlan_unwatch(void *data)
+{
+	struct bcm_device *bdev = data;
+
+	of_reconfig_notifier_unregister(&bdev->wlan_nb);
+	of_node_put(bdev->wlan);
+	bdev->wlan = NULL;
+}
+
+static int bcm_wlan_watch(struct bcm_device *bdev, struct device_node *wlan)
+{
+	bdev->wlan = of_node_get(wlan);
+	bdev->wlan_nb.notifier_call = bcm_wlan_notify;
+	if (of_reconfig_notifier_register(&bdev->wlan_nb)) {
+		/* Without CONFIG_OF_DYNAMIC, stay with the generic Patchram. */
+		of_node_put(bdev->wlan);
+		bdev->wlan = NULL;
 		return 0;
 	}
+
+	return devm_add_action_or_reset(bdev->dev, bcm_wlan_unwatch, bdev);
+}
+
+static int bcm_of_get_fw_variant(struct bcm_device *bdev)
+{
+	struct device_node *wlan __free(device_node) =
+		of_parse_phandle(bdev->dev->of_node, "apple,wlan", 0);
+	const char *vendor;
+	int err;
+
+	if (!wlan || !of_device_is_available(wlan))
+		return 0;
 
 	err = of_property_read_string(wlan, "apple,module-vendor", &vendor);
 	if (err) {
-		of_node_put(wlan);
 		err = driver_deferred_probe_check_state(bdev->dev);
 		if (err == -EPROBE_DEFER)
 			return err;
-		dev_info(bdev->dev,
-			 "Wi-Fi module vendor unknown, using generic Patchram names\n");
-		return 0;
+
+		bdev->fw_variant_pending = true;
+		err = bcm_wlan_watch(bdev, wlan);
+		if (err)
+			return err;
+
+		/* The vendor may have shown up before the watch began. */
+		err = of_property_read_string(wlan, "apple,module-vendor",
+					      &vendor);
+		if (err) {
+			dev_info(bdev->dev,
+				 "Wi-Fi module vendor unknown, using generic Patchram names for now\n");
+			return 0;
+		}
+		bdev->fw_variant_pending = false;
 	}
 
-	for (i = 0; i < ARRAY_SIZE(bcm_apple_module_vendors); i++) {
-		if (!strcmp(vendor, bcm_apple_module_vendors[i].otp)) {
-			bdev->fw_variant = bcm_apple_module_vendors[i].name;
-			break;
-		}
-	}
+	bdev->fw_variant = bcm_apple_module_vendor(vendor);
 	if (!bdev->fw_variant)
 		dev_warn(bdev->dev, "Unknown Wi-Fi module vendor '%s'\n", vendor);
 	else
 		dev_info(bdev->dev, "Wi-Fi module vendor %s\n",
 			 bdev->fw_variant);
 
-	of_node_put(wlan);
 	return 0;
 }
 
@@ -1957,6 +2082,12 @@ static int bcm_serdev_probe(struct serdev_device *serdev)
 	/* After bcm_of_probe(): the regulatory table follows the module vendor. */
 	if (data && data->regulatory_size) {
 		err = bcm_prepare_apple_data(bcmdev, data->regulatory_size);
+		/*
+		 * Some boards ship the table only per module vendor. Wait for
+		 * the vendor then: binding the Wi-Fi driver retries this probe.
+		 */
+		if (err == -ENOENT && bcmdev->fw_variant_pending)
+			err = -EPROBE_DEFER;
 		if (err)
 			return dev_err_probe(bcmdev->dev, err,
 					     "Failed to prepare Apple radio data\n");
