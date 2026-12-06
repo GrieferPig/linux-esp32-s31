@@ -20,3 +20,8 @@
 &microphones {
 	simple-audio-card,name = "J172 Microphones";
 };
+
+/* ADT isp sensor-type: the cellular model's own */
+&isp {
+	apple,platform-id = <0x29>;
+};

@@ -109,3 +109,61 @@
 	touchscreen-size-x = <1620>;
 	touchscreen-size-y = <2160>;
 };
+
+/*
+ * The cameras (ADT isp, the same on the J171 and J172; the .dts files set
+ * the platform id): rear 8 MP on channel 0 (shutdown GPIO 65, clock pad 66),
+ * front 1.2 MP on channel 1 (GPIO 69, pad 70), no flash. Rails: cam_avdd_ldo pmuL(0x20c), cam0_ldo pmuL(0x208) and the
+ * focus actuator's focus_ldo pmuL(0x30a), which takes the phones' autofocus
+ * supply's place. Pad 72, the phones' front clock, is not the ISP's here.
+ */
+&d2365_pmic {
+	cam_avdd: regulator-cam-avdd {
+		compatible = "apple,angel-cam-avdd-regulator";
+		regulator-name = "cam-avdd";
+	};
+
+	cam_focus: regulator-cam-focus {
+		compatible = "apple,angel-cam-focus-regulator";
+		regulator-name = "cam-focus";
+	};
+
+	cam0: regulator-cam0 {
+		compatible = "apple,angel-cam0-regulator";
+		regulator-name = "cam0";
+	};
+};
+
+&pinctrl_ap {
+	ipad7_isp_refclk_gpio: ipad7-isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(66, 0)>,
+			 <APPLE_PINMUX(70, 0)>;
+	};
+
+	ipad7_isp_refclk_f1: ipad7-isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(66, 1)>,
+			 <APPLE_PINMUX(70, 1)>;
+	};
+
+	ipad7_isp_refclk_f2: ipad7-isp-refclk-f2-pins {
+		pinmux = <APPLE_PINMUX(66, 2)>,
+			 <APPLE_PINMUX(70, 2)>;
+	};
+};
+
+&dart_isp {
+	status = "okay";
+};
+
+&isp {
+	cam-avdd-supply = <&cam_avdd>;
+	focus-supply = <&cam_focus>;
+	cam0-supply = <&cam0>;
+	rear-shutdown-gpios = <&pinctrl_ap 65 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 69 GPIO_ACTIVE_HIGH>;
+	pinctrl-0 = <&ipad7_isp_refclk_gpio>;
+	pinctrl-1 = <&ipad7_isp_refclk_f1>;
+	pinctrl-2 = <&ipad7_isp_refclk_f2>;
+	firmware-name = "apple/isp-t8010.bin";
+	status = "okay";
+};
