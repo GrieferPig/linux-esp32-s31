@@ -2828,6 +2828,8 @@ static void brcmf_pcie_reload_work(struct work_struct *work)
 
 	device_lock(&pdev->dev);
 	bus = dev_get_drvdata(&pdev->dev);
+	if (bus)
+		bus->bus_priv.pcie->devinfo->reload_queued = false;
 	if (bus && bus->bus_priv.pcie->devinfo->reload_on_resume) {
 		struct brcmf_pciedev_info *devinfo = bus->bus_priv.pcie->devinfo;
 
