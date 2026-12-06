@@ -381,6 +381,17 @@
 		};
 
 		/*
+		 * Display controller (ADT /arm-io/clcd, live AppleMobileCLCD:
+		 * 640x1136, stride 2560, a8r8g8b8), which iBoot leaves scanning
+		 * out the boot framebuffer: layer 0's window and the scanline
+		 * counter, as on the S5L8940X.
+		 */
+		clcd: display-controller@a104000 {
+			compatible = "apple,s5l8950x-clcd", "apple,s5l8940x-clcd";
+			reg = <0xa104000 0x1000>, <0x9200000 0x1000>;
+		};
+
+		/*
 		 * USB OTG PHY (ADT /arm-io/otgphyctrl + /arm-io/usb-complex).
 		 * Uses S5L8950X PMGR gates (+0x1084/+0x1088/+0x109c) and
 		 * OPHY_UOTGTUNE1 = 0x749.  The PHY holds the three OTG gates
