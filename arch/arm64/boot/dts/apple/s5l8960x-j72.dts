@@ -12,3 +12,8 @@
 	compatible = "apple,j72", "apple,s5l8960x", "apple,arm-platform";
 	model = "Apple iPad Air (Cellular)";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x21>;
+};
