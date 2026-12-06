@@ -74,6 +74,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(ave_pm_ops, ave_suspend, ave_resume);
 
 static const struct of_device_id ave_of_match[] = {
 	{ .compatible = "apple,t8010-ave" },
+	{ .compatible = "apple,t8015-ave" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, ave_of_match);
@@ -92,3 +93,4 @@ module_platform_driver(ave_driver);
 MODULE_DESCRIPTION("Apple T8010 video encoder (AVE2), V4L2 stateful H.264/HEVC");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_FIRMWARE("apple/ave-t8010.bin");
+MODULE_FIRMWARE("apple/ave-t8015.bin");

@@ -119,6 +119,9 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
 #define VP_LOWRES_RESULT(i)	(VP + 0x1bc + 4 * (i))	/* [2][8] */
 #define VP_CODED(i)		(VP + 0x23c + 4 * (i))
 #define VP_CODED_SIZE(i)	(VP + 0x250 + 4 * (i))
+/* T8015, HEVC: where the two transcoders write, before the firmware joins them */
+#define VP_STITCH(i)		(VP + 0x264 + 4 * (i))
+#define VP_STITCH_SIZE		(VP + 0x26c)
 #define VP_CODED_HDR(i)		(VP + 0x270 + 4 * (i))
 #define VP_CODED_HDR_SIZE(i)	(VP + 0x284 + 4 * (i))
 #define VP_SLICE_HDR(s, n)	(VP + 0x298 + 4 * (256 * (s) + (n)))
@@ -566,6 +569,13 @@ struct ave_session {
 	struct ave_mem lowres_result[N_LOWRES_RESULT], entropy[N_ENTROPY];
 	struct ave_mem nbr_info, nbr_pixels, nbr_data;
 	struct ave_mem coded[N_SLOTS], coded_hdr[N_SLOTS], slice_hdr[N_SLOTS], param_sets;
+	/*
+	 * T8015, HEVC: two transcoders code a picture, each into a buffer of
+	 * its own, and the firmware's CPU copies their parts into the output.
+	 * So all three are in its window, and the output is copied from there.
+	 */
+	bool stitch;
+	struct ave_mem stitch_buf[2];
 	u8 headers[0x300];		/* SPS and PPS (HEVC: VPS, SPS, PPS), Annex B */
 	unsigned int headers_len;
 	u32 log2_max_frame_num;
@@ -602,6 +612,32 @@ struct ave_session {
 	u32 target;			/* bits per picture */
 };
 
+/*
+ * What differs between the chips beside the firmware: two registers of the
+ * CPU's start (iOS's AVE_StartCPUWithDartAddr_rhea and _cronus are the same
+ * otherwise), and on the A11 the DART driver has the translation unit.
+ */
+struct ave_hw_info {
+	u16 start[2];
+	bool smmu;
+	bool stitch;		/* HEVC: the firmware joins two transcoders' output */
+	bool serial;		/* one picture at the firmware at a time */
+	const char *fw_name;
+};
+
+static const struct ave_hw_info ave_t8010_info = {
+	.start = { 0xb80, 0xba0 },
+	.smmu = true,
+	.fw_name = "apple/ave-t8010.bin",
+};
+
+static const struct ave_hw_info ave_t8015_info = {
+	.stitch = true,
+	.serial = true,
+	.start = { 0x4100, 0x410c },
+	.fw_name = "apple/ave-t8015.bin",
+};
+
 struct ave_hw {
 	struct ave_dev *ave;
 	struct device *dev;
@@ -610,6 +646,7 @@ struct ave_hw {
 	struct dev_pm_domain_list *pds;
 	int irq;
 	const char *fw_name;
+	const struct ave_hw_info *info;
 
 	struct mutex lock;		/* power, boot, sessions, commands */
 	struct mutex ipc_lock;		/* the rings */
@@ -658,7 +695,8 @@ struct ave_hw {
  */
 unsigned int ave_hw_max_inflight(const struct ave_ctx *ctx)
 {
-	if (ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1)
+	if (ctx->params.bframes || READ_ONCE(ctx->ave->hw->n_sessions) > 1 ||
+	    ctx->ave->hw->info->serial)
 		return 1;
 	return AVE_MAX_INFLIGHT;
 }
@@ -1259,8 +1297,9 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 		goto fail;
 	}
 
-	/* the encoder's accesses go through dart-ave */
-	writel(readl(hw->smmu + 0xc) | 0x80808080, hw->smmu + 0xc);
+	/* the encoder's accesses go through dart-ave (the A11's DART has the unit itself) */
+	if (hw->smmu)
+		writel(readl(hw->smmu + 0xc) | 0x80808080, hw->smmu + 0xc);
 
 	cpu_wr(hw, 0x18, 0);
 	cpu_wr(hw, 0x20, 0);
@@ -1270,8 +1309,8 @@ static int ave_boot(struct ave_hw *hw, size_t area)
 	cpu_wr(hw, 0x10, 0);
 	cpu_wr(hw, 0x38, 1);
 	cpu_wr(hw, 0x808, 1);
-	cpu_wr(hw, 0xb80, 0);
-	cpu_wr(hw, 0xba0, 1);
+	cpu_wr(hw, hw->info->start[0], 0);
+	cpu_wr(hw, hw->info->start[1], 1);
 	if (readl_poll_timeout(hw->cpu + CPU_STATUS, v, !v, 1000, 500000)) {
 		dev_err(hw->dev, "CPU status %#x\n", v);
 		ret = -ETIMEDOUT;
@@ -1893,7 +1932,16 @@ static size_t session_cpu_size(void)
 	       PAGE_ALIGN(PARAM_SETS_SIZE);
 }
 
-static size_t session_hw_size(bool hevc, bool ten, u32 w, u32 h, u32 n_recon)
+/* T8015: room for the coded buffers of one HEVC stream of the largest size */
+static size_t stitch_area_size(void)
+{
+	struct ave_sizes z;
+
+	ave_buffer_sizes(true, false, AVE_MAX_W, AVE_MAX_H, &z);
+	return (N_SLOTS + 2) * PAGE_ALIGN(z.coded);
+}
+
+static size_t session_hw_size(bool hevc, bool ten, u32 w, u32 h, u32 n_recon, bool stitch)
 {
 	struct ave_sizes z;
 	size_t total = 0;
@@ -1903,7 +1951,8 @@ static size_t session_hw_size(bool hevc, bool ten, u32 w, u32 h, u32 n_recon)
 	total += N_LOWRES_RESULT * PAGE_ALIGN(z.result);
 	total += (hevc ? N_ENTROPY_HEVC : N_ENTROPY) * PAGE_ALIGN(z.entropy);
 	total += PAGE_ALIGN(z.nbr_info) + PAGE_ALIGN(z.nbr_pixels) + PAGE_ALIGN(z.nbr_data);
-	total += N_SLOTS * PAGE_ALIGN(z.coded);
+	if (!stitch)
+		total += N_SLOTS * PAGE_ALIGN(z.coded);
 	return total;
 }
 
@@ -1934,7 +1983,8 @@ static int session_hw_buffers(struct ave_hw *hw, struct ave_session *s)
 	const struct ave_sizes *z = &s->sz;
 	int i;
 
-	s->hwbuf_size = session_hw_size(s->hevc, s->ten, s->width, s->height, s->n_recon);
+	s->hwbuf_size = session_hw_size(s->hevc, s->ten, s->width, s->height, s->n_recon,
+					s->stitch);
 	s->hwbuf = dma_alloc_coherent(hw->dev, s->hwbuf_size, &s->hwbuf_iova, GFP_KERNEL);
 	if (!s->hwbuf)
 		return -ENOMEM;
@@ -1951,7 +2001,7 @@ static int session_hw_buffers(struct ave_hw *hw, struct ave_session *s)
 	session_hwmem(s, &s->nbr_info, z->nbr_info);
 	session_hwmem(s, &s->nbr_pixels, z->nbr_pixels);
 	session_hwmem(s, &s->nbr_data, z->nbr_data);
-	for (i = 0; i < N_SLOTS; i++)
+	for (i = 0; i < N_SLOTS && !s->stitch; i++)
 		session_hwmem(s, &s->coded[i], z->coded);
 	return 0;
 }
@@ -1971,7 +2021,11 @@ static int session_cpu_buffers(struct ave_hw *hw, struct ave_session *s)
 	for (i = 0; i < N_SLOTS && !ret; i++) {
 		ret = session_mem(hw, &s->coded_hdr[i], CDH_SIZE);
 		ret = ret ?: session_mem(hw, &s->slice_hdr[i], s->sz.slice_hdr);
+		if (s->stitch)
+			ret = ret ?: session_mem(hw, &s->coded[i], s->sz.coded);
 	}
+	for (i = 0; i < 2 && s->stitch && !ret; i++)
+		ret = session_mem(hw, &s->stitch_buf[i], s->sz.coded);
 	return ret ?: session_mem(hw, &s->param_sets, PARAM_SETS_SIZE);
 }
 
@@ -2043,6 +2097,10 @@ static void ave_video_params(struct ave_session *s, const struct ave_params *p, 
 		put_unaligned_le32(s->coded[i].size, cmd + VP_CODED_SIZE(i));
 		put_unaligned_le32(s->coded_hdr[i].iova, cmd + VP_CODED_HDR(i));
 		put_unaligned_le32(CDH_CLEAR, cmd + VP_CODED_HDR_SIZE(i));
+		if (s->stitch) {
+			put_unaligned_le32(s->stitch_buf[i].iova, cmd + VP_STITCH(i));
+			put_unaligned_le32(s->stitch_buf[i].size, cmd + VP_STITCH_SIZE);
+		}
 		if (!s->hevc) {
 			put_unaligned_le32(s->slice_hdr[i].iova, cmd + VP_SLICE_HDR(i, 0));
 			put_unaligned_le32(SLICE_HDR_SIZE, cmd + VP_SLICE_HDR_SIZE(i, 0));
@@ -2887,6 +2945,10 @@ static void session_cpu_free(struct ave_hw *hw, struct ave_session *s)
 			ave_free(hw, &hw->area, s->coded_hdr[i].rel, s->coded_hdr[i].size);
 		if (s->slice_hdr[i].va)
 			ave_free(hw, &hw->area, s->slice_hdr[i].rel, s->slice_hdr[i].size);
+		if (s->stitch && s->coded[i].va)
+			ave_free(hw, &hw->area, s->coded[i].rel, s->coded[i].size);
+		if (s->stitch && s->stitch_buf[i].va)
+			ave_free(hw, &hw->area, s->stitch_buf[i].rel, s->stitch_buf[i].size);
 	}
 	if (s->param_sets.va)
 		ave_free(hw, &hw->area, s->param_sets.rel, s->param_sets.size);
@@ -2911,7 +2973,8 @@ static int ave_session_setup(struct ave_hw *hw, struct ave_session *s)
 
 	cancel_delayed_work(&hw->off_work);
 	if (!hw->booted) {	/* with room for every stream's buffers */
-		ret = ave_boot(hw, MAX_STREAMS * session_cpu_size());
+		ret = ave_boot(hw, MAX_STREAMS * session_cpu_size() +
+			       (hw->info->stitch ? stitch_area_size() : 0));
 		if (ret)
 			return ret;
 	}
@@ -3010,6 +3073,7 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	s->ref_new = 0;			/* the first anchor writes set 1 */
 	s->ref_old = -1;
 	ave_buffer_sizes(s->hevc, s->ten, s->width, s->height, &s->sz);
+	s->stitch = hw->info->stitch && s->hevc;
 
 	mutex_lock(&hw->lock);
 	if (hw->n_sessions >= MAX_STREAMS) {
@@ -3307,8 +3371,13 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 			goto out;
 		}
 		memset(va + pic->out_off, 0, pic->data_off - pic->out_off);
-		ave_pic_mgmt(s, cmd + HPM - PM, in, out + pic->data_off, out_size - pic->data_off,
-			     &r);
+		if (s->stitch)
+			ave_pic_mgmt(s, cmd + HPM - PM, in, s->coded[s->slot].iova,
+				     min_t(u32, out_size - pic->data_off,
+					   s->coded[s->slot].size), &r);
+		else
+			ave_pic_mgmt(s, cmd + HPM - PM, in, out + pic->data_off,
+				     out_size - pic->data_off, &r);
 		/* the mode decision's candidate set, with the values iOS sends */
 		put_unaligned_le32(HEVC_MD_MODE, cmd + HPM - PM + PM_MD_MODE);
 		put_unaligned_le32(HEVC_MD_EARLY, cmd + HPM - PM + PM_MD_EARLY);
@@ -3377,6 +3446,13 @@ static u32 ave_place_slices(struct ave_hw *hw, struct ave_session *s, u32 slot, 
 	va = vb2_plane_vaddr(&pic->dst->vb2_buf, 0);
 	if (!va)
 		return 0;
+	if (s->stitch) {
+		for (i = 0, src = 0; i < n; i++)
+			src += size[i];
+		if (src > s->coded[slot].size || src > out_size - data_off)
+			return 0;
+		memcpy(va + data_off, s->coded[slot].va, src);
+	}
 	if (dropped)		/* the padding out: the data contiguous at data_off */
 		for (i = 0, src = dst = data_off; i < n; src += size[i], dst += len[i], i++)
 			memmove(va + dst, va + src, len[i]);
@@ -3592,16 +3668,20 @@ int ave_hw_init(struct ave_dev *ave, struct platform_device *pdev)
 	if (IS_ERR(hw->cpu))
 		return PTR_ERR(hw->cpu);
 	hw->mbox = hw->cpu + MBOX_OFFSET;
-	hw->smmu = devm_platform_ioremap_resource_byname(pdev, "smmu");
-	if (IS_ERR(hw->smmu))
-		return PTR_ERR(hw->smmu);
+	hw->info = of_device_is_compatible(dev->of_node, "apple,t8015-ave") ?
+		   &ave_t8015_info : &ave_t8010_info;
+	if (hw->info->smmu) {
+		hw->smmu = devm_platform_ioremap_resource_byname(pdev, "smmu");
+		if (IS_ERR(hw->smmu))
+			return PTR_ERR(hw->smmu);
+	}
 	/* the PMGR's page: the PMGR driver has it; only its address goes to the firmware */
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmgr");
 	if (!res)
 		return -EINVAL;
 	hw->pmgr_phys = res->start;
 	if (of_property_read_string(dev->of_node, "firmware-name", &hw->fw_name))
-		hw->fw_name = "apple/ave-t8010.bin";
+		hw->fw_name = hw->info->fw_name;
 
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
