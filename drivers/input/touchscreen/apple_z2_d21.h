@@ -248,21 +248,27 @@ static bool apple_z2_d21_is_j172(const struct apple_z2_d21 *z2)
 
 static bool apple_z2_d21_is_d11(const struct apple_z2_d21 *z2)
 {
-	/* D20 is the global C1F5D,3 iPhone 8 variant. */
-	return z2->variant == APPLE_Z2_D21_VARIANT_D11 ||
-	       z2->variant == APPLE_Z2_D21_VARIANT_D20;
+	return z2->variant == APPLE_Z2_D21_VARIANT_D11;
+}
+
+/*
+ * The iPhone 8 (D20 Global, D201 GSM) has one touch controller: both
+ * boards' ADTs carry the same touch node and both run the C1F5D firmware
+ * of D20.mtprops. It speaks the D111's report protocol: touch reports
+ * 0x44 after a report-enable write to 0xaf, with no D11 status report
+ * (0x50) and no D11 report enable (0xe2). Its calibrations are the
+ * D111's sizes (MtCl 0x400, OrbG 0x3e0, OFCl 0x5c4, SDAC 0xd0).
+ */
+static bool apple_z2_d21_is_iphone8(const struct apple_z2_d21 *z2)
+{
+	return z2->variant == APPLE_Z2_D21_VARIANT_D20 ||
+	       z2->variant == APPLE_Z2_D21_VARIANT_D201;
 }
 
 static bool apple_z2_d21_is_d111(const struct apple_z2_d21 *z2)
 {
-	/* D201 is GSM and uses the D111-style C1F5D report/calibration path. */
 	return z2->variant == APPLE_Z2_D21_VARIANT_D111 ||
-	       z2->variant == APPLE_Z2_D21_VARIANT_D201;
-}
-
-static bool apple_z2_d21_is_d20(const struct apple_z2_d21 *z2)
-{
-	return z2->variant == APPLE_Z2_D21_VARIANT_D20;
+	       apple_z2_d21_is_iphone8(z2);
 }
 
 static bool apple_z2_d21_is_d21(const struct apple_z2_d21 *z2)
@@ -270,23 +276,16 @@ static bool apple_z2_d21_is_d21(const struct apple_z2_d21 *z2)
 	return z2->variant == APPLE_Z2_D21_VARIANT_D21;
 }
 
-static bool apple_z2_d21_is_d201(const struct apple_z2_d21 *z2)
-{
-	return z2->variant == APPLE_Z2_D21_VARIANT_D201;
-}
-
-/* D20/D201 and D21 all use the K1 HBPP 0x103 long-read data phase. */
+/* The iPhone 8 and D21 all use the K1 HBPP 0x103 long-read data phase. */
 static bool apple_z2_d21_uses_k1_long_read(const struct apple_z2_d21 *z2)
 {
-	return apple_z2_d21_is_d20(z2) || apple_z2_d21_is_d201(z2) ||
-	       apple_z2_d21_is_d21(z2);
+	return apple_z2_d21_is_iphone8(z2) || apple_z2_d21_is_d21(z2);
 }
 
-/* D20/D201 use the same SMC rBK3 and Chestnut analog-rail path as D21. */
+/* The iPhone 8 uses the same SMC rBK3 and Chestnut analog-rail path as D21. */
 static bool apple_z2_d21_uses_smc_power(const struct apple_z2_d21 *z2)
 {
-	return apple_z2_d21_is_d21(z2) || apple_z2_d21_is_d20(z2) ||
-	       apple_z2_d21_is_d201(z2);
+	return apple_z2_d21_is_d21(z2) || apple_z2_d21_is_iphone8(z2);
 }
 
 static bool apple_z2_d21_uses_iphone_protocol(const struct apple_z2_d21 *z2)
@@ -1175,7 +1174,7 @@ static int apple_z2_d21_read_packet(struct apple_z2_d21 *z2)
 		wire_len = max_t(size_t, wire_len,
 				 APPLE_Z2_D21_GEN2_MIN_RESULT_SIZE);
 
-	if (apple_z2_d21_is_d21(z2) || apple_z2_d21_is_d201(z2)) {
+	if (apple_z2_d21_is_d21(z2) || apple_z2_d21_is_iphone8(z2)) {
 		/*
 		 * Data read of the presented frame: [EB][seq][01] with zero
 		 * filler, same seq as the pull.  Per the kext disassembly the
@@ -1739,8 +1738,8 @@ static int apple_z2_d21_iphone7_plus_init_locked(struct apple_z2_d21 *z2)
 	if (error)
 		return error;
 
-	/* D20/D201 may still be draining scan IRQs during the first D9 read. */
-	attempts = (apple_z2_d21_is_d20(z2) || apple_z2_d21_is_d201(z2)) ?
+	/* The iPhone 8 may still be draining scan IRQs during the first D9 read. */
+	attempts = apple_z2_d21_is_iphone8(z2) ?
 		   APPLE_Z2_D21_D9_ATTEMPTS : 1;
 	for (attempt = 1; attempt <= attempts; attempt++) {
 		status = 0;
@@ -5578,9 +5577,12 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 		 * DROP_UNUSED the slot stays down and the desktop keeps a stuck
 		 * point after a release (observed on D21: a 1.3M contact held
 		 * ~36 s at screen ~(617,1130) with no lift).  Orchard carries
-		 * this for D11; D21 needs it for the same reason.
+		 * this for D11; D21 needs it for the same reason.  The working
+		 * iPhone 8 (Global) bring-up driver drops unreported contacts
+		 * the same way.
 		 */
-		if (apple_z2_d21_is_d11(z2) || apple_z2_d21_is_d21(z2))
+		if (apple_z2_d21_is_d11(z2) || apple_z2_d21_is_d21(z2) ||
+		    apple_z2_d21_is_iphone8(z2))
 			mt_flags |= INPUT_MT_DROP_UNUSED;
 	} else {
 		slots = 256;
