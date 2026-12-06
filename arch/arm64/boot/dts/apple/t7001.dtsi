@@ -41,6 +41,14 @@
 		clock-output-names = "nco_ref";
 	};
 
+	spi1_clk: clock-spi1 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		/* ADT clock ID 0x12c: clock-frequencies[44]. */
+		clock-frequency = <60000000>;
+		clock-output-names = "spi1";
+	};
+
 	spi3_clk: clock-spi3 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -291,6 +299,30 @@
 			status = "disabled";
 		};
 
+		/*
+		 * MCA0: Apple's mca,t7001 with the A7's mca,s5l8950x fallback,
+		 * mca-version 1. Its i2s_route (aud0 to pin0), MCLK word and
+		 * SmartIO endpoints (ADT dma-channels: 0x28 TX, 0x29 RX, FIFO
+		 * 0xcc, trigger 0xac) are the A7's, so it takes the A7's codec
+		 * link. Only its address and interrupt differ.
+		 */
+		mca0: mca@20a0a0000 {
+			compatible = "apple,s5l8960x-mca";
+			reg = <0x2 0x0a0a0000 0x0 0x4000>,
+			      <0x2 0x0a002000 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 169 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca0>;
+			dmas = <&sio 0x28>, <&sio 0x29>;
+			dma-names = "tx", "rx";
+			apple,i2s-switch = <&i2s_switch 0 0>;
+			#clock-cells = <0>;
+			clock-output-names = "mca0-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
 		mca3: mca@20a0ac000 {
 			compatible = "apple,t7001-mca";
 			reg = <0x2 0x0a0ac000 0x0 0x4000>,
@@ -430,6 +462,18 @@
 			pinctrl-0 = <&i2c3_pins>;
 			pinctrl-names = "default";
 			power-domains = <&ps_i2c3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		spi1: spi@20a084000 {
+			compatible = "apple,t7000-spi", "apple,spi";
+			reg = <0x2 0x0a084000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 153 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi1_clk>;
+			power-domains = <&ps_spi1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
