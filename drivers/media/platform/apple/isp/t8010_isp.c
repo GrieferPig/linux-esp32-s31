@@ -1817,7 +1817,8 @@ static const struct isp_mode isp_s8000_front_modes[] = {
 };
 
 /*
- * The iPad 7 (J171, platform 0x28): an 8 MP rear and a 1.2 MP front camera.
+ * The iPad 7 (J171, platform 0x28; J172, 0x29): an 8 MP rear and a 1.2 MP
+ * front camera.
  * The presets are the firmware's sensor mode tables for the sensors the
  * iPad's capabilities fit (1080p at 30 fps, 720p slow motion at 120 fps):
  * rear (sensor 0x229) 0 3272x2456 and 1 3272x1844 at 30 fps, 2 1636x924
@@ -4185,7 +4186,9 @@ static const struct isp_cpu isp_cpu_a7 = {
 };
 
 static const u32 isp_t8010_pmu_gates[] = { 0x14, 0x18, 0x20, 0x24 };
-static const char * const isp_t8010_rails[] = { "cam-avdd", "cam-avdd2", "cam-avdd3", "cam0" };
+static const char * const isp_t8010_rails[] = {
+	"cam-avdd", "cam-avdd2", "cam-avdd3", "cam0", "focus",
+};
 
 /* the telephoto shares the rear camera's modes */
 static const struct isp_cam isp_t8010_cams[] = {
@@ -4216,6 +4219,7 @@ static const struct isp_cam isp_j171_cams[] = {
 /* the boards whose cameras differ from their SoC's phones */
 static const struct isp_board isp_t8010_boards[] = {
 	{ 0x28, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },
+	{ 0x29, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },	/* J172, cellular */
 };
 
 static const struct isp_soc isp_t8010 = {
