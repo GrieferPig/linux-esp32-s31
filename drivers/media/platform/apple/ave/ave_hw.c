@@ -292,8 +292,14 @@ enum { RING_H2T = 0, RING_T2H = 1, RING_REPORT = 2 };
  */
 #define PM_MD_MODE		(PM + 0x700)
 #define PM_MD_EARLY		(PM + 0x708)
-#define HEVC_MD_MODE		1	/* iOS's real-time setting */
-#define HEVC_MD_EARLY		3	/* +0x708 with mode 1 */
+/*
+ * Mode 1 below HEVC_MD_FAST_RATE CTBs a second and a fast mode above, as
+ * iOS: there mode 1 no longer keeps up (3840x2160 on the A11: 41 pictures a
+ * second with mode 1, 69 with 2, 82 with 3).
+ */
+#define HEVC_MD_MODE		1
+#define HEVC_MD_FAST		2
+#define HEVC_MD_FAST_RATE	285600
 #define PICMGMT_SIZE		0xbd8
 
 /* the coded-data header: slice records */
@@ -557,6 +563,7 @@ struct ave_session {
 	struct list_head node;		/* in hw->sessions */
 	u32 width, height, wmb, hmb;
 	u32 ctb_w, ctb_h;		/* HEVC: 32 x 32 CTBs */
+	u32 md_mode, md_early;		/* HEVC: the mode decision's candidate set */
 	/* the buffers only the hardware touches: a DMA block of the stream's own */
 	void *hwbuf;
 	dma_addr_t hwbuf_iova;
@@ -3064,6 +3071,9 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 	s->hmb = DIV_ROUND_UP(p->height, 16);
 	s->ctb_w = DIV_ROUND_UP(p->width, 32);
 	s->ctb_h = DIV_ROUND_UP(p->height, 32);
+	s->md_mode = div_u64((u64)s->ctb_w * s->ctb_h * p->fps_num, p->fps_den) >
+		     HEVC_MD_FAST_RATE ? HEVC_MD_FAST : HEVC_MD_MODE;
+	s->md_early = s->md_mode == 1 ? 3 : s->md_mode == 2 ? 2 : 0;
 	s->tools = HEVC_TOOLS;
 	if (p->aq)
 		s->tools |= HEVC_CU_QP_DELTA;	/* with QPMod, as iOS; alone it hangs */
@@ -3112,7 +3122,7 @@ int ave_hw_session_start(struct ave_ctx *ctx)
 		dev_dbg(hw->dev, "HEVC %ux%u, %s from %s, level_idc %u, tools %#x, %u merge candidates, mode decision %u, %u/%u fps, %s%s\n",
 			s->width, s->height, s->ten ? "Main 10" : "Main",
 			p->src_ten ? "P010" : "NV12",
-			s->level_idc, s->tools, HEVC_MERGE_CAND, HEVC_MD_MODE,
+			s->level_idc, s->tools, HEVC_MERGE_CAND, s->md_mode,
 			p->fps_num, p->fps_den,
 			p->rc_mode == V4L2_MPEG_VIDEO_BITRATE_MODE_CQ ? "constant QP" : "bitrate",
 			p->aq ? ", adaptive quantization" : "");
@@ -3379,8 +3389,8 @@ int ave_hw_encode(struct ave_ctx *ctx, struct vb2_v4l2_buffer *src,
 			ave_pic_mgmt(s, cmd + HPM - PM, in, out + pic->data_off,
 				     out_size - pic->data_off, &r);
 		/* the mode decision's candidate set, with the values iOS sends */
-		put_unaligned_le32(HEVC_MD_MODE, cmd + HPM - PM + PM_MD_MODE);
-		put_unaligned_le32(HEVC_MD_EARLY, cmd + HPM - PM + PM_MD_EARLY);
+		put_unaligned_le32(s->md_mode, cmd + HPM - PM + PM_MD_MODE);
+		put_unaligned_le32(s->md_early, cmd + HPM - PM + PM_MD_EARLY);
 	}
 	hw->session = s;
 	ret = ave_post(hw, cmd, len);
