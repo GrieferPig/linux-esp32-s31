@@ -111,6 +111,13 @@ void apple_rtkit_free(struct apple_rtkit *rtk);
 int apple_rtkit_reinit(struct apple_rtkit *rtk);
 
 /*
+ * Delay the HELLO reply by the given number of milliseconds so firmware that
+ * runs early setup in parallel with HELLO can finish before the handshake
+ * continues. Call before starting the co-processor.
+ */
+void apple_rtkit_set_hello_delay(struct apple_rtkit *rtk, unsigned int delay_ms);
+
+/*
  * Handle RTKit's boot process. Should be called after the CPU of the
  * co-processor has been started.
  */
