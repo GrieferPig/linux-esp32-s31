@@ -111,7 +111,7 @@ struct pvr_apple {
 
 	struct mutex submit_lock;	/* job slots, rings, producer index, GPU VM */
 	struct mutex wb_lock;		/* &pvr_apple_chip.write_out and wb_seq */
-	u32 wb_seq;			/* compute jobs written out, up to this stamp */
+	u32 wb_seq[APPLE_ENGINES];	/* compute/fragment jobs written out, up to this stamp */
 	u32 last_seq;			/* last submitted compute job */
 	u32 ta_seq;			/* last submitted geometry job */
 	u32 frag_seq;			/* last submitted fragment job */
@@ -351,9 +351,10 @@ struct pvr_apple {
  * @switch_vm: Load page-table root @root for GPU context 0, in place of the
  *	&pvr_apple_layout.mmu_root and MMU_CBASE writes; the GPU is idle and
  *	submit_lock held. The generation bump stays generic. Optional.
- * @write_out: Make the stores of the compute jobs completed so far visible
- *	to the host, before their fences signal. Sleeps; no compute job runs
- *	(a chip with it keeps one compute job in flight). Optional.
+ * @write_out: Make the stores of completed compute and fragment jobs visible
+ *	to the host, before their fences signal. Sleeps; no job runs on the
+ *	flushed engine during it (a chip with it keeps one compute job in
+ *	flight, and fragment jobs are serialized per scene). Optional.
  *
  * A chip with neither @write_compute nor @submit takes no jobs: its firmware
  * is started and stopped, no context is created on it

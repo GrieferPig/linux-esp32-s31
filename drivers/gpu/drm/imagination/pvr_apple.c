@@ -161,6 +161,7 @@ static void pvr_apple_poll_work(struct work_struct *work);
 static void pvr_apple_check(struct pvr_apple *apple, bool from_irq);
 static enum hrtimer_restart pvr_apple_poll_timer(struct hrtimer *timer);
 static u32 pvr_apple_frag_retired(struct pvr_apple *apple);
+static u32 pvr_apple_frag_retired_seq(struct pvr_apple *apple);
 
 /*
  * GPU frequency scaling: devfreq picks an OPP from the time jobs were in
@@ -1032,23 +1033,42 @@ int pvr_apple_wait_idle(struct pvr_apple *apple, unsigned int timeout_us)
  * context 0 to another VM until that VM's jobs have retired.
  */
 /*
- * &pvr_apple_chip.write_out for the compute jobs completed so far, once
- * each: from the completion check before their fences signal, and before
- * the next compute job starts.
+ * Sequence number of the last job on @engine whose GPU execution and firmware
+ * retirement have both completed, ready for host write-out and fence signal.
  */
-static void pvr_apple_write_out(struct pvr_apple *apple)
+static u32 pvr_apple_engine_wb_done(struct pvr_apple *apple, enum pvr_apple_engine engine)
+{
+	u32 done = pvr_apple_engine_done(apple, engine);
+
+	if (engine == APPLE_ENGINE_FRAG && !apple->chip->engine_done) {
+		u32 retired = pvr_apple_frag_retired_seq(apple);
+
+		if ((s32)(retired - done) < 0)
+			done = retired;
+	}
+	return done;
+}
+
+/*
+ * &pvr_apple_chip.write_out for the jobs on @engine completed so far, once
+ * each: from the completion check before their fences signal, and before
+ * the next job starts.
+ */
+static void pvr_apple_write_out(struct pvr_apple *apple, enum pvr_apple_engine engine)
 {
 	u32 done;
 	int err;
 
 	mutex_lock(&apple->wb_lock);
-	done = pvr_apple_completed_seq(apple);
-	if ((s32)(done - apple->wb_seq) > 0) {
+	done = pvr_apple_engine_wb_done(apple, engine);
+	if ((s32)(done - apple->wb_seq[engine]) > 0) {
 		err = apple->chip->write_out(apple);
 		if (err)
 			dev_warn_ratelimited(apple_dev(apple),
-					     "write-out after compute job %u failed: %d\n", done, err);
-		WRITE_ONCE(apple->wb_seq, done);
+					     "write-out after %s job %u failed: %d\n",
+					     engine == APPLE_ENGINE_FRAG ? "fragment" : "compute",
+					     done, err);
+		WRITE_ONCE(apple->wb_seq[engine], done);
 	}
 	mutex_unlock(&apple->wb_lock);
 }
@@ -1071,7 +1091,7 @@ static int pvr_apple_submit_compute(struct pvr_apple *apple, struct pvr_vm_conte
 		goto out_unlock;
 	}
 	if (apple->chip->write_out)
-		pvr_apple_write_out(apple);
+		pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
 	pvr_apple_switch_vm(apple, vm_ctx);
 	seq = ++apple->last_seq;
 	apple->chip->write_compute(apple, seq, stream, ctx_state);
@@ -1581,29 +1601,22 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 		pvr_apple_firmware_fault(apple);
 	if (atomic_xchg(&apple->fault_pending, 0))
 		pvr_apple_fault_pending(apple);
-	if (apple->chip->write_out && !list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
-		pvr_apple_write_out(apple);
+	if (apple->chip->write_out) {
+		if (!list_empty_careful(&apple->pending[APPLE_ENGINE_COMPUTE]))
+			pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
+		if (!list_empty_careful(&apple->pending[APPLE_ENGINE_FRAG]))
+			pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
+	}
 	spin_lock_irq(&apple->fence_lock);
 	now = ktime_get();
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
-		u32 done = pvr_apple_engine_done(apple, engine);
+		u32 done = pvr_apple_engine_wb_done(apple, engine);
 
-		/*
-		 * A fragment job's stamp comes before the firmware retires it, so
-		 * its target may not be complete in memory yet for readers that
-		 * do not go through the GPU, such as the display. Its fence also
-		 * waits for the retirement stamp.
-		 */
-		if (engine == APPLE_ENGINE_FRAG && !apple->chip->engine_done) {
-			u32 retired = pvr_apple_frag_retired_seq(apple);
-
-			if ((s32)(retired - done) < 0)
-				done = retired;
-		}
-		/* a compute job's fence waits for its write-out */
-		if (engine == APPLE_ENGINE_COMPUTE && apple->chip->write_out &&
-		    (s32)(done - READ_ONCE(apple->wb_seq)) > 0)
-			done = READ_ONCE(apple->wb_seq);
+		/* a compute or fragment job's fence waits for its write-out */
+		if ((engine == APPLE_ENGINE_COMPUTE || engine == APPLE_ENGINE_FRAG) &&
+		    apple->chip->write_out &&
+		    (s32)(done - READ_ONCE(apple->wb_seq[engine])) > 0)
+			done = READ_ONCE(apple->wb_seq[engine]);
 		list_for_each_entry_safe(fence, tmp, &apple->pending[engine], node) {
 			if ((s32)(done - (u32)fence->base.seqno) < 0)
 				break;
@@ -2050,6 +2063,8 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 	}
 	if (err)
 		goto out_unlock;
+	if (apple->chip->write_out && engine == APPLE_ENGINE_GEOM)
+		pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
 	/*
 	 * A fragment job without its geometry job crashes the firmware: its
 	 * Start3D loads a null free-list entry (fw 0x1703c -> 0x16634). That
@@ -2256,9 +2271,12 @@ int pvr_apple_vm_init(struct pvr_device *pvr_dev, struct pvr_vm_context *vm_ctx)
  */
 static int pvr_apple_fw_start(struct pvr_apple *apple)
 {
+	unsigned int i;
+
 	apple->vm_root = pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx);
 	apple->last_seq = 0;
-	WRITE_ONCE(apple->wb_seq, 0);
+	for (i = 0; i < APPLE_ENGINES; i++)
+		WRITE_ONCE(apple->wb_seq[i], 0);
 	apple->ta_seq = 0;
 	apple->frag_seq = 0;
 	apple->frag_events = 0;
