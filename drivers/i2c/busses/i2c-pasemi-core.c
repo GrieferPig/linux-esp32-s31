@@ -13,6 +13,7 @@
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
 #include <linux/stddef.h>
@@ -322,24 +323,31 @@ static int pasemi_i2c_xfer(struct i2c_adapter *adapter,
 	struct pasemi_smbus *smbus = adapter->algo_data;
 	int ret, i;
 
+	ret = pm_runtime_resume_and_get(smbus->dev);
+	if (ret < 0)
+		return ret;
+
 	pasemi_begin_xfer(smbus);
 
 	ret = pasemi_smb_clear(smbus);
 	if (ret) {
 		pasemi_reset(smbus);
 		pasemi_recover_bus(adapter, ret);
-		return ret;
+		goto out;
 	}
 
 	for (i = 0; i < num && !ret; i++)
 		ret = pasemi_i2c_xfer_msg(adapter, &msgs[i], (i == (num - 1)));
 
+out:
+	pm_runtime_put_autosuspend(smbus->dev);
 	return ret ? ret : num;
 }
 
-static int pasemi_smb_xfer(struct i2c_adapter *adapter, u16 addr,
-			   unsigned short flags, char read_write, u8 command,
-			   int size, union i2c_smbus_data *data)
+static int pasemi_smb_xfer_active(struct i2c_adapter *adapter, u16 addr,
+				  unsigned short flags, char read_write,
+				  u8 command, int size,
+				  union i2c_smbus_data *data)
 {
 	struct pasemi_smbus *smbus = adapter->algo_data;
 	unsigned int rd;
@@ -493,6 +501,24 @@ static int pasemi_smb_xfer(struct i2c_adapter *adapter, u16 addr,
 	pasemi_reset(smbus);
 	pasemi_recover_bus(adapter, err);
 	return err;
+}
+
+static int pasemi_smb_xfer(struct i2c_adapter *adapter, u16 addr,
+			   unsigned short flags, char read_write, u8 command,
+			   int size, union i2c_smbus_data *data)
+{
+	struct pasemi_smbus *smbus = adapter->algo_data;
+	int ret;
+
+	ret = pm_runtime_resume_and_get(smbus->dev);
+	if (ret < 0)
+		return ret;
+
+	ret = pasemi_smb_xfer_active(adapter, addr, flags, read_write,
+				     command, size, data);
+
+	pm_runtime_put_autosuspend(smbus->dev);
+	return ret;
 }
 
 static u32 pasemi_smb_func(struct i2c_adapter *adapter)
