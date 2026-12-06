@@ -70,6 +70,7 @@
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			operating-points-v2 = <&fusion_opp>;
 			performance-domains = <&cpufreq>;
+			#cooling-cells = <2>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache>;
@@ -83,6 +84,7 @@
 			cpu-release-addr = <0 0>; /* To be filled by loader */
 			operating-points-v2 = <&fusion_opp>;
 			performance-domains = <&cpufreq>;
+			#cooling-cells = <2>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache>;
@@ -868,6 +870,19 @@
 			compatible = "apple,t8010-pmgr-misc";
 			reg = <0x2 0x0e068000 0x0 0x4>;
 			reg-names = "soc-ps";
+		};
+
+		/*
+		 * ADT tempsensor0-5 ("tempsensor,t8010", AppleT700XTempSensor):
+		 * SOC0-2 in a power manager page, TCC0-2 in the CPU complex
+		 * page (64-bit registers), next to the CPU cluster registers.
+		 */
+		tempsensor: thermal-sensor@20e0bc000 {
+			compatible = "apple,t8010-thermal";
+			reg = <0x2 0x0e0bc000 0x0 0x8000>,
+			      <0x2 0x02f30000 0x0 0x8000>;
+			reg-names = "soc", "tcc";
+			#thermal-sensor-cells = <1>;
 		};
 
 		aic: interrupt-controller@20e100000 {
