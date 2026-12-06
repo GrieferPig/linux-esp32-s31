@@ -4,34 +4,32 @@
 $id: http://devicetree.org/schemas/media/apple,t8010-ave.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A10 video encoder (AVE2)
+title: Apple A10 and A11 video encoder (AVE2)
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  The A10's H.264 and HEVC video encoder. Apple's firmware runs on a 32-bit
-  ARM CPU of the block's own and drives the encoder core. The host loads the
-  firmware, talks to it through a mailbox in the CPU's control block, and
-  maps its memory through the block's DART.
+  The A10's and the A11's H.264 and HEVC video encoder. Apple's firmware runs
+  on a 32-bit ARM CPU of the block's own and drives the encoder core. The
+  host loads the firmware, talks to it through a mailbox in the CPU's control
+  block, and maps its memory through the block's DART. On the A10 the host
+  also opens the translation unit in front of that DART; the A11's is part of
+  its DART's node.
 
 properties:
   compatible:
-    const: apple,t8010-ave
+    enum:
+      - apple,t8010-ave
+      - apple,t8015-ave
 
   reg:
-    items:
-      - description: the CPU's control block, with the host side of the
-          mailbox
-      - description: the translation unit in front of the DART
-      - description: the PMGR page with the encoder pipes' power states,
-          which the firmware gets mapped through the DART
+    minItems: 2
+    maxItems: 3
 
   reg-names:
-    items:
-      - const: cpu
-      - const: smmu
-      - const: pmgr
+    minItems: 2
+    maxItems: 3
 
   interrupts:
     maxItems: 1
@@ -62,6 +60,39 @@ required:
   - power-domain-names
   - iommus
   - firmware-name
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8010-ave
+    then:
+      properties:
+        reg:
+          items:
+            - description: the CPU's control block, with the host side of
+                the mailbox
+            - description: the translation unit in front of the DART
+            - description: the PMGR page with the encoder pipes' power
+                states, which the firmware gets mapped through the DART
+        reg-names:
+          items:
+            - const: cpu
+            - const: smmu
+            - const: pmgr
+    else:
+      properties:
+        reg:
+          items:
+            - description: the CPU's control block, with the host side of
+                the mailbox
+            - description: the PMGR page with the encoder pipes' power
+                states, which the firmware gets mapped through the DART
+        reg-names:
+          items:
+            - const: cpu
+            - const: pmgr
 
 additionalProperties: false
 
