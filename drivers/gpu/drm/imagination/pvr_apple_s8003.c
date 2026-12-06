@@ -6553,6 +6553,7 @@ static int t7001_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	s8003_job_write(s, p, addr, s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
 			s8003_meta_addr(S8003_ROOT_VA + t7000_pm_control_va(vm)), vm->slot[0],
 			vm->slot[0], true, seq, ta_addr + S8003_CH_STAMP + 4, vm->t7000.ta_seq, true, 0, true);
+	s->t7000_frag_vm = vm;
 	vm->t7000.open = false;
 	apple->frag_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_FRAG, (2 * seq) % S8003_CH_ENTRIES);
@@ -8233,10 +8234,6 @@ static const struct drm_pvr_heap t7000_heaps[] = {
 const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 	.fw_name = "apple/gfx-t7000.bin",
 	T7000_CHIP_COMMON
-	/*
-	 * Only the A8's fragment job records the last fragment memory the
-	 * eviction veto relies on (t7000_frag_vm); the A8X's does not yet.
-	 */
 	.vm_evictable = t7000_vm_evictable,
 };
 
@@ -8244,6 +8241,7 @@ const struct pvr_apple_chip pvr_apple_chip_t7000 = {
 const struct pvr_apple_chip pvr_apple_chip_t7001 = {
 	.fw_name = "apple/gfx-t7001.bin",
 	T7000_CHIP_COMMON
+	.vm_evictable = t7000_vm_evictable,
 };
 
 /*
