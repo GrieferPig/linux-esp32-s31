@@ -2807,10 +2807,16 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 #ifdef CONFIG_PM
 
 /*
- * A chip whose firmware did not acknowledge HOST_D3_INFORM once is not asked
- * again: the 2 s wait would hold up every later suspend.
+ * The chip whose firmware did not acknowledge HOST_D3_INFORM once is not asked
+ * again: the 2 s wait would hold up every later suspend. This is shared by
+ * every device of the module, which is only exact with one such chip.
  */
 static u32 brcmf_pcie_d3_unacked_chip;
+
+static bool brcmf_pcie_d3_unacked(struct brcmf_pciedev_info *devinfo)
+{
+	return devinfo->ci->chip == brcmf_pcie_d3_unacked_chip;
+}
 
 struct brcmf_pcie_reload {
 	struct work_struct work;
@@ -2939,6 +2945,22 @@ static int brcmf_pcie_pm_leave_D3(struct device *dev)
 	/* Check if device is still up and running, if so we are ready */
 	if (brcmf_pcie_read_reg32(devinfo, devinfo->reginfo->intmask) != 0) {
 		brcmf_dbg(PCIE, "Try to wakeup device....\n");
+		/*
+		 * The firmware that skips the D3 acknowledge was also seen not
+		 * to take the host mailbox words. Waiting for such a leftover
+		 * costs a second and then fails the resume.
+		 */
+		if (brcmf_pcie_d3_unacked(devinfo)) {
+			u32 addr = devinfo->shared.htod_mb_data_addr;
+			u32 word = brcmf_pcie_read_tcm32(devinfo, addr);
+
+			if (word == BRCMF_H2D_HOST_D3_INFORM ||
+			    word == BRCMF_H2D_HOST_D0_INFORM) {
+				brcmf_dbg(PCIE, "dropping stale mailbox word 0x%x\n",
+					  word);
+				brcmf_pcie_write_tcm32(devinfo, addr, 0);
+			}
+		}
 		if (brcmf_pcie_send_mb_data(devinfo, BRCMF_H2D_HOST_D0_INFORM))
 			goto cleanup;
 		brcmf_dbg(PCIE, "Hot resume, continue....\n");
