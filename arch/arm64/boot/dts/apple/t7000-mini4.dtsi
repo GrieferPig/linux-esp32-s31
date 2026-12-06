@@ -14,6 +14,8 @@
 	chassis-type = "tablet";
 
 	aliases {
+		als0 = &als5c;	/* the loader copies the ADT's alsCalibration here */
+		als1 = &als29;	/* the same record, for the sensor at 0x29 */
 		serial5 = &serial5;
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi0;
@@ -288,6 +290,40 @@
 				};
 			};
 		};
+	};
+};
+
+/*
+ * The ambient light sensors: two CT821s on i2c3. The device trees of the
+ * J96 and J97 (iPadOS 15.8.8) list i2c3/als1 at 0x5c (interrupt GPIO 117,
+ * orientation 5) and i2c3/als2 at 0x29 (interrupt GPIO 131, orientation
+ * 6), both "probe-for-hardware"; a J96 has both. Both name the unit's
+ * SysCfg LSCI record set as alsCalibration, which the loader copies into
+ * each through the als0 and als1 aliases. It holds one record per sensor,
+ * and each sensor takes the one of its placement and orientation (the
+ * ADT's IOHIDPlacementType and IOHIDOrientationType), as iOS does. The
+ * driver polls and does not request the interrupt. i2c3 has nothing else
+ * on it.
+ */
+&i2c3 {
+	status = "okay";
+
+	/* m1n1 adds apple,als-calibration from the ADT */
+	als29: light-sensor@29 {
+		compatible = "apple,ct821", "amstaos,tsl2581";
+		reg = <0x29>;
+		interrupts-extended = <&pinctrl 131 IRQ_TYPE_LEVEL_LOW>;
+		apple,als-placement = <1>;
+		apple,als-orientation = <6>;
+	};
+
+	/* m1n1 adds apple,als-calibration from the ADT */
+	als5c: light-sensor@5c {
+		compatible = "apple,ct821", "amstaos,tsl2581";
+		reg = <0x5c>;
+		interrupts-extended = <&pinctrl 117 IRQ_TYPE_LEVEL_LOW>;
+		apple,als-placement = <1>;
+		apple,als-orientation = <5>;
 	};
 };
 
