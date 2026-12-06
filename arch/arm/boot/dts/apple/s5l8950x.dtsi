@@ -196,8 +196,9 @@
 		 * them.  An unregistered gate keeps the state iBoot left.
 		 */
 		/*
-		 * CDMA (ADT id 0x31, index 0x1f).  No Linux driver claims it yet,
-		 * so no board should enable it: it must stay as iBoot left it.
+		 * CDMA (ADT id 0x31, index 0x1f).  Its consumer is the audio
+		 * controller, which holds it from probe; a board enables it
+		 * only with that consumer, or it must stay as iBoot left it.
 		 */
 		cdma_ps: cdma-ps@f10107c {
 			compatible = "apple,s5l8940x-pmgr-clk-gate";
@@ -205,6 +206,40 @@
 			reg = <0xf10107c 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "cdma_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The audio power states (pmgr device-clocks): AUDIO (id 0x0b,
+		 * index 0x28) and its children I2S2 (id 0x6b, index 0x2b) and
+		 * MCA (id 0x6e, index 0x38).  A child finds its parent by the
+		 * parent's clock-output-names, which must be its node name, as
+		 * the gate driver registers each clock under that.
+		 */
+		audio_ps: audio-ps@f1010a0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010a0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "audio-ps";
+			status = "disabled";
+		};
+
+		i2s2_ps: i2s2-ps@f1010ac {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010ac 0x4>;
+			clocks = <&audio_ps>;
+			clock-output-names = "i2s2-ps";
+			status = "disabled";
+		};
+
+		mca_ps: mca-ps@f1010e0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010e0 0x4>;
+			clocks = <&audio_ps>;
+			clock-output-names = "mca-ps";
 			status = "disabled";
 		};
 
@@ -356,6 +391,48 @@
 			pin-count = <232>;
 			interrupt-groups = <1>;
 			status = "okay";
+		};
+
+		/*
+		 * I2C0 (ADT /arm-io/i2c0, irq 18): the PMU, the backlight, the
+		 * speaker amp and other devices.  The board lists them.
+		 */
+		i2c0: i2c@3200000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3200000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <18>;
+			clocks = <&i2c0_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * The speaker path (sound/soc/apple/s5l-audio.c): MCA0 sends the
+		 * samples, CDMA channel 0x23 (request 0xb, the ADT's mca0
+		 * dma-channels TX) feeds its FIFO, NCO 6 clocks it, and I2S2
+		 * (NCO 2) makes the amp's 12 MHz MCLK, offered as this node's
+		 * clock.  The windows: MCA0, I2S2, AE2's MCS and ACS, the
+		 * i2s-switch, the PMGR's NCOs (+0x2b0, 7 x 16 bytes) and CDMA.
+		 * The NCO reference is the pmgr's clock 0x144 in the ADT's
+		 * arm-io clock-frequencies.  The board names the amps.
+		 */
+		audio: audio-controller@4196000 {
+			compatible = "apple,s5l8950x-audio";
+			reg = <0x4196000 0x1000>, <0x4192000 0x1000>,
+			      <0x41e0000 0x1000>, <0x41a0000 0x1000>,
+			      <0xfa01000 0x1000>, <0xf1002b0 0x70>,
+			      <0x7000000 0x2d000>;
+			reg-names = "mca", "i2s", "mcs", "acs", "switch", "nco", "cdma";
+			clocks = <&mca_ps>, <&i2s2_ps>, <&cdma_ps>;
+			clock-names = "mca", "i2s", "cdma";
+			#clock-cells = <0>;
+			#sound-dai-cells = <0>;
+			apple,dma-channel = <0x23 0xb>;
+			apple,nco-reference-hz = <342000000>;
+			status = "disabled";
 		};
 
 		/*

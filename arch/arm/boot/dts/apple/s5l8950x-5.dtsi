@@ -28,3 +28,62 @@
 &uart6 {
 	status = "okay";
 };
+
+/*
+ * The speaker: the audio controller holds CDMA's gate from probe, and
+ * MCA's and I2S2's (with their parent AUDIO) while it plays.
+ */
+&cdma_ps {
+	status = "okay";
+};
+
+&audio_ps {
+	status = "okay";
+};
+
+&i2s2_ps {
+	status = "okay";
+};
+
+&mca_ps {
+	status = "okay";
+};
+
+&audio {
+	apple,speaker-amps = <&spk_amp>;
+	status = "okay";
+};
+
+&i2c0_ps {
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+
+	/*
+	 * The speaker amp, a Cirrus CS35L19 (live ADT audio-speaker@40,
+	 * "audio-control,cs35l19").  Its ADT GPIOs, port << 8 | pin:
+	 * function-reset 0x0502 = SoC GPIO 42 (active low, as on the
+	 * iPad mini), function-alive 0x0101 = GPIO 9 (KEEPALIVE, flipped
+	 * every 20 ms while the amp is on); its interrupt is GPIO 5,
+	 * unused here.  MCLK is I2S2's (function-mclk_control), which
+	 * the audio controller offers.  speaker-config is this board's
+	 * ADT value (boost peak current, protection and calibration as
+	 * iOS sets them), not the iPad mini's driver default.
+	 */
+	spk_amp: amp@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&gpio 42 1>;
+		cirrus,independent-reset;
+		cirrus,keepalive-gpios = <&gpio 9 0>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		apple,speaker-config = /bits/ 8 <0x9a 0x26 0x02 0x70 0x6a 0x80
+						 0x30 0x1e 0x02 0x04 0x0c 0x89
+						 0x8b 0x10 0x73 0x03 0x01 0x00
+						 0x00 0x00>;
+	};
+};
