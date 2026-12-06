@@ -17,14 +17,12 @@
 
 #include <linux/bits.h>
 #include <linux/clk.h>
-#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/spi/spi.h>
-#include <linux/uaccess.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -58,7 +56,6 @@ struct cs42l67 {
 	unsigned int capture;	/* Capture Switch: 1 = unmuted */
 	bool core_on;
 	bool adc_on;
-	struct dentry *debugfs;
 };
 
 /* --- SPI bus --------------------------------------------------------------- */
@@ -494,44 +491,6 @@ static const struct snd_soc_component_driver cs42l67_component = {
 	.endianness = 1,
 };
 
-/* --- debugfs: "REG" reads, "REG VAL" writes, in hex ------------------------ */
-
-static ssize_t cs42l67_debugfs_write(struct file *file, const char __user *ubuf,
-				     size_t count, loff_t *ppos)
-{
-	struct cs42l67 *priv = file->private_data;
-	unsigned int reg, val;
-	char buf[32];
-	int n, ret;
-
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-
-	n = sscanf(buf, "%x %x", &reg, &val);
-	if (n < 1 || (reg & ~0xff7f))
-		return -EINVAL;
-
-	if (n == 2) {
-		ret = regmap_write(priv->regmap, reg, val & 0xff);
-		dev_info(priv->dev, "debugfs: %04x <- %02x (%d)\n", reg,
-			 val & 0xff, ret);
-	} else {
-		ret = regmap_read(priv->regmap, reg, &val);
-		dev_info(priv->dev, "debugfs: %04x = %02x (%d)\n", reg, val, ret);
-	}
-
-	return ret ? ret : count;
-}
-
-static const struct file_operations cs42l67_debugfs_fops = {
-	.open = simple_open,
-	.write = cs42l67_debugfs_write,
-	.llseek = noop_llseek,
-};
-
 /* --- Probe ---------------------------------------------------------------- */
 
 static int cs42l67_read_id(struct cs42l67 *priv, unsigned int id[3])
@@ -619,19 +578,8 @@ static int cs42l67_spi_probe(struct spi_device *spi)
 				     id[0], id[1], id[2]);
 	dev_info(priv->dev, "CS42L67, ID %02x %02x %02x\n", id[0], id[1], id[2]);
 
-	priv->debugfs = debugfs_create_dir(dev_name(dev), NULL);
-	debugfs_create_file("write", 0200, priv->debugfs, priv,
-			    &cs42l67_debugfs_fops);
-
 	return devm_snd_soc_register_component(dev, &cs42l67_component,
 					       &cs42l67_dai, 1);
-}
-
-static void cs42l67_spi_remove(struct spi_device *spi)
-{
-	struct cs42l67 *priv = spi_get_drvdata(spi);
-
-	debugfs_remove(priv->debugfs);
 }
 
 static const struct of_device_id cs42l67_of_match[] = {
@@ -653,7 +601,6 @@ static struct spi_driver cs42l67_spi_driver = {
 	},
 	.id_table = cs42l67_spi_ids,
 	.probe = cs42l67_spi_probe,
-	.remove = cs42l67_spi_remove,
 };
 module_spi_driver(cs42l67_spi_driver);
 
