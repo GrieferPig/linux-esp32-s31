@@ -732,10 +732,14 @@ static struct snd_soc_dai_driver cs42l75_dai = {
 	},
 };
 
-/* Into reset and the clocks off: the next bind starts from scratch */
-static void cs42l75_remove(struct spi_device *spi)
+/*
+ * Into reset and the clocks off: the next bind starts from scratch. This is
+ * a devm action registered before the component, so it runs only once the
+ * component is unregistered and nothing talks to the codec any more.
+ */
+static void cs42l75_shutdown(void *data)
 {
-	struct cs42l75 *cs = spi_get_drvdata(spi);
+	struct cs42l75 *cs = data;
 
 	if (cs->reset)
 		gpiod_set_value_cansleep(cs->reset, 1);
@@ -787,6 +791,9 @@ static int cs42l75_probe(struct spi_device *spi)
 	ret = clk_prepare_enable(cs->mclk);
 	if (ret)
 		return dev_err_probe(dev, ret, "MCLK\n");
+	ret = devm_add_action_or_reset(dev, cs42l75_shutdown, cs);
+	if (ret)
+		return ret;
 
 	for (try = 0; try < 3; try++) {
 		if (try) {
@@ -829,10 +836,8 @@ static int cs42l75_probe(struct spi_device *spi)
 	}
 	if (!ret)
 		ret = devm_snd_soc_register_component(dev, &cs42l75_component, &cs42l75_dai, 1);
-	if (ret) {
-		cs42l75_remove(spi);
+	if (ret)
 		return dev_err_probe(dev, ret, "codec start (%s)\n", CLP_FW_NAME);
-	}
 	return 0;
 }
 
@@ -854,7 +859,6 @@ static struct spi_driver cs42l75_driver = {
 		.of_match_table = cs42l75_of_match,
 	},
 	.probe = cs42l75_probe,
-	.remove = cs42l75_remove,
 	.id_table = cs42l75_id,
 };
 module_spi_driver(cs42l75_driver);
