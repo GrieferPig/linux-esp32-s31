@@ -8,7 +8,7 @@ config SND_SOC_APPLE_MCA
 	  on Apple Silicon SoCs.
 
 config SND_SOC_APPLE_S5L_AUDIO
-	tristate "iPad mini 1, iPad 2 and iPad 3 audio (Apple A5/A5X, CDMA)"
+	tristate "iPad mini 1, iPad 2, iPad 3 and iPhone 5 audio (Apple A5/A5X/A6, CDMA)"
 	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on COMMON_CLK && I2C
 	select SND_SOC_CS35L19
@@ -20,3 +20,4 @@ config SND_SOC_APPLE_S5L_AUDIO
 	  card with the two CS35L19 amplifiers.  The iPad 3 (A5X, S5L8945X)
 	  speaker, and the iPad 2's (A5, S5L8940X) with its headphones and
 	  microphones: the I2S0 port, its CDMA channels and the CS42L63 codec.
+	  The iPhone 5 (A6, S5L8950X) speaker: MCA0 and its CS35L19 amplifier.
