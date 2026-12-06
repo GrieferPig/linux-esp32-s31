@@ -223,8 +223,29 @@ static int apple_aop_pressure_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, pressure);
 	return devm_iio_device_register(dev, indio_dev);
 }
+
+static int apple_aop_pressure_suspend(struct device *dev)
+{
+	struct apple_aop_pressure *pressure = dev_get_drvdata(dev);
+
+	apple_aop_stream_suspend(&pressure->stream);
+	return 0;
+}
+
+static int apple_aop_pressure_resume(struct device *dev)
+{
+	struct apple_aop_pressure *pressure = dev_get_drvdata(dev);
+
+	apple_aop_stream_resume(&pressure->stream);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_pressure_pm_ops,
+				apple_aop_pressure_suspend,
+				apple_aop_pressure_resume);
 
 static const struct of_device_id apple_aop_pressure_of_match[] = {
 	{ .compatible = "apple,s8000-aop-pressure" },
@@ -237,6 +258,7 @@ static struct platform_driver apple_aop_pressure_driver = {
 	.driver = {
 		.name = "apple-aop-pressure",
 		.of_match_table = apple_aop_pressure_of_match,
+		.pm = pm_sleep_ptr(&apple_aop_pressure_pm_ops),
 	},
 	.probe = apple_aop_pressure_probe,
 };

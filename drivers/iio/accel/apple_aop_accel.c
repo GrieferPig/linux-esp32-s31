@@ -275,8 +275,29 @@ static int apple_aop_accel_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, accel);
 	return devm_iio_device_register(dev, indio_dev);
 }
+
+static int apple_aop_accel_suspend(struct device *dev)
+{
+	struct apple_aop_accel *accel = dev_get_drvdata(dev);
+
+	apple_aop_stream_suspend(&accel->stream);
+	return 0;
+}
+
+static int apple_aop_accel_resume(struct device *dev)
+{
+	struct apple_aop_accel *accel = dev_get_drvdata(dev);
+
+	apple_aop_stream_resume(&accel->stream);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_accel_pm_ops,
+				apple_aop_accel_suspend,
+				apple_aop_accel_resume);
 
 static const struct apple_aop_accel_hw apple_aop_accel_s8000 = {
 	.no_raw_stream = true,
@@ -295,6 +316,7 @@ static struct platform_driver apple_aop_accel_driver = {
 	.driver = {
 		.name = "apple-aop-accel",
 		.of_match_table = apple_aop_accel_of_match,
+		.pm = pm_sleep_ptr(&apple_aop_accel_pm_ops),
 	},
 	.probe = apple_aop_accel_probe,
 };

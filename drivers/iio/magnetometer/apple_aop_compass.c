@@ -267,8 +267,29 @@ static int apple_aop_compass_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, compass);
 	return devm_iio_device_register(dev, indio_dev);
 }
+
+static int apple_aop_compass_suspend(struct device *dev)
+{
+	struct apple_aop_compass *compass = dev_get_drvdata(dev);
+
+	apple_aop_stream_suspend(&compass->stream);
+	return 0;
+}
+
+static int apple_aop_compass_resume(struct device *dev)
+{
+	struct apple_aop_compass *compass = dev_get_drvdata(dev);
+
+	apple_aop_stream_resume(&compass->stream);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_compass_pm_ops,
+				apple_aop_compass_suspend,
+				apple_aop_compass_resume);
 
 static const struct of_device_id apple_aop_compass_of_match[] = {
 	{ .compatible = "apple,s8000-aop-compass" },
@@ -282,6 +303,7 @@ static struct platform_driver apple_aop_compass_driver = {
 	.driver = {
 		.name = "apple-aop-compass",
 		.of_match_table = apple_aop_compass_of_match,
+		.pm = pm_sleep_ptr(&apple_aop_compass_pm_ops),
 	},
 	.probe = apple_aop_compass_probe,
 };

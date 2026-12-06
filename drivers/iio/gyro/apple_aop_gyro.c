@@ -261,8 +261,29 @@ static int apple_aop_gyro_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, gyro);
 	return devm_iio_device_register(dev, indio_dev);
 }
+
+static int apple_aop_gyro_suspend(struct device *dev)
+{
+	struct apple_aop_gyro *gyro = dev_get_drvdata(dev);
+
+	apple_aop_stream_suspend(&gyro->stream);
+	return 0;
+}
+
+static int apple_aop_gyro_resume(struct device *dev)
+{
+	struct apple_aop_gyro *gyro = dev_get_drvdata(dev);
+
+	apple_aop_stream_resume(&gyro->stream);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_gyro_pm_ops,
+				apple_aop_gyro_suspend,
+				apple_aop_gyro_resume);
 
 static const struct of_device_id apple_aop_gyro_of_match[] = {
 	{ .compatible = "apple,s8000-aop-gyro" },
@@ -275,6 +296,7 @@ static struct platform_driver apple_aop_gyro_driver = {
 	.driver = {
 		.name = "apple-aop-gyro",
 		.of_match_table = apple_aop_gyro_of_match,
+		.pm = pm_sleep_ptr(&apple_aop_gyro_pm_ops),
 	},
 	.probe = apple_aop_gyro_probe,
 };
