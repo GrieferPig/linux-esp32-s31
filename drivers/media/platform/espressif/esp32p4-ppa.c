@@ -3,6 +3,7 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/module.h>
@@ -19,6 +20,10 @@
 #include <media/v4l2-ioctl.h>
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
+
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 
 #include "../../../dma/espressif-dma2d.h"
 
@@ -824,6 +829,25 @@ static long ppa_default_ioctl(struct file *file, void *fh, bool valid_prio,
 	}
 }
 
+static int ppa_sync_mmap(struct device *dev, struct vb2_buffer *buf,
+			 dma_addr_t addr, size_t bytes, bool for_device)
+{
+#ifdef CONFIG_ESP32P4_MMU
+	/*
+	 * REQBUFS allocates MMAP planes as private, page-rounded noncoherent
+	 * buffers. VB2 syncs their DMA mapping; also service cached P4 user
+	 * aliases while VB2 owns the buffer. Neither USERPTR nor imported
+	 * DMA-BUF has this allocation/ownership contract.
+	 */
+	if (buf->memory == VB2_MEMORY_MMAP &&
+	    !(for_device ? buf->skip_cache_sync_on_prepare :
+			   buf->skip_cache_sync_on_finish))
+		return esp32p4_mmu_sync_dma_aliases(dma_to_phys(dev, addr), bytes,
+						  for_device);
+#endif
+	return 0;
+}
+
 static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 		       struct vb2_v4l2_buffer *dst)
 {
@@ -856,6 +880,13 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 	if (ret)
 		return ret;
 	mutex_lock(&ppa->hw_lock);
+	ret = ppa_sync_mmap(ppa->dev, &src->vb2_buf, source.address,
+			    ctx->source.sizeimage, true);
+	if (!ret)
+		ret = ppa_sync_mmap(ppa->dev, &dst->vb2_buf, target.address,
+				    ctx->target.sizeimage, true);
+	if (ret)
+		goto unlock_hw;
 	chan = dma_request_chan(ppa->dev, "srm");
 	if (IS_ERR(chan)) {
 		ret = PTR_ERR(chan);
@@ -918,8 +949,10 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 		stop = dmaengine_terminate_sync(chan);
 		if (stop)
 			dev_err(ppa->dev, "failed to stop 2D DMA: %d\n", stop);
+	} else {
+		ret = ppa_sync_mmap(ppa->dev, &dst->vb2_buf, target.address,
+				    ctx->target.sizeimage, false);
 	}
-
 
 release:
 	clk_disable_unprepare(ppa->clk);

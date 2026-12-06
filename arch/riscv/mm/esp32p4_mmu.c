@@ -978,6 +978,70 @@ out:
 }
 EXPORT_SYMBOL_GPL(esp32p4_mmu_invalidate_media);
 
+/*
+ * Handoff for CPU-mapped, noncoherent DMA buffers in PSRAM. The DMA API
+ * covers the physical/linear view; a P4 user remap can have independent
+ * cache lines. The caller owns every cache line this range touches and
+ * excludes CPU access while the device owns the buffer.
+ *
+ * Preserve CPU writes before device ownership (also for a partial device
+ * write). After DMA only invalidate: writing back a stale CPU line could
+ * overwrite newly arrived device data. Keep the slot stable during each
+ * page's maintenance, without holding IRQs off for a whole image.
+ */
+int esp32p4_mmu_sync_dma_aliases(phys_addr_t base, size_t size, bool for_device)
+{
+	if (!size || base >= P4_MMU_LINEAR_END)
+		return 0;
+	if (base < P4_MMU_PSRAM_BASE)
+		return size <= P4_MMU_PSRAM_BASE - base ? 0 : -EINVAL;
+	if (size > P4_MMU_LINEAR_END - base)
+		return -EINVAL;
+
+	while (size) {
+		unsigned int off = offset_in_page(base);
+		size_t len = min_t(size_t, size, PAGE_SIZE - off);
+		unsigned int slot;
+		unsigned long flags;
+		u16 page = (base - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT;
+		int ret = 0;
+
+		raw_spin_lock_irqsave(&p4_hw_lock, flags);
+		clear_bit(page, p4_phys_linear_clean_bm);
+		if (p4_has_linear_page(base)) {
+			if (for_device)
+				ret = esp32p4_vm_cache_wb_inval(base, len);
+			else
+				ret = esp32p4_vm_cache_invalidate(base, len);
+		}
+		if (ret || !p4_phys_alias_cnt[page])
+			goto unlock;
+
+		for_each_set_bit(slot, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
+			u32 va;
+
+			if (p4_hw_installed_phys[slot] != page)
+				continue;
+			va = P4_MMU_USER_START + (slot << PAGE_SHIFT) + off;
+			if (for_device && test_bit(slot, p4_hw_installed_writable))
+				ret = esp32p4_vm_cache_wb_inval(va, len);
+			else
+				ret = esp32p4_vm_cache_invalidate(va, len);
+			if (ret)
+				break;
+		}
+unlock:
+		raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
+		if (ret)
+			return ret;
+		base += len;
+		size -= len;
+	}
+
+	return 0;
+}
+EXPORT_SYMBOL_GPL(esp32p4_mmu_sync_dma_aliases);
+
 void esp32p4_mmu_clear_linear_clean(unsigned long pfn)
 {
 	u16 phys_page;
