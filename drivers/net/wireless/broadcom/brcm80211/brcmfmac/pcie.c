@@ -337,6 +337,8 @@ struct brcmf_otp_params {
 
 struct brcmf_pciedev_info {
 	enum brcmf_pcie_state state;
+	/* Serializes TX doorbells with the transition to DOWN before halt. */
+	spinlock_t doorbell_lock;
 	bool in_irq;
 	struct pci_dev *pdev;
 	char fw_name[BRCMF_FW_NAME_LEN];
@@ -476,6 +478,7 @@ static struct brcmf_fw_request *
 brcmf_pcie_prepare_fw_request(struct brcmf_pciedev_info *devinfo);
 static void
 brcmf_pcie_fwcon_timer(struct brcmf_pciedev_info *devinfo, bool active);
+static void brcmf_pcie_intr_disable(struct brcmf_pciedev_info *devinfo);
 static void brcmf_pcie_debugfs_create(struct device *dev);
 
 static u16
@@ -664,7 +667,41 @@ brcmf_pcie_select_core(struct brcmf_pciedev_info *devinfo, u16 coreid)
 }
 
 
-static void brcmf_pcie_reset_device(struct brcmf_pciedev_info *devinfo)
+static bool brcmf_pcie_has_sibling(struct brcmf_pciedev_info *devinfo)
+{
+	/* The reset affects sibling hardware even without a bound driver. */
+	return devinfo->pdev->multifunction;
+}
+
+static void brcmf_pcie_halt_wlan(struct brcmf_pciedev_info *devinfo)
+{
+	struct pci_dev *pdev = devinfo->pdev;
+	unsigned long flags;
+
+	/* Drain any doorbell write before changing the BAR0 window. */
+	spin_lock_irqsave(&devinfo->doorbell_lock, flags);
+	devinfo->state = BRCMFMAC_PCIE_STATE_DOWN;
+	spin_unlock_irqrestore(&devinfo->doorbell_lock, flags);
+
+	/* Block WLAN DMA until new firmware is ready to start. */
+	pci_clear_master(pdev);
+	if (!devinfo->ci)
+		return;
+
+	brcmf_dbg(PCIE, "halting WLAN cores without resetting sibling functions\n");
+
+	/* Keep the IRQ handler off BAR0 while it points at the WLAN cores. */
+	if (devinfo->irq_allocated) {
+		disable_irq(pdev->irq);
+		brcmf_pcie_intr_disable(devinfo);
+	}
+	brcmf_chip_set_passive(devinfo->ci);
+	brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+	if (devinfo->irq_allocated)
+		enable_irq(pdev->irq);
+}
+
+static void brcmf_pcie_watchdog_reset(struct brcmf_pciedev_info *devinfo)
 {
 	struct brcmf_core *core;
 	static const u16 cfg_offset[] = {
@@ -1068,15 +1105,19 @@ static int brcmf_pcie_ring_mb_ring_bell(void *ctx)
 {
 	struct brcmf_pcie_ringbuf *ring = (struct brcmf_pcie_ringbuf *)ctx;
 	struct brcmf_pciedev_info *devinfo = ring->devinfo;
+	unsigned long flags;
+	int ret = -EIO;
 
-	if (devinfo->state != BRCMFMAC_PCIE_STATE_UP)
-		return -EIO;
+	spin_lock_irqsave(&devinfo->doorbell_lock, flags);
+	if (devinfo->state == BRCMFMAC_PCIE_STATE_UP) {
+		brcmf_dbg(PCIE, "RING !\n");
+		/* Any arbitrary value will do, lets use 1 */
+		brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
+		ret = 0;
+	}
+	spin_unlock_irqrestore(&devinfo->doorbell_lock, flags);
 
-	brcmf_dbg(PCIE, "RING !\n");
-	/* Any arbitrary value will do, lets use 1 */
-	brcmf_pcie_write_reg32(devinfo, devinfo->reginfo->h2d_mailbox_0, 1);
-
-	return 0;
+	return ret;
 }
 
 
@@ -1570,12 +1611,15 @@ static int brcmf_pcie_reset(struct device *dev)
 
 	brcmf_pcie_bus_console_read(devinfo, true);
 
+	brcmf_bus_change_state(bus_if, BRCMF_BUS_DOWN);
+	brcmf_pcie_halt_wlan(devinfo);
 	brcmf_detach(dev);
 
 	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
-	brcmf_pcie_reset_device(devinfo);
+	if (!brcmf_pcie_has_sibling(devinfo))
+		brcmf_pcie_watchdog_reset(devinfo);
 
 	fwreq = brcmf_pcie_prepare_fw_request(devinfo);
 	if (!fwreq) {
@@ -1702,7 +1746,8 @@ brcmf_pcie_provide_random_bytes(struct brcmf_pciedev_info *devinfo, u32 address)
 }
 
 static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
-					const struct firmware *fw, void *nvram,
+					const struct firmware *fw,
+					const void *nvram,
 					u32 nvram_len)
 {
 	struct brcmf_bus *bus = dev_get_drvdata(&devinfo->pdev->dev);
@@ -1723,7 +1768,6 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
 		    (void *)fw->data, fw->size);
 
 	resetintr = get_unaligned_le32(fw->data);
-	release_firmware(fw);
 
 	/* reset last 4 bytes of RAM address. to be used for shared
 	 * area. This identifies when FW is running
@@ -1735,7 +1779,6 @@ static int brcmf_pcie_download_fw_nvram(struct brcmf_pciedev_info *devinfo,
 		address = devinfo->ci->rambase + devinfo->ci->ramsize -
 			  nvram_len;
 		memcpy_toio(devinfo->tcm + address, nvram, nvram_len);
-		brcmf_fw_nvram_free(nvram);
 
 		if (devinfo->fwseed) {
 			size_t rand_len = BRCMF_RANDOM_SEED_LENGTH;
@@ -1888,14 +1931,27 @@ static int brcmf_pcie_buscoreprep(void *ctx)
 }
 
 
+static void
+brcmf_pcie_clear_mailboxint(struct brcmf_pciedev_info *devinfo, u32 reg)
+{
+	u32 val = brcmf_pcie_read_reg32(devinfo, reg);
+
+	if (val != 0xffffffff)
+		brcmf_pcie_write_reg32(devinfo, reg, val);
+}
+
 static int brcmf_pcie_buscore_reset(void *ctx, struct brcmf_chip *chip)
 {
 	struct brcmf_pciedev_info *devinfo = (struct brcmf_pciedev_info *)ctx;
 	struct brcmf_core *core;
-	u32 val, reg;
+	u32 reg;
 
 	devinfo->ci = chip;
-	brcmf_pcie_reset_device(devinfo);
+	/* Chip discovery already put the WLAN cores in the passive state. */
+	if (brcmf_pcie_has_sibling(devinfo))
+		brcmf_pcie_select_core(devinfo, BCMA_CORE_PCIE2);
+	else
+		brcmf_pcie_watchdog_reset(devinfo);
 
 	/* reginfo is not ready yet */
 	core = brcmf_chip_get_core(chip, BCMA_CORE_PCIE2);
@@ -1904,9 +1960,7 @@ static int brcmf_pcie_buscore_reset(void *ctx, struct brcmf_chip *chip)
 	else
 		reg = BRCMF_PCIE_PCIE2REG_MAILBOXINT;
 
-	val = brcmf_pcie_read_reg32(devinfo, reg);
-	if (val != 0xffffffff)
-		brcmf_pcie_write_reg32(devinfo, reg, val);
+	brcmf_pcie_clear_mailboxint(devinfo, reg);
 
 	return 0;
 }
@@ -2238,6 +2292,8 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	struct brcmf_pciedev *pcie_bus_dev;
 	struct brcmf_pciedev_info *devinfo;
 	struct brcmf_commonring **flowrings;
+	struct pci_dev *pdev = to_pci_dev(dev);
+	bool tried_watchdog = false;
 	u32 i, nvram_len;
 
 	bus = dev_get_drvdata(dev);
@@ -2272,7 +2328,25 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 	 */
 	brcmf_pcie_adjust_ramsize(devinfo, (u8 *)fw->data, fw->size);
 
+	/* Crash recovery cleared bus mastering before tearing down the rings. */
+	if (!pdev->is_busmaster)
+		pci_set_master(pdev);
+
 	ret = brcmf_pcie_download_fw_nvram(devinfo, fw, nvram, nvram_len);
+	if (ret && brcmf_pcie_has_sibling(devinfo) && pci_device_is_present(pdev)) {
+		brcmf_err(bus, "WLAN firmware start failed (%d); retrying after chip reset (also resets Bluetooth)\n",
+			  ret);
+		tried_watchdog = true;
+		pci_clear_master(pdev);
+		brcmf_pcie_watchdog_reset(devinfo);
+		brcmf_chip_set_passive(devinfo->ci);
+		brcmf_pcie_attach(devinfo);
+		pci_set_master(pdev);
+		brcmf_pcie_clear_mailboxint(devinfo, devinfo->reginfo->mailboxint);
+		ret = brcmf_pcie_download_fw_nvram(devinfo, fw, nvram, nvram_len);
+	}
+	release_firmware(fw);
+	brcmf_fw_nvram_free(nvram);
 	if (ret)
 		goto fail;
 
@@ -2323,7 +2397,11 @@ static void brcmf_pcie_setup(struct device *dev, int ret,
 fail:
 	brcmf_err(bus, "Dongle setup failed\n");
 	brcmf_pcie_bus_console_read(devinfo, true);
-	brcmf_fw_crashed(dev);
+	/* Do not report the failure as a new firmware crash after a retry. */
+	if (tried_watchdog)
+		brcmf_dev_coredump(dev);
+	else
+		brcmf_fw_crashed(dev);
 	device_release_driver(dev);
 }
 
@@ -2556,6 +2634,7 @@ brcmf_pcie_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		return ret;
 
 	devinfo->pdev = pdev;
+	spin_lock_init(&devinfo->doorbell_lock);
 	pcie_bus_dev = NULL;
 	devinfo->ci = brcmf_chip_attach(devinfo, pdev->device,
 					&brcmf_pcie_buscore_ops);
@@ -2696,6 +2775,8 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 
 	brcmf_bus_cancel_reset_work(bus);
 
+	brcmf_bus_change_state(bus, BRCMF_BUS_DOWN);
+	brcmf_pcie_halt_wlan(devinfo);
 	brcmf_detach(&pdev->dev);
 	brcmf_free(&pdev->dev);
 
@@ -2707,7 +2788,8 @@ brcmf_pcie_remove(struct pci_dev *pdev)
 	brcmf_pcie_release_irq(devinfo);
 	brcmf_pcie_release_scratchbuffers(devinfo);
 	brcmf_pcie_release_ringbuffers(devinfo);
-	brcmf_pcie_reset_device(devinfo);
+	if (!brcmf_pcie_has_sibling(devinfo))
+		brcmf_pcie_watchdog_reset(devinfo);
 	brcmf_pcie_release_resource(devinfo);
 	release_firmware(devinfo->clm_fw);
 	release_firmware(devinfo->txcap_fw);
@@ -2796,7 +2878,7 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 		/*
 		 * Some firmware (the BCM4357 in the iPhone XR) never
 		 * acknowledges HOST_D3_INFORM. Rather than refusing to
-		 * sleep, stop the chip so it cannot write to host memory
+		 * sleep, stop WLAN so it cannot write to host memory
 		 * while we sleep, and load its firmware again on resume,
 		 * the path a chip reset over sleep already takes. A stopped
 		 * chip cannot wake the host, so wake-on-WLAN is lost for
@@ -2804,9 +2886,11 @@ static int brcmf_pcie_pm_enter_D3(struct device *dev)
 		 */
 		if (devinfo->wowl_enabled)
 			brcmf_err(bus, "No D3 acknowledge, sleeping without wake-on-WLAN\n");
-		brcmf_dbg(PCIE, "no D3 acknowledge, resetting chip for sleep\n");
+		brcmf_dbg(PCIE, "no D3 acknowledge, stopping WLAN for sleep\n");
 		brcmf_pcie_intr_disable(devinfo);
-		brcmf_pcie_reset_device(devinfo);
+		brcmf_pcie_halt_wlan(devinfo);
+		if (!brcmf_pcie_has_sibling(devinfo))
+			brcmf_pcie_watchdog_reset(devinfo);
 		devinfo->reload_on_resume = true;
 	}
 
