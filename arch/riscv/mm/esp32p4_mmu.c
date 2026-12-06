@@ -38,6 +38,7 @@
 #include <linux/of_fdt.h>
 #include <linux/notifier.h>
 #include <linux/oom.h>
+#include <linux/vmalloc.h>
 #include <linux/vmstat.h>
 #include <linux/soc/espressif/esp32p4.h>
 #include <asm/csr.h>
@@ -646,6 +647,100 @@ bool esp32p4_mmu_media_is_high(phys_addr_t base, size_t size)
 }
 EXPORT_SYMBOL_GPL(esp32p4_mmu_media_is_high);
 
+static atomic_t p4_media_live_pages = ATOMIC_INIT(0);
+
+/*
+ * VDMA needs a continuous PSRAM bus address. CPU access uses a separate
+ * kernel VA; the physical address need not have a spare identity slot.
+ * Drop the unused buddy tail before mapping, and never keep a low-memory
+ * allocation as a fallback. The caller owns DMA/cache and VMA lifetimes.
+ */
+int esp32p4_media_buffer_vmap(struct esp32p4_media_buffer *buf)
+{
+	struct page **pages;
+	unsigned int i, nr;
+
+	if (!buf->first || buf->vaddr)
+		return -EINVAL;
+	nr = buf->size >> PAGE_SHIFT;
+	pages = kcalloc(nr, sizeof(*pages), GFP_KERNEL);
+	if (!pages)
+		return -ENOMEM;
+	for (i = 0; i < nr; i++)
+		pages[i] = pfn_to_page(page_to_pfn(buf->first) + i);
+	buf->vaddr = vmap(pages, nr, VM_MAP, PAGE_KERNEL);
+	kfree(pages);
+	return buf->vaddr ? 0 : -ENOMEM;
+}
+EXPORT_SYMBOL_GPL(esp32p4_media_buffer_vmap);
+
+void esp32p4_media_buffer_vunmap(struct esp32p4_media_buffer *buf)
+{
+	if (buf->vaddr) {
+		vunmap(buf->vaddr);
+		vm_unmap_aliases();
+		buf->vaddr = NULL;
+	}
+}
+EXPORT_SYMBOL_GPL(esp32p4_media_buffer_vunmap);
+
+int esp32p4_media_buffer_alloc(struct esp32p4_media_buffer *buf, size_t size,
+			       bool cpu_map)
+{
+	struct page *first;
+	unsigned int nr, order, i;
+	int ret;
+
+	if (!size || size > P4_MMU_LINEAR_SIZE || buf->first)
+		return -EINVAL;
+	if (!IS_ENABLED(CONFIG_HIGHMEM))
+		return -EOPNOTSUPP;
+
+	nr = DIV_ROUND_UP(size, PAGE_SIZE);
+	order = get_order(size);
+	/* P4's GFP_HIGHUSER deliberately excludes highmem by default. */
+	first = alloc_pages(GFP_USER | __GFP_HIGHMEM | __GFP_NOWARN, order);
+	if (!first)
+		return -ENOMEM;
+	if (!PageHighMem(first)) {
+		__free_pages(first, order);
+		return -ENOMEM;
+	}
+
+	if (order)
+		split_page(first, order);
+	for (i = nr; i < (1U << order); i++)
+		__free_page(pfn_to_page(page_to_pfn(first) + i));
+
+	buf->first = first;
+	buf->phys = page_to_phys(first);
+	buf->size = (size_t)nr << PAGE_SHIFT;
+	atomic_add(nr, &p4_media_live_pages);
+	if (cpu_map) {
+		ret = esp32p4_media_buffer_vmap(buf);
+		if (ret) {
+			esp32p4_media_buffer_free(buf);
+			return ret;
+		}
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(esp32p4_media_buffer_alloc);
+
+void esp32p4_media_buffer_free(struct esp32p4_media_buffer *buf)
+{
+	unsigned int i;
+
+	if (!buf->first)
+		return;
+	esp32p4_media_buffer_vunmap(buf);
+	for (i = 0; i < buf->size >> PAGE_SHIFT; i++)
+		__free_page(pfn_to_page(page_to_pfn(buf->first) + i));
+	atomic_sub(buf->size >> PAGE_SHIFT, &p4_media_live_pages);
+	*buf = (struct esp32p4_media_buffer){};
+}
+EXPORT_SYMBOL_GPL(esp32p4_media_buffer_free);
+
 int esp32p4_mmu_map_media(phys_addr_t base, size_t size)
 {
 	unsigned long flags;
@@ -939,25 +1034,25 @@ static inline bool p4_write_claim_blocks_slot_locked(u16 phys_page, u32 slot)
 }
 
 /*
- * DMA has updated a reserved read-only media buffer. Invalidate the
- * kernel identity mapping and each installed userspace alias without
- * writing back old CPU cache lines over the DMA result.
+ * DMA has updated a read-only media buffer. Invalidate its kernel mapping
+ * (if mapped) and installed user aliases without writing stale data back.
  */
-int esp32p4_mmu_invalidate_media(phys_addr_t base, size_t size)
+static int p4_invalidate_media_aliases(phys_addr_t base, size_t size,
+				       unsigned long kernel_va)
 {
 	unsigned long flags;
 	unsigned int slot, first, end;
-	int ret;
+	int ret = 0;
 
-	if (!esp32p4_mmu_media_is_high(base, size))
-		return -EINVAL;
 	first = (base - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT;
 	end = first + (size >> PAGE_SHIFT);
 
 	raw_spin_lock_irqsave(&p4_hw_lock, flags);
-	ret = esp32p4_vm_cache_invalidate(base, size);
-	if (ret)
-		goto out;
+	if (kernel_va) {
+		ret = esp32p4_vm_cache_invalidate(kernel_va, size);
+		if (ret)
+			goto out;
+	}
 	for_each_set_bit(slot, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
 		unsigned int page = p4_hw_installed_phys[slot];
 
@@ -976,7 +1071,49 @@ out:
 	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 	return ret;
 }
+
+int esp32p4_mmu_invalidate_media(phys_addr_t base, size_t size)
+{
+	if (!esp32p4_mmu_media_is_high(base, size))
+		return -EINVAL;
+	return p4_invalidate_media_aliases(base, size, base);
+}
 EXPORT_SYMBOL_GPL(esp32p4_mmu_invalidate_media);
+
+int esp32p4_media_buffer_invalidate(const struct esp32p4_media_buffer *buf)
+{
+	if (!buf->first)
+		return -EINVAL;
+	return p4_invalidate_media_aliases(buf->phys, buf->size,
+					  (unsigned long)buf->vaddr);
+}
+EXPORT_SYMBOL_GPL(esp32p4_media_buffer_invalidate);
+
+int esp32p4_media_buffer_zero(struct esp32p4_media_buffer *buf)
+{
+	unsigned int i;
+	int ret;
+
+	if (!buf->first)
+		return -EINVAL;
+	if (buf->vaddr) {
+		memset(buf->vaddr, 0, buf->size);
+		return esp32p4_vm_cache_wb_inval((unsigned long)buf->vaddr,
+						buf->size);
+	}
+
+	for (i = 0; i < buf->size >> PAGE_SHIFT; i++) {
+		void *va = kmap_local_page(pfn_to_page(page_to_pfn(buf->first) + i));
+
+		memset(va, 0, PAGE_SIZE);
+		ret = esp32p4_vm_cache_wb_inval((unsigned long)va, PAGE_SIZE);
+		kunmap_local(va);
+		if (ret)
+			return ret;
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(esp32p4_media_buffer_zero);
 
 /*
  * Handoff for CPU-mapped, noncoherent DMA buffers in PSRAM. The DMA API
@@ -4016,6 +4153,7 @@ static int p4mmu_stats_show(struct seq_file *m, void *v)
 		hist[o] = st_pmp_order_hist[o];
 	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 
+	seq_printf(m, "media_live_pages: %d\n", atomic_read(&p4_media_live_pages));
 	seq_printf(m, "user_va_slots=%lu\n", P4_MMU_USER_SLOTS);
 	seq_printf(m, "user_va_usable_slots=%lu\n", P4_MMU_USER_SLOTS -
 		   bitmap_weight(p4_kernel_va_bm, P4_MMU_USER_SLOTS));

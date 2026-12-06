@@ -16,14 +16,6 @@
 	status = "disabled";
 };
 
-&p4_fb_buf {
-	status = "disabled";
-};
-
-&p4_kms_buffers {
-	status = "okay";
-};
-
 
 &{/soc} {
 	#address-cells = <1>;
@@ -54,7 +46,6 @@
 		assigned-clock-rates = <0>, <80000000>;
 		reset-gpios = <&panel_mcu 0 GPIO_ACTIVE_LOW>;
 		backlight = <&panel_backlight>;
-		memory-region = <&p4_kms_buffers>;
 	};
 };
 

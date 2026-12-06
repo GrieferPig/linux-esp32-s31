@@ -10,7 +10,3 @@
 &p4_fb {
 	status = "okay";
 };
-
-&{/reserved-memory/framebuffer@49000000} {
-	status = "okay";
-};

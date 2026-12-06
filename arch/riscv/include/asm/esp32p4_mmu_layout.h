@@ -8,8 +8,8 @@
  * TRM ch.9.3.3.1 System and Memory - MMU-mapped external RAM aperture.
  * ESP-IDF mmu_ll_get_entry_id() uses address bits [25:16] for 64 KiB slots.
  *   0x48000000..0x49ffffff: up to 32 MiB of linear PSRAM, including DT reservations
- *   0x48800000..0x4bbfffff: potential user slots, excluding kernel/DT holes
- *   0x4bc00000..0x4bffffff: 4 MiB of kernel vmalloc addresses
+ *   0x48800000..VMALLOC_START: potential user slots, excluding kernel/DT holes
+ *   VMALLOC_START..0x4bffffff: kernel vmalloc addresses
  */
 #define P4_MMU_PSRAM_BASE	_AC(0x48000000, UL)
 #define P4_MMU_PSRAM_END	_AC(0x4c000000, UL)
@@ -26,7 +26,14 @@
 #define P4_MMU_KMAP_START	_AC(0x48a00000, UL)
 #define P4_MMU_KMAP_END		_AC(0x48f00000, UL)
 
+/* Leave room for a GEM CPU alias and the fbdev shadow, plus normal vmap
+ * users. This is virtual address space only; no PSRAM is reserved here.
+ */
+#ifdef CONFIG_DRM_ESP32P4_DSI
+#define P4_MMU_VMALLOC_START	_AC(0x4b800000, UL)
+#else
 #define P4_MMU_VMALLOC_START	_AC(0x4bc00000, UL)
+#endif
 #define P4_MMU_VMALLOC_END	P4_MMU_PSRAM_END
 
 #define P4_MMU_USER_START	_AC(0x48800000, UL)

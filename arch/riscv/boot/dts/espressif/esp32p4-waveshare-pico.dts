@@ -29,9 +29,9 @@
 		 * supports the 720x1280 ILI9881C Touch Display 2 only.
 		 * Apply the matching boot-time overlay for that display.
 		 */
-		p4_fb: framebuffer@49000000 {
+		p4_fb: framebuffer {
 			compatible = "espressif,esp32p4-idf-framebuffer";
-			reg = <0x49000000 0x001c2000>;
+
 			width = <720>;
 			height = <1280>;
 			stride = <1440>;
@@ -48,7 +48,7 @@
 			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
 						 <&periphclk ESP32P4_CLK_PLL_F240M>;
 			assigned-clock-rates = <0>, <80000000>;
-			memory-region = <&pico_dsi_fb>;
+
 			status = "disabled";
 		};
 	};
@@ -129,23 +129,6 @@
 		compatible = "espressif,esp32p4-h264-reference";
 		reg = <0x8ff54000 0x17000>;
 		no-map;
-	};
-
-	/*
-	 * Fixed identity slots for VDMA, above the 8 MiB resident window.
-	 * Bare Pico reserves neither pool. The matching add-on overlays
-	 * enable these ranges before Linux creates its page allocator.
-	 */
-	pico_dsi_fb: framebuffer@49000000 {
-		reg = <0x49000000 0x001d0000>;
-		no-map;
-		status = "disabled";
-	};
-
-	pico_csi_buffers: camera-buffers@49300000 {
-		reg = <0x49300000 0x00300000>;
-		no-map;
-		status = "disabled";
 	};
 
 	p4_dma: dma-pool@8ff6b000 {
@@ -733,7 +716,7 @@
 		reg = <0x36>;
 		interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
 		interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
-		memory-region = <&pico_csi_buffers>;
+
 		espressif,mipi-supplier = <&pico_mipi>;
 		clocks = <&periphclk ESP32P4_CLK_ISP>;
 		resets = <&periphclk ESP32P4_RST_ISP>;

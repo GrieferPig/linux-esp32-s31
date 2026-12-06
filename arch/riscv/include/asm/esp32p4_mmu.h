@@ -44,6 +44,21 @@ void esp32p4_mmu_unmap_media(phys_addr_t base, size_t size);
 int esp32p4_mmu_invalidate_media(phys_addr_t base, size_t size);
 int esp32p4_mmu_sync_dma_aliases(phys_addr_t base, size_t size, bool for_device);
 bool esp32p4_mmu_media_is_high(phys_addr_t base, size_t size);
+
+struct esp32p4_media_buffer {
+	struct page *first;
+	void *vaddr;
+	phys_addr_t phys;
+	size_t size;
+};
+
+int esp32p4_media_buffer_alloc(struct esp32p4_media_buffer *buf, size_t size,
+			       bool cpu_map);
+int esp32p4_media_buffer_vmap(struct esp32p4_media_buffer *buf);
+void esp32p4_media_buffer_vunmap(struct esp32p4_media_buffer *buf);
+int esp32p4_media_buffer_zero(struct esp32p4_media_buffer *buf);
+int esp32p4_media_buffer_invalidate(const struct esp32p4_media_buffer *buf);
+void esp32p4_media_buffer_free(struct esp32p4_media_buffer *buf);
 void esp32p4_mmu_init_secondary_cpu(void);
 
 int esp32p4_mmu_init_new_context(struct task_struct *tsk, struct mm_struct *mm);

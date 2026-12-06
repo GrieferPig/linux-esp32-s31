@@ -8,11 +8,10 @@
 
 / {
 	chosen {
-		p4_fb: framebuffer@49000000 {
+		p4_fb: framebuffer {
 			interrupts = <0x18 0x04>;
 			interrupt-parent = <0x01>;
 			espressif,ppa-service-entry = <0x00>;
-			espressif,logical-framebuffer = <0x49200000 0xe1000 640 360 1280 720>;
 			espressif,rotation-controller = <0x04>;
 			espressif,scanout-controller = <0x03>;
 			espressif,panel-i2c = <&i2c1>;
@@ -22,7 +21,7 @@
 			stride = <0x5a0>;
 			height = <0x500>;
 			width = <0x2d0>;
-			reg = <0x49000000 0x1c2000>;
+
 			compatible = "espressif,esp32p4-idf-framebuffer";
 			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
 				 <&periphclk ESP32P4_CLK_VDMA>,
@@ -39,26 +38,9 @@
 	};
 
 	reserved-memory {
-		p4_fb_buf: framebuffer@49000000 {
-			no-map;
-			reg = <0x49000000 0x1c2000>;
-		};
 
-		landscape-framebuffer@49200000 {
-			no-map;
-			reg = <0x49200000 0xe1000>;
-		};
 
-		p4_kms_buffers: scanout-buffers@49600000 {
-			no-map;
-			reg = <0x49600000 0x570000>;
-			status = "disabled";
-		};
 
-		camera_buffers: camera-buffers@49300000 {
-			no-map;
-			reg = <0x49300000 0x300000>;
-		};
 	};
 
 	soc {
@@ -428,7 +410,7 @@
 	};
 };
 
-&{/chosen/framebuffer@49000000} {
+&p4_fb {
 	reset-gpios = <&panel_mcu 0 GPIO_ACTIVE_LOW>;
 	backlight = <&panel_backlight>;
 };
@@ -512,18 +494,8 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	};
 };
 
-/*
- * TRM v1.3 ch.7.3.3.1: these ranges are in the PSRAM window.
- * Native DSI uses the portrait framebuffer directly.
- */
-/delete-node/ &{/reserved-memory/landscape-framebuffer@49200000};
-
-&{/chosen/framebuffer@49000000} {
-	/delete-property/ espressif,logical-framebuffer;
-};
-
 &{/soc/i2c@500c5000/camera@36} {
-	memory-region = <&camera_buffers>;
+
 	espressif,mipi-supplier = <&p4_fb>;
 	status = "okay";
 	clocks = <&periphclk ESP32P4_CLK_ISP>;
@@ -1095,8 +1067,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 };
 
 /*
- * Keep the optional CSI camera and its fixed DMA pool disabled in the
- * default profile so PSRAM stays available to Linux.
+ * The camera is optional and should be enabled only when attached.
  * TRM ch.34 CSI Bridge: CSI_BRIG_CSI_EN_REG.CSI_BRIG_CSI_BRIG_EN.
  */
 &{/soc/i2c@500c5000/camera@36} {
@@ -1104,16 +1075,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 };
 
 &p4_fb {
-	memory-region = <&p4_fb_buf>;
-	status = "disabled";
-};
 
-&p4_fb_buf {
-	reg = <0x49000000 0x1d0000>;
-	status = "disabled";
-};
-
-&camera_buffers {
 	status = "disabled";
 };
 

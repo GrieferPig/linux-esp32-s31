@@ -15,7 +15,6 @@
 #include <linux/module.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
-#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/soc/espressif/esp32p4.h>
 #include <linux/uaccess.h>
@@ -38,10 +37,13 @@ struct p4_fb {
 	raw_spinlock_t service_lock;
 	struct esp32p4_dsi *dsi;
 	int irq;
-	u32 phys;
+#ifdef CONFIG_ESP32P4_MMU
+	struct esp32p4_media_buffer storage;
+#else
 	resource_size_t claimed_size;
-	bool high_mapped;
+#endif
 	bool running;
+	bool dma_stuck;
 	bool failed;
 	bool removed;
 	u32 palette[16];
@@ -54,7 +56,7 @@ static void p4_fb_stop(struct p4_fb *fb)
 
 	raw_spin_lock_irqsave(&fb->service_lock, flags);
 	if (fb->running) {
-		esp32p4_dsi_stop(fb->dsi);
+		fb->dma_stuck = esp32p4_dsi_stop(fb->dsi) != 0;
 		fb->running = false;
 	}
 	raw_spin_unlock_irqrestore(&fb->service_lock, flags);
@@ -70,7 +72,7 @@ static irqreturn_t p4_fb_irq(int irq, void *data)
 	if (fb->running) {
 		ret = esp32p4_dsi_irq(fb->dsi);
 		if (ret < 0) {
-			esp32p4_dsi_stop(fb->dsi);
+			fb->dma_stuck = esp32p4_dsi_stop(fb->dsi) != 0;
 			fb->running = false;
 			WRITE_ONCE(fb->failed, true);
 		}
@@ -108,7 +110,8 @@ static int p4_fb_flush(struct fb_info *info, u32 offset, u32 bytes)
 	offset &= ~63U;
 	while (offset < end) {
 		size = min_t(u32, end - offset, P4_FB_CHUNK);
-		ret = esp32p4_display_cache_writeback(fb->phys + offset, size);
+		ret = esp32p4_display_cache_writeback(
+			(unsigned long)info->screen_buffer + offset, size);
 		if (ret) {
 			WRITE_ONCE(fb->failed, true);
 			/* Cache lock has already been released by the wrapper. */
@@ -235,13 +238,15 @@ static void p4_fb_destroy(struct fb_info *info)
 {
 	struct p4_fb *fb = info->par;
 
-	esp32p4_dsi_destroy(fb->dsi);
+	if (fb->dsi)
+		fb->dma_stuck = esp32p4_dsi_destroy(fb->dsi) != 0;
 #ifdef CONFIG_ESP32P4_MMU
-	if (fb->high_mapped)
-		esp32p4_mmu_unmap_media(fb->phys, fb->claimed_size);
-#endif
+	if (!WARN_ON_ONCE(fb->dma_stuck))
+		esp32p4_media_buffer_free(&fb->storage);
+#else
 	if (fb->claimed_size)
-		release_mem_region(fb->phys, fb->claimed_size);
+		release_mem_region(P4_FB_LEGACY_BASE, fb->claimed_size);
+#endif
 	framebuffer_release(info);
 }
 
@@ -257,68 +262,28 @@ static const struct fb_ops p4_fb_ops = {
 	.fb_destroy = p4_fb_destroy,
 };
 
-static int p4_fb_check_mmu_region(struct device *dev, u32 base,
-				 resource_size_t *claim_size, bool *use_high)
-{
-	struct device_node *pool __free(device_node) =
-		of_parse_phandle(dev->of_node, "memory-region", 0);
-	struct resource res;
-	unsigned long pfn, end;
-	int ret;
-
-	ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
-	if (ret || !pool || !of_property_read_bool(pool, "no-map") ||
-	    res.start != base || !PAGE_ALIGNED(res.start) ||
-	    resource_size(&res) != PAGE_ALIGN(P4_FB_SIZE)) {
-		dev_err(dev, "framebuffer requires a dedicated page-aligned no-map pool\n");
-		return -EINVAL;
-	}
-
-#ifdef CONFIG_ESP32P4_MMU
-	if (esp32p4_mmu_media_is_high(res.start, resource_size(&res))) {
-		*use_high = true;
-		*claim_size = resource_size(&res);
-		return 0;
-	}
-#endif
-	/* Allow the legacy layout if the pool is within online PSRAM. */
-	if (res.end >= PFN_PHYS(max_low_pfn) || res.start < PFN_PHYS(min_low_pfn))
-		return dev_err_probe(dev, -ENXIO,
-				     "framebuffer pool is outside identity-mapped PSRAM\n");
-	pfn = PFN_DOWN(res.start);
-	end = PFN_DOWN(res.end) + 1;
-
-	for (; pfn < end; pfn++)
-		if (!pfn_valid(pfn) || !PageReserved(pfn_to_page(pfn)))
-			return dev_err_probe(dev, -EINVAL,
-					     "framebuffer pool includes unreserved PSRAM\n");
-
-	*claim_size = resource_size(&res);
-	return 0;
-}
-
 static int p4_fb_probe(struct platform_device *pdev)
 {
 	struct device_node *node = pdev->dev.of_node;
 	struct fb_info *info;
 	struct p4_fb *fb;
 	const char *format;
-	u32 reg[2], interrupts[2], width, height, stride, cache;
+	u32 interrupts[2], width, height, stride, cache;
 	u32 base;
 	unsigned long flags;
-	resource_size_t claim_size = P4_FB_SIZE;
-	bool use_high = false;
+#ifndef CONFIG_ESP32P4_MMU
+	u32 reg[2];
+	resource_size_t claim_size;
+#endif
 	int ret;
 
-	if (of_n_addr_cells(node) != 1 || of_n_size_cells(node) != 1) {
-		dev_err(&pdev->dev, "node needs one address and size cell\n");
+	if (of_property_read_u32_array(node, "interrupts", interrupts, 2))
 		return -EINVAL;
-	}
+#ifndef CONFIG_ESP32P4_MMU
 	if (of_property_read_u32_array(node, "reg", reg, 2) ||
-	    of_property_read_u32_array(node, "interrupts", interrupts, 2)) {
-		dev_err(&pdev->dev, "node needs reg and interrupts\n");
+	    reg[0] != P4_FB_LEGACY_BASE || reg[1] != P4_FB_SIZE)
 		return -EINVAL;
-	}
+#endif
 	if (of_property_read_u32(node, "width", &width) ||
 	    of_property_read_u32(node, "height", &height) ||
 	    of_property_read_u32(node, "stride", &stride) ||
@@ -326,13 +291,10 @@ static int p4_fb_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "node is missing framebuffer geometry\n");
 		return -EINVAL;
 	}
-	base = reg[0];
-	if ((!IS_ENABLED(CONFIG_ESP32P4_MMU) && base != P4_FB_LEGACY_BASE) ||
-	    reg[1] != P4_FB_SIZE ||
-	    width != P4_FB_WIDTH || height != P4_FB_HEIGHT ||
+	if (width != P4_FB_WIDTH || height != P4_FB_HEIGHT ||
 	    stride != P4_FB_STRIDE || strcmp(format, "r5g6b5")) {
-		dev_err(&pdev->dev, "unexpected geometry: %ux%u stride %u %s reg %x+%x\n",
-			width, height, stride, format, reg[0], reg[1]);
+		dev_err(&pdev->dev, "unexpected geometry: %ux%u stride %u %s\n",
+			width, height, stride, format);
 		return -EINVAL;
 	}
 	if (interrupts[0] != 24 || interrupts[1] != IRQ_TYPE_LEVEL_HIGH) {
@@ -346,32 +308,26 @@ static int p4_fb_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "invalid retained cache writeback entry\n");
 		return -EINVAL;
 	}
-	if (IS_ENABLED(CONFIG_ESP32P4_MMU)) {
-		ret = p4_fb_check_mmu_region(&pdev->dev, base, &claim_size, &use_high);
-		if (ret)
-			return ret;
-	}
-
-	if (!request_mem_region(base, claim_size, "esp32p4-fb")) {
-		if (IS_ENABLED(CONFIG_ESP32P4_MMU))
-			return dev_err_probe(&pdev->dev, -EBUSY,
-					     "framebuffer pool is already claimed\n");
-		/* Legacy loader may have claimed the fixed framebuffer already. */
-		claim_size = 0;
-	}
 	info = framebuffer_alloc(sizeof(*fb), &pdev->dev);
-	if (!info) {
-		if (claim_size)
-			release_mem_region(base, claim_size);
+	if (!info)
 		return -ENOMEM;
-	}
 	fb = info->par;
-	fb->phys = base;
+#ifdef CONFIG_ESP32P4_MMU
+	ret = esp32p4_media_buffer_alloc(&fb->storage, P4_FB_SIZE, true);
+	if (ret)
+		goto release;
+	base = fb->storage.phys;
+	info->screen_buffer = fb->storage.vaddr;
+#else
+	base = P4_FB_LEGACY_BASE;
+	claim_size = request_mem_region(base, P4_FB_SIZE, "esp32p4-fb") ?
+		     P4_FB_SIZE : 0;
 	fb->claimed_size = claim_size;
+	info->screen_buffer = (void *)(unsigned long)base;
+#endif
 	raw_spin_lock_init(&fb->service_lock);
 	info->fbops = &p4_fb_ops;
 	info->flags = FBINFO_VIRTFB;
-	info->screen_buffer = (void *)(unsigned long)base;
 	info->screen_size = P4_FB_SIZE;
 	info->pseudo_palette = fb->palette;
 	strscpy(info->fix.id, "esp32p4-idf", sizeof(info->fix.id));
@@ -418,14 +374,6 @@ static int p4_fb_probe(struct platform_device *pdev)
 		ret = (int)fb->irq;
 		goto release;
 	}
-#ifdef CONFIG_ESP32P4_MMU
-	if (use_high) {
-		ret = esp32p4_mmu_map_media(base, claim_size);
-		if (ret)
-			goto release;
-		fb->high_mapped = true;
-	}
-#endif
 	/* Blank while scanout is idle, then write back the entire first frame. */
 	memset(info->screen_buffer, 0, P4_FB_SIZE);
 	ret = p4_fb_flush(info, 0, P4_FB_SIZE);
@@ -477,7 +425,8 @@ static void p4_fb_remove(struct platform_device *pdev)
 	esp32p4_dsi_report_link(fb->dsi);
 	free_irq(fb->irq, fb);
 	/* Tear down devres-backed DSI state before remove returns. */
-	esp32p4_dsi_destroy(fb->dsi);
+	if (fb->dsi)
+		fb->dma_stuck = esp32p4_dsi_destroy(fb->dsi) != 0;
 	fb->dsi = NULL;
 	/* Existing file references keep info alive through fb_destroy. */
 	unregister_framebuffer(info);

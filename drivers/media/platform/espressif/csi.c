@@ -56,6 +56,9 @@ struct p4_mem {
     unsigned int slot;
     refcount_t refs;
     struct vb2_vmarea_handler handler;
+#ifdef CONFIG_ESP32P4_MMU
+    struct esp32p4_media_buffer storage;
+#endif
 };
 struct p4_buf {
     struct vb2_v4l2_buffer vb;
@@ -76,7 +79,13 @@ struct p4_cam {
     void *pool_vaddr;
     u32 sequence, dropped, errors, frames;
     bool running, disconnected;
-    bool high_pool, can_mmap;
+    bool can_mmap;
+    bool dma_stuck;
+    unsigned int dma_slot;
+#ifdef CONFIG_ESP32P4_MMU
+    phys_addr_t capture_phys[2];
+    struct esp32p4_media_buffer discard;
+#endif
     int irq;
     void __iomem *host, *bridge, *isp, *clkrst;
     dw_gdma_dev_t __iomem *dma;
@@ -176,7 +185,15 @@ static void csi_dma_arm(struct p4_cam *cam, unsigned int slot)
 {
     volatile dmac_channel_reg_t __iomem *ch = &cam->dma->ch[CSI_DMA_CH];
 
-    writel(lower_32_bits(cam->pool_start + slot * SLOT), &ch->dar0.val);
+#ifdef CONFIG_ESP32P4_MMU
+    phys_addr_t dst = slot == DISCARD ? cam->discard.phys :
+                                       cam->capture_phys[slot];
+#else
+    phys_addr_t dst = cam->pool_start + slot * SLOT;
+#endif
+
+    cam->dma_slot = slot;
+    writel(lower_32_bits(dst), &ch->dar0.val);
     writel(0, &ch->dar1.val);
     /*
      * The bridge is the flow controller. Its EOF ends the RGB565 transfer.
@@ -265,8 +282,11 @@ static void csi_receiver_stop(struct p4_cam *cam)
     writel(CSI_DMA_CH_WE, &cam->dma->chen0.val);
     ret = readl_poll_timeout_atomic(&cam->dma->chen0.val, status,
                                     !(status & CSI_DMA_CH_EN), 1, 1000);
-    if (ret)
-        dev_err_ratelimited(&cam->client->dev, "CSI VDMA channel did not stop\n");
+    if (ret) {
+        WRITE_ONCE(cam->dma_stuck, true);
+        dev_err_ratelimited(&cam->client->dev,
+                            "CSI VDMA did not stop; retaining its buffer\n");
+    }
     writel(U32_MAX, &ch->int_clr0.val);
     writel(0, cam->bridge + CSI_BRG_ENABLE);
 	esp32p4_isp_update_bits(cam->isp + ISP_CNTL, ISP_ENABLE | ISP_MIPI_DATA_EN, 0);
@@ -280,22 +300,13 @@ static int buffer_invalidate(struct vb2_buffer *vb)
 {
     struct p4_mem *m = vb->planes[0].mem_priv;
 
-    /*
-     * The CPU only reads this memory; never write back cache lines over
-     * a completed DMA transfer. MMAP requires maintaining the userspace
-     * aliases as well as the identity mapping.
-     */
+    /* Drop stale CPU aliases; do not write them over pixels from DMA. */
 #ifdef CONFIG_ESP32P4_MMU
-    if (vb->memory == VB2_MEMORY_MMAP)
-        return esp32p4_mmu_invalidate_media(m->cam->pool_start + m->slot * SLOT,
-                                           PAGE_ALIGN(BYTES));
-#endif
-    if (IS_ENABLED(CONFIG_ESP32P4_MMU))
-        return esp32p4_vm_cache_invalidate((unsigned long)m->cam->pool_vaddr +
-                                           m->slot * SLOT, BYTES);
-
+    return esp32p4_media_buffer_invalidate(&m->storage);
+#else
     return esp32p4_camera_cache_invalidate(m->cam->pool_start + m->slot * SLOT,
                                           BYTES);
+#endif
 }
 static int sensor_write(struct p4_cam *cam, u16 reg, u8 val)
 {
@@ -366,10 +377,13 @@ static void mem_put(void *priv)
         mutex_lock(&cam->pool_lock);
         __clear_bit(m->slot, &cam->allocated);
 #ifdef CONFIG_ESP32P4_MMU
-        if (cam->high_pool && !cam->allocated)
-            esp32p4_mmu_unmap_media(cam->pool_start, POOL_SIZE);
+        cam->capture_phys[m->slot] = 0;
 #endif
         mutex_unlock(&cam->pool_lock);
+#ifdef CONFIG_ESP32P4_MMU
+        if (!READ_ONCE(cam->dma_stuck) || READ_ONCE(cam->dma_slot) != m->slot)
+            esp32p4_media_buffer_free(&m->storage);
+#endif
         kfree(m);
     }
 }
@@ -393,27 +407,19 @@ static void *mem_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long 
         goto out_unlock;
     }
 #ifdef CONFIG_ESP32P4_MMU
-    if (cam->high_pool && !cam->allocated) {
-        ret = esp32p4_mmu_map_media(cam->pool_start, POOL_SIZE);
-        if (ret)
-            goto out_unlock;
-    }
-
+    ret = esp32p4_media_buffer_alloc(&m->storage, size,
+                                    vb2_fileio_is_active(vb->vb2_queue));
+    if (ret)
+        goto out_unlock;
     if (vb->memory == VB2_MEMORY_MMAP) {
-        unsigned long addr = (unsigned long)cam->pool_vaddr + slot * SLOT;
-
-        /* Never expose an old frame or bytes beyond the image payload. */
-        memset((void *)addr, 0, size);
-        ret = esp32p4_vm_cache_wb_inval(addr, size);
-        if (!ret)
-            ret = esp32p4_mmu_invalidate_media(cam->pool_start + slot * SLOT,
-                                              size);
+        /* Clear the complete user-visible pages before their first mmap. */
+        ret = esp32p4_media_buffer_zero(&m->storage);
         if (ret) {
-            if (!cam->allocated)
-                esp32p4_mmu_unmap_media(cam->pool_start, POOL_SIZE);
+            esp32p4_media_buffer_free(&m->storage);
             goto out_unlock;
         }
     }
+    cam->capture_phys[slot] = m->storage.phys;
 #endif
     __set_bit(slot, &cam->allocated);
     mutex_unlock(&cam->pool_lock);
@@ -433,7 +439,11 @@ out_unlock:
 static void *mem_vaddr(struct vb2_buffer *vb, void *priv)
 {
     struct p4_mem *m=priv;
+#ifdef CONFIG_ESP32P4_MMU
+    return m->storage.vaddr;
+#else
     return m->cam->pool_vaddr + m->slot * SLOT;
+#endif
 }
 static unsigned int mem_users(void *priv)
 { return refcount_read(&((struct p4_mem *)priv)->refs); }
@@ -442,8 +452,7 @@ static int mem_mmap(void *priv, struct vm_area_struct *vma)
 {
     struct p4_mem *m = priv;
 #ifdef CONFIG_ESP32P4_MMU
-    unsigned long pfn = PHYS_PFN(m->cam->pool_start + m->slot * SLOT);
-    unsigned int i;
+    unsigned long pfn;
     int ret;
 #endif
 
@@ -452,11 +461,9 @@ static int mem_mmap(void *priv, struct vm_area_struct *vma)
         vma->vm_end - vma->vm_start != PAGE_ALIGN(BYTES))
         return -EINVAL;
 #ifdef CONFIG_ESP32P4_MMU
-    if (!m->cam->can_mmap)
+    if (!m->storage.first || m->storage.size != PAGE_ALIGN(BYTES))
         return -EINVAL;
-    for (i = 0; i < PFN_UP(BYTES); i++)
-        if (!pfn_valid(pfn + i) || !PageReserved(pfn_to_page(pfn + i)))
-            return -EINVAL;
+    pfn = page_to_pfn(m->storage.first);
 #else
     if (vma->vm_start != BASE + m->slot * SLOT)
         return -EINVAL;
@@ -485,16 +492,13 @@ static struct sg_table *csi_map_dmabuf(struct dma_buf_attachment *attachment,
                                      enum dma_data_direction dir)
 {
     struct p4_mem *m = attachment->dmabuf->priv;
-    unsigned long pfn = PHYS_PFN(m->cam->pool_start + m->slot * SLOT);
     struct sg_table *sgt;
-    unsigned int i;
     int ret;
 
     if (dir != DMA_TO_DEVICE)
         return ERR_PTR(-EPERM);
-    for (i = 0; i < PFN_UP(BYTES); i++)
-        if (!pfn_valid(pfn + i) || !PageReserved(pfn_to_page(pfn + i)))
-            return ERR_PTR(-EINVAL);
+    if (!m->storage.first || m->storage.size != PAGE_ALIGN(BYTES))
+        return ERR_PTR(-EINVAL);
 
     sgt = kzalloc(sizeof(*sgt), GFP_KERNEL);
     if (!sgt)
@@ -502,9 +506,9 @@ static struct sg_table *csi_map_dmabuf(struct dma_buf_attachment *attachment,
     ret = sg_alloc_table(sgt, 1, GFP_KERNEL);
     if (ret)
         goto free_table;
-    sg_set_page(sgt->sgl, pfn_to_page(pfn), PAGE_ALIGN(BYTES), 0);
+    sg_set_page(sgt->sgl, m->storage.first, PAGE_ALIGN(BYTES), 0);
     /*
-     * CSI owns these permanently reserved PSRAM pages and invalidates
+     * CSI retains the PSRAM pages until the last reference and invalidates
      * their CPU aliases before handing a frame back to the consumer.
      * Importers may only read the physical image.
      */
@@ -641,12 +645,21 @@ static int start(struct vb2_queue *q, unsigned int count)
     struct p4_cam *cam=vb2_get_drv_priv(q);
     unsigned long flags;
     int ret;
-    if (cam->disconnected) {
+    if (cam->disconnected || READ_ONCE(cam->dma_stuck)) {
         spin_lock_irqsave(&cam->lock, flags);
         return_buffers(cam, VB2_BUF_STATE_QUEUED);
         spin_unlock_irqrestore(&cam->lock, flags);
-        return -ENODEV;
+        return cam->disconnected ? -ENODEV : -EIO;
     }
+#ifdef CONFIG_ESP32P4_MMU
+    ret = esp32p4_media_buffer_alloc(&cam->discard, BYTES, false);
+    if (ret) {
+        spin_lock_irqsave(&cam->lock, flags);
+        return_buffers(cam, VB2_BUF_STATE_QUEUED);
+        spin_unlock_irqrestore(&cam->lock, flags);
+        return ret;
+    }
+#endif
     ret=sensor_configure(cam);
     if (ret) goto fail;
     ret=csi_receiver_init(cam);
@@ -666,6 +679,11 @@ fail:
     return_buffers(cam, VB2_BUF_STATE_QUEUED);
     spin_unlock_irqrestore(&cam->lock, flags);
     sensor_write(cam, 0x0100, 0);
+    synchronize_irq(cam->irq);
+#ifdef CONFIG_ESP32P4_MMU
+    if (!READ_ONCE(cam->dma_stuck) || READ_ONCE(cam->dma_slot) != DISCARD)
+        esp32p4_media_buffer_free(&cam->discard);
+#endif
     return ret;
 }
 static void stop(struct vb2_queue *q)
@@ -686,6 +704,10 @@ static void stop(struct vb2_queue *q)
     spin_unlock_irqrestore(&cam->lock, flags);
     if (!cam->disconnected)
         synchronize_irq(cam->irq);
+#ifdef CONFIG_ESP32P4_MMU
+    if (!READ_ONCE(cam->dma_stuck) || READ_ONCE(cam->dma_slot) != DISCARD)
+        esp32p4_media_buffer_free(&cam->discard);
+#endif
 }
 static const struct vb2_ops queue_ops = {
     .queue_setup=setup, .buf_prepare=prepare, .buf_finish=finish,
@@ -806,7 +828,9 @@ static void release_video(struct video_device *vdev)
 {
     struct p4_cam *cam=container_of(vdev, struct p4_cam, video);
     v4l2_device_unregister(&cam->v4l2);
+#ifndef CONFIG_ESP32P4_MMU
     release_mem_region(cam->pool_start, POOL_SIZE);
+#endif
     kfree(cam);
 }
 /*
@@ -849,6 +873,7 @@ put_supplier:
 	return ret;
 }
 
+#ifndef CONFIG_ESP32P4_MMU
 static int camera_request_pool(struct p4_cam *cam)
 {
     struct device *dev = &cam->client->dev;
@@ -860,38 +885,15 @@ static int camera_request_pool(struct p4_cam *cam)
     if (!pool)
         return -EINVAL;
 
-#ifdef CONFIG_ESP32P4_MMU
-    /* A DT no-map resource is required for both low and high pools. */
-    if (!of_property_read_bool(pool, "no-map"))
-        ret = -EINVAL;
-    else
-        ret = of_reserved_mem_region_to_resource(dev->of_node, 0, &res);
-#else
     ret = of_address_to_resource(pool, 0, &res);
-#endif
     of_node_put(pool);
     if (ret)
         return ret;
 
     if (resource_size(&res) != POOL_SIZE)
         return -EINVAL;
-#ifdef CONFIG_ESP32P4_MMU
-    cam->high_pool = esp32p4_mmu_media_is_high(res.start, POOL_SIZE);
-    if (!cam->high_pool) {
-        if (!IS_ALIGNED(res.start, PAGE_SIZE) ||
-            res.start < P4_MMU_PSRAM_BASE || PFN_DOWN(res.end) >= max_low_pfn)
-            return dev_err_probe(dev, -EINVAL,
-                                 "CSI DMA pool %pR outside available PSRAM\n", &res);
-        if (region_intersects(res.start, POOL_SIZE,
-                              IORESOURCE_MEM | IORESOURCE_EXCLUSIVE,
-                              IORES_DESC_NONE) != REGION_INTERSECTS)
-            return dev_err_probe(dev, -EINVAL,
-                                 "CSI DMA pool %pR not reserved at boot\n", &res);
-    }
-#else
     if (res.start != BASE)
         return -EINVAL;
-#endif
     if (!request_mem_region(res.start, POOL_SIZE, "espressif-csi"))
         return -EBUSY;
 
@@ -899,6 +901,8 @@ static int camera_request_pool(struct p4_cam *cam)
     cam->pool_vaddr = (void *)(unsigned long)res.start;
     return 0;
 }
+
+#endif
 
 static int camera_probe(struct i2c_client *client)
 {
@@ -944,9 +948,11 @@ static int camera_probe(struct i2c_client *client)
     if ((high<<8 | low)!=0x5647) { ret=-ENODEV; goto free; }
     ret=sensor_write(cam, 0x0100, 0);
     if (ret) goto free;
+#ifndef CONFIG_ESP32P4_MMU
     ret = camera_request_pool(cam);
     if (ret) goto free;
-    cam->can_mmap = !IS_ENABLED(CONFIG_MMU) || cam->high_pool;
+#endif
+    cam->can_mmap = !IS_ENABLED(CONFIG_MMU) || IS_ENABLED(CONFIG_ESP32P4_MMU);
     ret=v4l2_device_register(&client->dev, &cam->v4l2);
     if (ret) goto release_region;
     cam->queue=(struct vb2_queue){
@@ -977,7 +983,9 @@ static int camera_probe(struct i2c_client *client)
 unregister:
     v4l2_device_unregister(&cam->v4l2);
 release_region:
+#ifndef CONFIG_ESP32P4_MMU
     release_mem_region(cam->pool_start, POOL_SIZE);
+#endif
 free:
     kfree(cam); return dev_err_probe(&client->dev, ret, "camera probe failed\n");
 }

@@ -1811,18 +1811,17 @@ config FB_ESP32P4_DSI
 	  which supplies the RGB565 scanout buffer.
 
 config FB_ESP32P4
-	bool "ESP32-P4 fixed PSRAM DSI framebuffer"
+	bool "ESP32-P4 DSI framebuffer"
 	depends on FB && OF && SOC_ESP32P4
 	depends on !MMU || (ESP32P4_MMU && ESP32P4_XIP && OF_RESERVED_MEM)
 	depends on I2C && GPIOLIB && BACKLIGHT_CLASS_DEVICE
 	select FB_ESP32P4_DSI
 	select FB_SYSMEM_HELPERS
 	help
-	  Use the fixed RGB565 framebuffer and drive the ESP32-P4 DSI scanout from
+	  Use an RGB565 framebuffer and drive the ESP32-P4 DSI scanout from
 	  the kernel. Provides fbdev and framebuffer console drawing with bounded,
-	  serialized cache writeback. On MMU builds, the framebuffer needs a
-	  dedicated page-aligned DT reservation in PSRAM. High PSRAM is
-	  mapped only for the lifetime of the framebuffer.
+	  serialized cache writeback. MMU builds allocate the framebuffer
+	  from high PSRAM when the display binds and free it on removal.
 	  Direct mmap is disabled.
 
 config DRM_ESP32P4_DSI
@@ -1834,12 +1833,11 @@ config DRM_ESP32P4_DSI
 	select DRM_KMS_HELPER
 	select DRM_GEM_DMA_HELPER
 	select DRM_CLIENT_SELECTION
-	select GENERIC_ALLOCATOR
 	help
 	  Drive the ESP32-P4 Touch Display 2 using DRM/KMS, PRIME export and
-	  frame-boundary page flips. Requires the boot-time scanout PSRAM
-	  reservation containing three full RGB565 frames. DRM fbdev emulation
-	  can provide the framebuffer console; the fbdev-only driver must be off.
+	  frame-boundary page flips. Scanout buffers are allocated on demand
+	  from high PSRAM. DRM fbdev emulation can provide the framebuffer
+	  console; the fbdev-only driver must be off.
 
 config FB_SIMPLE
 	tristate "Simple framebuffer support"

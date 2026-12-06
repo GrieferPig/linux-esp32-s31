@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/dts-v1/;
+/plugin/;
+
+/ {
+	compatible = "waveshare,esp32p4-wifi6-dev-kit-touch-display-2";
+	espressif,overlay-name = "devkit-csi-ov5647";
+	espressif,resource-claims = "devkit-csi-sensor";
+};
+
+&{/soc/i2c@500c5000/camera@36} {
+	status = "okay";
+};

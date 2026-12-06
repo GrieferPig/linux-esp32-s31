@@ -205,6 +205,8 @@ static void __init p4_cache_early_init(const void *fdt)
 }
 SOC_EARLY_INIT_DECLARE(esp32p4_cache, "espressif,esp32p4", p4_cache_early_init);
 
+static int p4_cache_vm_range_op(u32 vaddr, u32 size, u32 op, bool sync_icache);
+
 int esp32p4_display_cache_writeback(u32 start, u32 size)
 {
 	unsigned long flags;
@@ -214,9 +216,9 @@ int esp32p4_display_cache_writeback(u32 start, u32 size)
 		return 0;
 	if (size > ESP32P4_CACHE_CHUNK || ((start | size) & 63))
 		return -EINVAL;
-	/* MMU fbdev has already validated and mapped its dedicated pool. */
+	/* The scanout CPU alias may lie outside the physical PSRAM range. */
 	if (IS_ENABLED(CONFIG_ESP32P4_MMU))
-		return p4_cache_range_op(start, size, P4_CACHE_SYNC_WB);
+		return p4_cache_vm_range_op(start, size, P4_CACHE_SYNC_WB, false);
 	if (start < ESP32P4_FB_START || start >= ESP32P4_FB_END ||
 	    size > ESP32P4_FB_END - start)
 		return -EINVAL;

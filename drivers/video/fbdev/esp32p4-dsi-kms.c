@@ -1,15 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* ESP32-P4 MIPI DSI atomic scanout; scanout frames live in reserved PSRAM. */
+/* ESP32-P4 MIPI DSI atomic scanout; scanout frames are allocated from PSRAM on demand. */
 
 #include <linux/dma-mapping.h>
-#include <linux/genalloc.h>
 #include <linux/interrupt.h>
-#include <linux/ioport.h>
 #include <linux/iosys-map.h>
 #include <linux/mm.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 #include <linux/scatterlist.h>
 #include <linux/soc/espressif/esp32p4.h>
@@ -38,16 +36,19 @@
 #define P4_HEIGHT 1280
 #define P4_PITCH (P4_WIDTH * 2)
 #define P4_FRAME_BYTES (P4_PITCH * P4_HEIGHT)
-#define P4_FRAMES 3 /* two page-flip buffers and one DRM fbdev client */
+struct p4_gem {
+	struct drm_gem_dma_object dma;
+	struct esp32p4_media_buffer storage;
+	struct mutex map_lock;
+	unsigned int map_users;
+};
 
 struct p4_kms {
 	struct drm_device drm;
 	struct drm_connector connector;
 	struct drm_simple_display_pipe pipe;
 	struct esp32p4_dsi *dsi;
-	struct gen_pool *pool;
-	phys_addr_t base;
-	size_t bytes;
+	bool dma_stuck;
 	spinlock_t flip_lock;
 	struct drm_pending_vblank_event *event;
 	bool running;
@@ -64,7 +65,7 @@ static struct p4_kms *to_p4(struct drm_device *drm)
 	return container_of(drm, struct p4_kms, drm);
 }
 
-static int p4_flush(dma_addr_t addr, unsigned int size)
+static int p4_flush(unsigned long addr, unsigned int size)
 {
 	unsigned int n;
 	int ret;
@@ -80,15 +81,48 @@ static int p4_flush(dma_addr_t addr, unsigned int size)
 	return 0;
 }
 
-static void p4_gem_free(struct drm_gem_object *obj)
+static struct p4_gem *to_p4_gem(struct drm_gem_object *obj)
 {
-	struct drm_gem_dma_object *dma = to_drm_gem_dma_obj(obj);
-
-	gen_pool_free(to_p4(obj->dev)->pool, dma->dma_addr, obj->size);
-	drm_gem_object_release(obj);
-	kfree(dma);
+	return container_of(to_drm_gem_dma_obj(obj), struct p4_gem, dma);
 }
 
+static void p4_gem_free(struct drm_gem_object *obj)
+{
+	struct p4_gem *gem = to_p4_gem(obj);
+
+	if (READ_ONCE(to_p4(obj->dev)->dma_stuck))
+		esp32p4_media_buffer_vunmap(&gem->storage);
+	else
+		esp32p4_media_buffer_free(&gem->storage);
+	drm_gem_object_release(obj);
+	kfree(gem);
+}
+
+static int p4_gem_vmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	struct p4_gem *gem = to_p4_gem(obj);
+	int ret = 0;
+
+	mutex_lock(&gem->map_lock);
+	if (!gem->map_users)
+		ret = esp32p4_media_buffer_vmap(&gem->storage);
+	if (!ret) {
+		gem->map_users++;
+		iosys_map_set_vaddr(map, gem->storage.vaddr);
+	}
+	mutex_unlock(&gem->map_lock);
+	return ret;
+}
+
+static void p4_gem_vunmap(struct drm_gem_object *obj, struct iosys_map *map)
+{
+	struct p4_gem *gem = to_p4_gem(obj);
+
+	mutex_lock(&gem->map_lock);
+	if (!--gem->map_users)
+		esp32p4_media_buffer_vunmap(&gem->storage);
+	mutex_unlock(&gem->map_lock);
+}
 static struct sg_table *p4_gem_sg_table(struct drm_gem_object *obj)
 {
 	struct drm_gem_dma_object *dma = to_drm_gem_dma_obj(obj);
@@ -114,67 +148,77 @@ static struct sg_table *p4_gem_sg_table(struct drm_gem_object *obj)
 static const struct drm_gem_object_funcs p4_gem_funcs = {
 	.free = p4_gem_free,
 	.get_sg_table = p4_gem_sg_table,
-	.vmap = drm_gem_dma_object_vmap,
+	.vmap = p4_gem_vmap,
+	.vunmap = p4_gem_vunmap,
 };
 
 static int p4_dumb_create(struct drm_file *file, struct drm_device *drm,
 			 struct drm_mode_create_dumb *args)
 {
-	struct p4_kms *p4 = to_p4(drm);
+	struct p4_gem *gem;
 	struct drm_gem_dma_object *dma;
-	unsigned long addr;
 	size_t size = PAGE_ALIGN(P4_FRAME_BYTES);
 	int ret;
 
 	if (args->width != P4_WIDTH || args->height != P4_HEIGHT || args->bpp != 16)
 		return -EINVAL;
-	dma = kzalloc(sizeof(*dma), GFP_KERNEL);
-	if (!dma)
+	gem = kzalloc(sizeof(*gem), GFP_KERNEL);
+	if (!gem)
 		return -ENOMEM;
-	addr = gen_pool_alloc(p4->pool, size);
-	if (!addr) {
-		kfree(dma);
-		return -ENOSPC;
-	}
+	ret = esp32p4_media_buffer_alloc(&gem->storage, size, false);
+	if (ret)
+		goto free_gem;
+	ret = esp32p4_media_buffer_zero(&gem->storage);
+	if (ret)
+		goto free_storage;
 
+	mutex_init(&gem->map_lock);
+	dma = &gem->dma;
 	dma->base.funcs = &p4_gem_funcs;
 	drm_gem_private_object_init(drm, &dma->base, size);
-	dma->dma_addr = addr;
-	dma->vaddr = (void *)addr;
-	memset(dma->vaddr, 0, size);
-	ret = p4_flush(addr, size);
-	if (!ret)
-		ret = drm_gem_handle_create(file, &dma->base, &args->handle);
+	dma->dma_addr = gem->storage.phys;
+	ret = drm_gem_handle_create(file, &dma->base, &args->handle);
 	drm_gem_object_put(&dma->base);
 	if (ret)
 		return ret;
 	args->size = size;
 	args->pitch = P4_PITCH;
 	return 0;
+
+free_storage:
+	esp32p4_media_buffer_free(&gem->storage);
+free_gem:
+	kfree(gem);
+	return ret;
 }
 
 static int p4_fb_dirty(struct drm_framebuffer *fb, struct drm_file *file,
 		       unsigned int flags, unsigned int color,
 		       struct drm_clip_rect *clips, unsigned int nclips)
 {
-	struct drm_gem_dma_object *dma = drm_fb_dma_get_gem_obj(fb, 0);
-	unsigned int y0 = P4_HEIGHT, y1 = 0, i;
+	struct p4_gem *gem = to_p4_gem(fb->obj[0]);
+	unsigned int y0 = P4_HEIGHT, y1 = 0, i, start, end;
+	int ret = 0;
 
 	if (file)
 		return -EOPNOTSUPP;
-
-	if (!nclips)
-		return p4_flush(dma->dma_addr, P4_FRAME_BYTES);
-
 	for (i = 0; i < nclips; i++) {
 		y0 = min_t(unsigned int, y0, clips[i].y1);
-		y1 = max_t(unsigned int, y1, clips[i].y2);
+		y1 = min_t(unsigned int, y1, clips[i].y2);
 	}
-	y1 = min_t(unsigned int, y1, P4_HEIGHT);
+	if (!nclips) {
+		y0 = 0;
+		y1 = P4_HEIGHT;
+	}
 	if (y1 <= y0)
 		return 0;
-	return p4_flush(dma->dma_addr + round_down(y0 * P4_PITCH, 64),
-			ALIGN(y1 * P4_PITCH, 64) - round_down(y0 * P4_PITCH, 64));
+	start = round_down(y0 * P4_PITCH, 64);
+	end = ALIGN(y1 * P4_PITCH, 64);
+	mutex_lock(&gem->map_lock);
+	if (gem->storage.vaddr)
+		ret = p4_flush((unsigned long)gem->storage.vaddr + start, end - start);
+	mutex_unlock(&gem->map_lock);
+	return ret;
 }
 
 static const struct drm_framebuffer_funcs p4_fb_funcs = {
@@ -277,7 +321,8 @@ static void p4_pipe_enable(struct drm_simple_display_pipe *pipe,
 		ret = esp32p4_dsi_late_init(p4->dsi);
 	if (ret) {
 		spin_lock_irqsave(&p4->flip_lock, flags);
-		esp32p4_dsi_stop(p4->dsi);
+		if (esp32p4_dsi_stop(p4->dsi))
+			WRITE_ONCE(p4->dma_stuck, true);
 		p4->running = false;
 		p4_event_done(p4);
 		spin_unlock_irqrestore(&p4->flip_lock, flags);
@@ -297,7 +342,8 @@ static void p4_pipe_disable(struct drm_simple_display_pipe *pipe)
 
 	spin_lock_irqsave(&p4->flip_lock, flags);
 	p4->vblank_active = false;
-	esp32p4_dsi_stop(p4->dsi);
+	if (esp32p4_dsi_stop(p4->dsi))
+		WRITE_ONCE(p4->dma_stuck, true);
 	p4->running = false;
 	p4_event_done(p4);
 	spin_unlock_irqrestore(&p4->flip_lock, flags);
@@ -360,7 +406,8 @@ static irqreturn_t p4_irq(int irq, void *data)
 		drm_crtc_handle_vblank(&p4->pipe.crtc);
 		p4_event_done(p4);
 	} else if (ret < 0) {
-		esp32p4_dsi_stop(p4->dsi);
+		if (esp32p4_dsi_stop(p4->dsi))
+			WRITE_ONCE(p4->dma_stuck, true);
 		p4->running = false;
 		p4_event_done(p4);
 	}
@@ -379,55 +426,6 @@ static const struct drm_driver p4_drm_driver = {
 	.dumb_create = p4_dumb_create,
 	DRM_FBDEV_DMA_DRIVER_OPS,
 };
-
-static void p4_release_pool(struct drm_device *drm, void *data)
-{
-	struct p4_kms *p4 = data;
-
-	esp32p4_mmu_unmap_media(p4->base, p4->bytes);
-	release_mem_region(p4->base, p4->bytes);
-}
-
-static int p4_init_pool(struct p4_kms *p4, struct device *dev)
-{
-	struct device_node *mem;
-	struct reserved_mem *rmem;
-	size_t size = P4_FRAMES * PAGE_ALIGN(P4_FRAME_BYTES);
-	int ret;
-
-	mem = of_parse_phandle(dev->of_node, "memory-region", 0);
-	if (!mem)
-		return -EINVAL;
-	rmem = of_reserved_mem_lookup(mem);
-	of_node_put(mem);
-	if (!rmem || !IS_ALIGNED(rmem->base, PAGE_SIZE) || rmem->size < size)
-		return -EINVAL;
-
-	p4->base = rmem->base;
-	p4->bytes = size;
-	if (!request_mem_region(p4->base, size, dev_name(dev)))
-		return -EBUSY;
-	ret = esp32p4_mmu_map_media(p4->base, size);
-	if (ret) {
-		release_mem_region(p4->base, size);
-		return ret;
-	}
-	ret = drmm_add_action_or_reset(&p4->drm, p4_release_pool, p4);
-	if (ret)
-		return ret;
-	p4->pool = gen_pool_create(PAGE_SHIFT, -1);
-	if (!p4->pool)
-		return -ENOMEM;
-	return gen_pool_add(p4->pool, p4->base, size, -1);
-}
-
-static void p4_destroy_pool(struct drm_device *drm, void *data)
-{
-	struct p4_kms *p4 = data;
-
-	if (p4->pool)
-		gen_pool_destroy(p4->pool);
-}
 
 static void p4_destroy_dsi(void *data)
 {
@@ -452,13 +450,6 @@ static int p4_probe(struct platform_device *pdev)
 		return PTR_ERR(p4);
 	drm = &p4->drm;
 	spin_lock_init(&p4->flip_lock);
-	ret = drmm_add_action_or_reset(drm, p4_destroy_pool, p4);
-	if (ret)
-		return ret;
-	ret = p4_init_pool(p4, dev);
-	if (ret)
-		return dev_err_probe(dev, ret, "scanout PSRAM pool unavailable\n");
-	cfg.fb_dma = p4->base;
 	p4->dsi = esp32p4_dsi_create(dev, &cfg);
 	if (IS_ERR(p4->dsi))
 		return dev_err_probe(dev, PTR_ERR(p4->dsi), "DSI setup failed\n");

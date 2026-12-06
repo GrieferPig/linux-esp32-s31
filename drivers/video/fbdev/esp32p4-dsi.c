@@ -1439,6 +1439,10 @@ int esp32p4_dsi_start(struct esp32p4_dsi *dsi)
 		ret = dsi->fatal ? -EIO : 0;
 		goto out;
 	}
+	if (!dsi->fb_dma) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	ret = dsi_stream_on(dsi);
 	if (!ret)
@@ -1469,12 +1473,14 @@ int esp32p4_dsi_queue_frame(struct esp32p4_dsi *dsi, dma_addr_t dma)
 	return ret;
 }
 
-void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
+int esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
 {
 	unsigned long flags;
+	u32 status;
+	int ret;
 
 	if (!dsi->hw_ready)
-		return;
+		return 0;
 
 	spin_lock_irqsave(&dsi->lock, flags);
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_st_ena0.val = 0;
@@ -1482,6 +1488,10 @@ void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
 	dsi->bridge->dpi_misc_config.dpi_en = 0;
 	dsi->bridge->dpi_config_update.dpi_config_update = 1;
 	dsi_channel_disable(dsi);
+	/* TRM VDMA: wait for DMAC_CHEN.CH_EN to clear before freeing pixels. */
+	ret = read_poll_timeout_atomic(READ_ONCE, status,
+				       !(status & BIT(DSI_GDMA_CHANNEL)),
+				       1, 1000, false, dsi->gdma->chen0.val);
 	dsi->host->mode_cfg.cmd_video_mode = 1;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_clr0.val = UINT_MAX;
 	if (dsi->lli) {
@@ -1491,6 +1501,7 @@ void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
 	dsi->started = false;
 	dsi->pending_dma = 0;
 	spin_unlock_irqrestore(&dsi->lock, flags);
+	return ret;
 }
 
 static int dsi_handle_irq_locked(struct esp32p4_dsi *dsi)
@@ -1642,7 +1653,8 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 	u64 frame_bytes;
 	int ret;
 
-	if (!dev || !cfg || !cfg->fb_dma || !cfg->width || !cfg->height)
+	if (!dev || !cfg || !cfg->width || !cfg->height ||
+	    (!cfg->frame_flip && !cfg->fb_dma))
 		return ERR_PTR(-EINVAL);
 
 	frame_bytes = (u64)cfg->width * cfg->height * 2;
@@ -1865,23 +1877,26 @@ void esp32p4_dsi_report_link(struct esp32p4_dsi *dsi)
 		 errors, power);
 }
 
-void esp32p4_dsi_destroy(struct esp32p4_dsi *dsi)
+int esp32p4_dsi_destroy(struct esp32p4_dsi *dsi)
 {
+	int ret = 0;
+
 	if (!dsi)
-		return;
+		return 0;
 
 	if (dsi->backlight)
 		backlight_disable(dsi->backlight);
 
 	if (dsi->hw_ready) {
-		esp32p4_dsi_stop(dsi);
+		ret = esp32p4_dsi_stop(dsi);
 		dsi->bridge->en.dsi_en = 0;
 	}
 	dsi_ldo_disable(dsi);
 
-	if (dsi->lli && !dsi->lli_in_sram)
+	if (!ret && dsi->lli && !dsi->lli_in_sram)
 		dma_free_coherent(dsi->dev, sizeof(*dsi->lli), dsi->lli,
 				  dsi->lli_dma);
 	if (dsi->mcu)
 		put_device(&dsi->mcu->dev);
+	return ret;
 }

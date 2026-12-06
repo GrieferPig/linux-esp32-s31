@@ -4,15 +4,10 @@
 
 / {
 	compatible = "waveshare,esp32p4-pico";
-	/* Boot-time only: Linux must reserve the DMA pool before boot. */
 	espressif,overlay-name = "pico-csi-ov5647";
 	espressif,resource-claims = "pico-csi-sensor";
 };
 
 &pico_ov5647 {
-	status = "okay";
-};
-
-&pico_csi_buffers {
 	status = "okay";
 };

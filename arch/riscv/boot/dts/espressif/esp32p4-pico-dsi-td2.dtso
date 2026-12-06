@@ -4,7 +4,6 @@
 
 / {
 	compatible = "waveshare,esp32p4-pico";
-	/* Boot-time only: the framebuffer pool is an early reservation. */
 	espressif,overlay-name = "pico-dsi-td2";
 	espressif,resource-claims = "framebuffer", "pico-dsi-panel";
 };
@@ -20,9 +19,5 @@
 };
 
 &p4_fb {
-	status = "okay";
-};
-
-&pico_dsi_fb {
 	status = "okay";
 };
