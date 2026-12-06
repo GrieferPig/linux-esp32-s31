@@ -249,6 +249,10 @@ static const struct of_device_id apple_wifi_pwrctrl_of_match[] = {
 		.data = &apple_j172_wifi_data,
 	},
 	{
+		.compatible = "pci14e4,4488",
+		.data = &apple_j172_wifi_data,
+	},
+	{
 		.compatible = "pci14e4,4425",
 		.data = &apple_bcm4378_wifi_data,
 	},
