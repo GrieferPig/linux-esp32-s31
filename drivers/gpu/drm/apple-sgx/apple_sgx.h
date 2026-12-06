@@ -219,6 +219,7 @@ int apple_sgx_mmu_map(struct apple_sgx *sgx, u32 va, dma_addr_t pa, size_t size,
 void apple_sgx_mmu_unmap(struct apple_sgx *sgx, u32 va, size_t size);
 bool apple_sgx_up(struct apple_sgx *sgx);
 int apple_sgx_restart(struct apple_sgx *sgx);
+void apple_sgx_start(struct apple_sgx *sgx);
 int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *cmd, u32 len, u32 pb,
 			   u32 *details, u32 done_va, u32 seq, u32 cache_control, u32 *at);
 bool apple_sgx_render_waiting(struct apple_sgx *sgx, u32 at, const u32 *details);

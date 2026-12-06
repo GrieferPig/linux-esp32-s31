@@ -2431,6 +2431,26 @@ int apple_sgx_restart(struct apple_sgx *sgx)
 	return ret;
 }
 
+/*
+ * The first client's start of the microkernel.  With autoboot off, the first
+ * client starts it.  So does the first client after an autoboot that found no
+ * firmware: a built-in driver probes before the root filesystem, where the
+ * firmware is, is mounted.  (Not under other clients: a boot rebuilds the
+ * queues.)
+ *
+ * The check and the start are one step under sgx->lock: two clients opening
+ * at once would otherwise both see the microkernel down and both start it,
+ * and the second start would reset the GPU under the first.
+ */
+void apple_sgx_start(struct apple_sgx *sgx)
+{
+	mutex_lock(&sgx->lock);
+	if (sgx->boot_result == 0 ||
+	    (sgx->boot_result == -ENOENT && !apple_sgx_drm_busy(sgx)))
+		sgx_boot(sgx);
+	mutex_unlock(&sgx->lock);
+}
+
 /* A boot from debugfs would pull the queues out from under the render
  * node's clients. */
 static ssize_t sgx_boot_write(struct file *file, const char __user *ubuf,
