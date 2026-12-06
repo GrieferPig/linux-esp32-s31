@@ -126,6 +126,7 @@
 #define APPLE_AOP_MAX_BOOTARGS		16
 
 #define APPLE_AOP_HALT_TIMEOUT_US	10000
+#define APPLE_AOP_HELLO_DELAY_MS	20
 
 #define AFK_ENDPOINT_START		0x20
 #define AFK_ENDPOINT_COUNT		0xe0
@@ -1704,6 +1705,19 @@ static int apple_aop_probe(struct platform_device *pdev)
 		ret = dev_err_probe(dev, PTR_ERR(aop->rtk), "failed to init RTKit\n");
 		goto err_free;
 	}
+
+	/*
+	 * Hold HELLO_REPLY briefly so the AOP's early task handoff finishes
+	 * before the handshake continues. On iOS, iBoot starts the AOP long
+	 * before XNU opens the mailbox, so the low-priority main task reaps
+	 * the exited boot init task (whose stack phase1 has already unmapped
+	 * and remapped for main) uncontested while rtk_ep_work waits for
+	 * HELLO_REPLY. Answering HELLO immediately lets rtk_ep_work and power
+	 * preempt main before init is removed from the task table; IOReport's
+	 * stack-usage walk on the initial power transition then faults on
+	 * init's unmapped stack.
+	 */
+	apple_rtkit_set_hello_delay(aop->rtk, APPLE_AOP_HELLO_DELAY_MS);
 
 	if (aop->hw->rvbar) {
 		/* Nothing to set up here; the KIC was put in iOS's state before the load */
