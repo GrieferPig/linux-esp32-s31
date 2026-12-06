@@ -2103,7 +2103,7 @@ static const struct isp_mode isp_j171_front_modes[] = {
 	{ 640, 480, 0, 30, 192, 24 },
 };
 
-static const unsigned int isp_rates[] = { 240, 120, 60, 30, 15 };
+static const unsigned int isp_rates[] = { 240, 120, 60, 30, 24, 15 };
 
 static unsigned int isp_pick_rate(struct isp_video *v, const struct isp_mode *m,
 				  unsigned int fps)
@@ -4489,7 +4489,7 @@ static const struct isp_mode isp_t8015_rear_modes[] = {
 	{ 640, 360, 3, 240, 192, 32 }, { 2112, 1188, 3, 240, 192, 32, true },
 	{ 1600, 1200, 8, 60, 192, 48 }, { 1024, 768, 8, 60, 192, 48 },
 	{ 640, 480, 8, 60, 192, 48 }, { 2016, 1512, 8, 60, 192, 48, true },
-	{ 3840, 2160, 2, 30, 288, 96, .uhd = true },
+	{ 3840, 2160, 2, 60, 288, 96, .uhd = true },
 	{ 4032, 3024, 1, 30, 336, 112, true },
 };
 
