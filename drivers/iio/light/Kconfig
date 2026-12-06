@@ -143,6 +143,16 @@ config APDS9999
 	  To compile this driver as a module, choose M here: the
 	  module will be called apds9999.
 
+config APPLE_AOP_ALS
+	tristate "Apple AOP ambient light sensor"
+	depends on APPLE_AOP_T8010
+	help
+	  Say yes here to get support for the ambient light sensor that the
+	  Always-On Processor (AOP) of Apple A12 iPhones and iPads serves.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called apple_aop_als.
+
 config AS73211
 	tristate "AMS AS73211 XYZ color sensor and AMS AS7331 UV sensor"
 	depends on I2C

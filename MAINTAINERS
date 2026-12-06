@@ -2145,6 +2145,7 @@ M:	Dalton Alexandre <alley.nightly_0b@icloud.com>
 S:	Maintained
 F:	Documentation/devicetree/bindings/soc/apple/apple,t8010-aop.yaml
 F:	drivers/iio/gyro/apple_aop_gyro.c
+F:	drivers/iio/light/apple_aop_als.c
 F:	drivers/iio/pressure/apple_aop_pressure.c
 F:	drivers/soc/apple/aop.c
 F:	include/linux/soc/apple/aop.h
