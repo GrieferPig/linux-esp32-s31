@@ -105,6 +105,9 @@
 	status = "okay";
 };
 
+/* The XS and XS Max have the XR's speakers and microphone wiring. */
+#include "t8020-iphone-audio.dtsi"
+
 /* Input and battery rails, 48.16 fixed point ("ioft") */
 &smc_hwmon {
 	voltage-VP0u {

@@ -11,6 +11,10 @@
 #include "t8020-xs.dtsi"
 #include "t8020-pmic-d2542.dtsi"
 
+&sound {
+	model = "iPhone XS Max Speakers";
+};
+
 / {
 	compatible = "apple,d331", "apple,t8020", "apple,arm-platform";
 	model = "Apple iPhone XS Max (China)";
