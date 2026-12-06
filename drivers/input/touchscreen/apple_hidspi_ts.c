@@ -62,6 +62,7 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/pm_runtime.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
 #include <linux/spi/spi.h>
@@ -552,37 +553,61 @@ static void ahts_power_off(struct apple_hidspi_ts *ts)
 	ts->powered = false;
 }
 
-/* Reset held, clock and supplies on, reset released: the HBPP bootloader. */
+static void ahts_reset_release(struct apple_hidspi_ts *ts)
+{
+	gpiod_set_value_cansleep(ts->reset, 0);
+	msleep(ts->variant->reset_settle_ms ?: 100);
+}
+
 static int ahts_power_on(struct apple_hidspi_ts *ts)
 {
 	unsigned int i;
 	int ret;
 
 	gpiod_set_value_cansleep(ts->reset, 1);
-	ret = clk_prepare_enable(ts->clk);
-	if (ret)
-		return ret;
 	for (i = 0; i < ts->num_supplies; i++) {
 		ret = regulator_enable(ts->supplies[i]);
-		if (ret) {
-			ahts_supplies_off(ts, i);
-			clk_disable_unprepare(ts->clk);
-			return ret;
-		}
+		if (ret)
+			goto supplies_off;
 	}
+	ret = clk_prepare_enable(ts->clk);
+	if (ret)
+		goto supplies_off;
 	ts->powered = true;
 	msleep(50);
-	gpiod_set_value_cansleep(ts->reset, 0);
-	msleep(ts->variant->reset_settle_ms ?: 100);
+
+	/*
+	 * The SPI controller applies CPOL in prepare_message(), before CS
+	 * is asserted. Clocking a dummy byte with reset asserted may avoid
+	 * a stray SCK edge reaching the bootloader after reset release.
+	 */
+	ret = ahts_set_mode(ts, ts->variant->hbpp_mode);
+	if (ret)
+		goto power_off;
+	ts->pkt[0] = 0;
+	ret = ahts_xfer(ts, ts->pkt, ts->rx, 1);
+	if (ret)
+		goto power_off;
+
+	ahts_reset_release(ts);
 	return 0;
+
+power_off:
+	ahts_power_off(ts);
+	return ret;
+
+supplies_off:
+	ahts_supplies_off(ts, i);
+	return ret;
 }
 
 static int ahts_boot(struct apple_hidspi_ts *ts)
 {
+	struct spi_controller *ctlr = ts->spi->controller;
 	struct device *dev = &ts->spi->dev;
 	const struct firmware *fw;
 	ktime_t t0 = ktime_get();
-	int ret, try;
+	int ret, cycle, attempt = 0;
 
 	ret = request_firmware(&fw, ts->fw_name, dev);
 	if (ret)
@@ -596,21 +621,39 @@ static int ahts_boot(struct apple_hidspi_ts *ts)
 		return -ENOMEM;
 	}
 
-	for (try = 0; try < 3; try++) {
-		if (try)
+	for (cycle = 0; cycle < 3; cycle++) {
+		if (cycle)
 			ahts_power_off(ts);
+
+		/* Keep SCK configured between the dummy byte and detection. */
+		if (ctlr->auto_runtime_pm) {
+			ret = pm_runtime_resume_and_get(ctlr->dev.parent);
+			if (ret < 0)
+				break;
+		}
 		ret = ahts_power_on(ts);
-		if (ret)
+		if (ret) {
+			if (ctlr->auto_runtime_pm)
+				pm_runtime_put_autosuspend(ctlr->dev.parent);
 			break;
-		ret = ahts_set_mode(ts, ts->variant->hbpp_mode);
-		if (ret)
-			break;
+		}
+
+		attempt++;
+		ret = ahts_hbpp_detect(ts);
 		/*
 		 * On the XR the first power-up after the supplies were off
-		 * answers 3e 02 instead of the bootloader, whatever the delays;
-		 * the second always works.
+		 * has answered 3e 02 (1f 01 shifted one bit). The cause is
+		 * unconfirmed; try a reset pulse before cycling the supplies.
 		 */
-		ret = ahts_hbpp_detect(ts);
+		if (ret == -ENODEV && !cycle) {
+			gpiod_set_value_cansleep(ts->reset, 1);
+			fsleep(10000);
+			ahts_reset_release(ts);
+			attempt++;
+			ret = ahts_hbpp_detect(ts);
+		}
+		if (ctlr->auto_runtime_pm)
+			pm_runtime_put_autosuspend(ctlr->dev.parent);
 		if (ret)
 			continue;
 		ret = ahts_run_ops(ts, fw->data, fw->size);
@@ -622,8 +665,9 @@ static int ahts_boot(struct apple_hidspi_ts *ts)
 	ts->pkt = NULL;
 	if (ret)
 		return dev_err_probe(dev, ret, "firmware load failed\n");
+	/* "try" counts HBPP detects, including one after a reset pulse. */
 	dev_info(dev, "firmware loaded in %lld ms (try %d)\n",
-		 ktime_ms_delta(ktime_get(), t0), try + 1);
+		 ktime_ms_delta(ktime_get(), t0), attempt);
 	memset(ts->last, 0, HIDSPI_XFER);
 	msleep(10);
 	return ahts_set_mode(ts, SPI_MODE_0);
