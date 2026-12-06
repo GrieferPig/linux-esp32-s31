@@ -6503,8 +6503,12 @@ static int t7001_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 	}
 	/* the A9's partition words (+0x108..+0x130) and zls[5] (+0x138) land in the A8X loader's 0xe020[6..7] / 0xe080[0..4]: Apple's kext form is 0 outside partition mode */
 	memset(w + 0x108, 0, 0x50);
+	put64(w + 0x1d8, g->zls[5]);
 	/* usc_sr_size (bits 9-14) counted at twice the unit: 0x202 -> 0x402; the other fields, as the undocumented bits 15 and up, stay */
 	put32(w + 0x3bc, (g->eot[2] & ~(0x3fu << 9)) | (((((g->eot[2] >> 9) & 0x3f) * 2) & 0x3f) << 9));
+	put32(w + 0x3c0, 0x0003700f);
+	put32(w + 0x3c4, g->pixel_output_width == 8 ? 0x3e :
+			 g->pixel_output_width == 4 ? 0x3d : 0x1fc);
 	put32(w + 0x3c8, max(1u, 0x2000u / ((g->pixel_output_width ?: 2) << 10)));	/* half the A9's count: 4 at width 2 */
 	return 0;
 }
