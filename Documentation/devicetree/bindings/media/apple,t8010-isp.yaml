@@ -152,7 +152,6 @@ allOf:
     then:
       properties:
         cam1-supply: false
-        focus-supply: false
         sphere-svdd-supply: false
   - if:
       properties:
