@@ -32,6 +32,9 @@
 #include <uapi/linux/cramfs_fs.h>
 #include <linux/uaccess.h>
 
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_perf_diag.h>
+#endif
 #include "internal.h"
 
 /*
@@ -371,6 +374,41 @@ static bool cramfs_last_page_is_shared(struct inode *inode)
 	return memchr_inv(tail_data, 0, PAGE_SIZE - partial) ? true : false;
 }
 
+#ifdef CONFIG_ESP32P4_MMU
+/*
+ * Non-fixed identity placement is possible only for a complete, immutable
+ * direct-mapped file range, never for compressed/mixed/padded mappings.
+ * The architecture caller independently checks VA aperture and conflicts.
+ */
+unsigned long cramfs_p4_readonly_identity(struct file *file, unsigned long pgoff,
+					 unsigned long len);
+unsigned long cramfs_p4_readonly_identity(struct file *file, unsigned long pgoff,
+					 unsigned long len)
+{
+	struct inode *inode = file_inode(file);
+	struct cramfs_sb_info *sbi;
+	unsigned int pages, block_pages, offset;
+	unsigned long address;
+
+	if (file->f_op != &cramfs_physmem_fops || !sb_rdonly(inode->i_sb) ||
+	    !len || !PAGE_ALIGNED(len) || pgoff > inode->i_size >> PAGE_SHIFT ||
+	    len > inode->i_size - ((u64)pgoff << PAGE_SHIFT))
+		return 0;
+	sbi = CRAMFS_SB(inode->i_sb);
+	if (!inode->i_sb->s_mtd || !sbi->linear_phys_addr ||
+	    !sbi->linear_virt_addr)
+		return 0;
+	pages = len >> PAGE_SHIFT;
+	block_pages = pages;
+	offset = cramfs_get_block_range(inode, pgoff, &block_pages);
+	if (!offset || block_pages != pages || offset >= sbi->mtd_point_size ||
+	    len > sbi->mtd_point_size - offset)
+		return 0;
+	address = sbi->linear_phys_addr + offset;
+	return PAGE_ALIGNED(address) ? address : 0;
+}
+#endif
+
 static int cramfs_physmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct inode *inode = file_inode(file);
@@ -419,6 +457,12 @@ static int cramfs_physmem_mmap(struct file *file, struct vm_area_struct *vma)
 		bailout_reason = "no suitable block remaining";
 		goto bailout;
 	}
+
+#ifdef CONFIG_ESP32P4_MMU
+	/* The identity Flash aperture cannot later supply writable COW pages. */
+	if (address == vma->vm_start && pages == vma_pages(vma))
+		vm_flags_clear(vma, VM_MAYWRITE);
+#endif
 
 	if (pages == vma_pages(vma)) {
 		/*
@@ -944,6 +988,9 @@ static int cramfs_block_locate(struct inode *inode, u32 blkidx, u32 maxblock,
 
 static int cramfs_read_folio(struct file *file, struct folio *folio)
 {
+#ifdef CONFIG_ESP32P4_MMU
+	u64 start = p4_perf_start();
+#endif
 	struct inode *inode = folio->mapping->host;
 	u32 maxblock;
 	int bytes_filled;
@@ -994,6 +1041,9 @@ static int cramfs_read_folio(struct file *file, struct folio *folio)
 err:
 	kunmap_local(pgdata);
 	folio_end_read(folio, success);
+#ifdef CONFIG_ESP32P4_MMU
+	p4_perf_end(P4_PERF_CRAMFS_FOLIO, start);
+#endif
 	return 0;
 }
 
@@ -1002,7 +1052,7 @@ err:
  * Read directly from linear MTD cramfs without inserting 64 KiB folios into
  * page cache; compressed blocks use a transient sub-slab or temporary folio.
  */
-static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
+static ssize_t cramfs_direct_read_impl(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
@@ -1115,6 +1165,13 @@ static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	iocb->ki_pos = pos;
 	return total;
 }
+
+#ifdef CONFIG_ESP32P4_MMU
+static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	return P4_PERF_VALUE(P4_PERF_CRAMFS_DIRECT, cramfs_direct_read_impl(iocb, to));
+}
+#endif
 
 static const char *cramfs_symlink_get_link(struct dentry *dentry,
 					   struct inode *inode,

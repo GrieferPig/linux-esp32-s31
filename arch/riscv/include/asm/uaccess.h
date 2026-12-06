@@ -479,7 +479,6 @@ static inline void user_access_restore(unsigned long enabled) { }
 
 #else /* CONFIG_MMU */
 #ifdef CONFIG_ESP32P4_MMU
-#include <linux/unaligned.h>
 #include <asm/esp32p4_mmu.h>
 
 #define access_ok(addr, size) ({						\
@@ -508,18 +507,43 @@ raw_copy_to_user(void __user *to, const void *from, unsigned long n)
 #define INLINE_COPY_TO_USER
 #define __clear_user(to, n) esp32p4_mmu_clear_user((to), (n))
 
+/*
+ * The P4 uses byte accesses for unaligned objects. Attach the normal
+ * RISC-V exception-table fixup to each byte that could fault, rather
+ * than the old unchecked get/put_unaligned() expansion.
+ */
 #define __get_kernel_nofault(dst, src, type, err_label)			\
 do {									\
-	*((type *)dst) = get_unaligned((type *)(src));			\
-	if (0)								\
-		goto err_label;						\
+	u8 *__p4_dst = (u8 *)(dst);					\
+	const u8 *__p4_src = (const u8 *)(src);				\
+	unsigned int __p4_i;						\
+	for (__p4_i = 0; __p4_i < sizeof(type); __p4_i++) {		\
+		unsigned long __p4_byte;				\
+		long __p4_err = 0;					\
+		asm volatile("1: lbu %1, %2\n2:\n"			\
+			     _ASM_EXTABLE_UACCESS_ERR_ZERO(1b, 2b, %0, %1) \
+			     : "+r" (__p4_err), "=&r" (__p4_byte)	\
+			     : "m" (__p4_src[__p4_i]));			\
+		if (__p4_err)						\
+			goto err_label;					\
+		__p4_dst[__p4_i] = (u8)__p4_byte;			\
+	}								\
 } while (0)
 
 #define __put_kernel_nofault(dst, src, type, err_label)			\
 do {									\
-	put_unaligned(*((type *)src), (type *)(dst));			\
-	if (0)								\
-		goto err_label;						\
+	u8 *__p4_dst = (u8 *)(dst);					\
+	const u8 *__p4_src = (const u8 *)(src);				\
+	unsigned int __p4_i;						\
+	for (__p4_i = 0; __p4_i < sizeof(type); __p4_i++) {		\
+		long __p4_err = 0;					\
+		asm volatile("1: sb %2, %1\n2:\n"			\
+			     _ASM_EXTABLE_UACCESS_ERR(1b, 2b, %0)	\
+			     : "+r" (__p4_err), "=m" (__p4_dst[__p4_i]) \
+			     : "r" ((unsigned long)__p4_src[__p4_i]));	\
+		if (__p4_err)						\
+			goto err_label;					\
+	}								\
 } while (0)
 #endif /* CONFIG_ESP32P4_MMU */
 #include <asm-generic/uaccess.h>

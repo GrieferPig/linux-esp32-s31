@@ -44,7 +44,7 @@ typedef int32_t s32;
 #define P4_PMP_LEGACY_SLOTS	16U
 #define P4_PMP_SLOTS		32U
 #define P4_PMP_CFG_WORDS	(P4_PMP_SLOTS / 4U)
-#define P4_PMP_DYN_MAX		(P4_PMP_SLOTS - 1U)
+#define P4_PMP_DYN_MAX		P4_PMP_SLOTS
 #define P4_PMP_GRANULE		128U
 
 #define P4_PMP_MAX_SLOTS_CAP	832U
@@ -73,7 +73,9 @@ enum p4_pmp_evict_policy {
 	P4_PMP_EVICT_LRU = 1,
 	P4_PMP_EVICT_SIZE_LRU = 2,
 	P4_PMP_EVICT_COST_AGE = 3,
-	P4_PMP_EVICT_NR = 4,
+	P4_PMP_EVICT_EXEC_LRU = 4,
+	P4_PMP_EVICT_RANDOM = 5,
+	P4_PMP_EVICT_NR = 6,
 };
 
 struct p4_pmp_table_state {
@@ -82,6 +84,7 @@ struct p4_pmp_table_state {
 	u32 used;
 	u32 cursor;
 	u32 epoch;
+	u32 random_state;
 	u32 base[P4_PMP_DYN_MAX];
 	u32 size[P4_PMP_DYN_MAX];
 	u32 last_epoch[P4_PMP_DYN_MAX];
@@ -94,6 +97,7 @@ struct p4_pmp_install_plan {
 	u32 clear_mask;
 	u32 freed_slots;
 	u32 evicted_pages;
+	u32 evicted_base;
 	bool already_exact;
 	bool consolidated;
 	bool evicted;
@@ -312,6 +316,7 @@ static inline void p4_pmp_table_reset(struct p4_pmp_table_state *t, u32 nr_slots
 		save_nr = P4_PMP_DYN_MAX;
 	memset(t, 0, sizeof(*t));
 	t->nr_slots = save_nr;
+	t->random_state = 1U;
 }
 
 static inline u32 p4_pmp_ctz32(u32 v)
@@ -337,6 +342,28 @@ static inline bool p4_pmp_addr_in_range(u32 addr, u32 base, u32 size)
 	return addr >= base && (u32)(addr - base) < size;
 }
 
+/* Xorshift32 has 2^32 - 1 nonzero states. Reject the excess before
+ * taking a residue so every legal victim has the same probability.
+ */
+static inline u32 p4_pmp_pick_random(struct p4_pmp_table_state *t, u32 mask,
+                                      u32 count)
+{
+	u32 limit = 0xffffffffU - (0xffffffffU % count);
+	u32 state = t->random_state ? t->random_state : 1U;
+	u32 rank;
+
+	do {
+		state ^= state << 13;
+		state ^= state >> 17;
+		state ^= state << 5;
+	} while (state - 1U >= limit);
+	t->random_state = state;
+	rank = (state - 1U) % count;
+	while (rank--)
+		mask &= mask - 1U;
+	return p4_pmp_ctz32(mask);
+}
+
 static inline bool p4_pmp_plan_install(struct p4_pmp_table_state *t,
 				       const struct p4_pmp_range *range,
 				       u32 keep_pc, u32 keep_sp,
@@ -348,12 +375,14 @@ static inline bool p4_pmp_plan_install(struct p4_pmp_table_state *t,
 	u32 all_mask, valid_bm, free_bm;
 	u32 r_base, r_size, r_last;
 	u32 overlap_bm = 0, target = 0;
+	u32 random_bm = 0, random_nr = 0;
 	u32 now, best_idx = 0;
 	bool found_victim = false;
 
 	plan->clear_mask = 0;
 	plan->freed_slots = 0;
 	plan->evicted_pages = 0;
+	plan->evicted_base = 0;
 	plan->already_exact = false;
 	plan->consolidated = false;
 	plan->evicted = false;
@@ -361,7 +390,7 @@ static inline bool p4_pmp_plan_install(struct p4_pmp_table_state *t,
 	if (!nr || nr > P4_PMP_DYN_MAX || !range->perms || !range->size)
 		return false;
 
-	all_mask = (1U << nr) - 1U;
+	all_mask = ~0U >> (32U - nr);
 	valid_bm = t->valid_bm & all_mask;
 	free_bm = all_mask & ~valid_bm;
 	r_base = range->base;
@@ -394,26 +423,53 @@ static inline bool p4_pmp_plan_install(struct p4_pmp_table_state *t,
 					found_victim = true;
 				}
 			}
-		} else if (policy == P4_PMP_EVICT_LRU) {
+		} else if (policy == P4_PMP_EVICT_LRU ||
+			   policy == P4_PMP_EVICT_EXEC_LRU) {
+			bool exec_lru = policy == P4_PMP_EVICT_EXEC_LRU;
 			u32 best_age = 0;
 			u32 i;
 
 			for (i = 0; i < nr; i++) {
 				u32 cb = t->base[i];
 				u32 cs = t->size[i];
+				bool at_pc = p4_pmp_addr_in_range(keep_pc, cb, cs);
+				bool executable = t->perms[i] & P4_PMP_X;
 				u32 age;
 
 				if (!(cb + (cs - 1U) < r_base || r_last < cb))
 					overlap_bm |= (1U << i);
-				if (p4_pmp_addr_in_range(keep_pc, cb, cs) ||
-				    p4_pmp_addr_in_range(keep_sp, cb, cs))
+				/*
+				 * The saved PC at a refill is a sample of user
+				 * execution. PMP hits cannot update recency directly.
+				 */
+				if (exec_lru && at_pc && executable)
+					t->last_epoch[i] = now;
+				if (at_pc || p4_pmp_addr_in_range(keep_sp, cb, cs))
 					continue;
 				age = now - t->last_epoch[i];
+				/* Favor executable grants for one table's worth of refills. */
+				if (exec_lru && executable)
+					age -= age < nr ? age : nr;
 				if (!found_victim || age > best_age) {
 					best_age = age;
 					best_idx = i;
 					found_victim = true;
 				}
+			}
+		} else if (policy == P4_PMP_EVICT_RANDOM) {
+			u32 i;
+
+			for (i = 0; i < nr; i++) {
+				u32 cb = t->base[i];
+				u32 cs = t->size[i];
+
+				if (!(cb + (cs - 1U) < r_base || r_last < cb))
+					overlap_bm |= 1U << i;
+				if (p4_pmp_addr_in_range(keep_pc, cb, cs) ||
+				    p4_pmp_addr_in_range(keep_sp, cb, cs))
+					continue;
+				random_bm |= 1U << i;
+				random_nr++;
 			}
 		} else {
 			/* P4_PMP_EVICT_COST_AGE */
@@ -511,6 +567,11 @@ static inline bool p4_pmp_plan_install(struct p4_pmp_table_state *t,
 					cand = 0U;
 			} while (cand != start);
 		}
+		if (policy == P4_PMP_EVICT_RANDOM) {
+			if (!random_nr)
+				return false;
+			best_idx = p4_pmp_pick_random(t, random_bm, random_nr);
+		}
 		target = best_idx;
 		{
 			u32 next_cur = target + 1U;
@@ -519,6 +580,7 @@ static inline bool p4_pmp_plan_install(struct p4_pmp_table_state *t,
 		}
 		plan->evicted = true;
 		plan->evicted_pages = t->size[target] >> page_shift;
+		plan->evicted_base = t->base[target];
 		plan->target_idx = target;
 	}
 

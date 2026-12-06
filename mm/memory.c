@@ -84,6 +84,11 @@
 
 #include <asm/io.h>
 #include <asm/mmu_context.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#include <asm/esp32p4_perf_diag.h>
+bool esp32p4_cow_lazy_file __ro_after_init;
+#endif
 #include <asm/pgalloc.h>
 #include <linux/uaccess.h>
 #include <asm/tlb.h>
@@ -3695,7 +3700,12 @@ static vm_fault_t wp_page_copy(struct vm_fault *vmf)
 	if (!pfn_is_zero) {
 		int err;
 
+#ifdef CONFIG_ESP32P4_MMU
+		err = P4_PERF_VALUE(P4_PERF_COW_COPY,
+				    __wp_page_copy_user(&new_folio->page, vmf->page, vmf));
+#else
 		err = __wp_page_copy_user(&new_folio->page, vmf->page, vmf);
+#endif
 		if (err) {
 			/*
 			 * COW failed, if the fault was solved by other,
@@ -5760,7 +5770,12 @@ static vm_fault_t do_cow_fault(struct vm_fault *vmf)
 	if (ret & VM_FAULT_DONE_COW)
 		return ret;
 
+#ifdef CONFIG_ESP32P4_MMU
+	if (P4_PERF_VALUE(P4_PERF_COW_COPY,
+			  copy_mc_user_highpage(vmf->cow_page, vmf->page, vmf->address, vma))) {
+#else
 	if (copy_mc_user_highpage(vmf->cow_page, vmf->page, vmf->address, vma)) {
+#endif
 		ret = VM_FAULT_HWPOISON;
 		goto unlock;
 	}
@@ -5857,6 +5872,19 @@ static vm_fault_t do_fault(struct vm_fault *vmf)
 
 			pte_unmap_unlock(vmf->pte, vmf->ptl);
 		}
+#ifdef CONFIG_ESP32P4_MMU
+	} else if (esp32p4_cow_only_experiment && !esp32p4_cow_lazy_file &&
+		   !(vmf->flags & FAULT_FLAG_WRITE) &&
+		   (vma->vm_flags & (VM_WRITE | VM_EXEC)) == (VM_WRITE | VM_EXEC) &&
+		   !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_SPECIAL | VM_HUGETLB)) &&
+		   S_ISREG(file_inode(vma->vm_file)->i_mode)) {
+		/* Get an anonymous private copy, never write into file cache. */
+		unsigned int flags = vmf->flags;
+
+		vmf->flags |= FAULT_FLAG_WRITE;
+		ret = do_cow_fault(vmf);
+		vmf->flags = flags;
+#endif
 	} else if (!(vmf->flags & FAULT_FLAG_WRITE))
 		ret = do_read_fault(vmf);
 	else if (!(vma->vm_flags & VM_SHARED))
