@@ -113,8 +113,25 @@
 	compatible = "apple,s5l8965x-gpu", "apple,s5l8960x-gpu";
 };
 
+/*
+ * The panel supply: ADT displayport function-lcd_ldo, AP GPIO 23, the same
+ * on the J71, J72 and J73. iBoot leaves it on; simpledrm keeps it on while
+ * awake and turns it off in system sleep, as iOS does. The panel picks the
+ * running eDP stream up again when it comes back.
+ */
+/ {
+	panel_ldo: regulator-panel-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-ldo";
+		gpio = <&pinctrl 23 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0 &ps_dp>;
+	lcd-supply = <&panel_ldo>;
 };
 
 &i2c0 {
