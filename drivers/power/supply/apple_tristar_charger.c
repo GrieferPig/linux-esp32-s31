@@ -268,6 +268,13 @@ static const struct tristar_pmic tristar_d2355 = {
 /* More source events than this per second means something is stuck. */
 #define TRISTAR_IRQ_STORM		200
 /*
+ * A source that drops out under a grant above 1 A and is then identified
+ * again as the same source is capped this far below that grant until
+ * unplug, never below 1 A by this rule (tristar_event_sag()).
+ */
+#define TRISTAR_EVENT_SAG_STEP_MA	200
+#define TRISTAR_EVENT_SAG_MIN_MA	1000
+/*
  * Lightning VBUS telemetry bounds (mV) for low-voltage (5 V) charging:
  * overvoltage (> 5.5 V, e.g. high-voltage PD) and severe brownout (< 4.35 V)
  * fault to the fallback; normal cable/adapter droop below 4.5 V caps the
@@ -323,6 +330,10 @@ struct tristar_charger {
 	unsigned int vbus_read_errors;
 	bool sag_seen;			/* one sag sample, awaiting a second */
 	bool input_fault;
+	/* The grant a source event withdrew: written lock-free by the handlers */
+	unsigned int event_code;
+	/* That grant, while the source is identified again; 0 for none */
+	unsigned int event_grant_ma;
 
 	/* Serializes policy state and PMIC/Tristar sequences. */
 	struct mutex lock;
@@ -1153,6 +1164,8 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	tristar_set_usb(chg, false);
 	chg->present = true;
 	chg->sag_limit_ma = 0;
+	WRITE_ONCE(chg->event_code, 0);
+	chg->event_grant_ma = 0;
 	chg->vbus_read_errors = 0;
 	chg->sag_seen = false;
 	chg->input_fault = false;
@@ -1193,6 +1206,33 @@ static void tristar_grant(struct tristar_charger *chg)
 }
 
 /*
+ * A source event withdrew a grant above 1 A and identification found the
+ * same source again: it could not hold that current. A 2.4 A brick under
+ * load drops out at about 2.0 to 2.2 A, and a computer's USB-C port at
+ * about 2.08 A (D2355 events 40 and 53 on the J128). Without a cap the ramp
+ * climbs back to the same level and the source drops out again, a sawtooth
+ * between the fallback and 2.1 A every ten seconds or so. Cap the input
+ * 200 mA below the withdrawn grant for the rest of the attachment, never
+ * below 1 A by this rule; an unplug clears it. It only ever lowers the
+ * limit. Caller holds lock.
+ */
+static void tristar_event_sag(struct tristar_charger *chg, bool same)
+{
+	unsigned int grant_ma = chg->event_grant_ma, cap_ma;
+
+	chg->event_grant_ma = 0;
+	if (!same || grant_ma <= TRISTAR_EVENT_SAG_MIN_MA)
+		return;
+	cap_ma = max_t(unsigned int, grant_ma - TRISTAR_EVENT_SAG_STEP_MA,
+		       TRISTAR_EVENT_SAG_MIN_MA);
+	if (chg->sag_limit_ma && chg->sag_limit_ma <= cap_ma)
+		return;
+	chg->sag_limit_ma = cap_ma;
+	dev_info(chg->dev, "source dropped out at %u mA; capping input to %u mA\n",
+		 grant_ma, cap_ma);
+}
+
+/*
  * Take an identification and turn USB data on. Even a charger signature does
  * not rule out a host: some ports show one until a device draws current. A
  * BC1.2 dedicated charging port does: it shorts D+ to D-, so no host is behind
@@ -1203,6 +1243,7 @@ static void tristar_grant(struct tristar_charger *chg)
  */
 static void tristar_accept(struct tristar_charger *chg, const struct tristar_ident *id)
 {
+	tristar_event_sag(chg, chg->source_ma == id->ma && !strcmp(chg->source, id->what));
 	strscpy(chg->source, id->what, sizeof(chg->source));
 	chg->source_ma = id->ma;
 	chg->usb_type = id->type;
@@ -1230,6 +1271,7 @@ static void tristar_reconfirm(struct tristar_charger *chg, u64 now, bool expired
 
 	if (!chg->cable_known) {
 		/* Nothing to compare with: keep the session at the fallback. */
+		tristar_event_sag(chg, false);
 		tristar_grant(chg);
 		return;
 	}
@@ -1237,6 +1279,7 @@ static void tristar_reconfirm(struct tristar_charger *chg, u64 now, bool expired
 	if (!ret && atomic_read(&chg->epoch) == chg->epoch_seen &&
 	    usbc == chg->usbc && orientation == chg->orientation) {
 		dev_dbg(chg->dev, "same cable after the source event\n");
+		tristar_event_sag(chg, true);
 		tristar_grant(chg);
 		return;
 	}
@@ -1659,6 +1702,8 @@ static void tristar_poll(struct work_struct *work)
 			chg->source[0] = '\0';
 			chg->source_ma = 0;
 			chg->sag_limit_ma = 0;
+			WRITE_ONCE(chg->event_code, 0);
+			chg->event_grant_ma = 0;
 			chg->vbus_read_errors = 0;
 			chg->sag_seen = false;
 			chg->id_read = false;
@@ -1693,6 +1738,10 @@ static void tristar_poll(struct work_struct *work)
 	}
 	if (atomic_read(&chg->epoch) != chg->epoch_seen && chg->phase != TRISTAR_SETTLING) {
 		/* An event the identification did not see: identify again. */
+		unsigned int code = xchg(&chg->event_code, 0);
+
+		if (code)
+			chg->event_grant_ma = tristar_code_ma(chg, code);
 		chg->epoch_seen = atomic_read(&chg->epoch);
 		chg->phase = TRISTAR_SETTLING;
 		chg->attach_ns = now;
@@ -1759,10 +1808,14 @@ out:
  */
 static bool tristar_event_withdraw(struct tristar_charger *chg)
 {
-	unsigned int readback;
+	enum tristar_phase phase = READ_ONCE(chg->phase);
+	unsigned int readback, code = READ_ONCE(chg->code);
 
-	if (READ_ONCE(chg->code) <= chg->chip->fallback_code)
+	if (code <= chg->chip->fallback_code)
 		return false;
+	/* A grant, not an identification's own setting: tristar_event_sag(). */
+	if (phase == TRISTAR_RAMPING || phase == TRISTAR_CHARGING)
+		WRITE_ONCE(chg->event_code, code);
 	if (!chg->chip->write_limit(chg, chg->chip->fallback_code) &&
 	    !chg->chip->read_limit(chg, &readback) &&
 	    readback == chg->chip->fallback_code)
