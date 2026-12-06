@@ -38,6 +38,10 @@
  * protocol. It has the A8's CPU window and control register, two PMU gate
  * pairs, no camera rails of its own in the ADT and no flash; debugfs is
  * s5l8960x-isp/.
+ *
+ * The A8X (T7001, version 4) runs the A7's firmware with the A7's CPU
+ * window and the A8's PMU gates, with no pre-boot writes; debugfs is
+ * t7001-isp/.
  */
 
 #include <linux/bitfield.h>
@@ -4404,11 +4408,47 @@ static const struct isp_soc isp_s5l8960x = {
 	.meta_size = 0x2c40,
 };
 
+/*
+ * The A8X (T7001): AppleH6CamIn's version 4 ISP, with the A7's firmware
+ * (adc-athena, byte-identical in iOS 12.5.8 and iPadOS 15.8). The kext's
+ * version 4 path (ISP_Init, the stop and power-down routines of the iOS 12
+ * and iPadOS 15 kernelcaches) has the A7's CPU window and the A9's PMU
+ * gates, busy at 0x44 and 0x68, and no pre-boot writes. Its reference
+ * clock registers (0x20e010218, the version table) are in the DT; their
+ * setting is the A7's: the J81's ADT has no ISPC function. Untested: the
+ * modes are the A7's, so a larger preset is cropped at its top left.
+ */
+static const struct isp_soc isp_t7001 = {
+	.name = "t7001-isp",
+	.fw_name = "apple/isp-s5l8960x.bin",
+	.fw_size = 0x300000,
+	.lo_end = 0x22000,		/* first window: 0..0x22000 */
+	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
+	.pmu_gates = isp_s8000_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
+	.pmu_busy = { 0x44, 0x68 },
+	.cpu = &isp_cpu_a7,
+	.n_refclk = 2,
+	.refclk_cfg = 0x80000028,	/* the A7's: source 0, divider 40 */
+	.version = 4,
+	.stop_drain = 0x10081c,
+	.model = "T7001",
+	.cams = isp_s5l8960x_cams,
+	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
+	.a8_stream = true,
+	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
+	.chan_pools = 15,
+	.meta_pool = 1,
+	.preview_pool = 2,
+	.meta_size = 0x2c40,
+};
+
 static const struct of_device_id isp_of_match[] = {
 	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
 	{ .compatible = "apple,t8011-isp", .data = &isp_t8011 },
 	{ .compatible = "apple,s8000-isp", .data = &isp_s8000 },
 	{ .compatible = "apple,s5l8960x-isp", .data = &isp_s5l8960x },
+	{ .compatible = "apple,t7001-isp", .data = &isp_t7001 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, isp_of_match);
@@ -4424,6 +4464,6 @@ static struct platform_driver isp_driver = {
 };
 module_platform_driver(isp_driver);
 
-MODULE_DESCRIPTION("Apple A7 (S5L8960X), A9 (S8000) and A10 (T8010) camera ISP, bring-up");
+MODULE_DESCRIPTION("Apple A7 (S5L8960X), A8X (T7001), A9 (S8000) and A10 (T8010) camera ISP, bring-up");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_IMPORT_NS("DMA_BUF");
