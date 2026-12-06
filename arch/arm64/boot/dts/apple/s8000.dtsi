@@ -169,11 +169,12 @@
 			num-lanes = <2>;
 			max-link-speed = <2>;
 			/*
-			 * iOS pairs ASPM L1 with an L1SS, LTR and CLKREQ#
-			 * setup that isn't done here.
+			 * Port 0 keeps REFCLK ungated (S8003_RC_PORT_PWR_REFCLK_NOGATE),
+			 * so block L1 PM Substates (L1.1/L1.2) while allowing ASPM L1
+			 * on the Apple S3E NVMe link.
 			 */
 			aspm-no-l0s;
-			aspm-no-l1;
+			aspm-no-l1ss;
 
 			#address-cells = <3>;
 			#size-cells = <2>;
