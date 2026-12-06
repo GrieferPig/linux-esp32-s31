@@ -223,6 +223,67 @@
 	};
 };
 
+/*
+ * Headset codec of the iPhone SE (N69 and N69u, iOS 15.8.8): CS42L71 on SPI1
+ * (ADT spi1/audio-codec, CS GPIO 16, IRQ 139). MCLK is MCA0's 12 MHz MCLK
+ * output and XSP is MCA0's link on pad 0, with the codec as clock provider
+ * (headphones, earpiece via analog receiver, and 3 built-in mics + headset
+ * mic). D2255 line 12 is the digital LDO pulldown (reserved in shared PMU,
+ * freed here).
+ */
+&pmu_gpio {
+	gpio-reserved-ranges = <0 8>, <9 1>, <11 1>, <13 8>;
+};
+
+/*
+ * ADT mca0 function-i2s_route: aud0 -> pin0; dma-channels of endpoints
+ * 0x28/0x29: FIFO 0xcc, trigger 0xac.
+ */
+&mca0 {
+	compatible = "apple,s8000-mca-codec";
+	apple,sio-fifo = <0xcc 0xac>;
+	apple,i2s-switch = <&i2s_switch 0 0>;
+	status = "okay";
+};
+
+&spi1 {
+	/* ADT function-spi_cs0: AP GPIO 16, active low */
+	cs-gpios = <&pinctrl_ap 16 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	cs42l71: audio-codec@0 {
+		compatible = "cirrus,cs42l71";
+		reg = <0>;
+		/* ADT bit period 83 ns (~12 MHz); 1 MHz until the port is proven */
+		spi-max-frequency = <1000000>;
+		clocks = <&mca0>;
+		clock-names = "mclk";
+		interrupts-extended = <&pinctrl_ap 139 IRQ_TYPE_LEVEL_LOW>;
+		cirrus,ldo-pulldown-gpios = <&pmu_gpio 12 GPIO_ACTIVE_HIGH>;
+		/* ADT rx-receiver, no function-pdm_rx_control */
+		cirrus,analog-receiver;
+		#sound-dai-cells = <0>;
+	};
+};
+
+/ {
+	sound-headset {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPhone Headphones";
+		simple-audio-card,format = "dsp_a";
+		simple-audio-card,bitclock-master = <&headset_codec>;
+		simple-audio-card,frame-master = <&headset_codec>;
+
+		simple-audio-card,cpu {
+			sound-dai = <&mca0>;
+		};
+
+		headset_codec: simple-audio-card,codec {
+			sound-dai = <&cs42l71>;
+		};
+	};
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0 &ps_mipi_dsi>;
 };
