@@ -765,3 +765,11 @@
 };
 
 #include "t7001-pmgr.dtsi"
+
+/*
+ * Storage stays powered across system sleep, as on A7 and A8: with ps_ans
+ * off, storage I/O stalls for 90+ seconds after wake.
+ */
+&ps_ans {
+	apple,always-on;
+};
