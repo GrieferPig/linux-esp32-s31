@@ -39,9 +39,33 @@ void pvr_apple_g10p_build(u8 *win, u64 win_pa, u8 *heap, u64 heap_pa, u64 gpu_ro
  */
 #define PVR_APPLE_G10P_CODE_BASE	0x2c00000000ull
 void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_state);
-/* Completion stamps of the geometry and fragment engines, which take no jobs yet */
+/* A geometry (TA) job; see pvr_apple_g10p_write_ta_job() */
+struct pvr_apple_g10p_ta_job {
+	u32 regs32[8];		/* cmd +0x3b4: TE_PSG, 0x10130, PPP_CTRL, PPP_SCREEN, TE_SCREEN, MTILE1/2, stride */
+	u64 regs64[11];		/* cmd +0x30: r64_0, wclamp, rgn_hdr, tpc, tile_mode, sample_pos, ctx[2], r64_8, call_stack, vdm_base */
+	u64 units[3];		/* cmd +0x88: per-unit buffers */
+	u64 free_list;		/* GPU address of the free stack (u32 page numbers) */
+	u32 free_list_pages;
+	u64 fl_buf[2];		/* free list +0x38 / +0x58 scratch buffers */
+	u64 mlist, mtile_array, vheap_table;
+};
+
+void pvr_apple_g10p_build_ta(u8 *heap);
+void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_ta_job *job);
 u32 pvr_apple_g10p_ta_stamp_offset(void);
+
+/* A fragment (3D) job; see pvr_apple_g10p_write_3d_job() */
+struct pvr_apple_g10p_3d_job {
+	u32 regs32[15];		/* cmd +0x3b0: EOT[2], line[6], mtile_size, tib, bgdepth, bgvals, 0x15358, 0, 0 */
+	u64 regs64[19];		/* cmd +0x68: tile_mode, bg[2], sample_pos, scissor, dbias, oclqry, zlsctl, 0x15048, zls, rgn, sls, 0x15328[4], mtile, isp_rgn, 0x10038 */
+	u64 units[3];		/* cmd +0x100: per-unit buffers */
+};
+
+void pvr_apple_g10p_build_3d(u8 *heap);
+void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_3d_job *job);
+u32 pvr_apple_g10p_ring_indices_offset(unsigned int ring);
 u32 pvr_apple_g10p_3d_stamp_offset(void);
+u32 pvr_apple_g10p_3d_retired_offset(void);
 /* Heap offset of the context-0 GPU page-table root pair, P+0x162c/+0x1630 */
 u32 pvr_apple_g10p_mmu_root_offset(void);
 void pvr_apple_g10p_set_root(u8 *heap, u64 root);

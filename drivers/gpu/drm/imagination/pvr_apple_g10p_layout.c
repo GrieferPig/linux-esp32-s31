@@ -92,7 +92,7 @@
 #define HEAP_CDM_REGS		0x69000u
 #define HEAP_CTX_STATE		0x6a000u	/* context store/load state */
 #define HEAP_UNIT_SHARED	0x6b000u	/* shared unit states (CDM) */
-#define HEAP_GEOM_FRAG		0x6c000u	/* left for the geometry and fragment queues */
+#define HEAP_GEOM_FRAG		0x6c000u	/* geometry (engine 0) and fragment (engine 1) queues */
 #define HEAP_CP_POOL		0x84000u	/* compute scheduling entries, 128 x 44 bytes */
 #define HEAP_IO_RAM		0x320000u	/* RAM behind unused I/O table entries */
 #define HEAP_MMU_CTX		0x88000u	/* T+0x914c: per-context GPU page-table root PAs (u64) */
@@ -204,6 +204,7 @@ static_assert(HEAP_CTX_STATE + 0x1000u <= HEAP_UNIT_SHARED,	"context state overr
 static_assert(HEAP_UNIT_SHARED + 0x1000u <= HEAP_GEOM_FRAG,	"shared unit states overrun the geometry and fragment space");
 static_assert(HEAP_GEOM_FRAG + HEAP_GEOM_FRAG_SIZE <= HEAP_CP_POOL,	"geometry and fragment space overruns the compute pool");
 static_assert(HEAP_CP_POOL + HEAP_CP_POOL_SIZE <= HEAP_MMU_CTX,	"compute pool overruns the page-table roots");
+static_assert(HEAP_MMU_CTX + 0x1000u <= HEAP_END,		"MMU contexts overrun the heap end");
 static_assert(HEAP_END <= HEAP_IO_RAM,			"heap end overruns the IO RAM");
 static_assert(HEAP_IO_RAM + 7 * 0x20000 <= PVR_APPLE_G10P_HEAP_SIZE,	"IO RAM overruns the heap");
 static_assert(PVR_APPLE_G10P_HEAP_SIZE >> 12 <= 0xffff,		"heap needs more than u16 pages");
@@ -628,6 +629,309 @@ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_sta
 }
 
 /*
+ * Per-engine render region inside HEAP_GEOM_FRAG: engine 0 is geometry (TA),
+ * engine 1 is fragment (3D). Each gets its own queue, command ring, pool,
+ * command and microsequence pages, context state and channel block; fragment
+ * jobs reference engine 0's PM slot and free list.
+ */
+#define R_QUEUE			0x0000u
+#define R_QSTATE		0x1000u
+#define R_CMDRING		0x2000u
+#define R_POOL			0x3000u		/* 128 x 44 bytes */
+#define R_CMD			0x5000u
+#define R_USEQ			0x6000u
+#define R_PM_SLOT		0x7000u
+#define R_FREE_LIST		0x7400u
+#define R_CTX			0x7800u		/* context state; its idle word at +0x100 */
+#define R_CHANNEL		0x7c00u
+#define R_SIZE			0x8000u
+
+static_assert(2 * R_SIZE <= HEAP_GEOM_FRAG_SIZE, "render queues overrun their region");
+
+#define SKU_START_TA		0x22u		/* 0x60 bytes */
+#define SKU_WAIT_TA		0x801u		/* opcode 1, event 8 << 8 */
+#define SKU_FINALIZE_TA		0x23u		/* 0x34 bytes */
+#define SKU_START_3D		0x24u		/* 0x74 bytes */
+#define SKU_WAIT_3D		0x201u		/* opcode 1, event 2 << 8 */
+#define SKU_FINALIZE_3D		0x25u		/* 0x48 bytes */
+
+static inline u32 render_base(unsigned int engine)
+{
+	return HEAP_GEOM_FRAG + engine * R_SIZE;
+}
+
+/* STAMP0 (retirement) / STAMP1 (finalize) for render engine 0 (TA) or 1 (3D) */
+static inline u32 render_stamp(unsigned int engine, unsigned int which)
+{
+	return HEAP_STAMP + 0x10 * (engine + 1) + (which ? 0 : 4);
+}
+
+static void build_render_queue(u8 *heap, unsigned int engine)
+{
+	u32 b = render_base(engine), q = b + R_QUEUE, ctx = b + R_CTX;
+
+	wr32(heap, q + 0x00, fw_va(b + R_QSTATE));
+	wr32(heap, q + 0x04, fw_va(b + R_CMDRING));
+	wr32(heap, q + 0x0c, fw_va(b + R_POOL));
+	wr32(heap, q + 0x44, 1);			/* hardware unit mask */
+	wr32(heap, q + QUEUE_RUN, fw_va(q + QUEUE_RUN_BLOCK));
+	init_queue_lists(heap, q);
+	wr32(heap, b + R_QSTATE + 0x50, 256);
+
+	/*
+	 * Context state lives across jobs (like HEAP_CTX_STATE for compute) so
+	 * the firmware's context-list retirement never sees a zeroed node.
+	 */
+	wr32(heap, ctx + CTX_IDLE_PTR, fw_va(ctx + CTX_IDLE_WORD));
+	wr32(heap, ctx + CTX_ID, 1);
+	wr32(heap, ctx + CTX_IDLE_VALUE, 0);
+	wr32(heap, ctx + CTX_IDLE_WORD, 0);
+	wr64(heap, ctx + CTX_CANCEL, ~0ull);
+}
+
+/* Geometry (TA) queue on work ring 0, command type 0 */
+void pvr_apple_g10p_build_ta(u8 *heap)
+{
+	build_render_queue(heap, 0);
+}
+
+/*
+ * Queue geometry job @seq: StartTA (0x22), wait (0x801), FinalizeTA (0x23),
+ * End, followed on the command ring by a type-5 free-list bind object.
+ * Each geometry job consumes two entries in R_CMDRING (the command and the
+ * bind object), so the command-ring head advances by two per job.
+ */
+void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_ta_job *job)
+{
+	u32 b = render_base(0), cmd = b + R_CMD, useq = b + R_USEQ, u = useq;
+	u32 slot = b + R_PM_SLOT, fl = b + R_FREE_LIST, ctx = b + R_CTX, chan = b + R_CHANNEL;
+	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(0, 0)), st1 = fw_va(render_stamp(0, 1));
+	u32 work = ring_entries(0) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
+	u32 cidx = (2 * (seq - 1)) % RING_ENTRIES;
+	u32 obj = cmd + 0xc00;
+	u32 end_at;
+	unsigned int i;
+
+	memset(heap + cmd, 0, 0x1000);
+	memset(heap + useq, 0, 0x1000);
+	memset(heap + slot, 0, 0x400);
+	memset(heap + fl, 0, 0x400);
+	memset(heap + chan, 0, 0x400);
+
+	/* Parameter-manager slot: macrotile list, macrotile array, VHEAP table */
+	wr64(heap, slot + 0xa0, job->mlist);
+	wr64(heap, slot + 0xa8, job->mtile_array);
+	wr64(heap, slot + 0xb0, job->vheap_table);
+	wr32(heap, slot + 0xb8, 0);
+	/* Block the retire path reads +0x20 of and clears (fw 0x3522) */
+	wr32(heap, slot + 0xbc, fw_va(slot + 0x300));
+
+	/*
+	 * Free list (fw 0x17be0): full pre-populated stack, no grow pending
+	 * (+0x30 == PM state +4 == 0). *(fl +0x60) != fl +0 selects the plain
+	 * clear-state path on retirement (fw 0x3422).
+	 */
+	wr64(heap, fl + 0x1c, job->free_list);
+	wr32(heap, fl + 0x24, job->free_list_pages * 4);
+	wr32(heap, fl + 0x28, 0);
+	wr32(heap, fl + 0x2c, job->free_list_pages / 32);
+	wr32(heap, fl + 0x30, 0);
+	wr64(heap, fl + 0x38, job->fl_buf[0]);
+	wr32(heap, fl + 0x40, fw_va(fl + 0x200));
+	wr32(heap, fl + 0x44, job->free_list_pages - 1);
+	wr32(heap, fl + 0x50, fw_va(fl + 0x240));
+	wr32(heap, fl + 0x54, 0x20000);
+	wr64(heap, fl + 0x58, job->fl_buf[1]);
+	wr32(heap, fl + 0x60, fw_va(fl + 0x100));
+	wr32(heap, fl + 0x100, 1);
+
+	/* Command: type 0 (geometry), registers inline at +0x30 / +0x88 / +0x3b4 */
+	wr32(heap, cmd + 0x000, 0);
+	wr64(heap, cmd + 0x004, seq);
+	wr32(heap, cmd + 0x00c, 0);			/* context id */
+	wr32(heap, cmd + 0x014, fw_va(ctx));
+	wr32(heap, cmd + 0x020, fw_va(fl));
+	wr32(heap, cmd + 0x024, fw_va(slot));
+	for (i = 0; i < 11; i++)
+		wr64(heap, cmd + 0x30 + 8 * i, job->regs64[i]);
+	for (i = 0; i < 3; i++)
+		wr64(heap, cmd + 0x88 + 8 * i, job->units[i]);
+	for (i = 0; i < 8; i++)
+		wr32(heap, cmd + 0x3b4 + 4 * i, job->regs32[i]);
+	wr32(heap, cmd + 0x464, fw_va(useq));
+	wr32(heap, cmd + 0x548, st0);
+	wr32(heap, cmd + 0x54c, st1);
+	wr32(heap, cmd + 0x550, seq);			/* token */
+	heap[cmd + 0x554] = 0;				/* slot */
+
+	/* StartTA (0x60 bytes) */
+	wr32(heap, u + 0x00, SKU_START_TA);
+	wr32(heap, u + 0x04, c + 0x3b4);
+	wr32(heap, u + 0x08, c + 0x30);
+	wr32(heap, u + 0x0c, fw_va(fl));
+	wr32(heap, u + 0x10, fw_va(slot));
+	wr32(heap, u + 0x14, fw_va(HEAP_UNIT_STATE_0) + 4);
+	wr32(heap, u + 0x18, fw_va(chan));
+	wr32(heap, u + 0x1c, 0);			/* context id */
+	wr32(heap, u + 0x34, 0);
+	wr32(heap, u + 0x3c, c + 0x474);
+	wr32(heap, u + 0x40, c + 0x56c);
+	wr64(heap, u + 0x50, seq);
+	wr32(heap, u + 0x58, fw_va(ctx) + CTX_CANCEL);
+	u += 0x60;
+
+	/* Wait: TA */
+	wr32(heap, u, SKU_WAIT_TA);
+	u += 4;
+
+	/* FinalizeTA (0x34 bytes) */
+	end_at = u + 0x34;
+	wr32(heap, u + 0x00, SKU_FINALIZE_TA);
+	wr32(heap, u + 0x04, fw_va(slot));
+	wr32(heap, u + 0x08, fw_va(fl));
+	wr32(heap, u + 0x0c, fw_va(HEAP_UNIT_STATE_0) + 4);
+	wr32(heap, u + 0x10, fw_va(chan));
+	wr32(heap, u + 0x14, 0);
+	wr32(heap, u + 0x1c, c + 0x474);
+	wr32(heap, u + 0x28, st1);
+	wr32(heap, u + 0x2c, seq);
+	wr32(heap, u + 0x30, fw_va(end_at));
+	u += 0x34;
+
+	wr32(heap, u, SKU_END);
+	u += 4;
+	wr32(heap, cmd + 0x468, (u - useq + 63) & ~63u);
+
+	/*
+	 * Type-5 object (bind free list to PM, fw 0xc574 -> 0x17be0) follows
+	 * the geometry command on R_CMDRING: {5, GPU MMU ctx, fl+8 val, fl, token}.
+	 */
+	wr32(heap, obj + 0x00, 5);
+	wr32(heap, obj + 0x04, 0);
+	wr32(heap, obj + 0x08, 0);
+	wr32(heap, obj + 0x0c, fw_va(fl));
+	wr32(heap, obj + 0x10, seq);
+
+	wr32(heap, b + R_CMDRING + 4 * cidx, c);
+	wr32(heap, b + R_CMDRING + 4 * ((cidx + 1) % RING_ENTRIES), fw_va(obj));
+	write_work_entry(heap, work, 0, b + R_QUEUE, (cidx + 2) % RING_ENTRIES, 0);
+}
+
+/* Fragment (3D) queue on work ring 1, command type 1 */
+void pvr_apple_g10p_build_3d(u8 *heap)
+{
+	build_render_queue(heap, 1);
+}
+
+/*
+ * Queue fragment job @seq on the geometry engine's parameter-manager slot and
+ * free list: Start3D (0x24), wait (0x201), Finalize3D (0x25), End. Finalize
+ * writes @seq to the fragment stamp (HEAP_STAMP + 0x20); retirement writes the
+ * token to the retirement stamp (HEAP_STAMP + 0x24) after unregistering the
+ * free list.
+ */
+void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_3d_job *job)
+{
+	u32 b = render_base(1), cmd = b + R_CMD, useq = b + R_USEQ, u = useq;
+	u32 ctx = b + R_CTX, chan = b + R_CHANNEL;
+	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(1, 0)), st1 = fw_va(render_stamp(1, 1));
+	u32 slot = fw_va(render_base(0) + R_PM_SLOT), fl = fw_va(render_base(0) + R_FREE_LIST);
+	u32 units = fw_va(HEAP_UNIT_STATE_1) + 8;
+	u32 work = ring_entries(1) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
+	u32 end_at;
+	unsigned int i;
+
+	memset(heap + cmd, 0, 0x1000);
+	memset(heap + useq, 0, 0x1000);
+	memset(heap + b + R_PM_SLOT, 0, 0x400);
+	memset(heap + chan, 0, 0x400);
+
+	/* Command: type 1 (fragment), registers inline at +0x68 / +0x100 / +0x3b0 */
+	wr32(heap, cmd + 0x000, 1);
+	wr64(heap, cmd + 0x004, seq);
+	wr32(heap, cmd + 0x00c, 0);			/* context id */
+	wr32(heap, cmd + 0x014, fw_va(useq));
+	wr32(heap, cmd + 0x01c, fw_va(ctx));
+	wr32(heap, cmd + 0x020, fl);
+	wr32(heap, cmd + 0x024, slot);
+	for (i = 0; i < 19; i++)
+		wr64(heap, cmd + 0x68 + 8 * i, job->regs64[i]);
+	for (i = 0; i < 3; i++)
+		wr64(heap, cmd + 0x100 + 8 * i, job->units[i]);
+	for (i = 0; i < 15; i++)
+		wr32(heap, cmd + 0x3b0 + 4 * i, job->regs32[i]);
+	wr32(heap, cmd + 0x89c, st0);
+	wr32(heap, cmd + 0x8a0, st1);
+	wr32(heap, cmd + 0x8a4, seq);			/* token */
+	heap[cmd + 0x8a8] = 0;				/* slot */
+	wr32(heap, cmd + 0x8b4, seq);
+
+	/* Start3D (0x74 bytes) */
+	wr32(heap, u + 0x00, SKU_START_3D);
+	wr32(heap, u + 0x04, c + 0x3b0);
+	wr32(heap, u + 0x08, c + 0x68);
+	wr32(heap, u + 0x0c, slot);
+	wr32(heap, u + 0x10, units);
+	wr32(heap, u + 0x14, c + 0x860);
+	wr32(heap, u + 0x18, c + 0x864);
+	wr32(heap, u + 0x1c, c + 0x890);
+	wr32(heap, u + 0x20, fw_va(chan));
+	wr32(heap, u + 0x24, c);
+	wr32(heap, u + 0x28, 0);			/* context id */
+	wr32(heap, u + 0x48, c + 0x748);
+	wr32(heap, u + 0x4c, c + 0x8c0);
+	wr32(heap, u + 0x64, seq);
+	wr64(heap, u + 0x68, seq);
+	wr32(heap, u + 0x70, fw_va(ctx) + CTX_CANCEL);
+	u += 0x74;
+
+	/* Wait: 3D */
+	wr32(heap, u, SKU_WAIT_3D);
+	u += 4;
+
+	/* Finalize3D (0x48 bytes) */
+	end_at = u + 0x48;
+	wr32(heap, u + 0x00, SKU_FINALIZE_3D);
+	wr32(heap, u + 0x04, seq);
+	wr32(heap, u + 0x08, st1);
+	wr32(heap, u + 0x0c, seq);
+	wr32(heap, u + 0x10, slot);
+	wr32(heap, u + 0x14, fw_va(b + R_PM_SLOT + 0x200));	/* counter */
+	wr32(heap, u + 0x18, 1);
+	wr32(heap, u + 0x1c, units);
+	wr32(heap, u + 0x20, c + 0x890);
+	wr32(heap, u + 0x24, c + 0x860);
+	wr32(heap, u + 0x28, fw_va(chan));
+	wr32(heap, u + 0x2c, c);
+	wr32(heap, u + 0x30, 0);
+	wr32(heap, u + 0x34, c + 0x8c0);
+	wr32(heap, u + 0x44, fw_va(end_at));
+	u += 0x48;
+
+	wr32(heap, u, SKU_END);
+	u += 4;
+	wr32(heap, cmd + 0x018, (u - useq + 63) & ~63u);
+
+	wr32(heap, b + R_CMDRING + 4 * ((seq - 1) % RING_ENTRIES), c);
+	write_work_entry(heap, work, 1, b + R_QUEUE, seq % RING_ENTRIES, 0);
+}
+
+/*
+ * The producer index of a work ring after job @seq: ring indices wrap at the
+ * ring size (the firmware's own indices do), sequence numbers do not.
+ */
+u32 pvr_apple_g10p_ring_index(u32 seq)
+{
+	return seq % RING_ENTRIES;
+}
+
+/* Work ring @ring's object: consumer at +0x00, sync at +0x10, producer at +0x20 */
+u32 pvr_apple_g10p_ring_indices_offset(unsigned int ring)
+{
+	return ring_object(ring);
+}
+
+/*
  * The firmware's event ring: it posts an event per completion at the
  * producer index (+0x20) and spins while the ring is full, i.e. while its
  * next index equals the host's consumer index (+0x00). Each event is
@@ -660,12 +964,17 @@ u32 pvr_apple_g10p_fault_record(void)
 
 u32 pvr_apple_g10p_3d_stamp_offset(void)
 {
-	return HEAP_STAMP + 0x20;
+	return render_stamp(1, 1);
+}
+
+u32 pvr_apple_g10p_3d_retired_offset(void)
+{
+	return render_stamp(1, 0);
 }
 
 u32 pvr_apple_g10p_ta_stamp_offset(void)
 {
-	return HEAP_STAMP + 0x10;
+	return render_stamp(0, 0);
 }
 
 /*
