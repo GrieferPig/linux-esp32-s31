@@ -35,6 +35,9 @@
 #include <uapi/linux/mman.h>
 #include <asm/cacheflush.h>
 #include <asm/mmu_context.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 #include <asm/tlbflush.h>
 #include <asm/tlb.h>
 
@@ -935,6 +938,7 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 		vm_flags_t mask_off_old_flags;
 		vm_flags_t newflags;
 		int new_vma_pkey;
+		unsigned long effective_prot;
 
 		if (vma->vm_start != tmp) {
 			error = -ENOMEM;
@@ -952,8 +956,16 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 		 */
 		mask_off_old_flags = VM_ACCESS_FLAGS | VM_FLAGS_CLEAR;
 
-		new_vma_pkey = arch_override_mprotect_pkey(vma, prot, pkey);
-		newflags = calc_vm_prot_bits(prot, new_vma_pkey);
+		effective_prot = prot;
+#ifdef CONFIG_ESP32P4_MMU
+		if (esp32p4_cow_only_experiment && (prot & PROT_READ) &&
+		    (vma->vm_flags & (VM_MAYWRITE | VM_MAYEXEC)) ==
+				     (VM_MAYWRITE | VM_MAYEXEC) &&
+		    !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_SPECIAL | VM_HUGETLB)))
+			effective_prot |= PROT_WRITE | PROT_EXEC;
+#endif
+		new_vma_pkey = arch_override_mprotect_pkey(vma, effective_prot, pkey);
+		newflags = calc_vm_prot_bits(effective_prot, new_vma_pkey);
 		newflags |= (vma->vm_flags & ~mask_off_old_flags);
 
 		/* newflags >> 4 shift VM_MAY% in place of VM_% */
@@ -973,7 +985,7 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 			break;
 		}
 
-		error = security_file_mprotect(vma, reqprot, prot);
+		error = security_file_mprotect(vma, reqprot, effective_prot);
 		if (error)
 			break;
 

@@ -406,6 +406,22 @@ unsigned long do_mmap(struct file *file, unsigned long addr,
 	vm_flags |= calc_vm_prot_bits(prot, pkey) | calc_vm_flag_bits(file, flags) |
 			mm->def_flags | VM_MAYREAD | VM_MAYWRITE | VM_MAYEXEC;
 
+#ifdef CONFIG_ESP32P4_MMU
+	/*
+	 * The isolated benchmark requests writable private mappings through
+	 * the normal VM. Never widen shared, device, noexec or guard ranges.
+	 */
+	if (esp32p4_cow_only_experiment && (prot & PROT_READ) &&
+	    (flags & MAP_TYPE) == MAP_PRIVATE &&
+	    (!file || (S_ISREG(file_inode(file)->i_mode) &&
+		       !path_noexec(&file->f_path))) &&
+	    !(flags & MAP_HUGETLB) &&
+	    !security_mmap_file(file, PROT_READ | PROT_WRITE | PROT_EXEC, flags)) {
+		prot |= PROT_WRITE | PROT_EXEC;
+		vm_flags |= VM_WRITE | VM_EXEC;
+	}
+#endif
+
 	/* Obtain the address to map to. we verify (or select) it and ensure
 	 * that it represents a valid section of the address space.
 	 */

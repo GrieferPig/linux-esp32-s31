@@ -331,6 +331,20 @@ SYM_CODE_START(_start_kernel)
 	addi a3, a3, 4
 	j .Lp4_copy_data
 .Lp4_data_ready:
+	/* Copy hot P4 MMU text into cached HP L2MEM SRAM (TRM ch.9 System and Memory). */
+	la a2, __p4_sram_text_load
+	la a3, __p4_sram_text_start
+	la a4, __p4_sram_text_end
+.Lp4_copy_sram_text:
+	beq a3, a4, .Lp4_sram_text_ready
+	lw t0, 0(a2)
+	sw t0, 0(a3)
+	addi a2, a2, 4
+	addi a3, a3, 4
+	j .Lp4_copy_sram_text
+.Lp4_sram_text_ready:
+	fence iorw, iorw
+	fence.i
 #endif
 
 #ifdef CONFIG_RISCV_BOOT_SPINWAIT

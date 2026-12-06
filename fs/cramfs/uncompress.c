@@ -23,6 +23,9 @@
 #include <linux/slab.h>
 #include <linux/vmalloc.h>
 #include <linux/zlib.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_perf_diag.h>
+#endif
 #include "internal.h"
 
 static z_stream stream;
@@ -46,7 +49,11 @@ int cramfs_uncompress_block(void *dst, int dstlen, void *src, int srclen)
 		zlib_inflateInit(&stream);
 	}
 
+#ifdef CONFIG_ESP32P4_MMU
+	err = P4_PERF_VALUE(P4_PERF_CRAMFS_INFLATE, zlib_inflate(&stream, Z_FINISH));
+#else
 	err = zlib_inflate(&stream, Z_FINISH);
+#endif
 	if (err != Z_STREAM_END)
 		goto err;
 	return stream.total_out;

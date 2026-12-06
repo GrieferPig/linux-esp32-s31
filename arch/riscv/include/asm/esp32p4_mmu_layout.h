@@ -18,28 +18,32 @@
 
 #define P4_MMU_LINEAR_SIZE	_AC(0x02000000, UL)
 #define P4_MMU_LINEAR_END	(P4_MMU_PSRAM_BASE + P4_MMU_LINEAR_SIZE)
-
-/* Kernel-only, usable when the identity map ends at 0x48800000. */
-#define P4_MMU_SCRATCH_START	_AC(0x48800000, UL)
-#define P4_MMU_PKMAP_START	_AC(0x48900000, UL)
-#define P4_MMU_PKMAP_END	_AC(0x48a00000, UL)
-#define P4_MMU_KMAP_START	_AC(0x48a00000, UL)
-#define P4_MMU_KMAP_END		_AC(0x48f00000, UL)
-
-/* Leave room for a GEM CPU alias and the fbdev shadow, plus normal vmap
- * users. This is virtual address space only; no PSRAM is reserved here.
- */
-#ifdef CONFIG_DRM_ESP32P4_DSI
-#define P4_MMU_VMALLOC_START	_AC(0x4b800000, UL)
-#else
-#define P4_MMU_VMALLOC_START	_AC(0x4bc00000, UL)
-#endif
-#define P4_MMU_VMALLOC_END	P4_MMU_PSRAM_END
+#define P4_MMU_HIGHMEM_LINEAR_END	_AC(0x48800000, UL)
 
 #define P4_MMU_USER_START	_AC(0x48800000, UL)
 #define P4_MMU_USER_END		P4_MMU_VMALLOC_START
 #define P4_MMU_USER_SLOT_BASE	((P4_MMU_USER_START - P4_MMU_PSRAM_BASE) >> P4_MMU_SLOT_SHIFT)
 #define P4_MMU_USER_SLOTS	((P4_MMU_USER_END - P4_MMU_USER_START) >> P4_MMU_SLOT_SHIFT)
+
+/*
+ * Reserve kernel VA, not physical PSRAM. An active display may need a
+ * framebuffer alias and DRM's fbdev client can also have a shadow.
+ * Keep the tested high addresses for GDMA zeroing, scratch and kmap.
+ */
+#if defined(CONFIG_DRM_ESP32P4_DSI)
+#define P4_MMU_VMALLOC_START	_AC(0x4b800000, UL)
+#elif defined(CONFIG_FB_ESP32P4)
+#define P4_MMU_VMALLOC_START	_AC(0x4ba00000, UL)
+#else
+#define P4_MMU_VMALLOC_START	_AC(0x4bc00000, UL)
+#endif
+#define P4_MMU_VMALLOC_END	_AC(0x4bd60000, UL)
+#define P4_MMU_ZERO_DMA_VA	_AC(0x4bd60000, UL)
+#define P4_MMU_SCRATCH_START	_AC(0x4bd70000, UL)
+#define P4_MMU_PKMAP_START	_AC(0x4bd80000, UL)
+#define P4_MMU_PKMAP_END	_AC(0x4be00000, UL)
+#define P4_MMU_KMAP_START	_AC(0x4be00000, UL)
+#define P4_MMU_KMAP_END		P4_MMU_PSRAM_END
 
 /*
  * User-executable part of the SPL identity NOR aperture; not a partition.
