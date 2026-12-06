@@ -12,3 +12,8 @@
 	compatible = "apple,j86m", "apple,s5l8960x", "apple,arm-platform";
 	model = "Apple iPad mini 3 (Cellular)";
 };
+
+/* ADT isp sensor-type, the same as the J86's (iOS 12.5.8) */
+&isp {
+	apple,platform-id = <0x31>;
+};

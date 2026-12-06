@@ -12,3 +12,8 @@
 	compatible = "apple,j85m", "apple,s5l8960x", "apple,arm-platform";
 	model = "Apple iPad mini 3 (Wi-Fi)";
 };
+
+/* ADT isp sensor-type, the same as the J85's (iOS 12.5.8) */
+&isp {
+	apple,platform-id = <0x30>;
+};

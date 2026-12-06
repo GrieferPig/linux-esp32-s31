@@ -575,7 +575,8 @@
 };
 
 /*
- * The cameras (ADT isp, the same on the J85, J86 and J87): the rear and
+ * The cameras (ADT isp, the same on the J85, J86, J87 and the mini 3s
+ * J85m, J86m, J87m, which include this file): the rear and
  * front sensors' shutdown lines (function-sensor_shutdown and _shutdown2)
  * and their reference clock pads (function-sensor_extclk and _extclk2). The
  * ADT names no camera supplies. The .dts files add the platform id.
