@@ -103,6 +103,8 @@ struct tristar_chip_info {
 	 */
 	enum tristar_sag (*input_sag)(struct tristar_charger *chg,
 				      unsigned int *at_ma);
+	/* Optional: clear chip-private sag state on disconnect or new attachment. */
+	void (*reset_sag)(struct tristar_charger *chg);
 	int (*prepare)(struct tristar_charger *chg);
 	bool (*pack_allows)(struct tristar_charger *chg, const struct tristar_pack *pack);
 	unsigned int status_size, control_size;
@@ -354,6 +356,7 @@ struct tristar_charger {
 	bool online;
 	bool present;
 	bool stopping;
+	bool handoff_fallback;	/* handoff fell back to code 0; retry baseline */
 	unsigned int code;	/* last verified input limit */
 	unsigned int target_code;
 	unsigned int source_ma;
@@ -490,6 +493,25 @@ static int tristar_set_code(struct tristar_charger *chg, unsigned int code)
 		ret = -EIO;
 	if (!ret)
 		WRITE_ONCE(chg->code, code);
+	return ret;
+}
+
+static void tristar_reset_sag(struct tristar_charger *chg)
+{
+	if (chg->chip->reset_sag)
+		chg->chip->reset_sag(chg);
+}
+
+static int tristar_set_handoff(struct tristar_charger *chg)
+{
+	int ret = tristar_set_code(chg, chg->chip->handoff_code);
+
+	chg->handoff_fallback = false;
+	if (ret && chg->chip->handoff_code && chg->chip->strict_limit_errors) {
+		ret = tristar_set_code(chg, 0);
+		if (!ret)
+			chg->handoff_fallback = true;
+	}
 	return ret;
 }
 
@@ -1181,6 +1203,9 @@ static void tristar_new_attachment(struct tristar_charger *chg, u64 now)
 	WRITE_ONCE(chg->line_ns, 0);
 	if (tristar_set_code(chg, chg->chip->attach_code))
 		dev_crit(chg->dev, "Attach write failed; input limit unverified\n");
+	else
+		chg->handoff_fallback = false;
+	tristar_reset_sag(chg);
 	dev_dbg(chg->dev, "power connected, identifying source\n");
 }
 
@@ -1686,6 +1711,13 @@ static void tristar_poll(struct work_struct *work)
 	old_online = chg->online;
 	old_present = chg->present;
 	old_usb_on = chg->usb_on;
+	if (!chg->present && chg->handoff_fallback) {
+		if (!tristar_set_code(chg, chg->chip->handoff_code))
+			chg->handoff_fallback = false;
+		else if (READ_ONCE(chg->code) && tristar_set_code(chg, 0))
+			dev_crit_ratelimited(chg->dev,
+					     "Handoff retry failed; input limit unverified\n");
+	}
 	if (chg->chip->read_status(chg, &status)) {
 		tristar_withdraw(chg, chg->chip->fallback_code);
 		dev_err_ratelimited(chg->dev, "PMIC status unreadable; holding the fallback\n");
@@ -1709,8 +1741,9 @@ static void tristar_poll(struct work_struct *work)
 			chg->id_read = false;
 			chg->usb_ma = 0;
 			chg->usb_type = POWER_SUPPLY_USB_TYPE_UNKNOWN;
-			if (tristar_set_code(chg, chg->chip->handoff_code))
+			if (tristar_set_handoff(chg))
 				dev_crit(chg->dev, "Handoff write failed; input limit unverified\n");
+			tristar_reset_sag(chg);
 			dev_dbg(chg->dev, "disconnected\n");
 		}
 		tristar_no_source(chg, status, now);
@@ -2095,7 +2128,7 @@ static void tristar_stop(struct tristar_charger *chg, const char *reason)
 	cancel_delayed_work_sync(&chg->poll_work);
 	tristar_accessory_stop(chg->acc);
 	mutex_lock(&chg->lock);
-	if (tristar_set_code(chg, chg->chip->handoff_code))
+	if (tristar_set_handoff(chg))
 		dev_crit(chg->dev, "%s: handoff restore failed\n", reason);
 	if (chg->bands && tristar_set_charge_code(chg, chg->boot_charge_code, NULL))
 		dev_crit(chg->dev, "%s: battery charge-current restore failed\n", reason);
@@ -2121,7 +2154,7 @@ static void tristar_abort_probe(void *data)
 	mutex_unlock(&chg->lock);
 	cancel_delayed_work_sync(&chg->poll_work);
 	mutex_lock(&chg->lock);
-	if (tristar_set_code(chg, chg->chip->handoff_code))
+	if (tristar_set_handoff(chg))
 		dev_crit(chg->dev, "probe failure: input handoff failed\n");
 	tristar_set_usb(chg, true);
 	mutex_unlock(&chg->lock);
@@ -2377,7 +2410,8 @@ static int tristar_suspend(struct device *dev)
 	if (!keep) {
 		chg->present = false;
 		chg->phase = TRISTAR_EMPTY;
-		ret = tristar_set_code(chg, chg->chip->handoff_code);
+		ret = tristar_set_handoff(chg);
+		tristar_reset_sag(chg);
 		if (ret)
 			chg->stopping = false;
 	}

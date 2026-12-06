@@ -326,8 +326,18 @@ static enum tristar_sag tristar_d2355_input_sag(struct tristar_charger *chg,
 	return sag;
 }
 
+static void tristar_d2355_reset_sag(struct tristar_charger *chg)
+{
+	struct tristar_d2355 *hw = chg->chip_data;
+
+	mutex_lock(&hw->io_lock);
+	hw->collapse_ma = 0;
+	mutex_unlock(&hw->io_lock);
+}
+
 static const struct tristar_chip_info tristar_d2355_chip = {
 	.input_sag = tristar_d2355_input_sag,
+	.reset_sag = tristar_d2355_reset_sag,
 	.prepare = tristar_d2355_prepare,
 	.pack_allows = tristar_d2355_pack_allows,
 	.status_size = 10,
@@ -341,7 +351,7 @@ static const struct tristar_chip_info tristar_d2355_chip = {
 	.code_ma = tristar_d2355_code_ma,
 	.ma_code = tristar_d2355_ma_code,
 	.read_status = tristar_d2355_read_status,
-	.handoff_code = 0,
+	.handoff_code = 8, /* 80 mA baseline; disabling input (0) blanks status 0x81 bit 7. */
 	.attach_code = 8,
 	.online_status = D2355_TRISTAR_STATUS_ONLINE,
 	.ramp_step_ms = 500,
