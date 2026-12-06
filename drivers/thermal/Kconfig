@@ -519,12 +519,13 @@ config KHADAS_MCU_FAN_THERMAL
 	  by the Microcontroller found on the Khadas VIM boards.
 
 config APPLE_S8003_THERMAL
-	tristate "Apple S8003 on-die temperature sensors"
+	tristate "Apple A9 and A10 on-die temperature sensors"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on OF && THERMAL_OF
 	help
 	  Support for the on-die temperature sensors of the Apple A9
-	  (S8003) SoC, as used in the iPad 5. The sensors are exposed as
+	  (S8000, S8003) and A10 (T8010) SoCs, as used in the iPhone 6s,
+	  the iPad 5 and the iPad 7. The sensors are exposed as
 	  thermal zone sensors described in the device tree, and through
 	  the thermal hwmon bridge. The driver keeps the calibration and
 	  the hardware alarm configuration the bootloader programmed.
