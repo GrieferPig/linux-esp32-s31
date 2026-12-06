@@ -14,6 +14,7 @@
 #include <linux/pm.h>
 #include <linux/pm_domain.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sizes.h>
 
 #include <video/display_timing.h>
 #include <video/of_display_timing.h>
@@ -25,6 +26,7 @@
 #include <drm/drm_damage_helper.h>
 #include <drm/drm_device.h>
 #include <drm/drm_drv.h>
+#include <drm/drm_dumb_buffers.h>
 #include <drm/drm_fbdev_shmem.h>
 #include <drm/drm_framebuffer.h>
 #include <drm/drm_gem_atomic_helper.h>
@@ -1159,10 +1161,27 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
  * DRM driver
  */
 
+static int simpledrm_dumb_create(struct drm_file *file, struct drm_device *dev,
+				 struct drm_mode_create_dumb *args)
+{
+	int ret;
+
+	/*
+	 * Align scanlines to 64 bytes so that importers with pitch constraints
+	 * can use dumb buffers.
+	 */
+	ret = drm_mode_size_dumb(dev, args, SZ_64, 0);
+	if (ret)
+		return ret;
+
+	return drm_gem_shmem_create_with_handle(file, dev, args->size, &args->handle);
+}
+
 DEFINE_DRM_GEM_FOPS(simpledrm_fops);
 
 static struct drm_driver simpledrm_driver = {
-	DRM_GEM_SHMEM_DRIVER_OPS,
+	.gem_prime_import	= drm_gem_shmem_prime_import_no_map,
+	.dumb_create		= simpledrm_dumb_create,
 	DRM_FBDEV_SHMEM_DRIVER_OPS,
 	.name			= DRIVER_NAME,
 	.desc			= DRIVER_DESC,
