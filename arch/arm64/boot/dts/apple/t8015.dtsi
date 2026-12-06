@@ -712,6 +712,49 @@
 		};
 
 		/*
+		 * The video encoder's DART and the SMMU in front of it (ADT
+		 * dart-ave: DART, DAPF at 0x224040000, SMMU). The second DART
+		 * takes no stream (its TCR does not hold) and the encoder runs
+		 * without it.
+		 */
+		dart_ave: iommu@224030000 {
+			compatible = "apple,t8015-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x24030000 0x0 0x4000>,
+			      <0x2 0x24020000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 250 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 249 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_venc_sys>;
+			apple,error-reflector = /bits/ 64 <0x233ffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x80000100>;
+			apple,runtime-pm;
+		};
+
+		/*
+		 * The video encoder (ADT ave, "ave2"): the A10's block with
+		 * its own firmware. "cpu" is the CPU's control block with the
+		 * AP's side of the mailbox at +0x40000, "pmgr" the PMGR page
+		 * with the pipes' power states.
+		 */
+		ave: video-encoder@224080000 {
+			compatible = "apple,t8015-ave";
+			reg = <0x2 0x24080000 0x0 0x80000>,
+			      <0x2 0x32088000 0x0 0x4000>;
+			reg-names = "cpu", "pmgr";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 252 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc_sys>, <&ps_venc_pipe4>, <&ps_venc_pipe5>,
+					<&ps_venc_me0>, <&ps_venc_me1>;
+			power-domain-names = "sys", "pipe4", "pipe5", "me0", "me1";
+			iommus = <&dart_ave 0>;
+			firmware-name = "apple/ave-t8015.bin";
+		};
+
+		/*
 		 * The camera ISP's DART and the SMMU in front of it (ADT
 		 * dart-isp: DART, DAPF at 0x212290000, SMMU). Both go off with
 		 * the ISP.
