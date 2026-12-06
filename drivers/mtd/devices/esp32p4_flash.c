@@ -61,18 +61,14 @@ static inline struct p4_ram_call *p4_ram_req(void)
 	return (void *)(P4_RAM_BUS + P4_RAM_CALL_OFFSET);
 }
 
-static bool p4_ram_probe(struct device *dev, u32 jedec)
+static bool p4_ram_prepare(struct device *dev)
 {
 	struct device_node *np;
 	struct resource res;
 	u32 crypt_count, rev;
 	bool valid;
 
-	/* GD25Q256 variants use dedicated 4-byte opcodes; density is not
-	 * evidence that an unrelated 32 MiB chip supports them.
-	 */
-	if ((jedec != P4_NOR_GD25Q128 && jedec != P4_NOR_GD25Q256) ||
-	    of_property_read_u32(of_chosen, "espressif,chip-revision", &rev) ||
+	if (of_property_read_u32(of_chosen, "espressif,chip-revision", &rev) ||
 	    (rev != 103 && (rev < 300 || rev > 302)))
 		return false;
 	/* Use both chips' data/error eFuse fields. Raw SPI does not implement
@@ -158,7 +154,7 @@ static int p4_ram_access(u32 op, u32 addr, u8 *data, u32 len)
 	/* Restore the cache before unpark, and do not let the peer observe
 	 * stale lower NOR XIP lines after a program or erase.
 	 */
-	if (op != 0x13 && addr < SZ_16M) {
+	if (op != 0x13 && op != 0x9f && addr < SZ_16M) {
 		int cache_ret = esp32p4_flash_cache_invalidate(0x40000000U + addr,
 							      len ? len : SZ_4K);
 
@@ -166,7 +162,7 @@ static int p4_ram_access(u32 op, u32 addr, u8 *data, u32 len)
 			ret = cache_ret;
 	}
 	local_irq_restore(flags);
-	if (!ret && op == 0x13)
+	if (!ret && (op == 0x13 || op == 0x9f))
 		memcpy(data, req->data, len);
 release:
 	if (queued) {
@@ -316,8 +312,10 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 	struct esp32p4_flash *flash;
 	struct resource *res;
 	struct clk *clk;
-	bool use_worker, read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
+	bool worker_ready, use_worker,
+	     read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
 	u32 device_id, physical_size, mapped_size;
+	u8 rdid[4];
 	int ret;
 
 	clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
@@ -339,19 +337,31 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 				     ESP32P4_FLASH_XIP_BASE,
 				     ESP32P4_FLASH_XIP_BASE + ESP32P4_FLASH_XIP_SIZE);
 
-	/* The SPL issues RDID from SRAM and passes it in /chosen. */
+	worker_ready = p4_ram_prepare(&pdev->dev);
+
+	/* Prefer SPL's /chosen property; fall back to SRAM RDID for U-Boot 2ae92004. */
 	ret = of_property_read_u32(of_chosen, "espressif,flash-jedec-id", &device_id);
-	if (ret)
-		return dev_err_probe(&pdev->dev, ret, "missing SPL JEDEC ID\n");
+	if (ret) {
+		if (!worker_ready)
+			return dev_err_probe(&pdev->dev, ret, "missing SPL JEDEC ID\n");
+		ret = p4_ram_access(0x9f, 0, rdid, sizeof(rdid));
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "failed to read NOR JEDEC ID\n");
+		device_id = ((u32)rdid[0] << 16) | ((u32)rdid[1] << 8) | rdid[2];
+	}
 	physical_size = esp32_flash_jedec_size(device_id);
 	if (!physical_size)
 		return dev_err_probe(&pdev->dev, -ENODEV, "unsupported JEDEC ID %#x\n",
 				     device_id);
-	mapped_size = min_t(u32, physical_size, resource_size(res));
 	dev_info(&pdev->dev, "JEDEC %06x: %u KiB physical, %u KiB XIP-accessible\n",
-		 device_id, physical_size / SZ_1K, mapped_size / SZ_1K);
+		 device_id, physical_size / SZ_1K, min_t(u32, physical_size, resource_size(res)) / SZ_1K);
+	mapped_size = min_t(u32, physical_size, resource_size(res));
 
-	use_worker = p4_ram_probe(&pdev->dev, device_id);
+	/* GD25Q256 variants use dedicated 4-byte opcodes; density is not
+	 * evidence that an unrelated 32 MiB chip supports them.
+	 */
+	use_worker = worker_ready &&
+		     (device_id == P4_NOR_GD25Q128 || device_id == P4_NOR_GD25Q256);
 	if (!use_worker && !read_only) {
 		dev_warn(&pdev->dev, "raw SPI1 unavailable; keeping the mapped NOR read-only\n");
 		read_only = true;

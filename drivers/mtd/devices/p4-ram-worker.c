@@ -124,11 +124,19 @@ NOR_SECTION int p4_nor_worker(struct p4_nor_ram_call *call)
 	user1 = *spi(USER1); user2 = *spi(USER2); mosi = *spi(MOSI_DLEN);
 	miso = *spi(MISO_DLEN); sus = *spi(FLASH_SUS_CTRL);
 	*spi(MISC) = (cs | BIT(1)) & ~(BIT(0) | BIT(10));
-	*spi(CTRL) = 0;
+	/* IDF bootloader_flash_execute_command_common(): hold WP high on 1-1-1 cmd. */
+	*spi(CTRL) = BIT(21);
 	*spi(CLOCK) = (15u << 16) | (7u << 8) | 15u;
 	*spi(FLASH_SUS_CTRL) = sus & ~(BIT(4) | BIT(5));
 	addr_bits = call->offset >= 0x1000000u ? 32 : 24;
 	words = (call->length + 3) / 4;
+	if (call->opcode == 0x9f) {
+		flash_ready();
+		spi_command(0x9f, 0, 3, BIT(28), 0);
+		call->data[0] = *spi(FIFO);
+		ret = 0;
+		goto restore;
+	}
 	if (call->opcode == 0x13) {
 		flash_ready();
 		spi_command(0x13, call->offset, call->length, BIT(28), 32);
