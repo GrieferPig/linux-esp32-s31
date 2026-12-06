@@ -254,6 +254,12 @@ struct isp_soc {
 	u32 clocks_on, irq, misc;
 	u32 version_reg;		/* >> 16: the ISP's version; 0: not known */
 	u32 cpu_reset;			/* the CPU's reset request register, if it has one */
+	/*
+	 * The firmware's clock, 64 bits in two registers (low, then high), and
+	 * the register whose upper half names the ISP that has it there
+	 */
+	u32 clock, clock_id;
+	u16 clock_version;
 	u32 args_version;		/* the boot arguments' layout (+0x3c) */
 	/*
 	 * The width of the addresses the ISP's DART maps, if not 32 bits: the
@@ -352,6 +358,7 @@ struct isp_meta {
 	u16 wb[3];		/* AWB's R, G, B gains, 4.12 */
 	bool ae_stable, af_moving, af_settled;
 	u64 ap_ns;		/* CLOCK_MONOTONIC when it came back */
+	u64 age_ns;		/* since the capture, by the firmware's clock; 0: not read */
 };
 
 struct isp_video {
@@ -379,6 +386,7 @@ struct isp_video {
 	struct isp_meta md;		/* the newest frame's, kept after the stream (isp->lock) */
 	/* capture times: the firmware's clock mapped onto CLOCK_MONOTONIC (isp->lock) */
 	bool ts_valid;
+	s8 clock_ok;			/* the firmware's clock can be read: 1, cannot: -1 */
 	s64 ts_off;			/* CLOCK_MONOTONIC - firmware clock, ns: the least seen */
 	u64 cap_ns, last_ns;		/* the newest metadata's capture time; the last stamp */
 	unsigned int skipped;		/* this stream's held back frames */
@@ -776,16 +784,57 @@ static int isp_queue_bufs(struct t8010_isp *isp, const unsigned int *idx, unsign
 }
 
 /*
- * The frame's capture time on CLOCK_MONOTONIC. The metadata carries it on the
- * firmware's clock (6 MHz, counting since the firmware booted); the offset
- * to CLOCK_MONOTONIC is the least seen between the two (the metadata comes
- * back after the capture, never before), creeping up slowly should the
- * clocks drift apart.
+ * The firmware's clock and CLOCK_MONOTONIC at one moment. The clock's two
+ * halves are read apart, so the high one is read again: until it has not moved.
  */
-static void isp_capture_time(struct isp_video *v, struct isp_meta *md)
+static bool isp_clock_now(struct t8010_isp *isp, u64 *fw, u64 *ap_ns)
+{
+	u32 reg = isp->soc->clock, lo, hi = isp_rd(isp, reg + 4), again;
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		*ap_ns = ktime_get_ns();
+		lo = isp_rd(isp, reg);
+		again = isp_rd(isp, reg + 4);
+		if (again == hi) {
+			*fw = (u64)hi << 32 | lo;
+			return true;
+		}
+		hi = again;
+	}
+	return false;
+}
+
+/*
+ * The frame's capture time on CLOCK_MONOTONIC. The metadata carries it on the
+ * firmware's clock (6 MHz, counting since the firmware booted). Where that
+ * clock can be read, the time since the capture is taken off the present, as
+ * iOS does it. Elsewhere the offset to CLOCK_MONOTONIC is the least seen
+ * between the two (the metadata comes back after the capture, never before),
+ * creeping up slowly should the clocks drift apart: late by however long the
+ * quickest metadata took.
+ */
+static void isp_capture_time(struct t8010_isp *isp, struct isp_video *v, struct isp_meta *md)
 {
 	s64 fw_ns = div_u64(md->ts * 1000, 6), off = (s64)md->ap_ns - fw_ns;
+	u64 fw, ap_ns;
 
+	if (!v->clock_ok && isp->soc->clock) {
+		u32 id = isp_rd(isp, isp->soc->clock_id);
+
+		v->clock_ok = id >> 16 == isp->soc->clock_version ? 1 : -1;
+		if (v->clock_ok < 0)
+			dev_info(isp->dev, "ISP %#x: its clock is not known\n", id);
+	}
+	/* a capture within the last second, or the clock is not what it seems */
+	if (v->clock_ok > 0 && isp_clock_now(isp, &fw, &ap_ns) &&
+	    fw >= md->ts && fw - md->ts < 6000000) {
+		md->age_ns = div_u64((fw - md->ts) * 1000, 6);
+		v->ts_valid = true;
+		v->cap_ns = ap_ns - md->age_ns;
+		return;
+	}
+	md->age_ns = 0;
 	if (!v->ts_valid || off < v->ts_off)
 		v->ts_off = off;
 	else
@@ -822,7 +871,7 @@ static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 	md->ap_ns = ktime_get_ns();
 	md->ts = get_unaligned_le64(m + 0x04);
 	md->frame = get_unaligned_le32(m + 0x0c);
-	isp_capture_time(isp->streaming, md);
+	isp_capture_time(isp, isp->streaming, md);
 	if (isp_meta_has(off[2], 0x28)) {	/* auto exposure */
 		md->exp_us = get_unaligned_le32(m + off[2]);
 		md->again = get_unaligned_le16(m + off[2] + 0x04);
@@ -4110,8 +4159,8 @@ static int isp_meta_show(struct seq_file *sf, void *unused)
 	mutex_lock(&isp->lock);
 	md = (isp->streaming ? isp->streaming : &isp->video[0])->md;
 	mutex_unlock(&isp->lock);
-	seq_printf(sf, "valid %d frame %u ts %llu at %llu ns\n",
-		   md.valid, md.frame, md.ts, md.ap_ns);
+	seq_printf(sf, "valid %d frame %u ts %llu at %llu ns, %llu ns old\n",
+		   md.valid, md.frame, md.ts, md.ap_ns, md.age_ns);
 	seq_printf(sf, "exposure %u us, gains %u %u %u /256, lux %u, cct %u K\n", md.exp_us,
 		   md.again, md.isp_gain, md.sensor_gain, md.lux, md.cct);
 	seq_printf(sf, "focus %u, moving %d, settled %d; wb gains %u %u %u /4096\n", md.focus,
@@ -4877,6 +4926,9 @@ static const struct isp_soc isp_t8015 = {
 	.misc = 0x32a8000,
 	.cpu = &isp_cpu_a11,
 	.cpu_reset = 0x1010310,
+	.clock = 0x3000074,
+	.clock_id = 0x3000000,
+	.clock_version = 8,
 	.args_version = 0x14,
 	.dma_bits = 30,
 	.base0 = true,
