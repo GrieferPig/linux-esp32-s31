@@ -83,6 +83,21 @@ properties:
   input-current-limit-microamp:
     description: Board maximum input current.
 
+  apple,charge-currents:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    description: |
+      The battery charge-current table from the Apple device tree's charger
+      node, byte for byte. A sequence of temperature bands in ascending
+      order, each made of little-endian fields: the band's lowest and highest
+      pack temperature (signed 16-bit, hundredths of a degree Celsius,
+      inclusive), the number of voltage tiers that follow (32-bit, 1 to 5),
+      then per tier the highest pack voltage it applies to (16-bit, mV,
+      ascending) and the charge current for it (16-bit, mA). Outside every
+      band, or above the last tier's voltage, the battery is not charged.
+      Only used with a D2365 PMIC, whose charger then limits the current into
+      the battery itself. Without it, the charger only withholds the input
+      current outside a fixed temperature window.
+
   port:
     $ref: /schemas/graph.yaml#/properties/port
     description: Link to the USB controller whose role this charger sets.
