@@ -75,6 +75,10 @@ static int rmnet_vnd_headroom(struct rmnet_port *port)
 	if (port->data_format & RMNET_FLAGS_EGRESS_MAP_CKSUMV4)
 		headroom += sizeof(struct rmnet_map_ul_csum_header);
 
+	/* the trailer plus up to 3 bytes of QMAP padding */
+	if (port->data_format & RMNET_FLAGS_EGRESS_APPLE_TRAILER)
+		headroom += RMNET_APPLE_TRAILER_LEN + 3;
+
 	return headroom;
 }
 

@@ -14,6 +14,37 @@
 #include "rmnet_map.h"
 #include "rmnet_handlers.h"
 
+/*
+ * Apple's baseband firmware (Mav13 on the iPhone 6s, MDM9625 on the iPhone 6)
+ * drops uplink QMAP packets that do not end in the 16-byte IP metadata trailer
+ * iOS appends: le16 type (3), u8 0, u8 service class, le32 flow id (no flow:
+ * 0xffffffff), 8 zero bytes. The QMAP length covers the trailer, padded to 4.
+ * Userspace asks for it with RMNET_FLAGS_EGRESS_APPLE_TRAILER; the service
+ * class is iOS's best effort (2).
+ */
+#define RMNET_APPLE_TRAILER_TYPE	3
+#define RMNET_APPLE_TRAILER_CLASS_BE	2
+
+static int rmnet_map_add_apple_trailer(struct sk_buff *skb)
+{
+	int need = RMNET_APPLE_TRAILER_LEN + 3;	/* + QMAP padding */
+	u8 *t;
+
+	/* the rmnet device may have SG on: the trailer goes in linear data */
+	if (skb_linearize(skb))
+		return -ENOMEM;
+
+	if (skb_tailroom(skb) < need &&
+	    pskb_expand_head(skb, 0, need - skb_tailroom(skb), GFP_ATOMIC))
+		return -ENOMEM;
+
+	t = skb_put_zero(skb, RMNET_APPLE_TRAILER_LEN);
+	t[0] = RMNET_APPLE_TRAILER_TYPE;
+	t[3] = RMNET_APPLE_TRAILER_CLASS_BE;
+	memset(t + 4, 0xff, 4);
+	return 0;
+}
+
 #define RMNET_IP_VERSION_4 0x40
 #define RMNET_IP_VERSION_6 0x60
 
@@ -144,6 +175,7 @@ static int rmnet_map_egress_handler(struct sk_buff *skb,
 	int required_headroom, additional_header_len, csum_type = 0;
 	struct rmnet_map_header *map_header;
 	u32 data_format;
+	bool apple_trailer;
 
 	additional_header_len = 0;
 	required_headroom = sizeof(struct rmnet_map_header);
@@ -166,8 +198,15 @@ static int rmnet_map_egress_handler(struct sk_buff *skb,
 		rmnet_map_checksum_uplink_packet(skb, port, orig_dev,
 						 csum_type);
 
+	apple_trailer = data_format & RMNET_FLAGS_EGRESS_APPLE_TRAILER;
+	if (apple_trailer && rmnet_map_add_apple_trailer(skb))
+		return -ENOMEM;
+
 	map_header = rmnet_map_add_map_header(skb, additional_header_len,
-					      data_format, 0);
+					      data_format,
+					      apple_trailer ?
+					      RMNET_MAP_ADD_PAD_BYTES :
+					      RMNET_MAP_NO_PAD_BYTES);
 	if (!map_header)
 		return -ENOMEM;
 

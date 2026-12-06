@@ -2022,6 +2022,8 @@ enum {
 #define RMNET_FLAGS_EGRESS_MAP_CKSUMV4            (1U << 3)
 #define RMNET_FLAGS_INGRESS_MAP_CKSUMV5           (1U << 4)
 #define RMNET_FLAGS_EGRESS_MAP_CKSUMV5            (1U << 5)
+/* Append Apple's 16-byte IP metadata trailer to uplink packets */
+#define RMNET_FLAGS_EGRESS_APPLE_TRAILER          (1U << 6)
 
 enum {
 	IFLA_RMNET_UNSPEC,

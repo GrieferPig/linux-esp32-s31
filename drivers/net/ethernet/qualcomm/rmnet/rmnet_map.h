@@ -40,6 +40,9 @@ enum rmnet_map_commands {
 #define RMNET_MAP_NO_PAD_BYTES        0
 #define RMNET_MAP_ADD_PAD_BYTES       1
 
+/* Apple IP metadata trailer, RMNET_FLAGS_EGRESS_APPLE_TRAILER */
+#define RMNET_APPLE_TRAILER_LEN       16
+
 struct sk_buff *rmnet_map_deaggregate(struct sk_buff *skb,
 				      u32 data_format);
 struct rmnet_map_header *rmnet_map_add_map_header(struct sk_buff *skb,

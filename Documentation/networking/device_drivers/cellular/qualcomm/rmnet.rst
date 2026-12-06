@@ -201,8 +201,30 @@ Packet format::
 
   MAP header|IP Packet|Optional padding|MAP header|Command Packet|Optional pad...
 
+g. Apple IP metadata trailer (uplink)
+-------------------------------------
+
+The modem firmware of Apple's iPhones drops uplink packets that do not end in
+the 16-byte metadata trailer iOS appends. With the
+RMNET_FLAGS_EGRESS_APPLE_TRAILER link flag set, rmnet appends it to every
+uplink IP packet and the MAP payload length covers it, padded to 4 bytes.
+
+Packet format::
+
+  MAP header|IP Packet|Trailer (16 bytes)|Padding
+
+Trailer fields, little endian::
+
+  Bit             0-15      16-23    24-31          32-63       64-127
+  Function        Type (3)  Reserved Service class  Flow ID     Reserved
+
+The service class is best effort (2) and the flow ID is 0xffffffff (no flow).
+
 3. Userspace configuration
 ==========================
+
+The rmnet link flags (``IFLA_RMNET_FLAGS``, a ``struct ifla_rmnet_flags`` with
+a flags and a mask word) are set when the link is created or changed.
 
 rmnet userspace configuration is done through netlink using iproute2
 https://git.kernel.org/pub/scm/network/iproute2/iproute2.git/
