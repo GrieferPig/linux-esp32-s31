@@ -1148,8 +1148,17 @@ static int macsmc_power_probe(struct platform_device *pdev)
 			if (ret)
 				return ret;
 
-			scoped_guard(mutex, &power->d1_lock)
-				macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA);
+			/*
+			 * Without this write the SMC does not charge from
+			 * Lightning at all. If it fails, the work retries it.
+			 */
+			scoped_guard(mutex, &power->d1_lock) {
+				if (macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA)) {
+					power->d1_withdraw = true;
+					queue_delayed_work(system_dfl_wq, &power->ac_work,
+							   msecs_to_jiffies(MACSMC_D1_POLL_MS));
+				}
+			}
 
 			if (!has_ac_i)
 				props[nprops++] = POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
