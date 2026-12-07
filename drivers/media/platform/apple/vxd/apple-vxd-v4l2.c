@@ -14,8 +14,8 @@
 
 #include "apple-vxd.h"
 
-/* Smallest bitstream buffer handed to userspace. */
-#define APPLE_VXD_MIN_BITSTREAM_SIZE	SZ_1M
+/* Keep the same bitstream buffers across resolution changes up to 1080p. */
+#define APPLE_VXD_MIN_BITSTREAM_SIZE	(SZ_2M + SZ_64K)
 
 static struct apple_vxd_ctx *file_to_vxd_ctx(struct file *file)
 {
@@ -371,6 +371,7 @@ static int apple_vxd_do_s_output_fmt(struct apple_vxd_ctx *ctx,
 				     struct v4l2_format *f)
 {
 	struct v4l2_m2m_ctx *m2m_ctx = ctx->fh.m2m_ctx;
+	const struct v4l2_pix_format_mplane *coded = &ctx->coded_fmt.fmt.pix_mp;
 	const struct apple_vxd_coded_fmt_desc *desc;
 	struct v4l2_format *cap_fmt;
 	struct vb2_queue *peer_vq, *vq;
@@ -382,9 +383,7 @@ static int apple_vxd_do_s_output_fmt(struct apple_vxd_ctx *ctx,
 	 * same pixelformat.  Never while streaming.
 	 */
 	vq = v4l2_m2m_get_vq(m2m_ctx, V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE);
-	if (vb2_is_streaming(vq) ||
-	    (vb2_is_busy(vq) &&
-	     f->fmt.pix_mp.pixelformat != ctx->coded_fmt.fmt.pix_mp.pixelformat))
+	if (vb2_is_streaming(vq))
 		return -EBUSY;
 
 	peer_vq = v4l2_m2m_get_vq(m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
@@ -394,6 +393,11 @@ static int apple_vxd_do_s_output_fmt(struct apple_vxd_ctx *ctx,
 	ret = apple_vxd_do_try_output_fmt(ctx, f);
 	if (ret)
 		return ret;
+
+	if (vb2_is_busy(vq) &&
+	    (f->fmt.pix_mp.pixelformat != coded->pixelformat ||
+	     f->fmt.pix_mp.plane_fmt[0].sizeimage > coded->plane_fmt[0].sizeimage))
+		return -EBUSY;
 
 	desc = apple_vxd_find_coded_fmt_desc(ctx, f->fmt.pix_mp.pixelformat);
 	if (!desc)
@@ -567,27 +571,22 @@ static int apple_vxd_queue_setup(struct vb2_queue *vq, unsigned int *num_buffers
 static int apple_vxd_buf_prepare(struct vb2_buffer *vb)
 {
 	struct apple_vxd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
-	struct v4l2_format *f;
+	const struct v4l2_pix_format_mplane *capture = &ctx->decoded_fmt.fmt.pix_mp;
 	unsigned int i;
 
-	f = V4L2_TYPE_IS_OUTPUT(vb->vb2_queue->type) ? &ctx->coded_fmt :
-		&ctx->decoded_fmt;
+	if (V4L2_TYPE_IS_OUTPUT(vb->type)) {
+		unsigned long length = vb2_plane_size(vb, 0);
 
-	for (i = 0; i < f->fmt.pix_mp.num_planes; ++i) {
-		u32 sizeimage = f->fmt.pix_mp.plane_fmt[i].sizeimage;
-
-		if (vb2_plane_size(vb, i) < sizeimage)
+		if (!length || vb2_get_plane_payload(vb, 0) > length)
 			return -EINVAL;
+		return 0;
 	}
 
-	/*
-	 * Buffer's bytesused must be written by driver for CAPTURE buffers.
-	 * (for OUTPUT buffers, if userspace passes 0 bytesused, v4l2-core
-	 * sets it to buffer length).
-	 */
-	if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type))
-		vb2_set_plane_payload(vb, 0,
-				      f->fmt.pix_mp.plane_fmt[0].sizeimage);
+	for (i = 0; i < capture->num_planes; ++i) {
+		if (vb2_plane_size(vb, i) < capture->plane_fmt[i].sizeimage)
+			return -EINVAL;
+	}
+	vb2_set_plane_payload(vb, 0, capture->plane_fmt[0].sizeimage);
 
 	return 0;
 }
