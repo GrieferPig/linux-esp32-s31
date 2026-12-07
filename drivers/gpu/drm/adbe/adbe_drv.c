@@ -94,6 +94,7 @@
 #include <linux/sizes.h>
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/sysfs.h>
 #include <linux/timer.h>
@@ -376,6 +377,12 @@ module_param_cb(dart_scanout, &adbe_dart_scanout_ops, NULL, 0444);
 /* A bare "apple_adbe_drm.dart_scanout" means on, as with the old bool. */
 MODULE_PARM_DESC(dart_scanout,
 		 "Scan out through the display DART so any dma-buf can be shown (default: device tree; reads Y when active)");
+
+/* The visible CRC pattern check, for bring-up of a new SoC or board. */
+static bool dart_scanout_verify;
+module_param(dart_scanout_verify, bool, 0444);
+MODULE_PARM_DESC(dart_scanout_verify,
+		 "Prove translated scanout with a full-screen test pattern at probe (default: off; the check is invisible)");
 
 #define ADBE_FLIP_VBLANKS	3	/* complete on VBI if bit 10 never comes */
 #define ADBE_FLIP_TIMEOUT_MS	100	/* complete anyway without an interrupt */
@@ -2143,24 +2150,13 @@ static int adbe_dart_attach_synced(struct adbe *adbe, struct device *sdev,
 	return ret ?: frame_ret;
 }
 
-/* No IRQ is requested yet. Require this packet's applied bit, two further
- * VBIs, then two samples on successive VBIs. Preserve errors for each step.
- */
-static int adbe_verify_show(struct adbe *adbe, u32 base, u32 stride,
-			    u32 *crc, u32 *errors)
+/* Take two CRC samples on successive VBIs after one settling frame. */
+static int adbe_verify_sample(struct adbe *adbe, u32 *crc, u32 *errors)
 {
-	u32 status, frame, previous, samples[2];
+	u32 frame, previous, samples[2];
 	unsigned int i;
 	int ret;
 
-	ret = adbe_kick(adbe, adbe->boot_format, base, stride, NULL);
-	if (ret)
-		goto out;
-	ret = readl_poll_timeout(adbe->regs + ADP_STATUS, status,
-				 status & ADP_ST_APPLIED, 1000, ADBE_PARK_WAIT_US);
-	if (ret)
-		goto out;
-	writel(status & ADP_ST_DONE, adbe->regs + ADP_STATUS);
 	for (i = 0; i < 3; i++) {
 		previous = (u16)readl(adbe->regs + ADP_FRAME);
 		ret = readl_poll_timeout(adbe->regs + ADP_FRAME, frame,
@@ -2172,11 +2168,34 @@ static int adbe_verify_show(struct adbe *adbe, u32 base, u32 stride,
 			samples[i - 1] = readl(adbe->regs + ADP_CRC);
 	}
 	*crc = samples[1];
-	if (readl(adbe->regs + ADP_BASE) != base ||
-	    readl(adbe->regs + ADP_STRIDE) != stride)
-		ret = -EIO;
-	else if (samples[0] != samples[1])
+	if (samples[0] != samples[1])
 		ret = -EAGAIN;
+out:
+	*errors |= adbe_verify_errors(adbe);
+	return ret;
+}
+
+/* No IRQ is requested yet. Require this packet's applied bit before sampling. */
+static int adbe_verify_show(struct adbe *adbe, u32 base, u32 stride,
+			    u32 *crc, u32 *errors)
+{
+	u32 status;
+	int ret;
+
+	ret = adbe_kick(adbe, adbe->boot_format, base, stride, NULL);
+	if (ret)
+		goto out;
+	ret = readl_poll_timeout(adbe->regs + ADP_STATUS, status,
+				 status & ADP_ST_APPLIED, 1000, ADBE_PARK_WAIT_US);
+	if (ret)
+		goto out;
+	writel(status & ADP_ST_DONE, adbe->regs + ADP_STATUS);
+	ret = adbe_verify_sample(adbe, crc, errors);
+	if ((!ret || ret == -EAGAIN) &&
+	    (readl(adbe->regs + ADP_BASE) != base ||
+	     readl(adbe->regs + ADP_STRIDE) != stride))
+		return -EIO;
+	return ret;
 out:
 	*errors |= adbe_verify_errors(adbe);
 	return ret;
@@ -2476,6 +2495,146 @@ verdict:
 	return ret;
 }
 
+static bool adbe_boot_image_uniform(struct adbe *adbe)
+{
+	size_t half = adbe->fb_size / 2;
+	size_t len = min(64 * (size_t)adbe->pitch, half);
+	u8 top[256], bottom[256];
+	size_t offset;
+
+	for (offset = 0; offset < len; offset += sizeof(top)) {
+		size_t count = min(sizeof(top), len - offset);
+
+		memcpy_fromio(top, adbe->boot_va + offset, count);
+		memcpy_fromio(bottom, adbe->boot_va + half + offset, count);
+		if (memcmp(top, bottom, count))
+			return false;
+	}
+	return true;
+}
+
+/* Compare the live boot image through bypass and a non-identity IOVA. */
+static int adbe_dart_verify_quiet(struct adbe *adbe, struct device *sdev,
+				  struct iommu_domain *domain, u32 iova, size_t len, int f0)
+{
+	struct adbe_dart_attach_status attach = {};
+	const char *reason = "fault count unavailable";
+	u32 previous_base = readl(adbe->regs + ADP_BASE);
+	u32 previous_stride = readl(adbe->regs + ADP_STRIDE);
+	u32 alias[2], crcctl = 0, crc_ref = 0, crc_alias = 0, ignored_crc;
+	u32 err_q1 = 0, err_q2 = 0, err_r = 0, pipe_errors;
+	bool uniform = false, fail = false, restore_failed = false;
+	int f1, delta = 0, ret;
+
+	if (f0 < 0)
+		goto verdict;
+	uniform = adbe_boot_image_uniform(adbe);
+	if (!adbe_dart_is_bypass(adbe)) {
+		fail = true;
+		reason = "reference is not bypass";
+		goto verdict;
+	}
+	reason = "no alias IOVA window";
+	if (adbe_verify_aliases(iova, iova, len, alias))
+		goto verdict;
+	reason = "alias mapping failed";
+	ret = iommu_map(domain, alias[0], adbe->boot.start, len, IOMMU_READ, GFP_KERNEL);
+	if (ret)
+		goto verdict;
+
+	console_lock();
+	if (!uniform) {
+		crcctl = readl(adbe->regs + ADP_CRC_CTL);
+		writel(ADP_CRC_CTL_EN, adbe->regs + ADP_CRC_CTL);
+		reason = "pipe CRC not live";
+		if (!(readl(adbe->regs + ADP_CRC_CTL) & ADP_CRC_CTL_EN))
+			goto cleanup;
+		ret = adbe_verify_sample(adbe, &crc_ref, &err_q1);
+		if (ret || !crc_ref)
+			goto cleanup;
+	}
+
+	ret = adbe_dart_attach_synced(adbe, sdev, domain, &attach);
+	if (ret) {
+		fail = true;
+		reason = "translation attach failed";
+		goto cleanup;
+	}
+	if (adbe_check_dart_translates(adbe, iova, adbe->boot.start) ||
+	    adbe_check_dart_translates(adbe, alias[0], adbe->boot.start)) {
+		fail = true;
+		reason = "translation read-back changed";
+		goto cleanup;
+	}
+	reason = NULL;
+	if (uniform)
+		goto cleanup;
+
+	ret = adbe_verify_show(adbe, adbe_tag_word(alias[0], previous_base),
+			       previous_stride, &crc_alias, &err_q2);
+	if (ret == -EAGAIN) {
+		reason = "translated boot CRC unstable";
+	} else if (ret || crc_alias != crc_ref) {
+		fail = true;
+		reason = ret ? "pipe update failed" : "wrong pixels through translation";
+	}
+	ret = adbe_verify_show(adbe, previous_base, previous_stride, &ignored_crc, &err_r);
+	restore_failed = ret && ret != -EAGAIN;
+
+cleanup:
+	if (!uniform) {
+		writel(crcctl, adbe->regs + ADP_CRC_CTL);
+		readl(adbe->regs + ADP_CRC_CTL);
+	}
+	console_unlock();
+	/* Keep the alias mapped if the pipe might still be reading it. */
+	if (!restore_failed && iommu_unmap(domain, alias[0], len) != len) {
+		fail = true;
+		reason = "alias unmap failed";
+	}
+verdict:
+	f1 = apple_dart_fault_count(&adbe->dart->dev);
+	if (f0 >= 0 && f1 >= f0)
+		delta = f1 - f0;
+	if (delta) {
+		fail = true;
+		reason = "DART/SMMU fault";
+	} else if ((f0 < 0 || f1 < f0) && !fail) {
+		reason = "fault count unavailable";
+	}
+	pipe_errors = err_q2 | err_r;
+	if (uniform)
+		pipe_errors |= attach.errors | attach.first_errors;
+	if (pipe_errors & (ADP_ST_ERRORS & ~BIT(1))) {
+		fail = true;
+		reason = "translated pipe error";
+	}
+	if (restore_failed) {
+		fail = true;
+		reason = "previous framebuffer restore failed; retaining alias";
+	}
+	if (reason) {
+		ret = restore_failed || adbe_dart_rollback(adbe, sdev) ? -EIO : -ENODEV;
+		dev_info(adbe->drm.dev,
+			 "display DART quiet check %s (%s: crc %08x alias %08x faults +%d attach %lluus underrun attach=%d first=%d q2=%#x r=%#x); %s\n",
+			 fail ? "FAIL" : "INCONCLUSIVE", reason, crc_ref, crc_alias, delta,
+			 attach.us, !!(attach.errors & BIT(1)), !!(attach.first_errors & BIT(1)),
+			 err_q2, err_r,
+			 ret == -EIO ? "rollback unconfirmed; leaving scanout unmanaged" : "back to bypass");
+		return ret;
+	}
+	if (uniform)
+		dev_info(adbe->drm.dev,
+			 "display DART quiet check passed (boot image uniform: read-back only): faults +%d attach %lluus underrun attach=%d first=%d\n",
+			 delta, attach.us, !!(attach.errors & BIT(1)), !!(attach.first_errors & BIT(1)));
+	else
+		dev_info(adbe->drm.dev,
+			 "display DART quiet check passed: crc %08x alias %08x faults +%d attach %lluus underrun attach=%d first=%d q2=%#x r=%#x\n",
+			 crc_ref, crc_alias, delta, attach.us, !!(attach.errors & BIT(1)),
+			 !!(attach.first_errors & BIT(1)), err_q2, err_r);
+	return 0;
+}
+
 /*
  * Enable the display DART node, bind its driver, and order this device
  * after it for system sleep: the DART's resume resets and restores its
@@ -2613,7 +2772,9 @@ static int adbe_dart_init(struct adbe *adbe)
 	}
 
 	f0 = apple_dart_fault_count(&adbe->dart->dev);
-	ret = adbe_dart_verify(adbe, sdev, domain, iova, len, f0);
+	ret = dart_scanout_verify ?
+	      adbe_dart_verify(adbe, sdev, domain, iova, len, f0) :
+	      adbe_dart_verify_quiet(adbe, sdev, domain, iova, len, f0);
 	if (ret)
 		return ret;
 
