@@ -2216,6 +2216,11 @@ static struct bcm_device_data bcm4355_j71b_device_data = {
 	.fixup_le_adv_report_evt_type = true,
 };
 
+/* The iPhone 7: m1n1 copies the address from the ADT, as on the iPads. */
+static struct bcm_device_data bcm4355c0_d10_device_data = {
+	.use_bdaddr_property = true,
+};
+
 /*
  * The iPad Pro 2's BCM4355 C0 (ADT module-instance joya/joyb/angera/angerb):
  * the wake-before-power and early-baud sequence, reserved bits in LE
@@ -2326,6 +2331,8 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	{ .compatible = "brcm,bcm43438-bt", .data = &bcm43438_device_data },
 	{ .compatible = "brcm,bcm4349-bt", .data = &bcm43438_device_data },
 	{ .compatible = "brcm,bcm43540-bt", .data = &bcm4354_device_data },
+	{ .compatible = "apple,d10-bcm4355c0-bt",
+	  .data = &bcm4355c0_d10_device_data },
 	/* The iPad 5 BCM4355C0 needs the same sequence as the iPad 7 C1. */
 	{ .compatible = "apple,j71t-bcm4355c0-bt",
 	  .data = &bcm4355_j172_device_data },
