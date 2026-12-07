@@ -39,6 +39,7 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/i2c.h>
+#include <linux/iio/adc/apple-pmic.h>
 #include <linux/iio/consumer.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
@@ -47,6 +48,7 @@
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
@@ -243,10 +245,9 @@ static const struct tristar_pmic tristar_d2355 = {
 	.nplug_events = 2,
 };
 
-/* Interrupts: the PMU line, ADC completion, then the source-change events. */
+/* The legacy binding places ADC completion between the line and source events. */
 #define TRISTAR_IRQ_LINE		0
 #define TRISTAR_IRQ_ADC			1
-#define TRISTAR_IRQ_SOURCE		2
 #define TRISTAR_IRQS_MAX		16
 
 /* Input-current limit encoding: mA = code * 12.5 + 75 */
@@ -332,6 +333,7 @@ struct tristar_charger {
 	struct completion adc_done;
 	int irqs[TRISTAR_IRQS_MAX];
 	unsigned int nirqs;
+	unsigned int irq_source;
 	int plug_irqs[TRISTAR_PLUG_EVENTS_MAX]; /* wake the system */
 	unsigned int nplug_irqs;
 	unsigned int plug_irqs_wake_armed;
@@ -343,6 +345,8 @@ struct tristar_charger {
 	/* The battery's voltage-max-design-microvolt, 0 when not given */
 	int pack_vmax_uv;
 	struct iio_channel *vbus;
+	struct iio_channel *adc_iio;
+	struct notifier_block adc_nb;
 	unsigned int sag_limit_ma;	/* input cap found by sag, 0 for none */
 	unsigned int vbus_read_errors;
 	bool sag_seen;			/* one sag sample, awaiting a second */
@@ -881,11 +885,9 @@ out:
 /* ---- ADC ---- */
 
 /* One conversion; completion arrives as a PMU event. Caller holds lock. */
-static int tristar_adc_mv(struct tristar_charger *chg, unsigned int epoch,
-			  unsigned int *mv)
+static int tristar_legacy_adc_raw(struct tristar_charger *chg, unsigned int epoch, int *raw)
 {
 	u8 value[2];
-	u32 raw;
 	int ret;
 
 	reinit_completion(&chg->adc_done);
@@ -914,7 +916,27 @@ static int tristar_adc_mv(struct tristar_charger *chg, unsigned int epoch,
 		return ret;
 	if (value[0] & chg->chip->adc_error_mask)
 		return -EIO;
-	raw = (value[0] & 0x0f) | ((u32)value[1] << 4);
+	*raw = (value[0] & 0x0f) | (value[1] << 4);
+	return 0;
+}
+
+static int tristar_adc_mv(struct tristar_charger *chg, unsigned int epoch,
+			  unsigned int *mv)
+{
+	int raw, ret;
+
+	if (IS_REACHABLE(CONFIG_IIO) && chg->adc_iio) {
+		ret = iio_read_channel_raw(chg->adc_iio, &raw);
+		if (atomic_read(&chg->epoch) != epoch)
+			return -ESTALE;
+		if (ret == -EAGAIN)
+			return -EIO;
+	} else {
+		ret = tristar_legacy_adc_raw(chg, epoch, &raw);
+	}
+	if (ret < 0)
+		return ret;
+
 	*mv = (((u64)raw * 5000 * 16 + 40 * 65536) / 1000) * 1000 / 65536;
 	return 0;
 }
@@ -1875,7 +1897,7 @@ again:
 		 * Settled: the PMU's source events report the next change, so
 		 * poll slower. Without them the poll is the only way to see it.
 		 */
-		if (chg->nirqs > TRISTAR_IRQ_SOURCE &&
+		if (chg->nirqs > chg->irq_source &&
 		    (chg->phase == TRISTAR_EMPTY || chg->phase == TRISTAR_CHARGING) &&
 		    !ramp_delay && !chg->sag_seen && !READ_ONCE(chg->line_ns))
 			poll_ms = TRISTAR_IDLE_POLL_MS;
@@ -1993,9 +2015,17 @@ count:
 			dev_crit(chg->dev, "PMU source events storming; input limit unverified\n");
 		else
 			dev_crit(chg->dev, "PMU source events storming; holding the fallback\n");
-		for (i = TRISTAR_IRQ_SOURCE; i < chg->nirqs; i++)
+		for (i = chg->irq_source; i < chg->nirqs; i++)
 			disable_irq_nosync(chg->irqs[i]);
 	}
+}
+
+static int tristar_adc_source_event(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct tristar_charger *chg = container_of(nb, struct tristar_charger, adc_nb);
+
+	tristar_source_event(chg);
+	return NOTIFY_OK;
 }
 
 static irqreturn_t tristar_source_irq(int irq, void *data)
@@ -2182,6 +2212,10 @@ static void tristar_stop(struct tristar_charger *chg, const char *reason)
 	mutex_lock(&chg->lock);
 	chg->stopping = true;
 	mutex_unlock(&chg->lock);
+	if (chg->adc_nb.notifier_call) {
+		apple_pmic_adc_unregister_notifier(chg->adc_iio, &chg->adc_nb);
+		chg->adc_nb.notifier_call = NULL;
+	}
 	for (i = 0; i < chg->nirqs; i++)
 		disable_irq(chg->irqs[i]);
 	cancel_delayed_work_sync(&chg->poll_work);
@@ -2268,6 +2302,14 @@ static int tristar_probe(struct platform_device *pdev)
 	if (!chg->regmap)
 		return dev_err_probe(dev, -ENODEV, "parent regmap unavailable\n");
 
+	if (device_property_match_string(dev, "io-channel-names", "adc") >= 0) {
+		if (!IS_REACHABLE(CONFIG_IIO))
+			return -EOPNOTSUPP;
+		chg->adc_iio = devm_iio_channel_get(dev, "adc");
+		if (IS_ERR(chg->adc_iio))
+			return dev_err_probe(dev, PTR_ERR(chg->adc_iio), "brick-ID ADC unavailable\n");
+	}
+	chg->irq_source = chg->adc_iio ? 1 : 2;
 	chg->adc_regmap = chg->regmap;
 	ret = tristar_get_bank(dev, "status",
 			       max_t(unsigned int, chg->chip->status_size,
@@ -2278,7 +2320,7 @@ static int tristar_probe(struct platform_device *pdev)
 				       max_t(unsigned int, chg->chip->control_size,
 					     chg->pmic->input_limit + 1),
 				       &chg->control_base);
-	if (!ret)
+	if (!ret && !chg->adc_iio)
 		ret = tristar_get_bank(dev, "adc", chg->pmic->adc_result + 2, &chg->adc_base);
 	if (ret)
 		return ret;
@@ -2287,7 +2329,7 @@ static int tristar_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "missing board input-current maximum\n");
 	chg->max_ma = max_ua / 1000;
-	if (device_property_present(dev, "io-channels")) {
+	if (device_property_match_string(dev, "io-channel-names", "vbus") >= 0) {
 		if (!IS_REACHABLE(CONFIG_IIO))
 			return -EOPNOTSUPP;
 		chg->vbus = devm_iio_channel_get(dev, "vbus");
@@ -2327,15 +2369,15 @@ static int tristar_probe(struct platform_device *pdev)
 	ret = platform_irq_count(pdev);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to count the PMU event interrupts\n");
-	if (ret < TRISTAR_IRQ_SOURCE || ret > TRISTAR_IRQS_MAX)
+	if (ret < chg->irq_source || ret > TRISTAR_IRQS_MAX)
 		return dev_err_probe(dev, -EINVAL,
-				     "expected the PMU line and ADC interrupts\n");
+				     "invalid number of PMU interrupts\n");
 	chg->nirqs = ret;
 	for (i = 0; i < chg->nirqs; i++) {
 		chg->irqs[i] = platform_get_irq(pdev, i);
 		if (chg->irqs[i] < 0)
 			return chg->irqs[i];
-		if (i >= TRISTAR_IRQ_SOURCE &&
+		if (i >= chg->irq_source &&
 		    tristar_is_plug_event(chg->pmic,
 					  irqd_to_hwirq(irq_get_irq_data(chg->irqs[i]))) &&
 		    !tristar_has_plug_irq(chg, chg->irqs[i]) &&
@@ -2383,15 +2425,21 @@ static int tristar_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "failed to lower the input-current limit\n");
 	}
 
-
 	for (i = 0; i < chg->nirqs; i++) {
 		ret = devm_request_threaded_irq(dev, chg->irqs[i], NULL,
 						i == TRISTAR_IRQ_LINE ? tristar_line_irq :
-						i == TRISTAR_IRQ_ADC ? tristar_adc_irq :
+						!chg->adc_iio && i == TRISTAR_IRQ_ADC ? tristar_adc_irq :
 						tristar_source_irq,
 						IRQF_ONESHOT, dev_name(dev), chg);
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to request PMU event %u\n", i);
+	}
+
+	if (chg->adc_iio) {
+		chg->adc_nb.notifier_call = tristar_adc_source_event;
+		ret = apple_pmic_adc_register_notifier(chg->adc_iio, &chg->adc_nb);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot subscribe to ADC source events\n");
 	}
 
 	platform_set_drvdata(pdev, chg);
@@ -2577,4 +2625,5 @@ static struct platform_driver tristar_driver = {
 module_platform_driver(tristar_driver);
 
 MODULE_DESCRIPTION("Apple Tristar Lightning charging");
+MODULE_IMPORT_NS("IIO_CONSUMER");
 MODULE_LICENSE("GPL");
