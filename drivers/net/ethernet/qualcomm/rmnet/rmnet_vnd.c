@@ -75,11 +75,22 @@ static int rmnet_vnd_headroom(struct rmnet_port *port)
 	if (port->data_format & RMNET_FLAGS_EGRESS_MAP_CKSUMV4)
 		headroom += sizeof(struct rmnet_map_ul_csum_header);
 
-	/* the trailer plus up to 3 bytes of QMAP padding */
-	if (port->data_format & RMNET_FLAGS_EGRESS_APPLE_TRAILER)
-		headroom += RMNET_APPLE_TRAILER_LEN + 3;
-
 	return headroom;
+}
+
+static int rmnet_vnd_tailroom(struct rmnet_port *port)
+{
+	/* the Apple trailer plus up to 3 bytes of QMAP padding */
+	if (port->data_format & RMNET_FLAGS_EGRESS_APPLE_TRAILER)
+		return RMNET_APPLE_TRAILER_LEN + 3;
+
+	return 0;
+}
+
+/* Bytes MAP adds around each packet, counted against the real device's MTU */
+static int rmnet_vnd_overhead(struct rmnet_port *port)
+{
+	return rmnet_vnd_headroom(port) + rmnet_vnd_tailroom(port);
 }
 
 static int rmnet_vnd_change_mtu(struct net_device *rmnet_dev, int new_mtu)
@@ -90,7 +101,7 @@ static int rmnet_vnd_change_mtu(struct net_device *rmnet_dev, int new_mtu)
 
 	port = rmnet_get_port_rtnl(priv->real_dev);
 
-	headroom = rmnet_vnd_headroom(port);
+	headroom = rmnet_vnd_overhead(port);
 
 	if (new_mtu < 0 || new_mtu > RMNET_MAX_PACKET_SIZE ||
 	    new_mtu > (priv->real_dev->mtu - headroom))
@@ -330,7 +341,7 @@ int rmnet_vnd_newlink(u8 id, struct net_device *rmnet_dev,
 
 	priv->real_dev = real_dev;
 
-	headroom = rmnet_vnd_headroom(port);
+	headroom = rmnet_vnd_overhead(port);
 
 	if (rmnet_vnd_change_mtu(rmnet_dev, real_dev->mtu - headroom)) {
 		NL_SET_ERR_MSG_MOD(extack, "Invalid MTU on real dev");
@@ -379,6 +390,18 @@ int rmnet_vnd_do_flow_control(struct net_device *rmnet_dev, int enable)
 	return 0;
 }
 
+void rmnet_vnd_update_tailroom(struct rmnet_port *port)
+{
+	struct rmnet_endpoint *ep;
+	unsigned long bkt_ep;
+	int tailroom;
+
+	tailroom = rmnet_vnd_tailroom(port);
+
+	hash_for_each(port->muxed_ep, bkt_ep, ep, hlnode)
+		ep->egress_dev->needed_tailroom = tailroom;
+}
+
 int rmnet_vnd_validate_real_dev_mtu(struct net_device *real_dev)
 {
 	struct hlist_node *tmp_ep;
@@ -389,7 +412,7 @@ int rmnet_vnd_validate_real_dev_mtu(struct net_device *real_dev)
 
 	port = rmnet_get_port_rtnl(real_dev);
 
-	headroom = rmnet_vnd_headroom(port);
+	headroom = rmnet_vnd_overhead(port);
 
 	hash_for_each_safe(port->muxed_ep, bkt_ep, tmp_ep, ep, hlnode) {
 		if (ep->egress_dev->mtu > (real_dev->mtu - headroom))
@@ -407,7 +430,7 @@ int rmnet_vnd_update_dev_mtu(struct rmnet_port *port,
 	unsigned long bkt_ep;
 	u32 headroom;
 
-	headroom = rmnet_vnd_headroom(port);
+	headroom = rmnet_vnd_overhead(port);
 
 	hash_for_each_safe(port->muxed_ep, bkt_ep, tmp_ep, ep, hlnode) {
 		if (ep->egress_dev->mtu <= (real_dev->mtu - headroom))

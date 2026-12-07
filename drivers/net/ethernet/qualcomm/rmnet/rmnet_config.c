@@ -177,6 +177,7 @@ static int rmnet_newlink(struct net_device *dev,
 
 	netdev_dbg(dev, "data format [0x%08X]\n", data_format);
 	WRITE_ONCE(port->data_format, data_format);
+	rmnet_vnd_update_tailroom(port);
 
 	return 0;
 
@@ -361,6 +362,8 @@ static int rmnet_changelink(struct net_device *dev, struct nlattr *tb[],
 			NL_SET_ERR_MSG_MOD(extack, "Invalid MTU on real dev");
 			return -EINVAL;
 		}
+
+		rmnet_vnd_update_tailroom(port);
 	}
 
 	return 0;
