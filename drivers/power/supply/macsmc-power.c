@@ -13,11 +13,14 @@
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/limits.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/mfd/macsmc.h>
+#include <linux/mutex.h>
 #include <linux/notifier.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/power_supply.h>
 #include <linux/reboot.h>
 #include <linux/workqueue.h>
@@ -68,6 +71,19 @@
 #define MACSMC_MAX_BATT_PROPS		50
 #define MACSMC_MAX_AC_PROPS		10
 
+/*
+ * On the A11 and A12 SMC the OS sets the Lightning input limit: D1AR and
+ * D1IR in mA, D1VR in mV, applied by writing D1NO. The SMC does not identify
+ * the source; it draws what it is told. 1000 mA at 5 V is the limit this
+ * driver has always set, and the floor of every grant. Lightning carries at
+ * most 2400 mA at 5 V.
+ */
+#define MACSMC_D1_DEFAULT_MA		1000
+#define MACSMC_D1_MAX_MA		2400
+#define MACSMC_D1_VOLTAGE_MV		5000
+/* Unplugging reads as CHIS = 0 for about 600 ms; poll while granting more */
+#define MACSMC_D1_POLL_MS		250
+
 struct macsmc_power {
 	struct device *dev;
 	struct apple_smc *smc;
@@ -105,6 +121,12 @@ struct macsmc_power {
 	struct work_struct critical_work;
 	bool emergency_shutdown_triggered;
 	bool orderly_shutdown_triggered;
+
+	/* Lightning input limit set through D1NO (A11, A12) */
+	bool has_d1no;
+	struct mutex d1_lock; /* protects d1_ma and the D1 key writes */
+	u32 d1_ma;
+	struct delayed_work ac_work;
 };
 
 static int macsmc_battery_get_status(struct macsmc_power *power)
@@ -548,6 +570,11 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 		val->intval = vu16 * 1000;
 		break;
 	case POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT:
+		if (power->has_d1no) {
+			ret = apple_smc_read_u32(power->smc, SMC_KEY(D1IR), &vu32);
+			val->intval = vu32 * 1000;
+			break;
+		}
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-i), &vu16);
 		val->intval = vu16 * 1000;
 		break;
@@ -560,6 +587,113 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 	}
 
 	return ret;
+}
+
+static int macsmc_ac_set_d1_limit(struct macsmc_power *power, u32 ma)
+{
+	int ret;
+
+	lockdep_assert_held(&power->d1_lock);
+
+	ret = apple_smc_write_u32(power->smc, SMC_KEY(D1AR), ma);
+	if (!ret)
+		ret = apple_smc_write_u32(power->smc, SMC_KEY(D1VR), MACSMC_D1_VOLTAGE_MV);
+	if (!ret)
+		ret = apple_smc_write_u32(power->smc, SMC_KEY(D1IR), ma);
+	if (!ret)
+		ret = apple_smc_write_u8(power->smc, SMC_KEY(D1NO), 1);
+	if (ret) {
+		dev_err(power->dev, "Failed to set input limit to %u mA: %d\n", ma, ret);
+		return ret;
+	}
+
+	power->d1_ma = ma;
+	return 0;
+}
+
+/*
+ * A write grants the source attached now that much input current, like a USB
+ * device controller reporting its host's budget through vbus_draw. The limit
+ * never drops below the default, and the grant ends when the input goes away.
+ */
+static int macsmc_ac_set_property(struct power_supply *psy,
+				  enum power_supply_property psp,
+				  const union power_supply_propval *val)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(psy);
+	u32 chis, ma;
+	int ret;
+
+	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT || !power->has_d1no)
+		return -EINVAL;
+
+	ma = clamp(max(val->intval, 0) / 1000, MACSMC_D1_DEFAULT_MA, MACSMC_D1_MAX_MA);
+
+	guard(mutex)(&power->d1_lock);
+
+	if (ma > MACSMC_D1_DEFAULT_MA) {
+		ret = apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis);
+		if (ret)
+			return ret;
+		if (!chis)
+			return -ENODEV;
+	}
+
+	if (ma != power->d1_ma) {
+		ret = macsmc_ac_set_d1_limit(power, ma);
+		if (ret)
+			return ret;
+	}
+
+	if (ma > MACSMC_D1_DEFAULT_MA)
+		mod_delayed_work(system_dfl_wq, &power->ac_work,
+				 msecs_to_jiffies(MACSMC_D1_POLL_MS));
+	return 0;
+}
+
+static int macsmc_ac_property_is_writeable(struct power_supply *psy,
+					   enum power_supply_property psp)
+{
+	struct macsmc_power *power = power_supply_get_drvdata(psy);
+
+	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT && power->has_d1no;
+}
+
+static void macsmc_ac_restore_default(struct macsmc_power *power)
+{
+	lockdep_assert_held(&power->d1_lock);
+
+	if (power->d1_ma == MACSMC_D1_DEFAULT_MA)
+		return;
+
+	if (!macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA))
+		dev_info(power->dev, "Input limit back to %u mA\n", MACSMC_D1_DEFAULT_MA);
+}
+
+/*
+ * Ends a grant once the input is gone. It runs on SMC charger events and,
+ * because not every firmware is known to send one on unplug, every
+ * MACSMC_D1_POLL_MS while a grant is held.
+ */
+static void macsmc_ac_work(struct work_struct *wrk)
+{
+	struct macsmc_power *power = container_of(to_delayed_work(wrk),
+						  struct macsmc_power, ac_work);
+	u32 chis;
+
+	scoped_guard(mutex, &power->d1_lock) {
+		if (power->d1_ma == MACSMC_D1_DEFAULT_MA)
+			return;
+		if (!apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis) && chis) {
+			queue_delayed_work(system_dfl_wq, &power->ac_work,
+					   msecs_to_jiffies(MACSMC_D1_POLL_MS));
+			return;
+		}
+		macsmc_ac_restore_default(power);
+	}
+
+	if (power->ac)
+		power_supply_changed(power->ac);
 }
 
 static const struct power_supply_desc macsmc_ac_desc_template = {
@@ -637,6 +771,9 @@ static int macsmc_power_event(struct notifier_block *nb, unsigned long event, vo
 	    (event & 0xffff0000) == 0x71060000 || /* Port charge state change */
 	    (event & 0xffff0000) == 0x71070000 || /* Charging coil state change */
 	    (event & 0xffff0000) == 0x71130000) { /* Connector insert/remove event */
+		/* The SMC is busy delivering this event: write from a work */
+		if (power->has_d1no)
+			mod_delayed_work(system_dfl_wq, &power->ac_work, 0);
 		if (power->batt)
 			power_supply_changed(power->batt);
 		if (power->ac)
@@ -661,6 +798,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 	struct macsmc_power *power;
 	bool has_battery = false;
 	bool has_ac_adapter = false;
+	bool has_ac_i;
 	int ret = -ENODEV;
 	bool flag;
 	u16 vu16;
@@ -906,20 +1044,34 @@ static int macsmc_power_probe(struct platform_device *pdev)
 			props[nprops++] = POWER_SUPPLY_PROP_INPUT_POWER_LIMIT;
 
 		/* macOS 15.4+ firmware dropped legacy AC keys (AC-n, AC-i) */
-		if (apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16) >= 0) {
+		has_ac_i = apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16) >= 0;
+		if (has_ac_i) {
 			props[nprops++] = POWER_SUPPLY_PROP_VOLTAGE_NOW;
 			props[nprops++] = POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
 		}
 
 		/*
-		 * On T8015, AC requires manual configuration. There is a D2*
-		 * version of keys with the seemingly same effect.
+		 * On T8015 and T8020, AC requires manual configuration. There
+		 * is a D2* version of keys with the seemingly same effect.
 		 */
 		if (apple_smc_key_exists(power->smc, SMC_KEY(D1NO))) {
-			apple_smc_write_u32(power->smc, SMC_KEY(D1AR), 1000); /* Current in mA */
-			apple_smc_write_u32(power->smc, SMC_KEY(D1VR), 5000); /* Voltage in mV */
-			apple_smc_write_u32(power->smc, SMC_KEY(D1IR), 1000); /* Current in mA */
-			apple_smc_write_u8(power->smc, SMC_KEY(D1NO), 1); /* Apply settings */
+			power->has_d1no = true;
+
+			ret = devm_mutex_init(dev, &power->d1_lock);
+			if (ret)
+				return ret;
+			ret = devm_delayed_work_autocancel(dev, &power->ac_work,
+							   macsmc_ac_work);
+			if (ret)
+				return ret;
+
+			scoped_guard(mutex, &power->d1_lock)
+				macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA);
+
+			if (!has_ac_i)
+				props[nprops++] = POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
+			power->ac_desc.set_property = macsmc_ac_set_property;
+			power->ac_desc.property_is_writeable = macsmc_ac_property_is_writeable;
 		}
 
 		if (nprops > MACSMC_MAX_AC_PROPS)
@@ -952,7 +1104,29 @@ static void macsmc_power_remove(struct platform_device *pdev)
 	struct macsmc_power *power = dev_get_drvdata(&pdev->dev);
 
 	blocking_notifier_chain_unregister(&power->smc->event_handlers, &power->nb);
+
+	/* Nothing withdraws a grant from here on */
+	if (power->has_d1no) {
+		cancel_delayed_work_sync(&power->ac_work);
+		scoped_guard(mutex, &power->d1_lock)
+			macsmc_ac_restore_default(power);
+	}
 }
+
+/* Sleep can hide a change of source: end any grant before it. */
+static int macsmc_power_suspend(struct device *dev)
+{
+	struct macsmc_power *power = dev_get_drvdata(dev);
+
+	if (power->has_d1no) {
+		guard(mutex)(&power->d1_lock);
+		macsmc_ac_restore_default(power);
+	}
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(macsmc_power_pm_ops, macsmc_power_suspend, NULL);
 
 static const struct platform_device_id macsmc_power_id[] = {
 	{ .name = "macsmc-power" },
@@ -963,6 +1137,7 @@ MODULE_DEVICE_TABLE(platform, macsmc_power_id);
 static struct platform_driver macsmc_power_driver = {
 	.driver = {
 		.name = "macsmc-power",
+		.pm = pm_sleep_ptr(&macsmc_power_pm_ops),
 	},
 	.id_table = macsmc_power_id,
 	.probe = macsmc_power_probe,
