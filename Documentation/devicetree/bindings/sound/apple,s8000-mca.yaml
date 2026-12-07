@@ -173,6 +173,16 @@ properties:
       a codec wired to AOP pads. They are written when a stream starts and
       left in place.
 
+  apple,sio-fifo:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - description: SmartIO FIFO depth in bytes
+      - description: SmartIO trigger level in bytes, below the FIFO depth
+    description:
+      The SmartIO shim of this link's endpoints, from the dma-channels of the
+      MCA's node in the Apple device tree, when the board's differ from the
+      chip's default for the link.
+
 required:
   - compatible
   - reg
