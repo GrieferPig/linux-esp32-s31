@@ -203,7 +203,7 @@
 	status = "okay";
 
 	bluetooth: bluetooth {
-		compatible = "brcm,bcm4355c0-bt", "brcm,bcm4345c5";
+		compatible = "apple,d10-bcm4355c0-bt", "brcm,bcm4355c0-bt";
 		current-speed = <115200>;
 		max-speed = <3000000>;
 		shutdown-gpios = <&pmu_gpio 8 GPIO_ACTIVE_HIGH>;
