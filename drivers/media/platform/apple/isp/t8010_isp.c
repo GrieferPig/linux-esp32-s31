@@ -3375,13 +3375,11 @@ static void isp_torch_ctrls(struct isp_video *v)
 				     1, max, 1, DIV_ROUND_UP(max, 2));
 }
 
-/* the A10's controls: sensor rotation, 3A, the rear's focus and torch, sizes and rates */
+/* the A10's controls: 3A, the rear's focus and torch, sizes and rates */
 static int isp_video_ctrls(struct isp_video *v)
 {
 	const struct isp_cam *cam = v->cam;
 
-	/* both sensors read out landscape: upright after 270 degrees (front unmirrored) */
-	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
 	v->exp_auto = v4l2_ctrl_new_std_menu(&v->ctrls, &isp_ctrl_ops, V4L2_CID_EXPOSURE_AUTO,
 					     V4L2_EXPOSURE_SHUTTER_PRIORITY,
 					     BIT(V4L2_EXPOSURE_APERTURE_PRIORITY),
@@ -3485,6 +3483,13 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 			       V4L2_CAMERA_ORIENTATION_EXTERNAL, 0,
 			       cam->front ? V4L2_CAMERA_ORIENTATION_FRONT :
 					    V4L2_CAMERA_ORIENTATION_BACK);
+	/*
+	 * Every camera of every SoC here reads out landscape, as iOS's capture
+	 * buffers are landscape-right on every iPhone and iPad, front and back:
+	 * upright after 270 degrees (front unmirrored). Not only where the 3A
+	 * controls are known: userspace needs it to turn the picture.
+	 */
+	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
 	if (isp->soc->controls) {
 		ret = isp_video_ctrls(v);
 	} else {
