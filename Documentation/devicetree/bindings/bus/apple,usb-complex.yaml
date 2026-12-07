@@ -15,10 +15,24 @@ description: |
   PM domain associated with the bus must first be turned on, and the
   remap registers be configured.
 
+  On T8020, a DART translates the addresses of the hardware on the bus,
+  so the node has no "dma-ranges".
+
   The bindings for Apple USB Complex extend the bindings for "simple-pm-bus".
 
 allOf:
   - $ref: simple-pm-bus.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8020-usb-complex
+    then:
+      properties:
+        dma-ranges: false
+    else:
+      required:
+        - dma-ranges
 
 # We need a select here so we don't match all nodes with 'simple-pm-bus'.
 select:
@@ -79,7 +93,6 @@ patternProperties:
 required:
   - compatible
   - reg
-  - dma-ranges
 
 unevaluatedProperties: false
 
