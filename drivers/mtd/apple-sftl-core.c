@@ -3451,8 +3451,15 @@ static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob, bo
 	if (ret)
 		return sftl_give_up(sftl, address, page, oob, ret);
 	for (chunk = 0; chunk < sftl->lpp; chunk++) {
-		ret = sftl_replace(sftl, get_unaligned_le32(oob + chunk * SFTL_META + 8), 1,
-				   address + chunk);
+		u32 key = get_unaligned_le32(oob + chunk * SFTL_META + 8);
+
+		/* Padding advances the journal and closes the BTOC without
+		 * changing a logical mapping.
+		 */
+		if (key == SFTL_PAD)
+			ret = 0;
+		else
+			ret = sftl_replace(sftl, key, 1, address + chunk);
 		if (ret) {
 			sftl->failed = true;
 			return ret;
@@ -3615,6 +3622,48 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_write);
+
+/*
+ * Finish an open data block with native padding records and publish its BTOC.
+ * Each program and the closing footer complete synchronously. Ordinary flush
+ * keeps its existing meaning and leaves an open block available for appends.
+ */
+int apple_sftl_seal(struct apple_sftl *sftl)
+{
+	unsigned int chunk;
+	int ret = 0;
+
+	if (!sftl)
+		return -EINVAL;
+	if ((sftl->lpp != 4 && sftl->lpp != 2) || !sftl->geo->writer)
+		return -EROFS;
+	mutex_lock(&sftl->lock);
+	if (sftl->failed) {
+		ret = -EIO;
+		goto out;
+	}
+	if (sftl->append_block == U32_MAX && !sftl->evacuate)
+		goto out;
+	ret = sftl_writer_prepare(sftl);
+	if (ret)
+		goto out;
+	if (sftl->evacuate) {
+		ret = sftl_evacuate(sftl);
+		if (ret || sftl->failed)
+			goto out;
+	}
+	if (sftl->append_block == U32_MAX)
+		goto out;
+	memset(sftl->stage, 0xff, sftl->psize);
+	for (chunk = 0; chunk < sftl->lpp; chunk++)
+		sftl_data_meta(sftl->stage_oob + chunk * SFTL_META, 0, SFTL_PAD);
+	while (!ret && sftl->append_block != U32_MAX)
+		ret = sftl_append(sftl, sftl->stage, sftl->stage_oob, false);
+out:
+	mutex_unlock(&sftl->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_seal);
 
 int apple_sftl_flush(struct apple_sftl *sftl)
 {
