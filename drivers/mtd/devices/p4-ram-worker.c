@@ -2,6 +2,7 @@
 typedef unsigned int u32;
 #define BIT(x) (1u << (x))
 #define NOR_SECTION __attribute__((noinline, used, section(".text.nor")))
+#define FLASH_SPI0 0x5008c000u
 #define FLASH_SPI1 0x5008d000u
 #define CMD             0x00
 #define ADDR            0x04
@@ -17,6 +18,7 @@ typedef unsigned int u32;
 #define FIFO            0x58
 #define FLASH_SUS_CTRL  0x9c
 #define DDR             0xd4
+#define TIMING_CALI     0x180
 #define P4_L2_CACHE_CTRL 0x3ff10270u
 #define ROM_RESET 0x4fc00094u
 #define ROM_WB_ALL 0x4fc00414u
@@ -105,6 +107,7 @@ static NOR_SECTION u32 flash_ready(void)
 NOR_SECTION int p4_nor_worker(struct p4_nor_ram_call *call)
 {
 	u32 cs, ctrl, clock, fctrl, addr, user, user1, user2, mosi, miso, sus;
+	u32 cali, qpi, qpi_rp;
 	u32 predictor, autoload, words, addr_bits, i;
 	int ret = -5;
 
@@ -123,11 +126,23 @@ NOR_SECTION int p4_nor_worker(struct p4_nor_ram_call *call)
 	fctrl = *spi(CACHE_FCTRL); addr = *spi(ADDR); user = *spi(USER);
 	user1 = *spi(USER1); user2 = *spi(USER2); mosi = *spi(MOSI_DLEN);
 	miso = *spi(MISO_DLEN); sus = *spi(FLASH_SUS_CTRL);
+	cali = *spi(TIMING_CALI);
+	qpi = (*(volatile u32 *)(FLASH_SPI0 + CTRL) & BIT(8)) != 0;
+	qpi_rp = ((*(volatile u32 *)(FLASH_SPI0 + USER1) & 0x3fu) >= 7u) ? 0x20u :
+		 ((*(volatile u32 *)(FLASH_SPI0 + USER1) & 0x3fu) >= 5u) ? 0x10u : 0x00u;
 	*spi(MISC) = (cs | BIT(1)) & ~(BIT(0) | BIT(10));
+	*spi(CLOCK) = (15u << 16) | (7u << 8) | 15u;
+	*spi(TIMING_CALI) = cali & ~(BIT(1) | (7u << 2));
+	*(volatile u32 *)(FLASH_SPI0 + TIMING_CALI) |= BIT(6);
+	*spi(FLASH_SUS_CTRL) = sus & ~(BIT(4) | BIT(5));
+	if (qpi) {
+		/* Exit QPI (FFh in 4-bit cmd mode) before 1-1-1 SPI1 commands. */
+		*spi(CTRL) = BIT(8) | BIT(21);
+		spi_command(0xff, 0, 0, 0, 0);
+	}
 	/* IDF bootloader_flash_execute_command_common(): hold WP high on 1-1-1 cmd. */
 	*spi(CTRL) = BIT(21);
-	*spi(CLOCK) = (15u << 16) | (7u << 8) | 15u;
-	*spi(FLASH_SUS_CTRL) = sus & ~(BIT(4) | BIT(5));
+	*spi(CACHE_FCTRL) = fctrl & ~(BIT(1) | BIT(6) | BIT(7) | BIT(8));
 	addr_bits = call->offset >= 0x1000000u ? 32 : 24;
 	words = (call->length + 3) / 4;
 	if (call->opcode == 0x9f) {
@@ -162,6 +177,18 @@ NOR_SECTION int p4_nor_worker(struct p4_nor_ram_call *call)
 	else
 		ret = 0;
 restore:
+	if (qpi) {
+		/* Re-enter QPI (38h in 1-1-1) and restore dummy clocks (C0h in 4-4-4). */
+		*spi(CTRL) = BIT(21);
+		*spi(CACHE_FCTRL) = fctrl & ~(BIT(1) | BIT(6) | BIT(7) | BIT(8));
+		spi_command(0x38, 0, 0, 0, 0);
+		*spi(CTRL) = BIT(8) | BIT(21);
+		*spi(CACHE_FCTRL) = (fctrl & ~BIT(1)) | BIT(7);
+		*spi(FIFO) = qpi_rp;
+		spi_command(0xc0, 0, 1, BIT(27), 0);
+	}
+	*spi(TIMING_CALI) = cali;
+	*(volatile u32 *)(FLASH_SPI0 + TIMING_CALI) |= BIT(6);
 	*spi(MISC) = cs; *spi(CTRL) = ctrl; *spi(CLOCK) = clock;
 	*spi(CACHE_FCTRL) = fctrl; *spi(ADDR) = addr; *spi(USER) = user;
 	*spi(USER1) = user1; *spi(USER2) = user2; *spi(MOSI_DLEN) = mosi;

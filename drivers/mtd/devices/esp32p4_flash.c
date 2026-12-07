@@ -401,6 +401,30 @@ static int esp32p4_flash_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "failed to register MTD device\n");
 
 	platform_set_drvdata(pdev, flash);
+	{
+		void __iomem *clk_reg = ioremap(0x500e6030, 4);
+		void __iomem *s0 = ioremap(0x5008c000, 0x190);
+
+		if (clk_reg && s0) {
+			u32 clk00 = readl(clk_reg);
+			u32 ctrl = readl(s0 + 0x08);
+			u32 cali = readl(s0 + 0x180);
+			u32 dmode = readl(s0 + 0x184) & 0x7;
+			u32 dnum = readl(s0 + 0x188) & 0x3;
+			u32 div = ((clk00 >> 4) & 0xff) + 1;
+			u32 mhz = ((clk00 & 0x3) == 1) ? (480 / div) : (40 / div);
+			const char *mode = (ctrl & BIT(8)) ? "QPI" :
+					   (ctrl & BIT(24)) ? "QIO" : "SPI";
+
+			dev_info(&pdev->dev,
+				 "MSPI0 %u MHz %s (din_mode=%u din_num=%u extra_dummy=%u)\n",
+				 mhz, mode, dmode, dnum, (cali >> 2) & 0x7);
+		}
+		if (s0)
+			iounmap(s0);
+		if (clk_reg)
+			iounmap(clk_reg);
+	}
 	dev_info(&pdev->dev, "registered %llu KiB %s Flash MTD\n",
 		 (unsigned long long)(flash->mtd.size / SZ_1K),
 		 read_only ? "read-only" : "writable");
