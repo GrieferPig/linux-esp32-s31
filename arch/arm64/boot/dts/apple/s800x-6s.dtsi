@@ -285,12 +285,12 @@
  * the CS35L21 on MCA2. Its digital LDO
  * pulldown is D2255 line 12 (ADT function-digitalldo_pulldown), which
  * iOS drives low before it uses the codec; the shared PMU node keeps
- * that line reserved, these phones free it. Lines 2 and 14 are the
- * baseband's bb_on and bb_ldo (ADT baseband function-bb_on / bb_ldo),
- * driven by its PCI power control.
+ * that line reserved, these phones free it. Line 2 is the baseband's
+ * bb_on (ADT baseband function-bb_on), driven by its PCI power control.
+ * Line 14, its bb_ldo, has no user and stays reserved.
  */
 &pmu_gpio {
-	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <11 1>, <13 1>, <15 6>;
+	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <11 1>, <13 8>;
 };
 
 /* ADT mca0 function-i2s_route: aud0 -> pin0 */
