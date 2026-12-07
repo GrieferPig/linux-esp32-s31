@@ -895,6 +895,8 @@ struct dwc2_hregs_backup {
  * @phy_off_for_suspend: Status of whether we turned the PHY off at suspend.
  * @session_kept_for_s2idle: The peripheral session was left up over
  *			suspend-to-idle (params.s2idle_keep_session).
+ * @wake_irq_armed:	The interrupt was armed to wake the system while the
+ *			session was kept.
  * @need_phy_for_wake:	Quirk saying that we should keep the PHY on at
  *			suspend if we need USB to wake us up.
  * @frame_number:       Frame number read from the core. For both device
@@ -1104,6 +1106,7 @@ struct dwc2_hsotg {
 	unsigned int need_phy_for_wake:1;
 	unsigned int phy_off_for_suspend:1;
 	unsigned int session_kept_for_s2idle:1;
+	unsigned int wake_irq_armed:1;
 	u16 frame_number;
 
 	struct phy *phy;
