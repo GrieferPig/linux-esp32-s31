@@ -146,6 +146,25 @@ struct pvr_vm_gpuva {
 
 	/** @evicted: PTEs absent, even if another VA of this BO is resident. */
 	bool evicted;
+
+	/**
+	 * @pinned: Range-backed BO only: this VA holds one pin on each page of
+	 * its object range (struct pvr_gem_range). Set while mapped; cleared when
+	 * an eviction drops it; @evicted && @pinned after a partial eviction.
+	 */
+	bool pinned;
+};
+
+/**
+ * struct pvr_vm_unpin - Range pin of a removed VA, dropped once its PTE clears
+ * are flushed (pvr_vm_bind_op_release_unpins()).
+ */
+struct pvr_vm_unpin {
+	struct list_head node;
+	struct pvr_gem_object *bo;
+	u64 offset;
+	/** @size: Zero once released. */
+	u64 size;
 };
 
 #define to_pvr_vm_gpuva(va) container_of_const(va, struct pvr_vm_gpuva, base)
@@ -204,7 +223,67 @@ struct pvr_vm_bind_op {
 
 	/** @size: Size of the desired mapping. */
 	u64 size;
+
+	/** @unpins: struct pvr_vm_unpin of VAs this op removed (range-backed BOs). */
+	struct list_head unpins;
+
+	/** @unpins_need_flush: An unpinned VA was evicted, so destroy may not have flushed. */
+	bool unpins_need_flush;
 };
+
+/* Called from the unmap/remap callbacks: the PTEs are not flushed yet. */
+static void pvr_vm_defer_unpin(struct pvr_vm_bind_op *ctx, struct drm_gem_object *obj,
+			       u64 offset, u64 size)
+{
+	struct pvr_vm_unpin *u = kmalloc_obj(*u, GFP_KERNEL | __GFP_NOWARN);
+
+	if (!u) {
+		/* Keeps the pages until the BO is freed: costs RAM, never correctness. */
+		atomic64_inc(&to_pvr_device(obj->dev)->gem_reclaim.range_unpin_leak);
+		return;
+	}
+	drm_gem_object_get(obj);
+	u->bo = gem_to_pvr_gem(obj);
+	u->offset = offset;
+	u->size = size;
+	list_add_tail(&u->node, &ctx->unpins);
+}
+
+/*
+ * After pvr_mmu_op_context_destroy(), still under the VM lock and the BO
+ * reservations. An unmap op context flushes (and waits) in destroy; a map op
+ * context defers its flush, so flush here before any page can be freed.
+ */
+static void pvr_vm_bind_op_release_unpins(struct pvr_vm_bind_op *bind_op)
+{
+	struct pvr_device *pvr_dev = bind_op->vm_ctx->pvr_dev;
+	struct pvr_vm_unpin *u;
+
+	if (list_empty(&bind_op->unpins))
+		return;
+	if (bind_op->type == PVR_VM_BIND_TYPE_MAP || bind_op->unpins_need_flush) {
+		pvr_mmu_flush_request_all(pvr_dev);
+		if (pvr_mmu_flush_exec(pvr_dev, true))
+			return; /* counted as leaks in pvr_vm_bind_op_fini() */
+	}
+	list_for_each_entry(u, &bind_op->unpins, node) {
+		struct dma_resv *resv = gem_from_pvr_gem(u->bo)->resv;
+		/*
+		 * The op's own BO is locked by drm_gpuvm_exec_lock(). A map that
+		 * overlapped another BO's VA did not lock that one: take it if free,
+		 * else keep the pin (a leak to BO free, counted in fini).
+		 */
+		bool own = u->bo == bind_op->pvr_obj ||
+			   resv == pvr_vm_get_dma_resv(bind_op->vm_ctx);
+
+		if (!own && !dma_resv_trylock(resv))
+			continue;
+		pvr_gem_range_unpin_locked(u->bo, u->offset, u->size);
+		u->size = 0;
+		if (!own)
+			dma_resv_unlock(resv);
+	}
+}
 
 /**
  * pvr_vm_bind_op_exec() - Execute a single bind op.
@@ -246,6 +325,17 @@ static int pvr_vm_bind_op_exec(struct pvr_vm_bind_op *bind_op)
 
 static void pvr_vm_bind_op_fini(struct pvr_vm_bind_op *bind_op)
 {
+	struct pvr_vm_unpin *u, *tmp;
+
+	/* After every reservation is dropped: a put here may free the BO. */
+	list_for_each_entry_safe(u, tmp, &bind_op->unpins, node) {
+		if (u->size)
+			atomic64_inc(&to_pvr_device(gem_from_pvr_gem(u->bo)->dev)->gem_reclaim.range_unpin_leak);
+		list_del(&u->node);
+		pvr_gem_object_put(u->bo);
+		kfree(u);
+	}
+
 	if (bind_op->gpuvm_bo) {
 		struct drm_gem_object *obj = bind_op->gpuvm_bo->obj;
 
@@ -280,6 +370,7 @@ pvr_vm_bind_op_map_init(struct pvr_vm_bind_op *bind_op,
 	u64 offset_plus_size;
 	int err;
 
+	INIT_LIST_HEAD(&bind_op->unpins);
 	if (check_add_overflow(offset, size, &offset_plus_size))
 		return -EINVAL;
 
@@ -331,6 +422,7 @@ pvr_vm_bind_op_unmap_init(struct pvr_vm_bind_op *bind_op,
 {
 	int err;
 
+	INIT_LIST_HEAD(&bind_op->unpins);
 	if (!pvr_device_addr_and_size_are_valid(vm_ctx, device_addr, size))
 		return -EINVAL;
 
@@ -401,6 +493,8 @@ pvr_vm_gpuva_map(struct drm_gpuva_op *op, void *op_ctx)
 	if (err)
 		return err;
 
+	/* __pvr_vm_map() pinned the range; the VA owns that pin from here. */
+	ctx->new_va->pinned = !!pvr_gem->range;
 	drm_gpuva_map(&ctx->vm_ctx->gpuvm_mgr, &ctx->new_va->base, &op->map);
 	drm_gpuva_link(&ctx->new_va->base, ctx->gpuvm_bo);
 	ctx->new_va = NULL;
@@ -434,6 +528,13 @@ pvr_vm_gpuva_unmap(struct drm_gpuva_op *op, void *op_ctx)
 	if (err)
 		return err;
 
+	if (to_pvr_vm_gpuva(op->unmap.va)->pinned) {
+		/* Evicted and still pinned: a failed eviction flush left stale TLB entries. */
+		if (to_pvr_vm_gpuva(op->unmap.va)->evicted)
+			ctx->unpins_need_flush = true;
+		pvr_vm_defer_unpin(ctx, op->unmap.va->gem.obj, op->unmap.va->gem.offset,
+				   op->unmap.va->va.range);
+	}
 	drm_gpuva_unmap(&op->unmap);
 	pvr_vm_gpuva_unlink(op->unmap.va);
 	kfree(to_pvr_vm_gpuva(op->unmap.va));
@@ -471,6 +572,17 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 	}
 	ctx->prev_va->evicted = to_pvr_vm_gpuva(op->remap.unmap->va)->evicted;
 	ctx->next_va->evicted = ctx->prev_va->evicted;
+	/* prev and next keep their part of the pin; only the removed middle is dropped. */
+	ctx->prev_va->pinned = to_pvr_vm_gpuva(op->remap.unmap->va)->pinned;
+	ctx->next_va->pinned = ctx->prev_va->pinned;
+	if (ctx->prev_va->pinned) {
+		struct drm_gpuva *old = op->remap.unmap->va;
+
+		if (ctx->prev_va->evicted)
+			ctx->unpins_need_flush = true;
+		pvr_vm_defer_unpin(ctx, old->gem.obj,
+				   old->gem.offset + (va_start - old->va.addr), va_range);
+	}
 
 	/* No actual remap required: the page table tree depth is fixed to 3,
 	 * and we use 4k page table entries only for now.
@@ -831,6 +943,9 @@ __pvr_vm_map(struct pvr_vm_context *vm_ctx, struct pvr_gem_object *pvr_obj,
 			.priv = &bind_op,
 		},
 	};
+	struct sg_table *sgt, *range_sgt = NULL;
+	bool range_pinned = false;
+	u64 sgt_offset;
 
 	int err = pvr_vm_bind_op_map_init(&bind_op, vm_ctx, pvr_obj,
 					  pvr_obj_offset, device_addr,
@@ -861,26 +976,52 @@ __pvr_vm_map(struct pvr_vm_context *vm_ctx, struct pvr_gem_object *pvr_obj,
 	if (err)
 		goto err_cleanup;
 
-	{
-		struct sg_table *sgt = pvr_gem_get_pages_sgt_locked(pvr_obj);
-
-		err = PTR_ERR_OR_ZERO(sgt);
+	if (pvr_obj->range) {
+		/*
+		 * K-R1: page in and pin only [offset, offset + size). The new VA owns
+		 * the pin once pvr_vm_gpuva_map() links it. A temporary sg table
+		 * covers exactly the range, so it is mapped from sgt offset 0.
+		 */
+		err = pvr_gem_range_pin_locked(pvr_obj, pvr_obj_offset, size);
 		if (!err) {
-			bind_op.mmu_op_ctx = pvr_mmu_op_context_create(vm_ctx->mmu_ctx, sgt,
-								   device_addr, pvr_obj_offset,
-								   size);
-			err = PTR_ERR_OR_ZERO(bind_op.mmu_op_ctx);
+			range_pinned = true;
+			range_sgt = pvr_gem_range_sgt(pvr_obj, pvr_obj_offset, size);
+			err = PTR_ERR_OR_ZERO(range_sgt);
 			if (err)
-				bind_op.mmu_op_ctx = NULL;
+				range_sgt = NULL;
 		}
-		if (!err)
-			err = pvr_vm_bind_op_exec(&bind_op);
+		sgt = range_sgt;
+		sgt_offset = 0;
+	} else {
+		sgt = pvr_gem_get_pages_sgt_locked(pvr_obj);
+		err = PTR_ERR_OR_ZERO(sgt);
+		sgt_offset = pvr_obj_offset;
 	}
+	if (!err) {
+		bind_op.mmu_op_ctx = pvr_mmu_op_context_create(vm_ctx->mmu_ctx, sgt,
+							   device_addr, sgt_offset, size);
+		err = PTR_ERR_OR_ZERO(bind_op.mmu_op_ctx);
+		if (err)
+			bind_op.mmu_op_ctx = NULL;
+	}
+	if (!err)
+		err = pvr_vm_bind_op_exec(&bind_op);
 
 	/* Publish table edits while both VM and BO reservations still exclude reclaim. */
 	if (bind_op.mmu_op_ctx) {
 		pvr_mmu_op_context_destroy(bind_op.mmu_op_ctx);
 		bind_op.mmu_op_ctx = NULL;
+	}
+	pvr_gem_range_sgt_free(range_sgt);
+	/* Pins of VAs this map replaced (overlap): flushed first. */
+	pvr_vm_bind_op_release_unpins(&bind_op);
+	if (range_pinned && bind_op.new_va) {
+		/* No VA took the pin. A failed pvr_mmu_map() may have written then cleared PTEs. */
+		pvr_mmu_flush_request_all(vm_ctx->pvr_dev);
+		if (!pvr_mmu_flush_exec(vm_ctx->pvr_dev, true))
+			pvr_gem_range_unpin_locked(pvr_obj, pvr_obj_offset, size);
+		else
+			atomic64_inc(&vm_ctx->pvr_dev->gem_reclaim.range_unpin_leak);
 	}
 	drm_gpuvm_exec_unlock(&vm_exec);
 
@@ -968,6 +1109,8 @@ pvr_vm_unmap_obj_locked(struct pvr_vm_context *vm_ctx,
 		pvr_mmu_op_context_destroy(bind_op.mmu_op_ctx);
 		bind_op.mmu_op_ctx = NULL;
 	}
+	/* The unmap op context's destroy flushed and waited: free the removed VAs' pages. */
+	pvr_vm_bind_op_release_unpins(&bind_op);
 	drm_gpuvm_exec_unlock(&vm_exec);
 
 err_cleanup:
@@ -1678,6 +1821,22 @@ bool pvr_vm_evict_bo(struct drm_gem_object *obj, unsigned int idle_ms,
 			*reason = 11;
 			goto unlock;
 		}
+		/*
+		 * Range backing: this VM's PTEs are cleared and the flush waited for,
+		 * so its VAs' page pins can go now. pvr_vm_bo_validate() re-pins
+		 * exactly these ranges. On a later failure the rest stay pinned.
+		 */
+		if (gem_to_pvr_gem(obj)->range) {
+			drm_gpuvm_bo_for_each_va(va, vm_bo) {
+				struct pvr_vm_gpuva *pva = to_pvr_vm_gpuva(va);
+
+				if (!pva->pinned || !pva->evicted)
+					continue;
+				pvr_gem_range_unpin_locked(gem_to_pvr_gem(obj), va->gem.offset,
+							   va->va.range);
+				pva->pinned = false;
+			}
+		}
 	}
 	success = true;
 unlock:
@@ -1779,6 +1938,50 @@ int pvr_vm_prepare_objects(struct pvr_vm_context *vm, struct drm_exec *exec)
 	return 0;
 }
 
+/*
+ * Restore a range-backed BO: re-pin and re-map only its evicted VAs' ranges,
+ * not the whole object. A failure leaves the VA evicted (and pinned if the
+ * pin succeeded); the submit fails with -ENOMEM and a retry resumes here.
+ */
+static int pvr_vm_bo_validate_range(struct pvr_vm_context *vm, struct pvr_gem_object *bo,
+				    struct drm_gpuvm_bo *vm_bo)
+{
+	struct drm_gpuva *va;
+
+	drm_gpuvm_bo_for_each_va(va, vm_bo) {
+		struct pvr_vm_gpuva *pva = to_pvr_vm_gpuva(va);
+		struct pvr_mmu_op_context *op;
+		struct sg_table *sgt;
+		int err;
+
+		if (!pva->evicted)
+			continue;
+		if (!pva->pinned) {
+			if (pvr_gem_range_pin_locked(bo, va->gem.offset, va->va.range))
+				return -ENOMEM;
+			pva->pinned = true;
+		}
+		sgt = pvr_gem_range_sgt(bo, va->gem.offset, va->va.range);
+		if (IS_ERR(sgt))
+			return -ENOMEM;
+		op = pvr_mmu_op_context_create(vm->mmu_ctx, sgt, va->va.addr, 0, va->va.range);
+		if (IS_ERR(op)) {
+			pvr_gem_range_sgt_free(sgt);
+			return -ENOMEM;
+		}
+		/* Also repair an eviction that stopped after clearing only a prefix. */
+		err = pvr_mmu_unmap(op, va->va.addr, va->va.range);
+		if (!err)
+			err = pvr_mmu_map(op, va->va.range, bo->flags, va->va.addr);
+		pvr_mmu_op_context_destroy(op);
+		pvr_gem_range_sgt_free(sgt);
+		if (err)
+			return -ENOMEM;
+		pva->evicted = false;
+	}
+	return 0;
+}
+
 static int pvr_vm_bo_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
 {
 	struct pvr_vm_context *vm = to_pvr_vm_context(vm_bo->vm);
@@ -1788,6 +1991,8 @@ static int pvr_vm_bo_validate(struct drm_gpuvm_bo *vm_bo, struct drm_exec *exec)
 
 	lockdep_assert_held(&vm->lock);
 	dma_resv_assert_held(vm_bo->obj->resv);
+	if (bo->range)
+		return pvr_vm_bo_validate_range(vm, bo, vm_bo);
 	sgt = pvr_gem_get_pages_sgt_locked(bo);
 	if (IS_ERR(sgt))
 		return -ENOMEM;

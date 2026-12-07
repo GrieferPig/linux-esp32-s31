@@ -113,6 +113,15 @@ struct pvr_device {
 		atomic64_t evicted_bytes;
 		atomic64_t scans, evicts, purges, restores, restore_fail;
 		atomic64_t skip[12];
+		/* Bytes of GEM memory pinned by our backings (whole objects + range pages). */
+		atomic64_t pinned_bytes;
+		/* Range-backed objects (powervr.range_backing): count, sizes, pinned pages. */
+		atomic_t range_bos;
+		atomic64_t range_bo_bytes, range_pinned_bytes, range_cpu_pinned_bytes;
+		/* Range pages held unevictable (pinned, or unpinned in a still-pinned BO). */
+		atomic64_t range_held_bytes;
+		/* VM_MAP/restore/fault page-ins that failed; unpins kept (leaked to free). */
+		atomic64_t range_pin_fail, range_unpin_leak;
 	} gem_reclaim;
 
 	/** @gpu_id: GPU ID detected at runtime. */

@@ -29,7 +29,7 @@ void pvr_gem_lru_update_locked(struct pvr_gem_object *bo)
 	struct drm_gem_lru *lru = &dev->gem_reclaim.evictable;
 
 	dma_resv_assert_held(obj->resv);
-	if (!bo->base.sgt || drm_gem_is_imported(obj))
+	if (!pvr_gem_is_resident(bo) || drm_gem_is_imported(obj))
 		return;
 	if ((bo->flags & (PVR_BO_KERNEL_PINNED | DRM_PVR_BO_PM_FW_PROTECT)) ||
 	    bo->exported || obj->dma_buf || refcount_read(&bo->base.vmap_use_count) ||
@@ -44,6 +44,7 @@ static bool pvr_gem_evict(struct drm_gem_object *obj, struct ww_acquire_ctx *unu
 	struct pvr_gem_object *bo = gem_to_pvr_gem(obj);
 	struct drm_gem_shmem_object *shmem = &bo->base;
 	unsigned int reason;
+	u64 resident;
 
 	if (drm_gem_is_imported(obj))
 		reason = 0;
@@ -53,16 +54,22 @@ static bool pvr_gem_evict(struct drm_gem_object *obj, struct ww_acquire_ctx *unu
 		reason = 2;
 	else if (refcount_read(&shmem->vmap_use_count) || refcount_read(&shmem->pages_pin_count))
 		reason = 3;
-	else if (!shmem->sgt || refcount_read(&shmem->pages_use_count) != 1)
+	else if (shmem->sgt ? refcount_read(&shmem->pages_use_count) != 1 :
+			      !(bo->range && bo->range->pinned))
 		reason = 4;
 	else if (!dma_resv_test_signaled(obj->resv, DMA_RESV_USAGE_BOOKKEEP))
 		reason = 5;
-	else if (pvr_vm_evict_bo(obj, READ_ONCE(evict_idle_ms), &reason)) {
-		pvr_gem_release_pages_locked(bo);
-		atomic64_inc(&dev->gem_reclaim.evicts);
-		if (READ_ONCE(evict_log))
-			drm_info(&dev->base, "evicted BO size=%zu\n", obj->size);
-		return true;
+	else {
+		/* Snapshot first: pvr_vm_evict_bo() drops the GPU mappings' range pins. */
+		resident = bo->pinned_bytes;
+		if (pvr_vm_evict_bo(obj, READ_ONCE(evict_idle_ms), &reason)) {
+			pvr_gem_release_pages_locked(bo, resident);
+			atomic64_inc(&dev->gem_reclaim.evicts);
+			if (READ_ONCE(evict_log))
+				drm_info(&dev->base, "evicted BO size=%zu resident=%llu\n",
+					 obj->size, resident);
+			return true;
+		}
 	}
 	atomic64_inc(&dev->gem_reclaim.skip[reason]);
 	return false;
@@ -147,6 +154,24 @@ static int pvr_gem_evict_show(struct seq_file *m, void *unused)
 		   atomic64_read(&dev->gem_reclaim.restore_fail));
 	for (i = 0; i < ARRAY_SIZE(reasons); i++)
 		seq_printf(m, "skip-%s=%lld\n", reasons[i], atomic64_read(&dev->gem_reclaim.skip[i]));
+	/*
+	 * K-R1: bo_bytes is every live GEM object (native and imported), pinned_bytes
+	 * what our backings keep from reclaim (whole objects at full size, range-backed
+	 * ones per page held: range_held_bytes, of which range_pinned_bytes are pinned
+	 * now). "resident" above counts LRU objects at full size, range-backed too.
+	 */
+	seq_printf(m, "bo_bytes=%lld pinned_bytes=%lld\n",
+		   atomic64_read(&dev->live.gem_bytes),
+		   atomic64_read(&dev->gem_reclaim.pinned_bytes));
+	seq_printf(m, "range_backing=%d range_bos=%d range_bo_bytes=%lld range_held_bytes=%lld range_pinned_bytes=%lld range_cpu_pinned_bytes=%lld range_pin_fail=%lld range_unpin_leak=%lld\n",
+		   pvr_gem_range_backing_enabled(),
+		   atomic_read(&dev->gem_reclaim.range_bos),
+		   atomic64_read(&dev->gem_reclaim.range_bo_bytes),
+		   atomic64_read(&dev->gem_reclaim.range_held_bytes),
+		   atomic64_read(&dev->gem_reclaim.range_pinned_bytes),
+		   atomic64_read(&dev->gem_reclaim.range_cpu_pinned_bytes),
+		   atomic64_read(&dev->gem_reclaim.range_pin_fail),
+		   atomic64_read(&dev->gem_reclaim.range_unpin_leak));
 	return 0;
 }
 

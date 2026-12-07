@@ -87,6 +87,49 @@ struct pvr_file;
 #define PVR_BO_FW_FLAGS_DEVICE_UNCACHED DRM_PVR_BO_BYPASS_DEVICE_CACHE
 
 /**
+ * struct pvr_gem_range - Per-page backing of a range-backed user object
+ *
+ * A range-backed object (powervr.range_backing=1 at creation, user object, not
+ * PM/FW-protected) gets no pages at creation and none for its whole size at
+ * VM_MAP. Each GPU mapping pins exactly the shmem pages it covers, and each CPU
+ * fault pins exactly one page, so the unbound and untouched parts of a big
+ * suballocator block (wgpu's gpu-allocator, Zink slabs) are never allocated.
+ *
+ * Every pinned page holds one folio reference and one DMA mapping. @pin counts
+ * the GPU mappings (struct pvr_vm_gpuva with @pinned set) covering the page plus
+ * one if the CPU has it mapped (bit set in @cpu). The page and its DMA mapping
+ * go when @pin drops to zero.
+ *
+ * A whole-object backing (&drm_gem_shmem_object.sgt, from vmap, dma-buf pin or
+ * export) can exist at the same time: it holds its own references to the same
+ * shmem pages, so both views see the same memory.
+ *
+ * All fields are protected by the object's reservation.
+ */
+struct pvr_gem_range {
+	/** @pages: Pinned page per object page, or %NULL. */
+	struct page **pages;
+	/** @dma: DMA address of each pinned page. */
+	dma_addr_t *dma;
+	/** @cpu: Pages that hold a CPU-fault pin (dropped after the CPU PTEs are zapped). */
+	unsigned long *cpu;
+	/**
+	 * @held_map: Pages we paged in since the mapping was last made evictable.
+	 * The mapping stays unevictable while any page is pinned, so an unpinned
+	 * page of a still-pinned object stays in RAM: these are what we hold.
+	 */
+	unsigned long *held_map;
+	/** @pin: Pin count of each page. */
+	u32 *pin;
+	/** @npages: Object size in pages. */
+	unsigned long npages;
+	/** @pinned: Number of pages with a non-zero @pin. */
+	unsigned long pinned;
+	/** @held: Number of bits set in @held_map (>= @pinned). */
+	unsigned long held;
+};
+
+/**
  * struct pvr_gem_object - powervr-specific wrapper for &struct drm_gem_object
  */
 struct pvr_gem_object {
@@ -116,6 +159,18 @@ struct pvr_gem_object {
 	/** @pages_evicted: Backing pages released; protected by the reservation. */
 	bool pages_evicted;
 
+	/** @range: Per-page backing, or %NULL for a whole-object backing (see &struct pvr_gem_range). */
+	struct pvr_gem_range *range;
+
+	/**
+	 * @pinned_bytes: This object's share of &pvr_device.gem_reclaim.pinned_bytes:
+	 * its size while the whole object is backed, else the pages its range
+	 * backing holds unevictable (&pvr_gem_range.held). Protected by the reservation.
+	 */
+	u64 pinned_bytes;
+
+	/** @evicted_bytes: Bytes added to &pvr_device.gem_reclaim.evicted_bytes at eviction. */
+	u64 evicted_bytes;
 };
 
 static_assert(offsetof(struct pvr_gem_object, base) == 0,
@@ -142,9 +197,16 @@ void pvr_gem_lru_update_locked(struct pvr_gem_object *bo);
 void pvr_gem_shrinker_debugfs_init(struct pvr_device *pvr_dev, struct dentry *root);
 int pvr_gem_shrinker_init(struct pvr_device *pvr_dev);
 void pvr_gem_shrinker_fini(struct pvr_device *pvr_dev);
-void pvr_gem_release_pages_locked(struct pvr_gem_object *bo);
+void pvr_gem_release_pages_locked(struct pvr_gem_object *bo, u64 resident_bytes);
 
 struct sg_table *pvr_gem_get_pages_sgt_locked(struct pvr_gem_object *pvr_obj);
+
+bool pvr_gem_is_resident(struct pvr_gem_object *bo);
+int pvr_gem_range_pin_locked(struct pvr_gem_object *bo, u64 offset, u64 size);
+void pvr_gem_range_unpin_locked(struct pvr_gem_object *bo, u64 offset, u64 size);
+struct sg_table *pvr_gem_range_sgt(struct pvr_gem_object *bo, u64 offset, u64 size);
+void pvr_gem_range_sgt_free(struct sg_table *sgt);
+bool pvr_gem_range_backing_enabled(void);
 
 int pvr_gem_object_into_handle(struct pvr_gem_object *pvr_obj,
 			       struct pvr_file *pvr_file, u32 *handle);
