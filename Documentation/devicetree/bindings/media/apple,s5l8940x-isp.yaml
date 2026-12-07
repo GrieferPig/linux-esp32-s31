@@ -1,0 +1,121 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/apple,s5l8940x-isp.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple S5L8940X and S5L8950X H4 camera ISP
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: |
+  The camera ISP of the Apple A5 (S5L8940X, S5L8945X) and A6 (S5L8950X): a
+  processor of its own that runs Apple's firmware behind an IOMMU (dart-rt),
+  drives a rear and a front camera sensor and writes YUYV frames. The
+  sensors' enables, resets, clock pins and supplies are board wiring.
+
+properties:
+  compatible:
+    enum:
+      - apple,s5l8940x-isp
+      - apple,s5l8950x-isp
+
+  reg:
+    items:
+      - description: ISP registers
+      - description: dart-rt, the ISP's IOMMU
+      - description: the power-state register whose bit 31 resets the ISP
+
+  reg-names:
+    items:
+      - const: isp
+      - const: dart
+      - const: ps
+
+  interrupts:
+    minItems: 1
+    items:
+      - description: ISP
+      - description: dart-rt
+
+  interrupt-names:
+    minItems: 1
+    items:
+      - const: isp
+      - const: dart
+
+  clocks:
+    maxItems: 1
+
+  vdd-supply:
+    description: The camera sensors' supply
+
+  focus-supply:
+    description: The rear camera lens actuator's supply, where it has one
+
+  pinctrl-names:
+    items:
+      - const: active
+      - const: idle
+
+  pinctrl-0:
+    description: The sensors' clock pins on their peripheral function
+
+  pinctrl-1:
+    description: The sensors' clock pins as GPIOs, driven low
+
+  rear-enable-gpios:
+    maxItems: 1
+
+  front-enable-gpios:
+    maxItems: 1
+
+  rear-reset-gpios:
+    maxItems: 1
+
+  front-reset-gpios:
+    maxItems: 1
+
+  strobe-power-gpios:
+    maxItems: 1
+    description: The flash's power enable, raised with the sensor enables
+
+  apple,sensor-type:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The ADT's sensor-type, which the firmware takes at boot (6 on the
+      iPad 2, 8 on the iPad 3, 9 on the iPhone 5). The default comes from
+      the compatible.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - interrupt-names
+  - clocks
+  - vdd-supply
+
+additionalProperties: false
+
+examples:
+  - |
+    isp@3a000000 {
+        compatible = "apple,s5l8950x-isp";
+        reg = <0x3a000000 0x100000>, <0x3a400000 0x2000>,
+              <0x3f101050 0x4>;
+        reg-names = "isp", "dart", "ps";
+        interrupts = <7>, <117>;
+        interrupt-names = "isp", "dart";
+        clocks = <&isp_ps>;
+        vdd-supply = <&camera_vdd>;
+        focus-supply = <&focus_ldo>;
+        pinctrl-names = "active", "idle";
+        pinctrl-0 = <&camera_clk_pins>;
+        pinctrl-1 = <&camera_clk_idle>;
+        rear-enable-gpios = <&gpio 74 0>;
+        front-enable-gpios = <&gpio 76 0>;
+        strobe-power-gpios = <&gpio 94 0>;
+        apple,sensor-type = <9>;
+    };
