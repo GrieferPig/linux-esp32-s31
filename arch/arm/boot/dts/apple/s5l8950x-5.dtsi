@@ -10,6 +10,8 @@
 
 #include "s5l8950x.dtsi"
 
+#include <dt-bindings/interrupt-controller/irq.h>
+
 / {
 	/*
 	 * The boot loader fills in the unit's Wi-Fi MAC and Bluetooth
@@ -235,6 +237,24 @@
 		compatible = "apple,lm3534-backlight";
 		reg = <0x63>;
 		apple,dwi = <&dwi>;
+	};
+
+	/*
+	 * The gyroscope (live 12H321 ADT gyro node): mount matrix as given
+	 * there; interrupts level high, INT1 on GPIO 225 and INT2 on GPIO
+	 * 67.  Apple uses INT2 for FIFO timestamps; the ST driver takes the
+	 * first interrupt for data ready, so INT2 comes first.
+	 */
+	gyroscope@6a {
+		compatible = "apple,ap3gdl-d5";
+		reg = <0x6a>;
+		interrupt-parent = <&gpio>;
+		interrupts = <67 IRQ_TYPE_LEVEL_HIGH>,
+			     <225 IRQ_TYPE_LEVEL_HIGH>;
+		st,drdy-int-pin = <2>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "1", "0",
+			       "0", "0", "-1";
 	};
 
 	/*
