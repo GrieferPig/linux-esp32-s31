@@ -84,14 +84,16 @@ static const struct s8003_sensor_desc s8003_sensors[S8003_SENSORS] = {
 };
 
 /*
- * The T8010 offsets are the J171 (iPad 7) device tree's sensor-offset-*
- * properties: CTL0 set and clear and the sample count as on the A9, the
- * result (readBK) at 0x4000 + 0x10 per sensor. SOC2 is left out as on the
- * A9.
+ * The T8010 offsets are the J171 (iPad 7) and D101 (iPhone 7) device trees'
+ * sensor-offset-* properties: CTL0 set and clear and the sample count as on
+ * the A9, the result (readBK) at 0x4000 + 0x10 per sensor. iOS registers
+ * SOC2 with its die temperature controller on the A10, so it is exposed
+ * here for that controller; no device tree gives it a thermal zone.
  */
 static const struct s8003_sensor_desc t8010_sensors[S8003_SENSORS] = {
 	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x01c, 14 },
 	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x11c, 14 },
+	[2] = { S8003_PAGE_SOC, 0x200, 0x204, 0x4020, 0x21c, 14 },
 	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x038, 15 },
 	[4] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x078, 15 },
 	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x238, 15 },
