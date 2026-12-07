@@ -90,7 +90,9 @@ patternProperties:
     $ref: /schemas/leds/backlight/apple,pmic-bl.yaml
 
   "^adc(@[0-9a-f]+)?$":
-    $ref: /schemas/iio/adc/apple,d2186-adc.yaml
+    oneOf:
+      - $ref: /schemas/iio/adc/apple,d2186-adc.yaml
+      - $ref: /schemas/iio/adc/apple,d2333-adc.yaml
 
   "^battery(@[0-9a-f]+)?$":
     $ref: /schemas/power/supply/apple,d2186-battery.yaml

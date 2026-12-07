@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/adc/apple,d2333-adc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple D2333 PMIC temperature ADC
+
+maintainers:
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
+
+description: |
+  The Dialog D2333 PMIC on Apple A10 phones has a 12-bit ADC. The channel
+  specifier is the hardware channel number: 0x58 is the junction temperature
+  (tjunc), 0x59 is the calibration thermistor (tcal), and 0x5a through 0x5e
+  are the five board thermistors (tdev1 through tdev5).
+
+properties:
+  compatible:
+    const: apple,d2333-adc
+
+  reg:
+    maxItems: 1
+    description: ADC and temperature trim register range inside the PMIC regmap.
+
+  "#io-channel-cells":
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - "#io-channel-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        pmic@74 {
+            compatible = "apple,adelyn-pmic", "apple,i2c-pmic";
+            reg = <0x74>;
+            #address-cells = <1>;
+            #size-cells = <1>;
+
+            adc@4000 {
+                compatible = "apple,d2333-adc";
+                reg = <0x4000 0x150>;
+                #io-channel-cells = <1>;
+            };
+        };
+    };
