@@ -3701,17 +3701,17 @@ static int adbe_probe(struct platform_device *pdev)
 		goto put_fb;
 	}
 
-	/* The DART would need the boot layer's second plane mapped too. */
-	if (dart_scanout && adbe->full_layer) {
-		dev_info(dev, "two-plane boot layer: scanout stays in bypass\n");
-		dart_scanout = false;
-	}
-
 	/* Before any allocation: buffers then come from the DART's domain. */
 	scanout = of_get_child_by_name(dev->of_node, "scanout");
 	want = dart_scanout_req >= 0 ? dart_scanout_req :
 	       of_property_read_bool(scanout, "apple,dart-scanout-default");
 	of_node_put(scanout);
+	/* The DART would need the boot layer's second plane mapped too. */
+	if (want && adbe->full_layer) {
+		dev_info(dev, "two-plane boot layer: scanout stays in bypass\n");
+		want = false;
+	}
+
 	dart_scanout = false;
 	if (scanout && want) {
 		ret = adbe_dart_init(adbe);
