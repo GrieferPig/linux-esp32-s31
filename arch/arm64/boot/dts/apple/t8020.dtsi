@@ -536,6 +536,8 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 454 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
+			/* ADT: USB-DART has no power state of its own, it is USB's */
+			power-domains = <&ps_usb>;
 		};
 
 		bus@239000000 {
