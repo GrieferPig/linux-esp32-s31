@@ -71,6 +71,14 @@
 	power-domains = <&ps_disp0_fe &ps_disp0_be &ps_mipi_dsi>;
 };
 
+/*
+ * The AOP's GPIOs carry the PMU's interrupt line, the RTC alarm's wake: off
+ * in suspend to idle, nothing woke the phone.
+ */
+&ps_aop_gpio {
+	apple,always-on;
+};
+
 /* The LCD sleeps, and its backlight is off, while the display is blanked. */
 &lcd {
 	backlight = <&dwi_bl>;
@@ -145,6 +153,10 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 			gpio-reserved-ranges = <0 8>, <9 1>, <12 9>;
+			/* the PMU's interrupt line: AOP GPIO 26, active low */
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupts-extended = <&pinctrl_aop 26 IRQ_TYPE_LEVEL_LOW>;
 		};
 
 		rtc@500 {
@@ -152,6 +164,10 @@
 			reg = <0x500 0x10>;
 			nvmem-cells = <&rtc_offset>;
 			nvmem-cell-names = "rtc_offset";
+			/* PMU event 16: the alarm, which wakes the system */
+			interrupt-parent = <&pmu_gpio>;
+			interrupts = <16 IRQ_TYPE_EDGE_RISING>;
+			wakeup-source;
 		};
 
 		nvmem@5000 {
