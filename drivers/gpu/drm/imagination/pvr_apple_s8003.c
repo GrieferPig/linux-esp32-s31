@@ -519,6 +519,7 @@ enum s8003_refusal {
 	S8003_REFUSED_PREPARE_RT,	/* at the ioctl: the target */
 	S8003_REFUSED_PREPARE_SAMPLES,	/* at the ioctl: more than one sample */
 	S8003_REFUSED_PREPARE_RING,	/* at the ioctl: region headers not a mirrored ring */
+	S8003_REFUSED_FW_DEP,		/* firmware-held render dependency lost */
 	S8003_REFUSALS
 };
 
@@ -533,6 +534,7 @@ static const char *const s8003_refusal_name[S8003_REFUSALS] = {
 	[S8003_REFUSED_PREPARE_RT] = "prepare_rt",
 	[S8003_REFUSED_PREPARE_SAMPLES] = "prepare_samples",
 	[S8003_REFUSED_PREPARE_RING] = "prepare_ring",
+	[S8003_REFUSED_FW_DEP] = "fw_dep",
 };
 
 struct s8003_vm {
@@ -641,7 +643,7 @@ struct pvr_apple_s8003 {
 	unsigned long wb_sets;
 	struct s8003_vm *pm_last, *pm_prev; /* last two scenes for cache-line reads */
 	u64 gpu_ticks[2], gpu_jobs[2], gpu_zero[2]; /* retired TA/3D phase times */
-	u64 fw_dep_geom, fw_dep_frag, fw_dep_cpu, pm_records;
+	u64 fw_dep_geom, fw_dep_frag, fw_dep_frag_ring, fw_dep_cpu, pm_records;
 	/*
 	 * A9 per-phase firmware timestamps (debugfs apple_jobs), shared memory
 	 * only: @a9_kick, @a9_ta_dep and @a9_frag_ta are written at submit
@@ -3134,6 +3136,7 @@ static void s8003_debugfs_reset(struct pvr_apple *apple)
 	memset(s->a9_frag_end_seq, 0, sizeof(s->a9_frag_end_seq));
 	WRITE_ONCE(s->fw_dep_geom, 0);
 	WRITE_ONCE(s->fw_dep_frag, 0);
+	WRITE_ONCE(s->fw_dep_frag_ring, 0);
 	WRITE_ONCE(s->fw_dep_cpu, 0);
 	WRITE_ONCE(s->pm_records, 0);
 	for (i = 0; i < S8003_REFUSALS; i++)
@@ -3162,8 +3165,10 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   mul_u64_u32_div(READ_ONCE(s->gpu_ticks[1]), 125, 3),
 		   READ_ONCE(s->gpu_jobs[0]), READ_ONCE(s->gpu_jobs[1]),
 		   READ_ONCE(s->gpu_zero[0]), READ_ONCE(s->gpu_zero[1]));
-	seq_printf(m, "fw_deps geom %llu frag %llu cpu_fallback %llu pm_records %llu\n",
-		   READ_ONCE(s->fw_dep_geom), READ_ONCE(s->fw_dep_frag),
+	seq_printf(m, "fw_deps geom %llu frag %llu (ta %llu ring %llu) cpu_fallback %llu pm_records %llu\n",
+		   READ_ONCE(s->fw_dep_geom),
+		   READ_ONCE(s->fw_dep_frag) + READ_ONCE(s->fw_dep_frag_ring),
+		   READ_ONCE(s->fw_dep_frag), READ_ONCE(s->fw_dep_frag_ring),
 		   READ_ONCE(s->fw_dep_cpu), READ_ONCE(s->pm_records));
 	seq_puts(m, "a9 refused");
 	for (i = 0; i < S8003_REFUSALS; i++)
@@ -3428,6 +3433,10 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_RT,
 					  "rt derive");
+	err = pvr_apple_job_fw_deps(job, &dg, &df, &hg, &hf);
+	if (err)
+		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_FW_DEP,
+					  "render dependency lost");
 	/* The VM's sets were taken when the job was ordered (pvr_apple_s8003_vm_scenes()) */
 	for (i = 0; i < 2 && !pm; i++)
 		if (vm->pm[i].set >= 0 && vm->pm[i].ready &&
@@ -3505,10 +3514,8 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 		if ((s32)(done - pm->rec_seq) < 0)
 			pm_record = true;
 	}
-	err = pvr_apple_job_fw_deps(job, &dg, &df, &hg, &hf);
-	if (err)
-		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_NO_GEOM,
-					  "render dependency lost");
+	if (hf && (s32)(pvr_apple_s8003_engine_done(apple, APPLE_ENGINE_FRAG) - df) >= 0)
+		hf = false;
 	wait_stamp = s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4;
 	wait_seq = pm_record ? 0 : pm->rec_seq;
 	if (pm_record) {
@@ -3586,13 +3593,15 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	seq = apple->frag_seq + 1;
 	err = pvr_apple_job_fw_deps(job, &dg, &df, &hg, &hf);
 	if (err)
-		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_NO_GEOM,
+		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_FW_DEP,
 					  "render dependency lost");
 	wait_seq = pm->ta_seq;
 	if (hg && (s32)(dg - wait_seq) > 0) {
 		wait_seq = dg;
 		s->fw_dep_frag++;
 	}
+	if (hf)
+		s->fw_dep_frag_ring++;
 	gpu_ticks = s8003_job_ticks(p, seq, true);
 	err = s8003_fill_3d(p + s8003_slot_of(seq, true).w, job->cmd, job->hwrt, &rt);
 	if (err)

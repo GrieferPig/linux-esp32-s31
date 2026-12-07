@@ -2299,8 +2299,9 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 int pvr_apple_job_add_deps(struct pvr_job *job)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
-	struct dma_fence *last;
+	struct dma_fence *last, *last_sched = NULL;
 	unsigned int scenes = 1;
+	int err;
 
 	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY && job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
 		return 0;
@@ -2308,16 +2309,34 @@ int pvr_apple_job_add_deps(struct pvr_job *job)
 	/* Take this VM's first scene even when another VM rendered last. */
 	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY && apple->chip->vm_scenes)
 		scenes = apple->chip->vm_scenes(apple, job->ctx->vm_ctx);
-	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT)
+	if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT) {
 		last = apple->last_geom;
-	else if (apple->chip->scenes > 1 && apple->last_frag_vm == job->ctx->vm_ctx &&
-		 scenes > 1)
+	} else if (apple->chip->scenes > 1 && apple->last_frag_vm == job->ctx->vm_ctx &&
+		   scenes > 1) {
 		last = apple->prev_frag;
-	else
+		/*
+		 * Keep the previous pair's fragment job scheduled before this
+		 * geometry job runs, even across contexts in the same VM or
+		 * uncombined submits, so s8003_submit_geom() cannot reclaim
+		 * that scene's PM set while its td_seq is still 0.
+		 */
+		if (apple->last_frag) {
+			struct drm_sched_fence *s = to_drm_sched_fence(apple->last_frag);
+
+			if (s)
+				last_sched = dma_fence_get(&s->scheduled);
+		}
+	} else {
 		last = apple->last_frag;
+	}
 	last = dma_fence_get(last);
 	spin_unlock_irq(&apple->fence_lock);
-	return last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+	err = last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+	if (err) {
+		dma_fence_put(last_sched);
+		return err;
+	}
+	return last_sched ? drm_sched_job_add_dependency(&job->base, last_sched) : 0;
 }
 
 /**
@@ -2326,7 +2345,9 @@ int pvr_apple_job_add_deps(struct pvr_job *job)
  * @f: Unwrapped dependency fence.
  *
  * Return: true iff @f is an unsignaled finished fence of another render job
- * on the same Apple device and the chip supports firmware-side render waits.
+ * in the same VM on the same Apple device and the chip supports firmware-side
+ * render waits. Cross-VM scenes are already serialized on the CPU by
+ * pvr_apple_job_add_deps().
  */
 bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
 {
@@ -2348,7 +2369,8 @@ bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
 	if (!pvr_apple_sched_is_render(s->sched))
 		return false;
 	queue = container_of(s->sched, struct pvr_queue, scheduler);
-	return queue->ctx->pvr_dev == job->pvr_dev;
+	return queue->ctx->pvr_dev == job->pvr_dev &&
+	       queue->ctx->vm_ctx == job->ctx->vm_ctx;
 }
 
 /**
@@ -2422,7 +2444,22 @@ int pvr_apple_job_fw_deps(struct pvr_job *job, u32 *geom, u32 *frag,
 		s = to_drm_sched_fence(f);
 		rcu_read_lock();
 		parent = smp_load_acquire(&s->parent);
-		if (!parent || parent->ops != &pvr_apple_fence_ops) {
+		if (!parent) {
+			rcu_read_unlock();
+			/*
+			 * drm_sched signals scheduled with parent == NULL
+			 * before signaling finished when a job's run_job failed
+			 * or its entity was killed. That job never entered the
+			 * firmware, so skip it as drm_sched would once finished
+			 * signals rather than cancelling this job and cascading
+			 * refusals down the queue.
+			 */
+			if (dma_fence_is_signaled(&s->scheduled) &&
+			    !READ_ONCE(apple->fault))
+				continue;
+			return -ECANCELED;
+		}
+		if (parent->ops != &pvr_apple_fence_ops) {
 			rcu_read_unlock();
 			return -ECANCELED;
 		}
