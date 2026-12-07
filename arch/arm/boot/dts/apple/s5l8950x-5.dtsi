@@ -10,6 +10,7 @@
 
 #include "s5l8950x.dtsi"
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 
 / {
@@ -24,6 +25,19 @@
 		bluetooth0 = &bluetooth;
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi;
+	};
+
+	/*
+	 * The cameras' supply: the live ADT isp function-cam0_ldo is SoC
+	 * GPIO 0x0406 = 38, an external LDO's enable, active high;
+	 * AppleH4CamIn switches it for sensor-type 9.
+	 */
+	camera_vdd: regulator-camera {
+		compatible = "regulator-fixed";
+		regulator-name = "camera-cam0-ldo";
+		gpio = <&gpio 38 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
 	};
 
 	/*
@@ -90,6 +104,21 @@
 	uart3_pins: uart3-pins {
 		pins = "gpio32", "gpio33", "gpio34", "gpio35";
 		function = "periph";
+	};
+
+	/*
+	 * The camera sensors' clocks: ADT isp function-sensor_extclk 0x0903
+	 * (pin 75) and function-sensor_extclk2 0x0905 (pin 77), the
+	 * peripheral function while the ISP runs, GPIO (low) otherwise.
+	 */
+	camera_clk_pins: camera-clk-pins {
+		pins = "gpio75", "gpio77";
+		function = "periph";
+	};
+
+	camera_clk_idle: camera-clk-idle {
+		pins = "gpio75", "gpio77";
+		function = "gpio";
 	};
 };
 
@@ -225,6 +254,20 @@
 		charger@3f {
 			compatible = "apple,pmu-d1972-charger";
 			reg = <0x3f>;
+		};
+
+		/*
+		 * The rear camera's lens actuator: ADT isp function-focus_ldo
+		 * = PMU 0x0303 (LDO 3).  12H321's AppleD1972PMU LDO table
+		 * (0x80d17ec8, 12 bytes an entry) gives LDO 3: 1.8 V base,
+		 * 50 mV steps, voltage register 0x30, enable register 0x21
+		 * bit 0x02.
+		 */
+		focus_ldo: focus_ldo@21 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x21>;
+			mask = <0x02>;
+			enable = <0x02>;
 		};
 	};
 
@@ -390,4 +433,27 @@
 		apple,host-ready-gpios = <&gpio 54 0>;
 		apple,device-ready-gpios = <&gpio 57 0>;
 	};
+};
+
+&isp_ps {
+	status = "okay";
+};
+
+/*
+ * The cameras.  Sensor enables: function-sensor_shutdown 0x0902 (74) and
+ * _2 0x0904 (76), active high (the ADT flags' polarity byte is 0, as on
+ * the active-high cam0_ldo; the active-low resets and chip selects have
+ * 1).  function-strobe_pwr_en 0x0b06 (94): iOS raises it with them.
+ */
+&isp {
+	vdd-supply = <&camera_vdd>;
+	focus-supply = <&focus_ldo>;
+	pinctrl-names = "active", "idle";
+	pinctrl-0 = <&camera_clk_pins>;
+	pinctrl-1 = <&camera_clk_idle>;
+	rear-enable-gpios = <&gpio 74 GPIO_ACTIVE_HIGH>;
+	front-enable-gpios = <&gpio 76 GPIO_ACTIVE_HIGH>;
+	strobe-power-gpios = <&gpio 94 GPIO_ACTIVE_HIGH>;
+	apple,sensor-type = <9>;
+	status = "okay";
 };
