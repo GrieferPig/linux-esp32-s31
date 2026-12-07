@@ -19,6 +19,7 @@
 #include <linux/errno.h>
 #include <linux/export.h>
 #include <linux/math64.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
@@ -236,3 +237,138 @@ enum apple_sftl_lwvm_page apple_sftl_lwvm_view_map(const struct apple_sftl_lwvm_
 	return APPLE_SFTL_LWVM_PAGE_DISK;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_view_map);
+
+/* 0fc63daf-8483-4772-8e79-3d69d8477de4 (Linux filesystem data), LwVM network byte order. */
+static const u8 lwvm_type_linux[16] = {
+	0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
+	0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+};
+
+/* bc13c2ff-59e6-4262-a352-b275fd6f7172 (XBOOTLDR), LwVM network byte order. */
+static const u8 lwvm_type_xbootldr[16] = {
+	0xbc, 0x13, 0xc2, 0xff, 0x59, 0xe6, 0x42, 0x62,
+	0xa3, 0x52, 0xb2, 0x75, 0xfd, 0x6f, 0x71, 0x72,
+};
+
+#define LWVM_ID_OFFSET		0x10
+#define LWVM_SENTINEL_HEAD	0xf000U
+#define LWVM_SENTINEL_FREE	0xf111U
+#define LWVM_SENTINEL_PAST	0xf3ffU
+
+static bool lwvm_writable_type(const u8 *type_guid)
+{
+	return !memcmp(type_guid, lwvm_type_linux, sizeof(lwvm_type_linux)) ||
+	       !memcmp(type_guid, lwvm_type_xbootldr, sizeof(lwvm_type_xbootldr));
+}
+
+int apple_sftl_lwvm_build_fence(const u8 *primary, const u8 *backup,
+				u64 media_bytes, struct apple_sftl_lwvm_fence *fence)
+{
+	struct apple_sftl_lwvm *lwvm;
+	u32 i, j, k;
+	int ret;
+
+	if (!primary || !backup || !fence)
+		return -EINVAL;
+	memset(fence, 0, sizeof(*fence));
+	if (memcmp(primary, backup, APPLE_SFTL_LWVM_HEADER_BYTES))
+		return -EUCLEAN;
+	lwvm = kzalloc(sizeof(*lwvm), GFP_KERNEL);
+	if (!lwvm)
+		return -ENOMEM;
+	ret = apple_sftl_lwvm_decode(primary, media_bytes, lwvm);
+	if (ret)
+		goto out;
+	if (!memchr_inv(primary + LWVM_ID_OFFSET, 0, 16)) {
+		ret = -EINVAL;
+		goto out;
+	}
+	for (i = 0; i < lwvm->nr_parts; i++) {
+		const struct apple_sftl_lwvm_part *p = &lwvm->parts[i];
+		const u8 *e = primary + LWVM_PARTS_OFFSET + i * LWVM_PART_BYTES;
+
+		if (p->error || p->mapped != p->nr_chunks ||
+		    !memchr_inv(e, 0, 16) || !memchr_inv(p->guid, 0, 16) ||
+		    p->begin < APPLE_SFTL_LWVM_HEADER_BYTES ||
+		    (p->begin | p->end) & (APPLE_SFTL_LWVM_HEADER_BYTES - 1) ||
+		    p->end > media_bytes) {
+			ret = -EINVAL;
+			goto out;
+		}
+		for (j = 0; j < i; j++) {
+			if (!memcmp(p->guid, lwvm->parts[j].guid, 16) ||
+			    (p->begin < lwvm->parts[j].end && p->end > lwvm->parts[j].begin)) {
+				ret = -EINVAL;
+				goto out;
+			}
+		}
+	}
+	for (k = 0; k < APPLE_SFTL_LWVM_CHUNKS; k++) {
+		u16 w = get_unaligned_le16(primary + LWVM_MAP_OFFSET + 2 * k);
+
+		if (w >> 12 != LWVM_CHUNK_FREE)
+			continue;
+		if (!k ? w != LWVM_SENTINEL_HEAD :
+		    k < lwvm->chunks ? w != LWVM_SENTINEL_FREE : w != LWVM_SENTINEL_PAST) {
+			ret = -EINVAL;
+			goto out;
+		}
+	}
+	fence->chunk_shift = lwvm->chunk_shift;
+	fence->chunks = lwvm->chunks;
+	for (i = 0; i < lwvm->nr_parts; i++) {
+		const struct apple_sftl_lwvm_part *p = &lwvm->parts[i];
+		const u8 *e = primary + LWVM_PARTS_OFFSET + i * LWVM_PART_BYTES;
+		u64 bytes = p->end - p->begin;
+		u64 first_page, nr_pages;
+
+		/* Only contiguous Linux/XBOOTLDR partitions are writable on applesftlN. */
+		if (p->pieced || !lwvm_writable_type(e))
+			continue;
+		first_page = (u64)p->chunk[0] << (lwvm->chunk_shift - 12);
+		nr_pages = bytes >> 12;
+		if (!nr_pages || first_page > U32_MAX || nr_pages > U32_MAX ||
+		    nr_pages - 1 > U32_MAX - first_page ||
+		    fence->nr_extents == ARRAY_SIZE(fence->extent)) {
+			ret = -EOVERFLOW;
+			goto out;
+		}
+		fence->extent[fence->nr_extents].first_page = first_page;
+		fence->extent[fence->nr_extents].nr_pages = nr_pages;
+		fence->nr_extents++;
+		fence->writable_count += p->nr_chunks;
+	}
+	ret = 0;
+out:
+	kfree(lwvm);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_build_fence);
+
+bool apple_sftl_lwvm_lba_writable(const struct apple_sftl_lwvm_fence *fence,
+				  u32 logical_page)
+{
+	return apple_sftl_lwvm_range_writable(fence, logical_page, 1);
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_lba_writable);
+
+bool apple_sftl_lwvm_range_writable(const struct apple_sftl_lwvm_fence *fence,
+				    u32 logical_page, u32 pages)
+{
+	u64 end;
+	u32 i;
+
+	if (!fence || !fence->chunk_shift || !pages ||
+	    pages - 1 > U32_MAX - logical_page)
+		return false;
+	end = (u64)logical_page + pages;
+	for (i = 0; i < fence->nr_extents; i++) {
+		u64 first = fence->extent[i].first_page;
+		u64 limit = first + fence->extent[i].nr_pages;
+
+		if (logical_page >= first && end <= limit)
+			return true;
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_range_writable);

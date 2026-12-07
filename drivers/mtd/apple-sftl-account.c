@@ -14,10 +14,6 @@
 #include "apple-sftl-account.h"
 #include "apple-sftl-reclaim.h"
 
-#define SFTL_STATS_START	4	/* 64 GB writer accounting: 16 KiB pages */
-#define SFTL_SB_START		8
-#define SFTL_USER_SEQ_START	16
-#define SFTL_READ_COUNT_START	28
 #define SFTL_SB_ENTRY_BYTES	8
 #define SFTL_SB_PER_RECORD	(APPLE_SFTL_CHUNK / SFTL_SB_ENTRY_BYTES)
 #define SFTL_MAX_WEAR		0xffff
@@ -27,6 +23,93 @@ static u32 sftl_section_records(u32 subblocks, u32 per_record, u32 lpp)
 {
 	return round_up(DIV_ROUND_UP(subblocks, per_record), lpp);
 }
+
+bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
+{
+	struct apple_sftl_layout layout = {};
+	u32 sb_records, user_records, read_records;
+
+	if (!out)
+		return false;
+	if (subblocks == APPLE_SFTL_SUBBLOCKS && (!lpp || lpp == 4)) {
+		layout.subblocks = subblocks;
+		layout.lpp = 4;
+		layout.stride = APPLE_SFTL_STRIDE;
+		layout.lane_slots = 512;
+		layout.logical_pages = APPLE_SFTL_LOGICAL_PAGES;
+		layout.unmapped_sentinel = 0x1ffffffU;
+		layout.map_batch = APPLE_SFTL_NATIVE_MAP_BATCH;
+		layout.map_min = APPLE_SFTL_NATIVE_MAP_BATCH;
+		layout.footer_max = 32;
+	} else if (subblocks == APPLE_SFTL_64GB_8K_SUBBLOCKS && (!lpp || lpp == 2)) {
+		layout.subblocks = subblocks;
+		layout.lpp = 2;
+		layout.stride = APPLE_SFTL_STRIDE;
+		layout.lane_slots = 512;
+		layout.logical_pages = APPLE_SFTL_LOGICAL_PAGES;
+		layout.unmapped_sentinel = 0x1ffffffU;
+		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
+		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
+		layout.footer_max = 32;
+	} else {
+		return false;
+	}
+	sb_records = sftl_section_records(subblocks, SFTL_SB_PER_RECORD, layout.lpp);
+	user_records = sftl_section_records(subblocks, APPLE_SFTL_CHUNK / 16, layout.lpp);
+	read_records = sftl_section_records(subblocks, APPLE_SFTL_CHUNK / 4, layout.lpp);
+	layout.provider_limit = layout.subblocks * layout.stride;
+	layout.stats_start = layout.lpp;
+	layout.sb_start = 2U * layout.lpp;
+	layout.user_seq_start = layout.sb_start + sb_records;
+	layout.read_count_start = layout.user_seq_start + user_records;
+	layout.opaque_records = layout.read_count_start + read_records;
+	*out = layout;
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_layout_for);
+
+bool apple_sftl_records_layout(const struct apple_sftl_context_record *records,
+			       u32 count, struct apple_sftl_layout *out)
+{
+	struct apple_sftl_layout layout;
+	u32 tail;
+
+	if (!records || !out)
+		return false;
+	if (count >= 4 && records[3].meta[1] == 1) {
+		tail = get_unaligned_le32(records[3].data + APPLE_SFTL_CHUNK - 4);
+		if (apple_sftl_layout_for(tail, 4, &layout)) {
+			*out = layout;
+			return true;
+		}
+	}
+	if (count >= 2 && records[1].meta[1] == 1 && (count < 3 || records[2].meta[1] != 1)) {
+		tail = get_unaligned_le32(records[1].data + APPLE_SFTL_CHUNK - 4);
+		if (apple_sftl_layout_for(tail, 2, &layout)) {
+			*out = layout;
+			return true;
+		}
+	}
+	return false;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_records_layout);
+
+bool apple_sftl_snapshot_layout(const struct apple_sftl_snapshot *snapshot,
+				struct apple_sftl_layout *out)
+{
+	if (!snapshot || !out)
+		return false;
+	if (snapshot->subblocks || snapshot->lpp) {
+		u32 subblocks = snapshot->subblocks ? snapshot->subblocks : APPLE_SFTL_SUBBLOCKS;
+
+		return apple_sftl_layout_for(subblocks, snapshot->lpp, out);
+	}
+	if (snapshot->opaque && apple_sftl_records_layout(snapshot->opaque,
+							  snapshot->nr_opaque, out))
+		return true;
+	return apple_sftl_layout_for(APPLE_SFTL_SUBBLOCKS, 4, out);
+}
+EXPORT_SYMBOL_GPL(apple_sftl_snapshot_layout);
 
 /*
  * The fixed native records are, in order: base (one page), statistics (one
@@ -110,22 +193,27 @@ void apple_sftl_summarize_user_seq(struct apple_sftl_user_seq *out, const u8 *ru
 }
 EXPORT_SYMBOL_GPL(apple_sftl_summarize_user_seq);
 
-static bool sftl_native_prefix(const struct apple_sftl_context_record *records, u32 count)
+static bool sftl_native_prefix_layout(const struct apple_sftl_context_record *records,
+				      u32 count, struct apple_sftl_layout *out)
 {
+	struct apple_sftl_layout layout;
 	u32 i;
 
-	if (!records || count < APPLE_SFTL_ACCOUNT_RECORDS ||
-	    get_unaligned_le32(records[3].data + APPLE_SFTL_CHUNK - 4) != APPLE_SFTL_SUBBLOCKS)
+	if (!apple_sftl_records_layout(records, count, &layout) ||
+	    count < layout.opaque_records)
 		return false;
-	for (i = 0; i < APPLE_SFTL_ACCOUNT_RECORDS; i++)
-		if (!apple_sftl_native_context_tag(i, records[i].meta))
+	for (i = 0; i < layout.opaque_records; i++)
+		if (!apple_sftl_native_context_tag_lpp(layout.subblocks, layout.lpp,
+						       i, records[i].meta))
 			return false;
+	*out = layout;
 	return true;
 }
 
-static u8 *sftl_sb_entry(struct apple_sftl_context_record *records, u32 block)
+static u8 *sftl_sb_entry(struct apple_sftl_context_record *records,
+			 const struct apple_sftl_layout *layout, u32 block)
 {
-	u32 record = SFTL_SB_START + block / SFTL_SB_PER_RECORD;
+	u32 record = layout->sb_start + block / SFTL_SB_PER_RECORD;
 	u32 offset = block % SFTL_SB_PER_RECORD * SFTL_SB_ENTRY_BYTES;
 
 	return records[record].data + offset;
@@ -166,16 +254,20 @@ int apple_sftl_account_plan_allocation(const struct apple_sftl_snapshot *runtime
 	struct sftl_free_block pool[APPLE_SFTL_CLEAN_POOL];
 	struct sftl_free_block clean = { U32_MAX, U32_MAX }, least = clean;
 	struct apple_sftl_allocation result = {};
+	struct apple_sftl_layout layout;
 	u32 i, nr_clean = 0;
 	bool erased = false;
 
-	if (!plan || !runtime || runtime->nr_opaque != APPLE_SFTL_ACCOUNT_RECORDS ||
-	    !sftl_native_prefix(runtime->opaque, runtime->nr_opaque))
+	if (!plan || !runtime ||
+	    !sftl_native_prefix_layout(runtime->opaque, runtime->nr_opaque, &layout) ||
+	    runtime->nr_opaque != layout.opaque_records ||
+	    (runtime->subblocks && runtime->subblocks != layout.subblocks) ||
+	    (runtime->lpp && runtime->lpp != layout.lpp))
 		return -EINVAL;
 	for (i = 0; i < ARRAY_SIZE(pool); i++)
 		pool[i] = (struct sftl_free_block) { U32_MAX, SFTL_MAX_WEAR };
-	for (i = 0; i < APPLE_SFTL_SUBBLOCKS; i++) {
-		const u8 *entry = sftl_sb_entry(runtime->opaque, i);
+	for (i = 0; i < layout.subblocks; i++) {
+		const u8 *entry = sftl_sb_entry(runtime->opaque, &layout, i);
 		u32 wear = get_unaligned_le16(entry + 6);
 
 		if (entry[0] != 1 && entry[0] != 2 && entry[0] != 9)
@@ -202,7 +294,7 @@ int apple_sftl_account_plan_allocation(const struct apple_sftl_snapshot *runtime
 		erased |= pool[i].block == result.landing;
 		nr_clean++;
 	}
-	if (!erased && sftl_sb_entry(runtime->opaque, result.landing)[0] != 1) {
+	if (!erased && sftl_sb_entry(runtime->opaque, &layout, result.landing)[0] != 1) {
 		/* The native halfword wraps. Leave that policy unqualified. */
 		if (least.wear == SFTL_MAX_WEAR)
 			return -EOVERFLOW;
@@ -214,32 +306,40 @@ int apple_sftl_account_plan_allocation(const struct apple_sftl_snapshot *runtime
 EXPORT_SYMBOL_GPL(apple_sftl_account_plan_allocation);
 
 static bool sftl_account_context_pair(struct apple_sftl_context_record *records, u32 count,
-				      const u32 blocks[2])
+				      const u32 blocks[2], struct apple_sftl_layout *out)
 {
+	struct apple_sftl_layout layout;
 	u32 i;
 
-	if (!blocks || blocks[0] == blocks[1] || !sftl_native_prefix(records, count))
+	if (!blocks || blocks[0] == blocks[1] ||
+	    !sftl_native_prefix_layout(records, count, &layout))
 		return false;
 	for (i = 0; i < 2; i++) {
 		const u8 *entry;
 
-		if (!blocks[i] || blocks[i] >= APPLE_SFTL_SUBBLOCKS)
+		if (!blocks[i] || blocks[i] >= layout.subblocks)
 			return false;
-		entry = sftl_sb_entry(records, blocks[i]);
+		entry = sftl_sb_entry(records, &layout, blocks[i]);
 		/* Recovery assigns class 7 to context (0x1f) at 0x8108d762.
 		 * The context allocator independently assigns it at 0x810937a4.
 		 */
 		if (entry[0] != 7 || get_unaligned_le16(entry + 2))
 			return false;
 	}
+	if (out)
+		*out = layout;
 	return true;
 }
 
 bool apple_sftl_account_context_pair(const struct apple_sftl_snapshot *snapshot,
 				    const u32 blocks[2])
 {
-	return snapshot && snapshot->nr_opaque == APPLE_SFTL_ACCOUNT_RECORDS &&
-		sftl_account_context_pair(snapshot->opaque, snapshot->nr_opaque, blocks);
+	struct apple_sftl_layout layout;
+
+	return snapshot &&
+		sftl_account_context_pair(snapshot->opaque, snapshot->nr_opaque,
+					  blocks, &layout) &&
+		snapshot->nr_opaque == layout.opaque_records;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_account_context_pair);
 
@@ -251,38 +351,43 @@ bool apple_sftl_account_gc_image(const struct apple_sftl_snapshot *before,
 				 const struct apple_sftl_checkpoint *image, const u32 blocks[2],
 				 u32 donor, u32 landing, u32 live, u16 footer_chunks)
 {
+	struct apple_sftl_layout layout, img_layout;
 	u32 block, old, i, seen = 0, reads_per_record = APPLE_SFTL_CHUNK / sizeof(u32);
 	const u8 *old_source, *source, *destination, *reads;
 
-	if (!sftl_native_prefix(before->opaque, before->nr_opaque) ||
-	    image->count <= APPLE_SFTL_ACCOUNT_RECORDS ||
-	    !sftl_account_context_pair(image->records, image->count, blocks) ||
-	    !donor || donor >= APPLE_SFTL_SUBBLOCKS || !landing || landing >= APPLE_SFTL_SUBBLOCKS ||
-	    !live || footer_chunks < 4 || footer_chunks > 32 || footer_chunks % 4)
+	if (!sftl_native_prefix_layout(before->opaque, before->nr_opaque, &layout) ||
+	    before->nr_opaque != layout.opaque_records ||
+	    !sftl_account_context_pair(image->records, image->count, blocks, &img_layout) ||
+	    img_layout.subblocks != layout.subblocks || img_layout.lpp != layout.lpp ||
+	    image->count <= layout.opaque_records ||
+	    !donor || donor >= layout.subblocks || !landing || landing >= layout.subblocks ||
+	    !live || footer_chunks < layout.lpp || footer_chunks > layout.footer_max ||
+	    footer_chunks % layout.lpp)
 		return false;
 	/* This bounded path retires one previously occupied context block.
 	 * The save names freshly allocated sites and still serializes the old
 	 * role/wear before any retirement, including when the old site is full.
 	 */
 	old = get_unaligned_le32(before->opaque[0].data + 4);
-	if (!old || old >= APPLE_SFTL_SUBBLOCKS || old == blocks[0] || old == blocks[1] ||
-	    sftl_sb_entry(before->opaque, old)[0] != 7 ||
-	    get_unaligned_le16(sftl_sb_entry(before->opaque, old) + 6) == SFTL_MAX_WEAR ||
-	    memcmp(sftl_sb_entry(before->opaque, old), sftl_sb_entry(image->records, old), 8))
+	if (!old || old >= layout.subblocks || old == blocks[0] || old == blocks[1] ||
+	    sftl_sb_entry(before->opaque, &layout, old)[0] != 7 ||
+	    get_unaligned_le16(sftl_sb_entry(before->opaque, &layout, old) + 6) == SFTL_MAX_WEAR ||
+	    memcmp(sftl_sb_entry(before->opaque, &layout, old),
+		   sftl_sb_entry(image->records, &layout, old), 8))
 		return false;
 	for (i = 0; i < 2; i++) {
-		const u8 *prior = sftl_sb_entry(before->opaque, blocks[i]);
-		const u8 *next = sftl_sb_entry(image->records, blocks[i]);
+		const u8 *prior = sftl_sb_entry(before->opaque, &layout, blocks[i]);
+		const u8 *next = sftl_sb_entry(image->records, &layout, blocks[i]);
 
 		if (prior[0] != 1 || get_unaligned_le16(prior + 2) ||
 		    (i == 1 && get_unaligned_le16(prior + 6) == SFTL_MAX_WEAR) ||
 		    get_unaligned_le16(prior + 6) != get_unaligned_le16(next + 6))
 			return false;
 	}
-	old_source = sftl_sb_entry(before->opaque, donor);
-	source = sftl_sb_entry(image->records, donor);
-	destination = sftl_sb_entry(image->records, landing);
-	reads = image->records[SFTL_READ_COUNT_START + donor / reads_per_record].data +
+	old_source = sftl_sb_entry(before->opaque, &layout, donor);
+	source = sftl_sb_entry(image->records, &layout, donor);
+	destination = sftl_sb_entry(image->records, &layout, landing);
+	reads = image->records[layout.read_count_start + donor / reads_per_record].data +
 		(donor % reads_per_record) * sizeof(u32);
 	if (old_source[0] != 3 || source[0] != 9 || source[1] != old_source[1] ||
 	    get_unaligned_le16(source + 6) == SFTL_MAX_WEAR ||
@@ -291,8 +396,8 @@ bool apple_sftl_account_gc_image(const struct apple_sftl_snapshot *before,
 	    get_unaligned_le16(source + 2) || get_unaligned_le32(reads) ||
 	    destination[0] != 4 || destination[1] || get_unaligned_le16(destination + 2) != live)
 		return false;
-	for (block = 0; block < APPLE_SFTL_SUBBLOCKS; block++) {
-		const u8 *entry = sftl_sb_entry(image->records, block);
+	for (block = 0; block < layout.subblocks; block++) {
+		const u8 *entry = sftl_sb_entry(image->records, &layout, block);
 
 		if (entry[0] != 4)
 			continue;
@@ -306,13 +411,14 @@ bool apple_sftl_account_gc_image(const struct apple_sftl_snapshot *before,
 int apple_sftl_account_user_seq(struct apple_sftl_snapshot *snapshot,
 				const struct apple_sftl_user_seq *updates)
 {
+	struct apple_sftl_layout layout;
 	u32 block, per_record = APPLE_SFTL_CHUNK / sizeof(*updates);
 
-	if (snapshot->nr_opaque != APPLE_SFTL_ACCOUNT_RECORDS ||
-	    !sftl_native_prefix(snapshot->opaque, snapshot->nr_opaque))
+	if (!sftl_native_prefix_layout(snapshot->opaque, snapshot->nr_opaque, &layout) ||
+	    snapshot->nr_opaque != layout.opaque_records)
 		return -EBADMSG;
-	for (block = 0; block < APPLE_SFTL_SUBBLOCKS; block++) {
-		u32 record = SFTL_USER_SEQ_START + block / per_record;
+	for (block = 0; block < layout.subblocks; block++) {
+		u32 record = layout.user_seq_start + block / per_record;
 		u32 offset = block % per_record * sizeof(*updates);
 
 		/* A native close always has a nonzero sample count. */
@@ -323,22 +429,27 @@ int apple_sftl_account_user_seq(struct apple_sftl_snapshot *snapshot,
 	return 0;
 }
 
-static int sftl_account_layout(const struct apple_sftl_checkpoint *image)
+static int sftl_account_layout(const struct apple_sftl_checkpoint *image,
+			       struct apple_sftl_layout *out)
 {
+	struct apple_sftl_layout layout;
 	u32 i;
 
-	if (image->count <= APPLE_SFTL_ACCOUNT_RECORDS || image->count % 4 ||
-	    !sftl_native_prefix(image->records, image->count))
+	if (!sftl_native_prefix_layout(image->records, image->count, &layout) ||
+	    image->count <= layout.opaque_records || image->count % layout.lpp)
 		return -EOPNOTSUPP;
-	for (i = APPLE_SFTL_ACCOUNT_RECORDS; i < image->count; i++)
-		if (!apple_sftl_native_context_tag(i, image->records[i].meta))
+	for (i = layout.opaque_records; i < image->count; i++)
+		if (!apple_sftl_native_context_tag_lpp(layout.subblocks, layout.lpp,
+						       i, image->records[i].meta))
 			return -EOPNOTSUPP;
+	*out = layout;
 	return 0;
 }
 
-static u8 *sftl_stats(struct apple_sftl_checkpoint *image, u8 **provider_stats)
+static u8 *sftl_stats(struct apple_sftl_checkpoint *image,
+		      const struct apple_sftl_layout *layout, u8 **provider_stats)
 {
-	u8 *payload = image->records[SFTL_STATS_START].data;
+	u8 *payload = image->records[layout->stats_start].data;
 	u32 i, offset = sizeof(u32);
 
 	/* The measured stats payload is a word-counted TLV list. IDs 1..43
@@ -372,10 +483,12 @@ static u8 *sftl_stats(struct apple_sftl_checkpoint *image, u8 **provider_stats)
 int apple_sftl_account_read_stats(struct apple_sftl_checkpoint *image,
 				  const struct apple_sftl_gc_io *io, void *priv)
 {
+	struct apple_sftl_layout layout;
 	u8 *data[2];
 	int ret;
 
-	if (!sftl_stats(image, data))
+	if (!image || !image->records || sftl_account_layout(image, &layout) ||
+	    !sftl_stats(image, &layout, data))
 		return -EBADMSG;
 	ret = io->read_native_stats(priv, 255, data[0], 88);
 	if (ret != 88)
@@ -395,24 +508,28 @@ static u8 *sftl_stat(u8 *stats, u32 id)
  */
 int apple_sftl_account_retire(struct apple_sftl_checkpoint *image, u32 block, const u8 *footer_meta)
 {
+	struct apple_sftl_layout layout;
 	u32 reads_per_record = APPLE_SFTL_CHUNK / sizeof(u32);
 	u8 *entry, *reads;
 	u16 chunks;
 	int ret;
 
-	if (!image || !image->records || !footer_meta || !block || block >= APPLE_SFTL_SUBBLOCKS)
+	if (!image || !image->records || !footer_meta || !block)
 		return -EINVAL;
-	ret = sftl_account_layout(image);
+	ret = sftl_account_layout(image, &layout);
 	if (ret)
 		return ret;
+	if (block >= layout.subblocks)
+		return -EINVAL;
 	chunks = get_unaligned_le16(footer_meta + 12);
-	if (footer_meta[0] != 0x1c || chunks < 4 || chunks > 32 || chunks % 4 ||
-	    footer_meta[1] >> 1 != chunks || get_unaligned_le16(footer_meta + 14) != 0xffff)
+	if (footer_meta[0] != 0x1c || chunks < layout.lpp || chunks > layout.footer_max ||
+	    chunks % layout.lpp || footer_meta[1] >> 1 != chunks ||
+	    get_unaligned_le16(footer_meta + 14) != 0xffff)
 		return -EOPNOTSUPP;
-	entry = sftl_sb_entry(image->records, block);
+	entry = sftl_sb_entry(image->records, &layout, block);
 	if (entry[0] != 3 || entry[1] != footer_meta[1] || get_unaligned_le16(entry + 2))
 		return -EOPNOTSUPP;
-	reads = image->records[SFTL_READ_COUNT_START + block / reads_per_record].data +
+	reads = image->records[layout.read_count_start + block / reads_per_record].data +
 		(block % reads_per_record) * sizeof(u32);
 	/* At 0x81090ade final invalidation only updates the entry and runtime
 	 * totals. A save can see the previous cached free and data statistics.
@@ -426,17 +543,20 @@ EXPORT_SYMBOL_GPL(apple_sftl_account_retire);
 int apple_sftl_account_release(struct apple_sftl_checkpoint *image, u32 block,
 			       enum apple_sftl_release event)
 {
+	struct apple_sftl_layout layout;
 	u8 *entry;
 	u16 wear;
 	int ret;
 
-	if (!image || !image->records || !block || block >= APPLE_SFTL_SUBBLOCKS ||
+	if (!image || !image->records || !block ||
 	    (event != APPLE_SFTL_ERASED_DONOR && event != APPLE_SFTL_RELEASED_CONTEXT))
 		return -EINVAL;
-	ret = sftl_account_layout(image);
+	ret = sftl_account_layout(image, &layout);
 	if (ret)
 		return ret;
-	entry = sftl_sb_entry(image->records, block);
+	if (block >= layout.subblocks)
+		return -EINVAL;
+	entry = sftl_sb_entry(image->records, &layout, block);
 	if (entry[0] != (event == APPLE_SFTL_ERASED_DONOR ? 9 : 7) ||
 	    get_unaligned_le16(entry + 2))
 		return -EOPNOTSUPP;
@@ -458,20 +578,21 @@ EXPORT_SYMBOL_GPL(apple_sftl_account_release);
 int apple_sftl_account_refresh(struct apple_sftl_checkpoint *image,
 			       const struct apple_sftl_runtime_stats *runtime)
 {
+	struct apple_sftl_layout layout;
 	u8 *stats;
 	int ret;
 
 	if (!image || !image->records || !runtime)
 		return -EINVAL;
-	ret = sftl_account_layout(image);
+	ret = sftl_account_layout(image, &layout);
 	if (ret)
 		return ret;
-	stats = sftl_stats(image, NULL);
+	stats = sftl_stats(image, &layout, NULL);
 	if (!stats)
 		return -EOPNOTSUPP;
-	if (runtime->valid > APPLE_SFTL_LOGICAL_PAGES ||
+	if (runtime->valid > layout.logical_pages ||
 	    (u64)runtime->free + runtime->data + runtime->context + runtime->reserved >
-			APPLE_SFTL_SUBBLOCKS)
+			layout.subblocks)
 		return -EBADMSG;
 	put_unaligned_le64(runtime->valid, sftl_stat(stats, 9));
 	put_unaligned_le64(runtime->free, sftl_stat(stats, 10));
@@ -484,7 +605,9 @@ int apple_sftl_account_refresh(struct apple_sftl_checkpoint *image,
 }
 EXPORT_SYMBOL_GPL(apple_sftl_account_refresh);
 
-static int sftl_account_runs(const struct apple_sftl_snapshot *map, u16 *counts, u32 *total)
+static int sftl_account_runs(const struct apple_sftl_snapshot *map,
+			     const struct apple_sftl_layout *layout,
+			     u16 *counts, u32 *total)
 {
 	u32 cursor = 0, i;
 
@@ -492,73 +615,76 @@ static int sftl_account_runs(const struct apple_sftl_snapshot *map, u16 *counts,
 		const struct apple_sftl_extent *run = &map->runs[i];
 		u32 length = run->length, addr = run->provider;
 
-		if (run->logical != cursor || !length || length > APPLE_SFTL_LOGICAL_PAGES - cursor)
+		if (run->logical != cursor || !length || length > layout->logical_pages - cursor)
 			return -EBADMSG;
 		cursor += length;
 		if (addr == APPLE_SFTL_NO_ADDRESS)
 			continue;
-		if (addr >= APPLE_SFTL_SUBBLOCKS * APPLE_SFTL_STRIDE ||
-		    length > APPLE_SFTL_SUBBLOCKS * APPLE_SFTL_STRIDE - addr)
+		if (addr >= layout->provider_limit ||
+		    length > layout->provider_limit - addr)
 			return -EBADMSG;
 		*total += length;
 		while (length) {
-			u32 block = addr / APPLE_SFTL_STRIDE;
-			u32 n = min(length, APPLE_SFTL_STRIDE - addr % APPLE_SFTL_STRIDE);
+			u32 block = addr / layout->stride;
+			u32 n = min(length, layout->stride - addr % layout->stride);
 
-			if (counts[block] > APPLE_SFTL_STRIDE - n)
+			if (counts[block] > layout->stride - n)
 				return -EBADMSG;
 			counts[block] += n;
 			addr += n;
 			length -= n;
 		}
 	}
-	return cursor == APPLE_SFTL_LOGICAL_PAGES ? 0 : -EBADMSG;
+	return cursor == layout->logical_pages ? 0 : -EBADMSG;
 }
 
 static int sftl_update_map_counts(struct apple_sftl_checkpoint *image,
 				  const struct apple_sftl_snapshot *map, bool preserve_cache)
 {
+	struct apple_sftl_layout layout;
 	u32 old_total = 0, total = 0, block;
 	u8 *valid, *stats;
 	u16 *counts;
 	int ret;
 
-	if (!image || !image->records || !map || !map->runs || !map->nr_runs ||
-	    map->nr_runs > APPLE_SFTL_LOGICAL_PAGES)
+	if (!image || !image->records || !map || !map->runs || !map->nr_runs)
 		return -EINVAL;
-	ret = sftl_account_layout(image);
+	ret = sftl_account_layout(image, &layout);
 	if (ret)
 		return ret;
-	stats = sftl_stats(image, NULL);
+	if (map->nr_runs > layout.logical_pages)
+		return -EINVAL;
+	stats = sftl_stats(image, &layout, NULL);
 	if (!stats)
 		return -EOPNOTSUPP;
 	valid = sftl_stat(stats, 9);
-	for (block = 0; block < APPLE_SFTL_SUBBLOCKS; block++) {
-		u16 n = get_unaligned_le16(sftl_sb_entry(image->records, block) + 2);
+	for (block = 0; block < layout.subblocks; block++) {
+		u16 n = get_unaligned_le16(sftl_sb_entry(image->records, &layout, block) + 2);
 
-		if (n > APPLE_SFTL_STRIDE)
+		if (n > layout.stride)
 			return -EBADMSG;
 		old_total += n;
 	}
 	if (preserve_cache) {
 		u32 id;
 
-		if (get_unaligned_le64(valid) > APPLE_SFTL_LOGICAL_PAGES)
+		if (get_unaligned_le64(valid) > layout.logical_pages)
 			return -EBADMSG;
 		for (id = 10; id <= 13; id++)
-			if (get_unaligned_le64(sftl_stat(stats, id)) > APPLE_SFTL_SUBBLOCKS)
+			if (get_unaligned_le64(sftl_stat(stats, id)) > layout.subblocks)
 				return -EBADMSG;
 	} else if (get_unaligned_le64(valid) != old_total) {
 		return -EBADMSG;
 	}
 
-	counts = kcalloc(APPLE_SFTL_SUBBLOCKS, sizeof(*counts), GFP_NOIO);
+	counts = kcalloc(layout.subblocks, sizeof(*counts), GFP_NOIO);
 	if (!counts)
 		return -ENOMEM;
-	ret = sftl_account_runs(map, counts, &total);
+	ret = sftl_account_runs(map, &layout, counts, &total);
 	if (!ret) {
-		for (block = 0; block < APPLE_SFTL_SUBBLOCKS; block++)
-			put_unaligned_le16(counts[block], sftl_sb_entry(image->records, block) + 2);
+		for (block = 0; block < layout.subblocks; block++)
+			put_unaligned_le16(counts[block],
+					   sftl_sb_entry(image->records, &layout, block) + 2);
 		if (!preserve_cache)
 			put_unaligned_le64(total, valid);
 	}

@@ -7,6 +7,8 @@
 #define APPLE_SFTL_CHUNK 4096U
 #define APPLE_SFTL_META 16U
 #define APPLE_SFTL_NATIVE_MAP_BATCH 64U
+#define APPLE_SFTL_64GB_8K_MAP_BATCH 16U
+#define APPLE_SFTL_64GB_8K_MAP_MIN 32U
 #define APPLE_SFTL_STRIDE 8192U
 #define APPLE_SFTL_SUBBLOCKS 2086U
 #define APPLE_SFTL_64GB_8K_SUBBLOCKS 2057U
@@ -29,6 +31,8 @@ struct apple_sftl_snapshot {
 	struct apple_sftl_extent *runs;
 	struct apple_sftl_context_record *opaque;
 	u32 nr_runs, nr_opaque;
+	u32 subblocks;	/* 0 defaults to auto-detect / APPLE_SFTL_SUBBLOCKS */
+	u8 lpp;		/* 0 defaults to auto-detect / 4 */
 	u64 sequence, checkpoint_sequence, journal_sequence;
 };
 
