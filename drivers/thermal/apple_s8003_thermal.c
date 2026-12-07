@@ -30,9 +30,11 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/thermal.h>
 
+#include "apple_s8003_thermal.h"
 #include "thermal_hwmon.h"
 
 #define S8003_CTL0_ENABLE	BIT(0)
@@ -198,20 +200,26 @@ static int s8003_sample(struct s8003_sensor *s)
 	return 0;
 }
 
-static int s8003_get_temp(struct thermal_zone_device *tz, int *temp)
+/*
+ * Sample at most every S8003_MIN_INTERVAL_MS, or, for @fresh, also as soon
+ * as the sensor has converted since the last sample: the count register
+ * counts the conversions since the accumulator started, so a non-zero
+ * count means a newer code. A zero count leaves the accumulator alone, so a
+ * fast reader cannot keep restarting it before a conversion completes.
+ */
+static int s8003_read_temp(struct s8003_sensor *s, int *temp, bool fresh)
 {
-	struct s8003_sensor *s = thermal_zone_device_priv(tz);
+	const struct s8003_sensor_desc *d = s->desc;
+	unsigned long interval = msecs_to_jiffies(S8003_MIN_INTERVAL_MS);
 	int ret = 0;
 
 	mutex_lock(&s->lock);
-	if (!s->valid ||
-	    time_after_eq(jiffies, s->sampled +
-			  msecs_to_jiffies(S8003_MIN_INTERVAL_MS)))
+	if (!s->valid || time_after_eq(jiffies, s->sampled + interval) ||
+	    (fresh && s8003_read(s->priv, d->page, d->count)))
 		ret = s8003_sample(s);
 	/* A too-short interval keeps the previous sample if there is one. */
 	if (ret == -EAGAIN && s->valid &&
-	    time_before(jiffies, s->sampled +
-			2 * msecs_to_jiffies(S8003_MIN_INTERVAL_MS)))
+	    time_before(jiffies, s->sampled + 2 * interval))
 		ret = 0;
 	if (!ret)
 		*temp = s->temp;
@@ -219,6 +227,66 @@ static int s8003_get_temp(struct thermal_zone_device *tz, int *temp)
 
 	return ret;
 }
+
+static int s8003_get_temp(struct thermal_zone_device *tz, int *temp)
+{
+	return s8003_read_temp(thermal_zone_device_priv(tz), temp, false);
+}
+
+/**
+ * apple_s8003_thermal_get() - look up a sensor for the die temperature controller
+ * @consumer: the controller's device
+ * @spec: the sensor's thermal-sensors specifier
+ *
+ * Links @consumer to the sensor driver, so that it is unbound first.
+ *
+ * Return: the sensor, or an ERR_PTR(); -EPROBE_DEFER until the sensor
+ * driver has bound.
+ */
+struct s8003_sensor *apple_s8003_thermal_get(struct device *consumer,
+					     const struct of_phandle_args *spec)
+{
+	struct platform_device *pdev;
+	struct s8003_thermal *priv;
+	struct s8003_sensor *s;
+
+	if (spec->args_count != 1 || spec->args[0] >= S8003_SENSORS)
+		return ERR_PTR(-EINVAL);
+
+	pdev = of_find_device_by_node(spec->np);
+	if (!pdev)
+		return ERR_PTR(-EPROBE_DEFER);
+	if (!device_link_add(consumer, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
+		put_device(&pdev->dev);
+		return ERR_PTR(-EINVAL);
+	}
+	priv = platform_get_drvdata(pdev);
+	put_device(&pdev->dev);
+	if (!priv)
+		return ERR_PTR(-EPROBE_DEFER);
+
+	s = &priv->sensor[spec->args[0]];
+	if (!s->desc)
+		return ERR_PTR(-ENODEV);
+	return s;
+}
+EXPORT_SYMBOL_GPL(apple_s8003_thermal_get);
+
+/**
+ * apple_s8003_thermal_read() - read a sensor's latest temperature
+ * @s: the sensor
+ * @temp: the temperature in millidegrees Celsius
+ *
+ * Samples the sensor again whenever it has converted since the last sample,
+ * else returns the last sample.
+ *
+ * Return: 0, or a negative error code if the sensor has no valid sample.
+ */
+int apple_s8003_thermal_read(struct s8003_sensor *s, int *temp)
+{
+	return s8003_read_temp(s, temp, true);
+}
+EXPORT_SYMBOL_GPL(apple_s8003_thermal_read);
 
 static const struct thermal_zone_device_ops s8003_thermal_ops = {
 	.get_temp = s8003_get_temp,
@@ -280,6 +348,7 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 				 i, ret);
 	}
 
+	platform_set_drvdata(pdev, priv);
 	return 0;
 }
 
