@@ -10,6 +10,7 @@
 #include <linux/bitfield.h>
 #include <linux/soc/apple/tunable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/errno.h>
 #include <linux/platform_device.h>
@@ -32,11 +33,20 @@
 #define AUSB_CFG1			0x0c
 #define AUSB_TRIM			0x1c
 
+/* T8020 jitter errata: TRIM values iOS steps through after reset */
+#define AUSB_TRIM_ERRATA_T8020		0x388
+#define AUSB_TRIM_ERRATA_PULSE_T8020	0x2388
+
+struct ausb_usbphy_hw {
+	void (*errata)(void __iomem *base);
+};
+
 struct ausb_usbphy {
 	struct device *dev;
 	struct phy *phy;
 	void __iomem *base;
 	struct phy_provider *phy_provider;
+	const struct ausb_usbphy_hw *hw;
 	u32 cfg0_device;
 	u32 cfg1_device;
 	u32 cfg0_host;
@@ -121,6 +131,20 @@ static int ausb_phy_usb2_set_mode(struct phy *phy, enum phy_mode mode,
 	return 0;
 }
 
+/*
+ * AppleT8020USBPhy runs this on every power-up when the ADT's otgphyctrl
+ * node has errata = 1, as it does on every A12 board: pulse bit 13 of the
+ * trim register once the PHY is out of reset.
+ */
+static void ausb_phy_errata_t8020(void __iomem *base)
+{
+	writel(AUSB_TRIM_ERRATA_T8020, base + AUSB_TRIM);
+	udelay(10);
+	writel(AUSB_TRIM_ERRATA_PULSE_T8020, base + AUSB_TRIM);
+	udelay(10);
+	writel(AUSB_TRIM_ERRATA_T8020, base + AUSB_TRIM);
+}
+
 static int ausb_phy_usb2_power_on(struct phy *phy)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
@@ -134,6 +158,8 @@ static int ausb_phy_usb2_power_on(struct phy *phy)
 	udelay(20);
 	clear32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
 	udelay(1500);
+	if (aphy->hw && aphy->hw->errata)
+		aphy->hw->errata(aphy->base);
 	set32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
 	aphy->powered = true;
 
@@ -186,6 +212,7 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 		return -ENODEV;
 
 	aphy->dev = dev;
+	aphy->hw = of_device_get_match_data(dev);
 
 	aphy->base = devm_platform_get_and_ioremap_resource(pdev, 0, &res);
 	if (IS_ERR(aphy->base))
@@ -203,7 +230,12 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 	return PTR_ERR_OR_ZERO(aphy->phy_provider);
 }
 
+static const struct ausb_usbphy_hw ausb_usbphy_t8020 = {
+	.errata = ausb_phy_errata_t8020,
+};
+
 static const struct of_device_id ausb_usbphy_of_match[] = {
+	{ .compatible = "apple,t8020-ausb-phy", .data = &ausb_usbphy_t8020 },
 	{ .compatible = "apple,ausb-phy" },
 	{},
 };
