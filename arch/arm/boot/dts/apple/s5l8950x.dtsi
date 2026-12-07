@@ -94,6 +94,7 @@
 			compatible = "apple,swift", "arm,armv7";
 			reg = <0x0>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
 		};
 
 		cpu1: cpu@1 {
@@ -101,6 +102,40 @@
 			compatible = "apple,swift", "arm,armv7";
 			reg = <0x1>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
+		};
+	};
+
+	/*
+	 * The Swift CPUs share one performance domain.  opp-level is the
+	 * PMGR slot; the driver checks each frequency against the PLL
+	 * table the firmware left in that slot before it uses it.  Slot 5
+	 * needs SoC boost and a thermal time budget, so it stays off.
+	 */
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-level = <2>;
+		};
+
+		opp-840000000 {
+			opp-hz = /bits/ 64 <840000000>;
+			opp-level = <3>;
+		};
+
+		opp-1104000000 {
+			opp-hz = /bits/ 64 <1104000000>;
+			opp-level = <4>;
+		};
+
+		opp-1296000000 {
+			opp-hz = /bits/ 64 <1296000000>;
+			opp-level = <5>;
+			turbo-mode;
+			status = "disabled";
 		};
 	};
 
@@ -149,6 +184,20 @@
 			compatible = "apple,s5l8950x-pmgr", "apple,s5l8940x-pmgr", "syscon";
 			reg = <0xf100000 0x7000>;
 			status = "disabled";
+		};
+
+		/*
+		 * The CPU performance controller: PMGR switches the shared
+		 * Swift domain; reg is the memory controller (AMC) window
+		 * whose timings change above the boot slot.
+		 */
+		cpufreq: cpufreq@f800000 {
+			compatible = "apple,s5l8950x-cpufreq";
+			reg = <0x0f800000 0x1000>;
+			apple,pmgr = <&pmgr>;
+			apple,amc-high-values = <0x20400100 0x100010ff>;
+			clocks = <&refclk24mhz>;
+			status = "okay";
 		};
 
 		/*
