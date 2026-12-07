@@ -13,6 +13,12 @@
 	model = "Apple iPhone 7 (Intel)";
 };
 
+/* The tdev5 thermistor input is unpopulated on D101. */
+&pmu_hwmon {
+	io-channels = <&pmu_adc 0x5a>, <&pmu_adc 0x5b>, <&pmu_adc 0x5c>,
+		      <&pmu_adc 0x5d>, <&pmu_adc 0x58>, <&pmu_adc 0x59>;
+};
+
 /*
  * The D101 has the touch controller, battery gauge and Wi-Fi power
  * sequence of the iPhone 7 Plus with the same baseband (D111), whose driver
