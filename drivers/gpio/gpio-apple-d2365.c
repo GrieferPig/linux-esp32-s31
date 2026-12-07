@@ -1314,6 +1314,17 @@ static const struct apple_pmic_gpio_info d2257_gpio_info = {
 	.events = &d2257_event_info,
 };
 
+/*
+ * D2333 (A10 iPhones): 28 event registers from 0x140, masks 0x80 above, the
+ * PMU GPIOs from event 48 on. The RTC alarm is event 16.
+ */
+static const struct apple_pmic_event_info d2333_event_info = {
+	.status_base = 0x140,
+	.mask_base = 0x1c0,
+	.bytes = 28,
+	.gpio_event = 0x30,
+};
+
 static const struct apple_pmic_gpio_info d2333_gpio_info = {
 	.label = "d2333-pmic-gpio",
 	.ngpio = ARRAY_SIZE(d2333_gpio_config_regs),
@@ -1323,6 +1334,7 @@ static const struct apple_pmic_gpio_info d2333_gpio_info = {
 	.input_mode = D2333_GPIO_INPUT,
 	.output_mode = D2333_GPIO_OUTPUT,
 	.config_reg = d2333_gpio_config_reg,
+	.events = &d2333_event_info,
 };
 
 static const struct apple_pmic_event_info d2365_event_info = {
