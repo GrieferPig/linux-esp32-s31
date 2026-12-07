@@ -202,6 +202,7 @@
 				iommus = <&disp0_dart 0>, <&disp0_dart 1>,
 					 <&disp0_dart 2>, <&disp0_dart 3>;
 				apple,dart-deferred-attach;
+				apple,dart-scanout-default;
 			};
 		};
 

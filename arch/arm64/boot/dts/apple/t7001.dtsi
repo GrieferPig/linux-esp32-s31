@@ -224,17 +224,18 @@
 
 			/*
 			 * The pipe's reads as a DMA master behind dart-disp0,
-			 * every stream of it. Used only with
-			 * apple_adbe_drm.dart_scanout=1: the display driver then
-			 * enables the DART below and creates this device itself,
-			 * after it has mapped the live boot framebuffer, and
-			 * verifies translated scanout before it uses it.
+			 * every stream of it. The display driver enables the
+			 * DART below and creates this device itself, after it
+			 * has mapped the live boot framebuffer, and verifies
+			 * translated scanout before it uses it (bypass
+			 * otherwise, or with apple_adbe_drm.dart_scanout=0).
 			 */
 			scanout {
 				/* TODO verify: four streams, as on the A8 */
 				iommus = <&disp0_dart 0>, <&disp0_dart 1>,
 					 <&disp0_dart 2>, <&disp0_dart 3>;
 				apple,dart-deferred-attach;
+				apple,dart-scanout-default;
 			};
 		};
 
