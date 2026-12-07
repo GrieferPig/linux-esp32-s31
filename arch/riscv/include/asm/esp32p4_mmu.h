@@ -24,6 +24,7 @@ struct esp32p4_mmu_ctx {
 	raw_spinlock_t lock;
 	u32 map_gen;
 	u32 perm_gen;
+	u32 revoke_gen;
 	struct p4_pmp_perm_map perm_map;
 	struct p4_pmp_perm_map xip_perm_map;
 	bool xip_cap_cached;

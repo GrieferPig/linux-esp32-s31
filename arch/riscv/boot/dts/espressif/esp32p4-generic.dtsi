@@ -36,3 +36,7 @@
 	dma-noncoherent;
 	dma-ranges = ESP32P4_SOC_DMA_RANGES;
 };
+
+&axi_dma {
+	status = "okay";
+};

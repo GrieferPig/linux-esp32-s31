@@ -133,6 +133,7 @@ struct p4_cpu_state {
 	struct esp32p4_mmu_ctx *admitted_ctx;
 	u32 admitted_map_gen;
 	u32 admitted_perm_gen;
+	u32 admitted_revoke_gen;
 	struct p4_pmp_table_state pmp_table;
 	u32 pmp_cfg_static[P4_PMP_CFG_WORDS];
 	struct p4_pmac_gap_plan pmac_gap[P4_PMAC_GAP_NR];
@@ -2933,9 +2934,12 @@ static void p4_trusted_cow_shared_locked(const struct esp32p4_mmu_ctx *ctx,
 
 		if (!p->trusted_wide || test_bit(slot, p->trusted_ro))
 			continue;
-		if (p->admitted_ctx && p->admitted_ctx != ctx)
+		if (p->admitted_ctx && p->admitted_ctx != ctx) {
 			WRITE_ONCE(p->admitted_ctx->perm_gen,
 				   p->admitted_ctx->perm_gen + 1U);
+			WRITE_ONCE(p->admitted_ctx->revoke_gen,
+				   p->admitted_ctx->revoke_gen + 1U);
+		}
 		if (peer == cpu)
 			p4_revoke_local_locked(peer);
 		else
@@ -3095,46 +3099,63 @@ retry:
 	}
 
 	new_admission = p4_cpus[cpu].admitted_mm != mm;
-	if (p4_ctx_hw_matches_locked(ctx)) {
-		atomic_inc(&st_fastpath_unchanged_map);
-	} else {
-		atomic_inc(&st_mapping_txns);
-		if (!(READ_ONCE(p4_trusted_enabled) &&
-		      p4_cpus[cpu].trusted_wide &&
-		      p4_cpus[cpu].admitted_ctx == ctx))
-			p4_pmp_clear_dyn(cpu);
-		if (slot < P4_MMU_USER_SLOTS) {
-			ret = p4_hw_user_map_locked(slot, ctx->slot_phys[slot],
-						    !!(p4_pmp_perm_map_get(&ctx->perm_map, slot) & P4_PMP_W));
-			if (ret)
-				goto revoke;
-		}
+	{
+		bool trusted_active = READ_ONCE(p4_trusted_enabled);
+		bool preserve_pmp = !new_admission && !contended &&
+				    p4_cpus[cpu].state == P4_CPU_ADMITTED &&
+				    p4_cpus[cpu].admitted_ctx == ctx &&
+				    p4_cpus[cpu].admitted_revoke_gen == ctx->revoke_gen &&
+				    !trusted_active &&
+				    slot < P4_MMU_USER_SLOTS &&
+				    p4_cpus[cpu].pmp_table.used > 0;
 
-		/* Never move or displace a conflicting alias just to prefill a non-faulting VA. */
-		for_each_set_bit(s, (const unsigned long *)ctx->perm_map.present,
-				 P4_MMU_USER_SLOTS) {
-			u16 phys = ctx->slot_phys[s];
-			u8 sp = p4_pmp_perm_map_get(&ctx->perm_map, s);
-			bool w = !!(sp & P4_PMP_W);
+		if (p4_ctx_hw_matches_locked(ctx)) {
+			atomic_inc(&st_fastpath_unchanged_map);
+		} else {
+			atomic_inc(&st_mapping_txns);
+			if (!preserve_pmp && !(trusted_active &&
+					       p4_cpus[cpu].trusted_wide &&
+					       p4_cpus[cpu].admitted_ctx == ctx))
+				p4_pmp_clear_dyn(cpu);
+			if (slot < P4_MMU_USER_SLOTS) {
+				ret = p4_hw_user_map_locked(slot, ctx->slot_phys[slot],
+							    !!(p4_pmp_perm_map_get(&ctx->perm_map, slot) & P4_PMP_W));
+				if (ret)
+					goto revoke;
+			}
 
-			if (p4_pmac_gap_slot_held(s))
-				continue;
-			if (p4_slot_matches_perms_locked(s, phys, sp))
-				continue;
-			if (!p4_slot_matches_locked(s, phys) && test_bit(s, p4_hw_installed_bm))
-				continue;
-			if (!w && p4_write_claim_blocks_slot_locked(phys, s))
-				continue;
-			if (w ? (p4_find_any_alias_locked(phys, s) != P4_MMU_USER_SLOTS) :
-				(p4_find_writable_alias_locked(phys, s) != P4_MMU_USER_SLOTS))
-				continue;
-			ret = p4_hw_user_map_locked(s, phys, w);
-			if (ret)
-				goto revoke;
+			/* Never move or displace a conflicting alias just to prefill a non-faulting VA. */
+			for_each_set_bit(s, (const unsigned long *)ctx->perm_map.present,
+					 P4_MMU_USER_SLOTS) {
+				u16 phys = ctx->slot_phys[s];
+				u8 sp = p4_pmp_perm_map_get(&ctx->perm_map, s);
+				bool w = !!(sp & P4_PMP_W);
+
+				if (p4_pmac_gap_slot_held(s))
+					continue;
+				if (p4_slot_matches_perms_locked(s, phys, sp))
+					continue;
+				if (!p4_slot_matches_locked(s, phys) && test_bit(s, p4_hw_installed_bm))
+					continue;
+				if (!w && p4_write_claim_blocks_slot_locked(phys, s))
+					continue;
+				if (w ? (p4_find_any_alias_locked(phys, s) != P4_MMU_USER_SLOTS) :
+					(p4_find_writable_alias_locked(phys, s) != P4_MMU_USER_SLOTS))
+					continue;
+				ret = p4_hw_user_map_locked(s, phys, w);
+				if (ret)
+					goto revoke;
+			}
+			asm volatile("fence.i" ::: "memory");
 		}
-		asm volatile("fence.i" ::: "memory");
+		if (preserve_pmp) {
+			if (!p4_pmp_refill_coalesced_locked(cpu, ctx, slot, pc, sp, need_perm) ||
+			    !p4_pmp_slot_covered_locked(&p4_cpus[cpu].pmp_table, slot, NULL))
+				p4_pmp_load_ctx_locked(cpu, ctx, slot, xip_slot, pc, sp);
+		} else {
+			p4_pmp_load_ctx_locked(cpu, ctx, slot, xip_slot, pc, sp);
+		}
 	}
-	p4_pmp_load_ctx_locked(cpu, ctx, slot, xip_slot, pc, sp);
 	if (sigreturn && !p4_pmp_refill_sigreturn_locked(cpu, pc, sp)) {
 		ret = -EFAULT;
 		goto revoke;
@@ -3144,6 +3165,7 @@ retry:
 	p4_cpus[cpu].admitted_ctx = ctx;
 	p4_cpus[cpu].admitted_map_gen = ctx->map_gen;
 	p4_cpus[cpu].admitted_perm_gen = ctx->perm_gen;
+	p4_cpus[cpu].admitted_revoke_gen = ctx->revoke_gen;
 	/*
 	 * Bound cross-hart evictions to one per lease window per direction
 	 * without letting continuous non-conflicting faults renew the lease.
@@ -3403,6 +3425,7 @@ int esp32p4_mmu_init_new_context(struct task_struct *tsk, struct mm_struct *mm)
 	raw_spin_lock_init(&ctx->lock);
 	ctx->map_gen = 1;
 	ctx->perm_gen = 1;
+	ctx->revoke_gen = 1;
 	WRITE_ONCE(mm->context.p4_mmu, ctx);
 	return 0;
 }
@@ -3436,6 +3459,7 @@ int esp32p4_mmu_dup_mmap(struct mm_struct *oldmm, struct mm_struct *mm)
 		raw_spin_lock_irqsave(&old_ctx->lock, flags);
 		old_ctx->effective_map_valid = false;
 		WRITE_ONCE(old_ctx->perm_gen, old_ctx->perm_gen + 1U);
+		WRITE_ONCE(old_ctx->revoke_gen, old_ctx->revoke_gen + 1U);
 		raw_spin_unlock_irqrestore(&old_ctx->lock, flags);
 
 retry_dup_quiesce:
@@ -3589,6 +3613,7 @@ void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 		p4_cpus[cpu].admitted_ctx = ctx;
 		p4_cpus[cpu].admitted_map_gen = ctx->map_gen;
 		p4_cpus[cpu].admitted_perm_gen = ctx->perm_gen;
+		p4_cpus[cpu].admitted_revoke_gen = ctx->revoke_gen;
 		atomic_inc(&st_fastpath_unchanged_map);
 		if (new_admission) {
 			for_each_online_cpu(peer) {
@@ -3732,14 +3757,18 @@ void __p4_sram_text esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long a
 		    (perms = p4_pte_to_pmp_perms(pte_raw)) != 0) {
 			u8 old_perms = p4_pmp_perm_map_get(&ctx->xip_perm_map, xslot);
 
-			if (old_perms != perms)
+			if (old_perms != perms) {
 				WRITE_ONCE(ctx->perm_gen, ctx->perm_gen + 1U);
+				if (old_perms & ~perms)
+					WRITE_ONCE(ctx->revoke_gen, ctx->revoke_gen + 1U);
+			}
 			ctx->xip_cap_cached = false;
 			p4_pmp_perm_map_set(&ctx->xip_perm_map, xslot, true, perms);
 		} else if (p4_pmp_perm_map_test(&ctx->xip_perm_map, xslot)) {
 			ctx->xip_cap_cached = false;
 			p4_pmp_perm_map_set(&ctx->xip_perm_map, xslot, false, 0);
 			WRITE_ONCE(ctx->perm_gen, ctx->perm_gen + 1U);
+			WRITE_ONCE(ctx->revoke_gen, ctx->revoke_gen + 1U);
 		}
 		raw_spin_unlock_irqrestore(&ctx->lock, flags);
 		return;
@@ -3815,6 +3844,9 @@ void __p4_sram_text esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long a
 				WRITE_ONCE(ctx->map_gen, ctx->map_gen + 1U);
 			if (old_perms != perms || old_vma_write != vma_writable)
 				WRITE_ONCE(ctx->perm_gen, ctx->perm_gen + 1U);
+			if ((old_pres && ctx->slot_phys[uslot] != phys_page) ||
+			    (old_perms & ~perms))
+				WRITE_ONCE(ctx->revoke_gen, ctx->revoke_gen + 1U);
 			p4_pmp_perm_map_set(&ctx->perm_map, uslot, true, perms);
 			ctx->slot_phys[uslot] = phys_page;
 			if (!old_pres && READ_ONCE(ctx->layout_ready)) {
@@ -3834,6 +3866,7 @@ void __p4_sram_text esp32p4_mmu_update_pte(struct mm_struct *mm, unsigned long a
 				ctx->slot_phys[uslot] = 0;
 				WRITE_ONCE(ctx->map_gen, ctx->map_gen + 1U);
 				WRITE_ONCE(ctx->perm_gen, ctx->perm_gen + 1U);
+				WRITE_ONCE(ctx->revoke_gen, ctx->revoke_gen + 1U);
 			}
 		}
 		raw_spin_unlock_irqrestore(&ctx->lock, flags);
