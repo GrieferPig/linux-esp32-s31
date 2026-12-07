@@ -183,6 +183,31 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	return request->cmd_flags & REQ_FUA ? apple_sftl_flush(sftl->ftl) : 0;
 }
 
+static int sftl_discard_request(struct sftl_disk *sftl, struct request *request)
+{
+	const unsigned int sectors_per_page = SFTL_LOGICAL_BYTES >> SECTOR_SHIFT;
+	sector_t sector = blk_rq_pos(request), sectors = blk_rq_sectors(request);
+	u32 logical_page, pages;
+	int ret;
+
+	if (!sectors || !IS_ALIGNED(sector | sectors, sectors_per_page))
+		return -EINVAL;
+	logical_page = sector / sectors_per_page;
+	pages = sectors / sectors_per_page;
+	/* The complete discard must fit one exact Linux-owned extent. This
+	 * check precedes flushes, reads, programs and every other provider call.
+	 */
+	if (sftl->fenced &&
+	    !apple_sftl_lwvm_range_writable(&sftl->fence, logical_page, pages))
+		return -EROFS;
+	if (request->cmd_flags & REQ_PREFLUSH) {
+		ret = apple_sftl_flush(sftl->ftl);
+		if (ret)
+			return ret;
+	}
+	return apple_sftl_trim(sftl->ftl, logical_page, pages);
+}
+
 static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 				  const struct blk_mq_queue_data *data)
 {
@@ -201,13 +226,16 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 		ret = -ENODEV;
 	} else if (req_op(request) == REQ_OP_FLUSH) {
 		ret = apple_sftl_flush(sftl->ftl);
-	} else if (req_op(request) != REQ_OP_READ && req_op(request) != REQ_OP_WRITE) {
+	} else if (req_op(request) != REQ_OP_READ && req_op(request) != REQ_OP_WRITE &&
+		   req_op(request) != REQ_OP_DISCARD) {
 		ret = -EOPNOTSUPP;
 	} else if (blk_rq_pos(request) > capacity ||
 		   blk_rq_sectors(request) > capacity - blk_rq_pos(request)) {
 		ret = -EIO;
 	} else if (req_op(request) == REQ_OP_WRITE) {
 		ret = sftl->writable ? sftl_write_request(sftl, request) : -EROFS;
+	} else if (req_op(request) == REQ_OP_DISCARD) {
+		ret = sftl->writable ? sftl_discard_request(sftl, request) : -EROFS;
 	} else {
 		ret = sftl_read_request(sftl, request, NULL);
 	}
@@ -496,8 +524,13 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
 	else if (provider->ops->program_page && !journal_current)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
-	if (sftl->writable)
+	if (sftl->writable) {
 		limits.features |= BLK_FEAT_FUA;
+		limits.max_hw_discard_sectors =
+			round_down(UINT_MAX >> SECTOR_SHIFT,
+				   SFTL_LOGICAL_BYTES >> SECTOR_SHIFT);
+		limits.discard_granularity = SFTL_LOGICAL_BYTES;
+	}
 	id = ida_alloc_range(&sftl_disk_ids, 0, MINORMASK / SFTL_DISK_MINORS,
 			     GFP_KERNEL);
 	if (id < 0) {
