@@ -127,10 +127,6 @@ static const u8 hbpp_nop[16] = {
 	0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1, 0x18, 0xe1,
 };
 
-static bool force_power_off;
-module_param(force_power_off, bool, 0644);
-MODULE_PARM_DESC(force_power_off, "Power off the touchscreen on system suspend");
-
 enum ahts_irq_mode {
 	AHTS_IRQ_REPORT,
 	AHTS_IRQ_SLEEP_DRAIN,
@@ -1504,7 +1500,6 @@ static int ahts_suspend_common(struct device *dev, bool retain)
 		ahts_release(ts);
 	bitmap_zero(ts->prev, 256);
 
-	/* Tap-to-wake would arm the gesture and set up IRQ wake here. */
 	if (retain && ts->variant->retained_sleep && ts->powered) {
 		/* Resume work may have been cancelled before waking the firmware. */
 		if (ts->retained)
@@ -1524,7 +1519,7 @@ static int ahts_suspend_common(struct device *dev, bool retain)
 
 static int ahts_suspend(struct device *dev)
 {
-	return ahts_suspend_common(dev, !READ_ONCE(force_power_off));
+	return ahts_suspend_common(dev, true);
 }
 
 static int ahts_freeze(struct device *dev)
