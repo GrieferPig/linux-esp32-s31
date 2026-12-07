@@ -218,6 +218,53 @@
 			status = "disabled";
 		};
 
+		/*
+		 * The camera ISP (ADT isp, "isp,t7000" with the "isp,s5l8960x"
+		 * fallback, the same on every A8 board with cameras): the A7's
+		 * register windows and four interrupts, AIC 91-94, the PMGR's ISP
+		 * and sensor domains, and the sensors' reference clocks at the
+		 * version 4 address, as on the A8X. The board files add the
+		 * pins, the shutdown GPIOs, the supply and the platform id.
+		 */
+		isp: isp@205b00000 {
+			compatible = "apple,t7000-isp";
+			reg = <0x2 0x05b00000 0x0 0x22000>,
+			      <0x2 0x05b28000 0x0 0x118000>,
+			      <0x2 0x0e010218 0x0 0x8>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 91 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 92 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 93 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 94 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>, <&ps_ispsens0>, <&ps_ispsens1>;
+			power-domain-names = "sys", "sens0", "sens1";
+			iommus = <&dart_isp 0>, <&dart_isp 1>, <&dart_isp 2>, <&dart_isp 3>;
+			status = "disabled";
+		};
+
+		/*
+		 * The ISP's DART and the SMMU in front of it (ADT dart-isp,
+		 * "dart,t7000" with the "dart,s5l8960x" fallback, AIC 95). Apple's
+		 * ADT leaves it to the camera driver to power up, so the boards
+		 * enable it together with the ISP.
+		 */
+		dart_isp: iommu@205b22000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x05b22000 0x0 0x2000>,
+			      <0x2 0x05b24000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 95 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
 		cpufreq: performance-controller@202220000 {
 			compatible = "apple,t7000-cluster-cpufreq", "apple,s5l8960x-cluster-cpufreq";
 			reg = <0x2 0x02220000 0 0x1000>;
@@ -600,6 +647,26 @@
 
 			uart5_pins: uart5-pins {
 				pinmux = <APPLE_PINMUX(57, 1)>;
+			};
+
+			/*
+			 * The sensors' reference clock pads, the same on every A8
+			 * board with cameras (ADT isp function-sensor_extclk and
+			 * _extclk2, pins 191 and 197): GPIO and the two functions.
+			 */
+			isp_refclk_gpio: isp-refclk-gpio-pins {
+				pinmux = <APPLE_PINMUX(191, 0)>,
+					 <APPLE_PINMUX(197, 0)>;
+			};
+
+			isp_refclk_f1: isp-refclk-f1-pins {
+				pinmux = <APPLE_PINMUX(191, 1)>,
+					 <APPLE_PINMUX(197, 1)>;
+			};
+
+			isp_refclk_f2: isp-refclk-f2-pins {
+				pinmux = <APPLE_PINMUX(191, 2)>,
+					 <APPLE_PINMUX(197, 2)>;
 			};
 		};
 
