@@ -547,7 +547,12 @@
 			ranges;
 
 			reg = <0x2 0x39000000 0x0 0x60>;
-			power-domains = <&ps_usb>;
+			/*
+			 * USB_CTL and the remap registers: iOS programs them
+			 * each time USBCTLREG (the ADT's first clock gate of
+			 * usb-complex, a child of USB) powers up.
+			 */
+			power-domains = <&ps_usbctlreg>;
 
 			ausbphy0: phy@239000060 {
 				compatible = "apple,t8020-ausb-phy", "apple,ausb-phy";
