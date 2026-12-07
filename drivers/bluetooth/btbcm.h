@@ -68,6 +68,7 @@ int btbcm_setup_apple(struct hci_dev *hdev);
 int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode);
 int btbcm_initialize_variant(struct hci_dev *hdev, bool *fw_load_done,
 			     bool use_autobaud_mode, const char *variant);
+bool btbcm_variant_has_patchram(struct hci_dev *hdev, const char *variant);
 int btbcm_finalize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode);
 
 #else
@@ -137,6 +138,12 @@ static inline int btbcm_initialize_variant(struct hci_dev *hdev,
 					   const char *variant)
 {
 	return 0;
+}
+
+static inline bool btbcm_variant_has_patchram(struct hci_dev *hdev,
+					      const char *variant)
+{
+	return false;
 }
 
 static inline int btbcm_finalize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode)

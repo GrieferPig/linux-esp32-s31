@@ -1549,8 +1549,63 @@ static const char *bcm_apple_module_vendor(const char *otp)
 
 struct bcm_reprobe {
 	struct device *dev;
+	const char *vendor;
 	struct work_struct work;
 };
+
+/* brcm/BCM.<board>[-<module vendor>].regulatory, '/' in <board> as '-' */
+static char *bcm_apple_regulatory_name(const char *board, const char *vendor)
+{
+	char *name;
+
+	if (vendor)
+		name = kasprintf(GFP_KERNEL, "brcm/BCM.%s-%s.regulatory", board,
+				 vendor);
+	else
+		name = kasprintf(GFP_KERNEL, "brcm/BCM.%s.regulatory", board);
+	if (name)
+		strreplace(name + strlen("brcm/"), '/', '-');
+
+	return name;
+}
+
+/*
+ * The module vendor matters only if the board has a Patchram or, when it
+ * sends one, a regulatory table of its own for that vendor. Boards that
+ * have only the generic files would just power-cycle the controller and
+ * download the same Patchram again.
+ */
+static bool bcm_vendor_changes_firmware(struct bcm_device *bdev,
+					const char *vendor)
+{
+	struct device_node *root __free(device_node) = NULL;
+	const struct firmware *fw;
+	const char *board;
+	char *name;
+	int err;
+
+	if (btbcm_variant_has_patchram(bdev->serdev_hu.hdev, vendor))
+		return true;
+
+	if (!bdev->apple_data)
+		return false;
+
+	root = of_find_node_by_path("/");
+	if (!root || of_property_read_string_index(root, "compatible", 0, &board))
+		return false;
+
+	name = bcm_apple_regulatory_name(board, vendor);
+	if (!name)
+		return true;
+
+	err = firmware_request_nowarn(&fw, name, bdev->dev);
+	kfree(name);
+	if (err)
+		return false;
+
+	release_firmware(fw);
+	return true;
+}
 
 static struct serdev_device_driver bcm_serdev_driver;
 
@@ -1560,6 +1615,7 @@ static void bcm_reprobe_worker(struct work_struct *work)
 		container_of(work, struct bcm_reprobe, work);
 	struct device *dev = reprobe->dev;
 	struct bcm_device *bdev;
+	bool needed = true;
 	int err;
 
 	/*
@@ -1577,12 +1633,19 @@ static void bcm_reprobe_worker(struct work_struct *work)
 		flush_work(&hdev->power_on);
 		hci_req_sync_lock(hdev);
 		hci_req_sync_unlock(hdev);
+
+		needed = bcm_vendor_changes_firmware(bdev, reprobe->vendor);
+		if (!needed)
+			dev_info(dev, "No firmware of its own for module vendor %s, keeping the generic one\n",
+				 reprobe->vendor);
 	}
 	device_unlock(dev);
 
-	err = device_reprobe(dev);
-	if (err && err != -EPROBE_DEFER)
-		dev_err(dev, "Reprobe error %d\n", err);
+	if (needed) {
+		err = device_reprobe(dev);
+		if (err && err != -EPROBE_DEFER)
+			dev_err(dev, "Reprobe error %d\n", err);
+	}
 
 	put_device(dev);
 	kfree(reprobe);
@@ -1619,9 +1682,9 @@ static int bcm_wlan_notify(struct notifier_block *nb, unsigned long action,
 		return NOTIFY_DONE;
 	}
 
-	dev_info(bdev->dev, "Wi-Fi module vendor %s known now, probing again\n",
-		 name);
+	dev_info(bdev->dev, "Wi-Fi module vendor %s known now\n", name);
 	reprobe->dev = get_device(bdev->dev);
+	reprobe->vendor = name;
 	INIT_WORK(&reprobe->work, bcm_reprobe_worker);
 	schedule_work(&reprobe->work);
 
@@ -2023,14 +2086,9 @@ static int bcm_prepare_apple_data(struct bcm_device *bdev, size_t regulatory_siz
 		return -EINVAL;
 	radio->calibration = calibration;
 	radio->calibration_size = count;
-	if (bdev->fw_variant)
-		name = kasprintf(GFP_KERNEL, "brcm/BCM.%s-%s.regulatory", board,
-				 bdev->fw_variant);
-	else
-		name = kasprintf(GFP_KERNEL, "brcm/BCM.%s.regulatory", board);
+	name = bcm_apple_regulatory_name(board, bdev->fw_variant);
 	if (!name)
 		return -ENOMEM;
-	strreplace(name + strlen("brcm/"), '/', '-');
 	err = firmware_request_nowarn(&fw, name, dev);
 	kfree(name);
 	if (err)

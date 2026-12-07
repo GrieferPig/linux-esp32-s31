@@ -813,6 +813,53 @@ int btbcm_initialize_variant(struct hci_dev *hdev, bool *fw_load_done,
 }
 EXPORT_SYMBOL_GPL(btbcm_initialize_variant);
 
+/*
+ * Tell whether @variant has a Patchram of its own on this board, that is,
+ * whether btbcm_initialize_variant() would load a different file with
+ * @variant than without it. A driver that learns the variant only after
+ * setup uses this to skip setting the controller up again for nothing. The
+ * controller name comes from the version read during HCI init.
+ */
+bool btbcm_variant_has_patchram(struct hci_dev *hdev, const char *variant)
+{
+	const struct firmware *fw;
+	const char *board_name;
+	char fw_name[BCM_FW_NAME_LEN];
+	int i;
+
+	if (!variant)
+		return false;
+
+	/* USB file names carry the product ID, which only setup reads. */
+	if (hdev->bus == HCI_USB)
+		return true;
+
+	board_name = btbcm_get_board_name(&hdev->dev);
+	if (!board_name)
+		return false;
+
+	for (i = 0; bcm_uart_subver_table[i].name; i++) {
+		if (hdev->lmp_subver != bcm_uart_subver_table[i].subver)
+			continue;
+
+		snprintf(fw_name, sizeof(fw_name), "brcm/%s.%s-%s.hcd",
+			 bcm_uart_subver_table[i].name, board_name, variant);
+		if (!firmware_request_nowarn(&fw, fw_name, &hdev->dev))
+			goto found;
+		break;
+	}
+
+	snprintf(fw_name, sizeof(fw_name), "brcm/BCM.%s-%s.hcd", board_name,
+		 variant);
+	if (firmware_request_nowarn(&fw, fw_name, &hdev->dev))
+		return false;
+
+found:
+	release_firmware(fw);
+	return true;
+}
+EXPORT_SYMBOL_GPL(btbcm_variant_has_patchram);
+
 int btbcm_initialize(struct hci_dev *hdev, bool *fw_load_done, bool use_autobaud_mode)
 {
 	return btbcm_initialize_variant(hdev, fw_load_done, use_autobaud_mode,
