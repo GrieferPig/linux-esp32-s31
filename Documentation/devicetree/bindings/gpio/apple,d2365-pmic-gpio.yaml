@@ -141,7 +141,6 @@ allOf:
         compatible:
           enum:
             - apple,d2255-pmic-gpio
-            - apple,d2333-pmic-gpio
             - apple,d2401-pmic-gpio
     then:
       properties:
@@ -171,6 +170,7 @@ allOf:
         compatible:
           enum:
             - apple,d2257-pmic-gpio
+            - apple,d2333-pmic-gpio
             - apple,d2365-pmic-gpio
             - apple,d2400-pmic-gpio
     then:
