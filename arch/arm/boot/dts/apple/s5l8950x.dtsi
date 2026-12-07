@@ -513,6 +513,48 @@
 		};
 
 		/*
+		 * The H.264 decoder's power states (ADT pmgr device-clocks):
+		 * HPERF-NRT (id 0x08, index 0x05, ps 0x0b) is the parent of
+		 * VDEC (id 0x49, index 0x32, ps 0x0c), and also of VXE,
+		 * scaler0/1, jpeg0/1 and dart-nrt, which Linux does not drive.
+		 * The vxd node's power gate 0x49 only checks that ps 0x0c is
+		 * on (S5L8950XIO 0x80daef38); its clock gate turns it on to
+		 * level 0xf.  VDEC-FAST (0x4a) has no ps.
+		 */
+		hperf_nrt_ps: hperf-nrt-ps@f10102c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10102c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "hperf_nrt_ps";
+			status = "disabled";
+		};
+
+		vdec_ps: vdec-ps@f101030 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101030 0x4>;
+			clocks = <&hperf_nrt_ps>;
+			clock-output-names = "vdec_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The VXD390 H.264 decoder (ADT /arm-io/vxd, "vxd,s5l8950x",
+		 * vxd-version 3, IRQ 50, h264-playback-level 0x29): an MSVDX
+		 * core running Apple's FSA firmware, behind its own GART.
+		 */
+		vxd: video-decoder@8100000 {
+			compatible = "apple,s5l8950x-vxd";
+			reg = <0x8100000 0x100000>;
+			interrupts = <50>;
+			clocks = <&hperf_nrt_ps>, <&vdec_ps>;
+			clock-names = "hperf_nrt", "vdec";
+			firmware-name = "apple/vxd390-fsa.bin";
+			status = "disabled";
+		};
+
+		/*
 		 * The GPU's two power states, GFX_SYS then GFX: ADT pmgr
 		 * device-clocks entry 0x2f, "GFX" (id 0x40, the sgx node's
 		 * clock-gates <0x40 0x41>), lists ps indices 0x09 and 0x0a,
