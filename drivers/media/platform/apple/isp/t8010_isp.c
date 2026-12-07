@@ -4489,7 +4489,7 @@ static const struct isp_soc isp_t7001 = {
  * sensors have a supply of their own (ADT cam_avdd_ldo). Untested here: the
  * modes are the A7's, so a larger preset is cropped at its top left.
  */
-static const char * const isp_t7000_rails[] = { "cam-avdd" };
+static const char * const isp_t7000_rails[] = { "cam-avdd", "cam-focus" };
 
 static const struct isp_soc isp_t7000 = {
 	.name = "t7000-isp",

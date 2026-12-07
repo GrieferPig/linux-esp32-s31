@@ -217,6 +217,18 @@ static const struct regulator_desc apple_d2186_touch_core = {
 	.disable_val = 0,
 };
 
+/* D2186 camera autofocus VCM LDO (pmuL(0x413), idx 19, reg 0x80 bit 6). */
+static const struct regulator_desc apple_d2186_cam_focus = {
+	.name = "d2186-cam-focus",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x80,
+	.enable_mask = 0x40,
+	.enable_val = 0x40,
+	.disable_val = 0,
+};
+
 /*
  * Adelyn (iPhone 7): the cameras' rails, enable-only, bit 0 of their LDO or
  * buck registers. LDO19 the sensors' analog supply, buck9 "2V8_UT_AF",
@@ -615,6 +627,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2186-touch-core-regulator",
 		.data = &apple_d2186_touch_core,
+	},
+	{
+		.compatible = "apple,d2186-cam-focus-regulator",
+		.data = &apple_d2186_cam_focus,
 	},
 	{
 		.compatible = "apple,adelyn-cam-avdd-regulator",

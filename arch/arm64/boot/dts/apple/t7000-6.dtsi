@@ -195,6 +195,12 @@
 			gpio-reserved-ranges = <0 8>, <9 1>, <11 10>;
 		};
 
+		/* Rear camera autofocus VCM LDO (ADT isp function-focus_ldo, pmuL(0x413)). */
+		cam_focus: regulator-cam-focus {
+			compatible = "apple,d2186-cam-focus-regulator";
+			regulator-name = "cam-focus";
+		};
+
 		rtc@5c0 {
 			compatible = "apple,adi-pmic-rtc", "apple,amber-pmic-rtc";
 			reg = <0x5c0 0x10>;
@@ -354,6 +360,7 @@
 	rear-shutdown-gpios = <&pinctrl 190 GPIO_ACTIVE_HIGH>;
 	front-shutdown-gpios = <&pinctrl 196 GPIO_ACTIVE_HIGH>;
 	cam-avdd-supply = <&cam_avdd>;
+	cam-focus-supply = <&cam_focus>;
 	pinctrl-names = "default", "func1", "func2";
 	pinctrl-0 = <&isp_refclk_gpio>;
 	pinctrl-1 = <&isp_refclk_f1>;
