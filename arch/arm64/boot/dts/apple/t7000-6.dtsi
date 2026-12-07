@@ -5,6 +5,7 @@
  */
 
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/input/ti-drv260x.h>
 #include "t7000.dtsi"
 #include "t7000-common.dtsi"
 #include "t7000-handheld.dtsi"
@@ -14,6 +15,7 @@
 	chassis-type = "handset";
 
 	aliases {
+		als0 = &als;	/* the loader copies the ADT's alsCalibration here */
 		serial5 = &serial5;
 	};
 
@@ -297,5 +299,38 @@
 		clock-names = "mclk";
 		reset-gpios = <&pinctrl 49 GPIO_ACTIVE_LOW>;
 		#sound-dai-cells = <0>;
+	};
+};
+
+/*
+ * The ambient light sensor, the same in the N61 and N56 device trees (iOS
+ * 12.5.8: i2c2/als, als,ct819 at 0x29, interrupt GPIO 34).
+ */
+&i2c2 {
+	status = "okay";
+
+	/* m1n1 adds apple,als-calibration from the ADT */
+	als: light-sensor@29 {
+		compatible = "apple,ct819", "amstaos,tsl2581";
+		reg = <0x29>;
+		interrupts-extended = <&pinctrl 34 IRQ_TYPE_LEVEL_LOW>;
+	};
+};
+
+/*
+ * The vibrator, the same in the N61 and N56 device trees (iOS 12.5.8:
+ * i2c1/vib-pwm, vibrator,drv2604 at 0x5a, function-enable GPIO 76). The ADT
+ * carries no actuator type or drive voltages: LRA mode and 1.8 V rated /
+ * 2.0 V overdrive are the values tested on an N61.
+ */
+&i2c1 {
+	haptics@5a {
+		compatible = "ti,drv2604";
+		reg = <0x5a>;
+		enable-gpios = <&pinctrl 76 GPIO_ACTIVE_HIGH>;
+		mode = <DRV260X_LRA_MODE>;
+		library-sel = <DRV260X_LIB_LRA>;
+		vib-rated-mv = <1800>;
+		vib-overdrive-mv = <2000>;
 	};
 };
