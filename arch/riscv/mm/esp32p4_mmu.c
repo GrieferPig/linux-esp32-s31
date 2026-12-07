@@ -256,17 +256,17 @@ static bool p4_trusted_covers(const struct p4_cpu_state *state, u32 slot)
 	return state->trusted_wide && slot < P4_MMU_USER_SLOTS &&
 	       !test_bit(slot, state->trusted_deny);
 }
-static bool p4_pmac_gap_enable;
+static bool p4_pmac_gap_enable = true;
 core_param(p4_pmac_gap_enable, p4_pmac_gap_enable, bool, 0400);
 static unsigned long p4_pmac_gap_verified[P4_PMAC_GAP_NR] __ro_after_init;
-static bool p4_pmac_rw_enable;
+static bool p4_pmac_rw_enable = true;
 core_param(p4_pmac_rw_enable, p4_pmac_rw_enable, bool, 0400);
 static atomic_t p4_pmac_rw_installs = ATOMIC_INIT(0);
 static atomic_t p4_pmac_rw_wide_installs = ATOMIC_INIT(0);
-static bool p4_pmac_data_gap_enable;
+static bool p4_pmac_data_gap_enable = true;
 core_param(p4_pmac_data_gap_enable, p4_pmac_data_gap_enable, bool, 0400);
 static atomic_t p4_pmac_data_gap_installs = ATOMIC_INIT(0);
-static bool p4_pmac_retry_scan;
+static bool p4_pmac_retry_scan = true;
 core_param(p4_pmac_retry_scan, p4_pmac_retry_scan, bool, 0400);
 /* The installed-slot geometry and this generation share p4_hw_lock. */
 static u32 p4_pmac_hw_gen;
@@ -5674,8 +5674,39 @@ void __init pgtable_cache_init(void)
 					 0, SLAB_PANIC, NULL);
 }
 
+/*
+ * Ensure CPU1 spare PMA slots match the unlocked OFF encoding (0x08000000)
+ * when mask ROM left them zeroed and the following slot is not TOR.
+ * TRM ch.2 §2.10.2.5 — pma_cfgn (A[31:30], ATTRIBUTE[27], TYPE[0]).
+ */
+static void p4_pmac_init_secondary_spares(void)
+{
+	bool gap, aux;
+
+	if (!p4_pmac_gap_enable || p4_pmp_hw_slots != 16 ||
+	    smp_processor_id() != 1 || IS_ENABLED(CONFIG_HOTPLUG_CPU))
+		return;
+
+	gap = !csr_read(P4_PMAC_GAP_CFG) && !csr_read(P4_PMAC_GAP_ADDR) &&
+	      (csr_read(0xbc9) >> 30) != 1;
+	aux = !p4_xip_cap_size && !csr_read(P4_PMAC_AUX_CFG) &&
+	      !csr_read(P4_PMAC_AUX_ADDR) && (csr_read(0xbc3) >> 30) != 1;
+	if (gap)
+		csr_write(P4_PMAC_GAP_CFG, P4_PMAC_GAP_OFF);
+	if (aux)
+		csr_write(P4_PMAC_AUX_CFG, P4_PMAC_GAP_OFF);
+	if (gap || aux) {
+		asm volatile("fence iorw, iorw" ::: "memory");
+		pr_info("esp32p4-pmac: CPU1 spare init attempted=%u,%u verified=%u,%u\n",
+			gap, aux,
+			p4_pmac_gap_readback(0, P4_PMAC_GAP_OFF, 0),
+			p4_pmac_gap_readback(1, P4_PMAC_GAP_OFF, 0));
+	}
+}
+
 void esp32p4_mmu_init_secondary_cpu(void)
 {
+	p4_pmac_init_secondary_spares();
 	/*
 	 * Scratch image only: ROM leaves slot2 OFF and unlocked on CPU1.
 	 * The sole new cap is for the reserved immutable test packaging's permanently reserved hole.
@@ -5801,7 +5832,7 @@ static void __init p4_pmac_verify_gap_cpu(void *unused)
  * Test on a reserved kernel scratch alias of an owned page, never a user
  * grant. Success here is necessary but not sufficient for R/RW grouping.
  */
-static bool p4_pmac_ro_probe;
+static bool p4_pmac_ro_probe = true;
 core_param(p4_pmac_ro_probe, p4_pmac_ro_probe, bool, 0400);
 
 
@@ -5919,6 +5950,9 @@ static void __init p4_pmac_verify_ro(void)
 		on_each_cpu(p4_pmac_verify_ro_cpu, &ppn, 1);
 	}
 	__free_page(page);
+	for (unsigned int i = 0; i < P4_PMAC_GAP_NR; i++)
+		if (hweight_long(p4_pmac_ro_verified[i]) != num_online_cpus())
+			p4_pmac_ro_verified[i] = 0;
 	pr_info("esp32p4-pmac-ro: verified harts %#lx aux %#lx\n",
 		p4_pmac_ro_verified[0], p4_pmac_ro_verified[1]);
 }
