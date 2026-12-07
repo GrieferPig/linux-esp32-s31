@@ -1,0 +1,61 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/apple,s8000-scaler.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple M2 scaler and colour space converter
+
+maintainers:
+  - Jeroen Trappers <jeroen.trappers@gmail.com>
+
+description:
+  The M2 scaler ("MSR") is a memory to memory engine that reads a source
+  surface and writes a destination surface, scaling, converting colour space,
+  dithering and rotating on the way. It has no firmware and reaches memory
+  through a DART of its own. Apple has used it since the S5L8960X (A7); the
+  S8000 and S8003 (A9) have the third revision.
+
+properties:
+  compatible:
+    const: apple,s8000-scaler
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  iommus:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - power-domains
+  - iommus
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        scaler@207900000 {
+            compatible = "apple,s8000-scaler";
+            reg = <0x2 0x07900000 0x0 0x4000>;
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 179 IRQ_TYPE_LEVEL_HIGH>;
+            power-domains = <&ps_msr>;
+            iommus = <&dart_msr 0>;
+        };
+    };
