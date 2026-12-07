@@ -256,7 +256,8 @@ static int cs35l19_power_on(struct cs35l19 *cs)
 	cs35l19_serial(cs, &seq);
 	if (seq.error)
 		return seq.error;
-	cs35l19_alive_start(cs);
+	if (cs->independent_reset)
+		cs35l19_alive_start(cs);
 	return regmap_write(cs->regmap, CS35L19_DIG_VOL, cs->volume);
 }
 
@@ -296,9 +297,17 @@ static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
 		if (ret)
 			return ret;
 		mutex_lock(&cs->lock);
+		/*
+		 * An amp with its own reset (the iPhone 5's) gets KEEPALIVE once
+		 * it is powered, as iOS's CS35L19_updatePower does; amps on a
+		 * shared reset (the iPad mini's) are kept alive from before
+		 * power-on, as this driver always did for them.
+		 */
 		if (cs->independent_reset) {
 			gpiod_set_value_cansleep(cs->reset, 0);
 			usleep_range(2000, 3000);
+		} else {
+			cs35l19_alive_start(cs);
 		}
 		ret = cs35l19_power_on(cs);
 		if (ret) {
