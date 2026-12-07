@@ -91,6 +91,13 @@ properties:
           Keep the DART in bypass for this master until its driver attaches
           the default domain itself.
 
+      apple,dart-scanout-default:
+        type: boolean
+        description:
+          Scan out through the display DART by default on this board. The
+          driver maps the live boot framebuffer before translation starts and
+          returns to bypass if translated reads cannot be confirmed.
+
     required:
       - iommus
 
