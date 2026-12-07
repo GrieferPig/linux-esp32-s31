@@ -2064,6 +2064,16 @@ static bool adbe_dart_is_bypass(struct adbe *adbe)
 	return true;
 }
 
+/* Return right after a frame boundary, so a DART mode change lands in blanking. */
+static int adbe_wait_frame_start(struct adbe *adbe)
+{
+	u16 f = readl(adbe->regs + ADP_FRAME);
+	u32 v;
+
+	return readl_poll_timeout(adbe->regs + ADP_FRAME, v, (u16)v != f,
+				  0, 3 * ADBE_FRAME_MS * USEC_PER_MSEC);
+}
+
 /* Claiming the blocking domain must precede any fallback TCR write. No
  * scanout allocations exist yet, and the pipe is back on its identity image.
  */
@@ -2072,6 +2082,10 @@ static int adbe_dart_rollback(struct adbe *adbe, struct device *sdev)
 	u32 mask = 0x80808080, d, s;
 	int ret;
 
+	if (adbe_wait_frame_start(adbe)) {
+		dev_err(adbe->drm.dev, "no frame boundary for display DART rollback\n");
+		return -EIO;
+	}
 	ret = iommu_device_claim_dma_owner(sdev, adbe);
 	d = readl(adbe->dart_regs[0] + DART_TCR);
 	s = readl(adbe->dart_regs[1] + DART_TCR);
@@ -2099,6 +2113,34 @@ static u32 adbe_verify_errors(struct adbe *adbe)
 	if (errors)
 		writel(errors, adbe->regs + ADP_STATUS);
 	return errors;
+}
+
+struct adbe_dart_attach_status {
+	u64 us;
+	u32 errors;
+	u32 first_errors;
+};
+
+static int adbe_dart_attach_synced(struct adbe *adbe, struct device *sdev,
+				  struct iommu_domain *domain,
+				  struct adbe_dart_attach_status *attach)
+{
+	ktime_t start;
+	int ret, frame_ret;
+
+	adbe_verify_errors(adbe);
+	ret = adbe_wait_frame_start(adbe);
+	if (ret)
+		return ret;
+
+	start = ktime_get();
+	ret = iommu_deferred_attach(sdev, domain);
+	attach->us = ktime_us_delta(ktime_get(), start);
+	attach->errors = adbe_verify_errors(adbe);
+	frame_ret = adbe_wait_frame_start(adbe);
+	attach->first_errors = adbe_verify_errors(adbe);
+
+	return ret ?: frame_ret;
 }
 
 /* No IRQ is requested yet. Require this packet's applied bit, two further
@@ -2231,6 +2273,7 @@ static int adbe_dart_verify(struct adbe *adbe, struct device *sdev,
 			    struct iommu_domain *domain, u32 iova, size_t len, int f0)
 {
 	struct drm_gem_dma_object *pattern = NULL;
+	struct adbe_dart_attach_status attach = {};
 	const char *result = "INCONCLUSIVE", *reason = "fault count unavailable";
 	u32 crc[3] = {}, errors[4] = {}, alias[2], bus = 0, ignored_crc;
 	u32 crcctl[4] = {}; /* before write, after write, after A, after restore */
@@ -2307,7 +2350,8 @@ static int adbe_dart_verify(struct adbe *adbe, struct device *sdev,
 		reason = "pipe CRC not live";
 		goto restore;
 	}
-	ret = iommu_deferred_attach(sdev, domain);
+	ret = adbe_dart_attach_synced(adbe, sdev, domain, &attach);
+	errors[1] |= attach.errors | attach.first_errors;
 	if (ret) {
 		result = "FAIL";
 		reason = "translation attach failed";
@@ -2416,15 +2460,17 @@ verdict:
 	adbe_dart_capture(adbe, "after-verdict");
 	if (!reason) {
 		dev_info(adbe->drm.dev,
-			 "display DART self-check passed: pattern crc %08x translated %08x permuted %08x faults +%d step=A errbits=%#x step=B errbits=%#x step=C errbits=%#x step=R errbits=%#x crcctl %08x>%08x>%08x restored %08x blendbypass %08x\n",
+			 "display DART self-check passed: pattern crc %08x translated %08x permuted %08x faults +%d step=A errbits=%#x step=B errbits=%#x step=C errbits=%#x step=R errbits=%#x crcctl %08x>%08x>%08x restored %08x blendbypass %08x attach %lluus underrun attach=%d first=%d\n",
 			 crc[0], crc[1], crc[2], delta, errors[0], errors[1], errors[2], errors[3],
-			 crcctl[0], crcctl[1], crcctl[2], crcctl[3], blend_bypass);
+			 crcctl[0], crcctl[1], crcctl[2], crcctl[3], blend_bypass,
+			 attach.us, !!(attach.errors & BIT(1)), !!(attach.first_errors & BIT(1)));
 	} else {
 		dev_info(adbe->drm.dev,
-			 "display DART self-check %s (%s: pattern crc %08x translated %08x permuted %08x faults +%d step=A errbits=%#x step=B errbits=%#x step=C errbits=%#x step=R errbits=%#x crcctl %08x>%08x>%08x restored %08x blendbypass %08x); %s\n",
+			 "display DART self-check %s (%s: pattern crc %08x translated %08x permuted %08x faults +%d step=A errbits=%#x step=B errbits=%#x step=C errbits=%#x step=R errbits=%#x crcctl %08x>%08x>%08x restored %08x blendbypass %08x attach %lluus underrun attach=%d first=%d); %s\n",
 			result, reason, crc[0], crc[1], crc[2], delta,
 			errors[0], errors[1], errors[2], errors[3],
 			crcctl[0], crcctl[1], crcctl[2], crcctl[3], blend_bypass,
+			attach.us, !!(attach.errors & BIT(1)), !!(attach.first_errors & BIT(1)),
 			ret == -EIO ? "rollback unconfirmed; leaving scanout unmanaged" : "back to bypass");
 	}
 	return ret;
