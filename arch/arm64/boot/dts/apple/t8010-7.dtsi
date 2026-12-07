@@ -207,6 +207,15 @@
 			wakeup-source;
 		};
 
+		pmu_adc: adc@4000 {
+			compatible = "apple,d2333-adc";
+			reg = <0x4000 0x150>;
+			/* PMU event 168: conversion done (event byte 0x155, bit 0) */
+			interrupt-parent = <&pmu_gpio>;
+			interrupts = <168 IRQ_TYPE_EDGE_RISING>;
+			#io-channel-cells = <1>;
+		};
+
 		nvmem@5000 {
 			compatible = "apple,pmic-nvmem";
 			reg = <0x5000 0x28>;
@@ -615,5 +624,11 @@
 			};
 		};
 	};
-};
 
+	pmu_hwmon: iio-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&pmu_adc 0x5a>, <&pmu_adc 0x5b>, <&pmu_adc 0x5c>,
+			      <&pmu_adc 0x5d>, <&pmu_adc 0x5e>,
+			      <&pmu_adc 0x58>, <&pmu_adc 0x59>;
+	};
+};
