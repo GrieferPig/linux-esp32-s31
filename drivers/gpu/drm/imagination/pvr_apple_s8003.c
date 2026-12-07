@@ -7281,7 +7281,7 @@ static void t7000_report_pm(struct pvr_apple *apple)
 
 	dev_err(apple_dev(apple),
 		"hang: TA object +0x728 %#x +0x72c %#x%s; watchdog +0x828.. %08x %08x %08x %08x %08x %08x %08x\n",
-		get32(ta + 0x728), oom, oom == 2 ? " (out of parameter memory)" : "",
+		get32(ta + 0x728), oom, oom == 2 || oom == 3 ? " (out of parameter memory)" : "",
 		get32(ta + 0x828), get32(ta + 0x82c), get32(ta + 0x830), get32(ta + 0x834),
 		get32(ta + 0x838), get32(ta + 0x83c), get32(ta + 0x840));
 	if (vm && vm->slot[0] && vm->t7000.stack_map) {
@@ -7296,7 +7296,7 @@ static void t7000_report_pm(struct pvr_apple *apple)
 			get32(list + T7000_PM_FEEDBACK + 4), get32(list + T7000_PM_FEEDBACK + 8),
 			get32(list + T7000_PM_FEEDBACK + 12), get32(list + T7000_PM_FEEDBACK_TAKEN),
 			top < T7000_PM_STACK_SIZE / 4 ? get32(vm->t7000.stack_map + 4 * top) : 0);
-		if (oom == 2) {
+		if (oom == 2 || (oom == 3 && !top)) {
 			u32 blocks = min_t(u32, 2 * vm->t7000.blocks, T7000_PM_BLOCKS_MAX);
 
 			WRITE_ONCE(s->t7000_pm_floor, max(s->t7000_pm_floor, blocks));
