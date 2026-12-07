@@ -6485,7 +6485,13 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
  *  - RGX 0xfd8 (+0x3c8) is half the A9's count: 4 at width 2 (1-5 render,
  *    0 and 8 stall; the widths 4 and 8 are inferred);
  *  - the output partition words (+0x108..+0x150) are zero: the A9's six
- *    partition slots land in other registers of the A8X's loader.
+ *    partition slots land in other registers of the A8X's loader;
+ *  - ISP_ZLS_PIXELS (+0x1d8, RGX 0xfd0) carries zls[5], which the A9 puts at
+ *    +0x138 inside the zeroed partition words; the firmware reads it here;
+ *  - ISP_CTL (+0x3c0, RGX 0xf38) is 0x0003700f, both ISP pipes enabled
+ *    (PIPE_ENABLE 7): the A9's 0x0023000f leaves ISP1 idle on this 8-USC core;
+ *  - RGX 0x4070 (+0x3c4) follows the pixel output width as AGXG4G writes it:
+ *    0x1fc at width 2, 0x3d at 4, 0x3e at 8 (the A9's word there is 0x408).
  */
 static int t7001_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_apple_g5p_cmd_frag *cmd,
 			 const struct pvr_hwrt_data *hwrt, const struct s8003_rt *rt)
