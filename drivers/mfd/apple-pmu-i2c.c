@@ -38,6 +38,9 @@ struct apple_pmu_i2c_info {
     unsigned gpio_cfg;      /* GPIO n's configuration register: gpio_cfg + n */
     unsigned ngpio;
     const struct apple_pmu_off_info *off;
+    /* Registers the bring-up dump must not read: on the D1946 family the
+     * event registers clear when read. 0, 0: read all. */
+    unsigned dump_skip_first, dump_skip_last;
 };
 
 #define APPLE_PMU_GPIO_WAKE     0x02
@@ -163,6 +166,25 @@ static const struct apple_pmu_i2c_info apple_pmu_i2c_d1974_info = {
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d1881_info = {
     .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x61, .ngpio = 11,
     .dump_skip_first = 0x01, .dump_skip_last = 0x09,
+};
+/*
+ * The iPad 4's D2018 (ADT "pmu,d2018", i2c0 0x3c) takes one-byte register
+ * numbers too (its ADT names dwi-buck-control 0xd3).  Read on a P103 under
+ * Linux: with GPIO n at 0x68 + n and the D1946's encoding, every GPIO the
+ * ADT names as an event source (6 battery, 7 bluetooth, 8 wlan, 9
+ * baseband, 10 codec, 12 dock, 15 halleffect) is an input (0x7b..0xea),
+ * and GPIO 2 and 3, Bluetooth's reset and Wi-Fi's REG_ON on the D1946 and
+ * D1974, read 0x09, output low, iBoot's state on the D1946.  At 0x64 + n,
+ * GPIO 6 would be an output.  Sixteen GPIOs (0x68..0x77).  Only the GPIOs
+ * are taken from here; the power-off is not checked against this chip.
+ *
+ * The dump skips 0x01..0x0a, the D2018's read-to-clear event registers
+ * (iOS reads its status block from 0x0b), so that probing clears no
+ * pending event.
+ */
+static const struct apple_pmu_i2c_info apple_pmu_i2c_d2018_info = {
+    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x68, .ngpio = 16,
+    .dump_skip_first = 0x01, .dump_skip_last = 0x0a,
 };
 
 /*
@@ -336,6 +358,7 @@ static int apple_pmu_gpio_register(struct apple_pmu_i2c *pmu, unsigned int cfg_b
 }
 
 static const struct of_device_id apple_pmu_i2c_of_match[] = {
+    { .compatible = "apple,pmu-d2018", .data = &apple_pmu_i2c_d2018_info },
     { .compatible = "apple,pmu-d1974", .data = &apple_pmu_i2c_d1974_info },
     { .compatible = "apple,pmu-d1972", .data = &apple_pmu_i2c_d1972_info },
     { .compatible = "apple,pmu-d1946", .data = &apple_pmu_i2c_d1946_info },
@@ -412,6 +435,12 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
                 int n = 0;
                 for (c = 0; c < 16 && r + c <= banks[b].last; c++) {
                     unsigned int v = 0;
+
+                    if (info->dump_skip_last && r + c >= info->dump_skip_first &&
+                        r + c <= info->dump_skip_last) {
+                        n += scnprintf(line + n, sizeof(line) - n, "%s--", c ? " " : "");
+                        continue;
+                    }
                     n += scnprintf(line + n, sizeof(line) - n, "%s%02x",
                                    c ? " " : "",
                                    regmap_read(pmu->regmap, r + c, &v) ? 0xff : (v & 0xff));
