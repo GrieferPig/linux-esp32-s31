@@ -128,6 +128,8 @@ struct macsmc_power {
 	u32 d1_ma;		/* limit set in the SMC */
 	u32 d1_host_ma;		/* USB host's budget, from vbus_draw */
 	u32 d1_source_ma;	/* what the source can supply */
+	bool d1_withdraw;	/* the default limit still has to be set */
+	bool d1_stopping;	/* unbinding: no more offers */
 	struct delayed_work ac_work;
 };
 
@@ -626,6 +628,34 @@ static u32 macsmc_ac_d1_target(struct macsmc_power *power)
 }
 
 /*
+ * Ends both offers and sets the default limit. If the SMC write fails, the
+ * withdrawal stays pending: the work retries it, and no offer is accepted
+ * until it went through.
+ */
+static int macsmc_ac_restore_default(struct macsmc_power *power)
+{
+	int ret;
+
+	lockdep_assert_held(&power->d1_lock);
+
+	power->d1_host_ma = 0;
+	power->d1_source_ma = 0;
+
+	if (power->d1_ma == MACSMC_D1_DEFAULT_MA) {
+		power->d1_withdraw = false;
+		return 0;
+	}
+
+	ret = macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA);
+	power->d1_withdraw = ret;
+	if (ret)
+		return ret;
+
+	dev_info(power->dev, "Input limit back to %u mA\n", MACSMC_D1_DEFAULT_MA);
+	return 0;
+}
+
+/*
  * Two offers raise the limit for the source attached now, and the larger one
  * applies:
  *   INPUT_CURRENT_LIMIT: the USB host's budget, as the USB device controller
@@ -652,6 +682,14 @@ static int macsmc_ac_set_property(struct power_supply *psy,
 	ma = min(max(val->intval, 0) / 1000, MACSMC_D1_MAX_MA);
 
 	scoped_guard(mutex, &power->d1_lock) {
+		if (power->d1_stopping)
+			return -ENODEV;
+		if (power->d1_withdraw) {
+			ret = macsmc_ac_restore_default(power);
+			if (ret)
+				return ret;
+		}
+
 		if (ma > MACSMC_D1_DEFAULT_MA) {
 			ret = apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis);
 			if (ret)
@@ -695,20 +733,6 @@ static int macsmc_ac_property_is_writeable(struct power_supply *psy,
 		psp == POWER_SUPPLY_PROP_CURRENT_MAX);
 }
 
-static void macsmc_ac_restore_default(struct macsmc_power *power)
-{
-	lockdep_assert_held(&power->d1_lock);
-
-	power->d1_host_ma = 0;
-	power->d1_source_ma = 0;
-
-	if (power->d1_ma == MACSMC_D1_DEFAULT_MA)
-		return;
-
-	if (!macsmc_ac_set_d1_limit(power, MACSMC_D1_DEFAULT_MA))
-		dev_info(power->dev, "Input limit back to %u mA\n", MACSMC_D1_DEFAULT_MA);
-}
-
 /*
  * Ends the offers once the input is gone. It runs on SMC charger events and,
  * because not every firmware is known to send one on unplug, every
@@ -721,14 +745,20 @@ static void macsmc_ac_work(struct work_struct *wrk)
 	u32 chis;
 
 	scoped_guard(mutex, &power->d1_lock) {
-		if (power->d1_ma == MACSMC_D1_DEFAULT_MA)
+		if (power->d1_ma == MACSMC_D1_DEFAULT_MA && !power->d1_withdraw)
 			return;
-		if (!apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis) && chis) {
+		if (!power->d1_withdraw && !power->d1_stopping &&
+		    !apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis) && chis) {
 			queue_delayed_work(system_dfl_wq, &power->ac_work,
 					   msecs_to_jiffies(MACSMC_D1_POLL_MS));
 			return;
 		}
-		macsmc_ac_restore_default(power);
+		if (macsmc_ac_restore_default(power)) {
+			/* Retry; a source attached meanwhile must not inherit the limit */
+			queue_delayed_work(system_dfl_wq, &power->ac_work,
+					   msecs_to_jiffies(MACSMC_D1_POLL_MS));
+			return;
+		}
 	}
 
 	if (power->ac)
@@ -1145,11 +1175,16 @@ static void macsmc_power_remove(struct platform_device *pdev)
 
 	blocking_notifier_chain_unregister(&power->smc->event_handlers, &power->nb);
 
-	/* Nothing withdraws a grant from here on */
+	/*
+	 * Nothing withdraws a grant from here on. The supply stays registered
+	 * until devres cleanup, so refuse offers before setting the default.
+	 */
 	if (power->has_d1no) {
-		cancel_delayed_work_sync(&power->ac_work);
-		scoped_guard(mutex, &power->d1_lock)
+		scoped_guard(mutex, &power->d1_lock) {
+			power->d1_stopping = true;
 			macsmc_ac_restore_default(power);
+		}
+		cancel_delayed_work_sync(&power->ac_work);
 	}
 }
 
@@ -1160,7 +1195,7 @@ static int macsmc_power_suspend(struct device *dev)
 
 	if (power->has_d1no) {
 		guard(mutex)(&power->d1_lock);
-		macsmc_ac_restore_default(power);
+		return macsmc_ac_restore_default(power);
 	}
 
 	return 0;
