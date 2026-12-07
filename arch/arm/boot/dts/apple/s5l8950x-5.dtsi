@@ -541,6 +541,19 @@
 	status = "okay";
 };
 
+/* The H.264 decoder and its two power states (apple-vxd, a module). */
+&hperf_nrt_ps {
+	status = "okay";
+};
+
+&vdec_ps {
+	status = "okay";
+};
+
+&vxd {
+	status = "okay";
+};
+
 /*
  * The cameras.  Sensor enables: function-sensor_shutdown 0x0902 (74) and
  * _2 0x0904 (76), active high (the ADT flags' polarity byte is 0, as on
