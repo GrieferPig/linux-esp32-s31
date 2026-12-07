@@ -40,6 +40,7 @@ allOf:
       properties:
         ana-supply: false
         clocks: false
+        wakeup-source: false
       required:
         - core-supply
         - clken-supply
@@ -90,6 +91,8 @@ properties:
       iPhone X. Not used on the iPhone XR: its line (AOP pin 19) was measured
       not to move for the firmware's boot message, replies or touch reports,
       so the driver reads on a timer there.
+
+  wakeup-source: true
 
   reset-gpios:
     maxItems: 1
