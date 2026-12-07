@@ -1793,8 +1793,18 @@ static void tristar_poll(struct work_struct *work)
 		if (code)
 			chg->event_grant_ma = tristar_code_ma(chg, code);
 		if (chg->reidentify_on_event) {
+			/*
+			 * The cable may have been pulled and plugged in again
+			 * while asleep, without a poll seeing the input go
+			 * away. Treat it as a new cable: no sag cap or chip
+			 * collapse limit from before sleep carries over.
+			 */
 			chg->reidentify_on_event = false;
 			chg->id_read = false;
+			chg->sag_limit_ma = 0;
+			chg->event_grant_ma = 0;
+			chg->sag_seen = false;
+			tristar_reset_sag(chg);
 			tristar_set_usb(chg, false);
 		}
 		chg->epoch_seen = atomic_read(&chg->epoch);
