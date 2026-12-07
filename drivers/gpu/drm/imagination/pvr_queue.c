@@ -1518,9 +1518,15 @@ int pvr_queue_device_init(struct pvr_device *pvr_dev)
 	 * The Apple GPU stops its firmware for system sleep: no job may reach
 	 * it then, so its schedulers' work freezes with the system. Probe runs
 	 * this before pvr_device_init() sets device_data: read the match data.
+	 *
+	 * run_job is on the Apple GPU's critical path: at normal priority it
+	 * waited 1-2 ms behind the client's own threads on the A9's two CPUs,
+	 * with the GPU idle. Run it at high priority, as the completion side
+	 * already does (system_highpri_wq).
 	 */
 	pvr_dev->sched_wq = alloc_workqueue("powervr-sched",
-					    WQ_UNBOUND | (apple ? WQ_FREEZABLE : 0), 0);
+					    WQ_UNBOUND |
+					    (apple ? WQ_FREEZABLE | WQ_HIGHPRI : 0), 0);
 	if (!pvr_dev->sched_wq)
 		return -ENOMEM;
 
