@@ -334,3 +334,34 @@
 		vib-overdrive-mv = <2000>;
 	};
 };
+
+/*
+ * The cameras (ADT isp, the same on the N61 and N56): the rear and front
+ * sensors' shutdown lines (function-sensor_shutdown and _shutdown2, GPIO
+ * 190 and 196), their reference clock pads, and the sensors' supply
+ * (function-cam_avdd_ldo, GPIO 198). The .dts files add the platform id.
+ */
+/ {
+	cam_avdd: regulator-cam-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-avdd";
+		gpio = <&pinctrl 198 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&isp {
+	rear-shutdown-gpios = <&pinctrl 190 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl 196 GPIO_ACTIVE_HIGH>;
+	cam-avdd-supply = <&cam_avdd>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-s5l8960x.bin";
+	status = "okay";
+};
+
+&dart_isp {
+	status = "okay";
+};
