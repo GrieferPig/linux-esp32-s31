@@ -26,6 +26,31 @@ description: |
 
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      required:
+        - io-channels
+    then:
+      properties:
+        compatible:
+          contains:
+            const: apple,tristar-charger
+        reg:
+          maxItems: 2
+        reg-names:
+          maxItems: 2
+        interrupts:
+          maxItems: 15
+      required:
+        - io-channel-names
+    else:
+      properties:
+        reg:
+          minItems: 3
+        reg-names:
+          minItems: 3
+        interrupts:
+          minItems: 2
+        io-channel-names: false
 
 properties:
   compatible:
@@ -44,28 +69,39 @@ properties:
       - const: apple,d2089-tristar-charger
 
   reg:
+    minItems: 2
     items:
       - description: Charger status register bank.
       - description: Charger control register bank.
       - description: ADC register bank.
 
   reg-names:
+    minItems: 2
     items:
       - const: status
       - const: control
       - const: adc
 
   interrupts:
-    minItems: 2
+    minItems: 1
     maxItems: 16
     description: |
       From the PMIC's event interrupt controller. The first is the PMU event
       line itself, which runs before the events are read: the charger
       withdraws a grant there, before it knows which event it was. The
-      second is ADC conversion complete. Every further entry is an event
+      second is ADC conversion complete when the charger owns the ADC
+      bank. With io-channels this interrupt belongs to the ADC provider.
+      Every further entry is an event
       that can signal a change of the attached source (attach, detach,
       charger state); any of them starts a new identification. Without
       them, the charger's poll of the connection state notices a change.
+
+  io-channels:
+    maxItems: 1
+    description: PMIC ADC channel measuring the Tristar brick-ID voltage.
+
+  io-channel-names:
+    const: adc
 
   apple,tristar:
     $ref: /schemas/types.yaml#/definitions/phandle
