@@ -65,6 +65,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pm_runtime.h>
+#include <linux/pm_wakeup.h>
 #include <linux/regulator/consumer.h>
 #include <linux/sizes.h>
 #include <linux/spi/spi.h>
@@ -81,18 +82,21 @@
 #define HIDSPI_DEV_TOUCH	0x00
 #define HIDSPI_MSG_INPUT	0x10
 #define HIDSPI_MSG_GET_REPORT	0x32
+#define HIDSPI_MSG_SET_FEATURE	0x52
 #define HIDSPI_SYS_POWER	0xa0
 #define HIDSPI_SYS_SUSPEND	0x10
 #define HIDSPI_SYS_COMMIT	0x20	/* Inferred name for the final message. */
 #define HIDSPI_SLEEP_PREPARE	0x12
 #define HIDSPI_SLEEP_ENTER	0x02
 #define HIDSPI_SLEEP_DELAY_MS	100
-#define HIDSPI_SLEEP_DRAIN_MS	20
+#define HIDSPI_PM_DRAIN_MS	20
 #define HIDSPI_WAKE_PULSE_US	5000
 #define HIDSPI_WAKE_DELAY_US	10000
 #define HIDSPI_WAKE_TIMEOUT_MS	250
 #define TOUCH_REPORT		0x44
 #define SURFACE_REPORT		0xd9
+#define TOUCH_MODE_REPORT	0xbf
+#define TOUCH_MODE_SHORT_LEN	4
 #define NUM_FINGERS_OFFSET	16
 #define FINGERS_OFFSET		24
 #define TOUCH_STARTED		3
@@ -129,7 +133,8 @@ static const u8 hbpp_nop[16] = {
 
 enum ahts_irq_mode {
 	AHTS_IRQ_REPORT,
-	AHTS_IRQ_SLEEP_DRAIN,
+	AHTS_IRQ_DRAIN,
+	AHTS_IRQ_SUSPENDED,
 	AHTS_IRQ_WAKE_CHECK,
 };
 
@@ -221,6 +226,7 @@ struct apple_hidspi_ts {
 	u8 *status;
 	u8 *pkt;
 	size_t pkt_size;
+	size_t ttw_mode_len;	/* ACKed WakeOnTouch payload length, or zero */
 	struct mutex lock;	/* requests, polled reads and their reload */
 	bool polled;		/* no interrupt: read on a timer */
 	u8 msg_id;
@@ -235,9 +241,11 @@ struct apple_hidspi_ts {
 	bool irq_on;		/* interrupt variants: enabled */
 	bool recovery_irq_disabled;
 	bool retained;
-	/* Set while the IRQ is masked; only the IRQ thread handles PM packets. */
+	bool wake_irq_disabled;	/* the IRQ thread's disable during suspend */
+	bool wake_pending;
+	/* Set with the IRQ masked; only the IRQ thread handles PM packets. */
 	enum ahts_irq_mode irq_mode;
-	unsigned int sleep_irqs;
+	unsigned int drained_irqs;
 	u8 wake_id;
 	struct completion wake_reply;
 	struct completion booted;
@@ -573,6 +581,7 @@ static void ahts_supplies_off(struct apple_hidspi_ts *ts, unsigned int n)
 
 static void ahts_power_off(struct apple_hidspi_ts *ts)
 {
+	ts->ttw_mode_len = 0;
 	gpiod_set_value_cansleep(ts->reset, 1);
 	if (!ts->powered)
 		return;
@@ -813,6 +822,83 @@ static int ahts_request_surface(struct apple_hidspi_ts *ts)
 	return ret;
 }
 
+/* K1, with the IRQ masked and the poll and recovery paths stopped. */
+static int ahts_set_feature(struct apple_hidspi_ts *ts, u8 id, const u8 *buf,
+			    size_t len)
+{
+	u8 *pkt = ts->tx + HIDSPI_PAD, *h = pkt + 8;
+	u32 status;
+	int ret;
+
+	if (len > HIDSPI_PKT - 20)
+		return -EMSGSIZE;
+
+	guard(mutex)(&ts->lock);
+	memset(ts->tx, 0, HIDSPI_XFER);
+	pkt[0] = HIDSPI_WRITE;
+	pkt[1] = HIDSPI_DEV_TOUCH;
+	put_unaligned_le16(10 + len, pkt + 6);
+	h[0] = HIDSPI_MSG_SET_FEATURE;
+	h[1] = id;
+	h[3] = ts->msg_id++;
+	put_unaligned_le16(len, h + 6);
+	memcpy(h + 8, buf, len);
+	/* As for the firmware's replies, the message CRC covers header and data. */
+	put_unaligned_le16(crc16(0, h, 8 + len), h + 8 + len);
+	put_unaligned_le16(crc16(0, pkt, HIDSPI_PKT - 2), pkt + HIDSPI_PKT - 2);
+
+	ret = ahts_k1_write(ts);
+	if (ret)
+		return ret;
+
+	status = get_unaligned_le32(ts->rx + HIDSPI_PAD);
+	if (status != HIDSPI_STATUS_OK) {
+		dev_dbg(&ts->spi->dev, "feature report %#04x (%zu bytes): status %#08x\n",
+			id, len, status);
+		return -EPROTO;
+	}
+	return 0;
+}
+
+static void ahts_arm_touch_mode(struct apple_hidspi_ts *ts)
+{
+	static const u8 wake_on_touch[] = { 0x00, 0x10, 0x09, 0x00, 0x00, 0x10, 0x00, 0x00 };
+	struct device *dev = &ts->spi->dev;
+	size_t len = sizeof(wake_on_touch);
+	int ret;
+
+	ret = ahts_set_feature(ts, TOUCH_MODE_REPORT, wake_on_touch, len);
+	if (ret == -EPROTO) {
+		len = TOUCH_MODE_SHORT_LEN;
+		ret = ahts_set_feature(ts, TOUCH_MODE_REPORT, wake_on_touch, len);
+	}
+	if (ret) {
+		dev_warn(dev, "wake-on-touch mode report failed (%d); continuing with retained sleep\n",
+			 ret);
+		return;
+	}
+
+	ts->ttw_mode_len = len;
+	dev_dbg(dev, "wake-on-touch mode report ACKed (%zu bytes)\n", len);
+}
+
+static int ahts_restore_touch_mode(struct apple_hidspi_ts *ts)
+{
+	/* iOS mode On, using the default word when no orientation is supplied. */
+	static const u8 touch_on[] = { 0x9d, 0x81, 0x09, 0x00, 0x00, 0x10, 0x00, 0x00 };
+	int ret;
+
+	if (!ts->ttw_mode_len)
+		return 0;
+
+	ret = ahts_set_feature(ts, TOUCH_MODE_REPORT, touch_on, ts->ttw_mode_len);
+	if (ret)
+		return ret;
+
+	ts->ttw_mode_len = 0;
+	return 0;
+}
+
 /* Called with the IRQ masked and the poll and recovery paths stopped. */
 static int ahts_k1_power_msg(struct apple_hidspi_ts *ts, u8 cmd, u8 state,
 			     bool last)
@@ -865,7 +951,7 @@ static int ahts_k1_power_msg(struct apple_hidspi_ts *ts, u8 cmd, u8 state,
 	return 0;
 }
 
-static int ahts_k1_drain_sleep(struct apple_hidspi_ts *ts)
+static int ahts_k1_drain_irqs(struct apple_hidspi_ts *ts, const char *after)
 {
 	struct device *dev = &ts->spi->dev;
 	int irq = ts->spi->irq;
@@ -873,21 +959,21 @@ static int ahts_k1_drain_sleep(struct apple_hidspi_ts *ts)
 	int ret;
 
 	if (ts->polled) {
-		dev_dbg(dev, "suspend: no touch IRQ to observe after sleep handshake\n");
+		dev_dbg(dev, "suspend: no touch IRQ to observe after %s\n", after);
 		return 0;
 	}
 
 	/* Give the firmware a chance to signal a reply before leaving IRQs masked. */
-	ts->sleep_irqs = 0;
-	ts->irq_mode = AHTS_IRQ_SLEEP_DRAIN;
+	ts->drained_irqs = 0;
+	ts->irq_mode = AHTS_IRQ_DRAIN;
 	enable_irq(irq);
-	msleep(HIDSPI_SLEEP_DRAIN_MS);
+	msleep(HIDSPI_PM_DRAIN_MS);
 	disable_irq(irq);
 	ts->irq_mode = AHTS_IRQ_REPORT;
 
 	ret = irq_get_irqchip_state(irq, IRQCHIP_STATE_LINE_LEVEL, &high);
-	dev_dbg(dev, "suspend: touch IRQ after sleep handshake: %s (%u IRQs drained)\n",
-		ret ? "level unavailable" : high ? "high" : "low", ts->sleep_irqs);
+	dev_dbg(dev, "suspend: touch IRQ after %s: %s (%u IRQs drained)\n",
+		after, ret ? "level unavailable" : high ? "high" : "low", ts->drained_irqs);
 	if (!ret && !high && irq_get_trigger_type(irq) == IRQ_TYPE_LEVEL_LOW)
 		return -EBUSY;
 	return 0;
@@ -910,7 +996,7 @@ static int ahts_k1_sleep(struct apple_hidspi_ts *ts)
 				true);
 	if (ret)
 		return ret;
-	return ahts_k1_drain_sleep(ts);
+	return ahts_k1_drain_irqs(ts, "sleep handshake");
 }
 
 /* Report 0xd9: LE32 width, height (0.01 mm), s16 left, bottom, right, top. */
@@ -1120,6 +1206,9 @@ static int ahts_k1_wait_wake(struct apple_hidspi_ts *ts)
 		ts->irq_mode = AHTS_IRQ_WAKE_CHECK;
 		enable_irq(ts->spi->irq);
 		reply = wait_for_completion_timeout(&ts->wake_reply, timeout);
+		/* Discard any queued wake frames after the reply as well. */
+		if (reply && ts->wake_pending)
+			msleep(HIDSPI_PM_DRAIN_MS);
 		disable_irq(ts->spi->irq);
 		ts->irq_mode = AHTS_IRQ_REPORT;
 		return reply ? 0 : -ETIMEDOUT;
@@ -1282,12 +1371,20 @@ static irqreturn_t ahts_irq(int irq, void *data)
 	struct apple_hidspi_ts *ts = data;
 	bool ok;
 
+	if (ts->irq_mode == AHTS_IRQ_SUSPENDED) {
+		/* The SPI controller may already be suspended. */
+		ts->wake_irq_disabled = true;
+		disable_irq_nosync(irq);
+		pm_wakeup_hard_event(&ts->spi->dev);
+		return IRQ_HANDLED;
+	}
+
 	if (ahts_read(ts, &ok))
 		return IRQ_HANDLED;
-	if (ts->irq_mode == AHTS_IRQ_SLEEP_DRAIN) {
+	if (ts->irq_mode == AHTS_IRQ_DRAIN) {
 		print_hex_dump_debug("ahts drained packet: ", DUMP_PREFIX_NONE,
 				     16, 1, ts->irq_rx, 16, false);
-		ts->sleep_irqs++;
+		ts->drained_irqs++;
 		return IRQ_HANDLED;
 	}
 	if (ts->irq_mode == AHTS_IRQ_WAKE_CHECK) {
@@ -1472,6 +1569,15 @@ static int ahts_probe(struct spi_device *spi)
 	ret = devm_add_action_or_reset(dev, ahts_stop_reports, ts);
 	if (ret)
 		return ret;
+
+	if (v->retained_sleep && !ts->polled &&
+	    device_property_read_bool(dev, "wakeup-source")) {
+		ret = devm_device_init_wakeup(dev);
+		if (ret)
+			return ret;
+		input_set_capability(input, EV_KEY, KEY_WAKEUP);
+	}
+
 	if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
 		dev_warn(dev, "no boot message from the firmware\n");
 	if (ahts_request_surface(ts) ||
@@ -1492,26 +1598,47 @@ static int ahts_probe(struct spi_device *spi)
 static int ahts_suspend_common(struct device *dev, bool retain)
 {
 	struct apple_hidspi_ts *ts = dev_get_drvdata(dev);
+	bool wake = !ts->polled && device_may_wakeup(dev);
 	int ret;
 
 	/* No report traffic once the SPI controller suspends. */
 	ahts_stop_reports(ts);
+	ts->wake_pending = false;
 	if (ts->fingers)
 		ahts_release(ts);
 	bitmap_zero(ts->prev, 256);
 
 	if (retain && ts->variant->retained_sleep && ts->powered) {
 		/* Resume work may have been cancelled before waking the firmware. */
-		if (ts->retained)
-			return 0;
-		ret = ahts_k1_sleep(ts);
-		if (!ret) {
+		if (!ts->retained) {
+			if (wake)
+				ahts_arm_touch_mode(ts);
+			/* Read any mode reply before sending the first sleep command. */
+			if (ts->ttw_mode_len)
+				ahts_k1_drain_irqs(ts, "wake-on-touch mode report");
+			ret = ahts_k1_sleep(ts);
+			if (ret) {
+				dev_dbg(dev, "suspend: retained sleep failed (%d); powering off\n",
+					ret);
+				goto power_off;
+			}
 			ts->retained = true;
 			dev_dbg(dev, "suspend: firmware retained\n");
-			return 0;
 		}
-		dev_dbg(dev, "suspend: retained sleep failed (%d); powering off\n", ret);
+
+		if (wake) {
+			ret = enable_irq_wake(ts->spi->irq);
+			if (!ret) {
+				ts->irq_mode = AHTS_IRQ_SUSPENDED;
+				enable_irq(ts->spi->irq);
+			} else {
+				dev_warn(dev, "cannot arm touch wake IRQ: %d\n", ret);
+			}
+		}
+		return 0;
 	}
+
+power_off:
 	ts->retained = false;
 	ahts_power_off(ts);
 	return 0;
@@ -1542,6 +1669,11 @@ static void ahts_resume_work(struct work_struct *work)
 		ts->retained = false;
 		ret = ahts_k1_wake(ts);
 		if (!ret) {
+			ret = ahts_restore_touch_mode(ts);
+			if (ret)
+				dev_warn(dev, "cannot restore normal touch mode (%d)\n", ret);
+		}
+		if (!ret) {
 			memset(ts->last, 0, HIDSPI_XFER);
 			dev_dbg(dev, "resume: retained firmware answered in %lld ms\n",
 				ktime_ms_delta(ktime_get(), start));
@@ -1554,10 +1686,20 @@ static void ahts_resume_work(struct work_struct *work)
 	ret = ahts_boot(ts);
 	if (ret) {
 		dev_err(dev, "firmware not loaded after resume: %d\n", ret);
+		ts->wake_pending = false;
 		return;
 	}
 
 restart_reports:
+	if (ts->wake_pending) {
+		ts->wake_pending = false;
+		dev_dbg(dev, "resume: touch wake IRQ\n");
+		input_report_key(ts->input, KEY_WAKEUP, 1);
+		input_sync(ts->input);
+		input_report_key(ts->input, KEY_WAKEUP, 0);
+		input_sync(ts->input);
+	}
+
 	if (ts->polled) {
 		ts->thread = kthread_run(ahts_poll_thread, ts, "apple-hidspi-ts");
 		if (IS_ERR(ts->thread)) {
@@ -1574,6 +1716,24 @@ restart_reports:
 static int ahts_resume(struct device *dev)
 {
 	struct apple_hidspi_ts *ts = dev_get_drvdata(dev);
+	int irq = ts->spi->irq;
+
+	if (ts->irq_mode == AHTS_IRQ_SUSPENDED) {
+		disable_irq_wake(irq);
+		disable_irq(irq);
+		/*
+		 * The level-low line stays asserted until read, so a real
+		 * wake always reaches the handler, directly or through the
+		 * genirq replay. Keep one disable for the resume worker, as
+		 * on non-wake paths.
+		 */
+		if (ts->wake_irq_disabled) {
+			ts->wake_irq_disabled = false;
+			ts->wake_pending = true;
+			enable_irq(irq);
+		}
+		ts->irq_mode = AHTS_IRQ_REPORT;
+	}
 
 	queue_work(system_dfl_wq, &ts->resume_work);
 	return 0;
