@@ -230,6 +230,17 @@ config MTD_APPLE_SFTL
 	  read-only as partitions of a second disk, applesftlNlwvm, with their
 	  LwVM number, PARTUUID and name.
 
+config MTD_APPLE_SFTL_J2A_WRITE
+	bool "Fenced writes to iPad 3 64 GB PPN 1.3 Linux LwVM partitions"
+	depends on MTD_APPLE_SFTL
+	default n
+	help
+	  Allow the SFTL writer on the iPad 3 (j2a) 64 GB PPN 1.3 (8 KiB,
+	  lpp=2) geometry. Block writes are strictly fenced to validated
+	  contiguous Linux or XBOOTLDR LwVM partition chunks; iOS System and
+	  Data partitions, free chunks and the LwVM header remain read-only.
+	  Raw MTD writes stay disabled. Say N for a read-only kernel.
+
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
 	depends on KUNIT && MTD_APPLE_SFTL

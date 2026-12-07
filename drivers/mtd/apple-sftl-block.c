@@ -28,8 +28,11 @@ struct sftl_disk {
 	struct mutex io_lock; /* serializes requests using buffer */
 	u8 *buffer;
 	unsigned int id;
+	unsigned int lpp;
 	bool dead;
 	bool writable;
+	bool fenced;
+	struct apple_sftl_lwvm_fence fence;
 	struct sftl_view *view;
 };
 
@@ -105,7 +108,7 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 	return 0;
 }
 
-/* Preserve untouched sectors at both ends and collect up to four 4 KiB
+/* Preserve untouched sectors at both ends and collect up to lpp 4 KiB
  * pages per physical program. Request segments can split a logical page.
  */
 static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
@@ -117,6 +120,18 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	unsigned int count = 0;
 	int ret;
 
+	if (sftl->fenced) {
+		u64 bytes = blk_rq_bytes(request);
+
+		if (bytes) {
+			u32 start_lba = position >> 12;
+			u32 end_lba = (position + bytes - 1) >> 12;
+
+			if (!apple_sftl_lwvm_range_writable(&sftl->fence, start_lba,
+							    end_lba - start_lba + 1))
+				return -EROFS;
+		}
+	}
 	if (request->cmd_flags & REQ_PREFLUSH) {
 		ret = apple_sftl_flush(sftl->ftl);
 		if (ret)
@@ -133,7 +148,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 			void *mapped;
 
 			if (logical != cached) {
-				if (count == 4) {
+				if (count == sftl->lpp) {
 					ret = apple_sftl_write(sftl->ftl, first,
 							       sftl->buffer, count);
 					if (ret)
@@ -379,6 +394,50 @@ static void sftl_remove_view(struct sftl_disk *sftl)
 	sftl->view = NULL;
 }
 
+static int sftl_init_fence(struct platform_device *pdev, struct sftl_disk *sftl, u64 media)
+{
+	unsigned int shift = apple_sftl_lwvm_chunk_shift(media);
+	unsigned int noio_flags;
+	u8 *primary, *backup;
+	u32 copy_lba;
+	int ret;
+
+	if (!shift || shift <= 12)
+		return -EINVAL;
+	copy_lba = (1U << (shift - 12)) - 1;
+	primary = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	backup = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
+	if (!primary || !backup) {
+		kfree(primary);
+		kfree(backup);
+		return -ENOMEM;
+	}
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	ret = apple_sftl_read(sftl->ftl, 0, primary);
+	if (!ret)
+		ret = apple_sftl_read(sftl->ftl, copy_lba, backup);
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+	if (!ret)
+		ret = apple_sftl_lwvm_build_fence(primary, backup, media, &sftl->fence);
+	kfree(primary);
+	kfree(backup);
+	if (ret) {
+		dev_warn(&pdev->dev, "LwVM write fence rejected header (%d), read-only\n", ret);
+		return ret;
+	}
+	if (!sftl->fence.writable_count) {
+		dev_info(&pdev->dev,
+			 "no contiguous Linux or XBOOTLDR LwVM partitions found, read-only\n");
+		return -EROFS;
+	}
+	sftl->fenced = true;
+	dev_info(&pdev->dev, "LwVM write fence active: %u Linux-owned chunks\n",
+		 sftl->fence.writable_count);
+	return 0;
+}
+
 static int sftl_disk_probe(struct platform_device *pdev)
 {
 	struct queue_limits limits = {
@@ -390,6 +449,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	struct apple_sftl_info info;
 	struct sftl_disk *sftl;
 	struct gendisk *disk;
+	bool journal_current;
 	int ret, id;
 
 	if (!provider || !provider->ops || !provider->ops->read_page)
@@ -421,12 +481,20 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		ret = -EINVAL;
 		goto free_ftl;
 	}
+	sftl->lpp = info.lpp ? info.lpp : 4;
 	/* Appending continues the journal; it must end where the map does. */
+	journal_current = info.sequence == info.journal_sequence;
 	sftl->writable = provider->ops->program_page && !info.read_only &&
-			 info.sequence == info.journal_sequence;
+			 journal_current;
+	if (sftl->writable && info.fenced_write) {
+		u64 media = (u64)info.disk_pages * SFTL_LOGICAL_BYTES;
+
+		if (sftl_init_fence(pdev, sftl, media))
+			sftl->writable = false;
+	}
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
-	else if (provider->ops->program_page && !sftl->writable)
+	else if (provider->ops->program_page && !journal_current)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
 	if (sftl->writable)
 		limits.features |= BLK_FEAT_FUA;

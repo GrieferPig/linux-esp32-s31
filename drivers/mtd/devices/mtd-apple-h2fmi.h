@@ -12,6 +12,7 @@
 
 #define H2FMI_PARAMS_SIZE	512
 #define H2FMI_CHUNKS		4
+#define H2FMI_J2A_CHUNKS	2
 #define H2FMI_CHUNK_LO		1024
 #define H2FMI_CHUNK_META		16
 #define H2FMI_CHUNK_HI		3072
@@ -20,6 +21,11 @@
 #define H2FMI_PAGE_DATA		16384
 #define H2FMI_PAGE_OOB		64
 #define H2FMI_PAGE_SHIFT		14
+#define H2FMI_J2A_PAGE_RAW	8224
+#define H2FMI_J2A_PAGE_DATA	8192
+#define H2FMI_J2A_PAGE_OOB	32
+#define H2FMI_PPN13_ROW_BYTES	3
+#define H2FMI_PPN13_FULL_BYTES	7
 
 #define PPN_ST_GOOD		0x40
 #define PPN_ST_REFRESH		0x42
@@ -218,6 +224,91 @@ static inline bool h2fmi_raw_page_erased(u8 status, const u8 *raw)
 static inline bool h2fmi_ppn_id(const u8 *id)
 {
 	return !memcmp(id, "PPN", 3) && id[3] == 1 && id[4] == 5;
+}
+
+/* iPad 3 (j2a) 64 GB packages report PPN 1.3 (3-byte row, 7-byte full addr). */
+static inline bool h2fmi_ppn13_id(const u8 *id)
+{
+	return !memcmp(id, "PPN", 3) && id[3] == 1 && id[4] == 3;
+}
+
+/* Measured 64 GB PPN 1.3 package on iPad3,3 (j2a): 4 CAUs x 2064 blocks x
+ * 256 MLC / 128 SLC pages of 8224 raw bytes (2 x 4112 B chunks).
+ */
+static inline int h2fmi_parse_ppn13_64gb_geometry(const u8 *params, size_t len,
+						  struct h2fmi_geometry *geometry)
+{
+	struct h2fmi_geometry g;
+	u32 cell_bits, cells, raw_bytes;
+
+	if (len != H2FMI_PARAMS_SIZE ||
+	    memcmp(params, "PPN Device Info", sizeof("PPN Device Info") - 1))
+		return -EINVAL;
+	g.caus = get_unaligned_le32(params + 0x10);
+	g.cau_bits = get_unaligned_le32(params + 0x14);
+	g.blocks = get_unaligned_le32(params + 0x18);
+	g.block_bits = get_unaligned_le32(params + 0x1c);
+	g.pages = get_unaligned_le32(params + 0x20);
+	g.slc_pages = get_unaligned_le32(params + 0x24);
+	g.page_bits = get_unaligned_le32(params + 0x28);
+	cell_bits = get_unaligned_le32(params + 0x2c);
+	cells = get_unaligned_le32(params + 0x30);
+	raw_bytes = get_unaligned_le32(params + 0x34);
+	if (raw_bytes != H2FMI_J2A_PAGE_RAW || cell_bits != 1 || cells != 2)
+		return -EOPNOTSUPP;
+	if (g.caus == 4 && g.cau_bits == 2 && g.blocks == 2064 &&
+	    g.block_bits == 12 && g.pages == 256 && g.slc_pages == 128 &&
+	    g.page_bits == 8) {
+		*geometry = g;
+		return 0;
+	}
+	return -EOPNOTSUPP;
+}
+
+static inline void h2fmi_full_address_raw(u32 raw_bytes, u32 row,
+					  u32 *addr0, u32 *addr1)
+{
+	*addr0 = raw_bytes & 0xffff;
+	*addr1 = row;
+}
+
+static inline void h2fmi_split_chunks(const u8 *raw, u8 *data, u8 *oob,
+				      unsigned int chunks)
+{
+	unsigned int c;
+
+	for (c = 0; c < chunks; c++) {
+		const u8 *src = raw + c * H2FMI_CHUNK_RAW;
+
+		if (data) {
+			u8 *dst = data + c * (H2FMI_CHUNK_LO + H2FMI_CHUNK_HI);
+
+			memcpy(dst, src, H2FMI_CHUNK_LO);
+			memcpy(dst + H2FMI_CHUNK_LO,
+			       src + H2FMI_CHUNK_LO + H2FMI_CHUNK_META,
+			       H2FMI_CHUNK_HI);
+		}
+		if (oob)
+			memcpy(oob + c * H2FMI_CHUNK_META,
+			       src + H2FMI_CHUNK_LO, H2FMI_CHUNK_META);
+	}
+}
+
+static inline void h2fmi_join_chunks(u8 *raw, const u8 *data, const u8 *oob,
+				     unsigned int chunks)
+{
+	unsigned int c;
+
+	for (c = 0; c < chunks; c++) {
+		u8 *dst = raw + c * H2FMI_CHUNK_RAW;
+		const u8 *src = data + c * (H2FMI_CHUNK_LO + H2FMI_CHUNK_HI);
+
+		memcpy(dst, src, H2FMI_CHUNK_LO);
+		memcpy(dst + H2FMI_CHUNK_LO, oob + c * H2FMI_CHUNK_META,
+		       H2FMI_CHUNK_META);
+		memcpy(dst + H2FMI_CHUNK_LO + H2FMI_CHUNK_META,
+		       src + H2FMI_CHUNK_LO, H2FMI_CHUNK_HI);
+	}
 }
 
 /* Feature 0x84 | cau << 8 returns one bit per block of that CAU. */

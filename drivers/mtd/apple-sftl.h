@@ -54,6 +54,7 @@ void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 
 struct apple_sftl_info {
 	bool read_only;
+	bool fenced_write;
 	u8 lpp;			/* 4 KiB chunks a page */
 	u32 logical_pages;
 	u32 disk_pages;

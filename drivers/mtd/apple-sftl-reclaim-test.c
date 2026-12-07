@@ -6,7 +6,9 @@
 #include <linux/string.h>
 #include <linux/unaligned.h>
 
+#include "apple-sftl-account.h"
 #include "apple-sftl-reclaim.h"
+#include "apple-sftl-test-fixture.h"
 
 static void reclaim_source(struct apple_sftl_snapshot *snapshot,
 			   struct apple_sftl_context_record *opaque,
@@ -456,6 +458,74 @@ static void reclaim_copy_live_pages(struct kunit *test)
 	}
 }
 
+static void reclaim_64gb_8k_lpp2(struct kunit *test)
+{
+	struct apple_sftl_context_record *opaque;
+	struct apple_sftl_extent runs[2], recovered_runs[2];
+	struct apple_sftl_snapshot snapshot = {}, recovered;
+	struct apple_sftl_gc_block victim = {
+		.block = 4, .lanes = 3, .footer_chunks = 2,
+		.closed = true, .last_sequence = 199,
+	};
+	struct apple_sftl_gc_block destination = {
+		.block = 7, .lanes = 3, .blank = true,
+	};
+	const struct apple_sftl_gc_copy *copy;
+	struct apple_sftl_checkpoint *image = NULL;
+	struct apple_sftl_gc *gc = NULL;
+	u32 blocks[] = { 802, 830 };
+
+	opaque = kunit_kcalloc(test, APPLE_SFTL_64GB_8K_ACCOUNT_RECORDS,
+			       sizeof(*opaque), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, opaque);
+	apple_sftl_test_native_prefix_64gb_8k(opaque);
+	/* 3 live chunks in victim -> lpp=2 pads with 1 chunk (total 4 chunks = 2 x 8 KiB pages). */
+	runs[0] = (struct apple_sftl_extent) {
+		.logical = 0, .length = 3, .provider = 4 * APPLE_SFTL_STRIDE,
+	};
+	runs[1] = (struct apple_sftl_extent) {
+		.logical = 3, .length = APPLE_SFTL_LOGICAL_PAGES - 3,
+		.provider = APPLE_SFTL_NO_ADDRESS,
+	};
+	/* Seed valid count so apple_sftl_account_map() validates the prior state. */
+	put_unaligned_le16(3, opaque[4].data + 4 * 8 + 2);
+	put_unaligned_le64(3, opaque[2].data + 4 + 8 * 16 + 8);
+	snapshot = (struct apple_sftl_snapshot) {
+		.runs = runs, .nr_runs = ARRAY_SIZE(runs),
+		.opaque = opaque, .nr_opaque = APPLE_SFTL_64GB_8K_ACCOUNT_RECORDS,
+		.subblocks = APPLE_SFTL_64GB_8K_SUBBLOCKS, .lpp = 2,
+		.sequence = 200, .checkpoint_sequence = 101, .journal_sequence = 200,
+	};
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_plan(&snapshot, &victim, &destination,
+						 64, 131072, &gc), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_gc_copy_chunks(gc), 4U);
+	copy = apple_sftl_gc_next_copy(gc);
+	KUNIT_ASSERT_NOT_NULL(test, copy);
+	KUNIT_EXPECT_EQ(test, copy->logical, 0U);
+	KUNIT_EXPECT_EQ(test, copy->length, 3U);
+	/* 1 leading pad chunk for lpp=2 alignment (not 1..3 for lpp=4!). */
+	KUNIT_EXPECT_EQ(test, copy->destination, 7 * APPLE_SFTL_STRIDE + 1);
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_copy_done(gc, copy, 204), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_gc_stage(gc), APPLE_SFTL_GC_CHECKPOINT);
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_checkpoint(gc, blocks, 2, &image), 0);
+	/* 24 opaque + 32 map_min = 56 records (matches live 64 GB iPad3,3!). */
+	KUNIT_EXPECT_EQ(test, image->count, 56U);
+	KUNIT_EXPECT_EQ(test, image->first_sequence, 205ULL);
+	KUNIT_EXPECT_EQ(test, image->sequence, 260ULL);
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_checkpoint_done(gc, image), 0);
+	memcpy(recovered_runs, runs, sizeof(runs));
+	recovered_runs[0].provider = 7 * APPLE_SFTL_STRIDE + 1;
+	recovered = snapshot;
+	recovered.runs = recovered_runs;
+	recovered.sequence = image->sequence;
+	recovered.journal_sequence = image->sequence;
+	recovered.checkpoint_sequence = image->sequence;
+	KUNIT_ASSERT_EQ(test, apple_sftl_gc_recovered(gc, &recovered), 0);
+	apple_sftl_checkpoint_free(image);
+	apple_sftl_gc_free(gc);
+}
+
 static struct kunit_case reclaim_cases[] = {
 	KUNIT_CASE(reclaim_copy_live_pages),
 	KUNIT_CASE(reclaim_metadata_vector),
@@ -466,6 +536,7 @@ static struct kunit_case reclaim_cases[] = {
 	KUNIT_CASE(reclaim_gc_transaction),
 	KUNIT_CASE(reclaim_gc_fail_stop),
 	KUNIT_CASE(reclaim_obsolete_history_needs_checkpoint),
+	KUNIT_CASE(reclaim_64gb_8k_lpp2),
 	{}
 };
 

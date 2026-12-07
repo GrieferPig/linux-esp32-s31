@@ -68,4 +68,28 @@ u32 apple_sftl_lwvm_view(const u8 *header, const struct apple_sftl_lwvm *lwvm,
 enum apple_sftl_lwvm_page apple_sftl_lwvm_view_map(const struct apple_sftl_lwvm_view *view,
 						   u64 offset, u64 *disk_offset);
 
+/*
+ * Immutable write allowlist derived from a verified primary/backup LwVM header
+ * pair. Exact 4 KiB ranges owned by contiguous Linux or XBOOTLDR partitions
+ * may be written. Partial-chunk padding, HFS+ partitions and unowned chunks
+ * stay read-only.
+ */
+struct apple_sftl_lwvm_fence {
+	u8 chunk_shift;
+	u8 nr_extents;
+	u32 chunks;
+	u32 writable_count;
+	struct {
+		u32 first_page;
+		u32 nr_pages;
+	} extent[APPLE_SFTL_LWVM_MAX_PARTS];
+};
+
+int apple_sftl_lwvm_build_fence(const u8 *primary, const u8 *backup,
+				u64 media_bytes, struct apple_sftl_lwvm_fence *fence);
+bool apple_sftl_lwvm_lba_writable(const struct apple_sftl_lwvm_fence *fence,
+				  u32 logical_page);
+bool apple_sftl_lwvm_range_writable(const struct apple_sftl_lwvm_fence *fence,
+				    u32 logical_page, u32 pages);
+
 #endif
