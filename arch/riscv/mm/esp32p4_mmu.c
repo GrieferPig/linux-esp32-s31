@@ -159,7 +159,8 @@ static DEFINE_RAW_SPINLOCK(p4_hw_lock);
 static struct p4_cpu_state p4_cpus[NR_CPUS];
 static unsigned int p4_pmp_hw_slots __ro_after_init;
 static DEFINE_MUTEX(p4_trusted_mode_lock);
-static bool p4_trusted_enabled, p4_trusted_stopping;
+/* Default ON: wide RWX base + COW write guards; toggleable via /proc/p4mmu_trusted_rwx. */
+static bool p4_trusted_enabled = true, p4_trusted_stopping;
 static atomic_t p4_trusted_activations = ATOMIC_INIT(0);
 static atomic_t p4_trusted_ranges = ATOMIC_INIT(0);
 static atomic_t p4_trusted_rwx_ranges = ATOMIC_INIT(0);
@@ -258,17 +259,13 @@ static bool p4_trusted_covers(const struct p4_cpu_state *state, u32 slot)
 	       !test_bit(slot, state->trusted_deny);
 }
 static bool p4_pmac_gap_enable = true;
-core_param(p4_pmac_gap_enable, p4_pmac_gap_enable, bool, 0400);
 static unsigned long p4_pmac_gap_verified[P4_PMAC_GAP_NR] __ro_after_init;
 static bool p4_pmac_rw_enable = true;
-core_param(p4_pmac_rw_enable, p4_pmac_rw_enable, bool, 0400);
 static atomic_t p4_pmac_rw_installs = ATOMIC_INIT(0);
 static atomic_t p4_pmac_rw_wide_installs = ATOMIC_INIT(0);
 static bool p4_pmac_data_gap_enable = true;
-core_param(p4_pmac_data_gap_enable, p4_pmac_data_gap_enable, bool, 0400);
 static atomic_t p4_pmac_data_gap_installs = ATOMIC_INIT(0);
 static bool p4_pmac_retry_scan = true;
-core_param(p4_pmac_retry_scan, p4_pmac_retry_scan, bool, 0400);
 /* The installed-slot geometry and this generation share p4_hw_lock. */
 static u32 p4_pmac_hw_gen;
 static atomic_t p4_pmac_retry_generations = ATOMIC_INIT(0);
@@ -336,10 +333,9 @@ static inline bool p4_cpu_has_grants_locked(unsigned int cpu)
 /* The cached context pointer and hardware snapshot are guarded by p4_hw_lock. */
 static struct p4_pmp_perm_map p4_eff_perm_map;
 static const struct esp32p4_mmu_ctx *p4_eff_perm_ctx;
-static bool p4_pmac_cache_map;
-core_param(p4_pmac_cache_map, p4_pmac_cache_map, bool, 0400);
+static bool p4_pmac_cache_map = true;
 static u32 p4_eff_perm_hits, p4_eff_perm_misses;
-static enum p4_pmp_evict_policy p4_pmp_evict_policy = P4_PMP_EVICT_SIZE_LRU;
+static enum p4_pmp_evict_policy p4_pmp_evict_policy = P4_PMP_EVICT_LRU;
 static u32 p4_pmp_random_seed __ro_after_init = 1U;
 
 static u32 p4_pmp_seed_for_cpu(unsigned int cpu)
@@ -623,14 +619,10 @@ static __p4_sram_text void p4_pmp_clear_dyn(unsigned int cpu)
 	unsigned int word;
 
 	if (state->trusted_wide) {
-		unsigned int start = state->pmp_nr_slots - state->trusted_wide;
-		unsigned int end = state->pmp_nr_slots;
-
-		/* Remove every permissive entry before the first write guard. */
-		for (word = start; word < end; word++)
+		for (word = 0; word < state->trusted_guards; word++)
 			p4_pmp_clear_slot(state->pmp_slots[word]);
 		asm volatile("fence iorw, iorw" ::: "memory");
-		for (word = start; word < end; word++)
+		for (word = 0; word < state->trusted_guards; word++)
 			if (p4_pmp_read_byte(state->pmp_slots[word]))
 				panic("ESP32-P4: trusted PMP withdrawal failed on CPU%u", cpu);
 		p4_trusted_full_exit_locked(cpu);
@@ -730,7 +722,6 @@ static inline void p4_hw_mmu_clear_slot(u32 hw_slot)
 
 /* Opt-in elapsed-time timings; child intervals are included in parents. */
 bool p4_perf_diag __ro_after_init;
-core_param(p4_perf_diag, p4_perf_diag, bool, 0400);
 EXPORT_SYMBOL_GPL(p4_perf_diag);
 static atomic64_t p4_perf_ns[P4_PERF_SECTIONS];
 static atomic_t p4_perf_calls[P4_PERF_SECTIONS];
@@ -1372,36 +1363,9 @@ static int p4_hw_user_map_locked(u32 slot, u16 phys_page, bool writable)
 }
 
 static bool p4_experiment_psram_ro_exec __ro_after_init;
-
-static int __init p4_experiment_psram_ro_exec_setup(char *arg)
-{
-	return kstrtobool(arg, &p4_experiment_psram_ro_exec);
-}
-early_param("esp32p4.experiment_psram_ro_exec", p4_experiment_psram_ro_exec_setup);
-
 static bool p4_experiment_psram_cow_gate __ro_after_init;
-
-static int __init p4_experiment_psram_cow_gate_setup(char *arg)
-{
-	return kstrtobool(arg, &p4_experiment_psram_cow_gate);
-}
-early_param("esp32p4.experiment_psram_cow_gate", p4_experiment_psram_cow_gate_setup);
-
 bool esp32p4_cow_only_experiment __ro_after_init;
-
 extern bool esp32p4_cow_lazy_file __ro_after_init;
-
-static int __init p4_cow_lazy_file_setup(char *arg)
-{
-	return kstrtobool(arg, &esp32p4_cow_lazy_file);
-}
-early_param("esp32p4.experiment_cow_lazy_file", p4_cow_lazy_file_setup);
-
-static int __init p4_cow_only_setup(char *arg)
-{
-	return kstrtobool(arg, &esp32p4_cow_only_experiment);
-}
-early_param("esp32p4.experiment_cow_only", p4_cow_only_setup);
 
 
 
@@ -1941,7 +1905,6 @@ p4_pmp_effective_map_locked(struct esp32p4_mmu_ctx *ctx)
  * on both harts and normal user-aperture accesses have been measured.
  */
 static bool p4_pmac_psram_profile;
-core_param(p4_pmac_psram_profile, p4_pmac_psram_profile, bool, 0400);
 static atomic_t p4_pmac_psram_checks = ATOMIC_INIT(0);
 static atomic_t p4_pmac_psram_candidates = ATOMIC_INIT(0);
 static atomic_t p4_pmac_psram_max_saved = ATOMIC_INIT(0);
@@ -2165,11 +2128,9 @@ static u32 p4_xip_cap_base __ro_after_init;
 static u32 p4_xip_cap_size __ro_after_init;
 static u32 p4_xip_grant_size __ro_after_init;
 static bool p4_xip_full_merge;
-core_param(p4_xip_full_merge, p4_xip_full_merge, bool, 0600);
 static unsigned long p4_xip_verified_harts __ro_after_init;
 static u64 p4_xip_cap_checks, p4_xip_cap_hits;
 static bool p4_xip_test_merge;
-core_param(p4_xip_test_merge, p4_xip_test_merge, bool, 0600);
 
 static bool p4_xip_local_cap(void)
 {
@@ -2590,7 +2551,6 @@ static bool p4_pmac_gap_select_locked(unsigned int cpu,
  * enabled. Samples are ordered, not a full reference trace. Jitter the
  * per-hart interval to avoid phase locking on a tight refill cycle.
  */
-core_param(p4_pmac_hotspot_profile, p4_pmac_hotspot_profile, bool, 0400);
 #define P4_PMAC_HOTSPOT_LIMIT 1024U
 struct p4_pmac_hotspot {
 	u64 effective16, authorized16;
@@ -2819,6 +2779,8 @@ static bool p4_ctx_compatible_with_peers_locked(unsigned int cpu,
 		pctx = p4_cpus[peer].admitted_ctx;
 		if (!pctx || pctx == ctx)
 			continue;
+		if (READ_ONCE(p4_trusted_enabled))
+			return false;
 		if (!raw_spin_trylock(&pctx->lock))
 			return false;
 		compat = p4_ctxs_compatible_locked(ctx, pctx);
@@ -3076,9 +3038,16 @@ retry:
 		if (cpumask_test_cpu(peer, &p4_pending_harts))
 			goto wait;
 		if (READ_ONCE(p4_trusted_enabled) &&
-		    p4_cpus[peer].state == P4_CPU_LAZY &&
+		    p4_cpu_has_grants_locked(peer) &&
 		    p4_cpus[peer].admitted_ctx &&
 		    p4_cpus[peer].admitted_ctx != ctx) {
+			if (p4_cpus[peer].state == P4_CPU_ADMITTED) {
+				delay_us = ktime_us_delta(p4_cpus[peer].lease_until, ktime_get());
+				if (delay_us > 0) {
+					ret = -EAGAIN;
+					goto out;
+				}
+			}
 			contended = true;
 			p4_request_quiesce_locked(peer);
 			goto wait;
@@ -3526,6 +3495,8 @@ void esp32p4_mmu_destroy_context(struct mm_struct *mm)
 				p4_cpus[c].admitted_mm = NULL;
 				p4_cpus[c].admitted_ctx = NULL;
 			}
+			if (p4_cpus[c].trusted_peer_ctx == ctx)
+				p4_cpus[c].trusted_peer_ctx = NULL;
 		}
 	}
 	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
@@ -5300,12 +5271,6 @@ unsigned long esp32p4_mmu_elf_dyn_addr(unsigned long first_vaddr,
 extern unsigned long cramfs_p4_readonly_identity(struct file *, unsigned long,
 						 unsigned long);
 static bool p4_cramfs_identity_mmap __ro_after_init;
-static int __init p4_cramfs_identity_setup(char *arg)
-{
-	p4_cramfs_identity_mmap = true;
-	return 1;
-}
-__setup("esp32p4.cramfs_identity", p4_cramfs_identity_setup);
 #endif
 
 static unsigned long p4_get_unmapped_area_common(struct file *filp,
@@ -5758,34 +5723,6 @@ void esp32p4_mmu_init_secondary_cpu(void)
 	p4_init_sync_fault_hart(smp_processor_id());
 }
 
-static int __init p4_xip_cap_setup(char *arg)
-{
-	unsigned long base, size, total;
-	char *comma, *last;
-
-	if (!arg || !(comma = strchr(arg, ',')))
-		return -EINVAL;
-	*comma = '\0';
-	last = strchr(comma + 1, ',');
-	if (!last)
-		return -EINVAL;
-	*last = '\0';
-	if (kstrtoul(arg, 0, &base) || kstrtoul(comma + 1, 0, &size) || kstrtoul(last + 1, 0, &total) ||
-	    size < PAGE_SIZE || size > (P4_MMU_FLASH_XIP_END -
-					P4_MMU_FLASH_XIP_START) / 2 ||
-	    !is_power_of_2(size) || !is_power_of_2(total) || total < 2 * size ||
-	    total > P4_MMU_FLASH_XIP_END - P4_MMU_FLASH_XIP_START ||
-	    !IS_ALIGNED(base, total) ||
-	    base < P4_MMU_FLASH_XIP_START ||
-	    base > P4_MMU_FLASH_XIP_END - total)
-		return -EINVAL;
-	p4_xip_cap_base = base;
-	p4_xip_cap_size = size;
-	p4_xip_grant_size = total;
-	return 0;
-}
-early_param("esp32p4.pmac_xip", p4_xip_cap_setup);
-
 static u32 __init p4_xip_read_pma(unsigned int slot, bool address)
 {
 	switch (slot) {
@@ -5866,7 +5803,6 @@ static void __init p4_pmac_verify_gap_cpu(void *unused)
  * grant. Success here is necessary but not sufficient for R/RW grouping.
  */
 static bool p4_pmac_ro_probe = true;
-core_param(p4_pmac_ro_probe, p4_pmac_ro_probe, bool, 0400);
 
 
 static void __init p4_pmac_verify_ro_cpu(void *arg)
@@ -6075,90 +6011,6 @@ static const char *const p4_evict_policy_names[P4_PMP_EVICT_NR] = {
 	[P4_PMP_EVICT_EXEC_LRU] = "exec_lru",
 	[P4_PMP_EVICT_RANDOM] = "random",
 };
-
-/*
- * Optional on-target instrumentation. The P4 port runs Linux in M-mode.
- * v1.3 TRM §1.10.2.4 and P4 TRM §2.10.2.4 designate these as per-HP-core
- * read/write CSRs; this diagnostic only reads them.
- */
-static bool p4_pmac_dump_requested __initdata;
-
-#define P4_PMAC_READ(i) do {                                                \
-	u32 cfg, address;                                                  \
-	asm volatile("csrr %0, " __stringify(0xbc0 + (i)) : "=r" (cfg));     \
-	asm volatile("csrr %0, " __stringify(0xbd0 + (i)) : "=r" (address)); \
-	pr_info("esp32p4-pmac: cpu=%u slot=%u cfg=%#010x addr=%#010x\n",     \
-		cpu, (i), cfg, address);                                    \
-} while (0)
-
-static void __init p4_pmac_dump_local(void *unused)
-{
-	unsigned int cpu = smp_processor_id();
-
-	P4_PMAC_READ(0);
-	P4_PMAC_READ(1);
-	P4_PMAC_READ(2);
-	P4_PMAC_READ(3);
-	P4_PMAC_READ(4);
-	P4_PMAC_READ(5);
-	P4_PMAC_READ(6);
-	P4_PMAC_READ(7);
-	P4_PMAC_READ(8);
-	P4_PMAC_READ(9);
-	P4_PMAC_READ(10);
-	P4_PMAC_READ(11);
-	P4_PMAC_READ(12);
-	P4_PMAC_READ(13);
-	P4_PMAC_READ(14);
-	P4_PMAC_READ(15);
-}
-#undef P4_PMAC_READ
-
-static int __init p4_pmac_dump_setup(char *arg)
-{
-	p4_pmac_dump_requested = true;
-	return 0;
-}
-early_param("esp32p4.pmac_dump", p4_pmac_dump_setup);
-
-static int __init p4_pmac_dump_online(void)
-{
-	if (p4_pmac_dump_requested)
-		on_each_cpu(p4_pmac_dump_local, NULL, 1);
-	return 0;
-}
-late_initcall(p4_pmac_dump_online);
-
-static int __init p4_pmp_policy_setup(char *arg)
-{
-	unsigned int policy;
-
-	if (!arg)
-		return -EINVAL;
-	for (policy = 0; policy < P4_PMP_EVICT_NR; policy++) {
-		if (!strcmp(arg, p4_evict_policy_names[policy])) {
-			WRITE_ONCE(p4_pmp_evict_policy, policy);
-			return 0;
-		}
-	}
-	return -EINVAL;
-}
-early_param("esp32p4.pmp_evict", p4_pmp_policy_setup);
-
-static int __init p4_pmp_seed_setup(char *arg)
-{
-	unsigned int cpu;
-	u32 val;
-
-	if (!arg || kstrtou32(arg, 0, &val))
-		return -EINVAL;
-	p4_pmp_random_seed = val;
-	/* CPU0 may already have installed its static PMP grants. */
-	for (cpu = 0; cpu < ARRAY_SIZE(p4_cpus); cpu++)
-		p4_cpus[cpu].pmp_table.random_state = p4_pmp_seed_for_cpu(cpu);
-	return 0;
-}
-early_param("esp32p4.pmp_seed", p4_pmp_seed_setup);
 
 /*
  * Async AXI GDMA pre-zeroed HighMem page pool (TRM ch.3 GDMA — AXI GDMA
@@ -6625,7 +6477,7 @@ static void p4_trusted_mode_revoke(void *unused)
 	raw_spin_unlock_irqrestore(&p4_hw_lock, flags);
 }
 
-/* Never accept this setting from boot arguments or a user namespace. */
+/* Runtime control for trading per-page PMP read/exec protection for speed. */
 static ssize_t p4_trusted_mode_write(struct file *file, const char __user *buf,
 				     size_t count, loff_t *pos)
 {
@@ -6656,7 +6508,7 @@ static ssize_t p4_trusted_mode_write(struct file *file, const char __user *buf,
 		raw_spin_lock_irqsave(&p4_hw_lock, flags);
 		if (enable) {
 			p4_trusted_enabled_since_ns = ktime_get_mono_fast_ns();
-		} else {
+		} else if (p4_trusted_enabled_since_ns) {
 			p4_trusted_enabled_ns += ktime_get_mono_fast_ns() -
 						p4_trusted_enabled_since_ns;
 			p4_trusted_enabled_since_ns = 0;
@@ -6787,6 +6639,8 @@ static const struct proc_ops p4_trusted_mode_ops = {
 
 static int __init esp32p4_mmu_proc_init(void)
 {
+	if (p4_trusted_enabled && !p4_trusted_enabled_since_ns)
+		p4_trusted_enabled_since_ns = ktime_get_mono_fast_ns();
 	proc_create_single("p4mmu_stats", 0444, NULL, p4mmu_stats_show);
 	proc_create("p4mmu_trusted_rwx", 0600, NULL, &p4_trusted_mode_ops);
 	proc_create_single("p4mmu_trusted_plan", 0400, NULL, p4_trusted_samples_show);

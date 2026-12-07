@@ -35,12 +35,6 @@ extern const u8 p4_pmac_fixture_read[], p4_pmac_fixture_read_end[];
 extern const u8 p4_pmac_fixture_write[], p4_pmac_fixture_write_end[];
 
 static bool p4_pmac_fixture_requested __initdata;
-static int __init p4_pmac_fixture_setup(char *arg)
-{
-	p4_pmac_fixture_requested = true;
-	return 0;
-}
-early_param("esp32p4.pmac_fixture", p4_pmac_fixture_setup);
 
 static u8 p4_fixture_get_pmp_cfg(unsigned int slot)
 {

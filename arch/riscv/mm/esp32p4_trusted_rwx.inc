@@ -288,17 +288,13 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 	u64 now;
 
 	if (!p4_trusted_enabled || READ_ONCE(p4_trusted_stopping) ||
-	    !p4_sync_fault_bus_ready ||
-	    !cpumask_subset(cpu_online_mask, &p4_sync_fault_harts) ||
 	    !cpumask_empty(&p4_pending_harts) ||
-	    state->pmp_nr_slots < 5 ||
-	    state->pmp_slots[state->pmp_nr_slots - 1] !=
-	    state->pmp_slots[state->pmp_nr_slots - 2] + 1)
+	    state->pmp_nr_slots < 3)
 		return false;
 
-	/* Two entries at top for the full TOR base; reserve two for XIP/sigreturn. */
-	budget = state->pmp_nr_slots - 4;
-	base_idx = state->pmp_nr_slots - 2;
+	/* Reserve two slots for dynamic XIP/sigreturn entries. */
+	budget = state->pmp_nr_slots - 2;
+	base_idx = state->pmp_nr_slots;
 	old_ng = keep_wide ? state->trusted_guards : 0;
 	bitmap_zero(valid, P4_MMU_USER_SLOTS);
 	bitmap_zero(cow, P4_MMU_USER_SLOTS);
@@ -311,22 +307,14 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 		if (peer == cpu || !p4_cpu_has_grants_locked(peer) ||
 		    !owner || owner == ctx)
 			continue;
-		if (!raw_spin_trylock(&owner->lock)) {
-			p4_trusted_uncertified(P4_TRUSTED_PEER_LOCK);
-			return false;
-		}
-		if (p4_cpus[peer].admitted_map_gen != owner->map_gen) {
-			raw_spin_unlock(&owner->lock);
-			p4_trusted_uncertified(P4_TRUSTED_PEER_MAP_GEN);
-			return false;
-		}
-		if (p4_cpus[peer].admitted_perm_gen != owner->perm_gen) {
-			raw_spin_unlock(&owner->lock);
-			p4_trusted_uncertified(P4_TRUSTED_PEER_PERM_GEN);
-			return false;
-		}
-		other = owner;
-		break;
+		/*
+		 * Never install the wide RWX base while another hart holds grants for
+		 * a different context: keeping foreign MSPI0 MMU slots resident without
+		 * DENY guards would let this context execute or corrupt the peer's
+		 * pages instead of demand-faulting.
+		 */
+		p4_trusted_uncertified(P4_TRUSTED_PEER_LOCK);
+		return false;
 	}
 
 	/* Never leave orphan translations from non-admitted contexts valid in MSPI0 MMU. */
@@ -476,24 +464,38 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 	}
 
 	/*
-	 * Install PMP entries only for active media boundaries (DENY) and
-	 * genuine COW pages (R|X write-guards). Empty slots stay zero in
-	 * MSPI0 MMU; ordinary private/RO/NX pages share the RWX base.
+	 * Pack only mapped non-media user slots: merge all contiguous non-COW
+	 * pages into RWX runs and keep COW pages as R|X write-guards. Leaving
+	 * unmapped holes outside PMP ensures demand paging traps cleanly via
+	 * per-hart PMP instead of triggering shared-L1D/L2 MSPI0 SLVERR
+	 * (which leaks BUS_ERR/FETCH_ERR across harts in SMP -> mexstatus.LOCKUP,
+	 * TRM ch.2 §2.13.5 & Register 2.67).
 	 */
 	for (s = 0; s < P4_MMU_USER_SLOTS;) {
 		struct p4_trusted_run *r = &p4_trusted_runs[nr];
 		u32 end;
 		u8 perms;
 
-		if (test_bit(s, media_deny)) {
-			end = find_next_zero_bit(media_deny, P4_MMU_USER_SLOTS, s);
-			perms = 0;
-		} else if (test_bit(s, cow)) {
-			end = find_next_zero_bit(cow, P4_MMU_USER_SLOTS, s);
-			perms = P4_PMP_R | P4_PMP_X;
-		} else {
+		if (!test_bit(s, valid) || test_bit(s, media_deny)) {
 			s++;
 			continue;
+		}
+		if (test_bit(s, cow)) {
+			end = s + 1;
+			while (end < P4_MMU_USER_SLOTS &&
+			       test_bit(end, valid) &&
+			       !test_bit(end, media_deny) &&
+			       test_bit(end, cow))
+				end++;
+			perms = P4_PMP_R | P4_PMP_X;
+		} else {
+			end = s + 1;
+			while (end < P4_MMU_USER_SLOTS &&
+			       test_bit(end, valid) &&
+			       !test_bit(end, media_deny) &&
+			       !test_bit(end, cow))
+				end++;
+			perms = P4_PMP_R | P4_PMP_W | P4_PMP_X;
 		}
 		*r = (struct p4_trusted_run) {
 			.first = s, .end = end, .perms = perms,
@@ -533,7 +535,7 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 		/* Clear dynamic XIP/sigreturn slots if guard count shifted. */
 		for (s = old_ng; s < base_idx; s++)
 			p4_pmp_clear_slot(state->pmp_slots[s]);
-		p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots - ng - 2);
+		p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots - ng);
 		state->pmp_table.random_state = p4_pmp_seed_for_cpu(cpu);
 	}
 	if (!same_guards) {
@@ -556,17 +558,9 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 	}
 	state->trusted_guards = ng;
 	if (!keep_wide) {
-		struct p4_trusted_entry base_lo = { P4_MMU_USER_START >> 2, 0 };
-		struct p4_trusted_entry base_hi = {
-			P4_MMU_USER_END >> 2, P4_PMP_A_TOR | P4_PMP_R | P4_PMP_W | P4_PMP_X,
-		};
-
 		asm volatile("fence iorw, iorw" ::: "memory");
-		state->trusted_wide = 2;
-		if (!p4_trusted_program(state, base_idx, &base_lo) ||
-		    !p4_trusted_program(state, base_idx + 1, &base_hi))
-			goto readback_failure;
-		p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots - ng - 2);
+		state->trusted_wide = 1;
+		p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots - ng);
 		state->pmp_table.random_state = p4_pmp_seed_for_cpu(cpu);
 		now = ktime_get_mono_fast_ns();
 		state->trusted_since_ns = now;

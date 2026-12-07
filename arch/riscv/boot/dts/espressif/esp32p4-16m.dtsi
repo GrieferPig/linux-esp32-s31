@@ -40,6 +40,51 @@
 		#address-cells = <1>;
 		#size-cells = <1>;
 
-		/* Fixed partitions are generated alongside the flash image. */
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@2000 {
+				label = "spl";
+				reg = <0x002000 0x0ee000>;
+				read-only;
+			};
+
+			partition@f0000 {
+				label = "fit-header";
+				reg = <0x0f0000 0x010000>;
+				read-only;
+			};
+
+			partition@100000 {
+				label = "u-boot";
+				reg = <0x100000 0x100000>;
+				read-only;
+			};
+
+			partition@200000 {
+				label = "linux";
+				reg = <0x200000 0x900000>;
+				read-only;
+			};
+
+			partition@b00000 {
+				label = "dtb";
+				reg = <0xb00000 0x010000>;
+				read-only;
+			};
+
+			partition@b10000 {
+				label = "rootfs";
+				reg = <0xb10000 0x370000>;
+				read-only;
+			};
+
+			partition@e80000 {
+				label = "persist";
+				reg = <0xe80000 0x180000>;
+			};
+		};
 	};
 };
