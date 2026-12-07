@@ -183,6 +183,7 @@
 		reg = <0>;
 		spi-max-frequency = <4000000>;
 		interrupts-extended = <&pinctrl_aop 19 IRQ_TYPE_LEVEL_LOW>;
+		wakeup-source;
 		reset-gpios = <&pinctrl_ap 5 GPIO_ACTIVE_LOW>;
 		ana-supply = <&touch_ana>;
 		clocks = <&touchclk>;
