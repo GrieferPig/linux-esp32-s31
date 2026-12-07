@@ -365,6 +365,8 @@
 		compatible = "apple,n42-z2-multitouch";
 		reg = <0>;
 		spi-max-frequency = <5000000>;
+		spi-cs-setup-delay-ns = <10000>;
+		spi-cs-hold-delay-ns = <10000>;
 		generation = <1>;
 		firmware-name = "apple/z2-n42.bin";
 		apple,fll-mval = <0x17d3>;
