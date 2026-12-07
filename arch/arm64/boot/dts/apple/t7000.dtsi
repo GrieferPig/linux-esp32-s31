@@ -571,6 +571,7 @@
 				resets = <&ps_usbotg>;
 				power-domains = <&ps_usbotg>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 #if 0
 			ehci0: usb-ehci@20c200000 {

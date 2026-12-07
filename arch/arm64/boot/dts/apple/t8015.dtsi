@@ -488,6 +488,7 @@
 				power-domains = <&ps_usb2dev>;
 				resets = <&ps_usb2dev>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 
 #if 0

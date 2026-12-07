@@ -575,6 +575,7 @@
 				resets = <&ps_usb2dev>;
 				iommus = <&dart_usb 0>;
 				dr_mode = "peripheral";
+				wakeup-source;
 			};
 		};
 
