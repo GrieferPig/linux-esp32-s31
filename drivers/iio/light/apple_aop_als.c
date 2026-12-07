@@ -492,8 +492,35 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	}
 	indio_dev->modes = INDIO_DIRECT_MODE;
 
+	platform_set_drvdata(pdev, als);
 	return devm_iio_device_register(dev, indio_dev);
 }
+
+/*
+ * Stop the reports before sleep and forget that they ran, so the first read
+ * after resume programs the report interval again instead of waiting for
+ * reports from a stream that did not survive the sleep.
+ */
+static int apple_aop_als_suspend(struct device *dev)
+{
+	struct apple_aop_als *als = dev_get_drvdata(dev);
+	int ret;
+
+	cancel_delayed_work_sync(&als->idle_work);
+
+	mutex_lock(&als->lock);
+	if (als->streaming) {
+		ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_REPORT_INTERVAL, 0);
+		if (ret)
+			dev_dbg(dev, "failed to stop reports on suspend: %d\n", ret);
+		als->streaming = false;
+	}
+	mutex_unlock(&als->lock);
+
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_als_pm_ops, apple_aop_als_suspend, NULL);
 
 static const struct of_device_id apple_aop_als_of_match[] = {
 	{ .compatible = "apple,t8020-aop-als" },
@@ -505,6 +532,7 @@ static struct platform_driver apple_aop_als_driver = {
 	.driver = {
 		.name = "apple-aop-als",
 		.of_match_table = apple_aop_als_of_match,
+		.pm = pm_sleep_ptr(&apple_aop_als_pm_ops),
 	},
 	.probe = apple_aop_als_probe,
 };
