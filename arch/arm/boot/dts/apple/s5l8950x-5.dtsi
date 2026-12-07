@@ -11,8 +11,83 @@
 #include "s5l8950x.dtsi"
 
 / {
+	/*
+	 * The boot loader fills in the unit's Wi-Fi MAC and Bluetooth
+	 * address and its touch calibration through these.  Without the
+	 * Wi-Fi address brcmfmac would use the NVRAM placeholder
+	 * 02:00:00:00:00:00.
+	 */
 	aliases {
 		serial0 = &uart6;
+		bluetooth0 = &bluetooth;
+		touchscreen0 = &touchscreen;
+		wifi0 = &wifi;
+	};
+
+	/*
+	 * The buttons (ADT /buttons): active low on SoC GPIOs 0..3, the
+	 * same layout as the iPad mini 1.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;	/* a held volume button keeps going */
+
+		home {
+			label = "Home";
+			gpios = <&gpio 0 1>;
+			linux,code = <172>;	/* KEY_HOMEPAGE */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		hold {
+			label = "Hold";
+			gpios = <&gpio 1 1>;
+			linux,code = <116>;	/* KEY_POWER */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		volume-up {
+			label = "Volume Up";
+			gpios = <&gpio 2 1>;
+			linux,code = <115>;	/* KEY_VOLUMEUP */
+			debounce-interval = <20>;
+		};
+
+		volume-down {
+			label = "Volume Down";
+			gpios = <&gpio 3 1>;
+			linux,code = <114>;	/* KEY_VOLUMEDOWN */
+			debounce-interval = <20>;
+		};
+	};
+
+	/*
+	 * The ringer switch, GPIO 4, low while on silent.  Reported like
+	 * the iPads' side switch: KEY_MUTE, held while on silent, in its
+	 * own node so it does not autorepeat.
+	 */
+	gpio-keys-switch {
+		compatible = "gpio-keys";
+
+		ringer-switch {
+			label = "Ringer Switch";
+			gpios = <&gpio 4 1>;
+			linux,code = <113>;	/* KEY_MUTE */
+			debounce-interval = <50>;
+		};
+	};
+};
+
+&gpio {
+	/*
+	 * UART3 (Bluetooth): ADT function-tx = 0x0400 (pin 32), function-rts =
+	 * 0x0402 (pin 34), so TX=32, RX=33, RTS=34, CTS=35.
+	 */
+	uart3_pins: uart3-pins {
+		pins = "gpio32", "gpio33", "gpio34", "gpio35";
+		function = "periph";
 	};
 };
 
@@ -54,12 +129,113 @@
 	status = "okay";
 };
 
+/*
+ * The PMGR gates of the consumers below.  Each consumer holds its gate
+ * from probe: I2C, SPI and HDQ enable their clock at probe, the LM3534
+ * backlight the DWI's, and the UART3 serial port its own while the
+ * Bluetooth line discipline has it open.
+ */
 &i2c0_ps {
+	status = "okay";
+};
+
+&i2c1_ps {
+	status = "okay";
+};
+
+&spi1_ps {
+	status = "okay";
+};
+
+&uart3_ps {
+	status = "okay";
+};
+
+&uart5_ps {
+	status = "okay";
+};
+
+&dwi_ps {
+	status = "okay";
+};
+
+&dwi {
+	status = "okay";
+};
+
+&touchclk {
 	status = "okay";
 };
 
 &i2c0 {
 	status = "okay";
+
+	/*
+	 * The Dialog D1972 PMU (live ADT "pmu,d1972").  LDO and GPIO
+	 * numbers are from the live ADT, the enable registers from
+	 * AppleD1972PMU's LDO table (14G61 0x810ece34).
+	 */
+	pmu: pmu@74 {
+		compatible = "apple,pmu-d1972";
+		reg = <0x74>;
+		system-power-controller;
+		gpio-controller;
+		#gpio-cells = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * multi-touch function-power_ana = 0x020c, LDO 12: en_reg
+		 * 0x22, en_mask 0x04.  Whether the scan also needs LDO 15
+		 * (0x22 bit 0x40), as on the iPad mini 1, is not known.
+		 */
+		touch_ana: touch_ana@22 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x22>;
+			mask = <0x04>;
+			enable = <0x04>;
+		};
+
+		/* multi-touch function-power_ldo = 0x0213, LDO 19: 0x23 bit 0x40. */
+		touch_ldo: touch_ldo@23 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x23>;
+			mask = <0x40>;
+			enable = <0x40>;
+		};
+
+		/*
+		 * BCM4334 WL_REG_ON: wlan function-device_reset is PMU GPIO
+		 * 10 (0x68 + 10 = 0x72); bit 1 is the output level.
+		 */
+		wlan_reg_on: wlan_reg_on@72 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x72>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
+		/*
+		 * The USB input current limit.  This board has no D+/D-
+		 * sensing described, so the charger keeps its fixed 1000 mA
+		 * target with sag backoff.
+		 */
+		charger@3f {
+			compatible = "apple,pmu-d1972-charger";
+			reg = <0x3f>;
+		};
+	};
+
+	/*
+	 * The panel backlight, an external TI LM3534 (live ADT
+	 * "backlight,lm3534", using-LM3534 = 1): on and off over I2C
+	 * (register 0x10 bit 0), 11-bit levels over the DWI.
+	 */
+	backlight: backlight@63 {
+		compatible = "apple,lm3534-backlight";
+		reg = <0x63>;
+		apple,dwi = <&dwi>;
+	};
 
 	/*
 	 * The speaker amp, a Cirrus CS35L19 (live ADT audio-speaker@40,
@@ -85,5 +261,113 @@
 						 0x30 0x1e 0x02 0x04 0x0c 0x89
 						 0x8b 0x10 0x73 0x03 0x01 0x00
 						 0x00 0x00>;
+	};
+};
+
+/* Motion sensors: a LIS3DSH accelerometer and an AK8963 compass. */
+&i2c1 {
+	status = "okay";
+
+	accelerometer@1d {
+		compatible = "st,lis3dsh-accel";
+		reg = <0x1d>;
+	};
+
+	compass@c {
+		compatible = "asahi-kasei,ak8963";
+		reg = <0x0c>;
+	};
+};
+
+/*
+ * The Gen1 Z2 touch controller (live ADT multi-touch,n41; C1F57,1,
+ * family 0x57, 25x10, 5000x8900, N42.mtprops).  GPIOs, port << 8 | pin:
+ * function-enable_cs 0x0601 = SoC GPIO 49, function-reset 0x1c07 =
+ * GPIO 231, ATTN 0xc9 = GPIO 201 (active low).
+ */
+&spi1 {
+	status = "okay";
+
+	/*
+	 * The kernel boots the digitizer, as iOS 8.4.1's
+	 * AppleMultitouchN1SPI does.  firmware-name is the "Constructed
+	 * Firmware" of the C1F57,1 entry in N42.mtprops.  The panel and
+	 * prox calibration come from the boot loader (ADT
+	 * multi-touch-calibration and prox-calibration, copied through the
+	 * touchscreen0 alias).  The clock values are those of the
+	 * "AppleMultitouchSPI - C1,N41" personality: fll-mval 6099,
+	 * ref-clk-div-val 2, clk32-clock-enable-val 1.
+	 */
+	touchscreen: touch@0 {
+		compatible = "apple,n42-z2-multitouch";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		generation = <1>;
+		firmware-name = "apple/z2-n42.bin";
+		apple,fll-mval = <0x17d3>;
+		apple,ref-clk-div-val = <2>;
+		apple,firmware-execute-address = <0x10003400>;
+		apple,calibration-address = <0x10009000>;
+		apple,scan-start-report = [9b 0b 0b 02];
+		hv-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		reset-gpios = <&gpio 231 0>;
+		cs-gpios = <&gpio 49 0>;
+		irq-gpios = <&gpio 201 1>;
+		touchscreen-inverted-y;
+		clocks = <&touchclk>;
+	};
+};
+
+/*
+ * Bluetooth, the BCM4334's UART half (ADT uart3/bluetooth,
+ * "bluetooth,n88"): function-power_enable = PMU GPIO 8,
+ * function-bt_wake = SoC GPIO 7.  Patchram "BCM4334B1 37.4 MHz
+ * Centennial Murata" is brcm/BCM4334B0.hcd.
+ */
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pins>;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "brcm,bcm4334-bt";
+		shutdown-gpios = <&pmu 8 0>;
+		device-wakeup-gpios = <&gpio 7 0>;
+		max-speed = <1500000>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+
+/* The bq27540 gas gauge on UART5's HDQ (live ADT uart5/gas-gauge). */
+&hdq {
+	status = "okay";
+};
+
+/* The Wi-Fi chip's WL_REG_ON powers the HSIC device on the PHY. */
+&otgphy {
+	hsic-supply = <&wlan_reg_on>;
+};
+
+/*
+ * EHCI: the BCM4334 Wi-Fi (Murata, 0a5c:bd1a, centennial.trx and
+ * heineken-m-ms.txt) on HSIC port 4.  Port 2, the cellular baseband,
+ * stays masked out.
+ */
+&ehci {
+	apple,hsic-ports = <0x8>;
+	status = "okay";
+
+	/*
+	 * brcm,bcm4329-fmac lets brcmfmac read local-mac-address from
+	 * this node; m1n1 fills it from the ADT's mac-address-wifi0
+	 * through the wifi0 alias.
+	 */
+	wifi: wifi@4 {
+		compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
+		reg = <4>;
+		/* wlan HOST_READY 0x0606 = GPIO 54, DEVICE_READY 0x0701 = GPIO 57 */
+		apple,host-ready-gpios = <&gpio 54 0>;
+		apple,device-ready-gpios = <&gpio 57 0>;
 	};
 };
