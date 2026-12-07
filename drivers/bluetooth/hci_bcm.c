@@ -1615,7 +1615,7 @@ static void bcm_reprobe_worker(struct work_struct *work)
 		container_of(work, struct bcm_reprobe, work);
 	struct device *dev = reprobe->dev;
 	struct bcm_device *bdev;
-	bool needed = true;
+	bool needed = false;
 	int err;
 
 	/*
@@ -1627,7 +1627,8 @@ static void bcm_reprobe_worker(struct work_struct *work)
 	device_lock(dev);
 	bdev = dev->driver == &bcm_serdev_driver.driver ?
 	       dev_get_drvdata(dev) : NULL;
-	if (bdev && test_bit(HCI_UART_REGISTERED, &bdev->serdev_hu.flags)) {
+	if (bdev && bdev->fw_variant_pending &&
+	    test_bit(HCI_UART_REGISTERED, &bdev->serdev_hu.flags)) {
 		struct hci_dev *hdev = bdev->serdev_hu.hdev;
 
 		flush_work(&hdev->power_on);
@@ -1744,6 +1745,8 @@ static int bcm_of_get_fw_variant(struct bcm_device *bdev)
 			return 0;
 		}
 		bdev->fw_variant_pending = false;
+		if (bdev->wlan)
+			devm_release_action(bdev->dev, bcm_wlan_unwatch, bdev);
 	}
 
 	bdev->fw_variant = bcm_apple_module_vendor(vendor);
