@@ -2921,24 +2921,27 @@ static int brcmf_pcie_pm_enter(struct device *dev, bool keep_running)
 	if (!devinfo->mbdata_completed) {
 		if (keep_running && brcmf_pcie_d3_unacked(devinfo)) {
 			/*
-			 * The firmware keeps running without the acknowledge
-			 * (the BCM4377 in the iPhone XS Max). Stop its
-			 * interrupts and leave it, so as not to re-create the
-			 * wiphy on resume; brcmf_pcie_pm_complete() checks
-			 * that it still answers.
+			 * Firmware that never acknowledges HOST_D3_INFORM (the
+			 * BCM4357 in the iPhone XR, the BCM4377 in the iPhone
+			 * XS Max) keeps running without it. s2idle leaves it
+			 * powered: stop its interrupts and leave it, so as not
+			 * to re-create the wiphy on resume;
+			 * brcmf_pcie_pm_complete() checks that it still
+			 * answers.
 			 */
 			brcmf_dbg(PCIE, "no D3 acknowledge, keeping firmware running\n");
 			brcmf_pcie_intr_disable(devinfo);
 			devinfo->verify_on_resume = true;
 		} else {
 			/*
-			 * Some firmware (the BCM4357 in the iPhone XR) never
-			 * acknowledges HOST_D3_INFORM. Rather than refusing to
-			 * sleep, stop WLAN so it cannot write to host memory
-			 * while we sleep, and load its firmware again on
-			 * resume, the path a chip reset over sleep already
-			 * takes. A stopped chip cannot wake the host, so
-			 * wake-on-WLAN is lost for this sleep.
+			 * No acknowledge, and either a sleep state that may cut
+			 * power (suspend to RAM, hibernation) or an inform that
+			 * could not be sent. Rather than refusing to sleep,
+			 * stop WLAN so it cannot write to host memory while we
+			 * sleep, and load its firmware again on resume, the
+			 * path a chip reset over sleep already takes. A stopped
+			 * chip cannot wake the host, so wake-on-WLAN is lost
+			 * for this sleep.
 			 */
 			if (devinfo->wowl_enabled)
 				brcmf_err(bus, "No D3 acknowledge, sleeping without wake-on-WLAN\n");
