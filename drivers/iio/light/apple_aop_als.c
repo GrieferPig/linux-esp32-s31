@@ -43,7 +43,6 @@
 #define AOP_ALS_PROP_CALIBRATION	0x0b
 #define AOP_ALS_PROP_TEST_MODE		0x0d
 #define AOP_ALS_PROP_NAME		0x0f
-#define AOP_ALS_PROP_LOG_LEVEL		0xe1
 
 #define AOP_ALS_NAME_LEN		16
 #define AOP_ALS_CAL_MAX			1024
@@ -59,10 +58,6 @@
 #define AOP_ALS_DEFAULT_US		200000	/* 5 Hz, as Asahi */
 #define AOP_ALS_MIN_US			20000	/* 50 Hz */
 #define AOP_ALS_MAX_US			1000000	/* 1 Hz */
-
-static unsigned int fw_log;
-module_param(fw_log, uint, 0444);
-MODULE_PARM_DESC(fw_log, "ALS firmware log level (0 leaves the default, 7 logs samples)");
 
 struct apple_aop_als_sensor {
 	const char *name;
@@ -482,12 +477,6 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 		} else {
 			dev_dbg(dev, "no calibration, reporting raw counts only\n");
 		}
-	}
-
-	if (fw_log) {
-		ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_LOG_LEVEL, fw_log);
-		if (ret)
-			dev_dbg(dev, "failed to set firmware log level: %d\n", ret);
 	}
 
 	indio_dev->name = "apple-aop-als";
