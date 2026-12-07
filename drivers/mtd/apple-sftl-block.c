@@ -520,6 +520,9 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		if (sftl_init_fence(pdev, sftl, media))
 			sftl->writable = false;
 	}
+	if (sftl->writable && provider->ops->erase_block && provider->checkpoint_ops)
+		apple_sftl_set_checkpoint_ops(sftl->ftl, provider->checkpoint_ops,
+					      provider->priv);
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
 	else if (provider->ops->program_page && !journal_current)

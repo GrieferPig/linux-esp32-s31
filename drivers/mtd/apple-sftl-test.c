@@ -1,20 +1,27 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Synthetic VFL/SFTL medium. No firmware or captured device bytes. */
 #include <kunit/test.h>
+#include <linux/blkdev.h>
+#include <linux/crc32.h>
 #include <linux/errno.h>
+#include <linux/file.h>
+#include <linux/fs.h>
 #include <linux/mtd/apple-ppn.h>
+#include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 
 #include "apple-sftl.h"
+#include "apple-sftl-lwvm.h"
 #include "apple-sftl-provider.h"
 #include "apple-sftl-reclaim.h"
 #include "apple-sftl-test-fixture.h"
 #include "apple-sftl-vfl.h"
 
 #define TEST_LOGICAL_PAGES 15625016U
+#define TEST_DISK_PAGES 15625000U
 #define TEST_STRIDE 8192U
 #define TEST_CHECKPOINT 101ULL
 #define TEST_CLOSED_FIRST 102ULL
@@ -26,6 +33,8 @@
 #define TEST_NATIVE_SLOT 5U
 #define TEST_PAD 0xffff0000U
 #define TEST_TRIM 0xffff0001U
+#define TEST_LWVM_COPY 16383U
+#define TEST_LINUX_LBA 16384U
 
 enum sftl_fault {
 	SFTL_NO_FAULT,
@@ -89,6 +98,7 @@ struct sftl_fixture {
 	unsigned int native_erase_cut, native_policy_calls;
 	unsigned int stats_calls, fail_stats_id;
 	bool short_stats, base_read_back, corrupt_stats_readback, native_group;
+	bool lwvm_header;
 	struct apple_sftl_provider_stats *event_stats;
 	u32 native_reservations[2];
 	int native_reserve_error;
@@ -123,6 +133,40 @@ static void sftl_test_meta(u8 *meta, u8 kind, u8 flags, u64 seq, u32 key)
 		meta[2 + i] = seq >> (8 * i);
 	put_unaligned_le32(key, meta + 8);
 	put_unaligned_le32(seq >> 16, meta + 12);
+}
+
+static void sftl_test_lwvm_header(u8 *header)
+{
+	static const u8 signature[16] = {
+		0x6a, 0x90, 0x88, 0xcf, 0x8a, 0xfd, 0x63, 0x0a,
+		0xe3, 0x51, 0xe2, 0x48, 0x87, 0xe0, 0xb9, 0x8b,
+	};
+	static const u8 type_linux[16] = {
+		0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
+		0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+	};
+	u64 media = (u64)TEST_DISK_PAGES * APPLE_SFTL_CHUNK;
+	u8 *part = header + 0x200;
+	u32 chunks = media >> 26;
+	u32 k;
+
+	memset(header, 0, APPLE_SFTL_LWVM_HEADER_BYTES);
+	memcpy(header, signature, sizeof(signature));
+	header[0x10] = 1;
+	put_unaligned_le64(media, header + 0x20);
+	put_unaligned_le32(1, header + 0x28);
+	put_unaligned_le16(0xf000, header + 0x800);
+	for (k = 1; k < chunks; k++)
+		put_unaligned_le16(0xf111, header + 0x800 + 2 * k);
+	for (; k < APPLE_SFTL_LWVM_CHUNKS; k++)
+		put_unaligned_le16(0xf3ff, header + 0x800 + 2 * k);
+	memcpy(part, type_linux, sizeof(type_linux));
+	memset(part + 16, 0x42, 16);
+	put_unaligned_le64(APPLE_SFTL_LWVM_HEADER_BYTES, part + 32);
+	put_unaligned_le64(2 * APPLE_SFTL_LWVM_HEADER_BYTES, part + 40);
+	put_unaligned_le16(0, header + 0x800 + 2);
+	put_unaligned_le32(~crc32_le(~0, header, APPLE_SFTL_LWVM_HEADER_BYTES),
+			   header + 0x2c);
 }
 
 static void sftl_test_members(struct sftl_fixture *f, u8 *data)
@@ -248,7 +292,14 @@ static void sftl_test_checkpoint(struct sftl_fixture *f, u8 *data, u8 *oob)
 	put_unaligned_le32(0xfffffff0, ranges + 4);
 	put_unaligned_le32(address, ranges + 8);
 	put_unaligned_le32(1, ranges + 12);
-	if (f->split_live) {
+	if (f->lwvm_header) {
+		put_unaligned_le32(0x1ffffff, ranges + 16);
+		put_unaligned_le32(TEST_LWVM_COPY - 1, ranges + 20);
+		put_unaligned_le32(address + 4, ranges + 24);
+		put_unaligned_le32(1, ranges + 28);
+		put_unaligned_le32(0x1ffffff, ranges + 32);
+		put_unaligned_le32(TEST_LOGICAL_PAGES - TEST_LWVM_COPY - 1, ranges + 36);
+	} else if (f->split_live) {
 		put_unaligned_le32(0x1ffffff, ranges + 16);
 		put_unaligned_le32(TEST_APPEND_BASE - 1, ranges + 20);
 		put_unaligned_le32(address + 1, ranges + 24);
@@ -445,9 +496,13 @@ static int sftl_test_read_page(void *priv, unsigned int bus, unsigned int cau,
 		}
 	} else if (block == 3) {
 		sftl_test_closed(f, position, data, oob);
-	} else if (block == 4 && !position) {
-		memset(data, 'C', 4096);
-		sftl_test_meta(oob, 1, 0, 10 + f->sequence_bias, 0);
+	} else if (block == 4 && (!position || (f->lwvm_header && position == 1))) {
+		if (f->lwvm_header)
+			sftl_test_lwvm_header(data);
+		else
+			memset(data, 'C', 4096);
+		sftl_test_meta(oob, 1, 0, 10 + f->sequence_bias + position,
+			       position ? TEST_LWVM_COPY : 0);
 	} else {
 		return 0;
 	}
@@ -3166,6 +3221,186 @@ static void sftl_test_gc_native_spare_reuse(struct kunit *test)
 	apple_sftl_checkpoint_free(f->checkpoint);
 }
 
+/* Open only the disk registered by this fixture. */
+static struct file *sftl_test_disk_file(struct platform_device *pdev, blk_mode_t mode)
+{
+	struct device *child = device_find_any_child(&pdev->dev);
+	struct file *file;
+
+	if (!child)
+		return ERR_PTR(-ENODEV);
+	file = bdev_file_open_by_dev(child->devt, mode, NULL, NULL);
+	put_device(child);
+	return file;
+}
+
+static int sftl_test_write_disk_page(struct file *file, u32 key, const u8 *data)
+{
+	loff_t start = (loff_t)key * APPLE_SFTL_CHUNK;
+	loff_t pos = start;
+	ssize_t bytes;
+
+	bytes = kernel_write(file, data, APPLE_SFTL_CHUNK, &pos);
+	if (bytes != APPLE_SFTL_CHUNK)
+		return bytes < 0 ? bytes : -EIO;
+	return vfs_fsync_range(file, start, pos - 1, 1);
+}
+
+static int sftl_test_read_disk_page(struct file *file, u32 key, u8 *data)
+{
+	loff_t pos = (loff_t)key * APPLE_SFTL_CHUNK;
+	ssize_t bytes;
+
+	bytes = kernel_read(file, data, APPLE_SFTL_CHUNK, &pos);
+	return bytes == APPLE_SFTL_CHUNK ? 0 : (bytes < 0 ? bytes : -EIO);
+}
+
+static int sftl_test_disk_reuse(struct kunit *test, struct file *file,
+				struct sftl_fixture *f, u8 *data)
+{
+	struct sftl_test_page *row;
+	unsigned int i;
+	int ret;
+
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	ret = sftl_test_write_disk_page(file, TEST_LINUX_LBA, data);
+	if (ret)
+		return ret;
+	KUNIT_EXPECT_EQ(test, f->native_policy_calls, 1U);
+	KUNIT_EXPECT_EQ(test, f->stats_calls, 2U);
+	KUNIT_EXPECT_EQ(test, f->finish_calls, 1U);
+	KUNIT_EXPECT_EQ(test, f->erased_context_lanes, 3U);
+	KUNIT_EXPECT_TRUE(test, f->loaded_before_retirement);
+	KUNIT_EXPECT_TRUE(test, f->loaded_after_retirement);
+	KUNIT_EXPECT_PTR_EQ(test, sftl_test_written(f, 0, 0, 0), NULL);
+	if (f->erases != 3)
+		return -ENODATA;
+
+	/* Two relocation programs and the pending write occupy landing pages
+	 * 0..2. Fill the tail, then prove the verified donor becomes writable.
+	 */
+	for (i = 3; i <= TEST_APPEND_PROGRAMS; i++) {
+		if (i == TEST_APPEND_PROGRAMS)
+			memset(data, 'R', APPLE_SFTL_CHUNK);
+		ret = sftl_test_write_disk_page(file, TEST_LINUX_LBA, data);
+		if (ret)
+			return ret;
+	}
+	row = sftl_test_written(f, 0, 0, 0);
+	if (!row)
+		return -ENODATA;
+	KUNIT_EXPECT_MEMEQ(test, row->data, data, APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(row->oob + 8), TEST_LINUX_LBA);
+	KUNIT_EXPECT_EQ(test, f->erases, 3U);
+	KUNIT_EXPECT_EQ(test, f->program_outside, 0U);
+	return 0;
+}
+
+static int sftl_test_read_rebound_disk(struct kunit *test, struct file *file, u8 *data,
+				       u8 foreground)
+{
+	unsigned int i;
+	int ret;
+
+	for (i = 0; i < 5; i++) {
+		ret = sftl_test_read_disk_page(file, TEST_APPEND_BASE + i, data);
+		if (ret)
+			return ret;
+		sftl_test_expect_fill(test, data, 119 + i);
+	}
+	ret = sftl_test_read_disk_page(file, TEST_LINUX_LBA, data);
+	if (!ret)
+		sftl_test_expect_fill(test, data, foreground);
+	return ret;
+}
+
+static void sftl_test_gc_through_block_device(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	struct platform_device *pdev;
+	struct file *file;
+	int ret;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->lwvm_header = true;
+	KUNIT_ASSERT_EQ(test, sftl_test_native_medium(f, data), 0);
+	f->ops.erase_block = sftl_test_native_erase;
+	f->provider.checkpoint_ops = &sftl_test_native_ops;
+	pdev = platform_device_register_data(NULL, "apple-sftl", PLATFORM_DEVID_AUTO,
+					     &f->provider, sizeof(f->provider));
+	if (IS_ERR(pdev)) {
+		ret = PTR_ERR(pdev);
+		goto free_checkpoint;
+	}
+	file = sftl_test_disk_file(pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+	if (IS_ERR(file)) {
+		ret = PTR_ERR(file);
+		goto unregister;
+	}
+	ret = sftl_test_disk_reuse(test, file, f, data);
+	__fput_sync(file);
+	if (!ret)
+		ret = device_reprobe(&pdev->dev);
+	if (!ret) {
+		file = sftl_test_disk_file(pdev, BLK_OPEN_READ);
+		if (IS_ERR(file)) {
+			ret = PTR_ERR(file);
+		} else {
+			ret = sftl_test_read_rebound_disk(test, file, data, 'R');
+			__fput_sync(file);
+		}
+	}
+unregister:
+	platform_device_unregister(pdev);
+free_checkpoint:
+	apple_sftl_checkpoint_free(f->checkpoint);
+	KUNIT_EXPECT_EQ(test, ret, 0);
+}
+
+static void sftl_test_block_requires_erase_and_policy(struct kunit *test)
+{
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	unsigned int i;
+
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	for (i = 0; i < 2; i++) {
+		struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+		struct platform_device *pdev;
+		struct sftl_test_page *donor;
+		struct file *file;
+		int ret;
+
+		KUNIT_ASSERT_NOT_NULL(test, f);
+		f->lwvm_header = true;
+		KUNIT_ASSERT_EQ(test, sftl_test_native_medium(f, data), 0);
+		donor = sftl_test_written(f, 0, 0, 0);
+		if (i == 0)
+			f->provider.checkpoint_ops = &sftl_test_native_ops;
+		else
+			f->ops.erase_block = sftl_test_native_erase;
+		pdev = platform_device_register_data(NULL, "apple-sftl", PLATFORM_DEVID_AUTO,
+						     &f->provider, sizeof(f->provider));
+		ret = PTR_ERR_OR_ZERO(pdev);
+		if (!ret) {
+			file = sftl_test_disk_file(pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+			ret = PTR_ERR_OR_ZERO(file);
+			if (!ret) {
+				memset(data, 'W', APPLE_SFTL_CHUNK);
+				ret = sftl_test_write_disk_page(file, TEST_LINUX_LBA, data);
+				__fput_sync(file);
+			}
+			platform_device_unregister(pdev);
+		}
+		apple_sftl_checkpoint_free(f->checkpoint);
+		KUNIT_ASSERT_EQ(test, ret, 0);
+		KUNIT_EXPECT_EQ(test, f->native_policy_calls, 0U);
+		KUNIT_EXPECT_EQ(test, f->erases, 0U);
+		KUNIT_EXPECT_PTR_EQ(test, sftl_test_written(f, 0, 0, 0), donor);
+	}
+}
+
 static void sftl_test_gc_native_event_stats(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -5482,6 +5717,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_live_refs_checkpoint_adoption),
 	KUNIT_CASE(sftl_test_gc_native_finish_failure),
 	KUNIT_CASE(sftl_test_gc_native_spare_reuse),
+	KUNIT_CASE(sftl_test_gc_through_block_device),
+	KUNIT_CASE(sftl_test_block_requires_erase_and_policy),
 	KUNIT_CASE(sftl_test_gc_native_event_stats),
 	KUNIT_CASE(sftl_test_gc_native_stats_failure),
 	KUNIT_CASE(sftl_test_gc_native_reservations),
