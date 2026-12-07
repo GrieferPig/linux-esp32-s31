@@ -124,8 +124,10 @@ struct macsmc_power {
 
 	/* Lightning input limit set through D1NO (A11, A12) */
 	bool has_d1no;
-	struct mutex d1_lock; /* protects d1_ma and the D1 key writes */
-	u32 d1_ma;
+	struct mutex d1_lock; /* protects the d1_* fields and the D1 key writes */
+	u32 d1_ma;		/* limit set in the SMC */
+	u32 d1_host_ma;		/* USB host's budget, from vbus_draw */
+	u32 d1_source_ma;	/* what the source can supply */
 	struct delayed_work ac_work;
 };
 
@@ -578,6 +580,11 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 		ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-i), &vu16);
 		val->intval = vu16 * 1000;
 		break;
+	case POWER_SUPPLY_PROP_CURRENT_MAX:
+		scoped_guard(mutex, &power->d1_lock)
+			val->intval = min(max(power->d1_host_ma, power->d1_source_ma),
+					  MACSMC_D1_MAX_MA) * 1000;
+		break;
 	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
 		val->intval = vu32 * 1000;
@@ -611,43 +618,70 @@ static int macsmc_ac_set_d1_limit(struct macsmc_power *power, u32 ma)
 	return 0;
 }
 
+/* What the attachment may draw: the larger offer, never below the default. */
+static u32 macsmc_ac_d1_target(struct macsmc_power *power)
+{
+	return clamp(max(power->d1_host_ma, power->d1_source_ma),
+		     MACSMC_D1_DEFAULT_MA, MACSMC_D1_MAX_MA);
+}
+
 /*
- * A write grants the source attached now that much input current, like a USB
- * device controller reporting its host's budget through vbus_draw. The limit
- * never drops below the default, and the grant ends when the input goes away.
+ * Two offers raise the limit for the source attached now, and the larger one
+ * applies:
+ *   INPUT_CURRENT_LIMIT: the USB host's budget, as the USB device controller
+ *                        reports it from vbus_draw (dwc2 usb-psy-name)
+ *   CURRENT_MAX:         what the source can supply, from whoever identified
+ *                        it (userspace, a port controller driver)
+ * A write replaces only its own offer. Offers above the default need VBUS, and
+ * both end when the input goes away.
  */
 static int macsmc_ac_set_property(struct power_supply *psy,
 				  enum power_supply_property psp,
 				  const union power_supply_propval *val)
 {
 	struct macsmc_power *power = power_supply_get_drvdata(psy);
-	u32 chis, ma;
+	u32 chis, ma, target, old_offer;
 	int ret;
 
-	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT || !power->has_d1no)
+	if (!power->has_d1no)
+		return -EINVAL;
+	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT &&
+	    psp != POWER_SUPPLY_PROP_CURRENT_MAX)
 		return -EINVAL;
 
-	ma = clamp(max(val->intval, 0) / 1000, MACSMC_D1_DEFAULT_MA, MACSMC_D1_MAX_MA);
+	ma = min(max(val->intval, 0) / 1000, MACSMC_D1_MAX_MA);
 
-	guard(mutex)(&power->d1_lock);
+	scoped_guard(mutex, &power->d1_lock) {
+		if (ma > MACSMC_D1_DEFAULT_MA) {
+			ret = apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis);
+			if (ret)
+				return ret;
+			if (!chis)
+				return -ENODEV;
+		}
 
-	if (ma > MACSMC_D1_DEFAULT_MA) {
-		ret = apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis);
-		if (ret)
-			return ret;
-		if (!chis)
-			return -ENODEV;
+		old_offer = max(power->d1_host_ma, power->d1_source_ma);
+		if (psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
+			power->d1_host_ma = ma;
+		else
+			power->d1_source_ma = ma;
+
+		target = macsmc_ac_d1_target(power);
+		if (target != power->d1_ma) {
+			ret = macsmc_ac_set_d1_limit(power, target);
+			if (ret)
+				return ret;
+		} else if (max(power->d1_host_ma, power->d1_source_ma) == old_offer) {
+			return 0;
+		}
+
+		if (target > MACSMC_D1_DEFAULT_MA)
+			mod_delayed_work(system_dfl_wq, &power->ac_work,
+					 msecs_to_jiffies(MACSMC_D1_POLL_MS));
 	}
 
-	if (ma != power->d1_ma) {
-		ret = macsmc_ac_set_d1_limit(power, ma);
-		if (ret)
-			return ret;
-	}
-
-	if (ma > MACSMC_D1_DEFAULT_MA)
-		mod_delayed_work(system_dfl_wq, &power->ac_work,
-				 msecs_to_jiffies(MACSMC_D1_POLL_MS));
+	/* Only on a real change: dwc2 sends its budget again on every one */
+	power_supply_changed(psy);
 	return 0;
 }
 
@@ -656,12 +690,17 @@ static int macsmc_ac_property_is_writeable(struct power_supply *psy,
 {
 	struct macsmc_power *power = power_supply_get_drvdata(psy);
 
-	return psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT && power->has_d1no;
+	return power->has_d1no &&
+	       (psp == POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT ||
+		psp == POWER_SUPPLY_PROP_CURRENT_MAX);
 }
 
 static void macsmc_ac_restore_default(struct macsmc_power *power)
 {
 	lockdep_assert_held(&power->d1_lock);
+
+	power->d1_host_ma = 0;
+	power->d1_source_ma = 0;
 
 	if (power->d1_ma == MACSMC_D1_DEFAULT_MA)
 		return;
@@ -671,9 +710,9 @@ static void macsmc_ac_restore_default(struct macsmc_power *power)
 }
 
 /*
- * Ends a grant once the input is gone. It runs on SMC charger events and,
+ * Ends the offers once the input is gone. It runs on SMC charger events and,
  * because not every firmware is known to send one on unplug, every
- * MACSMC_D1_POLL_MS while a grant is held.
+ * MACSMC_D1_POLL_MS while the limit is above the default.
  */
 static void macsmc_ac_work(struct work_struct *wrk)
 {
@@ -1070,6 +1109,7 @@ static int macsmc_power_probe(struct platform_device *pdev)
 
 			if (!has_ac_i)
 				props[nprops++] = POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT;
+			props[nprops++] = POWER_SUPPLY_PROP_CURRENT_MAX;
 			power->ac_desc.set_property = macsmc_ac_set_property;
 			power->ac_desc.property_is_writeable = macsmc_ac_property_is_writeable;
 		}
