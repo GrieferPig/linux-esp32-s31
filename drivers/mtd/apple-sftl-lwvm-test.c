@@ -482,6 +482,7 @@ static void lwvm_64gb_write_fence(struct kunit *test)
 	u8 *primary = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
 	u8 *backup = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
 	struct apple_sftl_lwvm_fence fence;
+	u32 range_start, range_pages;
 	bool writable;
 	u32 k;
 	int ret;
@@ -564,10 +565,24 @@ static void lwvm_64gb_write_fence(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 682 * 16384));
 	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 938 * 16384 + 8618));
 	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 938 * 16384 + 8619));
+	writable = apple_sftl_lwvm_range_writable(&fence, 682 * 16384, 4202923);
+	KUNIT_EXPECT_TRUE(test, writable);
+	writable = apple_sftl_lwvm_range_writable(&fence, 938 * 16384 + 8618, 1);
+	KUNIT_EXPECT_TRUE(test, writable);
 	writable = apple_sftl_lwvm_range_writable(&fence, 938 * 16384 + 8618, 2);
+	KUNIT_EXPECT_FALSE(test, writable);
+	range_start = 938 * 16384 + 8618;
+	range_pages = 939 * 16384 - range_start + 1;
+	writable = apple_sftl_lwvm_range_writable(&fence, range_start, range_pages);
 	KUNIT_EXPECT_FALSE(test, writable);
 	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 939 * 16384));
 	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 946 * 16384 + 16383));
+	writable = apple_sftl_lwvm_range_writable(&fence, 939 * 16384, 131072);
+	KUNIT_EXPECT_TRUE(test, writable);
+	writable = apple_sftl_lwvm_range_writable(&fence, 946 * 16384 + 16383, 2);
+	KUNIT_EXPECT_FALSE(test, writable);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(&fence, 939 * 16384, 0));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(&fence, U32_MAX, 2));
 
 	/* 4. A descriptor ending beyond the exported medium is rejected. */
 	put_unaligned_le64(media + 4096, primary + 0x380 + 40);
