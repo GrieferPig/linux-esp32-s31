@@ -2411,30 +2411,43 @@ int pvr_apple_job_add_fw_dep(struct pvr_job *job, struct dma_fence *uf)
 /**
  * pvr_apple_job_fw_deps() - Resolve firmware-held render dependencies at submit
  * @job: Render job being submitted under &pvr_apple.submit_lock.
- * @geom: Highest still-pending geometry sequence number waited on.
- * @frag: Highest still-pending fragment sequence number waited on.
- * @has_geom: Set if any unsignaled geometry dependency was found.
- * @has_frag: Set if any unsignaled fragment dependency was found.
+ * @deps: Highest still-pending geometry/fragment sequence numbers waited on.
+ * @wait_fence: On -%EAGAIN, returns a refcounted dependency finished fence
+ *	that the caller must wait on outside &pvr_apple.submit_lock and retry.
  *
- * Return: 0 on success, or -%ECANCELED if an unsignaled dependency lost its
- * hardware fence (e.g. during a reset). Never waits.
+ * Never cancels a job unless the GPU itself has faulted (&pvr_apple.fault).
+ * An already cleanly signaled hardware parent needs no wait (note: Linux 7.3's
+ * dma_fence_signal_timestamp_locked() clears ops to NULL on signal for fences
+ * without .release/.wait, such as pvr_apple_fence_ops). Any dependency that
+ * cannot be proven safe for a firmware stamp wait (missing or errored parent,
+ * refused predecessor, killed entity, unrecognized fence, or sequence outside
+ * the current firmware generation) returns -%EAGAIN with @wait_fence set so
+ * the caller falls back to a CPU wait on the dependency's finished fence.
+ *
+ * Return: 0 on success, -%EAGAIN to wait on *@wait_fence on the CPU and retry,
+ * or -%ECANCELED if &pvr_apple.fault is set. Never sleeps.
  */
-int pvr_apple_job_fw_deps(struct pvr_job *job, u32 *geom, u32 *frag,
-			  bool *has_geom, bool *has_frag)
+int pvr_apple_job_fw_deps(struct pvr_job *job, struct pvr_apple_fw_deps *deps,
+			  struct dma_fence **wait_fence)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
 	struct dma_fence *f;
 	unsigned long index;
 
 	lockdep_assert_held(&apple->submit_lock);
-	*geom = 0;
-	*frag = 0;
-	*has_geom = false;
-	*has_frag = false;
+	memset(deps, 0, sizeof(*deps));
+	*wait_fence = NULL;
+
+	if (xa_empty(&job->apple_fw_deps))
+		return 0;
+	if (READ_ONCE(apple->fault))
+		return -ECANCELED;
 
 	xa_for_each(&job->apple_fw_deps, index, f) {
 		struct drm_sched_fence *s;
 		struct dma_fence *parent;
+		const struct dma_fence_ops *ops;
+		int parent_error;
 		u64 context;
 		u32 seq, engine;
 
@@ -2442,45 +2455,82 @@ int pvr_apple_job_fw_deps(struct pvr_job *job, u32 *geom, u32 *frag,
 			continue;
 
 		s = to_drm_sched_fence(f);
+		if (!s) {
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+
 		rcu_read_lock();
 		parent = smp_load_acquire(&s->parent);
 		if (!parent) {
 			rcu_read_unlock();
-			/*
-			 * drm_sched signals scheduled with parent == NULL
-			 * before signaling finished when a job's run_job failed
-			 * or its entity was killed. That job never entered the
-			 * firmware, so skip it as drm_sched would once finished
-			 * signals rather than cancelling this job and cascading
-			 * refusals down the queue.
-			 */
-			if (dma_fence_is_signaled(&s->scheduled) &&
-			    !READ_ONCE(apple->fault))
-				continue;
-			return -ECANCELED;
+			if (READ_ONCE(apple->fault))
+				return -ECANCELED;
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
 		}
-		if (parent->ops != &pvr_apple_fence_ops) {
+		if (dma_fence_is_signaled(parent)) {
+			smp_rmb(); /* order error read after signaled bit */
+			parent_error = READ_ONCE(parent->error);
 			rcu_read_unlock();
-			return -ECANCELED;
+			if (!parent_error)
+				continue;
+			if (READ_ONCE(apple->fault))
+				return -ECANCELED;
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
+		ops = rcu_dereference(parent->ops);
+		if (ops != &pvr_apple_fence_ops) {
+			/*
+			 * parent may have signaled just before ops was read,
+			 * clearing ops to NULL after setting SIGNALED_BIT.
+			 */
+			if (dma_fence_is_signaled(parent)) {
+				smp_rmb();
+				parent_error = READ_ONCE(parent->error);
+				rcu_read_unlock();
+				if (!parent_error)
+					continue;
+				if (READ_ONCE(apple->fault))
+					return -ECANCELED;
+			} else {
+				rcu_read_unlock();
+			}
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
 		}
 		context = parent->context;
 		seq = (u32)parent->seqno;
 		rcu_read_unlock();
 
 		if (context < apple->fence_context ||
-		    context >= apple->fence_context + APPLE_ENGINES)
-			return -ECANCELED;
+		    context >= apple->fence_context + APPLE_ENGINES) {
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
+		}
 		engine = context - apple->fence_context;
 		if (engine == APPLE_ENGINE_GEOM) {
-			if (!*has_geom || (s32)(seq - *geom) > 0) {
-				*geom = seq;
-				*has_geom = true;
+			if ((s32)(seq - apple->ta_seq) > 0) {
+				*wait_fence = dma_fence_get(f);
+				return -EAGAIN;
+			}
+			if (!deps->has_geom || (s32)(seq - deps->geom) > 0) {
+				deps->geom = seq;
+				deps->has_geom = true;
 			}
 		} else if (engine == APPLE_ENGINE_FRAG) {
-			if (!*has_frag || (s32)(seq - *frag) > 0) {
-				*frag = seq;
-				*has_frag = true;
+			if ((s32)(seq - apple->frag_seq) > 0) {
+				*wait_fence = dma_fence_get(f);
+				return -EAGAIN;
 			}
+			if (!deps->has_frag || (s32)(seq - deps->frag) > 0) {
+				deps->frag = seq;
+				deps->has_frag = true;
+			}
+		} else {
+			*wait_fence = dma_fence_get(f);
+			return -EAGAIN;
 		}
 	}
 

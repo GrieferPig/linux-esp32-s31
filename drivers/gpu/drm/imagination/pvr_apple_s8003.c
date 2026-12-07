@@ -644,6 +644,7 @@ struct pvr_apple_s8003 {
 	struct s8003_vm *pm_last, *pm_prev; /* last two scenes for cache-line reads */
 	u64 gpu_ticks[2], gpu_jobs[2], gpu_zero[2]; /* retired TA/3D phase times */
 	u64 fw_dep_geom, fw_dep_frag, fw_dep_frag_ring, fw_dep_cpu, pm_records;
+	struct pvr_apple_fw_deps fw_deps; /* resolved under submit_lock for current submit */
 	/*
 	 * A9 per-phase firmware timestamps (debugfs apple_jobs), shared memory
 	 * only: @a9_kick, @a9_ta_dep and @a9_frag_ta are written at submit
@@ -3424,8 +3425,8 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	struct s8003_pm *pm = NULL;
 	struct s8003_rt rt;
 	u64 gpu_ticks;
-	u32 seq, blocks, dg, df, wait_stamp, wait_seq;
-	bool pm_record, hg, hf;
+	u32 seq, blocks, df, wait_stamp, wait_seq;
+	bool pm_record, hf;
 	unsigned int i;
 	int err;
 
@@ -3433,10 +3434,8 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	if (err)
 		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_RT,
 					  "rt derive");
-	err = pvr_apple_job_fw_deps(job, &dg, &df, &hg, &hf);
-	if (err)
-		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_FW_DEP,
-					  "render dependency lost");
+	df = s->fw_deps.frag;
+	hf = s->fw_deps.has_frag;
 	/* The VM's sets were taken when the job was ordered (pvr_apple_s8003_vm_scenes()) */
 	for (i = 0; i < 2 && !pm; i++)
 		if (vm->pm[i].set >= 0 && vm->pm[i].ready &&
@@ -3569,7 +3568,7 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	struct s8003_rt rt;
 	unsigned int i;
 	u64 gpu_ticks;
-	u32 seq, dg, df, wait_seq;
+	u32 seq, dg, wait_seq;
 	bool hg, hf;
 	int err;
 
@@ -3591,10 +3590,11 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 					  "record slot wait");
 
 	seq = apple->frag_seq + 1;
-	err = pvr_apple_job_fw_deps(job, &dg, &df, &hg, &hf);
-	if (err)
-		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_FW_DEP,
-					  "render dependency lost");
+	dg = s->fw_deps.geom;
+	hg = s->fw_deps.has_geom;
+	hf = s->fw_deps.has_frag;
+	if (hg && (s32)(pvr_apple_s8003_engine_done(apple, APPLE_ENGINE_GEOM) - dg) >= 0)
+		hg = false;
 	wait_seq = pm->ta_seq;
 	if (hg && (s32)(dg - wait_seq) > 0) {
 		wait_seq = dg;
@@ -3703,31 +3703,59 @@ static int pvr_apple_s8003_submit(struct pvr_apple *apple, struct pvr_job *job)
 	struct s8003_vm *vm;
 	int err;
 
-	mutex_lock(&apple->submit_lock);
-	vm = xa_load(&s->vms, (unsigned long)job->ctx->vm_ctx);
-	if (!apple->booted || !vm)
-		err = -ENODEV;
-	else
+	for (;;) {
+		struct dma_fence *wait_fence = NULL;
+
+		mutex_lock(&apple->submit_lock);
+		vm = xa_load(&s->vms, (unsigned long)job->ctx->vm_ctx);
+		if (!apple->booted || !vm) {
+			err = -ENODEV;
+			goto err_attach;
+		}
+		if (apple->chip->fw_render_deps &&
+		    (job->type == DRM_PVR_JOB_TYPE_GEOMETRY ||
+		     job->type == DRM_PVR_JOB_TYPE_FRAGMENT)) {
+			err = pvr_apple_job_fw_deps(job, &s->fw_deps, &wait_fence);
+			if (err == -EAGAIN) {
+				s->fw_dep_cpu++;
+				mutex_unlock(&apple->submit_lock);
+				dma_fence_wait(wait_fence, false);
+				dma_fence_put(wait_fence);
+				continue;
+			}
+			if (err) {
+				err = s8003_submit_error(apple, vm,
+							 job->type == DRM_PVR_JOB_TYPE_GEOMETRY ?
+								 "geometry" : "fragment",
+							 err, S8003_REFUSED_FW_DEP,
+							 "firmware fault");
+				goto out_unlock;
+			}
+		} else {
+			memset(&s->fw_deps, 0, sizeof(s->fw_deps));
+		}
 		err = s8003_vm_attach(apple, vm);
-	if (err) {
-		/* the chip's own refusals say why below; these said nothing */
-		if (apple->chip->wait_deadline)
-			dev_warn_ratelimited(apple_dev(apple), "job not submitted: %s (%d)\n",
-					     !apple->booted ? "the firmware is not running" :
-					     !vm ? "its VM is not known to the chip" :
-					     err == -EBUSY ? "every VM slot is taken" :
-					     "its VM did not attach", err);
-		goto out_unlock;
-	}
-	if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY)
-		err = s->v->submit_geom(apple, vm, job);
-	else if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT)
-		err = s->v->submit_frag(apple, vm, job);
-	else
-		err = s->v->submit_compute(apple, vm, job);
+		if (err) {
+err_attach:
+			/* the chip's own refusals say why below; these said nothing */
+			if (apple->chip->wait_deadline)
+				dev_warn_ratelimited(apple_dev(apple), "job not submitted: %s (%d)\n",
+						     !apple->booted ? "the firmware is not running" :
+						     !vm ? "its VM is not known to the chip" :
+						     err == -EBUSY ? "every VM slot is taken" :
+						     "its VM did not attach", err);
+			goto out_unlock;
+		}
+		if (job->type == DRM_PVR_JOB_TYPE_GEOMETRY)
+			err = s->v->submit_geom(apple, vm, job);
+		else if (job->type == DRM_PVR_JOB_TYPE_FRAGMENT)
+			err = s->v->submit_frag(apple, vm, job);
+		else
+			err = s->v->submit_compute(apple, vm, job);
 out_unlock:
-	mutex_unlock(&apple->submit_lock);
-	return err;
+		mutex_unlock(&apple->submit_lock);
+		return err;
+	}
 }
 
 static void s8003_report_hang(struct pvr_apple *apple)
