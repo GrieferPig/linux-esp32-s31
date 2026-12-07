@@ -47,6 +47,19 @@
  * configure-device path copies this first qword into its IO-map input.
  * A DT property may override it for a separately captured board revision. */
 #define AGX21_J171_SW_INTERRUPT_PA 0x23b104028ULL
+/* RegionC words the host owns: "command submission enabled" and the
+ * number of submissions in flight (AGXG11P 21B91: setter 0x845d424, counter
+ * in 0x845d89c; Asahi's Globals.unk_8900 and pending_submissions). The
+ * firmware scheduler reads both when its rings run empty (0x28930): while
+ * work is announced it takes its early-wake path and keeps the GPU powered
+ * instead of asking agx_power to power it down until the next sample tick.
+ */
+#define AGX21_RC_SUBMIT_ENABLED 0x6c
+#define AGX21_RC_PENDING_SUBMISSIONS 0x70
+/* EP 0x21 doorbell index 4: wake the firmware scheduler without queueing
+ * work (kickFirmware(4) at 0x845d434; Asahi's DOORBELL_KICKFW).
+ */
+#define AGX21_MSG_KICK_FIRMWARE ((0x83ULL << 48) | 0x10)
 
 /* Diagnostics are opt-in; neither switch submits GPU work. */
 static bool agx21_render_diag;
@@ -95,6 +108,7 @@ struct agx21_transport {
 	bool render_attempted;
 	bool render_failed;
 	u32 render_completed;
+	u32 pending_submissions;	/* mirrors C+0x70, under asahi_lock */
 	atomic_t user_submit_claimed;
 	u8 *crashlog_raw;
 	size_t crashlog_len, crashlog_total;
@@ -440,6 +454,46 @@ static int agx21_stage_asahi_job(struct agx21_transport *t, u32 ctx,
 	return 0;
 }
 
+/*
+ * Announce a submission to the firmware the way iOS does before every
+ * command buffer: raise the pending count, then kick the scheduler. The
+ * count stays raised until the whole job (TA and 3D for a render) has
+ * retired or failed, so the firmware does not power the GPU down between
+ * steps. Callers hold asahi_lock; the firmware only reads the word.
+ * Every successful agx21_start_op() is paired with agx21_end_op().
+ */
+static int agx21_start_op(struct agx21_transport *t)
+{
+	struct agx21_protocol *p = &t->asahi_protocol;
+	u8 *c = agx21_memory_cpu(&t->owner->memory, AGX21_MEM_C);
+
+	lockdep_assert_held(&t->asahi_lock);
+	t->pending_submissions++;
+	put_unaligned_le32(t->pending_submissions,
+			   c + AGX21_RC_PENDING_SUBMISSIONS);
+	p->io.release(p->io.cookie);
+	if (p->io.send(p->io.cookie, 0x21, AGX21_MSG_KICK_FIRMWARE)) {
+		t->pending_submissions--;
+		put_unaligned_le32(t->pending_submissions,
+				   c + AGX21_RC_PENDING_SUBMISSIONS);
+		return -EIO;
+	}
+	return 0;
+}
+
+static void agx21_end_op(struct agx21_transport *t)
+{
+	u8 *c = agx21_memory_cpu(&t->owner->memory, AGX21_MEM_C);
+
+	lockdep_assert_held(&t->asahi_lock);
+	if (WARN_ON_ONCE(!t->pending_submissions))
+		return;
+	t->pending_submissions--;
+	put_unaligned_le32(t->pending_submissions,
+			   c + AGX21_RC_PENDING_SUBMISSIONS);
+	t->asahi_protocol.io.release(t->asahi_protocol.io.cookie);
+}
+
 int agx21_asahi_run(void *transport, u32 ctx, u64 args, u64 stream)
 {
 	struct agx21_transport *t = transport;
@@ -457,6 +511,9 @@ int agx21_asahi_run(void *transport, u32 ctx, u64 args, u64 stream)
 		ret = -EIO;
 		goto out;
 	}
+	ret = agx21_start_op(t);
+	if (ret)
+		goto fail_unannounced;
 	if (p->jobs) {
 		ret = agx21_protocol_rearm_next(p);
 		if (ret)
@@ -481,10 +538,13 @@ int agx21_asahi_run(void *transport, u32 ctx, u64 args, u64 stream)
 	ret = agx21_wait_retired(t, p);
 	if (ret)
 		goto fail;
+	agx21_end_op(t);
 	if (agx21_render_diag)
 		dev_info(t->dev, "GFX ASAHI compute ctx=%u stamp=%#x retired\n", ctx, stamp);
 	goto out;
 fail:
+	agx21_end_op(t);
+fail_unannounced:
 	WRITE_ONCE(t->error, ret);
 	WRITE_ONCE(t->stage, "asahi-compute-failed");
 	dev_err(t->dev, "GFX ASAHI compute ctx=%u failed %d; reboot required\n", ctx, ret);
@@ -899,6 +959,9 @@ int agx21_asahi_render(void *transport, u32 ctx, u32 ta_cmd, u32 frag_cmd,
 		goto out;
 	}
 	t->render_attempted = true;
+	ret = agx21_start_op(t);
+	if (ret)
+		goto fail_unannounced;
 	if (agx21_render_diag)
 		dev_info(t->dev, "GFX RENDER serial job=%u stamp=%#x TA_head=%u 3D_head=%u\n",
 		 job, stamp, (job * 2) % 256, job % 256);
@@ -935,6 +998,7 @@ int agx21_asahi_render(void *transport, u32 ctx, u32 ta_cmd, u32 frag_cmd,
 	ret = agx21_render_wait(t, 1, scratch, 0x40, job % 256, stamp, job % 256);
 	if (ret)
 		goto fail;
+	agx21_end_op(t);
 	WRITE_ONCE(t->render_completed, job);
 	WRITE_ONCE(t->stage, "render-complete");
 	agx21_render_diag_snapshot(t, frag_cmd, "post-3d", false);
@@ -942,6 +1006,8 @@ int agx21_asahi_render(void *transport, u32 ctx, u32 ta_cmd, u32 frag_cmd,
 		dev_info(t->dev, "GFX RENDER 3D stamp and queue retired\n");
 	goto out;
 fail:
+	agx21_end_op(t);
+fail_unannounced:
 	WRITE_ONCE(t->render_failed, true);
 	agx21_render_diag_snapshot(t, frag_cmd, "render-failed", false);
 	agx21_render_dump_ta_command(t, ta_cmd, "render-failed");
@@ -1130,6 +1196,13 @@ int agx21_transport_probe(struct platform_device *pdev)
 		if (!ret)
 			ret = agx21_write_region_c_late_defaults(region_c,
 				m->objects[AGX21_MEM_C].size);
+		/* Host command submission is enabled and nothing is pending,
+		 * as Asahi sets up its Globals before InitData.
+		 */
+		if (!ret) {
+			put_unaligned_le32(1, region_c + AGX21_RC_SUBMIT_ENABLED);
+			put_unaligned_le32(0, region_c + AGX21_RC_PENDING_SUBMISSIONS);
+		}
 		/* J171 G11P identity decode leaves DVMR flag (+1017) zero:
 		 * vtable+3184 only writes neighboring +106, so start copies the
 		 * raw perf table to +12800. The effective count is power->states. */
