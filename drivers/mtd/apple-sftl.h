@@ -70,5 +70,6 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
+bool apple_sftl_block_has_live_mapping(struct apple_sftl *sftl, u32 block);
 
 #endif

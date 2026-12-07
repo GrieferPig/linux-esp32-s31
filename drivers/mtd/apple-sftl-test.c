@@ -20,6 +20,7 @@
 #define TEST_CLOSED_FIRST 102ULL
 #define TEST_CLOSED_CHUNKS 1020U
 #define TEST_OPEN_FIRST (TEST_CLOSED_FIRST + TEST_CLOSED_CHUNKS)
+#define TEST_APPEND_BASE 2000U
 #define TEST_NATIVE_ACTIVE 8U
 #define TEST_NATIVE_SPARE 9U
 #define TEST_NATIVE_SLOT 5U
@@ -101,6 +102,7 @@ struct sftl_fixture {
 	enum sftl_test_commit commit;
 	bool dirty_candidate;
 	bool vfl_candidate;
+	bool split_live;
 	bool full_lanes;
 	bool remnant_lanes, unread_remnant, unknown_candidate;
 	u16 program_lanes;
@@ -244,8 +246,17 @@ static void sftl_test_checkpoint(struct sftl_fixture *f, u8 *data, u8 *oob)
 	put_unaligned_le32(0xfffffff0, ranges + 4);
 	put_unaligned_le32(address, ranges + 8);
 	put_unaligned_le32(1, ranges + 12);
-	put_unaligned_le32(0x1ffffff, ranges + 16);
-	put_unaligned_le32(TEST_LOGICAL_PAGES - 1, ranges + 20);
+	if (f->split_live) {
+		put_unaligned_le32(0x1ffffff, ranges + 16);
+		put_unaligned_le32(TEST_APPEND_BASE - 1, ranges + 20);
+		put_unaligned_le32(address + 1, ranges + 24);
+		put_unaligned_le32(1, ranges + 28);
+		put_unaligned_le32(0x1ffffff, ranges + 32);
+		put_unaligned_le32(TEST_LOGICAL_PAGES - TEST_APPEND_BASE - 1, ranges + 36);
+	} else {
+		put_unaligned_le32(0x1ffffff, ranges + 16);
+		put_unaligned_le32(TEST_LOGICAL_PAGES - 1, ranges + 20);
+	}
 	sftl_test_meta(oob + 16, 0x1f, 4, TEST_CHECKPOINT + f->sequence_bias, 0);
 }
 
@@ -784,6 +795,71 @@ static void sftl_test_trim_then_overwrite(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+static void sftl_test_live_refs_release_after_publish(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 4));
+	f->fail_from = 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, 0, data, 1), -ENOSPC);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 4));
+	apple_sftl_free(sftl);
+
+	f->fail_from = 0;
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 0, data, 1), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, 4));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_live_refs_keep_partially_mapped_block(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct apple_sftl *sftl = NULL;
+	u8 *data = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->split_live = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 4));
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 0, data, 1), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 4));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_live_refs_replay_equivalence(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	struct apple_sftl *sftl = NULL;
+	bool before[8];
+	u8 *data = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	u32 block;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 0, data, 1), 0);
+	for (block = 0; block < ARRAY_SIZE(before); block++)
+		before[block] = apple_sftl_block_has_live_mapping(sftl, block);
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	for (block = 0; block < ARRAY_SIZE(before); block++)
+		KUNIT_EXPECT_EQ(test, apple_sftl_block_has_live_mapping(sftl, block),
+				before[block]);
+	apple_sftl_free(sftl);
+}
+
 static void sftl_test_preserve_footer_allocation_floor(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_ALLOCATION_FLOOR);
@@ -864,7 +940,6 @@ static void sftl_test_runtime_failure_stops_reads(struct kunit *test)
 }
 
 #define TEST_APPEND_FIRST (TEST_OPEN_FIRST + 4)
-#define TEST_APPEND_BASE 2000U
 #define TEST_APPEND_PROGRAMS 120U
 
 static void sftl_test_append_replay_open(struct kunit *test)
@@ -1927,13 +2002,17 @@ static void sftl_test_checkpoint_cold_roundtrip(struct kunit *test)
 	struct apple_sftl_snapshot *before = NULL, *after = NULL;
 	struct apple_sftl_checkpoint *checkpoint = NULL;
 	struct apple_sftl *sftl = NULL;
+	bool mapped[8];
 	u32 blocks[] = { 1 };
+	u32 block;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	KUNIT_EXPECT_EQ(test, apple_sftl_snapshot(sftl, 1, &before), -ENOSPC);
 	KUNIT_EXPECT_PTR_EQ(test, before, NULL);
 	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, 65536, &before), 0);
+	for (block = 0; block < ARRAY_SIZE(mapped); block++)
+		mapped[block] = apple_sftl_block_has_live_mapping(sftl, block);
 	apple_sftl_free(sftl);
 	sftl = NULL;
 	KUNIT_ASSERT_EQ(test, apple_sftl_checkpoint_build(before, blocks, 1, 16, &checkpoint), 0);
@@ -1945,6 +2024,9 @@ static void sftl_test_checkpoint_cold_roundtrip(struct kunit *test)
 	KUNIT_EXPECT_MEMEQ(test, after->runs, before->runs,
 			   before->nr_runs * sizeof(*before->runs));
 	KUNIT_EXPECT_MEMEQ(test, after->opaque[0].data, before->opaque[0].data, 4096);
+	for (block = 0; block < ARRAY_SIZE(mapped); block++)
+		KUNIT_EXPECT_EQ(test, apple_sftl_block_has_live_mapping(sftl, block),
+				mapped[block]);
 	apple_sftl_free(sftl);
 	apple_sftl_snapshot_free(after);
 	apple_sftl_snapshot_free(before);
@@ -2678,6 +2760,33 @@ static void sftl_test_gc_native_publication(struct kunit *test)
 		}
 		apple_sftl_checkpoint_free(f->checkpoint);
 	}
+}
+
+static void sftl_test_live_refs_checkpoint_adoption(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	struct apple_sftl *sftl = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, sftl_test_native_medium(f, data), 0);
+	f->ops.erase_block = sftl_test_native_erase;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, 6));
+	apple_sftl_set_checkpoint_ops(sftl, &sftl_test_native_ops, f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 5, data, 1), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 6));
+	apple_sftl_free(sftl);
+
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, 5));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, 6));
+	apple_sftl_free(sftl);
+	apple_sftl_checkpoint_free(f->checkpoint);
 }
 
 static void sftl_test_gc_native_finish_failure(struct kunit *test)
@@ -4404,6 +4513,7 @@ static void sftl_test_16gb_context_rules(struct kunit *test)
 #define S8K_PAGE_SIZE		8192U
 #define S8K_OOB_SIZE		32U
 #define S8K_LPP			2U
+#define S8K_STRIDE		(16U * 256U * S8K_LPP)
 #define S8K_SUBBLOCKS		2057U
 #define S8K_VFL_BLOCK		2061U
 #define S8K_CTX_BLOCK		802U
@@ -4562,6 +4672,24 @@ static void sftl_test_64gb_8k_load(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+static void sftl_test_live_refs_8k_map(struct kunit *test)
+{
+	struct s8k_fixture *f = s8k_fixture_init(test);
+	struct apple_sftl *sftl = NULL;
+	u8 *ranges;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	ranges = f->ctx[24].data;
+	put_unaligned_le32(S8K_CAND_A * S8K_STRIDE, ranges + 8);
+	put_unaligned_le32(2, ranges + 12);
+	put_unaligned_le32(0x1ffffffU, ranges + 16);
+	put_unaligned_le32(TEST_LOGICAL_PAGES - 2, ranges + 20);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, S8K_CAND_A));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, S8K_CAND_B));
+	apple_sftl_free(sftl);
+}
+
 /*
  * On the iPhone 5 profile a record that repeats the previous sequence is
  * replayed in block order and the journal goes on; the P105 16 GB profile
@@ -4611,6 +4739,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_native_retired_ownership),
 	KUNIT_CASE(sftl_test_native_retired_finish_failure),
 	KUNIT_CASE(sftl_test_gc_native_publication),
+	KUNIT_CASE(sftl_test_live_refs_checkpoint_adoption),
 	KUNIT_CASE(sftl_test_gc_native_finish_failure),
 	KUNIT_CASE(sftl_test_gc_native_spare_reuse),
 	KUNIT_CASE(sftl_test_gc_native_event_stats),
@@ -4663,6 +4792,9 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_runtime_failure_stops_reads),
 	KUNIT_CASE(sftl_test_reject_incomplete_or_ambiguous),
 	KUNIT_CASE(sftl_test_trim_then_overwrite),
+	KUNIT_CASE(sftl_test_live_refs_release_after_publish),
+	KUNIT_CASE(sftl_test_live_refs_keep_partially_mapped_block),
+	KUNIT_CASE(sftl_test_live_refs_replay_equivalence),
 	KUNIT_CASE(sftl_test_preserve_footer_allocation_floor),
 	KUNIT_CASE(sftl_test_reject_other_geometry),
 	KUNIT_CASE(sftl_test_reject_inactive_lane_gap),
@@ -4679,6 +4811,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_16gb_closed_trim_flag1),
 	KUNIT_CASE(sftl_test_16gb_hidden_tail),
 	KUNIT_CASE(sftl_test_64gb_8k_load),
+	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	{}
 };

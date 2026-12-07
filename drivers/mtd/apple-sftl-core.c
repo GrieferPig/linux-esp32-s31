@@ -193,6 +193,7 @@ static const struct sftl_geometry *const sftl_geometries[] = {
 
 struct sftl_run {
 	struct rb_node node;
+	struct sftl_run *retired_next;
 	u32 start, end, provider;
 };
 
@@ -229,6 +230,8 @@ struct apple_sftl {
 	DECLARE_BITMAP(candidates, SFTL_MAX_BLOCKS);
 	DECLARE_BITMAP(fallback_occupied, SFTL_MAX_SUBBLOCKS);
 	DECLARE_BITMAP(used, SFTL_MAX_BLOCKS);
+	u32 *live_refs;
+	bool live_refs_valid;
 	u32 next_candidate, append_block, append_position, append_capacity, spare;
 	const struct apple_sftl_checkpoint_ops *checkpoint_ops;
 	void *checkpoint_priv;
@@ -267,6 +270,58 @@ static u32 sftl_stride(const struct apple_sftl *sftl)
 static u32 sftl_provider(const struct apple_sftl *sftl)
 {
 	return sftl->geo->subblocks * sftl_stride(sftl);
+}
+
+/* Count logical map references, independently of writer reservations and
+ * saved-generation ownership. A false validity bit conservatively protects
+ * every block from allocation.
+ */
+static void sftl_change_live_refs(struct apple_sftl *sftl, u32 address,
+				  u32 length, bool add)
+{
+	u32 stride = sftl_stride(sftl);
+
+	if (!sftl->live_refs || !sftl->live_refs_valid || address == SFTL_UNMAPPED)
+		return;
+	while (length) {
+		u32 block = address / stride;
+		u32 count = min(length, stride - address % stride);
+		u32 refs;
+
+		if ((add && check_add_overflow(sftl->live_refs[block], count, &refs)) ||
+		    (!add && sftl->live_refs[block] < count)) {
+			sftl->live_refs_valid = false;
+			return;
+		}
+		sftl->live_refs[block] = add ? refs : sftl->live_refs[block] - count;
+		address += count;
+		length -= count;
+	}
+}
+
+static void sftl_rebuild_live_refs(struct apple_sftl *sftl)
+{
+	struct rb_node *node;
+
+	if (!sftl->live_refs) {
+		sftl->live_refs_valid = false;
+		return;
+	}
+	memset(sftl->live_refs, 0,
+	       array_size(sftl->geo->blocks, sizeof(*sftl->live_refs)));
+	sftl->live_refs_valid = true;
+	for (node = rb_first(&sftl->runs); node; node = rb_next(node)) {
+		const struct sftl_run *run = rb_entry(node, struct sftl_run, node);
+
+		sftl_change_live_refs(sftl, run->provider, run->end - run->start, true);
+		if (!sftl->live_refs_valid)
+			return;
+	}
+}
+
+static bool sftl_block_has_live_mapping(const struct apple_sftl *sftl, u32 block)
+{
+	return !sftl->live_refs || !sftl->live_refs_valid || sftl->live_refs[block];
 }
 
 /* Logical page slots in a block written on the given lanes. */
@@ -472,7 +527,7 @@ static void sftl_merge(struct apple_sftl *sftl, struct sftl_run *run)
 
 static int sftl_replace(struct apple_sftl *sftl, u32 start, u32 length, u32 address)
 {
-	struct sftl_run *run, *new;
+	struct sftl_run *run, *new, *retired = NULL;
 	struct rb_node *node, *next;
 	u32 end;
 	int ret;
@@ -500,7 +555,8 @@ static int sftl_replace(struct apple_sftl *sftl, u32 start, u32 length, u32 addr
 			break;
 		next = rb_next(node);
 		rb_erase(node, &sftl->runs);
-		kfree(run);
+		run->retired_next = retired;
+		retired = run;
 		sftl->nr_runs--;
 	}
 	new->start = start;
@@ -508,6 +564,17 @@ static int sftl_replace(struct apple_sftl *sftl, u32 start, u32 length, u32 addr
 	new->provider = address;
 	sftl_insert(sftl, new);
 	sftl_merge(sftl, new);
+	/* The replacement is now committed in memory. Credit its destination,
+	 * then release the detached references so a block never appears free
+	 * before the new map exists.
+	 */
+	sftl_change_live_refs(sftl, address, length, true);
+	while (retired) {
+		run = retired;
+		retired = run->retired_next;
+		sftl_change_live_refs(sftl, run->provider, run->end - run->start, false);
+		kfree(run);
+	}
 	return 0;
 }
 
@@ -1005,6 +1072,10 @@ static void sftl_clear_runs(struct apple_sftl *sftl)
 		kfree(rb_entry(node, struct sftl_run, node));
 	}
 	sftl->nr_runs = 0;
+	if (sftl->live_refs)
+		memset(sftl->live_refs, 0,
+		       array_size(sftl->geo->blocks, sizeof(*sftl->live_refs)));
+	sftl->live_refs_valid = false;
 }
 
 static int sftl_load_ranges(struct apple_sftl *sftl, const u8 *payload, u32 *cursor,
@@ -2051,9 +2122,10 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	sftl->next_candidate = 1;
 	sftl->spare = U32_MAX;
 	mutex_init(&sftl->lock);
+	sftl->live_refs = kvcalloc(geo->blocks, sizeof(*sftl->live_refs), GFP_KERNEL);
 	sftl->page = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);	/* the largest page */
 	heads = kcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
-	if (!sftl->page || !heads) {
+	if (!sftl->live_refs || !sftl->page || !heads) {
 		ret = -ENOMEM;
 		goto failed;
 	}
@@ -2086,10 +2158,13 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	ret = sftl_context(sftl, heads, &journal);
 	if (ret)
 		goto failed;
+	sftl_rebuild_live_refs(sftl);
 	/* A map entry superseded by journal replay still belongs to the saved map. */
 	ret = sftl_journal(sftl, heads, &journal);
 	if (ret)
 		goto failed;
+	/* Publish counters derived from the final replayed map. */
+	sftl_rebuild_live_refs(sftl);
 	kvfree(journal.items);
 	kfree(heads);
 	*out = sftl;
@@ -2112,6 +2187,7 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	kvfree(sftl->move);
 	kvfree(sftl->context.items);
 	kvfree(sftl->closed_user_seq);
+	kvfree(sftl->live_refs);
 	kfree(sftl->page);
 	kfree(sftl);
 }
@@ -2183,7 +2259,6 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 		    block >= sftl->geo->subblocks)
 			__set_bit(block, sftl->used);
 	__set_bit(0, sftl->used);
-	sftl_mark_mapped(sftl, sftl->used);
 	/* Move live data out of torn blocks before the first new write. */
 	for_each_set_bit(block, sftl->torn, sftl->geo->blocks) {
 		__set_bit(block, sftl->used);
@@ -2375,7 +2450,8 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			.block = block, .lanes = sftl->lanes[block], .closed = true,
 		};
 
-		if (test_bit(block, sftl->used) || !sftl_retired_candidate(sftl, block))
+		if (test_bit(block, sftl->used) || sftl_block_has_live_mapping(sftl, block) ||
+		    !sftl_retired_candidate(sftl, block))
 			continue;
 		if (sftl->native_context && sftl->wear[block] == 0xffff)
 			continue;
@@ -2459,6 +2535,7 @@ static int sftl_check_landing(struct apple_sftl *sftl, u32 block, unsigned long 
 	 */
 	if (!block || block >= sftl->geo->subblocks || !sftl->lanes[block] ||
 	    !sftl_native_data_site(sftl, block) ||
+	    sftl_block_has_live_mapping(sftl, block) ||
 	    (sftl->native_context && sftl->roles[block] != SFTL_CLEAN_FREE &&
 	     sftl->roles[block] != SFTL_CLOSED_DATA && sftl->roles[block] != SFTL_DIRTY_FREE) ||
 	    test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
@@ -2477,6 +2554,7 @@ static int sftl_take_blank(struct apple_sftl *sftl, u32 *out, unsigned long dead
 	while (sftl->next_candidate < sftl->geo->subblocks) {
 		block = sftl->next_candidate++;
 		if (!test_bit(block, sftl->candidates) || test_bit(block, sftl->used) ||
+		    sftl_block_has_live_mapping(sftl, block) ||
 		    !sftl_native_data_site(sftl, block) ||
 		    (sftl->native_context && (sftl->roles[block] != SFTL_CLEAN_FREE ||
 					      test_bit(block, sftl->fallback_occupied))) ||
@@ -2646,6 +2724,7 @@ static void sftl_adopt_checkpoint(struct apple_sftl *sftl, struct apple_sftl *co
 		if (test_bit(block, sftl->reserved) || test_bit(block, sftl->vfl_reserved) ||
 		    test_bit(block, sftl->checkpoint_used))
 			__set_bit(block, sftl->used);
+	sftl_rebuild_live_refs(sftl);
 }
 
 /* The native base lists capacity allocated to this generation. Retirement
@@ -2945,6 +3024,7 @@ static int sftl_compact(struct apple_sftl *sftl, u32 landing, unsigned long dead
 				goto failed;
 		}
 		sftl_adopt_checkpoint(sftl, cold);
+		__set_bit(block, sftl->used);
 		sftl->spare = block;
 		goto out;
 	}
@@ -3057,6 +3137,7 @@ static int sftl_claim_block(struct apple_sftl *sftl)
 		if (!b || b >= sftl->geo->vfl_first || !sftl->lanes[b] ||
 		    sftl->roles[b] != SFTL_CLEAN_FREE || !test_bit(b, sftl->candidates) ||
 		    test_bit(b, sftl->used) || test_bit(b, sftl->checkpoint_used) ||
+		    sftl_block_has_live_mapping(sftl, b) ||
 		    test_bit(b, sftl->reserved) || test_bit(b, sftl->vfl_reserved) ||
 		    test_bit(b, sftl->unknown_lane_flags) || test_bit(b, sftl->fallback_occupied))
 			return -EBADMSG;
@@ -3416,6 +3497,19 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 	info->journal_sequence = sftl->journal_sequence;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_get_info);
+
+bool apple_sftl_block_has_live_mapping(struct apple_sftl *sftl, u32 block)
+{
+	bool mapped;
+
+	if (!sftl || block >= sftl->geo->blocks)
+		return false;
+	mutex_lock(&sftl->lock);
+	mapped = sftl_block_has_live_mapping(sftl, block);
+	mutex_unlock(&sftl->lock);
+	return mapped;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_block_has_live_mapping);
 
 static int sftl_snapshot_locked(struct apple_sftl *sftl, size_t max_bytes,
 			struct apple_sftl_snapshot **out)
