@@ -651,11 +651,12 @@ config APPLE_D2186_ADC
 	  be called apple-d2186-adc.
 
 config APPLE_D2333_ADC
-	tristate "Apple D2333 PMIC temperature ADC"
+	tristate "Apple D2333 and D2365 PMIC ADC"
 	depends on MFD_SIMPLE_MFD_I2C
 	help
-	  Read the junction and thermistor temperature channels of the
-	  Dialog D2333 PMIC used in the iPhone 7 and iPhone 7 Plus.
+	  Read the temperature channels of the Dialog D2333 and D2365 PMICs
+	  used in the iPhone 7 and iPad 5. On the D2365 this also provides
+	  the brick-ID voltage channel used by the Lightning charger.
 
 	  To compile this driver as a module, choose M here. The module
 	  will be called apple-d2333-adc.

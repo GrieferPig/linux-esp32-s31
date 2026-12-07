@@ -226,6 +226,7 @@ struct apple_pmic_gpio {
 	struct mutex irq_lock;
 	struct delayed_work irq_retry;
 	DECLARE_BITMAP(enabled, APPLE_PMIC_IRQS_MAX);	/* unmasked while awake */
+	DECLARE_BITMAP(require_latched, APPLE_PMIC_EVENTS_MAX);
 	DECLARE_BITMAP(wake, APPLE_PMIC_EVENTS_MAX);	/* unmasked while asleep */
 	DECLARE_BITMAP(wake_only, APPLE_PMIC_EVENTS_MAX); /* apple,wake-events */
 	DECLARE_BITMAP(sleep_armed, APPLE_PMIC_EVENTS_MAX); /* unmasked for this sleep */
@@ -426,6 +427,34 @@ static const struct irq_chip apple_pmic_irq_chip = {
 	.irq_set_wake = apple_pmic_irq_set_wake,
 };
 
+static void apple_pmic_allow_unknown_event(void *arg)
+{
+	struct irq_data *data = arg;
+	struct apple_pmic_gpio *gpio = irq_data_get_irq_chip_data(data);
+
+	clear_bit(irqd_to_hwirq(data), gpio->require_latched);
+}
+
+/* Some consumers need proof of completion, even during event read failures. */
+int devm_apple_pmic_require_latched_event(struct device *dev, unsigned int irq)
+{
+	struct irq_data *data = irq_get_irq_data(irq);
+	struct apple_pmic_gpio *gpio;
+	unsigned int event;
+
+	if (!data || irq_data_get_irq_chip(data) != &apple_pmic_irq_chip)
+		return -EINVAL;
+	gpio = irq_data_get_irq_chip_data(data);
+	event = irqd_to_hwirq(data);
+	if (event >= gpio->nevents)
+		return -EINVAL;
+	if (test_and_set_bit(event, gpio->require_latched))
+		return -EBUSY;
+
+	return devm_add_action_or_reset(dev, apple_pmic_allow_unknown_event, data);
+}
+EXPORT_SYMBOL_GPL(devm_apple_pmic_require_latched_event);
+
 static int apple_pmic_irq_map(struct irq_domain *domain, unsigned int irq,
 			      irq_hw_number_t hwirq)
 {
@@ -542,12 +571,14 @@ static int apple_pmic_event_read(struct apple_pmic_gpio *gpio,
 
 /* Consumers may mask their interrupt, which takes the bus lock. */
 static void apple_pmic_dispatch_events(struct apple_pmic_gpio *gpio,
-				       const unsigned long *pending)
+				       const unsigned long *pending, bool confirmed)
 {
 	unsigned int hwirq;
 
-	for_each_set_bit(hwirq, pending, gpio->nevents)
-		apple_pmic_dispatch(gpio, hwirq);
+	for_each_set_bit(hwirq, pending, gpio->nevents) {
+		if (confirmed || !test_bit(hwirq, gpio->require_latched))
+			apple_pmic_dispatch(gpio, hwirq);
+	}
 }
 
 /*
@@ -557,8 +588,8 @@ static void apple_pmic_dispatch_events(struct apple_pmic_gpio *gpio,
  * sees the lower-numbered ones first.
  *
  * When the events are unknown (read error, storm), every unmasked event is
- * dispatched: consumers must treat a spurious call as "something may have
- * changed". An assertion with nothing unmasked latched reaches only the
+ * dispatched unless its consumer requires a latched event. The others
+ * treat a spurious call as "something may have changed". An assertion with nothing unmasked latched reaches only the
  * consumers of the line.
  */
 static irqreturn_t apple_pmic_event_thread(int irq, void *data)
@@ -609,7 +640,7 @@ hold:
 	mutex_unlock(&gpio->irq_lock);
 
 dispatch:
-	apple_pmic_dispatch_events(gpio, pending);
+	apple_pmic_dispatch_events(gpio, pending, !ret);
 	return IRQ_HANDLED;
 
 unlock:
@@ -822,7 +853,7 @@ static void apple_pmic_wake_only_drop(struct apple_pmic_gpio *gpio,
 		}
 		if (bitmap_intersects(pending, gpio->wake, gpio->nevents))
 			pm_system_wakeup();
-		apple_pmic_dispatch_events(gpio, pending);
+		apple_pmic_dispatch_events(gpio, pending, !ret);
 		if (pass && bitmap_and(again, latched, gpio->wake_only, gpio->nevents)) {
 			bitmap_andnot(quiet, quiet, again, gpio->nevents);
 			dev_dbg(dev, "%*pb: wake-only events active now, not armed\n",
@@ -965,7 +996,7 @@ static int apple_pmic_gpio_resume(struct device *dev)
 			irq_set_irq_wake(gpio->parent_irq, 0);
 			gpio->parent_wake_armed = false;
 		}
-		apple_pmic_dispatch_events(gpio, pending);
+		apple_pmic_dispatch_events(gpio, pending, read);
 	}
 	return 0;
 }

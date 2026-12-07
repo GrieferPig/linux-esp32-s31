@@ -1,16 +1,24 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* Temperature channels of the Dialog D2333 PMIC used on Apple A10 devices. */
+/* ADC channels of the Dialog D2333 and D2365 PMICs used by Apple. */
 
 #include <linux/bits.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/gpio/apple-d2365.h>
+#include <linux/iio/adc/apple-pmic.h>
+#include <linux/iio/consumer.h>
 #include <linux/iio/iio.h>
+#include <linux/interrupt.h>
+#include <linux/iopoll.h>
 #include <linux/ktime.h>
 #include <linux/math64.h>
 #include <linux/minmax.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/notifier.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
@@ -20,12 +28,10 @@
 #define D2333_ADC_RESULT_LO		0x4001
 #define D2333_ADC_RESULT_ERR		BIT(7)
 #define D2333_ADC_RESULT_LO_MASK	GENMASK(3, 0)
-#define D2333_TDIE_TRIM_BASE		0x413e
-#define D2333_TJUNC_TRIM_HI		0x414e
-#define D2333_TJUNC_TRIM_LO		0x414f
 #define D2333_EVENT_ADC			0x155
 #define D2333_EVENT_ADC_EOC		BIT(0)
-#define D2333_PMU_REG_964		0x964
+#define D2365_TDIE0			0x70
+#define D2365_TDIE_TRIM_BASE		0x413c
 
 #define D2333_TJUNC			0x58
 #define D2333_TCAL			0x59
@@ -35,15 +41,34 @@
 #define D2333_TDEV4			0x5d
 #define D2333_TDEV5			0x5e
 
-/* d101 has no PMIC IRQ in Linux. iOS flags conversions slower than 30 ms. */
+/* Fallback for an unreported EOC on a polled PMIC. */
 static unsigned short conversion_wait_ms = 30;
 module_param(conversion_wait_ms, ushort, 0444);
-MODULE_PARM_DESC(conversion_wait_ms, "Wait after channel selection, in milliseconds");
+MODULE_PARM_DESC(conversion_wait_ms, "Additional wait after a status poll times out, in milliseconds");
+
+struct d2333_adc_info {
+	const char *name;
+	const struct iio_chan_spec *channels;
+	unsigned int num_channels;
+	unsigned int ntc_scale;
+	unsigned int tjunc_trim_reg;
+	int tjunc_t0_mdegc, tjunc_num, tjunc_den;
+	unsigned int diag_reg;
+	unsigned int tdie0_trim_reg;
+	bool event_probe;
+};
 
 struct d2333_adc {
 	struct device *dev;
 	struct regmap *regmap;
+	const struct d2333_adc_info *info;
 	struct mutex lock;
+	int irq;
+	struct completion done;
+	atomic_t pending;
+	struct blocking_notifier_head unsolicited;
+	atomic_t unsolicited_count;
+	u32 other_events[7];
 	int tjunc_trim;
 };
 
@@ -94,28 +119,120 @@ static int d2333_adc_rntc_to_mdegc(u32 r_ohm)
 	return d2333_ntc_lut[n - 1].mdegc;
 }
 
+/*
+ * D101 has neither an interrupt-controller node nor event registers in
+ * d2333_gpio_info. Byte 0x155 represents events 168..175. Only bit 0
+ * (conversion done) is identified. Bits 1..7 have no Linux consumers;
+ * keep per-bit counts of everything acknowledged by this read.
+ */
+static int d2333_adc_read_event(struct d2333_adc *adc, unsigned int *value)
+{
+	int ret, bit;
+
+	lockdep_assert_held(&adc->lock);
+	ret = regmap_read(adc->regmap, D2333_EVENT_ADC, value);
+	if (ret)
+		return ret;
+	for (bit = 1; bit < 8; bit++) {
+		if (*value & BIT(bit)) {
+			adc->other_events[bit - 1]++;
+			dev_info_ratelimited(adc->dev, "PMIC event %u observed (total %u)\n",
+					     168 + bit, adc->other_events[bit - 1]);
+		}
+	}
+	return 0;
+}
+
+static irqreturn_t d2333_adc_irq(int irq, void *data)
+{
+	struct d2333_adc *adc = data;
+
+	if (atomic_xchg(&adc->pending, 0)) {
+		complete(&adc->done);
+	} else {
+		int count = atomic_inc_return(&adc->unsolicited_count);
+
+		dev_info_ratelimited(adc->dev, "unsolicited ADC completion (total %d)\n", count);
+		blocking_notifier_call_chain(&adc->unsolicited, 0, NULL);
+	}
+
+	return IRQ_HANDLED;
+}
+
 static int d2333_adc_start_locked(struct d2333_adc *adc, int channel)
 {
-	lockdep_assert_held(&adc->lock);
+	unsigned int i;
 
-	if (channel < D2333_TJUNC || channel > D2333_TDEV5)
+	lockdep_assert_held(&adc->lock);
+	for (i = 0; i < adc->info->num_channels; i++)
+		if (adc->info->channels[i].channel == channel)
+			break;
+
+	/* The only internal channel is the D2365 probe-time trim check. */
+	if (i == adc->info->num_channels &&
+	    !(adc->info->tdie0_trim_reg && channel == D2365_TDIE0))
 		return -EINVAL;
 
 	return regmap_write(adc->regmap, D2333_ADC_CHAN_SEL, channel);
 }
 
-static int d2333_adc_read_raw_locked(struct d2333_adc *adc, int channel, int *raw)
+static int d2333_adc_sample_locked(struct d2333_adc *adc, int channel)
 {
-	unsigned int wait_us = conversion_wait_ms * USEC_PER_MSEC;
+	unsigned int event, wait_us = conversion_wait_ms * USEC_PER_MSEC;
+	int ret, err;
+
+	lockdep_assert_held(&adc->lock);
+	if (adc->irq) {
+		reinit_completion(&adc->done);
+		atomic_set(&adc->pending, 1);
+	} else {
+		/* A previous sample (including a timeout) may have left EOC set. */
+		ret = d2333_adc_read_event(adc, &event);
+		if (ret)
+			return ret;
+	}
+
+	ret = d2333_adc_start_locked(adc, channel);
+	if (ret) {
+		if (adc->irq) {
+			atomic_set(&adc->pending, 0);
+			synchronize_irq(adc->irq);
+		}
+		return ret;
+	}
+
+	if (adc->irq) {
+		if (!wait_for_completion_timeout(&adc->done, msecs_to_jiffies(1000))) {
+			atomic_set(&adc->pending, 0);
+			synchronize_irq(adc->irq);
+			return -ETIMEDOUT;
+		}
+		return 0;
+	}
+
+	ret = read_poll_timeout(d2333_adc_read_event, err,
+				err || (event & D2333_EVENT_ADC_EOC),
+				250, 10000, false, adc, &event);
+	if (err)
+		return err;
+	if (ret) {
+		dev_warn_once(adc->dev, "ADC event timed out, waiting %u ms\n",
+			      conversion_wait_ms);
+		usleep_range(wait_us, wait_us + 1000);
+	}
+	return 0;
+}
+
+/* Called with a channel from match data, or D2365 tdie0 at probe. */
+static int d2333_adc_convert_locked(struct d2333_adc *adc, int channel, int *raw)
+{
 	int attempt, ret;
 	u8 buf[2];
 
 	for (attempt = 0; attempt < 2; attempt++) {
-		ret = d2333_adc_start_locked(adc, channel);
+		ret = d2333_adc_sample_locked(adc, channel);
 		if (ret)
 			return ret;
-
-		usleep_range(wait_us, wait_us + 1000);
 		ret = regmap_bulk_read(adc->regmap, D2333_ADC_RESULT_LO, buf, sizeof(buf));
 		if (ret)
 			return ret;
@@ -124,7 +241,6 @@ static int d2333_adc_read_raw_locked(struct d2333_adc *adc, int channel, int *ra
 			return 0;
 		}
 	}
-
 	return -EAGAIN;
 }
 
@@ -134,13 +250,14 @@ static int d2333_adc_read_raw(struct iio_dev *indio_dev, const struct iio_chan_s
 	struct d2333_adc *adc = iio_priv(indio_dev);
 	int raw, ret;
 
-	if (mask != IIO_CHAN_INFO_RAW && mask != IIO_CHAN_INFO_PROCESSED)
+	if (mask != IIO_CHAN_INFO_RAW &&
+	    (mask != IIO_CHAN_INFO_PROCESSED || chan->type != IIO_TEMP))
 		return -EINVAL;
-	if (chan->channel == D2333_TJUNC && adc->tjunc_trim < 0)
+	if (mask == IIO_CHAN_INFO_PROCESSED && chan->channel == D2333_TJUNC && adc->tjunc_trim < 0)
 		return -ENODATA;
 
 	mutex_lock(&adc->lock);
-	ret = d2333_adc_read_raw_locked(adc, chan->channel, &raw);
+	ret = d2333_adc_convert_locked(adc, chan->channel, &raw);
 	mutex_unlock(&adc->lock);
 	if (ret) {
 		if (ret != -EAGAIN)
@@ -152,9 +269,10 @@ static int d2333_adc_read_raw(struct iio_dev *indio_dev, const struct iio_chan_s
 	if (mask == IIO_CHAN_INFO_RAW)
 		*val = raw;
 	else if (chan->channel == D2333_TJUNC)
-		*val = 100000 - (raw - adc->tjunc_trim) * 444 / 5;
+		*val = adc->info->tjunc_t0_mdegc -
+			(raw - adc->tjunc_trim) * adc->info->tjunc_num / adc->info->tjunc_den;
 	else
-		*val = d2333_adc_rntc_to_mdegc(((u64)raw * 1600000) >> 16);
+		*val = d2333_adc_rntc_to_mdegc(((u64)raw * adc->info->ntc_scale) >> 16);
 
 	return IIO_VAL_INT;
 }
@@ -206,6 +324,73 @@ static const struct iio_chan_spec d2333_adc_channels[] = {
 	D2333_TEMP(D2333_TDEV5, "tdev5"),
 };
 
+static const struct iio_chan_spec d2365_adc_channels[] = {
+	D2333_TEMP(D2333_TJUNC, "tjunc"),
+	D2333_TEMP(D2333_TCAL, "tcal"),
+	D2333_TEMP(D2333_TDEV1, "tdev1"),
+	D2333_TEMP(D2333_TDEV2, "tdev2"),
+	D2333_TEMP(D2333_TDEV3, "tdev3"),
+	D2333_TEMP(D2333_TDEV4, "tdev4"),
+	D2333_TEMP(D2333_TDEV5, "tdev5"),
+	D2333_TEMP(0x5f, "tdev6"),
+	D2333_TEMP(0x60, "tdev7"),
+	D2333_TEMP(0x61, "tdev8"),
+	{
+		.type = IIO_VOLTAGE,
+		.indexed = 1,
+		.channel = 1,
+		.datasheet_name = "brick_id",
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW),
+	},
+};
+
+static const struct d2333_adc_info d2333_info = {
+	.name = "apple-d2333-adc",
+	.channels = d2333_adc_channels,
+	.num_channels = ARRAY_SIZE(d2333_adc_channels),
+	.ntc_scale = 1600000,
+	.tjunc_trim_reg = 0x414e,
+	.tjunc_t0_mdegc = 100000,
+	.tjunc_num = 444,
+	.tjunc_den = 5,
+	.diag_reg = 0x964,
+	.event_probe = true,
+};
+
+static const struct d2333_adc_info d2365_info = {
+	.name = "apple-d2365-adc",
+	.channels = d2365_adc_channels,
+	.num_channels = ARRAY_SIZE(d2365_adc_channels),
+	.ntc_scale = 800000,
+	.tjunc_trim_reg = 0x4148,
+	.tjunc_t0_mdegc = 26000,
+	.tjunc_num = 434,
+	.tjunc_den = 25,
+	.diag_reg = 0x967,
+	.tdie0_trim_reg = D2365_TDIE_TRIM_BASE,
+};
+
+int apple_pmic_adc_register_notifier(struct iio_channel *channel, struct notifier_block *nb)
+{
+	struct d2333_adc *adc;
+
+	if (channel->indio_dev->info != &d2333_adc_info ||
+	    channel->channel->type != IIO_VOLTAGE || channel->channel->channel != 1)
+		return -EINVAL;
+
+	adc = iio_priv(channel->indio_dev);
+	return blocking_notifier_chain_register(&adc->unsolicited, nb);
+}
+EXPORT_SYMBOL_GPL(apple_pmic_adc_register_notifier);
+
+void apple_pmic_adc_unregister_notifier(struct iio_channel *channel, struct notifier_block *nb)
+{
+	struct d2333_adc *adc = iio_priv(channel->indio_dev);
+
+	blocking_notifier_chain_unregister(&adc->unsolicited, nb);
+}
+EXPORT_SYMBOL_GPL(apple_pmic_adc_unregister_notifier);
+
 /* Keep result sampling independent of the masked event and of console latency. */
 static void d2333_adc_probe_timing(struct d2333_adc *adc)
 {
@@ -223,7 +408,7 @@ static void d2333_adc_probe_timing(struct d2333_adc *adc)
 
 	mutex_lock(&adc->lock);
 	for (i = 0; i < ARRAY_SIZE(before); i++) {
-		ret = regmap_read(adc->regmap, D2333_EVENT_ADC, &value);
+		ret = d2333_adc_read_event(adc, &value);
 		before[i] = ret ?: !!(value & D2333_EVENT_ADC_EOC);
 	}
 
@@ -250,12 +435,12 @@ static void d2333_adc_probe_timing(struct d2333_adc *adc)
 			event = -ETIMEDOUT;
 			event_us = elapsed;
 		} else if (!event) {
-			ret = regmap_read(adc->regmap, D2333_EVENT_ADC, &value);
+			ret = d2333_adc_read_event(adc, &value);
 			event = ret ?: !!(value & D2333_EVENT_ADC_EOC);
 			if (event)
 				event_us = ktime_us_delta(ktime_get(), start);
 			if (event == 1) {
-				ret = regmap_read(adc->regmap, D2333_EVENT_ADC, &value);
+				ret = d2333_adc_read_event(adc, &value);
 				after = ret ?: !!(value & D2333_EVENT_ADC_EOC);
 			}
 		}
@@ -285,10 +470,29 @@ static void d2333_adc_probe_timing(struct d2333_adc *adc)
 	}
 }
 
+static void d2365_adc_probe_trims(struct d2333_adc *adc)
+{
+	unsigned int trim;
+	int tjunc, tdie, ret;
+
+	guard(mutex)(&adc->lock);
+	ret = d2333_adc_convert_locked(adc, D2333_TJUNC, &tjunc);
+	if (!ret)
+		ret = regmap_read(adc->regmap, adc->info->tdie0_trim_reg, &trim);
+	if (!ret)
+		ret = d2333_adc_convert_locked(adc, D2365_TDIE0, &tdie);
+	if (ret)
+		dev_warn(adc->dev, "temperature trim check failed (%d)\n", ret);
+	else
+		dev_info(adc->dev, "tjunc raw=%d trim=%d; tdie0 raw=%d trim=%u (%d mC)\n",
+			 tjunc, adc->tjunc_trim, tdie, trim,
+			 100000 - (tdie - (int)trim * 16) * 868 / 5);
+}
+
 static int d2333_adc_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	u8 trim[D2333_TJUNC_TRIM_LO - D2333_TJUNC_TRIM_HI + 1];
+	u8 trim[2];
 	struct iio_dev *indio_dev;
 	struct d2333_adc *adc;
 	unsigned int value;
@@ -300,6 +504,7 @@ static int d2333_adc_probe(struct platform_device *pdev)
 
 	adc = iio_priv(indio_dev);
 	adc->dev = dev;
+	adc->info = device_get_match_data(dev);
 	adc->regmap = dev_get_regmap(dev->parent, NULL);
 	if (!adc->regmap)
 		return dev_err_probe(dev, -ENODEV, "parent PMIC regmap unavailable\n");
@@ -308,7 +513,29 @@ static int d2333_adc_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	ret = regmap_bulk_read(adc->regmap, D2333_TJUNC_TRIM_HI, trim, sizeof(trim));
+	init_completion(&adc->done);
+	BLOCKING_INIT_NOTIFIER_HEAD(&adc->unsolicited);
+	if (adc->info == &d2365_info || device_property_present(dev, "interrupts") ||
+	    device_property_present(dev, "interrupts-extended")) {
+		adc->irq = platform_get_irq(pdev, 0);
+		if (adc->irq < 0)
+			return adc->irq;
+		ret = devm_apple_pmic_require_latched_event(dev, adc->irq);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot verify PMIC events\n");
+		ret = devm_request_threaded_irq(dev, adc->irq, NULL, d2333_adc_irq,
+						IRQF_ONESHOT, dev_name(dev), adc);
+		if (ret)
+			return dev_err_probe(dev, ret, "cannot request conversion IRQ\n");
+	} else {
+		struct device_node *gpio __free(device_node) =
+			of_get_compatible_child(dev->parent->of_node, "apple,d2333-pmic-gpio");
+
+		if (of_device_is_available(gpio) && of_property_read_bool(gpio, "interrupt-controller"))
+			return dev_err_probe(dev, -EINVAL, "missing PMIC conversion IRQ\n");
+	}
+
+	ret = regmap_bulk_read(adc->regmap, adc->info->tjunc_trim_reg, trim, sizeof(trim));
 	if (ret) {
 		adc->tjunc_trim = -ENODATA;
 		dev_warn(dev, "tjunc trim read failed (%d)\n", ret);
@@ -316,24 +543,28 @@ static int d2333_adc_probe(struct platform_device *pdev)
 		adc->tjunc_trim = (trim[0] << 4) | (trim[1] & 0xf);
 	}
 
-	ret = regmap_read(adc->regmap, D2333_PMU_REG_964, &value);
+	ret = regmap_read(adc->regmap, adc->info->diag_reg, &value);
 	if (ret)
-		dev_warn(dev, "PMIC 0x964 read failed (%d)\n", ret);
+		dev_warn(dev, "PMIC 0x%x read failed (%d)\n", adc->info->diag_reg, ret);
 	else
-		dev_info(dev, "PMIC 0x964=0x%02x\n", value);
-	d2333_adc_probe_timing(adc);
+		dev_info(dev, "PMIC 0x%x=0x%02x\n", adc->info->diag_reg, value);
+	if (adc->info->event_probe && !adc->irq)
+		d2333_adc_probe_timing(adc);
+	if (adc->info->tdie0_trim_reg)
+		d2365_adc_probe_trims(adc);
 
-	indio_dev->name = "apple-d2333-adc";
+	indio_dev->name = adc->info->name;
 	indio_dev->info = &d2333_adc_info;
 	indio_dev->modes = INDIO_DIRECT_MODE;
-	indio_dev->channels = d2333_adc_channels;
-	indio_dev->num_channels = ARRAY_SIZE(d2333_adc_channels);
+	indio_dev->channels = adc->info->channels;
+	indio_dev->num_channels = adc->info->num_channels;
 
 	return devm_iio_device_register(dev, indio_dev);
 }
 
 static const struct of_device_id d2333_adc_of_match[] = {
-	{ .compatible = "apple,d2333-adc" },
+	{ .compatible = "apple,d2333-adc", .data = &d2333_info },
+	{ .compatible = "apple,d2365-adc", .data = &d2365_info },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, d2333_adc_of_match);
@@ -347,5 +578,5 @@ static struct platform_driver d2333_adc_driver = {
 };
 module_platform_driver(d2333_adc_driver);
 
-MODULE_DESCRIPTION("Apple D2333 PMIC temperature ADC driver");
+MODULE_DESCRIPTION("Apple D2333 and D2365 PMIC ADC driver");
 MODULE_LICENSE("GPL");
