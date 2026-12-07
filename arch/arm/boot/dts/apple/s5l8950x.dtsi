@@ -365,6 +365,39 @@
 		};
 
 		/*
+		 * HPERF-ISP, the ISP's and dart-rt's power state: the ADT pmgr
+		 * device-clocks give ISP (0x65) and DART-RT (0x64) no state of their
+		 * own, only the parent HPERF-ISP (0x0a), state 0x14 -> 0xf101050.
+		 * Its parent HPERF-RT (0x104c/0x1060) is the display's too, on.
+		 */
+		isp_ps: isp-ps@f101050 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101050 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "isp_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The H4 ISP (ADT isp, "isp,s5l8940x", IRQ 7) behind
+		 * dart-rt (IRQ 117).  "ps" is the register whose bit
+		 * 31 resets the ISP: HPERF-ISP's own, as on the A5.  The ADT's
+		 * function-device_reset (ARST 0x12) would be 0xf101048 if iOS passes
+		 * it to the PMGR's reset (0x80daf094) unchanged.
+		 */
+		isp: isp@a000000 {
+			compatible = "apple,s5l8950x-isp";
+			reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
+			      <0xf101050 0x4>;
+			reg-names = "isp", "dart", "ps";
+			interrupts = <7>, <117>;
+			interrupt-names = "isp", "dart";
+			clocks = <&isp_ps>;
+			status = "disabled";
+		};
+
+		/*
 		 * The GPU's two power states, GFX_SYS then GFX: ADT pmgr
 		 * device-clocks entry 0x2f, "GFX" (id 0x40, the sgx node's
 		 * clock-gates <0x40 0x41>), lists ps indices 0x09 and 0x0a,
