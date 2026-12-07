@@ -95,6 +95,7 @@
 #include <linux/scatterlist.h>
 #include <linux/slab.h>
 #include <linux/suspend.h>
+#include <linux/sysfs.h>
 #include <linux/timer.h>
 #include <linux/workqueue.h>
 
@@ -343,13 +344,39 @@
 #define ADBE_VERIFY_PAGE	SZ_16K
 #define ADBE_VERIFY_IOVA_START	SZ_16M
 
-/* Off by default: switching the live pipe to translated reads, and the
- * self-check that must precede it, disturb the boot picture at probe.
+/*
+ * Requested translated scanout: -1 follows the device tree (the scanout
+ * child's apple,dart-scanout-default), 0 forces bypass, 1 forces it on.
+ * Reading the parameter reports whether translated scanout is active.
  */
+static int dart_scanout_req = -1;
 static bool dart_scanout;
-module_param(dart_scanout, bool, 0444);
+
+static int adbe_dart_scanout_set(const char *val, const struct kernel_param *kp)
+{
+	bool on = true;
+	int ret = val ? kstrtobool(val, &on) : 0;
+
+	if (!ret)
+		dart_scanout_req = on;
+	return ret;
+}
+
+static int adbe_dart_scanout_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "%c\n", dart_scanout ? 'Y' : 'N');
+}
+
+static const struct kernel_param_ops adbe_dart_scanout_ops = {
+	.flags = KERNEL_PARAM_OPS_FL_NOARG,
+	.set = adbe_dart_scanout_set,
+	.get = adbe_dart_scanout_get,
+};
+module_param_cb(dart_scanout, &adbe_dart_scanout_ops, NULL, 0444);
+/* A bare "apple_adbe_drm.dart_scanout" means on, as with the old bool. */
 MODULE_PARM_DESC(dart_scanout,
-		 "Scan out through the display DART, so any dma-buf can be shown; changes the boot picture during probe (default: off)");
+		 "Scan out through the display DART so any dma-buf can be shown (default: device tree; reads Y when active)");
+
 #define ADBE_FLIP_VBLANKS	3	/* complete on VBI if bit 10 never comes */
 #define ADBE_FLIP_TIMEOUT_MS	100	/* complete anyway without an interrupt */
 #define ADBE_INTEN_VBLANK	(ADP_ST_VBI | ADP_ST_APPLIED)
@@ -3371,8 +3398,9 @@ static void adbe_power_put(void *data)
 static int adbe_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct device_node *fb_np;
+	struct device_node *fb_np, *scanout;
 	struct adbe *adbe;
+	bool want;
 	int irq, ret;
 
 	adbe = devm_drm_dev_alloc(dev, &adbe_drm_driver, struct adbe, drm);
@@ -3473,22 +3501,18 @@ static int adbe_probe(struct platform_device *pdev)
 	}
 
 	/* Before any allocation: buffers then come from the DART's domain. */
-	if (dart_scanout) {
-		struct device_node *scanout;
-
-		scanout = of_get_child_by_name(dev->of_node, "scanout");
-		if (!scanout) {
-			dart_scanout = false;
-		} else {
-			of_node_put(scanout);
-			ret = adbe_dart_init(adbe);
-			if (ret == -EIO)
-				goto put_fb;	/* unknown DART state: leave it to simpledrm */
-			if (ret)
-				dev_warn(dev, "translated scanout unavailable (%d), using bypass\n",
-					 ret);
-			dart_scanout = !ret;
-		}
+	scanout = of_get_child_by_name(dev->of_node, "scanout");
+	want = dart_scanout_req >= 0 ? dart_scanout_req :
+	       of_property_read_bool(scanout, "apple,dart-scanout-default");
+	of_node_put(scanout);
+	dart_scanout = false;
+	if (scanout && want) {
+		ret = adbe_dart_init(adbe);
+		if (ret == -EIO)
+			goto put_fb;	/* unknown DART state: leave it to simpledrm */
+		if (ret)
+			dev_warn(dev, "translated scanout unavailable (%d), using bypass\n", ret);
+		dart_scanout = !ret;
 	}
 
 	ret = adbe_modeset_init(adbe);
