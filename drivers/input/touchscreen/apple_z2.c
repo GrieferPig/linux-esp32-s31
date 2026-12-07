@@ -115,6 +115,9 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_FW_MAGIC                0x5746325A
 #define APPLE_Z2_RX_BUF_SIZE             8192
 #define APPLE_Z2_D111_CAL_SIZE           0x400
+/* ADT power-sequence delays of the iPhone 7 controllers */
+#define APPLE_Z2_IPHONE7_ON_DELAY_MS     10
+#define APPLE_Z2_IPHONE7_OFF_DELAY_MS    10
 #define LOAD_COMMAND_INIT_PAYLOAD        0
 #define LOAD_COMMAND_SEND_BLOB           1
 #define LOAD_COMMAND_SEND_CALIBRATION    2
@@ -358,6 +361,7 @@ struct apple_z2 {
 	bool j172_sync_pinctrl_active;
 	bool hv_enabled;
 	bool core_enabled;
+	bool supplies_known_off;
 	enum apple_z2_protocol_state protocol_state;
 	unsigned int bpw16_min_len;
 	unsigned int dma_min_len;
@@ -3200,6 +3204,9 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 					 "failed to disable HV supply: %d\n", error);
 			} else {
 				z2->hv_enabled = false;
+				/* The ADT's power-off delay after power_ana */
+				if (apple_z2_is_iphone7_plus(z2))
+					msleep(APPLE_Z2_IPHONE7_OFF_DELAY_MS);
 			}
 		}
 		z2->platform_powered = false;
@@ -3455,11 +3462,62 @@ err_power_off:
 	return error;
 }
 
+/*
+ * Switch both iPhone 7 supplies off, whatever state the boot loader or the
+ * regulator core left them in. A supply this driver has not enabled is
+ * taken and released, so the regulator core turns it off: iBoot may leave
+ * either on, and the core supply is turned off as unused 30 seconds into
+ * the boot while the HV supply may stay on. Either way the controller can
+ * be left half powered, which a later enable would not reset.
+ */
+static int apple_z2_iphone7_plus_supplies_off(struct apple_z2 *z2)
+{
+	int error;
+
+	error = regulator_enable(z2->hv_supply);
+	if (error)
+		return error;
+	error = regulator_enable(z2->core_supply);
+	if (error) {
+		regulator_disable(z2->hv_supply);
+		return error;
+	}
+
+	error = regulator_disable(z2->core_supply);
+	if (error) {
+		regulator_disable(z2->hv_supply);
+		return error;
+	}
+	usleep_range(1000, 2000);
+	error = regulator_disable(z2->hv_supply);
+	if (error)
+		return error;
+	msleep(APPLE_Z2_IPHONE7_OFF_DELAY_MS);
+
+	z2->supplies_known_off = true;
+	return 0;
+}
+
+/*
+ * iPhone 7 power-up, from the ADT multi-touch node ("hid-transport,k1"):
+ * its power-sequence turns on power_ana (the HV supply), power_ldo (the
+ * core supply) and clock_enable, then waits 10 ms, under reset. The first
+ * power-up after probe starts from both supplies off, so a cold start
+ * after the regulator core turned the core supply off behaves like any
+ * other.
+ */
 static int apple_z2_iphone7_plus_power_on(struct apple_z2 *z2)
 {
 	int error;
 
 	gpiod_set_value_cansleep(z2->reset_gpio, 1);
+
+	if (!z2->supplies_known_off) {
+		error = apple_z2_iphone7_plus_supplies_off(z2);
+		if (error)
+			return dev_err_probe(&z2->spidev->dev, error,
+					     "failed to switch the supplies off\n");
+	}
 
 	error = regulator_enable(z2->hv_supply);
 	if (error)
@@ -3476,7 +3534,7 @@ static int apple_z2_iphone7_plus_power_on(struct apple_z2 *z2)
 	error = apple_z2_enable_clock(z2);
 	if (error)
 		goto err_power_off;
-	usleep_range(1000, 2000);
+	msleep(APPLE_Z2_IPHONE7_ON_DELAY_MS);
 
 	z2->platform_powered = true;
 	z2->protocol_state = APPLE_Z2_STATE_POWERED;
