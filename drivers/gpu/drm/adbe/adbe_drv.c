@@ -54,6 +54,16 @@
  * panel stays on for that sleep. On wake the link gets the boot loader's
  * configuration and a no-handshake (fast) training, as iOS does, and the
  * backlight comes on only after the link reads back trained.
+ *
+ * The A10's pipe blends a second layer, layer 1, over layer 0 and a black
+ * background. There it is an overlay plane: ARGB8888 (premultiplied or
+ * straight alpha) or NV12 (BT.601 or BT.709, limited or full range),
+ * anywhere on the screen and scaled from 1/4 to 4 times on each axis by the
+ * layer's 9-tap polyphase scaler. While it is on, every packet carries its
+ * whole state and the blender's, and layer 0 blends premultiplied, which
+ * shows its colours whatever its X byte holds. No blend mode ignores the
+ * alpha byte of a blended layer, so the overlay takes no XRGB. The overlay
+ * needs scanout in bypass.
  */
 
 #include <linux/aperture.h>
@@ -92,6 +102,7 @@
 #include <drm/display/drm_dp_helper.h>
 #include <drm/drm_atomic.h>
 #include <drm/drm_atomic_helper.h>
+#include <drm/drm_blend.h>
 #include <drm/drm_color_mgmt.h>
 #include <drm/drm_drv.h>
 #include <drm/drm_dumb_buffers.h>
@@ -118,7 +129,7 @@
 #define ADP_CRC			0x2030	/* blend CRC, read only */
 #define ADP_CRC_CTL		0x1074	/* iOS: 1 enables blend CRC, 0 disables */
 #define ADP_CRC_CTL_EN		BIT(0)
-#define ADP_BLEND_BYPASS	0x2020	/* logged only, never written here */
+#define ADP_BLEND_BYPASS	0x2020	/* bit 0: one full-screen layer, alpha ignored */
 #define ADP_FRAME		0x1034	/* [15:0] frame counter */
 #define ADP_VALID		0x1038	/* bit 0: pipe state usable */
 #define ADP_FIFO_PTR		0x1040
@@ -138,6 +149,60 @@
 #define ADP_FORMAT_XRGB8888	0x053e4001
 #define ADP_FORMAT_XRGB2101010	0x013e4001
 #define ADP_LAYERS		0x4068
+
+/*
+ * The overlay, layer 1, and the blender (A10). ADP_VALID holds a layer
+ * enable per layer, bit 4 * n. Layer n's registers are at ADP_LAYER(n) +
+ * offset; plane 1 of a layer is the chroma plane (programmed like plane 0
+ * for RGB). Rectangles are x << 16 | y and w << 16 | h. Layer 1's registers
+ * are only written, never read.
+ */
+#define ADP_LAYER_EN(n)		BIT(4 * (n))
+#define ADP_BACKGROUND		0x2024	/* bit 31 enable, 10:10:10 RGB */
+#define  ADP_BACKGROUND_BLACK	BIT(31)
+#define ADP_BLEND(n)		(0x2028 + 4 * (n))	/* stage n: layer n, mode */
+#define ADP_LAYER(n)		(0x4000 + 0x2000 * (n))
+#define L_PIPE_CTL		0x020	/* scaler mode */
+#define L_QOS			0x024	/* and 0x028 */
+#define L_FORMAT		0x02c	/* then bases and strides */
+#define L_SRC_ORIGIN		0x040	/* per plane, then the sizes */
+#define L_DST_ORIGIN		0x050	/* then the size */
+#define L_REGION_CTL		0x068	/* RGB: region 0 = the source */
+#define L_REGION0_ORIGIN	0x06c
+#define L_REGION0_SIZE		0x07c
+#define L_SCALE_POS_X		0x094	/* per plane: 16.16, buffer coordinates */
+#define L_SCALE_STEP_X		0x09c	/* src / dst, 12.20 */
+#define L_SCALE_POS_Y		0x0a4
+#define L_SCALE_STEP_Y		0x0ac
+#define L_CSC_CTL		0x0b4	/* YCbCr to RGB */
+#define L_CSC			0x0b8	/* pre-offsets[3], s3.12 matrix, post-offsets[3] */
+#define L_CM_CTL		0x0f4	/* the layer's colour manager; 1: bypass */
+#define L_SCALE_INV_X		0x12c	/* per plane: dst / src, 12.20 */
+#define L_COEF(axis)		(0x1000 + 0x800 * (axis))	/* taps: H, V */
+#define ADBE_COEF_WORDS		(9 * 32)
+#define ADBE_COEF_NONE		0xff
+/*
+ * Mode words: a value bit and a write-enable bit per setting, the enables
+ * always set (0xaaaaaaaa).
+ */
+#define PIPE_CTL_BYPASS		0xaaaaaaab	/* unscaled RGB: no scaler */
+#define PIPE_CTL_SCALE		0xaaaaaaaa	/* scaler, with taps */
+#define PIPE_CTL_YUV_1TO1	0xaaaabaaa	/* unscaled 4:2:0: chroma upsampled */
+#define REGION_CTL_NONE		0xaaaaaba0
+#define REGION_CTL_0		0xaaaaaba1
+#define CSC_CTL_BYPASS		0xaaaaaaab
+#define CSC_CTL_ON		0xaaaaaaaa
+#define CSC_OFFSET(v)		(0xaaaaa800 | ((v) & 0x7ff))	/* 10-bit units */
+#define CSC_COEF(v)		(0xaaaa0000 | (u16)(v))
+#define CM_CTL_BYPASS		1
+#define BLEND_OFF		0xaaaffe8a	/* | layer */
+#define BLEND_ALPHA		0xaaaffe9a	/* src a + dst (1 - a); alone: src */
+#define BLEND_PREMULT		0xaaaffeaa	/* src + dst (1 - a) */
+#define ADBE_QOS(boot)		(0x30000 | ((boot) & 0xfff3))
+#define ADP_FORMAT_NV12		0x085e4001	/* linear 4:2:0, Y then CbCr */
+#define ADBE_SCALE_MIN		0x4000		/* src / dst, 16.16: 4x up */
+#define ADBE_SCALE_MAX		0x40000		/* 4x down */
+#define ADBE_OV_WORDS		96		/* layer 1 without its taps */
 
 #define ADP_ST_VBI		BIT(0)
 /*
@@ -166,7 +231,7 @@
 #define ADP_PKT_ENTRY		BIT(29)
 #define ADP_PKT_REG		GENMASK(15, 0)
 /* layer state, then the colour matrix (CTRL, then 9 coefficients) */
-#define ADP_PKT_MAX_WORDS	20
+#define ADP_PKT_MAX_WORDS	(20 + ADBE_OV_WORDS + 2 * (1 + ADBE_COEF_WORDS) + 20)
 
 /*
  * A10 colour, as iBoot leaves it calibrated for the panel: a gamut matrix
@@ -324,6 +389,8 @@ struct adbe_hw {
 	int connector_type;
 	/* Its known panels, ending with an empty entry */
 	const struct adbe_panel *panels;
+	/* Layer 1 is offered as an overlay plane */
+	bool overlay;
 };
 
 /* A9 and A10: iOS's AppleH8ADBE0 panics unless ADP_SPDS reads 0x13. */
@@ -331,6 +398,14 @@ static const struct adbe_hw adbe_hw_s8000 = {
 	.spds_version = ADP_SPDS_VERSION,
 	.connector_type = DRM_MODE_CONNECTOR_eDP,
 	.panels = adbe_panels_s8000,
+};
+
+/* A10: the A9's, and layer 1 as an overlay plane */
+static const struct adbe_hw adbe_hw_t8010 = {
+	.spds_version = ADP_SPDS_VERSION,
+	.connector_type = DRM_MODE_CONNECTOR_eDP,
+	.panels = adbe_panels_s8000,
+	.overlay = true,
 };
 
 /*
@@ -352,6 +427,7 @@ struct adbe {
 	struct drm_device drm;
 	const struct adbe_hw *hw;
 	struct drm_plane plane;
+	struct drm_plane overlay;	/* layer 1, if hw->overlay */
 	struct drm_crtc crtc;
 	struct drm_encoder encoder;
 	struct drm_connector connector;
@@ -387,6 +463,22 @@ struct adbe {
 	u32 cur_stride;
 	u32 cur_format;
 	bool boot_black;
+
+	/*
+	 * The overlay: staged by its plane update, sent with every packet
+	 * while it is on. Commit tail only.
+	 */
+	bool ov_on;			/* staged: layer 1 shown */
+	bool ov_dirty;
+	bool ov_premult;		/* staged blend: premultiplied */
+	unsigned int ov_count;
+	u32 ov_words[ADBE_OV_WORDS];	/* layer 1's registers, as packet entries */
+	u8 ov_coef[2];			/* staged taps per axis: luma | chroma << 4 */
+	bool ov_hw_on;			/* the last packet's layer 1 */
+	u8 coef_sent[2];		/* taps in the pipe, ADBE_COEF_NONE: unknown */
+	u32 boot_valid;			/* iBoot's ADP_VALID */
+	u32 qos;			/* both layers' L_QOS, from layer 0's */
+	u32 pkt[ADP_PKT_MAX_WORDS];
 
 	/* Protected by drm.event_lock. */
 	struct drm_pending_vblank_event *event;
@@ -555,6 +647,231 @@ static unsigned int adbe_pkt_add(u32 *words, unsigned int count, u32 reg,
 	return count;
 }
 
+#include "adbe_scaler.h"
+
+/*
+ * YCbCr to RGB, s3.12, rows R, G, B and columns Y, Cb, Cr, on 10-bit samples
+ * after the pre-offsets (-64 on limited-range luma, -512 on chroma):
+ *   R = ys Y + 2 (1 - kr) cs Cr
+ *   G = ys Y - 2 kb (1 - kb) / kg cs Cb - 2 kr (1 - kr) / kg cs Cr
+ *   B = ys Y + 2 (1 - kb) cs Cb
+ * with ys = 255/219 and cs = 255/224 for limited range, 1 for full range.
+ * Indexed [BT.709][full range].
+ */
+static const u16 adbe_csc[2][2][9] = {
+	{
+		{ 0x12a1, 0x0000, 0x1989, 0x12a1, 0xf9bb, 0xf2fe, 0x12a1, 0x2047, 0x0000 },
+		{ 0x1000, 0x0000, 0x166f, 0x1000, 0xfa7e, 0xf493, 0x1000, 0x1c5a, 0x0000 },
+	},
+	{
+		{ 0x12a1, 0x0000, 0x1caf, 0x12a1, 0xfc97, 0xf779, 0x12a1, 0x21cc, 0x0000 },
+		{ 0x1000, 0x0000, 0x1932, 0x1000, 0xfd01, 0xf883, 0x1000, 0x1db1, 0x0000 },
+	},
+};
+
+/* The overlay's source rectangle in each plane and its destination, in pixels */
+struct adbe_rect {
+	u32 x[2], y[2], w[2], h[2];
+	u32 dx, dy, dw, dh;
+};
+
+static void adbe_layer_rect(const struct drm_plane_state *ps, struct adbe_rect *r)
+{
+	bool yuv = ps->fb->format->is_yuv;
+	u32 x = ps->src.x1 >> 16, y = ps->src.y1 >> 16;
+	u32 w = (ps->src.x2 >> 16) - x, h = (ps->src.y2 >> 16) - y;
+	unsigned int p;
+
+	if (yuv) {		/* 4:2:0: whole chroma samples */
+		x &= ~1;
+		y &= ~1;
+		w &= ~1;
+		h &= ~1;
+	}
+	for (p = 0; p < 2; p++) {
+		unsigned int sub = yuv && p ? 2 : 1;
+
+		r->x[p] = x / sub;
+		r->y[p] = y / sub;
+		r->w[p] = w / sub;
+		r->h[p] = h / sub;
+	}
+	r->dx = ps->dst.x1;
+	r->dy = ps->dst.y1;
+	r->dw = drm_rect_width(&ps->dst);
+	r->dh = drm_rect_height(&ps->dst);
+}
+
+static dma_addr_t adbe_fb_addr(struct drm_framebuffer *fb, unsigned int p)
+{
+	return drm_fb_dma_get_gem_obj(fb, p)->dma_addr + fb->offsets[p];
+}
+
+/* The taps for @src -> @dst pixels along an axis, by bands of dst/src */
+static unsigned int adbe_coef_table(u32 src, u32 dst)
+{
+	static const u32 band[] = { 0x70000, 0x6f4de, 0x60000, 0x50000, 0x40000, 0x30000 };
+	u32 r = div_u64(1ULL << 38, div_u64((u64)src << 19, dst));	/* u13.19 */
+	unsigned int i;
+
+	if (r > 0x80000)
+		return 0;	/* upscaling */
+	if (r == 0x80000)
+		return 1;	/* 1:1 */
+	for (i = 0; i < ARRAY_SIZE(band); i++)
+		if (r >= band[i])
+			return i + 2;
+	return 8;
+}
+
+/*
+ * Layer 1's whole state as packet entries, for every packet while it is on:
+ * the pipe keeps whatever a packet does not overwrite. The taps go in only
+ * when their selection changes (adbe_overlay_add()).
+ */
+static void adbe_overlay_stage(struct adbe *adbe, const struct drm_plane_state *ps)
+{
+	struct drm_framebuffer *fb = ps->fb;
+	bool yuv = fb->format->is_yuv, scaled;
+	u32 L = ADP_LAYER(1), v[15], pipe, bus = 0;
+	u32 *w = adbe->ov_words;
+	struct adbe_rect r;
+	unsigned int n = 0, p;
+
+	adbe_layer_rect(ps, &r);
+	scaled = r.w[0] != r.dw || r.h[0] != r.dh;
+	if (!yuv)
+		pipe = scaled ? PIPE_CTL_SCALE : PIPE_CTL_BYPASS;
+	else if (!scaled && r.w[1] >= ADBE_MIN_SIZE && r.h[1] >= ADBE_MIN_SIZE)
+		pipe = PIPE_CTL_YUV_1TO1;
+	else
+		pipe = PIPE_CTL_SCALE;
+	n = adbe_pkt_add(w, n, L + L_PIPE_CTL, pipe);
+
+	v[0] = yuv ? ADP_FORMAT_NV12 : ADP_FORMAT_XRGB8888;
+	for (p = 0; p < 2; p++) {	/* one plane: the second like the first */
+		unsigned int fp = min(p, fb->format->num_planes - 1U);
+
+		/* Checked in atomic_check. */
+		adbe_cpu_to_bus(adbe, adbe_fb_addr(fb, fp), ADBE_ALIGN, &bus);
+		v[1 + p] = bus;
+		v[3 + p] = fb->pitches[fp];
+	}
+	n = adbe_pkt_add_n(w, n, L + L_FORMAT, v, 5);
+
+	/* Fetch: the source rectangles, then the destination */
+	for (p = 0; p < 2; p++) {
+		v[p] = r.x[p] << 16 | r.y[p];
+		v[2 + p] = r.w[p] << 16 | r.h[p];
+	}
+	n = adbe_pkt_add_n(w, n, L + L_SRC_ORIGIN, v, 4);
+	v[0] = r.dx << 16 | r.dy;
+	v[1] = r.dw << 16 | r.dh;
+	n = adbe_pkt_add_n(w, n, L + L_DST_ORIGIN, v, 2);
+	if (!yuv) {
+		n = adbe_pkt_add(w, n, L + L_REGION0_ORIGIN, r.x[0] << 16 | r.y[0]);
+		n = adbe_pkt_add(w, n, L + L_REGION0_SIZE, r.w[0] << 16 | r.h[0]);
+	}
+	n = adbe_pkt_add(w, n, L + L_REGION_CTL, yuv ? REGION_CTL_NONE : REGION_CTL_0);
+
+	/* Scaler: start positions, steps and inverse steps per plane */
+	for (p = 0; p < 2; p++) {
+		u32 hstep = div_u64((u64)r.w[p] << 20, r.dw);
+
+		v[p] = r.x[p] << 16;
+		v[2 + p] = hstep;
+		v[4 + p] = r.y[p] << 16;
+		v[6 + p] = div_u64((u64)r.h[p] << 20, r.dh);
+		v[8 + p] = div_u64(1ULL << 40, hstep);
+	}
+	n = adbe_pkt_add_n(w, n, L + L_SCALE_POS_X, v, 8);
+	n = adbe_pkt_add_n(w, n, L + L_SCALE_INV_X, &v[8], 2);
+	if (pipe == PIPE_CTL_BYPASS) {
+		adbe->ov_coef[0] = ADBE_COEF_NONE;
+		adbe->ov_coef[1] = ADBE_COEF_NONE;
+	} else {
+		adbe->ov_coef[0] = adbe_coef_table(r.w[0], r.dw) |
+				   adbe_coef_table(r.w[1], r.dw) << 4;
+		adbe->ov_coef[1] = adbe_coef_table(r.h[0], r.dh) |
+				   adbe_coef_table(r.h[1], r.dh) << 4;
+	}
+
+	/* Colour: YCbCr to RGB; the layer's own colour manager is bypassed */
+	if (yuv) {
+		bool full = ps->color_range == DRM_COLOR_YCBCR_FULL_RANGE;
+		const u16 *m = adbe_csc[ps->color_encoding == DRM_COLOR_YCBCR_BT709][full];
+		unsigned int i;
+
+		v[0] = CSC_OFFSET(full ? 0 : -64);
+		v[1] = CSC_OFFSET(-512);
+		v[2] = CSC_OFFSET(-512);
+		for (i = 0; i < 9; i++)
+			v[3 + i] = CSC_COEF(m[i]);
+		v[12] = CSC_OFFSET(0);
+		v[13] = CSC_OFFSET(0);
+		v[14] = CSC_OFFSET(0);
+		n = adbe_pkt_add_n(w, n, L + L_CSC, v, 15);
+	}
+	n = adbe_pkt_add(w, n, L + L_CSC_CTL, yuv ? CSC_CTL_ON : CSC_CTL_BYPASS);
+	n = adbe_pkt_add(w, n, L + L_CM_CTL, CM_CTL_BYPASS);
+
+	adbe->ov_count = n;
+	adbe->ov_premult = !yuv && ps->pixel_blend_mode != DRM_MODE_BLEND_COVERAGE;
+}
+
+/*
+ * Layer 1 and the blender, after layer 0's entries. With the overlay on,
+ * layer 0 blends premultiplied over the black background and layer 1 over
+ * that; with it off, layer 0 is again shown alone, as iBoot leaves it.
+ * @sent: the taps in the pipe once this packet is applied.
+ */
+static unsigned int adbe_overlay_add(struct adbe *adbe, u32 *words,
+				     unsigned int count, u8 sent[2])
+{
+	u32 blend[2], qos[2] = { adbe->qos, adbe->qos };
+	unsigned int axis, t, ph;
+
+	sent[0] = adbe->coef_sent[0];
+	sent[1] = adbe->coef_sent[1];
+	if (!adbe->ov_on) {
+		if (!adbe->ov_hw_on)
+			return count;
+		count = adbe_pkt_add(words, count, ADP_VALID, adbe->boot_valid);
+		count = adbe_pkt_add(words, count, ADP_BLEND_BYPASS, 1);
+		blend[0] = BLEND_ALPHA | 0;
+		blend[1] = BLEND_OFF | 1;
+		return adbe_pkt_add_n(words, count, ADP_BLEND(0), blend, 2);
+	}
+
+	memcpy(words + count, adbe->ov_words, adbe->ov_count * sizeof(u32));
+	count += adbe->ov_count;
+	for (axis = 0; axis < 2; axis++) {
+		u8 sel = adbe->ov_coef[axis];
+
+		if (sel == ADBE_COEF_NONE || sel == sent[axis])
+			continue;
+		words[count++] = ADP_PKT_ENTRY |
+				 FIELD_PREP(ADP_PKT_COUNT, ADBE_COEF_WORDS) |
+				 FIELD_PREP(ADP_PKT_REG, ADP_LAYER(1) + L_COEF(axis));
+		/* A word per tap and phase: luma (or RGB) low, chroma high */
+		for (t = 0; t < 9; t++)
+			for (ph = 0; ph < 32; ph++)
+				words[count++] =
+					(u16)adbe_scaler_coef[sel >> 4][t][ph] << 16 |
+					(u16)adbe_scaler_coef[sel & 0xf][t][ph];
+		sent[axis] = sel;
+	}
+	count = adbe_pkt_add(words, count, ADP_BACKGROUND, ADP_BACKGROUND_BLACK);
+	count = adbe_pkt_add(words, count, ADP_VALID,
+			     adbe->boot_valid | ADP_LAYER_EN(1));
+	count = adbe_pkt_add(words, count, ADP_BLEND_BYPASS, 0);
+	blend[0] = BLEND_PREMULT | 0;
+	blend[1] = (adbe->ov_premult ? BLEND_PREMULT : BLEND_ALPHA) | 1;
+	count = adbe_pkt_add_n(words, count, ADP_BLEND(0), blend, 2);
+	count = adbe_pkt_add_n(words, count, ADP_LAYER(0) + L_QOS, qos, 2);
+	return adbe_pkt_add_n(words, count, ADP_LAYER(1) + L_QOS, qos, 2);
+}
+
 static void adbe_send_event(struct adbe *adbe,
 			    struct drm_pending_vblank_event *event)
 {
@@ -646,10 +963,11 @@ static void adbe_flip_timeout(struct timer_list *t)
 static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 		     struct drm_pending_vblank_event **event)
 {
-	u32 words[ADP_PKT_MAX_WORDS];
+	u32 *words = adbe->pkt;
 	unsigned int count = 0;
 	unsigned long flags;
 	bool armed = false;
+	u8 sent[2];
 	u32 status;
 	int ret;
 
@@ -673,6 +991,8 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 		count = adbe_pkt_add_n(words, count, ADP_CM_MATRIX, adbe->cm_words,
 				       ARRAY_SIZE(adbe->cm_words));
 	}
+	if (adbe->hw->overlay)
+		count = adbe_overlay_add(adbe, words, count, sent);
 
 	ret = adbe_fifo_wait_ready(adbe);
 	if (ret) {
@@ -705,6 +1025,10 @@ static int adbe_kick(struct adbe *adbe, u32 format, u32 base, u32 stride,
 	adbe->cur_base = base;
 	adbe->cur_stride = stride;
 	adbe->cur_format = format;
+	if (adbe->hw->overlay) {
+		adbe->ov_hw_on = adbe->ov_on;
+		memcpy(adbe->coef_sent, sent, sizeof(sent));
+	}
 	return 0;
 }
 
@@ -719,13 +1043,17 @@ static void adbe_park_pipe(struct adbe *adbe)
 	unsigned long flags;
 	u32 base;
 
+	/* The boot framebuffer is shown alone. */
+	adbe->ov_on = false;
+	adbe->ov_dirty = false;
+
 	/* Until a client frame replaces it, the boot picture stays as it is. */
 	if (!adbe->boot_black && adbe->cur_base != adbe->boot_base) {
 		memset_io(adbe->boot_va, 0, adbe->fb_size);
 		wmb();	/* publish the write-combined stores before the flip */
 		adbe->boot_black = true;
 	}
-	if (adbe->cur_base == adbe->boot_base &&
+	if (adbe->cur_base == adbe->boot_base && !adbe->ov_hw_on &&
 	    readl(adbe->regs + ADP_BASE) == adbe->boot_base)
 		return;
 
@@ -743,6 +1071,11 @@ static void adbe_park_pipe(struct adbe *adbe)
 	}
 	writel(adbe->boot_stride, adbe->regs + ADP_STRIDE);
 	writel(adbe->boot_base, adbe->regs + ADP_BASE);
+	if (adbe->ov_hw_on) {
+		writel(1, adbe->regs + ADP_BLEND_BYPASS);
+		writel(adbe->boot_valid, adbe->regs + ADP_VALID);
+		adbe->ov_hw_on = false;
+	}
 	if (!adbe_fifo_wait_ready(adbe)) {
 		spin_lock_irqsave(&adbe->drm.event_lock, flags);
 		adbe_pkt_push(adbe, NULL, 0);
@@ -950,6 +1283,83 @@ static const struct drm_plane_helper_funcs adbe_plane_helper_funcs = {
 	.atomic_update = adbe_plane_atomic_update,
 };
 
+static int adbe_overlay_atomic_check(struct drm_plane *plane,
+				     struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *new_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct adbe *adbe = to_adbe(plane->dev);
+	struct drm_crtc_state *crtc_state = NULL;
+	struct drm_framebuffer *fb = new_state->fb;
+	struct adbe_rect r;
+	unsigned int p;
+	u32 bus;
+	int ret;
+
+	if (new_state->crtc)
+		crtc_state = drm_atomic_get_new_crtc_state(state, new_state->crtc);
+	ret = drm_atomic_helper_check_plane_state(new_state, crtc_state,
+						  ADBE_SCALE_MIN, ADBE_SCALE_MAX,
+						  true, true);
+	if (ret || !new_state->visible)
+		return ret;
+
+	adbe_layer_rect(new_state, &r);
+	if (r.w[0] < ADBE_MIN_SIZE || r.h[0] < ADBE_MIN_SIZE ||
+	    r.w[0] > ADBE_MAX_SIZE || r.h[0] > ADBE_MAX_SIZE ||
+	    4 * r.dw < r.w[0] || r.dw > 4 * r.w[0] ||
+	    4 * r.dh < r.h[0] || r.dh > 4 * r.h[0]) {
+		drm_dbg_kms(plane->dev, "cannot show %ux%u as %ux%u\n",
+			    r.w[0], r.h[0], r.dw, r.dh);
+		return -EINVAL;
+	}
+	/* 64-byte aligned planes and lines, inside the pipe's bus window */
+	for (p = 0; p < fb->format->num_planes; p++) {
+		dma_addr_t addr = adbe_fb_addr(fb, p);
+		u64 len = (u64)fb->pitches[p] *
+			  drm_format_info_plane_height(fb->format, fb->height, p);
+
+		if (addr % ADBE_ALIGN || fb->pitches[p] % ADBE_ALIGN ||
+		    fb->pitches[p] > SZ_32K ||
+		    !adbe_cpu_to_bus(adbe, addr, len, &bus)) {
+			drm_dbg_kms(plane->dev, "cannot scan out %pad, pitch %u\n",
+				    &addr, fb->pitches[p]);
+			return -EINVAL;
+		}
+	}
+
+	return 0;
+}
+
+/* Staged here, sent by the CRTC flush with layer 0 */
+static void adbe_overlay_atomic_update(struct drm_plane *plane,
+				       struct drm_atomic_commit *state)
+{
+	struct drm_plane_state *new_state =
+		drm_atomic_get_new_plane_state(state, plane);
+	struct adbe *adbe = to_adbe(plane->dev);
+
+	adbe->ov_on = new_state->visible && new_state->fb;
+	adbe->ov_dirty = true;
+	if (adbe->ov_on)
+		adbe_overlay_stage(adbe, new_state);
+}
+
+static void adbe_overlay_atomic_disable(struct drm_plane *plane,
+					struct drm_atomic_commit *state)
+{
+	struct adbe *adbe = to_adbe(plane->dev);
+
+	adbe->ov_on = false;
+	adbe->ov_dirty = true;
+}
+
+static const struct drm_plane_helper_funcs adbe_overlay_helper_funcs = {
+	.atomic_check = adbe_overlay_atomic_check,
+	.atomic_update = adbe_overlay_atomic_update,
+	.atomic_disable = adbe_overlay_atomic_disable,
+};
+
 static const struct drm_plane_funcs adbe_plane_funcs = {
 	.update_plane = drm_atomic_helper_update_plane,
 	.disable_plane = drm_atomic_helper_disable_plane,
@@ -963,6 +1373,12 @@ static const u32 adbe_formats[] = {
 	DRM_FORMAT_XRGB8888,
 	/* Only with full_layer: the others never switch the layer's format. */
 	DRM_FORMAT_XRGB2101010,
+};
+
+/* Blended, its alpha always counts: no XRGB */
+static const u32 adbe_overlay_formats[] = {
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_NV12,
 };
 
 static const u64 adbe_modifiers[] = {
@@ -1076,13 +1492,15 @@ static void adbe_crtc_atomic_flush(struct drm_crtc *crtc,
 	}
 	if (adbe->next_dirty) {
 		adbe->next_dirty = false;
+		adbe->ov_dirty = false;
 		adbe_kick(adbe, adbe->next_format, adbe->next_base, adbe->next_stride, &event);
-	} else if (cm_changed) {
+	} else if (cm_changed || adbe->ov_dirty) {
 		/*
-		 * The matrix goes in a packet, which also carries the layer.
-		 * Without a plane update in this commit, repeat the layer on
-		 * screen: the boot framebuffer before the first frame.
+		 * The matrix and the overlay go in a packet, which also carries
+		 * layer 0. Without a primary update in this commit, repeat the
+		 * layer on screen: the boot framebuffer before the first frame.
 		 */
+		adbe->ov_dirty = false;
 		adbe_kick(adbe, adbe->cur_format, adbe->cur_base, adbe->cur_stride, &event);
 	}
 	if (!event)
@@ -1153,6 +1571,10 @@ static void adbe_backlight_set(struct adbe *adbe, bool on)
 static void adbe_crtc_atomic_enable(struct drm_crtc *crtc,
 				    struct drm_atomic_commit *state)
 {
+	struct adbe *adbe = to_adbe(crtc->dev);
+
+	/* Load the overlay's taps again with its next packet. */
+	memset(adbe->coef_sent, ADBE_COEF_NONE, sizeof(adbe->coef_sent));
 	drm_crtc_vblank_on(crtc);
 	adbe_dsi_panel_set(to_adbe(crtc->dev), true);
 	adbe_backlight_set(to_adbe(crtc->dev), true);
@@ -2236,6 +2658,11 @@ static int adbe_adopt(struct adbe *adbe)
 	adbe->cur_format = adbe->boot_format;
 	adbe->bus_offset = adbe->boot.start - (base & ~ADBE_ADDR_TAG);
 	adbe->saved_inten = readl(adbe->regs + ADP_INTEN);
+	if (adbe->hw->overlay) {
+		adbe->boot_valid = valid & ~ADP_LAYER_EN(1);
+		adbe->qos = ADBE_QOS(readl(adbe->regs + ADP_LAYER(0) + L_QOS));
+		memset(adbe->coef_sent, ADBE_COEF_NONE, sizeof(adbe->coef_sent));
+	}
 
 	return 0;
 }
@@ -2266,6 +2693,35 @@ static int adbe_modeset_init(struct adbe *adbe)
 	if (ret)
 		return ret;
 	drm_plane_helper_add(&adbe->plane, &adbe_plane_helper_funcs);
+
+	/* Translated scanout tracks one layer's buffers only. */
+	if (adbe->hw->overlay && !adbe->scanout) {
+		ret = drm_universal_plane_init(drm, &adbe->overlay, BIT(0),
+					       &adbe_plane_funcs, adbe_overlay_formats,
+					       ARRAY_SIZE(adbe_overlay_formats),
+					       adbe_modifiers,
+					       DRM_PLANE_TYPE_OVERLAY, NULL);
+		if (ret)
+			return ret;
+		drm_plane_helper_add(&adbe->overlay, &adbe_overlay_helper_funcs);
+		ret = drm_plane_create_zpos_immutable_property(&adbe->plane, 0);
+		if (!ret)
+			ret = drm_plane_create_zpos_immutable_property(&adbe->overlay, 1);
+		if (!ret)
+			ret = drm_plane_create_blend_mode_property(&adbe->overlay,
+								   BIT(DRM_MODE_BLEND_PREMULTI) |
+								   BIT(DRM_MODE_BLEND_COVERAGE));
+		if (!ret)
+			ret = drm_plane_create_color_properties(&adbe->overlay,
+								BIT(DRM_COLOR_YCBCR_BT601) |
+								BIT(DRM_COLOR_YCBCR_BT709),
+								BIT(DRM_COLOR_YCBCR_LIMITED_RANGE) |
+								BIT(DRM_COLOR_YCBCR_FULL_RANGE),
+								DRM_COLOR_YCBCR_BT601,
+								DRM_COLOR_YCBCR_LIMITED_RANGE);
+		if (ret)
+			return ret;
+	}
 
 	ret = drmm_crtc_init_with_planes(drm, &adbe->crtc, &adbe->plane, NULL,
 					 &adbe_crtc_funcs, NULL);
@@ -3126,6 +3582,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(adbe_pm_ops, adbe_suspend, adbe_resume);
 
 static const struct of_device_id adbe_of_match[] = {
 	{ .compatible = "apple,t7000-display-pipe", .data = &adbe_hw_t7000 },
+	{ .compatible = "apple,t8010-display-pipe", .data = &adbe_hw_t8010 },
 	{ .compatible = "apple,s8000-display-pipe", .data = &adbe_hw_s8000 },
 	{ }
 };
