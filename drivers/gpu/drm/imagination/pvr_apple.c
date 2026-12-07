@@ -24,6 +24,7 @@
 #include "pvr_job.h"
 #include "pvr_mmu.h"
 #include "pvr_power.h"
+#include "pvr_queue.h"
 #include "pvr_rogue_cr_defs.h"
 #include "pvr_rogue_heap_config.h"
 #include "pvr_stream_defs.h"
@@ -85,6 +86,11 @@ static unsigned int pvr_apple_perf_state;
 module_param_named(apple_perf_state, pvr_apple_perf_state, uint, 0444);
 MODULE_PARM_DESC(apple_perf_state,
 		 "Apple A10: fixed GPU performance state, 1 (slowest) up; 0 (default) scales it with the load (devfreq), or runs the fastest without an OPP table");
+
+static bool pvr_apple_fw_deps_param = true;
+module_param_named(apple_fw_deps, pvr_apple_fw_deps_param, bool, 0644);
+MODULE_PARM_DESC(apple_fw_deps,
+		 "Apple A9: order a render job behind earlier render jobs in the firmware (stamp waits) instead of on the CPU; read when a job is armed (default 1)");
 
 static struct pvr_apple *to_apple(struct pvr_device *pvr_dev)
 {
@@ -2312,6 +2318,136 @@ int pvr_apple_job_add_deps(struct pvr_job *job)
 	last = dma_fence_get(last);
 	spin_unlock_irq(&apple->fence_lock);
 	return last ? drm_sched_job_add_dependency(&job->base, last) : 0;
+}
+
+/**
+ * pvr_apple_fw_dep() - Whether @f can be ordered in the firmware for @job
+ * @job: Render job collecting sync dependencies.
+ * @f: Unwrapped dependency fence.
+ *
+ * Return: true iff @f is an unsignaled finished fence of another render job
+ * on the same Apple device and the chip supports firmware-side render waits.
+ */
+bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
+{
+	struct pvr_apple *apple = to_apple(job->pvr_dev);
+	struct drm_sched_fence *s;
+	struct pvr_queue *queue;
+
+	if (!apple || !apple->chip->fw_render_deps ||
+	    !READ_ONCE(pvr_apple_fw_deps_param))
+		return false;
+	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
+	    job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
+		return false;
+	if (!f || dma_fence_is_signaled(f))
+		return false;
+	s = to_drm_sched_fence(f);
+	if (!s || f != &s->finished)
+		return false;
+	if (!pvr_apple_sched_is_render(s->sched))
+		return false;
+	queue = container_of(s->sched, struct pvr_queue, scheduler);
+	return queue->ctx->pvr_dev == job->pvr_dev;
+}
+
+/**
+ * pvr_apple_job_add_fw_dep() - Record a firmware-held render dependency
+ * @job: Render job collecting sync dependencies.
+ * @uf: Borrowed render finished fence (from dma_fence_unwrap_for_each()).
+ *
+ * Waits in drm_sched only until @uf's job is scheduled into the firmware ring,
+ * and saves @uf in @job->apple_fw_deps so the chip's submit path emits a
+ * firmware stamp wait for it (pvr_apple_job_fw_deps()).
+ *
+ * Return: 0 or a negative error.
+ */
+int pvr_apple_job_add_fw_dep(struct pvr_job *job, struct dma_fence *uf)
+{
+	struct drm_sched_fence *s = to_drm_sched_fence(uf);
+	u32 id = 0;
+	int err;
+
+	err = xa_alloc(&job->apple_fw_deps, &id, dma_fence_get(uf),
+		       xa_limit_32b, GFP_KERNEL);
+	if (err) {
+		dma_fence_put(uf);
+		return err;
+	}
+
+	err = drm_sched_job_add_dependency(&job->base,
+					   dma_fence_get(&s->scheduled));
+	if (err) {
+		xa_erase(&job->apple_fw_deps, id);
+		dma_fence_put(uf);
+		return err;
+	}
+
+	return 0;
+}
+
+/**
+ * pvr_apple_job_fw_deps() - Resolve firmware-held render dependencies at submit
+ * @job: Render job being submitted under &pvr_apple.submit_lock.
+ * @geom: Highest still-pending geometry sequence number waited on.
+ * @frag: Highest still-pending fragment sequence number waited on.
+ * @has_geom: Set if any unsignaled geometry dependency was found.
+ * @has_frag: Set if any unsignaled fragment dependency was found.
+ *
+ * Return: 0 on success, or -%ECANCELED if an unsignaled dependency lost its
+ * hardware fence (e.g. during a reset). Never waits.
+ */
+int pvr_apple_job_fw_deps(struct pvr_job *job, u32 *geom, u32 *frag,
+			  bool *has_geom, bool *has_frag)
+{
+	struct pvr_apple *apple = to_apple(job->pvr_dev);
+	struct dma_fence *f;
+	unsigned long index;
+
+	lockdep_assert_held(&apple->submit_lock);
+	*geom = 0;
+	*frag = 0;
+	*has_geom = false;
+	*has_frag = false;
+
+	xa_for_each(&job->apple_fw_deps, index, f) {
+		struct drm_sched_fence *s;
+		struct dma_fence *parent;
+		u64 context;
+		u32 seq, engine;
+
+		if (dma_fence_is_signaled(f))
+			continue;
+
+		s = to_drm_sched_fence(f);
+		rcu_read_lock();
+		parent = smp_load_acquire(&s->parent);
+		if (!parent || parent->ops != &pvr_apple_fence_ops) {
+			rcu_read_unlock();
+			return -ECANCELED;
+		}
+		context = parent->context;
+		seq = (u32)parent->seqno;
+		rcu_read_unlock();
+
+		if (context < apple->fence_context ||
+		    context >= apple->fence_context + APPLE_ENGINES)
+			return -ECANCELED;
+		engine = context - apple->fence_context;
+		if (engine == APPLE_ENGINE_GEOM) {
+			if (!*has_geom || (s32)(seq - *geom) > 0) {
+				*geom = seq;
+				*has_geom = true;
+			}
+		} else if (engine == APPLE_ENGINE_FRAG) {
+			if (!*has_frag || (s32)(seq - *frag) > 0) {
+				*frag = seq;
+				*has_frag = true;
+			}
+		}
+	}
+
+	return 0;
 }
 
 /**

@@ -641,6 +641,7 @@ struct pvr_apple_s8003 {
 	unsigned long wb_sets;
 	struct s8003_vm *pm_last, *pm_prev; /* last two scenes for cache-line reads */
 	u64 gpu_ticks[2], gpu_jobs[2], gpu_zero[2]; /* retired TA/3D phase times */
+	u64 fw_dep_geom, fw_dep_frag, fw_dep_cpu, pm_records;
 	struct pvr_vm_context *park_vm;	/* maps what every VM maps, nothing else */
 
 	/* Bus addresses the firmware is told: its registers' and ours */
@@ -2964,6 +2965,14 @@ static void s8003_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 		   mul_u64_u32_div(READ_ONCE(s->gpu_ticks[1]), 125, 3),
 		   READ_ONCE(s->gpu_jobs[0]), READ_ONCE(s->gpu_jobs[1]),
 		   READ_ONCE(s->gpu_zero[0]), READ_ONCE(s->gpu_zero[1]));
+	seq_printf(m, "fw_deps geom %llu frag %llu cpu_fallback %llu pm_records %llu\n",
+		   READ_ONCE(s->fw_dep_geom), READ_ONCE(s->fw_dep_frag),
+		   READ_ONCE(s->fw_dep_cpu), READ_ONCE(s->pm_records));
+	seq_puts(m, "a9 refused");
+	for (i = 0; i < S8003_REFUSALS; i++)
+		seq_printf(m, " %s %lld", s8003_refusal_name[i],
+			   (long long)atomic64_read(&s->refused[i]));
+	seq_putc(m, '\n');
 	mutex_lock(&apple->submit_lock);
 	seq_printf(m, "a9 pm pools bytes %lld (shared pools %u x %u blocks) guard_waits %lld\n",
 		   atomic64_read(&s->pm_pool_bytes), READ_ONCE(s->pm_shared_count),
@@ -3182,8 +3191,8 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	struct s8003_pm *pm = NULL;
 	struct s8003_rt rt;
 	u64 gpu_ticks;
-	u32 seq, blocks;
-	bool pm_record;
+	u32 seq, blocks, dg, df, wait_stamp, wait_seq;
+	bool pm_record, hg, hf;
 	unsigned int i;
 	int err;
 
@@ -3268,13 +3277,33 @@ static int s8003_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 		if ((s32)(done - pm->rec_seq) < 0)
 			pm_record = true;
 	}
+	err = pvr_apple_job_fw_deps(job, &dg, &df, &hg, &hf);
+	if (err)
+		return s8003_submit_error(apple, vm, "geometry", err, S8003_REFUSED_NO_GEOM,
+					  "render dependency lost");
+	wait_stamp = s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4;
+	wait_seq = pm_record ? 0 : pm->rec_seq;
+	if (pm_record) {
+		s->pm_records++;
+		if (hf) {
+			s->fw_dep_cpu++;
+			err = s8003_wait_done(apple, APPLE_ENGINE_FRAG, df);
+			if (err)
+				return s8003_submit_error(apple, vm, "geometry", err,
+							  S8003_REFUSED_SLOT_WAIT,
+							  "render dependency wait");
+		}
+	} else if (hf) {
+		wait_stamp = s8003_channel_addr(s, APPLE_ENGINE_FRAG) + S8003_CH_STAMP + 4;
+		wait_seq = df;
+		s->fw_dep_geom++;
+	}
 	gpu_ticks = s8003_job_ticks(p, seq, false);
 	s8003_fill_ta(p + s8003_slot_of(seq, false).w, job->cmd, job->hwrt, &rt);
 	s8003_job_write(s, p, s8003_channel_addr(s, APPLE_ENGINE_GEOM),
 			s8003_object_addr(&s->layout, S8003_CHANNEL),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[0], false,
-			seq, s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4,
-			pm_record ? 0 : pm->rec_seq, pm_record, gpu_ticks, false);
+			seq, wait_stamp, wait_seq, pm_record, gpu_ticks, false);
 	if (pm_record)
 		pm->rec_seq = seq;
 	pm->hwrt = job->hwrt;
@@ -3304,7 +3333,8 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	struct s8003_rt rt;
 	unsigned int i;
 	u64 gpu_ticks;
-	u32 seq;
+	u32 seq, dg, df, wait_seq;
+	bool hg, hf;
 	int err;
 
 	/* The scene of this job's geometry job, which was submitted before it */
@@ -3325,6 +3355,15 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 					  "record slot wait");
 
 	seq = apple->frag_seq + 1;
+	err = pvr_apple_job_fw_deps(job, &dg, &df, &hg, &hf);
+	if (err)
+		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_NO_GEOM,
+					  "render dependency lost");
+	wait_seq = pm->ta_seq;
+	if (hg && (s32)(dg - wait_seq) > 0) {
+		wait_seq = dg;
+		s->fw_dep_frag++;
+	}
 	gpu_ticks = s8003_job_ticks(p, seq, true);
 	err = s8003_fill_3d(p + s8003_slot_of(seq, true).w, job->cmd, job->hwrt, &rt);
 	if (err)
@@ -3333,7 +3372,7 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	s8003_job_write(s, p, s8003_channel_addr(s, APPLE_ENGINE_FRAG),
 			s8003_object_addr(&s->layout, S8003_CHANNEL + 1),
 			s8003_meta_addr(s8003_pm_set_va(s, pm, 0)), pm->set + 1, vm->slot[1], true, seq,
-			s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4, pm->ta_seq, true,
+			s8003_channel_addr(s, APPLE_ENGINE_GEOM) + S8003_CH_STAMP + 4, wait_seq, true,
 			gpu_ticks, false);
 	pm->td_seq = seq;
 	WRITE_ONCE(s->set_frag[pm->set], seq);
@@ -8137,6 +8176,7 @@ const struct pvr_apple_chip pvr_apple_chip_s8003 = {
 	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G5P_REGS,
 	.compute_stream = &pvr_apple_g5p_cmd_compute_stream,
 	.scenes = 2,
+	.fw_render_deps = true,
 	.own_pm_pages = true,
 	.gate_off_ms = 10,
 	/* As often as s8003_touch() runs: the firmware needs those reads to go on */

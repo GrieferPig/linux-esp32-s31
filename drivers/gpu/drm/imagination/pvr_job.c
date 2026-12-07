@@ -26,6 +26,8 @@
 static void pvr_job_release(struct kref *kref)
 {
 	struct pvr_job *job = container_of(kref, struct pvr_job, ref_count);
+	struct dma_fence *fence;
+	unsigned long index;
 
 	xa_erase(&job->pvr_dev->job_ids, job->id);
 
@@ -35,6 +37,9 @@ static void pvr_job_release(struct kref *kref)
 	WARN_ON(job->paired_job);
 
 	pvr_queue_job_cleanup(job);
+	xa_for_each(&job->apple_fw_deps, index, fence)
+		dma_fence_put(fence);
+	xa_destroy(&job->apple_fw_deps);
 	pvr_job_release_pm_ref(job);
 
 	kfree(job->cmd);
@@ -444,6 +449,7 @@ create_job(struct pvr_device *pvr_dev,
 		return ERR_PTR(-ENOMEM);
 
 	kref_init(&job->ref_count);
+	xa_init_flags(&job->apple_fw_deps, XA_FLAGS_ALLOC);
 	job->type = args->type;
 	job->pvr_dev = pvr_dev;
 

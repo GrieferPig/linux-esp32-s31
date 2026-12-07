@@ -8,6 +8,7 @@
 
 #include <linux/kref.h>
 #include <linux/types.h>
+#include <linux/xarray.h>
 
 #include <drm/drm_gem.h>
 #include <drm/gpu_scheduler.h>
@@ -69,6 +70,12 @@ struct pvr_job {
 
 	/** @apple_armed: Apple: when the job was armed at submit (statistics). */
 	ktime_t apple_armed;
+
+	/**
+	 * @apple_fw_deps: Apple: render finished fences replaced by scheduled
+	 * fences in drm_sched and turned into firmware stamp waits at run_job.
+	 */
+	struct xarray apple_fw_deps;
 
 	/** @ctx: Pointer to owning context. */
 	struct pvr_context *ctx;

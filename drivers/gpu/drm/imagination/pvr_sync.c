@@ -8,7 +8,9 @@
 #include <linux/xarray.h>
 #include <linux/dma-fence-unwrap.h>
 
+#include "pvr_apple.h"
 #include "pvr_device.h"
+#include "pvr_job.h"
 #include "pvr_queue.h"
 #include "pvr_sync.h"
 
@@ -205,10 +207,30 @@ pvr_sync_signal_array_push_fences(struct xarray *array)
 static int
 pvr_sync_add_dep_to_job(struct drm_sched_job *job, struct dma_fence *f)
 {
+	struct pvr_job *pjob = container_of(job, struct pvr_job, base);
 	struct dma_fence_unwrap iter;
 	u32 native_fence_count = 0;
 	struct dma_fence *uf;
 	int err = 0;
+
+	if (pvr_device_is_apple(pjob->pvr_dev)) {
+		dma_fence_unwrap_for_each(uf, &iter, f) {
+			/* There's no dma_fence_unwrap_stop() helper cleaning up the refs
+			 * owned by dma_fence_unwrap(), so let's just iterate over all
+			 * entries without doing anything when something failed.
+			 */
+			if (err)
+				continue;
+
+			if (pvr_apple_fw_dep(pjob, uf))
+				err = pvr_apple_job_add_fw_dep(pjob, uf);
+			else
+				err = drm_sched_job_add_dependency(job, dma_fence_get(uf));
+		}
+
+		dma_fence_put(f);
+		return err;
+	}
 
 	dma_fence_unwrap_for_each(uf, &iter, f) {
 		if (pvr_queue_fence_is_native(uf))

@@ -112,6 +112,17 @@ static const struct drm_sched_backend_ops pvr_apple_sched_ops = {
 	.free_job = pvr_apple_free_job,
 };
 
+bool pvr_apple_sched_is_render(struct drm_gpu_scheduler *sched)
+{
+	struct pvr_queue *queue;
+
+	if (!sched || sched->ops != &pvr_apple_sched_ops)
+		return false;
+	queue = container_of(sched, struct pvr_queue, scheduler);
+	return queue->type == DRM_PVR_JOB_TYPE_GEOMETRY ||
+	       queue->type == DRM_PVR_JOB_TYPE_FRAGMENT;
+}
+
 struct pvr_queue *pvr_apple_queue_create(struct pvr_context *ctx, enum drm_pvr_job_type type)
 {
 	struct pvr_device *pvr_dev = ctx->pvr_dev;

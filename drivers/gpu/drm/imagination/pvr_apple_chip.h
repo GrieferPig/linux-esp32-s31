@@ -306,6 +306,11 @@ struct pvr_apple {
  *	firmware at a time; 0 is 1. Above 1 a fragment job is submitted as soon
  *	as its geometry job was, not when that finished: the firmware orders
  *	the two. Scenes of different VMs never overlap.
+ * @fw_render_deps: The chip's render records can wait in the firmware for
+ *	another render job's finish stamp (FRAG->GEOM) and its rings keep
+ *	TA->TA and 3D->3D order; pvr_sync then turns a dependency on a render
+ *	job's finished fence into its scheduled fence plus a firmware wait
+ *	(pvr_apple_job_fw_deps()).
  * @own_pm_pages: The chip allocates the parameter manager's pages itself; a
  *	free list has none (pvr_apple_free_list_has_pages()).
  * @gate_off_ms: How long the GPU's power domain stays off before the firmware
@@ -387,6 +392,7 @@ struct pvr_apple_chip {
 	u32 frag_ext_mask;
 	const struct pvr_stream_cmd_defs *compute_stream;
 	unsigned int scenes;
+	bool fw_render_deps;
 	bool own_pm_pages;
 	unsigned int gate_off_ms;
 	unsigned int autosuspend_ms;
@@ -481,5 +487,8 @@ int pvr_apple_firmware_irq_init(struct pvr_apple *apple, int irq);
 void pvr_apple_firmware_notify(struct pvr_apple *apple);
 void pvr_apple_firmware_event(struct pvr_apple *apple);
 void pvr_apple_firmware_progress(struct pvr_apple *apple);
+bool pvr_apple_sched_is_render(struct drm_gpu_scheduler *sched);
+int pvr_apple_job_fw_deps(struct pvr_job *job, u32 *geom, u32 *frag,
+			  bool *has_geom, bool *has_frag);
 
 #endif /* PVR_APPLE_CHIP_H */
