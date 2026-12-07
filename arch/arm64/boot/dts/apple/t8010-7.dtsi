@@ -205,7 +205,7 @@
 	bluetooth: bluetooth {
 		compatible = "brcm,bcm4355c0-bt", "brcm,bcm4345c5";
 		current-speed = <115200>;
-		max-speed = <1500000>;
+		max-speed = <3000000>;
 		shutdown-gpios = <&pmu_gpio 8 GPIO_ACTIVE_HIGH>;
 		device-wakeup-gpios = <&pinctrl_ap 87 GPIO_ACTIVE_HIGH>;
 	};
