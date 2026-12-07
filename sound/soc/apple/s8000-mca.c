@@ -330,6 +330,8 @@ struct s8000_mca {
 	struct snd_dmaengine_pcm_config pcm_config;
 	struct snd_dmaengine_dai_dma_data dma_tx, dma_rx;
 	struct apple_sio_dma_config sio_cfg[2];	/* per SNDRV_PCM_STREAM_* */
+	u32 sio_fifo, sio_trigger;	/* hw defaults or apple,sio-fifo */
+	u32 tdm_tx_mask, tdm_rx_mask;	/* from set_tdm_slot; 0 = hw default */
 
 	/* computed in hw_params, written in prepare */
 	u32 sample, frame, pad, tx_cfg, tx_fifo_cfg, tx_slots, rx_slots;
@@ -564,8 +566,8 @@ static int mca_hw_params(struct snd_pcm_substream *substream,
 		mca->pad = (mca->pad / 2) << 16 | mca->pad / 2;
 	depth = mca_tx_depth(mca, params_rate(params), mca->hw->channels);
 	mca->tx_fifo_cfg = depth | (depth - 1) << 16;
-	mca->tx_slots = mca->hw->tx_slots;
-	mca->rx_slots = mca->hw->rx_slots;
+	mca->tx_slots = mca->tdm_tx_mask ?: mca->hw->tx_slots;
+	mca->rx_slots = mca->tdm_rx_mask ?: mca->hw->rx_slots;
 	/* bits 15:8 = data delay (1); 0x33 base; 0x4 for iisConfig[1] bit 4 clear */
 	mca->tx_cfg = mca->hw->tx_cfg;
 	mca->frame = FIELD_PREP(MCA_FRAME_HALF, sync_bits - 1) |
@@ -900,9 +902,29 @@ static int mca_dai_probe(struct snd_soc_dai *dai)
 	return 0;
 }
 
+/*
+ * The board's slot assignment: the card's TDM masks replace the chip
+ * default of the link. The frame layout (slot count and width) stays the
+ * link's own.
+ */
+static int mca_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
+			    unsigned int rx_mask, int slots, int slot_width)
+{
+	struct s8000_mca *mca = snd_soc_dai_get_drvdata(dai);
+
+	if (slots != mca->hw->slots ||
+	    (slots < 32 && (tx_mask | rx_mask) >> slots))
+		return -EINVAL;
+
+	mca->tdm_tx_mask = tx_mask;
+	mca->tdm_rx_mask = rx_mask;
+	return 0;
+}
+
 static const struct snd_soc_dai_ops mca_dai_ops = {
 	.probe = mca_dai_probe,
 	.set_fmt = mca_set_fmt,
+	.set_tdm_slot = mca_set_tdm_slot,
 	.hw_params = mca_hw_params,
 	.prepare = mca_prepare,
 	.hw_free = mca_hw_free,
@@ -989,13 +1011,13 @@ static int mca_prepare_slave_config(struct snd_pcm_substream *substream,
 	*cfg = (struct apple_sio_dma_config) {
 		.xfer = bytes == 2 ? hw->sio_xfer16 : hw->sio_xfer32,
 		.timeout = hw->sio_timeout,
-		.fifo = hw->sio_fifo,
-		.trigger = hw->sio_trigger,
+		.fifo = mca->sio_fifo,
+		.trigger = mca->sio_trigger,
 		.limit = bytes * per_ms,
 	};
 	if (hw->capture_channels) {
 		unsigned int max_depth = substream->stream == SNDRV_PCM_STREAM_PLAYBACK ?
-					 hw->sio_fifo : hw->sio_trigger;
+					 mca->sio_fifo : mca->sio_trigger;
 
 		cfg->limit = rounddown(min(max_depth, bytes * per_ms),
 				       bytes * params_channels(params));
@@ -1204,7 +1226,7 @@ static int s8000_mca_probe(struct platform_device *pdev)
 	struct clk_init_data init = {};
 	const char *clk_name = "mca-mclk";
 	struct s8000_mca *mca;
-	u32 ver, fifo;
+	u32 ver, fifo, sio[2];
 	int ret;
 
 	mca = devm_kzalloc(dev, sizeof(*mca), GFP_KERNEL);
@@ -1215,6 +1237,16 @@ static int s8000_mca_probe(struct platform_device *pdev)
 	if (!mca->hw)
 		return -ENODEV;
 	mca->regs = mca->hw->regs;
+	mca->sio_fifo = mca->hw->sio_fifo;
+	mca->sio_trigger = mca->hw->sio_trigger;
+	/* the board's SmartIO shim, from the link's ADT dma-channels */
+	if (!of_property_read_u32_array(dev->of_node, "apple,sio-fifo", sio, 2)) {
+		if (sio[1] >= sio[0])
+			return dev_err_probe(dev, -EINVAL,
+					     "apple,sio-fifo: trigger not below the FIFO depth\n");
+		mca->sio_fifo = sio[0];
+		mca->sio_trigger = sio[1];
+	}
 	spin_lock_init(&mca->hw_lock);
 	mca->irq_mask = MCA_IRQ_ALL;
 	platform_set_drvdata(pdev, mca);
