@@ -20,6 +20,7 @@ properties:
           - const: brcm,bcm4345c5
       - items:
           - enum:
+              - apple,d10-bcm4355c0-bt
               - apple,j71t-bcm4355c0-bt
               - apple,j120-bcm4355c0-bt
               - apple,j121-bcm4355c0-bt
