@@ -16,48 +16,6 @@
 		spi2 = &spi2;
 		touchscreen0 = &touchscreen;
 	};
-
-	/* The built-in microphone: CS42L67 AIN1 to MCA0 RX, I2S, MCA0 drives the clocks */
-	sound-mics {
-		compatible = "simple-audio-card";
-		simple-audio-card,name = "iPhone Microphone";
-		simple-audio-card,format = "i2s";
-		simple-audio-card,bitclock-master = <&mic_cpu_dai>;
-		simple-audio-card,frame-master = <&mic_cpu_dai>;
-		simple-audio-card,widgets = "Microphone", "Internal Mic";
-		simple-audio-card,routing = "AIN1", "Internal Mic";
-		capture-only;
-
-		mic_cpu_dai: simple-audio-card,cpu {
-			sound-dai = <&mca0>;
-		};
-
-		simple-audio-card,codec {
-			sound-dai = <&cs42l67>;
-		};
-	};
-
-	/* The loudspeaker: MCA2 TX to the CS35L19, slot 0 of an 8-slot 16-bit TDM frame */
-	sound-speaker {
-		compatible = "simple-audio-card";
-		simple-audio-card,name = "iPhone Speaker";
-		simple-audio-card,format = "dsp_a";
-		simple-audio-card,bitclock-master = <&speaker_codec>;
-		simple-audio-card,frame-master = <&speaker_codec>;
-		simple-audio-card,widgets = "Speaker", "Speaker";
-		simple-audio-card,routing = "Speaker", "SPK";
-
-		simple-audio-card,cpu {
-			sound-dai = <&mca2>;
-		};
-
-		speaker_codec: simple-audio-card,codec {
-			sound-dai = <&speaker_amp>;
-			dai-tdm-slot-num = <8>;
-			dai-tdm-slot-width = <16>;
-			dai-tdm-slot-rx-mask = <1 0 0 0 0 0 0 0>;
-		};
-	};
 };
 
 /*
@@ -150,69 +108,9 @@
 	constant-charge-current-max-microamp = <1924000>;
 };
 
-/* SmartIO DMA engine for MCA0 and MCA2 */
-&sio {
-	status = "okay";
-};
-
-&i2s_switch {
-	status = "okay";
-};
-
-/* iBoot's NCO reference rate (2.4 GHz / 7, as on S5L8960X and T7001) */
-&nco_clkref {
-	clock-frequency = <342857142>;
-};
-
-&nco {
-	status = "okay";
-};
-
-/* MCA0 clocks the CS42L67 from NCO channel 0 (ADT mca0/audio-codec iisConfig 0x11) */
-&mca0 {
-	compatible = "apple,s5l8960x-mca-provider";
-	clocks = <&nco 0>;
-	clock-names = "bitclk";
-	status = "okay";
-};
-
-&mca2 {
-	status = "okay";
-};
-
-/*
- * The audio codec: a CS42L67 on SPI1 (ADT spi1/audio-codec: function-spi_cs0
- * GPIO 15 active-low, ain1-intmic 'imic', ain1-bias <1 2700>), MCLK from MCA0.
- */
-&spi1 {
-	cs-gpios = <&pinctrl 15 GPIO_ACTIVE_LOW>;
-	status = "okay";
-
-	cs42l67: audio-codec@0 {
-		compatible = "cirrus,cs42l67";
-		reg = <0>;
-		spi-max-frequency = <100000>;
-		clocks = <&mca0>;
-		clock-names = "mclk";
-		cirrus,mic-bias = <1 2700>;
-		#sound-dai-cells = <0>;
-	};
-};
-
-/*
- * The loudspeaker amplifier on I2C1 (ADT i2c1/audio-speaker: CS35L19 at 0x40,
- * function-reset GPIO 49 active-low, MCLK from MCA2, 20-byte speaker-config).
- */
-&i2c1 {
-	speaker_amp: amplifier@40 {
-		compatible = "cirrus,cs35l19";
-		reg = <0x40>;
-		clocks = <&mca2>;
-		clock-names = "mclk";
-		reset-gpios = <&pinctrl 49 GPIO_ACTIVE_LOW>;
-		apple,speaker-config = /bits/ 8 <
-			0xaa 0x2b 0x02 0x70 0x6a 0x80 0x30 0x1e 0x02 0x04
-			0x14 0x89 0x8a 0x10 0x73 0x03 0x05 0xd0 0x04 0x40>;
-		#sound-dai-cells = <0>;
-	};
+/* ADT i2c1/audio-speaker speaker-config: this board's speaker calibration */
+&speaker_amp {
+	apple,speaker-config = /bits/ 8 <
+		0xaa 0x2b 0x02 0x70 0x6a 0x80 0x30 0x1e 0x02 0x04
+		0x14 0x89 0x8a 0x10 0x73 0x03 0x05 0xd0 0x04 0x40>;
 };

@@ -28,12 +28,13 @@
 
 	/*
 	 * The NCO's reference. Its rate is in the clock-frequencies table that
-	 * iBoot fills in (the NCO's first clock-id, 0x10b); the IPSW ADT leaves
-	 * it 0, so each board sets it.
+	 * iBoot fills in (the NCO's first clock-id, 0x10b) and the IPSW ADT
+	 * leaves 0: iBoot's 2.4 GHz / 7, as on S5L8960X and T7001.
 	 */
 	nco_clkref: clock-ref-nco {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
+		clock-frequency = <342857142>;
 		clock-output-names = "nco_ref";
 	};
 
@@ -515,8 +516,8 @@
 		};
 
 		/*
-		 * Five channels 0x1000 apart (MCA0-4 use 0..4). Disabled: the
-		 * reference rate is per board (nco_clkref).
+		 * Five channels 0x1000 apart (MCA0-4 use 0..4). Enabled by the
+		 * boards that use an MCA.
 		 */
 		nco: clock-controller@20e011000 {
 			compatible = "apple,t7001-nco";
