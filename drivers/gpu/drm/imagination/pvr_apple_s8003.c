@@ -2533,11 +2533,18 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 	bool msaa = hwrt->hwrt_dataset->samples == 4;
 	u64 positions = g->sample_positions ?: rt->positions;
 	u32 width = g->pixel_output_width ?: 2;
+	u32 ctl = regs->isp_ctl;
+	bool skip = false;
 	unsigned int i;
 
 	if ((width != 2 && width != 4 && width != 8) ||
 	    (g->flags & ~PVR_APPLE_G5P_FRAG_MSAA_RESOLVE) || (resolve && !msaa))
 		return -EINVAL;
+	if (ctl) {
+		if ((ctl & ~BIT(17)) != 0x0021000f)
+			return -EINVAL;
+		skip = !(ctl & BIT(17)) && !resolve;
+	}
 
 	memset(w, 0, S8003_3D_W_SIZE);
 	for (i = 0; i < ARRAY_SIZE(fixed); i++)
@@ -2611,6 +2618,8 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 		put64(w + 0xd0, rt->state);
 		put32(w + 0x86c, resolve);
 	}
+	if (skip)
+		put32(w + 0x3c0, get_unaligned_le32(w + 0x3c0) & ~BIT(17));
 	return 0;
 }
 
@@ -6975,10 +6984,17 @@ static int t7000_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 	const struct rogue_fwif_frag_regs *regs = &cmd->cmd.regs;
 	const struct pvr_apple_g5p_frag_regs *g = &cmd->g5p;
 	u64 positions = g->sample_positions ?: rt->positions;
+	u32 ctl = regs->isp_ctl;
+	bool skip = false;
 	unsigned int i;
 
 	if ((g->pixel_output_width && g->pixel_output_width != 2) || g->flags)
 		return -EINVAL;
+	if (ctl) {
+		if ((ctl & ~BIT(17)) != 0x0001700f)
+			return -EINVAL;
+		skip = !(ctl & BIT(17));
+	}
 
 	memset(w, 0, T7000_3D_W_SIZE);
 	put64(w + 0x20, rgn);
@@ -7016,7 +7032,7 @@ static int t7000_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 	put32(w + 0x3bc, g->eot[1]);
 	put32(w + 0x3c0, g->eot[0]);
 	put32(w + 0x3c4, g->eot[2]);
-	put32(w + 0x3c8, 0x0001700f | BIT(17));	/* ISP_CTL; +PROCESS_EMPTY_TILES, as the A9 (0x0023000f) */
+	put32(w + 0x3c8, 0x0001700f | (skip ? 0 : BIT(17)));	/* ISP_CTL; PROCESS_EMPTY_TILES unless skipped */
 	put32(w + 0x3cc, 0x000001fc);
 	put32(w + 0x3d4, soc->word_3d4);
 	put64(w + 0x498, regs->isp_dbias_base);
