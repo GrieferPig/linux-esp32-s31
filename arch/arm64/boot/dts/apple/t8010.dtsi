@@ -10,6 +10,7 @@
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/thermal/thermal.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/apple.h>
 
@@ -1072,6 +1073,165 @@
 		interrupts = <AIC_IRQ 83 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 86 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-affinity = <&cpu0 &cpu1>;
+	};
+};
+
+/*
+ * The die sensors' zones, for every A10 board. Nothing throttles the A10
+ * otherwise: under a sustained load on both cores at up to 2.24 GHz an iPad 7
+ * (J171) reset itself without a Linux log, as an iPhone 6s Plus (A9) did
+ * when its CPU sensors passed 120 C within 15 s. Each zone throttles both
+ * CPUs through cpufreq, down to the lowest OPP if it has to. Both cores
+ * share one cpufreq policy, so its cooling device is cpu0's.
+ *
+ * passive, 80 C, 15 C hysteresis: iOS's die loop releases at 80 C; under
+ * load the A9's CPU sensors swing 10-15 C within 100 ms, and with 5 C of
+ * hysteresis step_wise kept letting the CPUs back to full speed.
+ * critical, 105 C: above iOS's 100 C die alarm, below the 120 C and 125 C
+ * CPU complex SoCHOT trips iOS programs. The kernel shuts down, and
+ * THERMAL_EMERGENCY_POWEROFF_DELAY_MS forces it if that hangs. Throttling
+ * needs no power-off driver; on a board without one the shutdown ends in
+ * a halt, with the CPUs stopped and the clock left at its throttled state.
+ *
+ * Idle polling is 250 ms; while throttling 100 ms, the driver's shortest
+ * sampling interval. SOC2 has no zone, as on the A9.
+ */
+/ {
+	thermal-zones {
+		soc0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 0>;
+
+			trips {
+				soc0_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc0_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 1>;
+
+			trips {
+				soc1_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc1_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 3>;
+
+			trips {
+				tcc0_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc0_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 4>;
+
+			trips {
+				tcc1_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc1_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
+			thermal-sensors = <&tempsensor 5>;
+
+			trips {
+				tcc2_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc2_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 };
 
