@@ -242,3 +242,8 @@
 &wifi0 {
 	brcm,board-type = "apple,bacchus";
 };
+
+/*
+ * The cameras stay off: the sensors' supply is the D2186's LDO 0x208 (ADT isp
+ * function-cam_avdd_ldo, pmuL 520), which has no regulator driver yet.
+ */

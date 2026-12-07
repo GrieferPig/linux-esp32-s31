@@ -17,3 +17,8 @@
 &wifi0 {
 	brcm,board-type = "apple,zinfandelb";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x39>;
+};

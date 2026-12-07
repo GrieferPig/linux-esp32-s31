@@ -349,3 +349,24 @@
 	apple,always-on;
 	apple,manual-pm;
 };
+
+/*
+ * The cameras (ADT isp, the same on the J96 and J97): the rear and front
+ * sensors' shutdown lines (function-sensor_shutdown and _shutdown2, GPIO
+ * 190 and 196) and their reference clock pads. The ADT names no camera
+ * supplies. The .dts files add the platform id.
+ */
+&isp {
+	rear-shutdown-gpios = <&pinctrl 190 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl 196 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-s5l8960x.bin";
+	status = "okay";
+};
+
+&dart_isp {
+	status = "okay";
+};
