@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Apple Dialog PMU USB charger (D1946, D1974; extensible by match data).
+ * Apple Dialog PMU USB charger (D1946, D1972, D1974; extensible by match data).
  *
  * iBEC hands over with the PMU USB input current limit at 0x02 (~100 mA).
  * Rather than applying a fixed limit regardless of what is plugged in, this
@@ -35,8 +35,8 @@
  * Register write rules:
  *  - Only the chip's input-limit register (ilim_reg) and, during ADC
  *    sampling, its ADC control register (adc.ctl_reg) are ever written.
- *  - Clear-on-read PMU event registers (0x01..0x09 on D1946, 0x01..0x0a on
- *    D1974) are never read.
+ *  - Clear-on-read PMU event registers (0x01..0x09 on D1946 and D1972,
+ *    0x01..0x0a on D1974) are never read.
  */
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
@@ -64,6 +64,23 @@
 #define D1946_HARD_MAX_MA	2100
 
 /*
+ * Dialog D1972 (iPhone 5: N41/N42).  From AppleD1972PMUPowerSource
+ * (iPhone5,2 12H321 and 14G61):
+ *   - 0x0a bit 6 is VBUS online, as on the D1946 (14G61 0x810e9ec8).
+ *   - 0x3f is the USB input current limit, linear: code = (mA - 70) / 10,
+ *     0xff from 2620 mA (14G61 0x810e9bf4..0x810e9c2f).  On a VBUS sag the
+ *     PMU drops it to 0x03 (100 mA; 14G61 0x810e99e6).
+ *   - 0x1b bit 2 is input suspend; 0x43 is the charge current, 30 mA/LSB.
+ */
+#define D1972_STATUS0		0x0a	/* bit 6: VBUS present */
+#define D1972_STATUS0_VBUS	BIT(6)
+#define D1972_INSUSP0		0x1b	/* bit 2: input suspend */
+#define D1972_ILIM		0x3f
+#define D1972_ICHG		0x43
+#define D1972_MIN_CODE		0x03	/* 100 mA; also the PMU's own sag value */
+#define D1972_HARD_MAX_MA	2620
+
+/*
  * Dialog D1974 (iPad 3: J1/J2/J2A).  Verified from 13G37 iBEC
  * (0xbff0d59c, 0xbff0d704, 0xbff0d05c) and 12H321 AppleD1974PMU:
  *   - 0x00 low nibble is chip revision (rev 0 caps ilim code at 0xb2).
@@ -89,8 +106,8 @@
 #define D1974_HARD_MAX_MA	2400
 #define D1974_REV0_MAX_CODE	0xb2
 
-#define ILIM_MIN_CODE		0x02	/* ~100 mA; also the PMU's own sag value */
-#define ILIM_STEP		8	/* codes per ramp step (~100 mA) */
+#define ILIM_MIN_CODE		0x02	/* D1946/D1974 ~100 mA; their sag value */
+#define ILIM_STEP		8	/* D1946/D1974 codes per ramp step (~100 mA) */
 #define ILIM_STEP_MS		10
 #define ILIM_HANDOFF_MA		100
 #define ILIM_FALLBACK_MA	500
@@ -141,6 +158,8 @@ struct pmu_chg_chip {
 	u8 status0_reg;
 	u8 vbus_mask;
 	u8 ilim_reg;
+	u8 min_code;		/* ~100 mA; the PMU drops ilim_reg here on a sag */
+	u8 ramp_step;		/* codes per ramp step (~100 mA) */
 	u8 log_regs[3];
 	u8 n_log_regs;
 	bool has_chip_rev;
@@ -244,11 +263,27 @@ static unsigned int d1974_code_to_ma(const struct pmu_chg *c, u8 code)
 	return (raw * 100 + 600) / 8;
 }
 
+/* D1972: linear, 10 mA per code from 70 mA */
+static u8 d1972_ma_to_code(const struct pmu_chg *c, unsigned int ma)
+{
+	ma = min_t(unsigned int, ma, D1972_HARD_MAX_MA);
+	if (ma <= 100)
+		return D1972_MIN_CODE;
+	return min_t(unsigned int, (ma - 70) / 10, 0xff);
+}
+
+static unsigned int d1972_code_to_ma(const struct pmu_chg *c, u8 code)
+{
+	return code <= D1972_MIN_CODE ? 100 : 70 + code * 10;
+}
+
 static const struct pmu_chg_chip pmu_d1946_chip = {
 	.name = "D1946",
 	.status0_reg = D1946_STATUS0,
 	.vbus_mask = D1946_STATUS0_VBUS,
 	.ilim_reg = D1946_ILIM,
+	.min_code = ILIM_MIN_CODE,
+	.ramp_step = ILIM_STEP,
 	.log_regs = { D1946_INSUSP0, D1946_INSUSP1, D1946_ICHG },
 	.n_log_regs = 3,
 	.hard_max_ma = D1946_HARD_MAX_MA,
@@ -256,11 +291,31 @@ static const struct pmu_chg_chip pmu_d1946_chip = {
 	.code_to_ma = d1946_code_to_ma,
 };
 
+/*
+ * The D1972 has an ADC, but its data monitor channel is not known, so it
+ * has no adc entry: the board keeps the fixed target with sag backoff.
+ */
+static const struct pmu_chg_chip pmu_d1972_chip = {
+	.name = "D1972",
+	.status0_reg = D1972_STATUS0,
+	.vbus_mask = D1972_STATUS0_VBUS,
+	.ilim_reg = D1972_ILIM,
+	.min_code = D1972_MIN_CODE,
+	.ramp_step = 10,
+	.log_regs = { D1972_INSUSP0, D1972_ICHG },
+	.n_log_regs = 2,
+	.hard_max_ma = D1972_HARD_MAX_MA,
+	.ma_to_code = d1972_ma_to_code,
+	.code_to_ma = d1972_code_to_ma,
+};
+
 static const struct pmu_chg_chip pmu_d1974_chip = {
 	.name = "D1974",
 	.status0_reg = D1974_STATUS0,
 	.vbus_mask = D1974_STATUS0_VBUS,
 	.ilim_reg = D1974_ILIM,
+	.min_code = ILIM_MIN_CODE,
+	.ramp_step = ILIM_STEP,
 	.log_regs = { D1974_INSUSP0, D1974_ICHG },
 	.n_log_regs = 2,
 	.has_chip_rev = true,
@@ -510,8 +565,8 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 	pmu_chg_reset_session(c);
 
 	/* Start every attachment conservative at 100 mA. */
-	if (is_armed && c->cur_code > ILIM_MIN_CODE)
-		pmu_chg_write(c, c->chip->ilim_reg, ILIM_MIN_CODE);
+	if (is_armed && c->cur_code > c->chip->min_code)
+		pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
 
 	/*
 	 * Hold USB pull-up off while measuring D+/D- so the 1.5 kOhm D+
@@ -633,16 +688,16 @@ static bool pmu_chg_check_no_host(struct pmu_chg *c)
 
 static void pmu_chg_sagged(struct pmu_chg *c, u8 at)
 {
-	c->ceiling = max_t(int, ILIM_MIN_CODE, at - ILIM_STEP);
+	c->ceiling = max_t(int, c->chip->min_code, at - c->chip->ramp_step);
 	dev_warn(c->dev, "VBUS sagged at 0x%02x: limiting USB input current to %u mA until unplugged\n",
 		 at, pmu_chg_code_to_ma(c, c->ceiling));
 }
 
-/* Ramp ilim_reg from cur up to target, 8 codes every 10 ms, watching for a sag. */
+/* Ramp ilim_reg from cur up to target, ~100 mA every 10 ms, watching for a sag. */
 static void pmu_chg_ramp(struct pmu_chg *c, u8 cur, u8 target)
 {
 	while (cur < target) {
-		u8 next = min_t(int, cur + ILIM_STEP, target), rb;
+		u8 next = min_t(int, cur + c->chip->ramp_step, target), rb;
 
 		if (pmu_chg_write(c, c->chip->ilim_reg, next))
 			return;
@@ -650,7 +705,7 @@ static void pmu_chg_ramp(struct pmu_chg *c, u8 cur, u8 target)
 		if (pmu_chg_read(c, c->chip->ilim_reg, &rb))
 			return;
 		c->cur_code = rb;
-		if (rb == ILIM_MIN_CODE && next > ILIM_MIN_CODE) {
+		if (rb == c->chip->min_code && next > c->chip->min_code) {
 			pmu_chg_sagged(c, next);
 			if (c->ceiling < next)
 				pmu_chg_write(c, c->chip->ilim_reg, c->ceiling);
@@ -700,13 +755,13 @@ static u8 pmu_chg_target(struct pmu_chg *c)
 	u8 code;
 
 	if (ma <= ILIM_HANDOFF_MA)
-		return ILIM_MIN_CODE;
+		return c->chip->min_code;
 
 	code = c->chip->ma_to_code(c, ma);
 	if (c->ceiling != 0xff)
 		code = min(code, c->ceiling);
 	if (pmu_chg_battery_hot(c))
-		code = ILIM_MIN_CODE;
+		code = c->chip->min_code;
 	return code;
 }
 
@@ -721,11 +776,11 @@ static void pmu_chg_work(struct work_struct *w)
 	old_code = c->cur_code;
 
 	if (c->was_armed && !is_armed) {
-		if (pmu_chg_write(c, c->chip->ilim_reg, ILIM_MIN_CODE))
+		if (pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code))
 			goto out;
 		dev_info(c->dev, "disarmed: 0x%02x back to 0x%02x (%u mA)\n",
-			 c->chip->ilim_reg, ILIM_MIN_CODE,
-			 pmu_chg_code_to_ma(c, ILIM_MIN_CODE));
+			 c->chip->ilim_reg, c->chip->min_code,
+			 pmu_chg_code_to_ma(c, c->chip->min_code));
 		c->last_written = 0;
 		c->logged_code = 0;
 		c->was_armed = false;
@@ -752,9 +807,9 @@ static void pmu_chg_work(struct work_struct *w)
 			c->cur_code = cur;
 		} else {
 			dev_info(c->dev, "VBUS off: dropping 0x%02x to 0x%02x\n",
-				 c->chip->ilim_reg, ILIM_MIN_CODE);
-			if (is_armed && cur > ILIM_MIN_CODE)
-				pmu_chg_write(c, c->chip->ilim_reg, ILIM_MIN_CODE);
+				 c->chip->ilim_reg, c->chip->min_code);
+			if (is_armed && cur > c->chip->min_code)
+				pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
 			pmu_chg_reset_session(c);
 			pmu_chg_set_usb(c, false);
 			goto out;
@@ -788,13 +843,13 @@ static void pmu_chg_work(struct work_struct *w)
 	 * the USB link for it, USB serial and SSH run over it. A board that
 	 * cannot detect sources has nothing to re-identify either.
 	 */
-	if (is_armed && cur == ILIM_MIN_CODE && c->last_written > ILIM_MIN_CODE &&
+	if (is_armed && cur == c->chip->min_code && c->last_written > c->chip->min_code &&
 	    (c->usb_enumerated || !pmu_chg_can_detect(c))) {
 		pmu_chg_sagged(c, c->last_written);
-		c->last_written = ILIM_MIN_CODE;
+		c->last_written = c->chip->min_code;
 		changed = true;
-	} else if (is_armed && cur == ILIM_MIN_CODE &&
-		   c->last_written > ILIM_MIN_CODE) {
+	} else if (is_armed && cur == c->chip->min_code &&
+		   c->last_written > c->chip->min_code) {
 		/*
 		 * A dedicated source: re-identify so a stale grant never
 		 * carries across a swap; if the same source returns, apply
@@ -804,8 +859,8 @@ static void pmu_chg_work(struct work_struct *w)
 		unsigned int prev_source = c->source_ma;
 		u8 sagged_at = c->last_written;
 
-		dev_info(c->dev, "0x%02x dropped to 0x02 from 0x%02x; re-identifying\n",
-			 c->chip->ilim_reg, sagged_at);
+		dev_info(c->dev, "0x%02x dropped to 0x%02x from 0x%02x; re-identifying\n",
+			 c->chip->ilim_reg, cur, sagged_at);
 		pmu_chg_identify(c, is_armed);
 		changed = true;
 		if (!c->online)
@@ -1044,13 +1099,14 @@ static void pmu_chg_shutdown(struct platform_device *pdev)
 	cancel_delayed_work_sync(&c->work);
 	mutex_lock(&c->lock);
 	if (READ_ONCE(armed))
-		pmu_chg_write(c, c->chip->ilim_reg, ILIM_MIN_CODE);
+		pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
 	pmu_chg_set_usb(c, true);
 	mutex_unlock(&c->lock);
 }
 
 static const struct of_device_id pmu_chg_of_match[] = {
 	{ .compatible = "apple,pmu-d1946-charger", .data = &pmu_d1946_chip },
+	{ .compatible = "apple,pmu-d1972-charger", .data = &pmu_d1972_chip },
 	{ .compatible = "apple,pmu-d1974-charger", .data = &pmu_d1974_chip },
 	{ }
 };
