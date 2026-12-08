@@ -87,6 +87,7 @@ struct drm_sysfb_device {
 
 	/* hardware-framebuffer kernel address */
 	struct iosys_map fb_addr;
+	bool fb_addr_wc;
 
 	/* bounded LRU cache of active/recent scanout framebuffer vmaps */
 	struct list_head fb_vmap_lru;

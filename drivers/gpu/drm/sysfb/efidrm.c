@@ -268,6 +268,7 @@ static struct efidrm_device *efidrm_device_create(struct drm_driver *drv,
 		if (!screen_base)
 			return ERR_PTR(-ENXIO);
 		iosys_map_set_vaddr_iomem(&sysfb->fb_addr, screen_base);
+		sysfb->fb_addr_wc = true;
 	} else if (mem_flags & EFI_MEMORY_UC) {
 		void __iomem *screen_base = devm_ioremap(&pdev->dev, mem->start,
 							 resource_size(mem));

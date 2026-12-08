@@ -204,10 +204,17 @@ static void drm_sysfb_memcpy(struct iosys_map *dst, const unsigned int *dst_pitc
 	drm_fb_memcpy(dst, dst_pitch, src, fb, clip);
 }
 
-static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_format)
+static void drm_sysfb_memcpy_wc(struct iosys_map *dst, const unsigned int *dst_pitch,
+				const struct iosys_map *src, const struct drm_framebuffer *fb,
+				const struct drm_rect *clip, struct drm_format_conv_state *state)
+{
+	drm_fb_memcpy_wc(dst, dst_pitch, src, fb, clip);
+}
+
+static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_format, bool dst_wc)
 {
 	if (src_format == dst_format) {
-		return drm_sysfb_memcpy;
+		return dst_wc ? drm_sysfb_memcpy_wc : drm_sysfb_memcpy;
 	} else if (src_format == DRM_FORMAT_XRGB8888) {
 		switch (dst_format) {
 		case DRM_FORMAT_RGB565:
@@ -231,7 +238,8 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
 		case DRM_FORMAT_ABGR8888:
 			return drm_fb_xrgb8888_to_abgr8888;
 		case DRM_FORMAT_XRGB2101010:
-			return drm_fb_xrgb8888_to_xrgb2101010;
+			return dst_wc ? drm_fb_xrgb8888_to_xrgb2101010_wc :
+					drm_fb_xrgb8888_to_xrgb2101010;
 		case DRM_FORMAT_ARGB2101010:
 			return drm_fb_xrgb8888_to_argb2101010;
 		case DRM_FORMAT_BGRX8888:
@@ -408,7 +416,8 @@ int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
 	if (drm_WARN_ON_ONCE(dev, !sysfb_crtc_state->format))
 		goto err_end_fb_access;
 	blit_to_crtc = drm_sysfb_get_blit_func(sysfb_crtc_state->format->format,
-					       fb->format->format);
+					       fb->format->format,
+					       to_drm_sysfb_device(dev)->fb_addr_wc);
 	if (to_drm_sysfb_device(dev)->fb_apple_linear &&
 	    sysfb_crtc_state->format->format == DRM_FORMAT_XRGB2101010)
 		blit_to_crtc = fb->format->format == DRM_FORMAT_XRGB8888 ?

@@ -73,6 +73,9 @@ unsigned int drm_fb_clip_offset(unsigned int pitch, const struct drm_format_info
 void drm_fb_memcpy(struct iosys_map *dst, const unsigned int *dst_pitch,
 		   const struct iosys_map *src, const struct drm_framebuffer *fb,
 		   const struct drm_rect *clip);
+void drm_fb_memcpy_wc(struct iosys_map *dst, const unsigned int *dst_pitch,
+		      const struct iosys_map *src, const struct drm_framebuffer *fb,
+		      const struct drm_rect *clip);
 void drm_fb_swab(struct iosys_map *dst, const unsigned int *dst_pitch,
 		 const struct iosys_map *src, const struct drm_framebuffer *fb,
 		 const struct drm_rect *clip, bool cached,
@@ -117,6 +120,11 @@ void drm_fb_xrgb8888_to_xrgb2101010(struct iosys_map *dst, const unsigned int *d
 				    const struct iosys_map *src, const struct drm_framebuffer *fb,
 				    const struct drm_rect *clip,
 				    struct drm_format_conv_state *state);
+void drm_fb_xrgb8888_to_xrgb2101010_wc(struct iosys_map *dst, const unsigned int *dst_pitch,
+				       const struct iosys_map *src,
+				       const struct drm_framebuffer *fb,
+				       const struct drm_rect *clip,
+				       struct drm_format_conv_state *state);
 void drm_fb_xrgb8888_to_xrgb2101010_apple_linear(struct iosys_map *dst, const unsigned int *dst_pitch,
 				    const struct iosys_map *src, const struct drm_framebuffer *fb,
 				    const struct drm_rect *clip,

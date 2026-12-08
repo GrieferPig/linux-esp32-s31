@@ -11,8 +11,14 @@
 #include <linux/export.h>
 #include <linux/io.h>
 #include <linux/iosys-map.h>
+#include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/slab.h>
+#include <linux/unaligned.h>
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+#include <asm/simd.h>
+#endif
 
 #include <drm/drm_device.h>
 #include <drm/drm_format_helper.h>
@@ -437,6 +443,11 @@ void drm_fb_memcpy(struct iosys_map *dst, const unsigned int *dst_pitch,
 			dst_pitch_i = len_i;
 
 		iosys_map_incr(&src_i, clip_offset(clip, fb->pitches[i], cpp_i));
+		if (fb->pitches[i] == len_i && dst_pitch_i == len_i) {
+			/* TODO: handle src_i in I/O memory here */
+			iosys_map_memcpy_to(&dst_i, 0, src_i.vaddr, lines * len_i);
+			continue;
+		}
 		for (y = 0; y < lines; y++) {
 			/* TODO: handle src_i in I/O memory here */
 			iosys_map_memcpy_to(&dst_i, 0, src_i.vaddr, len_i);
@@ -446,6 +457,136 @@ void drm_fb_memcpy(struct iosys_map *dst, const unsigned int *dst_pitch,
 	}
 }
 EXPORT_SYMBOL(drm_fb_memcpy);
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+asmlinkage void drm_fb_memcpy_neon(void *dst, const void *src, size_t bytes);
+
+static void drm_fb_memcpy_neon_wc_line(void __iomem *dst, const u8 *src, size_t len)
+{
+	size_t lead, vec;
+
+	if (len < 16) {
+		if (len)
+			memcpy_toio(dst, src, len);
+		return;
+	}
+
+	lead = (16 - ((unsigned long)dst & 15)) & 15;
+	if (lead) {
+		memcpy_toio(dst, src, lead);
+		dst += lead;
+		src += lead;
+		len -= lead;
+	}
+
+	vec = len & ~(size_t)15;
+	if (vec) {
+		drm_fb_memcpy_neon((__force void *)dst, src, vec);
+		dst += vec;
+		src += vec;
+		len -= vec;
+	}
+
+	if (len)
+		memcpy_toio(dst, src, len);
+}
+#endif
+
+/**
+ * drm_fb_memcpy_wc - Copy clip buffer to write-combining display memory
+ * @dst: Array of destination buffers
+ * @dst_pitch: Array of numbers of bytes between the start of two consecutive scanlines
+ *             within @dst; can be NULL if scanlines are stored next to each other.
+ * @src: Array of source buffers
+ * @fb: DRM framebuffer
+ * @clip: Clip rectangle area to copy
+ *
+ * Like drm_fb_memcpy(), for callers whose I/O destination is known to be
+ * mapped write-combining (for example via ioremap_wc()), allowing wider
+ * streaming non-temporal SIMD writes directly to the aperture.
+ */
+void drm_fb_memcpy_wc(struct iosys_map *dst, const unsigned int *dst_pitch,
+		      const struct iosys_map *src, const struct drm_framebuffer *fb,
+		      const struct drm_rect *clip)
+{
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+	static const unsigned int default_dst_pitch[DRM_FORMAT_MAX_PLANES] = {
+		0, 0, 0, 0
+	};
+	const struct drm_format_info *format = fb->format;
+	unsigned int i, y, lines = drm_rect_height(clip);
+
+	if (!lines || !may_use_simd()) {
+		drm_fb_memcpy(dst, dst_pitch, src, fb, clip);
+		return;
+	}
+
+	if (!dst_pitch)
+		dst_pitch = default_dst_pitch;
+
+	for (i = 0; i < format->num_planes; ++i) {
+		unsigned int bpp_i = drm_format_info_bpp(format, i);
+		unsigned int cpp_i = DIV_ROUND_UP(bpp_i, 8);
+		size_t len_i = DIV_ROUND_UP(drm_rect_width(clip) * bpp_i, 8);
+		unsigned int dst_pitch_i = dst_pitch[i] ? dst_pitch[i] : len_i;
+		struct iosys_map dst_i = dst[i];
+		struct iosys_map src_i = src[i];
+
+		if (!len_i)
+			continue;
+
+		iosys_map_incr(&src_i, clip_offset(clip, fb->pitches[i], cpp_i));
+
+		if (!dst_i.is_iomem || src_i.is_iomem) {
+			if (fb->pitches[i] == len_i && dst_pitch_i == len_i) {
+				iosys_map_memcpy_to(&dst_i, 0, src_i.vaddr, lines * len_i);
+				continue;
+			}
+			for (y = 0; y < lines; y++) {
+				iosys_map_memcpy_to(&dst_i, 0, src_i.vaddr, len_i);
+				iosys_map_incr(&src_i, fb->pitches[i]);
+				iosys_map_incr(&dst_i, dst_pitch_i);
+			}
+			continue;
+		}
+
+		{
+			void __iomem *dline = dst_i.vaddr_iomem;
+			const u8 *sline = src_i.vaddr;
+
+			if (fb->pitches[i] == len_i && dst_pitch_i == len_i) {
+				size_t rem = (size_t)lines * len_i;
+
+				while (rem) {
+					size_t chunk = min_t(size_t, rem, 256 * 1024);
+
+					scoped_ksimd()
+						drm_fb_memcpy_neon_wc_line(dline, sline, chunk);
+					dline += chunk;
+					sline += chunk;
+					rem -= chunk;
+				}
+				continue;
+			}
+
+			for (y = 0; y < lines; ) {
+				unsigned int chunk = min_t(unsigned int, lines - y, 64);
+
+				scoped_ksimd() {
+					for (; chunk--; y++) {
+						drm_fb_memcpy_neon_wc_line(dline, sline, len_i);
+						sline += fb->pitches[i];
+						dline += dst_pitch_i;
+					}
+				}
+			}
+		}
+	}
+#else
+	drm_fb_memcpy(dst, dst_pitch, src, fb, clip);
+#endif
+}
+EXPORT_SYMBOL(drm_fb_memcpy_wc);
 
 static void drm_fb_swab16_line(void *dbuf, const void *sbuf, unsigned int pixels)
 {
@@ -1001,8 +1142,190 @@ EXPORT_SYMBOL(drm_fb_xrgb8888_to_bgrx8888);
 
 static void drm_fb_xrgb8888_to_xrgb2101010_line(void *dbuf, const void *sbuf, unsigned int pixels)
 {
+#if defined(CONFIG_64BIT) && defined(CONFIG_CPU_LITTLE_ENDIAN)
+	u8 *d = dbuf;
+	const u8 *s = sbuf;
+	unsigned int pairs = pixels / 2;
+
+	while (pairs--) {
+		u64 pix = get_unaligned_le64(s);
+
+		pix = ((pix & 0x000000ff000000ffULL) << 2) |
+		      ((pix & 0x0000ff000000ff00ULL) << 4) |
+		      ((pix & 0x00ff000000ff0000ULL) << 6);
+		pix |= (pix >> 8) & 0x00300c0300300c03ULL;
+		put_unaligned_le64(pix, d);
+		s += sizeof(u64);
+		d += sizeof(u64);
+	}
+	if (pixels & 1)
+		put_unaligned_le32(drm_pixel_xrgb8888_to_xrgb2101010(get_unaligned_le32(s)), d);
+#else
 	drm_fb_xfrm_line_32to32(dbuf, sbuf, pixels, drm_pixel_xrgb8888_to_xrgb2101010);
+#endif
 }
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+asmlinkage void drm_fb_xrgb8888_to_xrgb2101010_neon(void *dst, const void *src,
+						    unsigned int pixels);
+
+static void drm_fb_xrgb8888_to_xrgb2101010_neon_buf(u8 *dst, const u8 *src,
+						    unsigned int pixels)
+{
+	unsigned int lead, vec;
+
+	lead = min_t(unsigned int, pixels,
+		     ((16 - ((unsigned long)dst & 15)) & 15) >> 2);
+	while (lead--) {
+		put_unaligned_le32(drm_pixel_xrgb8888_to_xrgb2101010(get_unaligned_le32(src)),
+				   dst);
+		src += sizeof(u32);
+		dst += sizeof(u32);
+		pixels--;
+	}
+
+	vec = pixels & ~3U;
+	if (vec) {
+		drm_fb_xrgb8888_to_xrgb2101010_neon(dst, src, vec);
+		src += vec * sizeof(u32);
+		dst += vec * sizeof(u32);
+		pixels -= vec;
+	}
+
+	while (pixels--) {
+		put_unaligned_le32(drm_pixel_xrgb8888_to_xrgb2101010(get_unaligned_le32(src)),
+				   dst);
+		src += sizeof(u32);
+		dst += sizeof(u32);
+	}
+}
+
+static void drm_fb_xrgb8888_to_xrgb2101010_neon_wc_line(void __iomem *dst,
+							const u8 *src,
+							unsigned int pixels)
+{
+	unsigned int lead, vec;
+
+	lead = min_t(unsigned int, pixels,
+		     ((16 - ((unsigned long)dst & 15)) & 15) >> 2);
+	while (lead--) {
+		writel_relaxed(drm_pixel_xrgb8888_to_xrgb2101010(get_unaligned_le32(src)),
+			       dst);
+		src += sizeof(u32);
+		dst += sizeof(u32);
+		pixels--;
+	}
+
+	vec = pixels & ~3U;
+	if (vec) {
+		drm_fb_xrgb8888_to_xrgb2101010_neon((__force void *)dst, src, vec);
+		src += vec * sizeof(u32);
+		dst += vec * sizeof(u32);
+		pixels -= vec;
+	}
+
+	while (pixels--) {
+		writel_relaxed(drm_pixel_xrgb8888_to_xrgb2101010(get_unaligned_le32(src)),
+			       dst);
+		src += sizeof(u32);
+		dst += sizeof(u32);
+	}
+}
+
+static bool drm_fb_xrgb8888_to_xrgb2101010_neon_clip(struct iosys_map *dst,
+						     const unsigned int *dst_pitch,
+						     const struct iosys_map *src,
+						     const struct drm_framebuffer *fb,
+						     const struct drm_rect *clip,
+						     struct drm_format_conv_state *state,
+						     bool dst_wc)
+{
+	unsigned int linepixels = drm_rect_width(clip);
+	unsigned int lines = drm_rect_height(clip);
+	size_t dbuf_len = linepixels * sizeof(u32);
+	unsigned int dpitch = dst_pitch && dst_pitch[0] ? dst_pitch[0] : dbuf_len;
+	const u8 *sline;
+	unsigned int y;
+
+	if (!IS_ENABLED(CONFIG_CPU_LITTLE_ENDIAN) || src[0].is_iomem || !may_use_simd())
+		return false;
+
+	if (!lines || !linepixels)
+		return true;
+
+	sline = (const u8 *)src[0].vaddr + clip_offset(clip, fb->pitches[0], fb->format->cpp[0]);
+
+	if (dst[0].is_iomem) {
+		void __iomem *dline = dst[0].vaddr_iomem;
+		u8 *dbuf;
+
+		if (dst_wc &&
+		    IS_ALIGNED((unsigned long)dline, sizeof(u32)) &&
+		    IS_ALIGNED(dpitch, sizeof(u32))) {
+			for (y = 0; y < lines; ) {
+				unsigned int chunk = min_t(unsigned int, lines - y, 64);
+
+				scoped_ksimd() {
+					for (; chunk--; y++) {
+						drm_fb_xrgb8888_to_xrgb2101010_neon_wc_line(
+							dline, sline, linepixels);
+						sline += fb->pitches[0];
+						dline += dpitch;
+					}
+				}
+			}
+			return true;
+		}
+
+		/*
+		 * Convert into an L1-resident line buffer and flush via
+		 * memcpy_toio() so non-WC/device ioremap apertures never
+		 * receive 128-bit SIMD stores.
+		 */
+		dbuf = drm_format_conv_state_reserve(state, dbuf_len, GFP_KERNEL);
+		if (!dbuf || !IS_ALIGNED((unsigned long)dbuf, sizeof(u32)))
+			return false;
+
+		for (y = 0; y < lines; ) {
+			unsigned int chunk = min_t(unsigned int, lines - y, 64);
+
+			scoped_ksimd() {
+				for (; chunk--; y++) {
+					drm_fb_xrgb8888_to_xrgb2101010_neon_buf(dbuf, sline,
+										linepixels);
+					memcpy_toio(dline, dbuf, dbuf_len);
+					sline += fb->pitches[0];
+					dline += dpitch;
+				}
+			}
+		}
+		return true;
+	}
+
+	if (!IS_ALIGNED((unsigned long)dst[0].vaddr, sizeof(u32)) ||
+	    !IS_ALIGNED(dpitch, sizeof(u32)))
+		return false;
+
+	{
+		u8 *dline = dst[0].vaddr;
+
+		for (y = 0; y < lines; ) {
+			unsigned int chunk = min_t(unsigned int, lines - y, 64);
+
+			scoped_ksimd() {
+				for (; chunk--; y++) {
+					drm_fb_xrgb8888_to_xrgb2101010_neon_buf(dline, sline,
+										linepixels);
+					sline += fb->pitches[0];
+					dline += dpitch;
+				}
+			}
+		}
+	}
+
+	return true;
+}
+#endif
 
 /**
  * drm_fb_xrgb8888_to_xrgb2101010 - Convert XRGB8888 to XRGB2101010 clip buffer
@@ -1035,10 +1358,49 @@ void drm_fb_xrgb8888_to_xrgb2101010(struct iosys_map *dst, const unsigned int *d
 		4,
 	};
 
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+	if (drm_fb_xrgb8888_to_xrgb2101010_neon_clip(dst, dst_pitch, src, fb, clip, state, false))
+		return;
+#endif
+
 	drm_fb_xfrm(dst, dst_pitch, dst_pixsize, src, fb, clip, false, state,
 		    drm_fb_xrgb8888_to_xrgb2101010_line);
 }
 EXPORT_SYMBOL(drm_fb_xrgb8888_to_xrgb2101010);
+
+/**
+ * drm_fb_xrgb8888_to_xrgb2101010_wc - Convert XRGB8888 to XRGB2101010 in WC memory
+ * @dst: Array of write-combining or RAM XRGB2101010 destination buffers
+ * @dst_pitch: Array of numbers of bytes between the start of two consecutive scanlines
+ *             within @dst; can be NULL if scanlines are stored next to each other.
+ * @src: Array of XRGB8888 source buffers
+ * @fb: DRM framebuffer
+ * @clip: Clip rectangle area to copy
+ * @state: Transform and conversion state
+ *
+ * Variant of drm_fb_xrgb8888_to_xrgb2101010() for callers that mapped @dst as
+ * write-combining I/O memory (e.g. ioremap_wc()) and permit 128-bit streaming
+ * stores directly to @dst without bouncing through an intermediate line buffer.
+ */
+void drm_fb_xrgb8888_to_xrgb2101010_wc(struct iosys_map *dst, const unsigned int *dst_pitch,
+				       const struct iosys_map *src,
+				       const struct drm_framebuffer *fb,
+				       const struct drm_rect *clip,
+				       struct drm_format_conv_state *state)
+{
+	static const u8 dst_pixsize[DRM_FORMAT_MAX_PLANES] = {
+		4,
+	};
+
+#if defined(CONFIG_ARM64) && defined(CONFIG_KERNEL_MODE_NEON)
+	if (drm_fb_xrgb8888_to_xrgb2101010_neon_clip(dst, dst_pitch, src, fb, clip, state, true))
+		return;
+#endif
+
+	drm_fb_xfrm(dst, dst_pitch, dst_pixsize, src, fb, clip, false, state,
+		    drm_fb_xrgb8888_to_xrgb2101010_line);
+}
+EXPORT_SYMBOL(drm_fb_xrgb8888_to_xrgb2101010_wc);
 
 /*
  * Apple's extended-range framebuffer as its boot loader leaves it: ten bits

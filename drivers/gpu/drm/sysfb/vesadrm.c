@@ -533,6 +533,7 @@ static struct vesadrm_device *vesadrm_device_create(struct drm_driver *drv,
 	if (!screen_base)
 		return ERR_PTR(-ENOMEM);
 	iosys_map_set_vaddr_iomem(&sysfb->fb_addr, screen_base);
+	sysfb->fb_addr_wc = true;
 
 	/*
 	 * Modesetting
