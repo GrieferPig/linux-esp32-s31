@@ -90,16 +90,6 @@ static const struct apple_ans_host apple_ans_host_s8003 = {
 	.sleep_stop = true,
 };
 
-/* S8001 uses the same S3E L1SS control (0x40440000); keep read-only during bring-up. */
-static const struct apple_ans_host apple_ans_host_s8001 = {
-	.l1ss_ctl1 = APPLE_ANS_L1SS_CTL1_S8003,
-	.enable_settle_ms = 100,
-	.rdy_timeout_ms = 5000,
-	.late_bus_master = true,
-	.sleep_stop = true,
-	.read_only = true,
-};
-
 /*
  * T8010 keeps port 0 CLKREQ# in software GPIO input mode (clkreq-gpios)
  * rather than hardware PCIe pinmux, so leave l1ss_enable false.
@@ -153,7 +143,8 @@ static struct apple_ans_nvme *nvme_pci_apple_ans(struct nvme_dev *dev)
 static const struct of_device_id nvme_pci_apple_ans_hosts[] = {
 	{ .compatible = "apple,j120-pcie", .data = &apple_ans_host_j120 },
 	{ .compatible = "apple,s8000-pcie", .data = &apple_ans_host_s8003 },
-	{ .compatible = "apple,s8001-pcie", .data = &apple_ans_host_s8001 },
+	/* The A9X carries the A9's S3E controller (ADT pci-l1pm-control 0x4044000f). */
+	{ .compatible = "apple,s8001-pcie", .data = &apple_ans_host_s8003 },
 	{ .compatible = "apple,s8003-pcie", .data = &apple_ans_host_s8003 },
 	{ .compatible = "apple,t8010-pcie", .data = &apple_ans_host_t8010 },
 	{ .compatible = "apple,t8011-pcie", .data = &apple_ans_host_t8011 },
