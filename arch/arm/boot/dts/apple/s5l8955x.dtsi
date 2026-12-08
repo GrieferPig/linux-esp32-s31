@@ -119,7 +119,7 @@
 		};
 	};
 
-	uart_clk: clock-24000000 {
+	refclk24mhz: uart_clk: clock-24000000 {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
 		clock-frequency = <24000000>;
@@ -188,6 +188,8 @@
 			compatible = "apple,s5l8955x-otgphy";
 			reg = <0x6000000 0x1000>,
 			      <0xf108000 0x1000>;
+			clocks = <&refclk24mhz>;
+			clock-names = "ref";
 			#phy-cells = <1>;
 			status = "okay";
 		};
