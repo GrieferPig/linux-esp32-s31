@@ -279,3 +279,28 @@
 &gfx_asc {
 	apple,firmware-build = "21b91";
 };
+
+/*
+ * iBoot leaves disp0_hilo off here, and the LCD pipe scans out without it.
+ * The PMGR does not raise it from Linux either: the state register reads
+ * back 0xb000b4f, clock gated with its parent reported off, although
+ * disp0_ppp is on. Held as on the XS family, the power controller fails to
+ * probe and neither the boot framebuffer nor the display pipe come up.
+ */
+&ps_disp0_hilo {
+	/delete-property/ apple,always-on;
+	/delete-property/ apple,manual-pm;
+};
+
+&framebuffer0 {
+	power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_ppp>;
+};
+
+&disp0 {
+	power-domains = <&ps_disp0_busif>, <&ps_disp0_fe>,
+			<&ps_disp0_be>, <&ps_disp0_gp0>,
+			<&ps_disp0_gp1>, <&ps_disp0_ppp>,
+			<&ps_mipi_dsi>;
+	power-domain-names = "busif", "fe", "be", "gp0", "gp1",
+			     "ppp", "mipi";
+};
