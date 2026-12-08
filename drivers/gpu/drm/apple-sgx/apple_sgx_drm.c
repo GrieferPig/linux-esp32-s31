@@ -16,6 +16,10 @@
  * One the screen may show (APPLE_SGX_BO_SCANOUT) of the screen's size is
  * physically contiguous instead, from CMA when it has the room (the display
  * has no IOMMU): KMS then shows it by pointing the display at it.
+ * A dma-buf from another device (a video decoder's frames) is imported as
+ * one of these too: its exporter's pages, mapped for the GPU as they are
+ * and at an address picked here, no copy; renders that list it wait for
+ * the fences in its reservation object and add theirs, as for any other.
  * Addresses the kernel picks get a guard page after them: the VDM reads
  * ahead, and a read past a buffer should fault rather than land in the
  * next one.
@@ -57,6 +61,7 @@
  */
 
 #include <linux/debugfs.h>
+#include <linux/dma-buf.h>
 #include <linux/dma-fence.h>
 #include <linux/dma-mapping.h>
 #include <linux/dma-resv.h>
@@ -175,6 +180,7 @@ struct apple_sgx_bo {
 		struct drm_gem_dma_object dma;
 	};
 	bool contig;
+	bool imported;			/* another device's dma-buf: base.sgt is its exporter's */
 	struct drm_mm_node node;	/* its GPU address, and a guard page */
 	u32 flags;			/* APPLE_SGX_BO_* */
 	u32 mapped;			/* bytes the PTEs cover */
@@ -320,7 +326,12 @@ static struct drm_gem_object *sgx_gem_create_object(struct drm_device *drm, size
 	return &bo->base.base;
 }
 
-/* Pin the pages, find the buffer a GPU address, and write its PTEs. */
+/* Pin the pages, find the buffer a GPU address, and write its PTEs.  An
+ * imported buffer's pages are its exporter's, already mapped for this
+ * device (the A5's bus addresses are its physical ones): no assumption
+ * that they are contiguous, but every piece has to start on a page, lie
+ * below 4 GiB and, but for the last, be whole pages -- the MMU's PTEs are
+ * page frames.  What lies past the object's size is not mapped. */
 static int sgx_bo_map(struct apple_sgx_drm *sdrm, struct apple_sgx_bo *bo, u32 va)
 {
 	size_t size = bo->base.base.size;
@@ -330,7 +341,9 @@ static int sgx_bo_map(struct apple_sgx_drm *sdrm, struct apple_sgx_bo *bo, u32 v
 	u32 pte, at;
 	int ret;
 
-	if (!bo->contig) {
+	if (bo->imported) {
+		sgt = bo->base.sgt;
+	} else if (!bo->contig) {
 		sgt = drm_gem_shmem_get_pages_sgt(&bo->base);
 		if (IS_ERR(sgt))
 			return PTR_ERR(sgt);
@@ -374,11 +387,21 @@ static int sgx_bo_map(struct apple_sgx_drm *sdrm, struct apple_sgx_bo *bo, u32 v
 			at += size;
 	} else {
 		for_each_sgtable_dma_sg(sgt, sg, i) {
-			ret = apple_sgx_mmu_map(sdrm->sgx, at, sg_dma_address(sg), sg_dma_len(sg),
-						pte);
+			dma_addr_t pa = sg_dma_address(sg);
+			size_t len = sg_dma_len(sg);
+
+			if ((pa & (SGX_PAGE_SIZE - 1)) || (u64)pa + len > SZ_4G ||
+			    ((len & (SGX_PAGE_SIZE - 1)) && i + 1 < sgt->nents)) {
+				ret = -EINVAL;
+				break;
+			}
+			len = min_t(size_t, ALIGN(len, SGX_PAGE_SIZE), size - (at - bo->node.start));
+			ret = apple_sgx_mmu_map(sdrm->sgx, at, pa, len, pte);
 			if (ret)
 				break;
-			at += sg_dma_len(sg);
+			at += len;
+			if (at - bo->node.start == size)
+				break;
 		}
 	}
 	bo->mapped = at - bo->node.start;
@@ -435,6 +458,46 @@ static int sgx_bo_new(struct drm_device *drm, struct drm_file *file, u64 size, u
 	/* the handle holds it now, or it goes */
 	drm_gem_object_put(&bo->base.base);
 	return ret;
+}
+
+/*
+ * A dma-buf another device exported (PRIME import; the render node's own
+ * come back as the object they are): a shmem object over the exporter's
+ * sg_table (the shmem helpers map, vmap and free imports through the
+ * dma-buf), mapped into the GPU's address space like any buffer object, at
+ * an address picked here -- GEM_INFO tells it.  Its reservation object
+ * becomes the dma-buf's when this returns, so renders that list it wait for
+ * the exporter's fences and add theirs where the exporter (and every other
+ * importer) sees them; the job's reference on the object holds the
+ * attachment, and with it the memory, until the render is done.
+ */
+static struct drm_gem_object *sgx_gem_prime_import_sg_table(struct drm_device *drm,
+							    struct dma_buf_attachment *attach,
+							    struct sg_table *sgt)
+{
+	struct apple_sgx_drm *sdrm = to_sgx_drm(drm);
+	struct drm_gem_object *obj;
+	struct apple_sgx_bo *bo;
+	int ret;
+
+	if (attach->dmabuf->size > SGX_MAX_BO_SIZE)
+		return ERR_PTR(-EINVAL);
+	obj = drm_gem_shmem_prime_import_sg_table(drm, attach, sgt);
+	if (IS_ERR(obj))
+		return obj;
+	bo = to_sgx_bo(obj);
+	bo->imported = true;
+	bo->serial = atomic64_inc_return(&sdrm->bo_serial);
+	ret = sgx_bo_map(sdrm, bo, 0);
+	if (ret) {
+		/* (not an import yet -- the caller sets import_attach once this
+		 * returns, and unmaps the sg_table itself on an error: the free
+		 * must not) */
+		bo->base.sgt = NULL;
+		drm_gem_object_put(obj);
+		return ERR_PTR(ret);
+	}
+	return obj;
 }
 
 static int sgx_ioctl_gem_create(struct drm_device *drm, void *data, struct drm_file *file)
@@ -1263,6 +1326,7 @@ static const struct drm_driver sgx_drm_driver = {
 	.num_ioctls = ARRAY_SIZE(sgx_ioctls),
 	.fops = &sgx_drm_fops,
 	.gem_create_object = sgx_gem_create_object,
+	.gem_prime_import_sg_table = sgx_gem_prime_import_sg_table,
 	.dumb_create = sgx_dumb_create,
 	.name = "apple_sgx",
 	.desc = "Apple S5L8940X PowerVR SGX543MP2",
