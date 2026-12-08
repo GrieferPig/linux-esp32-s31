@@ -20,8 +20,6 @@ description: |
   A5's, so it has no S5L8940X fallback.
 
   The S5L8955X (A6X) has the A6's PMGR offsets but its own OTG tuning.
-  Its PHY keeps the state the boot firmware left, so it takes no
-  reference clock.
 
 select:
   properties:
@@ -76,19 +74,9 @@ properties:
 required:
   - compatible
   - reg
+  - clocks
+  - clock-names
   - '#phy-cells'
-
-allOf:
-  - if:
-      properties:
-        compatible:
-          not:
-            contains:
-              const: apple,s5l8955x-otgphy
-    then:
-      required:
-        - clocks
-        - clock-names
 
 additionalProperties: false
 
@@ -113,5 +101,7 @@ examples:
     phy@6000000 {
         compatible = "apple,s5l8955x-otgphy";
         reg = <0x6000000 0x1000>, <0xf108000 0x1000>;
+        clocks = <&refclk24mhz>;
+        clock-names = "ref";
         #phy-cells = <1>;
     };
