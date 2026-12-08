@@ -16,6 +16,8 @@
 	aliases {
 		als0 = &als5c;	/* the loader copies the ADT's alsCalibration here */
 		als1 = &als29;	/* the same record, for the sensor at 0x29 */
+		bluetooth0 = &bluetooth;
+		serial1 = &serial1;
 		serial5 = &serial5;
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi0;
@@ -82,6 +84,28 @@
 		};
 	};
 
+};
+
+/*
+ * The BCM4350C5's Bluetooth on UART1, from the ADT uart1/bluetooth node of
+ * J96 and J97 (the same in both): power enable on D2207 GPIO 2, BT_WAKE on
+ * AP GPIO 72, 3 Mbit/s transport-speed. The Patchram follows the Wi-Fi
+ * module vendor (USI or Murata) that brcmfmac reads from the OTP.
+ */
+&serial1 {
+	pinctrl-0 = <&uart1_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "apple,t7000-bcm4350c5-bt";
+		current-speed = <115200>;
+		max-speed = <3000000>;
+		shutdown-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl 72 GPIO_ACTIVE_HIGH>;
+		apple,wlan = <&wifi0>;
+	};
 };
 
 /* The bq27540 gauge on UART5's HDQ line (ADT uart5/gas-gauge). */
@@ -249,8 +273,11 @@
 			compatible = "apple,d2207-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
-			/* Only REG_ON (3) is used; the others stay as iBoot left them. */
-			gpio-reserved-ranges = <0 3>, <4 6>, <11 1>, <13 8>;
+			/*
+			 * Lines 2 and 3 are the Bluetooth and Wi-Fi REG_ON; the
+			 * reserved ones stay as iBoot left them.
+			 */
+			gpio-reserved-ranges = <0 2>, <4 6>, <11 1>, <13 8>;
 			/* Lines 10 and 12 are the Smart Cover hall sensors. */
 			interrupt-controller;
 			#interrupt-cells = <2>;
