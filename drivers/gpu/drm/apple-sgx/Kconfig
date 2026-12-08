@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config DRM_APPLE_SGX
-	tristate "Apple S5L8940X/S5L8950X PowerVR SGX543MP2/MP3"
+	tristate "Apple S5L8940X/8950X SGX543MP2/MP3, S5L8955X SGX554MP4"
 	depends on DRM
 	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on COMMON_CLK && OF
@@ -19,6 +19,14 @@ config DRM_APPLE_SGX
 	  queued to the microkernel; KMS on the boot framebuffer, which the
 	  2D engine copies frames into.  Also fbcon's fills and copies on
 	  the 2D engine, and research tools in debugfs (apple-sgx/).
+
+	  The A6X's (S5L8955X) SGX554MP4 is only identified: switched on
+	  and its master's ID and revision read.  The module parameter
+	  a6x_init, or debugfs apple-sgx/a6x a step at a time, initialises
+	  it as iOS 10 does and reads every core back; there is no
+	  microkernel for it.
+
+	  Built as a module, fbcon's fills and copies stay on the CPU.
 
 	  The render node's interface is experimental and will change.
 

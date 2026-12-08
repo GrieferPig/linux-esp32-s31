@@ -275,7 +275,7 @@ struct sgx_variant {
 	u32 limm_pair[2];		/* LIMMs with 0x02800900, each followed at
 					 * +0x18 by one with the 6f8 program's
 					 * address >> 4 */
-	u32 bif_mmu_ctrl;		/* (MASTER_)BIF_MMU_CTRL */
+	u32 bif_mmu_ctrl;		/* (MASTER_)BIF_MMU_CTRL; 0: not written */
 	bool tables;			/* the A5's tables and buffers 794-7a0 */
 	u32 clock_khz;			/* the core's, measured (apple_sgx.h) */
 	u32 details_entry;		/* the render details' entry 0; entry 1 is
@@ -283,6 +283,21 @@ struct sgx_variant {
 	bool irq_completion;		/* its SW_EVENT marks renders done: take
 					 * the interrupt by default and check
 					 * renders from it */
+
+	/* initSGX's values, where the GPUs differ */
+	const char *gpu;		/* for messages */
+	u16 core_id;			/* MASTER_CORE_ID[31:16]; 0: not known */
+	bool cores_less_one;		/* MASTER_CORE_ID[11:8] is the count - 1 */
+	bool master_core_both;		/* MASTER_CORE: count - 1 in bits 3:0 and 7:4 */
+	bool clocks_per_core;		/* module clocks into each core's bank, not bank 0 */
+	u32 core_reset;			/* the cores' SOFT_RESET under the master's, on
+					 * a second initialisation (0: none) */
+	u32 slc_ctrl;
+	u32 reg_804, reg_a74;
+	bool reg_ab8;			/* 0xab8 written 0 */
+	/* No microkernel, nothing iOS's: the GPU is identified at probe and
+	 * initialised only when asked (a6x_init, debugfs a6x) */
+	bool bringup;
 };
 
 /* SGXDriver543: loader 0x80bf9754, setup 0x80bfa080, fill 0x80bfa884. */
@@ -314,6 +329,11 @@ static const struct sgx_variant sgx_a5 = {
 	.tables		= true,
 	.clock_khz	= 256500,
 	.details_entry	= 0x20,		/* 0x80bf74f4; the TA command's +0x58 */
+	.gpu		= "SGX543",
+	.core_id	= SGX_ID_543,
+	.slc_ctrl	= SGX_SLC_CTRL_VAL,
+	.reg_804	= 0x5e0,
+	.reg_a74	= 0x0da08200,
 };
 
 /* SGXDriver543RC2: initSGX 0x80ad0048 (clock helpers 0x80acfdd4 and
@@ -356,6 +376,48 @@ static const struct sgx_variant sgx_a6 = {
 	 * details + 0x18 in the TA command, and the RT init leaves entry 1's
 	 * constants at +0x9c + 8 */
 	.details_entry	= 0x18,
+	.gpu		= "SGX543",
+	.core_id	= SGX_ID_543,
+	.slc_ctrl	= SGX_SLC_CTRL_VAL,
+	.reg_804	= 0x5e0,
+	.reg_a74	= 0x0da08200,
+};
+
+/*
+ * The A6X (S5L8955X): an SGX554MP4, run by iOS 10.2.1's SGXDriver554 on the
+ * iPad 4 (P103).  Its initSGX (0x80e5503c, mode 1 at the first start from
+ * 0x80e55012, 2 or 3 on the way back from a power state from 0x80e55ec4)
+ * writes what the A5's does, in the same order, but for:
+ *
+ *  - the core count: MASTER_CORE_ID[11:8] + 1 (0x80e52c84), and three
+ *    "other" cores' boot entries written in a fixed loop (0x80e5535e):
+ *    four cores, the field reading 3;
+ *  - MASTER_CORE: count - 1 in both nibbles (0x80e551c2);
+ *  - the module clocks (0x80e54e28): the A5's values, into each core's
+ *    bank rather than through bank 0;
+ *  - on modes 2 and 3 only, the cores' SOFT_RESET 0xfefff through bank 0
+ *    while the master's is held, cleared after it (0x80e55214);
+ *  - SLC_CTRL 0x0044ce00 (literal at 0x80e553c8), bypass 0x04000000;
+ *  - 0x804 = 0xc00, 0xa74 = 0x11a08200 (0x80e55684), and 0xab8 = 0;
+ *  - no BIF_MMU_CTRL, in the master's bank or the cores'.
+ *
+ * Its CORE_ID is not known, and there is no microkernel for it here: this
+ * variant names what initSGX writes, and the driver goes no further than
+ * initialising the GPU and reading every core back when asked.
+ */
+static const struct sgx_variant sgx_a6x = {
+	.kext		= "SGXDriver554 (S5L8955X), iOS 10.2.1",
+	.bif_mmu_ctrl	= 0,
+	.gpu		= "SGX554",
+	.cores_less_one	= true,
+	.master_core_both = true,
+	.clocks_per_core = true,
+	.core_reset	= 0x000fefff,
+	.slc_ctrl	= 0x0044ce00,
+	.reg_804	= 0xc00,
+	.reg_a74	= 0x11a08200,
+	.reg_ab8	= true,
+	.bringup	= true,
 };
 
 /* POWER's Data[1], and what the microkernel sets in the power status when
@@ -552,7 +614,9 @@ static u32 sgx_modes(unsigned int m, const u8 *shifts, int n)
 	return v;
 }
 
-static void sgx_init(struct apple_sgx *sgx)
+/* again: the GPU was initialised before (iOS's path back from a power
+ * state), which on the SGX554 resets the cores as well. */
+static void sgx_init(struct apple_sgx *sgx, bool again)
 {
 	/* CLKGATECTL: ISP, ISP2, TSP, TE, MTE, DPM, VDM, PDS, IDXFIFO, TA,
 	 * BIF_CORE.  CLKGATECTL2: PBE, TCU_L2, UCACHEL2, USE0, ITR0, TEX0,
@@ -560,17 +624,21 @@ static void sgx_init(struct apple_sgx *sgx)
 	static const u8 ctl[] = { 0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20 };
 	static const u8 ctl2[] = { 0, 2, 4, 6, 8, 10, 14, 16, 18, 22, 24, 26 };
 	static const u8 master2[] = { 2, 4, 6, 8 };
+	const struct sgx_variant *v = sgx->var;
 	unsigned int m = clock_mode, i;
-	u32 cores = 0, bypass = SGX_SLC_BYPASS_VAL;
+	u32 cores = 0, bypass = SGX_SLC_BYPASS_VAL, core = sgx->ncores - 1;
+	u32 c1, c2;
 
 	for (i = 0; i < sgx->ncores; i++)
 		cores |= m << (2 * i);
 	if (sgx->brn_31195)
 		bypass |= SGX_SLC_BYPASS_BRN_31195;
+	if (v->master_core_both)
+		core |= core << 4;
 
 	/* Which cores exist, and the master's and each core's clocks.  The
 	 * cores have no clock until MASTER_CLKGATECTL gives them one. */
-	sgx_write(sgx, SGX_MASTER_CORE, sgx->ncores - 1);
+	sgx_write(sgx, SGX_MASTER_CORE, core);
 	sgx_write(sgx, SGX_MASTER_CLKGATECTL2,
 		  sgx_modes(m, master2, ARRAY_SIZE(master2)) | 1);
 	sgx_write(sgx, SGX_MASTER_CLKGATECTL, cores);
@@ -578,19 +646,30 @@ static void sgx_init(struct apple_sgx *sgx)
 	/* Reset, with the system-level cache set up while it is held. */
 	sgx_write(sgx, SGX_MASTER_SOFT_RESET,
 		  SGX_MASTER_RESET_ALL | GENMASK(sgx->ncores - 1, 0));
-	sgx_write(sgx, SGX_MASTER_SLC_CTRL, SGX_SLC_CTRL_VAL);
+	if (again && v->core_reset)
+		sgx_write(sgx, SGX_BCAST + SGX_SOFT_RESET, v->core_reset);
+	sgx_write(sgx, SGX_MASTER_SLC_CTRL, v->slc_ctrl);
 	sgx_write(sgx, SGX_MASTER_SLC_CTRL_BYPASS, bypass);
 	sgx_write(sgx, SGX_MASTER_SOFT_RESET, 0);
+	if (again && v->core_reset)
+		sgx_write(sgx, SGX_BCAST + SGX_SOFT_RESET, 0);
 	/* The DDK waits 100 SGX clocks here: 1 us at ~100 MHz. */
 	udelay(10);
 
-	/* Every core's module clocks, through the broadcast bank.  Bit 28
-	 * (SYSTEM_CLKG) goes with mode 1 only, as iOS has it. */
-	sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL,
-		  sgx_modes(m, ctl, ARRAY_SIZE(ctl)) |
-		  (m == 1 ? BIT(28) : 0));
-	sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL2,
-		  sgx_modes(m, ctl2, ARRAY_SIZE(ctl2)));
+	/* Every core's module clocks, through the broadcast bank or (the
+	 * SGX554) each core's own.  Bit 28 (SYSTEM_CLKG) goes with mode 1
+	 * only, as iOS has it. */
+	c1 = sgx_modes(m, ctl, ARRAY_SIZE(ctl)) | (m == 1 ? BIT(28) : 0);
+	c2 = sgx_modes(m, ctl2, ARRAY_SIZE(ctl2));
+	if (v->clocks_per_core) {
+		for (i = 0; i < sgx->ncores; i++) {
+			sgx_write(sgx, SGX_CORE(i) + SGX_CLKGATECTL, c1);
+			sgx_write(sgx, SGX_CORE(i) + SGX_CLKGATECTL2, c2);
+		}
+	} else {
+		sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL, c1);
+		sgx_write(sgx, SGX_BCAST + SGX_CLKGATECTL2, c2);
+	}
 	sgx_write(sgx, SGX_BCAST + SGX_REG_310, 1);
 }
 
@@ -910,10 +989,14 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_TILE1, 0xbeffe00);	/* 0xe0000000-0xefffffff */
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_TILE2, 0xcffff00);	/* 0xf0000000-0xffffffff */
 	sgx_write(sgx, SGX_BCAST + SGX_BIF_CTRL_INVAL, 8);
-	/* 2 on the A5; the A6 adds bit 0 (the DDK's PREFETCHING_ON) */
-	sgx_write(sgx, SGX_MASTER_BIF_MMU_CTRL, sgx->var->bif_mmu_ctrl);
-	for (n = 0; n < sgx->ncores; n++)
-		sgx_write(sgx, SGX_CORE(n) + SGX_BIF_MMU_CTRL, sgx->var->bif_mmu_ctrl);
+	/* 2 on the A5; the A6 adds bit 0 (the DDK's PREFETCHING_ON); the
+	 * SGX554's initSGX writes none */
+	if (sgx->var->bif_mmu_ctrl) {
+		sgx_write(sgx, SGX_MASTER_BIF_MMU_CTRL, sgx->var->bif_mmu_ctrl);
+		for (n = 0; n < sgx->ncores; n++)
+			sgx_write(sgx, SGX_CORE(n) + SGX_BIF_MMU_CTRL,
+				  sgx->var->bif_mmu_ctrl);
+	}
 	sgx_write(sgx, SGX_MASTER_BIF_CTRL, 0);
 	udelay(10);
 
@@ -928,9 +1011,11 @@ static void sgx_uk_regs(struct apple_sgx *sgx)
 	sgx_write(sgx, SGX_BCAST + 0xabc, 0x4c);
 	sgx_write(sgx, SGX_BCAST + 0xaa0, 0x7fffffff);
 	sgx_write(sgx, SGX_BCAST + 0x818, 0);
-	sgx_write(sgx, SGX_BCAST + 0x804, 0x5e0);
+	sgx_write(sgx, SGX_BCAST + 0x804, sgx->var->reg_804);
 	sgx_write(sgx, SGX_BCAST + 0x814, 0xffff);
-	sgx_write(sgx, SGX_BCAST + 0xa74, 0x0da08200);
+	sgx_write(sgx, SGX_BCAST + 0xa74, sgx->var->reg_a74);
+	if (sgx->var->reg_ab8)
+		sgx_write(sgx, SGX_BCAST + 0xab8, 0);
 	sgx_write(sgx, SGX_BCAST + 0xb30, 0x100);
 	sgx_write(sgx, SGX_MASTER_REG_4808, 4);
 	sgx_write(sgx, SGX_MASTER_REG_4144, 1000);
@@ -1014,7 +1099,7 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 	}
 
 	/* From a clean GPU: clocks and master reset again, then load. */
-	sgx_init(sgx);
+	sgx_init(sgx, true);
 	sgx_uk_fill(sgx, fw->data + le32_to_cpu(h->data_off),
 		    fw->data + le32_to_cpu(h->const_off));
 	/* sgx_uk_regs() invalidates the MMU's caches (BIF_CTRL_INVAL): what
@@ -2236,7 +2321,9 @@ static int sgx_fb_copy_safe(struct apple_sgx *sgx, u32 sx, u32 sy, u32 dx, u32 d
  * qualifies (simplefb did).  simpledrm's fbdev draws into a shadow in system
  * memory (smem_start 0) that it copies out itself, so with it fbcon stays on
  * the CPU and this hook is not set. */
-extern struct fb_info *registered_fb[FB_MAX];	/* fbmem.c; both built in */
+#if IS_BUILTIN(CONFIG_DRM_APPLE_SGX)
+extern struct fb_info *registered_fb[FB_MAX];	/* fbmem.c, not exported */
+#endif
 static struct apple_sgx *sgx_fbcon;
 static struct fb_ops sgx_fbcon_ops;
 static const struct fb_ops *sgx_fbcon_cpu;
@@ -2262,7 +2349,12 @@ static void sgx_fbcon_copyarea(struct fb_info *info, const struct fb_copyarea *a
 
 static void sgx_fbcon_hook(struct apple_sgx *sgx)
 {
+#if IS_BUILTIN(CONFIG_DRM_APPLE_SGX)
 	struct fb_info *info = registered_fb[0];
+#else
+	/* (fbmem.c's table is not exported: a module leaves fbcon on the CPU) */
+	struct fb_info *info = NULL;
+#endif
 
 	if (sgx->fb_hooked || !sgx->fb_w || !info)
 		return;
@@ -2415,6 +2507,17 @@ static int sgx_boot(struct apple_sgx *sgx)
 {
 	unsigned long flags;
 	int ret;
+
+	/* Every way to a microkernel start comes here (autoboot, the render
+	 * node's first open, a restart after a hang, debugfs): a GPU without
+	 * one stays as it is, its 2D engine and renders refused. */
+	if (sgx->var->bringup) {
+		spin_lock_irqsave(&sgx->blt_lock, flags);
+		sgx->boot_result = -ENODEV;
+		spin_unlock_irqrestore(&sgx->blt_lock, flags);
+		dev_info(sgx->dev, "no microkernel for the %s: not started\n", sgx->var->gpu);
+		return -ENODEV;
+	}
 
 	spin_lock_irqsave(&sgx->blt_lock, flags);
 	sgx->boot_result = 0;
@@ -2572,6 +2675,237 @@ static const struct file_operations sgx_cmd_fops = {
 	.llseek = noop_llseek,
 };
 
+/* ---- the A6X's SGX554MP4: identified, initialised on request ------------- */
+
+/*
+ * The S5L8955X's GPU is not one this driver can run: no microkernel, and
+ * its CORE_ID never seen.  At probe it is powered and identified from the
+ * master's bank alone -- the one bank that answers before anything is
+ * written -- and the driver stays bound with no core bank open, debugfs
+ * apple-sgx/regs showing the master.  Going further is asked for, a step
+ * at a time, so that each step's log can be read before the next is
+ * tried (a read of a bank that does not answer hangs the bus):
+ *
+ *   echo init > apple-sgx/a6x        initSGX's clocks, reset and system-
+ *                                    level cache (iOS's first start), then
+ *                                    each core's ID and revision
+ *   echo init-again > apple-sgx/a6x  the same as iOS's way back from a
+ *                                    power state: the cores reset too
+ *   echo screen > apple-sgx/a6x      the render node and KMS (no 2D
+ *                                    engine: a screen only where the
+ *                                    display controller can be pointed)
+ *
+ * a6x_init=1 runs "init" then "screen" at probe.
+ */
+static bool a6x_init;
+module_param(a6x_init, bool, 0444);
+MODULE_PARM_DESC(a6x_init,
+		 "S5L8955X (A6X): at probe, after identifying the SGX554, initialise it, read every core and register the screen (default off: identify only; debugfs apple-sgx/a6x by steps)");
+
+static unsigned int a6x_cores;
+module_param(a6x_cores, uint, 0444);
+MODULE_PARM_DESC(a6x_cores,
+		 "S5L8955X: cores to initialise and read (default 0: MASTER_CORE_ID's count, used only if it is 4)");
+
+/* (no console line is sure to get out over USB if the next read hangs
+ * the bus: a moment for it) */
+static void sgx_a6x_say(void)
+{
+	msleep(50);
+}
+
+/* The master's bank, as found: no write before.  -ENODEV: no answer. */
+static int sgx_a6x_identify(struct apple_sgx *sgx, struct resource *res)
+{
+	struct device *dev = sgx->dev;
+	u32 id, rev, field;
+
+	dev_info(dev, "%s: powered (GFX_SYS, GFX); reading MASTER_CORE_ID at %pa + 0x%x\n",
+		 sgx->var->gpu, &res->start, SGX_MASTER_CORE_ID);
+	sgx_a6x_say();
+	id = sgx_read(sgx, SGX_MASTER_CORE_ID);
+	if (!id || id == ~0u) {
+		dev_err(dev, "MASTER_CORE_ID 0x%08x: the master does not answer -- not powered?\n",
+			id);
+		return -ENODEV;
+	}
+	rev = sgx_read(sgx, SGX_MASTER_CORE_REVISION);
+	field = SGX_CORE_ID_CORES(id);
+	sgx->core_id = id;
+	sgx->core_rev = rev;
+	dev_info(dev, "MASTER_CORE_ID 0x%08x: ID 0x%04x, cores field %u (%u core(s) as SGXDriver554 counts, %u as SGXDriver543 does); MASTER_CORE_REVISION 0x%08x (%u.%u.%u)\n",
+		 id, SGX_CORE_ID_ID(id), field, field + 1, field, rev,
+		 (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff);
+	dev_info(dev, "as left: MASTER_CORE 0x%08x CLKGATECTL 0x%08x CLKGATESTATUS 0x%08x CLKGATECTL2 0x%08x CLKGATESTATUS2 0x%08x SOFT_RESET 0x%08x\n",
+		 sgx_read(sgx, SGX_MASTER_CORE), sgx_read(sgx, SGX_MASTER_CLKGATECTL),
+		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS), sgx_read(sgx, SGX_MASTER_CLKGATECTL2),
+		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS2), sgx_read(sgx, SGX_MASTER_SOFT_RESET));
+	if (SGX_CORE_ID_ID(id) == SGX_ID_543)
+		dev_warn(dev, "an SGX543's ID: not the SGX554 iOS 10 runs here\n");
+	return 0;
+}
+
+/* initSGX's register part (sgx_a6x), then every core read back.  Under
+ * sgx->lock. */
+static int sgx_a6x_init(struct apple_sgx *sgx, bool again)
+{
+	struct device *dev = sgx->dev;
+	u32 id = sgx->core_id, rev = sgx->core_rev, cid, crev, cst;
+	unsigned int n;
+	unsigned int cores = SGX_CORE_ID_CORES(id) + (sgx->var->cores_less_one ? 1 : 0);
+
+	if (clock_mode != 1) {
+		dev_err(dev, "the %s is brought up with clock_mode=1 only\n", sgx->var->gpu);
+		return -EINVAL;
+	}
+	if (a6x_cores) {
+		cores = a6x_cores;
+	} else if (cores != 4) {
+		dev_err(dev, "MASTER_CORE_ID 0x%08x counts %u core(s), not the four SGXDriver554 sets up: not initialised (a6x_cores=N to go on)\n",
+			id, cores);
+		return -ENODEV;
+	}
+	if (cores > SGX_MAX_CORES || SGX_CORE(cores) > sgx->size) {
+		dev_err(dev, "%u cores do not fit the register window (0x%llx)\n",
+			cores, (unsigned long long)sgx->size);
+		return -EINVAL;
+	}
+
+	sgx->ncores = cores;
+	dev_info(dev, "initialising the %s as SGXDriver554's initSGX does%s: %u cores, MASTER_CORE 0x%02x, SLC_CTRL 0x%08x\n",
+		 sgx->var->gpu, again ? " on its way back from a power state (cores reset)" : "",
+		 cores, (cores - 1) | (cores - 1) << 4, sgx->var->slc_ctrl);
+	sgx_a6x_say();
+	sgx_init(sgx, again);
+	dev_info(dev, "master: CORE 0x%08x CLKGATECTL 0x%08x CLKGATESTATUS 0x%08x CLKGATECTL2 0x%08x CLKGATESTATUS2 0x%08x SOFT_RESET 0x%08x SLC_CTRL 0x%08x BYPASS 0x%08x\n",
+		 sgx_read(sgx, SGX_MASTER_CORE), sgx_read(sgx, SGX_MASTER_CLKGATECTL),
+		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS), sgx_read(sgx, SGX_MASTER_CLKGATECTL2),
+		 sgx_read(sgx, SGX_MASTER_CLKGATESTATUS2), sgx_read(sgx, SGX_MASTER_SOFT_RESET),
+		 sgx_read(sgx, SGX_MASTER_SLC_CTRL), sgx_read(sgx, SGX_MASTER_SLC_CTRL_BYPASS));
+
+	/* The cores' banks, one at a time, each announced first.  One that
+	 * does not answer as the master does stops it there: the banks after
+	 * it are not read, and only those before it stay open (regs). */
+	for (n = 0; n < cores; n++) {
+		dev_info(dev, "core %u: reading its bank at +0x%05x\n", n, SGX_CORE(n));
+		sgx_a6x_say();
+		cid = sgx_read(sgx, SGX_CORE(n) + SGX_CORE_ID);
+		crev = sgx_read(sgx, SGX_CORE(n) + SGX_CORE_REVISION);
+		cst = sgx_read(sgx, SGX_CORE(n) + SGX_CLKGATESTATUS);
+		dev_info(dev, "core %u: CORE_ID 0x%08x CORE_REVISION 0x%08x CLKGATESTATUS 0x%08x%s\n",
+			 n, cid, crev, cst, cid == id && crev == rev ? "" : " -- not the master's");
+		if (cid != id || crev != rev) {
+			dev_err(dev, "core %u does not answer as the master does: stopped there, %u core bank(s) open\n",
+				n, n);
+			sgx->ncores = n;
+			return -EIO;
+		}
+	}
+	dev_info(dev, "%sMP%u rev %u.%u.%u: %u cores up, clocks on; no microkernel\n",
+		 sgx->var->gpu, cores, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff, cores);
+	return 0;
+}
+
+/* The render node and KMS, once the cores answer.  Under sgx->lock. */
+static int sgx_a6x_screen(struct apple_sgx *sgx)
+{
+	int ret;
+
+	if (!sgx->ncores)
+		return -EAGAIN;		/* "init" first */
+	if (sgx->drm)
+		return 0;
+	ret = apple_sgx_drm_init(sgx);
+	if (ret)
+		dev_err(sgx->dev, "render node and screen: %d\n", ret);
+	return ret;
+}
+
+static int sgx_a6x_show(struct seq_file *s, void *unused)
+{
+	struct apple_sgx *sgx = s->private;
+	u32 id = sgx->core_id;
+
+	mutex_lock(&sgx->lock);
+	seq_printf(s, "gpu %s\nMASTER_CORE_ID 0x%08x (ID 0x%04x, cores field %u)\nMASTER_CORE_REVISION 0x%08x\n",
+		   sgx->var->gpu, id, SGX_CORE_ID_ID(id), SGX_CORE_ID_CORES(id), sgx->core_rev);
+	seq_printf(s, "cores initialised %u\nscreen %s\n", sgx->ncores,
+		   sgx->drm ? (sgx->kms ? "registered" : "render node only") : "no");
+	mutex_unlock(&sgx->lock);
+	return 0;
+}
+
+static int sgx_a6x_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sgx_a6x_show, inode->i_private);
+}
+
+static ssize_t sgx_a6x_write(struct file *file, const char __user *ubuf,
+			     size_t len, loff_t *ppos)
+{
+	struct apple_sgx *sgx = ((struct seq_file *)file->private_data)->private;
+	char buf[16], *cmd;
+	int ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	cmd = strim(buf);
+
+	mutex_lock(&sgx->lock);
+	if (!strcmp(cmd, "init"))
+		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, false);
+	else if (!strcmp(cmd, "init-again"))
+		ret = sgx->drm ? -EBUSY : sgx_a6x_init(sgx, true);
+	else if (!strcmp(cmd, "screen"))
+		ret = sgx_a6x_screen(sgx);
+	else
+		ret = -EINVAL;
+	mutex_unlock(&sgx->lock);
+	return ret ? ret : len;
+}
+
+static const struct file_operations sgx_a6x_fops = {
+	.owner = THIS_MODULE,
+	.open = sgx_a6x_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+	.write = sgx_a6x_write,
+};
+
+/* The rest of the probe for the S5L8955X: identified, then bound with only
+ * the master's bank open, unless a6x_init asks for more. */
+static int sgx_a6x_probe(struct apple_sgx *sgx, struct resource *res)
+{
+	int ret;
+
+	ret = sgx_a6x_identify(sgx, res);
+	if (ret)
+		return ret;
+
+	sgx->debugfs = debugfs_create_dir("apple-sgx", NULL);
+	debugfs_create_file("regs", 0400, sgx->debugfs, sgx, &sgx_regs_fops);
+	debugfs_create_file("a6x", 0600, sgx->debugfs, sgx, &sgx_a6x_fops);
+	platform_set_drvdata(to_platform_device(sgx->dev), sgx);
+
+	if (!a6x_init) {
+		dev_info(sgx->dev, "identified only; a6x_init=1 or debugfs apple-sgx/a6x to go further\n");
+		return 0;
+	}
+	mutex_lock(&sgx->lock);
+	ret = sgx_a6x_init(sgx, false);
+	if (!ret)
+		ret = sgx_a6x_screen(sgx);
+	mutex_unlock(&sgx->lock);
+	/* (bound all the same: regs and a6x say what happened) */
+	if (ret)
+		dev_err(sgx->dev, "a6x_init stopped: %d\n", ret);
+	return 0;
+}
+
 /* ---- the device ----------------------------------------------------------- */
 
 static void sgx_power_off(void *data)
@@ -2640,14 +2974,19 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	/* (the A6X: identified only, unless asked) */
+	if (sgx->var->bringup)
+		return sgx_a6x_probe(sgx, res);
+
 	/* The master answers as soon as it has power.  ncores is still 0, so
 	 * only master reads get through. */
 	id = sgx_read(sgx, SGX_MASTER_CORE_ID);
 	rev = sgx_read(sgx, SGX_MASTER_CORE_REVISION);
 	cores = SGX_CORE_ID_CORES(id);
-	if (SGX_CORE_ID_ID(id) != SGX_ID_543)
+	if (SGX_CORE_ID_ID(id) != sgx->var->core_id)
 		return dev_err_probe(dev, -ENODEV,
-				     "CORE_ID 0x%08x is not an SGX543 -- powered?\n", id);
+				     "CORE_ID 0x%08x is not an %s -- powered?\n", id,
+				     sgx->var->gpu);
 	if (!cores || cores > SGX_MAX_CORES || SGX_CORE(cores) > sgx->size)
 		return dev_err_probe(dev, -ENODEV,
 				     "CORE_ID 0x%08x says %u cores\n", id, cores);
@@ -2655,7 +2994,7 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	sgx->core_id = id;
 	sgx->core_rev = rev;
 
-	sgx_init(sgx);
+	sgx_init(sgx, false);
 
 	/* Now the cores have clocks and can be read.  Each reports the same
 	 * ID and revision as the master, or something is wrong. */
@@ -2677,8 +3016,8 @@ static int apple_sgx_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "interrupt %d\n", sgx->irq);
 	}
 
-	dev_info(dev, "SGX543MP%u rev %u.%u.%u, %u core(s) up, clocks %s\n",
-		 sgx->ncores, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff,
+	dev_info(dev, "%sMP%u rev %u.%u.%u, %u core(s) up, clocks %s\n",
+		 sgx->var->gpu, sgx->ncores, (rev >> 16) & 0xff, (rev >> 8) & 0xff, rev & 0xff,
 		 sgx->ncores, clock_mode == 1 ? "on" : "auto");
 
 	sgx->debugfs = debugfs_create_dir("apple-sgx", NULL);
@@ -2710,6 +3049,9 @@ static void apple_sgx_remove(struct platform_device *pdev)
 static const struct of_device_id apple_sgx_of_match[] = {
 	{ .compatible = "apple,s5l8940x-sgx", .data = &sgx_a5 },
 	{ .compatible = "apple,s5l8950x-sgx", .data = &sgx_a6 },
+	/* its own compatible alone: no A6 fallback, which would run the A6's
+	 * microkernel on it */
+	{ .compatible = "apple,s5l8955x-sgx", .data = &sgx_a6x },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_sgx_of_match);
@@ -2726,7 +3068,7 @@ static struct platform_driver apple_sgx_driver = {
 };
 module_platform_driver(apple_sgx_driver);
 
-MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2 and S5L8950X SGX543MP3: microkernel, queues, render node");
+MODULE_DESCRIPTION("Apple S5L8940X SGX543MP2 and S5L8950X SGX543MP3: microkernel, queues, render node; S5L8955X SGX554MP4: identification");
 MODULE_FIRMWARE("apple/sgx543.fw");
 MODULE_FIRMWARE("apple/sgx543-s5l8950x.fw");
 MODULE_LICENSE("GPL");
