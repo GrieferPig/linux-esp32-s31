@@ -110,6 +110,8 @@ struct oscar_variant {
 	u8 rom_sync;			/* byte the boot ROM trims its clock on, or 0 */
 	bool batch_is_report;		/* the batch interval is the report interval */
 	bool no_32k;			/* no 32 kHz clock: its firmware needs the patch */
+	u32 fw_base;			/* where its firmware runs */
+	u8 fw_crc_at;			/* where the firmware header keeps the image's CRC */
 };
 
 enum oscar_state {
@@ -906,11 +908,87 @@ struct oscar_fw_patch {
 	u8 bytes[44];
 };
 
+/* Lets an accelerometer record on only when it moved (source: the commit adding it). */
+static const u8 oscar_still_code[] = {
+	0xdf, 0xf8, 0x68, 0xc0,	/* ldr.w ip, data */
+	0xdc, 0xf8, 0x00, 0x30,	/* ldr.w r3, [ip] */
+	0xc3, 0x5c,		/* ldrb r3, [r0, r3] */
+	0x01, 0x2b,		/* cmp r3, #1 */
+	0x29, 0xd1,		/* bne pass */
+	0x13, 0x78,		/* ldrb r3, [r2] */
+	0x01, 0x2b,		/* cmp r3, #1 */
+	0x26, 0xd8,		/* bhi pass */
+	0xf0, 0xb4,		/* push {r4, r5, r6, r7} */
+	0x63, 0x46,		/* mov r3, ip */
+	0xd2, 0xf8, 0x02, 0x40,	/* ldr.w r4, [r2, #2] */
+	0x1d, 0x6a,		/* ldr r5, [r3, #0x20] */
+	0x1c, 0x62,		/* str r4, [r3, #0x20] */
+	0x65, 0x1b,		/* subs r5, r4, r5 */
+	0x5e, 0x68,		/* ldr r6, [r3, #4] */
+	0xb5, 0x42,		/* cmp r5, r6 */
+	0x12, 0xd2,		/* bhs send */
+	0xdd, 0x69,		/* ldr r5, [r3, #0x1c] */
+	0x65, 0x1b,		/* subs r5, r4, r5 */
+	0x9e, 0x68,		/* ldr r6, [r3, #8] */
+	0xb5, 0x42,		/* cmp r5, r6 */
+	0x0d, 0xd2,		/* bhs send */
+	0xde, 0x68,		/* ldr r6, [r3, #0xc] */
+	0x10, 0x25,		/* movs r5, #0x10 */
+	0x54, 0x59,		/* 1: ldr r4, [r2, r5] */
+	0x5f, 0x59,		/* ldr r7, [r3, r5] */
+	0xe4, 0x1b,		/* subs r4, r4, r7 */
+	0x48, 0xbf,		/* it mi */
+	0x64, 0x42,		/* rsbmi r4, r4, #0 */
+	0xb4, 0x42,		/* cmp r4, r6 */
+	0x04, 0xdc,		/* bgt send */
+	0x04, 0x35,		/* adds r5, #4 */
+	0x1c, 0x2d,		/* cmp r5, #0x1c */
+	0xf5, 0xd1,		/* bne 1b */
+	0xf0, 0xbc,		/* pop {r4, r5, r6, r7} */
+	0x70, 0x47,		/* bx lr */
+	0x14, 0x69,		/* send: ldr r4, [r2, #0x10] */
+	0x1c, 0x61,		/* str r4, [r3, #0x10] */
+	0x54, 0x69,		/* ldr r4, [r2, #0x14] */
+	0x5c, 0x61,		/* str r4, [r3, #0x14] */
+	0x94, 0x69,		/* ldr r4, [r2, #0x18] */
+	0x9c, 0x61,		/* str r4, [r3, #0x18] */
+	0xd2, 0xf8, 0x02, 0x40,	/* ldr.w r4, [r2, #2] */
+	0xdc, 0x61,		/* str r4, [r3, #0x1c] */
+	0xf0, 0xbc,		/* pop {r4, r5, r6, r7} */
+	0x00, 0x00, 0x00, 0x00,	/* pass: the hooked instructions */
+	0x00, 0x00, 0x00, 0x00,	/* b.w back past them */
+	0x00, 0xbf,		/* nop */
+	0x00, 0x00, 0x00, 0x00,	/* data: the data block's address */
+};
+
+#define OSCAR_STILL_MOVED	0x62
+#define OSCAR_STILL_BACK	0x66
+#define OSCAR_STILL_DATA	0x6c
+
+/* The stub's data block. */
+struct oscar_still_data {
+	__le32 dev_at;		/* the sensor's device number in its object */
+	__le32 gap_us;		/* no record for this long: the stream was off */
+	__le32 beat_us;		/* one record at least this often */
+	__le32 delta;		/* move on an axis by more than this, in 16.16 g */
+	__le32 last[5];		/* x, y, z and time last sent, time last received */
+};
+
+/* Where a firmware build takes the stub, as addresses it runs at; 0 where not found yet. */
+struct oscar_still {
+	u32 hook;			/* record enqueue, r0 sensor, r2 record; 4 PC-free bytes */
+	u32 code;			/* room for oscar_still_code that nothing runs */
+	u32 data;			/* room for its data block that nothing uses */
+	u32 dev_at;
+	struct oscar_fw_patch fence;	/* keeps the rooms' old owner from running */
+};
+
 struct oscar_fw_image {
 	const char *name;
 	u32 crc;
 	const struct oscar_fw_patch *patches;
 	unsigned int npatches;
+	struct oscar_still still;
 };
 
 static const struct oscar_fw_patch oscar_ipad5b_patches[] = {
@@ -945,64 +1023,127 @@ static const struct oscar_fw_patch oscar_ipad5_patches[] = {
 	{ 0x1ffc48b6,  2, { 0x00, 0xbf } },
 };
 
-/* Both AOFB-27~139418 */
 static const struct oscar_fw_image oscar_fw_images[] = {
+	{	/* AOFB-27~91224 */
+		.name = "s5l8960x", .crc = 0x27c457ec,
+		.still = {
+			.hook = 0x1ffeaab6, .code = 0x1ffec738, .data = 0x1ffec934,
+			.dev_at = 0x18,
+			.fence = { 0x1ffec314, 1, { 0x15 } },	/* command 0x16: unsupported */
+		},
+	},
+	/* Both AOFB-27~139418 */
 	{ "ipad5b", 0xbfa66965, oscar_ipad5b_patches, ARRAY_SIZE(oscar_ipad5b_patches) },
 	{ "ipad5", 0xf2c42763, oscar_ipad5_patches, ARRAY_SIZE(oscar_ipad5_patches) },
 };
 
 #define OSCAR_FW_HDR		16
-#define OSCAR_FW_BASE		0x1ffb0000
 
 static u32 oscar_crc32(const void *p, size_t len)
 {
 	return ~crc32_le(~0, p, len);
 }
 
+static u8 *oscar_fw_at(u32 base, u8 *img, size_t plen, u32 addr, size_t len)
+{
+	size_t off = addr - base;
+
+	return addr >= base && off <= plen && len <= plen - off ? img + off : NULL;
+}
+
+static bool oscar_fw_apply(u32 base, u8 *img, size_t plen, const struct oscar_fw_patch *p)
+{
+	u8 *at = oscar_fw_at(base, img, plen, p->addr, p->len);
+
+	if (at)
+		memcpy(at, p->bytes, p->len);
+	return at;
+}
+
+/* Writes at @at a Thumb-2 b.w that runs at @from and jumps to @to. */
+static void oscar_thumb_bw(u8 *at, u32 from, u32 to)
+{
+	u32 off = to - (from + 4), s = (off >> 24) & 1;
+	u32 j1 = !(((off >> 23) & 1) ^ s), j2 = !(((off >> 22) & 1) ^ s);
+
+	put_unaligned_le16(0xf000 | s << 10 | ((off >> 12) & 0x3ff), at);
+	put_unaligned_le16(0x9000 | j1 << 13 | j2 << 11 | ((off >> 1) & 0x7ff), at + 2);
+}
+
+static bool oscar_fw_still(const struct oscar_still *s, u32 base, u8 *img, size_t plen)
+{
+	const struct oscar_still_data d = {
+		.dev_at = cpu_to_le32(s->dev_at),
+		.gap_us = cpu_to_le32(1500000),
+		.beat_us = cpu_to_le32(5000000),
+		.delta = cpu_to_le32(3277),	/* 0.05 g */
+	};
+	u8 *hook = oscar_fw_at(base, img, plen, s->hook, 4);
+	u8 *code = oscar_fw_at(base, img, plen, s->code, sizeof(oscar_still_code));
+	u8 *data = oscar_fw_at(base, img, plen, s->data, sizeof(d));
+
+	if (!hook || !code || !data || !oscar_fw_apply(base, img, plen, &s->fence))
+		return false;
+	memcpy(code, oscar_still_code, sizeof(oscar_still_code));
+	memcpy(code + OSCAR_STILL_MOVED, hook, 4);
+	oscar_thumb_bw(code + OSCAR_STILL_BACK, s->code + OSCAR_STILL_BACK, s->hook + 4);
+	put_unaligned_le32(s->data, code + OSCAR_STILL_DATA);
+	memcpy(data, &d, sizeof(d));
+	oscar_thumb_bw(hook, s->hook, s->code);
+	return true;
+}
+
 /* Returns a patched copy to kvfree(), NULL to use the image as it is. */
 static u8 *oscar_fixup_firmware(struct oscar *o, const struct firmware *fw)
 {
+	const struct oscar_variant *v = o->variant;
 	const struct oscar_fw_image *img = NULL;
 	size_t plen = 0;
+	bool clock, still;
 	u32 crc = 0;
 	u8 *data;
 	int i;
 
-	if (!o->variant->no_32k)
-		return NULL;
 	if (fw->size >= OSCAR_FW_HDR) {
 		plen = fw->size - OSCAR_FW_HDR;
-		crc = get_unaligned_le32(fw->data + 8);
+		crc = get_unaligned_le32(fw->data + v->fw_crc_at);
 		for (i = 0; i < ARRAY_SIZE(oscar_fw_images); i++)
-			if (oscar_fw_images[i].crc == crc)
+			if (oscar_fw_images[i].crc == crc &&
+			    oscar_crc32(fw->data + OSCAR_FW_HDR, plen) == crc)
 				img = &oscar_fw_images[i];
 	}
-	if (!img || get_unaligned_le32(fw->data + 4) * 4 != plen ||
-	    oscar_crc32(fw->data + OSCAR_FW_HDR, plen) != crc) {
+	clock = v->no_32k;
+	if (clock && (!img || !img->npatches)) {
 		dev_warn(o->dev,
 			 "%s firmware is not one this driver can patch (CRC %08x): it will wait for a 32 kHz clock it does not get\n",
-			 o->variant->chip, crc);
-		return NULL;
+			 v->chip, crc);
+		clock = false;
 	}
+	still = img && img->still.hook;
+	if (!clock && !still)
+		return NULL;
 
 	data = kvmemdup(fw->data, fw->size, GFP_KERNEL);
 	if (!data)
 		return NULL;
-	for (i = 0; i < img->npatches; i++) {
-		const struct oscar_fw_patch *f = &img->patches[i];
-		size_t off = f->addr - OSCAR_FW_BASE;
-
-		if (off + f->len > plen) {
-			kvfree(data);
-			return NULL;
-		}
-		memcpy(data + OSCAR_FW_HDR + off, f->bytes, f->len);
-	}
-	put_unaligned_le32(oscar_crc32(data + OSCAR_FW_HDR, plen), data + 8);
+	for (i = 0; clock && i < img->npatches; i++)
+		if (!oscar_fw_apply(v->fw_base, data + OSCAR_FW_HDR, plen, &img->patches[i]))
+			goto fail;
+	if (still && !oscar_fw_still(&img->still, v->fw_base, data + OSCAR_FW_HDR, plen))
+		goto fail;
+	put_unaligned_le32(oscar_crc32(data + OSCAR_FW_HDR, plen), data + v->fw_crc_at);
 	put_unaligned_le32(oscar_crc32(data, 12), data + 12);
-	dev_info(o->dev, "%s firmware (%s) patched to run without its 32 kHz clock\n",
-		 o->variant->chip, img->name);
+	if (clock)
+		dev_info(o->dev, "%s firmware (%s) patched to run without its 32 kHz clock\n",
+			 v->chip, img->name);
+	if (still)
+		dev_info(o->dev, "%s firmware (%s) patched to send the accelerometer only when it moves\n",
+			 v->chip, img->name);
 	return data;
+
+fail:
+	kvfree(data);
+	return NULL;
 }
 
 static int oscar_boot(struct oscar *o, const u8 *image, size_t size)
@@ -1322,6 +1463,8 @@ static const struct oscar_variant oscar_m7 = {
 	.chip = "M7",
 	.fw_name = "apple/s5l8960x-oscar.bin",
 	.rom_ready_ms = 1000,
+	.fw_base = 0x1ffd8000,
+	.fw_crc_at = 4,
 };
 
 /* The firmware image is per board (ipad5, ipad5b): the node names it. */
@@ -1331,6 +1474,8 @@ static const struct oscar_variant oscar_m8 = {
 	.rom_ready_ms = 10000,
 	.batch_is_report = true,
 	.no_32k = true,
+	.fw_base = 0x1ffb0000,
+	.fw_crc_at = 8,
 };
 
 static const struct of_device_id oscar_of_match[] = {
