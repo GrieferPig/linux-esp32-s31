@@ -4,13 +4,13 @@
 $id: http://devicetree.org/schemas/media/apple,t8010-isp.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A7, A8, A8X, A9, A10 and A10X camera ISP
+title: Apple A7, A8, A8X, A9, A10, A10X and A11 camera ISP
 
 maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  The A7's, A8's, A8X's, A9's, A10's and A10X's camera image signal processor, a CPU of its
+  The A7's, A8's, A8X's, A9's, A10's, A10X's and A11's camera image signal processor, a CPU of its
   own that runs Apple's firmware and drives the camera sensors. The host loads
   the firmware into a window behind the ISP's DART, powers the sensors and
   talks to the firmware through rings in shared memory.
@@ -24,6 +24,7 @@ properties:
       - apple,t7001-isp
       - apple,t8010-isp
       - apple,t8011-isp
+      - apple,t8015-isp
 
   reg:
     items:
@@ -43,14 +44,15 @@ properties:
 
   power-domains:
     minItems: 3
-    maxItems: 10
+    maxItems: 11
 
   power-domain-names:
     minItems: 3
-    maxItems: 10
+    maxItems: 11
 
   iommus:
-    maxItems: 4
+    minItems: 4
+    maxItems: 32
 
   pinctrl-0:
     description: the sensors' reference clock pads as GPIOs
@@ -82,6 +84,18 @@ properties:
   front-shutdown-gpios:
     maxItems: 1
 
+  pmu-reset-gpios:
+    maxItems: 1
+    description: the reset line of the camera PMU that supplies the sensors,
+      on the A11 boards; the driver takes it out of reset before it powers
+      the sensors
+
+  apple,telephoto:
+    type: boolean
+    description: the board has a second rear (telephoto) camera whose
+      shutdown line the camera PMU drives, so no tele-shutdown-gpios tells
+      (the iPhone 8 Plus)
+
   strobe-gpios:
     maxItems: 1
     description: the flash's supply enable, on the boards that have a flash
@@ -91,7 +105,7 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description: the board's camera platform, which selects the firmware's
       sensor setup (0x30 on the iPad mini 2, 0x1a on the iPhone 6 Plus, 0x2a on the iPhone 6, 0x38/0x39 on the iPad mini 4, 0x3b on the iPad Air 2, 0x88 on the iPhone 6s, 0x90 on
-      the iPhone 7, 0x91 on the iPhone 7 Plus, 0x95/0x96/0x9c/0x9d on the A10X
+      the iPhone 7, 0x91 on the iPhone 7 Plus, 0xa1 on the iPhone 8 Plus, 0x95/0x96/0x9c/0x9d on the A10X
       iPad Pro 2 models)
 
   firmware-name:
@@ -131,12 +145,23 @@ allOf:
         focus-supply: false
         sphere-svdd-supply: false
         tele-shutdown-gpios: false
-    else:
+        iommus:
+          maxItems: 4
+        pmu-reset-gpios: false
+        apple,telephoto: false
+  - if:
+      properties:
+        compatible:
+          enum:
+            - apple,t8010-isp
+            - apple,t8011-isp
+    then:
       properties:
         interrupts:
           maxItems: 1
         power-domains:
           minItems: 10
+          maxItems: 10
         power-domain-names:
           items:
             - const: sys
@@ -149,6 +174,37 @@ allOf:
             - const: be
             - const: pearl
             - const: dprx
+        iommus:
+          maxItems: 4
+        pmu-reset-gpios: false
+        apple,telephoto: false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8015-isp
+    then:
+      properties:
+        interrupts:
+          maxItems: 1
+        power-domains:
+          minItems: 11
+        power-domain-names:
+          items:
+            - const: sys
+            - const: sens0
+            - const: sens1
+            - const: sens2
+            - const: rsts0
+            - const: rsts1
+            - const: vis
+            - const: be
+            - const: pearl
+            - const: dprx
+            - const: cnv
+        iommus:
+          description: the sixteen streams of the ISP's DART and the sixteen
+            of its DAPF DART
+          minItems: 32
   - if:
       properties:
         compatible:
