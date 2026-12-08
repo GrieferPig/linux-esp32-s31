@@ -320,6 +320,41 @@ static void h2fmi_sdr_facts_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, H2FMI_CHUNKS * H2FMI_CHUNK_RAW, H2FMI_PAGE_RAW);
 }
 
+/* The CDMA words of a page read: FMI0 data is request 0, FMI1 data 2. */
+static void h2fmi_cdma_test(struct kunit *test)
+{
+	__le32 cmds[CDMA_CMD_BYTES / sizeof(__le32)] = { };
+	u32 v;
+
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(0, 4, 32, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x58U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 32, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x20058U);
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 1, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x20008U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0x40, 4, 32, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 3, 32, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 64, &v), -EINVAL);
+
+	/* Sixteen 1024-byte sectors, then the 64-byte tail as one. */
+	KUNIT_EXPECT_EQ(test, H2FMI_DMA_BODY + H2FMI_DMA_TAIL, H2FMI_PAGE_RAW);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_BODY, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x40010U);
+	KUNIT_ASSERT_EQ(test, h2fmi_data_size(H2FMI_DMA_TAIL, &v), 0);
+	KUNIT_EXPECT_EQ(test, v, 0x4001U);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(1026, &v), -EINVAL);
+	KUNIT_EXPECT_EQ(test, h2fmi_data_size(0, &v), -EINVAL);
+
+	KUNIT_ASSERT_EQ(test, h2fmi_cdma_rx_commands(cmds, 0x9000, 0x80123000, 16384), 0);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[0]), 0x9020U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[1]), 0x06000103U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[2]), 0x80123000U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[3]), 16384U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[8]), 0x9040U);
+	KUNIT_EXPECT_EQ(test, le32_to_cpu(cmds[9]), 0U);
+	KUNIT_EXPECT_EQ(test, h2fmi_cdma_rx_commands(cmds, 0x9000, 0x80123000, 0), -EINVAL);
+}
+
 static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_raw_write_ownership_test),
 	KUNIT_CASE(h2fmi_geometry_test),
@@ -332,6 +367,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_slc_row_test),
 	KUNIT_CASE(h2fmi_program_status_test),
 	KUNIT_CASE(h2fmi_sdr_facts_test),
+	KUNIT_CASE(h2fmi_cdma_test),
 	{}
 };
 
