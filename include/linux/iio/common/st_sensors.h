@@ -164,6 +164,7 @@ struct st_sensor_int_drdy {
  * struct int2 - data-ready configuration register for INT2 pin.
  * @addr_ihl: address to enable/disable active low on the INT lines.
  * @mask_ihl: mask to enable/disable active low on the INT lines.
+ * @ihl_is_active_high: set if writing one selects active high.
  * struct stat_drdy - status register of DRDY (data ready) interrupt.
  * struct ig1 - represents the Interrupt Generator 1 of sensors.
  * @en_addr: address of the enable ig1 register.
@@ -174,6 +175,7 @@ struct st_sensor_data_ready_irq {
 	struct st_sensor_int_drdy int2;
 	u8 addr_ihl;
 	u8 mask_ihl;
+	bool ihl_is_active_high;
 	struct {
 		u8 addr;
 		u8 mask;

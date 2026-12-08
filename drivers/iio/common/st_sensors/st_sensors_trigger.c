@@ -120,7 +120,9 @@ int st_sensors_allocate_trigger(struct iio_dev *indio_dev,
 				const struct iio_trigger_ops *trigger_ops)
 {
 	struct st_sensor_data *sdata = iio_priv(indio_dev);
+	const struct st_sensor_data_ready_irq *drdy = &sdata->sensor_settings->drdy_irq;
 	struct device *parent = indio_dev->dev.parent;
+	bool active_low = false;
 	unsigned long irq_trig;
 	int err;
 
@@ -142,7 +144,7 @@ int st_sensors_allocate_trigger(struct iio_dev *indio_dev,
 	switch(irq_trig) {
 	case IRQF_TRIGGER_FALLING:
 	case IRQF_TRIGGER_LOW:
-		if (!sdata->sensor_settings->drdy_irq.addr_ihl) {
+		if (!drdy->addr_ihl) {
 			dev_err(&indio_dev->dev,
 				"falling/low specified for IRQ but hardware supports only rising/high: will request rising/high\n");
 			if (irq_trig == IRQF_TRIGGER_FALLING)
@@ -150,12 +152,7 @@ int st_sensors_allocate_trigger(struct iio_dev *indio_dev,
 			if (irq_trig == IRQF_TRIGGER_LOW)
 				irq_trig = IRQF_TRIGGER_HIGH;
 		} else {
-			/* Set up INT active low i.e. falling edge */
-			err = st_sensors_write_data_with_mask(indio_dev,
-				sdata->sensor_settings->drdy_irq.addr_ihl,
-				sdata->sensor_settings->drdy_irq.mask_ihl, 1);
-			if (err < 0)
-				return err;
+			active_low = true;
 			dev_info(&indio_dev->dev,
 				 "interrupts on the falling edge or active low level\n");
 		}
@@ -173,6 +170,14 @@ int st_sensors_allocate_trigger(struct iio_dev *indio_dev,
 		dev_err(&indio_dev->dev,
 			"unsupported IRQ trigger specified (%lx), enforce rising edge\n", irq_trig);
 		irq_trig = IRQF_TRIGGER_RISING;
+	}
+
+	if (drdy->addr_ihl) {
+		err = st_sensors_write_data_with_mask(indio_dev, drdy->addr_ihl,
+						     drdy->mask_ihl,
+						     active_low ^ drdy->ihl_is_active_high);
+		if (err < 0)
+			return err;
 	}
 
 	/* Tell the interrupt handler that we're dealing with edges */
