@@ -675,8 +675,9 @@ static const struct drm_mode_config_helper_funcs sgx_kms_mode_config_helpers = {
 	.atomic_commit_tail = sgx_kms_commit_tail,
 };
 
-/* Framebuffers the 2D engine can read: the render node's own buffers (no
- * imports from other devices), 64-byte pitches and offsets. */
+/* Framebuffers the 2D engine can read: any of the render node's buffer
+ * objects, imported dma-bufs too (each has a GPU address), 64-byte pitches
+ * and offsets. */
 static struct drm_framebuffer *sgx_kms_fb_create(struct drm_device *drm, struct drm_file *file,
 						 const struct drm_mode_fb_cmd2 *cmd)
 {

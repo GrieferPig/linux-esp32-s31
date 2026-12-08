@@ -202,9 +202,10 @@ struct drm_apple_sgx_submit {
 
 /* ---- GEM_INFO: what a handle is, for one that came from a dma-buf ------ */
 
-/* Every buffer is the render node's own (dma-bufs of other devices are not
- * taken), so a dma-buf's handle names a buffer already mapped: this says
- * where.  UAPI version 2 on. */
+/* A dma-buf's handle names a buffer already mapped -- one of the render
+ * node's own, or another device's dma-buf, imported and mapped at an
+ * address the kernel picked (flags 0): this says where.  UAPI version 2
+ * on; other devices' dma-bufs are taken from 2026-12-08 on. */
 struct drm_apple_sgx_gem_info {
 	__u32 handle;		/* in */
 	__u32 flags;		/* out: the APPLE_SGX_BO_* it was made with */
