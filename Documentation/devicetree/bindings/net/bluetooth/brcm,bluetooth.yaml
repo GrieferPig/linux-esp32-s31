@@ -47,6 +47,7 @@ properties:
           - apple,s5l8960x-bcm4324b5-bt
           - apple,s8001-bcm4350c5-bt
           - apple,s8001-bcm4355b3-bt
+          - apple,t7000-bcm4350c5-bt
           - brcm,bcm20702a1
           - brcm,bcm4329-bt
           - brcm,bcm4330-bt
