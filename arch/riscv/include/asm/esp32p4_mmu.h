@@ -11,7 +11,6 @@
 #include <asm/esp32p4_pmp_range.h>
 
 struct mm_struct;
-extern bool esp32p4_cow_only_experiment;
 
 struct pt_regs;
 struct vm_area_struct;
@@ -77,7 +76,10 @@ unsigned long esp32p4_mmu_stack_top(void);
 void esp32p4_mmu_switch_mm(struct mm_struct *prev, struct mm_struct *next,
 			   unsigned int cpu);
 void esp32p4_mmu_user_return_check(void);
-bool esp32p4_mmu_handle_fault(struct pt_regs *regs);
+#define ESP32P4_CSR_MEXSTATUS	0x7e1
+
+bool esp32p4_mmu_handle_fault(struct pt_regs *regs, unsigned long mexstatus,
+			     unsigned long hartid);
 bool esp32p4_mmu_fast_ecall(struct pt_regs *regs);
 void esp32p4_mmu_clear_linear_clean(unsigned long pfn);
 void esp32p4_mmu_flush_dcache_folio(unsigned long pfn, unsigned int nr_pages);

@@ -171,9 +171,13 @@ asmlinkage __visible __trap_section void name(struct pt_regs *regs)		\
 static __always_inline void do_access_fault(struct pt_regs *regs, const char *str)
 {
 	if (user_mode(regs)) {
+		/* A nested trap/return can replace the CPU's origin flags. */
+		unsigned long mexstatus = csr_read(ESP32P4_CSR_MEXSTATUS);
+		unsigned long hartid = csr_read(CSR_MHARTID);
+
 		irqentry_enter_from_user_mode(regs);
 		local_irq_enable();
-		if (!esp32p4_mmu_handle_fault(regs))
+		if (!esp32p4_mmu_handle_fault(regs, mexstatus, hartid))
 			do_trap_error(regs, SIGSEGV, SEGV_ACCERR, regs->badaddr, str);
 		local_irq_disable();
 		irqentry_exit_to_user_mode(regs);

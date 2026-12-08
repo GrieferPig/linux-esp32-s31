@@ -1,23 +1,20 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 /*
- * COW-only trusted mode: a fixed RWX TOR base covers [P4_MMU_USER_START, P4_MMU_USER_END).
- * Empty slots are guarded by invalid (zero) MSPI0 MMU entries, kernel scratch/
- * pkmap/kmap live in [0x4bc00000, 0x4c000000), and active media reservations
- * receive an explicit TOR deny boundary. Dynamic PSRAM PMP write-guards (R|X)
- * are installed only for COW-eligible pages (zero page, file cache, and
- * non-exclusive shared anon pages) and are never evicted while the wide RWX
- * base is active.
+ * Performance mode fixes the two lowest-priority TOR entries to a single
+ * contiguous span of certified resident user mappings. Only genuine COW
+ * pages get additional PMP entries. Outside the span access remains denied;
+ * unproven or unrepresentable layouts use standard PMP.
  */
 /* Scratch, used only with p4_hw_lock held. */
 static const struct p4_pmp_perm_map p4_trusted_empty_map;
+static struct p4_pmp_perm_map p4_t_std_map;
 static struct p4_trusted_entry p4_trusted_plan[P4_PMP_DYN_MAX];
 static DECLARE_BITMAP(p4_t_valid, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_t_cow, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_t_cow_file, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_t_cow_zero, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_t_cow_anon, P4_MMU_USER_SLOT_CAP);
-static DECLARE_BITMAP(p4_t_cow_other, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_t_media_deny, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_t_foreign, P4_MMU_USER_SLOT_CAP);
 
@@ -46,13 +43,10 @@ p4_trusted_classify_slot(struct esp32p4_mmu_ctx *ctx, u32 slot)
 	struct folio *folio;
 	struct page *page;
 
-	if (!(perms & P4_PMP_R))
-		return P4_TSLOT_NONE;
+	/* Even execute-only slots must prove user mapping provenance. */
 	if (!test_bit(slot, ctx->trusted_user_bm) ||
 	    !p4_slot_matches_perms_locked(slot, ctx->slot_phys[slot], perms))
 		return P4_TSLOT_COW_OTHER;
-	if (perms & P4_PMP_W)
-		return P4_TSLOT_NONE;
 	pfn = PFN_DOWN(P4_MMU_PSRAM_BASE) + ctx->slot_phys[slot];
 	if (!pfn_valid(pfn))
 		return P4_TSLOT_COW_OTHER;
@@ -62,15 +56,12 @@ p4_trusted_classify_slot(struct esp32p4_mmu_ctx *ctx, u32 slot)
 	folio = page_folio(page);
 	if (PageReserved(page) || folio_test_slab(folio))
 		return P4_TSLOT_COW_OTHER;
+	if (perms & P4_PMP_W)
+		return P4_TSLOT_NONE;
 	if (!folio_test_anon(folio))
 		return test_bit(slot, ctx->vma_write_bm) ?
 			P4_TSLOT_COW_FILE : P4_TSLOT_PLAIN_FILE_RO;
 	return PageAnonExclusive(page) ? P4_TSLOT_NONE : P4_TSLOT_COW_ANON;
-}
-
-static bool p4_trusted_slot_needs_cow(struct esp32p4_mmu_ctx *ctx, u32 slot)
-{
-	return p4_trusted_classify_slot(ctx, slot) >= P4_TSLOT_COW_ZERO;
 }
 
 static u32 p4_trusted_napot_pages(u32 slot, u32 remaining)
@@ -102,7 +93,7 @@ static __p4_sram_text bool p4_trusted_program(struct p4_cpu_state *state, unsign
 
 struct p4_trusted_run {
 	u16 first, end;
-	u8 perms, napot, prev[2], method;
+	u8 napot, prev[2], method, perms;
 };
 
 struct p4_trusted_sample {
@@ -127,7 +118,7 @@ static u8 p4_trusted_napot_count(u32 first, u32 end)
 }
 
 static __p4_sram_text unsigned int p4_trusted_plan_runs(unsigned int nr,
-					unsigned int budget, unsigned int *deny,
+					unsigned int budget,
 					unsigned int *ro, unsigned int *anchors)
 {
 	unsigned int prev[2] = { 0, P4_TRUSTED_PLAN_INF };
@@ -198,10 +189,7 @@ static __p4_sram_text unsigned int p4_trusted_plan_runs(unsigned int nr,
 		}
 		anchored = r->method;
 		last_end = r->end;
-		if (r->perms)
-			*ro += out - before;
-		else
-			*deny += out - before;
+		*ro += out - before;
 	}
 	return total;
 }
@@ -277,24 +265,47 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 	unsigned long *cow_file_bm = p4_t_cow_file;
 	unsigned long *cow_zero_bm = p4_t_cow_zero;
 	unsigned long *cow_anon_bm = p4_t_cow_anon;
-	unsigned long *cow_other_bm = p4_t_cow_other;
 	unsigned long *media_deny = p4_t_media_deny;
 	unsigned long *foreign = p4_t_foreign;
-	unsigned int peer, ng, deny = 0, ro = 0, anchors = 0, s, budget;
-	unsigned int nr = 0, old = 0, base_idx, old_ng = 0;
+	unsigned int peer, ng, ro = 0, anchors = 0, s, budget;
+	u32 first, end;
+	unsigned int nr = 0, old = 0, base_idx, old_ng = 0, reserved;
 	unsigned int plain_file_ro_cnt = 0, cow_file_cnt = 0;
 	unsigned int cow_zero_cnt = 0, cow_anon_cnt = 0, cow_other_cnt = 0;
+	unsigned int perm_guard_cnt = 0, deny_guard_cnt = 0, std_slots = 0;
+	unsigned int perm_cnt[8] = {};
+	bool cow_only = READ_ONCE(p4_cow_only);
 	bool same_guards = false;
+	u8 base_perms = P4_PMP_R | P4_PMP_W | P4_PMP_X;
 	u64 now;
 
-	if (!p4_trusted_enabled || READ_ONCE(p4_trusted_stopping) ||
+	if (!READ_ONCE(p4_trusted_enabled) || READ_ONCE(p4_trusted_stopping) ||
 	    !cpumask_empty(&p4_pending_harts) ||
 	    state->pmp_nr_slots < 3)
 		return false;
+	if (!p4_trusted_fault_path_ready()) {
+		atomic_inc(&p4_trusted_fallback_fault_path);
+		return false;
+	}
 
-	/* Reserve two slots for dynamic XIP/sigreturn entries. */
-	budget = state->pmp_nr_slots - 2;
-	base_idx = state->pmp_nr_slots;
+	/* Always leave two dynamic XIP/sigreturn entries. The
+	 * low-priority TOR pair must be physically adjacent (not merely
+	 * adjacent in the software list of writable PMP entries).
+	 */
+	base_idx = state->pmp_nr_slots - 2;
+	if (base_idx < 3 ||
+	    state->pmp_slots[base_idx + 1] != state->pmp_slots[base_idx] + 1)
+		return false;
+	/* An unexpectedly live upper entry must be withdrawn before any
+	 * old guard can be changed, even when software did not own it.
+	 */
+	if (!state->trusted_fixed &&
+	    p4_pmp_read_byte(state->pmp_slots[base_idx + 1])) {
+		state->trusted_fixed = true;
+		goto readback_failure;
+	}
+	budget = base_idx - 2;
+	reserved = state->pmp_nr_slots - budget;
 	old_ng = keep_wide ? state->trusted_guards : 0;
 	bitmap_zero(valid, P4_MMU_USER_SLOTS);
 	bitmap_zero(cow, P4_MMU_USER_SLOTS);
@@ -307,12 +318,13 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 		if (peer == cpu || !p4_cpu_has_grants_locked(peer) ||
 		    !owner || owner == ctx)
 			continue;
-		/*
-		 * Never install the wide RWX base while another hart holds grants for
-		 * a different context: keeping foreign MSPI0 MMU slots resident without
-		 * DENY guards would let this context execute or corrupt the peer's
-		 * pages instead of demand-faulting.
-		 */
+		if (other && other != owner) {
+			p4_trusted_uncertified(P4_TRUSTED_PEER_LOCK);
+			return false;
+		}
+		other = owner;
+	}
+	if (other && !raw_spin_trylock(&other->lock)) {
 		p4_trusted_uncertified(P4_TRUSTED_PEER_LOCK);
 		return false;
 	}
@@ -333,10 +345,21 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 		}
 	}
 
+	/*
+	 * The orphan-unmap helper can revoke this hart while servicing teardown.
+	 * Its old guard cache is not evidence of current hardware residency.
+	 */
+	if (keep_wide && (!state->trusted_wide || !state->trusted_fixed ||
+	    state->trusted_guards != old_ng ||
+	    state->pmp_table.nr_slots != base_idx - old_ng))
+		goto unlock;
+
 	for_each_set_bit(s, p4_hw_installed_bm, P4_MMU_USER_SLOTS) {
 		bool in_ctx = p4_pmp_perm_map_test(&ctx->perm_map, s);
 		bool in_other = other && p4_pmp_perm_map_test(&other->perm_map, s);
 		u32 hw, want;
+		enum p4_trusted_slot_class cls_ctx;
+		u8 ctx_perms;
 		bool need_cow;
 
 		if (test_bit(s, p4_kernel_va_bm) || p4_pmac_gap_slot_held(s)) {
@@ -361,42 +384,44 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 			}
 			__set_bit(s, p4_hw_verified_bm);
 		}
-		enum p4_trusted_slot_class cls_ctx = in_ctx ?
-			p4_trusted_classify_slot(ctx, s) : P4_TSLOT_NONE;
-		enum p4_trusted_slot_class cls_other = in_other ?
-			p4_trusted_classify_slot(other, s) : P4_TSLOT_NONE;
-		enum p4_trusted_slot_class cls = max(cls_ctx, cls_other);
-
-		need_cow = cls >= P4_TSLOT_COW_ZERO;
+		if (!in_ctx) {
+			__set_bit(s, foreign);
+			continue;
+		}
+		ctx_perms = p4_pmp_perm_map_get(&ctx->perm_map, s);
+		if (!ctx_perms || !test_bit(s, ctx->trusted_user_bm) ||
+		    !p4_slot_matches_perms_locked(s, ctx->slot_phys[s], ctx_perms)) {
+			atomic_inc(&p4_trusted_fixed_unclassified_fallbacks);
+			goto unlock;
+		}
+		cls_ctx = p4_trusted_classify_slot(ctx, s);
+		need_cow = cls_ctx >= P4_TSLOT_COW_ZERO;
 		if (need_cow && test_bit(s, p4_hw_installed_writable)) {
 			p4_trusted_uncertified(P4_TRUSTED_COW_WRITABLE);
 			goto unlock;
 		}
 		__set_bit(s, valid);
+		perm_cnt[ctx_perms & 7U]++;
 		if (need_cow) {
 			__set_bit(s, cow);
-			if (cls == P4_TSLOT_COW_FILE) {
+			if (cls_ctx == P4_TSLOT_COW_FILE) {
 				if (!cow_file_cnt++)
 					bitmap_zero(cow_file_bm, P4_MMU_USER_SLOTS);
 				__set_bit(s, cow_file_bm);
-			} else if (cls == P4_TSLOT_COW_ZERO) {
+			} else if (cls_ctx == P4_TSLOT_COW_ZERO) {
 				if (!cow_zero_cnt++)
 					bitmap_zero(cow_zero_bm, P4_MMU_USER_SLOTS);
 				__set_bit(s, cow_zero_bm);
-			} else if (cls == P4_TSLOT_COW_ANON) {
+			} else if (cls_ctx == P4_TSLOT_COW_ANON) {
 				if (!cow_anon_cnt++)
 					bitmap_zero(cow_anon_bm, P4_MMU_USER_SLOTS);
 				__set_bit(s, cow_anon_bm);
 			} else {
-				if (!cow_other_cnt++)
-					bitmap_zero(cow_other_bm, P4_MMU_USER_SLOTS);
-				__set_bit(s, cow_other_bm);
+				cow_other_cnt++;
 			}
-		} else if (cls == P4_TSLOT_PLAIN_FILE_RO) {
+		} else if (cls_ctx == P4_TSLOT_PLAIN_FILE_RO) {
 			plain_file_ro_cnt++;
 		}
-		if (!in_ctx)
-			__set_bit(s, foreign);
 	}
 
 	if (hint_slot < P4_MMU_USER_SLOTS && !test_bit(hint_slot, valid)) {
@@ -450,62 +475,96 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 		}
 		p4_trusted_peak_cow_anon_slots = max(p4_trusted_peak_cow_anon_slots, slots);
 	}
-	if (cow_other_cnt) {
-		unsigned int cs = 0, slots = 0;
-
-		for (cs = find_first_bit(cow_other_bm, P4_MMU_USER_SLOTS); cs < P4_MMU_USER_SLOTS;) {
-			unsigned int ce = find_next_zero_bit(cow_other_bm, P4_MMU_USER_SLOTS, cs);
-			unsigned int n = p4_trusted_napot_count(cs, ce);
-
-			slots += n ?: 2;
-			cs = find_next_bit(cow_other_bm, P4_MMU_USER_SLOTS, ce);
-		}
-		p4_trusted_peak_cow_other_slots = max(p4_trusted_peak_cow_other_slots, slots);
-	}
 
 	/*
-	 * Pack only mapped non-media user slots: merge all contiguous non-COW
-	 * pages into RWX runs and keep COW pages as R|X write-guards. Leaving
-	 * unmapped holes outside PMP ensures demand paging traps cleanly via
-	 * per-hart PMP instead of triggering shared-L1D/L2 MSPI0 SLVERR
-	 * (which leaks BUS_ERR/FETCH_ERR across harts in SMP -> mexstatus.LOCKUP,
-	 * TRM ch.2 §2.13.5 & Register 2.67).
+	 * Unified hybrid PMP+MMU planner:
+	 * - OFF (!cow_only): base_perms = most frequent valid perm; every differing
+	 *   valid slot gets an exact permission guard (strict per-page RO/NX/COW).
+	 * - ON (cow_only): base_perms = RWX; genuine COW slots retain RX write-guards.
+	 * - Both modes: verified empty MSPI MMU holes inside [first, end) need no
+	 *   PMP DENY guard; kernel_va_bm, media_deny, foreign peer slots, and
+	 *   unverified holes receive explicit DENY (0) guards.
 	 */
-	for (s = 0; s < P4_MMU_USER_SLOTS;) {
-		struct p4_trusted_run *r = &p4_trusted_runs[nr];
-		u32 end;
-		u8 perms;
+	if (bitmap_intersects(valid, media_deny, P4_MMU_USER_SLOTS) ||
+	    bitmap_intersects(valid, foreign, P4_MMU_USER_SLOTS) ||
+	    bitmap_intersects(valid, p4_kernel_va_bm, P4_MMU_USER_SLOTS)) {
+		atomic_inc(&p4_trusted_fixed_unclassified_fallbacks);
+		goto unlock;
+	}
+	first = find_first_bit(valid, P4_MMU_USER_SLOTS);
+	if (first == P4_MMU_USER_SLOTS) {
+		atomic_inc(&p4_trusted_fixed_empty_fallbacks);
+		goto unlock;
+	}
+	end = find_last_bit(valid, P4_MMU_USER_SLOTS) + 1;
 
-		if (!test_bit(s, valid) || test_bit(s, media_deny)) {
+	if (!cow_only) {
+		unsigned int best_cnt = 0, p;
+
+		base_perms = 0;
+		for (p = 1; p < 8; p++) {
+			if (perm_cnt[p] > best_cnt) {
+				best_cnt = perm_cnt[p];
+				base_perms = (u8)p;
+			}
+		}
+		if (!base_perms) {
+			atomic_inc(&p4_trusted_fixed_empty_fallbacks);
+			goto unlock;
+		}
+	}
+
+	for (s = first; s < end;) {
+		bool need_guard = false;
+		u8 gperm = 0;
+
+		if (test_bit(s, valid)) {
+			if (cow_only) {
+				if (test_bit(s, cow)) {
+					need_guard = true;
+					gperm = P4_PMP_R | P4_PMP_X;
+				}
+			} else {
+				u8 p = p4_pmp_perm_map_get(&ctx->perm_map, s);
+
+				if (p != base_perms) {
+					need_guard = true;
+					gperm = p;
+					perm_guard_cnt++;
+				}
+			}
+		} else {
+			need_guard = true;
+			gperm = 0;
+			deny_guard_cnt++;
+		}
+
+		if (!need_guard) {
 			s++;
 			continue;
 		}
-		if (test_bit(s, cow)) {
-			end = s + 1;
-			while (end < P4_MMU_USER_SLOTS &&
-			       test_bit(end, valid) &&
-			       !test_bit(end, media_deny) &&
-			       test_bit(end, cow))
-				end++;
-			perms = P4_PMP_R | P4_PMP_X;
+
+		if (nr && p4_trusted_runs[nr - 1].end == s &&
+		    p4_trusted_runs[nr - 1].perms == gperm) {
+			struct p4_trusted_run *r = &p4_trusted_runs[nr - 1];
+
+			old -= r->napot ?: 2;
+			r->end = s + 1;
+			r->napot = p4_trusted_napot_count(r->first, r->end);
+			old += r->napot ?: 2;
 		} else {
-			end = s + 1;
-			while (end < P4_MMU_USER_SLOTS &&
-			       test_bit(end, valid) &&
-			       !test_bit(end, media_deny) &&
-			       !test_bit(end, cow))
-				end++;
-			perms = P4_PMP_R | P4_PMP_W | P4_PMP_X;
+			struct p4_trusted_run *r = &p4_trusted_runs[nr++];
+
+			*r = (struct p4_trusted_run) {
+				.first = s, .end = s + 1,
+				.napot = p4_trusted_napot_count(s, s + 1),
+				.perms = gperm,
+			};
+			old += r->napot ?: 2;
 		}
-		*r = (struct p4_trusted_run) {
-			.first = s, .end = end, .perms = perms,
-			.napot = p4_trusted_napot_count(s, end),
-		};
-		old += r->napot ?: 2;
-		nr++;
-		s = end;
+		s++;
 	}
-	ng = p4_trusted_plan_runs(nr, budget, &deny, &ro, &anchors);
+	ng = p4_trusted_plan_runs(nr, budget, &ro, &anchors);
 	p4_trusted_paired_plans++;
 	p4_trusted_paired_saved += old - ng;
 	if (old > budget) {
@@ -515,8 +574,8 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 	}
 	if (ng > budget) {
 		struct p4_trusted_sample row = {
-			.old = old + 2, .packed = ng + 2, .budget = budget + 2,
-			.deny = deny, .ro = ro, .anchors = anchors,
+			.old = old + reserved, .packed = ng + reserved, .budget = budget + reserved,
+			.ro = ro, .anchors = anchors,
 		};
 
 		p4_trusted_record_sample(cpu, row, media_deny, cow, valid);
@@ -528,14 +587,43 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 			goto no_budget;
 	}
 
+	memset(&p4_t_std_map, 0, sizeof(p4_t_std_map));
+	for_each_set_bit(s, valid, P4_MMU_USER_SLOTS)
+		p4_pmp_perm_map_set(&p4_t_std_map, s, true,
+				    p4_pmp_perm_map_get(&ctx->perm_map, s));
+	for (s = first; s < end;) {
+		struct p4_pmp_range rng;
+
+		s = find_next_bit(valid, end, s);
+		if (s >= end)
+			break;
+		if (p4_pmp_select_range(&p4_t_std_map, P4_MMU_USER_START,
+					P4_MMU_USER_SLOTS, PAGE_SHIFT, s, &rng)) {
+			std_slots++;
+			s = rng.start_slot + rng.nr_slots;
+		} else {
+			s++;
+		}
+	}
+	if (!cow_only && ng + 2U >= std_slots) {
+		atomic_inc(&p4_trusted_fallback_not_worth);
+		goto unlock;
+	}
+
 	same_guards = keep_wide && ng == old_ng &&
 		      (!ng || !memcmp(state->trusted_guard_plan, p4_trusted_plan,
 				      ng * sizeof(p4_trusted_plan[0])));
+	if (state->trusted_fixed &&
+	    (!same_guards || first != state->trusted_fixed_first ||
+	     end != state->trusted_fixed_end ||
+	     base_perms != state->trusted_fixed_base_perms))
+		p4_trusted_fixed_disarm(cpu);
+
 	if (keep_wide && !same_guards && ng != old_ng) {
 		/* Clear dynamic XIP/sigreturn slots if guard count shifted. */
 		for (s = old_ng; s < base_idx; s++)
 			p4_pmp_clear_slot(state->pmp_slots[s]);
-		p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots - ng);
+		p4_pmp_table_reset(&state->pmp_table, base_idx - ng);
 		state->pmp_table.random_state = p4_pmp_seed_for_cpu(cpu);
 	}
 	if (!same_guards) {
@@ -546,6 +634,7 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 				continue;
 			if (!p4_trusted_program(state, s, &p4_trusted_plan[s]))
 				goto readback_failure;
+			atomic_inc(&p4_trusted_fixed_guard_writes);
 		}
 		if (keep_wide && ng < old_ng) {
 			asm volatile("fence iorw, iorw" ::: "memory");
@@ -557,10 +646,48 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 			       ng * sizeof(p4_trusted_plan[0]));
 	}
 	state->trusted_guards = ng;
+	if (state->trusted_fixed) {
+		atomic_inc(&p4_trusted_fixed_retained);
+	} else {
+		const struct p4_trusted_entry lower = {
+			(P4_MMU_USER_START + (first << PAGE_SHIFT)) >> 2, 0,
+		};
+		const struct p4_trusted_entry upper = {
+			(P4_MMU_USER_START + (end << PAGE_SHIFT)) >> 2,
+			P4_PMP_A_TOR | base_perms,
+		};
+
+		/*
+		 * Re-read the complete overlapping protection, even guards
+		 * skipped by the update because their encoding did not change.
+		 */
+		if (p4_pmp_read_byte(state->pmp_slots[base_idx + 1])) {
+			state->trusted_fixed = true;
+			goto readback_failure;
+		}
+		for (s = 0; s < ng; s++) {
+			unsigned int csr = state->pmp_slots[s];
+
+			if (p4_read_pmpaddr(csr) != p4_trusted_plan[s].addr ||
+			    p4_pmp_read_byte(csr) != p4_trusted_plan[s].cfg)
+				goto readback_failure;
+		}
+		/* Arm the umbrella only after all protection is verified. */
+		asm volatile("fence iorw, iorw; fence.i" ::: "memory");
+		if (!p4_trusted_program(state, base_idx, &lower))
+			goto readback_failure;
+		state->trusted_fixed = true;
+		state->trusted_fixed_base_perms = base_perms;
+		if (!p4_trusted_program(state, base_idx + 1, &upper))
+			goto readback_failure;
+		state->trusted_fixed_first = first;
+		state->trusted_fixed_end = end;
+		atomic_inc(&p4_trusted_fixed_arms);
+	}
 	if (!keep_wide) {
 		asm volatile("fence iorw, iorw" ::: "memory");
 		state->trusted_wide = 1;
-		p4_pmp_table_reset(&state->pmp_table, state->pmp_nr_slots - ng);
+		p4_pmp_table_reset(&state->pmp_table, base_idx - ng);
 		state->pmp_table.random_state = p4_pmp_seed_for_cpu(cpu);
 		now = ktime_get_mono_fast_ns();
 		state->trusted_since_ns = now;
@@ -568,21 +695,37 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 	}
 	bitmap_copy(state->trusted_covered, valid, P4_MMU_USER_SLOTS);
 	bitmap_copy(state->trusted_ro, cow, P4_MMU_USER_SLOTS);
-	bitmap_copy(state->trusted_deny, media_deny, P4_MMU_USER_SLOTS);
+	bitmap_fill(state->trusted_deny, P4_MMU_USER_SLOTS);
+	bitmap_andnot(state->trusted_deny, state->trusted_deny, valid, P4_MMU_USER_SLOTS);
+	memset(state->trusted_slot_perms, 0, P4_MMU_USER_SLOTS);
+	for_each_set_bit(s, valid, P4_MMU_USER_SLOTS) {
+		state->trusted_slot_perms[s] = cow_only ?
+			(test_bit(s, cow) ? (P4_PMP_R | P4_PMP_X) :
+					    (P4_PMP_R | P4_PMP_W | P4_PMP_X)) :
+			p4_pmp_perm_map_get(&ctx->perm_map, s);
+	}
 	state->trusted_peer_ctx = other;
 	atomic_inc(&p4_trusted_activations);
 	atomic_inc(&p4_trusted_ranges);
 	atomic_inc(&p4_trusted_rwx_ranges);
 	atomic_inc(&p4_trusted_hart_activations[cpu]);
-	p4_trusted_max_range_pages = P4_MMU_USER_SLOTS;
+	p4_trusted_max_range_pages = max(p4_trusted_max_range_pages, end - first);
 	atomic_add(bitmap_weight(valid, P4_MMU_USER_SLOTS), &p4_trusted_pages);
 	atomic_add(bitmap_weight(foreign, P4_MMU_USER_SLOTS), &p4_trusted_foreign_pages);
 	atomic_add(ro, &p4_trusted_guard_installs);
-	atomic_add(deny, &p4_trusted_deny_installs);
+	atomic_add(deny_guard_cnt, &p4_trusted_deny_installs);
+	atomic_add(perm_guard_cnt, &p4_trusted_perm_guards);
+	if (std_slots > ng + 2U) {
+		u32 freed = std_slots - (ng + 2U);
+
+		p4_trusted_freed_slots_samples++;
+		p4_trusted_freed_slots_sum += freed;
+		p4_trusted_freed_slots_max = max(p4_trusted_freed_slots_max, freed);
+	}
 	state->trusted_ro_slots = ro;
-	state->trusted_deny_slots = deny;
+	state->trusted_deny_slots = deny_guard_cnt;
 	p4_trusted_peak_guards = max(p4_trusted_peak_guards, ro);
-	p4_trusted_peak_deny_guards = max(p4_trusted_peak_deny_guards, deny);
+	p4_trusted_peak_deny_guards = max(p4_trusted_peak_deny_guards, deny_guard_cnt);
 	if (!same_guards || !keep_wide)
 		asm volatile("fence iorw, iorw; fence.i" ::: "memory");
 	if (other)
@@ -590,7 +733,7 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 	return true;
 
 no_budget:
-	p4_trusted_budget_needed = max(p4_trusted_budget_needed, ng + 2);
+	p4_trusted_budget_needed = max(p4_trusted_budget_needed, ng + reserved);
 	atomic_inc(&p4_trusted_budget_fallbacks);
 	goto unlock;
 
@@ -601,11 +744,4 @@ unlock:
 	if (other)
 		raw_spin_unlock(&other->lock);
 	return false;
-}
-
-static const struct p4_pmp_perm_map *
-p4_trusted_filter_standard(const struct p4_cpu_state *state,
-			   const struct p4_pmp_perm_map *map)
-{
-	return state->trusted_wide ? &p4_trusted_empty_map : map;
 }

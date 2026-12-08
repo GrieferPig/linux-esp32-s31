@@ -244,6 +244,49 @@ secondary_start_sbi:
 
 SYM_CODE_END(_start)
 
+#ifdef CONFIG_ESP32P4_XIP
+/*
+ * ESP32-P4 TRM ch.9.3.2 and Fig.9.3-2: synchronize the same cached HP
+ * L2MEM alias (0x4ff...) that the copy and instruction fetch both use.
+ * The cache engine ABI is also used by the P4 U-Boot cache-range helper
+ * and cache_ll.h in ESP-IDF, but at this point we have no kernel stack
+ * or cache lock and only the primary hart is running Linux.
+ *
+ * t0 = sync control, a2 = cached address, a4 = byte count.  Clobbers
+ * t3-t5 only. Never continue into freshly copied text on a timeout.
+ */
+	.macro p4_early_cache_sync map, op
+	li t3, 1000000
+.Lp4_cache_idle_\@:
+	lw t4, 0(t0)
+	andi t4, t4, 0x0f
+	beqz t4, .Lp4_cache_issue_\@
+	addi t3, t3, -1
+	bnez t3, .Lp4_cache_idle_\@
+	j .Lsecondary_park
+.Lp4_cache_issue_\@:
+	sw a2, 8(t0)
+	sw a4, 12(t0)
+	li t5, \map
+	sw t5, 4(t0)
+	li t5, \op
+	fence iorw, iorw
+	sw t5, 0(t0)
+	fence iorw, iorw
+	li t3, 1000000
+.Lp4_cache_done_\@:
+	lw t4, 0(t0)
+	andi t4, t4, 0x1f
+	xori t4, t4, 0x10
+	beqz t4, .Lp4_cache_next_\@
+	addi t3, t3, -1
+	bnez t3, .Lp4_cache_done_\@
+	j .Lsecondary_park
+.Lp4_cache_next_\@:
+	fence iorw, iorw
+	.endm
+#endif
+
 SYM_CODE_START(_start_kernel)
 #ifdef CONFIG_SOC_ESP32P4
 	csrci mstatus, 8
@@ -344,6 +387,36 @@ SYM_CODE_START(_start_kernel)
 	j .Lp4_copy_sram_text
 .Lp4_sram_text_ready:
 	fence iorw, iorw
+	la a2, __p4_sram_text_start
+	la a3, __p4_sram_text_end
+	andi a2, a2, -128
+	addi a3, a3, 127
+	andi a3, a3, -128
+	li t0, 0x3ff10098
+	li t1, 0x10000
+.Lp4_publish_sram_chunk:
+	bgeu a2, a3, .Lp4_sram_text_published
+	sub a4, a3, a2
+	/* Match the P4 cache-range helper's 64 KiB boundary split. */
+	slli t2, a2, 16
+	srli t2, t2, 16
+	sub t2, t1, t2
+	bleu a4, t2, .Lp4_publish_sram_sync
+	mv a4, t2
+.Lp4_publish_sram_sync:
+	/*
+	 * Writeback inner before outer, then invalidate both L1 I-caches.
+	 * Repeat each data writeback as in ESP-IDF's P4 ROM cache
+	 * writeback patch for avoiding lost synchronization.
+	 */
+	p4_early_cache_sync 0x10, 0x04
+	p4_early_cache_sync 0x10, 0x04
+	p4_early_cache_sync 0x20, 0x04
+	p4_early_cache_sync 0x20, 0x04
+	p4_early_cache_sync 0x03, 0x01
+	add a2, a2, a4
+	j .Lp4_publish_sram_chunk
+.Lp4_sram_text_published:
 	fence.i
 #endif
 

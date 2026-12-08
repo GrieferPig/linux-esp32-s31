@@ -374,41 +374,6 @@ static bool cramfs_last_page_is_shared(struct inode *inode)
 	return memchr_inv(tail_data, 0, PAGE_SIZE - partial) ? true : false;
 }
 
-#ifdef CONFIG_ESP32P4_MMU
-/*
- * Non-fixed identity placement is possible only for a complete, immutable
- * direct-mapped file range, never for compressed/mixed/padded mappings.
- * The architecture caller independently checks VA aperture and conflicts.
- */
-unsigned long cramfs_p4_readonly_identity(struct file *file, unsigned long pgoff,
-					 unsigned long len);
-unsigned long cramfs_p4_readonly_identity(struct file *file, unsigned long pgoff,
-					 unsigned long len)
-{
-	struct inode *inode = file_inode(file);
-	struct cramfs_sb_info *sbi;
-	unsigned int pages, block_pages, offset;
-	unsigned long address;
-
-	if (file->f_op != &cramfs_physmem_fops || !sb_rdonly(inode->i_sb) ||
-	    !len || !PAGE_ALIGNED(len) || pgoff > inode->i_size >> PAGE_SHIFT ||
-	    len > inode->i_size - ((u64)pgoff << PAGE_SHIFT))
-		return 0;
-	sbi = CRAMFS_SB(inode->i_sb);
-	if (!inode->i_sb->s_mtd || !sbi->linear_phys_addr ||
-	    !sbi->linear_virt_addr)
-		return 0;
-	pages = len >> PAGE_SHIFT;
-	block_pages = pages;
-	offset = cramfs_get_block_range(inode, pgoff, &block_pages);
-	if (!offset || block_pages != pages || offset >= sbi->mtd_point_size ||
-	    len > sbi->mtd_point_size - offset)
-		return 0;
-	address = sbi->linear_phys_addr + offset;
-	return PAGE_ALIGNED(address) ? address : 0;
-}
-#endif
-
 static int cramfs_physmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct inode *inode = file_inode(file);

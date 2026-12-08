@@ -957,13 +957,6 @@ static int do_mprotect_pkey(unsigned long start, size_t len,
 		mask_off_old_flags = VM_ACCESS_FLAGS | VM_FLAGS_CLEAR;
 
 		effective_prot = prot;
-#ifdef CONFIG_ESP32P4_MMU
-		if (esp32p4_cow_only_experiment && (prot & PROT_READ) &&
-		    (vma->vm_flags & (VM_MAYWRITE | VM_MAYEXEC)) ==
-				     (VM_MAYWRITE | VM_MAYEXEC) &&
-		    !(vma->vm_flags & (VM_SHARED | VM_MAYSHARE | VM_SPECIAL | VM_HUGETLB)))
-			effective_prot |= PROT_WRITE | PROT_EXEC;
-#endif
 		new_vma_pkey = arch_override_mprotect_pkey(vma, effective_prot, pkey);
 		newflags = calc_vm_prot_bits(effective_prot, new_vma_pkey);
 		newflags |= (vma->vm_flags & ~mask_off_old_flags);

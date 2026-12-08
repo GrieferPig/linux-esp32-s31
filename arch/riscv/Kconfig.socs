@@ -129,7 +129,8 @@ config ESP32P4_XIP
 config ESP32P4_XIP_PHYS_ADDR
 	hex
 	depends on ESP32P4_XIP
-	default 0x40400000
+	# Linear NOR aperture at 0x40000000, Linux partition at offset 0x200000.
+	default 0x40200000
 
 config ESP32P4_MMU
 	def_bool y
