@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/export.h>
+#include <linux/list.h>
+#include <linux/mutex.h>
 #include <linux/slab.h>
 
 #include <drm/drm_atomic.h>
@@ -11,6 +13,7 @@
 #include <drm/drm_edid.h>
 #include <drm/drm_fourcc.h>
 #include <drm/drm_framebuffer.h>
+#include <drm/drm_gem.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_panic.h>
 #include <drm/drm_print.h>
@@ -184,8 +187,11 @@ size_t drm_sysfb_build_fourcc_list(struct drm_device *dev,
 }
 EXPORT_SYMBOL(drm_sysfb_build_fourcc_list);
 
+static void drm_sysfb_plane_state_release_vmap(struct drm_sysfb_plane_state *sysfb_plane_state);
+
 static void drm_sysfb_plane_state_destroy(struct drm_sysfb_plane_state *sysfb_plane_state)
 {
+	drm_sysfb_plane_state_release_vmap(sysfb_plane_state);
 	__drm_gem_destroy_shadow_plane_state(&sysfb_plane_state->base);
 
 	kfree(sysfb_plane_state);
@@ -238,20 +244,156 @@ static drm_sysfb_blit_func drm_sysfb_get_blit_func(u32 dst_format, u32 src_forma
 	return NULL;
 }
 
+/*
+ * Framebuffer
+ *
+ * Cache kernel vmaps for a bounded set of recently scanned-out native GEM
+ * framebuffers so atomic commits do not vmap/vunmap and broadcast TLB
+ * shootdown IPIs on every frame, without pinning unused ADDFB2 objects.
+ */
+
+#define DRM_SYSFB_FB_VMAP_CACHE_MAX	4
+
+static DEFINE_MUTEX(drm_sysfb_vmap_lock);
+
+struct drm_sysfb_fb {
+	struct drm_framebuffer base;
+	struct list_head vmap_lru;
+	struct iosys_map map[DRM_FORMAT_MAX_PLANES];
+	struct iosys_map data[DRM_FORMAT_MAX_PLANES];
+	unsigned int vmap_active;
+	bool vmap_cached;
+	bool imported;
+};
+
+static struct drm_sysfb_fb *to_drm_sysfb_fb(struct drm_framebuffer *fb)
+{
+	return container_of(fb, struct drm_sysfb_fb, base);
+}
+
+static void drm_sysfb_fb_vmap_evict_locked(struct drm_sysfb_device *sysfb)
+{
+	struct drm_sysfb_fb *pos, *tmp;
+
+	list_for_each_entry_safe_reverse(pos, tmp, &sysfb->fb_vmap_lru, vmap_lru) {
+		if (sysfb->fb_vmap_count <= DRM_SYSFB_FB_VMAP_CACHE_MAX)
+			break;
+		if (pos->vmap_active)
+			continue;
+
+		list_del_init(&pos->vmap_lru);
+		sysfb->fb_vmap_count--;
+		pos->vmap_cached = false;
+		drm_gem_fb_vunmap(&pos->base, pos->map);
+	}
+}
+
+static void drm_sysfb_fb_destroy(struct drm_framebuffer *fb)
+{
+	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(fb->dev);
+	struct drm_sysfb_fb *sfb = to_drm_sysfb_fb(fb);
+	unsigned int i;
+
+	mutex_lock(&drm_sysfb_vmap_lock);
+	if (sfb->vmap_cached) {
+		drm_WARN_ON(fb->dev, sfb->vmap_active);
+		list_del_init(&sfb->vmap_lru);
+		sysfb->fb_vmap_count--;
+		sfb->vmap_cached = false;
+		drm_gem_fb_vunmap(fb, sfb->map);
+	}
+	mutex_unlock(&drm_sysfb_vmap_lock);
+
+	for (i = 0; i < fb->format->num_planes; i++)
+		drm_gem_object_put(fb->obj[i]);
+
+	drm_framebuffer_cleanup(fb);
+	kfree(sfb);
+}
+
+static const struct drm_framebuffer_funcs drm_sysfb_fb_funcs = {
+	.destroy = drm_sysfb_fb_destroy,
+	.create_handle = drm_gem_fb_create_handle,
+	.dirty = drm_atomic_helper_dirtyfb,
+};
+
+struct drm_framebuffer *drm_sysfb_fb_create(struct drm_device *dev, struct drm_file *file,
+					    const struct drm_format_info *info,
+					    const struct drm_mode_fb_cmd2 *mode_cmd)
+{
+	struct drm_sysfb_fb *sfb;
+	unsigned int i;
+	int ret;
+
+	sfb = kzalloc_obj(*sfb);
+	if (!sfb)
+		return ERR_PTR(-ENOMEM);
+
+	INIT_LIST_HEAD(&sfb->vmap_lru);
+
+	ret = drm_gem_fb_init_with_funcs(dev, &sfb->base, file, info, mode_cmd,
+					 &drm_sysfb_fb_funcs);
+	if (ret) {
+		kfree(sfb);
+		return ERR_PTR(ret);
+	}
+
+	for (i = 0; i < info->num_planes; i++) {
+		if (drm_gem_is_imported(sfb->base.obj[i])) {
+			sfb->imported = true;
+			break;
+		}
+	}
+
+	return &sfb->base;
+}
+EXPORT_SYMBOL(drm_sysfb_fb_create);
+
 int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
 					   struct drm_plane_state *plane_state)
 {
 	struct drm_device *dev = plane->dev;
+	struct drm_sysfb_device *sysfb = to_drm_sysfb_device(dev);
 	struct drm_sysfb_plane_state *sysfb_plane_state = to_drm_sysfb_plane_state(plane_state);
+	struct drm_shadow_plane_state *shadow_plane_state = &sysfb_plane_state->base;
 	struct drm_framebuffer *fb = plane_state->fb;
 	struct drm_crtc_state *crtc_state;
 	struct drm_sysfb_crtc_state *sysfb_crtc_state;
 	drm_sysfb_blit_func blit_to_crtc;
 	int ret;
 
-	ret = drm_gem_begin_shadow_fb_access(plane, plane_state);
-	if (ret)
-		return ret;
+	if (fb && fb->funcs == &drm_sysfb_fb_funcs && !to_drm_sysfb_fb(fb)->imported) {
+		struct drm_sysfb_fb *sfb = to_drm_sysfb_fb(fb);
+
+		mutex_lock(&drm_sysfb_vmap_lock);
+		if (!sysfb->fb_vmap_lru_init) {
+			INIT_LIST_HEAD(&sysfb->fb_vmap_lru);
+			sysfb->fb_vmap_lru_init = true;
+		}
+		if (!sfb->vmap_cached) {
+			ret = drm_gem_fb_vmap(fb, sfb->map, sfb->data);
+			if (ret) {
+				mutex_unlock(&drm_sysfb_vmap_lock);
+				return ret;
+			}
+			sfb->vmap_cached = true;
+			list_add(&sfb->vmap_lru, &sysfb->fb_vmap_lru);
+			sysfb->fb_vmap_count++;
+		} else {
+			list_move(&sfb->vmap_lru, &sysfb->fb_vmap_lru);
+		}
+		sfb->vmap_active++;
+		drm_sysfb_fb_vmap_evict_locked(sysfb);
+		memcpy(shadow_plane_state->map, sfb->map, sizeof(shadow_plane_state->map));
+		memcpy(shadow_plane_state->data, sfb->data, sizeof(shadow_plane_state->data));
+		sysfb_plane_state->fb_vmap_cached = true;
+		mutex_unlock(&drm_sysfb_vmap_lock);
+	} else {
+		sysfb_plane_state->fb_vmap_cached = false;
+		ret = drm_gem_begin_shadow_fb_access(plane, plane_state);
+		if (ret)
+			return ret;
+	}
 
 	if (!fb)
 		return 0;
@@ -260,11 +402,11 @@ int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
 
 	crtc_state = drm_atomic_get_new_crtc_state(plane_state->state, plane_state->crtc);
 	if (drm_WARN_ON_ONCE(dev, !crtc_state))
-		goto err_drm_gem_end_shadow_fb_access;
+		goto err_end_fb_access;
 	sysfb_crtc_state = to_drm_sysfb_crtc_state(crtc_state);
 
 	if (drm_WARN_ON_ONCE(dev, !sysfb_crtc_state->format))
-		goto err_drm_gem_end_shadow_fb_access;
+		goto err_end_fb_access;
 	blit_to_crtc = drm_sysfb_get_blit_func(sysfb_crtc_state->format->format,
 					       fb->format->format);
 	if (to_drm_sysfb_device(dev)->fb_apple_linear &&
@@ -274,17 +416,51 @@ int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
 	if (!blit_to_crtc) {
 		drm_warn_once(dev, "No blit helper from %p4cc to %p4cc found.\n",
 			      &fb->format->format, &sysfb_crtc_state->format->format);
-		goto err_drm_gem_end_shadow_fb_access;
+		goto err_end_fb_access;
 	}
 	sysfb_plane_state->blit_to_crtc = blit_to_crtc;
 
 	return 0;
 
-err_drm_gem_end_shadow_fb_access:
-	drm_gem_end_shadow_fb_access(plane, plane_state);
+err_end_fb_access:
+	drm_sysfb_plane_helper_end_fb_access(plane, plane_state);
 	return ret;
 }
 EXPORT_SYMBOL(drm_sysfb_plane_helper_begin_fb_access);
+
+static void drm_sysfb_plane_state_release_vmap(struct drm_sysfb_plane_state *sysfb_plane_state)
+{
+	struct drm_framebuffer *fb = sysfb_plane_state->base.base.fb;
+
+	if (!sysfb_plane_state->fb_vmap_cached)
+		return;
+
+	sysfb_plane_state->fb_vmap_cached = false;
+	if (fb && fb->funcs == &drm_sysfb_fb_funcs) {
+		struct drm_sysfb_device *sysfb = to_drm_sysfb_device(fb->dev);
+		struct drm_sysfb_fb *sfb = to_drm_sysfb_fb(fb);
+
+		mutex_lock(&drm_sysfb_vmap_lock);
+		if (sfb->vmap_active)
+			sfb->vmap_active--;
+		drm_sysfb_fb_vmap_evict_locked(sysfb);
+		mutex_unlock(&drm_sysfb_vmap_lock);
+	}
+}
+
+void drm_sysfb_plane_helper_end_fb_access(struct drm_plane *plane,
+					  struct drm_plane_state *plane_state)
+{
+	struct drm_sysfb_plane_state *sysfb_plane_state = to_drm_sysfb_plane_state(plane_state);
+
+	if (sysfb_plane_state->fb_vmap_cached) {
+		drm_sysfb_plane_state_release_vmap(sysfb_plane_state);
+		return;
+	}
+
+	drm_gem_end_shadow_fb_access(plane, plane_state);
+}
+EXPORT_SYMBOL(drm_sysfb_plane_helper_end_fb_access);
 
 int drm_sysfb_plane_helper_atomic_check(struct drm_plane *plane,
 					struct drm_atomic_commit *new_state)
@@ -466,6 +642,7 @@ struct drm_plane_state *drm_sysfb_plane_atomic_duplicate_state(struct drm_plane 
 
 	__drm_gem_duplicate_shadow_plane_state(plane, new_shadow_plane_state);
 	new_sysfb_plane_state->blit_to_crtc = sysfb_plane_state->blit_to_crtc;
+	new_sysfb_plane_state->fb_vmap_cached = false;
 
 	return &new_shadow_plane_state->base;
 }

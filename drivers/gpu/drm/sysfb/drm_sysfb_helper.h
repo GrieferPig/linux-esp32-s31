@@ -5,6 +5,7 @@
 
 #include <linux/container_of.h>
 #include <linux/iosys-map.h>
+#include <linux/list.h>
 
 #include <video/pixel_format.h>
 
@@ -86,6 +87,11 @@ struct drm_sysfb_device {
 
 	/* hardware-framebuffer kernel address */
 	struct iosys_map fb_addr;
+
+	/* bounded LRU cache of active/recent scanout framebuffer vmaps */
+	struct list_head fb_vmap_lru;
+	unsigned int fb_vmap_count;
+	bool fb_vmap_lru_init;
 };
 
 static inline struct drm_sysfb_device *to_drm_sysfb_device(struct drm_device *dev)
@@ -102,6 +108,8 @@ struct drm_sysfb_plane_state {
 
 	/* transfers framebuffer data to scanout buffer in CRTC format */
 	drm_sysfb_blit_func blit_to_crtc;
+	/* true if begin_fb_access reused the framebuffer's persistent vmap */
+	bool fb_vmap_cached;
 };
 
 static inline struct drm_sysfb_plane_state *
@@ -114,8 +122,14 @@ size_t drm_sysfb_build_fourcc_list(struct drm_device *dev,
 				   const u32 *native_fourccs, size_t native_nfourccs,
 				   u32 *fourccs_out, size_t nfourccs_out);
 
+struct drm_framebuffer *drm_sysfb_fb_create(struct drm_device *dev, struct drm_file *file,
+					    const struct drm_format_info *info,
+					    const struct drm_mode_fb_cmd2 *mode_cmd);
+
 int drm_sysfb_plane_helper_begin_fb_access(struct drm_plane *plane,
 					   struct drm_plane_state *plane_state);
+void drm_sysfb_plane_helper_end_fb_access(struct drm_plane *plane,
+					  struct drm_plane_state *plane_state);
 int drm_sysfb_plane_helper_atomic_check(struct drm_plane *plane,
 					struct drm_atomic_commit *new_state);
 void drm_sysfb_plane_helper_atomic_update(struct drm_plane *plane,
@@ -134,7 +148,7 @@ int drm_sysfb_plane_helper_get_scanout_buffer(struct drm_plane *plane,
 
 #define DRM_SYSFB_PLANE_HELPER_FUNCS \
 	.begin_fb_access = drm_sysfb_plane_helper_begin_fb_access, \
-	.end_fb_access = drm_gem_end_shadow_fb_access, \
+	.end_fb_access = drm_sysfb_plane_helper_end_fb_access, \
 	.atomic_check = drm_sysfb_plane_helper_atomic_check, \
 	.atomic_update = drm_sysfb_plane_helper_atomic_update, \
 	.atomic_disable = drm_sysfb_plane_helper_atomic_disable, \
@@ -209,7 +223,7 @@ int drm_sysfb_connector_helper_get_modes(struct drm_connector *connector);
  */
 
 #define DRM_SYSFB_MODE_CONFIG_FUNCS \
-	.fb_create = drm_gem_fb_create_with_dirty, \
+	.fb_create = drm_sysfb_fb_create, \
 	.atomic_check = drm_atomic_helper_check, \
 	.atomic_commit = drm_atomic_helper_commit
 
