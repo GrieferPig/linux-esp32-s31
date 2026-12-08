@@ -143,7 +143,9 @@ struct pvr_apple {
 	 */
 	int fw_irq;
 	bool fw_irq_on;
+	bool fw_events_active;
 	ktime_t fast_until;
+	unsigned int poll_us;
 	/*
 	 * The last fragment job pushed: the next geometry job waits for it, as
 	 * the firmware keeps one parameter-manager scene at a time.
@@ -389,6 +391,8 @@ struct pvr_apple_chip {
 	bool wait_deadline;
 	bool fault_skips_done;
 	bool irq_thread;
+	/* Firmware delivers completion events via pvr_apple_firmware_notify() */
+	bool fw_events;
 	/* With the firmware's interrupt taken: microseconds between checks while jobs are pending */
 	unsigned int irq_poll_us;
 	const struct drm_pvr_heap *heaps;
@@ -472,6 +476,7 @@ int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state);
 u32 pvr_apple_start_power_state(struct pvr_apple *apple);
 int pvr_apple_fender_power_on(struct pvr_apple *apple);
 int pvr_apple_firmware_irq_init(struct pvr_apple *apple, int irq);
+void pvr_apple_firmware_notify(struct pvr_apple *apple);
 void pvr_apple_firmware_event(struct pvr_apple *apple);
 void pvr_apple_firmware_progress(struct pvr_apple *apple);
 

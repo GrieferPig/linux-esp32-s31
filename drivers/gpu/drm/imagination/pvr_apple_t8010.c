@@ -34,6 +34,7 @@
 
 #define APPLE_EP_AGX_INIT		0x20
 #define APPLE_EP_AGX_DOORBELL		0x21
+#define APPLE_MSG_COMPLETION		(0x42ull << 48)
 #define APPLE_MSG_INIT			(0x81ull << 48)
 #define APPLE_MSG_KICK			(0x83ull << 48)
 
@@ -107,12 +108,22 @@ static void pvr_apple_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 	/* Carved from the window, which lives as long as the device */
 }
 
+static bool pvr_apple_recv_message_early(void *cookie, u8 endpoint, u64 message)
+{
+	struct pvr_apple *apple = cookie;
+
+	if (endpoint == APPLE_EP_AGX_INIT && message == APPLE_MSG_COMPLETION) {
+		pvr_apple_firmware_notify(apple);
+		return true;
+	}
+	return false;
+}
+
 static void pvr_apple_recv_message(void *cookie, u8 endpoint, u64 message)
 {
 	struct pvr_apple *apple = cookie;
 
 	dev_dbg(apple_dev(apple), "firmware ep %#x: %#016llx\n", endpoint, message);
-	/* none is known to mean completion, but a check costs little */
 	pvr_apple_firmware_event(apple);
 }
 
@@ -130,6 +141,7 @@ static void pvr_apple_crashed(void *cookie, const void *crashlog, size_t size)
 static const struct apple_rtkit_ops pvr_apple_rtkit_ops = {
 	.crashed = pvr_apple_crashed,
 	.recv_message = pvr_apple_recv_message,
+	.recv_message_early = pvr_apple_recv_message_early,
 	.shmem_setup = pvr_apple_shmem_setup,
 	.shmem_destroy = pvr_apple_shmem_destroy,
 };
@@ -534,6 +546,8 @@ const struct pvr_apple_chip pvr_apple_chip_t8010 = {
 	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_APPLE_REGS,
 	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_APPLE,
 	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_APPLE_REGS,
+	.fw_events = true,
+	.irq_poll_us = 10000,
 	.init = pvr_apple_t8010_init,
 	.boot = pvr_apple_t8010_boot,
 	.start = pvr_apple_t8010_start,
@@ -566,6 +580,8 @@ const struct pvr_apple_chip pvr_apple_chip_t8011 = {
 	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_APPLE_REGS,
 	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_APPLE,
 	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_APPLE_REGS,
+	.fw_events = true,
+	.irq_poll_us = 10000,
 	.init = pvr_apple_t8010_init,
 	.boot = pvr_apple_t8010_boot,
 	.start = pvr_apple_t8010_start,

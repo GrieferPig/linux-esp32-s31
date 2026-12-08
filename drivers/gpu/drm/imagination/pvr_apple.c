@@ -343,6 +343,7 @@ static void pvr_apple_stop_firmware(void *data)
 	cancel_delayed_work_sync(&apple->poll_work);
 	hrtimer_cancel(&apple->poll_timer);
 	apple->booted = false;
+	WRITE_ONCE(apple->fw_events_active, false);
 }
 
 /**
@@ -853,7 +854,9 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 	seq_printf(s, "retired_total %llu\nbusy_ns %llu\n", retired_total, busy_ns);
 	seq_printf(s, "fault %u\n", fault);
 	seq_printf(s, "runtime_pm_status %s\n", runtime_status);
-	seq_printf(s, "fw_irq %s\n", !apple->fw_irq ? "none" : irq_on ? "on" : "off");
+	seq_printf(s, "fw_irq %s\n",
+		   apple->fw_irq ? (irq_on ? "on" : "off") :
+		   READ_ONCE(apple->fw_events_active) ? "rtkit" : "none");
 
 	/* Where a job's time goes, in us; statistics only */
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
@@ -1500,6 +1503,33 @@ static void pvr_apple_jobs_retired(struct pvr_apple *apple, unsigned int n)
 }
 
 /**
+ * pvr_apple_firmware_notify() - Record a firmware completion notification
+ * @apple: Apple firmware state.
+ *
+ * For chips whose firmware signals completions over a mailbox rather than a
+ * dedicated interrupt line. Runs in hard IRQ context; marks firmware events
+ * active once observed so polling backs off to &pvr_apple_chip.irq_poll_us.
+ */
+void pvr_apple_firmware_notify(struct pvr_apple *apple)
+{
+	unsigned long flags;
+	ktime_t now = ktime_get();
+
+	if (apple->chip->fw_events && apple->chip->irq_poll_us)
+		WRITE_ONCE(apple->fw_events_active, true);
+	atomic64_inc(&apple->irqs);
+	spin_lock_irqsave(&apple->fence_lock, flags);
+	if (apple->kick) {
+		pvr_apple_stat_add(&apple->irq_us, ktime_us_delta(now, apple->kick));
+		apple->kick = 0;
+	}
+	if (!apple->irq_at)
+		apple->irq_at = now;
+	spin_unlock_irqrestore(&apple->fence_lock, flags);
+	pvr_apple_firmware_event(apple);
+}
+
+/**
  * pvr_apple_firmware_event() - The firmware posted something: look now
  * @apple: Apple firmware state.
  *
@@ -1613,7 +1643,7 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 {
 	struct pvr_apple_fence *fence, *tmp;
 	unsigned int retired = 0, us;
-	bool pending = false, irq_on;
+	bool pending = false, irq_on, had_irq = false;
 	ktime_t now, irq_at;
 	int engine;
 
@@ -1674,6 +1704,7 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 	 */
 	irq_at = READ_ONCE(apple->irq_at);
 	if (irq_at && !ktime_after(irq_at, now)) {
+		had_irq = true;
 		WRITE_ONCE(apple->irq_at, 0);
 		pvr_apple_stat_add(&apple->irq_to_check_us, ktime_us_delta(now, irq_at));
 		if (retired) {
@@ -1683,7 +1714,7 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 		} else {
 			apple->irq_empty++;
 			/* the checks it starts are its own (below) */
-			if (from_irq)
+			if (from_irq || apple->chip->fw_events)
 				apple->irq_recheck_at = irq_at;
 		}
 		if (apple->chip->irq_checked) {
@@ -1702,16 +1733,30 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 		apple->retired_since_irq = true;
 	}
 	if (!pending) {
+		hrtimer_try_to_cancel(&apple->poll_timer);
 		WRITE_ONCE(apple->kick, 0);
 		WRITE_ONCE(apple->irq_at, 0);
 		apple->irq_recheck_at = 0;
+		apple->poll_us = 0;
 	}
 	if (!pending && apple->busy_since) {
 		apple->busy_ns += ktime_to_ns(ktime_sub(ktime_get(), apple->busy_since));
 		apple->busy_since = 0;
 	}
 	pvr_apple_fw_irq_set_locked(apple, pending);
-	irq_on = apple->fw_irq_on;
+	irq_on = apple->fw_irq_on || READ_ONCE(apple->fw_events_active);
+	if (pending && !irq_on) {
+		unsigned int base_us = max(READ_ONCE(pvr_apple_poll_us), 10U);
+		unsigned int max_us = max(base_us, 250U);
+
+		if (retired || !apple->poll_us)
+			apple->poll_us = base_us;
+		else
+			apple->poll_us = min(apple->poll_us * 2, max_us);
+		us = apple->poll_us;
+	} else {
+		us = max(READ_ONCE(pvr_apple_poll_us), 10U);
+	}
 	spin_unlock_irq(&apple->fence_lock);
 	pvr_apple_jobs_retired(apple, retired);
 	/* Completion stamps need no touch. Signal first, then let S8003
@@ -1727,22 +1772,24 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 	 * firmware is ahead of its stamp. Check again soon, not only at the
 	 * backup period.
 	 */
-	if (from_irq && !retired) {
+	if ((from_irq && !retired) || (had_irq && apple->chip->fw_events)) {
 		pvr_apple_firmware_progress(apple);
 		/* a chip's own, shorter first re-check */
-		if (apple->chip->recheck_us) {
+		if (from_irq && !retired && apple->chip->recheck_us) {
 			us = apple->chip->recheck_us(apple);
 			hrtimer_start(&apple->poll_timer, us_to_ktime(max(us, 5U)), HRTIMER_MODE_REL);
 			return;
 		}
 	}
 	/*
-	 * Without the firmware's interrupt (the A10's firmware sends no
-	 * completion message in this setup) poll. With it, check again
-	 * soon only after an announced completion; otherwise the slower
-	 * period backs the interrupt up.
+	 * Completions arrive by interrupt: the firmware's interrupt line, or
+	 * on T8010/T8011 its RTKit completion message. With either, check
+	 * again soon only after an announced completion; otherwise the slower
+	 * period (10 ms on T8010/T8011) is only a fallback behind the
+	 * interrupt. Without one, poll with bounded exponential backoff from
+	 * apple_poll_us up to 250 us so short jobs finish promptly without
+	 * inflating devfreq busy time or waking the CPU at 10 kHz.
 	 */
-	us = READ_ONCE(pvr_apple_poll_us);
 	if (irq_on && !ktime_before(ktime_get(), READ_ONCE(apple->fast_until)))
 		us = apple->chip->poll_us ? apple->chip->poll_us(apple) : apple->chip->irq_poll_us;
 	hrtimer_start(&apple->poll_timer, us_to_ktime(max(us, 10U)), HRTIMER_MODE_REL);
@@ -1858,8 +1905,11 @@ static unsigned int pvr_apple_cancel_fences(struct pvr_apple *apple, int error)
  */
 /* The fence of job @seq on @engine, which the poll work signals; @seq < 0 is an error. */
 static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr_apple_fence *fence,
-					     enum pvr_apple_engine engine, int seq)
+					     enum pvr_apple_engine engine, int seq,
+					     s64 irqs_before)
 {
+	bool kick_poll = true, saw_irq = false;
+
 	if (seq < 0) {
 		kfree(fence);
 		return ERR_PTR(seq);
@@ -1871,10 +1921,33 @@ static struct dma_fence *pvr_apple_job_fence(struct pvr_apple *apple, struct pvr
 	spin_lock_irq(&apple->fence_lock);
 	if (!apple->busy_since)
 		apple->busy_since = ktime_get();
+	apple->poll_us = 0;
 	list_add_tail(&fence->node, &apple->pending[engine]);
 	pvr_apple_fw_irq_set_locked(apple, true);
+	if (READ_ONCE(apple->fw_events_active) && apple->chip->irq_poll_us) {
+		u32 done = pvr_apple_engine_done(apple, engine);
+
+		if (engine == APPLE_ENGINE_FRAG && !apple->chip->engine_done) {
+			u32 retired = pvr_apple_frag_retired_seq(apple);
+
+			if ((s32)(retired - done) < 0)
+				done = retired;
+		}
+		if (atomic64_read(&apple->irqs) != irqs_before) {
+			saw_irq = true;
+		} else if ((s32)(done - (u32)seq) < 0) {
+			kick_poll = false;
+			if (!READ_ONCE(apple->stopping) && !hrtimer_is_queued(&apple->poll_timer))
+				hrtimer_start(&apple->poll_timer,
+					      us_to_ktime(apple->chip->irq_poll_us),
+					      HRTIMER_MODE_REL);
+		}
+	}
 	spin_unlock_irq(&apple->fence_lock);
-	pvr_apple_firmware_event(apple);
+	if (saw_irq)
+		pvr_apple_firmware_progress(apple);
+	if (kick_poll)
+		pvr_apple_firmware_event(apple);
 	return &fence->base;
 }
 
@@ -1894,12 +1967,15 @@ struct dma_fence *pvr_apple_submit_compute_job(struct pvr_device *pvr_dev,
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
 	struct pvr_apple_fence *fence;
+	s64 irqs_before;
 
 	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
+	irqs_before = atomic64_read(&apple->irqs);
 	return pvr_apple_job_fence(apple, fence, APPLE_ENGINE_COMPUTE,
-				   pvr_apple_submit_compute(apple, vm_ctx, stream, ctx_state));
+				   pvr_apple_submit_compute(apple, vm_ctx, stream, ctx_state),
+				   irqs_before);
 }
 
 /**
@@ -2136,6 +2212,7 @@ struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job)
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
 	struct pvr_apple_fence *fence;
 	enum pvr_apple_engine engine;
+	s64 irqs_before;
 	void *hw;
 	int seq;
 
@@ -2159,11 +2236,13 @@ struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job)
 		engine = APPLE_ENGINE_FRAG;
 		apple->chip->prepare_frag(hw, job);
 	}
+	irqs_before = atomic64_read(&apple->irqs);
+
 	seq = pvr_apple_queue_render(apple, job->ctx->vm_ctx, engine, hw,
 				     engine == APPLE_ENGINE_GEOM ?
 					     job->hwrt->hwrt_dataset->free_lists[0] : NULL);
 	kfree(hw);
-	return pvr_apple_job_fence(apple, fence, engine, seq);
+	return pvr_apple_job_fence(apple, fence, engine, seq, irqs_before);
 }
 
 /**
@@ -2179,11 +2258,14 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 				       job->type == DRM_PVR_JOB_TYPE_FRAGMENT ? APPLE_ENGINE_FRAG :
 				       APPLE_ENGINE_COMPUTE;
 	struct pvr_apple_fence *fence;
+	s64 irqs_before;
 
 	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
-	return pvr_apple_job_fence(apple, fence, engine, apple->chip->submit(apple, job));
+	irqs_before = atomic64_read(&apple->irqs);
+	return pvr_apple_job_fence(apple, fence, engine, apple->chip->submit(apple, job),
+				   irqs_before);
 }
 
 /**
@@ -2323,6 +2405,7 @@ static void pvr_apple_fw_stop(struct pvr_apple *apple)
 		return;
 	apple->chip->stop(apple, true);
 	apple->booted = false;
+	WRITE_ONCE(apple->fw_events_active, false);
 }
 
 /* Boot the firmware from the kept image with fresh init data, as at probe. */
@@ -2584,6 +2667,7 @@ void pvr_apple_shutdown(struct pvr_device *pvr_dev)
 		}
 		apple->chip->stop(apple, false);
 		apple->booted = false;
+		WRITE_ONCE(apple->fw_events_active, false);
 		apple->chip->idle(apple);
 	}
 	mutex_unlock(&apple->submit_lock);
