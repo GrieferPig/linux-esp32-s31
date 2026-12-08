@@ -177,6 +177,8 @@ struct pvr_apple {
 	bool devfreq_suspended;
 	ktime_t busy_since;
 	u64 busy_ns;
+	/* busy_ns summed since probe, never reset: for rates over any window */
+	u64 busy_total_ns;
 	u64 retired_total; /* retired or cancelled jobs, fence_lock */
 	/* per engine: run (fence bound) to fence signal, in us; fence_lock */
 	u64 job_us_last[APPLE_ENGINES], job_us_max[APPLE_ENGINES];

@@ -223,7 +223,10 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 	spin_lock_irqsave(&apple->fence_lock, flags);
 	busy = apple->busy_ns;
 	if (apple->busy_since) {
-		busy += ktime_to_ns(ktime_sub(now, apple->busy_since));
+		u64 ns = ktime_to_ns(ktime_sub(now, apple->busy_since));
+
+		busy += ns;
+		apple->busy_total_ns += ns;
 		apple->busy_since = now;
 	}
 	apple->busy_ns = 0;
@@ -774,7 +777,7 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 	u32 submitted[APPLE_ENGINES], done[APPLE_ENGINES];
 	unsigned int pending[APPLE_ENGINES] = {};
 	struct pvr_apple_fence *fence;
-	u64 retired_total, busy_ns;
+	u64 retired_total, busy_ns, busy_total_ns;
 	u64 job_last[APPLE_ENGINES], job_max[APPLE_ENGINES], job_sum[APPLE_ENGINES], job_n[APPLE_ENGINES];
 	struct pvr_apple_stat wait_us[APPLE_ENGINES], run_us[APPLE_ENGINES], irq_us;
 	struct pvr_apple_stat irq_to_signal_us, geom_to_frag_us, boot_us, prepare_us;
@@ -812,6 +815,7 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 			pending[engine]++;
 	retired_total = apple->retired_total;
 	busy_ns = apple->busy_ns;
+	busy_total_ns = apple->busy_total_ns;
 	for (engine = 0; engine < APPLE_ENGINES; engine++) {
 		job_last[engine] = apple->job_us_last[engine];
 		job_max[engine] = apple->job_us_max[engine];
@@ -855,10 +859,12 @@ static int pvr_apple_jobs_show(struct seq_file *s, void *unused)
 		seq_printf(s, "%s submitted %u done %u pending %u\n", names[engine],
 			   submitted[engine], done[engine], pending[engine]);
 	for (engine = 0; engine < APPLE_ENGINES; engine++)
-		seq_printf(s, "%s job_us last %llu max %llu avg %llu n %llu\n", names[engine],
+		seq_printf(s, "%s job_us last %llu max %llu avg %llu n %llu sum %llu\n", names[engine],
 			   job_last[engine], job_max[engine],
-			   job_n[engine] ? div64_u64(job_sum[engine], job_n[engine]) : 0, job_n[engine]);
-	seq_printf(s, "retired_total %llu\nbusy_ns %llu\n", retired_total, busy_ns);
+			   job_n[engine] ? div64_u64(job_sum[engine], job_n[engine]) : 0, job_n[engine],
+			   job_sum[engine]);
+	seq_printf(s, "retired_total %llu\nbusy_ns %llu\nbusy_total_ns %llu\n", retired_total, busy_ns,
+		   busy_total_ns);
 	seq_printf(s, "fault %u\n", fault);
 	seq_printf(s, "runtime_pm_status %s\n", runtime_status);
 	seq_printf(s, "fw_irq %s\n",
@@ -1747,7 +1753,10 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 		apple->poll_us = 0;
 	}
 	if (!pending && apple->busy_since) {
-		apple->busy_ns += ktime_to_ns(ktime_sub(ktime_get(), apple->busy_since));
+		u64 ns = ktime_to_ns(ktime_sub(ktime_get(), apple->busy_since));
+
+		apple->busy_ns += ns;
+		apple->busy_total_ns += ns;
 		apple->busy_since = 0;
 	}
 	pvr_apple_fw_irq_set_locked(apple, pending);
