@@ -165,6 +165,8 @@ struct sn2400_charger {
 	enum sn2400_foldback_state state;
 	unsigned int max_input_ua;
 	unsigned int session_max_input_ua;
+	/* The USB session ended (grant 0): learn the next source anew */
+	bool session_reset;
 	/* What the USB host allows (dwc2 vbus_draw); 0 = no USB session */
 	unsigned int usb_grant_ua;
 	/* The cap the probe stopped at; 0 when VBUS droop stopped it */
@@ -1002,6 +1004,18 @@ static void sn2400_charger_work(struct work_struct *work)
 	if (charger->vbus_absent)
 		charger->vbus_since = jiffies;
 	charger->vbus_absent = false;
+	/*
+	 * A cable moved between ports faster than SN2400_VBUS_DETACH_MS still
+	 * ends the USB session: the old port's droop limit says nothing about
+	 * the new one. Probe again from the full limit.
+	 */
+	if (READ_ONCE(charger->session_reset)) {
+		WRITE_ONCE(charger->session_reset, false);
+		charger->session_max_input_ua = charger->max_input_ua;
+		charger->settle_cap_ua = 0;
+		charger->target_limit_ua = 0;
+		charger->state = SN2400_FOLDBACK_IDLE;
+	}
 	sn2400_log_usb_host(charger);
 
 	sn2400_update_gauge(charger);
@@ -1335,6 +1349,8 @@ static int sn2400_charger_set_property(struct power_supply *psy,
 		mutex_unlock(&charger->lock);
 		return 0;
 	}
+	if (!grant)
+		WRITE_ONCE(charger->session_reset, true);
 	WRITE_ONCE(charger->usb_grant_ua, grant);
 	dev_dbg(charger->dev, "USB host allows %u mA\n", grant / 1000);
 	if (charger->control && !charger->stopped)
