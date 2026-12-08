@@ -485,7 +485,7 @@ static const struct dev_pm_ops apple_vxd_pm_ops = {
  */
 static const struct apple_vxd_variant s8000_vxd_variant = {
 	.vxd_version	= 7,
-	.num_gart_pts	= 512,		/* "setting 2GB mapping" [E] */
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	/*
 	 * One picture at a time: whether this core takes six-word messages on
 	 * its second pipe, as the A10's does, is not known.
@@ -503,7 +503,7 @@ static const struct apple_vxd_variant s8000_vxd_variant = {
 /* The S8001 (A9X) core reports vxd-version 9 and has the integration block. */
 static const struct apple_vxd_variant s8001_vxd_variant = {
 	.vxd_version	= 9,
-	.num_gart_pts	= 512,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 2,
 	.hevc_supported	= true,
 	.has_integration = true,
@@ -517,7 +517,7 @@ static const struct apple_vxd_variant s8001_vxd_variant = {
 /* The T8010 core has two pixel pipes; it reports them in CORE_ID. */
 static const struct apple_vxd_variant t8010_vxd_variant = {
 	.vxd_version	= 10,
-	.num_gart_pts	= 512,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 2,
 	.hevc_supported	= true,
 	.has_integration = true,

@@ -74,7 +74,7 @@ enum apple_vxd_image_fmt {
 /* SoC variant data (compatible table). */
 struct apple_vxd_variant {
 	unsigned int vxd_version;	/* ADT "vxd-version" */
-	u32 num_gart_pts;		/* mapped page tables (512 = 2 GiB) */
+	u32 num_gart_pts;		/* max page tables (1024 = 4 GiB) */
 	bool hevc_supported;
 	bool has_integration;		/* second reg range, see VXD_INTEG_CTRL */
 	/* Pixel pipes to decode on at once, at most what CORE_ID reports. */
@@ -100,7 +100,7 @@ struct apple_vxd_variant {
  * (SubmitCommandBufferInternal, ds-vxd-decode-protocol.md correction).
  *
  * We identity-map the low 32 bits of every DMA address, so device address
- * == dma_addr & 0xffffffff for the whole 2 GiB of DRAM on this device, and
+ * == dma_addr & 0xffffffff for the 4 GiB VXD VA space on this device, and
  * the mapped page tables (indices 0..num_gart_pts) cover it.
  */
 #define VXD_GART_PAGE_SHIFT		12
@@ -149,9 +149,12 @@ struct apple_vxd_gart {
 	dma_addr_t dir_dma;
 	u32 *dummy;			/* unmapped VAs resolve here */
 	dma_addr_t dummy_dma;
-	u32 *pts;			/* num_gart_pts consecutive 4 KiB tables */
-	dma_addr_t pts_dma;
+	u32 *fallback_pt;		/* leaf PT filled with dummy_dma PTEs */
+	dma_addr_t fallback_pt_dma;
+	u32 **pt_groups;		/* lazily allocated PAGE_SIZE PT chunks */
+	dma_addr_t *pt_dmas;
 	u32 num_pts;
+	u32 num_groups;
 	struct list_head mappings;	/* every live apple_vxd_mapping */
 	/*
 	 * Set by every map/unmap.  Apple rewrites 0x1008 = 0xf00 before the
