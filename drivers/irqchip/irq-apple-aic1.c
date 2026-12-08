@@ -466,6 +466,9 @@ static struct irq_chip aic1_chip = {
 	.name		= "APPLE-AIC1",
 	.irq_mask	= aic1_irq_mask,
 	.irq_unmask	= aic1_irq_unmask,
+	/* Delivery auto-masks behind the core: after a lazy disable the core
+	 * still thinks the line unmasked, so unmask on every enable. */
+	.irq_enable	= aic1_irq_unmask,
 	.irq_eoi	= aic1_irq_eoi,
 	.flags		= IRQCHIP_SKIP_SET_WAKE,
 };
