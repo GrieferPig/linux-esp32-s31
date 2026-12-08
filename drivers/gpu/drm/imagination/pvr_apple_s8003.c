@@ -8623,11 +8623,15 @@ const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	 * No devfreq: on the J85 (iPad mini 2) its state changes time out
 	 * ("Fender power state 3 not reached", "dvfs failed (-110)", 33 in
 	 * 18 minutes of desktop use, one GPU hang), while a boot fixed in
-	 * state 1 ran without one. The A7 stays in state 1, as it has run on
-	 * every A7 so far. Drop this once Fender's state changes work on
-	 * the A7.
+	 * state 1 ran without one. Fixed higher states have logged PLL5
+	 * relocks, so keep state 1 as the default.
 	 */
 	.fixed_perf_state = true,
+	/*
+	 * t7000_perf_range() sets equal A7 firmware floor and ceiling
+	 * values for states 1 through 3.
+	 */
+	.fixed_perf_state_limit = 3,
 	.geom_stream = &pvr_apple_g5p_cmd_geom_stream,
 	.frag_stream = &pvr_apple_g5p_cmd_frag_stream,
 	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_G5P,

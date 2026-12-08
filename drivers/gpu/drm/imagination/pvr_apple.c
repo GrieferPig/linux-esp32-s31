@@ -85,7 +85,8 @@ MODULE_PARM_DESC(apple_poll_us, "Apple A10: microseconds between job completion 
 static unsigned int pvr_apple_perf_state;
 module_param_named(apple_perf_state, pvr_apple_perf_state, uint, 0444);
 MODULE_PARM_DESC(apple_perf_state,
-		 "Apple A10: fixed GPU performance state, 1 (slowest) up; 0 (default) scales it with the load (devfreq), or runs the fastest without an OPP table");
+		 "Apple GPU performance state: 0 uses the chip default; "
+		 "a nonzero value requests a fixed state");
 
 static bool pvr_apple_fw_deps_param = true;
 module_param_named(apple_fw_deps, pvr_apple_fw_deps_param, bool, 0644);
@@ -123,17 +124,20 @@ int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state)
  * pvr_apple_start_power_state() - The power state the core starts in
  * @apple: Apple firmware state.
  *
- * Return: the fixed state if one is set, else the fastest. Never state 0:
- * that is off, and the firmware is about to start.
+ * Return: the fixed state, the minimum state for devfreq, or the maximum
+ * state as a fallback. State 0 is off.
  */
 u32 pvr_apple_start_power_state(struct pvr_apple *apple)
 {
 	u32 state;
 
+	if (apple->chip->fixed_perf_state)
+		return apple->perf_state_max ?: 1;
+
 	if (pvr_apple_perf_state)
 		state = pvr_apple_perf_state;
 	else if (IS_ENABLED(CONFIG_PM_DEVFREQ) && !apple->devfreq_failed &&
-		 !apple->chip->fixed_perf_state && apple->perf_state_min)
+		 apple->perf_state_min)
 		state = apple->perf_state_min;
 	else
 		state = apple->perf_state_max;
@@ -248,19 +252,42 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 #define PVR_APPLE_DEVFREQ_DOWNDIFFERENTIAL	10
 
 /*
- * The GPU's OPP table, if the bootloader filled one: its slowest and fastest
- * states, unless the chip stays in a fixed one (&pvr_apple_chip.fixed_perf_state).
+ * Read the OPP bounds for scaling chips. On fixed-state chips, accept an
+ * opt-in state only if it is within the chip limit and has a matching OPP.
  */
 static void pvr_apple_opp_init(struct pvr_apple *apple)
 {
 	struct device *dev = apple_dev(apple);
 	unsigned long min_freq = 0, freq = ULONG_MAX;
 	struct dev_pm_opp *opp;
+	int err;
 
 	apple->perf_state_max = apple->chip->perf_state_max;
-	if (devm_pm_opp_of_add_table(dev) || dev_pm_opp_get_opp_count(dev) <= 0)
+	err = devm_pm_opp_of_add_table(dev);
+	if (apple->chip->fixed_perf_state) {
+		u32 level = pvr_apple_perf_state;
+
+		if (level <= apple->perf_state_max)
+			return;
+		if (level > apple->chip->fixed_perf_state_limit) {
+			dev_warn(dev,
+				 "fixed GPU state %u outside override range; retaining state %u\n",
+				 level, apple->perf_state_max);
+			return;
+		}
+		opp = err ? ERR_PTR(err) : dev_pm_opp_find_level_exact(dev, level);
+		if (IS_ERR(opp)) {
+			dev_warn(dev,
+				 "fixed GPU state %u unavailable (%pe); retaining state %u\n",
+				 level, opp, apple->perf_state_max);
+			return;
+		}
+		dev_pm_opp_put(opp);
+		apple->perf_state_max = level;
+		dev_info(dev, "fixed GPU start state %u requested from the OPP table\n", level);
 		return;
-	if (apple->chip->fixed_perf_state)
+	}
+	if (err || dev_pm_opp_get_opp_count(dev) <= 0)
 		return;
 	opp = dev_pm_opp_find_freq_ceil(dev, &min_freq);
 	if (!IS_ERR(opp)) {
