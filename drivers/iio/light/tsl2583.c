@@ -9,6 +9,7 @@
 
 #include <linux/kernel.h>
 #include <linux/i2c.h>
+#include <linux/iopoll.h>
 #include <linux/errno.h>
 #include <linux/delay.h>
 #include <linux/string.h>
@@ -45,8 +46,7 @@
 #define TSL2583_CNTL_PWR_ON		0x01
 
 /* tsl2583 status reg masks */
-#define TSL2583_STA_ADC_VALID		0x01
-#define TSL2583_STA_ADC_INTR		0x10
+#define TSL2583_STA_ADC_VALID		0x10
 
 /* Lux calculation constants */
 #define TSL2583_LUX_CALC_OVER_FLOW	65535
@@ -169,22 +169,17 @@ static int tsl2583_get_lux(struct iio_dev *indio_dev)
 	u8 buf[5];
 	struct tsl2583_lux *p;
 	struct tsl2583_chip *chip = iio_priv(indio_dev);
-	int i, ret;
+	int control, i, ret;
 
-	ret = i2c_smbus_read_byte_data(chip->client, TSL2583_CMD_REG);
-	if (ret < 0) {
-		dev_err(&chip->client->dev, "%s: failed to read CMD_REG register\n",
-			__func__);
-		goto done;
-	}
-
-	/* is data new & valid */
-	if (!(ret & TSL2583_STA_ADC_INTR)) {
-		dev_err(&chip->client->dev, "%s: data not valid; returning last value\n",
-			__func__);
-		ret = chip->als_cur_info.lux; /* return LAST VALUE */
-		goto done;
-	}
+	/* After runtime resume, ADC_VALID stays clear for one integration. */
+	ret = read_poll_timeout(i2c_smbus_read_byte_data, control,
+				control < 0 || (control & TSL2583_STA_ADC_VALID),
+				10000, 2 * chip->als_settings.als_time * USEC_PER_MSEC,
+				false, chip->client, TSL2583_CMD_REG | TSL2583_CNTRL);
+	if (ret)
+		return ret;
+	if (control < 0)
+		return control;
 
 	for (i = 0; i < 4; i++) {
 		int reg = TSL2583_CMD_REG | (TSL2583_ALS_CHAN0LO + i);
@@ -852,6 +847,7 @@ static int tsl2583_probe(struct i2c_client *clientp)
 	indio_dev->modes = INDIO_DIRECT_MODE;
 	indio_dev->name = chip->client->name;
 
+	tsl2583_defaults(chip);
 	pm_runtime_enable(&clientp->dev);
 	pm_runtime_set_autosuspend_delay(&clientp->dev,
 					 TSL2583_POWER_OFF_DELAY_MS);
@@ -863,9 +859,6 @@ static int tsl2583_probe(struct i2c_client *clientp)
 			__func__);
 		return ret;
 	}
-
-	/* Load up the V2 defaults (these are hard coded defaults for now) */
-	tsl2583_defaults(chip);
 
 	dev_info(&clientp->dev, "Light sensor found.\n");
 
