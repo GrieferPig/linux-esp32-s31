@@ -261,7 +261,7 @@ static const struct tristar_pmic tristar_d2355 = {
 #define CBTL_CAP_LEN			8
 
 #define TRISTAR_POLL_MS			100
-#define TRISTAR_IDLE_POLL_MS		500
+#define TRISTAR_IDLE_POLL_MS		2000
 /* Identify this long after an attach or a source event. */
 #define TRISTAR_LOOK_MS			300
 /*
