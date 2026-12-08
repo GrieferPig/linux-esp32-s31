@@ -453,6 +453,26 @@ static const struct regulator_desc apple_d2207_oscar_sensors = {
 	.disable_val = 0,
 };
 
+/*
+ * D2207 LDO14 (LDO index 13), the core supply of the iPad mini 4's M8
+ * (Apple's /arm-io/uart7/oscar function-oscar_power1, pmuL(0x20d), on the
+ * J96 and the J97; the Air 2 has a switch, above). Entry 13 of the same
+ * iOS 15.8.8 D2207 LDO table, byte-identical in the ipad5 kernelcache:
+ * enable at register 0x83 bit 6, voltage at 0x370 (1200 mV and up); index
+ * 13 is not one of the indices 14 to 16 that share 0x84 bits 0 and 1. The
+ * ADT function is enable-only, so the voltage stays as iBoot left it.
+ */
+static const struct regulator_desc apple_d2207_ldo14 = {
+	.name = "d2207-ldo14",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x83,
+	.enable_mask = 0x40,
+	.enable_val = 0x40,
+	.disable_val = 0,
+};
+
 static const struct regulator_desc apple_chestnut_touch_hv = {
 	.name = "chestnut-touch-hv",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -683,6 +703,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2207-touch-analog-regulator",
 		.data = &apple_d2207_touch_analog,
+	},
+	{
+		.compatible = "apple,d2207-ldo14-regulator",
+		.data = &apple_d2207_ldo14,
 	},
 	{
 		.compatible = "apple,d2207-oscar-core-regulator",
