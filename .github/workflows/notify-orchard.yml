@@ -1,0 +1,30 @@
+# A change of this repository's main or armv7 branch starts orchard's dev
+# build (orchard's build.yml, component-updated), which builds every component
+# from the mains of orchard, linux and m1n1.
+# https://github.com/OrchardLinux/orchard/blob/main/docs/ci.md
+name: Notify orchard
+
+on:
+  push:
+    branches: [main, armv7]
+
+permissions: {}
+
+jobs:
+  notify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Start orchard's dev build
+        env:
+          GH_TOKEN: ${{ secrets.ORCHARD_DISPATCH_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [[ -z "$GH_TOKEN" ]]; then
+            echo "::notice::ORCHARD_DISPATCH_TOKEN is not set: orchard's next dev build picks this change up"
+            exit 0
+          fi
+          timeout -k 5 60 gh api repos/OrchardLinux/orchard/dispatches -f event_type=component-updated \
+            -f "client_payload[repository]=$REPOSITORY" -f "client_payload[branch]=$BRANCH" \
+            -f "client_payload[commit]=$GITHUB_SHA"
