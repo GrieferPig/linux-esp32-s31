@@ -1238,6 +1238,57 @@ out:
 	return ret;
 }
 
+/*
+ * The set-files of the A7, A8, A8X and A9 cameras, as iPadOS 15.8.8 picks them
+ * (H6ISP::H6ISPSetfileSelector in H6ISP.mediacapture): by the sensor, CH_INFO_GET's
+ * u32 at +0x20, and the module, its u16 at +0x18. Most sensors take the module's
+ * upper bits (>> 4), some the whole u16; @alt is the rear camera's second design,
+ * the u32 at +0xc0, for the A9's 0x247. The first entry of a sensor whose
+ * condition holds wins; one with no condition is the sensor's default.
+ */
+struct isp_h6_setfile {
+	u16 sensor;
+	u8 shift;	/* 4: the module's upper bits, 0: the whole u16 */
+	u8 module;	/* 0: any */
+	u8 alt;		/* 0: any */
+	const char *name;
+};
+
+static const struct isp_h6_setfile isp_h6_setfiles[] = {
+	{ 0x0149, 0, 3, 0, "8723_01" },	{ 0x0149, 0, 0, 0, "8721_01" },
+	{ 0x0164, 4, 2, 0, "8122_01" },	{ 0x0164, 4, 0, 0, "8121_01" },
+	{ 0x0190, 4, 2, 0, "1422_01" },	{ 0x0190, 4, 0, 0, "1421_01" },
+	{ 0x0229, 4, 2, 0, "8522_01" },	{ 0x0229, 4, 0, 0, "8521_01" },
+	{ 0x0237, 4, 3, 0, "8423_01" },	{ 0x0237, 4, 2, 0, "8422_01" },
+	{ 0x0237, 4, 0, 0, "8421_01" },
+	{ 0x0247, 4, 3, 2, "9613_03" },	{ 0x0247, 4, 0, 2, "9611_03" },
+	{ 0x0247, 4, 3, 0, "9613_01" },	{ 0x0247, 4, 2, 0, "9612_01" },
+	{ 0x0247, 4, 0, 0, "9611_01" },
+	{ 0x0248, 4, 5, 0, "1875_01" },	{ 0x0248, 4, 0, 0, "1871_01" },
+	{ 0x0314, 4, 0, 0, "9151_01" },
+	{ 0x5690, 0, 1, 0, "6221_01" },	{ 0x5690, 0, 0, 0, "6222_01" },
+	{ 0x9760, 0, 3, 0, "4413_02" },	{ 0x9760, 0, 0, 0, "4441_02" },
+	{ 0x9762, 4, 3, 0, "7153_01" },	{ 0x9762, 4, 2, 0, "7152_01" },
+	{ 0x9762, 4, 0, 0, "7151_01" },
+};
+
+static const char *isp_h6_setfile(u32 sensor, u16 module, u32 alt)
+{
+	const struct isp_h6_setfile *e;
+
+	for (e = isp_h6_setfiles; e < isp_h6_setfiles + ARRAY_SIZE(isp_h6_setfiles); e++) {
+		if (e->sensor != sensor)
+			continue;
+		if (e->alt && e->alt != alt)
+			continue;
+		if (e->module && module >> e->shift != e->module)
+			continue;
+		return e->name;
+	}
+
+	return NULL;
+}
+
 /* the set-file iOS picks for a sensor (by CH_INFO_GET), if installed */
 static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
 {
@@ -1245,29 +1296,24 @@ static void isp_auto_setfile(struct t8010_isp *isp, u32 ch, const u32 *info)
 
 	if (!isp->soc->controls) {
 		/*
-		 * The A9's set-files (H6ISP::H6ISPSetfileSelector in iOS 15):
-		 * the module from CH_INFO_GET's u16 at +0x18 (>> 4), the rear
-		 * camera's second design from the u32 at +0xc0.
+		 * The H6ISP firmwares (the A7's, A8's and A8X's adc-athena and
+		 * the A9's adc-poseidon) take the same set-files: one per
+		 * camera module, whichever chip it sits on. They keep the A9's
+		 * names, the first chip that loaded them.
 		 */
-		u32 m = (info[0x18 / 4] & 0xffff) >> 4, alt = info[0xc0 / 4];
+		u16 m = info[0x18 / 4] & 0xffff;
+		u32 alt = info[0xc0 / 4];
 		char buf[48];
 
-		switch (info[0x20 / 4]) {
-		case 0x247:	/* rear */
-			snprintf(buf, sizeof(buf), "apple/isp-s8000-set-%s.bin",
-				 alt == 2 ? (m == 3 ? "9613_03" : "9611_03") :
-				 m == 3 ? "9613_01" : m == 2 ? "9612_01" : "9611_01");
-			break;
-		case 0x190:	/* front */
-			snprintf(buf, sizeof(buf), "apple/isp-s8000-set-%s.bin",
-				 m == 2 ? "1422_01" : "1421_01");
-			break;
-		default:
+		name = isp_h6_setfile(info[0x20 / 4], m, alt);
+		if (!name) {
 			dev_info(isp->dev, "channel %u: sensor %#x has no known set-file\n", ch,
 				 info[0x20 / 4]);
 			return;
 		}
-		dev_info(isp->dev, "channel %u: module %u, design %u: %s\n", ch, m, alt, buf);
+		snprintf(buf, sizeof(buf), "apple/isp-s8000-set-%s.bin", name);
+		dev_info(isp->dev, "channel %u: sensor %#x, module %#x, design %u: %s\n", ch,
+			 info[0x20 / 4], m, alt, buf);
 		if (isp_load_setfile(isp, ch, buf) == -ENOENT)
 			dev_info(isp->dev, "no %s, default tuning\n", buf);
 		return;
