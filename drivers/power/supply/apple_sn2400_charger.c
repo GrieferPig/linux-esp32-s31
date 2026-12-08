@@ -55,6 +55,8 @@
 #define SN2400_INPUT_REG_STEP_UA	10000
 
 #define SN2400_MAX_VBUS_DROOP_UV	400000
+/* Below this a droop counts; above it VBUS is healthy whatever the no-load value */
+#define SN2400_DROOP_FLOOR_UV		4600000
 #define SN2400_MIN_VBUS_UV		4000000
 #define SN2400_FAST_POLL_MS		300
 #define SN2400_STABLE_POLL_MS		2000
@@ -400,10 +402,23 @@ static void sn2400_schedule(struct sn2400_charger *charger,
 	mutex_unlock(&charger->lock);
 }
 
+/*
+ * A source droops when VBUS falls well below its no-load value and also out of
+ * the healthy range. Hub and dock ports often sit at 5.2-5.3 V unloaded: 0.4 V
+ * below that is still a good 4.9 V, and backing off there capped the iPhone 7
+ * at 270 mA on a port that grants 500.
+ */
 static bool sn2400_vbus_drooped(struct sn2400_charger *charger, int vbus_uv)
 {
-	return charger->vbus_noload_uv > vbus_uv &&
-		charger->vbus_noload_uv - vbus_uv > SN2400_MAX_VBUS_DROOP_UV;
+	bool drooped = vbus_uv < SN2400_DROOP_FLOOR_UV &&
+		       charger->vbus_noload_uv > vbus_uv &&
+		       charger->vbus_noload_uv - vbus_uv > SN2400_MAX_VBUS_DROOP_UV;
+
+	if (drooped)
+		dev_info_ratelimited(charger->dev,
+				     "VBUS droop: %d mV, %d mV unloaded: lowering the input limit\n",
+				     vbus_uv / 1000, charger->vbus_noload_uv / 1000);
+	return drooped;
 }
 
 /*
