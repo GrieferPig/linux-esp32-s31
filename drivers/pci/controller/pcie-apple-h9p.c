@@ -284,7 +284,7 @@
 #define S8003_READY_TIMEOUT_US		250000
 /* Link attempts per power-up of the port, as in the validated bring-up */
 #define S8003_PORT_LINK_TRIES		2
-/* Endpoint power cycles of a port with a pci-pwrctrl endpoint (Wi-Fi) */
+/* Endpoint power cycles of a port with a pci-pwrctrl endpoint */
 #define S8003_ENDPOINT_POWER_CYCLES	2
 #define S8003_ENDPOINT_OFF_MS		100
 #define S8003_ENDPOINT_SETTLE_MS	100
@@ -1016,6 +1016,8 @@ struct apple_h9p_pcie {
 	u32 inherited_perst_pending;
 	u32 lane_cfg;
 	bool pwrctrl_powered;
+	/* S8003: ports whose pci-pwrctrl endpoints are powered */
+	u32 pwrctrl_ports;
 	/* T8011: which teardown actions are registered (BIT(0) storage, BIT(1) endpoints) */
 	u8 t8011_teardown;
 	/* S8003: ports waiting for their endpoint's power control */
@@ -3977,31 +3979,68 @@ static int apple_s8003_resume_port(struct apple_h9p_pcie *pcie,
 	return apple_s8003_setup_port_tries(pcie, port);
 }
 
+static int apple_s8003_endpoint_power_on(struct apple_h9p_pcie *pcie,
+					 unsigned int port)
+{
+	int ret;
+
+	ret = pci_pwrctrl_power_on_port(pcie->port_nodes[port]);
+	if (ret)
+		return ret;
+	pcie->pwrctrl_ports |= BIT(port);
+	return 0;
+}
+
+static void apple_s8003_endpoint_power_off(struct apple_h9p_pcie *pcie,
+					   unsigned int port)
+{
+	if (!(pcie->pwrctrl_ports & BIT(port)))
+		return;
+	pci_pwrctrl_power_off_port(pcie->port_nodes[port]);
+	pcie->pwrctrl_ports &= ~BIT(port);
+}
+
+/* Power off every pci-pwrctrl endpoint, however it was powered */
+static void apple_h9p_pcie_pwrctrl_power_off(struct apple_h9p_pcie *pcie)
+{
+	unsigned long ports = pcie->pwrctrl_ports;
+	unsigned int port;
+
+	if (pcie->pwrctrl_powered) {
+		pci_pwrctrl_power_off_devices(pcie->dev);
+		pcie->pwrctrl_powered = false;
+		pcie->pwrctrl_ports = 0;
+		return;
+	}
+
+	for_each_set_bit(port, &ports, pcie->num_ports)
+		apple_s8003_endpoint_power_off(pcie, port);
+}
+
 /*
- * A port whose endpoint is powered through pci-pwrctrl (Wi-Fi): power the
- * endpoint, give it time to settle and train the link; if that fails, power
- * the endpoint off and try once more. -EPROBE_DEFER: the endpoint's power
- * control isn't there yet.
+ * A port whose endpoint is powered through pci-pwrctrl (Wi-Fi, baseband):
+ * power the endpoint, give it time to settle and train the link; if that
+ * fails, power the endpoint off and try once more. -EPROBE_DEFER: the
+ * endpoint's power control isn't there yet. Only this port's endpoint is
+ * power cycled: the endpoints of the other ports may already have trained
+ * their links, and nothing would train them again.
  */
 static int apple_s8003_setup_endpoint_port(struct apple_h9p_pcie *pcie,
 					   unsigned int port)
 {
-	struct device *dev = pcie->dev;
 	unsigned int cycle;
 	int ret = 0;
 
 	for (cycle = 0; cycle < S8003_ENDPOINT_POWER_CYCLES; cycle++) {
 		gpiod_direction_output(pcie->perst[port], 1);
-		if (pcie->pwrctrl_powered) {
-			pci_pwrctrl_power_off_devices(dev);
-			pcie->pwrctrl_powered = false;
+		if (pcie->pwrctrl_ports & BIT(port)) {
+			apple_s8003_endpoint_power_off(pcie, port);
 			msleep(S8003_ENDPOINT_OFF_MS);
 		}
 
-		ret = pci_pwrctrl_power_on_devices(dev);
+		ret = apple_s8003_endpoint_power_on(pcie, port);
 		if (ret)
 			return ret;
-		pcie->pwrctrl_powered = true;
 		msleep(S8003_ENDPOINT_SETTLE_MS);
 
 		ret = apple_s8003_setup_port_tries(pcie, port);
@@ -4010,8 +4049,7 @@ static int apple_s8003_setup_endpoint_port(struct apple_h9p_pcie *pcie,
 	}
 
 	gpiod_direction_output(pcie->perst[port], 1);
-	pci_pwrctrl_power_off_devices(dev);
-	pcie->pwrctrl_powered = false;
+	apple_s8003_endpoint_power_off(pcie, port);
 	return ret;
 }
 
@@ -4698,8 +4736,7 @@ static void apple_h9p_pcie_pwrctrl_cleanup(void *data)
 {
 	struct apple_h9p_pcie *pcie = data;
 
-	if (pcie->pwrctrl_powered)
-		pci_pwrctrl_power_off_devices(pcie->dev);
+	apple_h9p_pcie_pwrctrl_power_off(pcie);
 	pci_pwrctrl_destroy_devices(pcie->dev);
 }
 
@@ -5088,10 +5125,7 @@ static void apple_h9p_pcie_shutdown(struct platform_device *pdev)
 		}
 		apple_s8003_port_down(pcie, port);
 	}
-	if (pcie->pwrctrl_powered) {
-		pci_pwrctrl_power_off_devices(pcie->dev);
-		pcie->pwrctrl_powered = false;
-	}
+	apple_h9p_pcie_pwrctrl_power_off(pcie);
 	dev_info(pcie->dev, "kexec: ports down, endpoints off\n");
 }
 
