@@ -38,6 +38,8 @@
 #include <drm/drm_of.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
+#include <drm/drm_vblank.h>
+#include <drm/drm_vblank_helper.h>
 
 #include "drm_sysfb_helper.h"
 
@@ -839,6 +841,8 @@ static void simpledrm_atomic_enable(struct drm_crtc *crtc, struct drm_atomic_com
 		drm_err(crtc->dev, "failed to set H9G extra subframes to %u\n", subframes);
 
 	drm_dev_exit(idx);
+
+	drm_crtc_vblank_on(crtc);
 }
 
 static int simpledrm_get_modes(struct drm_connector *connector)
@@ -876,17 +880,23 @@ static const struct drm_plane_funcs simpledrm_primary_plane_funcs = {
 
 static const struct drm_crtc_helper_funcs simpledrm_crtc_helper_funcs = {
 	DRM_SYSFB_CRTC_HELPER_FUNCS,
+	.atomic_flush = drm_crtc_vblank_atomic_flush,
+	.atomic_enable = drm_crtc_vblank_atomic_enable,
+	.atomic_disable = drm_crtc_vblank_atomic_disable,
 };
 
 /* Only a display with an adopted H9G boot scanout offers alternate cadences. */
 static const struct drm_crtc_helper_funcs simpledrm_h9g_crtc_helper_funcs = {
 	.mode_valid = simpledrm_mode_valid,
 	.atomic_check = drm_sysfb_crtc_helper_atomic_check,
+	.atomic_flush = drm_crtc_vblank_atomic_flush,
 	.atomic_enable = simpledrm_atomic_enable,
+	.atomic_disable = drm_crtc_vblank_atomic_disable,
 };
 
 static const struct drm_crtc_funcs simpledrm_crtc_funcs = {
 	DRM_SYSFB_CRTC_FUNCS,
+	DRM_CRTC_VBLANK_TIMER_FUNCS,
 	.destroy = drm_crtc_cleanup,
 };
 
@@ -1195,6 +1205,10 @@ static struct simpledrm_device *simpledrm_device_create(struct drm_driver *drv,
 	if (ret)
 		return ERR_PTR(ret);
 
+	ret = drm_vblank_init(dev, 1);
+	if (ret)
+		return ERR_PTR(ret);
+
 	drm_mode_config_reset(dev);
 
 	return sdev;
@@ -1293,6 +1307,7 @@ static void simpledrm_remove(struct platform_device *pdev)
 	struct drm_device *dev = &sdev->sysfb.dev;
 
 	drm_dev_unplug(dev);
+	drm_atomic_helper_shutdown(dev);
 }
 
 static void simpledrm_shutdown(struct platform_device *pdev)
@@ -1300,11 +1315,10 @@ static void simpledrm_shutdown(struct platform_device *pdev)
 	struct simpledrm_device *sdev = platform_get_drvdata(pdev);
 	struct drm_device *dev = &sdev->sysfb.dev;
 
-	if (!sdev->h9g)
-		return;
-
 	drm_dev_unplug(dev);
-	simpledrm_h9g_restore(sdev);
+	drm_atomic_helper_shutdown(dev);
+	if (sdev->h9g)
+		simpledrm_h9g_restore(sdev);
 }
 
 static const struct of_device_id simpledrm_of_match_table[] = {
