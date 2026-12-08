@@ -2,6 +2,7 @@
 #ifndef MTD_APPLE_H2FMI_H
 #define MTD_APPLE_H2FMI_H
 
+#include <asm/byteorder.h>
 #include <linux/bits.h>
 #include <linux/math.h>
 #include <linux/errno.h>
@@ -229,6 +230,137 @@ static inline void h2fmi_full_address(u32 row, u32 *addr0, u32 *addr1)
 static inline int h2fmi_program_status(u8 status)
 {
 	return (status & BIT(6)) && !(status & (BIT(0) | BIT(4))) ? 0 : -EIO;
+}
+
+/*
+ * CDMA, the SoC's DMA engine, as iBoot's H2FMI drives it to read page
+ * data: N42 iBEC 12H321 (dma_execute_cmd 0xbff01c60, dma_continue_async
+ * 0xbff01f8c, dma_cancel 0xbff02458, h2fmi_read_raw_page 0xbff063ac, by
+ * way of OrchardLinux/linux#69), and the same encoding in the IOP firmware
+ * the iPad 4's iOS 10.2.1 carries (EmbeddedIOP for s5l8950xiop:
+ * dma_execute_cmd at 0xcde0).  A channel is a 0x1000 window at
+ * channel * 0x1000; window 0 holds the channel clock words.  Only the
+ * device-to-memory direction is described: nothing here sends data to the
+ * NAND.
+ */
+#define CDMA_CLK_ON		0x00	/* write a channel's bit: clock on */
+#define CDMA_CLK_OFF		0x08	/* write a channel's bit: clock off */
+#define CDMA_CH(ch)		(0x1000 * (ch))
+#define CDMA_CSR		0x00
+#define CDMA_DCR		0x04
+#define CDMA_DAR		0x08	/* the device FIFO, full bus address */
+#define CDMA_DBR		0x0c	/* bytes left */
+#define CDMA_MAR		0x10
+#define CDMA_CAR		0x14	/* bus address of the first command */
+#define CDMA_ERR		0x18
+#define CDMA_CSR_RUN		BIT(0)
+#define CDMA_CSR_ABORT		BIT(1)
+#define CDMA_CSR_HALT_IE	BIT(3)
+#define CDMA_CSR_STATE		(BIT(16) | BIT(17))
+#define CDMA_CSR_RUNNING	BIT(16)
+#define CDMA_CSR_ERROR		BIT(18)
+#define CDMA_CSR_HALTED		BIT(19)	/* the command list ran to its end */
+#define CDMA_CSR_CLEAR		(BIT(18) | BIT(19) | BIT(20))
+/* cdma-version 5: attribute 0xb in the CSR, 6 in device-to-memory commands
+ * (the IOP firmware's per-channel defaults, 0xcf9e). */
+#define CDMA_ATTR_CSR		0xb
+#define CDMA_ATTR_RX		0x6
+#define CDMA_CSR_START		(CDMA_ATTR_CSR << 24 | CDMA_CSR_CLEAR | \
+				 CDMA_CSR_HALT_IE | CDMA_CSR_RUN)
+#define CDMA_CMD_MEM		0x3	/* a memory segment */
+#define CDMA_CMD_LAST		BIT(8)	/* halt after this segment */
+#define CDMA_CMD_SIZE		32
+#define CDMA_CMD_BYTES		(4 * CDMA_CMD_SIZE)	/* a command list */
+#define CDMA_SEGMENT_MAX	0x1000000
+
+/*
+ * A raw page in, in the two runs of h2fmi_read_raw_page: sixteen whole
+ * 1024-byte sectors with FMI_CONFIG 5 and bursts of 32 words, then the
+ * last 64 bytes as one short sector with FMI_CONFIG 0, a word at a time.
+ */
+#define H2FMI_DMA_SECTOR	1024
+#define H2FMI_DMA_BODY		16384
+#define H2FMI_DMA_TAIL		(H2FMI_PAGE_RAW - H2FMI_DMA_BODY)
+
+/* DCR, device to memory: request line, word size and burst, encoded as
+ * dma_execute_cmd does (IOP firmware 0xd00c..0xd084).
+ */
+static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, u32 *dcr)
+{
+	u32 v;
+
+	if (req > 0x3f)
+		return -EINVAL;
+	switch (word) {
+	case 1:
+		v = 0x0;
+		break;
+	case 2:
+		v = 0x4;
+		break;
+	case 4:
+		v = 0x8;
+		break;
+	default:
+		return -EINVAL;
+	}
+	switch (burst) {
+	case 1:
+		break;
+	case 2:
+		v |= 0x10;
+		break;
+	case 4:
+		v |= 0x20;
+		break;
+	case 8:
+		v |= 0x30;
+		break;
+	case 16:
+		v |= 0x40;
+		break;
+	case 32:
+		v |= 0x50;
+		break;
+	default:
+		return -EINVAL;
+	}
+	*dcr = req << 16 | v;
+	return 0;
+}
+
+/*
+ * One device-to-memory segment and the halt command behind it, as
+ * dma_continue_async lays them out: next command, control, bus address,
+ * length.  cmds_bus is where the list itself sits; the list is
+ * CDMA_CMD_BYTES of zeroed coherent memory.
+ */
+static inline int h2fmi_cdma_rx_commands(__le32 *cmds, u32 cmds_bus, u32 addr, u32 len)
+{
+	if (!len || len > CDMA_SEGMENT_MAX)
+		return -EINVAL;
+	cmds[0] = cpu_to_le32(cmds_bus + CDMA_CMD_SIZE);
+	cmds[1] = cpu_to_le32(CDMA_ATTR_RX << 24 | CDMA_CMD_LAST | CDMA_CMD_MEM);
+	cmds[2] = cpu_to_le32(addr);
+	cmds[3] = cpu_to_le32(len);
+	cmds[8] = cpu_to_le32(cmds_bus + 2 * CDMA_CMD_SIZE);
+	cmds[9] = 0;
+	return 0;
+}
+
+/* FMI +0x34: whole 1024-byte sectors, or one short sector of whole words. */
+static inline int h2fmi_data_size(u32 bytes, u32 *reg)
+{
+	if (!bytes || bytes & 3)
+		return -EINVAL;
+	if (bytes < H2FMI_DMA_SECTOR) {
+		*reg = bytes << 8 | 1;
+		return 0;
+	}
+	if (bytes % H2FMI_DMA_SECTOR || bytes / H2FMI_DMA_SECTOR > 0xff)
+		return -EINVAL;
+	*reg = H2FMI_DMA_SECTOR << 8 | bytes / H2FMI_DMA_SECTOR;
+	return 0;
 }
 
 #endif
