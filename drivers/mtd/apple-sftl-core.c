@@ -241,6 +241,13 @@ struct apple_sftl {
 	bool writer_prepared;
 	u8 *page;
 	u8 oob[APPLE_PPN_OOB_SIZE];
+	/* apple_sftl_read's copy of the last NAND page it read (read_cache),
+	 * allocated only for a provider with neither program nor erase:
+	 * rcache_addr is the page's first provider address, U32_MAX when empty.
+	 */
+	u8 *rcache;
+	u8 rcache_oob[APPLE_PPN_OOB_SIZE];
+	u32 rcache_addr;
 	u32 lpp, psize, osize;	/* from the geometry: chunks, data and OOB bytes per page */
 	/* Blocks given up after a failed program in this session. Their live
 	 * data moves to the append point; they are never programmed again.
@@ -2121,9 +2128,13 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	sftl->append_block = U32_MAX;
 	sftl->next_candidate = 1;
 	sftl->spare = U32_MAX;
+	sftl->rcache_addr = U32_MAX;
 	mutex_init(&sftl->lock);
 	sftl->live_refs = kvcalloc(geo->blocks, sizeof(*sftl->live_refs), GFP_KERNEL);
 	sftl->page = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);	/* the largest page */
+	/* Without it apple_sftl_read reads every page, as before. */
+	if (!provider->ops->program_page && !provider->ops->erase_block)
+		sftl->rcache = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	heads = kcalloc(geo->blocks, SFTL_META, GFP_KERNEL);
 	if (!sftl->live_refs || !sftl->page || !heads) {
 		ret = -ENOMEM;
@@ -2188,17 +2199,72 @@ void apple_sftl_free(struct apple_sftl *sftl)
 	kvfree(sftl->context.items);
 	kvfree(sftl->closed_user_seq);
 	kvfree(sftl->live_refs);
+	kfree(sftl->rcache);
 	kfree(sftl->page);
 	kfree(sftl);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_free);
+
+/*
+ * A NAND page holds lpp logical pages, and a sequential reader asks for
+ * them one at a time, so without a copy every 4 KiB read costs a whole
+ * page read.  On a medium whose provider can neither program nor erase,
+ * nothing in this session changes a NAND page or where a provider address
+ * lands after the load, so apple_sftl_read keeps the last page it read and
+ * serves the page's other logical pages from that copy, each still checked
+ * against its own metadata.  A provider that can write has no copy and
+ * reads every page, as before.
+ */
+static bool read_cache = true;
+module_param(read_cache, bool, 0644);
+MODULE_PARM_DESC(read_cache,
+		 "Read-only media: serve a NAND page's logical pages from one read (0: read each)");
+static ulong read_cache_hits, read_cache_misses;
+module_param(read_cache_hits, ulong, 0444);
+module_param(read_cache_misses, ulong, 0444);
+
+/*
+ * Caller holds sftl->lock. The NAND page holding provider @address: in the
+ * read cache where there is one, else in sftl->page.
+ */
+static int sftl_read_cached(struct apple_sftl *sftl, u32 address, unsigned int *chunk,
+			    const u8 **page, const u8 **oob)
+{
+	unsigned int bus, cau, block, pg;
+	u32 base = address - address % sftl->lpp;
+	int ret;
+
+	if (!sftl->rcache || !READ_ONCE(read_cache)) {
+		sftl->rcache_addr = U32_MAX;
+		*page = sftl->page;
+		*oob = sftl->oob;
+		return sftl_read_address(sftl, address, chunk);
+	}
+	*page = sftl->rcache;
+	*oob = sftl->rcache_oob;
+	if (sftl->rcache_addr == base) {
+		*chunk = address % sftl->lpp;
+		read_cache_hits++;
+		return 0;
+	}
+	sftl->rcache_addr = U32_MAX;
+	ret = sftl_translate(sftl, address, &bus, &cau, &block, &pg, chunk);
+	if (!ret)
+		ret = sftl_read_page(sftl, bus, cau, block, pg, false,
+				     sftl->rcache, sftl->rcache_oob);
+	if (ret)
+		return ret;
+	sftl->rcache_addr = base;
+	read_cache_misses++;
+	return 0;
+}
 
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 {
 	struct sftl_run *run;
 	unsigned int chunk;
 	u32 address;
-	const u8 *meta;
+	const u8 *meta, *page, *oob;
 	int ret = 0;
 
 	if (!sftl || !data || logical_page >= sftl->geo->lpages)
@@ -2218,17 +2284,18 @@ int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data)
 		goto out;
 	}
 	address = run->provider + logical_page - run->start;
-	ret = sftl_read_address(sftl, address, &chunk);
+	ret = sftl_read_cached(sftl, address, &chunk, &page, &oob);
 	if (ret)
 		goto failed;
-	meta = sftl->oob + chunk * SFTL_META;
+	meta = oob + chunk * SFTL_META;
 	if ((meta[0] != 1 && meta[0] != 2) || get_unaligned_le32(meta + 8) != logical_page) {
 		ret = -EBADMSG;
 		goto failed;
 	}
-	memcpy(data, sftl->page + chunk * SFTL_CHUNK, SFTL_CHUNK);
+	memcpy(data, page + chunk * SFTL_CHUNK, SFTL_CHUNK);
 	goto out;
 failed:
+	sftl->rcache_addr = U32_MAX;
 	sftl->failed = true;
 out:
 	mutex_unlock(&sftl->lock);
