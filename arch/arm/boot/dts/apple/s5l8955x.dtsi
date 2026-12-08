@@ -199,8 +199,8 @@
 		 * s5l8900x, IRQ 11, num-of-eps 14, fifo-depth 0x820, as the A5's.
 		 */
 		dwc2: usb@6100000 {
-			compatible = "apple,s5l8955x-dwc2", "apple,s5l8940x-dwc2",
-				     "snps,dwc2";
+			compatible = "apple,s5l8955x-dwc2", "apple,s5l8942x-dwc2",
+				     "apple,s5l8940x-dwc2", "snps,dwc2";
 			reg = <0x6100000 0x10000>;
 			interrupts = <11>;
 			phys = <&otgphy 0>;
