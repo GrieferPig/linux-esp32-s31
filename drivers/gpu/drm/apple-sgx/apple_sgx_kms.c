@@ -45,6 +45,7 @@
 
 #include <linux/debugfs.h>
 #include <linux/delay.h>
+#include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -55,6 +56,8 @@
 #include <linux/of_irq.h>
 #include <linux/seq_file.h>
 #include <linux/spinlock.h>
+#include <linux/string.h>
+#include <linux/uaccess.h>
 #include <linux/wait.h>
 
 #include <drm/drm_atomic.h>
@@ -149,6 +152,10 @@ struct apple_sgx_kms {
 	bool copy_flip;
 	unsigned long vbi_seq;
 	unsigned long n_vbi, n_at_vbi, n_timeout, n_copy_paced;
+	/* vbi_test: debugfs wants the VBI (screen, "vbi"); vbi_dead: it came
+	 * too fast to be one, off for good; vbi_fast: how many in a row */
+	bool vbi_test, vbi_dead;
+	unsigned int vbi_fast;
 	ktime_t vbi_last;
 	u32 vbi_period_us, vbi_min_us, vbi_max_us;
 
@@ -293,7 +300,8 @@ static int sgx_kms_show(struct apple_sgx_kms *kms, const struct drm_plane_state 
  * vbi_lock. */
 static void sgx_kms_vbi_want(struct apple_sgx_kms *kms)
 {
-	u32 want = kms->vbl_irq || kms->base_pending ? SGX_DP_INT_VBI : 0;
+	u32 want = !kms->vbi_dead && (kms->vbl_irq || kms->base_pending || kms->vbi_test) ?
+		   SGX_DP_INT_VBI : 0;
 
 	if (readl(kms->dp + SGX_DP_INT_EN) == want)
 		return;
@@ -555,6 +563,18 @@ static irqreturn_t sgx_kms_vbi(int irq, void *data)
 	}
 	now = ktime_get();
 	us = ktime_us_delta(now, kms->vbi_last);
+	/* (a status that does not clear, or not a VBI: 64 in a row under a
+	 * millisecond apart, and it is switched off for good -- it would
+	 * hold this CPU) */
+	if (kms->n_vbi && us < 1000) {
+		if (++kms->vbi_fast >= 64 && !kms->vbi_dead) {
+			kms->vbi_dead = true;
+			pr_err("apple-sgx: display VBI %d: 64 in a row under 1 ms apart (status 0x%08x), switched off\n",
+			       irq, st);
+		}
+	} else {
+		kms->vbi_fast = 0;
+	}
 	/* (the time between two VBIs in a row: the refresh) */
 	if (kms->n_vbi && us > 0 && us < 2 * ktime_to_us(kms->vblank_period)) {
 		kms->vbi_period_us = us;
@@ -916,7 +936,154 @@ static int sgx_kms_screen_show(struct seq_file *m, void *unused)
 	seq_putc(m, '\n');
 	return 0;
 }
-DEFINE_SHOW_ATTRIBUTE(sgx_kms_screen);
+
+/*
+ * (Bring-up, with no client to flip: a new chip's display controller.)
+ * Written to debugfs apple-sgx/screen:
+ *   "vbi"   the display's VBIs for a second, wanted by nothing else
+ *   "flip"  layer 0 pointed at a buffer of its own (grey, the screen's
+ *           size and pitch) at a VBI for half a second, then back at the
+ *           boot framebuffer: what a flip to a dumb buffer does
+ * Each says in the log what it found; every wait is bounded.
+ */
+static int sgx_kms_test_vbi(struct apple_sgx_kms *kms, unsigned int ms)
+{
+	struct drm_device *drm = kms->pipe.crtc.dev;
+	unsigned long flags, n;
+
+	if (kms->vbi_irq <= 0)
+		return -ENODEV;
+	spin_lock_irqsave(&kms->vbi_lock, flags);
+	kms->vbi_test = true;
+	n = kms->n_vbi;
+	sgx_kms_vbi_want(kms);
+	spin_unlock_irqrestore(&kms->vbi_lock, flags);
+	msleep(ms);
+	spin_lock_irqsave(&kms->vbi_lock, flags);
+	kms->vbi_test = false;
+	n = kms->n_vbi - n;
+	sgx_kms_vbi_want(kms);
+	spin_unlock_irqrestore(&kms->vbi_lock, flags);
+	drm_info(drm, "VBI test: %lu VBIs in %u ms (last period %u us, min %u, max %u)%s\n",
+		 n, ms, READ_ONCE(kms->vbi_period_us), READ_ONCE(kms->vbi_min_us),
+		 READ_ONCE(kms->vbi_max_us), kms->vbi_dead ? "; switched off: too fast" : "");
+	return n ? 0 : -ETIMEDOUT;
+}
+
+/* Layer 0 at pa from the next VBI (at once if none comes in time), a frame
+ * waited out, and what the layer's base reads then.  Under the modeset
+ * locks. */
+static u32 sgx_kms_test_point(struct apple_sgx_kms *kms, dma_addr_t pa)
+{
+	unsigned long flags;
+	bool put = false;
+
+	if (kms->vbi_irq > 0 && !kms->vbi_dead) {
+		spin_lock_irqsave(&kms->vbi_lock, flags);
+		kms->base_pa = pa;
+		kms->base_pending = true;
+		sgx_kms_vbi_want(kms);
+		spin_unlock_irqrestore(&kms->vbi_lock, flags);
+		if (!wait_event_timeout(kms->vbi_wq, !READ_ONCE(kms->base_pending),
+					msecs_to_jiffies(SGX_KMS_VBI_WAIT_MS) + 1)) {
+			spin_lock_irqsave(&kms->vbi_lock, flags);
+			put = sgx_kms_base_now(kms);
+			sgx_kms_vbi_want(kms);
+			kms->n_timeout++;
+			spin_unlock_irqrestore(&kms->vbi_lock, flags);
+		}
+	} else {
+		writel(pa, kms->clcd + SGX_CLCD_L0_BASE);
+	}
+	if (put)
+		drm_crtc_vblank_put(&kms->pipe.crtc);
+	kms->shown = pa;
+	msleep(ktime_to_ms(kms->vblank_period) + 1);
+	return readl(kms->clcd + SGX_CLCD_L0_BASE);
+}
+
+static int sgx_kms_test_flip(struct apple_sgx_kms *kms)
+{
+	struct drm_device *drm = kms->pipe.crtc.dev;
+	struct apple_sgx *sgx = kms->sgx;
+	size_t size = (size_t)sgx->fb_stride * 4 * sgx->fb_h;
+	struct drm_modeset_acquire_ctx ctx;
+	unsigned long n, t;
+	u32 on, back;
+	dma_addr_t pa;
+	void *va;
+	int ret;
+
+	if (!kms->clcd)
+		return -ENODEV;
+	va = dma_alloc_wc(drm->dev, size, &pa, GFP_KERNEL);
+	if (!va) {
+		drm_err(drm, "flip test: no %zu bytes contiguous\n", size);
+		return -ENOMEM;
+	}
+	memset(va, 0x80, size);
+	/* (the grey out of the write-combining buffers before the display
+	 * is pointed at it) */
+	wmb();
+
+	DRM_MODESET_LOCK_ALL_BEGIN(drm, ctx, 0, ret);
+	if (kms->shown != kms->boot_pa) {
+		ret = -EBUSY;		/* a client's buffer is on the screen */
+	} else {
+		n = READ_ONCE(kms->n_vbi);
+		t = READ_ONCE(kms->n_timeout);
+		on = sgx_kms_test_point(kms, pa);
+		if (kms->vbi_irq > 0)
+			sgx_kms_test_vbi(kms, 500);
+		else
+			msleep(500);
+		back = sgx_kms_test_point(kms, kms->boot_pa);
+		drm_info(drm, "flip test: layer 0 to %pad, read back 0x%08x; back to %pad, read back 0x%08x; %lu VBIs, %lu flips with no VBI in time\n",
+			 &pa, on, &kms->boot_pa, back, READ_ONCE(kms->n_vbi) - n,
+			 READ_ONCE(kms->n_timeout) - t);
+		ret = on == lower_32_bits(pa) && back == lower_32_bits(kms->boot_pa) ? 0 : -EIO;
+	}
+	DRM_MODESET_LOCK_ALL_END(drm, ctx, ret);
+	/* (the display left it a frame ago) */
+	dma_free_wc(drm->dev, size, va, pa);
+	return ret;
+}
+
+static int sgx_kms_screen_open(struct inode *inode, struct file *file)
+{
+	return single_open(file, sgx_kms_screen_show, inode->i_private);
+}
+
+static ssize_t sgx_kms_screen_write(struct file *file, const char __user *ubuf,
+				    size_t len, loff_t *ppos)
+{
+	struct apple_sgx_kms *kms = ((struct seq_file *)file->private_data)->private;
+	char buf[8], *cmd;
+	int ret;
+
+	if (len >= sizeof(buf))
+		return -EINVAL;
+	if (copy_from_user(buf, ubuf, len))
+		return -EFAULT;
+	buf[len] = 0;
+	cmd = strim(buf);
+	if (!strcmp(cmd, "vbi"))
+		ret = sgx_kms_test_vbi(kms, 1000);
+	else if (!strcmp(cmd, "flip"))
+		ret = sgx_kms_test_flip(kms);
+	else
+		ret = -EINVAL;
+	return ret ? ret : len;
+}
+
+static const struct file_operations sgx_kms_screen_fops = {
+	.owner = THIS_MODULE,
+	.open = sgx_kms_screen_open,
+	.read = seq_read,
+	.llseek = seq_lseek,
+	.release = single_release,
+	.write = sgx_kms_screen_write,
+};
 
 /* The display controller, if the device tree has it and its layer reads
  * the boot framebuffer (what iBoot left; anything else is not touched). */
@@ -932,6 +1099,29 @@ static void sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *
 	}
 	kms->clcd = of_iomap(np, 0);
 	kms->clcd_pos = of_iomap(np, 1);
+	if (kms->clcd && kms->clcd_pos) {
+		/* (what is found, before anything is written: on a new chip
+		 * the log alone says whether these are the right registers,
+		 * and the window about to be read is named first, with a
+		 * moment for the line to get out, should the read hang) */
+		u32 base, p[4];
+
+		dev_info(kms->sgx->dev, "display controller: reading layer 0's base\n");
+		msleep(50);
+		base = readl(kms->clcd + SGX_CLCD_L0_BASE);
+		dev_info(kms->sgx->dev, "display controller: layer 0 base 0x%08x (boot framebuffer %pa: %s); reading the position window\n",
+			 base, &fb->start, base == fb->start ? "the same" : "not used");
+		msleep(50);
+		/* (the position: the code reads the window's first word, the
+		 * comments say +0x54; both, a millisecond apart) */
+		p[0] = readl(kms->clcd_pos);
+		p[1] = readl(kms->clcd_pos + SGX_CLCD_POS);
+		usleep_range(1000, 1100);
+		p[2] = readl(kms->clcd_pos);
+		p[3] = readl(kms->clcd_pos + SGX_CLCD_POS);
+		dev_info(kms->sgx->dev, "display controller: position +0x00 0x%08x then 0x%08x, +0x54 0x%08x then 0x%08x\n",
+			 p[0], p[2], p[1], p[3]);
+	}
 	if (kms->clcd && kms->clcd_pos && readl(kms->clcd + SGX_CLCD_L0_BASE) == fb->start &&
 	    kms->sgx->fb_stride * 4 * kms->sgx->fb_h <= resource_size(fb)) {
 		kms->boot_pa = fb->start;
@@ -1043,6 +1233,11 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	init_waitqueue_head(&kms->vbi_wq);
 	sgx_kms_find_clcd(kms, &fb);
 	if (kms->vbi_irq > 0) {
+		drm_info(drm, "display pipe: reading its interrupt enable and status (VBI on IRQ %d)\n",
+			 kms->vbi_irq);
+		msleep(50);
+		drm_info(drm, "display pipe interrupts as found: enable 0x%08x status 0x%08x\n",
+			 readl(kms->dp + SGX_DP_INT_EN), readl(kms->dp + SGX_DP_INT_STAT));
 		/* (nothing enabled until a flip or vblank wants it) */
 		writel(0, kms->dp + SGX_DP_INT_EN);
 		writel(~0u, kms->dp + SGX_DP_INT_STAT);
@@ -1058,7 +1253,7 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 		}
 	}
 	if (sgx->debugfs)
-		debugfs_create_file("screen", 0400, sgx->debugfs, kms, &sgx_kms_screen_fops);
+		debugfs_create_file("screen", 0600, sgx->debugfs, kms, &sgx_kms_screen_fops);
 	sgx->kms = kms;
 	drm_info(drm, "screen: %ux%u at %pa, through the 2D engine%s%s\n", sgx->fb_w, sgx->fb_h,
 		 &fb.start, kms->clcd ? " or the display's layer base" : "",
