@@ -165,7 +165,9 @@ struct pvr_apple {
 	 */
 	struct mutex perf_lock;
 	u32 perf_state;
+	u32 perf_state_min;
 	u32 perf_state_max;
+	bool devfreq_failed;
 	struct devfreq *devfreq;
 	struct mutex devfreq_lock;	/* serializes our devfreq suspend reference */
 	bool devfreq_suspended;

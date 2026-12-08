@@ -122,8 +122,16 @@ int pvr_apple_request_power_state(struct pvr_apple *apple, u32 state)
  */
 u32 pvr_apple_start_power_state(struct pvr_apple *apple)
 {
-	return clamp(pvr_apple_perf_state ?: apple->perf_state_max, 1u,
-		     apple->perf_state_max ?: 1u);
+	u32 state;
+
+	if (pvr_apple_perf_state)
+		state = pvr_apple_perf_state;
+	else if (IS_ENABLED(CONFIG_PM_DEVFREQ) && !apple->devfreq_failed &&
+		 !apple->chip->fixed_perf_state && apple->perf_state_min)
+		state = apple->perf_state_min;
+	else
+		state = apple->perf_state_max;
+	return clamp(state, 1u, apple->perf_state_max ?: 1u);
 }
 
 /**
@@ -232,13 +240,13 @@ static struct devfreq_simple_ondemand_data pvr_apple_ondemand = {
 };
 
 /*
- * The GPU's OPP table, if the bootloader filled one: its fastest state,
- * unless the chip stays in a fixed one (&pvr_apple_chip.fixed_perf_state)
+ * The GPU's OPP table, if the bootloader filled one: its slowest and fastest
+ * states, unless the chip stays in a fixed one (&pvr_apple_chip.fixed_perf_state).
  */
 static void pvr_apple_opp_init(struct pvr_apple *apple)
 {
 	struct device *dev = apple_dev(apple);
-	unsigned long freq = ULONG_MAX;
+	unsigned long min_freq = 0, freq = ULONG_MAX;
 	struct dev_pm_opp *opp;
 
 	apple->perf_state_max = apple->chip->perf_state_max;
@@ -246,18 +254,33 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 		return;
 	if (apple->chip->fixed_perf_state)
 		return;
+	opp = dev_pm_opp_find_freq_ceil(dev, &min_freq);
+	if (!IS_ERR(opp)) {
+		apple->perf_state_min = dev_pm_opp_get_level(opp);
+		dev_pm_opp_put(opp);
+	}
 	opp = dev_pm_opp_find_freq_floor(dev, &freq);
 	if (IS_ERR(opp))
 		return;
 	apple->perf_state_max = dev_pm_opp_get_level(opp);
 	dev_pm_opp_put(opp);
-	dev_dbg(dev, "OPP table: %d states, fastest %lu Hz is state %u\n",
-		dev_pm_opp_get_opp_count(dev), freq, apple->perf_state_max);
+	dev_dbg(dev, "OPP table: %d states, %lu..%lu Hz (states %u..%u)\n",
+		dev_pm_opp_get_opp_count(dev), min_freq, freq,
+		apple->perf_state_min, apple->perf_state_max);
 }
 
 static void pvr_apple_cooling_unregister(void *cdev)
 {
 	devfreq_cooling_unregister(cdev);
+}
+
+static void pvr_apple_devfreq_fallback_max(struct pvr_apple *apple)
+{
+	mutex_lock(&apple->perf_lock);
+	apple->devfreq_failed = true;
+	if (apple->booted && apple->perf_state != apple->perf_state_max)
+		pvr_apple_request_power_state(apple, apple->perf_state_max);
+	mutex_unlock(&apple->perf_lock);
 }
 
 /* Scale the clock once the firmware runs: no state changes while it starts */
@@ -269,15 +292,17 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 		.get_dev_status = pvr_apple_devfreq_status,
 	};
 	struct device *dev = apple_dev(apple);
-	unsigned long freq = ULONG_MAX;
+	unsigned long freq = 0;
 	struct dev_pm_opp *opp;
 
 	if (apple->devfreq || apple->chip->fixed_perf_state || pvr_apple_perf_state ||
 	    dev_pm_opp_get_opp_count(dev) <= 0)
 		return;
-	opp = dev_pm_opp_find_freq_floor(dev, &freq);
-	if (IS_ERR(opp))
+	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
+	if (IS_ERR(opp)) {
+		pvr_apple_devfreq_fallback_max(apple);
 		return;
+	}
 	dev_pm_opp_put(opp);
 
 	profile.initial_freq = freq;
@@ -287,6 +312,7 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	if (IS_ERR(apple->devfreq)) {
 		dev_warn(dev, "no GPU frequency scaling: %pe\n", apple->devfreq);
 		apple->devfreq = NULL;
+		pvr_apple_devfreq_fallback_max(apple);
 		return;
 	}
 
