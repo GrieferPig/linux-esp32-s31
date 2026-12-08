@@ -185,12 +185,15 @@ static const struct s5l_usbphy_soc_data s5l8950x_usbphy_data = {
  *   USB2HOST0_OHCI  id 55  index 0x25  +0x1094
  *   USBREG0         id  6  index 0x27  +0x109c
  * usb-complex's clock-gates begin <53 54 55 56 52>.  otgphyctrl gives
- * uotgtune1-device 0x649 and uotgtune2-device 0x2ff3.  It keeps the PHY
- * state firmware left, like the legacy compatibles: its tree names no
- * reference clock for a cold start.
+ * uotgtune1-device 0x649 and uotgtune2-device 0x2ff3, and no hsic-tuning-val.
+ *
+ * The P103's iBEC (14G61) starts this PHY as the A6's is started: the same
+ * three gates in the same order, OPHYUNK4, OPHYPWR, OPHYUNK1, the two tuning
+ * values, then the reference clock, which its clock table fixes at 24 MHz
+ * (select 1).  So it takes the same cold start.
  */
 static const struct s5l_usbphy_soc_data s5l8955x_usbphy_data = {
-	.cold_init = false,
+	.cold_init = true,
 	.dmon_bc12 = true,
 	.pmgr_uperf = 0x1084,
 	.pmgr_usb_otg = 0x1088,
