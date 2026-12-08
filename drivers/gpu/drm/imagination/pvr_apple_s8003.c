@@ -329,6 +329,12 @@ struct t7000_soc {
 	u32 te_psg;			/* the TA record's +0x3c8 */
 	u32 pbe_3d;			/* the 3D record's PBE register words, 16 bytes a target */
 	u32 word_3d4;			/* the 3D record's +0x3d4; AGXG3 writes none */
+	/*
+	 * A new VM's PM pool at least, in blocks (0: a8_pm_blocks alone). Neither
+	 * the A8 nor the A8X driver has a partial render or a grow inside a scene,
+	 * so a scene larger than the pool stops the TA for good (a GPU hang).
+	 */
+	u32 pm_blocks;
 };
 
 /*
@@ -4636,6 +4642,15 @@ static const struct t7000_soc t7000_soc_a8x = {
 	.cu_pad = 50,
 	.cu_wait = 0x400,			/* USC_RUNNING (CLK_STATUS bit 10) must be 0 */
 	.a9_channels = true,
+	/*
+	 * On the J81 at 1536x2048, glmark2's refract and terrain scenes peak at
+	 * 1079 and 714 PM pages (the firmware's high-water feedback on a 61-block
+	 * pool). On the default 32 blocks (1024 pages) both stopped the TA on
+	 * their first run after every boot, with 834 pages in use, until the
+	 * stall floor raised the pool to the most one set holds. The A8X starts
+	 * there (7.6 MiB a VM; the J81 has 2 GB).
+	 */
+	.pm_blocks = 61,		/* T7000_PM_BLOCKS_MAX */
 	.rev_major = 7,
 	.chip_info = { 3, 2, 8 },
 	.settle_ms = 100,
@@ -5943,7 +5958,18 @@ static int t7001_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
 #define T7000_PM_FEEDBACK_TAKEN		0x60	/* list: 1 once the host took them */
 static unsigned int a8_pm_blocks = 32;
 module_param(a8_pm_blocks, uint, 0644);
-MODULE_PARM_DESC(a8_pm_blocks, "A8: a new VM's PM pool in 128 KiB blocks (2..61, default 32 = 4 MiB)");
+MODULE_PARM_DESC(a8_pm_blocks, "A8: a new VM's PM pool in 128 KiB blocks (2..61, default 32 = 4 MiB; the A8X starts at 61)");
+
+/* A new VM's pool: a8_pm_blocks, raised to the SoC's start and the stall floor */
+static u32 t7000_new_pool_blocks(const struct pvr_apple_s8003 *s)
+{
+	u32 blocks = max(READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor));
+
+	if (s->v->soc)
+		blocks = max(blocks, s->v->soc->pm_blocks);
+	return clamp(blocks, 2u, (u32)T7000_PM_BLOCKS_MAX);
+}
+
 /*
  * Growing a live VM's pool rebuilds its set under the same PM id while the
  * firmware may hold that id loaded; whether a TA start reloads the stack
@@ -6206,8 +6232,7 @@ static int t7000_prepare_job(struct pvr_apple *apple, struct pvr_job *job)
 		err = t7000_pm_obj(apple, T7000_PM_AUX_SIZE, &aux, &aux_map);
 		if (!err)
 			err = t7000_pm_obj(apple, T7000_PM_STACK_SIZE, &stack, &stack_map);
-		blocks = clamp(max(READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor)), 2u,
-			       (u32)T7000_PM_BLOCKS_MAX);
+		blocks = t7000_new_pool_blocks(s);
 		if (!err && !a9)
 			err = t7000_pm_obj(apple, (size_t)blocks * T7000_PM_SLICE_PAGES * SZ_4K,
 					   &pool, &pool_map);
@@ -7657,10 +7682,10 @@ static void t7000_debugfs_show(struct pvr_apple *apple, struct seq_file *m)
 	/* the park VM is a VM context with a VM state of its own: the idle baseline */
 	seq_printf(m, "a8 live vm_states %d pm_objs %d (park VM %d)\n", atomic_read(&s->vms_live),
 		   atomic_read(&s->pm_objs_live), s->park_vm ? 1 : 0);
-	seq_printf(m, "a8 pm_blocks new VMs %u (a8_pm_blocks %u, stall floor %u, max %u)\n",
-		   clamp(max(READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor)), 2u,
-			 (u32)T7000_PM_BLOCKS_MAX),
-		   READ_ONCE(a8_pm_blocks), READ_ONCE(s->t7000_pm_floor), (u32)T7000_PM_BLOCKS_MAX);
+	seq_printf(m, "a8 pm_blocks new VMs %u (a8_pm_blocks %u, SoC start %u, stall floor %u, max %u)\n",
+		   t7000_new_pool_blocks(s), READ_ONCE(a8_pm_blocks),
+		   s->v->soc ? s->v->soc->pm_blocks : 0, READ_ONCE(s->t7000_pm_floor),
+		   (u32)T7000_PM_BLOCKS_MAX);
 	seq_printf(m, "a8 compute prev_still_retiring %llu longest_mirror_wait_us %llu\n",
 		   s->t7000_cu_mirror_behind, s->t7000_cu_mirror_wait_max_us);
 	seq_printf(m, "a8 doorbells %lld in_fender_state_0 %lld pll5_relocking %lld not_rung %lld\n",
