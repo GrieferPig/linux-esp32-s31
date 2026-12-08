@@ -442,6 +442,7 @@ static const struct st_sensor_settings st_accel_sensors_settings[] = {
 			},
 			.addr_ihl = 0x23,
 			.mask_ihl = 0x40,
+			.ihl_is_active_high = true,
 			.stat_drdy = {
 				.addr = ST_SENSORS_DEFAULT_STAT_ADDR,
 				.mask = 0x07,
