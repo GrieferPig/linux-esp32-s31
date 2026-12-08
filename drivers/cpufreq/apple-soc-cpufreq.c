@@ -410,6 +410,7 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 		transition_latency = APPLE_DVFS_TRANSITION_TIMEOUT * NSEC_PER_USEC;
 
 	policy->cpuinfo.transition_latency = transition_latency;
+	policy->transition_delay_us = max(transition_latency / NSEC_PER_USEC, 4000U);
 	policy->dvfs_possible_from_any_cpu = true;
 	policy->fast_switch_possible = !info->no_fast_switch;
 	policy->suspend_freq = freq_table[0].frequency;
