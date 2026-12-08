@@ -2361,6 +2361,13 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	  .data = &bcm4355c1_ipad8_device_data },
 	/* The iPad Pro (12.9-inch) BCM4350C5, as the iPhone 6s's so far. */
 	{ .compatible = "apple,s8001-bcm4350c5-bt" },
+	/*
+	 * The iPad mini 4 BCM4350C5: the plain sequence, Patchram at 115,200
+	 * baud, as the iPhone 6s's; reserved bits in LE advertising event
+	 * types, as the A7 iPads' BCM4324B5.
+	 */
+	{ .compatible = "apple,t7000-bcm4350c5-bt",
+	  .data = &bcm4324b5_a7_device_data },
 	{ .compatible = "apple,j120-bcm4355c0-bt",
 	  .data = &bcm4355c0_ipad_pro2_device_data },
 	{ .compatible = "apple,j121-bcm4355c0-bt",
