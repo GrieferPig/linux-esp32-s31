@@ -325,6 +325,31 @@
 		};
 
 		/*
+		 * MCA1: ADT mca,t7000, mca-version 1. On the iPad mini 4 it is
+		 * the speaker amplifier link (TDM, four 16-bit slots), clocked
+		 * from NCO channel 1 (function-mclk_frequency): i2s-switch aud1
+		 * to pin1, SmartIO 0x2a TX, MCLK word at 0x20a002004.
+		 */
+		mca1: mca@20a0a4000 {
+			compatible = "apple,t7000-mca-tdm";
+			reg = <0x2 0x0a0a4000 0x0 0x4000>,
+			      <0x2 0x0a002004 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 170 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca1>;
+			clocks = <&nco 1>;
+			clock-names = "bitclk";
+			dmas = <&sio 0x2a>;
+			dma-names = "tx";
+			apple,i2s-switch = <&i2s_switch 1 1>;
+			#clock-cells = <0>;
+			clock-output-names = "mca1-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
 		 * MCA2: ADT mca,t7000, mca-version 1, the speaker amplifier
 		 * link: i2s-switch aud2 to pin2, SmartIO 0x2c TX, MCLK word
 		 * at 0x20a002008.
