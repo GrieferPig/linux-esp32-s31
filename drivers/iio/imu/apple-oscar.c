@@ -1159,6 +1159,13 @@ static int oscar_read_matrix(struct device *dev, const char *prop, struct iio_mo
 	return 0;
 }
 
+static void oscar_cancel_idle(void *data)
+{
+	struct oscar *o = data;
+
+	cancel_delayed_work_sync(&o->idle_work);
+}
+
 static int oscar_probe(struct serdev_device *serdev)
 {
 	static const struct {
@@ -1188,6 +1195,11 @@ static int oscar_probe(struct serdev_device *serdev)
 	INIT_WORK(&o->boot_work, oscar_boot_work);
 	INIT_DELAYED_WORK(&o->idle_work, oscar_idle_work);
 	serdev_device_set_drvdata(serdev, o);
+
+	/* Runs once the IIO devices are gone, whose buffer teardown arms the idle work. */
+	ret = devm_add_action_or_reset(dev, oscar_cancel_idle, o);
+	if (ret)
+		return ret;
 
 	o->variant = device_get_match_data(dev);
 	if (!o->variant)
