@@ -56,45 +56,60 @@ static inline int apple_als_calculate_gain_factor(u32 previous, u16 ratio,
  * word) and then one record per sensor. A record starts with its sensor
  * type, placement, orientation, data size and record version.
  *
+ * iOS walks the records by their data size and gives a sensor the one whose
+ * placement and orientation match its device-tree node. It only checks that
+ * a whole record of its version fits in the property from the start of each
+ * record it looks at, and does not hold the header's length to the records:
+ * the iPhone 6s's single CT821 record has a data size of 0x52 in a 92-byte
+ * set, two bytes more than header and record.
+ *
  * Boards with one sensor have one record (the iPad mini 2: 72 bytes, the
- * iPhone 6s: 92). The iPad Air 2 has two CT819s and two records in 136
- * bytes. iOS walks the records and takes the one whose placement and
- * orientation match the sensor's device-tree node.
+ * iPhone 6s: 92). The iPad Air 2 has two CT819s and two 0x40-byte records in
+ * 136 bytes; the iPad mini 4 has two CT821s and two 0x52-byte records in 172
+ * bytes.
  */
 #define APPLE_ALS_REC_PLACEMENT		1
 #define APPLE_ALS_REC_ORIENTATION	2
+#define APPLE_ALS_REC_DATA_SIZE		3
 
 /**
  * apple_als_check_records - validate an LSCI record set
  * @data:	the calibration property
  * @len:	its length, which may include zero padding after the records
  * @version:	the major version the part uses
- * @record_size: size of one record of that version
+ * @record_len:	data size of one record of that version, which is also the
+ *		distance from one record to the next
  *
- * The header's length must be exactly the header and its records, every
- * byte after it zero, and the 16-bit little-endian words up to that length
- * must sum to 0xffff.
+ * The header's length must hold its records, every one of them of
+ * @record_len, and leave no room for another; every byte after it must be
+ * zero, and the 16-bit little-endian words up to that length must sum to
+ * 0xffff.
  *
  * Return: the number of records, -EINVAL for a bad header or length,
  * -EBADMSG for a bad checksum.
  */
 static inline int apple_als_check_records(const u8 *data, size_t len,
-					  u8 version, size_t record_size)
+					  u8 version, size_t record_len)
 {
-	size_t rec_len, i;
+	size_t rec_len, records, i;
 	u32 checksum = 0;
 	u8 count;
 
-	if (len < APPLE_ALS_CAL_HEADER_SIZE || !record_size)
+	if (len < APPLE_ALS_CAL_HEADER_SIZE || !record_len)
 		return -EINVAL;
 
 	count = data[2];
 	rec_len = data[4] | (data[5] << 8);
+	records = APPLE_ALS_CAL_HEADER_SIZE + count * record_len;
 	if (data[1] != version || data[3] != APPLE_ALS_CAL_HEADER_SIZE ||
-	    !count ||
-	    rec_len != APPLE_ALS_CAL_HEADER_SIZE + count * record_size ||
+	    !count || rec_len < records || rec_len >= records + record_len ||
 	    rec_len > len || rec_len & 1)
 		return -EINVAL;
+	for (i = 0; i < count; i++) {
+		if (data[APPLE_ALS_CAL_HEADER_SIZE + i * record_len +
+			 APPLE_ALS_REC_DATA_SIZE] != record_len)
+			return -EINVAL;
+	}
 	for (i = rec_len; i < len; i++)
 		if (data[i])
 			return -EINVAL;
@@ -111,7 +126,7 @@ static inline int apple_als_check_records(const u8 *data, size_t len,
  * apple_als_find_record - the record of one sensor in a checked record set
  * @data:	the calibration property
  * @count:	its number of records, from apple_als_check_records()
- * @record_size: size of one record
+ * @record_len:	data size of one record
  * @placement:	the sensor's placement (IOHIDPlacementType)
  * @orientation: the sensor's orientation (IOHIDOrientationType)
  *
@@ -122,7 +137,7 @@ static inline int apple_als_check_records(const u8 *data, size_t len,
  * Return: the record's index, or -ENOENT if none matches.
  */
 static inline int apple_als_find_record(const u8 *data, unsigned int count,
-					size_t record_size, u32 placement,
+					size_t record_len, u32 placement,
 					u32 orientation)
 {
 	unsigned int i;
@@ -132,7 +147,7 @@ static inline int apple_als_find_record(const u8 *data, unsigned int count,
 
 	for (i = 0; i < count; i++) {
 		const u8 *record = data + APPLE_ALS_CAL_HEADER_SIZE +
-				   i * record_size;
+				   i * record_len;
 
 		if (record[APPLE_ALS_REC_PLACEMENT] == placement &&
 		    record[APPLE_ALS_REC_ORIENTATION] == orientation)

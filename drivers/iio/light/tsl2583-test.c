@@ -248,10 +248,13 @@ static void lsci_one_record_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, 0, apple_als_find_record(data, 1, 0x40, 1, 1));
 	KUNIT_EXPECT_EQ(test, 0, apple_als_find_record(data, 1, 0x40, 1, 6));
 
-	/* The iPhone 6s's CT821: one 0x54-byte v3 record, 92 bytes */
+	/*
+	 * The iPhone 6s's CT821: one v3 record of 0x52 bytes in a 92-byte
+	 * set, two bytes more than header and record
+	 */
 	KUNIT_ASSERT_EQ(test, 92,
 			test_lsci(data, 92, 3, 1, 0x54, 0x52, test_one_sensor));
-	KUNIT_EXPECT_EQ(test, 1, apple_als_check_records(data, 92, 3, 0x54));
+	KUNIT_EXPECT_EQ(test, 1, apple_als_check_records(data, 92, 3, 0x52));
 }
 
 static void lsci_two_records_test(struct kunit *test)
@@ -269,6 +272,27 @@ static void lsci_two_records_test(struct kunit *test)
 			apple_als_find_record(data, 2, 0x40, 1, 1));
 	KUNIT_EXPECT_EQ(test, -ENOENT,
 			apple_als_find_record(data, 2, 0x40, 2, 5));
+}
+
+static void lsci_two_v3_records_test(struct kunit *test)
+{
+	u8 data[TEST_LSCI_MAX];
+
+	/*
+	 * The iPad mini 4: two CT821 records, each 0x52 bytes after the
+	 * previous one, 172 bytes in a 200-byte property
+	 */
+	KUNIT_ASSERT_EQ(test, 172,
+			test_lsci(data, 200, 3, 2, 0x52, 0x52, test_two_sensors));
+	KUNIT_EXPECT_EQ(test, 2, apple_als_check_records(data, 200, 3, 0x52));
+	KUNIT_EXPECT_EQ(test, 0, apple_als_find_record(data, 2, 0x52, 1, 6));
+	KUNIT_EXPECT_EQ(test, 1, apple_als_find_record(data, 2, 0x52, 1, 5));
+
+	/* Records 0x54 bytes apart are not where their data sizes put them */
+	KUNIT_ASSERT_EQ(test, 176,
+			test_lsci(data, 200, 3, 2, 0x54, 0x52, test_two_sensors));
+	KUNIT_EXPECT_EQ(test, -EINVAL,
+			apple_als_check_records(data, 200, 3, 0x52));
 }
 
 static void lsci_bad_header_test(struct kunit *test)
@@ -313,6 +337,7 @@ static void lsci_bad_checksum_test(struct kunit *test)
 static struct kunit_case lsci_record_test_cases[] = {
 	KUNIT_CASE(lsci_one_record_test),
 	KUNIT_CASE(lsci_two_records_test),
+	KUNIT_CASE(lsci_two_v3_records_test),
 	KUNIT_CASE(lsci_bad_header_test),
 	KUNIT_CASE(lsci_bad_checksum_test),
 	{}

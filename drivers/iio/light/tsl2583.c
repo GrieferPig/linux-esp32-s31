@@ -73,14 +73,13 @@
 #define TSL2583_INTEGRATION_CYCLE_US	2700
 
 /* The LSCI record layout is versioned; see tsl2583.h for what they share. */
-#define CT819_CAL_RECORD_SIZE_V2	0x40
+#define CT819_CAL_RECORD_LEN_V2		0x40
 #define CT819_CAL_GAIN_COUNT		4
 #define CT819_CAL_RATIO_OFF		0x30
 /* AppleEmbeddedLightSensor publishes ALSSensorMax = 5000 for the CT819. */
 #define CT819_LUX_MAX			5000
 
-#define CT821_CAL_RECORD_SIZE_V3	0x54
-#define CT821_CAL_RECORD_DATA_SIZE_V3	0x52
+#define CT821_CAL_RECORD_LEN_V3		0x52
 #define CT821_CAL_GAIN_COUNT		8
 #define CT821_CAL_GAIN_COUNT_OFF	0x30
 #define CT821_CAL_RATIO_OFF		0x36
@@ -159,8 +158,8 @@ struct gainadj {
  * @cntl_enable:	extra CNTRL bits the part needs while measuring
  * @als_config:		part needs its analog frontend programmed explicitly
  *			while the core is powered down
- * @cal_record_size:	size of the supported LSCI calibration record
- * @cal_record_len:	record length field of the supported record
+ * @cal_record_len:	data size of the supported LSCI calibration record, its
+ *			length field and the distance between two records
  * @cal_gain_count:	number of gain steps described by that record
  * @cal_gain_count_off:	offset of the gain-count byte, zero if the record has
  *			none
@@ -183,7 +182,6 @@ struct tsl2583_chip_info {
 	u8 cntl_enable;
 	bool als_config;
 	u8 cal_version;
-	u8 cal_record_size;
 	u8 cal_record_len;
 	unsigned int cal_gain_count;
 	unsigned int cal_gain_count_off;
@@ -327,7 +325,7 @@ static int apple_als_load_calibration(struct tsl2583_chip *chip)
 	 * holds a 72-byte LSCI v2 record set.
 	 */
 	count = apple_als_check_records(data, len, info->cal_version,
-					info->cal_record_size);
+					info->cal_record_len);
 	if (count == -EBADMSG) {
 		dev_err(dev, "invalid LSCI calibration checksum\n");
 		goto invalid;
@@ -347,7 +345,7 @@ static int apple_als_load_calibration(struct tsl2583_chip *chip)
 		     device_property_present(dev, "apple,als-orientation");
 	device_property_read_u32(dev, "apple,als-placement", &placement);
 	device_property_read_u32(dev, "apple,als-orientation", &orientation);
-	index = apple_als_find_record(data, count, info->cal_record_size,
+	index = apple_als_find_record(data, count, info->cal_record_len,
 				      placement, orientation);
 	if (index < 0 && !positioned) {
 		/*
@@ -369,7 +367,7 @@ static int apple_als_load_calibration(struct tsl2583_chip *chip)
 	}
 
 	record = data + APPLE_ALS_CAL_HEADER_SIZE +
-		 index * info->cal_record_size;
+		 index * info->cal_record_len;
 	if (!apple_als_record_is_supported(info, record)) {
 		dev_err(dev, "unsupported LSCI v%u calibration record\n",
 			info->cal_version);
@@ -1362,8 +1360,7 @@ static const struct tsl2583_chip_info ct819_chip_info = {
 	.apple = true,
 	.gain_reg = TSL2583_GAIN,
 	.cal_version = 2,
-	.cal_record_size = CT819_CAL_RECORD_SIZE_V2,
-	.cal_record_len = CT819_CAL_RECORD_SIZE_V2,
+	.cal_record_len = CT819_CAL_RECORD_LEN_V2,
 	.cal_gain_count = CT819_CAL_GAIN_COUNT,
 	.cal_ratio_off = CT819_CAL_RATIO_OFF,
 	.cal_ratio_scale = CT819_CAL_RATIO_SCALE,
@@ -1384,8 +1381,7 @@ static const struct tsl2583_chip_info ct821_chip_info = {
 	.cntl_enable = CT821_CNTL_ENABLE,
 	.als_config = true,
 	.cal_version = 3,
-	.cal_record_size = CT821_CAL_RECORD_SIZE_V3,
-	.cal_record_len = CT821_CAL_RECORD_DATA_SIZE_V3,
+	.cal_record_len = CT821_CAL_RECORD_LEN_V3,
 	.cal_gain_count = CT821_CAL_GAIN_COUNT,
 	.cal_gain_count_off = CT821_CAL_GAIN_COUNT_OFF,
 	.cal_ratio_off = CT821_CAL_RATIO_OFF,
