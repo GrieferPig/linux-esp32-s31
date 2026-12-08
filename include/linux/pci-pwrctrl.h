@@ -11,6 +11,7 @@
 
 struct device;
 struct device_link;
+struct device_node;
 
 /*
  * This is a simple framework for solving the issue of PCI devices that require
@@ -60,11 +61,15 @@ void pci_pwrctrl_destroy_devices(struct device *parent);
 int pci_pwrctrl_devices_ready(struct device *parent);
 int pci_pwrctrl_power_on_devices(struct device *parent);
 void pci_pwrctrl_power_off_devices(struct device *parent);
+int pci_pwrctrl_power_on_port(struct device_node *np);
+void pci_pwrctrl_power_off_port(struct device_node *np);
 #else
 static inline int pci_pwrctrl_create_devices(struct device *parent) { return 0; }
 static void pci_pwrctrl_destroy_devices(struct device *parent) { }
 static inline int pci_pwrctrl_devices_ready(struct device *parent) { return 0; }
 static inline int pci_pwrctrl_power_on_devices(struct device *parent) { return 0; }
 static void pci_pwrctrl_power_off_devices(struct device *parent) { }
+static inline int pci_pwrctrl_power_on_port(struct device_node *np) { return 0; }
+static inline void pci_pwrctrl_power_off_port(struct device_node *np) { }
 #endif
 #endif /* __PCI_PWRCTRL_H__ */

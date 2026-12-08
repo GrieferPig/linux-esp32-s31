@@ -383,6 +383,45 @@ err_power_off:
 }
 EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_devices);
 
+/**
+ * pci_pwrctrl_power_on_port - Power on the pwrctrl devices of one port
+ *
+ * @np: devicetree node of a PCI bridge, such as a root port
+ *
+ * Like pci_pwrctrl_power_on_devices(), but only for @np and the devicetree
+ * hierarchy below it, so that a host controller bringing up its ports one
+ * at a time leaves the endpoints of its other ports alone. On error, the
+ * devices below @np are powered off again.
+ *
+ * Return: 0 on success, -EPROBE_DEFER if any pwrctrl driver below @np is not
+ * bound, an appropriate error code otherwise.
+ */
+int pci_pwrctrl_power_on_port(struct device_node *np)
+{
+	int ret;
+
+	ret = pci_pwrctrl_power_on_device(np);
+	if (ret)
+		pci_pwrctrl_power_off_device(np);
+
+	return ret;
+}
+EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_port);
+
+/**
+ * pci_pwrctrl_power_off_port - Power off the pwrctrl devices of one port
+ *
+ * @np: devicetree node of a PCI bridge, such as a root port
+ *
+ * Like pci_pwrctrl_power_off_devices(), but only for @np and the devicetree
+ * hierarchy below it.
+ */
+void pci_pwrctrl_power_off_port(struct device_node *np)
+{
+	pci_pwrctrl_power_off_device(np);
+}
+EXPORT_SYMBOL_GPL(pci_pwrctrl_power_off_port);
+
 static int pci_pwrctrl_create_device(struct device_node *np,
 				     struct device *parent)
 {
