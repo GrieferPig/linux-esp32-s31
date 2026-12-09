@@ -177,15 +177,18 @@ static const struct sftl_geometry sftl_64gb_8k = {
 };
 
 /*
- * iPhone 5 (N42) 16 GB SanDisk PPN, 12H321 on the media: the P105 16 GB
- * layout (same 12H321 FTL) with 1056 instead of 1064 blocks
- * per CAU. Read-only. Only buses, caus, blocks and pages are measured
- * (live ADT flash-controller0/disk). subblocks, vfl_first, bootstrap and
- * lpages are NOT measured: they assume the P105 tail (two VFL blocks at
- * the top, seven blocks between them and the last superblock) moves down
- * with the block count and that the exported size is the same 16 GB. The
- * loader checks each against the media (VFL header +12/+14, member list,
- * context cursor) and refuses on a mismatch, logging the media's value.
+ * iPhone 5 (N42) 16 GB SanDisk PPN, 12H321 (iOS 8.4.1) on the media: the
+ * P105 16 GB layout (same 12H321 FTL) with 1056 instead of 1064 blocks per
+ * CAU, as measured on the device: 2 buses of 2 CAUs (4 lanes), 256 MLC and
+ * 128 SLC pages a block, 1046 superblocks of 4096 slots (VFL header +12 and
+ * +14), an 8-block BFN area in 1046..1053 (effaceable storage, NVRAM,
+ * syscfg, firmware), the VFL in blocks 1054 and 1055, 3906250 exported and
+ * 16 hidden logical pages, map batches of 16, summaries of 4 to 16 chunks.
+ * The loader still checks the superblock count, the VFL members and the
+ * context cursor against the media and refuses on a mismatch. The shared
+ * writer appends here behind the LwVM fence. The write facts are linux#69's,
+ * whose own writer appended and closed blocks on this layout that iOS 8.4.1
+ * read back, through several installs on an iPhone 5.
  */
 static const struct sftl_geometry sftl_16gb_n42 = {
 	.lpp = 4,
@@ -193,7 +196,10 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.subblocks = 1046, .vfl_pages = 128, .vfl_first = 1054,
 	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
 	.map_batch = 16,
-	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
+	.disk_pages = 3906250, .lpages = 3906266,
+	.writer = true,
+	.fenced_write = true,
+	.summary_sequences = true,
 	.equal_sequences = true,
 	/* 12H321 closes these 4096-slot blocks with 4 to 16 chunks */
 	.footer_chunks = 16,

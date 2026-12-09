@@ -4387,6 +4387,7 @@ struct t16_fixture {
 	struct apple_ppn_ops ops;
 	u16 blocks, subblocks;	/* per CAU; the VFL is in the top two blocks */
 	u16 vfl_block;		/* bank holding the VFL; the other is erased */
+	bool vfl_both;		/* ... unless set: then it holds an older copy */
 	u16 range_records;	/* range records in the context */
 	bool summary_own_span;	/* the new block's span counts its summary */
 	bool new_block;
@@ -4417,7 +4418,15 @@ struct t16_fixture {
 	bool open_repeat;	/* an open block starts on the summary's last sequence */
 	bool refresh;		/* pages with data answer 0x42, as a package that wants them refreshed */
 	u16 retired_block;	/* when set, every page of it on lane 0 answers 0x45 */
+	/* Pages the writer programmed, over the synthetic medium, in two blocks. */
+	u8 *store[2];
+	u16 store_block[2];
+	DECLARE_BITMAP(stored0, T16_LANES * T16_PAGES);
+	DECLARE_BITMAP(stored1, T16_LANES * T16_PAGES);
+	u32 programs;
 };
+
+#define T16_RAW		(APPLE_PPN_PAGE_SIZE + APPLE_PPN_OOB_SIZE)
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
 static u32 t16_fixed(const struct t16_fixture *f)
@@ -4460,15 +4469,18 @@ static int t16_vfl(struct t16_fixture *f, unsigned int lane, u32 block,
 		   unsigned int page, u8 *data, u8 *oob, u8 *status)
 {
 	u16 group = block == f->blocks - 1U ? 0 : 1;
+	bool older = block != f->vfl_block;
 	unsigned int i;
 
-	if (block != f->vfl_block || page > T16_LANES + 1)
+	if ((older && (!f->vfl_both || block != f->blocks - 1U - (f->vfl_block == f->blocks - 1U))) ||
+	    page > T16_LANES + 1)
 		return 0;
 	*status = 0x40;
 	memset(data, 0, APPLE_PPN_PAGE_SIZE);
 	memset(oob, 0, APPLE_PPN_OOB_SIZE);
 	oob[0] = 0x20;
-	put_unaligned_le32(0xfffffff0 - page, oob + 4);
+	/* Ages count down: the other bank's copy is the older one. */
+	put_unaligned_le32((older ? 0xffffffff : 0xfffffff0) - page, oob + 4);
 	if (!page || page == T16_LANES + 1) {
 		oob[1] = 0xff;
 		oob[2] = 0xff;
@@ -4766,6 +4778,30 @@ static void t16_slot(struct t16_fixture *f, u32 block, u32 slot, u8 *payload, u8
 	}
 }
 
+static unsigned long *t16_stored_bits(struct t16_fixture *f, unsigned int i)
+{
+	return i ? f->stored1 : f->stored0;
+}
+
+static bool t16_stored(struct t16_fixture *f, unsigned int lane, u32 block,
+		       unsigned int page, u8 *data, u8 *oob)
+{
+	unsigned int i, bit = lane * T16_PAGES + page;
+
+	for (i = 0; i < ARRAY_SIZE(f->store); i++) {
+		const u8 *raw;
+
+		if (!f->store[i] || f->store_block[i] != block ||
+		    !test_bit(bit, t16_stored_bits(f, i)))
+			continue;
+		raw = f->store[i] + bit * T16_RAW;
+		memcpy(data, raw, APPLE_PPN_PAGE_SIZE);
+		memcpy(oob, raw + APPLE_PPN_PAGE_SIZE, APPLE_PPN_OOB_SIZE);
+		return true;
+	}
+	return false;
+}
+
 static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 			 unsigned int block, unsigned int page, bool context,
 			 u8 *data, u8 *oob, u8 *status)
@@ -4788,6 +4824,10 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 	}
 	if (context)
 		return t16_vfl(f, lane, block, page, data, oob, status);
+	if (t16_stored(f, lane, block, page, data, oob)) {
+		*status = 0x40;
+		return 0;
+	}
 	if (block >= f->subblocks || t16_usage(f, lane, block))
 		return 0;
 	width = t16_lanes(block);
@@ -4800,6 +4840,54 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 			 data + chunk * 4096, oob + chunk * 16);
 	if (memchr_inv(oob, 0xff, APPLE_PPN_OOB_SIZE))
 		*status = f->refresh ? 0x42 : 0x40;
+	return 0;
+}
+
+static void t16_vfree(void *p)
+{
+	vfree(p);
+}
+
+/* As the controllers do: only a page that reads back erased is programmed. */
+static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
+			    unsigned int block, unsigned int page,
+			    const u8 *data, const u8 *oob)
+{
+	struct t16_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus, bit = lane * T16_PAGES + page, i;
+	u8 *raw, *page_buf, oob_buf[APPLE_PPN_OOB_SIZE], status;
+	int ret;
+
+	if (bus >= 2 || cau >= 2 || block >= f->blocks || page >= T16_PAGES)
+		return -EINVAL;
+	page_buf = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	if (!page_buf)
+		return -ENOMEM;
+	ret = t16_read_page(f, bus, cau, block, page, false, page_buf, oob_buf, &status);
+	if (!ret && (status != 0x49 || memchr_inv(page_buf, 0xff, APPLE_PPN_PAGE_SIZE) ||
+		     memchr_inv(oob_buf, 0xff, sizeof(oob_buf))))
+		ret = -EEXIST;
+	kfree(page_buf);
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i] && f->store_block[i] == block)
+			break;
+	if (i == ARRAY_SIZE(f->store)) {
+		for (i = 0; i < ARRAY_SIZE(f->store) && f->store[i]; i++)
+			;
+		if (i == ARRAY_SIZE(f->store))
+			return -ENOSPC;
+		f->store[i] = vzalloc(T16_LANES * T16_PAGES * T16_RAW);
+		if (!f->store[i])
+			return -ENOMEM;
+		f->store_block[i] = block;
+	}
+	raw = f->store[i] + bit * T16_RAW;
+	memcpy(raw, data, APPLE_PPN_PAGE_SIZE);
+	memcpy(raw + APPLE_PPN_PAGE_SIZE, oob, APPLE_PPN_OOB_SIZE);
+	set_bit(bit, t16_stored_bits(f, i));
+	f->programs++;
 	return 0;
 }
 
@@ -5898,6 +5986,72 @@ static void sftl_test_n42_repeated_sequence(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/*
+ * The iPhone 5 layout is written: a page goes to a blank block, the session
+ * closes the block with padding and a 16-chunk summary, the summary's last
+ * page carries the 12H321 trailer, and a fresh load finds the page again.
+ */
+static void sftl_test_n42_write_close_reload(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data, *raw;
+	unsigned int i, found = 0;
+	u64 last;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->legacy = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	/* Both VFL banks hold a copy, or the VFL is degraded and read-only. */
+	f->vfl_both = true;
+	f->ops.program_page = t16_program_page;
+	last = t16_last(f);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_TRUE(test, info.fenced_write);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last);
+
+	memset(data, 'w', 4096);
+	put_unaligned_le32(T16_NEXT_LBA + 500, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, T16_NEXT_LBA + 500, data, 1), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i])
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, t16_vfree, f->store[i]), 0);
+	KUNIT_EXPECT_GT(test, f->programs, 4U);
+
+	/* The block's last page, lane 3 page 255, is the summary's trailer. */
+	for (i = 0; i < ARRAY_SIZE(f->store); i++) {
+		if (!f->store[i] || !test_bit(3 * T16_PAGES + T16_PAGES - 1, t16_stored_bits(f, i)))
+			continue;
+		raw = f->store[i] + (3 * T16_PAGES + T16_PAGES - 1) * T16_RAW + APPLE_PPN_PAGE_SIZE;
+		KUNIT_EXPECT_EQ(test, raw[0], 0x1c);
+		KUNIT_EXPECT_EQ(test, raw[1], 16 * 2);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 12), 16U);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le16(raw + 14), 0xffffU);
+		found++;
+	}
+	KUNIT_EXPECT_EQ(test, found, 1U);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.journal_sequence, last);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 500, 'w', T16_NEXT_LBA + 500);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+}
+
 static void sftl_test_64gb_8k_reuse_blank_dirty(struct kunit *test)
 {
 	struct s8k_fixture *f;
@@ -6034,6 +6188,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_64gb_8k_program_failure_evacuate),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
+	KUNIT_CASE(sftl_test_n42_write_close_reload),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_sandisk_read_only),
 	{}

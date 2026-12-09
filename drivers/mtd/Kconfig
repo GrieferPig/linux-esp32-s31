@@ -215,8 +215,9 @@ config MTD_APPLE_SFTL
 	  metadata on the measured 64 GB, 32 GB and 16 GB PPN layouts. The
 	  H2FMI drivers supply canonical page reads through their aggregate
 	  PPN provider. One writer serves every layout it is modelled for
-	  (the 64 GB layouts with 16 KiB and with 8 KiB pages); the 32 GB and
-	  16 GB layouts are read-only.
+	  (the 64 GB layouts with 16 KiB and with 8 KiB pages, and the
+	  iPhone 5's 16 GB layout); the 32 GB layout and the iPad mini's
+	  16 GB layout are read-only.
 	  Recovery can expose a complete older generation read-only after an
 	  interrupted native save. Unsupported geometry, conflicting replicas
 	  and unaccounted journal gaps stop recovery.
