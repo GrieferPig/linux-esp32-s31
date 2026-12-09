@@ -214,6 +214,29 @@
 			#sound-dai-cells = <0>;
 		};
 
+		/*
+		 * ADT /arm-io/mca3, SmartIO endpoint 0x2e: the quad-speaker
+		 * TDM link of the 12.9-inch iPad Pro, the baseband voice link
+		 * of the 9.7-inch.
+		 */
+		mca3: mca@20a0ac000 {
+			compatible = "apple,s8001-mca-tdm";
+			reg = <0x2 0x0a0ac000 0x0 0x4000>,
+			      <0x2 0x0a00200c 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 230 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca3>;
+			clocks = <&nco 3>;
+			clock-names = "bitclk";
+			dmas = <&sio 0x2e>;
+			dma-names = "tx";
+			#clock-cells = <0>;
+			clock-output-names = "mca3-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
 		serial0: serial@20a0c0000 {
 			compatible = "apple,s5l-uart";
 			reg = <0x2 0x0a0c0000 0x0 0x4000>;
