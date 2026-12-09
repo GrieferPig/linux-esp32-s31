@@ -334,6 +334,16 @@
 			regulator-name = "oscar-sensors";
 		};
 
+		/*
+		 * The Touch ID sensor's supply (ADT spi3/mesa function-mesa_pwr).
+		 * Linux cannot use the sensor, so nothing claims this and the
+		 * regulator core switches it off after boot.
+		 */
+		regulator-touch-id {
+			compatible = "apple,d2207-ldo5-regulator";
+			regulator-name = "touch-id";
+		};
+
 		pmu_gpio: gpio {
 			compatible = "apple,d2207-pmic-gpio";
 			gpio-controller;
