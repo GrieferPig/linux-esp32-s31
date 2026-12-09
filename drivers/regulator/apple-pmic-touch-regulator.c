@@ -473,6 +473,25 @@ static const struct regulator_desc apple_d2207_ldo14 = {
 	.disable_val = 0,
 };
 
+/*
+ * D2207 LDO5 (LDO index 4), the supply of the Touch ID sensor of the iPad
+ * mini 4 and iPad Air 2 (Apple's mesa node, function-mesa_pwr = pmuL(0x304)
+ * on the J81, J96 and J97). Entry 4 of the iOS 15.8.8 D2207 LDO table:
+ * enable at register 0x82 bit 5, voltage at 0x328 (1200 mV and up). Nothing
+ * else in those device trees uses it. Linux cannot run the sensor, whose
+ * data only the Secure Enclave can read, so it only needs switching off.
+ */
+static const struct regulator_desc apple_d2207_ldo5 = {
+	.name = "d2207-ldo5",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x82,
+	.enable_mask = 0x20,
+	.enable_val = 0x20,
+	.disable_val = 0,
+};
+
 static const struct regulator_desc apple_chestnut_touch_hv = {
 	.name = "chestnut-touch-hv",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -707,6 +726,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2207-ldo14-regulator",
 		.data = &apple_d2207_ldo14,
+	},
+	{
+		.compatible = "apple,d2207-ldo5-regulator",
+		.data = &apple_d2207_ldo5,
 	},
 	{
 		.compatible = "apple,d2207-oscar-core-regulator",
