@@ -324,6 +324,7 @@ properties:
               - apple,j211  # iPad mini 5 (Cellular)
               - apple,j217  # iPad Air 3 (Wi-Fi)
               - apple,j218  # iPad Air 3 (Cellular)
+              - apple,j305  # Apple TV 4K (2nd generation)
               - apple,n841  # iPhone XR
           - const: apple,t8020
           - const: apple,arm-platform
