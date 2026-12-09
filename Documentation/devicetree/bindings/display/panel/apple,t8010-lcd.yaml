@@ -11,9 +11,9 @@ maintainers:
 
 description:
   The LCD of the A10 iPhones, behind the SoC's Synopsys DesignWare MIPI DSI
-  host. The bootloader sets up the DSI link and the panel. The panel only
-  goes to sleep and wakes up, with DCS commands through the host's generic
-  packet interface, while the link and the display pipe keep running.
+  host. The bootloader sets up the DSI link and panel. The host's core and
+  top registers provide the timing and PLL configuration for restoring the
+  link after system sleep.
 
 allOf:
   - $ref: panel-common.yaml#
@@ -23,12 +23,18 @@ properties:
     const: apple,t8010-lcd
 
   reg:
-    maxItems: 1
-    description: The MIPI DSI host's registers
+    minItems: 1
+    items:
+      - description: MIPI DSI host core registers
+      - description: MIPI DSI top registers including the PHY PLL
 
   power-domains:
     maxItems: 1
 
+  reset-gpios:
+    maxItems: 1
+
+  power-supply: true
   backlight: true
 
 required:
@@ -39,13 +45,18 @@ unevaluatedProperties: false
 
 examples:
   - |
+    #include <dt-bindings/gpio/gpio.h>
+
     soc {
         #address-cells = <2>;
         #size-cells = <2>;
 
         panel@206600000 {
             compatible = "apple,t8010-lcd";
-            reg = <0x2 0x06600000 0x0 0x1000>;
+            reg = <0x2 0x06600000 0x0 0x1000>,
+                  <0x2 0x06680000 0x0 0x50>;
+            reset-gpios = <&pinctrl_ap 172 GPIO_ACTIVE_LOW>;
+            power-supply = <&lcd_ldo>;
             power-domains = <&ps_mipi_dsi>;
             backlight = <&dwi_bl>;
         };
