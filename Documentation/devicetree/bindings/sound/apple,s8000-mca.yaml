@@ -154,16 +154,20 @@ properties:
 
   apple,i2s-switch:
     $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 2
     items:
-      - items:
-          - description: phandle of the i2s-switch syscon
-          - description: index of this MCA's node in the switch (audN)
-            maximum: 4
-          - description: index of the pad the codec is wired to (pinN)
-            maximum: 4
+      items:
+        - description: phandle of the i2s-switch syscon
+        - description: index of this MCA's node in the switch (audN)
+          maximum: 4
+        - description: index of the pad the codec is wired to (pinN)
+          maximum: 4
     description:
       The i2s-switch route between this MCA and the pad its codec is
-      connected to. The route is programmed while a stream is prepared.
+      connected to. The route is programmed while a stream is prepared. A
+      second entry, for the same MCA, names another pad that carries the
+      link out as well, for codecs that are wired to two pads.
 
   apple,aop-i2s-route:
     $ref: /schemas/types.yaml#/definitions/phandle-array
