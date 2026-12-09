@@ -125,6 +125,16 @@ struct sftl_geometry {
 	 * models 13G36 and stays off on such a layout.
 	 */
 	bool blank_vfl_bank;
+	/*
+	 * A summary's pad and TRIM runs below the selected checkpoint change
+	 * nothing in a replay (s_cxt_replay_streams, 0x80dcf8c8), so a closed
+	 * block holding them is retired like one holding only stale data.
+	 */
+	bool retire_tokens;
+	/* The checkpoint policy of the FTL on the media, where the provider
+	 * brings none: no board names, only what the layout's FTL writes.
+	 */
+	const struct apple_sftl_checkpoint_ops *checkpoint;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -246,6 +256,9 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	 * 8.4.1 booted after; linux#167 showed the same FTL on a j2a.
 	 */
 	.blank_dirty_first = true,
+	.retire_tokens = true,
+	/* One-site saves as 12H321's cxtSave (0x80dd10e0) writes them. */
+	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -338,6 +351,15 @@ struct apple_sftl {
 	struct mutex lock; /* serializes reads and the shared page buffer */
 	bool failed;
 	u32 nr_equal;	/* journal records that repeated the previous sequence */
+	/* One-site saves (checkpoint_ops->prepare_save). Since the selected
+	 * checkpoint: blocks the writer opened, blocks it erased and verified.
+	 */
+	DECLARE_BITMAP(written, SFTL_MAX_BLOCKS);
+	DECLARE_BITMAP(erased, SFTL_MAX_BLOCKS);
+	/* Retired blocks whose records this session could not account for. */
+	DECLARE_BITMAP(unverified, SFTL_MAX_BLOCKS);
+	u32 site;	/* a verified blank site held for the next save, or U32_MAX */
+	u32 saves, reclaimed;
 };
 
 static u32 sftl_stride(const struct apple_sftl *sftl)
@@ -2321,6 +2343,7 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	sftl->next_candidate = 1;
 	sftl->spare = U32_MAX;
 	sftl->rcache_addr = U32_MAX;
+	sftl->site = U32_MAX;
 	mutex_init(&sftl->lock);
 	sftl->live_refs = kvcalloc(geo->blocks, sizeof(*sftl->live_refs), GFP_KERNEL);
 	sftl->page = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);	/* the largest page */
@@ -2574,6 +2597,7 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 	u32 chunks, span, i, position = 0, previous_end = 0;
 	unsigned int chunk;
 	u8 trailer[SFTL_META];
+	bool token;
 	u64 base;
 	int ret;
 
@@ -2615,7 +2639,9 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 		if ((!position && relative) || relative < previous_end || relative >= span ||
 		    length > span - relative || length > capacity - chunks - position)
 			return -EBADMSG;
-		if (key >= sftl->geo->lpages || length > sftl->geo->lpages - key)
+		token = sftl->geo->retire_tokens && !relocate &&
+			(key == SFTL_PAD || key == SFTL_TRIM);
+		if (!token && (key >= sftl->geo->lpages || length > sftl->geo->lpages - key))
 			return -EOPNOTSUPP;
 		for (j = 0; j < length; j++, position++) {
 			u64 seq = base + relative + j;
@@ -2629,6 +2655,22 @@ static int sftl_verify_closed(struct apple_sftl *sftl, struct apple_sftl_gc_bloc
 					return ret;
 			}
 			meta = sftl->oob + (position % sftl->lpp) * SFTL_META;
+			/* Below the checkpoint a pad or TRIM changes no mapping. */
+			if (token) {
+				if ((meta[0] != 1 && meta[0] != 2) || sftl_sequence(meta) != seq ||
+				    get_unaligned_le32(meta + 8) != key)
+					return -EBADMSG;
+				continue;
+			}
+			/* 12H321's block scan (s_btoc_read) takes a record by type and
+			 * LBA; the maps, not the epochs, prove the block unreferenced.
+			 */
+			if (sftl->geo->type_lba_records && !relocate) {
+				if ((meta[0] != 1 && meta[0] != 2) || sftl_sequence(meta) != seq ||
+				    get_unaligned_le32(meta + 8) != key + j)
+					return -EBADMSG;
+				continue;
+			}
 			/* Recognized native classes outside this operation are ineligible. */
 			if ((meta[0] == 2 && !meta[1]) ||
 			    (relocate && meta[0] == 1 && meta[1] == 1))
@@ -2749,6 +2791,8 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 			return ret;
 	}
 	ret = sftl_block_blank(sftl, block, deadline, &blank);
+	if (!ret && blank)
+		__set_bit(block, sftl->erased);
 	return ret ? ret : (blank ? 0 : -EBADMSG);
 }
 
@@ -2860,7 +2904,7 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 		};
 
 		if (test_bit(block, sftl->used) || sftl_block_has_live_mapping(sftl, block) ||
-		    !sftl_retired_candidate(sftl, block))
+		    !sftl_retired_candidate(sftl, block) || test_bit(block, sftl->unverified))
 			continue;
 		if (sftl->native_context && sftl->wear[block] == 0xffff)
 			continue;
@@ -2893,6 +2937,14 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			break;
 		}
 		ret = sftl_verify_closed(sftl, &victim, deadline, false);
+		/* A summary these checks cannot account for stays on the media,
+		 * for iOS to collect; nothing was changed. Skip it this session.
+		 */
+		if (sftl->geo->type_lba_records && (ret == -EBADMSG || ret == -EOPNOTSUPP)) {
+			__set_bit(block, sftl->unverified);
+			ret = -ENOSPC;
+			continue;
+		}
 		if (!ret)
 			ret = apple_sftl_gc_plan_retired(&active, &saved, &victim,
 							  cold->checkpoint_start);
@@ -2919,6 +2971,9 @@ static int sftl_reclaim_retired(struct apple_sftl *sftl, u32 *claimed,
 			sftl->roles[block] = SFTL_CLEAN_FREE;
 			sftl->wear[block]++;
 		}
+		sftl->reclaimed++;
+		dev_info(sftl->ppn->dev, "reclaimed retired block %u (wear %u)\n",
+			 block, sftl->wear[block]);
 		*claimed = block;
 		break;
 	}
@@ -2974,6 +3029,7 @@ static int sftl_take_blank(struct apple_sftl *sftl, u32 *out, unsigned long dead
 
 static void sftl_open_block(struct apple_sftl *sftl, u32 block)
 {
+	__set_bit(block, sftl->written);
 	sftl->append_block = block;
 	sftl->append_capacity = sftl_slots(sftl, sftl->lanes[block]) - sftl_footer_chunks(sftl);
 	sftl->append_position = 0;
@@ -3520,6 +3576,282 @@ static int sftl_claim_data_block(struct apple_sftl *sftl, bool compact, const u3
 	return 0;
 }
 
+/*
+ * One-site native saves (checkpoint_ops->prepare_save), as 12H321's cxtSave
+ * (0x80dd10e0) leaves the media: the whole live map and the selected
+ * generation's tables go into one verified blank site under a base naming
+ * only that site; the previous site is erased once the new generation is
+ * complete and loads (0x80dd1864). Then a single generation is on the
+ * media, every block its map no longer references can be retired, and the
+ * erased previous site is held for the next save.
+ */
+static bool sftl_one_site(const struct apple_sftl *sftl)
+{
+	return sftl->checkpoint_ops && sftl->checkpoint_ops->prepare_save &&
+	       sftl->native_context && sftl->ppn->ops->erase_block &&
+	       !sftl->vfl_degraded && !sftl->context_degraded && sftl->context.count;
+}
+
+static u32 sftl_save_site(const struct apple_sftl *sftl)
+{
+	return sftl->context.items[0].address / sftl_stride(sftl);
+}
+
+/* A site this writer may program a whole save into: blank, owned by no map. */
+static bool sftl_free_site(const struct apple_sftl *sftl, u32 block)
+{
+	return block && block < sftl->geo->vfl_first && sftl->lanes[block] &&
+	       !test_bit(block, sftl->vfl_reserved) &&
+	       !test_bit(block, sftl->unknown_lane_flags) &&
+	       !test_bit(block, sftl->checkpoint_used) &&
+	       !test_bit(block, sftl->trim_pinned) &&
+	       !test_bit(block, sftl->abandoned) &&
+	       !test_bit(block, sftl->torn) &&
+	       !sftl_block_has_live_mapping(sftl, block);
+}
+
+/* Hold the site of the next save before data can take the last free block.
+ * First a context site the selected table names but its base does not
+ * (the one the previous save erased), then any free block the writer could
+ * open.
+ */
+static int sftl_hold_site(struct apple_sftl *sftl, unsigned long deadline)
+{
+	u32 named = sftl_save_site(sftl), block;
+	bool blank;
+	int ret;
+
+	if (sftl->site != U32_MAX)
+		return 0;
+	for (block = 1; block < sftl->geo->vfl_first; block++) {
+		if (block == named || !sftl_free_site(sftl, block) ||
+		    sftl->roles[block] != SFTL_CONTEXT ||
+		    !test_bit(block, sftl->reserved) || block == sftl->append_block)
+			continue;
+		ret = sftl_block_blank(sftl, block, deadline, &blank);
+		if (ret)
+			return ret;
+		if (!blank)
+			continue;
+		__set_bit(block, sftl->used);
+		sftl->site = block;
+		return 0;
+	}
+	ret = sftl_blank_reuse(sftl) ? sftl_reuse_blank_dirty(sftl, &block, deadline) : -ENOSPC;
+	if (ret == -ENOSPC && !sftl->failed)
+		ret = sftl_take_blank(sftl, &block, deadline);
+	if (ret)
+		return ret;
+	sftl->site = block;
+	return 0;
+}
+
+static int sftl_save_state(struct apple_sftl *sftl, struct apple_sftl_save_block *blocks,
+			   unsigned long deadline)
+{
+	u32 block, slots;
+	unsigned int chunk;
+	int ret;
+
+	for (block = 1; block < sftl->geo->subblocks; block++) {
+		struct apple_sftl_save_block *b = &blocks[block];
+
+		b->wear = sftl->wear[block];
+		b->fixed = block >= sftl->geo->vfl_first || !sftl->lanes[block] ||
+			   test_bit(block, sftl->vfl_reserved) ||
+			   test_bit(block, sftl->unknown_lane_flags);
+		if (b->fixed)
+			continue;
+		b->written = test_bit(block, sftl->written);
+		b->erased = test_bit(block, sftl->erased);
+		b->blank_head = test_bit(block, sftl->candidates) && !b->written;
+		if (b->written) {
+			b->closed = !test_bit(block, sftl->abandoned) &&
+				    !test_bit(block, sftl->torn) && block != sftl->append_block;
+			if (b->closed)
+				b->summary = sftl_footer_chunks(sftl) << 1;
+			continue;
+		}
+		/* A programmed block the selected table does not list as closed
+		 * may have been closed after that save: 12H321's scan types it
+		 * from its own pages, so take its summary flags from its last page.
+		 */
+		if (sftl->roles[block] == SFTL_CLOSED_DATA || b->blank_head)
+			continue;
+		if (time_after_eq(jiffies, deadline))
+			return -ETIMEDOUT;
+		slots = sftl_slots(sftl, sftl->lanes[block]);
+		ret = sftl_read_address(sftl, block * sftl_stride(sftl) + slots - sftl->lpp, &chunk);
+		if (ret)
+			return ret;
+		if (sftl->oob[0] == 0x1c)
+			b->summary = sftl->oob[1];
+	}
+	return 0;
+}
+
+/* The cold load must take the new generation, and with it the same map. */
+static int sftl_check_save(struct apple_sftl *sftl, struct apple_sftl *cold,
+			   const struct apple_sftl_snapshot *expected,
+			   const struct apple_sftl_checkpoint *image, u32 site)
+{
+	struct apple_sftl_snapshot found = {};
+	bool same;
+
+	if (!cold->native_context || cold->vfl_degraded || cold->context_degraded ||
+	    cold->checkpoint_sequence != image->sequence ||
+	    cold->sequence != image->sequence || cold->journal_sequence != image->sequence ||
+	    !cold->context.count || sftl_save_site(cold) != site ||
+	    cold->roles[site] != SFTL_CONTEXT ||
+	    memcmp(cold->lanes, sftl->lanes, sizeof(sftl->lanes)))
+		return -EBADMSG;
+	found.runs = kvcalloc(cold->nr_runs, sizeof(*found.runs), GFP_KERNEL);
+	if (!found.runs)
+		return -ENOMEM;
+	sftl_copy_map(cold, &found);
+	same = apple_sftl_maps_equal(expected, &found);
+	kvfree(found.runs);
+	return same ? 0 : -EBADMSG;
+}
+
+static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
+{
+	struct sftl_move move = { .sftl = sftl, .deadline = deadline };
+	struct apple_sftl_checkpoint *image = NULL, *readback = NULL;
+	struct apple_sftl_save_block *blocks = NULL;
+	struct apple_sftl_snapshot *snap = NULL;
+	struct apple_sftl *cold = NULL;
+	struct apple_sftl_save save;
+	u32 old, site, block, retired = 0;
+	int ret;
+
+	if (!sftl_one_site(sftl) || sftl->append_block != U32_MAX || sftl->evacuate ||
+	    sftl->journal_sequence != sftl->sequence)
+		return -EOPNOTSUPP;
+	old = sftl_save_site(sftl);
+	ret = sftl_hold_site(sftl, deadline);
+	if (ret)
+		return ret;
+	site = sftl->site;
+	ret = sftl_snapshot_locked(sftl, SFTL_GC_MAP_BYTES, &snap);
+	if (ret)
+		goto out;
+	/* 12H321 names the one site it allocates (s_cxt_alloc_sbs, 0x80dd1990). */
+	if (get_unaligned_le32(snap->opaque[0].data) != 1 ||
+	    get_unaligned_le32(snap->opaque[0].data + 4) != old || old == site) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	ret = apple_sftl_checkpoint_build(snap, &site, 1, sftl_slots(sftl, sftl->lanes[site]),
+					  &image);
+	if (ret)
+		goto out;
+	blocks = kvcalloc(sftl->geo->subblocks, sizeof(*blocks), GFP_KERNEL);
+	if (!blocks) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	ret = sftl_save_state(sftl, blocks, deadline);
+	if (ret)
+		goto out;
+	save = (struct apple_sftl_save) {
+		.blocks = blocks, .nr_blocks = sftl->geo->subblocks,
+		.site = site, .old_site = old,
+	};
+	ret = sftl->checkpoint_ops->prepare_save(sftl->checkpoint_priv, image, &save);
+	if (ret)
+		goto out;
+	/* From the first program on, only a cold load knows the outcome. */
+	ret = apple_sftl_checkpoint_stage(image, site, sftl->lanes[site], &sftl_context_io,
+					  &move, &readback);
+	if (!ret && (readback->count != image->count ||
+		     memcmp(readback->records, image->records,
+			    array_size(image->count, sizeof(*image->records)))))
+		ret = -EBADMSG;
+	if (ret)
+		goto failed;
+	sftl->site = U32_MAX;
+	ret = apple_sftl_load(sftl->ppn, &cold);
+	if (!ret)
+		ret = sftl_check_save(sftl, cold, snap, image, site);
+	if (ret)
+		goto failed;
+	apple_sftl_free(cold);
+	cold = NULL;
+	/* The new generation loads with the same map: retire the old site. */
+	ret = sftl_erase_verified(sftl, old, deadline);
+	if (ret)
+		goto failed;
+	ret = apple_sftl_load(sftl->ppn, &cold);
+	if (!ret)
+		ret = sftl_check_save(sftl, cold, snap, image, site);
+	if (ret)
+		goto failed;
+	/* Older context records elsewhere keep every block a fallback. */
+	if (!cold->checkpoint_start)
+		dev_warn(sftl->ppn->dev,
+			 "checkpoint in block %u: older context records remain, nothing retires\n",
+			 site);
+	sftl_adopt_checkpoint(sftl, cold);
+	bitmap_zero(sftl->written, SFTL_MAX_BLOCKS);
+	bitmap_zero(sftl->erased, SFTL_MAX_BLOCKS);
+	bitmap_zero(sftl->unverified, SFTL_MAX_BLOCKS);
+	/* s_sb_erase_context: the erased previous site gains one wear. */
+	sftl->wear[old]++;
+	__set_bit(old, sftl->erased);
+	sftl->site = old;
+	__set_bit(old, sftl->used);
+	/* What the save retired is free once reclaim has verified it. */
+	for (block = 1; block < sftl->geo->vfl_first; block++) {
+		if (block == old || block == site || test_bit(block, sftl->abandoned) ||
+		    test_bit(block, sftl->torn) || !sftl_retired_candidate(sftl, block))
+			continue;
+		__clear_bit(block, sftl->used);
+		retired++;
+	}
+	sftl->saves++;
+	dev_info(sftl->ppn->dev,
+		 "checkpoint %llu in block %u, previous site %u erased, %u blocks retired\n",
+		 sftl->checkpoint_sequence, site, old, retired);
+	ret = 0;
+	goto out;
+failed:
+	/* A partial or unverified save: no more writes this session. */
+	sftl->failed = true;
+out:
+	apple_sftl_free(cold);
+	kvfree(blocks);
+	apple_sftl_checkpoint_free(readback);
+	apple_sftl_checkpoint_free(image);
+	apple_sftl_snapshot_free(snap);
+	return ret;
+}
+
+/* Keep a site for the next save. When data runs out of blank blocks, save:
+ * what the live map has stopped referencing becomes retired and reclaimable.
+ */
+static int sftl_claim_one_site(struct apple_sftl *sftl, unsigned long deadline)
+{
+	int ret;
+
+	ret = sftl_hold_site(sftl, deadline);
+	if (ret && (ret != -ENOSPC || sftl->failed))
+		return ret;
+	ret = sftl_claim_data_block(sftl, false, NULL, deadline);
+	if (ret != -ENOSPC || sftl->failed || sftl->site == U32_MAX ||
+	    sftl->sequence == sftl->checkpoint_sequence)
+		return ret;
+	ret = sftl_publish(sftl, deadline);
+	if (ret && !sftl->failed) {
+		/* Nothing was programmed: the media is as it was. */
+		dev_warn(sftl->ppn->dev, "no checkpoint (%d): no space to reclaim\n", ret);
+		return -ENOSPC;
+	}
+	if (ret)
+		return ret;
+	return sftl_claim_data_block(sftl, false, NULL, deadline);
+}
+
 static int sftl_claim_block(struct apple_sftl *sftl)
 {
 	unsigned long deadline = jiffies + SFTL_CLAIM_TIMEOUT;
@@ -3527,6 +3859,8 @@ static int sftl_claim_block(struct apple_sftl *sftl)
 	u32 fresh[2], count = ARRAY_SIZE(fresh), i;
 	int ret;
 
+	if (!compact && sftl_one_site(sftl))
+		return sftl_claim_one_site(sftl, deadline);
 	if (!compact || !sftl->native_context)
 		return sftl_claim_data_block(sftl, compact, NULL, deadline);
 	/* A healthy compacting writer needs space for both user data and a
@@ -3586,6 +3920,12 @@ void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 	mutex_unlock(&sftl->lock);
 }
 EXPORT_SYMBOL_GPL(apple_sftl_set_checkpoint_ops);
+
+const struct apple_sftl_checkpoint_ops *apple_sftl_layout_checkpoint_ops(struct apple_sftl *sftl)
+{
+	return sftl ? sftl->geo->checkpoint : NULL;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_layout_checkpoint_ops);
 
 static int sftl_give_up(struct apple_sftl *sftl, u32 address, const u8 *data,
 			const u8 *oob, int err);
@@ -3972,6 +4312,7 @@ out:
 int apple_sftl_seal(struct apple_sftl *sftl)
 {
 	unsigned int chunk;
+	bool save;
 	int ret = 0;
 
 	if (!sftl)
@@ -3983,7 +4324,9 @@ int apple_sftl_seal(struct apple_sftl *sftl)
 		ret = -EIO;
 		goto out;
 	}
-	if (sftl->append_block == U32_MAX && !sftl->evacuate)
+	/* A one-site layout also saves what the writer wrote since its last save. */
+	save = sftl_one_site(sftl) && !bitmap_empty(sftl->written, SFTL_MAX_BLOCKS);
+	if (sftl->append_block == U32_MAX && !sftl->evacuate && !save)
 		goto out;
 	ret = sftl_writer_prepare(sftl);
 	if (ret)
@@ -3993,13 +4336,23 @@ int apple_sftl_seal(struct apple_sftl *sftl)
 		if (ret || sftl->failed)
 			goto out;
 	}
-	if (sftl->append_block == U32_MAX)
-		goto out;
-	memset(sftl->stage, 0xff, sftl->psize);
-	for (chunk = 0; chunk < sftl->lpp; chunk++)
-		sftl_data_meta(sftl->stage_oob + chunk * SFTL_META, 0, SFTL_PAD);
-	while (!ret && sftl->append_block != U32_MAX)
-		ret = sftl_append(sftl, sftl->stage, sftl->stage_oob, false);
+	if (sftl->append_block != U32_MAX) {
+		memset(sftl->stage, 0xff, sftl->psize);
+		for (chunk = 0; chunk < sftl->lpp; chunk++)
+			sftl_data_meta(sftl->stage_oob + chunk * SFTL_META, 0, SFTL_PAD);
+		while (!ret && sftl->append_block != U32_MAX)
+			ret = sftl_append(sftl, sftl->stage, sftl->stage_oob, false);
+	}
+	/* The next boot, Linux or iOS, then starts at this save, no replay. */
+	if (!ret && save && sftl->sequence != sftl->checkpoint_sequence) {
+		ret = sftl_publish(sftl, jiffies + SFTL_CLAIM_TIMEOUT);
+		/* Nothing was programmed: the journal still holds every write. */
+		if (ret && !sftl->failed) {
+			dev_warn(sftl->ppn->dev, "no checkpoint at seal (%d): the journal stays\n",
+				 ret);
+			ret = 0;
+		}
+	}
 out:
 	mutex_unlock(&sftl->lock);
 	return ret;
@@ -4037,6 +4390,8 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 	info->blank_reuse = sftl_blank_reuse(sftl);
 	info->free_clean = 0;
 	info->free_dirty = 0;
+	info->saves = sftl->saves;
+	info->reclaimed = sftl->reclaimed;
 	for (block = 1; block < sftl->geo->subblocks; block++) {
 		if (!test_bit(block, sftl->used) && sftl_blank_site(sftl, block))
 			info->free_clean++;

@@ -889,6 +889,18 @@ static bool sftl_maps_equal(const struct apple_sftl_snapshot *expected,
 	return offset == logical_pages;
 }
 
+/* Two complete maps of the same layout place every logical page alike. */
+bool apple_sftl_maps_equal(const struct apple_sftl_snapshot *a,
+			   const struct apple_sftl_snapshot *b)
+{
+	struct apple_sftl_layout layout_a, layout_b;
+
+	return !sftl_check_map(a, &layout_a) && !sftl_check_map(b, &layout_b) &&
+	       layout_a.subblocks == layout_b.subblocks && layout_a.lpp == layout_b.lpp &&
+	       sftl_maps_equal(a, b, layout_a.logical_pages);
+}
+EXPORT_SYMBOL_GPL(apple_sftl_maps_equal);
+
 /*
  * The durable checkpoint already supersedes every record in this closed
  * block. Its own map must exclude the block (checked by the caller before

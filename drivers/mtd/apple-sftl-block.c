@@ -621,6 +621,12 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	if (sftl->writable && provider->ops->erase_block && provider->checkpoint_ops)
 		apple_sftl_set_checkpoint_ops(sftl->ftl, provider->checkpoint_ops,
 					      provider->priv);
+	else if (sftl->writable && provider->ops->erase_block &&
+		 apple_sftl_layout_checkpoint_ops(sftl->ftl)) {
+		apple_sftl_set_checkpoint_ops(sftl->ftl,
+					      apple_sftl_layout_checkpoint_ops(sftl->ftl), NULL);
+		dev_info(&pdev->dev, "checkpoints and reclaim by the layout's own FTL policy\n");
+	}
 	if (info.read_only)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
 	else if (provider->ops->program_page && !journal_current)
@@ -668,9 +674,9 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	ret = device_add_disk(&pdev->dev, disk, NULL);
 	if (ret)
 		goto put_disk;
-	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu\n",
+	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu (checkpoint %llu)\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
-		 info.disk_pages, info.sequence);
+		 info.disk_pages, info.sequence, info.checkpoint_sequence);
 	if (!info.read_only)
 		dev_info(&pdev->dev, "%s: free blocks: %u clean, %u blank-head dirty-free (blank reuse %s)\n",
 			 disk->disk_name, info.free_clean, info.free_dirty,
