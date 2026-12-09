@@ -1,0 +1,73 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/apple,dietempctl.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple SoC die temperature controller
+
+maintainers:
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
+
+description: |
+  On the A6, Orchard uses a software proportional-integral loop to limit the
+  shared CPU frequency domain according to its hottest die bank. The gains
+  use hundredths of a degree for temperature errors and 2^32 for full effort.
+
+properties:
+  compatible:
+    const: apple,s5l8950-dietempctl
+
+  thermal-sensors:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description:
+      The die temperature sensors the loop takes the maximum of.
+    minItems: 1
+    maxItems: 8
+    items:
+      maxItems: 2
+
+  apple,cpu:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      A CPU of the frequency domain the loop limits. The loop sets the
+      highest frequency of the domain linearly between its lowest and
+      highest operating point.
+
+  apple,failsafe-target-millicelsius:
+    description: Die temperature target after the userspace heartbeat expires.
+    default: 85000
+
+  apple,target-millicelsius:
+    description:
+      Target temperature of the hottest sensor.
+    default: 85000
+
+  apple,release-millicelsius:
+    description:
+      With no output and no integral left, the loop stops once every sensor
+      is below this temperature (loop-release-temp).
+    default: 75000
+
+  apple,loop-interval-ms:
+    description: The loop period while it runs (loop-interval).
+    default: 10
+
+  apple,loop-kp:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The proportional gain, 16.16 fixed point (loop-kp).
+    default: 0x80000
+
+  apple,loop-kits:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The integral gain times the loop interval, 16.16 fixed point
+      (loop-kits).
+    default: 0x10000
+
+required:
+  - compatible
+  - thermal-sensors
+  - apple,cpu
+
+additionalProperties: false

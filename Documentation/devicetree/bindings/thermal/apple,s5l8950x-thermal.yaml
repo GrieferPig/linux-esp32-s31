@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/thermal/apple,s5l8950x-thermal.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple S5L8950X die temperature sensors
+
+maintainers:
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
+
+properties:
+  compatible:
+    const: apple,s5l8950x-thermal
+
+  reg:
+    description: Shared page containing both PMGR die sensor banks
+    maxItems: 1
+
+  interrupts:
+    minItems: 2
+    maxItems: 2
+    description: Alarm interrupts for banks 0 and 1, respectively
+
+  apple,pmgr:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: PMGR syscon containing SCC calibration and results
+
+  "#thermal-sensor-cells":
+    const: 1
+    description: |
+      Indices 0 through 2 denote latest, window average and window maximum
+      on bank 0. Indices 3 through 5 select the same on bank 1. Indices
+      6 and 7 denote SCC0 and SCC1.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+  - apple,pmgr
+  - "#thermal-sensor-cells"
+
+additionalProperties: false
