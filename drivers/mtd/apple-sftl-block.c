@@ -18,6 +18,8 @@
 #define SFTL_BLOCK_NAME "apple-sftl"
 #define SFTL_DISK_MINORS 16
 #define SFTL_LOGICAL_BYTES 4096U
+/* The largest request, in 4 KiB pages: read ahead as one provider command. */
+#define SFTL_PREFETCH_PAGES 128U
 
 struct sftl_view;
 
@@ -91,7 +93,22 @@ static int sftl_read_request(struct sftl_disk *sftl, struct request *request,
 	struct req_iterator iterator;
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
-	u32 cached = U32_MAX;
+	u64 end = position + blk_rq_bytes(request), at;
+	u32 cached = U32_MAX, logical[SFTL_PREFETCH_PAGES];
+	unsigned int n = 0;
+
+	/* Name the request's pages to the FTL first: it reads them ahead in
+	 * as few commands as the provider allows.
+	 */
+	for (at = round_down(position, SFTL_LOGICAL_BYTES); at < end && n < ARRAY_SIZE(logical);
+	     at += SFTL_LOGICAL_BYTES) {
+		u64 source = at;
+
+		if (view && apple_sftl_lwvm_view_map(view, at, &source) != APPLE_SFTL_LWVM_PAGE_DISK)
+			continue;
+		logical[n++] = source >> 12;
+	}
+	apple_sftl_prefetch(sftl->ftl, logical, n);
 
 	rq_for_each_segment(bvec, request, iterator) {
 		unsigned int done = 0;
@@ -474,7 +491,7 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 	struct queue_limits limits = {
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
-		.max_hw_sectors = 128,
+		.max_hw_sectors = SFTL_PREFETCH_PAGES * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT),
 	};
 	u64 media = (u64)info->disk_pages * SFTL_LOGICAL_BYTES;
 	struct sftl_view *view;
@@ -574,7 +591,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	struct queue_limits limits = {
 		.logical_block_size = SECTOR_SIZE,
 		.physical_block_size = SFTL_LOGICAL_BYTES,
-		.max_hw_sectors = 128,
+		.max_hw_sectors = SFTL_PREFETCH_PAGES * (SFTL_LOGICAL_BYTES >> SECTOR_SHIFT),
 	};
 	struct apple_ppn *provider = dev_get_platdata(&pdev->dev);
 	struct apple_sftl_info info;

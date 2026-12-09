@@ -103,6 +103,7 @@ struct apple_sftl_info {
 int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out);
 void apple_sftl_free(struct apple_sftl *sftl);
 int apple_sftl_read(struct apple_sftl *sftl, u32 logical_page, u8 *data);
+void apple_sftl_prefetch(struct apple_sftl *sftl, const u32 *logical, unsigned int count);
 int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int count);

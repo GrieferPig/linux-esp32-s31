@@ -4444,6 +4444,11 @@ struct t16_fixture {
 	 */
 	bool corrupt_range;
 	u32 range_index, range_reads;
+	/* read_pages: commands and rows; every fifth row reports 43 (bad_row),
+	 * or every command fails (batch_fail). erase_lanes calls.
+	 */
+	u32 batches, batch_rows, lane_erases;
+	bool bad_row, batch_fail;
 };
 
 #define T16_RAW		(APPLE_PPN_PAGE_SIZE + APPLE_PPN_OOB_SIZE)
@@ -5011,6 +5016,55 @@ static int t16_counted_read(void *priv, unsigned int bus, unsigned int cau,
 
 	f->reads++;
 	return t16_read_page(priv, bus, cau, block, page, context, data, oob, status);
+}
+
+/* Rows grouped by bus, as a two-bus provider takes them. */
+static int t16_read_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
+{
+	struct t16_fixture *f = priv;
+	unsigned int i, per_bus[2] = {};
+
+	f->batches++;
+	if (f->batch_fail)
+		return -EIO;
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *p = &pages[i];
+
+		if (p->bus >= 2 || (i && pages[i - 1].bus > p->bus) ||
+		    ++per_bus[p->bus] > APPLE_PPN_READ_MAX_PER_BUS)
+			return -EINVAL;
+	}
+	for (i = 0; i < n; i++) {
+		struct apple_ppn_read *p = &pages[i];
+
+		p->ret = t16_read_page(f, p->bus, p->cau, p->block, p->page, false,
+				       p->data, p->oob, &p->status);
+		if (f->bad_row && !(++f->batch_rows % 5))
+			p->status = 0x43;
+		else if (!f->bad_row)
+			f->batch_rows++;
+	}
+	return 0;
+}
+
+static int t16_erase_block(void *priv, unsigned int bus, unsigned int cau,
+			   unsigned int block);
+
+static int t16_erase_lanes(void *priv, unsigned int block, u16 lanes, unsigned long deadline)
+{
+	struct t16_fixture *f = priv;
+	unsigned int lane;
+	int ret;
+
+	f->lane_erases++;
+	for (lane = 0; lane < T16_LANES; lane++) {
+		if (!(lanes & BIT(lane)))
+			continue;
+		ret = t16_erase_block(priv, lane & 1, lane >> 1, block);
+		if (ret)
+			return ret;
+	}
+	return 0;
 }
 
 static struct t16_fixture *t16_fixture(struct kunit *test)
@@ -6748,6 +6802,100 @@ static void sftl_test_n42_checkpoint_disturbed(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/* Two loads of the same media agree: map, sequences and context. */
+static void t16_expect_same(struct kunit *test, struct apple_sftl *a, struct apple_sftl *b)
+{
+	struct apple_sftl_snapshot *x = NULL, *y = NULL;
+	struct apple_sftl_info i, j;
+	u32 k, differ = 0;
+
+	apple_sftl_get_info(a, &i);
+	apple_sftl_get_info(b, &j);
+	KUNIT_EXPECT_EQ(test, i.read_only, j.read_only);
+	KUNIT_EXPECT_EQ(test, i.checkpoint_sequence, j.checkpoint_sequence);
+	KUNIT_EXPECT_EQ(test, i.sequence, j.sequence);
+	KUNIT_EXPECT_EQ(test, i.journal_sequence, j.journal_sequence);
+	KUNIT_EXPECT_EQ(test, i.free_clean, j.free_clean);
+	KUNIT_EXPECT_EQ(test, i.free_dirty, j.free_dirty);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(a, SZ_16M, &x), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(b, SZ_16M, &y), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_maps_equal(x, y));
+	KUNIT_ASSERT_EQ(test, x->nr_opaque, y->nr_opaque);
+	for (k = 0; k < x->nr_opaque; k++)
+		if (memcmp(&x->opaque[k], &y->opaque[k], sizeof(x->opaque[k])))
+			differ++;
+	KUNIT_EXPECT_EQ(test, differ, 0U);
+	apple_sftl_snapshot_free(x);
+	apple_sftl_snapshot_free(y);
+}
+
+/*
+ * With read_pages and erase_lanes the writer fills, saves and reclaims as
+ * with single pages, and loads read their heads and scans in batches. A
+ * load through batches equals a load page by page, also when rows come back
+ * bad (read again singly) or whole commands fail (every page read singly).
+ */
+static void sftl_test_n42_batched_reads(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL, *single = NULL, *batched = NULL;
+	struct apple_sftl_info info;
+	u32 round, reads, batched_reads;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->ops.read_pages = t16_read_pages;
+	f->ops.erase_lanes = t16_erase_lanes;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	KUNIT_EXPECT_GT(test, f->batches, 0U);
+	for (round = 0; round < 16; round++)
+		KUNIT_ASSERT_EQ(test, t16_write_round(sftl, data, round), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.saves, 1U);
+	KUNIT_EXPECT_GT(test, info.reclaimed, 0U);
+	KUNIT_EXPECT_GT(test, f->lane_erases, 0U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	t16_expect_round(test, sftl, data, 15, false);
+	apple_sftl_free(sftl);
+
+	/* The same media page by page, then in batches. */
+	f->ops.read_pages = NULL;
+	f->reads = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &single), 0);
+	reads = f->reads;
+	f->ops.read_pages = t16_read_pages;
+	f->reads = 0;
+	f->batches = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &batched), 0);
+	batched_reads = f->reads;
+	kunit_info(test, "load: %u single reads; batched: %u single reads and %u commands\n",
+		   reads, batched_reads, f->batches);
+	/* Only the VFL scan, in the SLC view, still reads page by page. */
+	KUNIT_EXPECT_LT(test, batched_reads, reads / 2);
+	t16_expect_same(test, single, batched);
+	t16_expect_round(test, batched, data, 15, false);
+	apple_sftl_free(batched);
+	batched = NULL;
+
+	f->bad_row = true;
+	f->batch_rows = 0;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &batched), 0);
+	t16_expect_same(test, single, batched);
+	t16_expect_round(test, batched, data, 15, false);
+	apple_sftl_free(batched);
+	batched = NULL;
+
+	f->bad_row = false;
+	f->batch_fail = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &batched), 0);
+	t16_expect_same(test, single, batched);
+	t16_expect_round(test, batched, data, 15, false);
+	apple_sftl_free(batched);
+	apple_sftl_free(single);
+}
+
 static void sftl_test_64gb_8k_reuse_blank_dirty(struct kunit *test)
 {
 	struct s8k_fixture *f;
@@ -6893,6 +7041,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_fill),
 	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_targeted),
 	KUNIT_CASE(sftl_test_n42_checkpoint_disturbed),
+	KUNIT_CASE_SLOW(sftl_test_n42_batched_reads),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	{}
 };
