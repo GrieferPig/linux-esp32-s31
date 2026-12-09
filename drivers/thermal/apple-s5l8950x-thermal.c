@@ -7,12 +7,9 @@
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
-
-#include "apple-s5l8950x-thermal.h"
 
 #define BANK_STRIDE	0x40
 #define CTL0		0x00
@@ -70,7 +67,7 @@ static void apple_die_sample(struct work_struct *work)
 }
 
 /* BK tracks the latest conversion independently of the statistics window. */
-int apple_die_bank_read(struct apple_die_bank *b, int *mc)
+static int apple_die_bank_read(struct apple_die_bank *b, int *mc)
 {
 	u32 raw;
 
@@ -83,30 +80,6 @@ int apple_die_bank_read(struct apple_die_bank *b, int *mc)
 	*mc = raw * 1000 / 64;
 	return 0;
 }
-EXPORT_SYMBOL_GPL(apple_die_bank_read);
-
-struct apple_die_bank *apple_die_bank_get(struct device *consumer,
-					  const struct of_phandle_args *spec)
-{
-	struct platform_device *pdev;
-	struct apple_die *die;
-
-	if (!of_device_is_compatible(spec->np, "apple,s5l8950x-thermal") ||
-	    spec->args_count != 1 || (spec->args[0] != 0 && spec->args[0] != 3))
-		return ERR_PTR(-EINVAL);
-
-	pdev = of_find_device_by_node(spec->np);
-	if (!pdev)
-		return ERR_PTR(-EPROBE_DEFER);
-	if (!device_link_add(consumer, &pdev->dev, DL_FLAG_AUTOREMOVE_CONSUMER)) {
-		put_device(&pdev->dev);
-		return ERR_PTR(-EINVAL);
-	}
-	die = platform_get_drvdata(pdev);
-	put_device(&pdev->dev);
-	return die ? &die->banks[spec->args[0] / 3] : ERR_PTR(-EPROBE_DEFER);
-}
-EXPORT_SYMBOL_GPL(apple_die_bank_get);
 
 static int apple_die_scc(struct apple_die *die, unsigned int index, long *val)
 {
