@@ -15,7 +15,7 @@ description: |
   It is controlled over SPI with a 5-byte paged register protocol.
 
   Codec pins for the machine's routing: outputs SPKOUT and HPOUT, digital
-  microphone inputs DMIC1A, DMIC1B and DMIC2B.
+  microphone inputs DMIC1A, DMIC1B, DMIC2A and DMIC2B.
 
 allOf:
   - $ref: dai-common.yaml#
@@ -46,6 +46,13 @@ properties:
       Maximum speaker gain the volume control allows, in 0.01 dB units.
       Without it, the control goes up to +12 dB.
 
+  cirrus,dmic2a-mic:
+    type: boolean
+    description:
+      The second built-in microphone is on DMIC2A instead of DMIC1B (Apple's
+      dmic2a-intmic), as on the iPad mini 4. Capture channel 1 then carries
+      DMIC2A.
+
   cirrus,dmic2b-mic:
     type: boolean
     description:
@@ -62,6 +69,12 @@ required:
   - clocks
   - clock-names
   - '#sound-dai-cells'
+
+dependentSchemas:
+  cirrus,dmic2a-mic:
+    not:
+      required:
+        - cirrus,dmic2b-mic
 
 unevaluatedProperties: false
 

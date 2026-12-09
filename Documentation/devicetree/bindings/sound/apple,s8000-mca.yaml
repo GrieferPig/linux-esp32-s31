@@ -29,7 +29,9 @@ description: |
   the link setup iOS programs into it. The T7001 (A8X) MCA is the older
   "mca-version 1" register layout with the same fields: apple,t7001-mca is
   the playback-only speaker link (TDM) of the iPad Air 2, clocked from an AP
-  NCO channel running at twice the bit clock. The S5L8960X (A7) MCA is
+  NCO channel running at twice the bit clock. apple,t7000-mca-tdm is the
+  same for the iPad mini 4 (T7000), with four 16-bit slots and a one-bit
+  frame sync in its 256-bit frame. The S5L8960X (A7) MCA is
   version 1 as well: apple,s5l8960x-mca is the playback-only I2S link of the
   iPad Air to its codec, which provides the bit and frame clocks as on the
   A9; apple,s5l8960x-mca-tdm the playback-only speaker link (TDM) of the
@@ -48,6 +50,7 @@ allOf:
             - apple,s8000-mca-tdm
             - apple,s8001-mca-i2s
             - apple,s8001-mca-tdm
+            - apple,t7000-mca-tdm
             - apple,t7001-mca
             - apple,t8010-mca
             - apple,t8010-mca-i2s
@@ -64,6 +67,7 @@ allOf:
           enum:
             - apple,s5l8960x-mca-provider
             - apple,s8000-mca-tdm
+            - apple,t7000-mca-tdm
             - apple,t7001-mca
             - apple,t8010-mca
             - apple,t8010-mca-i2s
@@ -88,6 +92,7 @@ properties:
       - apple,s8000-mca-tdm
       - apple,s8001-mca-i2s
       - apple,s8001-mca-tdm
+      - apple,t7000-mca-tdm
       - apple,t7001-mca
       - apple,t8010-mca
       - apple,t8010-mca-codec
@@ -98,8 +103,8 @@ properties:
   clocks:
     maxItems: 1
     description:
-      AP NCO channel supplying the bitclock (the S5L8960X provider link, T7001,
-      T8010 and T8011). On T7001 the MCA divides it by two.
+      AP NCO channel supplying the bitclock (the S5L8960X provider link, T7000,
+      T7001, T8010 and T8011). On T7000 and T7001 the MCA divides it by two.
 
   clock-names:
     const: bitclk

@@ -55,6 +55,15 @@ properties:
     description:
       Slot number used to send current information.
 
+  apple,speaker-config:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 16
+    maxItems: 16
+    description:
+      MAX98721 only. The amplifier's 16-byte record of the speaker-config in
+      Apple's device tree, which holds its filter, limiter and boost
+      settings. Without it the iPad Air 2's record is used.
+
   maxim,interleave-mode:
     type: boolean
     description:
@@ -85,6 +94,16 @@ allOf:
         imon-slot-no:
           minimum: 0
           maximum: 15
+
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: maxim,max98721
+    then:
+      properties:
+        apple,speaker-config: false
 
 unevaluatedProperties: false
 
@@ -122,6 +141,8 @@ examples:
             interrupts-extended = <&pinctrl 8 IRQ_TYPE_LEVEL_LOW>;
             #sound-dai-cells = <0>;
             sound-name-prefix = "Amp0";
+            apple,speaker-config = /bits/ 8 <0xd1 0x16 0x00 0x29 0x00 0x80 0x00 0x92
+                                              0x01 0x00 0x78 0xff 0xff 0xff 0xff 0xff>;
 
             port {
                 endpoint {
