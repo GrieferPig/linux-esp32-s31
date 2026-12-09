@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple M7 and M8 motion coprocessors ("Oscar") on the A7 and A8X iPads
+ * Apple M7 and M8 motion coprocessors ("Oscar") on the A7, A8 and A8X iPads
  *
  * The accelerometer, gyroscope and compass of the A7 iPads sit behind the
  * M7, an NXP LPC18xx-class microcontroller on UART4 (Apple's
@@ -9,7 +9,9 @@
  *
  * The iPad Air 2 has the M8 instead (Apple's /arm-io/uart8/oscar,
  * oscar-version 2, firmware coremotion-oscar2-ipad5b.image), with the same
- * sensor chips. iOS 15.8.8's AppleOscar boots and talks to both the same
+ * sensor chips; the iPad mini 4 has it on UART7 (/arm-io/uart7/oscar,
+ * firmware coremotion-oscar2-ipad5.image, the same build for another
+ * board). iOS 15.8.8's AppleOscar boots and talks to both the same
  * way: the same power-up order and delays, '?', the whole image in 512-byte
  * writes, "OK\r\n", the same ICPA packets and commands. For version 2 it
  * waits up to 10 s, not 1 s, for the boot ROM's '?', and it tries only the
@@ -874,8 +876,9 @@ static int oscar_rom_wait(struct oscar *o)
  * (0x40040000) stands still. Where iOS has it from is not known yet. The
  * ipad5b firmware waits for that counter at start, takes every time stamp
  * from it and sleeps deeply until its alarm, so it hangs, reports nothing or
- * panics on a time stamp. For that one image, patch it to count time on its
- * free-running 1 MHz timer (0x400e0008) and to sleep lightly:
+ * panics on a time stamp. For the images below, patch it to count time on
+ * its free-running 1 MHz timer (0x400e0008) and to sleep lightly; in the
+ * ipad5b image:
  *
  *   0x1ffc4ade  counter read -> ~TC of the 1 MHz timer (a stub at 0x1ffc5bd2)
  *   0x1ffc5bce  wait for the RTC to start -> return at once
@@ -888,6 +891,12 @@ static int oscar_rom_wait(struct oscar *o)
  *   0x1ffc48b6  idle -> always the light sleep (WFI, clocks on); nothing
  *               wakes it from the deep one
  *
+ * The iPad mini 4's ipad5 image is the same build (AOFB-27~139418) for
+ * another board: the same functions, the same code, with the RTC wait and
+ * preset 0x20 and the time scaling 0x5c further on. Its patches are the
+ * same bytes at those places, with the three branches between them
+ * re-encoded.
+ *
  * The bytes are our own code; Apple's image is recognised by its CRC, and
  * both header CRCs are recomputed for the boot ROM.
  */
@@ -895,6 +904,13 @@ struct oscar_fw_patch {
 	u32 addr;
 	u8 len;
 	u8 bytes[44];
+};
+
+struct oscar_fw_image {
+	const char *name;
+	u32 crc;
+	const struct oscar_fw_patch *patches;
+	unsigned int npatches;
 };
 
 static const struct oscar_fw_patch oscar_ipad5b_patches[] = {
@@ -913,9 +929,30 @@ static const struct oscar_fw_patch oscar_ipad5b_patches[] = {
 	{ 0x1ffc48b6,  2, { 0x00, 0xbf } },
 };
 
+static const struct oscar_fw_patch oscar_ipad5_patches[] = {
+	{ 0x1ffc4ade,  6, { 0x01, 0xf0, 0x88, 0xb8, 0x00, 0xbf } },
+	{ 0x1ffc5bee, 18, { 0x00, 0x20, 0x70, 0x47, 0x02, 0x48, 0x00, 0x68, 0xc0, 0x43,
+			    0x70, 0x47, 0x00, 0xbf, 0x08, 0x00, 0x0e, 0x40 } },
+	{ 0x1ffc5c4e,  2, { 0x70, 0x47 } },
+	{ 0x1ffc5c50, 44, { 0x42, 0x1a, 0xb2, 0xf1, 0x00, 0x4f, 0x0e, 0xd9, 0xef, 0xf3,
+			    0x10, 0x83, 0x72, 0xb6, 0xa2, 0x68, 0x01, 0x32, 0xa2, 0x60,
+			    0x01, 0x36, 0x66, 0x60, 0xe0, 0x60, 0x01, 0x32, 0xa2, 0x60,
+			    0x22, 0x61, 0x83, 0xf3, 0x10, 0x88, 0x00, 0xe0, 0x08, 0x46,
+			    0x02, 0xf0, 0xba, 0xbd } },
+	{ 0x1ffc49d0,  2, { 0x2b, 0xe0 } },
+	{ 0x1ffc87f6,  4, { 0x40, 0xf2, 0x00, 0x23 } },
+	{ 0x1ffc87c4,  4, { 0xfd, 0xf7, 0x44, 0xba } },
+	{ 0x1ffc48b6,  2, { 0x00, 0xbf } },
+};
+
+/* Both AOFB-27~139418 */
+static const struct oscar_fw_image oscar_fw_images[] = {
+	{ "ipad5b", 0xbfa66965, oscar_ipad5b_patches, ARRAY_SIZE(oscar_ipad5b_patches) },
+	{ "ipad5", 0xf2c42763, oscar_ipad5_patches, ARRAY_SIZE(oscar_ipad5_patches) },
+};
+
 #define OSCAR_FW_HDR		16
 #define OSCAR_FW_BASE		0x1ffb0000
-#define OSCAR_IPAD5B_CRC	0xbfa66965	/* AOFB-27~139418 */
 
 static u32 oscar_crc32(const void *p, size_t len)
 {
@@ -925,28 +962,34 @@ static u32 oscar_crc32(const void *p, size_t len)
 /* Returns a patched copy to kvfree(), NULL to use the image as it is. */
 static u8 *oscar_fixup_firmware(struct oscar *o, const struct firmware *fw)
 {
-	size_t plen = fw->size - OSCAR_FW_HDR;
+	const struct oscar_fw_image *img = NULL;
+	size_t plen = 0;
+	u32 crc = 0;
 	u8 *data;
 	int i;
 
 	if (!o->variant->no_32k)
 		return NULL;
-	if (fw->size < OSCAR_FW_HDR || get_unaligned_le32(fw->data + 4) * 4 != plen ||
-	    get_unaligned_le32(fw->data + 8) != OSCAR_IPAD5B_CRC ||
-	    oscar_crc32(fw->data + OSCAR_FW_HDR, plen) != OSCAR_IPAD5B_CRC) {
+	if (fw->size >= OSCAR_FW_HDR) {
+		plen = fw->size - OSCAR_FW_HDR;
+		crc = get_unaligned_le32(fw->data + 8);
+		for (i = 0; i < ARRAY_SIZE(oscar_fw_images); i++)
+			if (oscar_fw_images[i].crc == crc)
+				img = &oscar_fw_images[i];
+	}
+	if (!img || get_unaligned_le32(fw->data + 4) * 4 != plen ||
+	    oscar_crc32(fw->data + OSCAR_FW_HDR, plen) != crc) {
 		dev_warn(o->dev,
-			 "%s firmware is not the one this driver can patch (CRC %08x, not %08x): it will wait for a 32 kHz clock it does not get\n",
-			 o->variant->chip,
-			 fw->size >= OSCAR_FW_HDR ? get_unaligned_le32(fw->data + 8) : 0,
-			 OSCAR_IPAD5B_CRC);
+			 "%s firmware is not one this driver can patch (CRC %08x): it will wait for a 32 kHz clock it does not get\n",
+			 o->variant->chip, crc);
 		return NULL;
 	}
 
 	data = kvmemdup(fw->data, fw->size, GFP_KERNEL);
 	if (!data)
 		return NULL;
-	for (i = 0; i < ARRAY_SIZE(oscar_ipad5b_patches); i++) {
-		const struct oscar_fw_patch *f = &oscar_ipad5b_patches[i];
+	for (i = 0; i < img->npatches; i++) {
+		const struct oscar_fw_patch *f = &img->patches[i];
 		size_t off = f->addr - OSCAR_FW_BASE;
 
 		if (off + f->len > plen) {
@@ -957,8 +1000,8 @@ static u8 *oscar_fixup_firmware(struct oscar *o, const struct firmware *fw)
 	}
 	put_unaligned_le32(oscar_crc32(data + OSCAR_FW_HDR, plen), data + 8);
 	put_unaligned_le32(oscar_crc32(data, 12), data + 12);
-	dev_info(o->dev, "%s firmware patched to run without its 32 kHz clock\n",
-		 o->variant->chip);
+	dev_info(o->dev, "%s firmware (%s) patched to run without its 32 kHz clock\n",
+		 o->variant->chip, img->name);
 	return data;
 }
 
@@ -1300,3 +1343,4 @@ MODULE_DESCRIPTION("Apple M7/M8 motion coprocessor (accelerometer, gyroscope, co
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_FIRMWARE("apple/s5l8960x-oscar.bin");
 MODULE_FIRMWARE("apple/t7001-oscar.bin");
+MODULE_FIRMWARE("apple/j96-oscar.bin");
