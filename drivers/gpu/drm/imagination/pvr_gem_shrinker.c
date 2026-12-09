@@ -35,7 +35,7 @@ void pvr_gem_lru_update_locked(struct pvr_gem_object *bo)
 	if (!pvr_gem_is_resident(bo) || drm_gem_is_imported(obj))
 		return;
 	if ((bo->flags & (PVR_BO_KERNEL_PINNED | DRM_PVR_BO_PM_FW_PROTECT)) ||
-	    bo->exported || obj->dma_buf || refcount_read(&bo->base.vmap_use_count) ||
+	    refcount_read(&bo->base.vmap_use_count) ||
 	    refcount_read(&bo->base.pages_pin_count))
 		lru = &dev->gem_reclaim.pinned;
 	drm_gem_lru_move_tail(lru, obj);
@@ -51,8 +51,6 @@ static bool pvr_gem_evict(struct drm_gem_object *obj, struct ww_acquire_ctx *unu
 
 	if (drm_gem_is_imported(obj))
 		reason = 0;
-	else if (bo->exported || obj->dma_buf)
-		reason = 1;
 	else if (bo->flags & (PVR_BO_KERNEL_PINNED | DRM_PVR_BO_PM_FW_PROTECT))
 		reason = 2;
 	else if (refcount_read(&shmem->vmap_use_count) || refcount_read(&shmem->pages_pin_count))

@@ -154,8 +154,6 @@ struct pvr_gem_object {
 	 */
 	u64 flags;
 
-	/** @exported: Latched before publishing a dma-buf, under the reservation. */
-	bool exported;
 	/** @pages_evicted: Backing pages released; protected by the reservation. */
 	bool pages_evicted;
 

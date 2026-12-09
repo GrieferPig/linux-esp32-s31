@@ -116,11 +116,6 @@ static struct dma_buf *pvr_gem_export(struct drm_gem_object *obj, int flags)
 	if (pvr_obj->flags & DRM_PVR_BO_PM_FW_PROTECT)
 		return ERR_PTR(-EPERM);
 
-	/* Serialize the transition, including the gap before core sets dma_buf. */
-	dma_resv_lock(obj->resv, NULL);
-	pvr_obj->exported = true;
-	pvr_gem_lru_update_locked(pvr_obj);
-	dma_resv_unlock(obj->resv);
 	return drm_gem_prime_export(obj, flags);
 }
 
