@@ -3555,6 +3555,56 @@ static void sftl_test_block_fence_keeps_ios(struct kunit *test)
 	apple_sftl_checkpoint_free(f->checkpoint);
 }
 
+/*
+ * At shutdown the block Linux was appending to is closed: padded to its
+ * end and its summary published, once. Nothing is written afterwards, and
+ * a cold load finds the data with no open block left to replay.
+ */
+static void sftl_test_block_session_end(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	unsigned int written, sealed;
+	struct file *file;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	/* A flush leaves the block open for the next write. */
+	written = f->programs;
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, written + 1);
+	written = f->programs;
+
+	pdev->dev.bus->shutdown(&pdev->dev);
+	sealed = f->programs;
+	KUNIT_EXPECT_GT(test, sealed, written + 1);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	pdev->dev.bus->shutdown(&pdev->dev);
+	KUNIT_EXPECT_EQ(test, f->programs, sealed);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	KUNIT_EXPECT_EQ(test, f->programs, sealed);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.sequence, info.journal_sequence);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_LINUX_LBA, data), 0);
+	sftl_test_expect_fill(test, data, 'W');
+	/* Sealed: the first write after it takes a fresh block. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, sealed);
+	apple_sftl_free(sftl);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
 static void sftl_test_gc_native_event_stats(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -5900,6 +5950,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_block_requires_erase_and_policy),
 	KUNIT_CASE(sftl_test_block_fence_table_update),
 	KUNIT_CASE(sftl_test_block_fence_keeps_ios),
+	KUNIT_CASE(sftl_test_block_session_end),
 	KUNIT_CASE(sftl_test_gc_native_event_stats),
 	KUNIT_CASE(sftl_test_gc_native_stats_failure),
 	KUNIT_CASE(sftl_test_gc_native_reservations),
