@@ -12,6 +12,7 @@
 
 #include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	/*
@@ -92,6 +93,86 @@
 			gpios = <&gpio 4 1>;
 			linux,code = <113>;	/* KEY_MUTE */
 			debounce-interval = <50>;
+		};
+	};
+
+	/*
+	 * The loop gains are the A9/A10 die controller's, with a CPU-only
+	 * actuator. iOS 8 on the iPhone 5 has no kernel die controller; its
+	 * ThermalMonitor die target supplies the release point.
+	 */
+	dietempctl {
+		compatible = "apple,s5l8950-dietempctl";
+		thermal-sensors = <&die_temp 0>, <&die_temp 3>;
+		apple,cpu = <&cpu0>;
+		apple,target-millicelsius = <85000>;
+		apple,failsafe-target-millicelsius = <85000>;
+		apple,release-millicelsius = <75000>;
+		apple,loop-interval-ms = <10>;
+		apple,loop-kp = <0x103333>;
+		apple,loop-kits = <0x1687>;
+	};
+
+	pmu-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&pmu_adc 0x02>, <&pmu_adc 0x08>, <&pmu_adc 0x0a>,
+			      <&pmu_adc 0x0b>, <&pmu_adc 0x0c>, <&pmu_adc 0x0d>,
+			      <&pmu_adc 0x0e>;
+	};
+
+	thermal-zones {
+		die0-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				die0_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die0_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		die1-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <0>;
+			thermal-sensors = <&die_temp 3>;
+
+			trips {
+				die1_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "active";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die1_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 	};
 };
@@ -268,6 +349,13 @@
 			reg = <0x21>;
 			mask = <0x02>;
 			enable = <0x02>;
+		};
+
+		/* the PMU's temperature ADC */
+		pmu_adc: adc@48 {
+			compatible = "apple,d1972-adc";
+			reg = <0x48>;
+			#io-channel-cells = <1>;
 		};
 	};
 

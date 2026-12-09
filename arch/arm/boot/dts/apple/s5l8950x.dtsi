@@ -95,6 +95,7 @@
 			reg = <0x0>;
 			enable-method = "apple,pmgr-core";
 			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -184,6 +185,18 @@
 			compatible = "apple,s5l8950x-pmgr", "apple,s5l8940x-pmgr", "syscon";
 			reg = <0xf100000 0x7000>;
 			status = "disabled";
+		};
+
+		/*
+		 * The die temperature banks and the SCC thermometers; the
+		 * SCC's calibration and results are read through PMGR.
+		 */
+		die_temp: thermal-sensor@f10c000 {
+			compatible = "apple,s5l8950x-thermal";
+			reg = <0xf10c000 0x1000>;
+			interrupts = <170>, <171>;
+			apple,pmgr = <&pmgr>;
+			#thermal-sensor-cells = <1>;
 		};
 
 		/*
