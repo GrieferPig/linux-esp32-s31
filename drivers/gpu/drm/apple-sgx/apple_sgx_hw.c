@@ -1105,14 +1105,17 @@ static irqreturn_t sgx_irq_handler(int irq, void *data)
 	ms = sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & SGX_EVENT_SW_EVENT;
 	if (ms) {
 		sgx_write(sgx, SGX_BCAST + SGX_EVENT_HOST_CLEAR, ms | BIT(31));
-		if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms)
+		if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms) {
 			sgx_write(sgx, SGX_MASTER_EVENT_HOST_CLEAR, ms | BIT(31));
+			if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms)
+				cleared = false;
+		}
 		sgx->irq_events_master |= ms;
 		handled = true;
-		if (sgx_read(sgx, SGX_MASTER_EVENT_STATUS) & ms)
-			cleared = false;
 	}
-	for (n = 0; n < sgx->ncores; n++) {
+	/* the cores' banks only when the master's has nothing: they have
+	 * never held the event, and each is two reads more per interrupt */
+	for (n = 0; !handled && n < sgx->ncores; n++) {
 		u32 base = SGX_CORE(n), st;
 
 		st = sgx_read(sgx, base + SGX_EVENT_STATUS) &
@@ -1152,16 +1155,20 @@ static irqreturn_t sgx_irq_handler(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-/* One command through the kernel CCB, the way 0x80bfb104 does it, then wait
- * for the microkernel to take it (its read offset reaches ours). */
-static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
-			u32 cache_control, u32 data0, u32 data1)
+/* One command through the kernel CCB, the way 0x80bfb104 (N42 0x80ad732c)
+ * does it.  WAIT: then wait for the microkernel to take it (its read offset
+ * reaches ours), for the commands whose answer is read right after; iOS
+ * does not wait for any.  Without it, a full CCB is waited on before the
+ * command goes in, as iOS does (it sleeps 1 ms at a time; this may run in
+ * atomic context, fbcon, so it spins). */
+static int sgx_send_cmd_wait(struct apple_sgx *sgx, enum sgx_cmd_type type,
+			     u32 cache_control, u32 data0, u32 data1, bool wait)
 {
 	u32 *ctl = sgx->buf[B_758].cpu, *kicker = sgx->buf[B_KICKER].cpu;
 	struct sgx_ccb_cmd *cmd;
 	u32 wo, ro, val;
 	ktime_t start;
-	int ret;
+	int ret = 0;
 
 	unsigned long flags;
 
@@ -1177,8 +1184,20 @@ static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
 		return -EIO;
 	}
 	if (((wo + 1) & (SGX_CCB_SIZE - 1)) == ro) {
-		spin_unlock_irqrestore(&sgx->ccb_lock, flags);
-		return -EBUSY;
+		if (wait) {
+			spin_unlock_irqrestore(&sgx->ccb_lock, flags);
+			return -EBUSY;
+		}
+		start = ktime_get();
+		ret = read_poll_timeout_atomic(READ_ONCE, ro,
+					       ((wo + 1) & (SGX_CCB_SIZE - 1)) != ro,
+					       1, 500000, false, ctl[1]);
+		if (ret) {
+			spin_unlock_irqrestore(&sgx->ccb_lock, flags);
+			dev_err(sgx->dev, "command %s: the kernel CCB stays full (write %u read %u)\n",
+				uk_handler_names[type], wo, ro);
+			return -EBUSY;
+		}
 	}
 
 	cmd = (struct sgx_ccb_cmd *)sgx->buf[B_750].cpu + wo;
@@ -1197,18 +1216,25 @@ static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
 	sgx_write(sgx, SGX_CORE(0) + SGX_EVENT_KICK, 1);
 
 	/* taken in tens of microseconds; never sleeps (fbcon) */
-	ret = read_poll_timeout_atomic(READ_ONCE, val, val == wo, 1, 500000, false,
-				       ctl[1]);
+	if (wait)
+		ret = read_poll_timeout_atomic(READ_ONCE, val, val == wo, 1, 500000, false,
+					       ctl[1]);
 	spin_unlock_irqrestore(&sgx->ccb_lock, flags);
 	if (!sgx->quiet || ret)
 	dev_info(sgx->dev,
 		 "command %s (cc 0x%x, data 0x%x 0x%x): %s after %lld us, CCB write %u read %u, "
 		 "core0 EVENT_STATUS 0x%08x\n",
 		 uk_handler_names[type], cache_control, data0, data1,
-		 ret ? "NOT TAKEN" : "taken",
+		 ret ? "NOT TAKEN" : wait ? "taken" : "sent",
 		 ktime_us_delta(ktime_get(), start), wo, READ_ONCE(ctl[1]),
 		 sgx_read(sgx, SGX_CORE(0) + SGX_EVENT_STATUS));
 	return ret;
+}
+
+static int sgx_send_cmd(struct apple_sgx *sgx, enum sgx_cmd_type type,
+			u32 cache_control, u32 data0, u32 data1)
+{
+	return sgx_send_cmd_wait(sgx, type, cache_control, data0, data1, true);
 }
 
 /* POWER, and for power-off and idle the answer in the power status
@@ -1575,7 +1601,8 @@ int apple_sgx_render_queue(struct apple_sgx *sgx, const u32 *src, u32 len, u32 p
 	if (atomic_xchg(&sgx->mmu_dirty, 0))
 		cache_control |= mmu_inval_cc;
 	sgx->quiet = true;
-	ret = sgx_send_cmd(sgx, SGX_CMD_TA, cache_control, 0, cva);
+	/* kicked and left, as iOS does (0x80ad732c) */
+	ret = sgx_send_cmd_wait(sgx, SGX_CMD_TA, cache_control, 0, cva, false);
 	sgx->quiet = false;
 	return ret;
 }
