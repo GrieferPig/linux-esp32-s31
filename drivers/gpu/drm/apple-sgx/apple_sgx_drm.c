@@ -34,9 +34,9 @@
  *     the 3D register block's address when the TA starts and clears when
  *     the 3D pass ends (found for sgx2d's frame fence, p105-gpu.md M6).
  *
- * Both are polled, by an hrtimer that runs only while a render is on the
- * GPU -- and looked at on the SGX's interrupt too, when it is taken
- * (apple_sgx.irq=1).  A render that does not finish in render_timeout_ms
+ * A6 checks both on the SGX interrupt and uses a timer to catch a missed
+ * event or a render in need of a rekick. With the interrupt off, the
+ * timer polls at poll_us.  A render that does not finish in render_timeout_ms
  * restarts the microkernel.
  *
  * Two things the microkernel does that the render node works around, both
@@ -817,9 +817,8 @@ static void sgx_job_put(struct apple_sgx_job *job)
  * done: renders end in order, so the oldest's TA is done once it has
  * reached its sequence number (M46: two on the GPU, the next one's may
  * be done first). */
-static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
+static bool sgx_check_jobs(struct apple_sgx_drm *sdrm)
 {
-	struct apple_sgx_drm *sdrm = container_of(timer, struct apple_sgx_drm, poll);
 	u32 *done = sdrm->sgx->buf[B_SCRATCH].cpu + SGX_SCRATCH_RENDER / 4;
 	struct dma_fence *fences[SGX_MAX_INFLIGHT];
 	unsigned int nfences = 0, i;
@@ -863,9 +862,25 @@ static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
 		dma_fence_signal(fences[i]);
 		dma_fence_put(fences[i]);
 	}
-	if (!more)
+	return more;
+}
+
+static ktime_t sgx_check_interval(struct apple_sgx *sgx)
+{
+	unsigned int ms = READ_ONCE(rekick_ms);
+
+	if (sgx->irq_completion && READ_ONCE(sgx->irq_on))
+		return ms_to_ktime(ms ? ms : 20);
+	return ns_to_ktime((u64)max(READ_ONCE(poll_us), 1U) * NSEC_PER_USEC);
+}
+
+static enum hrtimer_restart sgx_poll(struct hrtimer *timer)
+{
+	struct apple_sgx_drm *sdrm = container_of(timer, struct apple_sgx_drm, poll);
+
+	if (!sgx_check_jobs(sdrm))
 		return HRTIMER_NORESTART;
-	hrtimer_forward_now(timer, ns_to_ktime((u64)poll_us * NSEC_PER_USEC));
+	hrtimer_forward_now(timer, sgx_check_interval(sdrm->sgx));
 	return HRTIMER_RESTART;
 }
 
@@ -997,8 +1012,11 @@ static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
 			sdrm->active[sdrm->nactive++] = job;
 		spin_unlock_irqrestore(&sdrm->job_lock, flags);
 		if (first)
-			hrtimer_start(&sdrm->poll, ns_to_ktime((u64)poll_us * NSEC_PER_USEC),
+			hrtimer_start(&sdrm->poll, sgx_check_interval(sgx),
 				      HRTIMER_MODE_REL_SOFT);
+		/* The IRQ may have arrived before the job was published. */
+		if (sgx->irq_completion && READ_ONCE(sgx->irq_on))
+			sgx_check_jobs(sdrm);
 	}
 	mutex_unlock(&sgx->lock);
 
@@ -1353,7 +1371,11 @@ void apple_sgx_drm_irq(struct apple_sgx *sgx)
 {
 	struct apple_sgx_drm *sdrm = sgx->drm;
 
-	if (sdrm && READ_ONCE(sdrm->nactive))
+	if (!sdrm || !READ_ONCE(sdrm->nactive))
+		return;
+	if (sgx->irq_completion)
+		sgx_check_jobs(sdrm);
+	else
 		hrtimer_start(&sdrm->poll, 0, HRTIMER_MODE_REL_SOFT);
 }
 

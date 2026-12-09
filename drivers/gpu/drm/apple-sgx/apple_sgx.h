@@ -190,6 +190,7 @@ struct apple_sgx {
 	/* the interrupt */
 	int irq;
 	bool irq_on;
+	bool irq_completion;	/* check renders in the IRQ with a timer watchdog */
 	unsigned int irq_count, irq_unhandled, irq_run;
 	u32 irq_events[SGX_MAX_CORES];	/* every event bit seen, per core */
 	u32 irq_events_master;		/* and in the master's bank */
