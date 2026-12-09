@@ -179,6 +179,7 @@
 
 /* ASP TX slot 0/1 and ADC channel 0/1 sources: ADC A (DMIC1A), ADC B (DMIC1B) */
 static const u8 cs42l81_adc_src[2] = { 0x18, 0x1c };
+#define CS42L81_SRC_DMIC2A	0x20
 #define CS42L81_SRC_DMIC2B	0x24
 
 struct cs42l81 {
@@ -188,7 +189,7 @@ struct cs42l81 {
 	struct clk *mclk;
 	struct gpio_desc *mute_gpio;
 	u8 *xfer_buf;		/* 2 x 5 bytes, DMA-safe */
-	bool dmic2b;		/* the second microphone is on DMIC2B */
+	u8 dmic2_src;		/* channel 1's DMIC2A/2B source, 0: DMIC1B */
 
 	unsigned int rate_code;
 	unsigned int slot_bytes;
@@ -415,14 +416,14 @@ static void cs42l81_apply_adc_volume(struct cs42l81 *cs)
  */
 static unsigned int cs42l81_src(struct cs42l81 *cs, unsigned int n)
 {
-	return n == 1 && cs->dmic2b ? CS42L81_SRC_DMIC2B : cs42l81_adc_src[n];
+	return n == 1 && cs->dmic2_src ? cs->dmic2_src : cs42l81_adc_src[n];
 }
 
 /* iOS updateRouting with an input stream: 0x0216 as 0x0215 if DMIC2 is in use */
 static void cs42l81_set_dmic_ctl(struct cs42l81 *cs)
 {
 	regmap_write(cs->regmap, CS42L81_DMIC1_CTL, cs42l81_dmic_ctl(cs));
-	if (cs->dmic2b)
+	if (cs->dmic2_src)
 		regmap_write(cs->regmap, CS42L81_DMIC2_CTL, cs42l81_dmic_ctl(cs));
 }
 
@@ -447,7 +448,7 @@ static void cs42l81_set_asp_tx(struct cs42l81 *cs)
 			     (lanes >> (24 - 8 * n)) & 0xff);
 }
 
-/* iOS updateRouting with the input stream active: DMIC1A and DMIC1B or 2B */
+/* iOS updateRouting with the input stream active: DMIC1A and DMIC1B, 2A or 2B */
 static void cs42l81_capture_power_up(struct cs42l81 *cs)
 {
 	struct regmap *map = cs->regmap;
@@ -462,10 +463,10 @@ static void cs42l81_capture_power_up(struct cs42l81 *cs)
 	cs42l81_apply_adc_volume(cs);
 	/* CS42L81_ADC_PWR (analog mic bias) stays as it is, as on iOS */
 	/* iOS toggles 0x80 for DMIC1B only */
-	regmap_write(map, CS42L81_ADC_ROUTE, cs->dmic2b ? CS42L81_ADC_ROUTE_DMIC1A :
+	regmap_write(map, CS42L81_ADC_ROUTE, cs->dmic2_src ? CS42L81_ADC_ROUTE_DMIC1A :
 						    CS42L81_ADC_ROUTE_DMIC1);
 	regmap_write(map, CS42L81_ADC_CTL_B,
-		     cs->dmic2b ? 0 : CS42L81_ADC_CTL_B_DMIC2_PDN);
+		     cs->dmic2_src ? 0 : CS42L81_ADC_CTL_B_DMIC2_PDN);
 	regmap_clear_bits(map, CS42L81_ASP_PWR, CS42L81_ASP_PWR_TX_PDN);
 	regmap_set_bits(map, CS42L81_ASP_CTL, 0x01);
 	cs42l81_set_dmic_ctl(cs);
@@ -981,9 +982,10 @@ static const struct snd_soc_dapm_widget cs42l81_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("SPKOUT"),
 	SND_SOC_DAPM_OUTPUT("HPOUT"),
 
-	/* the built-in DMICs (ADT dmic1a-intmic, dmic1b- or dmic2b-intmic) */
+	/* the built-in DMICs (ADT dmic1a-intmic, dmic1b-, dmic2a- or dmic2b-intmic) */
 	SND_SOC_DAPM_INPUT("DMIC1A"),
 	SND_SOC_DAPM_INPUT("DMIC1B"),
+	SND_SOC_DAPM_INPUT("DMIC2A"),
 	SND_SOC_DAPM_INPUT("DMIC2B"),
 	SND_SOC_DAPM_ADC_E("ADC", NULL, SND_SOC_NOPM, 0, 0, cs42l81_adc_event,
 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
@@ -1001,6 +1003,7 @@ static const struct snd_soc_dapm_route cs42l81_routes[] = {
 	{ "ADC", NULL, "Core" },
 	{ "ADC", NULL, "DMIC1A" },
 	{ "ADC", NULL, "DMIC1B" },
+	{ "ADC", NULL, "DMIC2A" },
 	{ "ADC", NULL, "DMIC2B" },
 	{ "ASPTX", NULL, "ADC" },
 };
@@ -1157,7 +1160,15 @@ static int cs42l81_spi_probe(struct spi_device *spi)
 	 * on the iPad 5): the volume control stops there.
 	 */
 	cs->spk_vol_max = CS42L81_SPK_VOL_MAX;
-	cs->dmic2b = device_property_read_bool(dev, "cirrus,dmic2b-mic");
+	/* the second built-in microphone, if it is not on DMIC1B */
+	if (device_property_read_bool(dev, "cirrus,dmic2a-mic"))
+		cs->dmic2_src = CS42L81_SRC_DMIC2A;
+	if (device_property_read_bool(dev, "cirrus,dmic2b-mic")) {
+		if (cs->dmic2_src)
+			return dev_err_probe(dev, -EINVAL,
+					     "cirrus,dmic2a-mic and cirrus,dmic2b-mic\n");
+		cs->dmic2_src = CS42L81_SRC_DMIC2B;
+	}
 	if (!device_property_read_u32(dev, "cirrus,speaker-max-gain",
 				      (u32 *)&max_gain))
 		cs->spk_vol_max = clamp(CS42L81_SPK_VOL_0DB + max_gain / 50, 0,
