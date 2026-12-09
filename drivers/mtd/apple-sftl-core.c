@@ -92,6 +92,9 @@ struct sftl_geometry {
 				 * only where a device has shown iOS replay Linux
 				 * data from a block its context lists as dirty-free
 				 */
+	u8 footer_chunks;	/* width of the summary Linux closes a block with,
+				 * in 4 KiB chunks; 0 means SFTL_FOOTER_CHUNKS
+				 */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -192,6 +195,8 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266, .summary_sequences = true,
 	.equal_sequences = true,
+	/* 12H321 closes these 4096-slot blocks with 4 to 16 chunks */
+	.footer_chunks = 16,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -289,6 +294,12 @@ struct apple_sftl {
 static u32 sftl_stride(const struct apple_sftl *sftl)
 {
 	return sftl->geo->lanes * sftl->geo->pages * sftl->lpp;
+}
+
+/* The summary Linux writes: always whole pages at the end of the block. */
+static u32 sftl_footer_chunks(const struct apple_sftl *sftl)
+{
+	return sftl->geo->footer_chunks ?: SFTL_FOOTER_CHUNKS;
 }
 
 static u32 sftl_provider(const struct apple_sftl *sftl)
@@ -1917,11 +1928,11 @@ static bool sftl_partial_footer(struct apple_sftl *sftl, const u8 *head,
 	const u8 *meta = sftl->oob;
 	unsigned int chunk;
 
-	if (position < pages - SFTL_FOOTER_CHUNKS / sftl->lpp ||
-	    meta[0] != 0x1c || meta[1] != SFTL_FOOTER_CHUNKS * 2 ||
+	if (position < pages - sftl_footer_chunks(sftl) / sftl->lpp ||
+	    meta[0] != 0x1c || meta[1] != sftl_footer_chunks(sftl) * 2 ||
 	    sftl_sequence(meta) != sftl_sequence(head) ||
 	    get_unaligned_le32(meta + 8) != span ||
-	    get_unaligned_le16(meta + 12) != SFTL_FOOTER_CHUNKS ||
+	    get_unaligned_le16(meta + 12) != sftl_footer_chunks(sftl) ||
 	    get_unaligned_le16(meta + 14) != 0xffff)
 		return false;
 	for (chunk = 1; chunk < sftl->lpp; chunk++)
@@ -2062,7 +2073,7 @@ static int sftl_journal(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 			}
 			for (chunk = 0; records && chunk < sftl->lpp; chunk++)
 				last = max(last, sftl_sequence(sftl->oob + chunk * SFTL_META));
-			if (position < pages - SFTL_FOOTER_CHUNKS / sftl->lpp) {
+			if (position < pages - sftl_footer_chunks(sftl) / sftl->lpp) {
 				for (chunk = 0; chunk < sftl->lpp; chunk++) {
 					const u8 *meta = sftl->oob + chunk * SFTL_META;
 					u64 sequence = sftl_sequence(meta);
@@ -2864,7 +2875,7 @@ static int sftl_take_blank(struct apple_sftl *sftl, u32 *out, unsigned long dead
 static void sftl_open_block(struct apple_sftl *sftl, u32 block)
 {
 	sftl->append_block = block;
-	sftl->append_capacity = sftl_slots(sftl, sftl->lanes[block]) - SFTL_FOOTER_CHUNKS;
+	sftl->append_capacity = sftl_slots(sftl, sftl->lanes[block]) - sftl_footer_chunks(sftl);
 	sftl->append_position = 0;
 	sftl->append_base = sftl->sequence + 1;
 	sftl->footer_runs = 0;
@@ -3188,8 +3199,8 @@ static int sftl_compact(struct apple_sftl *sftl, u32 landing, unsigned long dead
 		slots = apple_sftl_gc_copy_chunks(gc);
 		/* Keep at least a page for this request, and gain usable capacity. */
 		if (!slots || !apple_sftl_gc_has_sequence_room(gc, sftl->lpp) ||
-		    slots + sftl->lpp > sftl_slots(sftl, destination.lanes) - SFTL_FOOTER_CHUNKS ||
-		    slots >= sftl_slots(sftl, victim.lanes) - SFTL_FOOTER_CHUNKS) {
+		    slots + sftl->lpp > sftl_slots(sftl, destination.lanes) - sftl_footer_chunks(sftl) ||
+		    slots >= sftl_slots(sftl, victim.lanes) - sftl_footer_chunks(sftl)) {
 			apple_sftl_gc_free(gc);
 			gc = NULL;
 			ret = -ENOSPC;
@@ -3488,13 +3499,14 @@ static int sftl_close_block(struct apple_sftl *sftl)
 
 	if (!span || span > U32_MAX)
 		return -EOVERFLOW;
-	put_unaligned_le64(sftl->append_base << 16 | 0x401c, meta);
+	put_unaligned_le64(sftl->append_base << 16 |
+			   (u64)(sftl_footer_chunks(sftl) << 1) << 8 | 0x1c, meta);
 	put_unaligned_le32(span, meta + 8);
-	put_unaligned_le16(SFTL_FOOTER_CHUNKS, meta + 12);
+	put_unaligned_le16(sftl_footer_chunks(sftl), meta + 12);
 	put_unaligned_le16(0xffff, meta + 14);
 	for (chunk = 0; chunk < sftl->lpp; chunk++)
 		memcpy(sftl->stage_oob + chunk * SFTL_META, meta, SFTL_META);
-	for (index = 0; index < SFTL_FOOTER_CHUNKS / sftl->lpp; index++) {
+	for (index = 0; index < sftl_footer_chunks(sftl) / sftl->lpp; index++) {
 		u32 address = sftl->append_block * sftl_stride(sftl) +
 			      sftl->append_capacity + index * sftl->lpp;
 		const u8 *data = sftl->footer + index * sftl->psize;
