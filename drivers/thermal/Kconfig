@@ -239,6 +239,13 @@ config APPLE_S5L8950X_THERMAL
 	help
 	  Expose both die banks and the DVFM SCC thermometers of the Apple A6.
 
+config APPLE_DIETEMPCTL
+	tristate "Apple die temperature controller"
+	depends on APPLE_S5L8950X_THERMAL && CPU_FREQ
+	help
+	  Limit CPU frequency using the hottest die bank and optional
+	  userspace limits. A missed heartbeat restores the failsafe target.
+
 config THERMAL_MMIO
 	tristate "Generic Thermal MMIO driver"
 	depends on OF
