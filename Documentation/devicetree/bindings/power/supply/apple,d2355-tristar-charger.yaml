@@ -4,19 +4,33 @@
 $id: http://devicetree.org/schemas/power/supply/apple,d2355-tristar-charger.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple D2355 Tristar Lightning charger
+title: Apple D2231 and D2355 Tristar Lightning chargers
 
 maintainers:
   - Henrik Klee <henrik@goat-code.com>
 
 description: |
   The D2355 sets the Lightning input current on the iPad Pro 9.7-inch (2016)
-  and iPad Pro 12.9-inch (2017). A Tristar port controller identifies the
-  attached source using the ADC in the Aria or August PMIC. The charger
-  controls the role of the USB device controller while identifying the source.
+  and iPad Pro 12.9-inch (2017), the D2231 on the iPad Pro 12.9-inch (2015).
+  Both program it the same way, at different registers. A Tristar port
+  controller identifies the attached source using the ADC in the Aria or
+  August PMIC. The charger controls the role of the USB device controller
+  while identifying the source.
 
 allOf:
   - $ref: power-supply.yaml#
+  - if:
+      properties:
+        compatible:
+          const: apple,d2355-tristar-charger
+    then:
+      properties:
+        interrupts-extended:
+          minItems: 5
+    else:
+      properties:
+        interrupts-extended:
+          maxItems: 3
 
 properties:
   io-channels:
@@ -26,7 +40,9 @@ properties:
     const: vbus
 
   compatible:
-    const: apple,d2355-tristar-charger
+    enum:
+      - apple,d2231-tristar-charger
+      - apple,d2355-tristar-charger
 
   reg:
     items:
@@ -41,10 +57,13 @@ properties:
       - const: adc
 
   interrupts-extended:
+    minItems: 3
     items:
-      - description: D2355 parent-line notification.
+      - description: The charger PMU's event line.
       - description: Aria or August ADC conversion complete.
-      - description: D2355 source event 40.
+      - description:
+          A charger PMU source event, event 40 on the D2355 or the plug
+          event 3 on the D2231.
       - description: D2355 source event 42.
       - description: D2355 source event 53.
 
