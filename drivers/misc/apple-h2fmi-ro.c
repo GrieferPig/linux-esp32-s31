@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * apple-h2fmi-ro: READ-ONLY access to the S5L8945X (A5X) H2FMI and its PPN
- * NAND packages, as measured on a 32 GB iPad3,3.
+ * apple-h2fmi-ro: access to the S5L8945X (A5X) H2FMI and its PPN NAND
+ * packages, as measured on a 32 GB iPad3,3: read-only as MTDs, and for the
+ * SFTL also program and erase where a package's sequences are measured.
  *
  * Derived from OrchardLinux/linux armv7 drivers/mtd/devices/mtd-apple-h2fmi.c
  * (register use and command sequences from iBEC by way of Orchard and Project
@@ -14,15 +15,18 @@
  * pages a block) and j2a-lane0..7-slc (SLC view, 128 pages a block), 8192
  * data + 32 OOB bytes a page. They have no write or erase method and no
  * MTD_WRITEABLE flag, so the MTD core answers every write with -EROFS. With
- * CONFIG_MTD_APPLE_SFTL it also registers a page provider for Orchard's SFTL
- * with read_page only: no program_page and no erase_block, so the disk is
- * read-only. A package with any other geometry (another capacity) is left
- * alone after its parameter page, and nothing is registered.
+ * CONFIG_MTD_APPLE_SFTL it also registers a page provider for Orchard's SFTL.
+ * A package geometry whose program and erase sequences are measured (struct
+ * ro_geom, mutable) also gets program_page and erase_block; the others get
+ * read_page only, so their disk is read-only. A package with any other
+ * geometry (another capacity) is left alone after its parameter page, and
+ * nothing is registered.
  *
  * What it can NOT do, by construction:
- *   - program: 8A / 17 are not in the opcode table, and there is no page
- *     data-in path at all;
- *   - erase: 6A D7 is not in the opcode table;
+ *   - program or erase outside the SFTL provider: 8A / 17 and 6A D7 are
+ *     refused unless issued by ro_lane_program() and ro_lane_erase(), which
+ *     the MTDs cannot reach. Which blocks the SFTL may change is its
+ *     decision, from the medium's own tables;
  *   - set feature: EF is refused unless issued by sdr_set_power(), which only
  *     writes feature 0x180 = 2 (the volatile interface power state).
  * Addressing a CE that the device tree does not list (apple,ce-bitmap) is
@@ -98,12 +102,10 @@ static const u8 ro_ops[][2] = {
 	{ 0xff, 0x00 },		/* NAND reset (SDR bring-up) */
 	{ 0xef, 0x00 },		/* set feature: only via sdr_set_power() */
 	{ 0xe7, 0x00 },		/* set feature confirm */
-#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE)
 	{ 0x8a, 0x00 },		/* PPN program: only via ro_lane_program() */
 	{ 0x17, 0x00 },		/* PPN program confirm */
 	{ 0x6a, 0xd7 },		/* PPN block erase: only via ro_lane_erase() */
 	{ 0x79, 0x00 },		/* PPN mutation status */
-#endif
 };
 
 enum ro_mode { RO_UNKNOWN, RO_NONE, RO_DDR, RO_SDR };
@@ -125,6 +127,7 @@ struct ro_geom {
 	u32 lanes;
 	u8 row_bytes;
 	u8 full_bytes;
+	bool mutable;		/* program and erase sequences are measured */
 };
 
 struct ro {
@@ -713,6 +716,8 @@ static const struct ro_geom ro_geoms[] = {
 		.caus = 4, .cau_bits = 2, .blocks = 2064, .block_bits = 12,
 		.pages = 256, .slc_pages = 128, .page_bits = 8, .lanes = 16,
 		.row_bytes = 3, .full_bytes = 7,
+		/* linux#167: programs, erases and iOS round trips on a j2a */
+		.mutable = true,
 	},
 };
 
@@ -1007,7 +1012,6 @@ static int ro_ppn_read(void *priv, unsigned int bus, unsigned int cau, unsigned 
 	return ret;
 }
 
-#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE)
 static void ro_join(u8 *raw, const u8 *data, const u8 *oob)
 {
 	int c;
@@ -1098,7 +1102,7 @@ static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page
 
 	if (ro->failed)
 		return -EIO;
-	if (g != &ro_geoms[1] || lane >= g->lanes)
+	if (!g->mutable || lane >= g->lanes)
 		return -EINVAL;
 	ce = idx / g->caus;
 	cau = idx % g->caus;
@@ -1187,7 +1191,7 @@ static int ro_ppn_program(void *priv, unsigned int bus, unsigned int cau,
 	u8 *expected;
 	int ret;
 
-	if (!ro->geom || ro->geom != &ro_geoms[1] || bus > 1 ||
+	if (!ro->geom || !ro->geom->mutable || bus > 1 ||
 	    cau >= ro->geom->lanes / 2 || !data || !oob)
 		return -EINVAL;
 	expected = kmalloc(J2A_RAW, GFP_KERNEL);
@@ -1214,7 +1218,7 @@ static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
 
 	if (ro->failed)
 		return -EIO;
-	if (g != &ro_geoms[1] || lane >= g->lanes)
+	if (!g->mutable || lane >= g->lanes)
 		return -EINVAL;
 	ce = idx / g->caus;
 	cau = idx % g->caus;
@@ -1298,7 +1302,7 @@ static int ro_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	struct ro *ro = priv;
 	int ret;
 
-	if (!ro->geom || ro->geom != &ro_geoms[1] || bus > 1 ||
+	if (!ro->geom || !ro->geom->mutable || bus > 1 ||
 	    cau >= ro->geom->lanes / 2)
 		return -EINVAL;
 	mutex_lock(&ro->lock);
@@ -1306,7 +1310,6 @@ static int ro_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	mutex_unlock(&ro->lock);
 	return ret;
 }
-#endif
 
 static int ro_sftl_init(struct ro *ro)
 {
@@ -1321,20 +1324,16 @@ static int ro_sftl_init(struct ro *ro)
 	ro_ppn_ops.read_page = ro_ppn_read;
 	ro_ppn_ops.program_page = NULL;
 	ro_ppn_ops.erase_block = NULL;
-#if IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE)
-	if (ro->geom == &ro_geoms[1]) {
+	if (ro->geom->mutable) {
 		ro_ppn_ops.program_page = ro_ppn_program;
 		ro_ppn_ops.erase_block = ro_ppn_erase;
 	}
-#endif
 	pdev = platform_device_register_data(ro->dev, "apple-sftl", PLATFORM_DEVID_AUTO,
 					     &provider, sizeof(provider));
 	if (IS_ERR(pdev))
 		return PTR_ERR(pdev);
 	dev_info(ro->dev, "%s PPN provider registered for the SFTL\n",
-		 ro_ppn_ops.program_page ?
-		 (ro_ppn_ops.erase_block ? "fenced 64 GB write+erase" : "fenced 64 GB write-capable") :
-		 "read-only");
+		 ro_ppn_ops.program_page ? "program and erase" : "read-only");
 	return 0;
 }
 #else

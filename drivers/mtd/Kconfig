@@ -212,9 +212,11 @@ config MTD_APPLE_SFTL
 	select CRC32
 	help
 	  Recover the logical block medium stored in Apple VFL/SwissPPNFTL
-	  metadata on the measured 64 GB and 16 GB Hynix PPN layouts. The
-	  H2FMI driver supplies canonical page reads through its aggregate PPN
-	  provider. The 16 GB layout is read-only.
+	  metadata on the measured 64 GB, 32 GB and 16 GB PPN layouts. The
+	  H2FMI drivers supply canonical page reads through their aggregate
+	  PPN provider. One writer serves every layout it is modelled for
+	  (the 64 GB layouts with 16 KiB and with 8 KiB pages); the 32 GB and
+	  16 GB layouts are read-only.
 	  Recovery can expose a complete older generation read-only after an
 	  interrupted native save. Unsupported geometry, conflicting replicas
 	  and unaccounted journal gaps stop recovery.
@@ -229,17 +231,6 @@ config MTD_APPLE_SFTL
 	  applesftlN. Those that iOS stored in scattered chunks are added
 	  read-only as partitions of a second disk, applesftlNlwvm, with their
 	  LwVM number, PARTUUID and name.
-
-config MTD_APPLE_SFTL_J2A_WRITE
-	bool "Fenced writes to iPad 3 64 GB PPN 1.3 Linux LwVM partitions"
-	depends on MTD_APPLE_SFTL
-	default n
-	help
-	  Allow the SFTL writer on the iPad 3 (j2a) 64 GB PPN 1.3 (8 KiB,
-	  lpp=2) geometry. Block writes are strictly fenced to validated
-	  contiguous Linux or XBOOTLDR LwVM partition chunks; iOS System and
-	  Data partitions, free chunks and the LwVM header remain read-only.
-	  Raw MTD writes stay disabled. Say N for a read-only kernel.
 
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS
