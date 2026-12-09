@@ -40,14 +40,17 @@ description: |
   edge flags are accepted.
 
   The Dialog D2089 PMIC used with the Apple A7 latches the same 112 events
-  in the same block as the D2207, and the D2355 charger PMU used with the
-  Apple A10X latches 80. The D2355 is only an event controller: its GPIO
-  lines are not described, so its node is no GPIO controller. The D2089
+  in the same block as the D2207, the D2355 charger PMU used with the
+  Apple A10X latches 80, and the D2231 charger PMU of the 12.9-inch A9X
+  iPad Pro latches 48 (6 bytes at 0x50, masks at 0x70). The D2231 and D2355
+  are only event controllers: their GPIO lines are not described, so their
+  nodes are no GPIO controllers. The D2089
   has 17 GPIO lines configured as on the D2207 (lines 0-16); its node may
   also be a GPIO controller, whose lines are not mapped to their events.
 
-  Interrupt 96 (D2045), 104 (D2186), 112 (D2089, D2207) or 240 (D2365), one past the
-  last event, is the event line itself. Its consumers run on every
+  Interrupt 48 (D2231), 96 (D2045), 104 (D2186), 112 (D2089, D2207) or
+  240 (D2365), one past the last event, is the event line itself. Its
+  consumers run on every
   assertion of the line, before the event block is read, so that a consumer
   can act before the I2C read that tells which event it was (the Lightning
   charger withdraws its input-current grant there).
@@ -59,6 +62,7 @@ properties:
       - apple,d2089-pmic-gpio
       - apple,d2186-pmic-gpio
       - apple,d2207-pmic-gpio
+      - apple,d2231-pmic-gpio
       - apple,d2255-pmic-gpio
       - apple,d2257-pmic-gpio
       - apple,d2333-pmic-gpio
@@ -116,6 +120,7 @@ allOf:
           enum:
             - apple,d2045-pmic-gpio
             - apple,d2089-pmic-gpio
+            - apple,d2231-pmic-gpio
             - apple,d2355-pmic-gpio
     then:
       properties:
@@ -130,7 +135,9 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,d2355-pmic-gpio
+          enum:
+            - apple,d2231-pmic-gpio
+            - apple,d2355-pmic-gpio
     then:
       properties:
         gpio-controller: false
