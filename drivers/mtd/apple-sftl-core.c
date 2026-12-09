@@ -109,6 +109,13 @@ struct sftl_geometry {
 	 * name at boot and reuses them for data.
 	 */
 	bool stale_context_role;
+	/*
+	 * 12H321's block scan (s_btoc_read, 0x80dcf0f8) takes a journal
+	 * record by its type and LBA alone: type 1 or 2, an LBA below the
+	 * logical page count or a token. The subtype and the user word are
+	 * not looked at; the user word only feeds the block's statistics.
+	 */
+	bool type_lba_records;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -219,6 +226,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.footer_chunks = 16,
 	.torn_in_place = true,
 	.stale_context_role = true,
+	.type_lba_records = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -1726,6 +1734,14 @@ static bool sftl_user_epoch_valid(const struct apple_sftl *sftl, const u8 *meta,
 static bool sftl_journal_meta(const struct apple_sftl *sftl, const u8 *meta)
 {
 	u64 sequence = sftl_sequence(meta);
+
+	if (sftl->geo->type_lba_records) {
+		u32 key = get_unaligned_le32(meta + 8);
+
+		return sftl_erased(meta, SFTL_META) ||
+			((meta[0] == 1 || meta[0] == 2) &&
+			 (key < sftl->geo->lpages || key >= SFTL_PAD));
+	}
 
 	/* Native subtype-1 data covered by the checkpoint can retain an
 	 * earlier user epoch. On 16 GB media allow the same shape in replay:
