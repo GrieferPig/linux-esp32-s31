@@ -22,6 +22,7 @@
 		framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
+			power-domains = <&ps_disp0_be>, <&ps_mipi_dsi>;
 
 			/* Format properties will be added by loader */
 			status = "disabled";
@@ -44,4 +45,12 @@
 	firmware-name = "apple/d431-touch";
 	touchscreen-size-x = <1242>;
 	touchscreen-size-y = <2688>;
+};
+
+/* The OLED panel's brightness (ADT /backlight: DBVMax 2047, DBVMin 153). */
+&dsi_bl {
+	max-brightness = <2047>;
+	apple,min-dbv = <153>;
+	default-brightness-level = <1100>;
+	status = "okay";
 };
