@@ -65,16 +65,19 @@
 		alert-celsius = <10 40>;
 	};
 
-	/* The built-in microphone: CS42L67 AIN1 to MCA0 RX, I2S, MCA0 drives the clocks */
+	/*
+	 * The CS42L67 on MCA0, I2S, MCA0 drives the clocks: the built-in
+	 * microphone (AIN1), the headset microphone, the 3.5 mm headphones
+	 * and the earpiece.
+	 */
 	sound-mics {
 		compatible = "simple-audio-card";
-		simple-audio-card,name = "iPhone Microphone";
+		simple-audio-card,name = "iPhone Headphones";
 		simple-audio-card,format = "i2s";
 		simple-audio-card,bitclock-master = <&mic_cpu_dai>;
 		simple-audio-card,frame-master = <&mic_cpu_dai>;
 		simple-audio-card,widgets = "Microphone", "Internal Mic";
 		simple-audio-card,routing = "AIN1", "Internal Mic";
-		capture-only;
 
 		mic_cpu_dai: simple-audio-card,cpu {
 			sound-dai = <&mca0>;
@@ -276,6 +279,9 @@
 /*
  * The audio codec: a CS42L67 on SPI1 (ADT spi1/audio-codec: function-spi_cs0
  * GPIO 15 active-low, ain1-intmic 'imic', ain1-bias <1 2700>), MCLK from MCA0.
+ * Headphones, earpiece and the 3.5 mm jack, from the same node (identical on
+ * N56 and N61): IRQ GPIO 127 active-low, ext_sw1 GPIO 43, ext_sw2 GPIO 44,
+ * aout1-rcvr, hpout-hp.
  */
 &spi1 {
 	cs-gpios = <&pinctrl 15 GPIO_ACTIVE_LOW>;
@@ -288,6 +294,10 @@
 		clocks = <&mca0>;
 		clock-names = "mclk";
 		cirrus,mic-bias = <1 2700>;
+		interrupts-extended = <&pinctrl 127 IRQ_TYPE_LEVEL_LOW>;
+		cirrus,ext-sw1-gpios = <&pinctrl 43 GPIO_ACTIVE_HIGH>;
+		cirrus,ext-sw2-gpios = <&pinctrl 44 GPIO_ACTIVE_HIGH>;
+		cirrus,analog-receiver;
 		#sound-dai-cells = <0>;
 	};
 };
