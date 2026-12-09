@@ -28,6 +28,7 @@ properties:
           - apple,j120-touchscreen
           - apple,j121-touchscreen
           - apple,j127-touchscreen
+          - apple,j99a-touchscreen
           - apple,j171a-touchscreen
           - apple,j172-touchscreen
           - apple,j207-touchscreen
@@ -233,6 +234,7 @@ allOf:
             - apple,j120-touchscreen
             - apple,j121-touchscreen
             - apple,j127-touchscreen
+            - apple,j99a-touchscreen
             - apple,j207-touchscreen
             - apple,j208-touchscreen
     then:
@@ -415,6 +417,7 @@ allOf:
             - apple,j120-touchscreen
             - apple,j121-touchscreen
             - apple,j127-touchscreen
+            - apple,j99a-touchscreen
             - apple,j207-touchscreen
             - apple,j208-touchscreen
             - apple,n51-touchscreen
