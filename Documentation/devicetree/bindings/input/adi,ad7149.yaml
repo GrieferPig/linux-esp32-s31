@@ -1,0 +1,86 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/adi,ad7149.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Analog Devices AD7147/AD7149 force button
+
+maintainers:
+  - Paul Scalise <paulscalise1@users.noreply.github.com>
+
+description: |
+  A button read as force by an AD7147 or AD7149 capacitance-to-digital
+  converter, as in the solid-state Home button of the iPhone 7. Pressing the
+  button moves a plate against the sensor electrodes and raises their
+  capacitance. Each listed input is converted on a stage of its own, and the
+  button counts as pressed while the sum of the rises over their resting
+  values stays above a threshold.
+  https://www.analog.com/media/en/technical-documentation/data-sheets/AD7147.pdf
+  https://www.analog.com/media/en/technical-documentation/data-sheets/AD7149.pdf
+
+allOf:
+  - $ref: input.yaml#
+
+properties:
+  compatible:
+    enum:
+      - adi,ad7147
+      - adi,ad7149
+
+  reg:
+    maxItems: 1
+
+  vdd-supply: true
+
+  adi,cin-inputs:
+    description: The CIN inputs that carry the button's electrodes.
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 12
+    items:
+      maximum: 12
+
+  adi,press-threshold:
+    description:
+      Sum of the rises, in converter counts, at which the button counts as
+      pressed.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  adi,release-threshold:
+    description:
+      Sum of the rises, in converter counts, at which a pressed button counts
+      as released. Lower than adi,press-threshold.
+    $ref: /schemas/types.yaml#/definitions/uint32
+
+  linux,code:
+    default: 172 # KEY_HOMEPAGE
+
+required:
+  - compatible
+  - reg
+  - vdd-supply
+  - adi,cin-inputs
+  - adi,press-threshold
+  - adi,release-threshold
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/input/input.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        button@2c {
+            compatible = "adi,ad7149";
+            reg = <0x2c>;
+            vdd-supply = <&home_vdd>;
+            adi,cin-inputs = <7 9>;
+            adi,press-threshold = <400>;
+            adi,release-threshold = <250>;
+            linux,code = <KEY_HOMEPAGE>;
+        };
+    };
