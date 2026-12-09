@@ -500,18 +500,20 @@ EXPORT_SYMBOL_GPL(apple_sftl_gc_copy_done);
 static int sftl_gc_program(struct apple_sftl_gc_page *buffer,
 			   const struct apple_sftl_gc_page *page,
 			   const struct apple_sftl_gc_io *io, void *priv,
-			   u32 address, u8 lpp)
+			   u32 address, u8 lpp, bool blank)
 {
 	size_t data_bytes = lpp * APPLE_SFTL_CHUNK;
 	size_t oob_bytes = lpp * APPLE_SFTL_META;
 	int ret;
 
-	ret = io->read(priv, address, buffer);
-	if (ret)
-		return ret;
-	if (memchr_inv(buffer->data, 0xff, data_bytes) ||
-	    memchr_inv(buffer->oob, 0xff, oob_bytes))
-		return -EBADMSG;
+	if (!blank) {
+		ret = io->read(priv, address, buffer);
+		if (ret)
+			return ret;
+		if (memchr_inv(buffer->data, 0xff, data_bytes) ||
+		    memchr_inv(buffer->oob, 0xff, oob_bytes))
+			return -EBADMSG;
+	}
 	ret = io->program(priv, address, page);
 	if (ret)
 		return ret;
@@ -618,7 +620,8 @@ static int sftl_checkpoint_stage(const struct apple_sftl_checkpoint *image,
 			memcpy(pages[1].oob + j * APPLE_SFTL_META,
 			       image->records[i + j].meta, APPLE_SFTL_META);
 		}
-		ret = sftl_gc_program(&pages[0], &pages[1], io, priv, start + i, layout.lpp);
+		/* The scan above proved this page blank, and the stage owns the block. */
+		ret = sftl_gc_program(&pages[0], &pages[1], io, priv, start + i, layout.lpp, true);
 		if (ret)
 			goto out;
 		for (j = 0; j < layout.lpp; j++) {
@@ -729,7 +732,7 @@ int apple_sftl_gc_relocate(struct apple_sftl_gc *gc,
 				put_unaligned_le32(key, out + 8);
 				put_unaligned_le32(user_epoch, out + 12);
 				if (++slot == lpp) {
-					ret = sftl_gc_program(src, dst, io, priv, address, lpp);
+					ret = sftl_gc_program(src, dst, io, priv, address, lpp, false);
 					if (ret)
 						goto failed;
 					cached = U32_MAX;
