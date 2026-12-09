@@ -26,6 +26,7 @@ For more details see the file COPYING in the source distribution of Linux.
 	:maxdepth: 5
 	:numbered:
 
+	apple-msr
 	aspeed-video
 	camera-sensor
 	ccs

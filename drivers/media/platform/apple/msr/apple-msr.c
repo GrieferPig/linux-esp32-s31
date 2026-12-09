@@ -19,6 +19,10 @@
  * with offsets; it does not change primaries or transfer functions. The same
  * matrix carries brightness, contrast, saturation, hue and the colour effects
  * (greyscale, sepia, negative, tints, a fixed chroma) for YCbCr and RGB.
+ * The picture can go anywhere in the destination (the compose rectangle),
+ * and the rest of it can be filled with a colour: the block fills a window
+ * around the picture's right and bottom, and the bars above and left of it
+ * take extra passes in the same job.
  *
  * The pipeline: read and expand every sample to 10 bits; scale, chroma at its
  * own rate; convert; reduce the chroma to the destination's subsampling;
@@ -50,6 +54,7 @@
 #include <linux/string.h>
 #include <linux/types.h>
 #include <linux/workqueue.h>
+#include <uapi/linux/apple-msr.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
@@ -96,8 +101,11 @@
 #define  MSR_PL_ADDR_C		0x08
 #define  MSR_PL_PITCH_Y		0x0c
 #define  MSR_PL_PITCH_C		0x10
+/* the window's position in the plane, chroma in chroma samples */
 #define  MSR_PL_OFFSET_Y	0x14
 #define  MSR_PL_OFFSET_C	0x18
+#define   MSR_PL_OFFSET_X	GENMASK(13, 0)
+#define   MSR_PL_OFFSET_YPOS	GENMASK(29, 16)
 /*
  * Byte k of the swizzle register picks the channel for byte k of a 32-bit
  * pixel in memory, numbered as code 0x04 stores them: 0 B, 1 G, 2 R, 3 A.
@@ -147,6 +155,21 @@
 #define MSR_DITHER_CTRL		0xa00
 
 /*
+ * Border fill: with it on, the destination window (its offset and size) is
+ * filled with the colour, except its top-left part up to the origin, where
+ * the picture goes. The colour is in the destination's channels, after the
+ * converter, 10 bits each. It needs the horizontal scaler's path.
+ */
+#define MSR_BORDER		0x3034
+#define  MSR_BORDER_ENABLE	BIT(31)
+#define  MSR_BORDER_ALPHA	BIT(30)
+#define  MSR_BORDER_C2		GENMASK(29, 20)
+#define  MSR_BORDER_C1		GENMASK(19, 10)
+#define  MSR_BORDER_C0		GENMASK(9, 0)
+#define MSR_BORDER_ORIGIN_Y	0x3038
+#define MSR_BORDER_ORIGIN_C	0x303c
+
+/*
  * The vertical scaler at 0x1000, the horizontal one at 0x2000. Each scales
  * luma and chroma with steps and initial phases of their own. Steps are the
  * source/destination ratio in unsigned 3.19, initial phases a signed 1.20
@@ -179,6 +202,9 @@
 /* the largest scale factor either way, in every plane */
 #define MSR_MAX_RATIO		4
 #define MSR_PITCH_ALIGN		64
+/* the picture, and with the fill on the bars above and left of it */
+#define MSR_MAX_PASSES		3
+#define MSR_MIN_BORDER		4	/* the block's smallest window */
 #define MSR_TIMEOUT_MS		1000
 #define MSR_AUTOSUSPEND_MS	200
 
@@ -350,6 +376,18 @@ static const struct msr_colorfx msr_colorfx[] = {
 };
 
 /**
+ * struct msr_pass - one run of the block over part of the destination
+ * @win: the window it writes
+ * @bw: the width of the window's top-left part that is not filled, the
+ *	picture: 0 fills the whole window, the window's width none of it
+ * @bh: its height
+ */
+struct msr_pass {
+	struct v4l2_rect win;
+	u32 bw, bh;
+};
+
+/**
  * struct msr_dev - the scaler
  * @dev: the platform device
  * @regs: the block's registers
@@ -364,6 +402,11 @@ static const struct msr_colorfx msr_colorfx[] = {
  *	handler or the watchdog takes it to end the job
  * @started: when the frame started
  * @crop: the frame's source rectangle
+ * @pass: the frame's passes over the destination; the last one draws the
+ *	picture
+ * @npass: their number
+ * @ipass: the one the block is running
+ * @border: the border register's value for the frame's passes
  * @watchdog: ends a frame that does not interrupt
  */
 struct msr_dev {
@@ -378,6 +421,9 @@ struct msr_dev {
 	struct msr_ctx *cur;
 	ktime_t started;
 	struct v4l2_rect crop;
+	struct msr_pass pass[MSR_MAX_PASSES];
+	unsigned int npass, ipass;
+	u32 border;
 	struct delayed_work watchdog;
 };
 
@@ -404,6 +450,9 @@ struct msr_filter {
  * @rotation: the rotation register's value, under &msr_dev.hw_lock
  * @alpha: the alpha register's value, under &msr_dev.hw_lock
  * @fx: the picture adjustments and the colour effect, under &msr_dev.hw_lock
+ * @compose: where the picture goes in the destination, under &msr_dev.hw_lock
+ * @fill: fill the destination outside @compose, under &msr_dev.hw_lock
+ * @bg: the fill colour, 0x00BBGGRR, under &msr_dev.hw_lock
  * @turned: the destination is turned by 90 or 270 degrees
  * @filter: the vertical and the horizontal scaler's filters, kept from frame
  *	to frame (a reset clears the block's copy); only the jobs use them
@@ -423,6 +472,9 @@ struct msr_ctx {
 	struct v4l2_rect crop;
 	u32 rotation, alpha;
 	struct msr_fx fx;
+	struct v4l2_rect compose;
+	bool fill;
+	u32 bg;
 	bool turned;
 	struct msr_filter filter[2];
 	struct v4l2_ctrl_handler hdl;
@@ -563,6 +615,17 @@ static u32 msr_pitch_c(const struct msr_fmt *f, u32 bpl)
 	return f->planes == 2 ? bpl * 2 / f->hsub : 0;
 }
 
+/* Packed 4:2:2 destinations have no border fill (iOS's rule) */
+static bool msr_can_fill(const struct msr_fmt *f)
+{
+	return f->planes == 2 || f->hsub == 1;
+}
+
+static bool msr_full(const struct v4l2_rect *r, const struct v4l2_pix_format_mplane *pix)
+{
+	return !r->left && !r->top && r->width == pix->width && r->height == pix->height;
+}
+
 /*
  * Whether a source length scales to a destination length within the filters'
  * range, in luma and in chroma: with different subsampling on either side, a
@@ -670,11 +733,53 @@ static void msr_fill(struct v4l2_pix_format_mplane *pix, const struct msr_fmt *f
 	pix->plane_fmt[0].sizeimage = bpl * h + msr_pitch_c(f, bpl) * (h / f->vsub);
 }
 
+/* The even picture sizes the source crop scales to, in luma and chroma */
+static void msr_out_range(struct msr_ctx *ctx, const struct msr_pipe *p,
+			  u32 *wmin, u32 *wmax, u32 *hmin, u32 *hmax)
+{
+	if (ctx->turned) {
+		msr_dst_range(ctx->crop.height, p->svsub, p->dhsub, wmin, wmax);
+		msr_dst_range(ctx->crop.width, p->shsub, p->dvsub, hmin, hmax);
+	} else {
+		msr_dst_range(ctx->crop.width, p->shsub, p->dhsub, wmin, wmax);
+		msr_dst_range(ctx->crop.height, p->svsub, p->dvsub, hmin, hmax);
+	}
+}
+
+/* A new destination format: the picture fills it again */
+static void msr_set_cap_fmt(struct msr_ctx *ctx, const struct v4l2_pix_format_mplane *pix,
+			    const struct msr_fmt *fmt)
+{
+	unsigned long flags;
+
+	ctx->cap_fmt = *pix;
+	ctx->dst = fmt;
+	spin_lock_irqsave(&ctx->msr->hw_lock, flags);
+	ctx->compose = (struct v4l2_rect){ 0, 0, pix->width, pix->height };
+	spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
+}
+
+/* A compose rectangle inside the destination, that the source crop scales to */
+static void msr_adjust_compose(struct msr_ctx *ctx, struct v4l2_rect *r)
+{
+	struct msr_pipe p = msr_ctx_pipe(ctx, &ctx->fx);
+	u32 bw = ctx->cap_fmt.width, bh = ctx->cap_fmt.height;
+	u32 wmin, wmax, hmin, hmax, w, h;
+
+	msr_out_range(ctx, &p, &wmin, &wmax, &hmin, &hmax);
+	w = min(clamp_t(u32, ALIGN(r->width, 2), wmin, wmax), bw);
+	h = min(clamp_t(u32, ALIGN(r->height, 2), hmin, hmax), bh);
+	r->left = clamp_t(s32, r->left, 0, bw - w) & ~1;
+	r->top = clamp_t(s32, r->top, 0, bh - h) & ~1;
+	r->width = w;
+	r->height = h;
+}
+
 /* A crop rectangle inside the source, that scales to the destination */
 static void msr_adjust_crop(struct msr_ctx *ctx, struct v4l2_rect *r)
 {
 	struct msr_pipe p = msr_ctx_pipe(ctx, &ctx->fx);
-	struct msr_orient o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, &p, ctx->turned);
+	struct msr_orient o = msr_orient(ctx->compose.width, ctx->compose.height, &p, ctx->turned);
 	u32 sw = ctx->out_fmt.width, sh = ctx->out_fmt.height;
 	u32 wmin, wmax, hmin, hmax, w, h;
 
@@ -982,11 +1087,11 @@ static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step
 
 /* One scaler: the filters for its luma and chroma steps, the steps and phases */
 static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 base,
-			       unsigned int taps, u32 src, u32 dst, u8 ssub, u8 dsub)
+			       unsigned int taps, u32 src, u32 dst, u8 ssub, u8 dsub, bool on)
 {
 	u32 step_y = msr_step(src, dst), step_c = msr_step(src / ssub, dst / dsub);
 
-	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE) {
+	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE && !on) {
 		msr_w(msr, base + MSR_SC_ENABLE, 0);
 		return;
 	}
@@ -999,20 +1104,106 @@ static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 ba
 	msr_w(msr, base + MSR_SC_ENABLE, 1);
 }
 
+/* The fill colour, 0x00BBGGRR, in the destination's channels */
+static u32 msr_border_color(const struct msr_fmt *df, const struct v4l2_pix_format_mplane *dpix,
+			    u32 bg)
+{
+	s32 rgb[3] = {
+		MSR_Q_FRAC((s32)(bg & 0xff), 255), MSR_Q_FRAC((s32)(bg >> 8 & 0xff), 255),
+		MSR_Q_FRAC((s32)(bg >> 16 & 0xff), 255),
+	};
+	u8 kind = msr_csc_kind(df, dpix);
+	s32 c[3];
+	unsigned int i, j;
+
+	if (df->kind == MSR_GREY)
+		kind = MSR_CSC_YUV(MSR_CSC_REF_ENC, 1);
+	if (kind == MSR_CSC_RGB) {
+		memcpy(c, rgb, sizeof(c));
+	} else {
+		struct msr_affine a = msr_affine_matrix(msr_ycc_from_rgb[MSR_CSC_ENC(kind)]);
+		struct msr_affine r = msr_affine_range(kind, true);
+
+		msr_affine_mul(&a, &r, &a);
+		for (i = 0; i < 3; i++) {
+			s64 v = (s64)a.o[i] << MSR_Q;
+
+			for (j = 0; j < 3; j++)
+				v += (s64)a.m[3 * i + j] * rgb[j];
+			c[i] = DIV_S64_ROUND_CLOSEST(v, MSR_Q_ONE);
+		}
+	}
+	/* 8 bits, as the colour comes, widened as the block widens samples */
+	for (i = 0; i < 3; i++) {
+		c[i] = clamp(DIV_ROUND_CLOSEST(c[i] * 255, MSR_Q_ONE), 0, 255);
+		c[i] = c[i] << 2 | c[i] >> 6;
+	}
+	return MSR_BORDER_ENABLE | MSR_BORDER_ALPHA | FIELD_PREP(MSR_BORDER_C0, c[0]) |
+	       FIELD_PREP(MSR_BORDER_C1, c[1]) | FIELD_PREP(MSR_BORDER_C2, c[2]);
+}
+
+/*
+ * The passes over the destination. Without the fill, one: the picture at the
+ * compose rectangle. With it, the bars above and left of the picture first,
+ * each at least the block's minimum size (the picture covers any overlap),
+ * then the picture in a window to the destination's right and bottom edges,
+ * filling the rest.
+ */
+static unsigned int msr_plan(struct msr_pass *ps, const struct v4l2_rect *c,
+			     const struct v4l2_pix_format_mplane *dpix, bool fill)
+{
+	u32 bw = dpix->width, bh = dpix->height;
+	unsigned int n = 0;
+
+	if (fill && c->top)
+		ps[n++] = (struct msr_pass){ { 0, 0, bw, max_t(u32, c->top, MSR_MIN_BORDER) } };
+	if (fill && c->left)
+		ps[n++] = (struct msr_pass){ { 0, c->top, max_t(u32, c->left, MSR_MIN_BORDER),
+					       bh - c->top } };
+	ps[n] = (struct msr_pass){ *c, c->width, c->height };
+	if (fill) {
+		ps[n].win.width = bw - c->left;
+		ps[n].win.height = bh - c->top;
+	}
+	return n + 1;
+}
+
+/* A pass's window and border; the rest of the frame stays as programmed */
+static void msr_program_pass(struct msr_dev *msr, const struct msr_fmt *df,
+			     const struct msr_pass *ps)
+{
+	const struct v4l2_rect *w = &ps->win;
+	bool border = ps->bw < w->width || ps->bh < w->height;
+
+	msr_w(msr, MSR_DST + MSR_PL_OFFSET_Y,
+	      FIELD_PREP(MSR_PL_OFFSET_X, w->left) | FIELD_PREP(MSR_PL_OFFSET_YPOS, w->top));
+	msr_w(msr, MSR_DST + MSR_PL_OFFSET_C,
+	      FIELD_PREP(MSR_PL_OFFSET_X, w->left / df->hsub) |
+	      FIELD_PREP(MSR_PL_OFFSET_YPOS, w->top / df->vsub));
+	msr_w(msr, MSR_DST + MSR_PL_SIZE,
+	      FIELD_PREP(MSR_PL_SIZE_W, w->width) | FIELD_PREP(MSR_PL_SIZE_H, w->height));
+	msr_w(msr, MSR_BORDER, border ? msr->border : 0);
+	msr_w(msr, MSR_BORDER_ORIGIN_Y,
+	      FIELD_PREP(MSR_PL_SIZE_W, ps->bw) | FIELD_PREP(MSR_PL_SIZE_H, ps->bh));
+	msr_w(msr, MSR_BORDER_ORIGIN_C,
+	      FIELD_PREP(MSR_PL_SIZE_W, ps->bw / df->hsub) |
+	      FIELD_PREP(MSR_PL_SIZE_H, ps->bh / df->vsub));
+}
+
 static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
-			  const struct v4l2_rect *crop, u32 rotation, u32 alpha,
-			  const struct msr_fx *fx, struct vb2_v4l2_buffer *src,
-			  struct vb2_v4l2_buffer *dst)
+			  const struct v4l2_rect *crop, const struct v4l2_rect *compose,
+			  u32 rotation, u32 alpha, const struct msr_fx *fx,
+			  struct vb2_v4l2_buffer *src, struct vb2_v4l2_buffer *dst)
 {
 	struct msr_dev *msr = ctx->msr;
 	const struct msr_fmt *sf = ctx->src, *df = ctx->dst;
 	u32 sbpl = ctx->out_fmt.plane_fmt[0].bytesperline;
 	u32 dbpl = ctx->cap_fmt.plane_fmt[0].bytesperline;
-	u32 dw = ctx->cap_fmt.width, dh = ctx->cap_fmt.height;
+	u32 dw = compose->width, dh = compose->height;
 	dma_addr_t s = vb2_dma_contig_plane_dma_addr(&src->vb2_buf, 0);
 	dma_addr_t d = vb2_dma_contig_plane_dma_addr(&dst->vb2_buf, 0);
 	dma_addr_t sc = s + sbpl * ctx->out_fmt.height;
-	dma_addr_t dc = d + dbpl * dh;
+	dma_addr_t dc = d + dbpl * ctx->cap_fmt.height;
 	bool turned = rotation & 1;
 	unsigned long flags;
 
@@ -1036,15 +1227,16 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
 	if (turned) {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->width, dh,
-				   p->shsub, p->dvsub);
+				   p->shsub, p->dvsub, false);
 		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->height, dw,
-				   p->svsub, p->dhsub);
+				   p->svsub, p->dhsub, msr->border);
 	} else {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->height, dh,
-				   p->svsub, p->dvsub);
+				   p->svsub, p->dvsub, false);
 		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->width, dw,
-				   p->shsub, p->dhsub);
+				   p->shsub, p->dhsub, msr->border);
 	}
+	msr_program_pass(msr, df, &msr->pass[0]);
 
 	msr_w(msr, MSR_IRQ_STATUS, MSR_IRQ_ALL);
 	msr_w(msr, MSR_IRQ_EN, MSR_IRQ_ALL);
@@ -1087,23 +1279,28 @@ static void msr_device_run(void *priv)
 	struct msr_dev *msr = ctx->msr;
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
+	struct v4l2_rect crop, compose;
 	struct msr_orient o;
-	struct v4l2_rect crop;
 	struct msr_pipe p;
 	struct msr_fx fx;
 	unsigned long flags;
-	u32 rotation, alpha;
+	u32 rotation, alpha, bg;
+	bool fill;
 
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	crop = ctx->crop;
+	compose = ctx->compose;
 	rotation = ctx->rotation;
 	alpha = ctx->alpha;
 	fx = ctx->fx;
+	fill = ctx->fill;
+	bg = ctx->bg;
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	p = msr_ctx_pipe(ctx, &fx);
+	fill = fill && msr_can_fill(ctx->dst) && !msr_full(&compose, &ctx->cap_fmt);
 
 	/* a format or crop set while the other queue streamed can be out of range */
-	o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, &p, rotation & 1);
+	o = msr_orient(compose.width, compose.height, &p, rotation & 1);
 	if (!msr_compatible(ctx->src, ctx->dst) ||
 	    !msr_scale_ok(crop.width, o.w, p.shsub, o.hsub) ||
 	    !msr_scale_ok(crop.height, o.h, p.svsub, o.vsub)) {
@@ -1117,8 +1314,11 @@ static void msr_device_run(void *priv)
 		msr_job_done(msr, ctx, VB2_BUF_STATE_ERROR);
 		return;
 	}
+	msr->npass = msr_plan(msr->pass, &compose, &ctx->cap_fmt, fill);
+	msr->ipass = 0;
+	msr->border = fill ? msr_border_color(ctx->dst, &ctx->cap_fmt, bg) : 0;
 	msr_reset(msr);
-	msr_run_frame(ctx, &p, &crop, rotation, alpha, &fx, src, dst);
+	msr_run_frame(ctx, &p, &crop, &compose, rotation, alpha, &fx, src, dst);
 	mod_delayed_work(system_wq, &msr->watchdog, msecs_to_jiffies(MSR_TIMEOUT_MS));
 }
 
@@ -1140,16 +1340,25 @@ static irqreturn_t msr_irq(int irq, void *data)
 	/* the registers are only read while a frame holds the power */
 	if (ctx)
 		st = msr_r(msr, MSR_IRQ_STATUS);
+	ok = (st & MSR_IRQ_DONE) && !(st & MSR_IRQ_ERRORS);
 	if (st) {
-		msr_w(msr, MSR_IRQ_EN, 0);
 		msr_w(msr, MSR_IRQ_STATUS, st);
+		if (ok && msr->ipass + 1 < msr->npass) {
+			/* the next pass: only the window changes */
+			msr_program_pass(msr, ctx->dst, &msr->pass[++msr->ipass]);
+			msr_w(msr, MSR_UPDATE_MASK, MSR_UPDATE_ALL);
+			msr->started = ktime_get();
+			writel(1, msr->regs + MSR_START);
+			spin_unlock(&msr->hw_lock);
+			return IRQ_HANDLED;
+		}
+		msr_w(msr, MSR_IRQ_EN, 0);
 		msr->cur = NULL;
 	}
 	spin_unlock(&msr->hw_lock);
 	if (!st)
 		return IRQ_NONE;
 	cancel_delayed_work(&msr->watchdog);
-	ok = (st & MSR_IRQ_DONE) && !(st & MSR_IRQ_ERRORS);
 	if (ok)
 		dev_dbg(msr->dev, "%ux%u %p4cc -> %ux%u %p4cc: %lld us\n",
 			msr->crop.width, msr->crop.height, &ctx->src->fourcc,
@@ -1367,13 +1576,7 @@ static const struct msr_fmt *msr_try(struct msr_ctx *ctx, struct v4l2_format *f)
 	msr_cap_colorimetry(pix, fmt, &ctx->out_fmt, ctx->src);
 	/* a size the source crop scales to, in luma and chroma */
 	p = msr_pipe(ctx->src, &ctx->out_fmt, fmt, pix, &ctx->fx);
-	if (ctx->turned) {
-		msr_dst_range(ctx->crop.height, p.svsub, p.dhsub, &wmin, &wmax);
-		msr_dst_range(ctx->crop.width, p.shsub, p.dvsub, &hmin, &hmax);
-	} else {
-		msr_dst_range(ctx->crop.width, p.shsub, p.dhsub, &wmin, &wmax);
-		msr_dst_range(ctx->crop.height, p.svsub, p.dvsub, &hmin, &hmax);
-	}
+	msr_out_range(ctx, &p, &wmin, &wmax, &hmin, &hmax);
 	pix->width = clamp(pix->width, wmin, wmax);
 	pix->height = clamp(pix->height, hmin, hmax);
 	msr_fill(pix, fmt);
@@ -1411,14 +1614,13 @@ static int msr_s_fmt(struct file *file, void *priv, struct v4l2_format *f)
 				.fmt.pix_mp = ctx->cap_fmt,
 			};
 
-			ctx->dst = msr_try(ctx, &cf);
-			ctx->cap_fmt = cf.fmt.pix_mp;
+			fmt = msr_try(ctx, &cf);
+			msr_set_cap_fmt(ctx, &cf.fmt.pix_mp, fmt);
 		} else {
 			msr_cap_colorimetry(&ctx->cap_fmt, ctx->dst, &ctx->out_fmt, ctx->src);
 		}
 	} else {
-		ctx->cap_fmt = f->fmt.pix_mp;
-		ctx->dst = fmt;
+		msr_set_cap_fmt(ctx, &f->fmt.pix_mp, fmt);
 	}
 	return 0;
 }
@@ -1427,6 +1629,26 @@ static int msr_g_selection(struct file *file, void *priv, struct v4l2_selection 
 {
 	struct msr_ctx *ctx = file_to_ctx(file);
 
+	if (s->type == V4L2_BUF_TYPE_VIDEO_CAPTURE) {
+		switch (s->target) {
+		case V4L2_SEL_TGT_COMPOSE:
+			s->r = ctx->compose;
+			return 0;
+		case V4L2_SEL_TGT_COMPOSE_PADDED:
+			/* what a frame writes */
+			if (!ctx->fill || !msr_can_fill(ctx->dst)) {
+				s->r = ctx->compose;
+				return 0;
+			}
+			fallthrough;
+		case V4L2_SEL_TGT_COMPOSE_DEFAULT:
+		case V4L2_SEL_TGT_COMPOSE_BOUNDS:
+			s->r = (struct v4l2_rect){ 0, 0, ctx->cap_fmt.width, ctx->cap_fmt.height };
+			return 0;
+		default:
+			return -EINVAL;
+		}
+	}
 	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT)
 		return -EINVAL;
 	switch (s->target) {
@@ -1442,12 +1664,19 @@ static int msr_g_selection(struct file *file, void *priv, struct v4l2_selection 
 	}
 }
 
-/* The crop can change while streaming; the next frame takes it */
+/* The crop and the compose rectangle can change while streaming; the next frame takes them */
 static int msr_s_selection(struct file *file, void *priv, struct v4l2_selection *s)
 {
 	struct msr_ctx *ctx = file_to_ctx(file);
 	unsigned long flags;
 
+	if (s->type == V4L2_BUF_TYPE_VIDEO_CAPTURE && s->target == V4L2_SEL_TGT_COMPOSE) {
+		msr_adjust_compose(ctx, &s->r);
+		spin_lock_irqsave(&ctx->msr->hw_lock, flags);
+		ctx->compose = s->r;
+		spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
+		return 0;
+	}
 	if (s->type != V4L2_BUF_TYPE_VIDEO_OUTPUT || s->target != V4L2_SEL_TGT_CROP)
 		return -EINVAL;
 	msr_adjust_crop(ctx, &s->r);
@@ -1480,7 +1709,7 @@ static u32 msr_rotation(int degrees, bool hflip, bool vflip)
 static int msr_set_fx(struct msr_ctx *ctx, const struct msr_fx *fx)
 {
 	struct msr_pipe p = msr_ctx_pipe(ctx, fx);
-	struct msr_orient o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, &p, ctx->turned);
+	struct msr_orient o = msr_orient(ctx->compose.width, ctx->compose.height, &p, ctx->turned);
 	unsigned long flags;
 	bool fits;
 
@@ -1497,8 +1726,7 @@ static int msr_set_fx(struct msr_ctx *ctx, const struct msr_fx *fx)
 			.fmt.pix_mp = ctx->cap_fmt,
 		};
 
-		msr_try(ctx, &cf);
-		ctx->cap_fmt = cf.fmt.pix_mp;
+		msr_set_cap_fmt(ctx, &cf.fmt.pix_mp, msr_try(ctx, &cf));
 	}
 	return 0;
 }
@@ -1522,8 +1750,7 @@ static int msr_set_rotation(struct msr_ctx *ctx, struct v4l2_ctrl *ctrl)
 			return -EBUSY;
 		ctx->turned = turned;
 		swap(cf.fmt.pix_mp.width, cf.fmt.pix_mp.height);
-		msr_try(ctx, &cf);
-		ctx->cap_fmt = cf.fmt.pix_mp;
+		msr_set_cap_fmt(ctx, &cf.fmt.pix_mp, msr_try(ctx, &cf));
 	}
 	spin_lock_irqsave(&ctx->msr->hw_lock, flags);
 	ctx->rotation = msr_rotation(degrees, hflip, vflip);
@@ -1566,6 +1793,15 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_COLORFX_CBCR:
 		fx.cbcr = ctrl->val;
 		break;
+	case V4L2_CID_BG_COLOR:
+	case V4L2_CID_APPLE_MSR_FILL:
+		spin_lock_irqsave(&ctx->msr->hw_lock, flags);
+		if (ctrl->id == V4L2_CID_BG_COLOR)
+			ctx->bg = ctrl->val;
+		else
+			ctx->fill = ctrl->val;
+		spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
+		return 0;
 	default:
 		return -EINVAL;
 	}
@@ -1576,6 +1812,15 @@ static const struct v4l2_ctrl_ops msr_ctrl_ops = {
 	.s_ctrl = msr_s_ctrl,
 };
 
+static const struct v4l2_ctrl_config msr_ctrl_fill = {
+	.ops = &msr_ctrl_ops,
+	.id = V4L2_CID_APPLE_MSR_FILL,
+	.name = "Fill Outside Compose",
+	.type = V4L2_CTRL_TYPE_BOOLEAN,
+	.max = 1,
+	.step = 1,
+};
+
 static int msr_ctrls_init(struct msr_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
@@ -1584,7 +1829,7 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(msr_colorfx); i++)
 		fx_skip &= ~BIT_ULL(msr_colorfx[i].id);
-	v4l2_ctrl_handler_init(hdl, 10);
+	v4l2_ctrl_handler_init(hdl, 12);
 	ctx->rotate = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->hflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->vflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
@@ -1598,6 +1843,9 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 	v4l2_ctrl_new_std_menu(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX, V4L2_COLORFX_SET_CBCR,
 			       fx_skip, V4L2_COLORFX_NONE);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX_CBCR, 0, 0xffff, 1, 0x8080);
+	/* letterboxing: the destination outside the compose rectangle */
+	v4l2_ctrl_new_custom(hdl, &msr_ctrl_fill, NULL);
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_BG_COLOR, 0, 0xffffff, 1, 0);
 	if (hdl->error) {
 		int ret = hdl->error;
 
@@ -1660,6 +1908,7 @@ static int msr_open(struct file *file)
 	msr_colorimetry(&ctx->out_fmt, ctx->src);
 	ctx->cap_fmt = ctx->out_fmt;
 	ctx->crop = (struct v4l2_rect){ 0, 0, ctx->out_fmt.width, ctx->out_fmt.height };
+	ctx->compose = ctx->crop;
 	ctx->alpha = FIELD_MAX(MSR_ALPHA_VAL);
 	ctx->fx = MSR_FX_DEFAULT;
 	ret = msr_ctrls_init(ctx);

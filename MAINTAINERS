@@ -2139,7 +2139,9 @@ M:	Jeroen Trappers <jeroen.trappers@gmail.com>
 L:	linux-media@vger.kernel.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/media/apple,s8000-scaler.yaml
+F:	Documentation/userspace-api/media/drivers/apple-msr.rst
 F:	drivers/media/platform/apple/msr/
+F:	include/uapi/linux/apple-msr.h
 
 APPLE SMC DRIVER
 M:	Henrik Rydberg <rydberg@bitmath.org>
