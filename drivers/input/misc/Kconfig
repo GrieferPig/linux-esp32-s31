@@ -90,6 +90,18 @@ config INPUT_AD714X_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called ad714x-spi.
 
+config INPUT_AD7149_BUTTON
+	tristate "Analog Devices AD7147/AD7149 force button"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say Y here for a button read as force by an AD7147 or AD7149
+	  capacitance-to-digital converter, such as the solid-state Home
+	  button of the iPhone 7.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ad7149-button.
+
 config INPUT_ARIEL_PWRBUTTON
 	tristate "Dell Wyse 3020 Power Button Driver"
 	depends on SPI
