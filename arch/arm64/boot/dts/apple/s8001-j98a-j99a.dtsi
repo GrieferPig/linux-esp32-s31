@@ -29,6 +29,25 @@
 	apple,always-on; /* LPDDR4 interface */
 };
 
+&spi3 {
+	status = "okay";
+};
+
+&touchclk {
+	status = "okay";
+};
+
+/*
+ * Both boards' ADT name the controller multi-touch,j99a, personality K1F18,2
+ * (multi-touch hid-merge-personality).
+ */
+&touchscreen {
+	compatible = "apple,j99a-touchscreen";
+	firmware-name = "apple/j99a-touch-K1F18,2.z2fw";
+	touchscreen-size-x = <2048>;
+	touchscreen-size-y = <2732>;
+};
+
 /*
  * Wi-Fi and Bluetooth: BCM4350C5 (WhitezinA/WhitezinB). The IPSW carries this chip's Wi-Fi
  * firmware for these modules, and BlueTool its Patchrams.
