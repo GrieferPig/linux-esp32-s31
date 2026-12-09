@@ -4,10 +4,10 @@
  *
  * Copyright (c) 2026 kiki <kieran@lavato.net>
  *
- * The ADT calls these tempsensor0 to tempsensor8 on T8020 and gives every
- * register offset by name. Two kinds, which is why there are two compatibles:
- * the PMGR die sensors are 32 bit and evenly spaced, the CPU cluster ones are
- * 64 bit and are not.
+ * The ADT calls these tempsensor0 to tempsensor8 on T8020 (and tempsensor0
+ * to tempsensor5 on T8030) and gives every register offset by name. The PMGR
+ * die sensors are 32 bit and evenly spaced; the CPU cluster sensors are 64 bit
+ * on T8020 and 32 bit on T8030.
  *
  * Each sensor can also accumulate readings into a sum and a count, but iBoot
  * leaves those at zero, so this reads readBK, a single reading.
@@ -75,6 +75,38 @@ static const struct apple_temp_soc t8020_acce = {
 	.sensors = t8020_acce_sensors,
 	.count = ARRAY_SIZE(t8020_acce_sensors),
 	.wide = true,
+};
+
+/* /arm-io/tempsensor0 and 1 (tempsensor2 at +0x28000 reads zero on D431). */
+static const struct apple_temp_sensor t8030_pmgr_sensors[] = {
+	{ "SOC die 0", 0x20000 },
+	{ "SOC die 1", 0x24000 },
+};
+
+/* /arm-io/tempsensor3 and 4, the Lightning P cluster cores (32-bit reads). */
+static const struct apple_temp_sensor t8030_acc_sensors[] = {
+	{ "ACCp0", 0x2000 },
+	{ "ACCp1", 0x2400 },
+};
+
+/* /arm-io/tempsensor5, the Thunder E cluster (32-bit read). */
+static const struct apple_temp_sensor t8030_acce_sensors[] = {
+	{ "ACCe", 0x2000 },
+};
+
+static const struct apple_temp_soc t8030_pmgr = {
+	.sensors = t8030_pmgr_sensors,
+	.count = ARRAY_SIZE(t8030_pmgr_sensors),
+};
+
+static const struct apple_temp_soc t8030_acc = {
+	.sensors = t8030_acc_sensors,
+	.count = ARRAY_SIZE(t8030_acc_sensors),
+};
+
+static const struct apple_temp_soc t8030_acce = {
+	.sensors = t8030_acce_sensors,
+	.count = ARRAY_SIZE(t8030_acce_sensors),
 };
 
 struct apple_temp {
@@ -186,6 +218,9 @@ static const struct of_device_id apple_temp_of_table[] = {
 	{ .compatible = "apple,t8020-pmgr-tempsensor", .data = &t8020_pmgr },
 	{ .compatible = "apple,t8020-acc-tempsensor", .data = &t8020_acc },
 	{ .compatible = "apple,t8020-acce-tempsensor", .data = &t8020_acce },
+	{ .compatible = "apple,t8030-pmgr-tempsensor", .data = &t8030_pmgr },
+	{ .compatible = "apple,t8030-acc-tempsensor", .data = &t8030_acc },
+	{ .compatible = "apple,t8030-acce-tempsensor", .data = &t8030_acce },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_temp_of_table);
