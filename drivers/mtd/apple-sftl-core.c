@@ -5291,12 +5291,31 @@ int apple_sftl_check_save(struct apple_sftl *sftl)
 	ret = site == U32_MAX ? -ENOSPC :
 	      sftl_save_image(sftl, sftl_save_site(sftl), site, jiffies + SFTL_CLAIM_TIMEOUT,
 			      &snap, &image, &stage);
-	if (ret)
+	if (ret) {
 		dev_warn(sftl->ppn->dev, "save check: %s refused (%d): no save can be published\n",
 			 stage, ret);
-	else
-		dev_info(sftl->ppn->dev, "save check: %u records into block %u, accepted\n",
-			 image->count, site);
+	} else {
+		struct apple_sftl_layout layout;
+		u64 saved = 0, live = 0;
+		u32 block, sum = 0;
+
+		/* The loaded context's cached stat 9 and table sum, and the live
+		 * total the save carries instead.
+		 */
+		if (apple_sftl_records_layout(snap->opaque, snap->nr_opaque, &layout) &&
+		    snap->nr_opaque >= layout.opaque_records) {
+			saved = get_unaligned_le64(snap->opaque[layout.stats_start].data +
+						   4 + 8 * 16 + 8);
+			for (block = 0; block < layout.subblocks; block++)
+				sum += get_unaligned_le16(snap->opaque[layout.sb_start + block /
+							  (APPLE_SFTL_CHUNK / 8)].data +
+							  block % (APPLE_SFTL_CHUNK / 8) * 8 + 2);
+		}
+		apple_sftl_account_stat(image, 9, &live);
+		dev_info(sftl->ppn->dev,
+			 "save check: %u records into block %u, accepted (stat 9 %llu, table valid %u, live %llu)\n",
+			 image->count, site, saved, sum, live);
+	}
 	apple_sftl_checkpoint_free(image);
 	apple_sftl_snapshot_free(snap);
 out:
