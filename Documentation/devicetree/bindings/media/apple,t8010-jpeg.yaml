@@ -10,13 +10,18 @@ maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  One core of the Apple A10's JPEG codec. The A10 has two identical cores,
-  each behind a DART of its own. A core decodes baseline JPEG, parsing the
-  markers itself, and encodes pictures into whole JPEG files.
+  One core of the Apple JPEG codec found on the A10 (T8010) and later SoCs.
+  Each SoC has two identical cores, each behind a DART of its own. A core
+  decodes baseline JPEG, parsing the markers itself, and encodes pictures
+  into whole JPEG files.
 
 properties:
   compatible:
-    const: apple,t8010-jpeg
+    oneOf:
+      - const: apple,t8010-jpeg
+      - items:
+          - const: apple,t8030-jpeg
+          - const: apple,t8010-jpeg
 
   reg:
     maxItems: 1
