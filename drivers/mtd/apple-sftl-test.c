@@ -4436,6 +4436,8 @@ struct t16_fixture {
 	u16 fill_first, fill_count;	/* the only free blocks, one lane each */
 	bool stats;		/* the native statistics carry stat 9 = 1024 */
 	bool new_epoch_zero;	/* the new block's records keep user epoch 0 */
+	u32 cut_context;	/* context pages programmed before a power cut */
+	u32 context_programs;
 	u32 pad_block;		/* the block of the last pad record programmed */
 	DECLARE_BITMAP(erased_since, T16_BLOCKS);
 };
@@ -4959,6 +4961,9 @@ static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
 	kfree(page_buf);
 	if (ret)
 		return ret;
+	/* A power cut: this and every later context page stays blank. */
+	if (oob[0] == 0x1f && f->cut_context && ++f->context_programs > f->cut_context)
+		return -EIO;
 	if (get_unaligned_le32(oob + 8) == 0xffff0000)
 		f->pad_block = block;
 	if (f->sparse) {
@@ -6601,6 +6606,89 @@ static void sftl_test_n42_checkpoint_reload(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/*
+ * Power is cut three pages into a save. 12H321 fails that generation ("tree
+ * not fully loaded"), loads the previous one and erases the cut site; so
+ * does this loader, which stays writable. Then a save completes.
+ */
+static void sftl_test_n42_checkpoint_torn(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 lba, torn = 0, heads;
+	u64 before;
+	u8 *data, *raw;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	raw = kunit_kmalloc(test, T16_RAW, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	before = info.checkpoint_sequence;
+	for (lba = 0; lba < 64; lba += 4) {
+		u32 i;
+
+		for (i = 0; i < 4; i++)
+			t16_round_page(data + i * 4096, 60000 + lba + i, 2);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000 + lba, data, 4), 0);
+	}
+	f->cut_context = 3;
+	f->context_programs = 0;
+	KUNIT_EXPECT_NE(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->cut_context = 0;
+	heads = t16_context_heads(f, raw, &torn);
+	KUNIT_EXPECT_EQ(test, heads, 2U);
+	KUNIT_ASSERT_NE(test, torn, T16_CONTEXT);
+
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, before);
+	for (lba = 0; lba < 64; lba++) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60000 + lba, data), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), 60000 + lba);
+	}
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	/* The first write erases the cut site before anything else, and takes
+	 * the sequence after the last data, as 12H321 resumes.
+	 */
+	t16_round_page(data, 60100, 3);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60100, data, 1), 0);
+	KUNIT_EXPECT_TRUE(test, t16_page_blank(f, torn, 0, 0, raw));
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	/* No seal: the journal alone must replay without a gap. */
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.sequence);
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60100, data), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(data + 8), 3U);
+	t16_round_page(data, 60101, 3);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60101, data, 1), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.checkpoint_sequence, before);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+	t16_expect_save(test, f, sftl, NULL);
+	for (lba = 0; lba < 64; lba++) {
+		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60000 + lba, data), 0);
+		KUNIT_EXPECT_EQ(test, get_unaligned_le32(data), 60000 + lba);
+	}
+	KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, 60100, data), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(data + 8), 3U);
+	apple_sftl_free(sftl);
+}
 
 static void sftl_test_64gb_8k_reuse_blank_dirty(struct kunit *test)
 {
@@ -6743,6 +6831,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_n42_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_reuse_dirty_not_blank),
 	KUNIT_CASE(sftl_test_n42_checkpoint_reload),
+	KUNIT_CASE(sftl_test_n42_checkpoint_torn),
 	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_fill),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_sandisk_read_only),
