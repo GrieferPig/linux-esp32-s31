@@ -96,23 +96,6 @@
 		};
 	};
 
-	/*
-	 * The loop gains are the A9/A10 die controller's, with a CPU-only
-	 * actuator. iOS 8 on the iPhone 5 has no kernel die controller; its
-	 * ThermalMonitor die target supplies the release point.
-	 */
-	dietempctl {
-		compatible = "apple,s5l8950-dietempctl";
-		thermal-sensors = <&die_temp 0>, <&die_temp 3>;
-		apple,cpu = <&cpu0>;
-		apple,target-millicelsius = <85000>;
-		apple,failsafe-target-millicelsius = <85000>;
-		apple,release-millicelsius = <75000>;
-		apple,loop-interval-ms = <10>;
-		apple,loop-kp = <0x103333>;
-		apple,loop-kits = <0x1687>;
-	};
-
 	pmu-hwmon {
 		compatible = "iio-hwmon";
 		io-channels = <&pmu_adc 0x02>, <&pmu_adc 0x08>, <&pmu_adc 0x0a>,
