@@ -14,6 +14,172 @@
 		als0 = &als29;	/* the loader copies the ADT's alsCalibration here */
 		als1 = &als5c;	/* the same record set, for the sensor at 0x5c */
 	};
+
+	/*
+	 * Quad speakers: MCA3 playing to four MAX98721 amplifiers on one
+	 * 8-slot TDM link (audio-graph-card2 "semi-multi"). Slots 0..3 feed
+	 * CN Left (i2c1 0x31), CN Right (i2c1 0x34), FH Left (i2c2 0x31), and
+	 * FH Right (i2c2 0x34), the order of the ADT's speaker-config records.
+	 */
+	sound_speakers: sound-speakers {
+		compatible = "audio-graph-card2";
+		label = "S8001 Speakers";
+		links = <&mca3_port>;
+
+		multi {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			ports@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+
+					speakers_cpu_ep: endpoint {
+						remote-endpoint = <&mca3_ep>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+
+					speaker_amp0_ep: endpoint {
+						remote-endpoint = <&amp0_ep>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+
+					speaker_amp1_ep: endpoint {
+						remote-endpoint = <&amp1_ep>;
+					};
+				};
+
+				port@3 {
+					reg = <3>;
+
+					speaker_amp2_ep: endpoint {
+						remote-endpoint = <&amp2_ep>;
+					};
+				};
+
+				port@4 {
+					reg = <4>;
+
+					speaker_amp3_ep: endpoint {
+						remote-endpoint = <&amp3_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/*
+ * The amplifiers take their filter, limiter and boost settings from the
+ * ADT's speaker-config (i2c1/audio-speaker-cn-left, iPadOS 16.7.16, the same
+ * on both boards): a lower gain (0x15) and boost current limit than the
+ * driver's default record.
+ */
+&i2c1 {
+	speaker_cn_left: amplifier@31 {
+		compatible = "maxim,max98721";
+		reg = <0x31>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "CN Left";
+		apple,speaker-config = /bits/ 8 <0xd1 0x15 0x00 0x2a 0x00 0x84 0x00 0x12
+						 0x01 0x00 0x28 0xf0 0x00 0x00 0x00 0xff>;
+
+		port {
+			amp0_ep: endpoint {
+				remote-endpoint = <&speaker_amp0_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <1>;		/* slot 0 */
+			};
+		};
+	};
+
+	speaker_cn_right: amplifier@34 {
+		compatible = "maxim,max98721";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "CN Right";
+		apple,speaker-config = /bits/ 8 <0xd1 0x15 0x00 0x2a 0x00 0x84 0x00 0x12
+						 0x01 0x00 0x28 0x0f 0x00 0x00 0x00 0xff>;
+
+		port {
+			amp1_ep: endpoint {
+				remote-endpoint = <&speaker_amp1_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 1>;		/* slot 1 */
+			};
+		};
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	speaker_fh_left: amplifier@31 {
+		compatible = "maxim,max98721";
+		reg = <0x31>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "FH Left";
+		apple,speaker-config = /bits/ 8 <0xd1 0x15 0x00 0x2b 0x00 0x84 0x00 0x12
+						 0x01 0x00 0x28 0x00 0xf0 0x00 0x00 0xff>;
+
+		port {
+			amp2_ep: endpoint {
+				remote-endpoint = <&speaker_amp2_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 0 1>;		/* slot 2 */
+			};
+		};
+	};
+
+	speaker_fh_right: amplifier@34 {
+		compatible = "maxim,max98721";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "FH Right";
+		apple,speaker-config = /bits/ 8 <0xd1 0x15 0x00 0x2b 0x00 0x84 0x00 0x12
+						 0x01 0x00 0x28 0x00 0x0f 0x00 0x00 0xff>;
+
+		port {
+			amp3_ep: endpoint {
+				remote-endpoint = <&speaker_amp3_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 0 0 1>;	/* slot 3 */
+			};
+		};
+	};
+};
+
+/*
+ * ADT mca3 function-i2s_route: aud3 -> pin3, and function-i2s_route0:
+ * aud3 -> pin2. The CN amplifiers play with the first alone, the FH
+ * amplifiers need the second.
+ */
+&mca3 {
+	apple,i2s-switch = <&i2s_switch 3 3>, <&i2s_switch 3 2>;
+	status = "okay";
+
+	mca3_port: port {
+		mca3_ep: endpoint {
+			remote-endpoint = <&speakers_cpu_ep>;
+			format = "dsp_a";
+			bitclock-master;
+			frame-master;
+		};
+	};
 };
 
 &dwi_bl {
