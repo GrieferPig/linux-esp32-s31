@@ -52,12 +52,39 @@
 /* DRAM is at 0x8_0000_0000; the bus dma-ranges hand out 32-bit addresses. */
 #define REMAP_TO_DRAM			(REMAP_EN | FIELD_PREP(REMAP_UPPER, 0x8))
 
-/* D2365 accessory LDO (LDO5) */
-#define D2365_LDO5_ENABLE		0x0310
-#define D2365_LDO5_EN			BIT(0)
-/* Keeps the rail up while the system sleeps. */
-#define D2365_LDO5_SLEEP_EN		GENMASK(3, 1)
-#define D2365_LDO5_SWITCH		0x2603
+/* Accessory LDO (LDO5): the enable bit of its control register */
+#define LDO5_EN				BIT(0)
+
+/* Where the PMIC keeps the accessory LDO and its switch. */
+struct apple_usb_role_pmic {
+	u16 ldo5;
+	u16 ldo5_switch;
+	/* Keeps the rail up while the system sleeps; 0 if not used. */
+	u8 ldo5_sleep;
+};
+
+/* D2365 (iPad 5, iPad 6) */
+static const struct apple_usb_role_pmic apple_usb_role_d2365 = {
+	.ldo5 = 0x0310,
+	.ldo5_switch = 0x2603,
+	.ldo5_sleep = GENMASK(3, 1),
+};
+
+/*
+ * D2333 (iPhone 7): one register below the D2365 for both. 0x0310 is
+ * another LDO here, left on by iBoot. The rail's voltage, 0x2600 = 0xb4
+ * (3.3 V), is set by iBoot.
+ */
+static const struct apple_usb_role_pmic apple_usb_role_d2333 = {
+	.ldo5 = 0x030f,
+	.ldo5_switch = 0x2602,
+};
+
+static const struct of_device_id apple_usb_role_pmic_match[] = {
+	{ .compatible = "apple,angel-pmic", .data = &apple_usb_role_d2365 },
+	{ .compatible = "apple,adelyn-pmic", .data = &apple_usb_role_d2333 },
+	{ }
+};
 
 /* CBTL1610 (Tristar) */
 #define TRISTAR_DX_CONTROL		0x01
@@ -87,6 +114,7 @@ struct apple_usb_role {
 	struct device_node *ehci_np;
 	struct device_node *ohci_np;
 	struct regmap *pmic;
+	const struct apple_usb_role_pmic *pmic_regs;
 	struct i2c_client *tristar;
 
 	struct usb_role_switch *sw;
@@ -166,21 +194,24 @@ static int apple_usb_role_tristar_write(struct apple_usb_role *ur, u8 reg, u8 va
 
 static int apple_usb_role_ldo5(struct apple_usb_role *ur, bool on)
 {
-	return regmap_update_bits(ur->pmic, D2365_LDO5_ENABLE, D2365_LDO5_EN,
-				  on ? D2365_LDO5_EN : 0);
+	return regmap_update_bits(ur->pmic, ur->pmic_regs->ldo5, LDO5_EN,
+				  on ? LDO5_EN : 0);
 }
 
 static int apple_usb_role_ldo5_switch(struct apple_usb_role *ur, bool on)
 {
 	/* iOS writes the whole register: 1 or 0. */
-	return regmap_write(ur->pmic, D2365_LDO5_SWITCH, on);
+	return regmap_write(ur->pmic, ur->pmic_regs->ldo5_switch, on);
 }
 
 static int apple_usb_role_ldo5_sleep(struct apple_usb_role *ur, bool on)
 {
-	return regmap_update_bits(ur->pmic, D2365_LDO5_ENABLE,
-				  D2365_LDO5_SLEEP_EN,
-				  on ? D2365_LDO5_SLEEP_EN : 0);
+	u8 mask = ur->pmic_regs->ldo5_sleep;
+
+	if (!mask)
+		return 0;
+	return regmap_update_bits(ur->pmic, ur->pmic_regs->ldo5, mask,
+				  on ? mask : 0);
 }
 
 /*
@@ -658,6 +689,7 @@ static void apple_usb_role_unregister(void *data)
 
 static int apple_usb_role_get_pmic(struct apple_usb_role *ur)
 {
+	const struct of_device_id *match;
 	struct device_node *np;
 	struct i2c_client *client;
 	int ret;
@@ -665,6 +697,13 @@ static int apple_usb_role_get_pmic(struct apple_usb_role *ur)
 	np = of_parse_phandle(ur->dev->of_node, "apple,pmic", 0);
 	if (!np)
 		return 0;
+	match = of_match_node(apple_usb_role_pmic_match, np);
+	if (!match) {
+		dev_err(ur->dev, "no accessory LDO known for %pOF\n", np);
+		of_node_put(np);
+		return -ENODEV;
+	}
+	ur->pmic_regs = match->data;
 	client = of_find_i2c_device_by_node(np);
 	of_node_put(np);
 	if (!client)
