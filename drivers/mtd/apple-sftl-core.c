@@ -2614,12 +2614,27 @@ static bool sftl_retired_candidate(struct apple_sftl *sftl, u32 block)
 		sftl_closed_candidate(sftl, block) && !test_bit(block, sftl->checkpoint_used);
 }
 
+/*
+ * What the writer may never change on any layout, from the medium itself:
+ * block zero, every block past the superblocks the VFL header counts, and
+ * the blocks its member list keeps for the VFL. Programs and erases pass
+ * here last, whatever chose the block, and a provider needs no block
+ * numbers of its own.
+ */
+static bool sftl_block_protected(const struct apple_sftl *sftl, u32 block)
+{
+	return !block || block >= sftl->geo->subblocks ||
+	       test_bit(block, sftl->vfl_reserved);
+}
+
 static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long deadline)
 {
 	unsigned int lane;
 	bool blank;
 	int ret;
 
+	if (sftl_block_protected(sftl, block))
+		return -EPERM;
 	for (lane = 0; lane < sftl->geo->lanes; lane++) {
 		if (!(sftl->lanes[block] & BIT(lane)))
 			continue;
@@ -2856,6 +2871,8 @@ static int sftl_program_address(struct apple_sftl *sftl, u32 address,
 		return ret;
 	if (chunk)
 		return -EINVAL;
+	if (sftl_block_protected(sftl, block))
+		return -EPERM;
 	return sftl->ppn->ops->program_page(sftl->ppn->priv, bus, cau,
 					    block, page, data, oob);
 }
