@@ -1909,9 +1909,109 @@ out:
 }
 static DEVICE_ATTR_RW(timer);
 
+static ssize_t upthreshold_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct devfreq *df = to_devfreq(dev);
+	struct devfreq_simple_ondemand_data *data;
+	unsigned int val;
+
+	guard(mutex)(&devfreq_list_lock);
+	guard(mutex)(&df->lock);
+
+	if (!df->governor || !df->data ||
+	    !IS_SUPPORTED_ATTR(df->governor->attrs, UPTHRESHOLD))
+		return -EINVAL;
+
+	data = df->data;
+	val = data->upthreshold ?: DFSO_UPTHRESHOLD;
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t upthreshold_store(struct device *dev,
+				 struct device_attribute *attr,
+				 const char *buf, size_t count)
+{
+	struct devfreq *df = to_devfreq(dev);
+	struct devfreq_simple_ondemand_data *data;
+	unsigned int value, downdiff;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &value);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&devfreq_list_lock);
+	guard(mutex)(&df->lock);
+
+	if (!df->governor || !df->data ||
+	    !IS_SUPPORTED_ATTR(df->governor->attrs, UPTHRESHOLD))
+		return -EINVAL;
+
+	data = df->data;
+	downdiff = data->downdifferential ?: DFSO_DOWNDIFFERENTIAL;
+	if (!value || value > 100 || value < downdiff)
+		return -EINVAL;
+
+	data->upthreshold = value;
+	return count;
+}
+static DEVICE_ATTR_RW(upthreshold);
+
+static ssize_t downdifferential_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct devfreq *df = to_devfreq(dev);
+	struct devfreq_simple_ondemand_data *data;
+	unsigned int val;
+
+	guard(mutex)(&devfreq_list_lock);
+	guard(mutex)(&df->lock);
+
+	if (!df->governor || !df->data ||
+	    !IS_SUPPORTED_ATTR(df->governor->attrs, DOWNDIFFERENTIAL))
+		return -EINVAL;
+
+	data = df->data;
+	val = data->downdifferential ?: DFSO_DOWNDIFFERENTIAL;
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t downdifferential_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct devfreq *df = to_devfreq(dev);
+	struct devfreq_simple_ondemand_data *data;
+	unsigned int value, upthresh;
+	int ret;
+
+	ret = kstrtouint(buf, 10, &value);
+	if (ret)
+		return ret;
+
+	guard(mutex)(&devfreq_list_lock);
+	guard(mutex)(&df->lock);
+
+	if (!df->governor || !df->data ||
+	    !IS_SUPPORTED_ATTR(df->governor->attrs, DOWNDIFFERENTIAL))
+		return -EINVAL;
+
+	data = df->data;
+	upthresh = data->upthreshold ?: DFSO_UPTHRESHOLD;
+	if (!value || value > upthresh)
+		return -EINVAL;
+
+	data->downdifferential = value;
+	return count;
+}
+static DEVICE_ATTR_RW(downdifferential);
+
 static struct attribute *governor_attrs[] = {
 	&dev_attr_polling_interval.attr,
 	&dev_attr_timer.attr,
+	&dev_attr_upthreshold.attr,
+	&dev_attr_downdifferential.attr,
 	NULL
 };
 
@@ -1930,6 +2030,14 @@ static umode_t gov_attr_visible(struct kobject *kobj,
 
 	if (attr == &dev_attr_timer.attr &&
 	    IS_SUPPORTED_ATTR(df->governor->attrs, TIMER))
+		return attr->mode;
+
+	if (attr == &dev_attr_upthreshold.attr && df->data &&
+	    IS_SUPPORTED_ATTR(df->governor->attrs, UPTHRESHOLD))
+		return attr->mode;
+
+	if (attr == &dev_attr_downdifferential.attr && df->data &&
+	    IS_SUPPORTED_ATTR(df->governor->attrs, DOWNDIFFERENTIAL))
 		return attr->mode;
 
 	return 0;

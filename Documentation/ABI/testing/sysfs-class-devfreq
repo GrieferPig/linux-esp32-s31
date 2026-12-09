@@ -141,3 +141,29 @@ Description:	The list of CPUs whose performance is closely related to the
 
 		This file is only present if a specific devfreq device is
 		closely associated with a subset of CPUs.
+
+What:		/sys/class/devfreq/.../upthreshold
+Date:		December 2026
+Contact:	Linux power management list <linux-pm@vger.kernel.org>
+Description:
+		The /sys/class/devfreq/.../upthreshold shows and sets the
+		utilization percentage threshold (1-100, and >= downdifferential)
+		above which the governor raises the device frequency to its
+		maximum. Changes take effect on the next polling interval.
+
+		This file is only present if the device provides governor data
+		and uses a governor that supports it:
+		- simple_ondemand
+
+What:		/sys/class/devfreq/.../downdifferential
+Date:		December 2026
+Contact:	Linux power management list <linux-pm@vger.kernel.org>
+Description:
+		The /sys/class/devfreq/.../downdifferential shows and sets the
+		utilization percentage hysteresis band (1 to upthreshold) below
+		upthreshold within which the governor holds the current
+		frequency. Changes take effect on the next polling interval.
+
+		This file is only present if the device provides governor data
+		and uses a governor that supports it:
+		- simple_ondemand

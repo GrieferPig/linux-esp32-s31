@@ -43,9 +43,19 @@
  *   : Indicate polling_interval sysfs attribute
  * - DEVFREQ_GOV_ATTR_TIMER
  *   : Indicate timer sysfs attribute
+ * - DEVFREQ_GOV_ATTR_UPTHRESHOLD
+ *   : Indicate simple_ondemand upthreshold sysfs attribute
+ * - DEVFREQ_GOV_ATTR_DOWNDIFFERENTIAL
+ *   : Indicate simple_ondemand downdifferential sysfs attribute
  */
 #define DEVFREQ_GOV_ATTR_POLLING_INTERVAL		BIT(0)
 #define DEVFREQ_GOV_ATTR_TIMER				BIT(1)
+#define DEVFREQ_GOV_ATTR_UPTHRESHOLD			BIT(2)
+#define DEVFREQ_GOV_ATTR_DOWNDIFFERENTIAL		BIT(3)
+
+/* Default constants for DevFreq-Simple-Ondemand (DFSO) */
+#define DFSO_UPTHRESHOLD				90
+#define DFSO_DOWNDIFFERENTIAL				5
 
 /**
  * struct devfreq_governor - Devfreq policy governor
