@@ -223,9 +223,9 @@ config MTD_APPLE_H2FMI
 	  reported geometry validates; the erase extent follows from that
 	  geometry.
 
-	  On the A6 (S5L8950X, iPhone 5) the driver is read-only: no program,
-	  erase or mutation-status command can be sent, nothing is offered
-	  for writing, and the packages are never reset to SDR.
+	  On the A6 (S5L8950X, iPhone 5) program and erase are offered only
+	  to the SFTL, for the package whose sequences are measured; the raw
+	  MTDs are read-only and the packages are never reset to SDR.
 
 	  If unsure, say N.
 
