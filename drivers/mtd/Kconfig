@@ -227,6 +227,11 @@ config MTD_APPLE_SFTL
 	  validates. Providers without a qualified erase operation return
 	  ENOSPC when their supply of blank blocks runs out.
 
+	  Writes reach only the Linux and XBOOTLDR partitions of the LwVM
+	  table and its two header pages; iOS's partitions are read-only.
+	  Discard is not offered unless the module parameter discard is set:
+	  it writes TRIM records into the journal that iOS replays.
+
 	  The LwVM partition parser adds only partitions stored in order on
 	  applesftlN. Those that iOS stored in scattered chunks are added
 	  read-only as partitions of a second disk, applesftlNlwvm, with their
