@@ -104,7 +104,7 @@ patternProperties:
   "^nvmem(@[0-9a-f]+)?$":
     $ref: /schemas/nvmem/apple,pmic-nvmem.yaml
 
-  "^regulator-(touch-(analog|core|hv)|oscar-(core|io|sensors)|cam-(avdd[23]?|focus|sphere)|cam[01]|lcd)$":
+  "^regulator-(touch-(analog|core|hv|id)|oscar-(core|io|sensors)|cam-(avdd[23]?|focus|sphere)|cam[01]|lcd)$":
     $ref: /schemas/regulator/apple,pmic-touch-regulator.yaml
 
 required:
