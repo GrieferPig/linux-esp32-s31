@@ -4388,6 +4388,7 @@ struct t16_fixture {
 	u16 blocks, subblocks;	/* per CAU; the VFL is in the top two blocks */
 	u16 vfl_block;		/* bank holding the VFL; the other is erased */
 	bool vfl_both;		/* ... unless set: then it holds an older copy */
+	bool vfl_partial;	/* ... or its page 0 on lane 0 only */
 	u16 range_records;	/* range records in the context */
 	bool summary_own_span;	/* the new block's span counts its summary */
 	bool new_block;
@@ -4472,7 +4473,10 @@ static int t16_vfl(struct t16_fixture *f, unsigned int lane, u32 block,
 	bool older = block != f->vfl_block;
 	unsigned int i;
 
-	if ((older && (!f->vfl_both || block != f->blocks - 1U - (f->vfl_block == f->blocks - 1U))) ||
+	if (older && f->vfl_partial && (page || lane))
+		return 0;
+	if ((older && !f->vfl_partial &&
+	     (!f->vfl_both || block != f->blocks - 1U - (f->vfl_block == f->blocks - 1U))) ||
 	    page > T16_LANES + 1)
 		return 0;
 	*status = 0x40;
@@ -5977,7 +5981,8 @@ static void sftl_test_n42_repeated_sequence(struct kunit *test)
 	f->open_repeat = true;
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
-	KUNIT_EXPECT_TRUE(test, info.read_only);
+	/* The repeated records are 12H321's own; the blank bank is too. */
+	KUNIT_EXPECT_FALSE(test, info.read_only);
 	KUNIT_EXPECT_EQ(test, info.journal_sequence, last + 3);
 	t16_expect_page(test, sftl, T16_OPEN_LBA, 'r', T16_OPEN_LBA);
 	t16_expect_page(test, sftl, T16_OPEN_LBA + 3, 'r', T16_OPEN_LBA + 3);
@@ -6008,8 +6013,6 @@ static void sftl_test_n42_write_close_reload(struct kunit *test)
 	f->blocks = N42_BLOCKS;
 	f->subblocks = N42_SUBBLOCKS;
 	f->vfl_block = N42_BLOCKS - 1;
-	/* Both VFL banks hold a copy, or the VFL is degraded and read-only. */
-	f->vfl_both = true;
 	f->ops.program_page = t16_program_page;
 	last = t16_last(f);
 
@@ -6049,6 +6052,47 @@ static void sftl_test_n42_write_close_reload(struct kunit *test)
 	KUNIT_EXPECT_GT(test, info.journal_sequence, last);
 	t16_expect_page(test, sftl, T16_NEXT_LBA + 500, 'w', T16_NEXT_LBA + 500);
 	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * 12H321 formats one VFL bank and leaves the other blank until its first
+ * wrap. On the iPhone 5 a blank bank is whole; a bank written on some
+ * copies only, or a blank bank on another layout, still degrades the VFL.
+ */
+static void sftl_test_n42_blank_vfl_bank(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl_vfl_source source;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_vfl_source(sftl, &source), -EROFS);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->legacy = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_vfl_source(sftl, &source), 0);
+	KUNIT_EXPECT_EQ(test, source.group, 0);
+	KUNIT_EXPECT_EQ(test, source.page, T16_LANES + 1);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->vfl_partial = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_vfl_source(sftl, &source), -EROFS);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.read_only);
 	apple_sftl_free(sftl);
 }
 
@@ -6189,6 +6233,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	KUNIT_CASE(sftl_test_n42_write_close_reload),
+	KUNIT_CASE(sftl_test_n42_blank_vfl_bank),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_sandisk_read_only),
 	{}
