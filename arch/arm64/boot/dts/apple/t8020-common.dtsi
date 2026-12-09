@@ -31,6 +31,17 @@
 			reg = <0 0 0 0>; /* To be filled by loader */
 			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_hilo &ps_disp0_ppp>;
 			/* Format properties will be added by loader */
+			/*
+			 * The loader's framebuffer is in Apple's extended range and
+			 * the display pipe (disp0,t8020 on every A12 board) takes it
+			 * as linear light: iOS's driver runs the pipe linear to the
+			 * panel (enableLinearToPanel) behind a degamma that the
+			 * loader leaves off. Without this, a grey ramp shows every
+			 * value up to 372 as black (seen on the iPhone XR and the
+			 * iPhone XS). simpledrm reads this only for an x2r10g10b10
+			 * framebuffer, so 8-bit framebuffers are not affected.
+			 */
+			apple,extended-range-linear;
 			status = "disabled";
 		};
 	};
