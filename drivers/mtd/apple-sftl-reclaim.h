@@ -143,6 +143,8 @@ int apple_sftl_gc_checkpoint(struct apple_sftl_gc *gc, const u32 *blocks,
 			     u32 nr_blocks, struct apple_sftl_checkpoint **out);
 int apple_sftl_gc_checkpoint_done(struct apple_sftl_gc *gc,
 				  const struct apple_sftl_checkpoint *readback);
+bool apple_sftl_maps_equal(const struct apple_sftl_snapshot *a,
+			   const struct apple_sftl_snapshot *b);
 int apple_sftl_gc_plan_retired(const struct apple_sftl_snapshot *active,
 			       const struct apple_sftl_snapshot *cold,
 			       const struct apple_sftl_gc_block *victim,

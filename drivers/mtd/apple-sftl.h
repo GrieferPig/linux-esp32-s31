@@ -8,6 +8,7 @@
 #include "apple-sftl-reclaim.h"
 
 struct apple_sftl;
+struct apple_sftl_save;
 
 enum apple_sftl_retired_phase {
 	APPLE_SFTL_PREPARE_RETIRED,
@@ -47,10 +48,39 @@ struct apple_sftl_checkpoint_ops {
 	int (*reserve)(void *priv, u32 *blocks, u32 *nr_blocks);
 	int (*install)(void *priv, const struct apple_sftl_checkpoint *image,
 		       struct apple_sftl_checkpoint **readback);
+	/* With account_retired only: a native save that moves no data into a
+	 * single site (names = 1). The core has built the image from the live
+	 * map, valid counts included, and owns site choice, I/O, the cold
+	 * verification and the erase of the previous site. The policy completes
+	 * the saved block table, read counts and user sequences, or refuses.
+	 */
+	int (*prepare_save)(void *priv, struct apple_sftl_checkpoint *image,
+			    const struct apple_sftl_save *save);
+};
+
+/* What the core knows of one superblock when it saves (prepare_save). */
+struct apple_sftl_save_block {
+	u16 wear;		/* runtime wear, after the writer's erases */
+	u8 summary;		/* flags byte of its summary, 0 when it has none */
+	bool fixed;		/* not a data superblock the writer may own */
+	bool written;		/* opened by the writer since the selected save */
+	bool closed;		/* ... and closed with a summary */
+	bool erased;		/* erased and verified by the writer since then */
+	bool blank_head;	/* first page blank at load and not written since */
+};
+
+struct apple_sftl_save {
+	const struct apple_sftl_save_block *blocks;
+	u32 nr_blocks;
+	u32 site;		/* the new generation's only site */
+	u32 old_site;		/* the selected generation's, erased after the save */
 };
 
 void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
 				   const struct apple_sftl_checkpoint_ops *ops, void *priv);
+/* The layout's own policy for media whose provider brings none. */
+const struct apple_sftl_checkpoint_ops *apple_sftl_layout_checkpoint_ops(struct apple_sftl *sftl);
+extern const struct apple_sftl_checkpoint_ops apple_sftl_12h321_checkpoint_ops;
 
 struct apple_sftl_info {
 	bool read_only;
@@ -63,6 +93,8 @@ struct apple_sftl_info {
 	bool blank_reuse;	/* blank dirty-free blocks are erased and reused */
 	u32 free_clean;		/* blank blocks the writer may open as they are */
 	u32 free_dirty;		/* dirty-free blocks with a blank head, for blank reuse */
+	u32 saves;		/* checkpoints this writer published */
+	u32 reclaimed;		/* retired blocks it erased and reused */
 	u64 checkpoint_sequence;
 	u64 sequence;
 	u64 journal_sequence;
