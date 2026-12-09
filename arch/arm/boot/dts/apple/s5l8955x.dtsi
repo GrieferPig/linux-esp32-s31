@@ -170,10 +170,10 @@
 		 * H2FMI gates: ADT flash-controller0 clock-gates <0x14 0x16 0x15
 		 * 0x17 0x18>, which the pmgr device-clocks table maps to
 		 * power-state indices 0x32..0x36 ("FMI0", "FMI0-BCH", "FMI1",
-		 * "FMI1-BCH", "FMI-DLL"), the same as on the S5L8950X.  Disabled
-		 * with the flash controller: only a board that enables the
-		 * controller enables these, so an unclaimed gate is never
-		 * switched off by clk_disable_unused.
+		 * "FMI1-BCH", "FMI-DLL"), the same as on the S5L8950X.  On with
+		 * the flash controller on every iPad 4 (P101, P102, P103): the
+		 * controller claims them, so clk_disable_unused never switches
+		 * them off under it.
 		 */
 		fmi0_ps: fmi0-ps@f1010c8 {
 			compatible = "apple,s5l8940x-pmgr-clk-gate";
@@ -181,7 +181,7 @@
 			reg = <0xf1010c8 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "fmi0_ps";
-			status = "disabled";
+			status = "okay";
 		};
 
 		fmi0_bch_ps: fmi0-bch-ps@f1010cc {
@@ -190,7 +190,7 @@
 			reg = <0xf1010cc 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "fmi0_bch_ps";
-			status = "disabled";
+			status = "okay";
 		};
 
 		fmi1_ps: fmi1-ps@f1010d0 {
@@ -199,7 +199,7 @@
 			reg = <0xf1010d0 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "fmi1_ps";
-			status = "disabled";
+			status = "okay";
 		};
 
 		fmi1_bch_ps: fmi1-bch-ps@f1010d4 {
@@ -208,7 +208,7 @@
 			reg = <0xf1010d4 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "fmi1_bch_ps";
-			status = "disabled";
+			status = "okay";
 		};
 
 		fmi_dll_ps: fmi-dll-ps@f1010d8 {
@@ -217,7 +217,7 @@
 			reg = <0xf1010d8 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "fmi_dll_ps";
-			status = "disabled";
+			status = "okay";
 		};
 
 		/*
@@ -232,7 +232,9 @@
 		 * apple,s5l8940x-fmi as a fallback; a driver without the S5L8950X
 		 * entry would bind it writable.  Only CE0 of each bus is
 		 * addressed; the package geometry is read from the package and a
-		 * geometry the driver does not know registers nothing.
+		 * geometry the driver does not know registers nothing.  The boot
+		 * chain lives in the same NAND (boot-from-nand 1), so nothing may
+		 * write it.
 		 */
 		nand: flash-controller@1200000 {
 			compatible = "apple,s5l8955x-fmi", "apple,s5l8950x-fmi";
@@ -245,7 +247,7 @@
 			interrupts = <33>, <34>;
 			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
 				 <&fmi1_bch_ps>, <&fmi_dll_ps>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		/*
