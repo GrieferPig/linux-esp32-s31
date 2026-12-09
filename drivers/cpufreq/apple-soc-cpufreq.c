@@ -274,8 +274,8 @@ static int apple_soc_cpufreq_set_target(struct cpufreq_policy *policy,
 	u64 reg;
 
 	/* Fallback for newer SoCs */
-	if (index > priv->info->max_pstate)
-		index = priv->info->max_pstate;
+	if (pstate > priv->info->max_pstate)
+		pstate = priv->info->max_pstate;
 
 	if (readq_poll_timeout_atomic(priv->reg_base + APPLE_DVFS_CMD, reg,
 				      !(reg & APPLE_DVFS_CMD_BUSY), 2,
