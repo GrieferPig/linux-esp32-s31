@@ -16,7 +16,11 @@ struct i2c_client;
 struct mutex;
 struct tristar_accessory;
 
-#if IS_ENABLED(CONFIG_APPLE_TRISTAR_ACCESSORY)
+/*
+ * The policy is built into the Tristar charger module, which exports it to
+ * other chargers on a Lightning port (the SN2400).
+ */
+#if IS_ENABLED(CONFIG_APPLE_TRISTAR_ACCESSORY) && IS_REACHABLE(CONFIG_APPLE_TRISTAR_CHARGER)
 int tristar_accessory_probe(struct device *dev, struct i2c_client *tristar,
 			    struct mutex *lock, struct tristar_accessory **accp);
 void tristar_accessory_start(struct tristar_accessory *acc);

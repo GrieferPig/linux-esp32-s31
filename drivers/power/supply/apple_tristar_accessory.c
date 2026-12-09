@@ -751,6 +751,7 @@ const char *tristar_accessory_holds(struct tristar_accessory *acc, unsigned int 
 		return "USB host mode";
 	return NULL;
 }
+EXPORT_SYMBOL_GPL(tristar_accessory_holds);
 
 /**
  * tristar_accessory_identifying - whether the attachment's digital ID is being read
@@ -766,6 +767,7 @@ bool tristar_accessory_identifying(struct tristar_accessory *acc)
 {
 	return acc && acc->autop.phase == TRISTAR_AUTO_DEVICE && acc->autop.id_pending;
 }
+EXPORT_SYMBOL_GPL(tristar_accessory_identifying);
 
 /**
  * tristar_accessory_report - what the charger knows, once per charger poll
@@ -783,6 +785,7 @@ void tristar_accessory_report(struct tristar_accessory *acc, unsigned int usb_ma
 	acc->usb_ma = usb_ma;
 	acc->mux_fault = mux_fault;
 }
+EXPORT_SYMBOL_GPL(tristar_accessory_report);
 
 /**
  * tristar_accessory_start - start or resume the policy
@@ -797,6 +800,7 @@ void tristar_accessory_start(struct tristar_accessory *acc)
 	mod_delayed_work(system_power_efficient_wq, &acc->work, 0);
 	mutex_unlock(acc->lock);
 }
+EXPORT_SYMBOL_GPL(tristar_accessory_start);
 
 /**
  * tristar_accessory_stop - stop the policy
@@ -815,6 +819,7 @@ void tristar_accessory_stop(struct tristar_accessory *acc)
 	mutex_unlock(acc->lock);
 	cancel_delayed_work_sync(&acc->work);
 }
+EXPORT_SYMBOL_GPL(tristar_accessory_stop);
 
 /* Unbind: give a host role the policy holds back to the USB device controller. */
 static void tristar_accessory_release(void *data)
@@ -905,3 +910,4 @@ int tristar_accessory_probe(struct device *dev, struct i2c_client *tristar,
 	dev_info(dev, "Lightning accessory identification and USB host mode enabled\n");
 	return 0;
 }
+EXPORT_SYMBOL_GPL(tristar_accessory_probe);
