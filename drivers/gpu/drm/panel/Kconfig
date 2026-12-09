@@ -35,8 +35,9 @@ config DRM_PANEL_APPLE_T8010_LCD
 	help
 	  Puts the LCD of the A10 iPhones to sleep and wakes it up with DCS
 	  commands, on the DSI link that iBoot set up, so that the panel and
-	  its backlight are off while the display is blanked. The link and
-	  the display pipe keep running as iBoot left them.
+	  its backlight are off while the display is blanked. In system sleep
+	  it also powers the DSI link and the panel down, and on wake it
+	  rebuilds the link from iBoot's settings and starts the panel again.
 
 config DRM_PANEL_ARM_VERSATILE
 	tristate "ARM Versatile panel driver"
