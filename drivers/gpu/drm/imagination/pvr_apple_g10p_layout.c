@@ -633,6 +633,15 @@ void pvr_apple_g10p_write_compute_job(u8 *heap, u32 seq, u64 stream, u64 ctx_sta
  * engine 1 is fragment (3D). Each gets its own queue, command ring, pool,
  * command and microsequence pages, context state and channel block; fragment
  * jobs reference engine 0's PM slot and free list.
+ *
+ * There is one command page, one microsequence page, one PM slot and one free
+ * list per engine, and every job rewrites them in place. That is safe because
+ * the shared submission code (pvr_apple_queue_render() in pvr_apple.c, under
+ * submit_lock) has at most one drawing job per engine in the firmware: it
+ * waits for the engine's previous job before writing the next, and before a
+ * geometry job it also waits until the previous fragment job has been retired,
+ * so the PM slot and free list that fragment job reads are not rewritten under
+ * it. Running more jobs per engine at once would need a page per job.
  */
 #define R_QUEUE			0x0000u
 #define R_QSTATE		0x1000u
