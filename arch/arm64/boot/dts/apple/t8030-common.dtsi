@@ -37,6 +37,11 @@
 		label = "CHQi";
 	};
 
+	current-IQ0B {
+		apple,key-id = "IQ0B";
+		label = "IQ0B";
+	};
+
 	current-IQ0u {
 		apple,key-id = "IQ0u";
 		label = "IQ0u";
@@ -155,6 +160,11 @@
 	voltage-VP0u {
 		apple,key-id = "VP0u";
 		label = "VP0u";
+	};
+
+	voltage-VQ0B {
+		apple,key-id = "VQ0B";
+		label = "VQ0B";
 	};
 
 	voltage-VQ0l {
