@@ -8,17 +8,21 @@
 #include <linux/bits.h>
 #include <linux/delay.h>
 #include <linux/hwmon.h>
+#include <linux/i2c.h>
 #include <linux/jiffies.h>
 #include <linux/limits.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/mux/consumer.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
+
+#include "apple_tristar_accessory.h"
 
 #define SN2400_REG_STATUS		0x07
 #define SN2400_STATUS_VBUS		BIT(5)
@@ -164,6 +168,13 @@ struct sn2400_charger {
 	struct mutex lock;
 	/* Serializes conversions: the work and hwmon share 0x11/0x12. */
 	struct mutex adc_lock;
+	/*
+	 * Lightning accessory policy (USB host mode for the camera adapter),
+	 * on boards whose charger names the Tristar and the role switch. Its
+	 * lock serializes the policy's Tristar accesses and the calls below.
+	 */
+	struct tristar_accessory *acc;
+	struct mutex acc_lock;
 	enum sn2400_foldback_state state;
 	unsigned int max_input_ua;
 	unsigned int session_max_input_ua;
@@ -454,10 +465,64 @@ static unsigned int sn2400_input_cap(struct sn2400_charger *charger)
 
 	if (sn2400_usb_host(charger, grant))
 		cap = min(cap, grant);
+	if (charger->acc) {
+		unsigned int ma = 0;
+
+		mutex_lock(&charger->acc_lock);
+		if (tristar_accessory_holds(charger->acc, &ma) && ma)
+			cap = min(cap, ma * 1000);
+		mutex_unlock(&charger->acc_lock);
+	}
 	if (charger->thermal_level == SN2400_THERMAL_REDUCED)
 		cap = min(cap, SN2400_THERMAL_REDUCED_UA);
 
 	return cap;
+}
+
+/* Tell the accessory policy what the USB host allows, once per poll. */
+static void sn2400_accessory_report(struct sn2400_charger *charger)
+{
+	if (!charger->acc)
+		return;
+	mutex_lock(&charger->acc_lock);
+	tristar_accessory_report(charger->acc,
+				 READ_ONCE(charger->usb_grant_ua) / 1000, false);
+	mutex_unlock(&charger->acc_lock);
+}
+
+static void sn2400_put_tristar(void *data)
+{
+	put_device(&((struct i2c_client *)data)->dev);
+}
+
+/*
+ * The Lightning accessory policy runs on boards whose charger names the
+ * Tristar (apple,tristar) and the port's role switch
+ * (apple,usb-role-switch). The SN2400 itself never touches the Tristar.
+ */
+static int sn2400_accessory_probe(struct sn2400_charger *charger)
+{
+	struct device *dev = charger->dev;
+	struct i2c_client *tristar;
+	struct device_node *np;
+	int ret;
+
+	if (!IS_ENABLED(CONFIG_APPLE_TRISTAR_ACCESSORY) ||
+	    !IS_REACHABLE(CONFIG_APPLE_TRISTAR_CHARGER))
+		return 0;
+	np = of_parse_phandle(dev->of_node, "apple,tristar", 0);
+	if (!np)
+		return 0;
+	tristar = of_find_i2c_device_by_node(np);
+	of_node_put(np);
+	if (!tristar)
+		return dev_err_probe(dev, -EPROBE_DEFER, "Tristar not available yet\n");
+	ret = devm_add_action_or_reset(dev, sn2400_put_tristar, tristar);
+	if (ret)
+		return ret;
+
+	return tristar_accessory_probe(dev, tristar, &charger->acc_lock,
+				       &charger->acc);
 }
 
 /*
@@ -982,6 +1047,8 @@ static void sn2400_charger_work(struct work_struct *work)
 	int vbus_uv = 0;
 	int ret;
 
+	sn2400_accessory_report(charger);
+
 	ret = regmap_read(charger->regmap, SN2400_REG_STATUS, &status);
 	if (ret)
 		goto fail_safe;
@@ -1203,6 +1270,8 @@ static void sn2400_charger_monitor_work(struct work_struct *work)
 	unsigned int status, input_reg, control_reg;
 	int ret;
 
+	sn2400_accessory_report(charger);
+
 	ret = regmap_read(charger->regmap, SN2400_REG_STATUS, &status);
 	if (!ret)
 		ret = regmap_read(charger->regmap, SN2400_REG_INPUT_LIMIT,
@@ -1393,6 +1462,7 @@ static int sn2400_charger_stop(struct sn2400_charger *charger)
 	bool changed;
 	int ret;
 
+	tristar_accessory_stop(charger->acc);
 	mutex_lock(&charger->lock);
 	charger->stopped = true;
 	mutex_unlock(&charger->lock);
@@ -1586,6 +1656,12 @@ static int sn2400_charger_probe(struct platform_device *pdev)
 	ret = devm_mutex_init(&pdev->dev, &charger->lock);
 	if (ret)
 		return ret;
+	ret = devm_mutex_init(&pdev->dev, &charger->acc_lock);
+	if (ret)
+		return ret;
+	ret = sn2400_accessory_probe(charger);
+	if (ret)
+		return ret;
 
 	if (control >= 0)
 		charger->control = control;
@@ -1747,6 +1823,7 @@ start:
 	mutex_unlock(&charger->lock);
 	schedule_delayed_work(&charger->work,
 			      msecs_to_jiffies(SN2400_FAST_POLL_MS));
+	tristar_accessory_start(charger->acc);
 
 	return 0;
 }
@@ -1775,6 +1852,7 @@ static int sn2400_charger_suspend(struct device *dev)
 	unsigned int status;
 	int ret;
 
+	tristar_accessory_stop(charger->acc);
 	mutex_lock(&charger->lock);
 	charger->stopped = true;
 	mutex_unlock(&charger->lock);
@@ -1818,6 +1896,7 @@ static int sn2400_charger_suspend(struct device *dev)
 
 restart:
 	sn2400_charger_start(charger, ret);
+	tristar_accessory_start(charger->acc);
 
 	return ret;
 }
@@ -1833,6 +1912,7 @@ static int sn2400_charger_resume(struct device *dev)
 	charger->capacity_read = false;
 	WRITE_ONCE(charger->thermal_checked, 0);
 	sn2400_charger_start(charger, -EAGAIN);
+	tristar_accessory_start(charger->acc);
 
 	return 0;
 }
