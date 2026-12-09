@@ -3,6 +3,7 @@
 #define MTD_APPLE_H2FMI_H
 
 #include <asm/byteorder.h>
+#include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/math.h>
 #include <linux/errno.h>
@@ -85,8 +86,7 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 	 * address layout with 1056 instead of 1064 blocks per CAU (live
 	 * 12H321 ADT flash-controller0/disk: caus 2, cau-bits 4,
 	 * blocks-per-cau 1056, block-bits 11, page-address-bits 8, 256 MLC
-	 * and 128 SLC pages, page-size 16448). Read-only: see
-	 * h2fmi_geometry_writable().
+	 * and 128 SLC pages, page-size 16448).
 	 */
 	if (g.caus == 2 && g.cau_bits == 4 && g.blocks == 1056 &&
 	    g.block_bits == 11 && g.pages == 256 && g.slc_pages == 128 &&
@@ -102,7 +102,9 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
  * whose data phase is not all FF: on the iPhone 5 and, with the same
  * package, on an iPad mini 1 (linux#333, two blocks of one unit). iBEC
  * never looks at the data of a 49 page. It is the package that does this,
- * so a read-only driver takes 49 alone as erased wherever it is fitted.
+ * so the driver takes 49 alone as erased wherever it is fitted, and the
+ * SFTL writer erases a block before it programs it (apple_ppn
+ * clean_by_status).
  */
 static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
 {
@@ -110,14 +112,19 @@ static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
 }
 
 /*
- * Program and erase are offered only on the two P105 profiles they were
- * measured on. Any other accepted profile is read-only whatever the
- * platform compatible says.
+ * Program and erase are offered on the two P105 packages and the SanDisk
+ * package (1056 blocks), whose single-page program and single-row erase
+ * were run with read-back through several Linux installs and iOS 8.4.1
+ * round trips on the iPhone 5. It is the package that is programmed, so
+ * it is writable on every SoC it is fitted to (an iPad mini 1, linux#333).
+ * Any other accepted profile is read-only whatever the platform
+ * compatible says.
  */
 static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
 {
 	return (g->caus == 2 && g->blocks == 1064) ||
-	       (g->caus == 8 && g->blocks == 2088);
+	       (g->caus == 8 && g->blocks == 2088) ||
+	       (g->caus == 2 && g->blocks == 1056);
 }
 
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
@@ -133,6 +140,46 @@ static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
 
 /* SLC-view bootstrap members may occupy any of the last 32 blocks. */
 #define H2FMI_BOOTSTRAP_BLOCKS	32
+
+/*
+ * The iPhone 5's SanDisk package (1056 blocks a CAU) keeps a different
+ * tail: blocks 1046..1053 are the 8-block BFN area (effaceable storage,
+ * NVRAM, syscfg and firmware) and 1054..1055 hold the VFL, as the 12H321
+ * FTL's 1046 superblocks and the VFL member list on the medium say.
+ * Everything below 1046 may be a superblock, so the P105's 32-block
+ * bootstrap window would refuse erases the FTL needs.
+ */
+#define H2FMI_SANDISK_BLOCKS	1056U
+#define H2FMI_SANDISK_TAIL	10U
+
+/* Exclusive upper bound on the blocks a page program may address. */
+static inline u32 h2fmi_program_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_SANDISK_BLOCKS)
+		return g->blocks - H2FMI_SANDISK_TAIL;
+	/* The boot block and both package-reserved tail blocks stay. */
+	return g->blocks > 2 ? g->blocks - 2 : 0;
+}
+
+/* Exclusive upper bound on the blocks a single-row erase may address. */
+static inline u32 h2fmi_erase_block_limit(const struct h2fmi_geometry *g)
+{
+	if (g->caus == 2 && g->blocks == H2FMI_SANDISK_BLOCKS)
+		return g->blocks - H2FMI_SANDISK_TAIL;
+	return g->blocks > H2FMI_BOOTSTRAP_BLOCKS ?
+	       g->blocks - H2FMI_BOOTSTRAP_BLOCKS : 0;
+}
+
+static inline int h2fmi_program_row(const struct h2fmi_geometry *g,
+				    unsigned int cau, unsigned int block,
+				    unsigned int page, u32 *row)
+{
+	if (cau >= g->caus || block >= g->blocks || page >= g->pages)
+		return -EINVAL;
+	if (!block || block >= h2fmi_program_block_limit(g))
+		return -EPERM;
+	return h2fmi_page_row(g, cau, block, page, row);
+}
 
 /*
  * A single-row erase clears one block of one CAU: the row of its first
@@ -160,7 +207,7 @@ static inline int h2fmi_erase_row(const struct h2fmi_geometry *g,
 		return -EOPNOTSUPP;
 	if (cau >= g->caus || block >= g->blocks)
 		return -EINVAL;
-	if (!block || block >= g->blocks - H2FMI_BOOTSTRAP_BLOCKS)
+	if (!block || block >= h2fmi_erase_block_limit(g))
 		return -EPERM;
 	return h2fmi_page_row(g, cau, block, 0, row);
 }
@@ -202,6 +249,40 @@ static inline int h2fmi_page_status(u8 status)
 static inline bool h2fmi_raw_page_erased(u8 status, const u8 *raw)
 {
 	return status == PPN_ST_ERASED && !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+}
+
+/*
+ * The iPhone 5's SanDisk package (PPN 1.5.5) reports an erased page by
+ * status 49, and iBEC 12H321 (0xbff09908) and AppleSwissPPNFTL (s_read.c,
+ * 0x80dd52ba) take the status without scanning the data. Its erased pages
+ * can show read disturb: once in more than 2,500 status-49 reads, 16,447
+ * of 16,448 bytes were FF. Where a controller takes status 49 as erased,
+ * allow that much disturb and no more, so that a programmed or torn page
+ * that reports 49 is still refused.
+ */
+#define H2FMI_CLEAN_MAX_NON_FF_BYTES	8U
+#define H2FMI_CLEAN_MAX_ZERO_BITS	16U
+
+static inline bool h2fmi_raw_page_erased_bounded(u8 status, const u8 *raw,
+						 unsigned int max_non_ff,
+						 unsigned int max_zero_bits)
+{
+	unsigned int i, non_ff = 0, zero_bits = 0;
+
+	if (status != PPN_ST_ERASED)
+		return false;
+	if (!max_non_ff)
+		return !memchr_inv(raw, 0xff, H2FMI_PAGE_RAW);
+	for (i = 0; i < H2FMI_PAGE_RAW; i++) {
+		if (raw[i] == 0xff)
+			continue;
+		if (++non_ff > max_non_ff)
+			return false;
+		zero_bits += hweight8((u8)~raw[i]);
+		if (zero_bits > max_zero_bits)
+			return false;
+	}
+	return true;
 }
 
 /*
@@ -329,6 +410,22 @@ static inline void h2fmi_full_address(u32 row, u32 *addr0, u32 *addr1)
 	*addr1 = row;
 }
 
+/*
+ * An erase's queue (79) and completion (77/7D) statuses, as the 12H321 iBEC's
+ * erase queue judges them (0xbff08204, 0xbff079a4): each counts once ready
+ * (bit 6) is set, and the erase failed only if bit 4 is set in either. The
+ * other bits are the package's own: the iPhone 5's SanDisk package answers
+ * the queue with 44, the iPad mini 1's 64 GB Hynix package with 64
+ * (linux#333), both passes, and Project Cascadia's reader takes the 64 GB
+ * package's erases by the completion status alone. Every erased page is
+ * read back afterwards whatever the statuses said.
+ */
+static inline int h2fmi_erase_status(u8 queued, u8 completed)
+{
+	return (queued & BIT(6)) && !(queued & BIT(4)) &&
+	       (completed & BIT(6)) && !(completed & BIT(4)) ? 0 : -EIO;
+}
+
 /* CMD 79 reports ready at bit 6 and program failure at bits 0 and 4. */
 static inline int h2fmi_program_status(u8 status)
 {
@@ -336,18 +433,18 @@ static inline int h2fmi_program_status(u8 status)
 }
 
 /*
- * CDMA, the SoC's DMA engine, as iBoot's H2FMI drives it to read page
- * data: N42 iBEC 12H321 (dma_execute_cmd 0xbff01c60, dma_continue_async
- * 0xbff01f8c, dma_cancel 0xbff02458, h2fmi_read_raw_page 0xbff063ac, by
- * way of OrchardLinux/linux#69), and the same encoding in the IOP firmware
- * the iPad 4's iOS 10.2.1 carries (EmbeddedIOP for s5l8950xiop:
- * dma_execute_cmd at 0xcde0).  A channel is a 0x1000 window at
- * channel * 0x1000; window 0 holds the channel clock words.  Only the
- * device-to-memory direction is described: nothing here sends data to the
- * NAND.
+ * CDMA, the SoC's DMA engine, as iBEC's h2fmi drives it for page data
+ * (N42 iBEC 12H321: drivers/apple/cdma/cdma.c dma_execute_cmd 0xbff01c60,
+ * dma_continue_async 0xbff01f8c, dma_int_handler 0xbff022dc, dma_cancel
+ * 0xbff02458; H2fmi_dma_iboot.c h2fmi_dma_execute_async 0xbff06c44),
+ * and the same encoding in the IOP firmware the iPad 4's iOS 10.2.1
+ * carries (EmbeddedIOP for s5l8950xiop: dma_execute_cmd at 0xcde0).
+ * A channel is a 0x1000 window at channel * 0x1000; window 0 holds the
+ * channel clock words.
  */
 #define CDMA_CLK_ON		0x00	/* write a channel's bit: clock on */
 #define CDMA_CLK_OFF		0x08	/* write a channel's bit: clock off */
+#define CDMA_CLK_STATUS		0x10
 #define CDMA_CH(ch)		(0x1000 * (ch))
 #define CDMA_CSR		0x00
 #define CDMA_DCR		0x04
@@ -363,32 +460,32 @@ static inline int h2fmi_program_status(u8 status)
 #define CDMA_CSR_RUNNING	BIT(16)
 #define CDMA_CSR_ERROR		BIT(18)
 #define CDMA_CSR_HALTED		BIT(19)	/* the command list ran to its end */
+#define CDMA_CSR_CMD_IRQ	BIT(20)
 #define CDMA_CSR_CLEAR		(BIT(18) | BIT(19) | BIT(20))
-/* cdma-version 5: attribute 0xb in the CSR, 6 in device-to-memory commands
- * (the IOP firmware's per-channel defaults, 0xcf9e). */
+/* cdma-version 5: attribute 0xb in the CSR and in memory-to-device commands,
+ * 6 in device-to-memory commands (iBEC's per-channel defaults). */
 #define CDMA_ATTR_CSR		0xb
+#define CDMA_ATTR_TX		0xb
 #define CDMA_ATTR_RX		0x6
 #define CDMA_CSR_START		(CDMA_ATTR_CSR << 24 | CDMA_CSR_CLEAR | \
 				 CDMA_CSR_HALT_IE | CDMA_CSR_RUN)
+#define CDMA_DCR_TX		BIT(1)	/* memory to device */
 #define CDMA_CMD_MEM		0x3	/* a memory segment */
 #define CDMA_CMD_LAST		BIT(8)	/* halt after this segment */
 #define CDMA_CMD_SIZE		32
 #define CDMA_CMD_BYTES		(4 * CDMA_CMD_SIZE)	/* a command list */
 #define CDMA_SEGMENT_MAX	0x1000000
 
-/*
- * A raw page in, in the two runs of h2fmi_read_raw_page: sixteen whole
- * 1024-byte sectors with FMI_CONFIG 5 and bursts of 32 words, then the
- * last 64 bytes as one short sector with FMI_CONFIG 0, a word at a time.
- */
+/* FMI data FIFO channels and request lines out of iBEC's table at
+ * 0xbff42c3c: FMI0 data 5/0 (meta 6/1), FMI1 data 7/2 (meta 8/3). */
 #define H2FMI_DMA_SECTOR	1024
-#define H2FMI_DMA_BODY		16384
+#define H2FMI_DMA_BODY		16384	/* sixteen sectors, burst 32 */
+/* h2fmi_wait_done (0xbff052d4) is (register, mask, value) and writes the
+ * value back; h2fmi_read_raw_page waits FMI +0xc for 2/2, then the channel. */
 #define H2FMI_DMA_TAIL		(H2FMI_PAGE_RAW - H2FMI_DMA_BODY)
 
-/* DCR, device to memory: request line, word size and burst, encoded as
- * dma_execute_cmd does (IOP firmware 0xd00c..0xd084).
- */
-static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, u32 *dcr)
+/* DCR: request line, word size and burst as dma_execute_cmd encodes them. */
+static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, bool tx, u32 *dcr)
 {
 	u32 v;
 
@@ -428,22 +525,24 @@ static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, u32 *dcr)
 	default:
 		return -EINVAL;
 	}
-	*dcr = req << 16 | v;
+	*dcr = req << 16 | v | (tx ? CDMA_DCR_TX : 0);
 	return 0;
 }
 
 /*
- * One device-to-memory segment and the halt command behind it, as
- * dma_continue_async lays them out: next command, control, bus address,
- * length.  cmds_bus is where the list itself sits; the list is
- * CDMA_CMD_BYTES of zeroed coherent memory.
+ * One memory segment and the halt command behind it, as dma_continue_async
+ * lays them out: next command, control, bus address, length.  cmds_bus is
+ * where the list itself sits; the list is CDMA_CMD_BYTES of zeroed
+ * coherent memory.
  */
-static inline int h2fmi_cdma_rx_commands(__le32 *cmds, u32 cmds_bus, u32 addr, u32 len)
+static inline int h2fmi_cdma_commands(__le32 *cmds, u32 cmds_bus, u32 addr,
+				      u32 len, bool tx)
 {
 	if (!len || len > CDMA_SEGMENT_MAX)
 		return -EINVAL;
 	cmds[0] = cpu_to_le32(cmds_bus + CDMA_CMD_SIZE);
-	cmds[1] = cpu_to_le32(CDMA_ATTR_RX << 24 | CDMA_CMD_LAST | CDMA_CMD_MEM);
+	cmds[1] = cpu_to_le32((tx ? CDMA_ATTR_TX : CDMA_ATTR_RX) << 24 |
+			      CDMA_CMD_LAST | CDMA_CMD_MEM);
 	cmds[2] = cpu_to_le32(addr);
 	cmds[3] = cpu_to_le32(len);
 	cmds[8] = cpu_to_le32(cmds_bus + 2 * CDMA_CMD_SIZE);
