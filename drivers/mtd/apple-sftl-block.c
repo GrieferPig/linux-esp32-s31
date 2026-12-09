@@ -691,10 +691,52 @@ free_state:
 	return ret;
 }
 
+/*
+ * The end of a session: close the block Linux was appending to, so that
+ * what it wrote lies in blocks with a published summary (BTOC), as iOS
+ * leaves its own, and the next mount of either system has no open Linux
+ * block to replay. The rest of the block is padded for that, which costs
+ * up to one block of programs and one blank block, so it is done once
+ * here and not at every flush: without a provider that reclaims, a block
+ * per flush would use up the blank blocks within one install. A flush
+ * stays what it was. Every program is complete and read back before its
+ * write returns, and after a power cut both systems replay the open block
+ * page by page.
+ *
+ * No write is taken afterwards: it would open the next block.
+ */
+static void sftl_end_session(struct sftl_disk *sftl, struct device *dev)
+{
+	unsigned int noio_flags;
+	int ret;
+
+	mutex_lock(&sftl->io_lock);
+	if (sftl->writable && !sftl->dead) {
+		noio_flags = memalloc_noio_save();
+		ret = apple_sftl_seal(sftl->ftl);
+		memalloc_noio_restore(noio_flags);
+		if (ret)
+			dev_err(dev, "the open block was not closed (%d); it is replayed at the next mount\n",
+				ret);
+		sftl->writable = false;
+	}
+	mutex_unlock(&sftl->io_lock);
+}
+
+/* Reboot, power-off, halt and kexec, after the filesystems are synced. */
+static void sftl_disk_shutdown(struct platform_device *pdev)
+{
+	struct sftl_disk *sftl = platform_get_drvdata(pdev);
+
+	if (sftl)
+		sftl_end_session(sftl, &pdev->dev);
+}
+
 static void sftl_disk_remove(struct platform_device *pdev)
 {
 	struct sftl_disk *sftl = platform_get_drvdata(pdev);
 
+	sftl_end_session(sftl, &pdev->dev);
 	mutex_lock(&sftl->io_lock);
 	sftl->dead = true;
 	mutex_unlock(&sftl->io_lock);
@@ -713,6 +755,7 @@ static void sftl_disk_remove(struct platform_device *pdev)
 static struct platform_driver sftl_driver = {
 	.probe = sftl_disk_probe,
 	.remove = sftl_disk_remove,
+	.shutdown = sftl_disk_shutdown,
 	.driver = {
 		.name = SFTL_BLOCK_NAME,
 	},
