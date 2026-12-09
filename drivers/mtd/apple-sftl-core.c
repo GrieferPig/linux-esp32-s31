@@ -149,8 +149,9 @@ static const struct sftl_geometry sftl_32gb = {
  * (lane = bus + 2 * (4 * CE + CAU)), 2064 blocks of 256 pages of 8 KiB (two
  * 4 KiB logical pages per physical page). 2057 superblocks; the VFL in block
  * 2061 of lanes 0-7 (group 0 lanes 0-3, group 1 lanes 4-7, 128 SLC pages);
- * 15625000 exported and 16 hidden logical pages. Reads only: no writer,
- * reclamation or VFL rotation.
+ * 15625000 exported and 16 hidden logical pages. The shared writer appends
+ * and reuses blank blocks here as on the 16 KiB layout (linux#167: round
+ * trips between iOS 8.4.1 and Linux on a 64 GB iPad3,3).
  */
 static const struct sftl_geometry sftl_64gb_8k = {
 	.buses = 2, .caus = 8, .lanes = 16, .blocks = 2064, .pages = 256,
@@ -158,7 +159,7 @@ static const struct sftl_geometry sftl_64gb_8k = {
 	.bootstrap = { 2061 }, .nr_bootstrap = 1,
 	.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH,
 	.disk_pages = 15625000, .lpages = 15625016,
-	.writer = IS_ENABLED(CONFIG_MTD_APPLE_SFTL_J2A_WRITE),
+	.writer = true,
 	.fenced_write = true,
 	.summary_sequences = true, .degrade_remnants = true,
 	.hidden_tail_type2 = true, .lpp = 2,
