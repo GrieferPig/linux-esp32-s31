@@ -850,11 +850,13 @@
 
 		/*
 		 * The iPhones' LCD, behind the MIPI DSI host that iBoot sets
-		 * up: only its sleep control
+		 * up: the panel's sleep control, and the host's core and top
+		 * (PLL) registers to rebuild the link after system sleep
 		 */
 		lcd: panel@206600000 {
 			compatible = "apple,t8010-lcd";
-			reg = <0x2 0x06600000 0x0 0x1000>;
+			reg = <0x2 0x06600000 0x0 0x1000>,
+			      <0x2 0x06680000 0x0 0x50>;
 			power-domains = <&ps_mipi_dsi>;
 			status = "disabled";
 		};

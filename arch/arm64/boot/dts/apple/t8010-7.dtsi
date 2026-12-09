@@ -111,8 +111,13 @@
 	apple,always-on;
 };
 
-/* The LCD sleeps, and its backlight is off, while the display is blanked. */
+/*
+ * The LCD sleeps, and its backlight is off, while the display is blanked.
+ * In system sleep the panel is also held in reset and its supply is cut.
+ */
 &lcd {
+	reset-gpios = <&pinctrl_ap 172 GPIO_ACTIVE_LOW>;
+	power-supply = <&lcd_ldo>;
 	backlight = <&dwi_bl>;
 	status = "okay";
 };
@@ -354,6 +359,13 @@
 		reg = <0x27>;
 		#address-cells = <1>;
 		#size-cells = <1>;
+
+		/* ADT lcd function-lcd_ldo = dpLE(0x301) */
+		lcd_ldo: regulator-lcd {
+			compatible = "apple,chestnut-lcd-regulator";
+			regulator-name = "lcd";
+			regulator-boot-on;
+		};
 
 		touch_hv: regulator-touch-hv {
 			compatible = "apple,chestnut-touch-hv-regulator";
