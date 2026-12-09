@@ -27,6 +27,14 @@
 		wifi0 = &wifi;
 	};
 
+	/*
+	 * The boot loader fills voltage-max-design-microvolt with the highest
+	 * charge-voltage limit in the ADT's gas-gauge vac-levels.
+	 */
+	battery_info: battery {
+		compatible = "simple-battery";
+	};
+
 	/* WLAN REG_ON is the D2401's GPIO 1 (ADT wlan function-reg_on). */
 	wlan_vdd: regulator-wlan-vdd {
 		compatible = "regulator-fixed";
@@ -220,8 +228,12 @@
 			apple,tristar = <&tristar>;
 			apple,adc-pmic = <&august_pmic>;
 			/* The boot loader adds this unit's ADT calibration table. */
-			/* A conservative window, not Apple's production limits. */
+			/*
+			 * A conservative window; the battery's voltage maximum
+			 * replaces the 4.2 V here once the boot loader sets it.
+			 */
 			apple,pack-limits = <150 350 3400000 4200000 (-2000000) 2000000>;
+			monitored-battery = <&battery_info>;
 			/* Up to 1.5 A while Lightning VBUS stays in the 5 V window. */
 			input-current-limit-microamp = <1500000>;
 			io-channels = <&orion_vbus 0>;

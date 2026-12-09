@@ -14,6 +14,14 @@
 		als0 = &als0;
 	};
 
+	/*
+	 * The boot loader fills voltage-max-design-microvolt with the highest
+	 * charge-voltage limit in the ADT's gas-gauge vac-levels.
+	 */
+	battery_info: battery {
+		compatible = "simple-battery";
+	};
+
 	sound_headphones: sound-headphones {
 		compatible = "simple-audio-card";
 		simple-audio-card,name = "iPad Pro Headphones";
@@ -250,8 +258,12 @@
 			apple,tristar = <&tristar>;
 			apple,adc-pmic = <&pmic0>;
 			/* The boot loader adds this unit's 24-byte ADT calibration table. */
-			/* A conservative window, not Apple's production limits. */
+			/*
+			 * A conservative window; the battery's voltage maximum
+			 * replaces the 4.2 V here once the boot loader sets it.
+			 */
 			apple,pack-limits = <150 350 3400000 4200000 (-2000000) 2000000>;
+			monitored-battery = <&battery_info>;
 			/* ADT /charger usb-input-limit-max = 2400 (iPadOS 16.7.16 20H392, J127/J128). */
 			input-current-limit-microamp = <2400000>;
 

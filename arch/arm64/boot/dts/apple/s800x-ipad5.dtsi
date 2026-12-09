@@ -22,6 +22,14 @@
 		touchscreen0 = &touchscreen;
 	};
 
+	/*
+	 * The boot loader fills voltage-max-design-microvolt with the highest
+	 * charge-voltage limit in the ADT's gas-gauge vac-levels.
+	 */
+	battery_info: battery {
+		compatible = "simple-battery";
+	};
+
 	gpio-keys {
 		compatible = "gpio-keys";
 
@@ -200,6 +208,8 @@
 			compatible = "apple,j71t-tristar-charger", "apple,tristar-charger";
 			reg = <0x180 0x10>, <0xa00 0x04>, <0x4000 0x03>;
 			reg-names = "status", "control", "adc";
+			/* Its voltage maximum bounds the pack window. */
+			monitored-battery = <&battery_info>;
 			interrupt-parent = <&pmu_gpio>;
 			/*
 			 * The PMU line, ADC done, then the events the iPadOS

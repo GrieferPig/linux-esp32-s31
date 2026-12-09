@@ -263,6 +263,8 @@
 			compatible = "apple,j71b-tristar-charger", "apple,tristar-charger";
 			reg = <0x180 0x10>, <0xa00 0x04>, <0x4000 0x03>;
 			reg-names = "status", "control", "adc";
+			/* Its voltage maximum bounds the pack window. */
+			monitored-battery = <&battery_info>;
 			interrupt-parent = <&pmu_gpio>;
 			/*
 			 * The PMU line, ADC done, then the events the iPadOS
