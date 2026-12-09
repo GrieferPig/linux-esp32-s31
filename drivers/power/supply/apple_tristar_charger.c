@@ -340,6 +340,8 @@ struct tristar_charger {
 	u32 control_base;
 	u32 adc_base;
 	unsigned int max_ma;
+	/* The battery's voltage-max-design-microvolt, 0 when not given */
+	int pack_vmax_uv;
 	struct iio_channel *vbus;
 	unsigned int sag_limit_ma;	/* input cap found by sag, 0 for none */
 	unsigned int vbus_read_errors;
@@ -696,6 +698,25 @@ static int tristar_read_pack(struct tristar_charger *chg, struct tristar_pack *p
 }
 
 /*
+ * The pack's charge-voltage maximum, from the monitored battery (the boot
+ * loader fills it from the ADT's gas-gauge vac-levels). Without it, each
+ * chip keeps its own default.
+ */
+static void tristar_read_battery_info(struct tristar_charger *chg)
+{
+	struct power_supply_battery_info *info;
+
+	if (power_supply_get_battery_info(chg->psy, &info))
+		return;
+	if (info->voltage_max_design_uv >= 3800000 && info->voltage_max_design_uv <= 4600000)
+		chg->pack_vmax_uv = info->voltage_max_design_uv;
+	else if (info->voltage_max_design_uv > 0)
+		dev_warn(chg->dev, "ignoring battery voltage maximum %d uV\n",
+			 info->voltage_max_design_uv);
+	power_supply_put_battery_info(chg->psy, info);
+}
+
+/*
  * Grants above the fallback are allowed only inside these pack limits.
  *
  * Only the charge current is bounded. A discharge current is the system's
@@ -709,7 +730,7 @@ static bool tristar_pack_allows_grant(struct tristar_charger *chg, const struct 
 	if (chg->chip->pack_allows)
 		return chg->chip->pack_allows(chg, pack);
 	return (chg->bands ? chg->charge_verified : pack->temp >= 50 && pack->temp <= 400) &&
-	       pack->voltage_uv >= 3200000 && pack->voltage_uv <= 4350000 &&
+	       pack->voltage_uv >= 3200000 && pack->voltage_uv <= (chg->pack_vmax_uv ?: 4350000) &&
 	       pack->current_ua <= 3000000;
 }
 
@@ -2343,6 +2364,7 @@ static int tristar_probe(struct platform_device *pdev)
 	chg->psy = devm_power_supply_register(dev, &tristar_desc, &config);
 	if (IS_ERR(chg->psy))
 		return dev_err_probe(dev, PTR_ERR(chg->psy), "failed to register power supply\n");
+	tristar_read_battery_info(chg);
 
 	/* Register before changing limits or requesting IRQs. */
 	ret = devm_add_action_or_reset(dev, tristar_abort_probe, chg);

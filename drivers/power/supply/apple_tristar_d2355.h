@@ -237,7 +237,8 @@ static bool tristar_d2355_pack_allows(struct tristar_charger *chg,
 	 */
 	return !pack->full &&
 	       pack->temp >= hw->pack_limits[0] && pack->temp <= hw->pack_limits[1] &&
-	       pack->voltage_uv >= hw->pack_limits[2] && pack->voltage_uv <= hw->pack_limits[3] &&
+	       pack->voltage_uv >= hw->pack_limits[2] &&
+	       pack->voltage_uv <= (chg->pack_vmax_uv ?: hw->pack_limits[3]) &&
 	       pack->current_ua <= hw->pack_limits[5];
 }
 
