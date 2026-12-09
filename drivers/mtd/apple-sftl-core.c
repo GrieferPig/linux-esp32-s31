@@ -95,6 +95,20 @@ struct sftl_geometry {
 	u8 footer_chunks;	/* width of the summary Linux closes a block with,
 				 * in 4 KiB chunks; 0 means SFTL_FOOTER_CHUNKS
 				 */
+	/*
+	 * A torn page iOS left in an open block stays where it is: 12H321's
+	 * replay (s_cxt_replay_streams, 0x80dcf8c8) keeps the records before
+	 * it, never appends to the block and moves nothing; the block is
+	 * reclaimed once it holds no valid page (0x80dd65e4).
+	 */
+	bool torn_in_place;
+	/*
+	 * A block the selected table saves as context may hold user data:
+	 * 12H321 types superblocks from their own pages (s_cxt_scan_diff,
+	 * 0x80dd010c), erases the context sites the loaded base does not
+	 * name at boot and reuses them for data.
+	 */
+	bool stale_context_role;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -203,6 +217,8 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.equal_sequences = true,
 	/* 12H321 closes these 4096-slot blocks with 4 to 16 chunks */
 	.footer_chunks = 16,
+	.torn_in_place = true,
+	.stale_context_role = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -1249,6 +1265,12 @@ static int sftl_load_block_roles(struct apple_sftl *sftl, const u8 *meta, const 
 		u16 live = get_unaligned_le16(payload + 2);
 
 		if (selected) {
+			/* 12H321 saves a former context site it has since filled
+			 * with data as context (its scan types it from its pages);
+			 * live pages then make it data, as for a free role.
+			 */
+			if (role == SFTL_CONTEXT && live && sftl->geo->stale_context_role)
+				role = 0;
 			if (role == SFTL_CONTEXT && live)
 				return -EBADMSG;
 			if ((role == SFTL_CLEAN_FREE || role == SFTL_DIRTY_FREE) && live)
@@ -1394,6 +1416,14 @@ static int sftl_check_context_remnant(struct apple_sftl *sftl, u32 block, u64 se
 		}
 		if (ended & lane)
 			return -EBADMSG;
+		/*
+		 * A former context site that iOS erased at boot and then filled
+		 * with user data is a data block, and the journal replays it.
+		 * Only the saved role still says context.
+		 */
+		if (!pos && sftl->geo->stale_context_role &&
+		    (sftl->oob[0] == 1 || sftl->oob[0] == 2))
+			return 0;
 		if (!pos && (!get_unaligned_le32(sftl->page) ||
 		    get_unaligned_le32(sftl->page) > SFTL_MAX_CONTEXTS ||
 		    get_unaligned_le32(sftl->page + 4) != block ||
@@ -1761,13 +1791,20 @@ static int sftl_note_torn(struct apple_sftl *sftl, u32 block, u64 after)
 	return 0;
 }
 
-/* A torn page's four sequences may be missing after the given sequence. */
+/*
+ * A torn page's four sequences may be missing after the given sequence. On a
+ * layout that leaves torn blocks in place, one whose records end before the
+ * loaded checkpoint (a newer save was made since) hides nothing and reserves
+ * nothing.
+ */
 static bool sftl_take_torn(struct apple_sftl *sftl, u64 last)
 {
 	u32 i;
 
 	for (i = 0; i < sftl->nr_torn; i++)
-		if (sftl->torn_after[i] <= last) {
+		if (sftl->torn_after[i] <= last &&
+		    !(sftl->geo->torn_in_place && sftl->torn_after[i] &&
+		      sftl->torn_after[i] < sftl->checkpoint_sequence)) {
 			sftl->torn_after[i] = U64_MAX;
 			return true;
 		}
@@ -2449,11 +2486,14 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 		    block >= sftl->geo->subblocks)
 			__set_bit(block, sftl->used);
 	__set_bit(0, sftl->used);
-	/* Move live data out of torn blocks before the first new write. */
+	/* Move live data out of torn blocks before the first new write, or,
+	 * where the native FTL leaves them in place, never write to them.
+	 */
 	for_each_set_bit(block, sftl->torn, sftl->geo->blocks) {
 		__set_bit(block, sftl->used);
 		__set_bit(block, sftl->abandoned);
-		sftl->evacuate = true;
+		if (!sftl->geo->torn_in_place)
+			sftl->evacuate = true;
 	}
 	for_each_set_bit(block, sftl->trim_pinned, sftl->geo->blocks)
 		__set_bit(block, sftl->used);
