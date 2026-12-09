@@ -156,6 +156,10 @@ struct sftl_geometry {
 	 * this many blocks are free besides the save site (sftl_collect).
 	 */
 	u8 gc_reserve;
+	/* The FTL on the media replays the TRIM records Linux writes, and a
+	 * device has booted it after some: discard is offered by default.
+	 */
+	bool native_trim;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -286,6 +290,17 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	 * context (s_gc_make_write_space 0x80dd381c); the save site is C.
 	 */
 	.gc_reserve = 6,
+	/*
+	 * 12H321 writes a TRIM as one type-2 record with LBA 0xffff0001 and
+	 * a payload of a count and (start, length) ranges (0x80dd79ac), and
+	 * its replay applies such a record by its first chunk alone
+	 * (s_cxt_replay_streams 0x80dcf8c8). Linux writes one range and pads
+	 * the rest of the page, byte for byte as linux#69 did. iOS 8.4.1
+	 * booted on an iPhone 5 after linux#69 had trimmed blocks that its
+	 * saved context still mapped (2026-12-04), and after this writer's
+	 * fstrim with no save after it (2026-12-09).
+	 */
+	.native_trim = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -2201,7 +2216,11 @@ static int sftl_footer(struct apple_sftl *sftl, const u8 *head, u32 block,
 		return -EBADMSG;
 	*floor = max(*floor, base + span - 1);
 	if (base + span - 1 <= sftl->checkpoint_sequence) {
-		if (head[0] == 1 && base && base + span - 1 < sftl->checkpoint_start)
+		/* A block can start with a TRIM record (type 2): where tokens
+		 * retire, it is closed data like any other.
+		 */
+		if ((head[0] == 1 || (head[0] == 2 && sftl->geo->retire_tokens)) &&
+		    base && base + span - 1 < sftl->checkpoint_start)
 			__set_bit(block, sftl->old_closed);
 		return 0;
 	}
@@ -5315,6 +5334,7 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 	info->journal_sequence = sftl->journal_sequence;
 	info->trim_pinned = bitmap_weight(sftl->trim_pinned, sftl->geo->blocks);
 	info->blank_reuse = sftl_blank_reuse(sftl);
+	info->native_trim = sftl->geo->native_trim;
 	info->free_clean = 0;
 	info->free_dirty = 0;
 	info->saves = sftl->saves;
