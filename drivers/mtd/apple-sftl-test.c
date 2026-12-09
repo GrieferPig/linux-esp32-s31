@@ -3464,6 +3464,8 @@ static void sftl_test_block_fence_table_update(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, header);
 	file = sftl_test_fenced_disk(test, f, data, &pdev);
 	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	/* No discard reaches the journal iOS replays unless asked for. */
+	KUNIT_EXPECT_EQ(test, bdev_max_discard_sectors(file_bdev(file)), 0U);
 
 	/* Outside the table's one Linux page nothing is written. */
 	programs = f->programs;

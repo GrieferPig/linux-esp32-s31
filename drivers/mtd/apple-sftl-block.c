@@ -31,6 +31,7 @@ struct sftl_disk {
 	unsigned int lpp;
 	bool dead;
 	bool writable;
+	bool discard;	/* offered to the block layer, see sftl_offer_discard */
 	/*
 	 * The LwVM write fence. A fenced disk takes writes in two places only:
 	 * the two LwVM header pages, which the install system writes, and the
@@ -66,6 +67,18 @@ struct sftl_view {
 
 static DEFINE_IDA(sftl_disk_ids);
 static int sftl_major;
+
+/*
+ * A discard is written into the journal that iOS replays, as a TRIM record
+ * in iOS's own format. Linux replays such records, its own and iOS's. That
+ * iOS reads back one that Linux wrote has not been shown on any device, and
+ * a record it rejected would stop its FTL from mounting. So no disk offers
+ * discard unless this is set (apple_sftl.discard=1), for every layout alike,
+ * until a device round has shown iOS boot after one.
+ */
+static bool sftl_offer_discard;
+module_param_named(discard, sftl_offer_discard, bool, 0444);
+MODULE_PARM_DESC(discard, "Offer discard and write native TRIM records (default off)");
 
 /*
  * The blocking queue and this lock keep the preallocated buffer exclusive.
@@ -324,7 +337,12 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 	} else if (req_op(request) == REQ_OP_WRITE) {
 		ret = sftl->writable ? sftl_write_request(sftl, request) : -EROFS;
 	} else if (req_op(request) == REQ_OP_DISCARD) {
-		ret = sftl->writable ? sftl_discard_request(sftl, request) : -EROFS;
+		if (!sftl->writable)
+			ret = -EROFS;
+		else if (!sftl->discard)
+			ret = -EOPNOTSUPP;
+		else
+			ret = sftl_discard_request(sftl, request);
 	} else {
 		ret = sftl_read_request(sftl, request, NULL);
 	}
@@ -607,8 +625,10 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		dev_warn(&pdev->dev, "incomplete metadata publication, read-only\n");
 	else if (provider->ops->program_page && !journal_current)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
-	if (sftl->writable) {
+	if (sftl->writable)
 		limits.features |= BLK_FEAT_FUA;
+	sftl->discard = sftl->writable && sftl_offer_discard;
+	if (sftl->discard) {
 		limits.max_hw_discard_sectors =
 			round_down(UINT_MAX >> SECTOR_SHIFT,
 				   SFTL_LOGICAL_BYTES >> SECTOR_SHIFT);
