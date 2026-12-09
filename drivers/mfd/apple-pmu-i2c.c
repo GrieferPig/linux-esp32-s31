@@ -165,6 +165,10 @@ static int apple_pmu_power_off_prepare(struct sys_off_data *data)
     struct regmap *map = pmu->regmap;
     unsigned int i, v;
 
+    mutex_lock(&pmu->adc_lock);
+    pmu->powering_off = true;
+    mutex_unlock(&pmu->adc_lock);
+
     if (off->pre_zero_reg)
         regmap_write(map, off->pre_zero_reg, 0);
     for (i = 0; i < off->nevents; i++)
@@ -325,6 +329,12 @@ static const struct of_device_id apple_pmu_i2c_of_match[] = {
     { },
 };
 
+/* D1972 event bytes acknowledge all their pending bits on a read. */
+static bool d1972_precious_reg(struct device *dev, unsigned int reg)
+{
+    return reg >= 0x01 && reg <= 0x09;
+}
+
 static int apple_pmu_i2c_probe(struct i2c_client *i2c)
 {
     struct device_node *node = i2c->dev.of_node, *child;
@@ -346,6 +356,9 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
 
     pmu->dev = &i2c->dev;
     pmu->info = info;
+    mutex_init(&pmu->adc_lock);
+    if (info == &apple_pmu_i2c_d1972_info)
+        pmu->config.precious_reg = d1972_precious_reg;
     i2c_set_clientdata(i2c, pmu);
 
     pmu->config.reg_bits = info->reg_bits;
@@ -378,7 +391,7 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
         unsigned b, r, c;
         char line[80];
 
-        for (b = 0; b < ARRAY_SIZE(banks); b++)
+        for (b = 0; info != &apple_pmu_i2c_d1972_info && b < ARRAY_SIZE(banks); b++)
             for (r = banks[b].first; r <= banks[b].last; r += 16) {
                 int n = 0;
                 for (c = 0; c < 16 && r + c <= banks[b].last; c++) {
@@ -408,6 +421,9 @@ static int apple_pmu_i2c_probe(struct i2c_client *i2c)
         if (ret)
             dev_warn(&i2c->dev, "no GPIOs: %d\n", ret);
     }
+
+    if (info == &apple_pmu_i2c_d1972_info)
+        return devm_of_platform_populate(&i2c->dev);
 
     for_each_child_of_node(node, child)
         of_platform_device_create(child, NULL, &i2c->dev);

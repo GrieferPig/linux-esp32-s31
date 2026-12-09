@@ -401,6 +401,13 @@ config ADI_AXI_ADC
 	  To compile this driver as a module, choose M here: the
 	  module will be called adi-axi-adc.
 
+config APPLE_D1972_ADC
+	tristate "Apple Dialog D1972 temperature ADC"
+	depends on MFD_APPLE_PMU_I2C
+	help
+	  Expose raw and processed readings from the D1972 PMU thermistors
+	  and junction thermometer.
+
 config ASPEED_ADC
 	tristate "Aspeed ADC"
 	depends on ARCH_ASPEED || COMPILE_TEST
