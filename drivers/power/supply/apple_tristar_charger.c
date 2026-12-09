@@ -133,6 +133,7 @@ struct tristar_chip_info {
  */
 static const struct tristar_chip_info tristar_d2365_chip;
 static const struct tristar_chip_info tristar_d2355_chip;
+static const struct tristar_chip_info tristar_d2231_chip;
 static const struct tristar_chip_info tristar_d2045_chip;
 
 #define TRISTAR_PLUG_EVENTS_MAX		2
@@ -243,6 +244,21 @@ static const struct tristar_pmic tristar_d2355 = {
 	.adc_result = 1,
 	.plug_events = { 40, 42 },
 	.nplug_events = 2,
+};
+
+/*
+ * D2231 (J98a, J99a), from iOS 16.7.16 AppleD2231Charger: the D2355's way
+ * of setting the input current, its own registers (tristar_d2231_regs), and
+ * the Tristar's BrickID line on the Aria's ADC as on the J127. Event 3
+ * (0x50 bit 3, beside the attach bit 0x60 bit 3) latches on plug and unplug;
+ * it is the event iOS takes as a power-source change.
+ */
+static const struct tristar_pmic tristar_d2231 = {
+	.chip = &tristar_d2231_chip,
+	.adc_start = 1,
+	.adc_result = 1,
+	.plug_events = { 3 },
+	.nplug_events = 1,
 };
 
 /* The legacy binding places ADC completion between the line and source events. */
@@ -2607,6 +2623,7 @@ static const struct of_device_id tristar_of_match[] = {
 	{ .compatible = "apple,d2045-tristar-charger", .data = &tristar_d2045 },
 	{ .compatible = "apple,d2089-tristar-charger", .data = &tristar_d2089 },
 	{ .compatible = "apple,d2207-tristar-charger", .data = &tristar_d2207 },
+	{ .compatible = "apple,d2231-tristar-charger", .data = &tristar_d2231 },
 	{ .compatible = "apple,tristar-charger", .data = &tristar_d2365 },
 	{ .compatible = "apple,d2355-tristar-charger", .data = &tristar_d2355 },
 	{ }

@@ -1,5 +1,9 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
-/* D2355 hardware operations for the shared Tristar charging policy. */
+/*
+ * D2355 hardware operations for the shared Tristar charging policy, and for
+ * the D2231, which programs its input current the same way at other
+ * registers.
+ */
 #include "apple_d2355_current.h"
 
 #define D2355_TRISTAR_STATUS_ONLINE	0x42
@@ -7,12 +11,54 @@
  * D2355 hardware input-limit collapse (iOS 16.7.16 AppleD2355PMUPowerSource::
  * handleInterrupt): when a verified limit >= 200 mA (raw >= 0x14) collapses
  * the source, the D2355 drops control_base + 0xb (0x44e) to 0x0a (100 mA)
- * while status[1] (0x81) bit 7 stays set.
+ * while status[1] (0x81) bit 7 stays set. AppleD2231PMUPowerSource tests the
+ * same on the D2231, with 0x66 bit 0 as the status bit.
  */
 #define D2355_IIN_COLLAPSE_MIN_RAW	0x14
 #define D2355_IIN_COLLAPSE_RAW		0x0a
 
+/*
+ * Where the charger registers sit, relative to the status and control banks.
+ * On both chips, control + 0 bit 2 disables the input. Bit 1 of the
+ * high-voltage register enables a high-voltage input, which this driver
+ * never does: it is the same register as the input control on the D2355.
+ */
+struct tristar_d2355_regs {
+	unsigned int limit;		/* control: input-current limit code */
+	unsigned int hv;		/* control: bit 1 high-voltage input */
+	unsigned int online;		/* status: a source is attached */
+	u8 online_bit;
+	unsigned int collapse;		/* status: set with a collapsed limit */
+	u8 collapse_bit;
+};
+
+/* iOS 16.7.16 AppleD2355PMUPowerSource */
+static const struct tristar_d2355_regs tristar_d2355_regs = {
+	.limit = 0xb,
+	.hv = 0,
+	.online = 1,
+	.online_bit = BIT(7),
+	.collapse = 1,
+	.collapse_bit = BIT(7),
+};
+
+/*
+ * iOS 16.7.16 AppleD2231PMUPowerSource, with the control bank at 0x10: the
+ * input control 0x10, the limit 0x1ec (written after 0x10, in 10 mA steps
+ * as on the D2355) and the high-voltage control 0x1fd. A source is attached
+ * while 0x60 bit 3 is set; bit 0 is not tested.
+ */
+static const struct tristar_d2355_regs tristar_d2231_regs = {
+	.limit = 0x1ec - 0x10,
+	.hv = 0x1fd - 0x10,
+	.online = 0,
+	.online_bit = BIT(3),
+	.collapse = 6,
+	.collapse_bit = BIT(0),
+};
+
 struct tristar_d2355 {
+	const struct tristar_d2355_regs *regs;
 	struct d2355_calibration calibration;
 	struct mutex io_lock;
 	s32 pack_limits[6];
@@ -26,17 +72,31 @@ struct tristar_d2355 {
 static bool tristar_d2355_hw_collapsed(struct tristar_charger *chg)
 {
 	struct tristar_d2355 *hw = chg->chip_data;
-	unsigned int control, raw, status1;
+	unsigned int control, raw, status;
 
 	if (!hw->verified || hw->raw < D2355_IIN_COLLAPSE_MIN_RAW ||
 	    (hw->control & BIT(2)))
 		return false;
 	if (regmap_read(chg->regmap, chg->control_base, &control) ||
-	    regmap_read(chg->regmap, chg->control_base + 0xb, &raw) ||
-	    regmap_read(chg->regmap, chg->status_base + 1, &status1))
+	    regmap_read(chg->regmap, chg->control_base + hw->regs->limit, &raw) ||
+	    regmap_read(chg->regmap, chg->status_base + hw->regs->collapse, &status))
 		return false;
 	return !(control & BIT(2)) && raw == D2355_IIN_COLLAPSE_RAW &&
-	       (status1 & BIT(7));
+	       (status & hw->regs->collapse_bit);
+}
+
+/* Is a high-voltage input enabled? @control is the input control byte. */
+static int tristar_d2355_hv(struct tristar_charger *chg, unsigned int control,
+			    bool *hv)
+{
+	struct tristar_d2355 *hw = chg->chip_data;
+	int ret = 0;
+
+	if (hw->regs->hv)
+		ret = regmap_read(chg->regmap, chg->control_base + hw->regs->hv,
+				  &control);
+	*hv = control & BIT(1);
+	return ret;
 }
 
 static int tristar_d2355_disable(struct tristar_charger *chg)
@@ -58,14 +118,17 @@ static int tristar_d2355_read_limit(struct tristar_charger *chg, unsigned int *c
 {
 	struct tristar_d2355 *hw = chg->chip_data;
 	unsigned int before, raw, after, result;
+	bool hv;
 	int ret;
 
 	mutex_lock(&hw->io_lock);
 	ret = regmap_read(chg->regmap, chg->control_base, &before);
 	if (!ret)
-		ret = regmap_read(chg->regmap, chg->control_base + 0xb, &raw);
+		ret = regmap_read(chg->regmap, chg->control_base + hw->regs->limit, &raw);
 	if (!ret)
 		ret = regmap_read(chg->regmap, chg->control_base, &after);
+	if (!ret)
+		ret = tristar_d2355_hv(chg, after, &hv);
 	if (ret)
 		goto out;
 	if (before != after) {
@@ -74,7 +137,7 @@ static int tristar_d2355_read_limit(struct tristar_charger *chg, unsigned int *c
 	}
 	if (after & BIT(2)) {
 		result = 0;
-	} else if (after & BIT(1)) {
+	} else if (hv) {
 		ret = -EOPNOTSUPP; /* Only verified low-voltage range zero. */
 		goto out;
 	} else if (hw->verified) {
@@ -111,7 +174,7 @@ static int tristar_d2355_write_limit(struct tristar_charger *chg, unsigned int c
 	unsigned int control, check, epoch = atomic_read(&chg->epoch);
 	unsigned int allowance;
 	u8 raw = 8;
-	bool disabled;
+	bool disabled, hv;
 	int ret, recovery;
 
 	if (code > 254)
@@ -130,9 +193,11 @@ static int tristar_d2355_write_limit(struct tristar_charger *chg, unsigned int c
 		}
 	}
 	ret = regmap_read(chg->regmap, chg->control_base, &control);
+	if (!ret)
+		ret = tristar_d2355_hv(chg, control, &hv);
 	if (ret)
 		goto out;
-	if (code && (control & BIT(1))) {
+	if (code && hv) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
@@ -164,9 +229,9 @@ static int tristar_d2355_write_limit(struct tristar_charger *chg, unsigned int c
 	}
 	if (!code)
 		goto verified;
-	ret = regmap_write(chg->regmap, chg->control_base + 0xb, raw);
+	ret = regmap_write(chg->regmap, chg->control_base + hw->regs->limit, raw);
 	if (!ret)
-		ret = regmap_read(chg->regmap, chg->control_base + 0xb, &check);
+		ret = regmap_read(chg->regmap, chg->control_base + hw->regs->limit, &check);
 	if (!ret && check != raw)
 		ret = -EIO;
 	if (!ret)
@@ -213,15 +278,21 @@ out:
 
 static int tristar_d2355_read_status(struct tristar_charger *chg, unsigned int *status)
 {
+	struct tristar_d2355 *hw = chg->chip_data;
 	u8 bytes[10];
-	int ret = regmap_bulk_read(chg->regmap, chg->status_base, bytes, sizeof(bytes));
+	int ret;
 
+	if (WARN_ON(chg->chip->status_size > sizeof(bytes)))
+		return -EINVAL;
+	ret = regmap_bulk_read(chg->regmap, chg->status_base, bytes,
+			       chg->chip->status_size);
 	/*
 	 * Attachment starts source identification. Register 0x86 bit 5 is
 	 * charger feedback and can be clear while the input limit is set.
 	 */
 	if (!ret)
-		*status = bytes[1] & BIT(7) ? D2355_TRISTAR_STATUS_ONLINE : 0;
+		*status = bytes[hw->regs->online] & hw->regs->online_bit ?
+			  D2355_TRISTAR_STATUS_ONLINE : 0;
 	return ret;
 }
 
@@ -242,7 +313,8 @@ static bool tristar_d2355_pack_allows(struct tristar_charger *chg,
 	       pack->current_ua <= hw->pack_limits[5];
 }
 
-static int tristar_d2355_prepare(struct tristar_charger *chg)
+static int tristar_d2355_prepare_regs(struct tristar_charger *chg,
+				      const struct tristar_d2355_regs *regs)
 {
 	struct device *dev = chg->dev;
 	struct tristar_d2355 *hw;
@@ -259,6 +331,7 @@ static int tristar_d2355_prepare(struct tristar_charger *chg)
 	hw = devm_kzalloc(dev, sizeof(*hw), GFP_KERNEL);
 	if (!hw)
 		return -ENOMEM;
+	hw->regs = regs;
 	ret = devm_mutex_init(dev, &hw->io_lock);
 	if (ret)
 		return ret;
@@ -301,6 +374,16 @@ static int tristar_d2355_prepare(struct tristar_charger *chg)
 		return -ENOMEM;
 	chg->chip_data = hw;
 	return 0;
+}
+
+static int tristar_d2355_prepare(struct tristar_charger *chg)
+{
+	return tristar_d2355_prepare_regs(chg, &tristar_d2355_regs);
+}
+
+static int tristar_d2231_prepare(struct tristar_charger *chg)
+{
+	return tristar_d2355_prepare_regs(chg, &tristar_d2231_regs);
 }
 
 static enum tristar_sag tristar_d2355_input_sag(struct tristar_charger *chg,
@@ -357,4 +440,33 @@ static const struct tristar_chip_info tristar_d2355_chip = {
 	.online_status = D2355_TRISTAR_STATUS_ONLINE,
 	.ramp_step_ms = 500,
 	.fallback_code = 8, /* Preserve measured J120 80 mA baseline until identified. */
+};
+
+/*
+ * The D2231 (J98a, J99a): the D2355's encoding, calibration and collapse
+ * test at its own registers, with the Aria's ADC as on the J127. iBoot
+ * leaves 100 mA (0x0a) and the chip sets 90 mA (0x09) itself on attach;
+ * the 80 mA baseline lies below both.
+ */
+static const struct tristar_chip_info tristar_d2231_chip = {
+	.input_sag = tristar_d2355_input_sag,
+	.reset_sag = tristar_d2355_reset_sag,
+	.prepare = tristar_d2231_prepare,
+	.pack_allows = tristar_d2355_pack_allows,
+	.status_size = 7,
+	.control_size = 0x1fd - 0x10 + 1,
+	.adc_error_mask = 0xc0,
+	.strict_limit_errors = true,
+	.require_pack_telemetry = true,
+	.invalidate_on_line = true,
+	.read_limit = tristar_d2355_read_limit,
+	.write_limit = tristar_d2355_write_limit,
+	.code_ma = tristar_d2355_code_ma,
+	.ma_code = tristar_d2355_ma_code,
+	.read_status = tristar_d2355_read_status,
+	.handoff_code = 8,
+	.attach_code = 8,
+	.online_status = D2355_TRISTAR_STATUS_ONLINE,
+	.ramp_step_ms = 500,
+	.fallback_code = 8,
 };
