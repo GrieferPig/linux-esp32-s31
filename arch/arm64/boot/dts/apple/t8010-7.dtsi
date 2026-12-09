@@ -154,7 +154,7 @@
 &i2c1 {
 	status = "okay";
 
-	pmic@74 {
+	d2333_pmic: pmic@74 {
 		compatible = "apple,adelyn-pmic", "apple,i2c-pmic";
 		reg = <0x74>;
 		#address-cells = <1>;
@@ -354,6 +354,12 @@
 &i2c0 {
 	status = "okay";
 
+	/* The Lightning port controller (CBTL1610 "Tristar"), revision 0x8a */
+	tristar: port-controller@1a {
+		compatible = "nxp,cbtl1610";
+		reg = <0x1a>;
+	};
+
 	pmic@27 {
 		compatible = "apple,chestnut-pmic";
 		reg = <0x27>;
@@ -385,6 +391,9 @@
 			input-current-limit-microamp = <2000000>;
 			mux-states = <&hdq_mux 0>;
 			mux-state-names = "hdq";
+			/* The Lightning accessory policy: host mode for the camera adapter */
+			apple,tristar = <&tristar>;
+			apple,usb-role-switch = <&usb_role>;
 		};
 
 		hdq_mux: hdq-mux {
@@ -472,6 +481,13 @@
 /* The USB device controller tells the SN2400 driver what the USB host allows. */
 &usbdev {
 	usb-psy-name = "usb";
+};
+
+/* Lightning host role: accessory power from the D2333, ACC routing by the Tristar. */
+&usb_role {
+	apple,pmic = <&d2333_pmic>;
+	apple,tristar = <&tristar>;
+	status = "okay";
 };
 
 &i2s_switch {
