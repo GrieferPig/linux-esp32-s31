@@ -4809,7 +4809,7 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		mutex_unlock(&z2->io_lock);
 		if (!error && z2->upload_irq_masked) {
 			z2->upload_irq_masked = false;
-			enable_irq(z2->spidev->irq);
+			apple_z2_irq_on(z2);
 		}
 		return error;
 	}
