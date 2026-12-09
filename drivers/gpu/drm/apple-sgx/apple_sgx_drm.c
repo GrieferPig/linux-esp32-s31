@@ -1315,7 +1315,17 @@ static const struct drm_ioctl_desc sgx_ioctls[] = {
 	DRM_IOCTL_DEF_DRV(APPLE_SGX_OVERLAY, sgx_ioctl_overlay, DRM_RENDER_ALLOW | DRM_ROOT_ONLY),
 };
 
-DEFINE_DRM_GEM_FOPS(sgx_drm_fops);
+/* Per client: the memory its handles hold (drm-total-memory, shared). */
+static void sgx_show_fdinfo(struct drm_printer *p, struct drm_file *file)
+{
+	drm_show_memory_stats(p, file);
+}
+
+static const struct file_operations sgx_drm_fops = {
+	.owner = THIS_MODULE,
+	DRM_GEM_FOPS,
+	.show_fdinfo = drm_show_fdinfo,
+};
 
 static const struct drm_driver sgx_drm_driver = {
 	.driver_features = DRIVER_GEM | DRIVER_RENDER | DRIVER_SYNCOBJ | DRIVER_MODESET |
@@ -1325,6 +1335,7 @@ static const struct drm_driver sgx_drm_driver = {
 	.ioctls = sgx_ioctls,
 	.num_ioctls = ARRAY_SIZE(sgx_ioctls),
 	.fops = &sgx_drm_fops,
+	.show_fdinfo = sgx_show_fdinfo,
 	.gem_create_object = sgx_gem_create_object,
 	.gem_prime_import_sg_table = sgx_gem_prime_import_sg_table,
 	.dumb_create = sgx_dumb_create,
