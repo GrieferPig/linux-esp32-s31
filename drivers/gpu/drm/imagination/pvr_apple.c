@@ -230,14 +230,13 @@ static int pvr_apple_devfreq_status(struct device *dev, struct devfreq_dev_statu
 	return 0;
 }
 
-static struct devfreq_simple_ondemand_data pvr_apple_ondemand = {
-	/*
-	 * A compositor frame must finish well inside its 16.7 ms: go fast
-	 * early (above 40% busy) rather than near saturation.
-	 */
-	.upthreshold = 40,
-	.downdifferential = 10,
-};
+/*
+ * Default simple_ondemand tuning: a compositor frame must finish well inside
+ * its 16.7 ms, so ramp early (above 40% busy) rather than near saturation.
+ * Userspace power profiles can adjust upthreshold/downdifferential via sysfs.
+ */
+#define PVR_APPLE_DEVFREQ_UPTHRESHOLD		40
+#define PVR_APPLE_DEVFREQ_DOWNDIFFERENTIAL	10
 
 /*
  * The GPU's OPP table, if the bootloader filled one: its slowest and fastest
@@ -306,9 +305,11 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	dev_pm_opp_put(opp);
 
 	profile.initial_freq = freq;
+	apple->ondemand_data.upthreshold = PVR_APPLE_DEVFREQ_UPTHRESHOLD;
+	apple->ondemand_data.downdifferential = PVR_APPLE_DEVFREQ_DOWNDIFFERENTIAL;
 	apple->stat_since = ktime_get();
 	apple->devfreq = devm_devfreq_add_device(dev, &profile, DEVFREQ_GOV_SIMPLE_ONDEMAND,
-						 &pvr_apple_ondemand);
+						 &apple->ondemand_data);
 	if (IS_ERR(apple->devfreq)) {
 		dev_warn(dev, "no GPU frequency scaling: %pe\n", apple->devfreq);
 		apple->devfreq = NULL;

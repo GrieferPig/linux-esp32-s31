@@ -18,6 +18,7 @@
 #include "pvr_device.h"
 
 #include <linux/atomic.h>
+#include <linux/devfreq.h>
 #include <linux/dma-fence.h>
 #include <linux/hrtimer.h>
 #include <linux/io.h>
@@ -171,6 +172,7 @@ struct pvr_apple {
 	u32 perf_state_max;
 	bool devfreq_failed;
 	struct devfreq *devfreq;
+	struct devfreq_simple_ondemand_data ondemand_data;
 	struct mutex devfreq_lock;	/* serializes our devfreq suspend reference */
 	bool devfreq_suspended;
 	ktime_t busy_since;
