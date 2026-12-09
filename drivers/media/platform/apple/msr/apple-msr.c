@@ -16,7 +16,9 @@
  * and greyscale. The source can be cropped. Each filter is computed for the
  * exact scale ratio and uses all the taps. Between YCbCr and RGB, or between
  * YCbCr encodings and ranges, the colour space converter runs a 3x3 matrix
- * with offsets; it does not change primaries or transfer functions.
+ * with offsets; it does not change primaries or transfer functions. The same
+ * matrix carries brightness, contrast, saturation, hue and the colour effects
+ * (greyscale, sepia, negative, tints, a fixed chroma) for YCbCr and RGB.
  *
  * The pipeline: read and expand every sample to 10 bits; scale, chroma at its
  * own rate; convert; reduce the chroma to the destination's subsampling;
@@ -32,6 +34,7 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/err.h>
+#include <linux/fixp-arith.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/ktime.h>
@@ -237,90 +240,114 @@ static const struct msr_fmt msr_formats[] = {
 	MSR_RGB_FMT(XRGB555, 0x02, 0, 2),
 };
 
-/**
- * struct msr_csc - a colour space conversion
- * @pre: the offsets added before the matrix, s2.13
- * @m: the matrix, row-major, s3.12
- * @post: the offsets added after it, s2.13
+/*
+ * Colour is worked out as affine maps, out = M in + o, in Q16 (1.0 = 65536)
+ * on samples normalised to 1.0: from the source to full-range YCbCr with
+ * centred chroma, the effects there, then to the destination.
  */
-struct msr_csc {
-	s16 pre[3];
-	s16 m[9];
-	s16 post[3];
+#define MSR_Q			16
+#define MSR_Q_ONE		((s32)BIT(MSR_Q))
+#define MSR_Q_FRAC(a, b)	DIV_ROUND_CLOSEST((a) * MSR_Q_ONE, (b))
+
+/**
+ * struct msr_affine - an affine colour map
+ * @m: the matrix, row-major, Q16
+ * @o: the offsets, Q16
+ */
+struct msr_affine {
+	s32 m[9];
+	s32 o[3];
 };
 
 /*
- * YCbCr to RGB and back for BT.601, BT.709 and BT.2020, limited and full
- * range: the standard matrices for Kr/Kb 0.299/0.114, 0.2126/0.0722 and
- * 0.2627/0.0593, with limited range taken as Y' = 16/255 + 219/255 Y and
- * C' = 128/255 + 224/255 C, full range as C' = 128/255 + C. Computed by
- * rounding to the nearest; RGB is full range.
+ * RGB to full-range YCbCr with centred chroma and back, for BT.601, BT.709
+ * and BT.2020: the standard matrices for Kr/Kb 0.299/0.114, 0.2126/0.0722
+ * and 0.2627/0.0593, rounded to the nearest. RGB is full range.
  */
-static const struct msr_csc msr_csc_dec[3][2] = {
-	{
-		/* BT.601, limited range */
-		{ { -514, -4112, -4112 }, { 4769, 0, 6537,
-					    4769, -1605, -3330,
-					    4769, 8263, 0 }, { 0, 0, 0 } },
-		/* BT.601, full range */
-		{ { 0, -4112, -4112 }, { 4096, 0, 5743,
-					 4096, -1410, -2925,
-					 4096, 7258, 0 }, { 0, 0, 0 } },
-	}, {
-		/* BT.709, limited range */
-		{ { -514, -4112, -4112 }, { 4769, 0, 7343,
-					    4769, -873, -2183,
-					    4769, 8652, 0 }, { 0, 0, 0 } },
-		/* BT.709, full range */
-		{ { 0, -4112, -4112 }, { 4096, 0, 6450,
-					 4096, -767, -1917,
-					 4096, 7601, 0 }, { 0, 0, 0 } },
-	}, {
-		/* BT.2020, limited range */
-		{ { -514, -4112, -4112 }, { 4769, 0, 6876,
-					    4769, -767, -2664,
-					    4769, 8773, 0 }, { 0, 0, 0 } },
-		/* BT.2020, full range */
-		{ { 0, -4112, -4112 }, { 4096, 0, 6040,
-					 4096, -674, -2340,
-					 4096, 7706, 0 }, { 0, 0, 0 } },
-	},
+static const s32 msr_ycc_from_rgb[3][9] = {
+	/* BT.601 */
+	{ 19595, 38470, 7471,
+	  -11058, -21710, 32768,
+	  32768, -27439, -5329 },
+	/* BT.709 */
+	{ 13933, 46871, 4732,
+	  -7509, -25259, 32768,
+	  32768, -29763, -3005 },
+	/* BT.2020 */
+	{ 17216, 44433, 3886,
+	  -9151, -23617, 32768,
+	  32768, -30133, -2635 },
 };
 
-static const struct msr_csc msr_csc_enc[3][2] = {
-	{
-		/* BT.601, limited range */
-		{ { 0, 0, 0 }, { 1052, 2065, 401,
-				 -607, -1192, 1799,
-				 1799, -1506, -293 }, { 514, 4112, 4112 } },
-		/* BT.601, full range */
-		{ { 0, 0, 0 }, { 1225, 2404, 467,
-				 -691, -1357, 2048,
-				 2048, -1715, -333 }, { 0, 4112, 4112 } },
-	}, {
-		/* BT.709, limited range */
-		{ { 0, 0, 0 }, { 748, 2516, 254,
-				 -412, -1387, 1799,
-				 1799, -1634, -165 }, { 514, 4112, 4112 } },
-		/* BT.709, full range */
-		{ { 0, 0, 0 }, { 871, 2929, 296,
-				 -469, -1579, 2048,
-				 2048, -1860, -188 }, { 0, 4112, 4112 } },
-	}, {
-		/* BT.2020, limited range */
-		{ { 0, 0, 0 }, { 924, 2385, 209,
-				 -502, -1297, 1799,
-				 1799, -1654, -145 }, { 514, 4112, 4112 } },
-		/* BT.2020, full range */
-		{ { 0, 0, 0 }, { 1076, 2777, 243,
-				 -572, -1476, 2048,
-				 2048, -1883, -165 }, { 0, 4112, 4112 } },
-	},
+static const s32 msr_rgb_from_ycc[3][9] = {
+	/* BT.601 */
+	{ 65536, 0, 91881,
+	  65536, -22553, -46802,
+	  65536, 116130, 0 },
+	/* BT.709 */
+	{ 65536, 0, 103206,
+	  65536, -12276, -30679,
+	  65536, 121609, 0 },
+	/* BT.2020 */
+	{ 65536, 0, 96639,
+	  65536, -10784, -37444,
+	  65536, 123299, 0 },
 };
 
-/* What a side's samples are, for the converter: RGB, or an encoding and range */
+/*
+ * What a side's samples are, for the converter: RGB, or an encoding (0
+ * BT.601, 1 BT.709, 2 BT.2020) and a range. Limited range is taken as
+ * Y' = 16/255 + 219/255 Y and C' = 128/255 + 224/255 C, full range as
+ * C' = 128/255 + C.
+ */
 #define MSR_CSC_RGB		0
 #define MSR_CSC_YUV(enc, full)	(1 + 2 * (enc) + (full))
+#define MSR_CSC_ENC(kind)	(((kind) - 1) / 2)
+#define MSR_CSC_FULL(kind)	(((kind) - 1) % 2)
+#define MSR_CSC_REF_ENC		1	/* where RGB meets RGB: BT.709 */
+
+/**
+ * struct msr_fx - the picture adjustments and the colour effect
+ * @brightness: added to luma, in 1/255
+ * @contrast: luma gain around mid-grey, in 1/128
+ * @saturation: chroma gain, in 1/128
+ * @hue: chroma rotation, in degrees
+ * @colorfx: the V4L2_CID_COLORFX effect
+ * @cbcr: the V4L2_CID_COLORFX_CBCR chroma, Cb << 8 | Cr
+ */
+struct msr_fx {
+	s32 brightness, contrast, saturation, hue;
+	u32 colorfx, cbcr;
+};
+
+#define MSR_FX_DEFAULT ((struct msr_fx){ .contrast = 128, .saturation = 128, .cbcr = 0x8080 })
+
+/**
+ * struct msr_colorfx - a colour effect: an affine map of luma and chroma
+ * @id: the V4L2_COLORFX value
+ * @y_neg: luma is inverted
+ * @chroma: the chroma gain, in quarters
+ * @cb: added to Cb, in 1/255
+ * @cr: added to Cr, in 1/255
+ */
+struct msr_colorfx {
+	u8 id;
+	bool y_neg;
+	s8 chroma, cb, cr;
+};
+
+static const struct msr_colorfx msr_colorfx[] = {
+	{ V4L2_COLORFX_NONE,		false,	4,	0,	0 },
+	{ V4L2_COLORFX_BW,		false,	0,	0,	0 },
+	{ V4L2_COLORFX_SEPIA,		false,	0,	-24,	18 },
+	{ V4L2_COLORFX_NEGATIVE,	true,	-4,	0,	0 },
+	{ V4L2_COLORFX_SKY_BLUE,	false,	2,	28,	-14 },
+	{ V4L2_COLORFX_GRASS_GREEN,	false,	2,	-20,	-24 },
+	{ V4L2_COLORFX_VIVID,		false,	6,	0,	0 },
+	{ V4L2_COLORFX_AQUA,		false,	2,	20,	-28 },
+	{ V4L2_COLORFX_ANTIQUE,		false,	1,	-16,	12 },
+	{ V4L2_COLORFX_SET_CBCR,	false,	0,	0,	0 },
+};
 
 /**
  * struct msr_dev - the scaler
@@ -376,6 +403,7 @@ struct msr_filter {
  * @crop: the part of the source that is scaled, under &msr_dev.hw_lock
  * @rotation: the rotation register's value, under &msr_dev.hw_lock
  * @alpha: the alpha register's value, under &msr_dev.hw_lock
+ * @fx: the picture adjustments and the colour effect, under &msr_dev.hw_lock
  * @turned: the destination is turned by 90 or 270 degrees
  * @filter: the vertical and the horizontal scaler's filters, kept from frame
  *	to frame (a reset clears the block's copy); only the jobs use them
@@ -394,6 +422,7 @@ struct msr_ctx {
 	const struct msr_fmt *src, *dst;
 	struct v4l2_rect crop;
 	u32 rotation, alpha;
+	struct msr_fx fx;
 	bool turned;
 	struct msr_filter filter[2];
 	struct v4l2_ctrl_handler hdl;
@@ -408,11 +437,13 @@ struct msr_ctx {
  * @dhsub: the horizontal chroma subsampling the scalers deliver
  * @dvsub: the vertical one
  * @from: what the converter takes, MSR_CSC_RGB or MSR_CSC_YUV()
- * @to: what it delivers; the same as @from without conversion
+ * @to: what it delivers
+ * @csc: the converter runs: @from and @to differ, or an effect is on
  */
 struct msr_pipe {
 	u8 shsub, svsub, dhsub, dvsub;
 	u8 from, to;
+	bool csc;
 };
 
 /**
@@ -486,22 +517,31 @@ static u8 msr_csc_kind(const struct msr_fmt *f, const struct v4l2_pix_format_mpl
  * deliver the destination's chroma at its rate, except with the converter in
  * use: then 4:4:4, and the chroma is reduced after the conversion.
  */
+static bool msr_fx_on(const struct msr_fx *fx)
+{
+	return fx->brightness || fx->contrast != 128 || fx->saturation != 128 || fx->hue ||
+	       fx->colorfx != V4L2_COLORFX_NONE;
+}
+
+/* Greyscale has no converter: the effects leave it alone */
 static struct msr_pipe msr_pipe(const struct msr_fmt *sf, const struct v4l2_pix_format_mplane *spix,
-				const struct msr_fmt *df, const struct v4l2_pix_format_mplane *dpix)
+				const struct msr_fmt *df, const struct v4l2_pix_format_mplane *dpix,
+				const struct msr_fx *fx)
 {
 	struct msr_pipe p = {
 		.shsub = sf->hsub, .svsub = sf->vsub,
 		.from = msr_csc_kind(sf, spix), .to = msr_csc_kind(df, dpix),
 	};
 
-	p.dhsub = p.from == p.to ? df->hsub : 1;
-	p.dvsub = p.from == p.to ? df->vsub : 1;
+	p.csc = sf->kind != MSR_GREY && (p.from != p.to || msr_fx_on(fx));
+	p.dhsub = p.csc ? 1 : df->hsub;
+	p.dvsub = p.csc ? 1 : df->vsub;
 	return p;
 }
 
-static struct msr_pipe msr_ctx_pipe(const struct msr_ctx *ctx)
+static struct msr_pipe msr_ctx_pipe(const struct msr_ctx *ctx, const struct msr_fx *fx)
 {
-	return msr_pipe(ctx->src, &ctx->out_fmt, ctx->dst, &ctx->cap_fmt);
+	return msr_pipe(ctx->src, &ctx->out_fmt, ctx->dst, &ctx->cap_fmt, fx);
 }
 
 static struct msr_orient msr_orient(u32 dw, u32 dh, const struct msr_pipe *p, bool turned)
@@ -633,7 +673,7 @@ static void msr_fill(struct v4l2_pix_format_mplane *pix, const struct msr_fmt *f
 /* A crop rectangle inside the source, that scales to the destination */
 static void msr_adjust_crop(struct msr_ctx *ctx, struct v4l2_rect *r)
 {
-	struct msr_pipe p = msr_ctx_pipe(ctx);
+	struct msr_pipe p = msr_ctx_pipe(ctx, &ctx->fx);
 	struct msr_orient o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, &p, ctx->turned);
 	u32 sw = ctx->out_fmt.width, sh = ctx->out_fmt.height;
 	u32 wmin, wmax, hmin, hmax, w, h;
@@ -746,45 +786,152 @@ static void msr_program_surface(struct msr_dev *msr, u32 base, const struct msr_
 	      FIELD_PREP(MSR_PL_SIZE_W, w) | FIELD_PREP(MSR_PL_SIZE_H, h));
 }
 
-/*
- * The converter from @from to @to, or off when they are the same. Between
- * two YCbCr encodings or ranges it decodes and encodes in one matrix.
- */
-static void msr_program_csc(struct msr_dev *msr, u8 from, u8 to)
+/* A Q16 value as a register's signed fixed point with @frac fraction bits */
+static s16 msr_fixed(s32 v, unsigned int frac)
 {
-	const struct msr_csc *dec = NULL, *enc = NULL;
-	struct msr_csc c;
+	return clamp_t(s32, DIV_ROUND_CLOSEST(v, 1 << (MSR_Q - frac)), S16_MIN, S16_MAX);
+}
+
+/* @r = @a after @b */
+static void msr_affine_mul(struct msr_affine *r, const struct msr_affine *a,
+			   const struct msr_affine *b)
+{
+	struct msr_affine t;
 	unsigned int i, j, k;
 
-	if (from == to) {
+	for (i = 0; i < 3; i++) {
+		s64 o = (s64)a->o[i] << MSR_Q;
+
+		for (j = 0; j < 3; j++) {
+			s64 sum = 0;
+
+			for (k = 0; k < 3; k++)
+				sum += (s64)a->m[3 * i + k] * b->m[3 * k + j];
+			t.m[3 * i + j] = DIV_S64_ROUND_CLOSEST(sum, MSR_Q_ONE);
+			o += (s64)a->m[3 * i + j] * b->o[j];
+		}
+		t.o[i] = DIV_S64_ROUND_CLOSEST(o, MSR_Q_ONE);
+	}
+	*r = t;
+}
+
+static struct msr_affine msr_affine_matrix(const s32 *m)
+{
+	struct msr_affine a = { };
+
+	memcpy(a.m, m, sizeof(a.m));
+	return a;
+}
+
+/* A side's samples to full-range YCbCr with centred chroma (@to false), or back */
+static struct msr_affine msr_affine_range(u8 kind, bool to)
+{
+	bool full = MSR_CSC_FULL(kind);
+	s32 ys = full ? MSR_Q_ONE : MSR_Q_FRAC(255, 219);
+	s32 cs = full ? MSR_Q_ONE : MSR_Q_FRAC(255, 224);
+	s32 yo = full ? 0 : MSR_Q_FRAC(16, 255), co = MSR_Q_FRAC(128, 255);
+
+	if (to) {
+		ys = full ? MSR_Q_ONE : MSR_Q_FRAC(219, 255);
+		cs = full ? MSR_Q_ONE : MSR_Q_FRAC(224, 255);
+		return (struct msr_affine){ { ys, 0, 0, 0, cs, 0, 0, 0, cs }, { yo, co, co } };
+	}
+	return (struct msr_affine){
+		{ ys, 0, 0, 0, cs, 0, 0, 0, cs },
+		{ -(s32)div_s64((s64)ys * yo, MSR_Q_ONE), -(s32)div_s64((s64)cs * co, MSR_Q_ONE),
+		  -(s32)div_s64((s64)cs * co, MSR_Q_ONE) },
+	};
+}
+
+/* The adjustments, then the colour effect, on full-range centred YCbCr */
+static struct msr_affine msr_affine_fx(const struct msr_fx *fx)
+{
+	s32 c = fx->contrast * (MSR_Q_ONE / 128), sat = fx->saturation * (MSR_Q_ONE / 128);
+	/* fixp_*32() give Q31 */
+	s32 cs = fx->hue ? (s64)sat * fixp_cos32(fx->hue) >> 31 : sat;
+	s32 sn = fx->hue ? (s64)sat * fixp_sin32(fx->hue) >> 31 : 0;
+	const struct msr_colorfx *e = &msr_colorfx[0];
+	struct msr_affine adj = {
+		{ c, 0, 0, 0, cs, -sn, 0, sn, cs },
+		{ MSR_Q_ONE / 2 - c / 2 + MSR_Q_FRAC(fx->brightness, 255), 0, 0 },
+	};
+	struct msr_affine eff;
+	s32 k, cb, cr;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(msr_colorfx); i++)
+		if (msr_colorfx[i].id == fx->colorfx)
+			e = &msr_colorfx[i];
+	k = e->chroma * (MSR_Q_ONE / 4);
+	cb = MSR_Q_FRAC(e->cb, 255);
+	cr = MSR_Q_FRAC(e->cr, 255);
+	if (e->id == V4L2_COLORFX_SET_CBCR) {
+		cb = MSR_Q_FRAC((s32)(fx->cbcr >> 8 & 0xff) - 128, 255);
+		cr = MSR_Q_FRAC((s32)(fx->cbcr & 0xff) - 128, 255);
+	}
+	eff = (struct msr_affine){
+		{ e->y_neg ? -MSR_Q_ONE : MSR_Q_ONE, 0, 0, 0, k, 0, 0, 0, k },
+		{ e->y_neg ? MSR_Q_ONE : 0, cb, cr },
+	};
+	msr_affine_mul(&eff, &eff, &adj);
+	return eff;
+}
+
+/*
+ * The converter: from the source to full-range YCbCr with centred chroma in
+ * the source's encoding (the destination's from RGB), the effects, then to
+ * the destination. The block adds its pre-offsets before the matrix: they
+ * centre the source's samples, as iOS does.
+ */
+static void msr_program_csc(struct msr_dev *msr, const struct msr_pipe *p,
+			    const struct msr_fx *fx)
+{
+	u8 ref = p->from != MSR_CSC_RGB ? MSR_CSC_ENC(p->from) :
+		 p->to != MSR_CSC_RGB ? MSR_CSC_ENC(p->to) : MSR_CSC_REF_ENC;
+	struct msr_affine a, b;
+	s32 pre[3] = { };
+	unsigned int i, j;
+
+	if (!p->csc) {
 		msr_w(msr, MSR_CSC_CTRL, 0);
 		return;
 	}
-	if (from != MSR_CSC_RGB)
-		dec = &msr_csc_dec[(from - 1) / 2][(from - 1) % 2];
-	if (to != MSR_CSC_RGB)
-		enc = &msr_csc_enc[(to - 1) / 2][(to - 1) % 2];
-	if (dec && enc) {
-		memcpy(c.pre, dec->pre, sizeof(c.pre));
-		memcpy(c.post, enc->post, sizeof(c.post));
-		for (i = 0; i < 3; i++) {
-			for (j = 0; j < 3; j++) {
-				s32 sum = 0;
-
-				for (k = 0; k < 3; k++)
-					sum += enc->m[3 * i + k] * dec->m[3 * k + j];
-				c.m[3 * i + j] = DIV_ROUND_CLOSEST(sum, MSR_COEF_ONE);
-			}
-		}
+	if (p->from == MSR_CSC_RGB)
+		a = msr_affine_matrix(msr_ycc_from_rgb[ref]);
+	else
+		a = msr_affine_range(p->from, false);
+	b = msr_affine_fx(fx);
+	msr_affine_mul(&a, &b, &a);
+	if (p->to == MSR_CSC_RGB) {
+		b = msr_affine_matrix(msr_rgb_from_ycc[ref]);
+		msr_affine_mul(&a, &b, &a);
 	} else {
-		c = dec ? *dec : *enc;
+		if (MSR_CSC_ENC(p->to) != ref) {
+			b = msr_affine_matrix(msr_rgb_from_ycc[ref]);
+			msr_affine_mul(&a, &b, &a);
+			b = msr_affine_matrix(msr_ycc_from_rgb[MSR_CSC_ENC(p->to)]);
+			msr_affine_mul(&a, &b, &a);
+		}
+		b = msr_affine_range(p->to, true);
+		msr_affine_mul(&a, &b, &a);
+	}
+	if (p->from != MSR_CSC_RGB) {
+		pre[0] = MSR_CSC_FULL(p->from) ? 0 : -MSR_Q_FRAC(16, 255);
+		pre[1] = -MSR_Q_FRAC(128, 255);
+		pre[2] = pre[1];
 	}
 	for (i = 0; i < 3; i++) {
-		msr_w(msr, MSR_CSC_PRE(i), FIELD_PREP(MSR_CSC_VAL, (u16)c.pre[i]));
-		msr_w(msr, MSR_CSC_POST(i), FIELD_PREP(MSR_CSC_VAL, (u16)c.post[i]));
+		/* out = M (in + pre) + post */
+		s64 post = (s64)a.o[i] << MSR_Q;
+
+		/* with the pre-offsets as the block has them */
+		for (j = 0; j < 3; j++)
+			post -= (s64)a.m[3 * i + j] * (msr_fixed(pre[j], 13) << (MSR_Q - 13));
+		msr_w(msr, MSR_CSC_PRE(i), FIELD_PREP(MSR_CSC_VAL, (u16)msr_fixed(pre[i], 13)));
+		post = DIV_S64_ROUND_CLOSEST(post, MSR_Q_ONE);
+		msr_w(msr, MSR_CSC_POST(i), FIELD_PREP(MSR_CSC_VAL, (u16)msr_fixed(post, 13)));
 	}
 	for (i = 0; i < 9; i++)
-		msr_w(msr, MSR_CSC_COEF(i), FIELD_PREP(MSR_CSC_VAL, (u16)c.m[i]));
+		msr_w(msr, MSR_CSC_COEF(i), FIELD_PREP(MSR_CSC_VAL, (u16)msr_fixed(a.m[i], 12)));
 	msr_w(msr, MSR_CSC_CTRL, MSR_CSC_ENABLE);
 }
 
@@ -854,7 +1001,8 @@ static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 ba
 
 static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 			  const struct v4l2_rect *crop, u32 rotation, u32 alpha,
-			  struct vb2_v4l2_buffer *src, struct vb2_v4l2_buffer *dst)
+			  const struct msr_fx *fx, struct vb2_v4l2_buffer *src,
+			  struct vb2_v4l2_buffer *dst)
 {
 	struct msr_dev *msr = ctx->msr;
 	const struct msr_fmt *sf = ctx->src, *df = ctx->dst;
@@ -877,7 +1025,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr_program_surface(msr, MSR_SRC, sf, sbpl, s, sc, crop->width, crop->height);
 	msr_program_surface(msr, MSR_DST, df, dbpl, d, dc, dw, dh);
 	msr_w(msr, MSR_ROTATION, rotation);
-	msr_program_csc(msr, p->from, p->to);
+	msr_program_csc(msr, p, fx);
 	if (df->hsub > p->dhsub)
 		down |= MSR_CHROMA_DOWN_H;
 	if (df->vsub > p->dvsub)
@@ -939,9 +1087,10 @@ static void msr_device_run(void *priv)
 	struct msr_dev *msr = ctx->msr;
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(ctx->fh.m2m_ctx);
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(ctx->fh.m2m_ctx);
-	struct msr_pipe p = msr_ctx_pipe(ctx);
 	struct msr_orient o;
 	struct v4l2_rect crop;
+	struct msr_pipe p;
+	struct msr_fx fx;
 	unsigned long flags;
 	u32 rotation, alpha;
 
@@ -949,7 +1098,9 @@ static void msr_device_run(void *priv)
 	crop = ctx->crop;
 	rotation = ctx->rotation;
 	alpha = ctx->alpha;
+	fx = ctx->fx;
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
+	p = msr_ctx_pipe(ctx, &fx);
 
 	/* a format or crop set while the other queue streamed can be out of range */
 	o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, &p, rotation & 1);
@@ -967,7 +1118,7 @@ static void msr_device_run(void *priv)
 		return;
 	}
 	msr_reset(msr);
-	msr_run_frame(ctx, &p, &crop, rotation, alpha, src, dst);
+	msr_run_frame(ctx, &p, &crop, rotation, alpha, &fx, src, dst);
 	mod_delayed_work(system_wq, &msr->watchdog, msecs_to_jiffies(MSR_TIMEOUT_MS));
 }
 
@@ -1215,7 +1366,7 @@ static const struct msr_fmt *msr_try(struct msr_ctx *ctx, struct v4l2_format *f)
 	pix->flags &= V4L2_PIX_FMT_FLAG_SET_CSC;
 	msr_cap_colorimetry(pix, fmt, &ctx->out_fmt, ctx->src);
 	/* a size the source crop scales to, in luma and chroma */
-	p = msr_pipe(ctx->src, &ctx->out_fmt, fmt, pix);
+	p = msr_pipe(ctx->src, &ctx->out_fmt, fmt, pix, &ctx->fx);
 	if (ctx->turned) {
 		msr_dst_range(ctx->crop.height, p.svsub, p.dhsub, &wmin, &wmax);
 		msr_dst_range(ctx->crop.width, p.shsub, p.dvsub, &hmin, &hmax);
@@ -1322,22 +1473,44 @@ static u32 msr_rotation(int degrees, bool hflip, bool vflip)
 	return FIELD_PREP(MSR_ROT_QUARTERS, ((hflip ? 2 : 0) - quarters) & 3) | MSR_ROT_VFLIP;
 }
 
-static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
+/*
+ * New effects that switch the converter on or off change the scalers' chroma
+ * rates: the destination follows if it can, or the change waits.
+ */
+static int msr_set_fx(struct msr_ctx *ctx, const struct msr_fx *fx)
 {
-	struct msr_ctx *ctx = container_of(ctrl->handler, struct msr_ctx, hdl);
+	struct msr_pipe p = msr_ctx_pipe(ctx, fx);
+	struct msr_orient o = msr_orient(ctx->cap_fmt.width, ctx->cap_fmt.height, &p, ctx->turned);
+	unsigned long flags;
+	bool fits;
+
+	fits = msr_scale_ok(ctx->crop.width, o.w, p.shsub, o.hsub) &&
+	       msr_scale_ok(ctx->crop.height, o.h, p.svsub, o.vsub);
+	if (!fits && vb2_is_busy(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx)))
+		return -EBUSY;
+	spin_lock_irqsave(&ctx->msr->hw_lock, flags);
+	ctx->fx = *fx;
+	spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
+	if (!fits) {
+		struct v4l2_format cf = {
+			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+			.fmt.pix_mp = ctx->cap_fmt,
+		};
+
+		msr_try(ctx, &cf);
+		ctx->cap_fmt = cf.fmt.pix_mp;
+	}
+	return 0;
+}
+
+static int msr_set_rotation(struct msr_ctx *ctx, struct v4l2_ctrl *ctrl)
+{
 	int degrees = ctrl->id == V4L2_CID_ROTATE ? ctrl->val : ctx->rotate->cur.val;
 	bool hflip = ctrl->id == V4L2_CID_HFLIP ? ctrl->val : ctx->hflip->cur.val;
 	bool vflip = ctrl->id == V4L2_CID_VFLIP ? ctrl->val : ctx->vflip->cur.val;
 	bool turned = degrees == 90 || degrees == 270;
 	unsigned long flags;
 
-	if (ctrl->id == V4L2_CID_ALPHA_COMPONENT) {
-		spin_lock_irqsave(&ctx->msr->hw_lock, flags);
-		/* 8 bits to 10, as the block widens samples */
-		ctx->alpha = FIELD_PREP(MSR_ALPHA_VAL, ctrl->val << 2 | ctrl->val >> 6);
-		spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
-		return 0;
-	}
 	if (turned != ctx->turned) {
 		struct v4l2_format cf = {
 			.type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
@@ -1358,6 +1531,47 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	return 0;
 }
 
+static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
+{
+	struct msr_ctx *ctx = container_of(ctrl->handler, struct msr_ctx, hdl);
+	struct msr_fx fx = ctx->fx;
+	unsigned long flags;
+
+	switch (ctrl->id) {
+	case V4L2_CID_ROTATE:
+	case V4L2_CID_HFLIP:
+	case V4L2_CID_VFLIP:
+		return msr_set_rotation(ctx, ctrl);
+	case V4L2_CID_ALPHA_COMPONENT:
+		spin_lock_irqsave(&ctx->msr->hw_lock, flags);
+		/* 8 bits to 10, as the block widens samples */
+		ctx->alpha = FIELD_PREP(MSR_ALPHA_VAL, ctrl->val << 2 | ctrl->val >> 6);
+		spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
+		return 0;
+	case V4L2_CID_BRIGHTNESS:
+		fx.brightness = ctrl->val;
+		break;
+	case V4L2_CID_CONTRAST:
+		fx.contrast = ctrl->val;
+		break;
+	case V4L2_CID_SATURATION:
+		fx.saturation = ctrl->val;
+		break;
+	case V4L2_CID_HUE:
+		fx.hue = ctrl->val;
+		break;
+	case V4L2_CID_COLORFX:
+		fx.colorfx = ctrl->val;
+		break;
+	case V4L2_CID_COLORFX_CBCR:
+		fx.cbcr = ctrl->val;
+		break;
+	default:
+		return -EINVAL;
+	}
+	return msr_set_fx(ctx, &fx);
+}
+
 static const struct v4l2_ctrl_ops msr_ctrl_ops = {
 	.s_ctrl = msr_s_ctrl,
 };
@@ -1366,12 +1580,24 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
 
-	v4l2_ctrl_handler_init(hdl, 4);
+	u64 fx_skip = ~0ULL;
+
+	for (unsigned int i = 0; i < ARRAY_SIZE(msr_colorfx); i++)
+		fx_skip &= ~BIT_ULL(msr_colorfx[i].id);
+	v4l2_ctrl_handler_init(hdl, 10);
 	ctx->rotate = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->hflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->vflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
 	/* the alpha of a destination with alpha, from a source without */
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ALPHA_COMPONENT, 0, 255, 1, 255);
+	/* the converter's matrix: adjustments and effects, on YCbCr and RGB */
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_BRIGHTNESS, -128, 127, 1, 0);
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_CONTRAST, 0, 255, 1, 128);
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_SATURATION, 0, 255, 1, 128);
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HUE, -180, 180, 1, 0);
+	v4l2_ctrl_new_std_menu(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX, V4L2_COLORFX_SET_CBCR,
+			       fx_skip, V4L2_COLORFX_NONE);
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX_CBCR, 0, 0xffff, 1, 0x8080);
 	if (hdl->error) {
 		int ret = hdl->error;
 
@@ -1435,6 +1661,7 @@ static int msr_open(struct file *file)
 	ctx->cap_fmt = ctx->out_fmt;
 	ctx->crop = (struct v4l2_rect){ 0, 0, ctx->out_fmt.width, ctx->out_fmt.height };
 	ctx->alpha = FIELD_MAX(MSR_ALPHA_VAL);
+	ctx->fx = MSR_FX_DEFAULT;
 	ret = msr_ctrls_init(ctx);
 	if (ret)
 		goto err_fh;
