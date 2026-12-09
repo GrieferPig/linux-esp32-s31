@@ -354,6 +354,185 @@
 	};
 };
 
+/*
+ * The two speaker amplifiers: MAX98721s on i2c2 at 0x31 and 0x34, the
+ * same in the J96 and J97 device trees (iPadOS 15.8.8: i2c2/audio-speaker0
+ * and audio-speaker1), fed by MCA1 in TDM slots 0 and 1. Each has its own
+ * 16-byte record of audio-speaker0's speaker-config; the two are
+ * identical. Their interrupts (GPIO 74 and 34) and the 0x31 amplifier's
+ * function-alive GPIO 6 are not described, as on the iPad Air 2. i2c2 has
+ * nothing else on it.
+ */
+&i2c2 {
+	status = "okay";
+
+	speaker_amp0: amplifier@31 {
+		compatible = "maxim,max98721";
+		reg = <0x31>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left";
+		apple,speaker-config = /bits/ 8 <0xd1 0x16 0x00 0x29 0x00 0x80 0x00 0x92
+						 0x01 0x00 0x78 0xff 0xff 0xff 0xff 0xff>;
+
+		port {
+			amp0_ep: endpoint {
+				remote-endpoint = <&speaker_amp0_ep>;
+				dai-tdm-slot-num = <4>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <1>;		/* slot 0 */
+			};
+		};
+	};
+
+	speaker_amp1: amplifier@34 {
+		compatible = "maxim,max98721";
+		reg = <0x34>;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right";
+		apple,speaker-config = /bits/ 8 <0xd1 0x16 0x00 0x29 0x00 0x80 0x00 0x92
+						 0x01 0x00 0x78 0xff 0xff 0xff 0xff 0xff>;
+
+		port {
+			amp1_ep: endpoint {
+				remote-endpoint = <&speaker_amp1_ep>;
+				dai-tdm-slot-num = <4>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 1>;		/* slot 1 */
+			};
+		};
+	};
+};
+
+/* SmartIO: the DMA engine of every MCA */
+&sio {
+	status = "okay";
+};
+
+&nco {
+	status = "okay";
+};
+
+&i2s_switch {
+	status = "okay";
+};
+
+/* The speaker link: MCA1 to pad 1 (ADT function-i2s_route aud1 -> pin1) */
+&mca1 {
+	status = "okay";
+
+	mca1_port: port {
+		mca1_ep: endpoint {
+			remote-endpoint = <&speakers_cpu_ep>;
+			dai-format = "dsp_a";
+			bitclock-master;
+			frame-master;
+		};
+	};
+};
+
+/*
+ * The speakers: MCA1 playing to both amplifiers on one TDM link
+ * (audio-graph-card2 "semi-multi", one CPU to two codecs), as on the iPad
+ * Air 2. Channel 0 is slot 0 (amplifier 0x31), channel 1 slot 1 (0x34).
+ * Which speaker each one drives is not in the ADT; on a J97 held upright
+ * with the Home button at the bottom, 0x31 is the left grille.
+ */
+/ {
+	sound-speakers {
+		compatible = "audio-graph-card2";
+		label = "Mini4 Speakers";
+		links = <&mca1_port>;
+
+		multi {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			ports@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					speakers_cpu_ep: endpoint {
+						remote-endpoint = <&mca1_ep>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					speaker_amp0_ep: endpoint {
+						remote-endpoint = <&amp0_ep>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					speaker_amp1_ep: endpoint {
+						remote-endpoint = <&amp1_ep>;
+					};
+				};
+			};
+		};
+	};
+};
+
+/*
+ * The built-in microphones, the same in the J96 and J97 device trees: the
+ * headset codec, a CS42L81 on SPI2 (/arm-io/spi2/audio-codec, chip select
+ * GPIO 185), sends its two digital microphones to MCA0
+ * (/arm-io/mca0/audio-codec, the iPad Air 2's iisConfig: I2S, two 16-bit
+ * slots, the codec drives the clocks from MCA0's 12 MHz MCLK). The second
+ * one is on DMIC2A (dmic1a-intmic "imic", dmic2a-intmic "smic"). The SPI
+ * reg is the iPad Air 2's, so the control port runs at its 100 kHz.
+ *
+ * The codec drives no speakers (the MAX98721s do), so the card is capture
+ * only. The headphone output, the headset microphone, the jack switches
+ * and the codec interrupt (GPIO 44) are not described.
+ */
+&spi2 {
+	cs-gpios = <&pinctrl 185 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	cs42l81: audio-codec@0 {
+		compatible = "cirrus,cs42l81";
+		reg = <0>;
+		spi-max-frequency = <100000>;
+		clocks = <&mca0>;
+		clock-names = "mclk";
+		cirrus,dmic2a-mic;
+		#sound-dai-cells = <0>;
+	};
+};
+
+/* The microphone link: MCA0 to pad 0 (ADT function-i2s_route aud0 -> pin0) */
+&mca0 {
+	status = "okay";
+};
+
+/ {
+	sound-mics {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPad mini 4 Microphones";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&mics_codec_dai>;
+		simple-audio-card,frame-master = <&mics_codec_dai>;
+		simple-audio-card,widgets = "Microphone", "Internal Mic";
+		simple-audio-card,routing = "DMIC1A", "Internal Mic",
+					    "DMIC2A", "Internal Mic";
+		/* no playback stream: nothing can power the codec's outputs */
+		capture-only;
+
+		simple-audio-card,cpu {
+			sound-dai = <&mca0>;
+		};
+
+		mics_codec_dai: simple-audio-card,codec {
+			sound-dai = <&cs42l81>;
+		};
+	};
+};
+
 /* Tell the Lightning charger what the USB host allows. */
 &usbdev {
 	usb-psy-name = "lightning";
