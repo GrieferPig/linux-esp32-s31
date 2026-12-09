@@ -313,6 +313,7 @@ struct s8000_mca {
 	struct regmap *sw;	/* i2s-switch, NULL if not routed */
 	u32 sw_aud;
 	u32 sw_pin;
+	int sw_pin_out;	/* a second pad the MCA drives, or negative */
 
 	/*
 	 * AOP i2s-switch writes (apple,aop-i2s-route): the pads of a codec
@@ -483,6 +484,11 @@ static void mca_route(struct s8000_mca *mca, bool on)
 	regmap_write(mca->sw, I2S_SW_PIN(mca->sw_pin), pin);
 	regmap_write(mca->sw, I2S_SW_AUD(mca->sw_aud), aud);
 	regmap_write(mca->sw, I2S_SW_PIN_OE(mca->sw_pin), oe);
+	/* The second pad carries the same link out; nothing is taken from it. */
+	if (mca->sw_pin_out >= 0) {
+		regmap_write(mca->sw, I2S_SW_PIN(mca->sw_pin_out), pin);
+		regmap_write(mca->sw, I2S_SW_PIN_OE(mca->sw_pin_out), oe);
+	}
 }
 
 static int mca_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
@@ -1183,6 +1189,27 @@ static int s8000_mca_get_route(struct s8000_mca *mca)
 		return dev_err_probe(mca->dev, -EINVAL,
 				     "invalid i2s-switch route %u/%u\n",
 				     mca->sw_aud, mca->sw_pin);
+
+	/*
+	 * A second route of the same MCA (the ADT's function-i2s_route0) names
+	 * another pad that carries the link out: the 12.9-inch iPad Pro's
+	 * MCA3 reaches two of its four speaker amplifiers over pin 2.
+	 */
+	mca->sw_pin_out = -1;
+	ret = of_parse_phandle_with_fixed_args(np, "apple,i2s-switch", 2, 1,
+					       &args);
+	if (ret == -ENOENT)
+		return 0;
+	if (ret)
+		return dev_err_probe(mca->dev, ret,
+				     "invalid second apple,i2s-switch route\n");
+	of_node_put(args.np);
+	if (args.args[0] != mca->sw_aud || args.args[1] >= I2S_SW_NODES ||
+	    args.args[1] == mca->sw_pin)
+		return dev_err_probe(mca->dev, -EINVAL,
+				     "invalid second i2s-switch route %u/%u\n",
+				     args.args[0], args.args[1]);
+	mca->sw_pin_out = args.args[1];
 	return 0;
 }
 
