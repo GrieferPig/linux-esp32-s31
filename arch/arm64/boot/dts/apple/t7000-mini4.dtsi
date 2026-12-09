@@ -543,17 +543,20 @@
 };
 
 /*
- * The built-in microphones, the same in the J96 and J97 device trees: the
- * headset codec, a CS42L81 on SPI2 (/arm-io/spi2/audio-codec, chip select
- * GPIO 185), sends its two digital microphones to MCA0
- * (/arm-io/mca0/audio-codec, the iPad Air 2's iisConfig: I2S, two 16-bit
- * slots, the codec drives the clocks from MCA0's 12 MHz MCLK). The second
- * one is on DMIC2A (dmic1a-intmic "imic", dmic2a-intmic "smic"). The SPI
- * reg is the iPad Air 2's, so the control port runs at its 100 kHz.
+ * The built-in microphones and the headphones, the same in the J96 and J97
+ * device trees: the headset codec, a CS42L81 on SPI2
+ * (/arm-io/spi2/audio-codec, chip select GPIO 185), sends its two digital
+ * microphones to MCA0 and plays MCA0's stream on its headphone output
+ * (hpout-hp) (/arm-io/mca0/audio-codec, the iPad Air 2's iisConfig: I2S,
+ * two 16-bit slots, the codec drives the clocks from MCA0's 12 MHz MCLK).
+ * The second microphone is on DMIC2A (dmic1a-intmic "imic", dmic2a-intmic
+ * "smic"). The SPI reg is the iPad Air 2's, so the control port runs at
+ * its 100 kHz. The codec interrupt, GPIO 44 (flag 1, level low as for the
+ * other GPIO interrupts of these trees), reports headphone plug.
  *
- * The codec drives no speakers (the MAX98721s do), so the card is capture
- * only. The headphone output, the headset microphone, the jack switches
- * and the codec interrupt (GPIO 44) are not described.
+ * The codec drives no speakers (the MAX98721s do). The headset microphone
+ * (mic2-extmic) and the switches iOS sets for it (function-ext_sw1 and
+ * ext_sw2, GPIO 50 and 49) are not described.
  */
 &spi2 {
 	cs-gpios = <&pinctrl 185 GPIO_ACTIVE_LOW>;
@@ -565,6 +568,7 @@
 		spi-max-frequency = <100000>;
 		clocks = <&mca0>;
 		clock-names = "mclk";
+		interrupts-extended = <&pinctrl 44 IRQ_TYPE_LEVEL_LOW>;
 		cirrus,dmic2a-mic;
 		#sound-dai-cells = <0>;
 	};
@@ -582,11 +586,14 @@
 		simple-audio-card,format = "i2s";
 		simple-audio-card,bitclock-master = <&mics_codec_dai>;
 		simple-audio-card,frame-master = <&mics_codec_dai>;
-		simple-audio-card,widgets = "Microphone", "Internal Mic";
+		simple-audio-card,widgets = "Microphone", "Internal Mic",
+					    "Headphone", "Headphones";
 		simple-audio-card,routing = "DMIC1A", "Internal Mic",
-					    "DMIC2A", "Internal Mic";
-		/* no playback stream: nothing can power the codec's outputs */
-		capture-only;
+					    "DMIC2A", "Internal Mic",
+					    "Headphones", "HPOUT";
+		simple-audio-card,pin-switches = "Headphones";
+		/* the codec's headphone jack */
+		simple-audio-card,aux-devs = <&cs42l81>;
 
 		simple-audio-card,cpu {
 			sound-dai = <&mca0>;
