@@ -46,7 +46,11 @@
 #define MAX98721_BLOCK_EN	(M98925_BST_EN_MASK | M98925_CLKMON_EN_MASK | \
 				 M98925_SPK_EN_MASK)
 
-/* The gain iOS uses on J81 and J97 (speaker-config byte 1); never exceeded. */
+/*
+ * The highest gain iOS uses on any board (speaker-config byte 1 on J81, J97
+ * and J127). A board's own record may give less (0x15 on J98a and J99a);
+ * the volume control stops at the record's gain.
+ */
 #define MAX98721_GAIN_MAX	0x16
 
 #define MAX98721_CFG_LEN	16
@@ -104,9 +108,47 @@ static const struct reg_sequence max98721_init[] = {
 /* 0 mutes; 1 is -6 dB, in 1 dB steps (inferred from iOS writing 0 to mute). */
 static const DECLARE_TLV_DB_SCALE(max98721_gain_tlv, -700, 100, 1);
 
+/* The control's range ends at the gain of the board's speaker-config. */
+static int max98721_gain_info(struct snd_kcontrol *kcontrol,
+			      struct snd_ctl_elem_info *uinfo)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct max98721_priv *priv = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	ret = snd_soc_info_volsw(kcontrol, uinfo);
+	if (ret)
+		return ret;
+	uinfo->value.integer.max = priv->cfg[1];
+	return 0;
+}
+
+static int max98721_gain_put(struct snd_kcontrol *kcontrol,
+			     struct snd_ctl_elem_value *ucontrol)
+{
+	struct snd_soc_component *component = snd_kcontrol_chip(kcontrol);
+	struct max98721_priv *priv = snd_soc_component_get_drvdata(component);
+
+	if (ucontrol->value.integer.value[0] < 0 ||
+	    ucontrol->value.integer.value[0] > priv->cfg[1])
+		return -EINVAL;
+	return snd_soc_put_volsw(kcontrol, ucontrol);
+}
+
 static const struct snd_kcontrol_new max98721_controls[] = {
-	SOC_SINGLE_TLV("Speaker Volume", MAX98925_GAIN, M98925_SPK_GAIN_SHIFT,
-		       MAX98721_GAIN_MAX, 0, max98721_gain_tlv),
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = "Speaker Volume",
+		.access = SNDRV_CTL_ELEM_ACCESS_TLV_READ |
+			  SNDRV_CTL_ELEM_ACCESS_READWRITE,
+		.tlv.p = max98721_gain_tlv,
+		.info = max98721_gain_info,
+		.get = snd_soc_get_volsw,
+		.put = max98721_gain_put,
+		.private_value = SOC_SINGLE_VALUE(MAX98925_GAIN,
+						  M98925_SPK_GAIN_SHIFT,
+						  0, MAX98721_GAIN_MAX, 0, 0),
+	},
 };
 
 /*
@@ -374,10 +416,10 @@ static int max98721_i2c_probe(struct i2c_client *i2c)
 			return dev_err_probe(dev, ret,
 					     "failed to read apple,speaker-config\n");
 	}
-	/* The volume control's limit is iOS's gain; refuse any other record. */
-	if (priv->cfg[1] != MAX98721_GAIN_MAX)
+	/* The volume control's limit is the record's gain; refuse a higher one. */
+	if (!priv->cfg[1] || priv->cfg[1] > MAX98721_GAIN_MAX)
 		return dev_err_probe(dev, -EINVAL,
-				     "speaker-config gain 0x%02x, expected 0x%02x\n",
+				     "speaker-config gain 0x%02x, expected 0x01 to 0x%02x\n",
 				     priv->cfg[1], MAX98721_GAIN_MAX);
 
 	priv->regmap = devm_regmap_init_i2c(i2c, &max98721_regmap);
