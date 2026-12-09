@@ -205,6 +205,7 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	struct req_iterator iterator;
 	struct bio_vec bvec;
 	u64 position = (u64)blk_rq_pos(request) << SECTOR_SHIFT;
+	u64 start = position, end = start + blk_rq_bytes(request);
 	u32 cached = U32_MAX, first = 0;
 	unsigned int count = 0;
 	bool header = false;
@@ -247,10 +248,14 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 				}
 				if (!count)
 					first = logical;
-				ret = apple_sftl_read(sftl->ftl, logical,
-						      sftl->buffer + count * SFTL_LOGICAL_BYTES);
-				if (ret)
-					return ret;
+				/* Only a page the request covers in part keeps old bytes. */
+				if ((u64)logical * SFTL_LOGICAL_BYTES < start ||
+				    (u64)(logical + 1) * SFTL_LOGICAL_BYTES > end) {
+					ret = apple_sftl_read(sftl->ftl, logical,
+							      sftl->buffer + count * SFTL_LOGICAL_BYTES);
+					if (ret)
+						return ret;
+				}
 				count++;
 				cached = logical;
 			}
