@@ -1786,7 +1786,7 @@ static void pvr_apple_check(struct pvr_apple *apple, bool from_irq)
 	 * Completions arrive by interrupt: the firmware's interrupt line, or
 	 * on T8010/T8011 its RTKit completion message. With either, check
 	 * again soon only after an announced completion; otherwise the slower
-	 * period (10 ms on T8010/T8011) is only a fallback behind the
+	 * period (1 ms on T8010/T8011) is only a fallback behind the
 	 * interrupt. Without one, poll with bounded exponential backoff from
 	 * apple_poll_us up to 250 us so short jobs finish promptly without
 	 * inflating devfreq busy time or waking the CPU at 10 kHz.
