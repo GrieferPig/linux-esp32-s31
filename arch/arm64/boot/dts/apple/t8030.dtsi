@@ -593,6 +593,38 @@
 			status = "disabled";
 		};
 
+		jpeg0: jpeg@265000000 {
+			compatible = "apple,t8030-jpeg", "apple,t8010-jpeg";
+			reg = <0x2 0x65000000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 423 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg0 0>;
+		};
+
+		dart_jpeg0: iommu@265004000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x65004000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 424 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_jpg>;
+		};
+
+		jpeg1: jpeg@265008000 {
+			compatible = "apple,t8030-jpeg", "apple,t8010-jpeg";
+			reg = <0x2 0x65008000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 426 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg1 0>;
+		};
+
+		dart_jpeg1: iommu@26500c000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x6500c000 0x0 0x4000>;
+			interrupts = <AIC_IRQ 427 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_jpg>;
+		};
+
 		ans_mbox: mbox@277408000 {
 			compatible = "apple,t8030-asc-mailbox",
 				     "apple,t8015-asc-mailbox";
