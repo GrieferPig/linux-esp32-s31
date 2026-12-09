@@ -2,7 +2,6 @@
 #ifndef MTD_APPLE_H2FMI_H
 #define MTD_APPLE_H2FMI_H
 
-#include <asm/byteorder.h>
 #include <linux/bitops.h>
 #include <linux/bits.h>
 #include <linux/math.h>
@@ -98,27 +97,11 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 }
 
 /*
- * The SanDisk package (1056 blocks a CAU) answers 49, clean, for pages
- * whose data phase is not all FF: on the iPhone 5 and, with the same
- * package, on an iPad mini 1 (linux#333, two blocks of one unit). iBEC
- * never looks at the data of a 49 page. It is the package that does this,
- * so the driver takes 49 alone as erased wherever it is fitted, and the
- * SFTL writer erases a block before it programs it (apple_ppn
- * clean_by_status).
- */
-static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
-{
-	return g->caus == 2 && g->blocks == 1056;
-}
-
-/*
- * Program and erase are offered on the two P105 packages and the SanDisk
- * package (1056 blocks), whose single-page program and single-row erase
- * were run with read-back through several Linux installs and iOS 8.4.1
- * round trips on the iPhone 5. It is the package that is programmed, so
- * it is writable on every SoC it is fitted to (an iPad mini 1, linux#333).
- * Any other accepted profile is read-only whatever the platform
- * compatible says.
+ * Program and erase are offered only on the profiles they were measured on:
+ * the two P105 packages and the iPhone 5's SanDisk package (1056 blocks),
+ * whose single-page program and single-row erase were run with read-back
+ * through several Linux installs and iOS 8.4.1 round trips. Any other
+ * accepted profile is read-only whatever the platform compatible says.
  */
 static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
 {
@@ -410,22 +393,6 @@ static inline void h2fmi_full_address(u32 row, u32 *addr0, u32 *addr1)
 	*addr1 = row;
 }
 
-/*
- * An erase's queue (79) and completion (77/7D) statuses, as the 12H321 iBEC's
- * erase queue judges them (0xbff08204, 0xbff079a4): each counts once ready
- * (bit 6) is set, and the erase failed only if bit 4 is set in either. The
- * other bits are the package's own: the iPhone 5's SanDisk package answers
- * the queue with 44, the iPad mini 1's 64 GB Hynix package with 64
- * (linux#333), both passes, and Project Cascadia's reader takes the 64 GB
- * package's erases by the completion status alone. Every erased page is
- * read back afterwards whatever the statuses said.
- */
-static inline int h2fmi_erase_status(u8 queued, u8 completed)
-{
-	return (queued & BIT(6)) && !(queued & BIT(4)) &&
-	       (completed & BIT(6)) && !(completed & BIT(4)) ? 0 : -EIO;
-}
-
 /* CMD 79 reports ready at bit 6 and program failure at bits 0 and 4. */
 static inline int h2fmi_program_status(u8 status)
 {
@@ -436,9 +403,7 @@ static inline int h2fmi_program_status(u8 status)
  * CDMA, the SoC's DMA engine, as iBEC's h2fmi drives it for page data
  * (N42 iBEC 12H321: drivers/apple/cdma/cdma.c dma_execute_cmd 0xbff01c60,
  * dma_continue_async 0xbff01f8c, dma_int_handler 0xbff022dc, dma_cancel
- * 0xbff02458; H2fmi_dma_iboot.c h2fmi_dma_execute_async 0xbff06c44),
- * and the same encoding in the IOP firmware the iPad 4's iOS 10.2.1
- * carries (EmbeddedIOP for s5l8950xiop: dma_execute_cmd at 0xcde0).
+ * 0xbff02458; H2fmi_dma_iboot.c h2fmi_dma_execute_async 0xbff06c44).
  * A channel is a 0x1000 window at channel * 0x1000; window 0 holds the
  * channel clock words.
  */
@@ -473,7 +438,6 @@ static inline int h2fmi_program_status(u8 status)
 #define CDMA_CMD_MEM		0x3	/* a memory segment */
 #define CDMA_CMD_LAST		BIT(8)	/* halt after this segment */
 #define CDMA_CMD_SIZE		32
-#define CDMA_CMD_BYTES		(4 * CDMA_CMD_SIZE)	/* a command list */
 #define CDMA_SEGMENT_MAX	0x1000000
 
 /* FMI data FIFO channels and request lines out of iBEC's table at
@@ -532,8 +496,7 @@ static inline int h2fmi_cdma_dcr(u32 req, u32 word, u32 burst, bool tx, u32 *dcr
 /*
  * One memory segment and the halt command behind it, as dma_continue_async
  * lays them out: next command, control, bus address, length.  cmds_bus is
- * where the list itself sits; the list is CDMA_CMD_BYTES of zeroed
- * coherent memory.
+ * where the list itself sits.
  */
 static inline int h2fmi_cdma_commands(__le32 *cmds, u32 cmds_bus, u32 addr,
 				      u32 len, bool tx)

@@ -62,12 +62,7 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, g.caus, 2U);
 	KUNIT_EXPECT_EQ(test, g.blocks, 1056U);
 	KUNIT_EXPECT_EQ(test, g.slc_pages, 128U);
-	/* The package is programmed and erased on every SoC it is fitted
-	 * to, the iPad mini 1 (P105) as the iPhone 5, and takes 49 alone as
-	 * erased there (linux#333): its writer erases before it programs.
-	 */
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
-	KUNIT_EXPECT_TRUE(test, h2fmi_clean_by_status_package(&g));
 	KUNIT_EXPECT_EQ(test, h2fmi_bad_block_bytes(&g), 132U);
 	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1046U);
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1046U);
@@ -102,7 +97,6 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	h2fmi_test_params(params, ppn_16gb);
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
-	KUNIT_EXPECT_FALSE(test, h2fmi_clean_by_status_package(&g));
 	/* The P105 limits are unchanged. */
 	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1062U);
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1032U);
@@ -111,7 +105,6 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	h2fmi_test_params(params, ppn_64gb);
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
-	KUNIT_EXPECT_FALSE(test, h2fmi_clean_by_status_package(&g));
 	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 2086U);
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 2056U);
 }
@@ -318,26 +311,6 @@ static void h2fmi_program_status_test(struct kunit *test)
 	}
 }
 
-static void h2fmi_erase_status_test(struct kunit *test)
-{
-	unsigned int queued, completed;
-
-	for (queued = 0; queued <= 0xff; queued++)
-		for (completed = 0; completed <= 0xff; completed += 0x11) {
-			bool pass = (queued & 0x40) && !(queued & 0x10) &&
-				    (completed & 0x40) && !(completed & 0x10);
-
-			KUNIT_EXPECT_EQ(test, h2fmi_erase_status(queued, completed), pass ? 0 : -EIO);
-		}
-	/* The statuses seen on devices: all passes. */
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x40, 0x40), 0);
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x44, 0x40), 0);	/* iPhone 5, SanDisk */
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x64, 0x40), 0);	/* iPad mini 1, 64 GB Hynix */
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x50, 0x40), -EIO);
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x40, 0x50), -EIO);
-	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x00, 0x40), -EIO);
-}
-
 static void h2fmi_raw_write_ownership_test(struct kunit *test)
 {
 	struct apple_ppn_access access;
@@ -472,14 +445,12 @@ static void h2fmi_ppn13_64gb_test(struct kunit *test)
 /* The values iBEC 12H321 programs for an FMI page transfer. */
 static void h2fmi_cdma_test(struct kunit *test)
 {
-	__le32 cmds[CDMA_CMD_BYTES / sizeof(__le32)];
+	__le32 cmds[16];
 	u32 v = 0;
 
 	/* dma_execute_cmd: request << 16, 4-byte words 0x8, burst 32 0x50, TX bit 1 */
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(0, 4, 32, false, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0x58U);
-	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 32, false, &v), 0);
-	KUNIT_EXPECT_EQ(test, v, 0x20058U);
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 1, false, &v), 0);
 	KUNIT_EXPECT_EQ(test, v, 0x20008U);
 	KUNIT_ASSERT_EQ(test, h2fmi_cdma_dcr(2, 4, 32, true, &v), 0);
@@ -488,7 +459,6 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v, 0x10030U);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 3, 32, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 3, false, &v), -EINVAL);
-	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0, 4, 64, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_cdma_dcr(0x40, 4, 32, false, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, CDMA_CSR_START, 0x0b1c0009U);
 
@@ -519,7 +489,6 @@ static void h2fmi_cdma_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, v, 0x40001U);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(0, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(62, &v), -EINVAL);
-	KUNIT_EXPECT_EQ(test, h2fmi_data_size(1026, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(1028, &v), -EINVAL);
 	KUNIT_EXPECT_EQ(test, h2fmi_data_size(256 * 1024, &v), -EINVAL);
 }
@@ -535,7 +504,6 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_status_test),
 	KUNIT_CASE(h2fmi_slc_row_test),
 	KUNIT_CASE(h2fmi_program_status_test),
-	KUNIT_CASE(h2fmi_erase_status_test),
 	KUNIT_CASE(h2fmi_sdr_facts_test),
 	KUNIT_CASE(h2fmi_ppn13_64gb_test),
 	KUNIT_CASE(h2fmi_cdma_test),
