@@ -37,6 +37,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/smp.h>
+#include <linux/soc/apple/s5l-idle.h>
 
 #include <asm/barrier.h>
 #include <asm/cacheflush.h>
@@ -136,21 +137,39 @@ static int apple_s5l_powerdown(unsigned long arg)
 	return 1;
 }
 
-static void apple_s5l_idle(void)
+int apple_s5l_idle_powerdown(void)
 {
-	/* CPU0 stays on in WFI. */
-	if (core_mask(smp_processor_id()) == BIT(0) || idle_mode == 2) {
+	int ret;
+
+	if (idle_mode == 1)
+		return -EBUSY;
+	if (idle_mode == 2) {
 		cpu_do_idle();
-		return;
+		return 0;
 	}
-	if (idle_mode == 1 || cpu_pm_enter())
-		return;
+	ret = cpu_pm_enter();
+	if (ret)
+		return ret;
 	tramp_target(__pa_symbol(apple_s5l_cpu_resume));
 	if (cpu_suspend(0, apple_s5l_powerdown))
 		wfi_returns++;
 	else
 		powerdowns++;
 	cpu_pm_exit();
+	return 0;
+}
+
+static void apple_s5l_idle(void)
+{
+	if (core_mask(smp_processor_id()) == BIT(0))
+		cpu_do_idle();
+	else
+		apple_s5l_idle_powerdown();
+}
+
+bool __init apple_s5l_idle_ready(void)
+{
+	return arm_pm_idle == apple_s5l_idle;
 }
 
 static void __init apple_smp_prepare_cpus(unsigned int max_cpus)
