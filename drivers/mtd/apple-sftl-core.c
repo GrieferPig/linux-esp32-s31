@@ -88,6 +88,10 @@ struct sftl_geometry {
 					 * checkpoint would persist a wrong acceptance.
 					 */
 	bool equal_sequences;	/* replay a record that repeats the previous sequence */
+	bool blank_dirty_first;	/* take a blank dirty-free block before a clean one:
+				 * only where a device has shown iOS replay Linux
+				 * data from a block its context lists as dirty-free
+				 */
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -161,6 +165,8 @@ static const struct sftl_geometry sftl_64gb_8k = {
 	.disk_pages = 15625000, .lpages = 15625016,
 	.writer = true,
 	.fenced_write = true,
+	/* linux#167: 12H321 took seven such blocks back on a j2a, data intact */
+	.blank_dirty_first = true,
 	.summary_sequences = true, .degrade_remnants = true,
 	.hidden_tail_type2 = true, .lpp = 2,
 	.reused_names = true, .moved_epochs = true,
@@ -2650,8 +2656,12 @@ static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long
 }
 
 /*
- * On 12H321 native media, blank DIRTY_FREE (role 9) superblocks hold no live
- * pages and are erased before reuse, leaving iOS's native CLEAN_FREE pool alone.
+ * Blank DIRTY_FREE (role 9) superblocks hold no live pages and are erased
+ * before reuse, leaving iOS's native CLEAN_FREE pool alone. iOS still lists
+ * such a block as dirty-free when it next replays the journal, so this is
+ * the first choice only on a layout whose iOS is known to find the data
+ * there (blank_dirty_first). The others take clean blocks first and reuse
+ * verified retired ones when those run out, as before.
  */
 static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 				  unsigned long deadline)
@@ -2660,7 +2670,7 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 	bool blank;
 	int ret;
 
-	if (!sftl->geo->fenced_write || !sftl->native_context ||
+	if (!sftl->geo->blank_dirty_first || !sftl->native_context ||
 	    sftl->vfl_degraded || sftl->context_degraded ||
 	    !sftl->ppn->ops->erase_block)
 		return -ENOSPC;
@@ -3349,7 +3359,7 @@ static int sftl_claim_data_block(struct apple_sftl *sftl, bool compact, const u3
 			return ret;
 		}
 	} else {
-		if (!compact && sftl->geo->fenced_write && sftl->native_context &&
+		if (!compact && sftl->geo->blank_dirty_first && sftl->native_context &&
 		    sftl->ppn->ops->erase_block) {
 			ret = sftl_reuse_blank_dirty(sftl, &block, deadline);
 			if (ret == -ENOSPC && !sftl->failed)
