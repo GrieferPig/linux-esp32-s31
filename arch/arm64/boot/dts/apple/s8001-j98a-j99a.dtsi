@@ -77,6 +77,65 @@
 			};
 		};
 	};
+
+	/*
+	 * The boot loader fills voltage-max-design-microvolt with the highest
+	 * charge-voltage limit in the ADT's gas-gauge vac-levels.
+	 */
+	battery_info: battery {
+		compatible = "simple-battery";
+	};
+};
+
+&i2c0 {
+	/*
+	 * D2231 Lightning charger PMU (ADT i2c0/usb-charger, charger,d2231 on
+	 * both boards): PMU events come on AP GPIO 211; the Aria PMIC's ADC
+	 * samples the Tristar's lines (conversion complete is Aria event 184),
+	 * as on the J127.
+	 */
+	d2231_pmic: pmic@75 {
+		compatible = "apple,d2231-pmic", "apple,i2c-pmic";
+		reg = <0x75>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		d2231_events: gpio {
+			compatible = "apple,d2231-pmic-gpio";
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&pinctrl_ap>;
+			interrupts = <211 IRQ_TYPE_LEVEL_LOW>;
+		};
+
+		tristar_charger: charger@60 {
+			compatible = "apple,d2231-tristar-charger";
+			/* Control: input 0x10, limit 0x1ec, high voltage 0x1fd */
+			reg = <0x60 0x07>, <0x10 0x1ee>, <0x4000 0x03>;
+			reg-names = "status", "control", "adc";
+			/* The PMU line, Aria ADC done, then the plug event. */
+			interrupts-extended = <&d2231_events 48 IRQ_TYPE_EDGE_RISING>,
+					      <&aria_gpio 184 IRQ_TYPE_EDGE_RISING>,
+					      <&d2231_events 3 IRQ_TYPE_EDGE_RISING>;
+			apple,tristar = <&tristar>;
+			apple,adc-pmic = <&pmic0>;
+			/* The boot loader adds this unit's 84-byte ADT calibration table. */
+			/*
+			 * The J127's window; the battery's voltage maximum
+			 * replaces the 4.2 V here once the boot loader sets it.
+			 */
+			apple,pack-limits = <150 350 3400000 4200000 (-2000000) 2000000>;
+			monitored-battery = <&battery_info>;
+			/* ADT /charger usb-input-limit-max = 2400 (iPadOS 16.7.16, J98a/J99a). */
+			input-current-limit-microamp = <2400000>;
+
+			port {
+				charger_usb: endpoint {
+					remote-endpoint = <&usbdev_role>;
+				};
+			};
+		};
+	};
 };
 
 /*
@@ -281,6 +340,18 @@
 	touchscreen-size-y = <2732>;
 	touchscreen-inverted-x;
 	touchscreen-swapped-x-y;
+};
+
+/* The Lightning charger sets the data role once the source is known. */
+&usbdev {
+	usb-psy-name = "lightning";
+	usb-role-switch;
+
+	port {
+		usbdev_role: endpoint {
+			remote-endpoint = <&charger_usb>;
+		};
+	};
 };
 
 /*
