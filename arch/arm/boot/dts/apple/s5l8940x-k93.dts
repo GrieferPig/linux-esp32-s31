@@ -354,8 +354,12 @@
 		 * three models).  function-reset 0x1105 = pin 141,
 		 * function-enable_download 0x1104 = 140, function-enable_cs
 		 * 0x1307 = 159, ATTN GPIO 21.  Its firmware is Z2F13,2, an older
-		 * digitizer than the mini's C1F14,1: stage 2 runs z2-boot with
-		 * the iPad 3's Z2 bootload (-n -a 21 -C 0x1000c000 -f).
+		 * digitizer than the mini's C1F14,1, and the kernel boots it the
+		 * way iOS 8.4.1's MTSPIBootloader_Z2 does: enable_download held
+		 * through the bootload, K93.mtprops, the panel's calibration
+		 * (mtcal.bin, when there is one) to 0x1000c000, the Z2
+		 * calibration sequence with the K94 personality's FLL M value,
+		 * EXECUTE at 0x10001800, then bf = 9f 0b 0b 02 starts the scan.
 		 */
 		spi1: spi@2100000 {
 			compatible = "apple,s5l8940x-spi";
@@ -367,9 +371,14 @@
 			status = "okay";
 
 			touch@0 {
-				compatible = "apple,z2-multitouch";
+				compatible = "apple,k93-z2-multitouch";
 				reg = <0>;
 				spi-max-frequency = <5000000>;
+				firmware-name = "K93.mtprops";
+				apple,firmware-execute-address = <0x10001800>;
+				apple,calibration-address = <0x1000c000>;
+				apple,fll-mval = <0x18da>;
+				apple,scan-start-report = [9f 0b 0b 02];
 				/* one LDO, as on the iPad 3 (j1ap.dts) */
 				hv-supply = <&touch_ldo>;
 				core-supply = <&touch_ldo>;
