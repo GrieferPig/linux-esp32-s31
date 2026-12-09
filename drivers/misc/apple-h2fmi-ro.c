@@ -1102,10 +1102,8 @@ static int ro_lane_program(struct ro *ro, unsigned int lane, u32 block, u32 page
 		return -EINVAL;
 	ce = idx / g->caus;
 	cau = idx % g->caus;
-	/* Protect block 0 and the top 32 bootstrap/VFL/factory blocks (2032..2063). */
-	if (!block || block >= g->blocks - 32)
-		return -EPERM;
-	if (page >= g->pages || !ro_ce_ok(ro, bus, ce))
+	/* Which blocks may change is the SFTL's decision, from the medium. */
+	if (block >= g->blocks || page >= g->pages || !ro_ce_ok(ro, bus, ce))
 		return -EINVAL;
 
 	/* Verify target page is truly erased before putting 0x8a on the bus. */
@@ -1220,10 +1218,7 @@ static int ro_lane_erase(struct ro *ro, unsigned int lane, u32 block)
 		return -EINVAL;
 	ce = idx / g->caus;
 	cau = idx % g->caus;
-	/* Protect block 0 and the top 32 bootstrap/VFL/factory blocks (2032..2063). */
-	if (!block || block >= g->blocks - 32)
-		return -EPERM;
-	if (!ro_ce_ok(ro, bus, ce))
+	if (block >= g->blocks || !ro_ce_ok(ro, bus, ce))
 		return -EINVAL;
 
 	row = block << g->page_bits | cau << (g->page_bits + g->block_bits);
