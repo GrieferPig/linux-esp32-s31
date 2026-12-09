@@ -10,6 +10,7 @@
 #include <linux/init.h>
 #include <linux/of.h>
 #include <linux/smp.h>
+#include <linux/syscore_ops.h>
 #include <linux/types.h>
 #include <linux/mm.h>
 
@@ -37,7 +38,13 @@ static phys_addr_t cpu_release_addr[NR_CPUS];
  */
 static phys_addr_t apple_cpu_start_phys;
 static void __iomem *apple_cpu_start;
+static __le64 __iomem *apple_release_addr[NR_CPUS];
 static bool apple_cpu_stopped[NR_CPUS];
+static bool apple_cpu_powered_off[NR_CPUS];
+#ifdef CONFIG_HOTPLUG_CPU
+static bool apple_cpu_shutting_down;
+static bool apple_syscore_registered;
+#endif
 
 #define SYS_IMP_APL_CYC_OVRD		sys_reg(3, 5, 15, 5, 0)
 #define CYC_OVRD_FIQ_MODE		GENMASK(21, 20)
@@ -137,9 +144,44 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu)
 	return 0;
 }
 
+static int apple_cpu_park_in_m1n1(unsigned int cpu)
+{
+	unsigned int cluster = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1);
+	__le64 __iomem *release_addr = apple_release_addr[cpu];
+
+	if (!release_addr)
+		return -ENODEV;
+
+	/*
+	 * Start the core again with an empty spin-table entry: it comes out of
+	 * reset at its IORVBAR in m1n1 and waits there as it did at boot, for
+	 * this kernel (smp_spin_table_cpu_boot) or for the next one after a
+	 * kexec, which only writes the entry and has no way to tell that a core
+	 * is off. Uses the pre-mapped release_addr so this is safe from
+	 * syscore_shutdown() with IRQs disabled.
+	 */
+	writeq_relaxed(0, release_addr);
+	dcache_clean_inval_poc((__force unsigned long)release_addr,
+			       (__force unsigned long)release_addr + sizeof(*release_addr));
+
+	writel_relaxed(apple_cpu_bit(cpu, true), apple_cpu_start + 0x4);
+	writel(apple_cpu_bit(cpu, false), apple_cpu_start + 0x8 + 4 * cluster);
+	apple_cpu_powered_off[cpu] = false;
+	return 0;
+}
+
 static int smp_spin_table_cpu_boot(unsigned int cpu)
 {
-	/* Parked in m1n1 by smp_spin_table_cpu_kill(): point it at the pen again. */
+	/*
+	 * Restart a powered-off core into m1n1, or release one already parked
+	 * in m1n1, by pointing its spin-table entry at the holding pen again.
+	 */
+	if (apple_cpu_powered_off[cpu]) {
+		int ret = apple_cpu_park_in_m1n1(cpu);
+
+		if (ret)
+			return ret;
+	}
 	if (apple_cpu_stopped[cpu]) {
 		int ret = smp_spin_table_cpu_prepare(cpu);
 
@@ -162,6 +204,28 @@ static int smp_spin_table_cpu_boot(unsigned int cpu)
 }
 
 #ifdef CONFIG_HOTPLUG_CPU
+static void apple_spin_table_shutdown(void *data)
+{
+	unsigned int cpu;
+
+	apple_cpu_shutting_down = true;
+	if (!apple_cpu_start)
+		return;
+
+	for_each_possible_cpu(cpu) {
+		if (apple_cpu_powered_off[cpu])
+			apple_cpu_park_in_m1n1(cpu);
+	}
+}
+
+static const struct syscore_ops apple_spin_table_syscore_ops = {
+	.shutdown = apple_spin_table_shutdown,
+};
+
+static struct syscore apple_spin_table_syscore = {
+	.ops = &apple_spin_table_syscore_ops,
+};
+
 static bool smp_spin_table_cpu_can_disable(unsigned int cpu)
 {
 	return apple_cpu_start_phys;
@@ -169,12 +233,22 @@ static bool smp_spin_table_cpu_can_disable(unsigned int cpu)
 
 static int smp_spin_table_cpu_disable(unsigned int cpu)
 {
-	if (!apple_cpu_start_phys)
+	if (!apple_cpu_start_phys || !cpu_release_addr[cpu])
 		return -EOPNOTSUPP;
 	if (!apple_cpu_start) {
 		apple_cpu_start = ioremap_np(apple_cpu_start_phys, 0x10);
 		if (!apple_cpu_start)
 			return -ENOMEM;
+	}
+	if (!apple_release_addr[cpu]) {
+		apple_release_addr[cpu] = ioremap_cache(cpu_release_addr[cpu],
+							sizeof(*apple_release_addr[cpu]));
+		if (!apple_release_addr[cpu])
+			return -ENOMEM;
+	}
+	if (!apple_syscore_registered) {
+		register_syscore(&apple_spin_table_syscore);
+		apple_syscore_registered = true;
 	}
 	return 0;
 }
@@ -204,29 +278,21 @@ static void smp_spin_table_cpu_die(unsigned int cpu)
 
 static int smp_spin_table_cpu_kill(unsigned int cpu)
 {
-	unsigned int cluster = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1);
-	__le64 __iomem *release_addr;
-
 	/* No status register on the A12: give it the time m1n1 gives it. */
 	msleep(10);
 
-	/*
-	 * Start it again at once with an empty spin-table entry: it comes out
-	 * of reset in m1n1 and waits there as it did at boot, for this kernel
-	 * (smp_spin_table_cpu_boot) or for the next one after a kexec, which
-	 * only writes the entry and has no way to tell that a core is off.
-	 */
-	release_addr = ioremap_cache(cpu_release_addr[cpu], sizeof(*release_addr));
-	if (!release_addr)
-		return -ENOMEM;
-	writeq_relaxed(0, release_addr);
-	dcache_clean_inval_poc((__force unsigned long)release_addr,
-			       (__force unsigned long)release_addr + sizeof(*release_addr));
-	iounmap(release_addr);
-
-	writel_relaxed(apple_cpu_bit(cpu, true), apple_cpu_start + 0x4);
-	writel(apple_cpu_bit(cpu, false), apple_cpu_start + 0x8 + 4 * cluster);
 	apple_cpu_stopped[cpu] = true;
+
+	/*
+	 * During shutdown/kexec, park the core in m1n1 immediately so the next
+	 * kernel can wake it via the ordinary spin-table entry. During normal
+	 * runtime offline, keep the core powered down until cpu_boot() or
+	 * syscore_shutdown() wakes it.
+	 */
+	if (apple_cpu_shutting_down)
+		return apple_cpu_park_in_m1n1(cpu);
+
+	apple_cpu_powered_off[cpu] = true;
 	return 0;
 }
 #endif
