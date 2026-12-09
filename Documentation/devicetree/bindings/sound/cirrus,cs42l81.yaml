@@ -34,6 +34,12 @@ properties:
   clock-names:
     const: mclk
 
+  interrupts:
+    maxItems: 1
+    description:
+      The codec's interrupt line (Apple's audio-codec interrupts). With it,
+      the codec reports headphone plug and unplug.
+
   mute-gpios:
     maxItems: 1
     description: Speaker mute line, asserted while the speakers are muted.
@@ -81,6 +87,7 @@ unevaluatedProperties: false
 examples:
   - |
     #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
 
     spi {
       #address-cells = <1>;
@@ -92,6 +99,7 @@ examples:
         spi-max-frequency = <1000000>;
         clocks = <&mca0>;
         clock-names = "mclk";
+        interrupts-extended = <&pinctrl_ap 54 IRQ_TYPE_LEVEL_LOW>;
         mute-gpios = <&pinctrl_ap 64 GPIO_ACTIVE_LOW>;
         cirrus,speaker-max-gain = <(-300)>;
         #sound-dai-cells = <0>;
