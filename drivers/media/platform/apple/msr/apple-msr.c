@@ -331,11 +331,10 @@ static const struct msr_csc msr_csc_enc[3][2] = {
  * @m2m: the mem2mem device
  * @vdev: the video device
  * @lock: serialises the ioctls and the vb2 queues of all contexts
- * @hw_lock: protects @cur, @irq_status, @started and @crop, and each
- *	context's crop
+ * @hw_lock: protects @cur, @started and @crop, and each context's crop,
+ *	rotation and alpha
  * @cur: the context of the frame the block is running, until the interrupt
- *	thread or the watchdog takes it to end the job
- * @irq_status: the interrupt status that ended the frame
+ *	handler or the watchdog takes it to end the job
  * @started: when the frame started
  * @crop: the frame's source rectangle
  * @watchdog: ends a frame that does not interrupt
@@ -350,10 +349,20 @@ struct msr_dev {
 	struct mutex lock;		/* the ioctls and queues */
 	spinlock_t hw_lock;		/* the running frame, the crops */
 	struct msr_ctx *cur;
-	u32 irq_status;
 	ktime_t started;
 	struct v4l2_rect crop;
 	struct delayed_work watchdog;
+};
+
+/**
+ * struct msr_filter - a scaler's filter registers, as computed for its steps
+ * @step_y: the luma step they are for, 0 before the first frame
+ * @step_c: the chroma step
+ * @words: register i * 32 + p, tap i of phase p: chroma << 16 | luma
+ */
+struct msr_filter {
+	u32 step_y, step_c;
+	u32 words[MSR_TAPS_H * MSR_FILTER_PHASES];
 };
 
 /**
@@ -368,6 +377,8 @@ struct msr_dev {
  * @rotation: the rotation register's value, under &msr_dev.hw_lock
  * @alpha: the alpha register's value, under &msr_dev.hw_lock
  * @turned: the destination is turned by 90 or 270 degrees
+ * @filter: the vertical and the horizontal scaler's filters, kept from frame
+ *	to frame (a reset clears the block's copy); only the jobs use them
  * @hdl: the controls
  * @rotate: the rotate control
  * @hflip: the horizontal flip control
@@ -384,6 +395,7 @@ struct msr_ctx {
 	struct v4l2_rect crop;
 	u32 rotation, alpha;
 	bool turned;
+	struct msr_filter filter[2];
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *rotate, *hflip, *vflip;
 	u32 osequence, csequence;
@@ -798,18 +810,14 @@ static u32 msr_init_phase(u32 step)
 	return FIELD_PREP(MSR_SC_INIT, (u32)init & FIELD_MAX(MSR_SC_INIT));
 }
 
-/* One scaler: the filters for its luma and chroma steps, the steps and phases */
-static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
-			       u32 src, u32 dst, u8 ssub, u8 dsub)
+/* A scaler's filters for its steps, computed again only when they change */
+static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step_y, u32 step_c)
 {
-	u32 step_y = msr_step(src, dst), step_c = msr_step(src / ssub, dst / dsub);
 	s16 y[MSR_TAPS_H], c[MSR_TAPS_H];
 	unsigned int t, p;
 
-	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE) {
-		msr_w(msr, base + MSR_SC_ENABLE, 0);
+	if (f->step_y == step_y && f->step_c == step_c)
 		return;
-	}
 	for (p = 0; p < MSR_FILTER_PHASES; p++) {
 		msr_filter_phase(step_y, taps, p, y);
 		if (step_c == step_y)
@@ -817,10 +825,26 @@ static void msr_program_scaler(struct msr_dev *msr, u32 base, unsigned int taps,
 		else
 			msr_filter_phase(step_c, taps, p, c);
 		for (t = 0; t < taps; t++)
-			msr_w(msr, base + MSR_SC_FILTER + 4 * (t * MSR_FILTER_PHASES + p),
-			      FIELD_PREP(MSR_SC_COEF_C, (u16)c[t]) |
-			      FIELD_PREP(MSR_SC_COEF_Y, (u16)y[t]));
+			f->words[t * MSR_FILTER_PHASES + p] =
+				FIELD_PREP(MSR_SC_COEF_C, (u16)c[t]) |
+				FIELD_PREP(MSR_SC_COEF_Y, (u16)y[t]);
 	}
+	f->step_y = step_y;
+	f->step_c = step_c;
+}
+
+/* One scaler: the filters for its luma and chroma steps, the steps and phases */
+static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 base,
+			       unsigned int taps, u32 src, u32 dst, u8 ssub, u8 dsub)
+{
+	u32 step_y = msr_step(src, dst), step_c = msr_step(src / ssub, dst / dsub);
+
+	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE) {
+		msr_w(msr, base + MSR_SC_ENABLE, 0);
+		return;
+	}
+	msr_compute_filter(f, taps, step_y, step_c);
+	__iowrite32_copy(msr->regs + base + MSR_SC_FILTER, f->words, taps * MSR_FILTER_PHASES);
 	msr_w(msr, base + MSR_SC_INIT_Y, msr_init_phase(step_y));
 	msr_w(msr, base + MSR_SC_INIT_C, msr_init_phase(step_c));
 	msr_w(msr, base + MSR_SC_STEP_Y, FIELD_PREP(MSR_SC_STEP, step_y));
@@ -863,14 +887,14 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr_w(msr, MSR_ALPHA, alpha);
 	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
 	if (turned) {
-		msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, crop->width, dh,
+		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->width, dh,
 				   p->shsub, p->dvsub);
-		msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, crop->height, dw,
+		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->height, dw,
 				   p->svsub, p->dhsub);
 	} else {
-		msr_program_scaler(msr, MSR_SCALE_V, MSR_TAPS_V, crop->height, dh,
+		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->height, dh,
 				   p->svsub, p->dvsub);
-		msr_program_scaler(msr, MSR_SCALE_H, MSR_TAPS_H, crop->width, dw,
+		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->width, dw,
 				   p->shsub, p->dhsub);
 	}
 
@@ -880,7 +904,6 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 
 	spin_lock_irqsave(&msr->hw_lock, flags);
 	msr->cur = ctx;
-	msr->irq_status = 0;
 	msr->started = ktime_get();
 	msr->crop = *crop;
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
@@ -908,31 +931,6 @@ static void msr_frame_end(struct msr_dev *msr, struct msr_ctx *ctx, enum vb2_buf
 	msr_reset(msr);
 	pm_runtime_put_autosuspend(msr->dev);
 	msr_job_done(msr, ctx, state);
-}
-
-/*
- * Takes the running frame for the interrupt thread or the watchdog, whichever
- * comes first; the other then finds none. With @timeout, only a frame that
- * has run for that long. The taker owns the frame's state until it ends the
- * job.
- */
-static struct msr_ctx *msr_take_frame(struct msr_dev *msr, u32 *status, unsigned int timeout)
-{
-	struct msr_ctx *ctx;
-	unsigned long flags;
-
-	spin_lock_irqsave(&msr->hw_lock, flags);
-	ctx = msr->cur;
-	if (ctx && timeout && ktime_ms_delta(ktime_get(), msr->started) < timeout)
-		ctx = NULL;
-	if (ctx) {
-		msr->cur = NULL;
-		*status = msr->irq_status;
-		/* no interrupt after this: the frame holds the power */
-		msr_w(msr, MSR_IRQ_EN, 0);
-	}
-	spin_unlock_irqrestore(&msr->hw_lock, flags);
-	return ctx;
 }
 
 static void msr_device_run(void *priv)
@@ -973,37 +971,32 @@ static void msr_device_run(void *priv)
 	mod_delayed_work(system_wq, &msr->watchdog, msecs_to_jiffies(MSR_TIMEOUT_MS));
 }
 
+/*
+ * The interrupt and the watchdog race to end a frame: whichever takes it
+ * from @cur under the lock ends the job, the other then finds none. Ending
+ * the job is safe here: the reset is MMIO, the power reference goes
+ * asynchronously and mem2mem schedules the next job on its workqueue.
+ */
 static irqreturn_t msr_irq(int irq, void *data)
-{
-	struct msr_dev *msr = data;
-	irqreturn_t ret = IRQ_NONE;
-	u32 status;
-
-	spin_lock(&msr->hw_lock);
-	/* the registers are only read while a frame holds the power */
-	if (msr->cur) {
-		status = msr_r(msr, MSR_IRQ_STATUS);
-		if (status) {
-			msr_w(msr, MSR_IRQ_EN, 0);
-			msr_w(msr, MSR_IRQ_STATUS, status);
-			msr->irq_status = status;
-			ret = IRQ_WAKE_THREAD;
-		}
-	}
-	spin_unlock(&msr->hw_lock);
-	return ret;
-}
-
-static irqreturn_t msr_irq_thread(int irq, void *data)
 {
 	struct msr_dev *msr = data;
 	struct msr_ctx *ctx;
 	bool ok;
-	u32 st;
+	u32 st = 0;
 
-	ctx = msr_take_frame(msr, &st, 0);
-	if (!ctx)
-		return IRQ_HANDLED;
+	spin_lock(&msr->hw_lock);
+	ctx = msr->cur;
+	/* the registers are only read while a frame holds the power */
+	if (ctx)
+		st = msr_r(msr, MSR_IRQ_STATUS);
+	if (st) {
+		msr_w(msr, MSR_IRQ_EN, 0);
+		msr_w(msr, MSR_IRQ_STATUS, st);
+		msr->cur = NULL;
+	}
+	spin_unlock(&msr->hw_lock);
+	if (!st)
+		return IRQ_NONE;
 	cancel_delayed_work(&msr->watchdog);
 	ok = (st & MSR_IRQ_DONE) && !(st & MSR_IRQ_ERRORS);
 	if (ok)
@@ -1023,9 +1016,18 @@ static void msr_watchdog(struct work_struct *work)
 {
 	struct msr_dev *msr = container_of(work, struct msr_dev, watchdog.work);
 	struct msr_ctx *ctx;
-	u32 st;
+	unsigned long flags;
 
-	ctx = msr_take_frame(msr, &st, MSR_TIMEOUT_MS);
+	spin_lock_irqsave(&msr->hw_lock, flags);
+	ctx = msr->cur;
+	if (ctx && ktime_ms_delta(ktime_get(), msr->started) < MSR_TIMEOUT_MS)
+		ctx = NULL;
+	if (ctx) {
+		msr->cur = NULL;
+		/* no interrupt after this: the frame holds the power */
+		msr_w(msr, MSR_IRQ_EN, 0);
+	}
+	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	if (!ctx)
 		return;
 	dev_err(msr->dev, "frame timed out: irq status %#x, debug %#x\n",
@@ -1119,6 +1121,8 @@ static int msr_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	src->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	src->ops = &msr_qops;
 	src->mem_ops = &vb2_dma_contig_memops;
+	/* the block is not coherent: let the client ask for cached buffers */
+	src->allow_cache_hints = 1;
 	src->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	src->lock = &ctx->msr->lock;
 	src->dev = ctx->msr->dev;
@@ -1131,6 +1135,7 @@ static int msr_queue_init(void *priv, struct vb2_queue *src, struct vb2_queue *d
 	dst->buf_struct_size = sizeof(struct v4l2_m2m_buffer);
 	dst->ops = &msr_qops;
 	dst->mem_ops = &vb2_dma_contig_memops;
+	dst->allow_cache_hints = 1;
 	dst->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY;
 	dst->lock = &ctx->msr->lock;
 	dst->dev = ctx->msr->dev;
@@ -1517,8 +1522,7 @@ static int msr_probe(struct platform_device *pdev)
 	msr_w(msr, MSR_IRQ_EN, 0);
 	pm_runtime_put_autosuspend(dev);
 
-	ret = devm_request_threaded_irq(dev, msr->irq, msr_irq, msr_irq_thread, IRQF_ONESHOT,
-					dev_name(dev), msr);
+	ret = devm_request_irq(dev, msr->irq, msr_irq, 0, dev_name(dev), msr);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot request the interrupt\n");
 	ret = v4l2_device_register(dev, &msr->v4l2_dev);
