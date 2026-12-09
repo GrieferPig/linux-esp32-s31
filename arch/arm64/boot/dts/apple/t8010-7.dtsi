@@ -44,6 +44,38 @@
 			linux,code = <KEY_MUTE>;
 		};
 	};
+
+	/*
+	 * The Home button is an AD7149 capacitance-to-digital converter on
+	 * AOP pads 9 (SDA) and 10 (SCL), powered through pad 25. A press
+	 * raises CIN7 and CIN9 by a few hundred counts each. A finger resting
+	 * on the button stays under 150 in total.
+	 */
+	home_vdd: regulator-home-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "home-vdd";
+		gpio = <&pinctrl_aop 25 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	i2c-home {
+		compatible = "i2c-gpio";
+		sda-gpios = <&pinctrl_aop 9 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&pinctrl_aop 10 (GPIO_ACTIVE_HIGH | GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <5>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		button@2c {
+			compatible = "adi,ad7149";
+			reg = <0x2c>;
+			vdd-supply = <&home_vdd>;
+			adi,cin-inputs = <7 9>;
+			adi,press-threshold = <400>;
+			adi,release-threshold = <250>;
+			linux,code = <KEY_HOMEPAGE>;
+		};
+	};
 };
 
 &dart_isp {
