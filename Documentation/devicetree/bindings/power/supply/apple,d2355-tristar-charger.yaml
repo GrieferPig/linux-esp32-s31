@@ -77,6 +77,8 @@ properties:
     description: |
       Minimum and maximum battery temperature in tenths of a degree Celsius,
       voltage in microvolts, and signed current in microamps, in that order.
+      The monitored battery's voltage-max-design-microvolt, when present,
+      replaces the maximum voltage.
     items:
       - description: Minimum temperature.
       - description: Maximum temperature.
