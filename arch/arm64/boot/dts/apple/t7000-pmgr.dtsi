@@ -91,6 +91,13 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "dwi";
+		/*
+		 * Carries CPU/GPU DVFS voltage requests to the PMIC. On the
+		 * handhelds the backlight (dwi_bl) also holds it, but not
+		 * while the backlight is off, and the Apple TV HD has none:
+		 * keep it on for the GPU and CPU voltage controllers.
+		 */
+		apple,always-on;
 	};
 
 	ps_gpio: power-controller@20128 {

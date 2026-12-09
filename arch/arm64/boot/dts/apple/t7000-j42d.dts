@@ -14,6 +14,12 @@
 	model = "Apple TV HD";
 	chassis-type = "television";
 
+	aliases {
+		bluetooth0 = &bluetooth;
+		serial1 = &serial1;
+		wifi0 = &wifi0;
+	};
+
 	chosen {
 		stdout-path = "serial6";
 
@@ -25,9 +31,81 @@
 			status = "disabled";
 		};
 	};
+
+	/* ADT uart2/wlan function-reg_on: D2186 GPIO 3 */
+	wlan_vdd: regulator-wlan-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-vdd";
+		gpio = <&pmu_gpio 3 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		off-on-delay-us = <100000>;
+	};
+};
+
+/*
+ * The BCM4350 Bluetooth core on UART1 (ADT uart1/bluetooth):
+ * power enable on D2186 GPIO 2, BT_WAKE on GPIO 48, 3 Mbit/s max.
+ * m1n1 adds the device address.
+ */
+&serial1 {
+	pinctrl-0 = <&uart1_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "apple,t7000-bcm4350c5-bt";
+		current-speed = <115200>;
+		max-speed = <3000000>;
+		shutdown-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl 48 GPIO_ACTIVE_HIGH>;
+		apple,wlan = <&wifi0>;
+	};
 };
 
 &serial6 {
+	status = "okay";
+};
+
+&pcie_dart1 {
+	status = "okay";
+};
+
+/*
+ * The BCM4350 on root port 1 (ADT apcie/pci-bridge1): PERST# GPIO 77,
+ * DEVICE_WAKE GPIO 63, Gen1. Port 0 has nothing attached. CLKREQ#
+ * (GPIO 41) is not described, as on the T7001 and mini 4.
+ * ADT uart2/wlan module-instance is "brunello".
+ */
+&pcie {
+	/* ADT dart-apcie1 vm-offset and vm-size; SID 0 */
+	iommu-map = <0x100 &pcie_dart1 0 0x0 0x80000000 0x0 0x3ffff000 1>;
+	iommu-map-mask = <0xff00>;
+	status = "okay";
+
+	pci@1,0 {
+		device_type = "pci";
+		reg = <0x800 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		reset-gpios = <&pinctrl 77 GPIO_ACTIVE_LOW>;
+		max-link-speed = <1>;
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		wifi0: wifi@0,0 {
+			compatible = "pci14e4,43a3";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			device-wake-gpios = <&pinctrl 63 GPIO_ACTIVE_HIGH>;
+			vdd-supply = <&wlan_vdd>;
+			brcm,board-type = "apple,brunello";
+			brcm,ccode-map-trivial;
+		};
+	};
+};
+
+&gpu {
 	status = "okay";
 };
 
@@ -43,6 +121,17 @@
 		reg = <0x74>;
 		#address-cells = <1>;
 		#size-cells = <1>;
+
+		pmu_gpio: gpio {
+			compatible = "apple,d2186-pmic-gpio";
+			gpio-controller;
+			#gpio-cells = <2>;
+			/*
+			 * Unreserved: Bluetooth REG_ON (2), Wi-Fi REG_ON (3).
+			 * All others stay as iBoot left them.
+			 */
+			gpio-reserved-ranges = <0 2>, <4 17>;
+		};
 
 		rtc@5c0 {
 			compatible = "apple,adi-pmic-rtc", "apple,amber-pmic-rtc";
