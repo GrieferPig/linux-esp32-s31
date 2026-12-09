@@ -69,10 +69,12 @@ enum apple_sftl_lwvm_page apple_sftl_lwvm_view_map(const struct apple_sftl_lwvm_
 						   u64 offset, u64 *disk_offset);
 
 /*
- * Immutable write allowlist derived from a verified primary/backup LwVM header
- * pair. Exact 4 KiB ranges owned by contiguous Linux or XBOOTLDR partitions
- * may be written. Partial-chunk padding, HFS+ partitions and unowned chunks
- * stay read-only.
+ * Write allowlist derived from a verified primary/backup LwVM header pair.
+ * Exact 4 KiB ranges owned by contiguous Linux or XBOOTLDR partitions may
+ * be written. Partial-chunk padding, HFS+ partitions and unowned chunks
+ * stay read-only. The two header pages are not part of it: the block
+ * frontend admits them on their own, so that an install system can write
+ * the table, and builds the allowlist again from what it then reads.
  */
 struct apple_sftl_lwvm_fence {
 	u8 chunk_shift;
@@ -91,5 +93,25 @@ bool apple_sftl_lwvm_lba_writable(const struct apple_sftl_lwvm_fence *fence,
 				  u32 logical_page);
 bool apple_sftl_lwvm_range_writable(const struct apple_sftl_lwvm_fence *fence,
 				    u32 logical_page, u32 pages);
+
+/*
+ * A page that may be written as an LwVM header of this medium: the
+ * signature, the checksum, the medium's size and a partition count the
+ * readers accept.
+ */
+bool apple_sftl_lwvm_header_sound(const u8 *header, u64 media_bytes);
+
+/*
+ * Set in @foreign (APPLE_SFTL_LWVM_CHUNKS bits) every disk chunk that
+ * @header's map gives to a partition that is not a Linux or XBOOTLDR one:
+ * iOS's partitions. Bits already set stay set. Returns -EBADMSG and marks
+ * nothing when the header is not sound.
+ */
+int apple_sftl_lwvm_foreign_chunks(const u8 *header, u64 media_bytes,
+				   unsigned long *foreign);
+
+/* True when @fence lets no page of a chunk in @foreign be written. */
+bool apple_sftl_lwvm_fence_spares(const struct apple_sftl_lwvm_fence *fence,
+				  const unsigned long *foreign);
 
 #endif
