@@ -1,0 +1,30 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple TV 4K (2nd generation), J305, AppleTV11,1 (A2169)
+ *
+ * Copyright (c) 2026, William Charbonneau-Perrier <willthehuman@users.noreply.github.com>
+ */
+
+/dts-v1/;
+
+#include "t8020.dtsi"
+#include "t8020-common.dtsi"
+#include "t8020-pmic-imola.dtsi"
+
+/ {
+	compatible = "apple,j305", "apple,t8020", "apple,arm-platform";
+	model = "Apple TV 4K (2nd generation)";
+	chassis-type = "television";
+};
+
+/*
+ * There is no panel and no MIPI DSI on this board: the picture leaves through
+ * DisplayPort to the board's MCDP29xx DP-to-HDMI converter, whose power enable
+ * hangs off dp2hdmi-gpio. Keep the display pipe's output stages and the
+ * DisplayPort controller rather than the DSI block, and leave the node for a
+ * loader that has a framebuffer to hand over.
+ */
+&framebuffer0 {
+	power-domains = <&ps_disp0_fe>, <&ps_disp0_be>,
+			<&ps_disp0_hilo>, <&ps_disp0_ppp>, <&ps_dp>;
+};
