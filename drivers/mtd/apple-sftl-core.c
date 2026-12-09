@@ -14,6 +14,7 @@
 #include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/ktime.h>
+#include <linux/math64.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/overflow.h>
@@ -54,6 +55,7 @@ enum sftl_block_role {
 #define SFTL_FAIL_MAX 8U	/* program failures per session before the writer stops */
 #define SFTL_RETRY 1		/* the block was given up: offer the page again */
 #define SFTL_CLAIM_TIMEOUT (500U * HZ)
+#define SFTL_GC_VICTIMS 4U	/* partly live blocks one compaction moves at most */
 #define SFTL_FOOTER_BYTES (SFTL_FOOTER_CHUNKS * SFTL_CHUNK)
 #define SFTL_GC_MAP_BYTES (8U * 1024 * 1024) /* per map, on the measured 512 MiB P105 */
 
@@ -150,6 +152,10 @@ struct sftl_geometry {
 	 * brings none: no board names, only what the layout's FTL writes.
 	 */
 	const struct apple_sftl_checkpoint_ops *checkpoint;
+	/* One-site layouts: compact partly live blocks while no more than
+	 * this many blocks are free besides the save site (sftl_collect).
+	 */
+	u8 gc_reserve;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -276,6 +282,10 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.retire_tokens = true,
 	/* One-site saves as 12H321's cxtSave (0x80dd10e0) writes them. */
 	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
+	/* 12H321's floor: (C + 6) superblocks beyond the request, C = 1 the
+	 * context (s_gc_make_write_space 0x80dd381c); the save site is C.
+	 */
+	.gc_reserve = 6,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -372,6 +382,10 @@ struct apple_sftl {
 	u32 site;	/* a verified blank site held for the next save, or U32_MAX */
 	u32 saves, reclaimed;
 	int refused_err;	/* why the last save was refused before a program, or 0 */
+	/* Compaction (sftl_collect): the victim being moved, and totals. */
+	DECLARE_BITMAP(gc, SFTL_MAX_BLOCKS);
+	bool collecting;
+	u32 gc_victims, gc_moved;
 	/* The physical page now in page and oob (address / lpp), or U32_MAX.
 	 * Cleared by every provider call that changes or reuses them.
 	 */
@@ -4749,8 +4763,9 @@ static int sftl_append_once(struct apple_sftl *sftl, const u8 *page, u8 *oob, bo
 	return ret;
 }
 
-/* Logical pages the map still places in given-up blocks, in logical order. */
-static int sftl_collect_abandoned(struct apple_sftl *sftl, u32 **out, u32 *count)
+/* Logical pages the map still places in the given blocks, in logical order. */
+static int sftl_collect_live(struct apple_sftl *sftl, const unsigned long *set,
+			     u32 **out, u32 *count)
 {
 	u32 stride = sftl_stride(sftl), n = 0, pass, *keys = NULL;
 	struct rb_node *node;
@@ -4768,7 +4783,7 @@ static int sftl_collect_abandoned(struct apple_sftl *sftl, u32 **out, u32 *count
 				u32 from = max(first, block * stride);
 				u32 to = min(last, block * stride + stride - 1), a;
 
-				if (!test_bit(block, sftl->abandoned))
+				if (!test_bit(block, set))
 					continue;
 				for (a = from; a <= to; a++) {
 					if (keys)
@@ -4825,7 +4840,7 @@ static int sftl_evacuate(struct apple_sftl *sftl)
 	while (sftl->evacuate && !ret) {
 		sftl->evacuate = false;
 		kvfree(keys);
-		ret = sftl_collect_abandoned(sftl, &keys, &count);
+		ret = sftl_collect_live(sftl, sftl->abandoned, &keys, &count);
 		for (i = 0; !ret && i < count && !sftl->evacuate; i += sftl->lpp) {
 			ret = sftl_load_move(sftl, keys, count, i);
 			if (ret) {
@@ -4844,12 +4859,226 @@ static int sftl_evacuate(struct apple_sftl *sftl)
 	return ret;
 }
 
+/*
+ * Compaction on one-site layouts, as 12H321's foreground GC does it.
+ *
+ * 12H321 runs s_gc_make_write_space (0x80dd381c) before every host write:
+ * while free capacity is below the request plus (C + 6) superblocks, where
+ * C = 1 is the context, s_gc_step (0x80dd2ed0) takes the closed data block
+ * with the fewest valid pages for its usable capacity (ties to lower wear),
+ * copies the pages its map still places there to the stream with a new
+ * sequence, keeping each page's LBA and user sequence word, and then holds
+ * the victim with no valid page; it is erased only when it is allocated
+ * again. No journal record marks a move: the copies' higher sequences win
+ * on replay.
+ *
+ * Here the held save site stands for C; geo->gc_reserve is the six. When a
+ * block boundary finds no more than that many blocks free, a save first
+ * retires what the map has already left behind. If that is not enough,
+ * the next block opens as a landing and the victims whose live pages fit
+ * move into it, through the same path that moves a given-up block's pages.
+ * A victim comes back at the next save, which the next boundary short of
+ * space publishes, and its reclaim erases it. A power cut anywhere leaves
+ * either copy readable: the moved pages replay over the originals, and the
+ * victim is erased only after a save that no longer references it loads.
+ */
+
+/* Blocks a claim could take now, besides the held save site. */
+static u32 sftl_free_blocks(struct apple_sftl *sftl)
+{
+	bool reuse = sftl_blank_reuse(sftl);
+	u32 block, n = 0;
+
+	for (block = 1; block < sftl->geo->vfl_first; block++) {
+		if (test_bit(block, sftl->used) || block == sftl->site)
+			continue;
+		if (sftl_blank_site(sftl, block) ||
+		    (reuse && test_bit(block, sftl->candidates) && sftl_dirty_free_site(sftl, block)) ||
+		    (!sftl_block_has_live_mapping(sftl, block) && sftl_retired_candidate(sftl, block) &&
+		     !test_bit(block, sftl->unverified) && sftl->wear[block] != 0xffff))
+			n++;
+	}
+	return n;
+}
+
+/* A closed data block the next save would retire, with no live page left. */
+static bool sftl_gc_closed(struct apple_sftl *sftl, u32 block)
+{
+	/* checkpoint_used only says the saved map still points here: the next
+	 * save, after the move, no longer does.
+	 */
+	if (!sftl->lanes[block] || block == sftl->append_block || block == sftl->site ||
+	    block == sftl_save_site(sftl) || test_bit(block, sftl->reserved) ||
+	    test_bit(block, sftl->vfl_reserved) || test_bit(block, sftl->unknown_lane_flags) ||
+	    test_bit(block, sftl->trim_pinned) ||
+	    test_bit(block, sftl->abandoned) || test_bit(block, sftl->torn) ||
+	    test_bit(block, sftl->torn_sites) || test_bit(block, sftl->unverified))
+		return false;
+	/* Closed by this writer since the save, or closed in the saved table. */
+	return test_bit(block, sftl->written) ||
+	       (sftl->roles[block] == SFTL_CLOSED_DATA && test_bit(block, sftl->old_closed));
+}
+
+static u32 sftl_pending_blocks(struct apple_sftl *sftl)
+{
+	u32 block, n = 0;
+
+	for (block = 1; block < sftl->geo->vfl_first; block++)
+		if (!sftl_block_has_live_mapping(sftl, block) && sftl_gc_closed(sftl, block))
+			n++;
+	return n;
+}
+
+/*
+ * The victim s_gc_step would take: fewest live pages for its usable
+ * capacity, ties to lower wear, then to the lower index. It must gain
+ * space, and its pages, a page at a time, must fit the landing with a page
+ * left for the request that is waiting.
+ */
+static u32 sftl_gc_victim(struct apple_sftl *sftl, u32 room)
+{
+	u32 block, best = U32_MAX;
+	u64 best_score = U64_MAX;
+
+	for (block = 1; block < sftl->geo->vfl_first; block++) {
+		u32 live = sftl->live_refs[block], slots = sftl_slots(sftl, sftl->lanes[block]);
+		u64 score;
+
+		if (!live || test_bit(block, sftl->gc) || !sftl_gc_closed(sftl, block) ||
+		    live >= slots - sftl_footer_chunks(sftl) ||
+		    round_up(live, sftl->lpp) + sftl->lpp > room)
+			continue;
+		score = div_u64((u64)live * sftl_stride(sftl), slots);
+		if (score < best_score ||
+		    (score == best_score && sftl->wear[block] < sftl->wear[best])) {
+			best = block;
+			best_score = score;
+		}
+	}
+	return best;
+}
+
+/* The checks the victim's reclaim will make, before any page moves. */
+static int sftl_gc_verify(struct apple_sftl *sftl, u32 block, unsigned long deadline)
+{
+	struct apple_sftl_gc_block victim = {
+		.block = block, .lanes = sftl->lanes[block], .closed = true,
+	};
+	u8 *footer;
+	int ret;
+
+	/* Closed since the save: the writer's own summary, checked at reclaim. */
+	if (test_bit(block, sftl->written))
+		return 0;
+	/* sftl_verify_closed reads the summary into the open block's buffer. */
+	footer = kvmalloc(SFTL_FOOTER_BYTES, GFP_NOIO);
+	if (!footer)
+		return -ENOMEM;
+	memcpy(footer, sftl->footer, SFTL_FOOTER_BYTES);
+	ret = sftl_verify_closed(sftl, &victim, deadline, false);
+	memcpy(sftl->footer, footer, SFTL_FOOTER_BYTES);
+	kvfree(footer);
+	return ret;
+}
+
+/* Move every page the map places in the victim to the open block. */
+static int sftl_gc_move(struct apple_sftl *sftl, u32 block)
+{
+	u32 *keys = NULL, count = 0, i;
+	int ret;
+
+	__set_bit(block, sftl->gc);
+again:
+	kvfree(keys);
+	keys = NULL;
+	ret = sftl_collect_live(sftl, sftl->gc, &keys, &count);
+	for (i = 0; !ret && i < count; i += sftl->lpp) {
+		ret = sftl_load_move(sftl, keys, count, i);
+		if (ret) {
+			/* Nothing changed for these pages: leave the block alone. */
+			__set_bit(block, sftl->unverified);
+			break;
+		}
+		ret = sftl_append_once(sftl, sftl->move, sftl->move_oob, true);
+		if (ret == SFTL_RETRY) {
+			ret = sftl_evacuate(sftl);
+			if (!ret && !sftl->failed)
+				goto again;
+		}
+	}
+	kvfree(keys);
+	__clear_bit(block, sftl->gc);
+	return ret;
+}
+
+static int sftl_collect(struct apple_sftl *sftl)
+{
+	unsigned long deadline = jiffies + SFTL_CLAIM_TIMEOUT;
+	u8 oob[APPLE_PPN_OOB_SIZE];
+	u32 landing, victims = 0;
+	int ret = 0;
+
+	if (!sftl->geo->gc_reserve || !sftl_one_site(sftl) || sftl->collecting ||
+	    sftl->evacuate || sftl->failed || sftl->append_block != U32_MAX ||
+	    !sftl->live_refs || !sftl->live_refs_valid ||
+	    sftl_free_blocks(sftl) > sftl->geo->gc_reserve)
+		return 0;
+	sftl->collecting = true;
+	/* The staged request's metadata: a block closed meanwhile reuses it. */
+	memcpy(oob, sftl->stage_oob, sizeof(oob));
+	/* Retire what the map already left behind before copying anything. */
+	if (sftl_pending_blocks(sftl) && sftl->sequence != sftl->checkpoint_sequence) {
+		ret = sftl_publish(sftl, deadline);
+		/* A refused save leaves nothing to gain from moving pages. */
+		if (ret || sftl_free_blocks(sftl) > sftl->geo->gc_reserve)
+			goto out;
+	}
+	if (!sftl_free_blocks(sftl))
+		goto out;
+	ret = sftl_claim_block(sftl);
+	if (ret)
+		goto out;
+	landing = sftl->append_block;
+	while (victims < SFTL_GC_VICTIMS && sftl->append_block == landing && !sftl->failed) {
+		u32 block = sftl_gc_victim(sftl, sftl->append_capacity - sftl->append_position);
+		u32 live;
+
+		if (block == U32_MAX)
+			break;
+		ret = sftl_gc_verify(sftl, block, deadline);
+		if (ret == -EBADMSG || ret == -EOPNOTSUPP) {
+			/* Its reclaim would refuse it: copying would gain nothing. */
+			__set_bit(block, sftl->unverified);
+			ret = 0;
+			continue;
+		}
+		if (ret)
+			break;
+		live = sftl->live_refs[block];
+		ret = sftl_gc_move(sftl, block);
+		if (ret)
+			break;
+		victims++;
+		sftl->gc_victims++;
+		sftl->gc_moved += live;
+		dev_info(sftl->ppn->dev, "compacted block %u (%u live pages, wear %u) into block %u\n",
+			 block, live, sftl->wear[block], landing);
+	}
+out:
+	memcpy(sftl->stage_oob, oob, sizeof(oob));
+	sftl->collecting = false;
+	/* Only a stopped writer fails the request; otherwise it claims as before. */
+	return sftl->failed ? (ret ?: -EIO) : 0;
+}
+
 static int sftl_append(struct apple_sftl *sftl, const u8 *page, u8 *oob, bool relocated)
 {
 	int ret;
 
 	do {
 		ret = sftl_evacuate(sftl);
+		if (!ret)
+			ret = sftl_collect(sftl);
 		if (!ret)
 			ret = sftl_append_once(sftl, page, oob, relocated);
 	} while (ret == SFTL_RETRY);
@@ -5090,6 +5319,8 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 	info->free_dirty = 0;
 	info->saves = sftl->saves;
 	info->reclaimed = sftl->reclaimed;
+	info->gc_victims = sftl->gc_victims;
+	info->gc_moved = sftl->gc_moved;
 	for (block = 1; block < sftl->geo->subblocks; block++) {
 		if (!test_bit(block, sftl->used) && sftl_blank_site(sftl, block))
 			info->free_clean++;

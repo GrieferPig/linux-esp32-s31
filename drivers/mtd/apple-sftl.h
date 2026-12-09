@@ -100,6 +100,8 @@ struct apple_sftl_info {
 	u32 free_dirty;		/* dirty-free blocks with a blank head, for blank reuse */
 	u32 saves;		/* checkpoints this writer published */
 	u32 reclaimed;		/* retired blocks it erased and reused */
+	u32 gc_victims;		/* partly live blocks it compacted */
+	u32 gc_moved;		/* logical pages those compactions moved */
 	u64 checkpoint_sequence;
 	u64 sequence;
 	u64 journal_sequence;
