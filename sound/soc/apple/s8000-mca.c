@@ -234,6 +234,8 @@ static const struct s8000_mca_regs mca_v1_regs = {
  *   J171 mca4 01 13 00 00 02 00 01 00 ...    provider, 2 slots, slots 0-1
  *   J81  mca3 01 12 00 00 08 00 00 00 ...    provider, 8 x 16 bit in a
  *                                            256-bit frame, slots 0-1
+ *   J97  mca1 01 13 00 00 04 00 01 00 ...    provider, 4 x 16 bit in a
+ *                                            256-bit frame, slots 0-1
  *
  * Bytes 0xc/0xe of the J71b record are the 128-bit frame and its 1-bit sync
  * pulse: the amplifiers run in TDM mode, as MAX98357 calls it.
@@ -1607,6 +1609,53 @@ static const struct s8000_mca_hw t7001_mca_hw = {
 };
 
 /*
+ * J96/J97 (iPad mini 4) MCA1 TX, from the ADT's /arm-io/mca1/audio-speaker0
+ * iisConfig (iPadOS 15.8.8 19H422, the same in both device trees):
+ *
+ *   01 13 00 00 04 00 01 00  00 00 00 00 00 01 01 00
+ *   00 00 00 00 03 00 00 00  0f 00 00 00 02 04 10 10  00 00 00 00
+ *
+ * provider, format flags 0x13, 4 slots in a fixed 256-bit frame with a
+ * 1-bit sync pulse, two TX channels in slots 0-1 (the two MAX98721
+ * amplifiers), four RX channels (not used here), 16-bit samples. Under
+ * _setIISConfig_v1 (iPadOS 15.8.8, J97 kernelcache) that is: no POL bit
+ * (format flag bit 0 equals the provider role) and no FMT bit (flag bit 1
+ * set), FRAME 0x00103001 + RUN, PAD 192, TX_CFG 0x109 (flag bits 4 and 0
+ * cancel, byte 6 gives the data delay of 1), RX_CFG 0x10b, TX_SLOTS 0x3,
+ * and a bitclock NCO (function-mclk_frequency, NCO 1) at twice SCLK:
+ * 24.576 MHz at 48 kHz, as on J81. The amplifiers' 256-BCLK frame setting
+ * matches. The MCLK word stays 0 (iisConfig[0] bit 4 clear). The SmartIO
+ * shim words are the ADT's dma-channels for endpoint 0x2a (FIFO 0xcc,
+ * trigger 0xac).
+ *
+ * The rest is the J81 link: as there, the output is bounded to -12 dB, as
+ * Linux has no speaker protection.
+ */
+static const struct s8000_mca_hw t7000_tdm_mca_hw = {
+	.version = 1,
+	.regs = &mca_v1_regs,
+	.clock_provider = true,
+	.dai_format = SND_SOC_DAIFMT_DSP_A,
+	.v1_ctl = MCA_V1_XX_CTL_IOS,
+	.channels = 2,
+	.slots = 4,
+	.frame_bits = 256,
+	.tx_slots = 0x3,
+	.tx_cfg = 0x109,
+	.rx_cfg = 0x10b,
+	.rx_slots = 0x0f,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.sync_bits = 1,
+	.stream_irqs = MCA_IRQ_FRAME_ERROR,
+	.attenuation = 4,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0xcc,
+	.sio_trigger = 0xac,
+};
+
+/*
  * S5L8960X (A7) MCA0 to the CS42L81 on the iPad Air (J72): the ADT's
  * /arm-io/mca0/audio-codec iisConfig (iOS 12.5.7 16H81)
  *
@@ -1808,6 +1857,7 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s8000-mca-tdm", .data = &s8000_tdm_mca_hw },
 	{ .compatible = "apple,s8001-mca-i2s", .data = &s8001_i2s_mca_hw },
 	{ .compatible = "apple,s8001-mca-tdm", .data = &s8001_tdm_mca_hw },
+	{ .compatible = "apple,t7000-mca-tdm", .data = &t7000_tdm_mca_hw },
 	{ .compatible = "apple,t7001-mca", .data = &t7001_mca_hw },
 	{ .compatible = "apple,t8011-mca", .data = &t8011_mca_hw },
 	{ .compatible = "apple,t8010-mca", .data = &t8010_mca_hw },
