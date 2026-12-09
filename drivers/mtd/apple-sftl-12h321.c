@@ -33,6 +33,7 @@
 #define SFTL_DIRTY		2U
 #define SFTL_CLOSED		3U
 #define SFTL_OPEN		4U
+#define SFTL_GC_VICTIM		5U
 #define SFTL_CONTEXT		7U
 #define SFTL_RETIRED		9U
 #define SFTL_WEAR_LIMIT		0xfffeU
@@ -43,6 +44,16 @@ static u8 *sftl_entry(struct apple_sftl_checkpoint *image,
 	u32 per = APPLE_SFTL_CHUNK / size;
 
 	return image->records[start + block / per].data + block % per * size;
+}
+
+/* Name the entry the save cannot hold, for the core's log line. */
+static int sftl_refuse(const struct apple_sftl_save *save, u32 block, u8 type)
+{
+	if (save->refused_block)
+		*save->refused_block = block;
+	if (save->refused_type)
+		*save->refused_type = type;
+	return -EBADMSG;
 }
 
 /* A block that held data and holds no valid page now. */
@@ -86,7 +97,7 @@ static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *im
 			put_unaligned_le32(0, reads);
 		if (block == save->site) {
 			if (valid || (!b->erased && !b->blank_head && entry[0] != SFTL_CONTEXT))
-				return -EBADMSG;
+				return sftl_refuse(save, block, entry[0]);
 			entry[0] = SFTL_CONTEXT;
 			entry[1] = 0;
 			put_unaligned_le32(0, reads);
@@ -110,7 +121,7 @@ static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *im
 		if (b->erased) {
 			/* Erased and verified blank in full, then left unused. */
 			if (valid)
-				return -EBADMSG;
+				return sftl_refuse(save, block, entry[0]);
 			entry[0] = SFTL_CLEAN;
 			entry[1] = 0;
 			memset(user, 0, sizeof(struct apple_sftl_user_seq));
@@ -130,6 +141,10 @@ static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *im
 				sftl_retire(entry, b->summary);
 			}
 			break;
+		/* 12H321's GC holds a victim at 5 while it moves the victim's
+		 * pages (s_gc_step 0x80dd2ed0); its boot types it from its pages.
+		 */
+		case SFTL_GC_VICTIM:
 		case SFTL_CLOSED:
 		case SFTL_OPEN:
 		case 6:
@@ -149,7 +164,7 @@ static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *im
 			break;
 		default:
 			if (valid)
-				return -EBADMSG;
+				return sftl_refuse(save, block, entry[0]);
 			break;
 		}
 	}

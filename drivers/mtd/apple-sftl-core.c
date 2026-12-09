@@ -371,6 +371,7 @@ struct apple_sftl {
 	DECLARE_BITMAP(unverified, SFTL_MAX_BLOCKS);
 	u32 site;	/* a verified blank site held for the next save, or U32_MAX */
 	u32 saves, reclaimed;
+	int refused_err;	/* why the last save was refused before a program, or 0 */
 	/* The physical page now in page and oob (address / lpp), or U32_MAX.
 	 * Cleared by every provider call that changes or reuses them.
 	 */
@@ -4168,11 +4169,137 @@ static int sftl_save_state(struct apple_sftl *sftl, struct apple_sftl_save_block
 			return -ETIMEDOUT;
 		slots = sftl_slots(sftl, sftl->lanes[block]);
 		ret = sftl_read_address(sftl, block * sftl_stride(sftl) + slots - sftl->lpp, &chunk);
+		/* A last page that does not decode is no summary: 12H321's scan
+		 * falls back to the block's open scan there (s_btoc_read
+		 * 0x80dcf0f8), and the table entry carries no flags.
+		 */
+		if (ret == -EBADMSG) {
+			dev_info(sftl->ppn->dev,
+				 "save: block %u's last page does not read, saved without summary flags\n",
+				 block);
+			continue;
+		}
 		if (ret)
 			return ret;
 		if (sftl->oob[0] == 0x1c)
 			b->summary = sftl->oob[1];
 	}
+	return 0;
+}
+
+/* What 12H321's own checks on the selected context found, for a build that
+ * refused it: its valid-page statistic against the table's sum, the table's
+ * largest entry, and the live map's extent.
+ */
+static void sftl_explain_build(struct apple_sftl *sftl, const struct apple_sftl_snapshot *snap)
+{
+	u32 block, sum = 0, most = 0, most_block = 0, over = 0, cursor = 0, gaps = 0, beyond = 0, i;
+	struct apple_sftl_layout layout;
+	const u8 *stats;
+
+	if (!apple_sftl_records_layout(snap->opaque, snap->nr_opaque, &layout) ||
+	    snap->nr_opaque < layout.opaque_records) {
+		dev_warn(sftl->ppn->dev, "save check: context layout not recognised (%u records)\n",
+			 snap->nr_opaque);
+		return;
+	}
+	stats = snap->opaque[layout.stats_start].data;
+	for (block = 0; block < layout.subblocks; block++) {
+		const u8 *entry = snap->opaque[layout.sb_start + block / (APPLE_SFTL_CHUNK / 8)].data +
+				  block % (APPLE_SFTL_CHUNK / 8) * 8;
+		u32 valid = get_unaligned_le16(entry + 2);
+
+		sum += valid;
+		over += valid > layout.stride;
+		if (valid > most) {
+			most = valid;
+			most_block = block;
+		}
+	}
+	for (i = 0; i < snap->nr_runs; i++) {
+		const struct apple_sftl_extent *run = &snap->runs[i];
+
+		gaps += run->logical != cursor || !run->length;
+		cursor = run->logical + run->length;
+		if (run->provider != APPLE_SFTL_NO_ADDRESS &&
+		    (run->provider >= layout.provider_limit ||
+		     run->length > layout.provider_limit - run->provider))
+			beyond++;
+	}
+	dev_warn(sftl->ppn->dev,
+		 "save check: %u statistics, stat 9 %llu, table valid %u (largest %u, block %u; %u over %u), map %u runs to %u of %u (%u gaps, %u past the superblocks)\n",
+		 get_unaligned_le32(stats), get_unaligned_le64(stats + 4 + 8 * 16 + 8), sum, most,
+		 most_block, over, layout.stride, snap->nr_runs, cursor, layout.logical_pages, gaps,
+		 beyond);
+}
+
+/*
+ * Build a one-site save of the live map into the given site and complete
+ * its table through the policy. Reads only: nothing is programmed. On a
+ * refusal *stage names the step and the log line says why.
+ */
+static int sftl_save_image(struct apple_sftl *sftl, u32 old, u32 site, unsigned long deadline,
+			   struct apple_sftl_snapshot **snap_out,
+			   struct apple_sftl_checkpoint **image_out, const char **stage)
+{
+	struct apple_sftl_checkpoint *image = NULL;
+	struct apple_sftl_save_block *blocks = NULL;
+	struct apple_sftl_snapshot *snap = NULL;
+	struct apple_sftl_save save;
+	u32 refused = U32_MAX;
+	u8 type = 0;
+	int ret;
+
+	*stage = "snapshot";
+	ret = sftl_snapshot_locked(sftl, SFTL_GC_MAP_BYTES, &snap);
+	if (ret)
+		goto out;
+	/* 12H321 names the one site it allocates (s_cxt_alloc_sbs, 0x80dd1990). */
+	*stage = "base";
+	if (get_unaligned_le32(snap->opaque[0].data) != 1 ||
+	    get_unaligned_le32(snap->opaque[0].data + 4) != old || old == site) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	*stage = "build";
+	ret = apple_sftl_checkpoint_build(snap, &site, 1, sftl_slots(sftl, sftl->lanes[site]),
+					  &image);
+	if (ret) {
+		/* Once per cause: a refused save is retried at every claim. */
+		if (ret == -EBADMSG && sftl->refused_err != -EBADMSG)
+			sftl_explain_build(sftl, snap);
+		goto out;
+	}
+	blocks = kvcalloc(sftl->geo->subblocks, sizeof(*blocks), GFP_KERNEL);
+	if (!blocks) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	*stage = "block state";
+	ret = sftl_save_state(sftl, blocks, deadline);
+	if (ret)
+		goto out;
+	save = (struct apple_sftl_save) {
+		.blocks = blocks, .nr_blocks = sftl->geo->subblocks,
+		.site = site, .old_site = old,
+		.refused_block = &refused, .refused_type = &type,
+	};
+	*stage = "policy";
+	ret = sftl->checkpoint_ops->prepare_save(sftl->checkpoint_priv, image, &save);
+	if (ret == -EBADMSG && refused != U32_MAX && sftl->refused_err != -EBADMSG)
+		dev_warn(sftl->ppn->dev,
+			 "save check: the policy cannot save block %u (type %u, %u valid, wear %u)\n",
+			 refused, type, sftl->live_refs && sftl->live_refs_valid ?
+			 sftl->live_refs[refused] : U32_MAX, sftl->wear[refused]);
+out:
+	kvfree(blocks);
+	if (ret) {
+		apple_sftl_checkpoint_free(image);
+		apple_sftl_snapshot_free(snap);
+		return ret;
+	}
+	*snap_out = snap;
+	*image_out = image;
 	return 0;
 }
 
@@ -4235,12 +4362,11 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 {
 	struct sftl_move move = { .sftl = sftl, .deadline = deadline };
 	struct apple_sftl_checkpoint *image = NULL, *readback = NULL;
-	struct apple_sftl_save_block *blocks = NULL;
 	struct apple_sftl_snapshot *snap = NULL;
 	struct apple_sftl *cold = NULL;
-	struct apple_sftl_save save;
 	u32 old, site, block, retired = 0, reads, stage_reads, erase_reads, check_reads = 0;
 	ktime_t start = ktime_get(), staged, checked, erased;
+	const char *stage = "site";
 	bool targeted, targeted2;
 	int ret;
 
@@ -4250,36 +4376,11 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	old = sftl_save_site(sftl);
 	ret = sftl_hold_site(sftl, deadline);
 	if (ret)
-		return ret;
+		goto refused;
 	site = sftl->site;
-	ret = sftl_snapshot_locked(sftl, SFTL_GC_MAP_BYTES, &snap);
+	ret = sftl_save_image(sftl, old, site, deadline, &snap, &image, &stage);
 	if (ret)
-		goto out;
-	/* 12H321 names the one site it allocates (s_cxt_alloc_sbs, 0x80dd1990). */
-	if (get_unaligned_le32(snap->opaque[0].data) != 1 ||
-	    get_unaligned_le32(snap->opaque[0].data + 4) != old || old == site) {
-		ret = -EOPNOTSUPP;
-		goto out;
-	}
-	ret = apple_sftl_checkpoint_build(snap, &site, 1, sftl_slots(sftl, sftl->lanes[site]),
-					  &image);
-	if (ret)
-		goto out;
-	blocks = kvcalloc(sftl->geo->subblocks, sizeof(*blocks), GFP_KERNEL);
-	if (!blocks) {
-		ret = -ENOMEM;
-		goto out;
-	}
-	ret = sftl_save_state(sftl, blocks, deadline);
-	if (ret)
-		goto out;
-	save = (struct apple_sftl_save) {
-		.blocks = blocks, .nr_blocks = sftl->geo->subblocks,
-		.site = site, .old_site = old,
-	};
-	ret = sftl->checkpoint_ops->prepare_save(sftl->checkpoint_priv, image, &save);
-	if (ret)
-		goto out;
+		goto refused;
 	/* From the first program on, only a load of the media knows the outcome. */
 	reads = sftl->media_reads;
 	ret = apple_sftl_checkpoint_stage(image, site, sftl->lanes[site], &sftl_context_io,
@@ -4333,6 +4434,7 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 		retired++;
 	}
 	sftl->saves++;
+	sftl->refused_err = 0;
 	dev_info(sftl->ppn->dev,
 		 "checkpoint %llu in block %u, previous site %u erased, %u blocks retired\n",
 		 sftl->checkpoint_sequence, site, old, retired);
@@ -4345,12 +4447,17 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 		 ktime_ms_delta(ktime_get(), erased), check_reads);
 	ret = 0;
 	goto out;
+refused:
+	/* Nothing was programmed: say which step refused, once per cause. */
+	if (!sftl->failed && ret != sftl->refused_err)
+		dev_warn(sftl->ppn->dev, "no checkpoint: %s refused (%d)\n", stage, ret);
+	sftl->refused_err = sftl->failed ? 0 : ret;
+	goto out;
 failed:
 	/* A partial or unverified save: no more writes this session. */
 	sftl->failed = true;
 out:
 	apple_sftl_free(cold);
-	kvfree(blocks);
 	apple_sftl_checkpoint_free(readback);
 	apple_sftl_checkpoint_free(image);
 	apple_sftl_snapshot_free(snap);
@@ -4888,6 +4995,67 @@ out:
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_seal);
+
+/* A site for a save built only to be checked: the held one, or the first
+ * sftl_hold_site would try, unprobed and unchanged.
+ */
+static u32 sftl_probe_site(struct apple_sftl *sftl)
+{
+	u32 named = sftl_save_site(sftl), block;
+
+	if (sftl->site != U32_MAX)
+		return sftl->site;
+	for (block = 1; block < sftl->geo->vfl_first; block++) {
+		if (block == named || block == sftl->append_block || !sftl_free_site(sftl, block))
+			continue;
+		if (sftl->roles[block] == SFTL_CONTEXT && test_bit(block, sftl->reserved))
+			return block;
+		if (test_bit(block, sftl->candidates) && !test_bit(block, sftl->used) &&
+		    (sftl_blank_site(sftl, block) ||
+		     (sftl_blank_reuse(sftl) && sftl_dirty_free_site(sftl, block))))
+			return block;
+	}
+	return U32_MAX;
+}
+
+/*
+ * Build the next one-site save as sftl_publish would, from the live map
+ * and the selected generation, and complete it through the policy, but
+ * program nothing. A refusal here is the refusal every save would meet;
+ * the log names the step and the numbers that failed.
+ */
+int apple_sftl_check_save(struct apple_sftl *sftl)
+{
+	struct apple_sftl_checkpoint *image = NULL;
+	struct apple_sftl_snapshot *snap = NULL;
+	const char *stage = "site";
+	u32 site;
+	int ret;
+
+	if (!sftl)
+		return -EINVAL;
+	mutex_lock(&sftl->lock);
+	if (!sftl_one_site(sftl) || sftl->failed) {
+		ret = -EOPNOTSUPP;
+		goto out;
+	}
+	site = sftl_probe_site(sftl);
+	ret = site == U32_MAX ? -ENOSPC :
+	      sftl_save_image(sftl, sftl_save_site(sftl), site, jiffies + SFTL_CLAIM_TIMEOUT,
+			      &snap, &image, &stage);
+	if (ret)
+		dev_warn(sftl->ppn->dev, "save check: %s refused (%d): no save can be published\n",
+			 stage, ret);
+	else
+		dev_info(sftl->ppn->dev, "save check: %u records into block %u, accepted\n",
+			 image->count, site);
+	apple_sftl_checkpoint_free(image);
+	apple_sftl_snapshot_free(snap);
+out:
+	mutex_unlock(&sftl->lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_check_save);
 
 int apple_sftl_flush(struct apple_sftl *sftl)
 {

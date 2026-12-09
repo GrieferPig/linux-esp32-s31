@@ -4433,6 +4433,7 @@ struct t16_fixture {
 	u8 **sparse;
 	u16 fill_first, fill_count;	/* the only free blocks, one lane each */
 	bool stats;		/* the native statistics carry stat 9 = 1024 */
+	u32 stat9_skew;		/* ... plus this, which the table does not list */
 	bool new_epoch_zero;	/* the new block's records keep user epoch 0 */
 	u32 cut_context;	/* context pages programmed before a power cut */
 	u32 context_programs;
@@ -4582,7 +4583,7 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 			put_unaligned_le32(k < 43 ? k + 1 : (k == 43 ? 255 : 254), payload + pos);
 			put_unaligned_le32(words, payload + pos + 4);
 			if (k == 8)
-				put_unaligned_le64(1024, payload + pos + 8);
+				put_unaligned_le64(1024 + f->stat9_skew, payload + pos + 8);
 			pos += 8 + words * 4;
 		}
 	} else if (subtype == 3) {
@@ -6530,6 +6531,48 @@ static void sftl_test_n42_checkpoint_fill(struct kunit *test)
 }
 
 /*
+ * The save a one-site writer would publish is built once at load, reading
+ * only. A context whose valid-page statistic disagrees with its own table
+ * is refused there, as at every later save, and nothing is programmed.
+ */
+static void sftl_test_n42_check_save(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 programs;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	KUNIT_EXPECT_EQ(test, f->erases, 0U);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->stat9_skew = 1;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), -EBADMSG);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	memset(data, 'c', 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000, data, 1), 0);
+	/* The seal pads and closes, then its save is refused: the journal stays. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.saves, 0U);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 60000, data), 0);
+	KUNIT_EXPECT_EQ(test, data[17], 'c');
+	apple_sftl_free(sftl);
+}
+
+/*
  * A seal saves into a second site and erases the first, as 12H321's save
  * does. A plain reload takes the new generation with nothing to replay; the
  * table types iOS's own post-save blocks from their pages.
@@ -7036,6 +7079,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_n42_blank_vfl_bank),
 	KUNIT_CASE(sftl_test_n42_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_reuse_dirty_not_blank),
+	KUNIT_CASE(sftl_test_n42_check_save),
 	KUNIT_CASE(sftl_test_n42_checkpoint_reload),
 	KUNIT_CASE(sftl_test_n42_checkpoint_torn),
 	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_fill),

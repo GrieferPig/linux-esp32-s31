@@ -74,6 +74,11 @@ struct apple_sftl_save {
 	u32 nr_blocks;
 	u32 site;		/* the new generation's only site */
 	u32 old_site;		/* the selected generation's, erased after the save */
+	/* Set by a policy that refuses with -EBADMSG: the block whose entry it
+	 * cannot save, and that entry's type. Either may be NULL.
+	 */
+	u32 *refused_block;
+	u8 *refused_type;
 };
 
 void apple_sftl_set_checkpoint_ops(struct apple_sftl *sftl,
@@ -108,6 +113,7 @@ int apple_sftl_write(struct apple_sftl *sftl, u32 logical_page,
 		     const u8 *data, unsigned int count);
 int apple_sftl_trim(struct apple_sftl *sftl, u32 logical_page, unsigned int count);
 int apple_sftl_seal(struct apple_sftl *sftl);
+int apple_sftl_check_save(struct apple_sftl *sftl);
 int apple_sftl_flush(struct apple_sftl *sftl);
 void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info);
 bool apple_sftl_block_has_live_mapping(struct apple_sftl *sftl, u32 block);
