@@ -13,6 +13,14 @@
 #define APPLE_SFTL_SUBBLOCKS 2086U
 #define APPLE_SFTL_64GB_8K_SUBBLOCKS 2057U
 #define APPLE_SFTL_LOGICAL_PAGES 15625016U
+/* The iPhone 5's 16 GB 12H321 layout: 4096-slot superblocks, a one-site
+ * context with batches of 16 range records and at least 32 of them.
+ */
+#define APPLE_SFTL_N42_SUBBLOCKS 1046U
+#define APPLE_SFTL_16GB_STRIDE 4096U
+#define APPLE_SFTL_16GB_LOGICAL_PAGES 3906266U
+#define APPLE_SFTL_16GB_MAP_BATCH 16U
+#define APPLE_SFTL_16GB_MAP_MIN 32U
 #define APPLE_SFTL_NO_ADDRESS ((u32)~0U)
 
 struct apple_sftl;

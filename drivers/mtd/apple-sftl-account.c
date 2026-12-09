@@ -51,6 +51,20 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
 		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
 		layout.footer_max = 32;
+	} else if (subblocks == APPLE_SFTL_N42_SUBBLOCKS && (!lpp || lpp == 4)) {
+		/* 12H321 on the iPhone 5: 4096 slots a superblock, unmapped
+		 * runs at 0x7fffff, 32 or more range records in batches of 16,
+		 * summaries of 4 to 16 chunks (linux#69's measurements).
+		 */
+		layout.subblocks = subblocks;
+		layout.lpp = 4;
+		layout.stride = APPLE_SFTL_16GB_STRIDE;
+		layout.lane_slots = 1024;
+		layout.logical_pages = APPLE_SFTL_16GB_LOGICAL_PAGES;
+		layout.unmapped_sentinel = 0x7fffffU;
+		layout.map_batch = APPLE_SFTL_16GB_MAP_BATCH;
+		layout.map_min = APPLE_SFTL_16GB_MAP_MIN;
+		layout.footer_max = 16;
 	} else {
 		return false;
 	}
