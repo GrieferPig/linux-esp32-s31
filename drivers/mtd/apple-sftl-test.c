@@ -4433,7 +4433,7 @@ struct t16_fixture {
 	u8 **sparse;
 	u16 fill_first, fill_count;	/* the only free blocks, one lane each */
 	bool stats;		/* the native statistics carry stat 9 = 1024 */
-	u32 stat9_skew;		/* ... plus this, which the table does not list */
+	s64 stat9_skew;		/* ... plus this, which the table does not list */
 	bool new_epoch_zero;	/* the new block's records keep user epoch 0 */
 	u32 cut_context;	/* context pages programmed before a power cut */
 	u32 context_programs;
@@ -4588,7 +4588,7 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 			put_unaligned_le32(k < 43 ? k + 1 : (k == 43 ? 255 : 254), payload + pos);
 			put_unaligned_le32(words, payload + pos + 4);
 			if (k == 8)
-				put_unaligned_le64(1024 + f->stat9_skew, payload + pos + 8);
+				put_unaligned_le64((u64)(1024 + f->stat9_skew), payload + pos + 8);
 			pos += 8 + words * 4;
 		}
 	} else if (subtype == 3) {
@@ -6867,17 +6867,34 @@ static void sftl_test_n42_trim_fill(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+static u64 t16_saved_stat(struct kunit *test, struct apple_sftl *sftl, u32 id)
+{
+	struct apple_sftl_snapshot *snap = NULL;
+	u64 value;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &snap), 0);
+	value = get_unaligned_le64(snap->opaque[4].data + 4 + (id - 1) * 16 + 8);
+	apple_sftl_snapshot_free(snap);
+	return value;
+}
+
 /*
  * The save a one-site writer would publish is built once at load, reading
- * only. A context whose valid-page statistic disagrees with its own table
- * is refused there, as at every later save, and nothing is programmed.
+ * only, and nothing is programmed. 12H321's stat 9 is a cache refreshed
+ * after host writes and trims, not at its save: a save that flushed queued
+ * trims carries a stat 9 above the table's sum, one that drained the write
+ * streams first one below it. Both save, with the live total and the block
+ * counts as 12H321 would sample them after Linux's last write. A stat 9 no
+ * valid total can reach is refused, and the write stays in the journal.
  */
 static void sftl_test_n42_check_save(struct kunit *test)
 {
+	static const s64 skews[] = { 0, 264, -300 };
 	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
 	struct apple_sftl *sftl = NULL;
 	struct apple_sftl_info info;
-	u32 programs;
+	u32 programs, i;
+	u64 live = 0;
 	u8 *data;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
@@ -6891,8 +6908,53 @@ static void sftl_test_n42_check_save(struct kunit *test)
 	apple_sftl_free(sftl);
 	sftl = NULL;
 
-	f->stat9_skew = 1;
+	for (i = 0; i < ARRAY_SIZE(skews); i++) {
+		struct t16_fixture *g = t16_n42_writer(test, 0, 0);
+		u64 free_blocks, data_blocks, context, reserved;
+
+		KUNIT_ASSERT_NOT_NULL(test, g);
+		g->stat9_skew = skews[i];
+		KUNIT_ASSERT_EQ(test, t16_load_saving(g, &sftl), 0);
+		programs = g->programs;
+		KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+		KUNIT_EXPECT_EQ(test, g->programs, programs);
+		memset(data, 'a' + i, 4096);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000, data, 1), 0);
+		KUNIT_EXPECT_EQ(test, apple_sftl_seal(sftl), 0);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.saves, 1U);
+		apple_sftl_free(sftl);
+		sftl = NULL;
+		KUNIT_ASSERT_EQ(test, t16_load_saving(g, &sftl), 0);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+		KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 60000, data), 0);
+		KUNIT_EXPECT_EQ(test, data[17], 'a' + i);
+		t16_expect_page(test, sftl, 0, 'o', 0);
+		t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
+		/* The live total, whatever the cache said: the same in every run. */
+		if (!i)
+			live = t16_saved_stat(test, sftl, 9);
+		KUNIT_EXPECT_GT(test, live, 1024ULL);
+		KUNIT_EXPECT_EQ(test, t16_saved_stat(test, sftl, 9), live);
+		free_blocks = t16_saved_stat(test, sftl, 10);
+		data_blocks = t16_saved_stat(test, sftl, 11);
+		context = t16_saved_stat(test, sftl, 12);
+		reserved = t16_saved_stat(test, sftl, 13);
+		KUNIT_EXPECT_EQ(test, context, 1ULL);
+		KUNIT_EXPECT_GE(test, reserved, 1ULL);
+		KUNIT_EXPECT_GE(test, data_blocks, 1ULL);
+		KUNIT_EXPECT_EQ(test, free_blocks + data_blocks + context + reserved, (u64)g->subblocks);
+		/* The reloaded save checks out in turn. */
+		KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+		apple_sftl_free(sftl);
+		sftl = NULL;
+	}
+
+	/* No valid total reaches past the logical pages: not a cache 12H321 writes. */
+	f->stat9_skew = APPLE_SFTL_16GB_LOGICAL_PAGES;
 	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	programs = f->programs;
 	KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), -EBADMSG);
 	KUNIT_EXPECT_EQ(test, f->programs, programs);
 	memset(data, 'c', 4096);

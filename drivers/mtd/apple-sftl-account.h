@@ -28,6 +28,10 @@ struct apple_sftl_layout {
 	u32 read_count_start;
 	u32 opaque_records;
 	u8 lpp;
+	/* The statistics are a cache the FTL refreshes after host writes and
+	 * trims, not at its save: stat 9 need not match the table's sum.
+	 */
+	bool cached_stats;
 };
 
 bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out);
@@ -82,6 +86,7 @@ struct apple_sftl_runtime_stats {
 };
 int apple_sftl_account_refresh(struct apple_sftl_checkpoint *image,
 			       const struct apple_sftl_runtime_stats *runtime);
+int apple_sftl_account_stat(struct apple_sftl_checkpoint *image, u32 id, u64 *value);
 bool apple_sftl_native_context_tag(u32 index, const u8 *meta);
 bool apple_sftl_native_context_tag_lpp(u32 subblocks, u32 lpp, u32 index, const u8 *meta);
 bool apple_sftl_native_context_tag_for(u32 subblocks, u32 index, const u8 *meta);

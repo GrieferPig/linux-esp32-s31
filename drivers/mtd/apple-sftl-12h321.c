@@ -63,6 +63,73 @@ static void sftl_retire(u8 *entry, u8 flags)
 	entry[1] = flags;
 }
 
+/*
+ * 12H321's statistics are a cache: s_stats_refresh_cached (0x80dd777c)
+ * copies its live counters into stats 9-13, 37 and 38 after every host
+ * write and trim, and its save serializes whatever the last refresh left.
+ * Linux applies every write and trim to its map as it goes, so after its
+ * last host write 12H321 would hold:
+ *  - stat 9: the live valid total, which the core's build already wrote;
+ *  - stats 10-13: its free (1, 2, 9), data (3-6), context (7) and reserved
+ *    (8) block counts (s_sb_alloc, s_sb_subtract_valid_lbas 0x80dd670c,
+ *    s_cxt_scan_diff 0x80dd010c keep them), sampled before s_cxt_alloc_sbs
+ *    moved the new site from free to context. Its save of 11-29 shows the
+ *    same: one context block while two sites were 7.
+ * Stats 37 and 38 come from outside the FTL's block state and stay as
+ * loaded. 12H321's boot reads none of these (s_cxt_stats_deserialize
+ * 0x80dd7728 only loads them), so counts that do not add up to the
+ * superblocks are left as loaded rather than refusing the save.
+ */
+static int sftl_12h321_refresh_stats(struct apple_sftl_checkpoint *image,
+				     const struct apple_sftl_layout *layout)
+{
+	struct apple_sftl_runtime_stats runtime = {};
+	u64 valid, stat37, stat38;
+	u32 block;
+	int ret;
+
+	ret = apple_sftl_account_stat(image, 9, &valid);
+	if (!ret)
+		ret = apple_sftl_account_stat(image, 37, &stat37);
+	if (!ret)
+		ret = apple_sftl_account_stat(image, 38, &stat38);
+	if (ret)
+		return ret == -EOPNOTSUPP ? 0 : ret;
+	if (valid > layout->logical_pages || stat37 > U32_MAX || stat38 > U32_MAX >> 6)
+		return 0;
+	for (block = 0; block < layout->subblocks; block++) {
+		switch (sftl_entry(image, layout, block, layout->sb_start, SFTL_SB_ENTRY)[0]) {
+		case SFTL_CLEAN:
+		case SFTL_DIRTY:
+		case SFTL_RETIRED:
+			runtime.free++;
+			break;
+		case SFTL_CLOSED:
+		case SFTL_OPEN:
+		case SFTL_GC_VICTIM:
+		case 6:
+			runtime.data++;
+			break;
+		case SFTL_CONTEXT:
+			runtime.context++;
+			break;
+		case 8:
+			runtime.reserved++;
+			break;
+		}
+	}
+	if (!runtime.context ||
+	    runtime.free + runtime.data + runtime.context + runtime.reserved != layout->subblocks)
+		return 0;
+	/* The new site still counted free when 12H321 last refreshed. */
+	runtime.context--;
+	runtime.free++;
+	runtime.valid = valid;
+	runtime.stat37 = stat37;
+	runtime.stat38_before_shift = stat38 << 6;
+	return apple_sftl_account_refresh(image, &runtime);
+}
+
 static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *image,
 				    const struct apple_sftl_save *save)
 {
@@ -168,7 +235,7 @@ static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *im
 			break;
 		}
 	}
-	return 0;
+	return sftl_12h321_refresh_stats(image, &layout);
 }
 
 /* Erasing a retired block adds one to its wear, which the next save keeps;
