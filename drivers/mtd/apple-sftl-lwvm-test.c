@@ -4,6 +4,7 @@
  * and the view that lists the scattered ones in order.
  */
 #include <kunit/test.h>
+#include <linux/bitmap.h>
 #include <linux/crc32.h>
 #include <linux/errno.h>
 #include <linux/string.h>
@@ -591,6 +592,93 @@ static void lwvm_64gb_write_fence(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_build_fence(primary, backup, media, &fence), -EINVAL);
 }
 
+/*
+ * What the block frontend needs when an install system writes the table:
+ * a header page is taken only if it is a sound header of this medium, the
+ * chunks a header gave iOS are remembered, and a later header that gives
+ * Linux one of them does not open it.
+ */
+static void lwvm_fence_table_update(struct kunit *test)
+{
+	static const u8 type_hfs[16] = {
+		0x48, 0x46, 0x53, 0x00, 0x00, 0x00, 0x11, 0xaa,
+		0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+	};
+	static const u8 type_linux[16] = {
+		0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
+		0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+	};
+	u64 media = 15625000ULL * 4096ULL;
+	u32 chunks = media >> 26, k;
+	u8 *h = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
+	unsigned long *foreign = kunit_kzalloc(test,
+			BITS_TO_LONGS(APPLE_SFTL_LWVM_CHUNKS) * sizeof(long), GFP_KERNEL);
+	struct apple_sftl_lwvm_fence fence;
+
+	KUNIT_ASSERT_NOT_NULL(test, h);
+	KUNIT_ASSERT_NOT_NULL(test, foreign);
+
+	/* After iOS shrank itself: System 1..41, Data 42..681, the rest free. */
+	header_init(h, media, 2);
+	h[0x10] = 0xa1;
+	for (k = chunks; k < APPLE_SFTL_LWVM_CHUNKS; k++)
+		put_unaligned_le16(0xf3ff, h + 0x800 + 2 * k);
+	header_part(h, 0, 24576, 2716184576ULL, "System");
+	memcpy(h + 0x200, type_hfs, 16);
+	header_part(h, 1, 2716184576ULL, 45665857536ULL, "Data");
+	memcpy(h + 0x280, type_hfs, 16);
+	header_run(h, 0, 0, 1, 41);
+	header_run(h, 1, 0, 42, 640);
+	header_seal(h);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_header_sound(h, media));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_header_sound(h, media + 4096));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_foreign_chunks(h, media, foreign), 0);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+	KUNIT_EXPECT_FALSE(test, test_bit(0, foreign));
+	KUNIT_EXPECT_TRUE(test, test_bit(1, foreign));
+	KUNIT_EXPECT_TRUE(test, test_bit(681, foreign));
+	KUNIT_EXPECT_FALSE(test, test_bit(682, foreign));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, &fence), 0);
+	KUNIT_EXPECT_EQ(test, fence.writable_count, 0U);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_fence_spares(&fence, foreign));
+
+	/* The install system adds Linux over the free chunks: it opens. */
+	put_unaligned_le32(3, h + 0x28);
+	header_part(h, 2, 45665857536ULL, 62881030144ULL, "Linux");
+	memcpy(h + 0x300, type_linux, 16);
+	header_run(h, 2, 0, 682, 257);
+	header_seal(h);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_header_sound(h, media));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, &fence), 0);
+	KUNIT_EXPECT_EQ(test, fence.writable_count, 257U);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_fence_spares(&fence, foreign));
+	/* Reading the new header marks nothing more: Linux is not foreign. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_foreign_chunks(h, media, foreign), 0);
+	KUNIT_EXPECT_EQ(test, bitmap_weight(foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
+
+	/*
+	 * A wrong header: Data cut to 600 chunks and Linux moved down over
+	 * its last 40. It is a valid table, and it stays closed.
+	 */
+	header_part(h, 1, 2716184576ULL, 2716184576ULL + (600ULL << 26), "Data");
+	memcpy(h + 0x280, type_hfs, 16);
+	header_part(h, 2, 2716184576ULL + (600ULL << 26),
+		    2716184576ULL + (897ULL << 26), "Linux");
+	memcpy(h + 0x300, type_linux, 16);
+	header_run(h, 2, 0, 642, 297);
+	header_seal(h);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, &fence), 0);
+	KUNIT_EXPECT_EQ(test, fence.writable_count, 297U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_fence_spares(&fence, foreign));
+
+	/* A damaged page is not a header and marks nothing. */
+	h[0x900] ^= 1;
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_header_sound(h, media));
+	bitmap_zero(foreign, APPLE_SFTL_LWVM_CHUNKS);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_foreign_chunks(h, media, foreign), -EBADMSG);
+	KUNIT_EXPECT_TRUE(test, bitmap_empty(foreign, APPLE_SFTL_LWVM_CHUNKS));
+}
+
 static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_chunk_size),
 	KUNIT_CASE(lwvm_contiguous),
@@ -602,6 +690,7 @@ static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_view_empty),
 	KUNIT_CASE(lwvm_p105_16gb),
 	KUNIT_CASE(lwvm_64gb_write_fence),
+	KUNIT_CASE(lwvm_fence_table_update),
 	{}
 };
 

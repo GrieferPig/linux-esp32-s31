@@ -372,3 +372,63 @@ bool apple_sftl_lwvm_range_writable(const struct apple_sftl_lwvm_fence *fence,
 	return false;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_range_writable);
+
+bool apple_sftl_lwvm_header_sound(const u8 *header, u64 media_bytes)
+{
+	u32 count;
+
+	if (!header || !apple_sftl_lwvm_chunk_shift(media_bytes) ||
+	    memcmp(header, lwvm_signature, sizeof(lwvm_signature)))
+		return false;
+	count = get_unaligned_le32(header + LWVM_COUNT_OFFSET);
+	return lwvm_crc_ok(header) &&
+	       get_unaligned_le64(header + LWVM_MEDIA_OFFSET) == media_bytes &&
+	       count >= 1 && count <= APPLE_SFTL_LWVM_MAX_PARTS;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_header_sound);
+
+int apple_sftl_lwvm_foreign_chunks(const u8 *header, u64 media_bytes,
+				   unsigned long *foreign)
+{
+	u32 count, k;
+
+	if (!foreign || !apple_sftl_lwvm_header_sound(header, media_bytes))
+		return -EBADMSG;
+	count = get_unaligned_le32(header + LWVM_COUNT_OFFSET);
+	/* Chunk 0 holds both header pages and belongs to no partition. */
+	for (k = 1; k < APPLE_SFTL_LWVM_CHUNKS; k++) {
+		u16 w = get_unaligned_le16(header + LWVM_MAP_OFFSET + 2 * k);
+		u32 owner = w >> 12;
+
+		if (owner == LWVM_CHUNK_FREE)
+			continue;
+		/* An owner the table does not list protects its chunk too. */
+		if (owner >= count ||
+		    !lwvm_writable_type(header + LWVM_PARTS_OFFSET +
+					owner * LWVM_PART_BYTES))
+			__set_bit(k, foreign);
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_foreign_chunks);
+
+bool apple_sftl_lwvm_fence_spares(const struct apple_sftl_lwvm_fence *fence,
+				  const unsigned long *foreign)
+{
+	u32 i;
+
+	if (!fence || !foreign || fence->chunk_shift <= 12)
+		return false;
+	for (i = 0; i < fence->nr_extents; i++) {
+		unsigned int shift = fence->chunk_shift - 12;
+		u64 first = fence->extent[i].first_page >> shift;
+		u64 last = ((u64)fence->extent[i].first_page +
+			    fence->extent[i].nr_pages - 1) >> shift;
+
+		if (last >= APPLE_SFTL_LWVM_CHUNKS ||
+		    find_next_bit(foreign, APPLE_SFTL_LWVM_CHUNKS, first) <= last)
+			return false;
+	}
+	return true;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_fence_spares);

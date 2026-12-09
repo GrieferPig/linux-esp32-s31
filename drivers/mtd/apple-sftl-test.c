@@ -99,6 +99,7 @@ struct sftl_fixture {
 	unsigned int stats_calls, fail_stats_id;
 	bool short_stats, base_read_back, corrupt_stats_readback, native_group;
 	bool lwvm_header;
+	char lwvm_second;	/* see sftl_test_lwvm_header_as() */
 	struct apple_sftl_provider_stats *event_stats;
 	u32 native_reservations[2];
 	int native_reserve_error;
@@ -135,7 +136,12 @@ static void sftl_test_meta(u8 *meta, u8 kind, u8 flags, u64 seq, u32 key)
 	put_unaligned_le32(seq >> 16, meta + 12);
 }
 
-static void sftl_test_lwvm_header(u8 *header)
+/*
+ * An LwVM header of the test disk. Linux owns the first linux_pages pages
+ * of chunk 1. second adds a one-page partition in chunk 2: 'h' an HFS+ one
+ * (iOS's), 'l' a second Linux one, 0 none.
+ */
+static void sftl_test_lwvm_header_as(u8 *header, u32 linux_pages, char second)
 {
 	static const u8 signature[16] = {
 		0x6a, 0x90, 0x88, 0xcf, 0x8a, 0xfd, 0x63, 0x0a,
@@ -145,7 +151,12 @@ static void sftl_test_lwvm_header(u8 *header)
 		0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
 		0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
 	};
+	static const u8 type_hfs[16] = {
+		0x48, 0x46, 0x53, 0x00, 0x00, 0x00, 0x11, 0xaa,
+		0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+	};
 	u64 media = (u64)TEST_DISK_PAGES * APPLE_SFTL_CHUNK;
+	u64 linux_end = (u64)(1 + linux_pages) * APPLE_SFTL_LWVM_HEADER_BYTES;
 	u8 *part = header + 0x200;
 	u32 chunks = media >> 26;
 	u32 k;
@@ -154,7 +165,7 @@ static void sftl_test_lwvm_header(u8 *header)
 	memcpy(header, signature, sizeof(signature));
 	header[0x10] = 1;
 	put_unaligned_le64(media, header + 0x20);
-	put_unaligned_le32(1, header + 0x28);
+	put_unaligned_le32(second ? 2 : 1, header + 0x28);
 	put_unaligned_le16(0xf000, header + 0x800);
 	for (k = 1; k < chunks; k++)
 		put_unaligned_le16(0xf111, header + 0x800 + 2 * k);
@@ -163,10 +174,23 @@ static void sftl_test_lwvm_header(u8 *header)
 	memcpy(part, type_linux, sizeof(type_linux));
 	memset(part + 16, 0x42, 16);
 	put_unaligned_le64(APPLE_SFTL_LWVM_HEADER_BYTES, part + 32);
-	put_unaligned_le64(2 * APPLE_SFTL_LWVM_HEADER_BYTES, part + 40);
+	put_unaligned_le64(linux_end, part + 40);
 	put_unaligned_le16(0, header + 0x800 + 2);
+	if (second) {
+		part += 0x80;
+		memcpy(part, second == 'h' ? type_hfs : type_linux, 16);
+		memset(part + 16, 0x43, 16);
+		put_unaligned_le64(linux_end, part + 32);
+		put_unaligned_le64(linux_end + APPLE_SFTL_LWVM_HEADER_BYTES, part + 40);
+		put_unaligned_le16(0x1000, header + 0x800 + 4);
+	}
 	put_unaligned_le32(~crc32_le(~0, header, APPLE_SFTL_LWVM_HEADER_BYTES),
 			   header + 0x2c);
+}
+
+static void sftl_test_lwvm_header(u8 *header, char second)
+{
+	sftl_test_lwvm_header_as(header, 1, second);
 }
 
 static void sftl_test_members(struct sftl_fixture *f, u8 *data)
@@ -498,7 +522,7 @@ static int sftl_test_read_page(void *priv, unsigned int bus, unsigned int cau,
 		sftl_test_closed(f, position, data, oob);
 	} else if (block == 4 && (!position || (f->lwvm_header && position == 1))) {
 		if (f->lwvm_header)
-			sftl_test_lwvm_header(data);
+			sftl_test_lwvm_header(data, f->lwvm_second);
 		else
 			memset(data, 'C', 4096);
 		sftl_test_meta(oob, 1, 0, 10 + f->sequence_bias + position,
@@ -3401,6 +3425,134 @@ static void sftl_test_block_requires_erase_and_policy(struct kunit *test)
 	}
 }
 
+/* A fenced disk on the native test medium, open for writing. */
+static struct file *sftl_test_fenced_disk(struct kunit *test, struct sftl_fixture *f,
+					  u8 *data, struct platform_device **pdev)
+{
+	struct file *file;
+
+	f->lwvm_header = true;
+	if (sftl_test_native_medium(f, data))
+		return ERR_PTR(-EINVAL);
+	*pdev = platform_device_register_data(NULL, "apple-sftl", PLATFORM_DEVID_AUTO,
+					      &f->provider, sizeof(f->provider));
+	if (IS_ERR(*pdev))
+		return ERR_CAST(*pdev);
+	file = sftl_test_disk_file(*pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+	if (IS_ERR(file))
+		platform_device_unregister(*pdev);
+	return file;
+}
+
+/*
+ * The install system's part: the two header pages take a sound header and
+ * nothing else, the rest of the first chunk and every page outside a Linux
+ * partition stay read-only, and a partition the new table adds over free
+ * space is writable once both copies agree, without a reprobe.
+ */
+static void sftl_test_block_fence_table_update(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	u8 *header = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	unsigned int programs;
+	struct file *file;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, header);
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+
+	/* Outside the table's one Linux page nothing is written. */
+	programs = f->programs;
+	memset(data, 'X', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY - 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	/* Nor is a header page that is not a header of this medium. */
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 0, data), 0);
+	sftl_test_lwvm_header_as(header, 2, 0);
+	header[0x900] ^= 1;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+
+	/*
+	 * The copy first, as the install system does. With the copies apart
+	 * even the old Linux page is closed, and the header pages are not.
+	 */
+	sftl_test_lwvm_header_as(header, 2, 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	memset(data, 'N', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 2, data), 0);
+	__fput_sync(file);
+
+	/* A fresh probe reads the new table and the data from the medium. */
+	KUNIT_ASSERT_EQ(test, device_reprobe(&pdev->dev), 0);
+	file = sftl_test_disk_file(pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, 0, data), 0);
+	KUNIT_EXPECT_MEMEQ(test, data, header, APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	sftl_test_expect_fill(test, data, 'N');
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA + 1, data), 0);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
+/*
+ * iOS's partitions stay read-only whatever is written into the table: a
+ * header that turns a chunk iOS owned at the probe into a Linux partition
+ * is a valid table, and it opens nothing until a reboot reads it.
+ */
+static void sftl_test_block_fence_keeps_ios(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	u8 *header = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	unsigned int programs;
+	struct file *file;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, header);
+	f->lwvm_second = 'h';
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	memset(data, 'W', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+
+	sftl_test_lwvm_header_as(header, 1, 'l');
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+
+	/* The table can still be put right, and Linux's own page opens again. */
+	sftl_test_lwvm_header_as(header, 1, 'h');
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
 static void sftl_test_gc_native_event_stats(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
@@ -5744,6 +5896,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_gc_native_spare_reuse),
 	KUNIT_CASE(sftl_test_gc_through_block_device),
 	KUNIT_CASE(sftl_test_block_requires_erase_and_policy),
+	KUNIT_CASE(sftl_test_block_fence_table_update),
+	KUNIT_CASE(sftl_test_block_fence_keeps_ios),
 	KUNIT_CASE(sftl_test_gc_native_event_stats),
 	KUNIT_CASE(sftl_test_gc_native_stats_failure),
 	KUNIT_CASE(sftl_test_gc_native_reservations),
