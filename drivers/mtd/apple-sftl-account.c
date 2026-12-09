@@ -711,7 +711,8 @@ static int sftl_update_map_counts(struct apple_sftl_checkpoint *image,
 		/* A cache holds no more than the counters it copies can. */
 		if (get_unaligned_le64(valid) > layout.logical_pages)
 			return -EBADMSG;
-		for (id = 10; id <= 13; id++)
+		/* Kept as they are; a refreshing layout's policy rewrites them. */
+		for (id = 10; preserve_cache && id <= 13; id++)
 			if (get_unaligned_le64(sftl_stat(stats, id)) > layout.subblocks)
 				return -EBADMSG;
 	} else if (get_unaligned_le64(valid) != old_total) {
