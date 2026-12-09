@@ -10,10 +10,11 @@ maintainers:
   - ashtonamory <287786029+ashtonamory@users.noreply.github.com>
 
 description: |
-  The audio codec of the iPhone 5s, on SPI. The binding describes its
-  capture path: the built-in microphone on AIN1, through ADC1A, out on the
-  XSP serial port as I2S, with the codec a consumer of the bit and frame
-  clocks.
+  The audio codec of the iPhone 5s, 6 and 6 Plus, on SPI. It supports
+  internal microphone capture on AIN1 / ADC1A, headset microphone capture
+  on AIN2 / ADC1B, headphone and optional analog receiver (earpiece)
+  playback, and 3.5 mm jack/headset detection. Its XSP serial port runs
+  as I2S with the codec a consumer of the bit and frame clocks.
 
 allOf:
   - $ref: dai-common.yaml#
@@ -31,6 +32,26 @@ properties:
 
   clock-names:
     const: mclk
+
+  interrupts:
+    maxItems: 1
+    description:
+      Jack and headset events, level low.
+
+  cirrus,ext-sw1-gpios:
+    maxItems: 1
+    description:
+      External ground/microphone switch GPIO driven high for CTIA headsets.
+
+  cirrus,ext-sw2-gpios:
+    maxItems: 1
+    description:
+      External ground/microphone switch GPIO driven high for OMTP headsets.
+
+  cirrus,analog-receiver:
+    type: boolean
+    description:
+      The earpiece is wired to the codec's analog receiver (RCV) output.
 
   cirrus,mic-bias:
     $ref: /schemas/types.yaml#/definitions/uint32-array
