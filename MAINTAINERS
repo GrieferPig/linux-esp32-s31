@@ -2134,6 +2134,13 @@ L:	linux-pci@vger.kernel.org
 S:	Maintained
 F:	drivers/pci/controller/pcie-apple.c
 
+APPLE S8000 M2 SCALER DRIVER
+M:	Jeroen Trappers <jeroen.trappers@gmail.com>
+L:	linux-media@vger.kernel.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/media/apple,s8000-scaler.yaml
+F:	drivers/media/platform/apple/msr/
+
 APPLE SMC DRIVER
 M:	Henrik Rydberg <rydberg@bitmath.org>
 L:	linux-hwmon@vger.kernel.org

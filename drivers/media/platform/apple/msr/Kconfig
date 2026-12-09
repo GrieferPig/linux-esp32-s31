@@ -1,0 +1,16 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_APPLE_MSR
+	tristate "Apple S8000 M2 scaler (MSR)"
+	depends on VIDEO_DEV
+	depends on ARCH_APPLE || COMPILE_TEST
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  V4L2 mem2mem driver for the M2 scaler of the Apple S8000/S8003
+	  (A9), the memory to memory scaler and format converter of the
+	  iPhone 6s. It scales NV12, NV16 and NV24 pictures by up to 4:1
+	  either way, converts between these formats, and crops the
+	  source.
+
+	  To compile this driver as a module, choose M here: the module will be
+	  called apple-msr.
