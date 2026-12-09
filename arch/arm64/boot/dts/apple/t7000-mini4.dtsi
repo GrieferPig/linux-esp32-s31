@@ -19,6 +19,7 @@
 		bluetooth0 = &bluetooth;
 		serial1 = &serial1;
 		serial5 = &serial5;
+		serial7 = &serial7;
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi0;
 	};
@@ -120,6 +121,54 @@
 		fuel-gauge {
 			compatible = "ti,bq27540-hdq";
 		};
+	};
+};
+
+/*
+ * The M8 motion coprocessor on UART7 (Apple's /arm-io/uart7/oscar,
+ * oscar-version 2, the same on the J96 and the J97), with the
+ * accelerometer, gyroscope and compass behind it. Its supplies are D2207
+ * LDO14, a switch and LDO3 (ADT oscar_power1 pmuL(0x20d), oscar_power2
+ * pmuL(0x215) and sensor_power pmuL(0x202); the oscar_power1_proto1
+ * pmuL(0x213) the ADT also names is the prototype boards' and the Air 2's
+ * switch) and its reset is D2207 GPIO 0, active low (ADT flags 0x2000001,
+ * as on the Air 2). The firmware is the board's
+ * coremotion-oscar2-ipad5.image.
+ */
+&serial7 {
+	pinctrl-0 = <&uart7_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	motion-coprocessor {
+		compatible = "apple,t7000-oscar";
+		core-supply = <&oscar_core>;
+		io-supply = <&oscar_io>;
+		sensors-supply = <&oscar_sensors>;
+		reset-gpios = <&pmu_gpio 0 GPIO_ACTIVE_LOW>;
+		firmware-name = "apple/j96-oscar.bin";
+		/*
+		 * From a J97's ADT (iBoot fills accel- and gyro-orientation
+		 * from the unit's syscfg ARot and GRot; compass-orientation
+		 * as well): accelerometer rows (0 1 0; -1 0 0; 0 0 -1),
+		 * gyroscope the identity, compass (-1 0 0; 0 -1 0; 0 0 1).
+		 * Read as rotations into iOS's frame (x right, y to the top,
+		 * z out of the screen), with the accelerometer's negated as
+		 * iOS reports gravity (its determinant is -1), and turned
+		 * half about z into the frame the A7 iPads' and the Air 2's
+		 * matrices give (x to the left edge, y to the Home end, z
+		 * out of the screen). Checked on a J97: the accelerometer in
+		 * five poses, the gyroscope against the accelerometer's tilt.
+		 */
+		mount-matrix = "0", "1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "1";
+		gyro-mount-matrix = "-1", "0", "0",
+				    "0", "-1", "0",
+				    "0", "0", "1";
+		magn-mount-matrix = "1", "0", "0",
+				    "0", "1", "0",
+				    "0", "0", "1";
 	};
 };
 
@@ -269,15 +318,31 @@
 			regulator-name = "touch-analog";
 		};
 
+		/* The M8 motion coprocessor's supplies, see &serial7. */
+		oscar_core: regulator-oscar-core {
+			compatible = "apple,d2207-ldo14-regulator";
+			regulator-name = "oscar-core";
+		};
+
+		oscar_io: regulator-oscar-io {
+			compatible = "apple,d2207-oscar-io-regulator";
+			regulator-name = "oscar-io";
+		};
+
+		oscar_sensors: regulator-oscar-sensors {
+			compatible = "apple,d2207-oscar-sensors-regulator";
+			regulator-name = "oscar-sensors";
+		};
+
 		pmu_gpio: gpio {
 			compatible = "apple,d2207-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
 			/*
-			 * Lines 2 and 3 are the Bluetooth and Wi-Fi REG_ON; the
-			 * reserved ones stay as iBoot left them.
+			 * Lines 0, 2 and 3 are the M8 reset and the Bluetooth and
+			 * Wi-Fi REG_ON; the reserved ones stay as iBoot left them.
 			 */
-			gpio-reserved-ranges = <0 2>, <4 6>, <11 1>, <13 8>;
+			gpio-reserved-ranges = <1 1>, <4 6>, <11 1>, <13 8>;
 			/* Lines 10 and 12 are the Smart Cover hall sensors. */
 			interrupt-controller;
 			#interrupt-cells = <2>;
