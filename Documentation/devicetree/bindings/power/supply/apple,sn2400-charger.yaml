@@ -50,6 +50,21 @@ properties:
     items:
       - const: hdq
 
+  apple,tristar:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The Tristar (CBTL1610) Lightning port controller.
+
+  apple,usb-role-switch:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: |
+      The role switch that gives the Lightning port's PHY to the USB host
+      controllers (apple,s8000-usb-role-switch). With it and apple,tristar,
+      the charger identifies Lightning accessories over the Tristar ID bus
+      and makes the port a USB host while a camera adapter is attached.
+
+dependencies:
+  apple,usb-role-switch: [ "apple,tristar" ]
+
 required:
   - compatible
   - monitored-battery
