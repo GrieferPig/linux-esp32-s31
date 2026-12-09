@@ -134,6 +134,9 @@ config ARM_QCOM_SPM_CPUIDLE
 config ARM_APPLE_S5L_CPUIDLE
 	bool "CPU Idle Driver for Apple 32-bit S5L SoCs"
 	depends on (ARCH_APPLE_S5L || COMPILE_TEST) && ARM && !ARM64
+	select CPU_IDLE_MULTIPLE_DRIVERS
 	help
 	  Select this to enable WFI and suspend-to-idle (s2idle) CPU idle
-	  states on 32-bit Apple S5L894x/S5L895x SoCs.
+	  states on 32-bit Apple S5L894x/S5L895x SoCs. The second core
+	  also gets a poll state and a power-down state, so the governor
+	  powers it down only for long idles.
