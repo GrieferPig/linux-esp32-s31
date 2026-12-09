@@ -110,11 +110,16 @@ MODULE_PARM_DESC(pb_restart, "start the microkernel again for a new parameter bu
  * runs while the last one's 3D pass does, and the GPU does not wait for
  * the host between them.  Mesa takes another set of render target data
  * for a render of the last one's size then (they hold the region headers
- * the 3D pass reads).  1: one at a time, as before M46. */
-#define SGX_MAX_INFLIGHT		2
+ * the 3D pass reads).  1: one at a time, as before M46.
+ *
+ * The scheduler is given room for SGX_MAX_INFLIGHT; the depth in use is
+ * inflight, which sgx_job_prepare holds renders back to.  A render that
+ * names the render details of one still on the GPU waits for that one, not
+ * for every render on it. */
+#define SGX_MAX_INFLIGHT		4
 static unsigned int inflight = 2;
 module_param(inflight, uint, 0444);
-MODULE_PARM_DESC(inflight, "renders on the GPU at once, 2 (default) or 1");
+MODULE_PARM_DESC(inflight, "renders on the GPU at once, 1 to 4 (default 2)");
 
 #define SGX_MAX_REKICKS			5
 
@@ -929,21 +934,40 @@ static void sgx_rekick_work(struct work_struct *work)
 	mutex_unlock(&sgx->lock);
 }
 
-/* (M46) Whether a render on the GPU names the same render details as job
- * -- the same render target data, whose region headers the job's TA would
- * write while that one's 3D pass reads them (a Mesa that does not take
- * another set for it) */
-static bool sgx_shares_details(struct apple_sgx_drm *sdrm, struct apple_sgx_job *job)
+/* What a render waits for before it is given to the microkernel, beyond its
+ * own dependencies (the scheduler asks again once the fence returned has
+ * signalled):
+ *
+ *   - (M46) the newest render on the GPU with the same render details --
+ *     the same render target data, whose region headers the job's TA would
+ *     write while that one's 3D pass reads them (a Mesa that does not take
+ *     another set for it).  Renders end in order, so that one and the ones
+ *     before it; the ones after it stay on the GPU;
+ *   - the depth: with inflight renders on the GPU, the oldest one that has
+ *     to end to make room. */
+static struct dma_fence *sgx_job_prepare(struct drm_sched_job *sched_job,
+					 struct drm_sched_entity *s_entity)
 {
+	struct apple_sgx_job *job = to_sgx_job(sched_job);
+	struct apple_sgx_drm *sdrm = job->sdrm;
+	unsigned int depth = clamp(READ_ONCE(inflight), 1u, (unsigned int)SGX_MAX_INFLIGHT);
+	struct apple_sgx_job *wait = NULL;
+	struct dma_fence *fence = NULL;
 	unsigned long flags;
 	unsigned int i;
-	bool same = false;
 
 	spin_lock_irqsave(&sdrm->job_lock, flags);
-	for (i = 0; i < sdrm->nactive; i++)
-		same |= sdrm->active[i]->details == job->details;
+	for (i = sdrm->nactive; i-- > 0;)
+		if (sdrm->active[i]->details == job->details) {
+			wait = sdrm->active[i];
+			break;
+		}
+	if (!wait && sdrm->nactive >= depth)
+		wait = sdrm->active[sdrm->nactive - depth];
+	if (wait && wait->hw_fence)
+		fence = dma_fence_get(wait->hw_fence);
 	spin_unlock_irqrestore(&sdrm->job_lock, flags);
-	return same;
+	return fence;
 }
 
 static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
@@ -974,10 +998,6 @@ static struct dma_fence *sgx_job_run(struct drm_sched_job *sched_job)
 		sgx_wait_idle(sdrm);
 		apple_sgx_restart(sgx);
 	}
-	/* one render at a time after all, for one with the running one's
-	 * render target data */
-	if (sgx_shares_details(sdrm, job))
-		sgx_wait_idle(sdrm);
 
 	mutex_lock(&sgx->lock);
 	if (!apple_sgx_up(sgx)) {
@@ -1085,6 +1105,7 @@ static void sgx_job_free(struct drm_sched_job *sched_job)
 }
 
 static const struct drm_sched_backend_ops sgx_sched_ops = {
+	.prepare_job = sgx_job_prepare,
 	.run_job = sgx_job_run,
 	.timedout_job = sgx_job_timedout,
 	.free_job = sgx_job_free,
@@ -1489,7 +1510,7 @@ int apple_sgx_drm_init(struct apple_sgx *sgx)
 		return ret;
 
 	ret = drm_sched_init(&sdrm->sched, &sgx_sched_ops, NULL, DRM_SCHED_PRIORITY_COUNT,
-			     clamp(inflight, 1u, (unsigned int)SGX_MAX_INFLIGHT), 0,
+			     SGX_MAX_INFLIGHT, 0,
 			     msecs_to_jiffies(render_timeout_ms), NULL, NULL,
 			     "apple-sgx-render", sgx->dev);
 	if (ret)
