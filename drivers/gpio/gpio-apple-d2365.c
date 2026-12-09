@@ -1387,6 +1387,23 @@ static const struct apple_pmic_gpio_info d2355_gpio_info = {
 	.events = &d2355_event_info,
 };
 
+/*
+ * The D2231 charger PMU of the 12.9-inch A9X iPad Pro, as iOS 16
+ * AppleD2231Charger (an AppleDialogPMU) accesses it: it reads the 6 event
+ * bytes at 0x50 without writing them back, which clears them, and sets the
+ * 6 mask bytes at 0x70 to all ones at start (set = masked). Events only.
+ */
+static const struct apple_pmic_event_info d2231_event_info = {
+	.status_base = 0x50,
+	.mask_base = 0x70,
+	.bytes = 6,
+};
+
+static const struct apple_pmic_gpio_info d2231_gpio_info = {
+	.label = "d2231-pmic-gpio",
+	.events = &d2231_event_info,
+};
+
 /* GPIO N is event 0x30 + N, as on the D2365 (ADT /buttons hall sensors). */
 static const struct apple_pmic_event_info d2400_event_info = {
 	.status_base = 0x140,
@@ -1461,6 +1478,10 @@ static const struct of_device_id d2365_gpio_of_match[] = {
 	{
 		.compatible = "apple,d2186-pmic-gpio",
 		.data = &d2186_gpio_info,
+	},
+	{
+		.compatible = "apple,d2231-pmic-gpio",
+		.data = &d2231_gpio_info,
 	},
 	{
 		.compatible = "apple,d2355-pmic-gpio",
