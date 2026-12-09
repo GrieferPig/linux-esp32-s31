@@ -72,6 +72,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/vmalloc.h>
 
 #include <drm/apple_sgx_drm.h>
 #include <drm/drm_device.h>
@@ -124,6 +125,7 @@ MODULE_PARM_DESC(inflight, "renders on the GPU at once, 1 to 4 (default 2)");
 #define SGX_MAX_REKICKS			5
 
 #define SGX_MAX_BOS			4096
+#define SGX_BO_KWIN			4	/* details windows kept per buffer */
 #define SGX_MAX_IN_SYNCS		256
 #define SGX_MAX_BO_SIZE			SZ_256M
 
@@ -170,6 +172,7 @@ struct apple_sgx_drm {
 	unsigned int kpb_boots;
 
 	atomic_t submitted, done, timed_out;
+	struct mutex kwin_lock;		/* every buffer's kwin[] */
 
 	/* (debugfs gpu) the time some render was on the GPU, from its queueing
 	 * to the poll that saw the last one done (job_lock) */
@@ -190,6 +193,12 @@ struct apple_sgx_bo {
 	u32 flags;			/* APPLE_SGX_BO_* */
 	u32 mapped;			/* bytes the PTEs cover */
 	u64 serial;			/* one per buffer object ever made */
+	/* (shmem) the pages renders' details lie in, mapped for the kernel
+	 * once and kept until the buffer goes (sdrm->kwin_lock) */
+	struct sgx_kwin {
+		u32 first, n;		/* page index, pages */
+		void *vaddr;
+	} kwin[SGX_BO_KWIN];
 };
 
 struct apple_sgx_file {
@@ -208,7 +217,7 @@ struct apple_sgx_job {
 	bool kernel_pb;			/* it is the kernel's */
 
 	struct drm_gem_object *details_obj;
-	struct iosys_map details_map;
+	struct iosys_map details_map;	/* set: mapped whole for this job */
 	u32 *details;			/* the render details, in details_obj */
 
 	struct drm_gem_object **bos;	/* everything the render touches */
@@ -244,7 +253,12 @@ static void sgx_gem_free(struct drm_gem_object *obj)
 {
 	struct apple_sgx_drm *sdrm = to_sgx_drm(obj->dev);
 	struct apple_sgx_bo *bo = to_sgx_bo(obj);
+	unsigned int i;
 
+	/* (no job holds the buffer any more: each holds a reference) */
+	for (i = 0; i < SGX_BO_KWIN; i++)
+		if (bo->kwin[i].vaddr)
+			vunmap(bo->kwin[i].vaddr);
 	if (drm_mm_node_allocated(&bo->node)) {
 		apple_sgx_mmu_unmap(sdrm->sgx, bo->node.start, bo->mapped);
 		mutex_lock(&sdrm->va_lock);
@@ -791,7 +805,7 @@ static void sgx_job_release(struct kref *kref)
 	struct apple_sgx_job *job = container_of(kref, struct apple_sgx_job, refcount);
 	unsigned int i;
 
-	if (job->details)
+	if (!iosys_map_is_null(&job->details_map))
 		drm_gem_vunmap_unlocked(job->details_obj, &job->details_map);
 	if (job->details_obj)
 		drm_gem_object_put(job->details_obj);
@@ -1132,6 +1146,40 @@ static int sgx_job_in_syncs(struct apple_sgx_job *job, struct drm_file *file,
 	return ret;
 }
 
+/* The render details at OFFSET in a shmem buffer, through a mapping of only
+ * the pages they lie in, made the first time and kept with the buffer: a
+ * buffer's details sit at the same place render after render (Mesa's render
+ * target sets), so the map and unmap of the whole buffer that every render
+ * paid -- vmalloc space, PTEs, and a TLB flush at the unmap -- happens once.
+ * The job's reference on the buffer keeps the mapping.  NULL: none (a
+ * contiguous buffer, pages not there, or no window left), map it whole. */
+static u32 *sgx_details_kept(struct apple_sgx_drm *sdrm, struct apple_sgx_bo *bo, u32 offset)
+{
+	u32 first = offset >> PAGE_SHIFT;
+	u32 n = ((offset + sdrm->sgx->det_size - 1) >> PAGE_SHIFT) - first + 1;
+	void *vaddr = NULL;
+	unsigned int i;
+
+	if (bo->contig || !bo->base.pages)
+		return NULL;
+	mutex_lock(&sdrm->kwin_lock);
+	for (i = 0; i < SGX_BO_KWIN && bo->kwin[i].vaddr; i++)
+		if (bo->kwin[i].first == first && bo->kwin[i].n == n) {
+			vaddr = bo->kwin[i].vaddr;
+			break;
+		}
+	if (!vaddr && i < SGX_BO_KWIN) {
+		vaddr = vmap(&bo->base.pages[first], n, VM_MAP, pgprot_writecombine(PAGE_KERNEL));
+		if (vaddr) {
+			bo->kwin[i].first = first;
+			bo->kwin[i].n = n;
+			bo->kwin[i].vaddr = vaddr;
+		}
+	}
+	mutex_unlock(&sdrm->kwin_lock);
+	return vaddr ? vaddr + offset_in_page(offset) : NULL;
+}
+
 /* Into the scheduler, behind every render that touches one of its buffers;
  * its fence goes on all of them (as a write: the uAPI does not say which
  * are only read). */
@@ -1273,10 +1321,13 @@ static int sgx_ioctl_submit(struct drm_device *drm, void *data, struct drm_file 
 		ret = -EINVAL;
 		goto out_job;
 	}
-	ret = drm_gem_vmap_unlocked(det, &job->details_map);
-	if (ret)
-		goto out_job;
-	job->details = job->details_map.vaddr + args->details_offset;
+	job->details = sgx_details_kept(sdrm, to_sgx_bo(det), args->details_offset);
+	if (!job->details) {
+		ret = drm_gem_vmap_unlocked(det, &job->details_map);
+		if (ret)
+			goto out_job;
+		job->details = job->details_map.vaddr + args->details_offset;
+	}
 
 	ret = drm_sched_job_init(&job->base, &fpriv->entity, 1, NULL);
 	if (ret)
@@ -1484,6 +1535,7 @@ int apple_sgx_drm_init(struct apple_sgx *sgx)
 	mutex_init(&sdrm->va_lock);
 	mutex_init(&sdrm->sched_lock);
 	mutex_init(&sdrm->kpb_lock);
+	mutex_init(&sdrm->kwin_lock);
 	spin_lock_init(&sdrm->fence_lock);
 	spin_lock_init(&sdrm->job_lock);
 	sdrm->fence_context = dma_fence_context_alloc(1);
