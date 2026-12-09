@@ -699,8 +699,8 @@ static int tristar_read_pack(struct tristar_charger *chg, struct tristar_pack *p
 
 /*
  * The pack's charge-voltage maximum, from the monitored battery (the boot
- * loader fills it from the ADT's gas-gauge vac-levels). Without it, each
- * chip keeps its own default.
+ * loader fills it from the ADT's gas-gauge vac-levels). The D2355 window
+ * ends at it; without it, that window keeps its apple,pack-limits maximum.
  */
 static void tristar_read_battery_info(struct tristar_charger *chg)
 {
@@ -724,14 +724,19 @@ static void tristar_read_battery_info(struct tristar_charger *chg)
  * locks the charger at the fallback under a heavy load, because the fallback
  * leaves the pack carrying the whole load and so keeps the current out of
  * the window.
+ *
+ * The pack voltage has no upper bound. The PMIC's charger ends the charge
+ * at the pack's charge voltage on its own, and the input limit does not
+ * move that voltage. A full pack sits at its charge voltage, so a bound
+ * there withdraws the grant at full charge: the pack then carries the
+ * system load until it relaxes below the bound, and the grant ramps again.
  */
 static bool tristar_pack_allows_grant(struct tristar_charger *chg, const struct tristar_pack *pack)
 {
 	if (chg->chip->pack_allows)
 		return chg->chip->pack_allows(chg, pack);
 	return (chg->bands ? chg->charge_verified : pack->temp >= 50 && pack->temp <= 400) &&
-	       pack->voltage_uv >= 3200000 && pack->voltage_uv <= (chg->pack_vmax_uv ?: 4350000) &&
-	       pack->current_ua <= 3000000;
+	       pack->voltage_uv >= 3200000 && pack->current_ua <= 3000000;
 }
 
 /* ---- Tristar ---- */
