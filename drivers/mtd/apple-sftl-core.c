@@ -4416,6 +4416,7 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 		goto refused;
 	/* From the first program on, only a load of the media knows the outcome. */
 	reads = sftl->media_reads;
+	stage = "stage";
 	ret = apple_sftl_checkpoint_stage(image, site, sftl->lanes[site], &sftl_context_io,
 					  &move, &readback);
 	if (!ret && (readback->count != image->count ||
@@ -4427,6 +4428,7 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	staged = ktime_get();
 	stage_reads = sftl->media_reads - reads;
 	sftl->site = U32_MAX;
+	stage = "check";
 	ret = sftl_verify_save(sftl, snap, image, site, old, &cold, &targeted, &check_reads);
 	if (ret)
 		goto failed;
@@ -4435,10 +4437,12 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	checked = ktime_get();
 	/* The new generation loads with the same map: retire the old site. */
 	reads = sftl->media_reads;
+	stage = "erase of the previous site";
 	ret = sftl_erase_verified(sftl, old, deadline);
 	if (ret)
 		goto failed;
 	erased = ktime_get();
+	stage = "check after the erase";
 	erase_reads = sftl->media_reads - reads;
 	ret = sftl_verify_save(sftl, snap, image, site, old, &cold, &targeted2, &check_reads);
 	if (ret)
@@ -4488,6 +4492,8 @@ refused:
 	goto out;
 failed:
 	/* A partial or unverified save: no more writes this session. */
+	dev_warn(sftl->ppn->dev, "checkpoint in block %u stopped at the %s (%d), writer stopped\n",
+		 site, stage, ret);
 	sftl->failed = true;
 out:
 	apple_sftl_free(cold);
