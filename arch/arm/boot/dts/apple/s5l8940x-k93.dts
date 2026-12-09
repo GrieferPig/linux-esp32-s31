@@ -814,8 +814,13 @@
 		 * owner's iPad, 2026-11-10).  From portrait that is a quarter
 		 * turn clockwise, so screen x = portrait y and screen y =
 		 * -portrait x, i.e. every matrix is (0 1 0) (-1 0 0) (0 0 1)
-		 * times its portrait one: the accelerometer's becomes the
-		 * identity, the gyro's and the compass's below follow.
+		 * times its portrait one: the gyro's and the compass's below
+		 * follow.
+		 *
+		 * For the accelerometer that gives the identity, which turned
+		 * the desktop upside down on another iPad2,1 running Omarchy A
+		 * (orchard#711, 2026-12-08); rotation followed the device with
+		 * -I there, as on the mini.  The accelerometer takes -I.
 		 */
 		i2c2: i2c@3400000 {
 			compatible = "apple,s5l8940x-i2c";
@@ -831,8 +836,8 @@
 			accelerometer@19 {
 				compatible = "st,lis331dlh-accel";
 				reg = <0x19>;
-				mount-matrix = "1", "0", "0",
-					       "0", "1", "0",
+				mount-matrix = "-1", "0", "0",
+					       "0", "-1", "0",
 					       "0", "0", "1";
 			};
 
