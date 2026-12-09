@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * MAX98721 speaker amplifier, as used in the Apple iPad Air 2
+ * MAX98721 speaker amplifier, as used in the Apple iPad Air 2 and iPad mini 4
  *
  * The MAX98721 has no public datasheet. Every register that iOS touches
  * matches the MAX98925 map, so this driver uses that map. The sequence
@@ -8,6 +8,14 @@
  * playback slot per amplifier, the protection settings Apple's device tree
  * gives (limiter, boost and boost current limit) and the global enable only
  * while a stream runs.
+ *
+ * The protection settings are the amplifier's 16-byte record of the ADT's
+ * speaker-config ("apple,speaker-config"), applied as AppleMAX98721Amp
+ * does (iPadOS 15.8.8, J97 kernelcache): byte 0 to FILTERS (0x2c), 1 is the
+ * gain (0x2d), 2 to GAIN_RAMPING (0x2e), 3-8 to THRESHOLD..BOOST_CONVERTER
+ * (0x30-0x35), 9 | 3 to CONFIGURATION (0x37), and bits 7:3 of byte 10 to
+ * the boost current limit (0x3a). SPK_AMP (0x2f) is written 0. Bytes 11-14
+ * are the DOUT Hi-Z mask of iOS's IV sense, which this driver leaves off.
  */
 
 #include <linux/bits.h>
@@ -15,6 +23,7 @@
 #include <linux/i2c.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -37,18 +46,27 @@
 #define MAX98721_BLOCK_EN	(M98925_BST_EN_MASK | M98925_CLKMON_EN_MASK | \
 				 M98925_SPK_EN_MASK)
 
-/* The gain iOS uses on J81 (speaker-config byte 1); never exceeded. */
+/* The gain iOS uses on J81 and J97 (speaker-config byte 1); never exceeded. */
 #define MAX98721_GAIN_MAX	0x16
+
+#define MAX98721_CFG_LEN	16
+
+/*
+ * The iPad Air 2's speaker-config (J81, both amplifiers), used when the
+ * device tree gives none: DC-block filter, ALC limiter on at threshold
+ * 0x0a, boost voltage code 0 with skip mode, boost current limit 0x0a.
+ */
+static const u8 max98721_default_cfg[MAX98721_CFG_LEN] = {
+	0xd1, 0x16, 0x00, 0x2a, 0x00, 0x84, 0x00, 0x03,
+	0x01, 0x00, 0x50, 0xff, 0xff, 0xff, 0xff, 0xff,
+};
 
 struct max98721_priv {
 	struct regmap *regmap;
+	u8 cfg[MAX98721_CFG_LEN];
 };
 
-/*
- * Written once at probe, with both enables off. The protection values are
- * the iPad Air 2's speaker-config from Apple's device tree; both amplifiers
- * use the same record.
- */
+/* Written once at probe, with both enables off. */
 static const struct reg_sequence max98721_init[] = {
 	{ MAX98925_GLOBAL_ENABLE,	0x00 },
 	{ MAX98925_BLOCK_ENABLE,	0x00 },
@@ -76,17 +94,7 @@ static const struct reg_sequence max98721_init[] = {
 	{ MAX98925_DOUT_HIZ_CFG3,	0xff },
 	{ MAX98925_DOUT_HIZ_CFG4,	0xff },
 	{ MAX98925_DOUT_DRV_STRENGTH,	0x02 },
-	/* speaker-config bytes 0 and 2-9 */
-	{ MAX98925_FILTERS,		0xd1 },	/* dither, IV DC block, DC-block HPF */
-	{ MAX98925_GAIN_RAMPING,	0x00 },
 	{ MAX98925_SPK_AMP,		0x00 },
-	{ MAX98925_THRESHOLD,		0x2a },	/* ALC on, threshold 0x0a */
-	{ MAX98925_ALC_ATTACK,		0x00 },
-	{ MAX98925_ALC_ATTEN_RLS,	0x84 },
-	{ MAX98925_ALC_HOLD_RLS,	0x00 },
-	{ MAX98925_ALC_CONFIGURATION,	0x03 },
-	{ MAX98925_BOOST_CONVERTER,	0x01 },
-	{ MAX98925_CONFIGURATION,	0x03 },	/* iOS ORs 3 into byte 9 (0) */
 	/* Clear stale interrupt flags. */
 	{ MAX98925_IRQ_CLEAR0,		0xff },
 	{ MAX98925_IRQ_CLEAR1,		0xff },
@@ -294,6 +302,32 @@ static const struct regmap_config max98721_regmap = {
 	.cache_type	= REGCACHE_MAPLE,
 };
 
+/* speaker-config's protection settings, written as AppleMAX98721Amp does */
+static int max98721_apply_cfg(struct max98721_priv *priv)
+{
+	/* bytes 3-8 */
+	static const u8 regs[] = {
+		MAX98925_THRESHOLD, MAX98925_ALC_ATTACK, MAX98925_ALC_ATTEN_RLS,
+		MAX98925_ALC_HOLD_RLS, MAX98925_ALC_CONFIGURATION,
+		MAX98925_BOOST_CONVERTER,
+	};
+	const u8 *cfg = priv->cfg;
+	int i, ret;
+
+	ret = regmap_write(priv->regmap, MAX98925_FILTERS, cfg[0]);
+	if (!ret)
+		ret = regmap_write(priv->regmap, MAX98925_GAIN_RAMPING, cfg[2]);
+	for (i = 0; !ret && i < ARRAY_SIZE(regs); i++)
+		ret = regmap_write(priv->regmap, regs[i], cfg[3 + i]);
+	if (!ret)
+		ret = regmap_write(priv->regmap, MAX98925_CONFIGURATION,
+				   cfg[9] | 0x03);
+	if (!ret)
+		ret = regmap_update_bits(priv->regmap, MAX98925_BOOST_LIMITER,
+					 M98925_BST_ILIM_MASK, cfg[10]);
+	return ret;
+}
+
 /* iOS reads and clears the flags but enables no interrupt; report a few. */
 static irqreturn_t max98721_irq(int irq, void *data)
 {
@@ -327,6 +361,25 @@ static int max98721_i2c_probe(struct i2c_client *i2c)
 		return -ENOMEM;
 	i2c_set_clientdata(i2c, priv);
 
+	memcpy(priv->cfg, max98721_default_cfg, sizeof(priv->cfg));
+	if (device_property_present(dev, "apple,speaker-config")) {
+		ret = device_property_count_u8(dev, "apple,speaker-config");
+		if (ret != MAX98721_CFG_LEN)
+			return dev_err_probe(dev, -EINVAL,
+					     "apple,speaker-config has %d bytes, not %d\n",
+					     ret, MAX98721_CFG_LEN);
+		ret = device_property_read_u8_array(dev, "apple,speaker-config",
+						    priv->cfg, MAX98721_CFG_LEN);
+		if (ret)
+			return dev_err_probe(dev, ret,
+					     "failed to read apple,speaker-config\n");
+	}
+	/* The volume control's limit is iOS's gain; refuse any other record. */
+	if (priv->cfg[1] != MAX98721_GAIN_MAX)
+		return dev_err_probe(dev, -EINVAL,
+				     "speaker-config gain 0x%02x, expected 0x%02x\n",
+				     priv->cfg[1], MAX98721_GAIN_MAX);
+
 	priv->regmap = devm_regmap_init_i2c(i2c, &max98721_regmap);
 	if (IS_ERR(priv->regmap))
 		return dev_err_probe(dev, PTR_ERR(priv->regmap),
@@ -340,14 +393,13 @@ static int max98721_i2c_probe(struct i2c_client *i2c)
 
 	ret = regmap_multi_reg_write(priv->regmap, max98721_init,
 				     ARRAY_SIZE(max98721_init));
+	if (!ret)
+		ret = max98721_apply_cfg(priv);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to initialise\n");
 
 	/* Start muted; the volume control never goes above iOS's gain. */
 	regmap_update_bits(priv->regmap, MAX98925_GAIN, M98925_SPK_GAIN_MASK, 0);
-	/* Boost current limit from speaker-config byte 10 (0x50). */
-	regmap_update_bits(priv->regmap, MAX98925_BOOST_LIMITER,
-			   M98925_BST_ILIM_MASK, 0x50);
 
 	if (i2c->irq) {
 		ret = devm_request_threaded_irq(dev, i2c->irq, NULL,
