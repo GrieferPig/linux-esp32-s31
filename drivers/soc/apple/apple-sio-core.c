@@ -1300,11 +1300,12 @@ static const struct apple_sio_hw apple_sio_t8010_hw = {
 };
 
 /*
- * MCA0 (headset codec), MCA2 (iPhone 6 Plus N56 speaker), and MCA3
- * (iPad Air 2 J81 speakers), as described by their ADTs.
+ * MCA0 (headset codec), MCA1 TX (iPad mini 4 J96/J97 speakers), MCA2
+ * (iPhone 6 Plus N56 speaker), and MCA3 (iPad Air 2 J81 speakers), as
+ * described by their ADTs.
  */
 static const struct apple_sio_dma_range apple_sio_t7000_dma_ranges[] = {
-	{ 0x28, 0x29 },
+	{ 0x28, 0x2a },
 	{ 0x2c, 0x2d },
 	{ 0x2e, 0x2f },
 };
