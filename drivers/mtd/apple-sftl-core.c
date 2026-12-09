@@ -2566,25 +2566,6 @@ static int sftl_block_blank(struct apple_sftl *sftl, u32 block, unsigned long de
 	return 0;
 }
 
-static bool sftl_block_mapped(struct apple_sftl *sftl, u32 block)
-{
-	u32 stride = sftl_stride(sftl);
-	struct rb_node *node;
-
-	for (node = rb_first(&sftl->runs); node; node = rb_next(node)) {
-		const struct sftl_run *run = rb_entry(node, struct sftl_run, node);
-		u32 first, last;
-
-		if (run->provider == SFTL_UNMAPPED)
-			continue;
-		first = run->provider / stride;
-		last = (run->provider + run->end - run->start - 1) / stride;
-		if (block >= first && block <= last)
-			return true;
-	}
-	return false;
-}
-
 static int sftl_blank_ends(struct apple_sftl *sftl, u32 block, bool *blank)
 {
 	u32 capacity = sftl_slots(sftl, sftl->lanes[block]);
@@ -2681,7 +2662,7 @@ static int sftl_reuse_blank_dirty(struct apple_sftl *sftl, u32 *claimed,
 				continue;
 			if (best != U32_MAX && sftl->wear[block] >= sftl->wear[best])
 				continue;
-			if (sftl_block_mapped(sftl, block))
+			if (sftl_block_has_live_mapping(sftl, block))
 				continue;
 			best = block;
 		}
