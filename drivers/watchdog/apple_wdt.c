@@ -183,6 +183,7 @@ static int apple_wdt_probe(struct platform_device *pdev)
 	wdt->wdd.max_hw_heartbeat_ms = U32_MAX / wdt->clk_rate * 1000;
 	wdt->wdd.timeout = APPLE_WDT_TIMEOUT_DEFAULT;
 
+	writel_relaxed(0, wdt->regs + APPLE_WDT_WD0_CTRL);
 	wdt_ctrl = readl_relaxed(wdt->regs + APPLE_WDT_WD1_CTRL);
 	if (wdt_ctrl & APPLE_WDT_CTRL_RESET_EN)
 		set_bit(WDOG_HW_RUNNING, &wdt->wdd.status);
