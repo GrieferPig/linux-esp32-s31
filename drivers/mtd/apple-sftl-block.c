@@ -703,6 +703,11 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		dev_info(&pdev->dev, "%s: free blocks: %u clean, %u blank-head dirty-free (blank reuse %s)\n",
 			 disk->disk_name, info.free_clean, info.free_dirty,
 			 info.blank_reuse ? "on" : "off");
+	/* A one-site layout builds its next save once, reading only, so a
+	 * save its policy would refuse shows here and not when space runs out.
+	 */
+	if (sftl->writable)
+		apple_sftl_check_save(sftl->ftl);
 	sftl_add_view(pdev, sftl, &info);
 	return 0;
 
