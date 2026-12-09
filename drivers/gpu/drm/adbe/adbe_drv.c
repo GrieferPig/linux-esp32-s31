@@ -1905,6 +1905,11 @@ static int adbe_check_dart_bypass(struct adbe *adbe, u32 bus, phys_addr_t pa)
 /* Non-requesting views. Only an owned, blocked rollback may force-clear
  * residual translate bits, after the IOMMU driver has attempted the detach.
  */
+static void adbe_panel_unlink(void *link)
+{
+	device_link_del(link);
+}
+
 static void adbe_put_node(void *np)
 {
 	of_node_put(np);
@@ -3391,7 +3396,27 @@ static int adbe_probe(struct platform_device *pdev)
 		return ret;
 	adbe->dsi_panel_node = of_parse_phandle(dev->of_node, "apple,panel", 0);
 	if (adbe->dsi_panel_node) {
+		struct platform_device *panel;
+		struct device_link *link;
+
 		ret = devm_add_action_or_reset(dev, adbe_put_node, adbe->dsi_panel_node);
+		if (ret)
+			return ret;
+
+		/*
+		 * ADBE calls the panel during modeset suspend and resume.
+		 * Order it against the panel, whose regulator consumer link
+		 * in turn orders it against Chestnut and its I2C controller.
+		 * This also puts the panel's kexec handoff after ours.
+		 */
+		panel = of_find_device_by_node(adbe->dsi_panel_node);
+		if (!panel)
+			return -EPROBE_DEFER;
+		link = device_link_add(dev, &panel->dev, DL_FLAG_STATELESS);
+		put_device(&panel->dev);
+		if (!link)
+			return dev_err_probe(dev, -EINVAL, "cannot order panel sleep\n");
+		ret = devm_add_action_or_reset(dev, adbe_panel_unlink, link);
 		if (ret)
 			return ret;
 	}
