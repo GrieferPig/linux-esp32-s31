@@ -116,6 +116,15 @@ struct sftl_geometry {
 	 * not looked at; the user word only feeds the block's statistics.
 	 */
 	bool type_lba_records;
+	/*
+	 * One VFL bank may be blank on every copy. 12H321's format erases
+	 * both banks and writes one; the other stays blank until the first
+	 * wrap (_copyVFLCxtToOtherPair, 0x80de4b68), which erases it again
+	 * before copying. _ppnvflOpen (0x80de2274) then takes the bank whose
+	 * page 0 is a header, with no rewrite flag. Linux's bank rotation
+	 * models 13G36 and stays off on such a layout.
+	 */
+	bool blank_vfl_bank;
 };
 
 /* 64 GB Hynix PPN with 13G36 (iOS 9.3.5) on the media. */
@@ -227,6 +236,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	.torn_in_place = true,
 	.stale_context_role = true,
 	.type_lba_records = true,
+	.blank_vfl_bank = true,
 };
 
 static const struct sftl_geometry *const sftl_geometries[] = {
@@ -929,7 +939,11 @@ static int sftl_vfl_index(struct apple_sftl *sftl, struct sftl_vfl_scan *scan)
 				source->page = page;
 			}
 		}
-		if (scan->slots[group][0].copies != 0xf)
+		/* A blank page 0 means the whole bank is blank: a later page
+		 * without page 0 was refused above.
+		 */
+		if (scan->slots[group][0].copies != 0xf &&
+		    (scan->slots[group][0].copies || !sftl->geo->blank_vfl_bank))
 			sftl->vfl_degraded = true;
 	}
 	return have_checkpoint ? 0 : -EBADMSG;
@@ -1139,7 +1153,8 @@ int apple_sftl_rotate_vfl(struct apple_sftl *sftl, const struct apple_sftl_vfl_o
 	bool started = false;
 	int ret;
 
-	if (!sftl || !ops || !ops->erase || !ops->program || !sftl->geo->writer || sftl->lpp != 4)
+	if (!sftl || !ops || !ops->erase || !ops->program || !sftl->geo->writer || sftl->lpp != 4 ||
+	    sftl->geo->blank_vfl_bank)
 		return -EOPNOTSUPP;
 	cold = kvzalloc(sizeof(*cold), GFP_NOIO);
 	if (!cold)
