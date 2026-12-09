@@ -126,6 +126,14 @@ struct sftl_geometry {
 	 */
 	bool blank_vfl_bank;
 	/*
+	 * A newest context generation that stops short of the whole map is a
+	 * save cut by a power loss: 12H321 tries it first, fails it ("tree not
+	 * fully loaded", s_cxt_load 0x80dd0814), takes the previous one and
+	 * erases the cut site at boot (0x80dd07ac). The writer erases it
+	 * before its first write; without this an incomplete save is read-only.
+	 */
+	bool torn_context_loses;
+	/*
 	 * A summary's pad and TRIM runs below the selected checkpoint change
 	 * nothing in a replay (s_cxt_replay_streams, 0x80dcf8c8), so a closed
 	 * block holding them is retired like one holding only stale data.
@@ -256,6 +264,7 @@ static const struct sftl_geometry sftl_16gb_n42 = {
 	 * 8.4.1 booted after; linux#167 showed the same FTL on a j2a.
 	 */
 	.blank_dirty_first = true,
+	.torn_context_loses = true,
 	.retire_tokens = true,
 	/* One-site saves as 12H321's cxtSave (0x80dd10e0) writes them. */
 	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
@@ -356,6 +365,11 @@ struct apple_sftl {
 	 */
 	DECLARE_BITMAP(written, SFTL_MAX_BLOCKS);
 	DECLARE_BITMAP(erased, SFTL_MAX_BLOCKS);
+	/* Sites of a newer, incomplete generation (torn_context_loses), and
+	 * the sequences its records took.
+	 */
+	DECLARE_BITMAP(torn_sites, SFTL_MAX_BLOCKS);
+	u64 torn_first, torn_last;
 	/* Retired blocks whose records this session could not account for. */
 	DECLARE_BITMAP(unverified, SFTL_MAX_BLOCKS);
 	u32 site;	/* a verified blank site held for the next save, or U32_MAX */
@@ -1343,7 +1357,7 @@ static int sftl_load_block_roles(struct apple_sftl *sftl, const u8 *meta, const 
 
 /* -ENODATA distinguishes a valid prefix from malformed records or a read error. */
 static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_records *records,
-				  u32 first, u32 end, unsigned long *named)
+				  u32 first, u32 end, unsigned long *named, bool *short_map)
 {
 	u32 cursor = 0, map_records = 0, i, previous_order = 0, stride = sftl_stride(sftl);
 	u32 subblocks = sftl->geo->subblocks;
@@ -1420,6 +1434,7 @@ static int sftl_decode_generation(struct apple_sftl *sftl, const struct sftl_rec
 			cursor, map_records, native, sftl->geo->lpages, sftl->geo->map_batch);
 		if (short_range)
 			return -EBADMSG;
+		*short_map = cursor < sftl->geo->lpages;
 		/* A partial program or a native aggregate that lost its tail does
 		 * not establish the next safe write sequence. Recover for reads.
 		 */
@@ -1546,6 +1561,7 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 	u16 pending[SFTL_MAX_CONTEXTS];
 	u32 count = 0, block, at, i, first = 0, end, chunk, oldest;
 	u32 stride = sftl_stride(sftl), subblocks = sftl->geo->subblocks;
+	bool degraded, short_map;
 	int ret = -EBADMSG;
 
 	for (block = 1; block < subblocks; block++) {
@@ -1656,17 +1672,31 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 				 records.items[first].address % sftl->lpp))
 			first--;
 		memset(named, 0, sizeof(named));
-		ret = sftl_decode_generation(sftl, &records, first, end, named);
+		degraded = sftl->context_degraded;
+		short_map = false;
+		ret = sftl_decode_generation(sftl, &records, first, end, named, &short_map);
 		if (!ret)
 			break;
 		if (ret != -ENODATA)
 			goto out;
 		sftl_clear_runs(sftl);
+		/* Only the newest save, cut before its map was whole: 12H321
+		 * loads the previous one and erases this one's site at boot.
+		 */
+		if (sftl->geo->torn_context_loses && end == records.count && short_map) {
+			sftl->context_degraded = degraded;
+			sftl->torn_first = records.items[first].stamp & SFTL_SEQUENCE;
+			sftl->torn_last = records.items[end - 1].stamp & SFTL_SEQUENCE;
+			for (i = first; i < end; i++)
+				__set_bit(records.items[i].address / stride, sftl->torn_sites);
+		}
 	}
 	if (end == oldest) {
 		ret = -EBADMSG;
 		goto out;
 	}
+	for_each_set_bit(block, named, SFTL_MAX_SUBBLOCKS)
+		__clear_bit(block, sftl->torn_sites);
 	sftl_mark_mapped(sftl, sftl->checkpoint_used);
 	/* A native base names this save's capacity, not the previous
 	 * generation. The old base may have disappeared with its first lane.
@@ -2527,6 +2557,8 @@ out:
 EXPORT_SYMBOL_GPL(apple_sftl_read);
 
 /* Caller holds sftl->lock. Every candidate is checked in full before use. */
+static int sftl_erase_verified(struct apple_sftl *sftl, u32 block, unsigned long deadline);
+
 static int sftl_writer_prepare(struct apple_sftl *sftl)
 {
 	u32 block;
@@ -2560,6 +2592,32 @@ static int sftl_writer_prepare(struct apple_sftl *sftl)
 	}
 	for_each_set_bit(block, sftl->trim_pinned, sftl->geo->blocks)
 		__set_bit(block, sftl->used);
+	/* A save cut short loses to the previous one; 12H321 erases its site
+	 * at boot (0x80dd07ac), so do that before anything else is written.
+	 */
+	if (sftl->ppn->ops->erase_block && !bitmap_empty(sftl->torn_sites, SFTL_MAX_BLOCKS)) {
+		/* Nothing may follow the cut save: its sequences go with it. */
+		if (sftl->journal_sequence != sftl->torn_last || sftl->sequence != sftl->torn_last ||
+		    sftl->torn_first <= sftl->checkpoint_sequence)
+			return -EOPNOTSUPP;
+		for_each_set_bit(block, sftl->torn_sites, sftl->geo->blocks) {
+			int ret;
+
+			__set_bit(block, sftl->used);
+			ret = sftl_erase_verified(sftl, block, jiffies + SFTL_CLAIM_TIMEOUT);
+			if (ret) {
+				sftl->failed = true;
+				return ret;
+			}
+			sftl->wear[block]++;
+			dev_info(sftl->ppn->dev,
+				 "erased block %u, an incomplete save the previous one replaces\n",
+				 block);
+		}
+		/* 12H321 resumes after the highest data end, not past the cut save. */
+		sftl->sequence = sftl->torn_first - 1;
+		sftl->journal_sequence = sftl->sequence;
+	}
 	sftl->writer_prepared = true;
 	return 0;
 }
@@ -3612,8 +3670,8 @@ static bool sftl_free_site(const struct apple_sftl *sftl, u32 block)
 
 /* Hold the site of the next save before data can take the last free block.
  * First a context site the selected table names but its base does not
- * (the one the previous save erased), then any free block the writer could
- * open.
+ * (the one the previous save erased) or the site of a save cut short, then
+ * any free block the writer could open.
  */
 static int sftl_hold_site(struct apple_sftl *sftl, unsigned long deadline)
 {
@@ -3625,7 +3683,7 @@ static int sftl_hold_site(struct apple_sftl *sftl, unsigned long deadline)
 		return 0;
 	for (block = 1; block < sftl->geo->vfl_first; block++) {
 		if (block == named || !sftl_free_site(sftl, block) ||
-		    sftl->roles[block] != SFTL_CONTEXT ||
+		    (sftl->roles[block] != SFTL_CONTEXT && !test_bit(block, sftl->torn_sites)) ||
 		    !test_bit(block, sftl->reserved) || block == sftl->append_block)
 			continue;
 		ret = sftl_block_blank(sftl, block, deadline, &blank);
@@ -3795,6 +3853,7 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	sftl_adopt_checkpoint(sftl, cold);
 	bitmap_zero(sftl->written, SFTL_MAX_BLOCKS);
 	bitmap_zero(sftl->erased, SFTL_MAX_BLOCKS);
+	bitmap_zero(sftl->torn_sites, SFTL_MAX_BLOCKS);
 	bitmap_zero(sftl->unverified, SFTL_MAX_BLOCKS);
 	/* s_sb_erase_context: the erased previous site gains one wear. */
 	sftl->wear[old]++;
