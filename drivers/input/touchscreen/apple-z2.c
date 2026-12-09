@@ -403,12 +403,10 @@ static int hx_touch_n1spi_read_report(struct hx_touch_data *hxt, u8 seq, bool re
         return len;     /* zero is a successful, empty exchange */
     }
 
-    /* iOS has a configurable mid-read IOSleep at 0x80717c48. Give the
-     * controller at least 1 ms with CS high before requesting the data.
-     * hx_touch_xfer already waits this long on boards without CS timings. */
+    /* A normal N1 read goes straight from the length to the payload: the
+     * iOS handler sleeps here only when a host command asks for a delay.
+     * hx_touch_xfer still waits 1 ms on boards without CS timings. */
     memcpy(query, r, sizeof(query));
-    if(hxt->spi->cs_hold.value)
-        usleep_range(1000, 1200);
 
     n = len + 5;
     memset(q, 0, n);
