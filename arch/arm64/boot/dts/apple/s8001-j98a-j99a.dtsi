@@ -9,8 +9,65 @@
  * Copyright (c) 2024, Nick Chan <towinchenmi@gmail.com>
  */
 
+/ {
+	aliases {
+		als0 = &als29;	/* the loader copies the ADT's alsCalibration here */
+		als1 = &als5c;	/* the same record set, for the sensor at 0x5c */
+	};
+};
+
 &dwi_bl {
 	status = "okay";
+};
+
+&aop {
+	firmware-name = "apple/aop-ipad6d.bin", "apple/aop-ipad6d-ext.bin";
+	status = "okay";
+};
+
+/*
+ * The AOP reports the accelerometer in its sensor frame, which is the device
+ * frame (x right, y up, z out of the screen) negated, as on the iPad 5 and
+ * the 9.7-inch iPad Pro: a J99a reads z = -1 g flat with the screen up,
+ * y = -1 g upright and x = -1 g with its right edge up. iio-sensor-proxy
+ * takes upright as negative y and needs z flipped.
+ */
+&aop_accel {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "-1";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+/*
+ * The two CT821 ambient light sensors (ADT i2c3/als1 at 0x29, interrupt
+ * GPIO 79, orientation 6; i2c3/als2 at 0x5c, interrupt GPIO 81,
+ * orientation 5; both placement 1). Both name the same alsCalibration
+ * record set, which the loader copies into each through als0 and als1.
+ */
+&i2c3 {
+	status = "okay";
+
+	/* m1n1 adds apple,als-calibration from the ADT */
+	als29: light-sensor@29 {
+		compatible = "apple,ct821", "amstaos,tsl2581";
+		reg = <0x29>;
+		interrupts-extended = <&pinctrl_ap 79 IRQ_TYPE_LEVEL_LOW>;
+		apple,als-placement = <1>;
+		apple,als-orientation = <6>;
+	};
+
+	/* m1n1 adds apple,als-calibration from the ADT */
+	als5c: light-sensor@5c {
+		compatible = "apple,ct821", "amstaos,tsl2581";
+		reg = <0x5c>;
+		interrupts-extended = <&pinctrl_ap 81 IRQ_TYPE_LEVEL_LOW>;
+		apple,als-placement = <1>;
+		apple,als-orientation = <5>;
+	};
 };
 
 &ps_dcs4 {
