@@ -72,15 +72,14 @@ static int sftl_major;
 
 /*
  * A discard is written into the journal that iOS replays, as a TRIM record
- * in iOS's own format. Linux replays such records, its own and iOS's. That
- * iOS reads back one that Linux wrote has not been shown on any device, and
- * a record it rejected would stop its FTL from mounting. So no disk offers
- * discard unless this is set (apple_sftl.discard=1), for every layout alike,
- * until a device round has shown iOS boot after one.
+ * in iOS's own format. Linux replays such records, its own and iOS's. A
+ * record iOS rejected would stop its FTL from mounting, so a disk offers
+ * discard only where its layout says a device has booted iOS after such
+ * records (native_trim), or where this is set (apple_sftl.discard=1).
  */
 static bool sftl_offer_discard;
 module_param_named(discard, sftl_offer_discard, bool, 0444);
-MODULE_PARM_DESC(discard, "Offer discard and write native TRIM records (default off)");
+MODULE_PARM_DESC(discard, "Offer discard and write native TRIM records on every layout (default: where the layout's FTL is known to replay them)");
 
 /*
  * The blocking queue and this lock keep the preallocated buffer exclusive.
@@ -655,7 +654,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		dev_warn(&pdev->dev, "journal ends before the allocation floor, read-only\n");
 	if (sftl->writable)
 		limits.features |= BLK_FEAT_FUA;
-	sftl->discard = sftl->writable && sftl_offer_discard;
+	sftl->discard = sftl->writable && (sftl_offer_discard || info.native_trim);
 	if (sftl->discard) {
 		limits.max_hw_discard_sectors =
 			round_down(UINT_MAX >> SECTOR_SHIFT,
@@ -700,9 +699,9 @@ static int sftl_disk_probe(struct platform_device *pdev)
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence, info.checkpoint_sequence);
 	if (!info.read_only)
-		dev_info(&pdev->dev, "%s: free blocks: %u clean, %u blank-head dirty-free (blank reuse %s)\n",
+		dev_info(&pdev->dev, "%s: free blocks: %u clean, %u blank-head dirty-free (blank reuse %s), discard %s\n",
 			 disk->disk_name, info.free_clean, info.free_dirty,
-			 info.blank_reuse ? "on" : "off");
+			 info.blank_reuse ? "on" : "off", sftl->discard ? "on" : "off");
 	/* A one-site layout builds its next save once, reading only, so a
 	 * save its policy would refuse shows here and not when space runs out.
 	 */

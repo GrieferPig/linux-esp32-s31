@@ -6780,6 +6780,94 @@ static void sftl_test_n42_gc_cut_save(struct kunit *test)
 }
 
 /*
+ * TRIM, then fill: a discarded set frees its blocks with no page moved.
+ * The set fills three of the five one-lane blocks; a TRIM of it lands in
+ * the fourth. A second set as large fits only once a save, which covers
+ * the TRIM, has retired the trimmed blocks. Replay of the TRIM before any
+ * save, and the block it starts, behave like data.
+ */
+static void sftl_test_n42_trim_fill(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 off, bad, at, block, filled = 0, back = 0;
+	DECLARE_BITMAP(set_blocks, T16_BLOCKS) = {};
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.native_trim);
+	KUNIT_ASSERT_EQ(test, t16_gc_fill(sftl, data), 0);
+	/* The blocks the set filled. */
+	for (block = N42_FILL_FIRST; block < N42_FILL_FIRST + N42_FILL_BLOCKS; block++)
+		if (f->sparse[t16_sparse_index(block, 0, 0)]) {
+			__set_bit(block, set_blocks);
+			filled++;
+		}
+	KUNIT_EXPECT_EQ(test, filled, 3U);
+	bitmap_zero(f->erased_since, T16_BLOCKS);
+	KUNIT_ASSERT_EQ(test, apple_sftl_trim(sftl, N42_GC_LBA, N42_GC_SET), 0);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, N42_GC_LBA + 5, data), 0);
+	KUNIT_EXPECT_FALSE(test, memchr_inv(data, 0, 4096));
+	/* Power goes before any save: replay applies the TRIM. */
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	for (off = 0, bad = 0; off < N42_GC_SET; off++)
+		if (apple_sftl_read(sftl, N42_GC_LBA + off, data) || memchr_inv(data, 0, 4096))
+			bad++;
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	/* A second set: four LBAs a page, round 1, from the set's end on. */
+	for (off = 0; off < N42_GC_SET; off += 4) {
+		for (at = 0; at < 4; at++)
+			t16_round_page(data + at * 4096, N42_GC_LBA + N42_GC_SET + off + at, 1);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, N42_GC_LBA + N42_GC_SET + off, data, 4),
+				0);
+	}
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GT(test, info.saves, 0U);
+	KUNIT_EXPECT_GE(test, info.reclaimed, 3U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	/* Every block the trimmed set filled came back with no page moved:
+	 * erased and reused, or saved retired (9) with no valid page.
+	 */
+	{
+		struct apple_sftl_snapshot *snap = NULL;
+
+		KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &snap), 0);
+		for_each_set_bit(block, set_blocks, T16_BLOCKS) {
+			const u8 *entry = snap->opaque[8 + block / 512].data + block % 512 * 8;
+
+			back += test_bit(block, f->erased_since) ||
+				(entry[0] == 9 && !get_unaligned_le16(entry + 2));
+		}
+		apple_sftl_snapshot_free(snap);
+	}
+	KUNIT_EXPECT_EQ(test, back, filled);
+	KUNIT_EXPECT_GE(test, bitmap_weight(f->erased_since, T16_BLOCKS), 2U);
+	for (off = 0, bad = 0; off < N42_GC_SET; off++) {
+		if (apple_sftl_read(sftl, N42_GC_LBA + off, data) || memchr_inv(data, 0, 4096))
+			bad++;
+		if (apple_sftl_read(sftl, N42_GC_LBA + N42_GC_SET + off, data) ||
+		    get_unaligned_le32(data) != N42_GC_LBA + N42_GC_SET + off ||
+		    get_unaligned_le32(data + 8) != 1)
+			bad++;
+	}
+	KUNIT_EXPECT_EQ(test, bad, 0U);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
+/*
  * The save a one-site writer would publish is built once at load, reading
  * only. A context whose valid-page statistic disagrees with its own table
  * is refused there, as at every later save, and nothing is programmed.
@@ -7338,6 +7426,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE_SLOW(sftl_test_n42_gc_fragmented),
 	KUNIT_CASE_SLOW(sftl_test_n42_gc_cut_copy),
 	KUNIT_CASE_SLOW(sftl_test_n42_gc_cut_save),
+	KUNIT_CASE_SLOW(sftl_test_n42_trim_fill),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	{}
 };
