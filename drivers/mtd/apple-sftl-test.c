@@ -4419,6 +4419,9 @@ struct t16_fixture {
 	bool open_repeat;	/* an open block starts on the summary's last sequence */
 	bool refresh;		/* pages with data answer 0x42, as a package that wants them refreshed */
 	u16 retired_block;	/* when set, every page of it on lane 0 answers 0x45 */
+	bool dirty_ring;	/* free blocks keep lane 1 of page 0 programmed until erased */
+	DECLARE_BITMAP(wiped, T16_BLOCKS);	/* erased by the writer */
+	u32 erases, last_erased;
 	/* Pages the writer programmed, over the synthetic medium, in two blocks. */
 	u8 *store[2];
 	u16 store_block[2];
@@ -4832,7 +4835,7 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 		*status = 0x40;
 		return 0;
 	}
-	if (block >= f->subblocks || t16_usage(f, lane, block))
+	if (block >= f->subblocks || t16_usage(f, lane, block) || test_bit(block, f->wiped))
 		return 0;
 	width = t16_lanes(block);
 	/* Lanes of the superblock in order, the retired lane skipped. */
@@ -4844,6 +4847,32 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 			 data + chunk * 4096, oob + chunk * 16);
 	if (memchr_inv(oob, 0xff, APPLE_PPN_OOB_SIZE))
 		*status = f->refresh ? 0x42 : 0x40;
+	/* A dirty-free block whose head reads blank on lane 0 only. */
+	if (f->dirty_ring && !page && lane == 1 && block != T16_NEXT &&
+	    !memchr_inv(data, 0xff, APPLE_PPN_PAGE_SIZE) &&
+	    !memchr_inv(oob, 0xff, APPLE_PPN_OOB_SIZE)) {
+		/* An old record from before the checkpoint. */
+		data[0] = 0;
+		t16_meta(oob, 1, 0, 50, block, 0);
+		*status = 0x40;
+	}
+	return 0;
+}
+
+static int t16_erase_block(void *priv, unsigned int bus, unsigned int cau,
+			   unsigned int block)
+{
+	struct t16_fixture *f = priv;
+	unsigned int lane = cau * 2 + bus, i;
+
+	if (bus >= 2 || cau >= 2 || !block || block >= f->subblocks)
+		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i] && f->store_block[i] == block)
+			bitmap_clear(t16_stored_bits(f, i), lane * T16_PAGES, T16_PAGES);
+	__set_bit(block, f->wiped);
+	f->erases++;
+	f->last_erased = block;
 	return 0;
 }
 
@@ -6096,6 +6125,108 @@ static void sftl_test_n42_blank_vfl_bank(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+/*
+ * 12H321 leaves the iPhone 5 with few or no clean-free blocks. A write
+ * there erases a blank dirty-free block and reloads; with only dirty-free
+ * blocks whose first page is programmed on one lane, nothing is erased and
+ * the write gets -ENOSPC.
+ */
+static void sftl_test_n42_reuse_blank_dirty(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data;
+	unsigned int i;
+	u32 block;
+	u64 last;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	/* A context with role records: every free block is dirty-free (9).
+	 * The next block's first page carries the summary's sequences.
+	 */
+	f->next_block = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	f->ops.erase_block = t16_erase_block;
+	last = t16_last(f);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_TRUE(test, info.blank_reuse);
+	KUNIT_EXPECT_EQ(test, info.free_clean, 0U);
+	KUNIT_EXPECT_GT(test, info.free_dirty, 1000U);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, last);
+
+	memset(data, 'd', 4096);
+	put_unaligned_le32(T16_NEXT_LBA + 700, data);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, T16_NEXT_LBA + 700, data, 1), 0);
+	KUNIT_EXPECT_EQ(test, f->erases, T16_LANES);
+	block = f->last_erased;
+	KUNIT_EXPECT_NE(test, block, 0U);
+	KUNIT_EXPECT_NE(test, block, T16_CONTEXT);
+	KUNIT_EXPECT_NE(test, block, T16_OLD);
+	KUNIT_EXPECT_NE(test, block, T16_NEW);
+	KUNIT_EXPECT_NE(test, block, T16_NEXT);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	for (i = 0; i < ARRAY_SIZE(f->store); i++)
+		if (f->store[i])
+			KUNIT_ASSERT_EQ(test, kunit_add_action_or_reset(test, t16_vfree, f->store[i]), 0);
+	KUNIT_EXPECT_TRUE(test, (f->store[0] && f->store_block[0] == block) ||
+				(f->store[1] && f->store_block[1] == block));
+
+	/* The saved role still says 9; the block's own pages carry the data. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.journal_sequence, last);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 700, 'd', T16_NEXT_LBA + 700);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	apple_sftl_free(sftl);
+}
+
+static void sftl_test_n42_reuse_dirty_not_blank(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->subblocks = N42_SUBBLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->ops.program_page = t16_program_page;
+	f->ops.erase_block = t16_erase_block;
+	f->next_block = true;
+	f->dirty_ring = true;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.free_clean, 0U);
+	/* The load reads lane 0 of each head; the claim reads the whole ring. */
+	KUNIT_EXPECT_GT(test, info.free_dirty, 1000U);
+	memset(data, 'x', 4096);
+	put_unaligned_le32(T16_NEXT_LBA + 700, data);
+	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, T16_NEXT_LBA + 700, data, 1), -ENOSPC);
+	KUNIT_EXPECT_EQ(test, f->erases, 0U);
+	KUNIT_EXPECT_EQ(test, f->programs, 0U);
+	apple_sftl_free(sftl);
+}
+
 static void sftl_test_64gb_8k_reuse_blank_dirty(struct kunit *test)
 {
 	struct s8k_fixture *f;
@@ -6234,6 +6365,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
 	KUNIT_CASE(sftl_test_n42_write_close_reload),
 	KUNIT_CASE(sftl_test_n42_blank_vfl_bank),
+	KUNIT_CASE(sftl_test_n42_reuse_blank_dirty),
+	KUNIT_CASE(sftl_test_n42_reuse_dirty_not_blank),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_sandisk_read_only),
 	{}

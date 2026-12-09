@@ -60,6 +60,9 @@ struct apple_sftl_info {
 	u32 disk_pages;
 	u32 nr_runs;
 	u32 trim_pinned;
+	bool blank_reuse;	/* blank dirty-free blocks are erased and reused */
+	u32 free_clean;		/* blank blocks the writer may open as they are */
+	u32 free_dirty;		/* dirty-free blocks with a blank head, for blank reuse */
 	u64 checkpoint_sequence;
 	u64 sequence;
 	u64 journal_sequence;
