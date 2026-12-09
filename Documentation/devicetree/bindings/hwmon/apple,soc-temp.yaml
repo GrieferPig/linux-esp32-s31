@@ -10,11 +10,11 @@ maintainers:
   - Henrik Klee <henrik@goat-code.com>
 
 description: |
-  The die temperature sensors of the Apple A12 (T8020), called
-  "tempsensor,t8020" in the Apple device tree. They sit in three register
-  blocks, one node each: five sensors in the power manager, three in the
-  performance cluster (the cluster and its two cores) and one in the
-  efficiency cluster.
+  The die temperature sensors of the Apple A12 (T8020) and A13 (T8030),
+  called "tempsensor,t8020" and "tempsensor,t8030" in the Apple device
+  tree. They sit in three register blocks, one node each: the power manager
+  die sensors, the performance cluster sensors, and the efficiency cluster
+  sensor.
 
   The sensor specifier is the sensor's index within its block.
 
@@ -27,6 +27,9 @@ properties:
       - apple,t8020-pmgr-tempsensor
       - apple,t8020-acc-tempsensor
       - apple,t8020-acce-tempsensor
+      - apple,t8030-pmgr-tempsensor
+      - apple,t8030-acc-tempsensor
+      - apple,t8030-acce-tempsensor
 
   reg:
     maxItems: 1
