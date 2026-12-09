@@ -72,7 +72,7 @@ MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
     } while(0)
 
 /*
- * The boards whose N1 controller the kernel boots.  raw_packet: the
+ * The boards whose controller the kernel boots.  raw_packet: the
  * firmware file is the HBPP DATA packet itself and the proximity and panel
  * calibration are separate blobs (N41/N42); otherwise the packet is taken
  * from an mtprops file and the calibration is one blob (P105).
@@ -80,10 +80,15 @@ MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
  * (N41/N42) rather than AppleMultitouchZ2SPI: an empty answer advances the
  * sequence too, and a failed exchange is retried up to five times, each
  * primed with a second length query.
+ * z2_bootloader: the controller is a plain Z2 (the iPad 2's Z2F13), booted
+ * the way AppleMultitouchZ2SPI's MTSPIBootloader_Z2 does it rather than the
+ * N1 way: enable_download held from before the reset until EXECUTE, the Z2
+ * calibration sequence, and no wake command after EXECUTE.
  */
 struct hx_touch_variant {
     bool raw_packet;
     bool n1spi_reads;
+    bool z2_bootloader;
 };
 
 /*
@@ -122,6 +127,7 @@ struct hx_touch_data {
     const char *firmware_name;
     bool raw_packet;
     bool n1spi_reads;
+    bool z2_bootloader;
     u32 ref_clk_div;
     u32 execute_addr;
     u32 cal_addr;
@@ -666,6 +672,8 @@ disable_pmuclk:
 static void hx_touch_power_off(struct hx_touch_data *hxt)
 {
 	disable_irq(hxt->virq);
+	if (hxt->gpiod_dl)
+		gpiod_direction_output(hxt->gpiod_dl, 0);
 	gpiod_direction_output(hxt->gpiod_reset, 0);
 	usleep_range(2000, 2500);
 	gpiod_direction_output(hxt->gpiod_cs, 0);
@@ -916,7 +924,8 @@ static const struct file_operations hx_touch_misc_dev_fops = {
 
 /*
  * N1 bring-up adapted from rzxvx's z2-boot (Project Cascadia, GPL-2.0),
- * which follows the AppleMultitouchN1SPI trace from iOS 8.4.1 on P105.
+ * which follows the AppleMultitouchN1SPI trace from iOS 8.4.1 on P105, and
+ * its MTSPIBootloader_Z2 options for the iPad 2's Z2F13 (z2_bootloader).
  * Load the preconstructed HBPP packet and the optional per-panel MtCl,
  * calibrate and start the firmware, then hand ATTN to the report reader.
  */
@@ -1113,13 +1122,14 @@ static int hx_touch_hbpp_read(struct hx_touch_data *hxt, u32 addr, u32 *val)
 	return 0;
 }
 
-static int hx_touch_hbpp_write(struct hx_touch_data *hxt, u32 addr, u32 val)
+static int hx_touch_hbpp_write_masked(struct hx_touch_data *hxt, u32 addr,
+				      u32 mask, u32 val)
 {
 	u8 cmd[16] = { 0x1e, 0x33 };
 	int ret;
 
 	hx_touch_hbpp_put32(cmd + 2, addr);
-	hx_touch_hbpp_put32(cmd + 6, U32_MAX);
+	hx_touch_hbpp_put32(cmd + 6, mask);
 	hx_touch_hbpp_put32(cmd + 10, val);
 	put_unaligned_be16(hx_touch_sum16(cmd + 2, 12), cmd + 14);
 	reinit_completion(&hxt->irq_done);
@@ -1135,9 +1145,65 @@ static int hx_touch_hbpp_write(struct hx_touch_data *hxt, u32 addr, u32 val)
 	return ret < 0 ? ret : 0;
 }
 
-static int hx_touch_n1_calibrate(struct hx_touch_data *hxt)
+static int hx_touch_hbpp_write(struct hx_touch_data *hxt, u32 addr, u32 val)
+{
+	return hx_touch_hbpp_write_masked(hxt, addr, U32_MAX, val);
+}
+
+/* The calibration request that ends both bootloaders' performCalibSeq. */
+static int hx_touch_hbpp_calibrate(struct hx_touch_data *hxt)
 {
 	const u8 calibrate[] = { 0x1f, 0x01 };
+	int ret;
+
+	reinit_completion(&hxt->irq_done);
+	ret = hx_touch_boot_cmd(hxt, calibrate, sizeof(calibrate));
+	if (ret)
+		return ret;
+	msleep(65);
+	hx_touch_wait_attn(hxt, 100);
+	ret = hx_touch_hbpp_ack(hxt);
+	if (ret < 0)
+		return ret;
+	dev_dbg(&hxt->spi->dev, "calibration ack 0x%04x\n", ret);
+	return 0;
+}
+
+/*
+ * MTSPIBootloader_Z2::performCalibSeq (iOS 8.4.1, 12H321): unless the
+ * controller reads back version 0x5a020028, the FLL M value and three fixed
+ * fields, each a masked write; then the calibration request.
+ */
+static int hx_touch_z2_calibrate(struct hx_touch_data *hxt)
+{
+	u32 version;
+	int i, ret;
+	const struct {
+		u32 addr, mask, value;
+	} regs[] = {
+		{ 0x10001c04, 0x1fff, hxt->fll_mval },	/* FLL M value */
+		{ 0x10001c08, 0xff0000, 0x840000 },
+		{ 0x1000300c, 0x85, 5 },
+		{ 0x1000304c, U32_MAX, 0x20 },
+	};
+
+	ret = hx_touch_hbpp_read(hxt, 0x10008ffc, &version);
+	if (ret)
+		return ret;
+	if (version != 0x5a020028) {
+		for (i = 0; i < ARRAY_SIZE(regs); i++) {
+			ret = hx_touch_hbpp_write_masked(hxt, regs[i].addr,
+							 regs[i].mask,
+							 regs[i].value);
+			if (ret)
+				return ret;
+		}
+	}
+	return hx_touch_hbpp_calibrate(hxt);
+}
+
+static int hx_touch_n1_calibrate(struct hx_touch_data *hxt)
+{
 	u32 version, apu_en;
 	int i, ret;
 	struct {
@@ -1164,17 +1230,7 @@ static int hx_touch_n1_calibrate(struct hx_touch_data *hxt)
 	if (ret)
 		return ret;
 
-	reinit_completion(&hxt->irq_done);
-	ret = hx_touch_boot_cmd(hxt, calibrate, sizeof(calibrate));
-	if (ret)
-		return ret;
-	msleep(65);
-	hx_touch_wait_attn(hxt, 100);
-	ret = hx_touch_hbpp_ack(hxt);
-	if (ret < 0)
-		return ret;
-	dev_dbg(&hxt->spi->dev, "calibration ack 0x%04x\n", ret);
-	return 0;
+	return hx_touch_hbpp_calibrate(hxt);
 }
 
 static int hx_touch_n1_execute(struct hx_touch_data *hxt)
@@ -1189,6 +1245,10 @@ static int hx_touch_n1_execute(struct hx_touch_data *hxt)
 	ret = hx_touch_boot_cmd(hxt, cmd, sizeof(cmd));
 	if (ret)
 		return ret;
+	/* Held past EXECUTE, a Z2F13 runs its firmware for a moment and falls
+	 * back into HBPP: iOS lets enable_download go with the command. */
+	if (hxt->z2_bootloader)
+		gpiod_direction_output(hxt->gpiod_dl, 0);
 	msleep(40);
 	hx_touch_wait_attn(hxt, 200);
 	return 0;
@@ -1266,10 +1326,13 @@ static int hx_touch_n1_start_scan(struct hx_touch_data *hxt)
 	};
 	int i, ret;
 
-	ret = hx_touch_boot_cmd(hxt, wake, sizeof(wake));
-	if (ret)
-		return ret;
-	usleep_range(2000, 2500);
+	/* MT_SPI_Z2_WAKE_CMD is the N1's; a Z2 starts with device info. */
+	if (!hxt->z2_bootloader) {
+		ret = hx_touch_boot_cmd(hxt, wake, sizeof(wake));
+		if (ret)
+			return ret;
+		usleep_range(2000, 2500);
+	}
 	for (i = 0; i < 2; i++) {
 		ret = hx_touch_boot_cmd(hxt, info, sizeof(info));
 		if (ret)
@@ -1329,6 +1392,14 @@ static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
 	};
 	int ret;
 
+	/* A Z2F13 enters HBPP only with enable_download asserted through the
+	 * reset; it stays asserted until EXECUTE. */
+	if (hxt->z2_bootloader) {
+		ret = gpiod_direction_output(hxt->gpiod_dl, 1);
+		if (ret)
+			return ret;
+	}
+
 	/* Reset, drive SCLK idle with CS deasserted, then reset again. */
 	ret = hx_touch_reset(hxt);
 	if (ret)
@@ -1365,7 +1436,10 @@ static int hx_touch_n1_boot(struct hx_touch_data *hxt, const u8 *packet,
 		if (ret)
 			return ret;
 	}
-	ret = hx_touch_n1_calibrate(hxt);
+	if (hxt->z2_bootloader)
+		ret = hx_touch_z2_calibrate(hxt);
+	else
+		ret = hx_touch_n1_calibrate(hxt);
 	if (ret)
 		return ret;
 	ret = hx_touch_n1_execute(hxt);
@@ -1415,8 +1489,9 @@ static void hx_touch_boot_work(struct work_struct *work)
 	ret = firmware_request_nowarn(&cal, HXT_CALIBRATION_FW, dev);
 	if (ret && ret != -ENOENT)
 		goto free_packet;
-	/* The N1 calibration area ends at the proximity slot, 0x600 later. */
-	if (cal && (!cal->size || cal->size > 0x600)) {
+	/* The N1 calibration area ends at the proximity slot, 0x600 later;
+	 * the Z2's has no such neighbour. */
+	if (cal && (!cal->size || cal->size > (hxt->z2_bootloader ? SZ_64K : 0x600))) {
 		ret = -EINVAL;
 		dev_err(dev, "invalid %s size: %zu\n", HXT_CALIBRATION_FW, cal->size);
 		goto release_cal;
@@ -1531,6 +1606,7 @@ static int hx_touch_spi_probe(struct spi_device *spi)
 
         hxt->raw_packet = variant->raw_packet;
         hxt->n1spi_reads = variant->n1spi_reads;
+        hxt->z2_bootloader = variant->z2_bootloader;
         hxt->ref_clk_div = 0x20;
         of_property_read_u32(np, "apple,ref-clk-div-val", &hxt->ref_clk_div);
         if (of_property_read_string(np, "firmware-name", &hxt->firmware_name) ||
@@ -1539,7 +1615,7 @@ static int hx_touch_spi_probe(struct spi_device *spi)
             of_property_read_u32(np, "apple,fll-mval", &hxt->fll_mval) ||
             of_property_read_u8_array(np, "apple,scan-start-report", hxt->scan_start,
                                       sizeof(hxt->scan_start)))
-            return dev_err_probe(&spi->dev, -EINVAL, "missing N1 boot parameters\n");
+            return dev_err_probe(&spi->dev, -EINVAL, "missing boot parameters\n");
     }
 
     hxt->regu_hv = devm_regulator_get(&spi->dev, "hv");
@@ -1585,6 +1661,8 @@ static int hx_touch_spi_probe(struct spi_device *spi)
             dev_err(&spi->dev, "failed to get 'download-gpios': %ld\n", PTR_ERR(hxt->gpiod_dl));
         return PTR_ERR(hxt->gpiod_dl);
     }
+    if (hxt->z2_bootloader && !hxt->gpiod_dl)
+        return dev_err_probe(&spi->dev, -EINVAL, "the Z2 bootloader needs download-gpios\n");
 
     hxt->clk = devm_clk_get(&spi->dev, NULL);
     if(IS_ERR(hxt->clk))
@@ -1671,12 +1749,16 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 }
 
 static const struct hx_touch_variant hx_touch_p105 = { };
+static const struct hx_touch_variant hx_touch_k93 = {
+    .z2_bootloader = true,
+};
 static const struct hx_touch_variant hx_touch_n42 = {
     .raw_packet = true,
     .n1spi_reads = true,
 };
 
 static const struct of_device_id hx_touch_of_match[] = {
+    { .compatible = "apple,k93-z2-multitouch", .data = &hx_touch_k93 },
     { .compatible = "apple,n42-z2-multitouch", .data = &hx_touch_n42 },
     { .compatible = "apple,p105-z2-multitouch", .data = &hx_touch_p105 },
     { .compatible = "apple,z2-multitouch" },
@@ -1685,6 +1767,7 @@ static const struct of_device_id hx_touch_of_match[] = {
 MODULE_DEVICE_TABLE(of, hx_touch_of_match);
 
 static const struct spi_device_id hx_touch_spi_ids[] = {
+	{ "k93-z2-multitouch" },
 	{ "n42-z2-multitouch" },
 	{ "p105-z2-multitouch" },
 	{ "z2-multitouch" },
@@ -1706,5 +1789,6 @@ module_spi_driver(hx_touch_spi_driver);
 
 MODULE_DESCRIPTION("S5L8940X multi-touch driver");
 MODULE_AUTHOR("Corellium LLC");
+MODULE_FIRMWARE("K93.mtprops");
 MODULE_FIRMWARE("P105.mtprops");
 MODULE_LICENSE("GPL v2");
