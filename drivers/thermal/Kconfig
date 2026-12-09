@@ -232,6 +232,13 @@ config THERMAL_EMULATION
 	  because userland can easily disable the thermal policy by simply
 	  flooding this sysfs node with low temperature values.
 
+config APPLE_S5L8950X_THERMAL
+	tristate "Apple A6 die temperature sensors"
+	depends on (ARCH_APPLE_S5L || COMPILE_TEST) && THERMAL_OF && HWMON
+	select MFD_SYSCON
+	help
+	  Expose both die banks and the DVFM SCC thermometers of the Apple A6.
+
 config THERMAL_MMIO
 	tristate "Generic Thermal MMIO driver"
 	depends on OF
