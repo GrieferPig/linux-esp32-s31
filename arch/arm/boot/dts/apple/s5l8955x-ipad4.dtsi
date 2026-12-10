@@ -61,14 +61,17 @@
 
 	/*
 	 * Measured on a P103 (raw, about 1000 per g): upright portrait +y,
-	 * Home on the left +x, flat screen up -z.  Linux wants +x when the
-	 * right edge points up and +z screen up: x and z are reversed.
+	 * Home on the left +x, flat screen up -z.  With this matrix,
+	 * iio-sensor-proxy reports each orientation as the iPad is held, and
+	 * Omarchy A's rotation follows it (P103, 2026-12-10).  The earlier
+	 * (-1 0 0) (0 1 0) (0 0 -1) turned the desktop upside down in portrait
+	 * and swapped the two landscapes, as the iPad 2's identity did.
 	 */
 	accelerometer@19 {
 		compatible = "st,lis331dlh-accel";
 		reg = <0x19>;
-		mount-matrix = "-1", "0", "0",
-			       "0", "1", "0",
+		mount-matrix = "1", "0", "0",
+			       "0", "-1", "0",
 			       "0", "0", "-1";
 	};
 
