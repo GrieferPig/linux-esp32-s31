@@ -47,6 +47,7 @@
 					   "PA INL", "OUT", "MIC1", "Mic";
 
 		coreboard_cpu_dai: simple-audio-card,cpu {
+			system-clock-direction-out;
 			sound-dai = <&i2s0>;
 		};
 
@@ -131,6 +132,7 @@
 
 &i2s0 {
 	#sound-dai-cells = <0>;
+	espressif,external-card;
 	pinctrl-0 = <&coreboard_i2s0>;
 	status = "okay";
 };

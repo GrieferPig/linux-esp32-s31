@@ -145,6 +145,10 @@
 	status = "okay";
 };
 
+&ana_i2c {
+	status = "okay";
+};
+
 &adc {
 	status = "okay";
 };
