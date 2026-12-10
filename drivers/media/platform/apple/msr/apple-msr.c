@@ -24,6 +24,16 @@
  * around the picture's right and bottom, and the bars above and left of it
  * take extra passes in the same job.
  *
+ * The A9's colour manager, between the scalers and the converter, adds a
+ * histogram of the destination and a curve on RGB: gamma, solarization and a
+ * tone curve. Sharpening and blurring go into the scaling filters.
+ *
+ * The T7000 (A8) has the second revision (AppleM2ScalerCSCHalMSR2, ADT
+ * "scaler,t7000", hardware-version 2): the same surfaces, converter and
+ * vertical scaler, the horizontal scaler at 0x2800, luma and chroma filters
+ * in separate banks, and no colour manager, alpha register, ARGB1555 or
+ * 1-plane 4:2:2 10-bit. So it has no fill, histogram or curves.
+ *
  * The pipeline: read and expand every sample to 10 bits; scale, chroma at its
  * own rate; convert; reduce the chroma to the destination's subsampling;
  * round to the destination's depth; write. RGB is scaled like 4:4:4, and
@@ -49,6 +59,7 @@
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
 #include <linux/string.h>
@@ -83,7 +94,9 @@
 #define MSR_ALPHA		0x090		/* written where the source has no alpha */
 #define  MSR_ALPHA_VAL		GENMASK(9, 0)
 #define MSR_DMA_CFG		0x094
-#define  MSR_DMA_CFG_DEFAULT	0xe0		/* iOS's value */
+#define  MSR_DMA_CFG_S8000	0xe0		/* iOS's values */
+#define  MSR_DMA_CFG_T7000	0xe00
+#define  MSR_DMA_CFG_T7000_ROT	0xee0
 #define MSR_UPDATE_MASK		0x098
 #define  MSR_UPDATE_ALL		GENMASK(31, 1)	/* iOS's value before a start */
 #define MSR_DEBUG_STATUS	0x09c
@@ -91,7 +104,8 @@
 #define MSR_INIT_A0		0x0a0
 #define  MSR_INIT_A0_VAL	1
 #define MSR_INIT_C00		0xc00
-#define  MSR_INIT_C00_VAL	0x3ff
+#define  MSR_INIT_C00_S8000	0x3ff
+#define  MSR_INIT_C00_T7000	0x7f
 
 /* One window per surface, source at 0x100 and destination at 0x200 */
 #define MSR_SRC			0x100
@@ -222,7 +236,8 @@
  * phase p, a signed 4.12 coefficient for chroma and one for luma.
  */
 #define MSR_SCALE_V		0x1000
-#define MSR_SCALE_H		0x2000
+#define MSR_SCALE_H_S8000	0x2000
+#define MSR_SCALE_H_T7000	0x2800
 #define  MSR_SC_ENABLE		0x00
 #define  MSR_SC_INIT_Y		0x04
 #define  MSR_SC_INIT_C		0x08
@@ -230,7 +245,8 @@
 #define  MSR_SC_STEP_Y		0x0c
 #define  MSR_SC_STEP_C		0x10
 #define   MSR_SC_STEP		GENMASK(22, 1)
-#define  MSR_SC_FILTER		0x400
+#define  MSR_SC_FILTER		0x400		/* the A8's luma bank */
+#define  MSR_SC_FILTER_C	0xc00		/* the A8's chroma bank */
 #define   MSR_SC_COEF_C		GENMASK(31, 16)
 #define   MSR_SC_COEF_Y		GENMASK(15, 0)
 #define MSR_TAPS_V		9
@@ -253,6 +269,43 @@
 #define MSR_TIMEOUT_MS		1000
 #define MSR_AUTOSUSPEND_MS	200
 
+/**
+ * struct msr_variant - what differs between the scalers
+ * @init_c00: the value of the register at 0xc00 after a reset
+ * @scale_h: the horizontal scaler's registers
+ * @split_filters: the filters keep luma and chroma in separate banks, one
+ *	coefficient a word, rather than both in each word
+ * @cm: the colour manager: histogram, border fill and curves
+ * @alpha: the alpha register for destinations with alpha
+ * @all_formats: the formats only the A9 has: ARGB1555 and 1-plane 4:2:2
+ *	10-bit
+ * @dma_cfg: the DMA configuration register's value
+ * @dma_cfg_rot: its value while rotating
+ */
+struct msr_variant {
+	u32 init_c00, scale_h;
+	bool split_filters, cm, alpha, all_formats;
+	u32 dma_cfg, dma_cfg_rot;
+};
+
+static const struct msr_variant msr_t7000 = {
+	.init_c00 = MSR_INIT_C00_T7000,
+	.scale_h = MSR_SCALE_H_T7000,
+	.split_filters = true,
+	.dma_cfg = MSR_DMA_CFG_T7000,
+	.dma_cfg_rot = MSR_DMA_CFG_T7000_ROT,
+};
+
+static const struct msr_variant msr_s8000 = {
+	.init_c00 = MSR_INIT_C00_S8000,
+	.scale_h = MSR_SCALE_H_S8000,
+	.cm = true,
+	.alpha = true,
+	.all_formats = true,
+	.dma_cfg = MSR_DMA_CFG_S8000,
+	.dma_cfg_rot = MSR_DMA_CFG_S8000,
+};
+
 enum msr_kind {
 	MSR_YUV,
 	MSR_RGB,
@@ -271,6 +324,7 @@ enum msr_kind {
  * @hsub: horizontal chroma subsampling, 1 without chroma
  * @vsub: vertical chroma subsampling, 1 without chroma
  * @ten: 10 bits per sample
+ * @a9: only the A9 has it
  */
 struct msr_fmt {
 	u32 fourcc;
@@ -278,17 +332,17 @@ struct msr_fmt {
 	u32 swizzle;
 	enum msr_kind kind;
 	u8 cpp, planes, hsub, vsub;
-	bool ten;
+	bool ten, a9;
 };
 
 #define MSR_YUV_FMT(f, c, b, p, h, v) \
 	.fourcc = V4L2_PIX_FMT_##f, .code = c, .kind = MSR_YUV, .cpp = b, \
 	.planes = p, .hsub = h, .vsub = v
 #define MSR_RGB_FMT(f, c, s, b) \
-	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .swizzle = s, .kind = MSR_RGB, .cpp = b, \
-	  .planes = 1, .hsub = 1, .vsub = 1 }
+	.fourcc = V4L2_PIX_FMT_##f, .code = c, .swizzle = s, .kind = MSR_RGB, .cpp = b, \
+	.planes = 1, .hsub = 1, .vsub = 1
 
-/* The codes are the A9's; each format works on either side */
+/* The codes are the A9's, and the A8's; each format works on either side */
 static const struct msr_fmt msr_formats[] = {
 	{ MSR_YUV_FMT(NV12, 0x10, 1, 2, 2, 2) },
 	{ MSR_YUV_FMT(NV16, 0x11, 1, 2, 2, 1) },
@@ -296,22 +350,22 @@ static const struct msr_fmt msr_formats[] = {
 	{ MSR_YUV_FMT(YUYV, 0x08, 2, 1, 2, 1) },
 	/* 10 bits at the top of 16 */
 	{ MSR_YUV_FMT(P010, 0x14, 2, 2, 2, 2), .ten = true },
-	{ MSR_YUV_FMT(Y210, 0x0c, 4, 1, 2, 1), .ten = true },
+	{ MSR_YUV_FMT(Y210, 0x0c, 4, 1, 2, 1), .ten = true, .a9 = true },
 	{ .fourcc = V4L2_PIX_FMT_GREY, .code = 0x0a, .kind = MSR_GREY, .cpp = 1,
 	  .planes = 1, .hsub = 1, .vsub = 1 },
 	/* memory B, G, R, A is 0x03020100 */
-	MSR_RGB_FMT(ABGR32, 0x04, 0x03020100, 4),
-	MSR_RGB_FMT(XBGR32, 0x04, 0x03020100, 4),
-	MSR_RGB_FMT(RGBA32, 0x04, 0x03000102, 4),
-	MSR_RGB_FMT(RGBX32, 0x04, 0x03000102, 4),
-	MSR_RGB_FMT(BGRA32, 0x04, 0x02010003, 4),
-	MSR_RGB_FMT(BGRX32, 0x04, 0x02010003, 4),
-	MSR_RGB_FMT(ARGB32, 0x04, 0x00010203, 4),
-	MSR_RGB_FMT(XRGB32, 0x04, 0x00010203, 4),
-	MSR_RGB_FMT(ARGB2101010, 0x01, 0, 4),
-	MSR_RGB_FMT(RGB565, 0x00, 0, 2),
-	MSR_RGB_FMT(ARGB555, 0x02, 0, 2),
-	MSR_RGB_FMT(XRGB555, 0x02, 0, 2),
+	{ MSR_RGB_FMT(ABGR32, 0x04, 0x03020100, 4) },
+	{ MSR_RGB_FMT(XBGR32, 0x04, 0x03020100, 4) },
+	{ MSR_RGB_FMT(RGBA32, 0x04, 0x03000102, 4) },
+	{ MSR_RGB_FMT(RGBX32, 0x04, 0x03000102, 4) },
+	{ MSR_RGB_FMT(BGRA32, 0x04, 0x02010003, 4) },
+	{ MSR_RGB_FMT(BGRX32, 0x04, 0x02010003, 4) },
+	{ MSR_RGB_FMT(ARGB32, 0x04, 0x00010203, 4) },
+	{ MSR_RGB_FMT(XRGB32, 0x04, 0x00010203, 4) },
+	{ MSR_RGB_FMT(ARGB2101010, 0x01, 0, 4) },
+	{ MSR_RGB_FMT(RGB565, 0x00, 0, 2) },
+	{ MSR_RGB_FMT(ARGB555, 0x02, 0, 2), .a9 = true },
+	{ MSR_RGB_FMT(XRGB555, 0x02, 0, 2), .a9 = true },
 };
 
 /*
@@ -447,6 +501,7 @@ struct msr_pass {
 /**
  * struct msr_dev - the scaler
  * @dev: the platform device
+ * @var: what this scaler has
  * @regs: the block's registers
  * @irq: its interrupt
  * @v4l2_dev: the V4L2 device
@@ -471,6 +526,7 @@ struct msr_pass {
  */
 struct msr_dev {
 	struct device *dev;
+	const struct msr_variant *var;
 	void __iomem *regs;
 	int irq;
 	struct v4l2_device v4l2_dev;
@@ -616,10 +672,15 @@ static struct msr_ctx *file_to_ctx(struct file *file)
 	return container_of(file->private_data, struct msr_ctx, fh);
 }
 
-static const struct msr_fmt *msr_find_fmt(u32 fourcc)
+static bool msr_has_fmt(const struct msr_dev *msr, const struct msr_fmt *f)
+{
+	return msr->var->all_formats || !f->a9;
+}
+
+static const struct msr_fmt *msr_find_fmt(const struct msr_dev *msr, u32 fourcc)
 {
 	for (unsigned int i = 0; i < ARRAY_SIZE(msr_formats); i++)
-		if (msr_formats[i].fourcc == fourcc)
+		if (msr_formats[i].fourcc == fourcc && msr_has_fmt(msr, &msr_formats[i]))
 			return &msr_formats[i];
 	return NULL;
 }
@@ -720,10 +781,10 @@ static u32 msr_pitch_c(const struct msr_fmt *f, u32 bpl)
 	return f->planes == 2 ? bpl * 2 / f->hsub : 0;
 }
 
-/* Packed 4:2:2 destinations have no border fill (iOS's rule) */
-static bool msr_can_fill(const struct msr_fmt *f)
+/* Packed 4:2:2 destinations have no border fill (iOS's rule), nor the A8 */
+static bool msr_can_fill(const struct msr_dev *msr, const struct msr_fmt *f)
 {
-	return f->planes == 2 || f->hsub == 1;
+	return msr->var->cm && (f->planes == 2 || f->hsub == 1);
 }
 
 static bool msr_full(const struct v4l2_rect *r, const struct v4l2_pix_format_mplane *pix)
@@ -990,7 +1051,7 @@ static void msr_reset(struct msr_dev *msr)
 {
 	msr_w(msr, MSR_RESET, 1);
 	msr_w(msr, MSR_RESET, 0);
-	msr_w(msr, MSR_INIT_C00, MSR_INIT_C00_VAL);
+	msr_w(msr, MSR_INIT_C00, msr->var->init_c00);
 	msr_w(msr, MSR_INIT_A0, MSR_INIT_A0_VAL);
 }
 
@@ -1200,6 +1261,8 @@ static void msr_program_cm(struct msr_dev *msr, const struct msr_pipe *p)
 	struct msr_affine a, b;
 	unsigned int i, j;
 
+	if (!msr->var->cm)
+		return;
 	if (!p->cm) {
 		msr_w(msr, MSR_CM_CTRL, 0);
 		msr_w(msr, MSR_CM_IN_CTRL, 0);
@@ -1418,7 +1481,18 @@ static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 ba
 		return;
 	}
 	msr_compute_filter(f, taps, step_y, step_c, sharp_y, sharp_c);
-	__iowrite32_copy(msr->regs + base + MSR_SC_FILTER, f->words, taps * MSR_FILTER_PHASES);
+	if (msr->var->split_filters) {
+		for (unsigned int i = 0; i < taps * MSR_FILTER_PHASES; i++) {
+			s16 y = FIELD_GET(MSR_SC_COEF_Y, f->words[i]);
+			s16 c = FIELD_GET(MSR_SC_COEF_C, f->words[i]);
+
+			msr_w(msr, base + MSR_SC_FILTER + 4 * i, (s32)y);
+			msr_w(msr, base + MSR_SC_FILTER_C + 4 * i, (s32)c);
+		}
+	} else {
+		__iowrite32_copy(msr->regs + base + MSR_SC_FILTER, f->words,
+				 taps * MSR_FILTER_PHASES);
+	}
 	msr_w(msr, base + MSR_SC_INIT_Y, msr_init_phase(step_y));
 	msr_w(msr, base + MSR_SC_INIT_C, msr_init_phase(step_c));
 	msr_w(msr, base + MSR_SC_STEP_Y, FIELD_PREP(MSR_SC_STEP, step_y));
@@ -1511,6 +1585,9 @@ static void msr_program_pass(struct msr_dev *msr, const struct msr_fmt *df,
 	      FIELD_PREP(MSR_PL_OFFSET_YPOS, w->top / df->vsub));
 	msr_w(msr, MSR_DST + MSR_PL_SIZE,
 	      FIELD_PREP(MSR_PL_SIZE_W, w->width) | FIELD_PREP(MSR_PL_SIZE_H, w->height));
+	/* the A8 has its horizontal chroma filter where these are */
+	if (!msr->var->cm)
+		return;
 	msr_w(msr, MSR_BORDER, border ? msr->border : 0);
 	msr_w(msr, MSR_BORDER_ORIGIN_Y,
 	      FIELD_PREP(MSR_PL_SIZE_W, ps->bw) | FIELD_PREP(MSR_PL_SIZE_H, ps->bh));
@@ -1584,6 +1661,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	dma_addr_t sc = s + sbpl * ctx->out_fmt.height;
 	dma_addr_t dc = d + dbpl * ctx->cap_fmt.height;
 	bool turned = rotation & 1;
+	u32 scale_h = msr->var->scale_h;
 	unsigned long flags;
 	s32 sharp_c;
 
@@ -1604,19 +1682,20 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 		down |= MSR_CHROMA_DOWN_V;
 	msr_w(msr, MSR_CHROMA_DOWN, down);
 	msr_w(msr, MSR_DITHER_CTRL, 0);
-	msr_w(msr, MSR_ALPHA, alpha);
-	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
+	if (msr->var->alpha)
+		msr_w(msr, MSR_ALPHA, alpha);
+	msr_w(msr, MSR_DMA_CFG, rotation ? msr->var->dma_cfg_rot : msr->var->dma_cfg);
 	/* RGB runs its channels through both paths: sharpen them all */
 	sharp_c = sf->kind == MSR_RGB ? fx->sharpness : 0;
 	if (turned) {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->width, dh,
 				   p->shsub, p->dvsub, fx->sharpness, sharp_c, false);
-		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->height, dw,
+		msr_program_scaler(msr, &ctx->filter[1], scale_h, MSR_TAPS_H, crop->height, dw,
 				   p->svsub, p->dhsub, fx->sharpness, sharp_c, msr->border);
 	} else {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->height, dh,
 				   p->svsub, p->dvsub, fx->sharpness, sharp_c, false);
-		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->width, dw,
+		msr_program_scaler(msr, &ctx->filter[1], scale_h, MSR_TAPS_H, crop->width, dw,
 				   p->shsub, p->dhsub, fx->sharpness, sharp_c, msr->border);
 	}
 	msr_program_hist(msr, df, compose, hist_win, hist_edges);
@@ -1688,7 +1767,7 @@ static void msr_device_run(void *priv)
 		memcpy(msr->regamma, ctx->regamma, sizeof(msr->regamma));
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	p = msr_ctx_pipe(ctx, &fx);
-	fill = fill && msr_can_fill(ctx->dst) && !msr_full(&compose, &ctx->cap_fmt);
+	fill = fill && msr_can_fill(msr, ctx->dst) && !msr_full(&compose, &ctx->cap_fmt);
 
 	/* a format or crop set while the other queue streamed can be out of range */
 	o = msr_orient(compose.width, compose.height, &p, rotation & 1);
@@ -1919,6 +1998,8 @@ static int msr_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 	for (i = 0; i < ARRAY_SIZE(msr_formats); i++) {
 		const struct msr_fmt *fmt = &msr_formats[i];
 
+		if (!msr_has_fmt(ctx->msr, fmt))
+			continue;
 		if (!V4L2_TYPE_IS_OUTPUT(f->type) && !msr_compatible(ctx->src, fmt))
 			continue;
 		if (n++ < f->index)
@@ -1934,7 +2015,7 @@ static int msr_enum_fmt(struct file *file, void *priv, struct v4l2_fmtdesc *f)
 
 static int msr_enum_framesizes(struct file *file, void *priv, struct v4l2_frmsizeenum *fs)
 {
-	if (fs->index || !msr_find_fmt(fs->pixel_format))
+	if (fs->index || !msr_find_fmt(file_to_ctx(file)->msr, fs->pixel_format))
 		return -EINVAL;
 	fs->type = V4L2_FRMSIZE_TYPE_STEPWISE;
 	fs->stepwise = (struct v4l2_frmsize_stepwise){
@@ -1954,7 +2035,7 @@ static int msr_g_fmt(struct file *file, void *priv, struct v4l2_format *f)
 static const struct msr_fmt *msr_try(struct msr_ctx *ctx, struct v4l2_format *f)
 {
 	struct v4l2_pix_format_mplane *pix = &f->fmt.pix_mp;
-	const struct msr_fmt *fmt = msr_find_fmt(pix->pixelformat);
+	const struct msr_fmt *fmt = msr_find_fmt(ctx->msr, pix->pixelformat);
 	u32 wmin, wmax, hmin, hmax;
 	struct msr_pipe p;
 
@@ -2032,7 +2113,7 @@ static int msr_g_selection(struct file *file, void *priv, struct v4l2_selection 
 			return 0;
 		case V4L2_SEL_TGT_COMPOSE_PADDED:
 			/* what a frame writes */
-			if (!ctx->fill || !msr_can_fill(ctx->dst)) {
+			if (!ctx->fill || !msr_can_fill(ctx->msr, ctx->dst)) {
 				s->r = ctx->compose;
 				return 0;
 			}
@@ -2224,7 +2305,7 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	default:
 		return -EINVAL;
 	}
-	if (!curve)
+	if (!curve || !ctx->msr->var->cm)
 		return msr_set_fx(ctx, &fx, NULL);
 	gamma = ctrl->id == V4L2_CID_GAMMA ? ctrl->val : ctx->gamma->cur.val;
 	tone = ctrl->id == V4L2_CID_APPLE_MSR_TONE_CURVE ? ctrl->p_new.p_u16 :
@@ -2351,17 +2432,22 @@ static const struct v4l2_ctrl_config msr_ctrl_hist = {
 static int msr_ctrls_init(struct msr_ctx *ctx)
 {
 	struct v4l2_ctrl_handler *hdl = &ctx->hdl;
+	bool cm = ctx->msr->var->cm;
 
 	u64 fx_skip = ~0ULL;
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(msr_colorfx); i++)
 		fx_skip &= ~BIT_ULL(msr_colorfx[i].id);
+	/* a curve, in the colour manager */
+	if (!cm)
+		fx_skip |= BIT_ULL(V4L2_COLORFX_SOLARIZATION);
 	v4l2_ctrl_handler_init(hdl, 19);
 	ctx->rotate = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->hflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->vflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
 	/* the alpha of a destination with alpha, from a source without */
-	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ALPHA_COMPONENT, 0, 255, 1, 255);
+	if (ctx->msr->var->alpha)
+		v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ALPHA_COMPONENT, 0, 255, 1, 255);
 	/* the converter's matrix: adjustments and effects, on YCbCr and RGB */
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_BRIGHTNESS, -128, 127, 1, 0);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_CONTRAST, 0, 255, 1, 128);
@@ -2371,18 +2457,23 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 					      V4L2_COLORFX_SET_CBCR, fx_skip, V4L2_COLORFX_NONE);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX_CBCR, 0, 0xffff, 1, 0x8080);
 	/* the colour manager's curve, on RGB: output = input ^ (100 / gamma) */
-	ctx->gamma = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_GAMMA, 10, 1000, 1, 100);
-	ctx->tone = v4l2_ctrl_new_custom(hdl, &msr_ctrl_tone, NULL);
+	if (cm) {
+		ctx->gamma = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_GAMMA, 10, 1000, 1,
+					       100);
+		ctx->tone = v4l2_ctrl_new_custom(hdl, &msr_ctrl_tone, NULL);
+	}
 	/* the scalers' filters: sharpen, or blur below 0 */
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_SHARPNESS, -100, 100, 1, 0);
 	/* letterboxing: the destination outside the compose rectangle */
-	v4l2_ctrl_new_custom(hdl, &msr_ctrl_fill, NULL);
-	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_BG_COLOR, 0, 0xffffff, 1, 0);
-	/* the destination's histogram */
-	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_mode, NULL);
-	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_edges, NULL);
-	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_window, NULL);
-	v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist, NULL);
+	if (cm) {
+		v4l2_ctrl_new_custom(hdl, &msr_ctrl_fill, NULL);
+		v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_BG_COLOR, 0, 0xffffff, 1, 0);
+		/* the destination's histogram */
+		v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_mode, NULL);
+		v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_edges, NULL);
+		v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist_window, NULL);
+		v4l2_ctrl_new_custom(hdl, &msr_ctrl_hist, NULL);
+	}
 	if (hdl->error) {
 		int ret = hdl->error;
 
@@ -2507,6 +2598,7 @@ static int msr_probe(struct platform_device *pdev)
 	if (!msr)
 		return -ENOMEM;
 	msr->dev = dev;
+	msr->var = device_get_match_data(dev);
 	msr->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(msr->regs))
 		return PTR_ERR(msr->regs);
@@ -2589,7 +2681,8 @@ static void msr_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id msr_of_match[] = {
-	{ .compatible = "apple,s8000-scaler" },
+	{ .compatible = "apple,t7000-scaler", .data = &msr_t7000 },
+	{ .compatible = "apple,s8000-scaler", .data = &msr_s8000 },
 	{}
 };
 MODULE_DEVICE_TABLE(of, msr_of_match);

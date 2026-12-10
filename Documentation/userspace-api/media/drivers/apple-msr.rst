@@ -3,8 +3,10 @@
 Apple M2 scaler driver
 ======================
 
-The M2 scaler of the Apple S8000 (A9) is a memory-to-memory scaler, colour
-space converter and rotator. Its driver places the picture in the destination
+The M2 scaler of the Apple T7000 (A8) and S8000 (A9) is a memory-to-memory
+scaler, colour space converter and rotator. The A8's has no colour manager:
+it lacks the fill, the histogram and the curve controls below, and
+``V4L2_COLORFX_SOLARIZATION``. Its driver places the picture in the destination
 with the ``V4L2_SEL_TGT_COMPOSE`` selection target; the rest of the
 destination is left as it is, unless the fill below is on.
 
