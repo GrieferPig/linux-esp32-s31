@@ -21,3 +21,41 @@ Private controls
     target then covers the whole destination. Packed 4:2:2 destinations (YUYV,
     Y210) cannot be filled; for them the control has no effect. Off by
     default.
+
+``V4L2_CID_APPLE_MSR_HISTOGRAM_MODE (menu)``
+    Count a histogram of the destination as the block writes it, after
+    scaling, colour conversion and the effects. The channels are Y, Cb and
+    Cr for YCbCr destinations, R, G and B for RGB ones whatever their byte
+    order, and Y alone for greyscale. Samples are counted as 10-bit values,
+    chroma at the destination's chroma resolution.
+
+.. flat-table::
+    :header-rows:  0
+    :stub-columns: 0
+
+    * - ``V4L2_APPLE_MSR_HISTOGRAM_OFF``
+      - No histogram. This is the default.
+    * - ``V4L2_APPLE_MSR_HISTOGRAM_64_BINS``
+      - 64 bins per channel, bin ``i`` counting the values ``16 * i`` to
+        ``16 * i + 15``.
+    * - ``V4L2_APPLE_MSR_HISTOGRAM_9_BINS``
+      - 9 bins per channel, split by ``V4L2_CID_APPLE_MSR_HISTOGRAM_EDGES``.
+
+``V4L2_CID_APPLE_MSR_HISTOGRAM_EDGES (__u16 array[8])``
+    The bin edges of ``V4L2_APPLE_MSR_HISTOGRAM_9_BINS``: bin ``i`` counts
+    the values above edge ``i - 1`` up to and including edge ``i``, bin 8
+    those above edge 7. The edges are 10-bit values and should rise. The
+    default splits the values into nearly equal parts.
+
+``V4L2_CID_APPLE_MSR_HISTOGRAM_WINDOW (struct v4l2_rect)``
+    The part of the picture that is counted, relative to the top-left
+    corner of the compose rectangle; it is clipped to the picture. The fill
+    of ``V4L2_CID_APPLE_MSR_FILL`` is never counted. The default covers the
+    whole picture.
+
+``V4L2_CID_APPLE_MSR_HISTOGRAM (__u32 array[3][64])``
+    Read-only. The histogram of the last frame this file handle's jobs
+    completed, one row of 64 counts per channel; with 9 bins the rest of
+    each row is 0, as are the rows of channels the destination does not
+    have. To match a histogram to a frame, read it after dequeuing that
+    frame's capture buffer while no other job is queued.
