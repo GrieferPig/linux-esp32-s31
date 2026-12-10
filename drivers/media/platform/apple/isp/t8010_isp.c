@@ -1804,6 +1804,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		 * it keeps its page tables and its first heap there.
 		 */
 		if (ret > fw_size) {
+			release_firmware(fw);
 			ret = -EFBIG;
 			goto fail;
 		}
