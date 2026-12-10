@@ -225,6 +225,7 @@ enum msr_kind {
  * @planes: 2 with a plane of interleaved chroma after the luma one, else 1
  * @hsub: horizontal chroma subsampling, 1 without chroma
  * @vsub: vertical chroma subsampling, 1 without chroma
+ * @ten: 10 bits per sample
  */
 struct msr_fmt {
 	u32 fourcc;
@@ -232,23 +233,25 @@ struct msr_fmt {
 	u32 swizzle;
 	enum msr_kind kind;
 	u8 cpp, planes, hsub, vsub;
+	bool ten;
 };
 
 #define MSR_YUV_FMT(f, c, b, p, h, v) \
-	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .kind = MSR_YUV, .cpp = b, \
-	  .planes = p, .hsub = h, .vsub = v }
+	.fourcc = V4L2_PIX_FMT_##f, .code = c, .kind = MSR_YUV, .cpp = b, \
+	.planes = p, .hsub = h, .vsub = v
 #define MSR_RGB_FMT(f, c, s, b) \
 	{ .fourcc = V4L2_PIX_FMT_##f, .code = c, .swizzle = s, .kind = MSR_RGB, .cpp = b, \
 	  .planes = 1, .hsub = 1, .vsub = 1 }
 
 /* The codes are the A9's; each format works on either side */
 static const struct msr_fmt msr_formats[] = {
-	MSR_YUV_FMT(NV12, 0x10, 1, 2, 2, 2),
-	MSR_YUV_FMT(NV16, 0x11, 1, 2, 2, 1),
-	MSR_YUV_FMT(NV24, 0x12, 1, 2, 1, 1),
-	MSR_YUV_FMT(YUYV, 0x08, 2, 1, 2, 1),
-	MSR_YUV_FMT(P010, 0x14, 2, 2, 2, 2),	/* 10 bits at the top of 16 */
-	MSR_YUV_FMT(Y210, 0x0c, 4, 1, 2, 1),
+	{ MSR_YUV_FMT(NV12, 0x10, 1, 2, 2, 2) },
+	{ MSR_YUV_FMT(NV16, 0x11, 1, 2, 2, 1) },
+	{ MSR_YUV_FMT(NV24, 0x12, 1, 2, 1, 1) },
+	{ MSR_YUV_FMT(YUYV, 0x08, 2, 1, 2, 1) },
+	/* 10 bits at the top of 16 */
+	{ MSR_YUV_FMT(P010, 0x14, 2, 2, 2, 2), .ten = true },
+	{ MSR_YUV_FMT(Y210, 0x0c, 4, 1, 2, 1), .ten = true },
 	{ .fourcc = V4L2_PIX_FMT_GREY, .code = 0x0a, .kind = MSR_GREY, .cpp = 1,
 	  .planes = 1, .hsub = 1, .vsub = 1 },
 	/* memory B, G, R, A is 0x03020100 */
@@ -322,9 +325,12 @@ static const s32 msr_rgb_from_ycc[3][9] = {
 
 /*
  * What a side's samples are, for the converter: RGB, or an encoding (0
- * BT.601, 1 BT.709, 2 BT.2020) and a range. Limited range is taken as
- * Y' = 16/255 + 219/255 Y and C' = 128/255 + 224/255 C, full range as
- * C' = 128/255 + C.
+ * BT.601, 1 BT.709, 2 BT.2020) and a range. The block widens 8-bit samples
+ * to 10 bits (x << 2 | x >> 6), so a sample's value is its code over 255 or
+ * 1023. Limited range is taken as Y' = 16/255 + 219/255 Y and
+ * C' = 128/255 + 224/255 C with 8 bits, Y' = 64/1023 + 876/1023 Y and
+ * C' = 512/1023 + 896/1023 C with 10; full range as C' = 128/255 + C, or
+ * 512/1023 + C.
  */
 #define MSR_CSC_RGB		0
 #define MSR_CSC_YUV(enc, full)	(1 + 2 * (enc) + (full))
@@ -490,11 +496,15 @@ struct msr_ctx {
  * @dvsub: the vertical one
  * @from: what the converter takes, MSR_CSC_RGB or MSR_CSC_YUV()
  * @to: what it delivers
- * @csc: the converter runs: @from and @to differ, or an effect is on
+ * @from10: the source has 10 bits per sample
+ * @to10: the destination has
+ * @csc: the converter runs: @from and @to differ, an effect is on, or 8-bit
+ *	YCbCr becomes 10-bit
  */
 struct msr_pipe {
 	u8 shsub, svsub, dhsub, dvsub;
 	u8 from, to;
+	bool from10, to10;
 	bool csc;
 };
 
@@ -583,9 +593,16 @@ static struct msr_pipe msr_pipe(const struct msr_fmt *sf, const struct v4l2_pix_
 	struct msr_pipe p = {
 		.shsub = sf->hsub, .svsub = sf->vsub,
 		.from = msr_csc_kind(sf, spix), .to = msr_csc_kind(df, dpix),
+		.from10 = sf->ten, .to10 = df->ten,
 	};
 
-	p.csc = sf->kind != MSR_GREY && (p.from != p.to || msr_fx_on(fx));
+	/*
+	 * The block widens 8-bit YCbCr to 10 bits by repeating the top bits:
+	 * that misses the 10-bit ranges by up to 3 codes, the converter gets
+	 * them. Narrowing drops the low bits, which is exact.
+	 */
+	p.csc = sf->kind != MSR_GREY &&
+		(p.from != p.to || msr_fx_on(fx) || (p.from != MSR_CSC_RGB && !p.from10 && p.to10));
 	p.dhsub = p.csc ? 1 : df->hsub;
 	p.dvsub = p.csc ? 1 : df->vsub;
 	return p;
@@ -928,17 +945,27 @@ static struct msr_affine msr_affine_matrix(const s32 *m)
 	return a;
 }
 
-/* A side's samples to full-range YCbCr with centred chroma (@to false), or back */
-static struct msr_affine msr_affine_range(u8 kind, bool to)
+/* The offsets of limited-range luma and of chroma, in 1/255 or 1/1023 */
+static s32 msr_ycc_offset(bool chroma, bool ten)
+{
+	return ten ? MSR_Q_FRAC(chroma ? 512 : 64, 1023) : MSR_Q_FRAC(chroma ? 128 : 16, 255);
+}
+
+/*
+ * A side's samples to full-range YCbCr with centred chroma (@to false), or
+ * back; @ten for 10 bits per sample
+ */
+static struct msr_affine msr_affine_range(u8 kind, bool ten, bool to)
 {
 	bool full = MSR_CSC_FULL(kind);
-	s32 ys = full ? MSR_Q_ONE : MSR_Q_FRAC(255, 219);
-	s32 cs = full ? MSR_Q_ONE : MSR_Q_FRAC(255, 224);
-	s32 yo = full ? 0 : MSR_Q_FRAC(16, 255), co = MSR_Q_FRAC(128, 255);
+	s32 max = ten ? 1023 : 255, sh = ten ? 2 : 0;
+	s32 ys = full ? MSR_Q_ONE : MSR_Q_FRAC(max, 219 << sh);
+	s32 cs = full ? MSR_Q_ONE : MSR_Q_FRAC(max, 224 << sh);
+	s32 yo = full ? 0 : msr_ycc_offset(false, ten), co = msr_ycc_offset(true, ten);
 
 	if (to) {
-		ys = full ? MSR_Q_ONE : MSR_Q_FRAC(219, 255);
-		cs = full ? MSR_Q_ONE : MSR_Q_FRAC(224, 255);
+		ys = full ? MSR_Q_ONE : MSR_Q_FRAC(219 << sh, max);
+		cs = full ? MSR_Q_ONE : MSR_Q_FRAC(224 << sh, max);
 		return (struct msr_affine){ { ys, 0, 0, 0, cs, 0, 0, 0, cs }, { yo, co, co } };
 	}
 	return (struct msr_affine){
@@ -1003,7 +1030,7 @@ static void msr_program_csc(struct msr_dev *msr, const struct msr_pipe *p,
 	if (p->from == MSR_CSC_RGB)
 		a = msr_affine_matrix(msr_ycc_from_rgb[ref]);
 	else
-		a = msr_affine_range(p->from, false);
+		a = msr_affine_range(p->from, p->from10, false);
 	b = msr_affine_fx(fx);
 	msr_affine_mul(&a, &b, &a);
 	if (p->to == MSR_CSC_RGB) {
@@ -1016,12 +1043,12 @@ static void msr_program_csc(struct msr_dev *msr, const struct msr_pipe *p,
 			b = msr_affine_matrix(msr_ycc_from_rgb[MSR_CSC_ENC(p->to)]);
 			msr_affine_mul(&a, &b, &a);
 		}
-		b = msr_affine_range(p->to, true);
+		b = msr_affine_range(p->to, p->to10, true);
 		msr_affine_mul(&a, &b, &a);
 	}
 	if (p->from != MSR_CSC_RGB) {
-		pre[0] = MSR_CSC_FULL(p->from) ? 0 : -MSR_Q_FRAC(16, 255);
-		pre[1] = -MSR_Q_FRAC(128, 255);
+		pre[0] = MSR_CSC_FULL(p->from) ? 0 : -msr_ycc_offset(false, p->from10);
+		pre[1] = -msr_ycc_offset(true, p->from10);
 		pre[2] = pre[1];
 	}
 	for (i = 0; i < 3; i++) {
@@ -1122,7 +1149,7 @@ static u32 msr_border_color(const struct msr_fmt *df, const struct v4l2_pix_form
 		memcpy(c, rgb, sizeof(c));
 	} else {
 		struct msr_affine a = msr_affine_matrix(msr_ycc_from_rgb[MSR_CSC_ENC(kind)]);
-		struct msr_affine r = msr_affine_range(kind, true);
+		struct msr_affine r = msr_affine_range(kind, df->ten, true);
 
 		msr_affine_mul(&a, &r, &a);
 		for (i = 0; i < 3; i++) {
@@ -1133,8 +1160,15 @@ static u32 msr_border_color(const struct msr_fmt *df, const struct v4l2_pix_form
 			c[i] = DIV_S64_ROUND_CLOSEST(v, MSR_Q_ONE);
 		}
 	}
-	/* 8 bits, as the colour comes, widened as the block widens samples */
+	/*
+	 * 10 bits for a 10-bit destination, else 8, as the colour comes, widened
+	 * as the block widens samples
+	 */
 	for (i = 0; i < 3; i++) {
+		if (df->ten) {
+			c[i] = clamp(DIV_ROUND_CLOSEST(c[i] * 1023, MSR_Q_ONE), 0, 1023);
+			continue;
+		}
 		c[i] = clamp(DIV_ROUND_CLOSEST(c[i] * 255, MSR_Q_ONE), 0, 255);
 		c[i] = c[i] << 2 | c[i] >> 6;
 	}
