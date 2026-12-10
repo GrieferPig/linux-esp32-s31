@@ -591,8 +591,15 @@ jobs_lock_all_objs(struct drm_exec *exec, struct pvr_job_data *job_data,
 		if (err)
 			return err;
 
+		/* A geometry and a fragment job of one submission share the HWRT
+		 * and each add a fence to it (update_job_resvs()). Reservations
+		 * do not add up: preparing it again for the second job still
+		 * guarantees one free slot only, so reserve for every job, as
+		 * for the VM.
+		 */
 		if (!vm_only && job->hwrt) {
-			err = drm_exec_prepare_obj(exec, pvr_hwrt_data_resv_obj(job->hwrt), 1);
+			err = drm_exec_prepare_obj(exec, pvr_hwrt_data_resv_obj(job->hwrt),
+						   job_count);
 			if (err)
 				return err;
 		}
