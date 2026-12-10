@@ -346,10 +346,12 @@ static const s32 msr_rgb_from_ycc[3][9] = {
  * @hue: chroma rotation, in degrees
  * @colorfx: the V4L2_CID_COLORFX effect
  * @cbcr: the V4L2_CID_COLORFX_CBCR chroma, Cb << 8 | Cr
+ * @sharpness: the scalers' sharpening, in 1/50, or blur below 0, in 1/100
  */
 struct msr_fx {
 	s32 brightness, contrast, saturation, hue;
 	u32 colorfx, cbcr;
+	s32 sharpness;
 };
 
 #define MSR_FX_DEFAULT ((struct msr_fx){ .contrast = 128, .saturation = 128, .cbcr = 0x8080 })
@@ -437,10 +439,13 @@ struct msr_dev {
  * struct msr_filter - a scaler's filter registers, as computed for its steps
  * @step_y: the luma step they are for, 0 before the first frame
  * @step_c: the chroma step
+ * @sharp_y: the luma sharpness they are for
+ * @sharp_c: the chroma sharpness
  * @words: register i * 32 + p, tap i of phase p: chroma << 16 | luma
  */
 struct msr_filter {
 	u32 step_y, step_c;
+	s32 sharp_y, sharp_c;
 	u32 words[MSR_TAPS_H * MSR_FILTER_PHASES];
 };
 
@@ -869,6 +874,33 @@ static void msr_filter_phase(u32 step, unsigned int taps, unsigned int p, s16 *o
 	out[big] += left;
 }
 
+/*
+ * One phase with the sharpness: unsharp masking, c + k (c - g), where g is
+ * the filter for half the bandwidth. Positive @sharp gives k = sharp / 50,
+ * up to 2; negative blurs, k = sharp / 100, down to g alone. Flat areas still
+ * come through unchanged; the overshoot at edges clamps at black.
+ */
+static void msr_filter_taps(u32 step, unsigned int taps, unsigned int p, s32 sharp, s16 *out)
+{
+	s16 g[MSR_TAPS_H];
+	s32 k, left = MSR_COEF_ONE;
+	unsigned int t, big = 0;
+
+	msr_filter_phase(step, taps, p, out);
+	if (!sharp)
+		return;
+	msr_filter_phase(2 * max_t(u32, step, MSR_STEP_ONE), taps, p, g);
+	/* k in 1/100 */
+	k = sharp > 0 ? 2 * sharp : sharp;
+	for (t = 0; t < taps; t++) {
+		out[t] += DIV_ROUND_CLOSEST(k * (out[t] - g[t]), 100);
+		left -= out[t];
+		if (abs(out[t]) > abs(out[big]))
+			big = t;
+	}
+	out[big] += left;
+}
+
 /* ---- the block ---- */
 
 static void msr_reset(struct msr_dev *msr)
@@ -1089,20 +1121,25 @@ static u32 msr_init_phase(u32 step)
 	return FIELD_PREP(MSR_SC_INIT, (u32)init & FIELD_MAX(MSR_SC_INIT));
 }
 
-/* A scaler's filters for its steps, computed again only when they change */
-static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step_y, u32 step_c)
+/*
+ * A scaler's filters for its steps and sharpness, computed again only when
+ * they change
+ */
+static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step_y, u32 step_c,
+			       s32 sharp_y, s32 sharp_c)
 {
 	s16 y[MSR_TAPS_H], c[MSR_TAPS_H];
 	unsigned int t, p;
 
-	if (f->step_y == step_y && f->step_c == step_c)
+	if (f->step_y == step_y && f->step_c == step_c && f->sharp_y == sharp_y &&
+	    f->sharp_c == sharp_c)
 		return;
 	for (p = 0; p < MSR_FILTER_PHASES; p++) {
-		msr_filter_phase(step_y, taps, p, y);
-		if (step_c == step_y)
+		msr_filter_taps(step_y, taps, p, sharp_y, y);
+		if (step_c == step_y && sharp_c == sharp_y)
 			memcpy(c, y, sizeof(c));
 		else
-			msr_filter_phase(step_c, taps, p, c);
+			msr_filter_taps(step_c, taps, p, sharp_c, c);
 		for (t = 0; t < taps; t++)
 			f->words[t * MSR_FILTER_PHASES + p] =
 				FIELD_PREP(MSR_SC_COEF_C, (u16)c[t]) |
@@ -1110,19 +1147,25 @@ static void msr_compute_filter(struct msr_filter *f, unsigned int taps, u32 step
 	}
 	f->step_y = step_y;
 	f->step_c = step_c;
+	f->sharp_y = sharp_y;
+	f->sharp_c = sharp_c;
 }
 
-/* One scaler: the filters for its luma and chroma steps, the steps and phases */
+/*
+ * One scaler: the filters for its luma and chroma steps and the sharpness,
+ * the steps and phases. Sharpening needs it on, as does the fill (@on).
+ */
 static void msr_program_scaler(struct msr_dev *msr, struct msr_filter *f, u32 base,
-			       unsigned int taps, u32 src, u32 dst, u8 ssub, u8 dsub, bool on)
+			       unsigned int taps, u32 src, u32 dst, u8 ssub, u8 dsub,
+			       s32 sharp_y, s32 sharp_c, bool on)
 {
 	u32 step_y = msr_step(src, dst), step_c = msr_step(src / ssub, dst / dsub);
 
-	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE && !on) {
+	if (step_y == MSR_STEP_ONE && step_c == MSR_STEP_ONE && !sharp_y && !sharp_c && !on) {
 		msr_w(msr, base + MSR_SC_ENABLE, 0);
 		return;
 	}
-	msr_compute_filter(f, taps, step_y, step_c);
+	msr_compute_filter(f, taps, step_y, step_c, sharp_y, sharp_c);
 	__iowrite32_copy(msr->regs + base + MSR_SC_FILTER, f->words, taps * MSR_FILTER_PHASES);
 	msr_w(msr, base + MSR_SC_INIT_Y, msr_init_phase(step_y));
 	msr_w(msr, base + MSR_SC_INIT_C, msr_init_phase(step_c));
@@ -1240,6 +1283,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	dma_addr_t dc = d + dbpl * ctx->cap_fmt.height;
 	bool turned = rotation & 1;
 	unsigned long flags;
+	s32 sharp_c;
 
 	u32 down = 0;
 
@@ -1259,16 +1303,18 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr_w(msr, MSR_DITHER_CTRL, 0);
 	msr_w(msr, MSR_ALPHA, alpha);
 	msr_w(msr, MSR_DMA_CFG, MSR_DMA_CFG_DEFAULT);
+	/* RGB runs its channels through both paths: sharpen them all */
+	sharp_c = sf->kind == MSR_RGB ? fx->sharpness : 0;
 	if (turned) {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->width, dh,
-				   p->shsub, p->dvsub, false);
+				   p->shsub, p->dvsub, fx->sharpness, sharp_c, false);
 		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->height, dw,
-				   p->svsub, p->dhsub, msr->border);
+				   p->svsub, p->dhsub, fx->sharpness, sharp_c, msr->border);
 	} else {
 		msr_program_scaler(msr, &ctx->filter[0], MSR_SCALE_V, MSR_TAPS_V, crop->height, dh,
-				   p->svsub, p->dvsub, false);
+				   p->svsub, p->dvsub, fx->sharpness, sharp_c, false);
 		msr_program_scaler(msr, &ctx->filter[1], MSR_SCALE_H, MSR_TAPS_H, crop->width, dw,
-				   p->shsub, p->dhsub, msr->border);
+				   p->shsub, p->dhsub, fx->sharpness, sharp_c, msr->border);
 	}
 	msr_program_pass(msr, df, &msr->pass[0]);
 
@@ -1827,6 +1873,9 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	case V4L2_CID_COLORFX_CBCR:
 		fx.cbcr = ctrl->val;
 		break;
+	case V4L2_CID_SHARPNESS:
+		fx.sharpness = ctrl->val;
+		break;
 	case V4L2_CID_BG_COLOR:
 	case V4L2_CID_APPLE_MSR_FILL:
 		spin_lock_irqsave(&ctx->msr->hw_lock, flags);
@@ -1863,7 +1912,7 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(msr_colorfx); i++)
 		fx_skip &= ~BIT_ULL(msr_colorfx[i].id);
-	v4l2_ctrl_handler_init(hdl, 12);
+	v4l2_ctrl_handler_init(hdl, 13);
 	ctx->rotate = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->hflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->vflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
@@ -1877,6 +1926,8 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 	v4l2_ctrl_new_std_menu(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX, V4L2_COLORFX_SET_CBCR,
 			       fx_skip, V4L2_COLORFX_NONE);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX_CBCR, 0, 0xffff, 1, 0x8080);
+	/* the scalers' filters: sharpen, or blur below 0 */
+	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_SHARPNESS, -100, 100, 1, 0);
 	/* letterboxing: the destination outside the compose rectangle */
 	v4l2_ctrl_new_custom(hdl, &msr_ctrl_fill, NULL);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_BG_COLOR, 0, 0xffffff, 1, 0);

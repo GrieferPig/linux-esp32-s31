@@ -8,6 +8,10 @@ space converter and rotator. Its driver places the picture in the destination
 with the ``V4L2_SEL_TGT_COMPOSE`` selection target; the rest of the
 destination is left as it is, unless the fill below is on.
 
+Besides the rotation, flip and colour controls, ``V4L2_CID_SHARPNESS`` goes
+from -100 to 100: positive values sharpen through the scaling filters,
+negative ones blur, and 0 leaves the filters as plain scaling filters.
+
 Private controls
 ----------------
 
