@@ -263,12 +263,19 @@
 /*
  * Both boards' ADT name the controller multi-touch,j99a, personality K1F18,2
  * (multi-touch hid-merge-personality).
+ *
+ * The panel reports portrait coordinates, 2048 across the short edge and
+ * 2732 along the long one, but the display scans out landscape (2732x2048,
+ * the Home button on the right). Turn the touch reports a quarter turn to
+ * match the display.
  */
 &touchscreen {
 	compatible = "apple,j99a-touchscreen";
 	firmware-name = "apple/j99a-touch-K1F18,2.z2fw";
 	touchscreen-size-x = <2048>;
 	touchscreen-size-y = <2732>;
+	touchscreen-inverted-x;
+	touchscreen-swapped-x-y;
 };
 
 /*
