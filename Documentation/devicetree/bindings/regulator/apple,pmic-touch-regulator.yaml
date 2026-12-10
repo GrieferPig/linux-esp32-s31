@@ -49,6 +49,7 @@ properties:
       - apple,autumn-cam-sphere-regulator
       - apple,autumn-cam0-regulator
       - apple,autumn-cam1-regulator
+      - apple,chestnut-lcd-regulator
       - apple,chestnut-touch-hv-regulator
       - apple,d2089-oscar-clk32-regulator
       - apple,d2089-oscar-core-regulator
