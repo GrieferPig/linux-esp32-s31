@@ -13,7 +13,7 @@
 
 /dts-v1/;
 
-#include "s5l8955x.dtsi"
+#include "s5l8955x-ipad4.dtsi"
 
 / {
 	compatible = "apple,p102ap", "apple,s5l8955x", "apple,s5l8950x", "apple,arm";
