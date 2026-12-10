@@ -1400,6 +1400,11 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 
 /* power */
 
+static void isp_unmap(void *addr)
+{
+	iounmap((void __iomem __force *)addr);
+}
+
 /* a reference clock's register, 0 for one the SoC does not have */
 static u32 isp_refclk_rd(struct t8010_isp *isp, unsigned int n)
 {
@@ -4390,9 +4395,19 @@ static int isp_probe(struct platform_device *pdev)
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "pmgr-refclk");
 	if (!res)
 		return -EINVAL;
-	isp->refclk = devm_ioremap(dev, res->start, resource_size(res));
-	if (!isp->refclk)
-		return -ENOMEM;
+	/* not requested, so map it as the bus asks (nonposted-mmio) ourselves */
+	if (res->flags & IORESOURCE_MEM_NONPOSTED) {
+		isp->refclk = ioremap_np(res->start, resource_size(res));
+		if (!isp->refclk)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, isp_unmap, (void __force *)isp->refclk);
+		if (ret)
+			return ret;
+	} else {
+		isp->refclk = devm_ioremap(dev, res->start, resource_size(res));
+		if (!isp->refclk)
+			return -ENOMEM;
+	}
 
 	if (WARN_ON(isp->soc->n_rails > ARRAY_SIZE(isp->rails)))
 		return -EINVAL;
