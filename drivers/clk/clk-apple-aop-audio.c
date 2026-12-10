@@ -368,7 +368,10 @@ static int aop_audio_probe(struct platform_device *pdev)
 	amp = audio->t8020 && of_property_present(dev->of_node, "#sound-dai-cells");
 	if (amp) {
 		ret = aop_audio_attach_dev(audio, AOP_AUDIO_DEV_AMPM, "attach AmpM");
-		if (ret)
+		/* as mca0: attached by an earlier bind, it stays so */
+		if (ret == -EIO)
+			dev_dbg(dev, "AmpM was attached before\n");
+		else if (ret)
 			return ret;
 		ret = devm_snd_soc_register_component(dev, &aop_audio_amp_component,
 						      &aop_audio_amp_dai, 1);
