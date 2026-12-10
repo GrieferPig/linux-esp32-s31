@@ -67,8 +67,13 @@
 
 		cpu {
 			sound-dai = <&mca 8>, <&mca 0>;
-			/* ADT mca2a: slots 12 and 13 (the codec's ASP3 RX ch 8/9) */
-			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 0>;
+			/*
+			 * ADT mca2a: slots 12 and 13 (the codec's ASP3 RX ch 8/9),
+			 * the speakers; slot 14 (ASP3 RX ch7), a third channel the
+			 * codec passes to the Taptic Engine's amplifier. Stereo
+			 * streams use the first two only.
+			 */
+			dai-tdm-slot-tx-mask = <0 0 0 0 0 0 0 0 0 0 0 0 1 1 1>;
 		};
 
 		codec {
@@ -109,7 +114,7 @@
 	aop_audio: aop-audio {
 		compatible = "apple,t8020-aop-audio";
 		#clock-cells = <0>;
-		/* the bottom speaker amplifier, which the AOP runs */
+		/* the bottom speaker's and the Taptic Engine's amplifiers, which the AOP runs */
 		#sound-dai-cells = <0>;
 	};
 };
