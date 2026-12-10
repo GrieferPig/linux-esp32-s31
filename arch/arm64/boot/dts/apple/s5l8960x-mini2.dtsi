@@ -51,8 +51,25 @@
 	};
 };
 
+/*
+ * The panel supply: ADT displayport function-lcd_ldo, AP GPIO 118, the same
+ * on the J85, J86, J87 and the mini 3's J85m, J86m, J87m. iBoot leaves it
+ * on; simpledrm keeps it on while awake and turns it off in system sleep, as
+ * iOS does.
+ */
+/ {
+	panel_ldo: regulator-panel-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-ldo";
+		gpio = <&pinctrl 118 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0 &ps_dp>;
+	lcd-supply = <&panel_ldo>;
 };
 
 &i2c0 {
