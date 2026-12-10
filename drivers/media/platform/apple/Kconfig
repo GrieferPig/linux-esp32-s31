@@ -17,3 +17,5 @@ config VIDEO_APPLE_H4ISP
 	  iPhone 5 and writes YUYV frames.  Two V4L2 capture devices, one a
 	  camera.  Needs the ISP's firmware (apple/h4isp-firmware.bin, the
 	  same on all) and the sensors' set-files from iOS.
+
+source "drivers/media/platform/apple/vxd/Kconfig"
