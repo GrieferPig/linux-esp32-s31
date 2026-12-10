@@ -21,11 +21,13 @@
 #define UART_NR		4
 
 #define ESP32S3_ACM_TX_FIFO_SIZE	64
+#define ESP32S3_ACM_RX_FIFO_SIZE	64
 
 #define USB_SERIAL_JTAG_EP1_REG		0x00
 #define USB_SERIAL_JTAG_EP1_CONF_REG	0x04
 #define USB_SERIAL_JTAG_WR_DONE				BIT(0)
 #define USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE		BIT(1)
+#define USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL	BIT(2)
 #define USB_SERIAL_JTAG_INT_ST_REG	0x0c
 #define USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ST	BIT(2)
 #define USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ST		BIT(3)
@@ -35,8 +37,6 @@
 #define USB_SERIAL_JTAG_INT_CLR_REG	0x14
 #define USB_SERIAL_JTAG_IN_EP1_ST_REG	0x2c
 #define USB_SERIAL_JTAG_IN_EP1_WR_ADDR			GENMASK(8, 2)
-#define USB_SERIAL_JTAG_OUT_EP1_ST_REG	0x3c
-#define USB_SERIAL_JTAG_OUT_EP1_REC_DATA_CNT		GENMASK(22, 16)
 
 static const struct of_device_id esp32s3_acm_dt_ids[] = {
 	{
@@ -89,11 +89,11 @@ static u32 esp32s3_acm_tx_fifo_cnt(struct uart_port *port)
 	return FIELD_GET(USB_SERIAL_JTAG_IN_EP1_WR_ADDR, status);
 }
 
-static u32 esp32s3_acm_rx_fifo_cnt(struct uart_port *port)
+static bool esp32s3_acm_rx_fifo_ready(struct uart_port *port)
 {
-	u32 status = esp32s3_acm_read(port, USB_SERIAL_JTAG_OUT_EP1_ST_REG);
-
-	return FIELD_GET(USB_SERIAL_JTAG_OUT_EP1_REC_DATA_CNT, status);
+	/* ESP-IDF LL uses the live EP1 status, not the last USB packet size. */
+	return esp32s3_acm_read(port, USB_SERIAL_JTAG_EP1_CONF_REG) &
+	       USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL;
 }
 
 /* return TIOCSER_TEMT when transmitter is not busy */
@@ -123,16 +123,13 @@ static void esp32s3_acm_stop_tx(struct uart_port *port)
 static void esp32s3_acm_rxint(struct uart_port *port)
 {
 	struct tty_port *tty_port = &port->state->port;
-	u32 rx_fifo_cnt = esp32s3_acm_rx_fifo_cnt(port);
 	unsigned long flags;
 	u32 i;
 
-	if (!rx_fifo_cnt)
-		return;
-
 	spin_lock_irqsave(&port->lock, flags);
 
-	for (i = 0; i < rx_fifo_cnt; ++i) {
+	for (i = 0; i < ESP32S3_ACM_RX_FIFO_SIZE &&
+		    esp32s3_acm_rx_fifo_ready(port); ++i) {
 		u32 rx = esp32s3_acm_read(port, USB_SERIAL_JTAG_EP1_REG);
 
 		++port->icount.rx;
@@ -140,7 +137,8 @@ static void esp32s3_acm_rxint(struct uart_port *port)
 	}
 	spin_unlock_irqrestore(&port->lock, flags);
 
-	tty_flip_buffer_push(tty_port);
+	if (i)
+		tty_flip_buffer_push(tty_port);
 }
 
 static void esp32s3_acm_push(struct uart_port *port)
@@ -331,7 +329,7 @@ static void esp32s3_acm_poll_put_char(struct uart_port *port, unsigned char c)
 
 static int esp32s3_acm_poll_get_char(struct uart_port *port)
 {
-	if (esp32s3_acm_rx_fifo_cnt(port))
+	if (esp32s3_acm_rx_fifo_ready(port))
 		return esp32s3_acm_read(port, USB_SERIAL_JTAG_EP1_REG);
 	else
 		return NO_POLL_CHAR;

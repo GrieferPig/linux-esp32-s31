@@ -1753,12 +1753,23 @@ static int esp32_uart_probe(struct platform_device *pdev)
 		}
 	}
 
-	esp32_uart_ports[port->line] = sport;
+	/*
+	 * uart_add_one_port() calls set_mctrl() before tty startup. The
+	 * APB-to-core REG_UPDATE handshake needs the UART clock for this
+	 * initial access too. Startup and console own independent refs.
+	 */
+	ret = clk_prepare_enable(sport->clk);
+	if (ret)
+		goto err_port;
 
+	esp32_uart_ports[port->line] = sport;
 	platform_set_drvdata(pdev, port);
 
 	ret = uart_add_one_port(&esp32_uart_reg, port);
+	clk_disable_unprepare(sport->clk);
 	if (ret) {
+		esp32_uart_ports[port->line] = NULL;
+		platform_set_drvdata(pdev, NULL);
 #if IS_ENABLED(CONFIG_SERIAL_ESP32_UHCI)
 		if (variant->uhci_dma)
 			goto err_dma;
