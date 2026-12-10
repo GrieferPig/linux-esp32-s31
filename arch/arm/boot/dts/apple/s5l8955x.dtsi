@@ -370,5 +370,77 @@
 			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
 			status = "okay";
 		};
+
+		/*
+		 * The GPU's power states, GFX_SYS then GFX: P103's sgx node has
+		 * clock-gates <0x40 0x41>, and pmgr device-clocks "GFX" (0x40)
+		 * lists power-state indices 0x09 and 0x0a (0xf101024 and
+		 * 0xf101028), the A5's and A6's; "GFX-FAST" (0x41) has none.
+		 * GFX takes GFX_SYS as its parent, so that GFX goes off first
+		 * when nothing holds them at boot (clk_disable_unused, with
+		 * apple-sgx a module not loaded yet) and GFX_SYS is on before
+		 * it is.  A child finds its parent by the parent's
+		 * clock-output-names, which must be its node name.
+		 */
+		gfx_sys_ps: gfx-sys-ps@f101024 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101024 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx-sys-ps";
+			status = "okay";
+		};
+
+		gfx_ps: gfx-ps@f101028 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101028 0x4>;
+			clocks = <&gfx_sys_ps>;
+			clock-output-names = "gfx-ps";
+			status = "okay";
+		};
+
+		/*
+		 * PowerVR SGX554MP4 (P103's ADT /arm-io/sgx: "gpu,s5l8955x",
+		 * "gpu,s5l8950x", IRQ 49; the ADT's second window, 0xf10b000,
+		 * left out as on the A5 and A6).  The A5's and A6's register
+		 * banks: 0 broadcast and write-only (a read hangs the bus), 1
+		 * the master, 2 + n core n, four cores in 0x18000.  Only its own
+		 * compatible: with the A6's, apple-sgx would start the A6's
+		 * microkernel on it.  apple-sgx identifies it and goes no
+		 * further unless asked.  No brn_31195 in the ADT.
+		 */
+		sgx: gpu@5100000 {
+			compatible = "apple,s5l8955x-sgx";
+			reg = <0x5100000 0x18000>;
+			interrupts = <49>;
+			clocks = <&gfx_sys_ps>, <&gfx_ps>;
+			clock-names = "gfx_sys", "gfx";
+			status = "okay";
+		};
+
+		/*
+		 * Display controller (P103's ADT /arm-io/clcd, "clcd,s5l8955x":
+		 * reg 0xa100000 + 0x7000, then 0x9200000 + 0x2000 and four more
+		 * windows; interrupts 43, 42 and 36; clock gate 0x5c), which
+		 * iBoot leaves scanning out the boot framebuffer over eDP.  As
+		 * on the A6, for apple-sgx's KMS: UI-0, layer 0, whose base is
+		 * at +0x44; the window apple-sgx reads the scan position from;
+		 * and the display pipe's general control at +0x1000 of reg 0,
+		 * with the pipe's interrupt, ADT interrupts[0].  iOS 10.2.1's
+		 * AppleH5GCLCD on this board reads layer 0's base at +0x4044
+		 * and enables the VBI, bit 0, at +0x1028 from the same base,
+		 * and clears it at +0x102c, as the A6's does.  No driver binds
+		 * this node; apple-sgx moves layer 0 only from the boot
+		 * framebuffer's address, which it reads back first, and
+		 * simpledrm keeps scanning out iBoot's framebuffer.
+		 */
+		clcd: display-controller@a104000 {
+			compatible = "apple,s5l8955x-clcd", "apple,s5l8940x-clcd";
+			reg = <0xa104000 0x1000>, <0x9200000 0x1000>,
+			      <0xa101000 0x1000>;
+			interrupts = <43>;
+			status = "okay";
+		};
 	};
 };
