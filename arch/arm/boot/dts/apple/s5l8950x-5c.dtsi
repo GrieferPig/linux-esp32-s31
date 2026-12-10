@@ -1,0 +1,451 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPhone 5c (N48 / iPhone5,3 and N49 / iPhone5,4, S5L8950X / Apple A6):
+ * what the two models share. Everything below was checked against the
+ * iOS 10.3.3 (14G60) DeviceTree.n48ap.img3 and DeviceTree.n49ap.img3 ADTs.
+ * Compared with the iPhone 5 (s5l8950x-5.dtsi), the iPhone 5c moves
+ * touchscreen analog power to the Chestnut display PMU (@27), puts the ambient
+ * light sensor on I2C2 (@29), updates the gyro mount matrix, CS35L19
+ * speaker-config, I2C1 accelerometer options (bma282 @19 / ap2dh @1d), and
+ * sets ISP sensor-type 18.
+ */
+
+#include "s5l8950x.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	aliases {
+		serial0 = &uart6;
+		bluetooth0 = &bluetooth;
+		touchscreen0 = &touchscreen;
+		wifi0 = &wifi;
+		als0 = &als;
+	};
+
+	camera_vdd: regulator-camera {
+		compatible = "regulator-fixed";
+		regulator-name = "camera-cam0-ldo";
+		gpio = <&gpio 38 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+	};
+
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;
+
+		home {
+			label = "Home";
+			gpios = <&gpio 0 1>;
+			linux,code = <172>;	/* KEY_HOMEPAGE */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		hold {
+			label = "Hold";
+			gpios = <&gpio 1 1>;
+			linux,code = <116>;	/* KEY_POWER */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		volume-up {
+			label = "Volume Up";
+			gpios = <&gpio 2 1>;
+			linux,code = <115>;	/* KEY_VOLUMEUP */
+			debounce-interval = <20>;
+		};
+
+		volume-down {
+			label = "Volume Down";
+			gpios = <&gpio 3 1>;
+			linux,code = <114>;	/* KEY_VOLUMEDOWN */
+			debounce-interval = <20>;
+		};
+	};
+
+	gpio-keys-switch {
+		compatible = "gpio-keys";
+
+		ringer-switch {
+			label = "Ringer Switch";
+			gpios = <&gpio 4 1>;
+			linux,code = <113>;	/* KEY_MUTE */
+			debounce-interval = <50>;
+		};
+	};
+
+	pmu-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&pmu_adc 0x02>, <&pmu_adc 0x08>, <&pmu_adc 0x0a>,
+			      <&pmu_adc 0x0b>, <&pmu_adc 0x0c>, <&pmu_adc 0x0d>,
+			      <&pmu_adc 0x0e>;
+	};
+
+	thermal-zones {
+		die0-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				die0_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die0_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		die1-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 3>;
+
+			trips {
+				die1_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die1_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+&gpio {
+	uart3_pins: uart3-pins {
+		pins = "gpio32", "gpio33", "gpio34", "gpio35";
+		function = "periph";
+	};
+
+	camera_clk_pins: camera-clk-pins {
+		pins = "gpio75", "gpio77";
+		function = "periph";
+	};
+
+	camera_clk_idle: camera-clk-idle {
+		pins = "gpio75", "gpio77";
+		function = "gpio";
+	};
+};
+
+&uart6_ps {
+	status = "okay";
+};
+
+&uart6 {
+	status = "okay";
+};
+
+&cdma_ps {
+	status = "okay";
+};
+
+&audio_ps {
+	status = "okay";
+};
+
+&i2s2_ps {
+	status = "okay";
+};
+
+&mca_ps {
+	status = "okay";
+};
+
+&audio {
+	apple,speaker-amps = <&spk_amp>;
+	status = "okay";
+};
+
+&i2c0_ps {
+	status = "okay";
+};
+
+&i2c1_ps {
+	status = "okay";
+};
+
+&i2c2_ps {
+	status = "okay";
+};
+
+&spi1_ps {
+	status = "okay";
+};
+
+&uart3_ps {
+	status = "okay";
+};
+
+&uart5_ps {
+	status = "okay";
+};
+
+&dwi_ps {
+	status = "okay";
+};
+
+&dwi {
+	status = "okay";
+};
+
+&touchclk {
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+
+	pmu: pmu@74 {
+		compatible = "apple,pmu-d1972";
+		reg = <0x74>;
+		system-power-controller;
+		gpio-controller;
+		#gpio-cells = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/* multi-touch function-power_ldo = 0x0213, LDO 19: 0x23 bit 0x40. */
+		touch_ldo: touch_ldo@23 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x23>;
+			mask = <0x40>;
+			enable = <0x40>;
+		};
+
+		/* BCM4334 WL_REG_ON: PMU GPIO 10 (0x68 + 10 = 0x72), bit 1. */
+		wlan_reg_on: wlan_reg_on@72 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x72>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
+		charger@3f {
+			compatible = "apple,pmu-d1972-charger";
+			reg = <0x3f>;
+		};
+
+		/* isp function-focus_ldo = PMU LDO 3 (0x0303): 0x21 bit 0x02. */
+		focus_ldo: focus_ldo@21 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x21>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
+		pmu_adc: adc@48 {
+			compatible = "apple,d1972-adc";
+			reg = <0x48>;
+			#io-channel-cells = <1>;
+		};
+	};
+
+	/*
+	 * Display PMU (ADT display-pmu,chestnut @0x27):
+	 * multi-touch function-power_ana = dpLE(0x0302), reg 0x05 bit 0x10.
+	 */
+	display-pmu@27 {
+		compatible = "apple,pmu-chestnut";
+		reg = <0x27>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		touch_ana: touch_ana@5 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x05>;
+			mask = <0x10>;
+			enable = <0x10>;
+		};
+	};
+
+	backlight: backlight@63 {
+		compatible = "apple,lm3534-backlight";
+		reg = <0x63>;
+		apple,dwi = <&dwi>;
+	};
+
+	gyroscope@6a {
+		compatible = "apple,ap3gdl-d5";
+		reg = <0x6a>;
+		interrupt-parent = <&gpio>;
+		interrupts = <67 IRQ_TYPE_LEVEL_HIGH>,
+			     <225 IRQ_TYPE_LEVEL_HIGH>;
+		st,drdy-int-pin = <2>;
+		mount-matrix = "0", "-1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "-1";
+	};
+
+	spk_amp: amp@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&gpio 42 1>;
+		cirrus,independent-reset;
+		cirrus,keepalive-gpios = <&gpio 9 0>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		apple,speaker-config = /bits/ 8 <0xaa 0x30 0x02 0x70 0x6a 0x80
+						 0x30 0x1e 0x02 0x04 0x14 0x89
+						 0x80 0x10 0x74 0x03 0x05 0xd0
+						 0x04 0x40>;
+	};
+};
+
+&i2c1 {
+	status = "okay";
+
+	/* Second-source ST accelerometer (ADT accelerometer1, ap2dh). */
+	accelerometer@1d {
+		compatible = "st,lis2dh12-accel";
+		reg = <0x1d>;
+	};
+
+	compass@c {
+		compatible = "asahi-kasei,ak8963";
+		reg = <0x0c>;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	als: light-sensor@29 {
+		compatible = "amstaos,tsl2581";
+		reg = <0x29>;
+	};
+};
+
+&spi1 {
+	status = "okay";
+
+	touchscreen: touch@0 {
+		compatible = "apple,n42-z2-multitouch";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		spi-cs-setup-delay-ns = <10000>;
+		spi-cs-hold-delay-ns = <10000>;
+		generation = <1>;
+		firmware-name = "apple/z2-n48.bin";
+		apple,fll-mval = <0x17d3>;
+		apple,ref-clk-div-val = <2>;
+		apple,firmware-execute-address = <0x10003400>;
+		apple,calibration-address = <0x10009000>;
+		apple,scan-start-report = [9b 0b 0b 02];
+		hv-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		reset-gpios = <&gpio 231 0>;
+		cs-gpios = <&gpio 49 0>;
+		irq-gpios = <&gpio 201 1>;
+		touchscreen-inverted-y;
+		clocks = <&touchclk>;
+	};
+};
+
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pins>;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "brcm,bcm4334-bt";
+		shutdown-gpios = <&pmu 8 0>;
+		device-wakeup-gpios = <&gpio 7 0>;
+		max-speed = <1500000>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+
+&hdq {
+	status = "okay";
+};
+
+&fmi0_ps {
+	status = "okay";
+};
+
+&fmi0_bch_ps {
+	status = "okay";
+};
+
+&fmi1_ps {
+	status = "okay";
+};
+
+&fmi1_bch_ps {
+	status = "okay";
+};
+
+&fmi_dll_ps {
+	status = "okay";
+};
+
+&nand {
+	status = "okay";
+};
+
+&otgphy {
+	hsic-supply = <&wlan_reg_on>;
+};
+
+&ehci {
+	apple,hsic-ports = <0x8>;
+	status = "okay";
+
+	wifi: wifi@4 {
+		compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
+		reg = <4>;
+		apple,host-ready-gpios = <&gpio 54 0>;
+		apple,device-ready-gpios = <&gpio 57 0>;
+	};
+};
+
+&isp_ps {
+	status = "okay";
+};
+
+&isp {
+	vdd-supply = <&camera_vdd>;
+	focus-supply = <&focus_ldo>;
+	pinctrl-names = "active", "idle";
+	pinctrl-0 = <&camera_clk_pins>;
+	pinctrl-1 = <&camera_clk_idle>;
+	rear-enable-gpios = <&gpio 74 GPIO_ACTIVE_HIGH>;
+	front-enable-gpios = <&gpio 76 GPIO_ACTIVE_HIGH>;
+	strobe-power-gpios = <&gpio 94 GPIO_ACTIVE_HIGH>;
+	apple,sensor-type = <18>;
+	status = "okay";
+};
