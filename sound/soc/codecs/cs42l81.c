@@ -17,13 +17,16 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
+#include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
+#include <linux/interrupt.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/spi/spi.h>
+#include <sound/jack.h>
 #include <sound/pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -78,7 +81,24 @@
 #define CS42L81_INT_STATUS2	0x002f
 #define CS42L81_INT_STATUS2_PDN_DONE	BIT(7)
 #define CS42L81_INT_STATUS3	0x0033
+/*
+ * Headphone detect block, 0x0070-0x007c (iOS AppleCSHTDCodecMikey, which
+ * AppleCS42L81Mikey points at register 0x0070). 0x007b and 0x007c latch its
+ * events and drive the interrupt line; 0x0079 and 0x007a mask them.
+ */
+#define CS42L81_HSDET_CTL0	0x0070
+#define CS42L81_HSDET_CTL1	0x0071
+#define CS42L81_HSDET_CTL3	0x0073
+#define CS42L81_HSDET_CTL4	0x0074
+#define CS42L81_HSDET_CTL5	0x0075
+#define CS42L81_HSDET_CTL6	0x0076
+#define CS42L81_HSDET_STATUS	0x0077
+#define CS42L81_HSDET_STATUS_PLUG	BIT(7)
+#define CS42L81_JACK_SETTLE_MS		3000	/* after a core power-up */
+#define CS42L81_HSDET_MASK4	0x0079	/* bits 7:5 mask INT_STATUS4 7:5 */
+#define CS42L81_HSDET_MASK5	0x007a
 #define CS42L81_INT_STATUS4	0x007b
+#define CS42L81_INT_STATUS4_PLUG	GENMASK(6, 5)
 #define CS42L81_INT_STATUS5	0x007c
 #define CS42L81_INT_STATUS6	0x0106
 /* Playback mixer bus n source: 0x19 + slot selects ASP RX slot. */
@@ -212,6 +232,12 @@ struct cs42l81 {
 	unsigned int adc_vol;	/* control value, 0..CS42L81_ADC_VOL_MAX */
 	unsigned int adc_switch;
 	bool adc_on;
+
+	/* headphone jack */
+	struct snd_soc_component *component;
+	struct snd_soc_jack *jack;
+	struct mutex jack_lock;	/* jack */
+	struct delayed_work jack_work;
 };
 
 static int cs42l81_bus_write(void *context, unsigned int reg, unsigned int val)
@@ -552,6 +578,38 @@ static void cs42l81_clear_status(struct cs42l81 *cs)
 		regmap_read(cs->regmap, regs[i], &val);
 }
 
+/*
+ * iOS AppleCSHTDCodecMikey's detection enable, then its interrupt masks
+ * with only the plug events unmasked. hp-detect-invert, the boot-arg that
+ * would flip the plug bit, is not set by any device tree.
+ */
+static void cs42l81_jack_init(struct cs42l81 *cs)
+{
+	struct regmap *map = cs->regmap;
+	unsigned int val;
+
+	regmap_update_bits(map, CS42L81_HSDET_CTL4, 0x18, 0x08);
+	regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x40, 0x40);
+	regmap_read(map, CS42L81_INT_STATUS4, &val);
+	regmap_read(map, CS42L81_INT_STATUS5, &val);
+	regmap_update_bits(map, CS42L81_HSDET_CTL1, 0x21, 0x21);
+	regmap_update_bits(map, CS42L81_HSDET_CTL5, 0xc0, 0x80);
+	regmap_write(map, CS42L81_HSDET_CTL3, 0xc0);
+	regmap_update_bits(map, CS42L81_HSDET_CTL1, 0x21, 0x20);
+	regmap_write(map, CS42L81_HSDET_CTL6, 0x8f);
+
+	/* iOS setMode(3): nothing plugged in, or plain headphones */
+	regmap_write(map, CS42L81_HSDET_CTL0, 0x01);
+	regmap_update_bits(map, CS42L81_HSDET_CTL1, 0xc0, 0xc0);
+	regmap_write(map, CS42L81_HSDET_CTL4, 0x03);
+	regmap_update_bits(map, CS42L81_HSDET_CTL5, 0x3f, 0x36);
+	fsleep(10000);
+
+	regmap_update_bits(map, CS42L81_HSDET_MASK4, 0xe0,
+			   0xe0 & ~CS42L81_INT_STATUS4_PLUG);
+	regmap_update_bits(map, CS42L81_HSDET_MASK5, 0xfb, 0xfb);
+}
+
 static int cs42l81_core_power_up(struct cs42l81 *cs)
 {
 	struct regmap *map = cs->regmap;
@@ -596,6 +654,10 @@ static int cs42l81_core_power_up(struct cs42l81 *cs)
 	regmap_update_bits(map, CS42L81_CLK_CTL, 0xcf, CS42L81_CLK_CTL_PROVIDER);
 	regmap_clear_bits(map, CS42L81_ASP_CLK, 0xc0);
 	regmap_clear_bits(map, CS42L81_ASP_PWR, 0x10);
+
+	/* iOS enables jack detection here, before taking the core out of PDN */
+	if (cs->spi->irq > 0)
+		cs42l81_jack_init(cs);
 
 	regmap_update_bits(map, CS42L81_PWR_CTL1,
 			   CS42L81_PWR_CTL1_PDN | CS42L81_PWR_CTL1_BIT2,
@@ -1084,7 +1146,149 @@ static struct snd_soc_dai_driver cs42l81_dai = {
 	.symmetric_sample_bits = 1,
 };
 
+/* iOS AppleCSCodecMikey: headphones are in while 0x0077 bit 7 is set */
+static void cs42l81_jack_report(struct cs42l81 *cs)
+{
+	unsigned int val;
+
+	if (regmap_read(cs->regmap, CS42L81_HSDET_STATUS, &val))
+		return;
+
+	dev_dbg(cs->dev, "plug status %#x\n", val);
+
+	guard(mutex)(&cs->jack_lock);
+	if (cs->jack)
+		snd_soc_jack_report(cs->jack,
+				    val & CS42L81_HSDET_STATUS_PLUG ?
+				    SND_JACK_HEADPHONE : 0,
+				    SND_JACK_HEADPHONE);
+}
+
+/* The control port is only known to work with MCLK running (probe). */
+static irqreturn_t cs42l81_irq(int irq, void *data)
+{
+	struct cs42l81 *cs = data;
+	unsigned int st4 = 0, st5 = 0;
+
+	if (clk_prepare_enable(cs->mclk))
+		return IRQ_NONE;
+
+	/* latched, read to clear */
+	regmap_read(cs->regmap, CS42L81_INT_STATUS4, &st4);
+	regmap_read(cs->regmap, CS42L81_INT_STATUS5, &st5);
+	dev_dbg(cs->dev, "interrupt status %#x %#x\n", st4, st5);
+
+	if (st4 | st5)
+		cs42l81_jack_report(cs);
+
+	clk_disable_unprepare(cs->mclk);
+	return st4 | st5 ? IRQ_HANDLED : IRQ_NONE;
+}
+
+static void cs42l81_jack_work(struct work_struct *work)
+{
+	struct cs42l81 *cs = container_of(work, struct cs42l81, jack_work.work);
+
+	if (!clk_prepare_enable(cs->mclk)) {
+		cs42l81_jack_report(cs);
+		clk_disable_unprepare(cs->mclk);
+	}
+}
+
+static int cs42l81_set_jack(struct snd_soc_component *component,
+			    struct snd_soc_jack *jack, void *data)
+{
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	scoped_guard(mutex, &cs->jack_lock)
+		cs->jack = jack;
+
+	if (jack && !clk_prepare_enable(cs->mclk)) {
+		cs42l81_jack_report(cs);
+		clk_disable_unprepare(cs->mclk);
+	}
+	return 0;
+}
+
+/* lets a generic card that lists the codec in its aux-devs create the jack */
+static int cs42l81_get_jack_type(struct snd_soc_component *component)
+{
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	return cs->spi->irq > 0 ? SND_JACK_HEADPHONE : 0;
+}
+
+/*
+ * Detection only runs with the core powered. iOS keeps the core up while
+ * the system is awake, so do the same when there is a jack interrupt.
+ */
+static int cs42l81_component_probe(struct snd_soc_component *component)
+{
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	if (cs->spi->irq <= 0)
+		return 0;
+
+	cs->component = component;
+	return snd_soc_dapm_force_enable_pin(snd_soc_component_to_dapm(component),
+					     "Core");
+}
+
+static void cs42l81_component_remove(struct snd_soc_component *component)
+{
+	struct cs42l81 *cs = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&cs->jack_lock);
+	cs->jack = NULL;
+	cs->component = NULL;
+}
+
+/* let the core power down over system sleep, and look again on wake */
+static int cs42l81_suspend(struct device *dev)
+{
+	struct cs42l81 *cs = dev_get_drvdata(dev);
+	struct snd_soc_dapm_context *dapm;
+
+	if (!cs->component)
+		return 0;
+
+	cancel_delayed_work_sync(&cs->jack_work);
+	disable_irq(cs->spi->irq);
+	dapm = snd_soc_component_to_dapm(cs->component);
+	snd_soc_dapm_disable_pin(dapm, "Core");
+	snd_soc_dapm_sync(dapm);
+	return 0;
+}
+
+static int cs42l81_resume(struct device *dev)
+{
+	struct cs42l81 *cs = dev_get_drvdata(dev);
+	struct snd_soc_dapm_context *dapm;
+
+	if (!cs->component)
+		return 0;
+
+	dapm = snd_soc_component_to_dapm(cs->component);
+	snd_soc_dapm_force_enable_pin(dapm, "Core");
+	snd_soc_dapm_sync(dapm);
+	enable_irq(cs->spi->irq);
+
+	/*
+	 * After the core comes back, an unplug made during sleep reaches
+	 * 0x0077 about 2 s later and raises no interrupt: look again then.
+	 */
+	queue_delayed_work(system_freezable_wq, &cs->jack_work,
+			   msecs_to_jiffies(CS42L81_JACK_SETTLE_MS));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(cs42l81_pm, cs42l81_suspend, cs42l81_resume);
+
 static const struct snd_soc_component_driver cs42l81_component = {
+	.probe = cs42l81_component_probe,
+	.remove = cs42l81_component_remove,
+	.set_jack = cs42l81_set_jack,
+	.get_jack_type = cs42l81_get_jack_type,
 	.controls = cs42l81_controls,
 	.num_controls = ARRAY_SIZE(cs42l81_controls),
 	.dapm_widgets = cs42l81_widgets,
@@ -1187,6 +1391,28 @@ static int cs42l81_spi_probe(struct spi_device *spi)
 	if (ret)
 		return ret;
 
+	ret = devm_mutex_init(dev, &cs->jack_lock);
+	if (ret)
+		return ret;
+
+	if (spi->irq > 0) {
+		ret = clk_prepare_enable(cs->mclk);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to enable MCLK\n");
+		cs42l81_jack_init(cs);
+		clk_disable_unprepare(cs->mclk);
+
+		ret = devm_delayed_work_autocancel(dev, &cs->jack_work,
+						   cs42l81_jack_work);
+		if (ret)
+			return ret;
+
+		ret = devm_request_threaded_irq(dev, spi->irq, NULL, cs42l81_irq,
+						IRQF_ONESHOT, dev_name(dev), cs);
+		if (ret)
+			return dev_err_probe(dev, ret, "failed to request IRQ\n");
+	}
+
 	return devm_snd_soc_register_component(dev, &cs42l81_component,
 					       &cs42l81_dai, 1);
 }
@@ -1207,6 +1433,7 @@ static struct spi_driver cs42l81_spi_driver = {
 	.driver = {
 		.name = "cs42l81",
 		.of_match_table = cs42l81_of_match,
+		.pm = pm_sleep_ptr(&cs42l81_pm),
 	},
 	.probe = cs42l81_spi_probe,
 	.id_table = cs42l81_spi_ids,
