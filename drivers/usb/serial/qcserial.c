@@ -25,6 +25,7 @@ enum qcserial_layouts {
 	QCSERIAL_G1K = 1,	/* Gobi 1000 */
 	QCSERIAL_SWI = 2,	/* Sierra Wireless */
 	QCSERIAL_HWI = 3,	/* Huawei */
+	QCSERIAL_MAV10 = 4,	/* Apple Mav10 (MDM9625M) */
 };
 
 #define DEVICE_G1K(v, p) \
@@ -33,6 +34,8 @@ enum qcserial_layouts {
 	USB_DEVICE(v, p), .driver_info = QCSERIAL_SWI
 #define DEVICE_HWI(v, p) \
 	USB_DEVICE(v, p), .driver_info = QCSERIAL_HWI
+#define DEVICE_MAV10(v, p) \
+	USB_DEVICE(v, p), .driver_info = QCSERIAL_MAV10
 
 static const struct usb_device_id id_table[] = {
 	/* Gobi 1000 devices */
@@ -190,6 +193,9 @@ static const struct usb_device_id id_table[] = {
 
 	/* Huawei devices */
 	{DEVICE_HWI(0x03f0, 0x581d)},	/* HP lt4112 LTE/HSPA+ Gobi 4G Modem (Huawei me906e) */
+
+	/* Apple Mav10 (MDM9625M) composite AMSS mode */
+	{DEVICE_MAV10(0x05c6, 0x9011)},
 
 	{ }				/* Terminating entry */
 };
@@ -401,6 +407,10 @@ static int qcprobe(struct usb_serial *serial, const struct usb_device_id *id)
 				intf->desc.bInterfaceSubClass,
 				intf->desc.bInterfaceProtocol);
 		}
+		break;
+	case QCSERIAL_MAV10:
+		if (nintf != 11 || ifnum > 2)
+			altsetting = -1;
 		break;
 	default:
 		dev_err(dev, "unsupported device layout type: %lu\n",
