@@ -4,6 +4,7 @@
  * Deliberately expose neither arbitrary GPIO matrix writes nor a GPIO chip.
  */
 #include <linux/bitfield.h>
+#include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/gpio/driver.h>
 #include <linux/io.h>
@@ -94,6 +95,7 @@ struct p4_group {
 	u8 iomux_func;
 	bool lp;
 	bool usbfs_device;
+	bool arm_output;
 };
 
 static const unsigned int display_i2c_pins[] = { 7, 8 };	/* SDA, SCL */
@@ -356,13 +358,19 @@ static const struct p4_group p4_groups[] = {
 	{ "i2s1", i2s_codec_pins, i2s1_routes, ARRAY_SIZE(i2s_codec_pins) },
 	{ "i2s2", i2s_codec_pins, i2s2_routes, ARRAY_SIZE(i2s_codec_pins) },
 	{ "pcnt0", pcnt0_pins, pcnt0_routes, ARRAY_SIZE(pcnt0_pins) },
-	{ "ledc0", ledc0_pins, ledc0_routes, ARRAY_SIZE(ledc0_pins) },
-	{ "mcpwm0", mcpwm_pins, mcpwm0_routes, ARRAY_SIZE(mcpwm_pins) },
-	{ "mcpwm1", mcpwm_pins, mcpwm1_routes, ARRAY_SIZE(mcpwm_pins) },
+	{ "ledc0", ledc0_pins, ledc0_routes, ARRAY_SIZE(ledc0_pins),
+	  .arm_output = true },
+	{ "mcpwm0", mcpwm_pins, mcpwm0_routes, ARRAY_SIZE(mcpwm_pins),
+	  .arm_output = true },
+	{ "mcpwm1", mcpwm_pins, mcpwm1_routes, ARRAY_SIZE(mcpwm_pins),
+	  .arm_output = true },
 	{ "rmt-loopback", rmt_pins, rmt_routes, ARRAY_SIZE(rmt_pins) },
-	{ "twai0-loopback", twai_pins, twai0_routes, ARRAY_SIZE(twai_pins) },
-	{ "twai1-loopback", twai_pins, twai1_routes, ARRAY_SIZE(twai_pins) },
-	{ "twai2-loopback", twai_pins, twai2_routes, ARRAY_SIZE(twai_pins) },
+	{ "twai0-loopback", twai_pins, twai0_routes, ARRAY_SIZE(twai_pins),
+	  .arm_output = true },
+	{ "twai1-loopback", twai_pins, twai1_routes, ARRAY_SIZE(twai_pins),
+	  .arm_output = true },
+	{ "twai2-loopback", twai_pins, twai2_routes, ARRAY_SIZE(twai_pins),
+	  .arm_output = true },
 };
 
 #define P4_PIN(n) PINCTRL_PIN(n, "GPIO" #n)
@@ -387,6 +395,7 @@ struct p4_pinctrl {
 	void __iomem *iomux;
 	void __iomem *lp_gpio;
 	void __iomem *lp_iomux;
+	DECLARE_BITMAP(armed_outputs, P4_GPIO_NR);
 };
 
 static int p4_group_count(struct pinctrl_dev *pctldev)
@@ -512,6 +521,7 @@ static int p4_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
 		void __iomem *pad = pc->gpio + GPIO_PIN_CTRL(pin);
 
 		/* Park in high impedance while routing this board-owned pad. */
+		clear_bit(pin, pc->armed_outputs);
 		writel(BIT(pin % 32), pc->gpio +
 		       (pin >= 32 ? GPIO_ENABLE1_CLR : GPIO_ENABLE_CLR));
 		writel(GPIO_OUT_SW_EN | GPIO_OUT_SW, pc->gpio + GPIO_OUT_SEL(pin));
@@ -542,9 +552,31 @@ static int p4_set_mux(struct pinctrl_dev *pctldev, unsigned int function,
 			val |= IO_MUX_PU;
 		writel(val, mux);
 
-		if (route->out != P4_SIGNAL_NONE)
+		if (route->out != P4_SIGNAL_NONE) {
 			writel(route->out, pc->gpio + GPIO_OUT_SEL(pin));
+			if (pg->arm_output) {
+				/*
+				 * ESP32-P4 ROM gpio_matrix_out() arms the pad
+				 * after connecting PWM/TWAI. Leave OE set to
+				 * the peripheral, and disarm the pad on release.
+				 */
+				set_bit(pin, pc->armed_outputs);
+				writel(BIT(pin % 32), pc->gpio +
+				       (pin >= 32 ? GPIO_ENABLE1_SET :
+				        GPIO_ENABLE_SET));
+			}
+		}
 	}
+	return 0;
+}
+
+static int p4_free_mux(struct pinctrl_dev *pctldev, unsigned int pin)
+{
+	struct p4_pinctrl *pc = pinctrl_dev_get_drvdata(pctldev);
+
+	if (test_and_clear_bit(pin, pc->armed_outputs))
+		writel(BIT(pin % 32), pc->gpio +
+		       (pin >= 32 ? GPIO_ENABLE1_CLR : GPIO_ENABLE_CLR));
 	return 0;
 }
 
@@ -625,6 +657,7 @@ static const struct pinctrl_ops p4_pctl_ops = {
 };
 
 static const struct pinmux_ops p4_pmx_ops = {
+	.free = p4_free_mux,
 	.get_functions_count = p4_group_count,
 	.get_function_name = p4_group_name,
 	.get_function_groups = p4_function_groups,
