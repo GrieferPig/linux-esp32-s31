@@ -1205,6 +1205,73 @@
 			power-domains = <&ps_apcie_gp>;
 			status = "disabled";
 		};
+
+		/*
+		 * The camera ISP's DARTs (ADT dart-isp: LLT, BLK and RT, with an
+		 * SMMU after the first two that is left alone), one stream each,
+		 * on one interrupt. They hang off ISP_SYS. Only the ISP uses them,
+		 * and it needs its board's camera platform, so a board with
+		 * cameras enables them with it. Not yet, though: iBoot leaves
+		 * ISP_SYS with its device-disable bit set, nothing clears it yet,
+		 * and these DARTs probing behind it hung the iPhone XR at boot.
+		 */
+		dart_isp0: iommu@22ba88000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba88000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp1: iommu@22ba90000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba90000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		dart_isp2: iommu@22ba98000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x2ba98000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_isp_sys>;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		/*
+		 * The camera ISP (ADT isp, isp,t8020): its registers split around
+		 * the DARTs as on the A11, and the PMGR's ISP_REF0..2_CLK_CFG, the
+		 * sensors' reference clocks. It sits behind the last of the ISP's
+		 * own power states, so powering it off resets its CPU while the
+		 * DARTs stay up. The board gives its camera platform (ADT isp
+		 * sensor-type), the camera PMU's reset line, the reference
+		 * clock pads and its firmware (iOS's adc-petra-<board>), and
+		 * enables it.
+		 */
+		isp: isp@22a000000 {
+			compatible = "apple,t8020-isp";
+			reg = <0x2 0x2a000000 0x0 0x1a88000>,
+			      <0x2 0x2ba9c000 0x0 0x3f1000>,
+			      <0x2 0x3b040210 0x0 0xc>;
+			reg-names = "isp", "isp-hi", "pmgr-refclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 153 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_isp_c8>, <&ps_ispsens0>, <&ps_ispsens1>,
+					<&ps_ispsens2>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2";
+			iommus = <&dart_isp0 0>, <&dart_isp1 0>, <&dart_isp2 0>;
+			status = "disabled";
+		};
 	};
 
 	timer {
