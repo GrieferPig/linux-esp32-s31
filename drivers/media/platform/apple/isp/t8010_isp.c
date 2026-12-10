@@ -299,8 +299,8 @@ struct isp_soc {
 	u32 pmu_stop;			/* the gates' stop value if not 0xffff; then never 0 */
 	u16 doorbell;			/* in misc, if not 0x500; the IRQ clear is 0xc after */
 	unsigned int n_pmu_gates;
-	u16 pmu_busy[2];		/* outstanding transactions */
-	u32 pmu_busy_mask;		/* their bits; 0: the whole register */
+	u16 pmu_busy[2];		/* separate outstanding transaction registers */
+	u32 pmu_busy_mask;		/* outstanding transaction bits in each gate */
 	const struct isp_cpu *cpu;
 	unsigned int n_refclk;		/* the sensors' reference clocks (PMGR) */
 	const struct isp_reg_val *power_on;	/* written once the clocks are on */
@@ -1417,6 +1417,29 @@ static void isp_post(struct t8010_isp *isp, struct isp_chan *c, u16 op, u32 len)
 	isp_doorbell(isp, c);
 }
 
+static void isp_drain_pmu(struct t8010_isp *isp)
+{
+	const struct isp_soc *soc = isp->soc;
+	unsigned int i;
+	u32 v;
+
+	for (i = 0; i < soc->n_pmu_gates; i++)
+		isp_wr(isp, soc->pmu_gates[i], 0);
+	if (soc->pmu_busy_mask) {
+		for (i = 0; i < soc->n_pmu_gates; i++) {
+			u32 gate = soc->pmu_gates[i];
+
+			if (readl_poll_timeout(isp_reg(isp, gate), v, !(v & soc->pmu_busy_mask),
+					       1000, 10000))
+				dev_warn(isp->dev, "ISP transactions still pending at %#x (%#x)\n",
+					 gate, v);
+		}
+	} else if (readl_poll_timeout(isp_reg(isp, soc->pmu_busy[0]), v, !v, 1000, 100000) ||
+		   readl_poll_timeout(isp_reg(isp, soc->pmu_busy[1]), v, !v, 1000, 100000)) {
+		dev_warn(isp->dev, "ISP transactions still pending\n");
+	}
+}
+
 /*
  * iOS's deinit: STOP, then POWER_DOWN with the scratch handshake: the firmware
  * stops its tasks, cleans its caches and parks in wfi. Then nothing in the
@@ -1425,8 +1448,6 @@ static void isp_post(struct t8010_isp *isp, struct isp_chan *c, u16 op, u32 len)
  */
 static bool isp_power_down_fw(struct t8010_isp *isp)
 {
-	u32 busy = isp->soc->pmu_busy_mask ?: ~0U;
-	unsigned int i;
 	u32 v;
 
 	isp_cmd_simple(isp, CMD_STOP, 8, NULL, 0, NULL);
@@ -1438,15 +1459,8 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 		return false;
 	}
 	usleep_range(10000, 11000);
-	if (!isp->soc->pmu_stop) {
-		for (i = 0; i < isp->soc->n_pmu_gates; i++)
-			isp_wr(isp, isp->soc->pmu_gates[i], 0);
-		if (readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[0]), v,
-				       !(v & busy), 1000, 100000) ||
-		    readl_poll_timeout(isp_reg(isp, isp->soc->pmu_busy[1]), v,
-				       !(v & busy), 1000, 100000))
-			dev_warn(isp->dev, "ISP transactions still pending\n");
-	}
+	if (!isp->soc->pmu_stop)
+		isp_drain_pmu(isp);
 	isp_wr(isp, ISP_IRQ_ENABLE(isp), 0);
 	isp_wr(isp, ISP_GPIO(isp, 1), MAGIC_WARM);	/* the next boot halts the CPU first */
 	dev_dbg(isp->dev, "firmware powered down\n");
@@ -4901,7 +4915,7 @@ static const struct isp_soc isp_s8000 = {
 
 /*
  * The A7 (S5L8960X, version 3): AppleH6CamIn's other path, the A8's CPU
- * window, two PMU gate pairs with the busy count in 0x1c's top byte, the
+ * window, two PMU gate pairs with a busy count in each gate's top byte, the
  * reference clocks lower in the PMGR, no rails in the ADT and a 3 MB firmware
  * buffer.
  *
@@ -4956,7 +4970,6 @@ static const struct isp_soc isp_s5l8960x = {
 	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
 	.pmu_gates = isp_s5l8960x_pmu_gates,
 	.n_pmu_gates = ARRAY_SIZE(isp_s5l8960x_pmu_gates),
-	.pmu_busy = { 0x1c, 0x1c },
 	.pmu_busy_mask = 0xff000000,
 	.cpu = &isp_cpu_a7,
 	.clocks_on = 0x20080,
