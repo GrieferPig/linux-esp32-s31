@@ -14,11 +14,13 @@ description:
   surface and writes a destination surface, scaling, converting colour space,
   dithering and rotating on the way. It has no firmware and reaches memory
   through a DART of its own. Apple has used it since the S5L8960X (A7); the
-  S8000 and S8003 (A9) have the third revision.
+  T7000 (A8) has the second revision, the S8000 and S8003 (A9) the third.
 
 properties:
   compatible:
-    const: apple,s8000-scaler
+    enum:
+      - apple,t7000-scaler
+      - apple,s8000-scaler
 
   reg:
     maxItems: 1
