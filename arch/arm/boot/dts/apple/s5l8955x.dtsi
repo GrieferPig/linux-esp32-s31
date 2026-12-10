@@ -221,11 +221,27 @@
 		};
 
 		/*
+		 * CDMA's power state: P103's pmgr device-clocks give CDMA (id
+		 * 0x31) power-state index 0x1f, the A6's.  The NAND controller
+		 * below reads pages through CDMA, and it is on for every iPad 4,
+		 * so this is too.
+		 */
+		cdma_ps: cdma-ps@f10107c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10107c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "cdma_ps";
+			status = "okay";
+		};
+
+		/*
 		 * NAND: ADT /arm-io/flash-controller0 ("fmi,s5l8955x",
 		 * "fmi,s5l8950x", "fmi,s5l8920x"), the A6's controller at the same
 		 * windows: FMI, FMC, ECC for bus 0, then bus 1, IRQs 33 and 34.
 		 * The ADT's seventh window, the FMI DLL at 0x1000000 (0x10 bytes),
-		 * is not used by the driver and not mapped.
+		 * is not used by the driver and not described; the node's seventh
+		 * region is the CDMA engine instead (below).
 		 *
 		 * Read-only through the S5L8950X entry: no program or erase path,
 		 * and the packages are never reset to SDR.  Never add
@@ -235,6 +251,16 @@
 		 * geometry the driver does not know registers nothing.  The boot
 		 * chain lives in the same NAND (boot-from-nand 1), so nothing may
 		 * write it.
+		 *
+		 * Page data can also move by CDMA, the engine at 0x7000000 (ADT
+		 * /arm-io/cdma, cdma-version 5) behind its power state cdma_ps.
+		 * The ADT gives the flash controller no dma-channels; the
+		 * channels are those the P103's own iOS 10.2.1 uses for every
+		 * FMI data-FIFO transfer in its IOP firmware (EmbeddedIOP for
+		 * s5l8950xiop), as iBoot does on the A6: FMI0's FIFO
+		 * (0x31200014) on channel 5, request 0, and FMI1's (0x31300014)
+		 * on channel 7, request 2.  The driver uses them only when asked
+		 * to and falls back to PIO.
 		 */
 		/*
 		 * I2C gates: ADT i2c0..2 clock-gates 0x29, 0x2a, 0x2b, which the
@@ -318,10 +344,12 @@
 			      <0x1280000 0x1000>,	/* ECC0 */
 			      <0x1300000 0x1000>,	/* FMI1 */
 			      <0x1340000 0x1000>,	/* FMC1 */
-			      <0x1380000 0x1000>;	/* ECC1 */
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0x7000000 0x2d000>;	/* CDMA */
 			interrupts = <33>, <34>;
 			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
-				 <&fmi1_bch_ps>, <&fmi_dll_ps>;
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>, <&cdma_ps>;
+			apple,dma-channels = <5 0>, <7 2>;
 			status = "okay";
 		};
 
