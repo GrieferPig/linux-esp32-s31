@@ -261,18 +261,19 @@
 
 		tristar_charger: charger@180 {
 			compatible = "apple,j71b-tristar-charger", "apple,tristar-charger";
-			reg = <0x180 0x10>, <0xa00 0x04>, <0x4000 0x03>;
-			reg-names = "status", "control", "adc";
+			reg = <0x180 0x10>, <0xa00 0x04>;
+			reg-names = "status", "control";
 			/* Its voltage maximum bounds the pack window. */
 			monitored-battery = <&battery_info>;
+			io-channels = <&pmu_adc 1>;
+			io-channel-names = "adc";
 			interrupt-parent = <&pmu_gpio>;
 			/*
-			 * The PMU line, ADC done, then the events the iPadOS
+			 * The PMU line, then the events the iPadOS
 			 * charger subscribes to, except RTC event 16, which
 			 * belongs to the RTC alarm.
 			 */
 			interrupts = <240 IRQ_TYPE_EDGE_RISING>,
-				     <176 IRQ_TYPE_EDGE_RISING>,
 				     <40 IRQ_TYPE_EDGE_RISING>,
 				     <41 IRQ_TYPE_EDGE_RISING>,
 				     <42 IRQ_TYPE_EDGE_RISING>,
@@ -289,6 +290,20 @@
 					remote-endpoint = <&usbdev_role>;
 				};
 			};
+		};
+
+		/*
+		 * The D2365's ADC, shared by the charger's brick ID and the
+		 * temperature inputs. Which thermistor inputs are populated
+		 * is board wiring: no iio-hwmon list until this board's
+		 * Apple device tree has been read.
+		 */
+		pmu_adc: adc@4000 {
+			compatible = "apple,d2365-adc";
+			reg = <0x4000 0x14a>;
+			interrupt-parent = <&pmu_gpio>;
+			interrupts = <176 IRQ_TYPE_EDGE_RISING>;
+			#io-channel-cells = <1>;
 		};
 
 		nvmem@5000 {
