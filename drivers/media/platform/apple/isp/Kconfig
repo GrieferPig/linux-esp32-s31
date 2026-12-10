@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config VIDEO_APPLE_T8010_ISP
-	tristate "Apple A7, A8, A9, A10 and A11 camera ISP"
+	tristate "Apple A7, A8, A9, A10, A11 and A12 camera ISP"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on IOMMU_API && DEBUG_FS && VIDEO_DEV && LEDS_CLASS && MEDIA_CONTROLLER
 	select VIDEOBUF2_V4L2
@@ -13,7 +13,8 @@ config VIDEO_APPLE_T8010_ISP
 	  (apple/isp-s8000.bin) and the A7's, A8's and A8X's
 	  (apple/isp-s5l8960x.bin) have capture devices without camera
 	  controls so far. The A11's ISP takes its firmware per board (the
-	  device tree's firmware-name).
+	  device tree's firmware-name), and so does the A12's, which has a
+	  rear camera capture device without camera controls so far.
 
 	  To compile this driver as a module, choose M here: the module will be
 	  called t8010_isp.
