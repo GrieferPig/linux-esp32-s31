@@ -201,7 +201,8 @@ properties:
       "#sound-dai-cells":
         const: 0
         description:
-          A12 only. The speaker amplifier the firmware runs, as a DAI.
+          A12 only. The amplifiers the firmware runs, the bottom speaker's
+          and the Taptic Engine's, as a DAI.
 
     required:
       - compatible
