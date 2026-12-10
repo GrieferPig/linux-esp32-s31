@@ -12,6 +12,15 @@ Besides the rotation, flip and colour controls, ``V4L2_CID_SHARPNESS`` goes
 from -100 to 100: positive values sharpen through the scaling filters,
 negative ones blur, and 0 leaves the filters as plain scaling filters.
 
+The block's colour manager applies a curve to R, G and B after scaling,
+before the colour conversion and the other effects; YCbCr sources are
+converted to RGB for it. ``V4L2_CID_GAMMA`` (10 to 1000, 100 by default) maps
+each component ``x`` to ``x ^ (100 / gamma)``, ``V4L2_COLORFX_SOLARIZATION``
+then inverts the components above one half, and
+``V4L2_CID_APPLE_MSR_TONE_CURVE`` comes last. Colours of a YCbCr source that
+lie outside the RGB gamut have negative components, which the curve mirrors
+(``f(-x) = -f(x)``) before they are clipped to 0.
+
 Private controls
 ----------------
 
@@ -21,6 +30,12 @@ Private controls
     target then covers the whole destination. Packed 4:2:2 destinations (YUYV,
     Y210) cannot be filled; for them the control has no effect. Off by
     default.
+
+``V4L2_CID_APPLE_MSR_TONE_CURVE (__u16 array[1024])``
+    The last stage of the colour manager's curve: element ``i`` is the
+    10-bit output for the 10-bit input ``i``, with linear interpolation in
+    between. The default is the identity, ``i`` for element ``i``; values go
+    up to 1023.
 
 ``V4L2_CID_APPLE_MSR_HISTOGRAM_MODE (menu)``
     Count a histogram of the destination as the block writes it, after

@@ -188,6 +188,33 @@
 #define MSR_HIST_CHANNELS	3
 
 /*
+ * The colour manager, between the scalers and the converter: an input matrix
+ * (YCbCr to RGB), a degamma curve, a gamut matrix and a regamma curve, on
+ * RGB. Each curve is one table for all three channels, two samples a word
+ * with linear interpolation between them and two more in an end register:
+ * the sample just past 1.0 and the one at 1.125. The tables only take writes
+ * while the colour manager is on, and read back as 0.
+ */
+#define MSR_CM_CTRL		0x3400
+#define  MSR_CM_ENABLE		BIT(0)
+#define MSR_CM_DEGAMMA_END	0x3404
+#define MSR_CM_GAMUT(i)		(0x3408 + 4 * (i))	/* 4.12 */
+#define MSR_CM_REGAMMA_END	0x342c
+#define MSR_CM_IN_CTRL		0x3500
+#define MSR_CM_IN_PRE(i)	(0x3504 + 4 * (i))	/* 10-bit codes */
+#define MSR_CM_IN_COEF(i)	(0x3510 + 4 * (i))	/* 4.12 */
+#define MSR_CM_IN_POST(i)	(0x3534 + 4 * (i))	/* 10-bit codes */
+#define  MSR_CM_IN_OFFSET	GENMASK(10, 0)
+#define MSR_CM_OUT_CTRL		0x3600
+#define MSR_CM_DEGAMMA		0x3700		/* 128 + 2 samples, 1.0 is 8191 */
+#define MSR_CM_REGAMMA		0x3800		/* 1024 + 2 samples, 1.0 is 1023 */
+#define  MSR_CM_LUT_LO		GENMASK(15, 0)
+#define  MSR_CM_LUT_HI		GENMASK(31, 16)
+#define MSR_CM_DEGAMMA_SAMPLES	128
+#define MSR_CM_REGAMMA_SAMPLES	1024
+#define MSR_CM_REGAMMA_MAX	1023
+
+/*
  * The vertical scaler at 0x1000, the horizontal one at 0x2000. Each scales
  * luma and chroma with steps and initial phases of their own. Steps are the
  * source/destination ratio in unsigned 3.19, initial phases a signed 1.20
@@ -365,11 +392,13 @@ static const s32 msr_rgb_from_ycc[3][9] = {
  * @colorfx: the V4L2_CID_COLORFX effect
  * @cbcr: the V4L2_CID_COLORFX_CBCR chroma, Cb << 8 | Cr
  * @sharpness: the scalers' sharpening, in 1/50, or blur below 0, in 1/100
+ * @curve: the colour manager's regamma curve is not the identity
  */
 struct msr_fx {
 	s32 brightness, contrast, saturation, hue;
 	u32 colorfx, cbcr;
 	s32 sharpness;
+	bool curve;
 };
 
 #define MSR_FX_DEFAULT ((struct msr_fx){ .contrast = 128, .saturation = 128, .cbcr = 0x8080 })
@@ -399,6 +428,8 @@ static const struct msr_colorfx msr_colorfx[] = {
 	{ V4L2_COLORFX_AQUA,		false,	2,	20,	-28 },
 	{ V4L2_COLORFX_ANTIQUE,		false,	1,	-16,	12 },
 	{ V4L2_COLORFX_SET_CBCR,	false,	0,	0,	0 },
+	/* a curve: tones above mid-grey are inverted */
+	{ V4L2_COLORFX_SOLARIZATION,	false,	4,	0,	0 },
 };
 
 /**
@@ -434,6 +465,8 @@ struct msr_pass {
  * @ipass: the one the block is running
  * @border: the border register's value for the frame's passes
  * @hist: the histogram control register's value for the frame's picture
+ * @degamma: the identity degamma table's words and end word
+ * @regamma: the frame's regamma table's words and end word
  * @watchdog: ends a frame that does not interrupt
  */
 struct msr_dev {
@@ -451,6 +484,8 @@ struct msr_dev {
 	struct msr_pass pass[MSR_MAX_PASSES];
 	unsigned int npass, ipass;
 	u32 border, hist;
+	u32 degamma[MSR_CM_DEGAMMA_SAMPLES / 2 + 1];
+	u32 regamma[MSR_CM_REGAMMA_SAMPLES / 2 + 1];
 	struct delayed_work watchdog;
 };
 
@@ -488,6 +523,9 @@ struct msr_filter {
  * @hist_edges: the bin edges for 9 bins, under &msr_dev.hw_lock
  * @hist_win: the histogram's window in the picture, under &msr_dev.hw_lock
  * @hist: the last frame's histogram, under &msr_dev.hw_lock
+ * @regamma: the regamma table's words for &msr_fx.curve, under
+ *	&msr_dev.hw_lock
+ * @curve: scratch for the controls to build @regamma in
  * @turned: the destination is turned by 90 or 270 degrees
  * @filter: the vertical and the horizontal scaler's filters, kept from frame
  *	to frame (a reset clears the block's copy); only the jobs use them
@@ -495,6 +533,9 @@ struct msr_filter {
  * @rotate: the rotate control
  * @hflip: the horizontal flip control
  * @vflip: the vertical flip control
+ * @colorfx: the colour effect control
+ * @gamma: the gamma control
+ * @tone: the tone curve control
  * @osequence: the next OUTPUT buffer's sequence number
  * @csequence: the next CAPTURE buffer's sequence number
  */
@@ -514,10 +555,13 @@ struct msr_ctx {
 	u16 hist_edges[MSR_HIST_NEDGES];
 	struct v4l2_rect hist_win;
 	u32 hist[MSR_HIST_CHANNELS * MSR_HIST_NBINS];
+	u32 regamma[MSR_CM_REGAMMA_SAMPLES / 2 + 1];
+	u32 curve[MSR_CM_REGAMMA_SAMPLES / 2 + 1];
 	bool turned;
 	struct msr_filter filter[2];
 	struct v4l2_ctrl_handler hdl;
 	struct v4l2_ctrl *rotate, *hflip, *vflip;
+	struct v4l2_ctrl *colorfx, *gamma, *tone;
 	u32 osequence, csequence;
 };
 
@@ -533,12 +577,16 @@ struct msr_ctx {
  * @to10: the destination has
  * @csc: the converter runs: @from and @to differ, an effect is on, or 8-bit
  *	YCbCr becomes 10-bit
+ * @cm: the colour manager runs a curve; it takes the source's samples, and
+ *	the converter takes RGB from it
+ * @cm_from: what the colour manager takes
  */
 struct msr_pipe {
 	u8 shsub, svsub, dhsub, dvsub;
 	u8 from, to;
 	bool from10, to10;
-	bool csc;
+	bool csc, cm;
+	u8 cm_from;
 };
 
 /**
@@ -615,7 +663,7 @@ static u8 msr_csc_kind(const struct msr_fmt *f, const struct v4l2_pix_format_mpl
 static bool msr_fx_on(const struct msr_fx *fx)
 {
 	return fx->brightness || fx->contrast != 128 || fx->saturation != 128 || fx->hue ||
-	       fx->colorfx != V4L2_COLORFX_NONE;
+	       (fx->colorfx != V4L2_COLORFX_NONE && fx->colorfx != V4L2_COLORFX_SOLARIZATION);
 }
 
 /* Greyscale has no converter: the effects leave it alone */
@@ -629,6 +677,13 @@ static struct msr_pipe msr_pipe(const struct msr_fmt *sf, const struct v4l2_pix_
 		.from10 = sf->ten, .to10 = df->ten,
 	};
 
+	/* the curve works on RGB: the colour manager converts YCbCr to it */
+	if (fx->curve) {
+		p.cm = true;
+		p.cm_from = p.from;
+		p.from = MSR_CSC_RGB;
+	}
+
 	/*
 	 * The block widens 8-bit YCbCr to 10 bits by repeating the top bits:
 	 * that misses the 10-bit ranges by up to 3 codes, the converter gets
@@ -636,8 +691,8 @@ static struct msr_pipe msr_pipe(const struct msr_fmt *sf, const struct v4l2_pix_
 	 */
 	p.csc = sf->kind != MSR_GREY &&
 		(p.from != p.to || msr_fx_on(fx) || (p.from != MSR_CSC_RGB && !p.from10 && p.to10));
-	p.dhsub = p.csc ? 1 : df->hsub;
-	p.dvsub = p.csc ? 1 : df->vsub;
+	p.dhsub = p.csc || p.cm ? 1 : df->hsub;
+	p.dvsub = p.csc || p.cm ? 1 : df->vsub;
 	return p;
 }
 
@@ -1127,6 +1182,175 @@ static void msr_program_csc(struct msr_dev *msr, const struct msr_pipe *p,
 	msr_w(msr, MSR_CSC_CTRL, MSR_CSC_ENABLE);
 }
 
+/* A sample of 8 or 10 bits as the block holds it, a 10-bit code */
+static s32 msr_code(s32 v, bool ten)
+{
+	return ten ? v << 2 : v << 2 | v >> 6;
+}
+
+/*
+ * The colour manager: the source to RGB in its input matrix, the identity
+ * for degamma and gamut, the curve as regamma. Its input matrix's offsets
+ * are codes of the block's 10-bit samples, which centre the source exactly.
+ */
+static void msr_program_cm(struct msr_dev *msr, const struct msr_pipe *p)
+{
+	bool ten = p->from10, full = MSR_CSC_FULL(p->cm_from);
+	s32 pre[3], code[3];
+	struct msr_affine a, b;
+	unsigned int i, j;
+
+	if (!p->cm) {
+		msr_w(msr, MSR_CM_CTRL, 0);
+		msr_w(msr, MSR_CM_IN_CTRL, 0);
+		msr_w(msr, MSR_CM_OUT_CTRL, 0);
+		return;
+	}
+	/* first: the tables take writes only with it on */
+	msr_w(msr, MSR_CM_CTRL, MSR_CM_ENABLE);
+	__iowrite32_copy(msr->regs + MSR_CM_DEGAMMA, msr->degamma, MSR_CM_DEGAMMA_SAMPLES / 2);
+	msr_w(msr, MSR_CM_DEGAMMA_END, msr->degamma[MSR_CM_DEGAMMA_SAMPLES / 2]);
+	for (i = 0; i < 9; i++)
+		msr_w(msr, MSR_CM_GAMUT(i), i % 4 ? 0 : MSR_COEF_ONE);
+	__iowrite32_copy(msr->regs + MSR_CM_REGAMMA, msr->regamma, MSR_CM_REGAMMA_SAMPLES / 2);
+	msr_w(msr, MSR_CM_REGAMMA_END, msr->regamma[MSR_CM_REGAMMA_SAMPLES / 2]);
+	msr_w(msr, MSR_CM_OUT_CTRL, 0);
+	if (p->cm_from == MSR_CSC_RGB) {
+		msr_w(msr, MSR_CM_IN_CTRL, 0);
+		return;
+	}
+
+	b = msr_affine_range(p->cm_from, ten, false);
+	a = msr_affine_matrix(msr_rgb_from_ycc[MSR_CSC_ENC(p->cm_from)]);
+	msr_affine_mul(&a, &a, &b);
+	code[0] = full ? 0 : -msr_code(16, ten);
+	code[1] = -msr_code(128, ten);
+	code[2] = code[1];
+	for (i = 0; i < 3; i++)
+		pre[i] = DIV_ROUND_CLOSEST(code[i] * MSR_Q_ONE, 1023);
+	for (i = 0; i < 3; i++) {
+		/* out = M (in + pre) + post, in codes */
+		s64 post = (s64)a.o[i] << MSR_Q;
+
+		for (j = 0; j < 3; j++)
+			post -= (s64)a.m[3 * i + j] * pre[j];
+		post = DIV_S64_ROUND_CLOSEST(post, MSR_Q_ONE);
+		post = DIV_S64_ROUND_CLOSEST(post * 1023, MSR_Q_ONE);
+		msr_w(msr, MSR_CM_IN_PRE(i), FIELD_PREP(MSR_CM_IN_OFFSET, (u32)code[i]));
+		msr_w(msr, MSR_CM_IN_POST(i),
+		      FIELD_PREP(MSR_CM_IN_OFFSET, (u32)clamp_t(s64, post, -1024, 1023)));
+	}
+	for (i = 0; i < 9; i++)
+		msr_w(msr, MSR_CM_IN_COEF(i), FIELD_PREP(MSR_CSC_VAL, (u16)msr_fixed(a.m[i], 12)));
+	msr_w(msr, MSR_CM_IN_CTRL, MSR_CSC_ENABLE);
+}
+
+/*
+ * Where the colour manager's curves take their samples, as iOS places them:
+ * degamma sample i at i * 0x100401 / 128 and regamma sample i at
+ * i * 0x100040 / 1024, in 12.20, the last of each at 1.125.
+ */
+static u32 msr_cm_x(unsigned int i, unsigned int n)
+{
+	if (i > n)
+		return n == MSR_CM_DEGAMMA_SAMPLES ? 0x120080 : 0x120008;
+	return i * (n == MSR_CM_DEGAMMA_SAMPLES ? 0x100401 : 0x100040) / n;
+}
+
+static u32 msr_cm_word(u16 lo, u16 hi)
+{
+	return FIELD_PREP(MSR_CM_LUT_LO, lo) | FIELD_PREP(MSR_CM_LUT_HI, hi);
+}
+
+/* The identity degamma: 1.0 is 8191, the table holds up to 16383 */
+static u16 msr_cm_degamma_sample(unsigned int i)
+{
+	return min_t(u64, ((u64)msr_cm_x(i, MSR_CM_DEGAMMA_SAMPLES) * 8191 + BIT(19)) >> 20, 16383);
+}
+
+static void msr_cm_degamma(u32 *words)
+{
+	for (unsigned int i = 0; i <= MSR_CM_DEGAMMA_SAMPLES / 2; i++)
+		words[i] = msr_cm_word(msr_cm_degamma_sample(2 * i),
+				       msr_cm_degamma_sample(2 * i + 1));
+}
+
+/* log2(x) for x in Q16, 0 < x <= 1.0, in Q16 (not above 0) */
+static s32 msr_log2(u32 x)
+{
+	int k = 16 - __fls(x);
+	u64 m = (u64)x << (14 + k);	/* in [1, 2), Q30 */
+	s32 r = -(k << 16);
+
+	for (int bit = 15; bit >= 0; bit--) {
+		m = (m * m) >> 30;
+		if (m >= 2ULL << 30) {
+			m >>= 1;
+			r += BIT(bit);
+		}
+	}
+	return r;
+}
+
+/* 2^(1 / 2^k) in Q30, k from 1 */
+static const u32 msr_exp2_tab[16] = {
+	1518500250, 1276901417, 1170923762, 1121280436, 1097253708, 1085434106,
+	1079572136, 1076653033, 1075196443, 1074468888, 1074105294, 1073923544,
+	1073832680, 1073787251, 1073764537, 1073753181,
+};
+
+/* 2^y for y in Q16, y <= 0, in Q16 */
+static u32 msr_exp2(s32 y)
+{
+	u32 n = (u32)(-y + 0xffff) >> 16, f = y + (n << 16);	/* y = f - n, 0 <= f < 1 */
+	u64 r = BIT(30);
+
+	if (n > 30)
+		return 0;
+	for (int k = 0; k < 16; k++)
+		if (f & BIT(15 - k))
+			r = (r * msr_exp2_tab[k]) >> 30;
+	return (r >> 14) >> n;
+}
+
+/*
+ * The regamma table for the curve controls: the gamma, then solarization,
+ * then the tone curve. Returns whether it differs from the identity.
+ * @tone maps the 1024 10-bit values, interpolated in between.
+ */
+static u16 msr_cm_curve_sample(unsigned int i, s32 gamma, bool solarize, const u16 *tone)
+{
+	/* the input, Q16, at most 1.0; the table repeats 1.0 at 1.125 */
+	u32 x = min_t(u32, msr_cm_x(i, MSR_CM_REGAMMA_SAMPLES) >> 4, MSR_Q_ONE);
+	u32 pos;
+
+	if (gamma != 100 && x)
+		x = msr_exp2(div_s64((s64)msr_log2(x) * 100, gamma));
+	if (solarize && x > MSR_Q_ONE / 2)
+		x = MSR_Q_ONE - x;
+	/* the tone curve, interpolated */
+	pos = x * MSR_CM_REGAMMA_MAX;
+	if (pos >> 16 >= MSR_CM_REGAMMA_MAX)
+		return tone[MSR_CM_REGAMMA_MAX];
+	return tone[pos >> 16] +
+	       (((tone[(pos >> 16) + 1] - tone[pos >> 16]) * (s32)(pos & 0xffff)) >> 16);
+}
+
+static bool msr_cm_curve(u32 *words, s32 gamma, bool solarize, const u16 *tone)
+{
+	bool id = gamma == 100 && !solarize;
+	unsigned int i;
+
+	for (i = 0; i <= MSR_CM_REGAMMA_MAX; i++)
+		id = id && tone[i] == i;
+	if (id)
+		return false;
+	for (i = 0; i <= MSR_CM_REGAMMA_SAMPLES / 2; i++)
+		words[i] = msr_cm_word(msr_cm_curve_sample(2 * i, gamma, solarize, tone),
+				       msr_cm_curve_sample(2 * i + 1, gamma, solarize, tone));
+	return true;
+}
+
 /* source/destination in 3.19 */
 static u32 msr_step(u32 src, u32 dst)
 {
@@ -1372,6 +1596,7 @@ static void msr_run_frame(struct msr_ctx *ctx, const struct msr_pipe *p,
 	msr_program_surface(msr, MSR_SRC, sf, sbpl, s, sc, crop->width, crop->height);
 	msr_program_surface(msr, MSR_DST, df, dbpl, d, dc, dw, dh);
 	msr_w(msr, MSR_ROTATION, rotation);
+	msr_program_cm(msr, p);
 	msr_program_csc(msr, p, fx);
 	if (df->hsub > p->dhsub)
 		down |= MSR_CHROMA_DOWN_H;
@@ -1458,6 +1683,9 @@ static void msr_device_run(void *priv)
 	hist_mode = ctx->hist_mode;
 	hist_win = ctx->hist_win;
 	memcpy(hist_edges, ctx->hist_edges, sizeof(hist_edges));
+	/* only one job runs: the block's copy is the frame's */
+	if (fx.curve)
+		memcpy(msr->regamma, ctx->regamma, sizeof(msr->regamma));
 	spin_unlock_irqrestore(&msr->hw_lock, flags);
 	p = msr_ctx_pipe(ctx, &fx);
 	fill = fill && msr_can_fill(ctx->dst) && !msr_full(&compose, &ctx->cap_fmt);
@@ -1872,9 +2100,10 @@ static u32 msr_rotation(int degrees, bool hflip, bool vflip)
 
 /*
  * New effects that switch the converter on or off change the scalers' chroma
- * rates: the destination follows if it can, or the change waits.
+ * rates: the destination follows if it can, or the change waits. @regamma,
+ * if not NULL, is the curve's new table.
  */
-static int msr_set_fx(struct msr_ctx *ctx, const struct msr_fx *fx)
+static int msr_set_fx(struct msr_ctx *ctx, const struct msr_fx *fx, const u32 *regamma)
 {
 	struct msr_pipe p = msr_ctx_pipe(ctx, fx);
 	struct msr_orient o = msr_orient(ctx->compose.width, ctx->compose.height, &p, ctx->turned);
@@ -1887,6 +2116,8 @@ static int msr_set_fx(struct msr_ctx *ctx, const struct msr_fx *fx)
 		return -EBUSY;
 	spin_lock_irqsave(&ctx->msr->hw_lock, flags);
 	ctx->fx = *fx;
+	if (regamma)
+		memcpy(ctx->regamma, regamma, sizeof(ctx->regamma));
 	spin_unlock_irqrestore(&ctx->msr->hw_lock, flags);
 	if (!fits) {
 		struct v4l2_format cf = {
@@ -1931,6 +2162,9 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	struct msr_ctx *ctx = container_of(ctrl->handler, struct msr_ctx, hdl);
 	struct msr_fx fx = ctx->fx;
 	unsigned long flags;
+	bool curve = false;
+	const u16 *tone;
+	s32 gamma;
 
 	switch (ctrl->id) {
 	case V4L2_CID_ROTATE:
@@ -1957,6 +2191,11 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 		break;
 	case V4L2_CID_COLORFX:
 		fx.colorfx = ctrl->val;
+		curve = true;
+		break;
+	case V4L2_CID_GAMMA:
+	case V4L2_CID_APPLE_MSR_TONE_CURVE:
+		curve = true;
 		break;
 	case V4L2_CID_COLORFX_CBCR:
 		fx.cbcr = ctrl->val;
@@ -1985,7 +2224,13 @@ static int msr_s_ctrl(struct v4l2_ctrl *ctrl)
 	default:
 		return -EINVAL;
 	}
-	return msr_set_fx(ctx, &fx);
+	if (!curve)
+		return msr_set_fx(ctx, &fx, NULL);
+	gamma = ctrl->id == V4L2_CID_GAMMA ? ctrl->val : ctx->gamma->cur.val;
+	tone = ctrl->id == V4L2_CID_APPLE_MSR_TONE_CURVE ? ctrl->p_new.p_u16 :
+	       ctx->tone->p_cur.p_u16;
+	fx.curve = msr_cm_curve(ctx->curve, gamma, fx.colorfx == V4L2_COLORFX_SOLARIZATION, tone);
+	return msr_set_fx(ctx, &fx, ctx->curve);
 }
 
 static int msr_g_volatile_ctrl(struct v4l2_ctrl *ctrl)
@@ -2013,6 +2258,31 @@ static const struct v4l2_ctrl_config msr_ctrl_fill = {
 	.type = V4L2_CTRL_TYPE_BOOLEAN,
 	.max = 1,
 	.step = 1,
+};
+
+/* The default tone curve is the identity */
+static void msr_tone_init(const struct v4l2_ctrl *ctrl, u32 from_idx, union v4l2_ctrl_ptr ptr)
+{
+	for (u32 i = from_idx; i < ctrl->elems; i++)
+		ptr.p_u16[i] = i;
+}
+
+static const struct v4l2_ctrl_type_ops msr_tone_type_ops = {
+	.equal = v4l2_ctrl_type_op_equal,
+	.init = msr_tone_init,
+	.log = v4l2_ctrl_type_op_log,
+	.validate = v4l2_ctrl_type_op_validate,
+};
+
+static const struct v4l2_ctrl_config msr_ctrl_tone = {
+	.ops = &msr_ctrl_ops,
+	.type_ops = &msr_tone_type_ops,
+	.id = V4L2_CID_APPLE_MSR_TONE_CURVE,
+	.name = "Tone Curve",
+	.type = V4L2_CTRL_TYPE_U16,
+	.max = MSR_CM_REGAMMA_MAX,
+	.step = 1,
+	.dims = { MSR_CM_REGAMMA_MAX + 1 },
 };
 
 static const char * const msr_hist_modes[] = { "Off", "64 Bins", "9 Bins", NULL };
@@ -2086,7 +2356,7 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 
 	for (unsigned int i = 0; i < ARRAY_SIZE(msr_colorfx); i++)
 		fx_skip &= ~BIT_ULL(msr_colorfx[i].id);
-	v4l2_ctrl_handler_init(hdl, 17);
+	v4l2_ctrl_handler_init(hdl, 19);
 	ctx->rotate = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_ROTATE, 0, 270, 90, 0);
 	ctx->hflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HFLIP, 0, 1, 1, 0);
 	ctx->vflip = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_VFLIP, 0, 1, 1, 0);
@@ -2097,9 +2367,12 @@ static int msr_ctrls_init(struct msr_ctx *ctx)
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_CONTRAST, 0, 255, 1, 128);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_SATURATION, 0, 255, 1, 128);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_HUE, -180, 180, 1, 0);
-	v4l2_ctrl_new_std_menu(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX, V4L2_COLORFX_SET_CBCR,
-			       fx_skip, V4L2_COLORFX_NONE);
+	ctx->colorfx = v4l2_ctrl_new_std_menu(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX,
+					      V4L2_COLORFX_SET_CBCR, fx_skip, V4L2_COLORFX_NONE);
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_COLORFX_CBCR, 0, 0xffff, 1, 0x8080);
+	/* the colour manager's curve, on RGB: output = input ^ (100 / gamma) */
+	ctx->gamma = v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_GAMMA, 10, 1000, 1, 100);
+	ctx->tone = v4l2_ctrl_new_custom(hdl, &msr_ctrl_tone, NULL);
 	/* the scalers' filters: sharpen, or blur below 0 */
 	v4l2_ctrl_new_std(hdl, &msr_ctrl_ops, V4L2_CID_SHARPNESS, -100, 100, 1, 0);
 	/* letterboxing: the destination outside the compose rectangle */
@@ -2248,6 +2521,7 @@ static int msr_probe(struct platform_device *pdev)
 		return ret;
 	spin_lock_init(&msr->hw_lock);
 	INIT_DELAYED_WORK(&msr->watchdog, msr_watchdog);
+	msr_cm_degamma(msr->degamma);
 	platform_set_drvdata(pdev, msr);
 
 	pm_runtime_set_autosuspend_delay(dev, MSR_AUTOSUSPEND_MS);
