@@ -95,3 +95,11 @@
 &isp {
 	apple,platform-id = <0x2a>;
 };
+
+&msr {
+	status = "okay";
+};
+
+&dart_msr {
+	status = "okay";
+};

@@ -272,6 +272,44 @@
 			status = "disabled";
 		};
 
+		/*
+		 * ADT scaler0 ("scaler,t7000", hardware-version 2): the M2
+		 * scaler and colour space converter, through dart-scaler,
+		 * stream 0.
+		 */
+		msr: scaler@207900000 {
+			compatible = "apple,t7000-scaler";
+			reg = <0x2 0x07900000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 143 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_msr>;
+			iommus = <&dart_msr 0>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT dart-scaler: the DART and its SMMU, on the scaler's power
+		 * state. Of its interrupts, 0x91 0x90 0x92, the first two are
+		 * taken as the DART's and the SMMU's, as on the A9.
+		 */
+		dart_msr: iommu@207908000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07908000 0x0 0x4000>,
+			      <0x2 0x07904000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 145 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 144 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_msr>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
 		cpufreq: performance-controller@202220000 {
 			compatible = "apple,t7000-cluster-cpufreq", "apple,s5l8960x-cluster-cpufreq";
 			reg = <0x2 0x02220000 0 0x1000>;
