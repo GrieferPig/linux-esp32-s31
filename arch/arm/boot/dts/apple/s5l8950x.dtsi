@@ -643,6 +643,19 @@
 			status = "disabled";
 		};
 
+		/* I2C2 (ADT /arm-io/i2c2, irq 20). */
+		i2c2: i2c@3400000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3400000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <20>;
+			clocks = <&i2c2_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		/* SPI1 (ADT /arm-io/spi1, irq 29). */
 		spi1: spi@2100000 {
 			compatible = "apple,s5l8940x-spi";
