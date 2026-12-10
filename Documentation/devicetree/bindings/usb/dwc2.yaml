@@ -189,6 +189,11 @@ properties:
 
   tpl-support: true
 
+  wakeup-source:
+    description:
+      The controller's interrupt can wake the system while a gadget session
+      the host has addressed is kept over suspend-to-idle.
+
   access-controllers:
     minItems: 1
     maxItems: 2
