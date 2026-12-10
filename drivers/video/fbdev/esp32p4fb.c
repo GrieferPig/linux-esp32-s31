@@ -348,8 +348,17 @@ static int p4_fb_probe(struct platform_device *pdev)
 	info->var.vmode = FB_VMODE_NONINTERLACED;
 	{
 		struct esp32p4_dsi_config cfg = {
-			/* VDMA's memory port sees PSRAM at its physical address. */
+			/*
+			 * TRM ch.9.3.3.1 & ch.9.3.4 System and Memory:
+			 * VDMA accesses external RAM (0x4800_0000..0x4BFF_FFFF)
+			 * through the MSPI0 MMU. Under CONFIG_ESP32P4_MMU the
+			 * HighMem framebuffer is mapped at storage.vaddr.
+			 */
+#ifdef CONFIG_ESP32P4_MMU
+			.fb_dma = (dma_addr_t)(unsigned long)fb->storage.vaddr,
+#else
 			.fb_dma = base,
+#endif
 			.width = P4_FB_WIDTH,
 			.height = P4_FB_HEIGHT,
 		};
