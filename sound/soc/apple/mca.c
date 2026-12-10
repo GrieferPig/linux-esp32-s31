@@ -224,6 +224,7 @@ struct mca_mclk {
 	struct mca_data *mca;
 	unsigned int pin, gen;
 	struct device_link **links;
+	bool on;	/* prepared: restored on resume */
 };
 
 #define MCK_ENABLE		BIT(31)
@@ -1418,6 +1419,21 @@ static int mca_mck_write(struct mca_mclk *m, u32 val)
 	return readl_poll_timeout(reg, v, !(v & MCK_BUSY), 1, 1000);
 }
 
+/* The generator and the port's MCLK pin: lost whenever ps_audio goes down */
+static int mca_mclk_hw_on(struct mca_mclk *m)
+{
+	struct mca_data *mca = m->mca;
+	struct mca_cluster *port = &mca->clusters[m->pin];
+	int ret;
+
+	ret = mca_mck_write(m, MCK_12MHZ);
+	if (ret)
+		return ret;
+	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
+	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, PORT_MCLK_OUT);
+	return 0;
+}
+
 static int mca_mclk_prepare(struct clk_hw *hw)
 {
 	struct mca_mclk *m = container_of(hw, struct mca_mclk, hw);
@@ -1444,15 +1460,18 @@ static int mca_mclk_prepare(struct clk_hw *hw)
 		if (ret)
 			goto err;
 		ret = mca_mck_write(m, readl(mca->mck_base + 4 * m->gen) | MCK_ENABLE);
-		if (ret)
+		if (ret) {
 			clk_disable_unprepare(nco);
+			goto err;
+		}
+		mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
+		mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, PORT_MCLK_OUT);
 	} else {
-		ret = mca_mck_write(m, MCK_12MHZ);
+		ret = mca_mclk_hw_on(m);
+		if (ret)
+			goto err;
 	}
-	if (ret)
-		goto err;
-	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, m->gen + 1);
-	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, PORT_MCLK_OUT);
+	m->on = true;
 	return 0;
 err:
 	while (i--)
@@ -1467,6 +1486,7 @@ static void mca_mclk_unprepare(struct clk_hw *hw)
 	struct mca_cluster *port = &mca->clusters[m->pin];
 	int i;
 
+	m->on = false;
 	mca_modify(port, REG_PORT_ENABLES, PORT_MCLK_OUT, 0);
 	mca_modify(port, REG_PORT_CLOCK_SEL, PORT_MCLK_GEN, 0);
 	if (mca->hw->mck_nco)
@@ -1757,8 +1777,36 @@ static const struct of_device_id apple_mca_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, apple_mca_of_match);
 
+/*
+ * A12: system sleep powers ps_audio and the clusters down, and the PMGR MCLK
+ * generator and the switch port's MCLK pin come back at their reset values.
+ * The codec runs on that MCLK (its SPI bridge too), so give it back before
+ * the codec resumes; the codec is a consumer of this clock, so it resumes
+ * after us.
+ */
+static int apple_mca_resume(struct device *dev)
+{
+	struct mca_data *mca = dev_get_drvdata(dev);
+	unsigned int i;
+	int ret;
+
+	if (mca->hw->mck_nco)
+		return 0;
+	for (i = 0; i < mca->nmclks; i++) {
+		if (!mca->mclks[i].on)
+			continue;
+		ret = mca_mclk_hw_on(&mca->mclks[i]);
+		if (ret)
+			dev_err(dev, "MCLK pin %u not restored: %d\n", mca->mclks[i].pin, ret);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_mca_pm_ops, NULL, apple_mca_resume);
+
 static struct platform_driver apple_mca_driver = {
 	.driver = {
+		.pm = pm_sleep_ptr(&apple_mca_pm_ops),
 		.name = "apple-mca",
 		.of_match_table = apple_mca_of_match,
 	},
