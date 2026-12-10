@@ -102,7 +102,7 @@ static int dw_mci_esp32s31_priv_init(struct dw_mci *host)
 	if (ret)
 		return ret;
 	host->quirks |= DW_MMC_QUIRK_IDMAC_DESC_NONCOHERENT |
-			DW_MMC_QUIRK_LOST_IRQ_POLL;
+			DW_MMC_QUIRK_LOST_IRQ_POLL | DW_MMC_QUIRK_IDMAC_SHORT_SCR;
 	return 0;
 }
 
@@ -153,7 +153,8 @@ static int dw_mci_esp32p4_priv_init(struct dw_mci *host)
 	if (ret)
 		return ret;
 
-	host->quirks |= DW_MMC_QUIRK_SDIO_EDGE_IRQ | DW_MMC_QUIRK_ESP32P4_PROFILE;
+	host->quirks |= DW_MMC_QUIRK_SDIO_EDGE_IRQ | DW_MMC_QUIRK_ESP32P4_PROFILE |
+			DW_MMC_QUIRK_IDMAC_SHORT_SCR;
 	return 0;
 }
 

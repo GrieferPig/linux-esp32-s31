@@ -298,6 +298,7 @@ struct dw_mci_board {
 #define DW_MMC_QUIRK_LOST_IRQ_POLL             BIT(3)
 #define DW_MMC_QUIRK_SDIO_EDGE_IRQ              BIT(4)
 #define DW_MMC_QUIRK_ESP32P4_PROFILE            BIT(5)
+#define DW_MMC_QUIRK_IDMAC_SHORT_SCR            BIT(6)
 
 #define DW_MMC_240A		0x240a
 #define DW_MMC_280A		0x280a

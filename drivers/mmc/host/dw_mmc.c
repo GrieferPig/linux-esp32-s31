@@ -990,7 +990,17 @@ static int dw_mci_pre_dma_transfer(struct dw_mci *host,
 	 * non-word-aligned buffers or lengths. Also, we don't bother
 	 * with all the DMA setup overhead for short transfers.
 	 */
-	if (data->blocks * data->blksz < DW_MCI_DMA_THRESHOLD)
+	/*
+	 * The Espressif IDMAC implementations can transfer the SD card's 8-byte SCR,
+	 * as ESP-IDF does. Keep the existing PIO threshold for all other
+	 * short commands and the alignment tests below for every transfer.
+	 */
+	if (data->blocks * data->blksz < DW_MCI_DMA_THRESHOLD &&
+	    !((host->quirks & DW_MMC_QUIRK_IDMAC_SHORT_SCR) &&
+	      host->use_dma == TRANS_MODE_IDMAC && data->blocks == 1 &&
+	      data->blksz == 8 && (data->flags & MMC_DATA_READ) &&
+	      data->mrq && data->mrq->cmd &&
+	      data->mrq->cmd->opcode == SD_APP_SEND_SCR))
 		return -EINVAL;
 
 	if (data->blksz & 3)
