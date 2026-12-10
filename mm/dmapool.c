@@ -244,7 +244,14 @@ struct dma_pool *dma_pool_create_node(const char *name, struct device *dev,
 		size = sizeof(struct dma_block);
 
 	size = ALIGN(size, align);
-	allocation = max_t(size_t, size, PAGE_SIZE);
+	/*
+	 * ESP32-P4 TRM v1.0 ch. 9 (Internal Memory): the default DMA coherent
+	 * pool in HP L2MEM is 32 KiB with 4 KiB (shift=12) granularity in
+	 * kernel/dma/coherent.c, smaller than the 64 KiB PAGE_SIZE.
+	 */
+	allocation = max_t(size_t, size,
+			   IS_ENABLED(CONFIG_ESP32P4_MMU) ?
+			   (1UL << 12) : PAGE_SIZE);
 
 	if (!boundary)
 		boundary = allocation;
