@@ -223,8 +223,14 @@ static unsigned long shmem_default_max_blocks(void)
 static unsigned long shmem_default_max_inodes(void)
 {
 	unsigned long nr_pages = totalram_pages();
+	unsigned long low_pages = nr_pages - totalhigh_pages();
 
-	return min3(nr_pages - totalhigh_pages(), nr_pages / 2,
+	if (IS_ENABLED(CONFIG_ESP32P4_MMU) && PAGE_SHIFT > 12) {
+		low_pages <<= (PAGE_SHIFT - 12);
+		nr_pages <<= (PAGE_SHIFT - 12);
+	}
+
+	return min3(low_pages, nr_pages / 2,
 			ULONG_MAX / BOGO_INODE_SIZE);
 }
 #endif
