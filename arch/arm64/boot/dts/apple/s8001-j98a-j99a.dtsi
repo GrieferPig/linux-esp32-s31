@@ -195,12 +195,17 @@
  * The AOP reports the accelerometer in its sensor frame, which is the device
  * frame (x right, y up, z out of the screen) negated, as on the iPad 5 and
  * the 9.7-inch iPad Pro: a J99a reads z = -1 g flat with the screen up,
- * y = -1 g upright and x = -1 g with its right edge up. iio-sensor-proxy
- * takes upright as negative y and needs z flipped.
+ * y = -1 g upright in portrait (Home button down) and x = -1 g with its
+ * right edge up. iio-sensor-proxy takes upright as negative y and needs z
+ * flipped.
+ *
+ * Unlike the 9.7-inch, the display scans out landscape, upright with the
+ * Home button on the right: there, x reads -1 g. So the display's y is the
+ * sensor's x and its x is the sensor's -y.
  */
 &aop_accel {
-	mount-matrix = "1", "0", "0",
-		       "0", "1", "0",
+	mount-matrix = "0", "-1", "0",
+		       "1", "0", "0",
 		       "0", "0", "-1";
 };
 
