@@ -298,6 +298,9 @@ static int cs42l75_wake(struct cs42l75 *cs)
 	return 0;
 }
 
+/* Router sources: ASP3 RX channel n (ch8 0x3a and ch9 0x3b feed the mixer) */
+#define CS42L75_SRC_ASP3_RX(n)	(0x32 + (n))
+
 struct cs42l75_op {
 	char kind;	/* 'W' write, 'M' update, 'R' read, 'B' bridge init */
 	u32 reg;
@@ -353,6 +356,16 @@ static const struct cs42l75_op cs42l75_speaker_ops[] = {
 	{ 'M', 0x010004, 0x20, 0x20 },			/* mixer on */
 	{ 'W', 0x320001, 0, 0x58 }, { 'W', 0x320000, 0, 0x59 },
 	{ 'W', 0x41000a, 0, 0x0d },
+	/*
+	 * The Taptic Engine: the SoC's third channel (ASP3 RX ch7, slot 14 at
+	 * bit clock 224) straight to ASP1 TX ch2 at bit clock 0xa0 (slot 10),
+	 * where the AOP's 'arc ' amplifier listens (its RX location in the AOP
+	 * firmware's amplifier table). The actuator's amplifier is the AOP's
+	 * to switch; here it only gets its samples.
+	 */
+	{ 'W', 0x460007, 0, 0xe0 }, { 'W', 0x460011, 0, 0x05 },
+	{ 'W', 0x320002, 0, CS42L75_SRC_ASP3_RX(7) },
+	{ 'W', 0x410002, 0, 0xa0 }, { 'W', 0x41000c, 0, 0x0d },
 	/* tdmC(TopS) */
 	{ 'W', 0x410014, 0, 0x04 }, { 'M', 0x010009, 0x03, 0x03 },
 	{ 'R', 0x030006 }, { 'R', 0x030005 },
