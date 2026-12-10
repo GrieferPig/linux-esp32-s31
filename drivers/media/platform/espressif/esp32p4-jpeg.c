@@ -44,6 +44,7 @@
 #define JPEG_C1			0x28
 #define JPEG_C2			0x2c
 #define JPEG_DHT_INFO		0x34
+#define JPEG_IRQ_RAW		0x38
 #define JPEG_IRQ_ENA		0x3c
 #define JPEG_IRQ_ST		0x40
 #define JPEG_IRQ_CLR		0x44
@@ -168,11 +169,11 @@ struct p4_jpeg {
 	struct mutex lock;
 	struct work_struct work;
 	struct jpeg_context *running;
-	struct completion codec_done;
 	struct completion dma_done;
 	enum dmaengine_tx_result dma_result;
 	u32 codec_status;
 	int irq;
+	bool decode_active;
 	bool disconnected;
 };
 
@@ -543,7 +544,8 @@ static irqreturn_t jpeg_interrupt(int irq, void *data)
 		return IRQ_NONE;
 	jpeg->codec_status |= status;
 	writel(status, jpeg->base + JPEG_IRQ_CLR);
-	complete(&jpeg->codec_done);
+	if (READ_ONCE(jpeg->decode_active))
+		complete(&jpeg->dma_done);
 	return IRQ_HANDLED;
 }
 
@@ -551,7 +553,7 @@ static void jpeg_dma_complete(void *data, const struct dmaengine_result *result)
 {
 	struct p4_jpeg *jpeg = data;
 
-	jpeg->dma_result = result->result;
+	WRITE_ONCE(jpeg->dma_result, result->result);
 	complete(&jpeg->dma_done);
 }
 
@@ -717,25 +719,31 @@ static int jpeg_decode(struct jpeg_context *ctx, struct vb2_buffer *src,
 	if (tables[3])
 		jpeg_write_huffman_idx(base, tables[3], true, 1);
 
-	reinit_completion(&jpeg->codec_done);
+	/*
+	 * TRM JPEG_INT_RAW: JPEG_DONE is raised by the encoder, not
+	 * the decoder. Like ESP-IDF jpeg_decode.c, use 2D-DMA RX EOF
+	 * for completion and the codec IRQ only to terminate on error.
+	 */
 	reinit_completion(&jpeg->dma_done);
 	jpeg->codec_status = 0;
-	writel(JPEG_DONE | JPEG_DECODE_ERRORS, base + JPEG_IRQ_CLR);
-	writel(JPEG_DONE | JPEG_DECODE_ERRORS, base + JPEG_IRQ_ENA);
+	WRITE_ONCE(jpeg->dma_result, DMA_TRANS_ABORTED);
+	WRITE_ONCE(jpeg->decode_active, true);
+	writel(JPEG_DECODE_ERRORS, base + JPEG_IRQ_CLR);
+	writel(JPEG_DECODE_ERRORS, base + JPEG_IRQ_ENA);
 	dma_async_issue_pending(dma);
 	writel(config | JPEG_START, base + JPEG_CONFIG);
 
-	if (!wait_for_completion_timeout(&jpeg->codec_done, msecs_to_jiffies(JPEG_TIMEOUT_MS)))
+	if (!wait_for_completion_timeout(&jpeg->dma_done, msecs_to_jiffies(JPEG_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
-	else if (!(jpeg->codec_status & JPEG_DONE) || jpeg->codec_status & JPEG_DECODE_ERRORS)
-		ret = -EIO;
-	else if (!wait_for_completion_timeout(&jpeg->dma_done, msecs_to_jiffies(JPEG_TIMEOUT_MS)))
-		ret = -ETIMEDOUT;
-	else if (jpeg->dma_result != DMA_TRANS_NOERROR)
-		ret = -EIO;
 
 	writel(0, base + JPEG_IRQ_ENA);
 	synchronize_irq(jpeg->irq);
+	WRITE_ONCE(jpeg->decode_active, false);
+	/* Preserve a decoder error still pending when DMA completed. */
+	jpeg->codec_status |= readl(base + JPEG_IRQ_RAW) & JPEG_DECODE_ERRORS;
+	if (jpeg->codec_status & JPEG_DECODE_ERRORS ||
+	    (!ret && READ_ONCE(jpeg->dma_result) != DMA_TRANS_NOERROR))
+		ret = -EIO;
 	if (ret) {
 		int stop;
 
@@ -916,7 +924,6 @@ static int jpeg_encode(struct jpeg_context *ctx, struct vb2_buffer *src,
 	}
 	writel((dcfg.width << 16) | dcfg.height, base + JPEG_PIC_SIZE);
 
-	reinit_completion(&jpeg->codec_done);
 	reinit_completion(&jpeg->dma_done);
 	jpeg->codec_status = 0;
 	writel(JPEG_DONE | JPEG_ENC_ERRORS, base + JPEG_IRQ_CLR);
@@ -1034,7 +1041,6 @@ static int jpeg_probe(struct platform_device *pdev)
 	jpeg->base = base;
 	jpeg->irq = irq;
 	mutex_init(&jpeg->lock);
-	init_completion(&jpeg->codec_done);
 	init_completion(&jpeg->dma_done);
 	INIT_WORK(&jpeg->work, jpeg_worker);
 	ret = request_irq(irq, jpeg_interrupt, 0, dev_name(dev), jpeg);

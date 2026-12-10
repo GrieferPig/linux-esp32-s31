@@ -1097,10 +1097,10 @@ EXPORT_SYMBOL_GPL(esp32p4_mmu_media_is_high);
 static atomic_t p4_media_live_pages = ATOMIC_INIT(0);
 
 /*
- * VDMA needs a continuous PSRAM bus address. CPU access uses a separate
- * kernel VA; the physical address need not have a spare identity slot.
- * Drop the unused buddy tail before mapping, and never keep a low-memory
- * allocation as a fallback. The caller owns DMA/cache and VMA lifetimes.
+ * Make a physically contiguous media buffer accessible through the
+ * kernel MSPI0 window. PSRAM bus masters that use MSPI0 need a live
+ * mapping too; an unmapped HighMem PFN is not a usable bus address.
+ * The caller owns DMA/cache and VMA lifetimes.
  */
 int esp32p4_media_buffer_vmap(struct esp32p4_media_buffer *buf)
 {
@@ -5614,6 +5614,9 @@ void esp32p4_mmu_record_sched_pick(bool compat_pick)
 static pte_t p4_pkmap_entries[LAST_PKMAP];
 #endif
 
+/* Two capture buffers and one discard buffer plus vmap guards. */
+#define P4_MMU_VMALLOC_CSI_SIZE	SZ_4M
+
 unsigned long esp32p4_vmalloc_start __ro_after_init = P4_MMU_VMALLOC_START_HEADLESS;
 EXPORT_SYMBOL(esp32p4_vmalloc_start);
 
@@ -5637,7 +5640,7 @@ static bool __init p4_boot_node_available(const void *fdt, int node)
 	return false;
 }
 
-static bool __init p4_boot_has_display(const void *fdt, const char *compatible)
+static bool __init p4_boot_has_device(const void *fdt, const char *compatible)
 {
 	int node = -1;
 
@@ -5660,11 +5663,16 @@ static void __init p4_init_va_split(void)
 	 * the kernel vmap allocator and userspace may be using either side.
 	 */
 	if (IS_ENABLED(CONFIG_DRM_ESP32P4_DSI) &&
-	    p4_boot_has_display(initial_boot_params, "espressif,esp32p4-dsi-kms"))
+	    p4_boot_has_device(initial_boot_params, "espressif,esp32p4-dsi-kms"))
 		esp32p4_vmalloc_start = P4_MMU_VMALLOC_START_DRM;
 	else if (IS_ENABLED(CONFIG_FB_ESP32P4) &&
-		 p4_boot_has_display(initial_boot_params, "espressif,esp32p4-idf-framebuffer"))
+		 p4_boot_has_device(initial_boot_params, "espressif,esp32p4-idf-framebuffer"))
 		esp32p4_vmalloc_start = P4_MMU_VMALLOC_START_FB;
+
+	/* Only active CSI needs the additional DMA-visible vmalloc space. */
+	if (IS_ENABLED(CONFIG_VIDEO_ESPRESSIF_CSI) &&
+	    p4_boot_has_device(initial_boot_params, "espressif,esp32p4-ov5647"))
+		esp32p4_vmalloc_start -= P4_MMU_VMALLOC_CSI_SIZE;
 }
 
 void __init esp32p4_mmu_init_boot(void)
@@ -5677,6 +5685,8 @@ void __init esp32p4_mmu_init_boot(void)
 	static_assert(sizeof(unsigned long) == sizeof(u32));
 	static_assert(P4_MMU_USER_SLOT_CAP <= P4_PMP_MAX_SLOTS_CAP);
 	static_assert(P4_MMU_USER_SLOT_CAP <= U16_MAX);
+	static_assert(P4_MMU_VMALLOC_START_DRM - P4_MMU_VMALLOC_CSI_SIZE >
+		      P4_MMU_LINEAR_END);
 	static_assert(P4_MMU_VMALLOC_START_DRM < P4_MMU_VMALLOC_START_FB);
 	static_assert(P4_MMU_VMALLOC_START_FB < P4_MMU_VMALLOC_START_HEADLESS);
 	static_assert(P4_MMU_VMALLOC_START_HEADLESS < P4_MMU_VMALLOC_END);

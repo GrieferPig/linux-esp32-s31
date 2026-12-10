@@ -83,7 +83,7 @@ struct p4_cam {
     bool dma_stuck;
     unsigned int dma_slot;
 #ifdef CONFIG_ESP32P4_MMU
-    phys_addr_t capture_phys[2];
+    dma_addr_t capture_dma[2];
     struct esp32p4_media_buffer discard;
 #endif
     int irq;
@@ -186,8 +186,9 @@ static void csi_dma_arm(struct p4_cam *cam, unsigned int slot)
     volatile dmac_channel_reg_t __iomem *ch = &cam->dma->ch[CSI_DMA_CH];
 
 #ifdef CONFIG_ESP32P4_MMU
-    phys_addr_t dst = slot == DISCARD ? cam->discard.phys :
-                                       cam->capture_phys[slot];
+    /* VDMA master 1 accesses PSRAM through the MSPI0 mappings. */
+    dma_addr_t dst = slot == DISCARD ? (dma_addr_t)cam->discard.vaddr :
+                                      cam->capture_dma[slot];
 #else
     phys_addr_t dst = cam->pool_start + slot * SLOT;
 #endif
@@ -377,7 +378,7 @@ static void mem_put(void *priv)
         mutex_lock(&cam->pool_lock);
         __clear_bit(m->slot, &cam->allocated);
 #ifdef CONFIG_ESP32P4_MMU
-        cam->capture_phys[m->slot] = 0;
+        cam->capture_dma[m->slot] = 0;
 #endif
         mutex_unlock(&cam->pool_lock);
 #ifdef CONFIG_ESP32P4_MMU
@@ -407,8 +408,7 @@ static void *mem_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long 
         goto out_unlock;
     }
 #ifdef CONFIG_ESP32P4_MMU
-    ret = esp32p4_media_buffer_alloc(&m->storage, size,
-                                    vb2_fileio_is_active(vb->vb2_queue));
+    ret = esp32p4_media_buffer_alloc(&m->storage, size, true);
     if (ret)
         goto out_unlock;
     if (vb->memory == VB2_MEMORY_MMAP) {
@@ -419,7 +419,7 @@ static void *mem_alloc(struct vb2_buffer *vb, struct device *dev, unsigned long 
             goto out_unlock;
         }
     }
-    cam->capture_phys[slot] = m->storage.phys;
+    cam->capture_dma[slot] = (dma_addr_t)m->storage.vaddr;
 #endif
     __set_bit(slot, &cam->allocated);
     mutex_unlock(&cam->pool_lock);
@@ -652,7 +652,7 @@ static int start(struct vb2_queue *q, unsigned int count)
         return cam->disconnected ? -ENODEV : -EIO;
     }
 #ifdef CONFIG_ESP32P4_MMU
-    ret = esp32p4_media_buffer_alloc(&cam->discard, BYTES, false);
+    ret = esp32p4_media_buffer_alloc(&cam->discard, BYTES, true);
     if (ret) {
         spin_lock_irqsave(&cam->lock, flags);
         return_buffers(cam, VB2_BUF_STATE_QUEUED);

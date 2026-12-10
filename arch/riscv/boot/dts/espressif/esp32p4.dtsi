@@ -173,7 +173,8 @@
 			interrupts = <95 4>;
 			clocks = <&periphclk ESP32P4_CLK_JPEG>;
 			resets = <&periphclk ESP32P4_RST_JPEG>;
-			dmas = <&dma2d 1>;
+			/* TRM ch.33.7.2: JPEG needs reorder and RX color conversion. */
+			dmas = <&dma2d 0>;
 			dma-names = "codec";
 			status = "disabled";
 		};
