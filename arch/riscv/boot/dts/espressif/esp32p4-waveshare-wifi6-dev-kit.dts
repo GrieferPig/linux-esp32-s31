@@ -16,7 +16,7 @@
 			espressif,scanout-controller = <&dsi>;
 			espressif,panel-i2c = <&i2c1>;
 			espressif,panel-i2c-address = <0x45>;
-			status = "disabled";
+			status = "okay";
 			format = "r5g6b5";
 			stride = <0x5a0>;
 			height = <0x500>;
