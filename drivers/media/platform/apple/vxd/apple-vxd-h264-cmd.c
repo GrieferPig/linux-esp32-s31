@@ -47,28 +47,39 @@
 
 #include "apple-vxd-h264-cmd.h"
 
-/* Entropy decoder (Apple 0x6000 bank = MSVDX VEC). */
-#define VXD_H264_FE_CONTROL		0x600c
-#define VXD_H264_BE_CONTROL		0x6010
-#define VXD_H264_VLC_ADDR0		0x60ec	/* + 22 */
-#define VXD_H264_VLC_ADDR_HI		0x61c0	/* + 2, the 4:2:2 tables */
-#define VXD_H264_FE_SPS0		0x6200	/* SPS0 PPS0 PIC0 SLICE0 SLICE1 */
-#define VXD_H264_FE_SLICE2		0x6218
-#define VXD_H264_BE_FOC0		0x6250	/* current, then per DPB slot */
-#define VXD_H264_BE_SPS0		0x62d8	/* ... SLICE1, CUR_PIC, REF0 */
-#define VXD_H264_BE_COL_PIC0		0x62f4	/* COL_PIC, LIST0_INVERSE, LIST1 */
-#define VXD_H264_BE_L0			0x633c
-#define VXD_H264_SCALING		0xe000
-#define VXD_H264_SCALING_444		0xe100	/* 4:4:4: the Cb and Cr 8x8 lists */
-/* Render commands (Apple 0x7000 bank = MSVDX CMDS). */
-#define VXD_H264_CMDS_SIZE		0x7000	/* display, coded, mode, Y, UV */
-#define VXD_H264_CMDS_INTRA		0x7018
-#define VXD_H264_CMDS_CACHE		0x701c
-#define VXD_H264_CMDS_WEIGHT_DENOM	0x7024
-#define VXD_H264_CMDS_STRIDE		0x7040
-#define VXD_H264_CMDS_REFS		0x7100	/* Y, UV per DPB slot */
-#define VXD_H264_CMDS_CHROMA		0x71b4
-#define VXD_H264_CMDS_WEIGHTS(list)	(0x7200 + 0x100 * (list))
+/*
+ * Register banks: the entropy decoder (VEC) sits at 0x6000, the render
+ * commands (CMDS) at 0x7000 and the scaling-list RAM at 0xe000 (4:4:4
+ * chroma lists at 0xe100).
+ */
+struct vxd_h264_banks {
+	u16 vec, cmds, scaling, scaling_444;
+};
+
+static const struct vxd_h264_banks vxd_h264_banks_d5500 = {
+	.vec = 0x6000, .cmds = 0x7000, .scaling = 0xe000, .scaling_444 = 0xe100,
+};
+
+/* Entropy decoder, VEC bank. */
+#define VXD_H264_FE_CONTROL		0x00c
+#define VXD_H264_BE_CONTROL		0x010
+#define VXD_H264_VLC_ADDR0		0x0ec	/* + 22 */
+#define VXD_H264_VLC_ADDR_HI		0x1c0	/* + 2, the 4:2:2 tables */
+#define VXD_H264_FE_SPS0		0x200	/* SPS0 PPS0 PIC0 SLICE0 SLICE1 */
+#define VXD_H264_FE_SLICE2		0x218
+#define VXD_H264_BE_FOC0		0x250	/* current, then per DPB slot */
+#define VXD_H264_BE_SPS0		0x2d8	/* ... SLICE1, CUR_PIC, REF0 */
+#define VXD_H264_BE_COL_PIC0		0x2f4	/* COL_PIC, LIST0_INVERSE, LIST1 */
+#define VXD_H264_BE_L0			0x33c
+/* Render commands, CMDS bank. */
+#define VXD_H264_CMDS_SIZE		0x000	/* display, coded, mode, Y, UV */
+#define VXD_H264_CMDS_INTRA		0x018
+#define VXD_H264_CMDS_CACHE		0x01c
+#define VXD_H264_CMDS_WEIGHT_DENOM	0x024
+#define VXD_H264_CMDS_STRIDE		0x040
+#define VXD_H264_CMDS_REFS		0x100	/* Y, UV per DPB slot */
+#define VXD_H264_CMDS_CHROMA		0x1b4
+#define VXD_H264_CMDS_WEIGHTS(list)	(0x200 + 0x100 * (list))
 
 /* Apple's forced profile 3 translates to 0x11 on both ends (0x62c6564). */
 #define VXD_H264_ENTDEC_CONTROL		0x11
@@ -296,6 +307,7 @@ static bool vxd_h264_dpb_active(const struct v4l2_h264_dpb_entry *e)
  */
 static void vxd_h264_emit_b(struct apple_vxd_cmdbuf *cb,
 			    const struct apple_vxd_h264_frame *f,
+			    const struct vxd_h264_banks *bk,
 			    const u8 *l0, const u8 *l1, u8 l1_minus1,
 			    unsigned int highwater, u32 *w)
 {
@@ -313,7 +325,7 @@ static void vxd_h264_emit_b(struct apple_vxd_cmdbuf *cb,
 		w[2 + 2 * i] = active ? vxd_h264_poc(e->top_field_order_cnt) : 0;
 		w[3 + 2 * i] = active ? vxd_h264_poc(e->bottom_field_order_cnt) : 0;
 	}
-	apple_vxd_cmd_block(cb, VXD_H264_BE_FOC0, 0, w, 2 + 2 * highwater);
+	apple_vxd_cmd_block(cb, bk->vec + VXD_H264_BE_FOC0, 0, w, 2 + 2 * highwater);
 
 	if (col < V4L2_H264_NUM_DPB_ENTRIES && f->dpb_colocated[col]) {
 		const struct v4l2_h264_dpb_entry *e = &dp->dpb[col];
@@ -354,7 +366,7 @@ static void vxd_h264_emit_b(struct apple_vxd_cmdbuf *cb,
 	}
 	vxd_h264_pack_list(inverse, V4L2_H264_REF_LIST_LEN, &w[2]);
 	n = vxd_h264_pack_list(l1, l1_minus1 + 1, &w[10]);
-	apple_vxd_cmd_block(cb, VXD_H264_BE_COL_PIC0, 0, w, 10 + n);
+	apple_vxd_cmd_block(cb, bk->vec + VXD_H264_BE_COL_PIC0, 0, w, 10 + n);
 }
 
 /*
@@ -365,6 +377,7 @@ static void vxd_h264_emit_b(struct apple_vxd_cmdbuf *cb,
  */
 static void vxd_h264_emit_weights(struct apple_vxd_cmdbuf *cb,
 				  const struct apple_vxd_h264_frame *f,
+				  const struct vxd_h264_banks *bk,
 				  const struct apple_vxd_h264_slice *sl,
 				  const u8 *ref_slots, unsigned int list,
 				  u8 n_minus1, int code, u32 *w)
@@ -384,7 +397,7 @@ static void vxd_h264_emit_weights(struct apple_vxd_cmdbuf *cb,
 		w[32 + i] = (u32)(u8)wt->offset[2] << 16 |
 			    (u32)(u8)wt->offset[1] << 8 | (u8)wt->offset[0];
 	}
-	apple_vxd_cmd_block(cb, VXD_H264_CMDS_WEIGHTS(list), 0, w,
+	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_WEIGHTS(list), 0, w,
 			    VXD_H264_WEIGHT_WORDS);
 }
 
@@ -397,6 +410,7 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	const struct apple_vxd_h264_slice *sl = &f->slices[idx];
 	const u8 *l0 = f->ref_slots[idx][0];
 	const u8 *l1 = f->ref_slots[idx][1];
+	const struct vxd_h264_banks *bk = &vxd_h264_banks_d5500;
 	u32 w = sps->pic_width_in_mbs_minus1 + 1;
 	u32 h = sps->pic_height_in_map_units_minus1 + 1;
 	u32 mb_x = sl->first_mb_in_slice % w, mb_y = sl->first_mb_in_slice / w;
@@ -459,17 +473,17 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	hdr[4] = (w - 1) | (h - 1) << 16;
 	hdr[8] = sps->bit_depth_chroma_minus8 << 12 |
 		 sps->bit_depth_luma_minus8 << 8 | chroma;
-	apple_vxd_cmd_ctrl_alloc(cb, hdr);
+	apple_vxd_cmd_ctrl_alloc(cb, hdr, VXD_CMD_SLICE_BLOCK_WORDS - 1);
 
 	/* CAVLC table + its address registers, every slice. */
 	apple_vxd_cmd_dma(cb, VXD_CMD_DMA_TYPE_VLC, APPLE_VXD_H264_VLC_BYTES,
 			  f->bufs.cavlc);
 	apple_vxd_cmd_group_open(cb, 0);
 	for (i = 0; i < ARRAY_SIZE(vxd_h264_vlc_addr); i++)
-		apple_vxd_cmd_reg(cb, VXD_H264_VLC_ADDR0 + 4 * i,
+		apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_VLC_ADDR0 + 4 * i,
 				  vxd_h264_vlc_addr[i]);
 	for (i = 0; i < ARRAY_SIZE(vxd_h264_vlc_addr_hi); i++)
-		apple_vxd_cmd_reg(cb, VXD_H264_VLC_ADDR_HI + 4 * i,
+		apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_VLC_ADDR_HI + 4 * i,
 				  vxd_h264_vlc_addr_hi[i]);
 	apple_vxd_cmd_group_close(cb);
 
@@ -485,18 +499,19 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 
 	/* Entropy front end. */
 	apple_vxd_cmd_group_open(cb, 0);
-	apple_vxd_cmd_reg(cb, VXD_H264_FE_CONTROL, VXD_H264_ENTDEC_CONTROL);
-	apple_vxd_cmd_reg(cb, VXD_H264_FE_SPS0, sps0);
-	apple_vxd_cmd_reg(cb, VXD_H264_FE_SPS0 + 4, pps0);
-	apple_vxd_cmd_reg(cb, VXD_H264_FE_SPS0 + 8, pic0);
-	apple_vxd_cmd_reg(cb, VXD_H264_FE_SPS0 + 12, slice0);
-	apple_vxd_cmd_reg(cb, VXD_H264_FE_SPS0 + 16, slice1);
-	apple_vxd_cmd_reg(cb, VXD_H264_FE_SLICE2, sl->first_mb_in_slice << 16);
+	apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_FE_CONTROL, VXD_H264_ENTDEC_CONTROL);
+	apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_FE_SPS0, sps0);
+	apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_FE_SPS0 + 4, pps0);
+	apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_FE_SPS0 + 8, pic0);
+	apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_FE_SPS0 + 12, slice0);
+	apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_FE_SPS0 + 16, slice1);
+	apple_vxd_cmd_reg(cb, bk->vec + VXD_H264_FE_SLICE2,
+			  sl->first_mb_in_slice << 16);
 	apple_vxd_cmd_group_close(cb);
 
 	/* Entropy back end. */
 	buf[0] = VXD_H264_ENTDEC_CONTROL;
-	apple_vxd_cmd_block(cb, VXD_H264_BE_CONTROL, 0, buf, 1);
+	apple_vxd_cmd_block(cb, bk->vec + VXD_H264_BE_CONTROL, 0, buf, 1);
 
 	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
 		const struct v4l2_h264_dpb_entry *e = &f->dp->dpb[i];
@@ -514,23 +529,23 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	buf[4] = slice1;
 	buf[5] = f->colocated;
 	buf[6] = longterm;
-	apple_vxd_cmd_block(cb, VXD_H264_BE_SPS0, 0, buf, 7);
+	apple_vxd_cmd_block(cb, bk->vec + VXD_H264_BE_SPS0, 0, buf, 7);
 
 	vxd_h264_scaling_words(f, buf);
-	apple_vxd_cmd_block(cb, VXD_H264_SCALING, 0, buf,
+	apple_vxd_cmd_block(cb, bk->scaling, 0, buf,
 			    VXD_H264_SCALING_WORDS);
 	if (chroma == 3) {
 		vxd_h264_scaling_words_444(f, buf);
-		apple_vxd_cmd_block(cb, VXD_H264_SCALING_444, 0, buf,
+		apple_vxd_cmd_block(cb, bk->scaling_444, 0, buf,
 				    VXD_H264_SCALING_444_WORDS);
 	}
 
 	if (code == VXD_H264_CODE_B)
-		vxd_h264_emit_b(cb, f, l0, l1, l1_minus1, highwater, buf);
+		vxd_h264_emit_b(cb, f, bk, l0, l1, l1_minus1, highwater, buf);
 
 	if (code) {
 		n = vxd_h264_pack_list(l0, l0_minus1 + 1, buf);
-		apple_vxd_cmd_block(cb, VXD_H264_BE_L0, 0, buf, n);
+		apple_vxd_cmd_block(cb, bk->vec + VXD_H264_BE_L0, 0, buf, n);
 	}
 
 	/* Surfaces only for the references this slice's lists use. */
@@ -548,14 +563,14 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 			buf[2 * i + 1] = real ? f->dpb_chroma[i] :
 						APPLE_VXD_H264_UNUSED_VA;
 		}
-		apple_vxd_cmd_block(cb, VXD_H264_CMDS_REFS, VXD_CMD_BLOCK_FLAG_REFS,
+		apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_REFS, VXD_CMD_BLOCK_FLAG_REFS,
 				    buf, 2 * highwater);
 	}
 
 	if (vxd_h264_weight_tables(pps, code)) {
-		vxd_h264_emit_weights(cb, f, sl, l0, 0, l0_minus1, code, buf);
+		vxd_h264_emit_weights(cb, f, bk, sl, l0, 0, l0_minus1, code, buf);
 		if (code == VXD_H264_CODE_B)
-			vxd_h264_emit_weights(cb, f, sl, l1, 1, l1_minus1, code,
+			vxd_h264_emit_weights(cb, f, bk, sl, l1, 1, l1_minus1, code,
 					      buf);
 	}
 
@@ -565,20 +580,20 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	buf[2] = APPLE_VXD_H264_OPMODE_BASE | 2 << 20 | (chroma != 0) << 12;
 	buf[3] = f->dst_luma;
 	buf[4] = f->dst_chroma;
-	apple_vxd_cmd_block(cb, VXD_H264_CMDS_SIZE, 0, buf, 5);
+	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_SIZE, 0, buf, 5);
 	buf[0] = f->bufs.intra;
-	apple_vxd_cmd_block(cb, VXD_H264_CMDS_INTRA, 0, buf, 1);
+	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_INTRA, 0, buf, 1);
 	/* Denominators: the slice's when explicit, 5 / 5 otherwise. */
 	buf[0] = vxd_h264_explicit_weights(pps, code) ?
 		 sl->chroma_log2_weight_denom << 4 | sl->luma_log2_weight_denom :
 		 VXD_H264_WEIGHTS_DEFAULT;
-	apple_vxd_cmd_block(cb, VXD_H264_CMDS_WEIGHT_DENOM, 0, buf, 1);
+	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_WEIGHT_DENOM, 0, buf, 1);
 	buf[0] = VXD_H264_CACHE_POLICY;
-	apple_vxd_cmd_block(cb, VXD_H264_CMDS_CACHE, 0, buf, 1);
+	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_CACHE, 0, buf, 1);
 	buf[0] = f->dst_stride & ~63U;
-	apple_vxd_cmd_block(cb, VXD_H264_CMDS_STRIDE, 0, buf, 1);
+	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_STRIDE, 0, buf, 1);
 	buf[0] = chroma;
-	apple_vxd_cmd_block(cb, VXD_H264_CMDS_CHROMA, 0, buf, 1);
+	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_CHROMA, 0, buf, 1);
 
 	apple_vxd_cmd_end_slice(cb);
 }

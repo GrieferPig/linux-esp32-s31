@@ -615,7 +615,7 @@ static int hevc_emit_slice(struct apple_vxd_cmdbuf *cb, struct hevc_pic *p,
 	p->last_desc = cb->used / 4;
 	hdr[3] = row_mb << 16 | col_mb;
 	hdr[4] = (DIV_ROUND_UP(p->w, 16) - 1) | (DIV_ROUND_UP(p->h, 16) - 1) << 16;
-	apple_vxd_cmd_ctrl_alloc(cb, hdr);
+	apple_vxd_cmd_ctrl_alloc(cb, hdr, VXD_CMD_SLICE_BLOCK_WORDS - 1);
 
 	apple_vxd_cmd_slice_desc(cb, nal->header_bits, nal->size);
 	apple_vxd_cmd_load(cb, f->src + nal->offset, nal->size);

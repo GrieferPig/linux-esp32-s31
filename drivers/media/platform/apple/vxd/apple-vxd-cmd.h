@@ -62,8 +62,8 @@ void apple_vxd_cmd_group_close(struct apple_vxd_cmdbuf *cb);
 void apple_vxd_cmd_reg1(struct apple_vxd_cmdbuf *cb, u32 reg, u32 val,
 			u32 flags);
 void apple_vxd_cmd_slice_block(struct apple_vxd_cmdbuf *cb);
-void apple_vxd_cmd_ctrl_alloc(struct apple_vxd_cmdbuf *cb,
-			      const u32 words[VXD_CMD_SLICE_BLOCK_WORDS - 1]);
+void apple_vxd_cmd_ctrl_alloc(struct apple_vxd_cmdbuf *cb, const u32 *words,
+			      unsigned int n);
 void apple_vxd_cmd_block(struct apple_vxd_cmdbuf *cb, u32 reg, u32 flags,
 			 const u32 *vals, unsigned int n);
 void apple_vxd_cmd_dma(struct apple_vxd_cmdbuf *cb, u32 type, u32 bytes,

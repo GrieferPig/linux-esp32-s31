@@ -170,15 +170,19 @@ void apple_vxd_cmd_slice_block(struct apple_vxd_cmdbuf *cb)
  * 0x9 with its payload: the AVC path fills the ten-word CTRL_ALLOC_HEADER
  * (0xfffffff0062c4c98, ds-vxd-cmdstream.md section 16.4).
  */
-void apple_vxd_cmd_ctrl_alloc(struct apple_vxd_cmdbuf *cb,
-			      const u32 words[VXD_CMD_SLICE_BLOCK_WORDS - 1])
+void apple_vxd_cmd_ctrl_alloc(struct apple_vxd_cmdbuf *cb, const u32 *words,
+			      unsigned int n)
 {
 	unsigned int i;
 
-	if (!vxd_cmd_begin(cb, VXD_CMD_SLICE_BLOCK_WORDS))
+	if (n > VXD_CMD_SLICE_BLOCK_WORDS - 1) {
+		cb->error = true;
+		return;
+	}
+	if (!vxd_cmd_begin(cb, 1 + n))
 		return;
 	vxd_cmd_put(cb, VXD_CMD_SLICE_BLOCK);
-	for (i = 0; i < VXD_CMD_SLICE_BLOCK_WORDS - 1; i++)
+	for (i = 0; i < n; i++)
 		vxd_cmd_put(cb, words[i]);
 }
 
