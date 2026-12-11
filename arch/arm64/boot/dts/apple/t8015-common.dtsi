@@ -31,7 +31,7 @@
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
-			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_hilo &ps_disp0_ppp>;
+			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_ppp>;
 			/* Format properties will be added by loader */
 			/*
 			 * An x2r10g10b10 framebuffer from the loader (seen on the
@@ -111,6 +111,12 @@
 	apple,manual-pm;
 };
 
+/*
+ * Held where iBoot left it on. Some A12 boards boot with disp0_hilo off, the
+ * PMGR does not raise it from Linux and the panel scans out without it; the
+ * domain then stays off. The boot framebuffer does not name it, so it comes
+ * up either way.
+ */
 &ps_disp0_hilo {
 	apple,always-on;
 	apple,manual-pm;
