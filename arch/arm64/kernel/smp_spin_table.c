@@ -8,6 +8,7 @@
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/init.h>
+#include <linux/kexec.h>
 #include <linux/of.h>
 #include <linux/smp.h>
 #include <linux/syscore_ops.h>
@@ -42,7 +43,6 @@ static __le64 __iomem *apple_release_addr[NR_CPUS];
 static bool apple_cpu_stopped[NR_CPUS];
 static bool apple_cpu_powered_off[NR_CPUS];
 #ifdef CONFIG_HOTPLUG_CPU
-static bool apple_cpu_shutting_down;
 static bool apple_syscore_registered;
 #endif
 
@@ -222,7 +222,6 @@ static void apple_spin_table_shutdown(void *data)
 {
 	unsigned int cpu;
 
-	apple_cpu_shutting_down = true;
 	if (!apple_cpu_start)
 		return;
 
@@ -298,12 +297,14 @@ static int smp_spin_table_cpu_kill(unsigned int cpu)
 	apple_cpu_stopped[cpu] = true;
 
 	/*
-	 * During shutdown/kexec, park the core in m1n1 immediately so the next
-	 * kernel can wake it via the ordinary spin-table entry. During normal
-	 * runtime offline, keep the core powered down until cpu_boot() or
+	 * During kexec, park the core in m1n1 immediately so the next kernel
+	 * can wake it via the ordinary spin-table entry. This must not depend
+	 * on the syscore hook: kexec runs syscore_shutdown() before
+	 * machine_shutdown() takes the cores offline. During normal runtime
+	 * offline, keep the core powered down until cpu_boot() or
 	 * syscore_shutdown() wakes it.
 	 */
-	if (apple_cpu_shutting_down)
+	if (kexec_in_progress)
 		return apple_cpu_park_in_m1n1(cpu);
 
 	apple_cpu_powered_off[cpu] = true;
