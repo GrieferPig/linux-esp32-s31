@@ -284,7 +284,7 @@
 			interrupts = <AIC_IRQ 143 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_msr>;
 			iommus = <&dart_msr 0>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		/*
@@ -307,7 +307,7 @@
 			apple,error-reflector = /bits/ 64 <0x20ffff000>;
 			apple,fetch-config = <0x000e0303>;
 			apple,diag-config = <0x00000100>;
-			status = "disabled";
+			status = "okay";
 		};
 
 		cpufreq: performance-controller@202220000 {

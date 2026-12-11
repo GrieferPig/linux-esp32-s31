@@ -32,11 +32,3 @@
 &isp {
 	apple,platform-id = <0x88>;
 };
-
-&msr {
-	status = "okay";
-};
-
-&dart_msr {
-	status = "okay";
-};
