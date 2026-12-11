@@ -101,6 +101,13 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 		dev_dbg(vxd->dev, "sps: only 8 bits, or 10 in 4:2:0\n");
 		return -EINVAL;
 	}
+	/* The A8's older core decodes up to High profile: 8-bit 4:2:0, lossy. */
+	if (vxd->variant->msvdx &&
+	    (chroma != 1 || sps->bit_depth_luma_minus8 ||
+	     sps->flags & V4L2_H264_SPS_FLAG_QPPRIME_Y_ZERO_TRANSFORM_BYPASS)) {
+		dev_dbg(vxd->dev, "sps: this core decodes High profile only\n");
+		return -EINVAL;
+	}
 
 	/*
 	 * DT advertises h264-playback-level = 42: 1920x1088 [E].  Tile
@@ -422,6 +429,7 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 	f.bufs.intra = h->intra.va;
 	f.bufs.stream_state = h->stream_state.va;
 	f.first_picture = h->first_picture;
+	f.msvdx = vxd->variant->msvdx;
 
 	cap_q = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {

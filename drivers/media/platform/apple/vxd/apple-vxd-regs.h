@@ -177,8 +177,33 @@
 #define  VXD_RING_CAP			GENMASK(15, 0)
 
 /*
+ * The A8 (T7000) core, a classic MSVDX with AppleVXD393's FSA firmware,
+ * keeps the same rings in the comms block of Intel's Merrifield MSVDX
+ * (psb_msvdx_reg.h): the firmware writes the signature to 0x2fe0 and each
+ * ring as (base << 16) | words, base again from VXD_RING_WINDOW.  The host
+ * rings the doorbell through MTX_KICK_INPUT, and the MTX interrupt is bit
+ * 14 of the MSVDX interrupt block (AppleVXD393 MTXMsgSend
+ * 0xfffffff0086101c0, ISR 0xfffffff0086104d8).
+ */
+#define VXD_MSVDX_FW_STATUS		0x2fd0
+#define VXD_MSVDX_FW_READY_MAGIC	0x2fe0
+#define VXD_MSVDX_TO_HOST_RING		0x2fe4
+#define VXD_MSVDX_TO_HOST_RD		0x2fe8
+#define VXD_MSVDX_TO_HOST_WR		0x2fec
+#define VXD_MSVDX_TO_MTX_RING		0x2ff0
+#define VXD_MSVDX_TO_MTX_RD		0x2ff4
+#define VXD_MSVDX_COMMS_FLAGS		0x2ff8
+#define VXD_MSVDX_TO_MTX_WR		0x2ffc
+#define VXD_MSVDX_DOORBELL		0x0080
+#define VXD_MSVDX_IRQ_STATUS		0x0608
+#define VXD_MSVDX_IRQ_CLEAR		0x060c
+#define VXD_MSVDX_IRQ_ENABLE		0x0610
+#define  VXD_MSVDX_IRQ_MTX		BIT(14)
+
+/*
  * Message header, both directions: (fence << 16) | (type << 8) | nwords,
- * nwords counting the header.  The firmware drops TO_MTX messages longer
+ * nwords counting the header; the MSVDX firmware counts bytes there
+ * instead (apple_vxd_msg_words()).  The firmware drops TO_MTX messages longer
  * than 0x14 words (fw 0x1000b80) and a zero-length header wedges its
  * reader (fw 0x1000a4c: it re-publishes the same read index forever).
  * The kext refuses TO_HOST messages of 0xf0 / 4 = 60 words or more.
@@ -284,6 +309,8 @@
 #define  VXD_PKT_KIND_RENDER_TARGET	4	/* -> 0x88 */
 #define VXD_PKT_NOT_REF			0x50	/* AVC: host-side bookkeeping */
 #define VXD_DECODE_MSG_WORDS		6
+#define VXD_MSVDX_DECODE_MSG_WORDS	5
+#define VXD_MSVDX_FLAG_INVALIDATE_MMU	0x10	/* A8: in place of 0x1008 */
 
 #define VXD_MMIO_SIZE			0x100000
 

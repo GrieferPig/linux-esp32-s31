@@ -5,9 +5,10 @@
  * Copyright (c) 2026 Berkay Kösebay <brkosebay@users.noreply.github.com>
  *
  * Probe powers the vdec domain, maps the 1 MiB register window, reads the
- * core identity and asks for the DEVA firmware file. The V4L2 decoder is
- * registered once that file is loaded; the firmware boots on demand when a
- * decode job runs and is torn down on runtime suspend (apple-vxd-fw.c).
+ * core identity and asks for the firmware file (DEVA, or FSA on the A8).
+ * The V4L2 decoder is registered once that file is loaded; the firmware
+ * boots on demand when a decode job runs and is torn down on runtime
+ * suspend (apple-vxd-fw.c).
  */
 
 #include <linux/delay.h>
@@ -310,7 +311,7 @@ void apple_vxd_watchdog(struct work_struct *work)
 		 vxd_read(vxd, vxd->comms->to_mtx_wr),
 		 vxd_read(vxd, vxd->comms->to_host_rd),
 		 vxd_read(vxd, vxd->comms->to_host_wr),
-		 vxd_read(vxd, VXD_REG_FW_PC), vxd_read(vxd, vxd->comms->irq_status));
+		 apple_vxd_fw_pc(vxd), vxd_read(vxd, vxd->comms->irq_status));
 	vxd_job_complete(vxd, job, &copy, true);
 }
 
@@ -330,6 +331,14 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 	id = vxd_read(vxd, VXD_REG_CORE_ID);
 	vxd->core_rev = rev;
 	vxd->core_id = id;
+
+	if (vxd->variant->msvdx) {
+		ret = apple_vxd_msvdx_probe_hw(vxd);
+		dev_dbg(vxd->dev, "coreId %#x, coreRev %#x, mtx mem %u KiB\n",
+			id, rev, vxd->mtx_mem_size);
+		pm_runtime_put_autosuspend(vxd->dev);
+		return ret;
+	}
 
 	/*
 	 * AppleD5500::GetCoreRev rejects MSVDX cores whose coreId high half
@@ -491,6 +500,33 @@ static const struct apple_vxd_comms pvdec_comms = {
 	.irq_msg	= VXD_IRQ_FW_MSG,
 };
 
+static const struct apple_vxd_comms msvdx_comms = {
+	.to_host_ring	= VXD_MSVDX_TO_HOST_RING,
+	.to_host_rd	= VXD_MSVDX_TO_HOST_RD,
+	.to_host_wr	= VXD_MSVDX_TO_HOST_WR,
+	.to_mtx_ring	= VXD_MSVDX_TO_MTX_RING,
+	.to_mtx_rd	= VXD_MSVDX_TO_MTX_RD,
+	.to_mtx_wr	= VXD_MSVDX_TO_MTX_WR,
+	.doorbell	= VXD_MSVDX_DOORBELL,
+	.irq_status	= VXD_MSVDX_IRQ_STATUS,
+	.irq_clear	= VXD_MSVDX_IRQ_CLEAR,
+	.irq_enable	= VXD_MSVDX_IRQ_ENABLE,
+	.irq_msg	= VXD_MSVDX_IRQ_MTX,
+};
+
+/*
+ * The A8 core: one pipe, H.264 only (AppleVXD393 has no other codec unit),
+ * the FSA image written into MTX RAM.
+ */
+static const struct apple_vxd_variant t7000_vxd_variant = {
+	.comms		= &msvdx_comms,
+	.fw_name	= APPLE_VXD_FSA_FW_NAME,
+	.vxd_version	= 5,
+	.msvdx		= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 1,
+};
+
 /*
  * HEVC: AppleD5500 keys its per-SoC HEVC choices on the ADT vxd-version
  * (VACreateDecodeDeviceHEVC 0xfffffff006293f2c): the buffer multiplier
@@ -549,6 +585,7 @@ static const struct apple_vxd_variant t8010_vxd_variant = {
 };
 
 static const struct of_device_id apple_vxd_of_match[] = {
+	{ .compatible = "apple,t7000-vxd", .data = &t7000_vxd_variant },
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
 	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },
 	{ .compatible = "apple,t8010-vxd", .data = &t8010_vxd_variant },
@@ -719,5 +756,6 @@ module_platform_driver(apple_vxd_driver);
 
 MODULE_DESCRIPTION("Apple VXD (PowerVR MSVDX) video decoder driver");
 MODULE_FIRMWARE(APPLE_VXD_FW_NAME);
+MODULE_FIRMWARE(APPLE_VXD_FSA_FW_NAME);
 MODULE_AUTHOR("Berkay Kösebay <brkosebay@users.noreply.github.com>");
 MODULE_LICENSE("GPL");

@@ -29,7 +29,8 @@
 struct apple_vxd_h264_bufs {
 	u32 cavlc;			/* 0x1000, the 0x440-byte VLC table */
 	u32 intra;			/* IntraBuffer */
-	u32 stream_state;		/* StreamStateBuffer -> message w5 */
+	/* StreamStateBuffer -> message w5; on the A8, the preload buffer */
+	u32 stream_state;
 };
 
 struct apple_vxd_h264_frame {
@@ -59,6 +60,7 @@ struct apple_vxd_h264_frame {
 	u16 dpb_ref_valid[V4L2_H264_NUM_DPB_ENTRIES];
 	struct apple_vxd_h264_bufs bufs;
 	bool first_picture;		/* first picture of the context */
+	bool msvdx;			/* A8 (AppleVXD393) register layout */
 };
 
 int apple_vxd_h264_validate(const struct v4l2_ctrl_h264_sps *sps,

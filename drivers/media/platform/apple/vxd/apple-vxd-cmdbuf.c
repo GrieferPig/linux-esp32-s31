@@ -76,12 +76,24 @@ int apple_vxd_packet_msg(struct apple_vxd_dev *vxd, u32 *pkt, u16 fence,
 		return -EINVAL;
 	}
 
-	msg[0] = apple_vxd_msg_hdr(fence, type, VXD_DECODE_MSG_WORDS);
+	/*
+	 * The A8's firmware takes the first five words only (Intel's
+	 * FW_DEVA_DECODE), with the header size in bytes, and has no
+	 * deblock or render-target messages.
+	 */
+	if (vxd->variant->msvdx) {
+		if (type != VXD_MSG_DECODE)
+			return -EINVAL;
+		msg[0] = apple_vxd_msg_hdr(fence, type,
+					   VXD_MSVDX_DECODE_MSG_WORDS * 4);
+	} else {
+		msg[0] = apple_vxd_msg_hdr(fence, type, VXD_DECODE_MSG_WORDS);
+		msg[5] = p[VXD_PKT_W5 / 4];
+	}
 	msg[1] = (words << 16) | (flags & 0xffff);
 	msg[2] = p[VXD_PKT_W2 / 4];
 	msg[3] = apple_vxd_mmu_ctx_word(vxd, hw_ctx);
 	msg[4] = w4;
-	msg[5] = p[VXD_PKT_W5 / 4];
 	return type;
 }
 

@@ -295,6 +295,46 @@ static void vxd_post_boot_init(struct apple_vxd_dev *vxd)
 	vxd_write(vxd, VXD_REG_PIPE_SET_2, 0x334);
 }
 
+/*
+ * MSVDX (A8): the image goes into MTX RAM, so there is no firmware buffer;
+ * the command buffers and the INIT buffers are mapped before the MTX runs.
+ */
+static int vxd_msvdx_boot_locked(struct apple_vxd_dev *vxd)
+{
+	int ret;
+
+	ret = apple_vxd_cmdbufs_init(vxd);
+	if (ret) {
+		dev_err(vxd->dev, "command buffers: %d\n", ret);
+		return ret;
+	}
+
+	ret = apple_vxd_msvdx_boot(vxd);
+	if (ret)
+		goto err_cmdbufs;
+	ret = apple_vxd_mbox_open(vxd);
+	if (ret)
+		goto err_stop;
+	ret = apple_vxd_mbox_start(vxd);
+	if (ret) {
+		dev_err(vxd->dev,
+			"firmware did not take the init message: %d\n", ret);
+		apple_vxd_mbox_stop(vxd);
+		goto err_stop;
+	}
+
+	/* Unlike the A9 the core stops, so a failed boot leaves nothing up. */
+	vxd->fw_loaded = true;
+	vxd->hw_ready = true;
+	return 0;
+
+err_stop:
+	apple_vxd_msvdx_stop(vxd);
+err_cmdbufs:
+	apple_vxd_cmdbufs_fini(vxd);
+	return ret;
+}
+
 int apple_vxd_boot_firmware(struct apple_vxd_dev *vxd)
 {
 	const struct firmware *fw = vxd->fw;
@@ -305,6 +345,11 @@ int apple_vxd_boot_firmware(struct apple_vxd_dev *vxd)
 	if (vxd->fw_loaded) {
 		/* Up, but a mailbox that never took the init message stays an error. */
 		ret = vxd->hw_ready ? 0 : -EIO;
+		mutex_unlock(&vxd->power_lock);
+		return ret;
+	}
+	if (vxd->variant->msvdx) {
+		ret = vxd_msvdx_boot_locked(vxd);
 		mutex_unlock(&vxd->power_lock);
 		return ret;
 	}
@@ -422,6 +467,8 @@ void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd)
 	mutex_lock(&vxd->power_lock);
 	/* IRQ off and every fence waiter woken before the buffers go. */
 	apple_vxd_mbox_stop(vxd);
+	if (vxd->variant->msvdx && vxd->fw_loaded)
+		apple_vxd_msvdx_stop(vxd);
 	apple_vxd_cmdbufs_fini(vxd);
 	if (vxd->fw_vaddr) {
 		apple_vxd_gart_unmap(vxd, &vxd->fw_map);
@@ -443,20 +490,25 @@ void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd)
 static void apple_vxd_fw_ready(const struct firmware *fw, void *context)
 {
 	struct apple_vxd_dev *vxd = context;
+	const char *name = vxd->variant->fw_name;
+	size_t max = vxd->variant->msvdx ? vxd->mtx_mem_size * SZ_1K :
+		     (APPLE_VXD_FW_MAX_WORDS - 1) * sizeof(u32);
 
 	if (!fw) {
 		dev_warn(vxd->dev,
 			 "firmware %s not found, not registering the video decoder\n",
-			 vxd->variant->fw_name);
+			 name);
 		return;
 	}
 
-	/* The image must fit under 0x10000 MTX words [E]. */
-	if (!fw->size || (fw->size & 3) ||
-	    fw->size / sizeof(u32) >= APPLE_VXD_FW_MAX_WORDS) {
+	/*
+	 * A DEVA image must fit under 0x10000 MTX words [E]; an FSA image
+	 * must fit the MTX RAM it is written into.
+	 */
+	if (!fw->size || (fw->size & 3) || fw->size > max) {
 		dev_err(vxd->dev,
-			"firmware %s: size %zu is not usable (< 0x10000 words), not registering the video decoder\n",
-			vxd->variant->fw_name, fw->size);
+			"firmware %s: size %zu is not usable (whole words, at most %zu bytes), not registering the video decoder\n",
+			name, fw->size, max);
 		goto err_release;
 	}
 

@@ -46,6 +46,8 @@
 #define APPLE_VXD_DRV_NAME		"apple-vxd"
 #define APPLE_VXD_FW_NAME		"apple/vxd-deva.bin"
 #define APPLE_VXD_FW_MAX_WORDS		0x10000
+/* A8: AppleVXD393's FSA image, text and data laid out as in MTX RAM. */
+#define APPLE_VXD_FSA_FW_NAME		"apple/vxd-fsa.bin"
 
 struct firmware;
 
@@ -71,7 +73,12 @@ enum apple_vxd_image_fmt {
 /* One per codec unit (H.264, HEVC). */
 #define APPLE_VXD_MAX_CODED_FMTS	2
 
-/* Where a core keeps its message rings and its host interrupt. */
+/*
+ * Where a core keeps its message rings and host interrupt.  The A9 and
+ * later (PVDEC, DEVA firmware) and the A8 (MSVDX, FSA firmware) run the
+ * same ring protocol through different registers; an MSVDX header counts
+ * bytes, not words, and an MSVDX message never wraps the ring.
+ */
 struct apple_vxd_comms {
 	u32 to_host_ring;
 	u32 to_host_rd;
@@ -91,6 +98,7 @@ struct apple_vxd_variant {
 	const struct apple_vxd_comms *comms;
 	const char *fw_name;
 	unsigned int vxd_version;	/* ADT "vxd-version" */
+	bool msvdx;			/* A8: MSVDX core, FSA firmware */
 	u32 num_gart_pts;		/* max page tables (1024 = 4 GiB) */
 	bool hevc_supported;
 	bool has_integration;		/* second reg range, see VXD_INTEG_CTRL */
@@ -355,6 +363,7 @@ struct apple_vxd_dev {
 	u32 num_entropy_pipes;
 	u32 num_pixel_pipes;
 	u32 mtx_mem_size;		/* KiB, from MTX_MEM_CFG */
+	u32 mtx_bank_size;		/* MSVDX: bytes per MTX RAM bank */
 	bool mmu_40bit;
 	bool mmu_tiling_ctx;
 	u32 pipe_status;		/* raw 0x40c0 after power-up */
@@ -371,6 +380,10 @@ struct apple_vxd_dev {
 	size_t fw_blob_size;		/* image bytes (init message pages) */
 	u32 fw_dev_va;
 	struct apple_vxd_mapping fw_map;	/* GART mapping of fw_dev_va */
+
+	/* MSVDX: the rendec ring buffers and NALU buffer named in INIT. */
+	struct apple_vxd_dev_buf rendec[2];
+	struct apple_vxd_dev_buf nalu;
 
 	struct apple_vxd_gart gart;
 
@@ -480,6 +493,15 @@ static inline u32 apple_vxd_msg_hdr(u16 fence, u8 type, u32 nwords)
 	       FIELD_PREP(VXD_MSG_NWORDS, nwords);
 }
 
+/* Words in a message, from its header. */
+static inline u32 apple_vxd_msg_words(const struct apple_vxd_dev *vxd, u32 hdr)
+{
+	u32 n = FIELD_GET(VXD_MSG_NWORDS, hdr);
+
+	/* An MSVDX header counts bytes; bit 7 is a flag (0x8c: 12 bytes). */
+	return vxd->variant->msvdx ? DIV_ROUND_UP(n, 4) : n;
+}
+
 /* Register access (CPVDECCore::ReadReg/WriteReg [E], native endian). */
 static inline void vxd_write(struct apple_vxd_dev *vxd, u32 off, u32 val)
 {
@@ -489,6 +511,12 @@ static inline void vxd_write(struct apple_vxd_dev *vxd, u32 off, u32 val)
 static inline u32 vxd_read(struct apple_vxd_dev *vxd, u32 off)
 {
 	return readl(vxd->regs + off);
+}
+
+/* The DEVA firmware's stored PC, for diagnostics; MSVDX has no such word. */
+static inline u32 apple_vxd_fw_pc(struct apple_vxd_dev *vxd)
+{
+	return vxd->variant->msvdx ? 0 : vxd_read(vxd, VXD_REG_FW_PC);
 }
 
 /* core.c */
@@ -534,6 +562,10 @@ void apple_vxd_fw_request_cancel(struct apple_vxd_dev *vxd);
 void apple_vxd_fw_release(struct apple_vxd_dev *vxd);
 int apple_vxd_boot_firmware(struct apple_vxd_dev *vxd);
 void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd);
+int apple_vxd_msvdx_probe_hw(struct apple_vxd_dev *vxd);
+int apple_vxd_msvdx_boot(struct apple_vxd_dev *vxd);
+void apple_vxd_msvdx_stop(struct apple_vxd_dev *vxd);
+void apple_vxd_msvdx_init_msg(struct apple_vxd_dev *vxd, u32 *msg);
 
 /* mbox.c */
 int apple_vxd_mbox_open(struct apple_vxd_dev *vxd);

@@ -32,6 +32,10 @@
  * BE_LIST0 0x33c, H264_WEIGHTED_FACTORS_A 0x200, VLC_TABLE_ADDR0 0xec,
  * ENTDEC_FE/BE_CONTROL 0xc/0x10).
  *
+ * The A8 (AppleVXD393's DecodeExecuteH264VLD) builds the same chunk with
+ * the banks at 0x0800 and 0x1000, a header one word shorter that carries
+ * the preload buffer, and no cache policy block.
+ *
  * Supported here, by apple_vxd_h264_validate() and the slice checks:
  * progressive frames in 4:2:0, 4:2:2 and 4:4:4 at 8 bits and 4:2:0 at
  * 10 bits, I, P and B slices, CAVLC and CABAC, 8x8 transform and scaling
@@ -48,9 +52,11 @@
 #include "apple-vxd-h264-cmd.h"
 
 /*
- * Register banks: the entropy decoder (VEC) sits at 0x6000, the render
- * commands (CMDS) at 0x7000 and the scaling-list RAM at 0xe000 (4:4:4
- * chroma lists at 0xe100).
+ * Register banks: the A9's entropy decoder (VEC) sits at 0x6000 and its
+ * render commands (CMDS) at 0x7000; the A8's older core has them at
+ * 0x0800 and 0x1000, and its scaling-list RAM at 0x0700 (4:4:4 chroma
+ * lists at 0xa000) instead of 0xe000 (0xe100).  AppleVXD393's
+ * DecodeExecuteH264VLD writes the same offsets within each bank.
  */
 struct vxd_h264_banks {
 	u16 vec, cmds, scaling, scaling_444;
@@ -58,6 +64,10 @@ struct vxd_h264_banks {
 
 static const struct vxd_h264_banks vxd_h264_banks_d5500 = {
 	.vec = 0x6000, .cmds = 0x7000, .scaling = 0xe000, .scaling_444 = 0xe100,
+};
+
+static const struct vxd_h264_banks vxd_h264_banks_msvdx = {
+	.vec = 0x0800, .cmds = 0x1000, .scaling = 0x0700, .scaling_444 = 0xa000,
 };
 
 /* Entropy decoder, VEC bank. */
@@ -74,7 +84,7 @@ static const struct vxd_h264_banks vxd_h264_banks_d5500 = {
 /* Render commands, CMDS bank. */
 #define VXD_H264_CMDS_SIZE		0x000	/* display, coded, mode, Y, UV */
 #define VXD_H264_CMDS_INTRA		0x018
-#define VXD_H264_CMDS_CACHE		0x01c
+#define VXD_H264_CMDS_CACHE		0x01c	/* A9 only */
 #define VXD_H264_CMDS_WEIGHT_DENOM	0x024
 #define VXD_H264_CMDS_STRIDE		0x040
 #define VXD_H264_CMDS_REFS		0x100	/* Y, UV per DPB slot */
@@ -410,7 +420,8 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	const struct apple_vxd_h264_slice *sl = &f->slices[idx];
 	const u8 *l0 = f->ref_slots[idx][0];
 	const u8 *l1 = f->ref_slots[idx][1];
-	const struct vxd_h264_banks *bk = &vxd_h264_banks_d5500;
+	const struct vxd_h264_banks *bk = f->msvdx ? &vxd_h264_banks_msvdx :
+						     &vxd_h264_banks_d5500;
 	u32 w = sps->pic_width_in_mbs_minus1 + 1;
 	u32 h = sps->pic_height_in_map_units_minus1 + 1;
 	u32 mb_x = sl->first_mb_in_slice % w, mb_y = sl->first_mb_in_slice / w;
@@ -469,11 +480,24 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 	/* NV24's CbCr rows hold two samples a pixel */
 	cstride = chroma == 3 ? 2 * f->dst_stride : f->dst_stride;
 	hdr[2] = cstride | cstride << 16;
-	hdr[3] = mb_x | mb_y << 16;
-	hdr[4] = (w - 1) | (h - 1) << 16;
-	hdr[8] = sps->bit_depth_chroma_minus8 << 12 |
-		 sps->bit_depth_luma_minus8 << 8 | chroma;
-	apple_vxd_cmd_ctrl_alloc(cb, hdr, VXD_CMD_SLICE_BLOCK_WORDS - 1);
+	if (f->msvdx) {
+		/*
+		 * One word shorter (AppleVXD393, psb_video's layout plus the
+		 * last word): the preload buffer, and first and last MB in
+		 * one word.
+		 */
+		hdr[1] = f->bufs.stream_state;
+		hdr[3] = (mb_y << 8 | mb_x) << 16 | (h - 1) << 8 | (w - 1);
+		hdr[7] = sps->bit_depth_chroma_minus8 << 12 |
+			 sps->bit_depth_luma_minus8 << 8 | chroma;
+		apple_vxd_cmd_ctrl_alloc(cb, hdr, VXD_CMD_SLICE_BLOCK_WORDS - 2);
+	} else {
+		hdr[3] = mb_x | mb_y << 16;
+		hdr[4] = (w - 1) | (h - 1) << 16;
+		hdr[8] = sps->bit_depth_chroma_minus8 << 12 |
+			 sps->bit_depth_luma_minus8 << 8 | chroma;
+		apple_vxd_cmd_ctrl_alloc(cb, hdr, VXD_CMD_SLICE_BLOCK_WORDS - 1);
+	}
 
 	/* CAVLC table + its address registers, every slice. */
 	apple_vxd_cmd_dma(cb, VXD_CMD_DMA_TYPE_VLC, APPLE_VXD_H264_VLC_BYTES,
@@ -588,8 +612,11 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 		 sl->chroma_log2_weight_denom << 4 | sl->luma_log2_weight_denom :
 		 VXD_H264_WEIGHTS_DEFAULT;
 	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_WEIGHT_DENOM, 0, buf, 1);
-	buf[0] = VXD_H264_CACHE_POLICY;
-	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_CACHE, 0, buf, 1);
+	/* The A8's kext writes no cache policy. */
+	if (!f->msvdx) {
+		buf[0] = VXD_H264_CACHE_POLICY;
+		apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_CACHE, 0, buf, 1);
+	}
 	buf[0] = f->dst_stride & ~63U;
 	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_STRIDE, 0, buf, 1);
 	buf[0] = chroma;

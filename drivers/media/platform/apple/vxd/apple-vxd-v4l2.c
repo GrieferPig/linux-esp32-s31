@@ -237,6 +237,21 @@ static int apple_vxd_init_ctrls(struct apple_vxd_ctx *ctx)
 			goto err_free_handler;
 	}
 
+	/* The A8 decodes up to High (apple_vxd_h264_validate_sps()). */
+	if (vxd->variant->msvdx) {
+		struct v4l2_ctrl *profile =
+			v4l2_ctrl_find(&ctx->ctrl_hdl,
+				       V4L2_CID_MPEG_VIDEO_H264_PROFILE);
+
+		ret = v4l2_ctrl_modify_range(profile,
+					     V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
+					     V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+					     BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
+					     V4L2_MPEG_VIDEO_H264_PROFILE_MAIN);
+		if (ret)
+			goto err_free_handler;
+	}
+
 	ret = v4l2_ctrl_handler_setup(&ctx->ctrl_hdl);
 	if (ret)
 		goto err_free_handler;

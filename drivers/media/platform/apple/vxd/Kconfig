@@ -11,11 +11,13 @@ config VIDEO_APPLE_VXD
 	help
 	  Support for the Apple "VXD" video decoder of the S8000/S8003 (A9)
 	  SoCs: an Imagination PowerVR MSVDX core driven by the DEVA (MTX)
-	  firmware. It is exposed as a V4L2 stateless H.264 decoder, and as
-	  an HEVC (H.265 Main) decoder on the SoCs whose decoder has it.
+	  firmware, and of the T7000 (A8) driven by the FSA firmware. It is
+	  exposed as a V4L2 stateless H.264 decoder, and as an HEVC (H.265
+	  Main) decoder on the SoCs whose decoder has it.
 
-	  The driver needs the DEVA firmware as apple/vxd-deva.bin. Without
-	  that file it registers no video device.
+	  The driver needs the firmware as apple/vxd-deva.bin (A9 and later)
+	  or apple/vxd-fsa.bin (A8). Without that file it registers no video
+	  device.
 
 	  To compile this driver as a module, choose M here: the module
 	  will be called apple-vxd.
