@@ -1109,6 +1109,15 @@ int esp32p4_media_buffer_vmap(struct esp32p4_media_buffer *buf)
 
 	if (!buf->first || buf->vaddr)
 		return -EINVAL;
+	if (!PageHighMem(buf->first)) {
+		/*
+		 * TRM ch.9 Internal Memory / MSPI0 MMU: linear PSRAM pages are
+		 * permanently identity-mapped in the MSPI0 linear window, so
+		 * CPU and PSRAM bus masters can scan them out directly.
+		 */
+		buf->vaddr = page_address(buf->first);
+		return 0;
+	}
 	nr = buf->size >> PAGE_SHIFT;
 	pages = kcalloc(nr, sizeof(*pages), GFP_KERNEL);
 	if (!pages)
@@ -1124,8 +1133,10 @@ EXPORT_SYMBOL_GPL(esp32p4_media_buffer_vmap);
 void esp32p4_media_buffer_vunmap(struct esp32p4_media_buffer *buf)
 {
 	if (buf->vaddr) {
-		vunmap(buf->vaddr);
-		vm_unmap_aliases();
+		if (is_vmalloc_addr(buf->vaddr)) {
+			vunmap(buf->vaddr);
+			vm_unmap_aliases();
+		}
 		buf->vaddr = NULL;
 	}
 }
@@ -1140,16 +1151,19 @@ int esp32p4_media_buffer_alloc(struct esp32p4_media_buffer *buf, size_t size,
 
 	if (!size || size > P4_MMU_LINEAR_SIZE || buf->first)
 		return -EINVAL;
-	if (!IS_ENABLED(CONFIG_HIGHMEM))
-		return -EOPNOTSUPP;
 
 	nr = DIV_ROUND_UP(size, PAGE_SIZE);
 	order = get_order(size);
-	/* P4's GFP_HIGHUSER deliberately excludes highmem by default. */
+	/*
+	 * TRM ch.9 MSPI0 MMU: prefer HighMem when the split linear/HighMem
+	 * layout is active so media buffers do not starve LowMem. When all
+	 * PSRAM is mapped linearly (totalhigh_pages() == 0), allow contiguous
+	 * ZONE_NORMAL pages for direct linear scanout.
+	 */
 	first = alloc_pages(GFP_USER | __GFP_HIGHMEM | __GFP_NOWARN, order);
 	if (!first)
 		return -ENOMEM;
-	if (!PageHighMem(first)) {
+	if (!PageHighMem(first) && totalhigh_pages()) {
 		__free_pages(first, order);
 		return -ENOMEM;
 	}
