@@ -882,7 +882,9 @@
 		 * The display pipe (ADT disp0, reg[0] 0x230000000 + 0x2f0000):
 		 * its register block read through the first view, written
 		 * through the mirror 0x200000 in. iBoot leaves every disp0
-		 * domain on; the driver holds them before it evicts simpledrm.
+		 * domain listed here on; the driver holds them before it evicts
+		 * simpledrm. disp0_hilo, which iBoot leaves off on some boards,
+		 * is held from t8020-common.dtsi where it is on.
 		 * It takes over only boot formats it keeps as they are (the
 		 * iPad 8's 8-bit word); elsewhere simpledrm stays.
 		 */
@@ -894,9 +896,9 @@
 			power-domains = <&ps_disp0_busif>, <&ps_disp0_fe>,
 					<&ps_disp0_be>, <&ps_disp0_gp0>,
 					<&ps_disp0_gp1>, <&ps_disp0_ppp>,
-					<&ps_disp0_hilo>, <&ps_mipi_dsi>;
+					<&ps_mipi_dsi>;
 			power-domain-names = "busif", "fe", "be", "gp0", "gp1",
-					     "ppp", "hilo", "mipi";
+					     "ppp", "mipi";
 		};
 
 		/*

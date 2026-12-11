@@ -29,7 +29,7 @@
 		framebuffer0: framebuffer@0 {
 			compatible = "apple,simple-framebuffer", "simple-framebuffer";
 			reg = <0 0 0 0>; /* To be filled by loader */
-			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_hilo &ps_disp0_ppp>;
+			power-domains = <&ps_disp0_be &ps_mipi_dsi &ps_disp0_ppp>;
 			/* Format properties will be added by loader */
 			/*
 			 * The loader's framebuffer is in Apple's extended range and
@@ -76,9 +76,12 @@
 };
 
 /*
- * Nothing else uses disp0_hilo, so without this it goes off as unused right
- * after boot: on the iPhone XS Max the pipe then stalls and the panel shows
- * solid red.
+ * Where iBoot left disp0_hilo on, it has to stay on: switched off as unused
+ * after boot, the iPhone XS Max's pipe stalls and the panel shows solid red.
+ * On the iPad 8 and on some iPhone XRs iBoot leaves it off, the PMGR does not
+ * raise it from Linux (clock gated, parent reported off), and the panel scans
+ * out without it; the domain then stays off. Neither the boot framebuffer nor
+ * the display pipe names it, so they come up either way.
  */
 &ps_disp0_hilo {
 	apple,always-on;

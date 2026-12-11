@@ -26,5 +26,5 @@
  */
 &framebuffer0 {
 	power-domains = <&ps_disp0_fe>, <&ps_disp0_be>,
-			<&ps_disp0_hilo>, <&ps_disp0_ppp>, <&ps_dp>;
+			<&ps_disp0_ppp>, <&ps_dp>;
 };
