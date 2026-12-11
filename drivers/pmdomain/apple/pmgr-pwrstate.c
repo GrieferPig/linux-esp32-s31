@@ -35,7 +35,8 @@
 #define APPLE_PMGR_PS_CLKGATE   0x4
 #define APPLE_PMGR_PS_PWRGATE   0x0
 
-#define APPLE_PMGR_PS_SET_TIMEOUT 100
+/* In us. The S5L8960X's display bus domain takes about 150 us to come up from a power-gate. */
+#define APPLE_PMGR_PS_SET_TIMEOUT 1000
 #define APPLE_PMGR_RESET_TIME 1
 struct apple_pmgr_ps;
 
