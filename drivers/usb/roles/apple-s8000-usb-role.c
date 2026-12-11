@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple S8000 (A9) and T8010 (A10) Lightning port USB role switch.
+ * Apple T7000 (A8), S8000 (A9) and T8010 (A10) Lightning port USB role switch.
  *
- * The A9 and A10 USB complex has a device-only DWC2 and a separate EHCI +
- * OHCI host pair, all behind one AUSB PHY. For a USB device on the port, iOS
+ * The A8, A9 and A10 USB complex has a device-only DWC2 and a separate EHCI +
+ * OHCI host pair, all behind one AUSB PHY. iOS drives all three with one
+ * driver, AppleS5L8960XUSBArbitrator; USB_CTL is the second register range
+ * of the ADT's otgphyctrl node. For a USB device on the port, iOS
  * keeps the device controller and publishes EHCI and OHCI next to it. The
  * USB_CTL register bank moves the PHY to the host pair with bit 0; bit 1 is
  * set while the PHY is powered for the host pair.

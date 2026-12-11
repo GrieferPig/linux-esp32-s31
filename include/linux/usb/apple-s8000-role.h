@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Apple S8000 (A9) and T8010 (A10) Lightning port role switch: the interface
+ * Apple A8, A9 and A10 Lightning port role switch: the interface
  * of the Lightning accessory policy (apple_tristar_charger).
  *
  * The policy is the only user that sets the host role. It powers the
