@@ -213,14 +213,13 @@ static void pvr_gem_objects_show_bo(struct seq_file *m, struct drm_gem_object *o
 	struct pvr_gem_object *bo = gem_to_pvr_gem(obj);
 	/* Protected by the reservation; read unlocked, as a snapshot. */
 	u64 backed = bo->pinned_bytes;
-	bool exported = bo->exported;
 	bool evicted = bo->pages_evicted;
 
 	seq_printf(m, "  %p size=%zu backed=%llu handle=%d handles=%u refs=%u flags=%#llx%s%s%s%s%s\n",
 		   obj, obj->size, backed, handle, obj->handle_count,
 		   kref_read(&obj->refcount), bo->flags,
 		   drm_gem_is_imported(obj) ? " imported" : "",
-		   exported ? " exported" : "",
+		   obj->dma_buf ? " exported" : "",
 		   evicted ? " evicted" : "",
 		   bo->range ? " range" : "",
 		   obj->name ? " named" : "");
