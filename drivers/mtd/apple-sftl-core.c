@@ -241,7 +241,7 @@ struct apple_sftl {
 	bool writer_prepared;
 	u8 *page;
 	u8 oob[APPLE_PPN_OOB_SIZE];
-	/* apple_sftl_read's copy of the last NAND page it read (read_cache),
+	/* apple_sftl_read's copy of the last NAND page it read,
 	 * allocated only for a provider with neither program nor erase:
 	 * rcache_addr is the page's first provider address, U32_MAX when empty.
 	 */
@@ -2215,10 +2215,6 @@ EXPORT_SYMBOL_GPL(apple_sftl_free);
  * against its own metadata.  A provider that can write has no copy and
  * reads every page, as before.
  */
-static bool read_cache = true;
-module_param(read_cache, bool, 0644);
-MODULE_PARM_DESC(read_cache,
-		 "Read-only media: serve a NAND page's logical pages from one read (0: read each)");
 static ulong read_cache_hits, read_cache_misses;
 module_param(read_cache_hits, ulong, 0444);
 module_param(read_cache_misses, ulong, 0444);
@@ -2234,7 +2230,7 @@ static int sftl_read_cached(struct apple_sftl *sftl, u32 address, unsigned int *
 	u32 base = address - address % sftl->lpp;
 	int ret;
 
-	if (!sftl->rcache || !READ_ONCE(read_cache)) {
+	if (!sftl->rcache) {
 		sftl->rcache_addr = U32_MAX;
 		*page = sftl->page;
 		*oob = sftl->oob;
