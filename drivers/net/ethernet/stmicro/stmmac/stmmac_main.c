@@ -5731,6 +5731,25 @@ read_again:
 			size_t slot_size = priv->dma_conf.dma_buf_sz;
 
 			dma_rmb();
+			/*
+			 * TRM ch.57 EMAC: frames are staged in coherent
+			 * HP SRAM. Copy directly into a right-sized skb
+			 * so 64 KiB page_pool truesize does not collapse
+			 * the TCP receive window.
+			 */
+			if (!skb && !rcu_access_pointer(priv->xdp_prog) &&
+			    likely(!(status & rx_not_ls))) {
+				skb = napi_alloc_skb(&ch->rx_napi, buf1_len);
+				if (!skb) {
+					rx_dropped++;
+					count++;
+					goto drain_data;
+				}
+				skb_put_data(skb,
+					     rx_q->coherent_rx + entry * slot_size,
+					     buf1_len);
+				goto drain_data;
+			}
 			memcpy(page_address(buf->page) + buf->page_offset,
 			       rx_q->coherent_rx + entry * slot_size, buf1_len);
 		}

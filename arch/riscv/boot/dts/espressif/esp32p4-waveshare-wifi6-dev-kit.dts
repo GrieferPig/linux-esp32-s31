@@ -185,9 +185,10 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 
 /* TRM ch.9 System and Memory - CPU and DMA aliases of HP L2MEM. */
 &{/reserved-memory} {
+	/* TRM ch.9 HP L2MEM: 128 KiB below .p4_sram.text (0x4ff40000). */
 	emac_dma: dma-pool@8ff04000 {
 		compatible = "shared-dma-pool";
-		reg = <0x8ff04000 0x10000>;
+		reg = <0x8ff04000 0x20000>;
 		no-map;
 		espressif,esp32p4-dma-sram;
 	};
@@ -196,7 +197,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 
 &{/soc} {
 	dma-ranges = ESP32P4_SOC_DMA_RANGES,
-		     <0x4ff04000 0x8ff04000 0x10000>;
+		     <0x4ff04000 0x8ff04000 0x20000>;
 };
 
 / {

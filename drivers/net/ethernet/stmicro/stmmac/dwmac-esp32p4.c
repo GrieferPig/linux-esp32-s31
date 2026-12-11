@@ -51,13 +51,13 @@ static int esp32p4_dwmac_netdev_event(struct notifier_block *notifier,
 		return NOTIFY_DONE;
 
 	/*
-	 * TRM v1.3 ch.50 EMAC: TDES0.IC signals TX completion. The
-	 * default 25-frame interval can fill the eight-slot SRAM ring
-	 * before an interrupt, leaving reclamation to the TX timer.
-	 * Apply the P4 threshold after stmmac initializes coalescing.
+	 * TRM ch.57 EMAC: TDES0.IC signals TX completion. The default
+	 * 25-frame interval exceeds the 16-slot SRAM TX ring, leaving
+	 * reclamation to the TX timer. Apply half-ring coalescing after
+	 * stmmac initializes coalescing.
 	 */
 	priv = netdev_priv(netdev);
-	WRITE_ONCE(priv->tx_coal_frames[0], 4);
+	WRITE_ONCE(priv->tx_coal_frames[0], 8);
 	return NOTIFY_DONE;
 }
 
@@ -131,10 +131,15 @@ static int esp32p4_dwmac_probe(struct platform_device *pdev)
 	 * 100 Mb/s caused TX underruns and RX errors. Stage both directions
 	 * in coherent low SRAM, as in IDF emac_esp_dma_{transmit,receive}_frame().
 	 */
-	/* Keep the two descriptor rings within one SRAM page each. */
-	plat->tx_coherent_slots = 8;
+	/*
+	 * TRM ch.9 / ch.57 EMAC: keep both descriptor rings and staging
+	 * buffers in the 128 KiB HP SRAM emac_dma pool (32 RX slots = 64 KiB,
+	 * 16 TX slots = 32 KiB, 2 x 4 KiB descriptor rings) so 100 Mb/s RX
+	 * bursts do not overflow the ring between NAPI polls.
+	 */
+	plat->tx_coherent_slots = 16;
 	plat->tx_coherent_copy = esp32p4_dwmac_tx_copy;
-	plat->rx_coherent_slots = 8;
+	plat->rx_coherent_slots = 32;
 	plat->maxmtu = ETH_DATA_LEN;
 	plat->bsp_priv = dwmac;
 	plat->fix_mac_speed = esp32p4_dwmac_set_speed;
