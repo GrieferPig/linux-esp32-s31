@@ -185,6 +185,17 @@
 			regulator-name = "oscar-sensors";
 		};
 
+		/*
+		 * The Touch ID sensor's supply (ADT mesa function-mesa_pwr,
+		 * pmuL(0x304) on the J81 as on the mini 4). Linux cannot use the
+		 * sensor, so nothing claims this and the regulator core switches
+		 * it off after boot.
+		 */
+		regulator-touch-id {
+			compatible = "apple,d2207-ldo5-regulator";
+			regulator-name = "touch-id";
+		};
+
 		pmu_gpio: gpio {
 			compatible = "apple,d2207-pmic-gpio";
 			gpio-controller;
