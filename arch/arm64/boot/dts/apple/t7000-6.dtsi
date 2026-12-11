@@ -146,6 +146,9 @@
 			input-current-limit-microamp = <2000000>;
 			mux-states = <&hdq_mux 0>;
 			mux-state-names = "hdq";
+			/* The Lightning accessory policy: host mode for the camera adapter */
+			apple,tristar = <&tristar>;
+			apple,usb-role-switch = <&usb_role>;
 		};
 
 		hdq_mux: hdq-mux {
@@ -169,6 +172,13 @@
 	usb-psy-name = "usb";
 };
 
+/* Lightning host role: accessory power from the D2186, ACC routing by the Tristar. */
+&usb_role {
+	apple,pmic = <&d2186_pmic>;
+	apple,tristar = <&tristar>;
+	status = "okay";
+};
+
 &framebuffer0 {
 	power-domains = <&ps_disp0 &ps_mipi_dsi>;
 };
@@ -184,7 +194,13 @@
 &i2c0 {
 	status = "okay";
 
-	pmic@74 {
+	/* The Lightning port controller (ADT i2c0/tristar, tristar,cbtl1610) */
+	tristar: port-controller@1a {
+		compatible = "nxp,cbtl1610";
+		reg = <0x1a>;
+	};
+
+	d2186_pmic: pmic@74 {
 		compatible = "apple,adi-pmic", "apple,i2c-pmic";
 		reg = <0x74>;
 		#address-cells = <1>;
