@@ -34,6 +34,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
@@ -600,13 +601,25 @@ static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
 }
 
 /*
+ * Wait after the write-out's status bit, in microseconds: the data can land
+ * after the status. Writable at run time, so the shortest safe delay can be
+ * found without rebooting; 0 waits for the status only. The default is the
+ * delay that is known to be safe.
+ */
+static unsigned int apple_writeout_us = 2000;
+module_param(apple_writeout_us, uint, 0644);
+MODULE_PARM_DESC(apple_writeout_us,
+		 "Delay in us after the A11 GPU write-out's status bit (default 2000)");
+
+/*
  * The stores of a finished compute or fragment job are not in memory until
- * the host sends cache command 0x40: wait for the status' bit 0, then 2 ms,
- * as the data can land after it.
+ * the host sends cache command 0x40: wait for the status' bit 0, then
+ * apple_writeout_us, as the data can land after it.
  */
 static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 {
 	struct pvr_device *pvr_dev = apple->pvr_dev;
+	unsigned int delay_us;
 	u64 status;
 	int err;
 
@@ -616,7 +629,9 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 	udelay(10);
 	err = read_poll_timeout(pvr_cr_read64, status, status & 1, 10, 10000, false, pvr_dev,
 				G10P_RGX_CACHE_STATUS);
-	usleep_range(2000, 2500);
+	delay_us = min(READ_ONCE(apple_writeout_us), 100000u);
+	if (delay_us)
+		fsleep(delay_us);
 	return err;
 }
 
