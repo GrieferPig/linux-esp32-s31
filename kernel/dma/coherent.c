@@ -371,15 +371,28 @@ static int rmem_dma_device_init(struct reserved_mem *rmem, struct device *dev)
 	struct dma_coherent_mem *mem = rmem->priv;
 
 	if (!mem) {
+		unsigned int shift = PAGE_SHIFT;
+
+		/* TRM ch.9 System and Memory: HP L2MEM DMA pools are sub-64 KiB
+		 * SRAM regions that need 4 KiB allocation granularity on P4. */
+		if (IS_ENABLED(CONFIG_ESP32P4_MMU) && dev && dev->of_node) {
+			struct device_node *np = of_parse_phandle(dev->of_node,
+								  "memory-region", 0);
+			if (np) {
+				if (of_property_read_bool(np, "espressif,esp32p4-dma-sram"))
+					shift = 12;
+				of_node_put(np);
+			}
+		}
 		mem = dma_init_coherent_memory(rmem->base, rmem->base,
-					       rmem->size, true, PAGE_SHIFT);
+					       rmem->size, true, shift);
 		if (IS_ERR(mem))
 			return PTR_ERR(mem);
 		rmem->priv = mem;
 	}
 
 	/* Warn if the device potentially can't use the reserved memory */
-	if (mem->device_base + rmem->size - 1 >
+	if (dma_get_device_base(dev, mem) + rmem->size - 1 >
 	    min_not_zero(dev->coherent_dma_mask, dev->bus_dma_limit))
 		dev_warn(dev, "reserved memory is beyond device's set DMA address range\n");
 

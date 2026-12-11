@@ -189,6 +189,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 		compatible = "shared-dma-pool";
 		reg = <0x8ff04000 0x10000>;
 		no-map;
+		espressif,esp32p4-dma-sram;
 	};
 
 };
