@@ -58,6 +58,13 @@
 	};
 
 	cpus {
+		/*
+		 * PMGR CPU start block: the PMGR's first ADT range (0x20e000000,
+		 * 0x40000 long) + m1n1 smp.c CPU_START_OFF_S5L8960X. Lets secondary
+		 * cores go offline and power down, and be restarted through
+		 * m1n1 (smp_spin_table.c).
+		 */
+		apple,cpu-start = <0x2 0x0e030000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 
