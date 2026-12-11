@@ -25,6 +25,7 @@
  *	};
  */
 
+#include <linux/bitops.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -114,40 +115,59 @@ static int t8020_speakers_fe_startup(struct snd_pcm_substream *substream)
 }
 
 /*
- * Slot 11 is unused on the XR. A leading pad there makes the haptic
- * stream four S16 samples per frame, keeping the MCA channels aligned.
- * Keep the original slots for applications opening fewer channels.
+ * The Taptic Engine's channel: on the A12 iPhones (XR, XS and XS Max,
+ * t8020-iphone-audio.dtsi) the SoC sends it in a third TX slot after the
+ * speakers' two, and the codec passes it on to the actuator's amplifier.
+ * The device tree's cpu TX mask says so: three adjacent 16-bit slots with a
+ * free slot below them.
  */
-static int xr_set_tx_slots(struct snd_pcm_substream *substream, bool padded)
+static bool t8020_speakers_has_haptics(const struct t8020_speakers *sp)
+{
+	unsigned int mask = sp->cpu_tx_mask;
+	unsigned int first;
+
+	if (hweight32(mask) != 3 || sp->slot_width != 16)
+		return false;
+	first = __ffs(mask);
+	return first > 0 && mask == GENMASK(first + 2, first);
+}
+
+/*
+ * A leading pad in the free slot below the three makes the haptic stream
+ * four S16 samples per frame, keeping the MCA channels aligned. Keep the
+ * original slots for applications opening fewer channels.
+ */
+static int haptic_set_tx_slots(struct snd_pcm_substream *substream, bool padded)
 {
 	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
 	struct t8020_speakers *sp = snd_soc_card_get_drvdata(rtd->card);
-	unsigned int mask = sp->cpu_tx_mask | (padded ? BIT(11) : 0);
+	unsigned int pad = BIT(__ffs(sp->cpu_tx_mask) - 1);
+	unsigned int mask = sp->cpu_tx_mask | (padded ? pad : 0);
 
 	return snd_soc_dai_set_tdm_slot(snd_soc_rtd_to_cpu(rtd, 0), mask,
 					sp->cpu_rx_mask ?: BIT(sp->slots) - 1,
 					sp->slots, sp->slot_width);
 }
 
-static int xr_speakers_startup(struct snd_pcm_substream *substream)
+static int haptic_speakers_startup(struct snd_pcm_substream *substream)
 {
 	int ret = t8020_speakers_fe_startup(substream);
 
 	if (ret < 0)
 		return ret;
 	/* MCA derives the channel-count constraint from this mask at open. */
-	return xr_set_tx_slots(substream, true);
+	return haptic_set_tx_slots(substream, true);
 }
 
-static int xr_speakers_hw_params(struct snd_pcm_substream *substream,
-				 struct snd_pcm_hw_params *params)
+static int haptic_speakers_hw_params(struct snd_pcm_substream *substream,
+				     struct snd_pcm_hw_params *params)
 {
-	return xr_set_tx_slots(substream, params_channels(params) == 4);
+	return haptic_set_tx_slots(substream, params_channels(params) == 4);
 }
 
-static const struct snd_soc_ops xr_speakers_ops = {
-	.startup = xr_speakers_startup,
-	.hw_params = xr_speakers_hw_params,
+static const struct snd_soc_ops haptic_speakers_ops = {
+	.startup = haptic_speakers_startup,
+	.hw_params = haptic_speakers_hw_params,
 };
 
 static const struct snd_soc_ops t8020_speakers_fe_ops = {
@@ -356,10 +376,8 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 		fe->dai_fmt = SPEAKERS_FMT | SND_SOC_DAIFMT_CBC_CFC;
 	fe->init = t8020_speakers_fe_init;
 	fe->ops = &t8020_speakers_fe_ops;
-	if (of_machine_is_compatible("apple,n841") &&
-	    sp->cpu_tx_mask == GENMASK(14, 12) && sp->slots == 15 &&
-	    sp->slot_width == 16) {
-		fe->ops = &xr_speakers_ops;
+	if (t8020_speakers_has_haptics(sp)) {
+		fe->ops = &haptic_speakers_ops;
 		sp->card.components = "cfg-haptic-pcm:4";
 	}
 	fe->trigger[0] = SND_SOC_DPCM_TRIGGER_POST;
