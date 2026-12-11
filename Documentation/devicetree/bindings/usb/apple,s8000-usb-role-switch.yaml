@@ -4,14 +4,14 @@
 $id: http://devicetree.org/schemas/usb/apple,s8000-usb-role-switch.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple S8000 and T8010 USB role switch
+title: Apple T7000, S8000 and T8010 USB role switch
 
 maintainers:
   - Berkay Kösebay <brkosebay@users.noreply.github.com>
 
 description: |
-  The Apple A9 (S8000/S8003) and A10 (T8010) USB complex pairs a device-only
-  DWC2 controller with a separate EHCI + OHCI host pair. All three share one AUSB PHY, and
+  The Apple A8 (T7000), A9 (S8000/S8003) and A10 (T8010) USB complex pairs a
+  device-only DWC2 controller with a separate EHCI + OHCI host pair. All three share one AUSB PHY, and
   the USB_CTL register bank selects whether the PHY serves the host pair.
   The switch owns USB_CTL and the host controllers, which are its child
   nodes and exist only while the port is in the host role. Device mode is
@@ -27,7 +27,9 @@ properties:
     oneOf:
       - const: apple,s8000-usb-role-switch
       - items:
-          - const: apple,t8010-usb-role-switch
+          - enum:
+              - apple,t7000-usb-role-switch
+              - apple,t8010-usb-role-switch
           - const: apple,s8000-usb-role-switch
 
   reg:
