@@ -1101,26 +1101,12 @@ static void sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *
 	kms->clcd_pos = of_iomap(np, 1);
 	if (kms->clcd && kms->clcd_pos) {
 		/* (what is found, before anything is written: on a new chip
-		 * the log alone says whether these are the right registers,
-		 * and the window about to be read is named first, with a
-		 * moment for the line to get out, should the read hang) */
-		u32 base, p[4];
+		 * the debug log says whether these are the right registers) */
+		u32 base = readl(kms->clcd + SGX_CLCD_L0_BASE);
 
-		dev_info(kms->sgx->dev, "display controller: reading layer 0's base\n");
-		msleep(50);
-		base = readl(kms->clcd + SGX_CLCD_L0_BASE);
-		dev_info(kms->sgx->dev, "display controller: layer 0 base 0x%08x (boot framebuffer %pa: %s); reading the position window\n",
-			 base, &fb->start, base == fb->start ? "the same" : "not used");
-		msleep(50);
-		/* (the position: the code reads the window's first word, the
-		 * comments say +0x54; both, a millisecond apart) */
-		p[0] = readl(kms->clcd_pos);
-		p[1] = readl(kms->clcd_pos + SGX_CLCD_POS);
-		usleep_range(1000, 1100);
-		p[2] = readl(kms->clcd_pos);
-		p[3] = readl(kms->clcd_pos + SGX_CLCD_POS);
-		dev_info(kms->sgx->dev, "display controller: position +0x00 0x%08x then 0x%08x, +0x54 0x%08x then 0x%08x\n",
-			 p[0], p[2], p[1], p[3]);
+		dev_dbg(kms->sgx->dev, "display controller: layer 0 base 0x%08x (boot framebuffer %pa: %s), position +0x00 0x%08x, +0x54 0x%08x\n",
+			base, &fb->start, base == fb->start ? "the same" : "not used",
+			readl(kms->clcd_pos), readl(kms->clcd_pos + SGX_CLCD_POS));
 	}
 	if (kms->clcd && kms->clcd_pos && readl(kms->clcd + SGX_CLCD_L0_BASE) == fb->start &&
 	    kms->sgx->fb_stride * 4 * kms->sgx->fb_h <= resource_size(fb)) {
@@ -1233,11 +1219,9 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	init_waitqueue_head(&kms->vbi_wq);
 	sgx_kms_find_clcd(kms, &fb);
 	if (kms->vbi_irq > 0) {
-		drm_info(drm, "display pipe: reading its interrupt enable and status (VBI on IRQ %d)\n",
-			 kms->vbi_irq);
-		msleep(50);
-		drm_info(drm, "display pipe interrupts as found: enable 0x%08x status 0x%08x\n",
-			 readl(kms->dp + SGX_DP_INT_EN), readl(kms->dp + SGX_DP_INT_STAT));
+		drm_dbg(drm, "display pipe interrupts as found (VBI on IRQ %d): enable 0x%08x status 0x%08x\n",
+			kms->vbi_irq, readl(kms->dp + SGX_DP_INT_EN),
+			readl(kms->dp + SGX_DP_INT_STAT));
 		/* (nothing enabled until a flip or vblank wants it) */
 		writel(0, kms->dp + SGX_DP_INT_EN);
 		writel(~0u, kms->dp + SGX_DP_INT_STAT);

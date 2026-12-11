@@ -2720,9 +2720,8 @@ static int sgx_a6x_identify(struct apple_sgx *sgx, struct resource *res)
 	struct device *dev = sgx->dev;
 	u32 id, rev, field;
 
-	dev_info(dev, "%s: powered (GFX_SYS, GFX); reading MASTER_CORE_ID at %pa + 0x%x\n",
-		 sgx->var->gpu, &res->start, SGX_MASTER_CORE_ID);
-	sgx_a6x_say();
+	dev_dbg(dev, "%s: powered (GFX_SYS, GFX); reading MASTER_CORE_ID at %pa + 0x%x\n",
+		sgx->var->gpu, &res->start, SGX_MASTER_CORE_ID);
 	id = sgx_read(sgx, SGX_MASTER_CORE_ID);
 	if (!id || id == ~0u) {
 		dev_err(dev, "MASTER_CORE_ID 0x%08x: the master does not answer -- not powered?\n",
