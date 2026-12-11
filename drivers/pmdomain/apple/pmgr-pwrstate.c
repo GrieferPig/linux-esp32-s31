@@ -368,9 +368,25 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	if (!clock_only && of_property_read_bool(node, "apple,always-on")) {
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
+			u32 boot_state = 0;
+
 			dev_warn(dev, "always-on domain %s is not on at boot\n", name);
+			regmap_read(regmap, ps->offset, &boot_state);
 			/* Turn it on so pm_genpd_init does not fail */
 			active = apple_pmgr_ps_power_on(&ps->genpd) == 0;
+			if (!active) {
+				/*
+				 * Some domains cannot be raised once the boot
+				 * loader left them off. Leave such a domain as
+				 * it was and register it off rather than fail
+				 * the provider, which would hold up every
+				 * consumer of it for good.
+				 */
+				dev_err(dev, "always-on domain %s cannot be powered on, leaving it off\n",
+					name);
+				regmap_write(regmap, ps->offset, boot_state & ~APPLE_PMGR_FLAGS);
+				ps->genpd.flags &= ~GENPD_FLAG_ALWAYS_ON;
+			}
 		}
 	}
 
