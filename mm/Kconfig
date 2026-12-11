@@ -1388,6 +1388,24 @@ config PT_RECLAIM
 config FIND_NORMAL_PAGE
 	def_bool n
 
+config ARCH_DMA_POOL_4K_SUBPAGE
+	bool
+	help
+	  Selected by architectures with large PAGE_SIZE (> 4 KiB) whose
+	  on-chip SRAM coherent DMA pools require 4 KiB allocation granularity.
+
+config ARCH_COMPACT_PCP_LISTS
+	bool
+	help
+	  Selected by memory-constrained large-page architectures to keep
+	  per-CPU page lists compact and avoid stranding free RAM.
+
+config ARCH_MIN_FREE_KBYTES_CAP
+	bool
+	help
+	  Selected by memory-constrained architectures to cap the automatic
+	  min_free_kbytes watermark at 384 KiB.
+
 source "mm/damon/Kconfig"
 
 endmenu

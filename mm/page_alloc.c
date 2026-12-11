@@ -6014,11 +6014,10 @@ static void zone_set_pageset_high_and_batch(struct zone *zone, int cpu_online)
 {
 	int new_high_min, new_high_max, new_batch;
 
-#ifdef CONFIG_ESP32P4_MMU
+#ifdef CONFIG_ARCH_COMPACT_PCP_LISTS
 	/*
-	 * With 64 KiB base pages on a 32 MiB SoC, default pcp high (up to 31
-	 * pages per CPU) strands ~2.8 MiB idle in per-CPU lists. Keep at most
-	 * 1 hot page per CPU while still batching single-page frees.
+	 * Keep per-CPU page lists compact on memory-constrained large-page
+	 * architectures so idle lists do not strand scarce RAM.
 	 */
 	new_batch = 1;
 	new_high_min = 2;
@@ -6464,8 +6463,7 @@ void calculate_min_free_kbytes(void)
 	int new_min_free_kbytes;
 
 	lowmem_kbytes = nr_free_buffer_pages() * (PAGE_SIZE >> 10);
-#ifdef CONFIG_ESP32P4_MMU
-	/* Cap reserve to ~384 KiB (6 x 64 KiB pages) on 32 MiB P4 */
+#ifdef CONFIG_ARCH_MIN_FREE_KBYTES_CAP
 	new_min_free_kbytes = min(384, int_sqrt(lowmem_kbytes * 16));
 #else
 	new_min_free_kbytes = int_sqrt(lowmem_kbytes * 16);

@@ -9,7 +9,6 @@ struct device;
 struct sk_buff;
 
 /* The SoftMAC association toggles the CPU0 IRQ-latency idle policy. */
-void esp32s31_radio_idle_poll_set(bool active);
 /* Internal frontend hint; publish while holding the RX ring lock. */
 
 #define ESP32S31_RADIO_CORE_ABI_VERSION	1U

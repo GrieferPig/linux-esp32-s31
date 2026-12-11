@@ -48,3 +48,4 @@ obj-$(CONFIG_DWMAC_INTEL)	+= dwmac-intel.o
 obj-$(CONFIG_DWMAC_LOONGSON)	+= dwmac-loongson.o
 stmmac-pci-objs:= stmmac_pci.o
 obj-$(CONFIG_DWMAC_ESP32P4) += dwmac-esp32p4.o
+obj-$(CONFIG_DWMAC_ESP32S31) += dwmac-esp32s31.o

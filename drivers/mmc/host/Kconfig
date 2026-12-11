@@ -808,6 +808,14 @@ config MMC_DW_PLTFM
 
 	  If unsure, say Y.
 
+config MMC_DW_ESPRESSIF
+	tristate "Espressif ESP32-P4 / ESP32-S31 extensions for Synopsys DW MCI"
+	depends on MMC_DW_PLTFM && (SOC_ESP32P4 || SOC_ESP32S31)
+	default y
+	help
+	  This selects support for Espressif ESP32-P4 and ESP32-S31 specific
+	  extensions to the Synopsys DesignWare Memory Card Interface driver.
+
 config MMC_DW_BLUEFIELD
 	tristate "BlueField specific extensions for Synopsys DW Memory Card Interface"
 	depends on MMC_DW

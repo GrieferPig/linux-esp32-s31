@@ -387,9 +387,7 @@ static int rmem_dma_device_init(struct reserved_mem *rmem, struct device *dev)
 	if (!mem) {
 		unsigned int shift = PAGE_SHIFT;
 
-		/* TRM ch.9 System and Memory: HP L2MEM DMA pools are sub-64 KiB
-		 * SRAM regions that need 4 KiB allocation granularity on P4. */
-		if (IS_ENABLED(CONFIG_ESP32P4_MMU) && dev && dev->of_node) {
+		if (IS_ENABLED(CONFIG_ARCH_DMA_POOL_4K_SUBPAGE) && dev && dev->of_node) {
 			struct device_node *np = of_parse_phandle(dev->of_node,
 								  "memory-region", 0);
 			if (np) {
@@ -446,7 +444,7 @@ static int __init rmem_dma_setup(struct reserved_mem *rmem)
 		     "Reserved memory: region for default DMA coherent area is redefined\n");
 		dma_reserved_default_memory_base = rmem->base;
 		dma_reserved_default_memory_size = rmem->size;
-		dma_reserved_default_shift = IS_ENABLED(CONFIG_ESP32P4_MMU) &&
+		dma_reserved_default_shift = IS_ENABLED(CONFIG_ARCH_DMA_POOL_4K_SUBPAGE) &&
 			of_get_flat_dt_prop(node, "espressif,esp32p4-dma-sram", NULL) ? 12 : PAGE_SHIFT;
 	}
 #endif

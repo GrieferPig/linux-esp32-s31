@@ -49,6 +49,15 @@ config DWMAC_ESP32P4
 	  Enable the 10/100 Mbps Synopsys Ethernet MAC on ESP32-P4
 	  boards with an external RMII reference clock.
 
+config DWMAC_ESP32S31
+	tristate "Espressif ESP32-S31 DWMAC support"
+	depends on SOC_ESP32S31 && OF
+	default y
+	help
+	  Enable the Synopsys Ethernet MAC platform glue for ESP32-S31,
+	  including PSRAM direct-alias descriptor allocation, RGMII TX
+	  clock rate selection, and DWMAC1000 DMA/checksum quirks.
+
 config DWMAC_DWC_QOS_ETH
 	tristate "Support for snps,dwc-qos-ethernet.txt DT binding."
 	select CRC32

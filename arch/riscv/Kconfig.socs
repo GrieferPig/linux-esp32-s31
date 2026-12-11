@@ -138,18 +138,21 @@ config ESP32P4_MMU
 	# The exception table resides in read-only XIP flash.
 	select BUILDTIME_TABLE_SORT
 	select HAVE_PAGE_SIZE_64KB
+	select ARCH_DMA_POOL_4K_SUBPAGE
+	select ARCH_COMPACT_PCP_LISTS
+	select ARCH_MIN_FREE_KBYTES_CAP
 	help
 	  Use 64 KiB Linux pages with the shared PSRAM remapper and per-hart
 	  PMP protection. Runtime counters are available in /proc/p4mmu_stats.
 
 config HIGHMEM
-	bool "ESP32-P4 high PSRAM for anonymous memory (experimental)"
+	bool "ESP32-P4 high PSRAM memory"
 	depends on ESP32P4_MMU && (!SMP || NR_CPUS <= 2)
 	select KMAP_LOCAL
 	help
-	  On DTs limiting the identity mapping to 8 MiB, keep the
-	  remaining non-reserved PSRAM as high memory for anonymous pages.
-	  Do not choose this option for a production board yet.
+	  Map PSRAM above the lowmem identity window as high memory managed
+	  through kmap_local(). Required for full 32 MiB PSRAM utilization on
+	  ESP32-P4 boards.
 
 config SOC_ESP32S31
 	bool "Espressif ESP32-S31 SoC"

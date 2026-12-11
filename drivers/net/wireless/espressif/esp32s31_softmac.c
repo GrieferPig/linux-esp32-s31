@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Native open/WPA2-CCMP STA mac80211 frontend. */
 #include <linux/etherdevice.h>
+#include <linux/cpu.h>
 #include <linux/esp32s31-radio.h>
 #include <linux/workqueue.h>
 #include <linux/module.h>
@@ -64,6 +65,15 @@ static unsigned int sm_rx_view_hits;
 
 /* Keep the measured CPU0 IRQ wake behavior only while associated. */
 static const bool sm_auto_idle_poll = true;
+static bool sm_idle_poll_active;
+
+static void sm_set_idle_poll(bool active)
+{
+	if (active == sm_idle_poll_active)
+		return;
+	sm_idle_poll_active = active;
+	cpu_idle_poll_ctrl(active);
+}
 
 static const bool sm_ht = true;
 static const bool sm_he = true;
@@ -1614,7 +1624,7 @@ static void sm_stop(struct ieee80211_hw *hw, bool suspend)
 		if (!ret) WRITE_ONCE(sm->tx_native_stopped, true);
 		if (ret) pr_warn("esp32s31-softmac: radio stop failed: %d; replay requires native stop\n", ret);
 	}
-	esp32s31_radio_idle_poll_set(false);
+	sm_set_idle_poll(false);
 	while ((skb = __skb_dequeue(&sm->tx)))
 		ieee80211_free_txskb(hw, skb);
 	for (i = 0; i < S31_SOFTMAC_PENDING; i++) {
@@ -1958,7 +1968,7 @@ static void sm_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
   sm_queue_filter_locked(sm);
  spin_unlock_irqrestore(&sm->lock,flags);
  if (changed & BSS_CHANGED_ASSOC)
-  esp32s31_radio_idle_poll_set(sm_auto_idle_poll && vif->cfg.assoc &&
+  sm_set_idle_poll(sm_auto_idle_poll && vif->cfg.assoc &&
                                 READ_ONCE(sm->running));
  if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc)
   flush_work(&sm->filter_io);
@@ -2675,7 +2685,7 @@ static void s31_wifi_remove(struct platform_device *pdev)
 	if (!sm)
 		return;
 	cancel_delayed_work_sync(&sm->register_work);
-	esp32s31_radio_idle_poll_set(false);
+	sm_set_idle_poll(false);
 	if (sm->registered)
 		ieee80211_unregister_hw(sm->hw);
 	cancel_delayed_work_sync(&sm->timer);

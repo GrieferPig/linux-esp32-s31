@@ -32,9 +32,6 @@
 #include <uapi/linux/cramfs_fs.h>
 #include <linux/uaccess.h>
 
-#ifdef CONFIG_ESP32P4_MMU
-#include <asm/esp32p4_perf_diag.h>
-#endif
 #include "internal.h"
 
 /*
@@ -953,9 +950,6 @@ static int cramfs_block_locate(struct inode *inode, u32 blkidx, u32 maxblock,
 
 static int cramfs_read_folio(struct file *file, struct folio *folio)
 {
-#ifdef CONFIG_ESP32P4_MMU
-	u64 start = p4_perf_start();
-#endif
 	struct inode *inode = folio->mapping->host;
 	u32 maxblock;
 	int bytes_filled;
@@ -1006,9 +1000,6 @@ static int cramfs_read_folio(struct file *file, struct folio *folio)
 err:
 	kunmap_local(pgdata);
 	folio_end_read(folio, success);
-#ifdef CONFIG_ESP32P4_MMU
-	p4_perf_end(P4_PERF_CRAMFS_FOLIO, start);
-#endif
 	return 0;
 }
 
@@ -1017,7 +1008,7 @@ err:
  * Read directly from linear MTD cramfs without inserting 64 KiB folios into
  * page cache; compressed blocks use a transient sub-slab or temporary folio.
  */
-static ssize_t cramfs_direct_read_impl(struct kiocb *iocb, struct iov_iter *to)
+static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
 {
 	struct file *file = iocb->ki_filp;
 	struct inode *inode = file_inode(file);
@@ -1130,13 +1121,6 @@ static ssize_t cramfs_direct_read_impl(struct kiocb *iocb, struct iov_iter *to)
 	iocb->ki_pos = pos;
 	return total;
 }
-
-#ifdef CONFIG_ESP32P4_MMU
-static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
-{
-	return P4_PERF_VALUE(P4_PERF_CRAMFS_DIRECT, cramfs_direct_read_impl(iocb, to));
-}
-#endif
 
 static const char *cramfs_symlink_get_link(struct dentry *dentry,
 					   struct inode *inode,
