@@ -34,6 +34,8 @@
 
 /* LRU order is reclaim policy only; refresh at most this often per VM. */
 #define PVR_VM_LRU_REFRESH_JIFFIES msecs_to_jiffies(250)
+/* Longest quiet time a VM can earn; an eviction that lasts under half of it was a loss. */
+#define PVR_VM_QUIET_MAX_MS 32000
 
 /**
  * DOC: Memory context
@@ -63,6 +65,10 @@ struct pvr_vm_context {
 
 	/* Latest published job retirement, updated under lock when checking idle. */
 	ktime_t last_retired;
+
+	/* Latest eviction, and the quiet time the VM has earned before the next. */
+	ktime_t evicted_at;
+	unsigned int quiet_ms;
 
 	/* jiffies after which a submit refreshes LRU recency of all VM BOs. */
 	unsigned long lru_next;
@@ -1750,7 +1756,8 @@ static bool pvr_vm_quiet(struct pvr_vm_context *vm, unsigned int idle_ms)
 		vm->last_retired = max(vm->last_retired, dma_fence_timestamp(fence));
 	}
 	dma_resv_iter_end(&cursor);
-	return idle && ktime_ms_delta(ktime_get(), vm->last_retired) >= idle_ms;
+	return idle && ktime_ms_delta(ktime_get(), vm->last_retired) >=
+	       max(idle_ms, vm->quiet_ms);
 }
 
 /* BO resv stabilizes its vm_bo list; all VM locks are trylocked before edits. */
@@ -1804,6 +1811,7 @@ bool pvr_vm_evict_bo(struct drm_gem_object *obj, unsigned int idle_ms,
 		/* On any partial failure keep pages and validate all cleared VAs. */
 		if (!vm_bo->evicted)
 			drm_gpuvm_bo_evict(vm_bo, true);
+		vm->evicted_at = ktime_get();
 		drm_gpuvm_bo_for_each_va(va, vm_bo) {
 			struct pvr_vm_gpuva *pva = to_pvr_vm_gpuva(va);
 
@@ -2057,6 +2065,14 @@ int pvr_vm_validate(struct pvr_vm_context *vm, struct drm_exec *exec)
 
 	lockdep_assert_held(&vm->lock);
 	if (vm->submit_restore) {
+		ktime_t now = ktime_get();
+
+		/* Wanted back this soon, the eviction was a loss: outwait twice this gap next time. */
+		if (2 * ktime_ms_delta(now, vm->evicted_at) < PVR_VM_QUIET_MAX_MS)
+			vm->quiet_ms = min(2 * ktime_ms_delta(now, vm->last_retired),
+					   PVR_VM_QUIET_MAX_MS);
+		else
+			vm->quiet_ms = 0;
 		err = drm_gpuvm_validate(&vm->gpuvm_mgr, exec);
 		if (err) {
 			atomic64_inc(&vm->pvr_dev->gem_reclaim.restore_fail);
