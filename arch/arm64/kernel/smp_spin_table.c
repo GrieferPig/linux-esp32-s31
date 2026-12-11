@@ -42,9 +42,6 @@ static void __iomem *apple_cpu_start;
 static __le64 __iomem *apple_release_addr[NR_CPUS];
 static bool apple_cpu_stopped[NR_CPUS];
 static bool apple_cpu_powered_off[NR_CPUS];
-#ifdef CONFIG_HOTPLUG_CPU
-static bool apple_syscore_registered;
-#endif
 
 #define SYS_IMP_APL_CYC_OVRD		sys_reg(3, 5, 15, 5, 0)
 #define CYC_OVRD_FIQ_MODE		GENMASK(21, 20)
@@ -239,31 +236,44 @@ static struct syscore apple_spin_table_syscore = {
 	.ops = &apple_spin_table_syscore_ops,
 };
 
+/*
+ * Map the start block and the release addresses once, in process context:
+ * cpu_disable() runs on the dying core under stop_machine with IRQs off,
+ * where neither ioremap nor register_syscore() may sleep.
+ */
+static int __init apple_spin_table_init(void)
+{
+	unsigned int cpu;
+
+	if (!apple_cpu_start_phys)
+		return 0;
+
+	apple_cpu_start = ioremap_np(apple_cpu_start_phys, 0x10);
+	if (!apple_cpu_start)
+		return -ENOMEM;
+
+	for_each_possible_cpu(cpu) {
+		if (!cpu_release_addr[cpu])
+			continue;
+		apple_release_addr[cpu] = ioremap_cache(cpu_release_addr[cpu],
+							sizeof(*apple_release_addr[cpu]));
+		if (!apple_release_addr[cpu])
+			pr_warn("CPU %u: failed to map cpu-release-addr\n", cpu);
+	}
+
+	register_syscore(&apple_spin_table_syscore);
+	return 0;
+}
+early_initcall(apple_spin_table_init);
+
 static bool smp_spin_table_cpu_can_disable(unsigned int cpu)
 {
-	return apple_cpu_start_phys;
+	return apple_cpu_start && apple_release_addr[cpu];
 }
 
 static int smp_spin_table_cpu_disable(unsigned int cpu)
 {
-	if (!apple_cpu_start_phys || !cpu_release_addr[cpu])
-		return -EOPNOTSUPP;
-	if (!apple_cpu_start) {
-		apple_cpu_start = ioremap_np(apple_cpu_start_phys, 0x10);
-		if (!apple_cpu_start)
-			return -ENOMEM;
-	}
-	if (!apple_release_addr[cpu]) {
-		apple_release_addr[cpu] = ioremap_cache(cpu_release_addr[cpu],
-							sizeof(*apple_release_addr[cpu]));
-		if (!apple_release_addr[cpu])
-			return -ENOMEM;
-	}
-	if (!apple_syscore_registered) {
-		register_syscore(&apple_spin_table_syscore);
-		apple_syscore_registered = true;
-	}
-	return 0;
+	return smp_spin_table_cpu_can_disable(cpu) ? 0 : -EOPNOTSUPP;
 }
 
 static void smp_spin_table_cpu_die(unsigned int cpu)
