@@ -1,0 +1,66 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/apple,s5l8960x-display-pipe.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A7 display pipe (disp0) and eDP transmitter
+
+maintainers:
+  - Chris Durham <47431093+cDurham@users.noreply.github.com>
+
+description: |
+  The display subsystem of the Apple A7 SoC (S5L8960X) as the iPads use it:
+  "disp0" (compatible "adbe0,s5l8960x") and "displayport" in the Apple
+  device tree. The bootloader leaves the display pipe, the back end with
+  its timing generator, the eDP transmitter and the panel running, and the
+  picture is scanned out of the bootloader's framebuffer, which a
+  simple-framebuffer node describes. Powering the display's domains off
+  resets all three blocks; this node lets the operating system save their
+  state before system sleep and restore it on wake.
+
+properties:
+  compatible:
+    const: apple,s5l8960x-display-pipe
+
+  reg:
+    items:
+      - description: The display pipe.
+      - description:
+          The back end, its timing generator and the blocks that follow it.
+      - description: The eDP transmitter.
+
+  reg-names:
+    items:
+      - const: adp
+      - const: be
+      - const: dp
+
+  power-domains:
+    items:
+      - description: The display pipe's and the back end's domain (DISP0).
+      - description: The eDP transmitter's domain (DP).
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        display-pipe@206200000 {
+            compatible = "apple,s5l8960x-display-pipe";
+            reg = <0x2 0x06200000 0x0 0x100000>,
+                  <0x2 0x06300000 0x0 0x100000>,
+                  <0x2 0x06500000 0x0 0x2000>;
+            reg-names = "adp", "be", "dp";
+            power-domains = <&ps_disp0>, <&ps_dp>;
+        };
+    };
