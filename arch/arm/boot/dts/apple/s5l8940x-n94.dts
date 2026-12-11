@@ -79,7 +79,7 @@
 		 * device.  earlycon on the 30-pin connector's UART0: that is
 		 * the only console until the panel and the USB gadget are up.
 		 */
-		bootargs = "earlycon=s3c6400,0x32500000 keep_bootcon lpj=5000000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:94:00:00:00:01 g_cdc.dev_addr=02:94:00:00:00:02 iomem=relaxed";
+		bootargs = "earlycon=s3c6400,0x32500000 keep_bootcon lpj=5000000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:94:00:00:00:01 g_cdc.dev_addr=02:94:00:00:00:02";
 		/* the loader patches both (scripts/assemble.py) */
 		linux,initrd-start = <0x88000000>;
 		linux,initrd-end   = <0x88000000>;
@@ -591,11 +591,9 @@
 
 		/*
 		 * i2c0: the D1881 PMU at 0x74 and the CS42L63 codec at 0x4a
-		 * (ADT i2c0).  The PMU's register map is not in this tree yet,
-		 * so its node is described and disabled rather than bound to
-		 * the D1946 driver, whose register layout is a different
-		 * chip's -- writing one chip's registers to another is how a
-		 * PMU gets a board into a state iBoot cannot leave.
+		 * (ADT i2c0).  apple-pmu-i2c.c binds the PMU as "apple,pmu-d1881"
+		 * for its GPIOs and the digitizer's switches only: no power-off,
+		 * backlight or charger, whose D1881 encodings are not known.
 		 */
 		i2c0: i2c@3200000 {
 			compatible = "apple,s5l8940x-i2c";
