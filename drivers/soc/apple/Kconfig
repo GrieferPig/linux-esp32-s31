@@ -154,6 +154,18 @@ config APPLE_MIPI_DSI_PANEL_PM
 	  on again on wake, the way iOS does, on displays the boot loader set
 	  up. Without it the panel stays powered while the phone sleeps.
 
+config APPLE_S5L8960X_DISP_PM
+	tristate "Apple A7 display controller state over system sleep"
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on OF && PM
+	default ARCH_APPLE
+	help
+	  Saves the display controller's registers before system sleep and
+	  writes them back on wake on the A7 iPads, whose display the boot
+	  loader set up. With it the display power domains go off in sleep;
+	  the device trees of those boards rely on it to bring the picture
+	  back on wake.
+
 config APPLE_TUNABLE
 	tristate
 	depends on ARCH_APPLE || COMPILE_TEST
