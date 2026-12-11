@@ -603,13 +603,14 @@ static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
 /*
  * Wait after the write-out's status bit, in microseconds: the data can land
  * after the status. Writable at run time, so the shortest safe delay can be
- * found without rebooting; 0 waits for the status only. The default is the
- * delay that is known to be safe.
+ * found without rebooting; 0 waits for the status only, the default: from
+ * 2000 down to 0 the readback, multi-context and render tests gave the same
+ * results, and hours of desktop use showed no stale data.
  */
-static unsigned int apple_writeout_us = 2000;
+static unsigned int apple_writeout_us;
 module_param(apple_writeout_us, uint, 0644);
 MODULE_PARM_DESC(apple_writeout_us,
-		 "Delay in us after the A11 GPU write-out's status bit (default 2000)");
+		 "Delay in us after the A11 GPU write-out's status bit (default 0)");
 
 /*
  * The stores of a finished compute or fragment job are not in memory until
