@@ -5,10 +5,13 @@
 #include "pvr_vm.h"
 
 #include <drm/drm_debugfs.h>
+#include <drm/drm_file.h>
 #include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 #include <linux/debugfs.h>
 #include <linux/moduleparam.h>
+#include <linux/pid.h>
+#include <linux/sched.h>
 #include <linux/seq_file.h>
 #include <linux/swap.h>
 
@@ -205,8 +208,75 @@ static const struct file_operations pvr_gem_evict_fops = {
 	.release = single_release,
 };
 
+static void pvr_gem_objects_show_bo(struct seq_file *m, struct drm_gem_object *obj, int handle)
+{
+	struct pvr_gem_object *bo = gem_to_pvr_gem(obj);
+	/* Protected by the reservation; read unlocked, as a snapshot. */
+	u64 backed = bo->pinned_bytes;
+	bool exported = bo->exported;
+	bool evicted = bo->pages_evicted;
+
+	seq_printf(m, "  %p size=%zu backed=%llu handle=%d handles=%u refs=%u flags=%#llx%s%s%s%s%s\n",
+		   obj, obj->size, backed, handle, obj->handle_count,
+		   kref_read(&obj->refcount), bo->flags,
+		   drm_gem_is_imported(obj) ? " imported" : "",
+		   exported ? " exported" : "",
+		   evicted ? " evicted" : "",
+		   bo->range ? " range" : "",
+		   obj->name ? " named" : "");
+}
+
+/*
+ * Every BO, by the client that holds a handle to it, then the BOs no client
+ * holds (firmware and kernel objects). A BO two clients share is listed under
+ * both, with the same address.
+ */
+static int pvr_gem_objects_show(struct seq_file *m, void *unused)
+{
+	struct pvr_device *dev = m->private;
+	struct drm_device *drm = from_pvr_device(dev);
+	struct drm_gem_lru *lrus[] = {
+		&dev->gem_reclaim.evictable, &dev->gem_reclaim.pinned, &dev->gem_reclaim.dontneed,
+	};
+	static const char *const lru_names[] = { "evictable", "pinned", "dontneed" };
+	struct drm_gem_object *obj;
+	struct drm_file *file;
+	unsigned int i;
+	int handle;
+
+	mutex_lock(&drm->filelist_mutex);
+	list_for_each_entry_reverse(file, &drm->filelist, lhead) {
+		struct task_struct *task;
+		struct pid *pid;
+
+		rcu_read_lock();
+		pid = rcu_dereference(file->pid);
+		task = pid_task(pid, PIDTYPE_TGID);
+		seq_printf(m, "client %llu pid %d %s\n", file->client_id, pid_vnr(pid),
+			   task ? task->comm : "<gone>");
+		rcu_read_unlock();
+		spin_lock(&file->table_lock);
+		idr_for_each_entry(&file->object_idr, obj, handle)
+			pvr_gem_objects_show_bo(m, obj, handle);
+		spin_unlock(&file->table_lock);
+	}
+	mutex_unlock(&drm->filelist_mutex);
+
+	mutex_lock(&drm->gem_lru_mutex);
+	for (i = 0; i < ARRAY_SIZE(lrus); i++) {
+		seq_printf(m, "kernel %s\n", lru_names[i]);
+		list_for_each_entry(obj, &lrus[i]->list, lru_node)
+			if (!obj->handle_count)
+				pvr_gem_objects_show_bo(m, obj, 0);
+	}
+	mutex_unlock(&drm->gem_lru_mutex);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(pvr_gem_objects);
+
 void pvr_gem_shrinker_debugfs_init(struct pvr_device *dev, struct dentry *root)
 {
+	debugfs_create_file("gem_objects", 0400, root, dev, &pvr_gem_objects_fops);
 	debugfs_create_file("gem_evict", 0600, root, dev, &pvr_gem_evict_fops);
 }
 
