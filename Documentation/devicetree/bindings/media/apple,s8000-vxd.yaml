@@ -15,13 +15,16 @@ description:
   DEVA firmware. Apple has used this IP family since the S5L8940X (A4); the
   S8000/S8003 (A9) reports vxd-version 7, S8001 (A9X) reports vxd-version 9,
   and T8010 (A10) and T8011 (A10X) report vxd-version 10 in the Apple device
-  tree. The block has no DART; it translates its own memory accesses through
-  a two-level "GART" that the host programs through the MTX MMU registers.
+  tree. The T7000 (A8) reports vxd-version 5; its older MSVDX core runs the
+  FSA firmware instead, from the MTX's own RAM. The block has no DART; it
+  translates its own memory accesses through a two-level "GART" that the
+  host programs through the MTX MMU registers.
 
 properties:
   compatible:
     oneOf:
       - enum:
+          - apple,t7000-vxd
           - apple,s8000-vxd
           - apple,s8001-vxd
           - apple,t8010-vxd
