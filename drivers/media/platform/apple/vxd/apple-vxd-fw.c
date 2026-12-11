@@ -447,7 +447,7 @@ static void apple_vxd_fw_ready(const struct firmware *fw, void *context)
 	if (!fw) {
 		dev_warn(vxd->dev,
 			 "firmware %s not found, not registering the video decoder\n",
-			 APPLE_VXD_FW_NAME);
+			 vxd->variant->fw_name);
 		return;
 	}
 
@@ -456,7 +456,7 @@ static void apple_vxd_fw_ready(const struct firmware *fw, void *context)
 	    fw->size / sizeof(u32) >= APPLE_VXD_FW_MAX_WORDS) {
 		dev_err(vxd->dev,
 			"firmware %s: size %zu is not usable (< 0x10000 words), not registering the video decoder\n",
-			APPLE_VXD_FW_NAME, fw->size);
+			vxd->variant->fw_name, fw->size);
 		goto err_release;
 	}
 
@@ -478,7 +478,7 @@ err_release:
  */
 int apple_vxd_fw_request(struct apple_vxd_dev *vxd)
 {
-	return firmware_request_nowait_nowarn(THIS_MODULE, APPLE_VXD_FW_NAME,
+	return firmware_request_nowait_nowarn(THIS_MODULE, vxd->variant->fw_name,
 					      vxd->dev, GFP_KERNEL, vxd,
 					      apple_vxd_fw_ready);
 }

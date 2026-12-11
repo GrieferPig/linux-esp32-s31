@@ -146,8 +146,8 @@ int apple_vxd_mbox_open(struct apple_vxd_dev *vxd)
 	unsigned int i;
 	int ret;
 
-	raw_mtx = vxd_read(vxd, VXD_REG_TO_MTX_RING);
-	raw_host = vxd_read(vxd, VXD_REG_TO_HOST_RING);
+	raw_mtx = vxd_read(vxd, vxd->comms->to_mtx_ring);
+	raw_host = vxd_read(vxd, vxd->comms->to_host_ring);
 
 	ret = vxd_ring_parse(vxd, "TO_MTX", raw_mtx, &to_mtx);
 	if (!ret)
@@ -208,8 +208,8 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 		}
 
 		cap = vxd->to_mtx.cap;
-		rd = vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX);
-		wr = vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX);
+		rd = vxd_read(vxd, vxd->comms->to_mtx_rd);
+		wr = vxd_read(vxd, vxd->comms->to_mtx_wr);
 		if (rd >= cap || wr >= cap) {
 			spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 			dev_err(vxd->dev,
@@ -237,14 +237,14 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 		wr = vxd_ring_next(wr, cap);
 	}
 	ticket->end = wr;
-	vxd_write(vxd, VXD_REG_TO_MTX_WR_INDEX, wr);
+	vxd_write(vxd, vxd->comms->to_mtx_wr, wr);
 
 	/* APB flush reads, doorbell, final flush: the kext's sequence. */
-	vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX);
-	vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX);
-	vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX);
-	vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX);
-	vxd_write(vxd, VXD_REG_MTX_DOORBELL, 1);
+	vxd_read(vxd, vxd->comms->to_mtx_rd);
+	vxd_read(vxd, vxd->comms->to_mtx_wr);
+	vxd_read(vxd, vxd->comms->to_host_rd);
+	vxd_read(vxd, vxd->comms->to_host_wr);
+	vxd_write(vxd, vxd->comms->doorbell, 1);
 	vxd_read(vxd, VXD_REG_COMMS_STATE);
 	spin_unlock_irqrestore(&vxd->mbox_lock, flags);
 
@@ -254,8 +254,8 @@ int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 static bool vxd_msg_is_consumed(struct apple_vxd_dev *vxd,
 				const struct apple_vxd_msg_ticket *ticket)
 {
-	u32 rd = vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX);
-	u32 wr = vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX);
+	u32 rd = vxd_read(vxd, vxd->comms->to_mtx_rd);
+	u32 wr = vxd_read(vxd, vxd->comms->to_mtx_wr);
 
 	if (rd >= vxd->to_mtx.cap || wr >= vxd->to_mtx.cap)
 		return false;
@@ -392,8 +392,8 @@ static void vxd_fences_fail_all(struct apple_vxd_dev *vxd)
 static int vxd_msg_pop(struct apple_vxd_dev *vxd, u32 *msg)
 {
 	u32 cap = vxd->to_host.cap;
-	u32 rd = vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX);
-	u32 wr = vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX);
+	u32 rd = vxd_read(vxd, vxd->comms->to_host_rd);
+	u32 wr = vxd_read(vxd, vxd->comms->to_host_wr);
 	u32 n, i;
 
 	if (rd >= cap || wr >= cap) {
@@ -415,7 +415,7 @@ static int vxd_msg_pop(struct apple_vxd_dev *vxd, u32 *msg)
 		dev_err_ratelimited(vxd->dev,
 				    "TO_HOST message %#010x at %u claims %u words (%u queued); dropping the queue\n",
 				    msg[0], rd, n, vxd_ring_dist(rd, wr, cap));
-		vxd_write(vxd, VXD_REG_TO_HOST_RD_INDEX, wr);
+		vxd_write(vxd, vxd->comms->to_host_rd, wr);
 		return -EIO;
 	}
 	if (!n) {
@@ -428,7 +428,7 @@ static int vxd_msg_pop(struct apple_vxd_dev *vxd, u32 *msg)
 		msg[i] = vxd_read(vxd, vxd_ring_reg(&vxd->to_host, rd));
 		rd = vxd_ring_next(rd, cap);
 	}
-	vxd_write(vxd, VXD_REG_TO_HOST_RD_INDEX, rd);
+	vxd_write(vxd, vxd->comms->to_host_rd, rd);
 	return n;
 }
 
@@ -540,13 +540,13 @@ irqreturn_t apple_vxd_irq(int irq, void *data)
 		return IRQ_NONE;
 	}
 
-	status = vxd_read(vxd, VXD_REG_IRQ_STATUS);
-	if (!(status & VXD_IRQ_FW_MSG)) {
+	status = vxd_read(vxd, vxd->comms->irq_status);
+	if (!(status & vxd->comms->irq_msg)) {
 		spin_unlock(&vxd->mbox_lock);
 		return IRQ_NONE;
 	}
 
-	vxd_write(vxd, VXD_REG_IRQ_CLEAR, VXD_IRQ_FW_MSG);
+	vxd_write(vxd, vxd->comms->irq_clear, vxd->comms->irq_msg);
 	if (vxd_mbox_drain_locked(vxd)) {
 		vxd->irq_empty = 0;
 	} else if (++vxd->irq_empty == VXD_IRQ_STORM_LIMIT) {
@@ -567,14 +567,14 @@ static void vxd_mbox_log_state(struct apple_vxd_dev *vxd, const char *what)
 {
 	dev_err(vxd->dev,
 		"%s: TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, 0x0 %#x, comms state %#x, irq status %#x\n",
-		what, vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX),
-		vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX),
-		vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX),
-		vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX),
+		what, vxd_read(vxd, vxd->comms->to_mtx_rd),
+		vxd_read(vxd, vxd->comms->to_mtx_wr),
+		vxd_read(vxd, vxd->comms->to_host_rd),
+		vxd_read(vxd, vxd->comms->to_host_wr),
 		vxd_read(vxd, VXD_REG_FW_PC),
 		vxd_read(vxd, VXD_REG_MTX_MSG_CONSUMED),
 		vxd_read(vxd, VXD_REG_COMMS_STATE),
-		vxd_read(vxd, VXD_REG_IRQ_STATUS));
+		vxd_read(vxd, vxd->comms->irq_status));
 }
 
 /*
@@ -629,8 +629,8 @@ void apple_vxd_mbox_stop(struct apple_vxd_dev *vxd)
 	spin_lock_irqsave(&vxd->mbox_lock, flags);
 	if (vxd->mbox_ready) {
 		/* Quiesce the line the way known state does. */
-		vxd_write(vxd, VXD_REG_IRQ_ENABLE, 0);
-		vxd_write(vxd, VXD_REG_IRQ_CLEAR, 0xffffffff);
+		vxd_write(vxd, vxd->comms->irq_enable, 0);
+		vxd_write(vxd, vxd->comms->irq_clear, 0xffffffff);
 	}
 	vxd->mbox_ready = false;
 	vxd_fences_fail_all(vxd);

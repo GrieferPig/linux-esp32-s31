@@ -71,8 +71,25 @@ enum apple_vxd_image_fmt {
 /* One per codec unit (H.264, HEVC). */
 #define APPLE_VXD_MAX_CODED_FMTS	2
 
+/* Where a core keeps its message rings and its host interrupt. */
+struct apple_vxd_comms {
+	u32 to_host_ring;
+	u32 to_host_rd;
+	u32 to_host_wr;
+	u32 to_mtx_ring;
+	u32 to_mtx_rd;
+	u32 to_mtx_wr;
+	u32 doorbell;
+	u32 irq_status;
+	u32 irq_clear;
+	u32 irq_enable;
+	u32 irq_msg;
+};
+
 /* SoC variant data (compatible table). */
 struct apple_vxd_variant {
+	const struct apple_vxd_comms *comms;
+	const char *fw_name;
 	unsigned int vxd_version;	/* ADT "vxd-version" */
 	u32 num_gart_pts;		/* max page tables (1024 = 4 GiB) */
 	bool hevc_supported;
@@ -324,6 +341,7 @@ struct apple_vxd_dev {
 	struct device *dev;
 	const struct apple_vxd_variant *variant;
 
+	const struct apple_vxd_comms *comms;	/* variant->comms */
 	void __iomem *regs;
 	resource_size_t regs_size;	/* bounds every ring access */
 	void __iomem *integ;		/* integration registers, or NULL */

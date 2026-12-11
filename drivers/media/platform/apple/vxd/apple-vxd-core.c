@@ -306,11 +306,11 @@ void apple_vxd_watchdog(struct work_struct *work)
 	dev_warn(vxd->dev,
 		 "decode job timed out: no completion for pipe %u fence %#x in %u ms (TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, irq status %#x)\n",
 		 copy.pipe, copy.fences[copy.nfences - 1]->id, APPLE_VXD_JOB_TIMEOUT_MS,
-		 vxd_read(vxd, VXD_REG_TO_MTX_RD_INDEX),
-		 vxd_read(vxd, VXD_REG_TO_MTX_WR_INDEX),
-		 vxd_read(vxd, VXD_REG_TO_HOST_RD_INDEX),
-		 vxd_read(vxd, VXD_REG_TO_HOST_WR_INDEX),
-		 vxd_read(vxd, VXD_REG_FW_PC), vxd_read(vxd, VXD_REG_IRQ_STATUS));
+		 vxd_read(vxd, vxd->comms->to_mtx_rd),
+		 vxd_read(vxd, vxd->comms->to_mtx_wr),
+		 vxd_read(vxd, vxd->comms->to_host_rd),
+		 vxd_read(vxd, vxd->comms->to_host_wr),
+		 vxd_read(vxd, VXD_REG_FW_PC), vxd_read(vxd, vxd->comms->irq_status));
 	vxd_job_complete(vxd, job, &copy, true);
 }
 
@@ -477,6 +477,20 @@ static const struct dev_pm_ops apple_vxd_pm_ops = {
 	RUNTIME_PM_OPS(apple_vxd_runtime_suspend, apple_vxd_runtime_resume, NULL)
 };
 
+static const struct apple_vxd_comms pvdec_comms = {
+	.to_host_ring	= VXD_REG_TO_HOST_RING,
+	.to_host_rd	= VXD_REG_TO_HOST_RD_INDEX,
+	.to_host_wr	= VXD_REG_TO_HOST_WR_INDEX,
+	.to_mtx_ring	= VXD_REG_TO_MTX_RING,
+	.to_mtx_rd	= VXD_REG_TO_MTX_RD_INDEX,
+	.to_mtx_wr	= VXD_REG_TO_MTX_WR_INDEX,
+	.doorbell	= VXD_REG_MTX_DOORBELL,
+	.irq_status	= VXD_REG_IRQ_STATUS,
+	.irq_clear	= VXD_REG_IRQ_CLEAR,
+	.irq_enable	= VXD_REG_IRQ_ENABLE,
+	.irq_msg	= VXD_IRQ_FW_MSG,
+};
+
 /*
  * HEVC: AppleD5500 keys its per-SoC HEVC choices on the ADT vxd-version
  * (VACreateDecodeDeviceHEVC 0xfffffff006293f2c): the buffer multiplier
@@ -484,6 +498,8 @@ static const struct dev_pm_ops apple_vxd_pm_ops = {
  * (versions 7 and 9) and the 0x701c line split base (0x1800 from 10 on).
  */
 static const struct apple_vxd_variant s8000_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
 	.vxd_version	= 7,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	/*
@@ -502,6 +518,8 @@ static const struct apple_vxd_variant s8000_vxd_variant = {
 
 /* The S8001 (A9X) core reports vxd-version 9 and has the integration block. */
 static const struct apple_vxd_variant s8001_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
 	.vxd_version	= 9,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 2,
@@ -516,6 +534,8 @@ static const struct apple_vxd_variant s8001_vxd_variant = {
 
 /* The T8010 core has two pixel pipes; it reports them in CORE_ID. */
 static const struct apple_vxd_variant t8010_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
 	.vxd_version	= 10,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 2,
@@ -554,6 +574,7 @@ static int apple_vxd_probe(struct platform_device *pdev)
 
 	vxd->dev = &pdev->dev;
 	vxd->variant = variant;
+	vxd->comms = variant->comms;
 	platform_set_drvdata(pdev, vxd);
 
 	mutex_init(&vxd->vdev_lock);
