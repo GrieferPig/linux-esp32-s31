@@ -52,13 +52,27 @@ static bool apple_syscore_registered;
 #define CYC_OVRD_WFI_MODE		GENMASK(25, 24)
 #define CYC_OVRD_DISABLE_WFI_RET	BIT(0)
 
-static u32 apple_cpu_bit(unsigned int cpu, bool flat)
+/*
+ * The block has four bits per cluster. The A11 numbers its cores 0 to 5
+ * across both clusters (MPIDR Aff0 4 and 5 on the P-cores, and the ADT's
+ * reg, which has no cluster field there), and its PMGR takes them that way:
+ * m1n1 starts the P-cores with bits 4 and 5 of cluster 0's registers. A core
+ * number that does not fit a cluster's four bits is such a chip-wide one.
+ */
+static unsigned int apple_cpu_cluster(unsigned int cpu)
 {
 	u64 mpidr = cpu_logical_map(cpu);
-	unsigned int cluster = MPIDR_AFFINITY_LEVEL(mpidr, 1);
-	unsigned int core = MPIDR_AFFINITY_LEVEL(mpidr, 0);
 
-	return flat ? BIT(4 * cluster + core) : BIT(core);
+	if (MPIDR_AFFINITY_LEVEL(mpidr, 0) >= 4)
+		return 0;
+	return MPIDR_AFFINITY_LEVEL(mpidr, 1);
+}
+
+static u32 apple_cpu_bit(unsigned int cpu, bool flat)
+{
+	unsigned int core = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 0);
+
+	return flat ? BIT(4 * apple_cpu_cluster(cpu) + core) : BIT(core);
 }
 
 /*
@@ -146,7 +160,7 @@ static int smp_spin_table_cpu_prepare(unsigned int cpu)
 
 static int apple_cpu_park_in_m1n1(unsigned int cpu)
 {
-	unsigned int cluster = MPIDR_AFFINITY_LEVEL(cpu_logical_map(cpu), 1);
+	unsigned int cluster = apple_cpu_cluster(cpu);
 	__le64 __iomem *release_addr = apple_release_addr[cpu];
 
 	if (!release_addr)
