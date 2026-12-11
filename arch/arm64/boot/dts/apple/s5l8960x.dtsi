@@ -205,6 +205,24 @@
 			status = "disabled";
 		};
 
+		/*
+		 * Apple's disp0 (adbe0,s5l8960x) and displayport: the display
+		 * pipe, the back end with the timing generator and the eDP
+		 * transmitter, which the boot loader leaves running for the
+		 * simple framebuffer. Enabled on boards whose display state
+		 * is saved and restored over system sleep, so that these
+		 * domains can go off then; elsewhere they stay on.
+		 */
+		disp0: display-pipe@206200000 {
+			compatible = "apple,s5l8960x-display-pipe";
+			reg = <0x2 0x06200000 0x0 0x100000>,
+			      <0x2 0x06300000 0x0 0x100000>,
+			      <0x2 0x06500000 0x0 0x2000>;
+			reg-names = "adp", "be", "dp";
+			power-domains = <&ps_disp0>, <&ps_dp>;
+			status = "disabled";
+		};
+
 		ans: block@208040000 {
 			compatible = "apple,s5l8960x-ans";
 			reg = <0x2 0x08040000 0x0 0x1000>;
