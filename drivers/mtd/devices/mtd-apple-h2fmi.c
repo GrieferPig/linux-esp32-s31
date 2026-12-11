@@ -84,19 +84,13 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
 /*
  * Page reads by CDMA instead of the PIO FIFO: only on a read-only
  * S5L8950X-family instance whose node has the CDMA window and
- * "apple,dma-channels", and only while dma is set (off by default until it
- * has flown; mtd_apple_h2fmi.dma=1, or at runtime).  The first dma_verify
- * good pages each bus reads by CDMA are read again by PIO and compared.
+ * "apple,dma-channels".  The first H2FMI_DMA_VERIFY good pages each bus
+ * reads by CDMA are read again by PIO and compared.
  * A CDMA transfer that fails, or a page that differs, turns CDMA off until
  * the next boot and the page is read by PIO: the PIO path stays the
  * reference.
  */
-static bool dma;
-module_param(dma, bool, 0644);
-MODULE_PARM_DESC(dma, "Read page data by CDMA where the node describes it (0: PIO)");
-static unsigned int dma_verify = 64;
-module_param(dma_verify, uint, 0444);
-MODULE_PARM_DESC(dma_verify, "CDMA pages per bus checked against a PIO read of the same page");
+#define H2FMI_DMA_VERIFY	64
 
 /*
  * Where a page read's time goes, for measuring a session; writable so a
@@ -1085,7 +1079,7 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 
 static bool h2fmi_dma_on(struct h2fmi *fmi, struct h2fmi_bus *b)
 {
-	return READ_ONCE(dma) && b->cmds && !test_bit(0, &fmi->dma_off);
+	return b->cmds && !test_bit(0, &fmi->dma_off);
 }
 
 static void h2fmi_dma_disable(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row,
@@ -1140,7 +1134,7 @@ static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, 
 	if (*st == first_st && !memcmp(b->verify, b->page, H2FMI_PAGE_RAW)) {
 		if (!fallback && !--b->verify_left)
 			dev_info(fmi->dev, "bus %u: %u CDMA pages matched their PIO reads\n",
-				 (unsigned int)(b - fmi->bus), dma_verify);
+				 (unsigned int)(b - fmi->bus), H2FMI_DMA_VERIFY);
 		return 0;
 	}
 	if (!fallback) {
@@ -1913,8 +1907,8 @@ static int h2fmi_clocks(struct h2fmi *fmi)
  * node's seventh window is the engine, and "apple,dma-channels" holds one
  * <channel request> pair per bus for its data FIFO (FMI + 0x14).  Anything
  * missing or out of range leaves PIO.  The engine serves other blocks too,
- * so its window is mapped without claiming it, and nothing touches it until
- * dma is set; its power state is one of the node's clocks.
+ * so its window is mapped without claiming it; its power state is one of
+ * the node's clocks.
  */
 static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi,
 			   const struct h2fmi_soc *soc)
@@ -1948,7 +1942,7 @@ static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi,
 		b->fifo = res->start + FMI_DATA;
 		b->dma_ch = pair[2 * i];
 		b->dma_req = pair[2 * i + 1];
-		b->verify_left = dma_verify;
+		b->verify_left = H2FMI_DMA_VERIFY;
 		b->verify = devm_kmalloc(dev, H2FMI_PAGE_RAW, GFP_KERNEL);
 		b->cmds = dmam_alloc_coherent(dev, CDMA_CMD_BYTES, &b->cmds_bus,
 					      GFP_KERNEL);
@@ -1958,8 +1952,8 @@ static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi,
 			dev_warn(dev, "no CDMA memory: page data by PIO\n");
 			return;
 		}
-		dev_info(dev, "bus %d: CDMA channel %u, request %u, FIFO 0x%08x, dma=%d\n",
-			 i, b->dma_ch, b->dma_req, b->fifo, READ_ONCE(dma));
+		dev_info(dev, "bus %d: CDMA channel %u, request %u, FIFO 0x%08x\n",
+			 i, b->dma_ch, b->dma_req, b->fifo);
 	}
 }
 
