@@ -316,6 +316,19 @@
 			#performance-domain-cells = <0>;
 		};
 
+		/*
+		 * Imagination MSVDX ("VXD393") H.264 decoder, ADT vxd@7F00000
+		 * (vxd-version 5). It has its own two-level GART, so no DART.
+		 * Part of the SoC: every A8 device has it.
+		 */
+		vxd: video-codec@207f00000 {
+			compatible = "apple,t7000-vxd";
+			reg = <0x2 0x07f00000 0x0 0x100000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 120 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec>;
+		};
+
 		ans: block@208040000 {
 			compatible = "apple,t7000-ans", "apple,s5l8960x-ans";
 			reg = <0x2 0x08040000 0x0 0x1000>;
