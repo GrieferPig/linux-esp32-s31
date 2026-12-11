@@ -149,6 +149,21 @@ static const struct apple_pmu_i2c_info apple_pmu_i2c_d1972_info = {
 static const struct apple_pmu_i2c_info apple_pmu_i2c_d1974_info = {
     .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x64, .ngpio = 18,
 };
+/*
+ * The iPhone 4S's D1881 (ADT "pmu,d1881", i2c0 0x74) takes one-byte register
+ * numbers and has eleven GPIOs (the ADT's gpio-pin-config) at 0x61 + n, as
+ * the D1946 does: the digitizer's 32 kHz clock, GPIO 0, is 0x61, and the
+ * Wi-Fi's REG_ON, GPIO 10, is 0x6b. AppleD1881PMU's LDO table puts the
+ * digitizer's LDO 15 and LDO 19 at 0x22 and 0x23 bit 0x02 and 0x40. Only
+ * the GPIOs and the child switches are taken from here; the D1946's
+ * power-off is not checked against this chip. The dump skips 0x01..0x09,
+ * the D1946's read-to-clear event registers, so that probing clears no
+ * pending event.
+ */
+static const struct apple_pmu_i2c_info apple_pmu_i2c_d1881_info = {
+    .reg_bits = 8, .val_bits = 8, .gpio_cfg = 0x61, .ngpio = 11,
+    .dump_skip_first = 0x01, .dump_skip_last = 0x09,
+};
 
 /*
  * Power-off, the way AppleD1946PMU::_shutdownGated (12H321, 0x80ecec80) and
@@ -324,6 +339,7 @@ static const struct of_device_id apple_pmu_i2c_of_match[] = {
     { .compatible = "apple,pmu-d1974", .data = &apple_pmu_i2c_d1974_info },
     { .compatible = "apple,pmu-d1972", .data = &apple_pmu_i2c_d1972_info },
     { .compatible = "apple,pmu-d1946", .data = &apple_pmu_i2c_d1946_info },
+    { .compatible = "apple,pmu-d1881", .data = &apple_pmu_i2c_d1881_info },
     { .compatible = "apple,pmu-d2333", .data = &apple_pmu_i2c_d2333_info },
     { .compatible = "apple,pmu-chestnut", .data = &apple_pmu_i2c_chestnut_info },
     { },
