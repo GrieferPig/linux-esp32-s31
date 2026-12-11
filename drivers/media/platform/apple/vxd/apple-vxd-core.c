@@ -750,6 +750,8 @@ static struct platform_driver apple_vxd_driver = {
 		.name = APPLE_VXD_DRV_NAME,
 		.pm = &apple_vxd_pm_ops,
 		.of_match_table = apple_vxd_of_match,
+		/* Open file handles keep using the device after remove(). */
+		.suppress_bind_attrs = true,
 	},
 };
 module_platform_driver(apple_vxd_driver);
