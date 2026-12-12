@@ -947,6 +947,12 @@ int mtk_cam_video_register(struct mtk_cam_dev *cam)
 	vbq->mem_ops = &vb2_dma_contig_memops;
 	vbq->buf_struct_size = sizeof(struct mtk_cam_dev_buffer);
 	/*
+	 * CAMSV writes raw frames that a software ISP reads with the CPU:
+	 * let userspace ask for cached (non-coherent) MMAP buffers, which
+	 * vb2 invalidates at dequeue, rather than read uncached memory.
+	 */
+	vbq->allow_cache_hints = 1;
+	/*
 	 * TODO: The hardware supports SOF interrupts, switch to a SOF
 	 * timestamp source would give better accuracy, but first requires
 	 * extending the V4L2 API to support it.
