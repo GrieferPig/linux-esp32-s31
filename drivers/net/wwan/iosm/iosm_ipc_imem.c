@@ -48,6 +48,17 @@ static bool ipc_imem_dl_skb_alloc(struct iosm_imem *ipc_imem,
 	return ipc_protocol_dl_td_prepare(ipc_imem->ipc_protocol, pipe);
 }
 
+/* The XMM7480 expects a sync for every batch of data pipe refills. */
+static bool ipc_imem_dl_sync(struct iosm_imem *imem, struct ipc_pipe *pipe)
+{
+	if (!ipc_pcie_is_xmm7480(imem->pcie) ||
+	    !ipc_imem_check_wwan_ips(pipe->channel))
+		return false;
+
+	ipc_protocol_doorbell_trigger(imem->ipc_protocol, IPC_HP_DL_SYNC);
+	return true;
+}
+
 /* This timer handler will retry DL buff allocation if a pipe has no free buf
  * and gives doorbell if TD is available
  */
@@ -65,10 +76,12 @@ static int ipc_imem_tq_td_alloc_timer(struct iosm_imem *ipc_imem, int arg,
 			continue;
 
 		while (ipc_imem_dl_skb_alloc(ipc_imem, pipe))
-			new_buffers_available = true;
+			;
 
-		if (pipe->nr_of_queued_entries == 0)
+		if (!pipe->nr_of_queued_entries)
 			retry_allocation = true;
+		else if (!ipc_imem_dl_sync(ipc_imem, pipe))
+			new_buffers_available = true;
 	}
 
 	if (new_buffers_available)
@@ -367,6 +380,9 @@ static void ipc_imem_dl_pipe_process(struct iosm_imem *ipc_imem,
 	/* try to allocate new empty DL SKbs from head..tail - 1*/
 	while (ipc_imem_dl_skb_alloc(ipc_imem, pipe))
 		processed = true;
+
+	if (processed && ipc_imem_dl_sync(ipc_imem, pipe))
+		processed = false;
 
 	if (processed && !ipc_imem_check_wwan_ips(channel)) {
 		/* Force HP update for non IP channels */
@@ -897,7 +913,7 @@ static int ipc_imem_tq_pipe_td_alloc(struct iosm_imem *ipc_imem, int arg,
 	/* Trigger the doorbell irq to inform CP that new downlink buffers are
 	 * available.
 	 */
-	if (processed)
+	if (processed && !ipc_imem_dl_sync(ipc_imem, dl_pipe))
 		ipc_protocol_doorbell_trigger(ipc_imem->ipc_protocol, arg);
 
 	return 0;

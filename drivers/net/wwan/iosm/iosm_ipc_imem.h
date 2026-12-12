@@ -169,6 +169,7 @@ enum ipc_hp_identifier {
 	IPC_HP_DL_PROCESS,
 	IPC_HP_NET_CHANNEL_INIT,
 	IPC_HP_CDEV_OPEN,
+	IPC_HP_DL_SYNC,
 };
 
 /**
