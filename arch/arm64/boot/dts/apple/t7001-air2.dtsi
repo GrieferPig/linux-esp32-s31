@@ -225,14 +225,13 @@
 			reg-names = "status", "control", "adc";
 			interrupt-parent = <&pmu_gpio>;
 			/*
-			 * The PMU line and ADC done. No source events: the plug
-			 * event (0) stays unmasked across a reset that bypasses
-			 * iBoot (DFU entered from Linux), latches on the replugs
-			 * of the next boot and froze that boot. The charger's
-			 * 100 ms poll of 0x60 sees plug and unplug.
+			 * The PMU line, ADC done and the D2207's plug event
+			 * (event 0), which wakes the system when the source
+			 * changes during sleep.
 			 */
 			interrupts = <112 IRQ_TYPE_EDGE_RISING>,
-				     <89 IRQ_TYPE_EDGE_RISING>;
+				     <89 IRQ_TYPE_EDGE_RISING>,
+				     <0 IRQ_TYPE_EDGE_RISING>;
 			apple,tristar = <&tristar>;
 			input-current-limit-microamp = <2400000>;
 
