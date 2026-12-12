@@ -21,10 +21,24 @@
 
 #define CSIXB_OFFSET		0x1000
 
+struct mtk_mipi_cdphy_port;
+
+/*
+ * A PHY of the port: the whole port (4D1C), or in 2D1C mode one of its
+ * halves, CSIXA (the port's own PHY, also used alone) or CSIXB.
+ */
+struct mtk_mipi_cdphy_half {
+	struct mtk_mipi_cdphy_port *port;
+	struct phy *phy;
+	bool csixb;
+	bool powered;
+};
+
 struct mtk_mipi_cdphy_port {
 	struct device *dev;
 	void __iomem *base;
-	struct phy *phy;
+	struct mtk_mipi_cdphy_half a;
+	struct mtk_mipi_cdphy_half b;
 	u32 type;
 	u32 mode;
 	u32 num_lanes;
@@ -70,11 +84,82 @@ static void mtk_phy_csi_dphy_ana_eq_tune(void __iomem *base)
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA1C_CSIXA, RG_CSI1A_L2_EQ_BW, 1);
 }
 
+/*
+ * Configure the lanes of one half in 2D1C mode, the clock on LNR1 and data
+ * on LNR0 and LNR2, or with no clock lane.
+ */
+static void mtk_mipi_phy_half_lanes(void __iomem *half, bool clock)
+{
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, clock);
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, 0);
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
+}
+
+static void mtk_mipi_phy_half_power(void __iomem *half, bool cdphy, bool on)
+{
+	if (!on) {
+		mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);
+		mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 0);
+		return;
+	}
+
+	mtk_phy_update_field(half + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_CDPHY_L0_T0_BYTECK_INVERT, 1);
+	mtk_phy_update_field(half + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_DPHY_L1_BYTECK_INVERT, 1);
+	mtk_phy_update_field(half + MIPI_RX_ANAA8_CSIXA, RG_CSIXA_CDPHY_L2_T1_BYTECK_INVERT, 1);
+	if (cdphy) {
+		mtk_phy_update_field(half + MIPI_RX_ANA18_CSIXA, RG_CSI0A_L0_T0AB_EQ_IS, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA18_CSIXA, RG_CSI0A_L0_T0AB_EQ_BW, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA1C_CSIXA, RG_CSI0A_L1_T1AB_EQ_IS, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA1C_CSIXA, RG_CSI0A_L1_T1AB_EQ_BW, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA20_CSI0A, RG_CSI0A_L2_T1BC_EQ_IS, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA20_CSI0A, RG_CSI0A_L2_T1BC_EQ_BW, 1);
+	} else {
+		mtk_phy_update_field(half + MIPI_RX_ANA18_CSIXA, RG_CSI1A_L0_EQ_IS, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA18_CSIXA, RG_CSI1A_L0_EQ_BW, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA18_CSIXA, RG_CSI1A_L1_EQ_IS, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA18_CSIXA, RG_CSI1A_L1_EQ_BW, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA1C_CSIXA, RG_CSI1A_L2_EQ_IS, 1);
+		mtk_phy_update_field(half + MIPI_RX_ANA1C_CSIXA, RG_CSI1A_L2_EQ_BW, 1);
+	}
+	mtk_phy_set_bits(half + MIPI_RX_ANA40_CSIXA, 0x90);
+	mtk_phy_update_field(half + MIPI_RX_ANA24_CSIXA, RG_CSIXA_RESERVE, 0x40);
+	mtk_phy_update_field(half + MIPI_RX_WRAPPER80_CSIXA, CSR_CSI_RST_MODE, 0);
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 1);
+	usleep_range(20, 40);
+	mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_LPF_EN, 1);
+}
+
+/*
+ * The CSIXB half on its own (CSI0B) in 2D1C mode, a D-PHY with its clock
+ * on CSIXB_LNR1, as the Fire HD 8 Plus (2020) wires its front camera.
+ * CSIXA is not touched.
+ */
+static int mtk_mipi_phy_csixb_power_on(struct mtk_mipi_cdphy_half *b)
+{
+	void __iomem *half = b->port->base + CSIXB_OFFSET;
+
+	if (b->port->type == CDPHY)
+		mtk_phy_update_field(half + MIPI_RX_ANA00_CSIXA, RG_CSI0A_CPHY_EN, 0);
+	mtk_mipi_phy_half_lanes(half, true);
+	mtk_mipi_phy_half_power(half, b->port->type == CDPHY, true);
+	b->powered = true;
+
+	return 0;
+}
+
 static int mtk_mipi_phy_power_on(struct phy *phy)
 {
-	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
+	struct mtk_mipi_cdphy_half *h = phy_get_drvdata(phy);
+	struct mtk_mipi_cdphy_port *port = h->port;
 	void __iomem *base = port->base;
 	bool two_d1c = port->num_lanes == 2;
+
+	if (h->csixb)
+		return mtk_mipi_phy_csixb_power_on(h);
+	h->powered = true;
 
 	/*
 	 * The driver currently supports DPHY and CD-PHY phys,
@@ -100,10 +185,18 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	 *
 	 * or, with num-lanes = <2>, 2 data + 1 clock (2D1C) on the CSIXA half
 	 * with the clock on CSIXA_LNR1, as the Fire HD 8 Plus (2020) wires its
-	 * rear camera. CSIXB is left with no clock lane: putting CSIXB_LNR1 in
-	 * clock mode as well stops CSIXA from receiving anything. The CSIXB
-	 * half on its own (CSI0B) is not supported yet.
+	 * rear camera. Unless the CSIXB half runs as its own PHY (CSI0B), it is
+	 * left with no clock lane: putting CSIXB_LNR1 in clock mode as well
+	 * stops CSIXA from receiving anything.
 	 */
+	if (two_d1c && port->b.powered) {
+		if (port->type == CDPHY)
+			mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSI0A_CPHY_EN, 0);
+		mtk_mipi_phy_half_lanes(base, true);
+		mtk_mipi_phy_half_power(base, port->type == CDPHY, true);
+		return 0;
+	}
+
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, two_d1c);
@@ -158,8 +251,25 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 
 static int mtk_mipi_phy_power_off(struct phy *phy)
 {
-	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
+	struct mtk_mipi_cdphy_half *h = phy_get_drvdata(phy);
+	struct mtk_mipi_cdphy_port *port = h->port;
 	void __iomem *base = port->base;
+
+	h->powered = false;
+
+	/* In 2D1C mode, each half powers off its own side. */
+	if (port->num_lanes == 2) {
+		if (h->csixb) {
+			mtk_mipi_phy_half_lanes(base + CSIXB_OFFSET, false);
+			if (!port->a.powered)
+				mtk_mipi_phy_half_power(base + CSIXB_OFFSET, false, false);
+		} else {
+			mtk_mipi_phy_half_power(base, false, false);
+			if (!port->b.powered)
+				mtk_mipi_phy_half_power(base + CSIXB_OFFSET, false, false);
+		}
+		return 0;
+	}
 
 	/* Disable MIPI BG. */
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_BG_CORE_EN, 0);
@@ -181,6 +291,15 @@ static struct phy *mtk_mipi_cdphy_xlate(struct device *dev,
 	 * For now only D-PHY mode is supported
 	 */
 	if (priv->type == CDPHY) {
+		/*
+		 * A second cell selects the half in 2D1C mode: 0 for CSIXA,
+		 * 1 for CSIXB (CSI0B).
+		 */
+		if (args->args_count == 2 && priv->num_lanes == 2 &&
+		    args->args[0] == PHY_TYPE_DPHY && args->args[1] <= 1) {
+			priv->mode = DPHY;
+			return args->args[1] ? priv->b.phy : priv->a.phy;
+		}
 		if (args->args_count != 1) {
 			dev_err(dev, "invalid number of arguments\n");
 			return ERR_PTR(-EINVAL);
@@ -205,7 +324,7 @@ static struct phy *mtk_mipi_cdphy_xlate(struct device *dev,
 		priv->mode = DPHY;
 	}
 
-	return priv->phy;
+	return priv->a.phy;
 }
 
 static const struct phy_ops mtk_cdphy_ops = {
@@ -268,10 +387,26 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 		return PTR_ERR(phy);
 	}
 
-	port->phy = phy;
-	phy_set_drvdata(phy, port);
+	port->a.port = port;
+	port->a.phy = phy;
+	phy_set_drvdata(phy, &port->a);
 	/* Tells the CSI receiver whether the port runs in 4D1C or 2D1C mode */
 	phy_set_bus_width(phy, port->num_lanes);
+
+	/* In 2D1C mode, the CSIXB half can be a PHY of its own (CSI0B). */
+	if (port->num_lanes == 2 && port->type == CDPHY) {
+		phy = devm_phy_create(dev, NULL, &mtk_cdphy_ops);
+		if (IS_ERR(phy)) {
+			dev_err(dev, "Failed to create the CSIXB PHY: %ld\n",
+				PTR_ERR(phy));
+			return PTR_ERR(phy);
+		}
+		port->b.port = port;
+		port->b.phy = phy;
+		port->b.csixb = true;
+		phy_set_drvdata(phy, &port->b);
+		phy_set_bus_width(phy, 2);
+	}
 
 	phy_provider = devm_of_phy_provider_register(dev, mtk_mipi_cdphy_xlate);
 	if (IS_ERR(phy_provider)) {

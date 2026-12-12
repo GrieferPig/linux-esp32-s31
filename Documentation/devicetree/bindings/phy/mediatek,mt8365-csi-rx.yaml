@@ -29,7 +29,7 @@ properties:
     enum: [2, 3, 4]
 
   '#phy-cells':
-    enum: [0, 1]
+    enum: [0, 1, 2]
     description: |
       If the PHY doesn't support mode selection then #phy-cells must be 0 and
       PHY mode is described using phy-type property.
@@ -38,6 +38,10 @@ properties:
         - PHY_TYPE_DPHY
         - PHY_TYPE_CPHY
       See include/dt-bindings/phy/phy.h for constants.
+      A PHY that supports mode selection and runs in 2 data + 1 clock mode
+      (num-lanes = <2>) may have #phy-cells = 2, the second cell selecting
+      the half of the port: 0 for the A half (CSIxA), 1 for the B half
+      (CSIxB, e.g. CSI0B), each an independent D-PHY port.
 
   phy-type:
     description:
