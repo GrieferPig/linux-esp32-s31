@@ -87,6 +87,10 @@ void mtk_camsv_cmos_vf_hw_enable(struct mtk_cam_dev *cam_dev)
 	mtk_camsv_tg_write(cam_dev, CAMSV_TG_VF_CON,
 			     mtk_camsv_tg_read(cam_dev, CAMSV_TG_VF_CON) |
 			     CAMSV_TG_VF_CON_VFDATA_EN);
+
+	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN,
+			  mtk_camsv_read(cam_dev, CAMSV_MODULE_EN) |
+			  CAMSV_MODULE_EN_IMGO_EN);
 }
 
 void mtk_camsv_cmos_vf_hw_disable(struct mtk_cam_dev *cam_dev)
@@ -205,15 +209,6 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
 		mtk_camsv_update_buffers_add(cam_dev, buf);
 	spin_unlock_irqrestore(&cam_dev->buf_list_lock, flags);
 
-	/* CMOS_EN first */
-	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_MODE,
-			     mtk_camsv_tg_read(cam_dev, CAMSV_TG_SEN_MODE) |
-			     CAMSV_TG_SEN_MODE_CMOS_EN);
-
-	/* finally, CAMSV_MODULE_EN : IMGO_EN */
-	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN,
-			  mtk_camsv_read(cam_dev, CAMSV_MODULE_EN) |
-			  CAMSV_MODULE_EN_IMGO_EN);
 }
 
 static irqreturn_t isp_irq_camsv(int irq, void *data)
@@ -350,11 +345,18 @@ static void mtk_camsv_remove(struct platform_device *pdev)
 static int mtk_camsv_runtime_suspend(struct device *dev)
 {
 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
+	int ret;
 
 	if (media_pad_pipeline(&cam_dev->vdev.vdev_pad) == &cam_dev->pipeline) {
-		v4l2_subdev_disable_streams(&cam_dev->subdev,
-					    cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
-					    BIT(0));
+		mtk_camsv_cmos_vf_hw_disable(cam_dev);
+		ret = v4l2_subdev_disable_streams(&cam_dev->subdev,
+					       cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
+					       BIT(0));
+		if (ret) {
+			mtk_camsv_cmos_vf_hw_enable(cam_dev);
+			return ret;
+		}
+		synchronize_irq(cam_dev->irq);
 	}
 
 	clk_bulk_disable_unprepare(cam_dev->num_clks, cam_dev->clks);
@@ -365,8 +367,11 @@ static int mtk_camsv_runtime_suspend(struct device *dev)
 static int mtk_camsv_runtime_resume(struct device *dev)
 {
 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
+	struct mtk_cam_video_device *vdev = &cam_dev->vdev;
+	const struct v4l2_pix_format_mplane *fmt = &vdev->format;
 	struct mtk_cam_dev_buffer *buf;
-	unsigned long flags = 0;
+	unsigned long flags;
+	unsigned int count = 0;
 	int ret;
 
 	ret = clk_bulk_prepare_enable(cam_dev->num_clks, cam_dev->clks);
@@ -375,21 +380,22 @@ static int mtk_camsv_runtime_resume(struct device *dev)
 		return ret;
 	}
 
-	if (media_pad_pipeline(&cam_dev->vdev.vdev_pad) == &cam_dev->pipeline) {
+	if (media_pad_pipeline(&vdev->vdev_pad) == &cam_dev->pipeline) {
 		spin_lock_irqsave(&cam_dev->buf_list_lock, flags);
-		buf = list_first_entry_or_null(&cam_dev->buf_list,
-					       struct mtk_cam_dev_buffer,
-					       list);
-		if (buf)
-			mtk_camsv_update_buffers_add(cam_dev, buf);
-
+		list_for_each_entry(buf, &cam_dev->buf_list, list)
+			count++;
 		spin_unlock_irqrestore(&cam_dev->buf_list_lock, flags);
 
-		/* Stream on the sub-device */
-		ret = v4l2_subdev_enable_streams(&cam_dev->subdev,
-						 cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
-						 BIT(0));
+		/* The CAMSV register bank can lose its contents during system sleep. */
+		mtk_camsv_setup(cam_dev, count, vb2_get_num_buffers(&vdev->vbq),
+				fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
+				vdev->fmtinfo->code);
+		if (count)
+			mtk_camsv_cmos_vf_hw_enable(cam_dev);
 
+		ret = v4l2_subdev_enable_streams(&cam_dev->subdev,
+					      cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
+					      BIT(0));
 		if (ret)
 			goto fail_no_stream;
 	}
@@ -397,7 +403,11 @@ static int mtk_camsv_runtime_resume(struct device *dev)
 	return 0;
 
 fail_no_stream:
-	mtk_cam_vb2_return_all_buffers(cam_dev, VB2_BUF_STATE_QUEUED);
+	mtk_camsv_cmos_vf_hw_disable(cam_dev);
+	synchronize_irq(cam_dev->irq);
+	mtk_cam_vb2_return_all_buffers(cam_dev, VB2_BUF_STATE_ERROR);
+	vb2_queue_error(&vdev->vbq);
+	clk_bulk_disable_unprepare(cam_dev->num_clks, cam_dev->clks);
 	return ret;
 }
 

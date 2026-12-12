@@ -366,16 +366,20 @@ static void mtk_cam_vb2_buf_queue(struct vb2_buffer *vb)
 	struct mtk_cam_dev *cam = vb2_get_drv_priv(vb->vb2_queue);
 	struct mtk_cam_dev_buffer *buf = to_mtk_cam_dev_buffer(vb);
 	unsigned long flags;
+	bool start_capture;
 
-	/* Add the buffer into the tracking list */
 	spin_lock_irqsave(&cam->buf_list_lock, flags);
-	if (vb2_start_streaming_called(vb->vb2_queue) && list_empty(&cam->buf_list))
+	start_capture = vb2_start_streaming_called(vb->vb2_queue) &&
+			list_empty(&cam->buf_list);
+	if (start_capture)
 		mtk_camsv_update_buffers_add(cam, buf);
-
 	list_add_tail(&buf->list, &cam->buf_list);
-	spin_unlock_irqrestore(&cam->buf_list_lock, flags);
 	if (vb2_start_streaming_called(vb->vb2_queue))
 		mtk_camsv_fbc_inc(cam);
+	/* Also handles resume while all capture buffers were held. */
+	if (start_capture)
+		mtk_camsv_cmos_vf_hw_enable(cam);
+	spin_unlock_irqrestore(&cam->buf_list_lock, flags);
 }
 
 void mtk_cam_vb2_return_all_buffers(struct mtk_cam_dev *cam,
