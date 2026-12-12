@@ -180,6 +180,8 @@ struct mca_cluster {
 	/* A12 consumer: the cluster whose sync generator each direction uses */
 	struct mca_cluster *sync_cl[SNDRV_PCM_STREAM_LAST + 1];
 	struct device_link *sync_link[SNDRV_PCM_STREAM_LAST + 1];
+	/* RX A and TX A use the same adapter configuration register. */
+	u32 adapter_config;
 	/* A12 consumer, receiving: the generator starts once the DMA runs */
 	struct delayed_work rx_sync_work;
 	spinlock_t rx_sync_lock;
@@ -598,8 +600,9 @@ static int mca_be_hw_free(struct snd_pcm_substream *substream,
 	struct mca_data *mca = cl->host;
 	struct mca_cluster *fe_cl;
 
+	/* A clock consumer never sets up an output clock driver. */
 	if (cl->port_clk_driver < 0)
-		return -EINVAL;
+		return 0;
 
 	/*
 	 * We are operating on a foreign cluster here, but since we
@@ -633,6 +636,8 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 		struct mca_cluster *sc = mca_sync_cluster(cl, portmask);
 		int stream = substream->stream;
 
+		if (!portmask)
+			return -EINVAL;
 		if (cl->sync_cl[stream])
 			return 0;
 		cl->sync_link[stream] = device_link_add(mca->dev, sc->pd_dev,
@@ -640,8 +645,13 @@ static int mca_fe_prepare(struct snd_pcm_substream *substream,
 							DL_FLAG_RPM_ACTIVE);
 		if (!cl->sync_link[stream])
 			return -EINVAL;
-		mca_modify(sc, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL, 6 + ffs(portmask));
-		mca_modify(sc, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, SYNCGEN_STATUS_EN);
+		/* Never switch the clock out from under the other direction. */
+		if (sc != cl->sync_cl[!stream]) {
+			mca_modify(sc, REG_SYNCGEN_MCLK_SEL, SYNCGEN_MCLK_SEL,
+				   6 + ffs(portmask));
+			mca_modify(sc, REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN,
+				   SYNCGEN_STATUS_EN);
+		}
 		cl->sync_cl[stream] = sc;
 		return 0;
 	}
@@ -690,8 +700,12 @@ static int mca_fe_hw_free(struct snd_pcm_substream *substream,
 			spin_unlock_irqrestore(&cl->rx_sync_lock, flags);
 			cancel_delayed_work_sync(&cl->rx_sync_work);
 		}
-		mca_modify(cl->sync_cl[stream], REG_SYNCGEN_STATUS, SYNCGEN_STATUS_EN, 0);
+		/* Both streams may use the same external clock. */
+		if (cl->sync_cl[!stream] != cl->sync_cl[stream])
+			mca_modify(cl->sync_cl[stream], REG_SYNCGEN_STATUS,
+				   SYNCGEN_STATUS_EN, 0);
 		device_link_del(cl->sync_link[stream]);
+		cl->sync_link[stream] = NULL;
 		cl->sync_cl[stream] = NULL;
 		return 0;
 	}
@@ -998,12 +1012,6 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 	if (!portmask)
 		return -EINVAL;
 
-	ret = mca_configure_serdes(cl, is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF,
-				   tdm_mask, tdm_slots, params_channels(params),
-				   tdm_slot_width, is_tx, portmask);
-	if (ret)
-		return ret;
-
 	pad = 32 - params_width(params);
 
 	/*
@@ -1016,13 +1024,31 @@ static int mca_fe_hw_params(struct snd_pcm_substream *substream,
 		 FIELD_PREP(DMA_ADAPTER_TX_LSB_PAD, pad) |
 		 FIELD_PREP(DMA_ADAPTER_RX_MSB_PAD, pad);
 
-	if (is_tx)
+	/*
+	 * A second stream on a full-duplex consumer shares adapter A. The
+	 * serializer is per direction, but the adapter and the clock generator
+	 * must not be reprogrammed while the first stream is using them.
+	 */
+	if (mca->t8020 && cl->sync_cl[!substream->stream] && cl->adapter_config != regval)
+		return -EBUSY;
+
+	ret = mca_configure_serdes(cl, is_tx ? CLUSTER_TX_OFF : CLUSTER_RX_OFF,
+				   tdm_mask, tdm_slots, params_channels(params),
+				   tdm_slot_width, is_tx, portmask);
+	if (ret)
+		return ret;
+
+	if (mca->t8020 && cl->sync_cl[!substream->stream]) {
+		if (cl->sync_cl[!substream->stream] == mca_sync_cluster(cl, portmask))
+			return 0;
+	} else if (is_tx || mca->t8020) {
 		writel_relaxed(regval,
 			       mca->switch_base + REG_DMA_ADAPTER_A(cl->no));
-	else
+		cl->adapter_config = regval;
+	} else {
 		writel_relaxed(regval,
-			       mca->switch_base + (mca->t8020 ? REG_DMA_ADAPTER_A(cl->no) :
-						   REG_DMA_ADAPTER_B(cl->no)));
+			       mca->switch_base + REG_DMA_ADAPTER_B(cl->no));
+	}
 
 	if (!mca_fe_clocks_in_use(cl)) {
 		/*
