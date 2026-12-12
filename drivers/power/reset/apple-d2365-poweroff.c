@@ -15,7 +15,7 @@
 #include <linux/reboot.h>
 #include <linux/regmap.h>
 
-#define APPLE_PMIC_EVENT_COUNT_MAX	30
+#define APPLE_PMIC_EVENT_COUNT_MAX	31
 #define APPLE_PMIC_STANDBY_REQUEST	BIT(0)
 #define APPLE_PMIC_RTC_NO_ALARM		0x01
 #define APPLE_PMIC_BOOT_SOURCE_FLAGS	0x90
@@ -57,6 +57,14 @@
 #define D2365_SHUTDOWN_FLAGS	0x5003
 #define D2365_BOOT_STATE		0x500f
 #define D2365_BOOT_PRESERVE	0x27
+
+/*
+ * Aria/D2257 (A9X): the D2365 shutdown layout with 31 event bytes and four
+ * single-byte GPIO configurations after the 18 pairs. Its board's charger
+ * sits on a separate PMU, so the Aria has no source status of its own.
+ */
+#define D2257_EVENT_COUNT	31
+#define D2257_GPIO_EXTRA	0x0928
 
 struct apple_d2365_poweroff;
 
@@ -110,6 +118,10 @@ static int apple_d2365_source_attached(struct apple_d2365_poweroff *pmic,
 	unsigned int status;
 	int ret;
 
+	*attached = false;
+	if (!pmic->data->source_mask)
+		return 0;
+
 	ret = regmap_read(pmic->regmap, pmic->data->source_status, &status);
 	if (ret)
 		return ret;
@@ -136,7 +148,12 @@ static int apple_d2089_gpio_prepare(struct apple_d2365_poweroff *pmic)
 				 config, sizeof(config));
 }
 
-static int apple_d2365_gpio_prepare(struct apple_d2365_poweroff *pmic)
+/*
+ * Clear the wake bit of simple GPIO configurations: 18 two-byte pairs at
+ * 0x900, then four single bytes every 6 from extra_base.
+ */
+static int apple_pmic_gpio_wake_clear(struct apple_d2365_poweroff *pmic,
+				      unsigned int extra_base)
 {
 	u8 pairs[D2365_GPIO_PAIR_COUNT * 2];
 	u8 fresh[D2365_GPIO_PAIR_COUNT * 2];
@@ -150,7 +167,7 @@ static int apple_d2365_gpio_prepare(struct apple_d2365_poweroff *pmic)
 		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(extra); i++) {
-		ret = regmap_read(pmic->regmap, 0x0929 + 6 * i, &value);
+		ret = regmap_read(pmic->regmap, extra_base + 6 * i, &value);
 		if (ret)
 			return ret;
 		extra[i] = value;
@@ -179,12 +196,23 @@ static int apple_d2365_gpio_prepare(struct apple_d2365_poweroff *pmic)
 		return ret;
 
 	for (i = 0; i < ARRAY_SIZE(extra); i++) {
-		ret = regmap_write(pmic->regmap, 0x0929 + 6 * i, extra[i]);
+		ret = regmap_write(pmic->regmap, extra_base + 6 * i, extra[i]);
 		if (ret)
 			return ret;
 	}
 
 	return 0;
+}
+
+static int apple_d2365_gpio_prepare(struct apple_d2365_poweroff *pmic)
+{
+	return apple_pmic_gpio_wake_clear(pmic, 0x0929);
+}
+
+/* iOS AppleD2257PMU: GPIO 18-21 at 0x8bc + 6 * n, i.e. 0x928 on. */
+static int apple_d2257_gpio_prepare(struct apple_d2365_poweroff *pmic)
+{
+	return apple_pmic_gpio_wake_clear(pmic, D2257_GPIO_EXTRA);
 }
 
 /* All transactions run before syscore/IRQ teardown, while I2C may sleep. */
@@ -390,8 +418,31 @@ static const struct apple_d2365_poweroff_data apple_d2365_data = {
 	.gpio_prepare = apple_d2365_gpio_prepare,
 };
 
+/* iOS AppleD2257PMU's shutdown masks: the D2365's, but event byte 10. */
+static const struct apple_d2365_poweroff_data apple_d2257_data = {
+	.event_provider = "apple,d2257-pmic-gpio",
+	.events = D2365_EVENTS,
+	.event_mask_reg = D2365_EVENT_MASK,
+	.event_count = D2257_EVENT_COUNT,
+	.event_mask = {
+		0xff, 0xff, 0xfe, 0xff, 0xff, 0xf0, 0xff, 0xff,
+		0xff, 0xfc, 0xdf, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+		0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff,
+	},
+	/* No source status: the charger's online state decides alone. */
+	.standby = D2365_STANDBY,
+	.rtc_control = D2365_RTC_CONTROL,
+	.shutdown_state = D2365_SHUTDOWN_STATE,
+	.shutdown_flags = D2365_SHUTDOWN_FLAGS,
+	.boot_state = D2365_BOOT_STATE,
+	.boot_preserve = D2365_BOOT_PRESERVE,
+	.gpio_prepare = apple_d2257_gpio_prepare,
+};
+
 static const struct of_device_id apple_d2365_poweroff_of_match[] = {
 	{ .compatible = "apple,d2089-poweroff", .data = &apple_d2089_data },
+	{ .compatible = "apple,d2257-poweroff", .data = &apple_d2257_data },
 	{ .compatible = "apple,d2365-poweroff", .data = &apple_d2365_data },
 	{ }
 };
@@ -459,11 +510,26 @@ static int apple_d2365_get_supply(struct device *dev,
 	node = of_parse_phandle(dev->of_node, "power-supplies", 0);
 	if (!node)
 		return dev_err_probe(dev, -ENODEV, "no external power supply\n");
-	if (node == dev->of_node || node->parent != dev->parent->of_node) {
+	/*
+	 * Usually a sibling child of this PMIC; on the A9X iPad Pro the charger
+	 * is a child of the sibling charger PMU on the same I2C bus.
+	 */
+	if (node == dev->of_node) {
 		of_node_put(node);
-		return dev_err_probe(dev, -EINVAL, "power supply must be a PMIC sibling\n");
+		return dev_err_probe(dev, -EINVAL, "power supply cannot be this node\n");
 	}
-	provider = device_find_child(dev->parent, node, device_match_of_node);
+	if (node->parent == dev->parent->of_node) {
+		provider = device_find_child(dev->parent, node, device_match_of_node);
+	} else if (node->parent && dev->parent->of_node->parent &&
+		   node->parent->parent == dev->parent->of_node->parent) {
+		struct platform_device *pdev = of_find_device_by_node(node);
+
+		provider = pdev ? &pdev->dev : NULL;
+	} else {
+		of_node_put(node);
+		return dev_err_probe(dev, -EINVAL,
+				     "power supply must be a PMIC or sibling-PMIC child\n");
+	}
 	of_node_put(node);
 	if (!provider)
 		return -EPROBE_DEFER;
