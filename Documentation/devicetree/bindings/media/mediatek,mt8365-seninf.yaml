@@ -45,7 +45,7 @@ properties:
 
   phys:
     minItems: 2
-    maxItems: 2
+    maxItems: 3
     description:
       phandle to the PHYs connected to CSI0/A, CSI1, CSI0B
 
@@ -53,7 +53,7 @@ properties:
     description:
       list of PHYs names
     minItems: 2
-    maxItems: 2
+    maxItems: 3
     items:
       enum: [ csi0, csi1, csi0b]
 

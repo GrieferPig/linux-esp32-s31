@@ -448,16 +448,22 @@ static void __mtk_seninf_mux_update(struct mtk_seninf_mux *mux, u32 reg,
 
 static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
 {
-	/* CSI0 */
-	if (priv->inputs[CSI_PORT_0].phy) {
+	/*
+	 * CSI0, as one 4D1C port or two 2D1C ports, CSI0A (CSI_PORT_0) and
+	 * CSI0B (CSI_PORT_0B), with their clock lanes in CK_SEL_1 and CK_SEL_2.
+	 */
+	if (priv->inputs[CSI_PORT_0].phy || priv->inputs[CSI_PORT_0B].phy) {
 		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_0];
+		const struct mtk_seninf_input *input_b = &priv->inputs[CSI_PORT_0B];
 
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0, DPHY_MODE,
+				  input_b->phy ||
 				  input->phy_mode == SENINF_PHY_MODE_2D1C);
-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
-				  CK_SEL_1, input->bus.clock_lane);
-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
-				  CK_SEL_2, 2);
+		if (input->phy)
+			mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
+					  CK_SEL_1, input->bus.clock_lane);
+		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0, CK_SEL_2,
+				  input_b->phy ? input_b->bus.clock_lane : 2);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
 				  PHY_SENINF_LANE_MUX_CSI0_EN, 1);
 	}
@@ -875,19 +881,40 @@ static int seninf_init_state(struct v4l2_subdev *sd,
 		.routes = routes,
 		.num_routes = priv->conf->nb_outputs,
 	};
-	unsigned int i;
+	unsigned int sinks[SENINF_MAX_NUM_INPUTS];
+	unsigned int num_sinks = 0;
+	unsigned int i, pass;
 
 	/*
-	 * Initialize one route for supported source pads.
-	 * It is a single route from the first sink pad to the source pad,
-	 * while on SENINF 5.0 the routing table will map sink pads to source
-	 * pads connected to CAMSV 1:1 (skipping the first two source pads
-	 * connected to the CAM instances).
+	 * The sink pads with a sensor in the device tree, in order, then the
+	 * others. The endpoints are parsed later, when the subdev has been
+	 * registered.
+	 */
+	for (pass = 0; pass < 2; pass++) {
+		for (i = 0; i < priv->conf->nb_inputs; i++) {
+			struct fwnode_handle *ep;
+
+			ep = fwnode_graph_get_endpoint_by_id(dev_fwnode(priv->dev),
+							     i, 0, 0);
+			fwnode_handle_put(ep);
+			if ((ep != NULL) == (pass == 0))
+				sinks[num_sinks++] = i;
+		}
+	}
+	routing.num_routes = min(routing.num_routes, num_sinks);
+
+	/*
+	 * Initialize one route for supported source pads, from the sink pads
+	 * with a sensor in order (so that a sensor on CSI0B gets a source pad
+	 * too), then from the other sink pads, while on SENINF 5.0 the
+	 * routing table will map sink pads to source pads connected to CAMSV
+	 * 1:1 (skipping the first two source pads connected to the CAM
+	 * instances).
 	 */
 	for (i = 0; i < routing.num_routes; i++) {
 		struct v4l2_subdev_route *route = &routes[i];
 
-		route->sink_pad = i;
+		route->sink_pad = sinks[i];
 		route->sink_stream = 0;
 		route->source_pad = priv->conf->nb_inputs + i;
 		route->source_stream = 0;
