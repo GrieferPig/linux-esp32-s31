@@ -155,6 +155,7 @@ struct iosm_coredump_file_info {
 /**
  * struct iosm_devlink - IOSM Devlink structure
  * @devlink_sio:        SIO instance for read/write functionality
+ * @imem:               Shared memory context, available during probe
  * @pcie:               Pointer to PCIe component
  * @dev:                Pointer to device struct
  * @devlink_ctx:	Pointer to devlink context
@@ -168,6 +169,7 @@ struct iosm_coredump_file_info {
  */
 struct iosm_devlink {
 	struct iosm_devlink_sio devlink_sio;
+	struct iosm_imem *imem;
 	struct iosm_pcie *pcie;
 	struct device *dev;
 	struct devlink *devlink_ctx;

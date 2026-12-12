@@ -355,6 +355,7 @@ struct iosm_devlink *ipc_devlink_init(struct iosm_imem *ipc_imem)
 
 	ipc_devlink = devlink_priv(devlink_ctx);
 	ipc_devlink->devlink_ctx = devlink_ctx;
+	ipc_devlink->imem = ipc_imem;
 	ipc_devlink->pcie = ipc_imem->pcie;
 	ipc_devlink->dev = ipc_imem->dev;
 
