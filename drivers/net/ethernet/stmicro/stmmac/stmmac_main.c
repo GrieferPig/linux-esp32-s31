@@ -1485,7 +1485,7 @@ static int stmmac_init_rx_buffers(struct stmmac_priv *priv,
 	if (priv->dma_cap.host_dma_width <= 32)
 		gfp |= GFP_DMA32;
 
-	if (!buf->page) {
+	if (!rx_q->coherent_rx && !buf->page) {
 		buf->page = page_pool_alloc_pages(rx_q->page_pool, gfp);
 		if (!buf->page)
 			return -ENOMEM;
@@ -2118,6 +2118,15 @@ static int __alloc_dma_rx_desc_resources(struct stmmac_priv *priv,
 	if (!rx_q->buf_pool)
 		return -ENOMEM;
 
+	if (priv->plat->rx_coherent_slots) {
+		size_t size = dma_conf->dma_rx_size * dma_conf->dma_buf_sz;
+
+		rx_q->coherent_rx = dma_alloc_coherent(priv->device, size,
+					      &rx_q->coherent_rx_dma, GFP_KERNEL);
+		if (!rx_q->coherent_rx)
+			return -ENOMEM;
+	}
+
 	if (priv->extend_desc) {
 		rx_q->dma_erx = stmmac_alloc_desc(priv,
 						   dma_conf->dma_rx_size *
@@ -2134,15 +2143,6 @@ static int __alloc_dma_rx_desc_resources(struct stmmac_priv *priv,
 						  &rx_q->dma_rx_phy,
 						  &rx_q->dma_rx_alloc);
 		if (!rx_q->dma_rx)
-			return -ENOMEM;
-	}
-
-	if (priv->plat->rx_coherent_slots) {
-		size_t size = dma_conf->dma_rx_size * dma_conf->dma_buf_sz;
-
-		rx_q->coherent_rx = dma_alloc_coherent(priv->device, size,
-					      &rx_q->coherent_rx_dma, GFP_KERNEL);
-		if (!rx_q->coherent_rx)
 			return -ENOMEM;
 	}
 
@@ -4880,7 +4880,7 @@ static inline void stmmac_rx_refill(struct stmmac_priv *priv, u32 queue)
 		else
 			p = rx_q->dma_rx + entry;
 
-		if (!buf->page) {
+		if (!rx_q->coherent_rx && !buf->page) {
 			buf->page = page_pool_alloc_pages(rx_q->page_pool, gfp);
 			if (!buf->page)
 				break;
@@ -5498,6 +5498,36 @@ read_again:
  * Description :  this the function called by the napi poll method.
  * It gets all the frames inside the ring.
  */
+static void stmmac_coherent_rx_copy(void *dst, const void *src, unsigned int len)
+{
+	const u32 *in = src;
+	unsigned long daddr = (unsigned long)dst;
+
+	if (likely(((unsigned long)src & 3) == 0 && (daddr & 3) == 2 && len >= 6)) {
+		u16 *out16 = dst;
+		u32 *out32;
+		u32 prev = *in++;
+
+		*out16++ = (u16)prev;
+		out32 = (u32 *)out16;
+		len -= 2;
+		while (len >= 6) {
+			u32 cur = *in++;
+
+			*out32++ = (prev >> 16) | (cur << 16);
+			prev = cur;
+			len -= 4;
+		}
+		out16 = (u16 *)out32;
+		*out16++ = (u16)(prev >> 16);
+		len -= 2;
+		if (len)
+			memcpy(out16, in, len);
+		return;
+	}
+	memcpy(dst, src, len);
+}
+
 static int stmmac_rx(struct stmmac_priv *priv, int limit, u32 queue)
 {
 	u32 rx_errors = 0, rx_dropped = 0, rx_bytes = 0, rx_packets = 0;
@@ -5620,31 +5650,40 @@ read_again:
 			}
 		}
 
-		if (rx_q->coherent_rx && buf1_len) {
+		if (rx_q->coherent_rx) {
 			size_t slot_size = priv->dma_conf.dma_buf_sz;
 
-			dma_rmb();
 			/*
 			 * TRM ch.57 EMAC: frames are staged in coherent
 			 * HP SRAM. Copy directly into a right-sized skb
-			 * so 64 KiB page_pool truesize does not collapse
-			 * the TCP receive window.
+			 * with aligned 32-bit accesses so 64 KiB page_pool
+			 * truesize does not collapse the TCP receive window.
 			 */
-			if (!skb && !rcu_access_pointer(priv->xdp_prog) &&
-			    likely(!(status & rx_not_ls))) {
+			if (likely(!skb && buf1_len)) {
 				skb = napi_alloc_skb(&ch->rx_napi, buf1_len);
-				if (!skb) {
+				if (unlikely(!skb)) {
 					rx_dropped++;
 					count++;
 					goto drain_data;
 				}
-				skb_put_data(skb,
-					     rx_q->coherent_rx + entry * slot_size,
-					     buf1_len);
-				goto drain_data;
+				dma_rmb();
+				stmmac_coherent_rx_copy(skb_put(skb, buf1_len),
+							rx_q->coherent_rx + entry * slot_size,
+							buf1_len);
+			} else if (skb && buf1_len) {
+				if (unlikely(skb_tailroom(skb) < buf1_len)) {
+					dev_kfree_skb(skb);
+					skb = NULL;
+					rx_dropped++;
+					count++;
+					goto drain_data;
+				}
+				dma_rmb();
+				memcpy(skb_put(skb, buf1_len),
+				       rx_q->coherent_rx + entry * slot_size,
+				       buf1_len);
 			}
-			memcpy(page_address(buf->page) + buf->page_offset,
-			       rx_q->coherent_rx + entry * slot_size, buf1_len);
+			goto drain_data;
 		}
 
 		if (!skb) {

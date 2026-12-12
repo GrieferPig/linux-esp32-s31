@@ -191,8 +191,10 @@ int dwmac_dma_interrupt(struct stmmac_priv *priv, void __iomem *ioaddr,
 		if (unlikely(intr_status & DMA_STATUS_OVF))
 			x->rx_overflow_irq++;
 
-		if (unlikely(intr_status & DMA_STATUS_RU))
+		if (unlikely(intr_status & DMA_STATUS_RU)) {
 			x->rx_buf_unav_irq++;
+			ret |= handle_rx;
+		}
 		if (unlikely(intr_status & DMA_STATUS_RPS))
 			x->rx_process_stopped_irq++;
 		if (unlikely(intr_status & DMA_STATUS_RWT))
