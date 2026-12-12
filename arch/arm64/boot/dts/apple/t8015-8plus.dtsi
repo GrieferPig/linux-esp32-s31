@@ -61,18 +61,20 @@
 	status = "okay";
 };
 
-/* The shim records of the endpoints in use (ADT mca2a and mca1a dma-channels) */
+/* The shim records of the endpoints in use (ADT mca2a, mca1a and mca3a dma-channels) */
 &sio {
 	apple,dma-configs = <0x30 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
 			    <0x31 0x21 0x0 0x2d0 0x1e0 0x0 0x0 0x0>,
 			    <0x2c 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
-			    <0x2d 0x21 0x0 0x4b0 0x300 0x0 0x0 0x0>;
+			    <0x2d 0x21 0x0 0x4b0 0x300 0x0 0x0 0x0>,
+			    <0x34 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>,
+			    <0x35 0x21 0x0 0xcc 0xac 0x0 0x0 0x0>;
 	status = "okay";
 };
 
 &mca {
-	dmas = <&sio 0x30>, <&sio 0x2d>;
-	dma-names = "tx2a", "rx1a";
+	dmas = <&sio 0x30>, <&sio 0x2d>, <&sio 0x34>, <&sio 0x35>;
+	dma-names = "tx2a", "rx1a", "tx3a", "rx3a";
 	/*
 	 * ADT mclk-config: the codec (mca1a) on pin 0 from generator 1, the
 	 * amplifier (mca2a) on pin 2 from generator 2
@@ -181,6 +183,23 @@
 
 			codec {
 				sound-dai = <&audio_codec>;
+			};
+		};
+
+		/*
+		 * The modem's voice port (ADT mca3a audio-baseband-voice,
+		 * routed to switch port 3): frames at the vocoder's rate, two
+		 * 16-bit slots each way.
+		 */
+		baseband {
+			dai-format = "i2s";
+			bitclock-inversion;
+			frame-inversion;
+			dai-tdm-slot-num = <2>;
+			dai-tdm-slot-width = <16>;
+
+			cpu {
+				sound-dai = <&mca 9>, <&mca 3>;
 			};
 		};
 	};
