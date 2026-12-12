@@ -49,7 +49,8 @@ struct apple_sftl_checkpoint_ops {
 	int (*install)(void *priv, const struct apple_sftl_checkpoint *image,
 		       struct apple_sftl_checkpoint **readback);
 	/* With account_retired only: a native save that moves no data into a
-	 * single site (names = 1). The core has built the image from the live
+	 * single site, under a base that names it and at most one blank spare
+	 * (names = 1 or 2). The core has built the image from the live
 	 * map, valid counts included, and owns site choice, I/O, the cold
 	 * verification and the erase of the previous site. The policy completes
 	 * the saved block table, read counts and user sequences, or refuses.
@@ -72,8 +73,16 @@ struct apple_sftl_save_block {
 struct apple_sftl_save {
 	const struct apple_sftl_save_block *blocks;
 	u32 nr_blocks;
-	u32 site;		/* the new generation's only site */
+	u32 site;		/* the new generation's site, its base page first */
 	u32 old_site;		/* the selected generation's, erased after the save */
+	/* A blank site the new base names after site and the save leaves
+	 * unused, as 13G36 reserves two; 0 when the base names one.
+	 */
+	u32 spare;
+	/* The selected base's second name, when it has one and it is neither
+	 * site nor spare now: blank, or since filled with data by iOS. 0 if none.
+	 */
+	u32 old_spare;
 	/* Set by a policy that refuses with -EBADMSG: the block whose entry it
 	 * cannot save, and that entry's type. Either may be NULL.
 	 */

@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * The checkpoint policy of SwissPPNFTL in iOS 8.4.1 (12H321), for layouts
- * whose context names a single site. The core writes and verifies the save;
- * this completes its block table the way 12H321's own save leaves it.
+ * The checkpoint policy of SwissPPNFTL in iOS 8.4.1 (12H321), and of iOS
+ * 9.3.5 (13G36), which keeps 12H321's format, save and boot. The core
+ * writes and verifies the save; this completes its block table the way
+ * 12H321's own save leaves it.
  *
  * 12H321's cxtSave (s_cxt_save, 0x80dd10e0) writes the base, statistics,
  * block table, closed-block user sequences, read counts and map into the
@@ -14,11 +15,18 @@
  *    (0x80dd670c at runtime, s_sb_boot_retire_empty 0x80dd65e4 at boot);
  *  - an erased block is clean (1) with one more wear (0x80dd650c);
  *  - the new and the previous context sites are both 7 while it saves.
+ * Before a save it reserves sites until the worst-case context fits, at
+ * most 32: one on the iPhone 5, two on the 64 GB P105. Only the first is
+ * written; once the save is out, the previous sites are erased and the
+ * unused one is released without an erase (type 1, one more wear). The
+ * table it saved lists both new sites as 7.
  * At boot only a clean entry matters: s_cxt_boot keeps a block clean, and
  * the allocator programs it without an erase, when its saved type is 1 and
  * its first page reads blank. Every other block is typed from its own first
- * and last pages (s_cxt_scan_diff, 0x80dd010c). So a programmed block is
- * never saved clean here.
+ * and last pages (s_cxt_scan_diff, 0x80dd010c): a blank site the loaded
+ * base names but whose pages hold no context comes out 9. s_cxt_load
+ * (13G36 0x8108dca0) takes a base that names 1 to 31 sites, its base page
+ * in the first. So a programmed block is never saved clean here.
  */
 #include <linux/errno.h>
 #include <linux/kernel.h>
@@ -73,7 +81,7 @@ static void sftl_retire(u8 *entry, u8 flags)
  *  - stats 10-13: its free (1, 2, 9), data (3-6), context (7) and reserved
  *    (8) block counts (s_sb_alloc, s_sb_subtract_valid_lbas 0x80dd670c,
  *    s_cxt_scan_diff 0x80dd010c keep them), sampled before s_cxt_alloc_sbs
- *    moved the new site from free to context. Its save of 11-29 shows the
+ *    moved the new sites from free to context. Its save of 11-29 shows the
  *    same: one context block while two sites were 7.
  * Stats 37 and 38 come from outside the FTL's block state and stay as
  * loaded. 12H321's boot reads none of these (s_cxt_stats_deserialize
@@ -81,7 +89,7 @@ static void sftl_retire(u8 *entry, u8 flags)
  * superblocks are left as loaded rather than refusing the save.
  */
 static int sftl_12h321_refresh_stats(struct apple_sftl_checkpoint *image,
-				     const struct apple_sftl_layout *layout)
+				     const struct apple_sftl_layout *layout, u32 names)
 {
 	struct apple_sftl_runtime_stats runtime = {};
 	u64 valid, stat37, stat38;
@@ -118,33 +126,66 @@ static int sftl_12h321_refresh_stats(struct apple_sftl_checkpoint *image,
 			break;
 		}
 	}
-	if (!runtime.context ||
+	if (runtime.context < names ||
 	    runtime.free + runtime.data + runtime.context + runtime.reserved != layout->subblocks)
 		return 0;
-	/* The new site still counted free when 12H321 last refreshed. */
-	runtime.context--;
-	runtime.free++;
+	/* The new sites still counted free when 12H321 last refreshed. */
+	runtime.context -= names;
+	runtime.free += names;
 	runtime.valid = valid;
 	runtime.stat37 = stat37;
 	runtime.stat38_before_shift = stat38 << 6;
 	return apple_sftl_account_refresh(image, &runtime);
 }
 
+/* A save's own site: blank, and saved 7 as cxtSave lists the sites it holds. */
+static int sftl_save_site(const struct apple_sftl_save *save, u32 block, u8 *entry,
+			  u8 *reads, u8 *user)
+{
+	const struct apple_sftl_save_block *b = &save->blocks[block];
+
+	if (get_unaligned_le16(entry + 2) ||
+	    (!b->erased && !b->blank_head && entry[0] != SFTL_CONTEXT))
+		return sftl_refuse(save, block, entry[0]);
+	entry[0] = SFTL_CONTEXT;
+	entry[1] = 0;
+	put_unaligned_le32(0, reads);
+	memset(user, 0, sizeof(struct apple_sftl_user_seq));
+	return 0;
+}
+
+static bool sftl_save_block_ok(const struct apple_sftl_save *save, u32 block, u32 subblocks)
+{
+	return block && block < subblocks && !save->blocks[block].fixed;
+}
+
 static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *image,
 				    const struct apple_sftl_save *save)
 {
 	struct apple_sftl_layout layout;
-	u32 block;
+	u32 block, names;
+	const u8 *base;
+	int ret;
 
 	if (!image || !save || !save->blocks ||
 	    !apple_sftl_records_layout(image->records, image->count, &layout) ||
 	    save->nr_blocks != layout.subblocks || image->count <= layout.opaque_records ||
-	    !save->site || save->site >= layout.subblocks || !save->old_site ||
+	    !sftl_save_block_ok(save, save->site, layout.subblocks) || !save->old_site ||
 	    save->old_site >= layout.subblocks || save->site == save->old_site ||
-	    save->blocks[save->site].fixed || get_unaligned_le32(image->records[0].data) != 1 ||
-	    get_unaligned_le32(image->records[0].data + 4) != save->site ||
 	    get_unaligned_le32(image->records[layout.lpp - 1].data + APPLE_SFTL_CHUNK - 4) !=
 	    layout.subblocks)
+		return -EOPNOTSUPP;
+	/* The new base names the site, then the spare where there is one. */
+	base = image->records[0].data;
+	names = save->spare ? 2 : 1;
+	if (get_unaligned_le32(base) != names || get_unaligned_le32(base + 4) != save->site ||
+	    (save->spare && (!sftl_save_block_ok(save, save->spare, layout.subblocks) ||
+			     save->spare == save->site || save->spare == save->old_site ||
+			     get_unaligned_le32(base + 8) != save->spare)))
+		return -EOPNOTSUPP;
+	if (save->old_spare &&
+	    (save->old_spare >= layout.subblocks || save->old_spare == save->site ||
+	     save->old_spare == save->spare || save->old_spare == save->old_site))
 		return -EOPNOTSUPP;
 	for (block = 1; block < layout.subblocks; block++) {
 		const struct apple_sftl_save_block *b = &save->blocks[block];
@@ -156,19 +197,28 @@ static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *im
 
 		if (b->fixed || block == save->old_site)
 			continue;
-		if (b->wear >= SFTL_WEAR_LIMIT && (b->erased || block == save->site))
+		if (b->wear >= SFTL_WEAR_LIMIT &&
+		    (b->erased || block == save->site || block == save->spare))
 			return -EOVERFLOW;
 		put_unaligned_le16(b->wear, entry + 6);
 		/* An erase clears the read count (0x80dd650c). */
 		if (b->erased)
 			put_unaligned_le32(0, reads);
-		if (block == save->site) {
-			if (valid || (!b->erased && !b->blank_head && entry[0] != SFTL_CONTEXT))
-				return sftl_refuse(save, block, entry[0]);
-			entry[0] = SFTL_CONTEXT;
+		if (block == save->site || block == save->spare) {
+			ret = sftl_save_site(save, block, entry, reads, user);
+			if (ret)
+				return ret;
+			continue;
+		}
+		/*
+		 * The site the selected base named and its save left unused:
+		 * still blank, s_cxt_scan_diff types it 9 at boot, and a save
+		 * after that boot lists it so, with the wear it was loaded with.
+		 */
+		if (block == save->old_spare && !b->written && !b->erased && b->blank_head &&
+		    !valid && entry[0] == SFTL_CONTEXT) {
+			entry[0] = SFTL_RETIRED;
 			entry[1] = 0;
-			put_unaligned_le32(0, reads);
-			memset(user, 0, sizeof(struct apple_sftl_user_seq));
 			continue;
 		}
 		if (b->written) {
@@ -235,7 +285,7 @@ static int sftl_12h321_prepare_save(void *priv, struct apple_sftl_checkpoint *im
 			break;
 		}
 	}
-	return sftl_12h321_refresh_stats(image, &layout);
+	return sftl_12h321_refresh_stats(image, &layout, names);
 }
 
 /* Erasing a retired block adds one to its wear, which the next save keeps;
