@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
+dtb-$(CONFIG_ARCH_APPLE_S5L) += s5l8942x-k93a.dtb
 dtb-$(CONFIG_ARCH_APPLE_S5L) += s5l8942x-p105.dtb
 dtb-$(CONFIG_ARCH_APPLE_S5L) += s5l8942x-p107.dtb
 dtb-$(CONFIG_ARCH_APPLE_S5L) += s5l8945x-j1.dtb
