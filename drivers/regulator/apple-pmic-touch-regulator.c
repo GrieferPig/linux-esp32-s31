@@ -509,6 +509,40 @@ static const struct regulator_desc apple_d2207_ldo5 = {
 	.disable_val = 0,
 };
 
+/*
+ * D2257 (Aria, A9X iPad Pro) LDO8 (LDO index 7) and LDO16 (LDO index 15),
+ * the two supplies of the 9.7-inch iPad Pro's Touch ID sensor (Apple's
+ * /arm-io/spi2/mesa node: function-mesa_pwr = pmuL(0x307) and
+ * function-mesa_pwr1v8 = pmuL(0x30f) on the J128). Entries 7 and 15 of the
+ * iPadOS 16.7.16 (20H392) AppleD2257PMU LDO table (12-byte entries at
+ * 0xfffffff00576a738, read by _setLDO at 0xfffffff006c53da4): enable at
+ * registers 0x312 bit 0 and 0x319 bit 0 respectively, voltage from 1200 mV
+ * up. Nothing else in the J128 device tree uses either rail. Linux cannot
+ * run the sensor, whose data only the Secure Enclave can read, so both
+ * rails only need switching off.
+ */
+static const struct regulator_desc apple_d2257_ldo8 = {
+	.name = "d2257-ldo8",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x312,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2257_ldo16 = {
+	.name = "d2257-ldo16",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x319,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
 static const struct regulator_desc apple_chestnut_touch_hv = {
 	.name = "chestnut-touch-hv",
 	.ops = &apple_pmic_touch_regulator_ops,
@@ -763,6 +797,14 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2207-oscar-sensors-regulator",
 		.data = &apple_d2207_oscar_sensors,
+	},
+	{
+		.compatible = "apple,d2257-ldo8-regulator",
+		.data = &apple_d2257_ldo8,
+	},
+	{
+		.compatible = "apple,d2257-ldo16-regulator",
+		.data = &apple_d2257_ldo16,
 	},
 	{
 		.compatible = "apple,acorn-touch-analog-regulator",
