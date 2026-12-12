@@ -274,6 +274,12 @@
 				};
 			};
 		};
+
+		/* The PMIC powers the iPad 5 off; the charger can keep it on. */
+		poweroff {
+			compatible = "apple,d2365-poweroff";
+			power-supplies = <&tristar_charger>;
+		};
 	};
 };
 
