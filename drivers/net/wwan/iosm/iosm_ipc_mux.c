@@ -62,7 +62,9 @@ ipc_mux_session_open_send(struct iosm_mux *ipc_mux, int if_id)
 	param.open_session.flow_ctrl = 0;
 	param.open_session.ipv4v6_hints = 0;
 	param.open_session.reserved2 = 0;
-	param.open_session.dl_head_pad_len = cpu_to_le32(IPC_MEM_DL_ETH_OFFSET);
+	/* ADAM datagrams follow the header with no Ethernet headroom. */
+	param.open_session.dl_head_pad_len =
+		cpu_to_le32(ipc_mux_is_adam(ipc_mux) ? 0 : IPC_MEM_DL_ETH_OFFSET);
 
 	/* Finish and transfer ACB. The user thread is suspended.
 	 * It is a blocking function call, until CP responds or timeout.
@@ -93,6 +95,7 @@ static bool ipc_mux_session_open(struct iosm_mux *ipc_mux,
 				 struct mux_session_open *session_open)
 {
 	struct mux_cmd_open_session_resp *open_session_resp;
+	bool stopped;
 	int if_id;
 
 	/* Search for a free session interface id. */
@@ -124,8 +127,9 @@ static bool ipc_mux_session_open(struct iosm_mux *ipc_mux,
 	ipc_mux->session[if_id].flow_ctl_en_cnt = 0;
 	ipc_mux->session[if_id].flow_ctl_dis_cnt = 0;
 	ipc_mux->session[if_id].ul_flow_credits = 0;
-	ipc_mux->session[if_id].net_tx_stop = false;
-	ipc_mux->session[if_id].flow_ctl_mask = 0;
+	stopped = ipc_mux_is_adam(ipc_mux) && (open_session_resp->flow_ctrl & BIT(0));
+	ipc_mux->session[if_id].net_tx_stop = stopped;
+	ipc_mux->session[if_id].flow_ctl_mask = stopped ? U32_MAX : 0;
 
 	/* Save and return the assigned if id. */
 	session_open->if_id = cpu_to_le32(if_id);

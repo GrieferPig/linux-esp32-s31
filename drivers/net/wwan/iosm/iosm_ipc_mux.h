@@ -374,6 +374,11 @@ struct iosm_mux {
 	   adb_prep_ongoing;
 } __packed;
 
+static inline bool ipc_mux_is_adam(const struct iosm_mux *mux)
+{
+	return mux->protocol == MUX_LITE && ipc_pcie_is_xmm7480(mux->pcie);
+}
+
 /* MUX configuration structure */
 struct ipc_mux_config {
 	enum ipc_mux_protocol protocol;
