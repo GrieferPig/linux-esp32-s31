@@ -6137,8 +6137,8 @@ static const char *const p4_evict_policy_names[P4_PMP_EVICT_NR] = {
  * Keeping at most 1 in-flight 64 KiB DMA_MEMSET uses ~2.4 KiB of the 8 KiB
  * AXI GDMA descriptor pool and overlaps page zeroing with CPU execution.
  */
-#define P4_ZERO_POOL_TARGET	8U
-#define P4_ZERO_LOW_WATER	4U
+#define P4_ZERO_POOL_TARGET	2U
+#define P4_ZERO_LOW_WATER	1U
 #define P4_ZERO_MAX_INFLIGHT	1U
 #define P4_MMU_ZERO_DMA_SLOT	((P4_MMU_ZERO_DMA_VA - P4_MMU_PSRAM_BASE) >> PAGE_SHIFT)
 

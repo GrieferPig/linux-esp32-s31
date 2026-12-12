@@ -134,6 +134,7 @@ config ESP32P4_XIP_PHYS_ADDR
 
 config ESP32P4_MMU
 	def_bool y
+	select SWIOTLB
 	depends on SOC_ESP32P4 && RISCV_M_MODE && MMU
 	# The exception table resides in read-only XIP flash.
 	select BUILDTIME_TABLE_SORT

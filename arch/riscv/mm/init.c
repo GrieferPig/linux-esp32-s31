@@ -320,7 +320,7 @@ static void __init setup_bootmem(void)
 		max_low_pfn = min(max_pfn, PFN_DOWN(esp32p4_highmem_linear_end()));
 #endif
 
-	dma32_phys_limit = min(4UL * SZ_1G, (unsigned long)PFN_PHYS(max_low_pfn));
+	dma32_phys_limit = min_t(u64, 4ULL * SZ_1G, (u64)PFN_PHYS(max_low_pfn));
 
 	reserve_initrd_mem();
 
