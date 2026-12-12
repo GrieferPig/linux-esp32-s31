@@ -4889,16 +4889,25 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
 	if (!error && (apple_z2_is_j171a(z2) || apple_z2_is_j172(z2))) {
+		unsigned int i;
+
 		/*
 		 * Control replies can still be queued at the handoff, and an
-		 * edge during setup was taken as a boot interrupt: read once.
+		 * edge during setup was taken as a boot interrupt: read them.
 		 * On the iPad 7 a touch during the boot leaves a report queued
 		 * whose edge came while the interrupt was masked; until it is
-		 * read the controller raises no further interrupt.
+		 * read the controller raises no further interrupt. One read is
+		 * not enough when a control reply comes back first, so keep
+		 * reading until the report is out or the queue is empty.
 		 */
 		z2->runtime_resync = true;
 		z2->booted = true;
-		error = apple_z2_read_packet(z2);
+		for (i = 0; i < 4; i++) {
+			error = apple_z2_read_packet(z2);
+			if (error || z2->runtime_queue_empty ||
+			    z2->runtime_frame_valid)
+				break;
+		}
 	}
 	if (!error && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
