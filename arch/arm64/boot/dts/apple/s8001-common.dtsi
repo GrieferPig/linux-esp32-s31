@@ -13,6 +13,7 @@
 	aliases {
 		aop = &aop; /* Used by loader */
 		ausbphy0 = &ausbphy0; /* Used by loader */
+		gpu = &gpu; /* Used by loader */
 		nvme-hmb = &nvme_hmb; /* Used by loader */
 		serial0 = &serial0;
 	};

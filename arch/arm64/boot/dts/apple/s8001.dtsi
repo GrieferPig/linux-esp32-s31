@@ -134,12 +134,44 @@
 #endif
 	};
 
+	/*
+	 * The GPU's performance states. The bootloader (m1n1) fills one entry
+	 * per powered state from the Apple device tree's sgx node: opp-hz,
+	 * opp-microvolt and opp-level, the state number Fender takes.
+	 */
+	gpu_opp: opp-table-gpu {
+		compatible = "operating-points-v2";
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
 		#size-cells = <2>;
 		nonposted-mmio;
 		ranges;
+
+		/*
+		 * The A9X GPU (G5G, 12-cluster Series7XT): a PowerVR Rogue core
+		 * behind Apple's Fender block, with Apple's META firmware
+		 * (AGXFirmwareKextG5G) on the core's own processor. Fender sits
+		 * at 0x201d00000; IRQ 194 is the firmware's AIC software
+		 * interrupt (ADT meta-sw-interrupt).
+		 */
+		gpu: gpu@201000000 {
+			compatible = "apple,s8001-gpu";
+			reg = <0x2 0x01000000 0x0 0x100000>,
+			      <0x2 0x01d00000 0x0 0x100000>;
+			reg-names = "rgx", "fender";
+			power-domains = <&ps_gfx>;
+			operating-points-v2 = <&gpu_opp>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 190 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 191 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 192 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 193 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 194 IRQ_TYPE_LEVEL_HIGH>;
+			firmware-name = "apple/gfx-s8001.bin";
+		};
 
 		cpufreq: performance-controller@202220000 {
 			compatible = "apple,s8000-cluster-cpufreq", "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
