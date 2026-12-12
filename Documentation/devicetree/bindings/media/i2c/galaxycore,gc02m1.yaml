@@ -1,0 +1,108 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/i2c/galaxycore,gc02m1.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: GalaxyCore gc02m1 2M Pixel MIPI CSI-2 sensor
+
+maintainers:
+  - hanaretamae <hanaretamae@users.noreply.github.com>
+
+description:
+  The gc02m1 is a 1600x1200 raw Bayer image sensor with a single-lane MIPI
+  CSI-2 data interface and a CCI (I2C compatible) control bus.
+
+allOf:
+  - $ref: /schemas/media/video-interface-devices.yaml#
+
+properties:
+  compatible:
+    const: galaxycore,gc02m1
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    description: Sensor master clock (MCLK), 24 MHz.
+    maxItems: 1
+
+  dovdd-supply: true
+
+  avdd-supply: true
+
+  dvdd-supply: true
+
+  reset-gpios:
+    description: Reference to the GPIO connected to the RESETB pin.
+    maxItems: 1
+
+  port:
+    $ref: /schemas/graph.yaml#/$defs/port-base
+    additionalProperties: false
+    description:
+      Output port node, single endpoint describing the CSI-2 transmitter.
+
+    properties:
+      endpoint:
+        $ref: /schemas/media/video-interfaces.yaml#
+        unevaluatedProperties: false
+
+        properties:
+          data-lanes:
+            items:
+              - const: 1
+
+          link-frequencies: true
+
+        required:
+          - data-lanes
+          - link-frequencies
+
+    required:
+      - endpoint
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - dovdd-supply
+  - avdd-supply
+  - dvdd-supply
+  - reset-gpios
+  - port
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        camera@10 {
+            compatible = "galaxycore,gc02m1";
+            reg = <0x10>;
+
+            clocks = <&camtg_clk>;
+            reset-gpios = <&pio 3 GPIO_ACTIVE_LOW>;
+
+            avdd-supply = <&vcama>;
+            dovdd-supply = <&vcamio>;
+            dvdd-supply = <&vcamd>;
+
+            orientation = <1>;
+
+            port {
+                rear_camera_out: endpoint {
+                    data-lanes = <1>;
+                    link-frequencies = /bits/ 64 <420000000>;
+                    remote-endpoint = <&seninf_csi0_in>;
+                };
+            };
+        };
+    };
+
+...
