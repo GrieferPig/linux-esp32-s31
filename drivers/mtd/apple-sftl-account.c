@@ -41,6 +41,8 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_batch = APPLE_SFTL_NATIVE_MAP_BATCH;
 		layout.map_min = APPLE_SFTL_NATIVE_MAP_BATCH;
 		layout.footer_max = 32;
+		/* 13G36 keeps 12H321's statistics cache (see the iPhone 5 below). */
+		layout.cached_stats = true;
 	} else if (subblocks == APPLE_SFTL_64GB_8K_SUBBLOCKS && (!lpp || lpp == 2)) {
 		layout.subblocks = subblocks;
 		layout.lpp = 2;
