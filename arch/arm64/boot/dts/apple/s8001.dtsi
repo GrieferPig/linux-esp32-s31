@@ -148,6 +148,47 @@
 		};
 
 		/*
+		 * ADT scaler0 ("scaler,s8001", hardware-version 3): the M2 scaler
+		 * and colour space converter, a memory to memory engine with no
+		 * firmware. It reaches memory through dart-scaler, stream 0.
+		 * Part of the SoC: every A9X device has it.
+		 */
+		msr: scaler@207900000 {
+			compatible = "apple,s8000-scaler";
+			reg = <0x2 0x07900000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 205 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_msr>;
+			iommus = <&dart_msr 0>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT dart-scaler: the scaler's DART and the SMMU in front of it,
+		 * on the scaler's power state (the PMGR's MSR_DART device has no
+		 * power state of its own). The ADT lists three interrupts,
+		 * 0xcf 0xce 0xd0; the first two are taken as the DART's and the
+		 * SMMU's, as dart-disp0's are, and the third is not used.
+		 */
+		dart_msr: iommu@207908000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07908000 0x0 0x4000>,
+			      <0x2 0x07904000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 207 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 206 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_msr>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
+		/*
 		 * The camera ISP (ADT isp, "isp,s8001" / "isp,s5l8960x",
 		 * AppleH6CamIn version 5): a CPU of its own running Apple's
 		 * firmware. Its window is 0x140000 bytes with dart-isp and its
