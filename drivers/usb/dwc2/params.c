@@ -307,6 +307,7 @@ static void dwc2_set_stm32mp15_hsotg_params(struct dwc2_hsotg *hsotg)
 static const char *const dwc2_wake_on_unplug[] = {
 	"apple,j71", "apple,j72", "apple,j73",
 	"apple,j85", "apple,j86", "apple,j87",
+	"apple,j81", "apple,j82", "apple,j96", "apple,j97",
 	NULL
 };
 
@@ -323,8 +324,8 @@ static void dwc2_set_apple_silicon_params(struct dwc2_hsotg *hsotg)
 	 */
 	p->s2idle_keep_session = true;
 	/*
-	 * The iPad Air and iPad mini 2 wake when their Lightning source
-	 * disappears.  The session is no longer valid then, so use the
+	 * The iPad Air, iPad Air 2 and iPad mini 2 and 4 wake when their
+	 * Lightning source disappears.  The session is no longer valid then, so use the
 	 * normal disconnect and reset path.
 	 */
 	if (of_machine_compatible_match(dwc2_wake_on_unplug))
