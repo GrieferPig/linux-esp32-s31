@@ -108,13 +108,6 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_CONTROL_GAP_MS          250
 #define APPLE_Z2_CONTROL_RESTARTS        3
 #define APPLE_Z2_CONTROL_RETRY_MS        1000
-/* iPad 7 post-boot check: polls, their interval, misses, restarts. */
-#define APPLE_Z2_J172_WATCH_POLLS        5
-#define APPLE_Z2_J172_WATCH_FIRST_MS     100
-#define APPLE_Z2_J172_WATCH_MS           1000
-#define APPLE_Z2_J172_WATCH_MISSES       2
-#define APPLE_Z2_J172_WATCH_RESTARTS     2
-#define APPLE_Z2_J172_WATCH_OFF_MS       500
 #define APPLE_Z2_CMD_SIZE                16
 #define APPLE_Z2_RAW_XFER_MAX_SIZE       64
 #define APPLE_Z2_GEN2_MIN_RESULT_SIZE    64
@@ -318,11 +311,6 @@ struct apple_z2 {
 	struct pinctrl_state *sync_inactive;
 	struct gpio_desc *attn_gpio;
 	struct delayed_work rearm_work;
-	struct delayed_work watch_work;	/* iPad 7 post-boot check */
-	unsigned int watch_polls;
-	unsigned int watch_misses;
-	unsigned int watch_restarts;	/* per probe or resume */
-	bool irq_frame;		/* an interrupt delivered a report */
 	struct delayed_work j72_work;
 	struct delayed_work reset_work;
 	struct apple_z2_j72_recovery j72_recovery;
@@ -367,7 +355,6 @@ struct apple_z2 {
 	bool runtime_frame_valid;
 	bool runtime_queue_empty;
 	bool runtime_control_reply;
-	bool runtime_announced;	/* iPad 7: the header announced a report */
 	bool irq_type_changed;
 	unsigned int saved_irq_type;
 	bool surface_descriptor_valid;
@@ -1346,7 +1333,6 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	z2->runtime_frame_valid = false;
 	z2->runtime_queue_empty = false;
 	z2->runtime_control_reply = false;
-	z2->runtime_announced = false;
 	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
 	memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
 	z2->tx_buf[0] = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
@@ -1401,11 +1387,9 @@ static int apple_z2_read_packet(struct apple_z2 *z2)
 	 * only be refused as a frame, and may leave the controller a transfer
 	 * out of step with the driver.
 	 */
-	if (apple_z2_is_j172(z2)) {
-		z2->runtime_queue_empty = !payload_len;
-		z2->runtime_announced = !!payload_len;
-		if (!payload_len)
-			return 0;
+	if (apple_z2_is_j172(z2) && !payload_len) {
+		z2->runtime_queue_empty = true;
+		return 0;
 	}
 data_phase:
 	if (apple_z2_uses_gen1_data(z2) && !payload_len) {
@@ -2985,8 +2969,6 @@ static irqreturn_t apple_z2_irq(int irq, void *data)
 		}
 		error = apple_z2_is_gen1(z2) ? apple_z2_gen1_drain(z2) :
 						 apple_z2_read_packet(z2);
-		if (!error && z2->runtime_frame_valid)
-			z2->irq_frame = true;
 		if (error == -ETIMEDOUT && z2->info->recover_control_stall)
 			apple_z2_queue_control_recovery(z2);
 		mutex_unlock(&z2->io_lock);
@@ -2997,71 +2979,6 @@ static irqreturn_t apple_z2_irq(int irq, void *data)
 	}
 
 	return IRQ_HANDLED;
-}
-
-/*
- * iPad 7: a touch during a boot (probe, resume) leaves a report queued whose
- * interrupt edge came while the interrupt was masked; the controller raises
- * none until that report is read, so touch stayed dead with nothing logged.
- * The first read after setup still returns the last control reply. Until an
- * interrupt has delivered a report, poll the interrupt data 100 ms after each
- * boot and then once a second, five times in all.
- * An idle reply is fine. A report found there was queued without an
- * interrupt; it is read and delivered as the handler would have. Twice in a
- * row and the controller is not interrupting: boot it again, at most twice
- * per probe or resume, as the stall recovery of the iPad 6 does.
- */
-static void apple_z2_j172_watch_work(struct work_struct *work)
-{
-	struct apple_z2 *z2 = container_of(to_delayed_work(work),
-					   struct apple_z2, watch_work);
-	unsigned int restart = 0;
-	int error;
-
-	mutex_lock(&z2->io_lock);
-	if (z2->stopping || !z2->booted || !z2->irq_on || z2->irq_frame) {
-		mutex_unlock(&z2->io_lock);
-		return;
-	}
-	error = apple_z2_read_packet(z2);
-	dev_dbg(&z2->spidev->dev,
-		"post-boot check %u: error=%d reply=%3ph idle=%d announced=%d valid=%d\n",
-		z2->watch_polls + 1, error, z2->rx_buf,
-		z2->runtime_queue_empty, z2->runtime_announced,
-		z2->runtime_frame_valid);
-	if (error || z2->runtime_announced) {
-		z2->watch_misses++;
-		dev_info(&z2->spidev->dev,
-			 "touch report queued without an interrupt (%s, error %d)\n",
-			 z2->runtime_frame_valid ? "read" : "unreadable", error);
-	} else if (z2->runtime_queue_empty) {
-		z2->watch_misses = 0;
-	}
-	if (z2->watch_misses >= APPLE_Z2_J172_WATCH_MISSES &&
-	    z2->watch_restarts < APPLE_Z2_J172_WATCH_RESTARTS) {
-		restart = ++z2->watch_restarts;
-		z2->booted = false;
-		apple_z2_release_contacts(z2);
-	} else if (++z2->watch_polls < APPLE_Z2_J172_WATCH_POLLS) {
-		queue_delayed_work(system_dfl_wq, &z2->watch_work,
-				   msecs_to_jiffies(APPLE_Z2_J172_WATCH_MS));
-	}
-	mutex_unlock(&z2->io_lock);
-	if (!restart)
-		return;
-
-	dev_warn(&z2->spidev->dev,
-		 "touch controller not interrupting, restarting it (%u/%u)\n",
-		 restart, APPLE_Z2_J172_WATCH_RESTARTS);
-	apple_z2_irq_off(z2);
-	gpiod_direction_output(z2->reset_gpio, 1);
-	apple_z2_platform_power_off(z2);
-	msleep(APPLE_Z2_J172_WATCH_OFF_MS);
-	error = apple_z2_boot(z2);
-	if (error)
-		dev_err(&z2->spidev->dev, "touch restart failed: %d\n", error);
-	else
-		dev_info(&z2->spidev->dev, "touch restarted\n");
 }
 
 static void apple_z2_set_gpio(struct gpio_desc *gpio, int value)
@@ -4971,10 +4888,13 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		msleep(2260);
 	mutex_lock(&z2->io_lock);
 	error = apple_z2_j172_init_writes_locked(z2);
-	if (!error && apple_z2_is_j171a(z2)) {
+	if (!error && (apple_z2_is_j171a(z2) || apple_z2_is_j172(z2))) {
 		/*
 		 * Control replies can still be queued at the handoff, and an
 		 * edge during setup was taken as a boot interrupt: read once.
+		 * On the iPad 7 a touch during the boot leaves a report queued
+		 * whose edge came while the interrupt was masked; until it is
+		 * read the controller raises no further interrupt.
 		 */
 		z2->runtime_resync = true;
 		z2->booted = true;
@@ -4983,13 +4903,6 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	if (!error && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
 		apple_z2_irq_on(z2);
-	}
-	if (!error && apple_z2_is_j172(z2) && !z2->stopping) {
-		z2->irq_frame = false;
-		z2->watch_polls = 0;
-		z2->watch_misses = 0;
-		mod_delayed_work(system_dfl_wq, &z2->watch_work,
-				 msecs_to_jiffies(APPLE_Z2_J172_WATCH_FIRST_MS));
 	}
 	mutex_unlock(&z2->io_lock);
 	return error;
@@ -6319,7 +6232,6 @@ static int apple_z2_probe(struct spi_device *spi)
 	mutex_init(&z2->io_lock);
 	INIT_DELAYED_WORK(&z2->rearm_work, info->recover_control_stall ?
 			  apple_z2_control_rearm_work : apple_z2_n1_rearm_work);
-	INIT_DELAYED_WORK(&z2->watch_work, apple_z2_j172_watch_work);
 	INIT_DELAYED_WORK(&z2->j72_work, apple_z2_j72_work);
 	INIT_DELAYED_WORK(&z2->reset_work, apple_z2_is_k1(z2) ?
 			  apple_z2_k1_reset_work : apple_z2_j72_reset_work);
@@ -6619,14 +6531,11 @@ static void apple_z2_stop(struct apple_z2 *z2)
 	bool irq_on;
 
 	if (apple_z2_is_j71t(z2) || z2->info->recover_control_stall ||
-	    apple_z2_is_j72(z2) || apple_z2_is_j172(z2)) {
+	    apple_z2_is_j72(z2)) {
 		mutex_lock(&z2->io_lock);
 		z2->stopping = true;
 		mutex_unlock(&z2->io_lock);
 		cancel_delayed_work_sync(&z2->rearm_work);
-		/* A restart in flight finishes; none is started after this. */
-		if (apple_z2_is_j172(z2))
-			cancel_delayed_work_sync(&z2->watch_work);
 		if (apple_z2_is_j72(z2)) {
 			/* A reset boot in flight sees stopping and powers off. */
 			cancel_delayed_work_sync(&z2->reset_work);
@@ -6751,7 +6660,6 @@ static int apple_z2_resume(struct device *dev)
 		return apple_z2_d21_resume(dev);
 	z2->stopping = false;
 	z2->recovering = false;
-	z2->watch_restarts = 0;
 	z2->boot_due = true;
 	return 0;
 }
