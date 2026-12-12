@@ -1044,6 +1044,16 @@ config INPUT_RT5120_PWRKEY
 	  To compile this driver as a module, choose M here. the module will
 	  be called rt5120-pwrkey.
 
+config INPUT_MT6357_ACCDET
+	tristate "MediaTek MT6357 headset jack detection"
+	depends on MFD_MT6397
+	help
+	  Reports plugging a headset into the jack of an MT6357 PMIC (its
+	  ACCDET block) as input switch events.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called mt6357-accdet.
+
 config INPUT_STPMIC1_ONKEY
 	tristate "STPMIC1 PMIC Onkey support"
 	depends on MFD_STPMIC1
