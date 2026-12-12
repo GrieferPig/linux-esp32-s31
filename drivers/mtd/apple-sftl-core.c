@@ -5362,17 +5362,35 @@ void apple_sftl_get_info(struct apple_sftl *sftl, struct apple_sftl_info *info)
 	info->native_trim = sftl->geo->native_trim;
 	info->free_clean = 0;
 	info->free_dirty = 0;
+	info->free_retired = 0;
+	info->free_unsummarized = 0;
+	info->free_clean_bytes = 0;
+	info->reclaim = sftl->ppn->ops->erase_block &&
+			(!sftl->native_context ||
+			 (sftl->checkpoint_ops && sftl->checkpoint_ops->account_retired));
+	info->can_save = sftl->checkpoint_ops && sftl->ppn->ops->erase_block &&
+			 (sftl->checkpoint_ops->prepare_save ||
+			  sftl->checkpoint_ops->prepare_native || sftl->checkpoint_ops->install);
 	info->saves = sftl->saves;
 	info->reclaimed = sftl->reclaimed;
 	info->gc_victims = sftl->gc_victims;
 	info->gc_moved = sftl->gc_moved;
 	for (block = 1; block < sftl->geo->subblocks; block++) {
-		if (!test_bit(block, sftl->used) && sftl_blank_site(sftl, block))
+		if (!test_bit(block, sftl->used) && sftl_blank_site(sftl, block)) {
 			info->free_clean++;
+			info->free_clean_bytes += (u64)(sftl_slots(sftl, sftl->lanes[block]) -
+							sftl_footer_chunks(sftl)) * SFTL_CHUNK;
+		}
+		if (block >= sftl->geo->vfl_first || test_bit(block, sftl->used) ||
+		    !sftl->lanes[block] || sftl_block_has_live_mapping(sftl, block))
+			continue;
+		/* The saved roles of iOS's free blocks: retired (9) or dirty (2). */
+		if (sftl->native_context && sftl->roles[block] == SFTL_DIRTY_FREE)
+			info->free_retired++;
+		else if (sftl->native_context && sftl->roles[block] == 2)
+			info->free_unsummarized++;
 		/* The head reads blank; the claim still probes both ends. */
-		if (info->blank_reuse && block < sftl->geo->vfl_first &&
-		    test_bit(block, sftl->candidates) &&
-		    !test_bit(block, sftl->used) && sftl_dirty_free_site(sftl, block))
+		if (test_bit(block, sftl->candidates) && sftl_dirty_free_site(sftl, block))
 			info->free_dirty++;
 	}
 }

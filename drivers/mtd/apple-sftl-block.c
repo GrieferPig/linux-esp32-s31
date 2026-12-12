@@ -698,10 +698,18 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "%s: %s, %u logical pages, sequence %llu (checkpoint %llu)\n",
 		 disk->disk_name, sftl->writable ? "read-write" : "read-only",
 		 info.disk_pages, info.sequence, info.checkpoint_sequence);
+	/* Again, now that the disk has its checkpoint policy. */
+	apple_sftl_get_info(sftl->ftl, &info);
 	if (!info.read_only)
-		dev_info(&pdev->dev, "%s: free blocks: %u clean, %u blank-head dirty-free (blank reuse %s), discard %s\n",
-			 disk->disk_name, info.free_clean, info.free_dirty,
-			 info.blank_reuse ? "on" : "off", sftl->discard ? "on" : "off");
+		dev_info(&pdev->dev, "%s: free blocks: %u clean, %u dirty-free (%u with a blank head, blank reuse %s), %u dirty without a summary; reclaim %s, checkpoints %s, discard %s\n",
+			 disk->disk_name, info.free_clean, info.free_retired, info.free_dirty,
+			 info.blank_reuse ? "on" : "off", info.free_unsummarized,
+			 info.reclaim ? "on" : "off", info.can_save ? "on" : "off",
+			 sftl->discard ? "on" : "off");
+	/* Without either, the clean blocks are all this boot can write. */
+	if (sftl->writable && !info.reclaim && !info.can_save && !info.blank_reuse)
+		dev_warn(&pdev->dev, "%s: no reclaim or checkpoint on this disk: writes stop after the %u clean blocks (%llu MiB)\n",
+			 disk->disk_name, info.free_clean, info.free_clean_bytes >> 20);
 	/* A one-site layout builds its next save once, reading only, so a
 	 * save its policy would refuse shows here and not when space runs out.
 	 */

@@ -4021,6 +4021,7 @@ static void sftl_test_native_retired_ownership(struct kunit *test)
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
 	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
 	unsigned int programs, i;
 	u8 *entry;
 
@@ -4053,8 +4054,16 @@ static void sftl_test_native_retired_ownership(struct kunit *test)
 	entry[1] = 64;
 	put_unaligned_le16(0, entry + 2);
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	/* The retired block shows in the headroom, and why it is not taken. */
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.free_retired, 1U);
+	KUNIT_EXPECT_FALSE(test, info.reclaim);
+	KUNIT_EXPECT_FALSE(test, info.can_save);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1), -ENOSPC);
 	apple_sftl_set_checkpoint_ops(sftl, &sftl_test_retired_ops, f);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_TRUE(test, info.reclaim);
+	KUNIT_EXPECT_FALSE(test, info.can_save);
 	put_unaligned_le16(48, entry + 6);
 	KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1), -EBADMSG);
 	KUNIT_EXPECT_EQ(test, f->retired_prepares, 0U);
