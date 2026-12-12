@@ -727,6 +727,49 @@ static int mt6370_chg_init_setting(struct mt6370_priv *priv)
 	return 0;
 }
 
+/*
+ * Charge with the limits of the battery the charger is connected to
+ * (monitored-battery), if one is described.
+ */
+static int mt6370_chg_init_battery(struct mt6370_priv *priv)
+{
+	struct power_supply_battery_info *info;
+	int ret;
+
+	if (power_supply_get_battery_info(priv->psy, &info))
+		return 0;
+
+	if (info->constant_charge_voltage_max_uv > 0) {
+		ret = mt6370_chg_field_set(priv, F_VOREG,
+					   info->constant_charge_voltage_max_uv);
+		if (ret)
+			return ret;
+	}
+
+	if (info->constant_charge_current_max_ua > 0) {
+		ret = mt6370_chg_field_set(priv, F_ICHG,
+					   info->constant_charge_current_max_ua);
+		if (ret)
+			return ret;
+	}
+
+	if (info->precharge_current_ua > 0) {
+		ret = mt6370_chg_field_set(priv, F_IPREC,
+					   info->precharge_current_ua);
+		if (ret)
+			return ret;
+	}
+
+	if (info->charge_term_current_ua > 0) {
+		ret = mt6370_chg_field_set(priv, F_IEOC,
+					   info->charge_term_current_ua);
+		if (ret)
+			return ret;
+	}
+
+	return 0;
+}
+
 #define MT6370_CHG_DT_PROP_DECL(_name, _type, _field)	\
 {							\
 	.name = "mediatek,chg-" #_name,			\
@@ -900,6 +943,11 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "Failed to init mt6370 charger setting\n");
+
+	ret = mt6370_chg_init_battery(priv);
+	if (ret)
+		return dev_err_probe(dev, ret,
+				     "Failed to apply the battery limits\n");
 
 	ret = mt6370_chg_init_irq(priv);
 	if (ret)
