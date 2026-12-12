@@ -98,6 +98,11 @@ struct apple_sftl_info {
 	bool blank_reuse;	/* blank dirty-free blocks are erased and reused */
 	u32 free_clean;		/* blank blocks the writer may open as they are */
 	u32 free_dirty;		/* dirty-free blocks with a blank head, for blank reuse */
+	u32 free_retired;	/* native: blocks saved dirty-free (9) that no map references */
+	u32 free_unsummarized;	/* native: blocks saved dirty (2) that no map references */
+	u64 free_clean_bytes;	/* what the clean blocks hold, summaries left out */
+	bool reclaim;		/* retired blocks may be erased and reused */
+	bool can_save;		/* the writer can publish a checkpoint */
 	u32 saves;		/* checkpoints this writer published */
 	u32 reclaimed;		/* retired blocks it erased and reused */
 	u32 gc_victims;		/* partly live blocks it compacted */
