@@ -4,14 +4,14 @@
 $id: http://devicetree.org/schemas/power/reset/apple,d2365-poweroff.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple D2089 and D2365 PMIC power off
+title: Apple D2089, D2257 and D2365 PMIC power off
 
 maintainers:
   - Stuart Fraser <me@stuartfraser.ca>
 
 description: |
-  The D2089 (Anya) and D2365 (Angel) PMICs can enter standby through their
-  I2C register maps.
+  The D2089 (Anya), D2257 (Aria) and D2365 (Angel) PMICs can enter standby
+  through their I2C register maps.
   This child of the PMIC describes boards using the PMIC's direct shutdown
   sequence, not a separate external shutdown controller. Such boards restart
   instead of entering standby while external power is connected. The supply
@@ -21,14 +21,16 @@ properties:
   compatible:
     enum:
       - apple,d2089-poweroff
+      - apple,d2257-poweroff
       - apple,d2365-poweroff
 
   power-supplies:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     maxItems: 1
     description: |
-      External USB or charger power supply provided by a sibling child of
-      the same PMIC. Its cached state complements the direct PMIC source check.
+      External USB or charger power supply, usually a sibling child of the
+      same PMIC; on the A9X iPad Pro a child of the separate charger PMU.
+      Its cached state complements the direct PMIC source check.
 
 required:
   - compatible
