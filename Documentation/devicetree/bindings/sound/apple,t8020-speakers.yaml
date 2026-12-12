@@ -39,10 +39,12 @@ properties:
 
   apple,tdm-slots:
     $ref: /schemas/types.yaml#/definitions/uint32
+    description: Number of time slots per frame.
     maximum: 32
 
   apple,tdm-slot-width:
     $ref: /schemas/types.yaml#/definitions/uint32
+    description: Width of each time slot in bits.
 
   apple,codec-clock-provider:
     type: boolean
@@ -102,11 +104,14 @@ properties:
     properties:
       apple,bclk-ratio:
         $ref: /schemas/types.yaml#/definitions/uint32
+        description: Bit clocks per frame.
       apple,tdm-slots:
         $ref: /schemas/types.yaml#/definitions/uint32
+        description: Number of time slots per frame.
         maximum: 32
       apple,tdm-slot-width:
         $ref: /schemas/types.yaml#/definitions/uint32
+        description: Width of each time slot in bits.
       cpu:
         type: object
         additionalProperties: false
