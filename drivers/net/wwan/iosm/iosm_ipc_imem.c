@@ -310,6 +310,24 @@ void ipc_imem_ipc_init_check(struct iosm_imem *ipc_imem)
 	ipc_uevent_send(ipc_imem->dev, UEVENT_MDM_TIMEOUT);
 }
 
+static void ipc_imem_boot_rx(struct iosm_imem *imem, struct sk_buff *skb)
+{
+	struct wwan_port *port;
+
+	if (!ipc_pcie_is_xmm7480(imem->pcie)) {
+		ipc_imem_sys_devlink_notify_rx(imem->ipc_devlink, skb);
+		return;
+	}
+
+	rcu_read_lock();
+	port = rcu_dereference(imem->rom_port);
+	if (port)
+		wwan_port_rx(port, skb);
+	else
+		dev_kfree_skb(skb);
+	rcu_read_unlock();
+}
+
 /* Analyze the packet type and distribute it. */
 static void ipc_imem_dl_skb_process(struct iosm_imem *ipc_imem,
 				    struct ipc_pipe *pipe, struct sk_buff *skb)
@@ -327,8 +345,7 @@ static void ipc_imem_dl_skb_process(struct iosm_imem *ipc_imem,
 				    IPC_CB(skb)->mapping,
 				    IPC_CB(skb)->direction);
 		if (port_id == IPC_MEM_CTRL_CHL_ID_7)
-			ipc_imem_sys_devlink_notify_rx(ipc_imem->ipc_devlink,
-						       skb);
+			ipc_imem_boot_rx(ipc_imem, skb);
 		else if (ipc_is_trace_channel(ipc_imem, port_id))
 			ipc_trace_port_rx(ipc_imem, skb);
 		else
