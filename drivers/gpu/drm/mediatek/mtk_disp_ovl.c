@@ -647,6 +647,14 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
 	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
+	/*
+	 * Nor read the framebuffer the bootloader left it scanning out by
+	 * physical address: translation is on for this port by now, and the
+	 * reads would fault until the CRTC is set up. EN takes effect at once,
+	 * the layer enable at the next frame; mtk_ovl_start() enables it again.
+	 */
+	writel(0x0, priv->regs + DISP_REG_OVL_EN);
+	writel(0x0, priv->regs + DISP_REG_OVL_SRC_CON);
 	clk_disable_unprepare(priv->clk);
 
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
