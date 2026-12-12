@@ -43,6 +43,7 @@ properties:
       - apple,antigua-cam-avdd-regulator
       - apple,antigua-cam0-regulator
       - apple,antigua-touch-core-regulator
+      - apple,aria-cam1-regulator
       - apple,august-touch-analog-regulator
       - apple,autumn-cam-avdd-regulator
       - apple,autumn-cam-avdd2-regulator
