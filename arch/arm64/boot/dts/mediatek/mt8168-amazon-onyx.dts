@@ -1,0 +1,1309 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Amazon Fire HD 8 Plus (10th generation, "onyx"), dvt board.
+ *
+ * Bring-up device tree for android17-6.18 (docs/PORTING_PLAN.md, Step G1-c).
+ * MT8168 has the register map, clocks, pinctrl and power domains of MT8365
+ * (Step G1-c, "10. 調査記録"), so this builds on mt8365.dtsi.
+ *
+ * Bring-up only: the MT6357 PMIC is described, but the boot image cmdline has
+ * regulator_ignore_unused, so that nothing switches off the regulators the
+ * bootloader left on. The panel is the framebuffer the bootloader left
+ * running, and the kernel log goes to ramoops where the stock kernel reads it
+ * after the next reboot.
+ */
+
+/dts-v1/;
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/iio/adc/mediatek,mt6357-auxadc.h>
+#include <dt-bindings/iio/adc/mediatek,mt6370_adc.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/memory/mediatek,mt8365-larb-port.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/pinctrl/mt8365-pinfunc.h>
+#include <dt-bindings/usb/pd.h>
+#include "mt8365.dtsi"
+#include "mt6357.dtsi"
+
+/ {
+	model = "Amazon Fire HD 8 Plus (10th generation)";
+	compatible = "amazon,onyx", "mediatek,mt8168", "mediatek,mt8365";
+
+	/*
+	 * The stock LK picks the appended DTB whose root "version" matches the
+	 * board_id in IDME; this board is "dvt".
+	 */
+	version = "dvt";
+
+	/*
+	 * Fixed MMC indices: the eMMC must stay mmcblk0 (the initramfs, early-log
+	 * and Android's fstab look for its partitions there). Without these,
+	 * MSDC1 (microSD) probed first and became mmc0, and the initramfs
+	 * found no misc/system partition and did not hand over (test 199).
+	 */
+	aliases {
+		mmc0 = &mmc0;
+		mmc1 = &mmc1;
+		serial0 = &uart0;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * The stock LK asserts when /chosen has no bootargs
+		 * (app/mt_boot/bootargs.c, "fdt_bootargs") and is then reset by
+		 * its watchdog. LK appends its own arguments and the boot image
+		 * cmdline to this.
+		 */
+		/*
+		 * androidboot.hardware and firmware_class.path as in the stock
+		 * DTB; SELinux permissive while Android is brought up on 6.18
+		 * (LineageOS 20 userdebug honours it). androidboot.onyx_gfx=mesa
+		 * selects the Mesa graphics stack in the shared vendor, which the
+		 * 4.14 kernel does not get (tools/make-onyx-618-vendor-files.py, removed; git 5168344).
+		 * Android passes androidboot.* in bootconfig on newer boot images;
+		 * the stock LK loads header v1 only, so they stay here.
+		 */
+		bootargs = "console=tty0 androidboot.hardware=mt8168 androidboot.selinux=permissive firmware_class.path=/vendor/firmware androidboot.onyx_gfx=mesa";
+
+		/*
+		 * LK leaves the panel scanning out this buffer (/chosen
+		 * atag,videolfb; LK reserves it as mblock-4-framebuffer):
+		 * 800x1280, 32 bpp ARGB, pitch aligned to 32 pixels.
+		 */
+		framebuffer0: framebuffer@f7850000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0xf7850000 0 (800 * 1280 * 4)>;
+			width = <800>;
+			height = <1280>;
+			stride = <(800 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	/*
+	 * The ATL cell (battery0_profile_name of the stock DTB; the vendor kernel
+	 * reports cell_vendor_name ATL). Charge limits as the vendor kernel
+	 * programs the MT6370 (read back on 4.14: CHG_CTRL4 4.27 V, CTRL7 3.0 A,
+	 * CTRL8 150 mA, CTRL9 250 mA); capacity is Q_MAX_T1 (25 C) of battery0,
+	 * the empty voltage SHUTDOWN_GAUGE0_VOLTAGE.
+	 */
+	battery: battery {
+		compatible = "simple-battery";
+		device-chemistry = "lithium-ion";
+		charge-full-design-microamp-hours = <4561000>;
+		voltage-min-design-microvolt = <3400000>;
+		constant-charge-voltage-max-microvolt = <4270000>;
+		constant-charge-current-max-microamp = <3000000>;
+		precharge-current-microamp = <150000>;
+		charge-term-current-microamp = <250000>;
+		/* Profile resistance of battery0_profile_t1 at 10-90 %: 89-110 mOhm */
+		factory-internal-resistance-micro-ohms = <95000>;
+		/*
+		 * battery0_profile_t1 (25 C) at every 5 % of its depth of discharge
+		 * (0 to 4637.3 mAh), interpolated
+		 */
+		ocv-capacity-celsius = <25>;
+		ocv-capacity-table-0 = <4243800 100>, <4189034 95>, <4138008 90>,
+			<4089522 85>, <4045876 80>, <4001621 75>,
+			<3967125 70>, <3929945 65>, <3879784 60>,
+			<3849106 55>, <3827750 50>, <3810459 45>,
+			<3796559 40>, <3784962 35>, <3770942 30>,
+			<3753452 25>, <3735342 20>, <3705488 15>,
+			<3686980 10>, <3627720 5>, <3073000 0>;
+	};
+
+	/*
+	 * USB-C VBUS out (OTG). This board has the wireless charger: LK sets
+	 * the stock charger's power_switch_support to 1 (read back on 4.14),
+	 * and the vendor kernel then sources VBUS from VSYS, not the MT6370
+	 * boost (mt6370_enable_otg(), "otg is powered by vsys on wpc
+	 * configuration"): GPIO18 high (NCP3902 input FET off), 3 ms, then
+	 * GPIO17 high (USBC_OTG_EN); off in the reverse order. With the boost,
+	 * a USB DAC got no VBUS (test 194, 195).
+	 */
+	usb_ncp3902_off: regulator-usb-ncp3902-off {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-ncp3902-off";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&pio 18 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <3000>;
+	};
+
+	usb_otg_vbus: regulator-usb-otg-vbus {
+		compatible = "regulator-fixed";
+		regulator-name = "usb-otg-vbus";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		gpio = <&pio 17 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&usb_ncp3902_off>;
+	};
+
+	/*
+	 * Early mount of vendor for Android's first-stage init, as in the stock
+	 * DTB without verify (LK does not set up dm-verity on onyx).
+	 */
+	firmware {
+		android {
+			compatible = "android,firmware";
+
+			fstab {
+				compatible = "android,fstab";
+
+				vendor {
+					compatible = "android,vendor";
+					dev = "/dev/block/platform/soc/11230000.mmc/by-name/vendor";
+					type = "ext4";
+					mnt_flags = "ro";
+					fsmgr_flags = "wait";
+				};
+			};
+		};
+	};
+
+	/* LK sets the size from the DRAM it finds. */
+	memory@40000000 {
+		device_type = "memory";
+		reg = <0 0x40000000 0 0x20000000>;
+	};
+
+	/*
+	 * The stock layout. LK appends the TEE, framebuffer and log_store
+	 * regions it reserves (mblock-*) to this node.
+	 */
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		adsp_reserved: adsp@50000000 {
+			reg = <0 0x50000000 0 0x1800000>;
+			no-map;
+		};
+
+		ram_console@54400000 {
+			reg = <0 0x54400000 0 0x22000>;
+		};
+
+		/*
+		 * The stock pstore region is 0x54422000 + 0xe0000. The 4.14
+		 * kernel puts its console zone at offset 0x4f000 (its dump area
+		 * is size - 2 * console - ftrace - pmsg), so this ramoops starts
+		 * there with the console zone first: after a failed boot, the
+		 * 4.14 kernel shows this kernel's log in console-ramoops.
+		 */
+		pstore-dump@54422000 {
+			reg = <0 0x54422000 0 0x4f000>;
+		};
+
+		ramoops@54471000 {
+			compatible = "ramoops";
+			reg = <0 0x54471000 0 0x51000>;
+			console-size = <0x40000>;
+			pmsg-size = <0x10000>;
+			ftrace-size = <0x1000>;
+		};
+
+		pstore-tail@544c2000 {
+			reg = <0 0x544c2000 0 0x40000>;
+		};
+
+		minirdump@54502000 {
+			reg = <0 0x54502000 0 0x10000>;
+		};
+
+		bl31_secmon_reserved: secmon@54600000 {
+			reg = <0 0x54600000 0 0x30000>;
+			no-map;
+		};
+
+		mdump@602c0000 {
+			reg = <0 0x602c0000 0 0x40000>;
+		};
+
+		/*
+		 * One page above 2 GiB for diagnostic REE service buffers of the
+		 * MTEE client (mtk_mtee.high_ree and alias_smc_stack, tests 151-155
+		 * in docs/PORTING_PLAN.md); unused unless those are set. It ends
+		 * below 0xbff00000 so that its legacy VA (PA + 0xffffffbfc0000000)
+		 * stays inside the module VA window.
+		 */
+		mtee_ree_reserved: mtee-ree {
+			size = <0 0x1000>;
+			alignment = <0 0x1000>;
+			alloc-ranges = <0 0x80000000 0 0x3ff00000>;
+		};
+
+		/*
+		 * The TEE reads and writes the REE service buffer at the
+		 * legacy-formula PA of the address it is given (test 152). The
+		 * MTEE client serves REE services from that page when it lies in
+		 * this region (second memory-region of the mtee node, mapped), and
+		 * runs calls from stacks outside it on boot-time threads whose
+		 * stacks it holds (tests 156-161, drivers/misc/mediatek-mtee).
+		 */
+		/*
+		 * MEM parameters of the MTEE client above its 128-byte stack
+		 * bounce, such as the page list of a shared memory registration
+		 * (the Gatekeeper HAL, tests 413-416): third memory-region of the
+		 * mtee node, mapped at its legacy VA (PA + 0xffffffbfc0000000),
+		 * which must lie in the module VA window and be free there. The
+		 * kernel places modules at the top of the window, below the kernel
+		 * image (PA 0xb8000000-0xc0000000 in legacy terms, test 416), so
+		 * this stays in the first 512 MiB, as the stacks mapped for each
+		 * call do.
+		 */
+		mtee_mem_reserved: mtee-mem {
+			size = <0 0x10000>;
+			alignment = <0 0x1000>;
+			alloc-ranges = <0 0x40000000 0 0x20000000>;
+		};
+
+		mtee_shadow_reserved: mtee-shadow@c0000000 {
+			reg = <0 0xc0000000 0 0x2000000>;
+		};
+
+		/*
+		 * Connectivity (connsys) memory as in the stock DTB: placed at boot,
+		 * no-map. MediaTek's drivers find them by compatible (connadp,
+		 * tools/patches/mtk_connectivity_module-onyx-6.18.patch).
+		 */
+		wifi-reserve-memory {
+			compatible = "mediatek,wifi-reserve-memory";
+			no-map;
+			size = <0 0x300000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+		};
+
+		consys-reserve-memory {
+			compatible = "mediatek,consys-reserve-memory";
+			no-map;
+			size = <0 0x400000>;
+			alignment = <0 0x1000000>;
+			alloc-ranges = <0 0x40000000 0 0x80000000>;
+		};
+	};
+};
+
+/ {
+	/*
+	 * MediaTek in-house TEE (MTEE) client, as in the stock DTB: the TEE asks
+	 * the kernel to switch the GCPU clocks (drivers/misc/mediatek-mtee).
+	 */
+	mtee {
+		compatible = "mediatek,mtee";
+		clocks = <&infracfg CLK_IFR_GCPU>, <&topckgen CLK_TOP_GCPU_SEL>;
+		clock-names = "GCPU", "GCPU_B";
+		memory-region = <&mtee_ree_reserved>, <&mtee_shadow_reserved>,
+				<&mtee_mem_reserved>;
+	};
+
+	/*
+	 * The hall sensor of the cover (stock: "will,hall-wh2509f", EINT 9,
+	 * level low): low while a magnet is near.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+
+		switch-lid {
+			label = "Lid";
+			gpios = <&pio 9 GPIO_ACTIVE_LOW>;
+			linux,input-type = <EV_SW>;
+			linux,code = <SW_LID>;
+			wakeup-source;
+		};
+	};
+
+	/*
+	 * GPU (Mali-G52 MC1) for panfrost, from mt8365.dtsi and mt8365-evk.dts of
+	 * Linux 7.3 (6.18 has neither node). 4.14 uses the same three points
+	 * (450 MHz/0.65 V, 560/0.70, 800/0.80, /proc/gpufreq) and idles at the
+	 * lowest. Only that one is listed for now, so that panfrost never raises
+	 * vcore, which the whole SoC shares.
+	 */
+	gpu_opp_table: opp-table-gpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-450000000 {
+			opp-hz = /bits/ 64 <450000000>;
+			opp-microvolt = <650000>;
+		};
+	};
+
+	/*
+	 * Audio, as in the stock DTB (mt8168-onyx): the AFE and the MT6357
+	 * codec, whose headphone outputs feed two amplifiers: the speaker
+	 * amplifier (its 5 V supply, then its enable, with the stock delays) and
+	 * the headphone amplifier (apa-sdn). Gain pins 71 and 69 stay at their
+	 * reset level (low, 11 dB, the stock default). The stock "default" pin
+	 * state is left out: mt8365-evk's uses pin 75 for I2S3.
+	 */
+	sound: sound {
+		compatible = "mediatek,mt8365-mt6357";
+		pinctrl-names = "miso_off", "miso_on", "mosi_off", "mosi_on";
+		pinctrl-0 = <&aud_miso_off_pins>;
+		pinctrl-1 = <&aud_miso_on_pins>;
+		pinctrl-2 = <&aud_mosi_off_pins>;
+		pinctrl-3 = <&aud_mosi_on_pins>;
+		mediatek,platform = <&afe>;
+		spk-pa-5v-en-gpios = <&pio 75 GPIO_ACTIVE_HIGH>;
+		tab-spk-en-gpios = <&pio 68 GPIO_ACTIVE_HIGH>;
+		apa-sdn-gpios = <&pio 76 GPIO_ACTIVE_HIGH>;
+		mediatek,ext-spk-amp-vdd-on-time-us = <1000>;
+		mediatek,ext-spk-amp-warmup-time-us = <55000>;
+	};
+};
+
+&afe {
+	status = "okay";
+};
+
+&{/soc} {
+	mfgcfg: syscon@13000000 {
+		compatible = "mediatek,mt8365-mfgcfg", "syscon";
+		reg = <0 0x13000000 0 0x1000>;
+		#clock-cells = <1>;
+	};
+
+	gpu: gpu@13040000 {
+		compatible = "mediatek,mt8365-mali", "arm,mali-bifrost";
+		reg = <0 0x13040000 0 0x4000>;
+		clocks = <&mfgcfg CLK_MFG_BG3D>;
+		interrupts = <GIC_SPI 203 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 202 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 201 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 204 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "job", "mmu", "gpu", "event";
+		operating-points-v2 = <&gpu_opp_table>;
+		power-domains = <&spm MT8365_POWER_DOMAIN_MFG>;
+		mali-supply = <&mt6357_vcore_reg>;
+	};
+
+	/*
+	 * Connectivity (Wi-Fi, Bluetooth) as in the stock DTB, for MediaTek's
+	 * drivers (tools/patches/mtk_connectivity_module-onyx-6.18.patch):
+	 * BTIF (the UART between the AP and connsys, with two AP DMA channels),
+	 * the connsys block and its Wi-Fi part. Stock clock and power domain
+	 * indices are those of mt8365 (CLK_IFR_BTIF 20, CLK_IFR_AP_DMA 31,
+	 * CONN 1); the stock reset is TOPRGU bit 12. The stock driver takes the
+	 * four LDOs by name; 6.18 needs them as supplies. GPS (the LNA pin
+	 * states of the stock node) is not built.
+	 */
+	btif@1100c000 {
+		compatible = "mediatek,btif";
+		reg = <0 0x1100c000 0 0x1000>,
+		      <0 0x11000480 0 0x80>,
+		      <0 0x11000500 0 0x80>;
+		interrupts = <GIC_SPI 56 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 49 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 50 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_BTIF>, <&infracfg CLK_IFR_AP_DMA>;
+		clock-names = "btifc", "apdmac";
+	};
+
+	wifi@18000000 {
+		compatible = "mediatek,wifi";
+		reg = <0 0x18000000 0 0x100000>;
+		interrupts = <GIC_SPI 212 IRQ_TYPE_LEVEL_LOW>;
+	};
+
+	consys@18002000 {
+		compatible = "mediatek,mt8168-consys";
+		reg = <0 0x18002000 0 0x1000>,
+		      <0 0x10007000 0 0x100>,
+		      <0 0x10001000 0 0x1000>,
+		      <0 0x10006000 0 0x1000>,
+		      <0 0x18007000 0 0x1000>,
+		      <0 0x180b1000 0 0x1000>,
+		      <0 0x180a3000 0 0x1000>,
+		      <0 0x180a5000 0 0x800>,
+		      <0 0x180c1000 0 0x1000>,
+		      <0 0x18004000 0 0x1000>;
+		interrupts = <GIC_SPI 211 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 213 IRQ_TYPE_LEVEL_LOW>,
+			     <GIC_SPI 214 IRQ_TYPE_EDGE_RISING>;
+		power-domains = <&spm MT8365_POWER_DOMAIN_CONN>;
+		resets = <&watchdog 12>;
+		reset-names = "connsys";
+		vcn18-supply = <&mt6357_vcn18_reg>;
+		vcn28-supply = <&mt6357_vcn28_reg>;
+		vcn33_bt-supply = <&mt6357_vcn33_bt_reg>;
+		vcn33_wifi-supply = <&mt6357_vcn33_wifi_reg>;
+	};
+};
+
+/*
+ * One key on the SoC keypad, KPCOL0: volume up (the user pressed volume up
+ * in test 47; stock key 0, code 0x73). The stock DTB also sets
+ * mediatek,kpd-hw-volume-key-inversed, which Fire OS combines with a swap by
+ * screen rotation. Volume down and power are the MT6357 home and power keys.
+ */
+&keypad {
+	pinctrl-0 = <&keypad_pins>;
+	pinctrl-names = "default";
+	keypad,num-rows = <1>;
+	keypad,num-columns = <1>;
+	debounce-delay-ms = <32>;
+	linux,keymap = <MATRIX_KEY(0, 0, KEY_VOLUMEUP)>;
+	status = "okay";
+};
+
+/* The stock DTB (mt-pmic) and the MT8365 EVK use EINT 145, level high. */
+&mt6357_pmic {
+	interrupts-extended = <&pio 145 IRQ_TYPE_LEVEL_HIGH>;
+	interrupt-controller;
+	#interrupt-cells = <2>;
+
+	/*
+	 * The mic bias voltages read by the codec (mt6357_parse_dt() looks in
+	 * its parent). 4.14 while recording: AUDENC_ANA_CON8 0x21 (MICBIAS0
+	 * 1.9 V, built-in mic) and AUDENC_ANA_CON9 0x60 (MICBIAS1 2.6 V,
+	 * headset mic).
+	 */
+	mediatek,micbias0-microvolt = <1900000>;
+	mediatek,micbias1-microvolt = <2600000>;
+
+	/*
+	 * The fuel gauge (tools/patches/ack-6.18/0007). Stock CAR_TUNE_VALUE 98
+	 * (current gain 980/1000); R_FG_VALUE 10 mOhm, the value the driver
+	 * assumes.
+	 */
+	fuel-gauge {
+		compatible = "mediatek,mt6357-battery";
+		io-channels = <&pmic_adc MT6357_AUXADC_BATADC>,
+			      <&pmic_adc MT6357_AUXADC_BAT_TEMP>;
+		io-channel-names = "voltage", "temp";
+		monitored-battery = <&battery>;
+		power-supplies = <&mt6370_chg>;
+		mediatek,current-gain-permille = <980>;
+		/*
+		 * The 47 kOhm NTC of the vendor kernel (mtk_battery_table.h,
+		 * BAT_NTC_47: RBAT_PULL_UP_R 61900, RBAT_PULL_UP_VOLT 1800)
+		 */
+		mediatek,ntc-pull-up-ohms = <61900>;
+		mediatek,ntc-pull-up-microvolt = <1800000>;
+		mediatek,ntc-table =
+			<(-40) 1747920>, <(-35) 1245428>, <(-30) 898485>,
+			<(-25) 655802>, <(-20) 483954>, <(-15) 360850>,
+			<(-10) 271697>, <(-5) 206463>, <0 158214>, <5 122259>,
+			<10 95227>, <15 74730>, <20 59065>, <25 47000>,
+			<30 37643>, <35 30334>, <40 24591>, <45 20048>,
+			<50 16433>, <55 13539>, <60 11210>;
+	};
+
+	/*
+	 * The audio codec (headphone outputs, microphone). It takes its
+	 * supply by name from its own node.
+	 */
+	mt6357_codec: audio-codec {
+		compatible = "mediatek,mt6357-sound";
+		vaud28-supply = <&mt6357_vaud28_reg>;
+	};
+
+	/*
+	 * LK and the vendor kernel keep the year as years since 1968
+	 * (tools/patches/ack-6.18/0008; test 53 read 2026 as 2086 without it)
+	 */
+	rtc {
+		mediatek,year-base-1968;
+	};
+
+	/*
+	 * No long press reset (mediatek,long-press-mode left out): the stock
+	 * kernel runs with TOP_RST_MISC 0x0 (read on 4.14). The home key is
+	 * volume down (stock rstkey 0x72; test 47).
+	 */
+	keys {
+		key-home {
+			linux,keycodes = <KEY_VOLUMEDOWN>;
+		};
+	};
+};
+
+/*
+ * The stock DTB limits vemc to 2.9-3.0 V (mt6357.dtsi allows up to 3.3 V, and
+ * mmc then picked 3.3 V); the stock kernel runs it at 3.0 V.
+ */
+&mt6357_vemc_reg {
+	regulator-min-microvolt = <2900000>;
+	regulator-max-microvolt = <3000000>;
+};
+
+/* The panel supply; the stock DTB fixes it at 1.8 V. */
+&mt6357_vsim1_reg {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+/*
+ * No external display (DPI) on onyx: drop the second mmsys path (RDMA1).
+ * Left with no output, it makes mediatek-drm fail the whole probe
+ * ("Invalid display hw pipeline").
+ */
+&rdma1_in {
+	/delete-property/ remote-endpoint;
+};
+
+/delete-node/ &mmsys_ext;
+
+&dither0_out {
+	remote-endpoint = <&dsi0_in>;
+};
+
+/*
+ * The panel of this unit (LK passes lcm=1-ili9881c_wxga_dsi_vdo_ili_kd_hsd_onyx,
+ * LCM_VENDOR_ID=7): ILI9881C, 4 lanes. As in the stock DTB, vsim1 (1.8 V)
+ * powers it and GPIO20 resets it (low = reset). The bias (MT6370 DSV) and the
+ * backlight enable (GPIO79) stay as LK left them: no driver touches them yet.
+ */
+&dsi0 {
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "amazon,onyx-ili9881c-kd-hsd";
+		reg = <0>;
+		power-supply = <&mt6357_vsim1_reg>;
+		reset-gpios = <&pio 20 GPIO_ACTIVE_LOW>;
+
+		port {
+			panel_in: endpoint {
+				remote-endpoint = <&dsi0_out>;
+			};
+		};
+	};
+
+	ports {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		port@0 {
+			reg = <0>;
+			dsi0_in: endpoint {
+				remote-endpoint = <&dither0_out>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+			dsi0_out: endpoint {
+				remote-endpoint = <&panel_in>;
+			};
+		};
+	};
+};
+
+/*
+ * I2C0 as in the stock DTB (400 kHz): the MT6370 charger/PMU (0x34), its
+ * Type-C port controller (0x4e, mainline mt6370 reaches it through the PMU)
+ * and an RT9466 (0x53, no device answers there). The values below are those
+ * of the stock DTB (subpmic_pmu@34). The Type-C port, flash and indicator
+ * LEDs are not described.
+ */
+&i2c0 {
+	clock-div = <1>;
+	clock-frequency = <400000>;
+	pinctrl-0 = <&i2c0_pins>;
+	pinctrl-names = "default";
+	/*
+	 * The bus supply (always on). Without one here, the regulator core
+	 * looks for vbus-supply in the child nodes and takes the Type-C
+	 * connector's: the MT6370 boost deferred the bus forever (test 189),
+	 * and the USB OTG VBUS would be switched with the bus.
+	 */
+	vbus-supply = <&mt6357_vio18_reg>;
+	status = "okay";
+
+	mt6370: pmic@34 {
+		compatible = "mediatek,mt6370";
+		reg = <0x34>;
+		/* Stock: EINT 12, falling edge; the MT6370 holds it low */
+		interrupts-extended = <&pio 12 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-controller;
+		#interrupt-cells = <1>;
+
+		mt6370_adc: adc {
+			compatible = "mediatek,mt6370-adc";
+			#io-channel-cells = <1>;
+		};
+
+		/*
+		 * Stock: 4 channels, PWM input with hysteresis, OVP level 3, OCP
+		 * level 2, max_bled_brightness 0x555.
+		 */
+		backlight {
+			compatible = "mediatek,mt6370-backlight";
+			mediatek,bled-channel-use = /bits/ 8 <15>;
+			mediatek,bled-pwm-enable;
+			mediatek,bled-pwm-hys-enable;
+			mediatek,bled-pwm-hys-input-th-steps = /bits/ 8 <1>;
+			mediatek,bled-ovp-microvolt = <29000000>;
+			mediatek,bled-ocp-microamp = <1500000>;
+			max-brightness = <1365>;
+			default-brightness = <1365>;
+		};
+
+		/*
+		 * The charge limits come from the battery (tools/patches/ack-6.18/0006);
+		 * the input current limit stays at 500 mA (the vendor kernel: 1.5 A).
+		 */
+		mt6370_chg: charger {
+			compatible = "mediatek,mt6370-charger";
+			interrupts = <68>, <48>, <6>;
+			interrupt-names = "uvp_d_evt", "attach_i", "mivr";
+			io-channels = <&mt6370_adc MT6370_CHAN_IBUS>;
+			monitored-battery = <&battery>;
+
+			mt6370_otg_vbus: usb-otg-vbus-regulator {
+				regulator-name = "mt6370-usb-otg-vbus";
+				regulator-min-microvolt = <4350000>;
+				regulator-max-microvolt = <5800000>;
+				regulator-min-microamp = <500000>;
+				regulator-max-microamp = <3000000>;
+			};
+		};
+
+		/* The panel bias: stock db_vbst 6.2 V, dsv_pos and dsv_neg 6.0 V */
+		regulators {
+			dsvbst {
+				regulator-name = "mt6370-dsv-vbst";
+				regulator-min-microvolt = <6200000>;
+				regulator-max-microvolt = <6200000>;
+			};
+
+			dsvpos {
+				regulator-name = "mt6370-dsv-vpos";
+				regulator-min-microvolt = <6000000>;
+				regulator-max-microvolt = <6000000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+
+			dsvneg {
+				regulator-name = "mt6370-dsv-vneg";
+				regulator-min-microvolt = <6000000>;
+				regulator-max-microvolt = <6000000>;
+				regulator-boot-on;
+				regulator-always-on;
+			};
+		};
+
+		/*
+		 * The Type-C port controller (stock usb_type_c@4e: EINT 13;
+		 * dual role, sink first; source 5 V 0.5 A and sink 5 V 2 A, the
+		 * stock pd-data). VBUS out comes from the MT6370 boost (stock
+		 * power_switch_support 0).
+		 */
+		tcpc {
+			compatible = "mediatek,mt6370-tcpc";
+			interrupts-extended = <&pio 13 IRQ_TYPE_LEVEL_LOW>;
+
+			connector {
+				compatible = "usb-c-connector";
+				label = "USB-C";
+				vbus-supply = <&usb_otg_vbus>;
+				data-role = "dual";
+				power-role = "dual";
+				try-power-role = "sink";
+				/*
+				 * Type-C only, no USB PD. With PD, booting with the
+				 * PC attached ends in a hard reset (no Source_Caps
+				 * in time after the port reset at probe, soft reset
+				 * not acknowledged), after which the PC does not see
+				 * the USB device until it is replugged: tests 190,
+				 * 191, 193, and 200 with the USB-communications bit
+				 * and the FAULT fix. The stock DTB's PD sink is 5 V
+				 * 2 A only (its PPS PDO needs charger support that
+				 * 6.18 lacks), so the Rp current (1.5 or 3 A) is
+				 * about the same.
+				 */
+				pd-disable;
+				typec-power-opmode = "default";
+				source-pdos = <PDO_FIXED(5000, 500,
+					PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP |
+					PDO_FIXED_USB_COMM)>;
+				sink-pdos = <PDO_FIXED(5000, 2000,
+					PDO_FIXED_DUAL_ROLE | PDO_FIXED_DATA_SWAP |
+					PDO_FIXED_USB_COMM)>;
+				op-sink-microwatt = <10000000>;
+
+				ports {
+					#address-cells = <1>;
+					#size-cells = <0>;
+
+					port@0 {
+						reg = <0>;
+						usb_c_hs: endpoint {
+							remote-endpoint = <&ssusb_hs>;
+						};
+					};
+				};
+			};
+		};
+	};
+};
+
+/*
+ * I2C1 as in the stock DTB (100 kHz). Of the stock devices on this bus, only
+ * the GT9110 touch controller is described so far (the stock driver reports
+ * PID 9110, firmware 0x4033); the stock DTB powers it from vldo28.
+ */
+&i2c1 {
+	clock-div = <1>;
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c1_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	touchscreen@5d {
+		compatible = "goodix,gt9110";
+		reg = <0x5d>;
+		interrupts-extended = <&pio 5 IRQ_TYPE_EDGE_FALLING>;
+		irq-gpios = <&pio 5 GPIO_ACTIVE_HIGH>;
+		reset-gpios = <&pio 4 GPIO_ACTIVE_HIGH>;
+		pinctrl-0 = <&touch_pins>;
+		pinctrl-names = "default";
+		AVDD28-supply = <&mt6357_vldo28_reg>;
+		touchscreen-size-x = <800>;
+		touchscreen-size-y = <1280>;
+	};
+};
+
+/*
+ * I2C2 as in the stock DTB (100 kHz). The accelerometer (mCube MC3416) with
+ * the stock node's properties, for MediaTek's sensors-1.0 driver
+ * (drivers/misc/onyx-mtk-sensors, tools/patches/ack-6.18/0058): the stock
+ * vendor's sensor HAL uses its interface. direction 5 is the mounting.
+ */
+&i2c2 {
+	clock-div = <1>;
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c2_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	gsensor@4c {
+		compatible = "mediatek,mc3416";
+		reg = <0x4c>;
+		i2c_num = <2>;
+		i2c_addr = <0x4c 0 0 0>;
+		direction = <5>;
+		power_id = <0xffff>;
+		power_vol = <0>;
+		firlen = <0>;
+		is_batch_supported = <0>;
+	};
+
+	/*
+	 * Ambient light (Lite-On LTR-559) with the stock node's properties, for
+	 * the same driver (ltr559, tools/patches/ack-6.18/0064). The stock
+	 * pin_default state is empty; both states set GPIO 10 (the interrupt)
+	 * as pin_cfg does there. The calibration comes from LK's /idme nodes.
+	 */
+	alsps@23 {
+		compatible = "mediatek,ltr559";
+		reg = <0x23>;
+		interrupt-parent = <&pio>;
+		interrupts = <10 IRQ_TYPE_LEVEL_LOW>;
+		debounce = <10 0>;
+		pinctrl-names = "pin_default", "pin_cfg";
+		pinctrl-0 = <&alsps_int_pins>;
+		pinctrl-1 = <&alsps_int_pins>;
+		i2c_num = <2>;
+		i2c_addr = <0x23 0x0 0x0 0x00>;
+		polling_mode_ps = <0>;
+		polling_mode_als = <1>;
+		power_id = <0xffff>;
+		power_vol = <0>;
+		als_level = <0 1 1 7 15 15 100 1000 2000 3000
+			     6000 10000 14000 18000 20000>;
+		als_value = <40 40 90 90 160 160 225 320 640
+			     1280 1280 2600 2600 2600 10240 10240>;
+		ps_threshold_high = <900>;
+		ps_threshold_low = <600>;
+		is_batch_supported_ps = <0>;
+		is_batch_supported_als = <0>;
+		cal_alg_ver = <1>;
+		cwf_coeff = <120 102>;
+		lux_formula_ver = <1>;
+	};
+};
+
+/*
+ * I2C3 as in the stock DTB (100 kHz): the rear camera (GC02M1, 0x10), the
+ * front camera (GC2375H, 0x17) and the headset codec (RT5518, 0x57, not
+ * described). The stock kernel finds the cameras through its imgsensor
+ * driver, whose power sequences (imgsensor_cfg_table.c) the sensor drivers
+ * follow. Rear: MCLK from CAMTG at 24 MHz on CMMCLK0, DOVDD 1.8 V, DVDD
+ * 1.8 V, AVDD 2.8 V, then GPIO 3 high; GPIO 2 (the main camera's other
+ * control line) stays low as in the stock camdefault state. Front (the
+ * stock cam1 pins): power down (GPIO 1, high) and reset (GPIO 0, low)
+ * asserted, DOVDD, DVDD, AVDD, MCLK from CAMTG1 at 24 MHz on CMMCLK1, then
+ * both released. The two sensors share the supplies.
+ */
+&i2c3 {
+	clock-div = <1>;
+	clock-frequency = <100000>;
+	pinctrl-0 = <&i2c3_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	rear_camera: camera@10 {
+		compatible = "galaxycore,gc02m1";
+		reg = <0x10>;
+		pinctrl-0 = <&rear_camera_pins>;
+		pinctrl-names = "default";
+		clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
+		reset-gpios = <&pio 3 GPIO_ACTIVE_LOW>;
+		dovdd-supply = <&mt6357_vcamio_reg>;
+		dvdd-supply = <&mt6357_vcamd_reg>;
+		avdd-supply = <&mt6357_vcama_reg>;
+		orientation = <1>;
+		/* Stock HAL: orientation 270 (Android, clockwise) = 360 - rotation */
+		rotation = <90>;
+
+		port {
+			rear_camera_out: endpoint {
+				remote-endpoint = <&seninf_csi0_in>;
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <420000000>;
+			};
+		};
+	};
+
+	front_camera: camera@17 {
+		compatible = "galaxycore,gc2375h";
+		reg = <0x17>;
+		pinctrl-0 = <&front_camera_pins>;
+		pinctrl-names = "default";
+		clocks = <&topckgen CLK_TOP_CAMTG1_SEL>;
+		assigned-clocks = <&topckgen CLK_TOP_CAMTG1_SEL>;
+		assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
+		reset-gpios = <&pio 0 GPIO_ACTIVE_LOW>;
+		powerdown-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
+		dovdd-supply = <&mt6357_vcamio_reg>;
+		dvdd-supply = <&mt6357_vcamd_reg>;
+		avdd-supply = <&mt6357_vcama_reg>;
+		orientation = <0>;
+		/* Stock HAL: orientation 90 (Android, clockwise) = 360 - rotation */
+		rotation = <270>;
+
+		port {
+			front_camera_out: endpoint {
+				remote-endpoint = <&seninf_csi0b_in>;
+				data-lanes = <1>;
+				link-frequencies = /bits/ 64 <390000000>;
+			};
+		};
+	};
+};
+
+/*
+ * eMMC, HS400 as in the stock DTB: 200 MHz, vio18 for 1.8 V signalling, and
+ * the stock hs400-ds-delay (the MT8365 EVK uses the same value).
+ */
+&mmc0 {
+	assigned-clock-parents = <&topckgen CLK_TOP_MSDCPLL>;
+	assigned-clocks = <&topckgen CLK_TOP_MSDC50_0_SEL>;
+	bus-width = <8>;
+	cap-mmc-highspeed;
+	hs400-ds-delay = <0x12012>;
+	max-frequency = <200000000>;
+	mmc-hs200-1_8v;
+	mmc-hs400-1_8v;
+	no-sd;
+	no-sdio;
+	non-removable;
+	pinctrl-0 = <&mmc0_default_pins>;
+	pinctrl-1 = <&mmc0_uhs_pins>;
+	pinctrl-names = "default", "state_uhs";
+	vmmc-supply = <&mt6357_vemc_reg>;
+	vqmmc-supply = <&mt6357_vio18_reg>;
+	status = "okay";
+};
+
+/*
+ * microSD, as in the stock DTB: 4 bits, SDR104, VMCH for the card, VMC for
+ * the signalling (both at most 3.0 V there), card detect on GPIO 7 (high
+ * with a card: 4.14's gpio-363 "cd" reads hi). The card is the adopted
+ * (internal) storage of the LineageOS 20 install: without it 6.18 had no
+ * external_primary volume, and the camera, music and recorder apps
+ * crashed (test 198).
+ */
+&mmc1 {
+	bus-width = <4>;
+	cap-sd-highspeed;
+	cd-gpios = <&pio 7 GPIO_ACTIVE_HIGH>;
+	max-frequency = <200000000>;
+	no-mmc;
+	no-sdio;
+	pinctrl-0 = <&mmc1_default_pins>;
+	pinctrl-1 = <&mmc1_uhs_pins>;
+	pinctrl-names = "default", "state_uhs";
+	sd-uhs-sdr104;
+	sd-uhs-sdr50;
+	vmmc-supply = <&mt6357_vmch_reg>;
+	vqmmc-supply = <&mt6357_vmc_reg>;
+	status = "okay";
+};
+
+&mt6357_vmc_reg {
+	regulator-max-microvolt = <3000000>;
+};
+
+&mt6357_vmch_reg {
+	regulator-max-microvolt = <3000000>;
+};
+
+&pio {
+	/* Audio interface to the MT6357 codec, as in the stock DTB. */
+	aud_miso_off_pins: aud-miso-off-pins {
+		pins {
+			pinmux = <MT8365_PIN_53_AUD_CLK_MISO__FUNC_GPIO53>,
+				 <MT8365_PIN_54_AUD_SYNC_MISO__FUNC_GPIO54>,
+				 <MT8365_PIN_55_AUD_DAT_MISO0__FUNC_GPIO55>,
+				 <MT8365_PIN_56_AUD_DAT_MISO1__FUNC_GPIO56>;
+		};
+	};
+
+	aud_miso_on_pins: aud-miso-on-pins {
+		pins {
+			pinmux = <MT8365_PIN_53_AUD_CLK_MISO__FUNC_AUD_CLK_MISO>,
+				 <MT8365_PIN_54_AUD_SYNC_MISO__FUNC_AUD_SYNC_MISO>,
+				 <MT8365_PIN_55_AUD_DAT_MISO0__FUNC_AUD_DAT_MISO0>,
+				 <MT8365_PIN_56_AUD_DAT_MISO1__FUNC_AUD_DAT_MISO1>;
+			drive-strength = <6>;
+		};
+	};
+
+	aud_mosi_off_pins: aud-mosi-off-pins {
+		pins {
+			pinmux = <MT8365_PIN_49_AUD_CLK_MOSI__FUNC_GPIO49>,
+				 <MT8365_PIN_50_AUD_SYNC_MOSI__FUNC_GPIO50>,
+				 <MT8365_PIN_51_AUD_DAT_MOSI0__FUNC_GPIO51>,
+				 <MT8365_PIN_52_AUD_DAT_MOSI1__FUNC_GPIO52>;
+		};
+	};
+
+	aud_mosi_on_pins: aud-mosi-on-pins {
+		pins {
+			pinmux = <MT8365_PIN_49_AUD_CLK_MOSI__FUNC_AUD_CLK_MOSI>,
+				 <MT8365_PIN_50_AUD_SYNC_MOSI__FUNC_AUD_SYNC_MOSI>,
+				 <MT8365_PIN_51_AUD_DAT_MOSI0__FUNC_AUD_DAT_MOSI0>,
+				 <MT8365_PIN_52_AUD_DAT_MOSI1__FUNC_AUD_DAT_MOSI1>;
+			drive-strength = <6>;
+		};
+	};
+
+	/* The stock mmc1default (4 mA) and mmc1uhs (6 mA) states. */
+	mmc1_default_pins: mmc1-default-pins {
+		cd-pins {
+			pinmux = <MT8365_PIN_7_GPIO7__FUNC_GPIO7>;
+			bias-pull-up;
+		};
+
+		clk-pins {
+			pinmux = <MT8365_PIN_88_MSDC1_CLK__FUNC_MSDC1_CLK>;
+			drive-strength = <4>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_89_MSDC1_DAT0__FUNC_MSDC1_DAT0>,
+				 <MT8365_PIN_90_MSDC1_DAT1__FUNC_MSDC1_DAT1>,
+				 <MT8365_PIN_91_MSDC1_DAT2__FUNC_MSDC1_DAT2>,
+				 <MT8365_PIN_92_MSDC1_DAT3__FUNC_MSDC1_DAT3>,
+				 <MT8365_PIN_87_MSDC1_CMD__FUNC_MSDC1_CMD>;
+			input-enable;
+			drive-strength = <4>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	mmc1_uhs_pins: mmc1-uhs-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_88_MSDC1_CLK__FUNC_MSDC1_CLK>;
+			drive-strength = <6>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_89_MSDC1_DAT0__FUNC_MSDC1_DAT0>,
+				 <MT8365_PIN_90_MSDC1_DAT1__FUNC_MSDC1_DAT1>,
+				 <MT8365_PIN_91_MSDC1_DAT2__FUNC_MSDC1_DAT2>,
+				 <MT8365_PIN_92_MSDC1_DAT3__FUNC_MSDC1_DAT3>,
+				 <MT8365_PIN_87_MSDC1_CMD__FUNC_MSDC1_CMD>;
+			input-enable;
+			drive-strength = <6>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	mmc0_default_pins: mmc0-default-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_99_MSDC0_CLK__FUNC_MSDC0_CLK>;
+			bias-pull-down;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_103_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+				 <MT8365_PIN_102_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+				 <MT8365_PIN_101_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+				 <MT8365_PIN_100_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+				 <MT8365_PIN_96_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+				 <MT8365_PIN_95_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+				 <MT8365_PIN_94_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+				 <MT8365_PIN_93_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+				 <MT8365_PIN_98_MSDC0_CMD__FUNC_MSDC0_CMD>;
+			input-enable;
+			bias-pull-up;
+		};
+
+		rst-pins {
+			pinmux = <MT8365_PIN_97_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
+			bias-pull-up;
+		};
+	};
+
+	/* The stock mmc0uhs state (6 mA; the stock pulls are R1R0 01/10). */
+	mmc0_uhs_pins: mmc0-uhs-pins {
+		clk-pins {
+			pinmux = <MT8365_PIN_99_MSDC0_CLK__FUNC_MSDC0_CLK>;
+			drive-strength = <6>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		cmd-dat-pins {
+			pinmux = <MT8365_PIN_103_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+				 <MT8365_PIN_102_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+				 <MT8365_PIN_101_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+				 <MT8365_PIN_100_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+				 <MT8365_PIN_96_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+				 <MT8365_PIN_95_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+				 <MT8365_PIN_94_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+				 <MT8365_PIN_93_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+				 <MT8365_PIN_98_MSDC0_CMD__FUNC_MSDC0_CMD>;
+			input-enable;
+			drive-strength = <6>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+
+		ds-pins {
+			pinmux = <MT8365_PIN_104_MSDC0_DSL__FUNC_MSDC0_DSL>;
+			input-enable;
+			drive-strength = <6>;
+			bias-pull-down = <MTK_PUPD_SET_R1R0_10>;
+		};
+
+		rst-pins {
+			pinmux = <MT8365_PIN_97_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	i2c0_pins: i2c0-pins {
+		pins {
+			pinmux = <MT8365_PIN_57_SDA0__FUNC_SDA0_0>,
+				 <MT8365_PIN_58_SCL0__FUNC_SCL0_0>;
+			bias-disable;
+		};
+	};
+
+	i2c1_pins: i2c1-pins {
+		pins {
+			pinmux = <MT8365_PIN_59_SDA1__FUNC_SDA1_0>,
+				 <MT8365_PIN_60_SCL1__FUNC_SCL1_0>;
+			bias-disable;
+		};
+	};
+
+	alsps_int_pins: alsps-int-pins {
+		pins {
+			pinmux = <MT8365_PIN_10_GPIO10__FUNC_GPIO10>;
+			bias-pull-up;
+		};
+	};
+
+	i2c2_pins: i2c2-pins {
+		pins {
+			pinmux = <MT8365_PIN_61_SDA2__FUNC_SDA2_0>,
+				 <MT8365_PIN_62_SCL2__FUNC_SCL2_0>;
+			bias-disable;
+		};
+	};
+
+	/* Touch reset (GPIO4) and interrupt (GPIO5, the stock eint0default). */
+	touch_pins: touch-pins {
+		pins {
+			pinmux = <MT8365_PIN_4_GPIO4__FUNC_GPIO4>,
+				 <MT8365_PIN_5_GPIO5__FUNC_GPIO5>;
+			bias-disable;
+		};
+	};
+
+	keypad_pins: keypad-pins {
+		pins {
+			pinmux = <MT8365_PIN_24_KPCOL0__FUNC_KPCOL0>;
+			input-enable;
+			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+		};
+	};
+
+	i2c3_pins: i2c3-pins {
+		pins {
+			pinmux = <MT8365_PIN_63_SDA3__FUNC_SDA3_0>,
+				 <MT8365_PIN_64_SCL3__FUNC_SCL3_0>;
+			bias-disable;
+		};
+	};
+
+	rear_camera_pins: rear-camera-pins {
+		pins-mclk {
+			pinmux = <MT8365_PIN_65_CMMCLK0__FUNC_CMMCLK0>;
+		};
+
+		pins-ctrl {
+			pinmux = <MT8365_PIN_2_GPIO2__FUNC_GPIO2>;
+			output-low;
+		};
+	};
+
+	front_camera_pins: front-camera-pins {
+		pins-mclk {
+			pinmux = <MT8365_PIN_66_CMMCLK1__FUNC_CMMCLK1>;
+		};
+	};
+
+	uart0_pins: uart0-pins {
+		pins {
+			pinmux = <MT8365_PIN_35_URXD0__FUNC_URXD0>,
+				 <MT8365_PIN_36_UTXD0__FUNC_UTXD0>;
+		};
+	};
+};
+
+/*
+ * The camera supplies at the stock voltages: both sensors want 2.8 V AVDD and
+ * 1.8 V DVDD (imgsensor_cfg_table.c).
+ */
+&mt6357_vcama_reg {
+	regulator-min-microvolt = <2800000>;
+	regulator-max-microvolt = <2800000>;
+};
+
+&mt6357_vcamd_reg {
+	regulator-min-microvolt = <1800000>;
+	regulator-max-microvolt = <1800000>;
+};
+
+/*
+ * ISP 3.0 (BayLibre's series, tools/patches/ack-6.18): SENINF takes the rear
+ * camera on CSI0 and CAMSV1 writes its frames to memory unprocessed. The
+ * rear camera is wired to the CSI0A half in 2 data + 1 clock (2D1C) mode, its
+ * clock on CSI0A lane 1 and its data lane on CSI0A lane 0 (tests 231 and
+ * 234; no 4D1C lane order received anything).
+ */
+&mipi_csi0 {
+	num-lanes = <2>;
+	/* The second cell selects the half: 0 CSI0A, 1 CSI0B */
+	#phy-cells = <2>;
+	status = "okay";
+};
+
+/*
+ * The front camera is on the CSI0B half, its clock on CSI0B lane 1 and its
+ * data on lane 0 (assumed the same as the rear's on CSI0A), into CAMSV2.
+ */
+&seninf {
+	phys = <&mipi_csi0 PHY_TYPE_DPHY 0>, <&mipi_csi1>,
+	       <&mipi_csi0 PHY_TYPE_DPHY 1>;
+	phy-names = "csi0", "csi1", "csi0b";
+	status = "okay";
+
+	ports {
+		port@0 {
+			seninf_csi0_in: endpoint {
+				remote-endpoint = <&rear_camera_out>;
+				clock-lanes = <1>;
+				data-lanes = <0>;
+			};
+		};
+
+		port@3 {
+			seninf_csi0b_in: endpoint {
+				remote-endpoint = <&front_camera_out>;
+				clock-lanes = <1>;
+				data-lanes = <0>;
+			};
+		};
+	};
+};
+
+&camsv1 {
+	iommus = <&iommu M4U_PORT_CAM_CAM_SV0>;
+	status = "okay";
+};
+
+&camsv2 {
+	iommus = <&iommu M4U_PORT_CAM_CAM_SV1>;
+	status = "okay";
+};
+
+/*
+ * USB 2.0, device (adb, ACM) or host (USB audio etc.), as the MT6370's
+ * Type-C port controller decides; device until it does (its modules load
+ * after the initramfs has started adb).
+ */
+&ssusb {
+	dr_mode = "otg";
+	maximum-speed = "high-speed";
+	phys = <&u2port0 PHY_TYPE_USB2>;
+	usb-role-switch;
+	role-switch-default-mode = "peripheral";
+	vusb33-supply = <&mt6357_vusb33_reg>;
+	status = "okay";
+
+	port {
+		ssusb_hs: endpoint {
+			remote-endpoint = <&usb_c_hs>;
+		};
+	};
+};
+
+&usb_host {
+	vusb33-supply = <&mt6357_vusb33_reg>;
+	status = "okay";
+};
+
+/* Enabled in the stock dvt DTB; no known connector on the board. */
+&uart0 {
+	pinctrl-0 = <&uart0_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+};
+
+/*
+ * Nothing but the watchdog can reset a 6.18 boot on onyx (the PMIC long-press
+ * reset is off), so keep it running when the system suspends, halts or
+ * powers off (tools/patches/ack-6.18/0010). Leave the reboot reason
+ * (bootloader, recovery) where LK reads it, as the stock 4.14 kernel does
+ * (tools/patches/ack-6.18/0084). A reboot to recovery starts the recovery
+ * partition (the LineageOS recovery); trials that put this kernel on the
+ * recovery partition add mediatek,recovery-to-bootloader.
+ */
+&watchdog {
+	mediatek,keep-running;
+	mediatek,nonrst-reboot-reason;
+};
