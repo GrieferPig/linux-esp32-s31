@@ -246,6 +246,11 @@ static int t8020_mic_fe_init(struct snd_soc_pcm_runtime *rtd)
 	return snd_soc_dai_set_bclk_ratio(cpu, sp->mic.bclk_ratio);
 }
 
+static void t8020_speakers_put_node(void *data)
+{
+	of_node_put(data);
+}
+
 static int t8020_speakers_dlc(struct device *dev, struct device_node *np, int index,
 			      struct snd_soc_dai_link_component *dlc, u32 *arg)
 {
@@ -259,9 +264,12 @@ static int t8020_speakers_dlc(struct device *dev, struct device_node *np, int in
 		*arg = args.args_count ? args.args[0] : 0;
 	dlc->of_node = args.np;
 	ret = snd_soc_get_dlc(&args, dlc);
-	if (ret)
+	if (ret) {
 		of_node_put(args.np);
-	return ret;
+		return ret;
+	}
+
+	return devm_add_action_or_reset(dev, t8020_speakers_put_node, args.np);
 }
 
 /*
