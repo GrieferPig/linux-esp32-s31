@@ -71,6 +71,20 @@ properties:
   lpo-supply:
     description: Supply controlling the HSIC peripheral's low-power clock
 
+  apple,uotgtune1-device:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Override for the OPHY_UOTGTUNE1 (+0x40) register value in device mode,
+      matching Apple's board-specific device tree tuning when a board differs
+      from the SoC default (for example iPad2,4 / K93aAP on S5L8942X).
+
+  apple,uotgtune2-device:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Override for the OPHY_UOTGTUNE2 (+0x44) register value in device mode,
+      matching Apple's board-specific device tree tuning when a board differs
+      from the SoC default (for example iPad2,4 / K93aAP on S5L8942X).
+
 required:
   - compatible
   - reg
