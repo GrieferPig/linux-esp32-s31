@@ -7,9 +7,13 @@
  */
 
 #include <linux/array_size.h>
+#include <linux/delay.h>
 #include <linux/dev_printk.h>
 #include <linux/err.h>
+#include <linux/gpio/consumer.h>
+#include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/pinctrl/consumer.h>
 #include <linux/platform_device.h>
 #include <linux/types.h>
@@ -43,7 +47,52 @@ static const char * const mt8365_mt6357_pin_str[PIN_STATE_MAX] = {
 struct mt8365_mt6357_priv {
 	struct pinctrl *pinctrl;
 	struct pinctrl_state *pin_states[PIN_STATE_MAX];
+	/*
+	 * Optional amplifiers on the codec's headphone outputs (Amazon onyx):
+	 * a speaker amplifier with its own 5 V supply, and a headphone amplifier.
+	 */
+	struct gpio_desc *spk_pa_5v_en;
+	struct gpio_desc *tab_spk_en;
+	struct gpio_desc *apa_sdn;
+	u32 spk_vdd_on_us;
+	u32 spk_warmup_us;
 };
+
+/* The card's drvdata is the common mtk_soc_card_data, not this driver's. */
+static struct mt8365_mt6357_priv *mt8365_mt6357_get_priv(struct snd_soc_card *card)
+{
+	struct mtk_soc_card_data *soc_card_data = snd_soc_card_get_drvdata(card);
+
+	return soc_card_data->mach_priv;
+}
+
+static int mt8365_mt6357_spk_event(struct snd_soc_dapm_widget *w,
+				   struct snd_kcontrol *kcontrol, int event)
+{
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(w->dapm->card);
+
+	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		gpiod_set_value_cansleep(priv->spk_pa_5v_en, 1);
+		if (priv->spk_pa_5v_en)
+			fsleep(priv->spk_vdd_on_us);
+		gpiod_set_value_cansleep(priv->tab_spk_en, 1);
+		if (priv->tab_spk_en)
+			fsleep(priv->spk_warmup_us);
+	} else {
+		gpiod_set_value_cansleep(priv->tab_spk_en, 0);
+		gpiod_set_value_cansleep(priv->spk_pa_5v_en, 0);
+	}
+	return 0;
+}
+
+static int mt8365_mt6357_hp_event(struct snd_soc_dapm_widget *w,
+				  struct snd_kcontrol *kcontrol, int event)
+{
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(w->dapm->card);
+
+	gpiod_set_value_cansleep(priv->apa_sdn, SND_SOC_DAPM_EVENT_ON(event));
+	return 0;
+}
 
 enum {
 	/* FE */
@@ -60,18 +109,26 @@ enum {
 
 static const struct snd_soc_dapm_widget mt8365_mt6357_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("HDMI Out"),
+	SND_SOC_DAPM_SPK("Speaker", mt8365_mt6357_spk_event),
+	SND_SOC_DAPM_HP("Headphone", mt8365_mt6357_hp_event),
+};
+
+static const struct snd_kcontrol_new mt8365_mt6357_controls[] = {
+	SOC_DAPM_PIN_SWITCH("Speaker"),
+	SOC_DAPM_PIN_SWITCH("Headphone"),
 };
 
 static const struct snd_soc_dapm_route mt8365_mt6357_routes[] = {
 	{"HDMI Out", NULL, "2ND I2S Playback"},
 	{"DMIC In", NULL, "MICBIAS0"},
+	{"Speaker", NULL, "Headphones"},
+	{"Headphone", NULL, "Headphones"},
 };
 
 static int mt8365_mt6357_int_adda_startup(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
-	struct mtk_soc_card_data *soc_card_data = snd_soc_card_get_drvdata(rtd->card);
-	struct mt8365_mt6357_priv *priv = soc_card_data->mach_priv;
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(rtd->card);
 	int ret = 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -102,8 +159,7 @@ static int mt8365_mt6357_int_adda_startup(struct snd_pcm_substream *substream)
 static void mt8365_mt6357_int_adda_shutdown(struct snd_pcm_substream *substream)
 {
 	struct snd_soc_pcm_runtime *rtd = substream->private_data;
-	struct mtk_soc_card_data *soc_card_data = snd_soc_card_get_drvdata(rtd->card);
-	struct mt8365_mt6357_priv *priv = soc_card_data->mach_priv;
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(rtd->card);
 	int ret = 0;
 
 	if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
@@ -247,12 +303,21 @@ static struct snd_soc_dai_link mt8365_mt6357_dais[] = {
 
 static int mt8365_mt6357_gpio_probe(struct snd_soc_card *card)
 {
-	struct mtk_soc_card_data *soc_card_data = snd_soc_card_get_drvdata(card);
-	struct mt8365_mt6357_priv *priv = soc_card_data->mach_priv;
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(card);
 	struct device *dev = card->dev;
 	int ret, i;
 
-	priv->pinctrl = devm_pinctrl_get(dev);
+	priv->spk_pa_5v_en = devm_gpiod_get_optional(dev, "spk-pa-5v-en", GPIOD_OUT_LOW);
+	priv->tab_spk_en = devm_gpiod_get_optional(dev, "tab-spk-en", GPIOD_OUT_LOW);
+	priv->apa_sdn = devm_gpiod_get_optional(dev, "apa-sdn", GPIOD_OUT_LOW);
+	if (IS_ERR(priv->spk_pa_5v_en) || IS_ERR(priv->tab_spk_en) || IS_ERR(priv->apa_sdn))
+		return dev_err_probe(dev, -EINVAL, "Failed to get amplifier GPIOs\n");
+	of_property_read_u32(dev->of_node, "mediatek,ext-spk-amp-vdd-on-time-us",
+			     &priv->spk_vdd_on_us);
+	of_property_read_u32(dev->of_node, "mediatek,ext-spk-amp-warmup-time-us",
+			     &priv->spk_warmup_us);
+
+	priv->pinctrl = devm_pinctrl_get(card->dev);
 	if (IS_ERR(priv->pinctrl)) {
 		ret = PTR_ERR(priv->pinctrl);
 		return dev_err_probe(dev, ret, "Failed to get pinctrl\n");
@@ -287,6 +352,8 @@ static struct snd_soc_card mt8365_mt6357_soc_card = {
 	.num_dapm_widgets = ARRAY_SIZE(mt8365_mt6357_widgets),
 	.dapm_routes = mt8365_mt6357_routes,
 	.num_dapm_routes = ARRAY_SIZE(mt8365_mt6357_routes),
+	.controls = mt8365_mt6357_controls,
+	.num_controls = ARRAY_SIZE(mt8365_mt6357_controls),
 };
 
 static int mt8365_mt6357_dev_probe(struct mtk_soc_card_data *soc_card_data, bool legacy)
@@ -306,8 +373,7 @@ static int mt8365_mt6357_dev_probe(struct mtk_soc_card_data *soc_card_data, bool
 		return -ENOMEM;
 	soc_card_data->mach_priv = mach_priv;
 	snd_soc_card_set_drvdata(card, soc_card_data);
-	mt8365_mt6357_gpio_probe(card);
-	return 0;
+	return mt8365_mt6357_gpio_probe(card);
 
 err:
 	clean_card_reference(card);
