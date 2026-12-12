@@ -80,7 +80,9 @@ out:
 int ipc_imem_wwan_channel_init(struct iosm_imem *ipc_imem,
 			       enum ipc_mux_protocol mux_type)
 {
+	u32 channel_id = ipc_imem->nr_of_channels;
 	struct ipc_chnl_cfg chnl_cfg = { 0 };
+	int ret;
 
 	ipc_imem->cp_version = ipc_mmio_get_cp_version(ipc_imem->mmio);
 
@@ -90,7 +92,9 @@ int ipc_imem_wwan_channel_init(struct iosm_imem *ipc_imem,
 		return -EIO;
 	}
 
-	ipc_chnl_cfg_get(&chnl_cfg, ipc_imem->nr_of_channels);
+	ret = ipc_chnl_cfg_get(&chnl_cfg, channel_id);
+	if (ret)
+		return ret;
 
 	if (ipc_imem->mmio->mux_protocol == MUX_AGGREGATION &&
 	    ipc_imem->nr_of_channels == IPC_MEM_IP_CHL_ID_0) {
@@ -101,10 +105,14 @@ int ipc_imem_wwan_channel_init(struct iosm_imem *ipc_imem,
 
 	ipc_imem_channel_init(ipc_imem, IPC_CTYPE_WWAN, chnl_cfg,
 			      IRQ_MOD_OFF);
+	if (ipc_imem->nr_of_channels == channel_id)
+		return -ENOSPC;
 
 	/* WWAN registration. */
 	ipc_imem->wwan = ipc_wwan_init(ipc_imem, ipc_imem->dev);
 	if (!ipc_imem->wwan) {
+		/* No netdev owns this channel. Reuse the slot on retry. */
+		ipc_imem->nr_of_channels = channel_id;
 		dev_err(ipc_imem->dev,
 			"failed to register the ipc_wwan interfaces");
 		return -ENOMEM;

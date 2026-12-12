@@ -66,6 +66,13 @@ struct iosm_cdev *ipc_port_init(struct iosm_imem *ipc_imem,
 					       &ipc_wwan_ctrl_ops, NULL,
 					       ipc_port);
 
+	if (IS_ERR(ipc_port->iosm_port)) {
+		dev_err(ipc_port->dev, "Cannot register port %u: %pe\n",
+			chl_id, ipc_port->iosm_port);
+		kfree(ipc_port);
+		return NULL;
+	}
+
 	return ipc_port;
 }
 

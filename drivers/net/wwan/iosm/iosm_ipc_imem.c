@@ -575,6 +575,33 @@ static int ipc_imem_send_mdm_rdy_cb(struct iosm_imem *ipc_imem, int arg,
 	return 0;
 }
 
+static bool ipc_imem_configure_port(struct iosm_imem *imem, struct ipc_chnl_cfg *cfg)
+{
+	enum wwan_port_type type = cfg->wwan_port_type;
+
+	if (type == WWAN_PORT_UNKNOWN)
+		return false;
+
+	switch (imem->pci_device_id) {
+	case INTEL_CP_DEVICE_7480_ID:
+		/* The XMM7480 uses RPC for all control traffic. */
+		return type == WWAN_PORT_XMMRPC;
+	case INTEL_CP_DEVICE_7560_ID:
+		if (type != WWAN_PORT_XMMRPC)
+			return true;
+		if (!imem->pcie->is_apple_ice18)
+			return false;
+
+		cfg->ul_nr_of_entries = IPC_MEM_MAX_TDS_APPLE_ARI;
+		cfg->dl_nr_of_entries = IPC_MEM_MAX_TDS_APPLE_ARI;
+		return true;
+	case INTEL_CP_DEVICE_7360_ID:
+		return type != WWAN_PORT_MBIM;
+	default:
+		return true;
+	}
+}
+
 /* This function is executed in a task context via an ipc_worker object,
  * as the creation or removal of device can't be done from tasklet.
  */
@@ -583,10 +610,14 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 	struct ipc_chnl_cfg chnl_cfg_port = { 0 };
 	struct ipc_mux_config mux_cfg;
 	struct iosm_imem *ipc_imem;
-	u8 ctrl_chl_idx = 0;
+	u8 ctrl_chl_idx;
 	int ret;
 
 	ipc_imem = container_of(instance, struct iosm_imem, run_state_worker);
+
+	/* A second RUN transition can queue this work again. */
+	if (test_bit(FULLY_FUNCTIONAL, &ipc_imem->flag))
+		return;
 
 	if (ipc_imem->phase != IPC_P_RUN) {
 		dev_err(ipc_imem->dev,
@@ -611,36 +642,15 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 
 	ipc_imem->mux->wwan = ipc_imem->wwan;
 
-	while (ctrl_chl_idx < IPC_MEM_MAX_CHANNELS) {
-		if (!ipc_chnl_cfg_get(&chnl_cfg_port, ctrl_chl_idx)) {
-			ipc_imem->ipc_port[ctrl_chl_idx] = NULL;
+	for (ctrl_chl_idx = 0; ctrl_chl_idx < IPC_MEM_MAX_CHANNELS; ctrl_chl_idx++) {
+		if (ipc_chnl_cfg_get(&chnl_cfg_port, ctrl_chl_idx))
+			continue;
 
-			if (ipc_imem->pcie->pci->device == INTEL_CP_DEVICE_7560_ID &&
-			    chnl_cfg_port.wwan_port_type == WWAN_PORT_XMMRPC) {
-				if (!ipc_imem->pcie->is_apple_ice18) {
-					ctrl_chl_idx++;
-					continue;
-				}
-				chnl_cfg_port.ul_nr_of_entries =
-					IPC_MEM_MAX_TDS_APPLE_ARI;
-				chnl_cfg_port.dl_nr_of_entries =
-					IPC_MEM_MAX_TDS_APPLE_ARI;
-			}
+		if (!ipc_imem_configure_port(ipc_imem, &chnl_cfg_port))
+			continue;
 
-			if (ipc_imem->pcie->pci->device == INTEL_CP_DEVICE_7360_ID &&
-			    chnl_cfg_port.wwan_port_type == WWAN_PORT_MBIM) {
-				ctrl_chl_idx++;
-				continue;
-			}
-			if (chnl_cfg_port.wwan_port_type != WWAN_PORT_UNKNOWN) {
-				ipc_imem_channel_init(ipc_imem, IPC_CTYPE_CTRL,
-						      chnl_cfg_port,
-						      IRQ_MOD_OFF);
-				ipc_imem->ipc_port[ctrl_chl_idx] =
-					ipc_port_init(ipc_imem, chnl_cfg_port);
-			}
-		}
-		ctrl_chl_idx++;
+		ipc_imem_channel_init(ipc_imem, IPC_CTYPE_CTRL, chnl_cfg_port, IRQ_MOD_OFF);
+		ipc_imem->ipc_port[ctrl_chl_idx] = ipc_port_init(ipc_imem, chnl_cfg_port);
 	}
 
 	ipc_debugfs_init(ipc_imem);
@@ -660,6 +670,7 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 
 err_ipc_mux_deinit:
 	ipc_mux_deinit(ipc_imem->mux);
+	ipc_imem->mux = NULL;
 err_out:
 	ipc_uevent_send(ipc_imem->dev, UEVENT_CD_READY_LINK_DOWN);
 }
@@ -694,15 +705,16 @@ static void ipc_imem_handle_irq(struct iosm_imem *ipc_imem, int irq)
 			/* Excute the transition from flash/boot to runtime. */
 			ipc_imem->enter_runtime = 1;
 
-			/* allow device to sleep, default value is
-			 * IPC_HOST_SLEEP_ENTER_SLEEP
+			/* The XMM7480 negotiates sleep in PSI and does not
+			 * implement the in-band crash signature feature.
 			 */
-			ipc_imem_msg_send_device_sleep(ipc_imem,
-						       ipc_imem->device_sleep);
-
-			ipc_imem_msg_send_feature_set(ipc_imem,
-						      IPC_MEM_INBAND_CRASH_SIG,
-						  true);
+			if (!ipc_imem->boot_sleep_queued)
+				ipc_imem_msg_send_device_sleep(ipc_imem,
+							       ipc_imem->device_sleep);
+			if (!ipc_pcie_is_xmm7480(ipc_imem->pcie))
+				ipc_imem_msg_send_feature_set(ipc_imem,
+							      IPC_MEM_INBAND_CRASH_SIG,
+							      true);
 		}
 
 		curr_ipc_status =
@@ -747,6 +759,12 @@ static void ipc_imem_handle_irq(struct iosm_imem *ipc_imem, int irq)
 	default:
 		break;
 	}
+
+	if (ipc_imem->boot_sleep_queued &&
+	    (phase == IPC_P_PSI || phase == IPC_P_EBL) &&
+	    ipc_protocol_get_ipc_status(ipc_imem->ipc_protocol) ==
+	    IPC_MEM_DEVICE_IPC_RUNNING)
+		ipc_imem_slp_control_exec(ipc_imem);
 
 	/* process message ring */
 	ipc_protocol_msg_process(ipc_imem, irq);
@@ -798,6 +816,17 @@ static void ipc_imem_handle_irq(struct iosm_imem *ipc_imem, int irq)
 	    ipc_imem->ipc_requested_state == IPC_MEM_DEVICE_IPC_RUNNING &&
 	    ipc_mmio_get_ipc_state(ipc_imem->mmio) ==
 						IPC_MEM_DEVICE_IPC_RUNNING) {
+		/* Queue sleep before the waiting process opens the boot pipes. */
+		if (ipc_pcie_is_xmm7480(ipc_imem->pcie) && !ipc_imem->boot_sleep_queued) {
+			int slot;
+
+			slot = ipc_imem_msg_send_device_sleep(ipc_imem,
+							      IPC_HOST_SLEEP_ENTER_SLEEP);
+			if (slot < 0)
+				dev_warn(ipc_imem->dev, "Cannot queue boot sleep: %d\n", slot);
+			else
+				ipc_imem->boot_sleep_queued = true;
+		}
 		complete(&ipc_imem->ipc_devlink->devlink_sio.channel->ul_sem);
 	}
 
