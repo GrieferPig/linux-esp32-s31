@@ -20,6 +20,9 @@ description: |
   Optionally also a microphone: another cluster's front end, receiving from
   the switch port a codec sends its recording on, with its own frame layout.
 
+  A modem may also provide the clocks for a bidirectional voice link
+  on a separate MCA front end and switch port.
+
 properties:
   compatible:
     const: apple,t8020-speakers
@@ -137,6 +140,41 @@ properties:
       - apple,tdm-slot-width
       - cpu
       - codec
+
+  baseband:
+    type: object
+    additionalProperties: false
+    description:
+      Bidirectional voice samples clocked by the modem. The bit clock and
+      frame polarity describe the application processor side of the link.
+    properties:
+      dai-format:
+        const: i2s
+      bitclock-inversion:
+        type: boolean
+      frame-inversion:
+        type: boolean
+      dai-tdm-slot-num:
+        $ref: tdm-slot.yaml#/properties/dai-tdm-slot-num
+        minimum: 1
+        maximum: 32
+      dai-tdm-slot-width:
+        $ref: tdm-slot.yaml#/properties/dai-tdm-slot-width
+        enum: [16, 20, 24, 32]
+      cpu:
+        type: object
+        additionalProperties: false
+        properties:
+          sound-dai:
+            description: The MCA front end, then the switch port's back end.
+            minItems: 2
+            maxItems: 2
+        required:
+          - sound-dai
+    required:
+      - dai-tdm-slot-num
+      - dai-tdm-slot-width
+      - cpu
 
 patternProperties:
   '^codec(@[0-3])?$':
