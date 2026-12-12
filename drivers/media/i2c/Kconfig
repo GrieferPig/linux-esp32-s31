@@ -90,6 +90,16 @@ config VIDEO_GC02M1
 	  To compile this driver as a module, choose M here: the
 	  module will be called gc02m1.
 
+config VIDEO_GC2375H
+	tristate "GalaxyCore gc2375h sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the GalaxyCore gc2375h
+	  camera.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called gc2375h.
+
 config VIDEO_GC05A2
 	tristate "GalaxyCore gc05a2 sensor support"
 	select V4L2_CCI_I2C
