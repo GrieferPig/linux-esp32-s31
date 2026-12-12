@@ -85,7 +85,8 @@ static void account_invalid_layout_or_map(struct kunit *test)
 	put_unaligned_le32(U32_MAX, stats + 8);
 	KUNIT_EXPECT_EQ(test, apple_sftl_account_map(&image, &map), -EOPNOTSUPP);
 	put_unaligned_le32(2, stats + 8);
-	put_unaligned_le64(1, stats + TEST_VALID_STAT_OFFSET);
+	/* No valid total reaches past the logical pages: not a cache 13G36 keeps. */
+	put_unaligned_le64(APPLE_SFTL_LOGICAL_PAGES + 1, stats + TEST_VALID_STAT_OFFSET);
 	KUNIT_EXPECT_EQ(test, apple_sftl_account_map(&image, &map), -EBADMSG);
 	put_unaligned_le64(0, stats + TEST_VALID_STAT_OFFSET);
 	runs[1].length--;
@@ -207,12 +208,23 @@ static void account_saved_counts_before_refresh(struct kunit *test)
 	entry = image.records[8].data + 16;
 	put_unaligned_le64(12, valid);
 	put_unaligned_le16(6, entry + 2);
-	KUNIT_EXPECT_EQ(test, apple_sftl_account_map(&image, &map), -EBADMSG);
 	KUNIT_ASSERT_EQ(test, apple_sftl_account_saved_map(&image, &map), 0);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le16(entry + 2), 7);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le64(valid), 12ULL);
+	/*
+	 * 13G36's stat 9 is a cache it refreshes after host writes and trims,
+	 * not at its save: a cached value above or below the table's sum is
+	 * taken, and a rebuilt map writes the live total.
+	 */
+	put_unaligned_le16(6, entry + 2);
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_map(&image, &map), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(valid), 7ULL);
+	put_unaligned_le64(3, valid);
+	KUNIT_ASSERT_EQ(test, apple_sftl_account_map(&image, &map), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(valid), 7ULL);
 	put_unaligned_le64(APPLE_SFTL_LOGICAL_PAGES + 1, valid);
 	KUNIT_EXPECT_EQ(test, apple_sftl_account_saved_map(&image, &map), -EBADMSG);
+	KUNIT_EXPECT_EQ(test, apple_sftl_account_map(&image, &map), -EBADMSG);
 	KUNIT_EXPECT_EQ(test, get_unaligned_le16(entry + 2), 7);
 }
 
