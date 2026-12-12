@@ -109,15 +109,13 @@ int ipc_flash_link_establish(struct iosm_imem *ipc_imem)
 
 	if (ipc_imem_sys_devlink_read(ipc_imem->ipc_devlink, ler_data,
 				      IOSM_LER_RSP_SIZE, &bytes_read))
-		goto devlink_read_fail;
+		goto chl_open_fail;
 
 	if (bytes_read != IOSM_LER_RSP_SIZE)
-		goto devlink_read_fail;
+		goto chl_open_fail;
 
 	return 0;
 
-devlink_read_fail:
-	ipc_imem_sys_devlink_close(ipc_imem->ipc_devlink);
 chl_open_fail:
 	return -EIO;
 }
