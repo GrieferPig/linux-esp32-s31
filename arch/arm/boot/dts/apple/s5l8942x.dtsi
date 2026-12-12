@@ -214,6 +214,17 @@
 			pin-count = <224>;
 			interrupt-groups = <1>;
 			status = "okay";
+
+			/* Camera sensor MCLK pins (rear 69, front 71; shared by P105AP & K93aAP). */
+			camera_clk_pins: camera-clk-pins {
+				pins = "gpio69", "gpio71";
+				function = "periph";
+			};
+
+			camera_clk_idle: camera-clk-idle {
+				pins = "gpio69", "gpio71";
+				function = "gpio";
+			};
 		};
 
 		/* UART5 HDQ bus for the bq27540 gas gauge (pin 196). */
@@ -227,6 +238,16 @@
 			compatible = "apple,s5l-uart", "samsung,s3c6400-uart";
 			reg = <0x2500000 0x1000>;
 			interrupts = <21>;
+			clocks = <&uart_clk>, <&uart_clk>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart3: serial@2800000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2800000 0x1000>;
+			interrupts = <24>;
 			clocks = <&uart_clk>, <&uart_clk>;
 			clock-names = "uart", "clk_uart_baud0";
 			status = "disabled";
@@ -357,6 +378,73 @@
 			reg = <0xf101028 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "gfx_ps";
+		};
+
+		/*
+		 * Board-claimed PMGR power-state gates (from the 116-entry
+		 * S5L8942X pmgr device-clocks table). Kept disabled here and
+		 * enabled by the board next to the consumer that claims them,
+		 * so clk_disable_unused never gates unclaimed blocks.
+		 */
+		sdio_ps: sdio-ps@f1010b8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010b8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "sdio_ps";
+			status = "disabled";
+		};
+
+		i2s0_ps: i2s0-ps@f1010a0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010a0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2s0_ps";
+			status = "disabled";
+		};
+
+		isp_ps: isp-ps@f101048 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101048 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "isp_ps";
+			status = "disabled";
+		};
+
+		/* SDIO host (ADT /arm-io/sdio, IRQ 39, SDIO-WIFI gate 0xf1010b8). */
+		sdio: sdio@0 {
+			compatible = "apple,s5l8940x-sdio";
+			reg = <0x0 0x1000>;
+			interrupts = <39>;
+			clocks = <&sdio_ps>;
+			clock-names = "gate";
+			bus-width = <4>;
+			non-removable;
+			cap-sd-highspeed;
+			max-frequency = <25000000>;
+			keep-power-in-suspend;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* H4 ISP + dart-rt IOMMU (ADT /arm-io/isp, IRQ 7, dart-rt IRQ 117). */
+		isp: isp@a000000 {
+			compatible = "apple,s5l8940x-isp";
+			reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
+			      <0xf101048 0x4>;
+			reg-names = "isp", "dart", "ps";
+			interrupts = <7>, <117>;
+			interrupt-names = "isp", "dart";
+			clocks = <&isp_ps>;
+			pinctrl-names = "active", "idle";
+			pinctrl-0 = <&camera_clk_pins>;
+			pinctrl-1 = <&camera_clk_idle>;
+			rear-enable-gpios = <&gpio 68 0>;
+			front-enable-gpios = <&gpio 70 1>;
+			status = "disabled";
 		};
 
 		/* PowerVR SGX543MP2 (ADT /arm-io/sgx, IRQ 49). */
