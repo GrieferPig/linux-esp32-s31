@@ -30,10 +30,10 @@ config PCI_PWRCTRL_APPLE_BASEBAND
 	depends on GPIOLIB
 	select PCI_PWRCTRL
 	help
-	  Say Y here to power the Qualcomm modem of the iPhone 6s and 6s Plus
-	  (17cb:0300) before its apcie port trains, in the order the iOS
-	  baseband driver uses (bb_on, the radio_on power key, the bb_rst
-	  readback).
+	  Say Y here to power the PCIe baseband modem of Apple iPhones
+	  (Qualcomm MDM9x35 on iPhone 6s / 6s Plus, Intel XMM7560 "ice18"
+	  on A12 iPhones) before its apcie port trains, in the GPIO order
+	  the iOS baseband driver uses.
 	  Without it the modem never appears on the PCIe bus.
 
 	  If unsure, say N.
