@@ -1,0 +1,92 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/wwan/intel,xmm7560-pci.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Intel XMM7560 PCIe modem in Apple A12 iPhones
+
+maintainers:
+  - gmelvill <62865282+gmelvill@users.noreply.github.com>
+
+description:
+  The baseband of the Apple A12 iPhones (iPhone XR, XS, and XS Max), an
+  Intel XMM7560 flashless modem (Apple "ice18", PCI 8086:7560) on an
+  apcie port. The board powers it with GPIOs before the PCIe link trains.
+  Unlike the Qualcomm modem of the iPhone 6s, it has no power-key line;
+  pmu_exton is a read-only host-wake status input from the modem.
+
+properties:
+  compatible:
+    items:
+      - const: apple,ice18
+      - const: pci8086,7560
+
+  reg:
+    maxItems: 1
+
+  vbat-supply:
+    description: The battery rail feeding the modem.
+
+  bb-on-gpios:
+    maxItems: 1
+    description: Main power enable (SMC PMU GPIO).
+
+  shutdown-gpios:
+    maxItems: 1
+    description: Optional baseband PMU shutdown line (sw_sdn), active low.
+
+  reset-gpios:
+    maxItems: 1
+    description: Reset line, released to input and polled until the modem leaves reset.
+
+  reset-detect-gpios:
+    maxItems: 1
+    description: Input reporting a modem-initiated reset.
+
+  coredump-gpios:
+    maxItems: 1
+    description: Output requesting a crash dump from the modem.
+
+  exton-gpios:
+    maxItems: 1
+    description: Optional read-only input (pmu_exton / BB_HOST_WAKE) from the modem.
+
+required:
+  - compatible
+  - reg
+  - vbat-supply
+  - bb-on-gpios
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    pcie {
+        #address-cells = <3>;
+        #size-cells = <2>;
+
+        pci@3,0 {
+            device_type = "pci";
+            reg = <0x1800 0x0 0x0 0x0 0x0>;
+            bus-range = <2 2>;
+            #address-cells = <3>;
+            #size-cells = <2>;
+            ranges;
+
+            modem@0,0 {
+                compatible = "apple,ice18", "pci8086,7560";
+                reg = <0x20000 0x0 0x0 0x0 0x0>;
+                vbat-supply = <&bb_vbat>;
+                bb-on-gpios = <&smc_gpio 0x13 GPIO_ACTIVE_HIGH>;
+                shutdown-gpios = <&pinctrl_ap 7 GPIO_ACTIVE_LOW>;
+                reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+                reset-detect-gpios = <&pinctrl_ap 209 GPIO_ACTIVE_LOW>;
+                coredump-gpios = <&pinctrl_ap 210 GPIO_ACTIVE_HIGH>;
+                exton-gpios = <&smc_gpio 0x05 GPIO_ACTIVE_HIGH>;
+            };
+        };
+    };
