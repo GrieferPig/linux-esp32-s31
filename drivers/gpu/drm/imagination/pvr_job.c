@@ -331,11 +331,57 @@ struct pvr_job_data {
 	u32 sync_op_count;
 };
 
+/*
+ * Apple's path keeps the fences of its jobs on the shared buffers (dma-bufs) of
+ * the job's VM. The display waits for the write fences of a buffer before it
+ * scans it out (drm_gem_plane_helper_prepare_fb()), and a compositor that
+ * renders through Zink adds none to the buffers it imports, so the display
+ * showed its frames before the GPU had drawn all of their tiles: windows below
+ * and the wallpaper shone through. A job carries no list of the buffers it
+ * uses, so its fence goes on every shared buffer of its VM, as a write fence.
+ * Jobs do not wait for those fences themselves: a compositor would then wait
+ * for every client that maps one of its buffers.
+ */
+static bool pvr_gem_is_shared(struct drm_gem_object *obj)
+{
+	return obj->dma_buf || drm_gem_is_imported(obj);
+}
+
+/* Room for one fence of each job of the submission on every shared buffer. */
+static int pvr_apple_reserve_shared_fences(struct drm_exec *exec, u32 job_count)
+{
+	struct drm_gem_object *obj;
+
+	drm_exec_for_each_locked_object(exec, obj) {
+		int err;
+
+		if (!pvr_gem_is_shared(obj))
+			continue;
+		err = dma_resv_reserve_fences(obj->resv, job_count);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
+static void pvr_apple_add_shared_fences(struct drm_exec *exec, struct dma_fence *fence)
+{
+	struct drm_gem_object *obj;
+
+	drm_exec_for_each_locked_object(exec, obj) {
+		if (pvr_gem_is_shared(obj))
+			dma_resv_add_fence(obj->resv, fence, DMA_RESV_USAGE_WRITE);
+	}
+}
+
 /**
  * prepare_job_syncs() - Prepare all sync objects for a single job.
  * @pvr_file: PowerVR file.
  * @job_data: Precreated job and sync_ops array.
  * @signal_array: xarray to receive signal sync objects.
+ * @exec: The submission's locked objects.
+ * @job_count: Number of jobs in the submission.
  *
  * Returns:
  *  * 0 on success, or
@@ -346,7 +392,8 @@ struct pvr_job_data {
 static int
 prepare_job_syncs(struct pvr_file *pvr_file,
 		  struct pvr_job_data *job_data,
-		  struct xarray *signal_array)
+		  struct xarray *signal_array,
+		  struct drm_exec *exec, u32 job_count)
 {
 	struct dma_fence *finished_fence;
 	int err = pvr_sync_signal_array_collect_ops(signal_array,
@@ -385,6 +432,9 @@ prepare_job_syncs(struct pvr_file *pvr_file,
 		err = pvr_apple_job_add_deps(job_data->job);
 		if (err)
 			return err;
+		err = pvr_apple_reserve_shared_fences(exec, job_count);
+		if (err)
+			return err;
 	}
 
 	finished_fence = pvr_queue_job_arm(job_data->job);
@@ -404,6 +454,7 @@ prepare_job_syncs(struct pvr_file *pvr_file,
  * @job_data: Array of precreated jobs and their sync_ops.
  * @job_count: Number of jobs.
  * @signal_array: xarray to receive signal sync objects.
+ * @exec: The submission's locked objects.
  *
  * Returns:
  *  * 0 on success, or
@@ -413,11 +464,14 @@ static int
 prepare_job_syncs_for_each(struct pvr_file *pvr_file,
 			   struct pvr_job_data *job_data,
 			   u32 *job_count,
-			   struct xarray *signal_array)
+			   struct xarray *signal_array,
+			   struct drm_exec *exec)
 {
-	for (u32 i = 0; i < *job_count; i++) {
+	const u32 count = *job_count;
+
+	for (u32 i = 0; i < count; i++) {
 		int err = prepare_job_syncs(pvr_file, &job_data[i],
-					    signal_array);
+					    signal_array, exec, count);
 
 		if (err) {
 			*job_count = i;
@@ -624,12 +678,14 @@ prepare_job_resvs_for_each(struct drm_exec *exec, struct pvr_job_data *job_data,
 }
 
 static void
-update_job_resvs(struct pvr_job *job)
+update_job_resvs(struct pvr_job *job, struct drm_exec *exec)
 {
 	struct dma_fence *fence = &job->base.s_fence->finished;
 
 	dma_resv_add_fence(pvr_vm_get_dma_resv(job->ctx->vm_ctx), fence,
 			   DMA_RESV_USAGE_BOOKKEEP);
+	if (pvr_device_is_apple(job->pvr_dev))
+		pvr_apple_add_shared_fences(exec, fence);
 
 	if (job->hwrt) {
 		enum dma_resv_usage usage = job->type == DRM_PVR_JOB_TYPE_GEOMETRY ?
@@ -641,10 +697,11 @@ update_job_resvs(struct pvr_job *job)
 }
 
 static void
-update_job_resvs_for_each(struct pvr_job_data *job_data, u32 job_count)
+update_job_resvs_for_each(struct pvr_job_data *job_data, u32 job_count,
+			  struct drm_exec *exec)
 {
 	for (u32 i = 0; i < job_count; i++)
-		update_job_resvs(job_data[i].job);
+		update_job_resvs(job_data[i].job, exec);
 }
 
 static bool can_combine_jobs(struct pvr_job *a, struct pvr_job *b)
@@ -859,7 +916,7 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 
 	/* prepare_job_syncs arms jobs: residency failures must precede it. */
 	err = prepare_job_syncs_for_each(pvr_file, job_data, &args->jobs.count,
-					 &signal_array);
+					 &signal_array, &exec);
 	if (err)
 		goto out_exec_fini;
 
@@ -870,7 +927,7 @@ pvr_submit_jobs(struct pvr_device *pvr_dev, struct pvr_file *pvr_file,
 	/* Anything after that point must succeed because we start exposing job
 	 * finished fences to the outside world.
 	 */
-	update_job_resvs_for_each(job_data, args->jobs.count);
+	update_job_resvs_for_each(job_data, args->jobs.count, &exec);
 	push_jobs(job_data, args->jobs.count);
 	pvr_sync_signal_array_push_fences(&signal_array);
 	err = 0;
