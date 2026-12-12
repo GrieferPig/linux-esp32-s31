@@ -465,6 +465,16 @@ void ipc_imem_sys_devlink_close(struct iosm_devlink *ipc_devlink)
 void ipc_imem_sys_devlink_notify_rx(struct iosm_devlink *ipc_devlink,
 				    struct sk_buff *skb)
 {
+	unsigned long flags;
+
+	spin_lock_irqsave(&ipc_devlink->boot_port_lock, flags);
+	if (ipc_devlink->boot_port) {
+		wwan_port_rx(ipc_devlink->boot_port, skb);
+		spin_unlock_irqrestore(&ipc_devlink->boot_port_lock, flags);
+		return;
+	}
+	spin_unlock_irqrestore(&ipc_devlink->boot_port_lock, flags);
+
 	skb_queue_tail(&ipc_devlink->devlink_sio.rx_list, skb);
 	complete(&ipc_devlink->devlink_sio.read_sem);
 }

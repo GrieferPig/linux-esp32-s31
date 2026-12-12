@@ -13,6 +13,9 @@
 #include "iosm_ipc_trace.h"
 #include "iosm_ipc_debugfs.h"
 
+/* Apple ICE18 ARI control channel (pipes 2/3) uses 32 TDs each way. */
+#define IPC_MEM_MAX_TDS_APPLE_ARI 32
+
 /* Check the wwan ips if it is valid with Channel as input. */
 static int ipc_imem_check_wwan_ips(struct ipc_mem_channel *chnl)
 {
@@ -598,8 +601,14 @@ static void ipc_imem_run_state_worker(struct work_struct *instance)
 
 			if (ipc_imem->pcie->pci->device == INTEL_CP_DEVICE_7560_ID &&
 			    chnl_cfg_port.wwan_port_type == WWAN_PORT_XMMRPC) {
-				ctrl_chl_idx++;
-				continue;
+				if (!ipc_imem->pcie->is_apple_ice18) {
+					ctrl_chl_idx++;
+					continue;
+				}
+				chnl_cfg_port.ul_nr_of_entries =
+					IPC_MEM_MAX_TDS_APPLE_ARI;
+				chnl_cfg_port.dl_nr_of_entries =
+					IPC_MEM_MAX_TDS_APPLE_ARI;
 			}
 
 			if (ipc_imem->pcie->pci->device == INTEL_CP_DEVICE_7360_ID &&
