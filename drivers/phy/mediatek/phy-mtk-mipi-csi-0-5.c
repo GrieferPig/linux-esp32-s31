@@ -74,6 +74,7 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 {
 	struct mtk_mipi_cdphy_port *port = phy_get_drvdata(phy);
 	void __iomem *base = port->base;
+	bool two_d1c = port->num_lanes == 2;
 
 	/*
 	 * The driver currently supports DPHY and CD-PHY phys,
@@ -89,19 +90,25 @@ static int mtk_mipi_phy_power_on(struct phy *phy)
 	/*
 	 * Lane configuration:
 	 *
-	 * Only 4 data + 1 clock is supported for now with the following mapping:
+	 * 4 data + 1 clock (4D1C) with the following mapping:
 	 *
 	 * CSIXA_LNR0 --> D2
 	 * CSIXA_LNR1 --> D0
 	 * CSIXA_LNR2 --> C
 	 * CSIXB_LNR0 --> D1
 	 * CSIXB_LNR1 --> D3
+	 *
+	 * or, with num-lanes = <2>, 2 data + 1 clock (2D1C) on the CSIXA half
+	 * with the clock on CSIXA_LNR1, as the Fire HD 8 Plus (2020) wires its
+	 * rear camera. CSIXB is left with no clock lane: putting CSIXB_LNR1 in
+	 * clock mode as well stops CSIXA from receiving anything. The CSIXB
+	 * half on its own (CSI0B) is not supported yet.
 	 */
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKMODE_EN, 0);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L0_CKSEL, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, 0);
+	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKMODE_EN, two_d1c);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L1_CKSEL, 1);
-	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, 1);
+	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKMODE_EN, !two_d1c);
 	mtk_phy_update_field(base + MIPI_RX_ANA00_CSIXA, RG_CSIXA_DPHY_L2_CKSEL, 1);
 
 	mtk_phy_update_field(base + CSIXB_OFFSET + MIPI_RX_ANA00_CSIXA,
@@ -181,8 +188,8 @@ static struct phy *mtk_mipi_cdphy_xlate(struct device *dev,
 		switch (args->args[0]) {
 		case PHY_TYPE_DPHY:
 			priv->mode = DPHY;
-			if (priv->num_lanes != 4) {
-				dev_err(dev, "Only 4D1C mode is supported for now!\n");
+			if (priv->num_lanes != 4 && priv->num_lanes != 2) {
+				dev_err(dev, "Only 4D1C and 2D1C modes are supported\n");
 				return ERR_PTR(-EINVAL);
 			}
 			break;
@@ -263,6 +270,8 @@ static int mtk_mipi_cdphy_probe(struct platform_device *pdev)
 
 	port->phy = phy;
 	phy_set_drvdata(phy, port);
+	/* Tells the CSI receiver whether the port runs in 4D1C or 2D1C mode */
+	phy_set_bus_width(phy, port->num_lanes);
 
 	phy_provider = devm_of_phy_provider_register(dev, mtk_mipi_cdphy_xlate);
 	if (IS_ERR(phy_provider)) {

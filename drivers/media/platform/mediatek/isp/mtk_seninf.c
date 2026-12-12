@@ -452,8 +452,8 @@ static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
 	if (priv->inputs[CSI_PORT_0].phy) {
 		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_0];
 
-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
-				  DPHY_MODE, 0 /* 4D1C */);
+		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0, DPHY_MODE,
+				  input->phy_mode == SENINF_PHY_MODE_2D1C);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
 				  CK_SEL_1, input->bus.clock_lane);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI0,
@@ -466,8 +466,8 @@ static void mtk_seninf_csi2_setup_phy(struct mtk_seninf *priv)
 	if (priv->inputs[CSI_PORT_1].phy) {
 		const struct mtk_seninf_input *input = &priv->inputs[CSI_PORT_1];
 
-		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
-				  DPHY_MODE, 0 /* 4D1C */);
+		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1, DPHY_MODE,
+				  input->phy_mode == SENINF_PHY_MODE_2D1C);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
 				  CK_SEL_1, input->bus.clock_lane);
 		mtk_seninf_update(priv, SENINF_TOP_PHY_SENINF_CTL_CSI1,
@@ -1142,7 +1142,9 @@ static int mtk_seninf_fwnode_parse(struct device *dev, unsigned int id)
 		ret = PTR_ERR(input->phy);
 		goto out;
 	}
-	input->phy_mode = SENINF_PHY_MODE_4D1C;
+	/* The PHY reports a bus width of 2 lanes in 2D1C mode. */
+	input->phy_mode = phy_get_bus_width(input->phy) == 2 ?
+			  SENINF_PHY_MODE_2D1C : SENINF_PHY_MODE_4D1C;
 
 	asd->input = input;
 
