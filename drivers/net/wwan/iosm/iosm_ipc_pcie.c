@@ -10,6 +10,7 @@
 #include <linux/suspend.h>
 #include <net/rtnetlink.h>
 
+#include "iosm_ipc_devlink.h"
 #include "iosm_ipc_imem.h"
 #include "iosm_ipc_pcie.h"
 #include "iosm_ipc_protocol.h"
@@ -331,6 +332,16 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 		goto imem_init_fail;
 	}
 
+	if (ipc_pcie_is_xmm7480(ipc_pcie) &&
+	    test_bit(IOSM_DEVLINK_INIT, &ipc_pcie->imem->flag)) {
+		ret = ipc_xmmboot_register(ipc_pcie->imem);
+		if (ret) {
+			ipc_pcie_cleanup(ipc_pcie);
+			ipc_pcie_deinit(ipc_pcie);
+			return ret;
+		}
+	}
+
 	return 0;
 
 imem_init_fail:
@@ -347,6 +358,7 @@ ret_fail:
 static const struct pci_device_id iosm_ipc_ids[] = {
 	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7560_ID) },
 	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7360_ID) },
+	{ PCI_DEVICE(PCI_VENDOR_ID_INTEL, INTEL_CP_DEVICE_7480_ID) },
 	{}
 };
 MODULE_DEVICE_TABLE(pci, iosm_ipc_ids);

@@ -298,6 +298,7 @@ enum ipc_phase {
  * @ipc_requested_state:	Expected IPC state on CP.
  * @channels:			Channel list with UL/DL pipe pairs.
  * @ipc_devlink:		IPC Devlink data structure pointer
+ * @rom_port:			Temporary XMM7480 firmware download port
  * @ipc_status:			local ipc_status
  * @nr_of_channels:		number of configured channels
  * @startup_timer:		startup timer for NAND support.
@@ -348,6 +349,7 @@ struct iosm_imem {
 	enum ipc_mem_device_ipc_state ipc_requested_state;
 	struct ipc_mem_channel channels[IPC_MEM_MAX_CHANNELS];
 	struct iosm_devlink *ipc_devlink;
+	struct wwan_port __rcu *rom_port;
 	u32 ipc_status;
 	u32 nr_of_channels;
 	struct hrtimer startup_timer;

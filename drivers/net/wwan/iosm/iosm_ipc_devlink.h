@@ -156,6 +156,7 @@ struct iosm_coredump_file_info {
  * struct iosm_devlink - IOSM Devlink structure
  * @devlink_sio:        SIO instance for read/write functionality
  * @imem:               Shared memory context, available during probe
+ * @boot_failed:        Transfer failed and the boot stream is no longer usable
  * @pcie:               Pointer to PCIe component
  * @dev:                Pointer to device struct
  * @devlink_ctx:	Pointer to devlink context
@@ -170,6 +171,7 @@ struct iosm_coredump_file_info {
 struct iosm_devlink {
 	struct iosm_devlink_sio devlink_sio;
 	struct iosm_imem *imem;
+	bool boot_failed;
 	struct iosm_pcie *pcie;
 	struct device *dev;
 	struct devlink *devlink_ctx;
@@ -203,6 +205,8 @@ struct iosm_rpsi_cmd {
 	__le16	cmd;
 	__le16	crc;
 };
+
+int ipc_xmmboot_register(struct iosm_imem *imem);
 
 struct iosm_devlink *ipc_devlink_init(struct iosm_imem *ipc_imem);
 

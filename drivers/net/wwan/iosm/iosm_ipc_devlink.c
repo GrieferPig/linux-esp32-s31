@@ -2,8 +2,10 @@
 /*
  * Copyright (C) 2020-2021 Intel Corporation.
  */
+#include <linux/capability.h>
 #include <linux/sizes.h>
 #include <linux/vmalloc.h>
+#include <linux/wwan.h>
 
 #include "iosm_ipc_chnl_cfg.h"
 #include "iosm_ipc_coredump.h"
@@ -332,6 +334,99 @@ static void ipc_devlink_destroy_region(struct iosm_devlink *ipc_devlink)
 		devlink_region_destroy(ipc_devlink->cd_regions[i]);
 }
 
+/* The XMM7480 boots signed images into RAM through a request/reply
+ * protocol. The ROM accepts one PSI, then the boot loader requests
+ * the remaining images. It has no devlink flash update operation.
+ */
+static int ipc_xmmboot_start(struct wwan_port *port)
+{
+	struct iosm_devlink *link = wwan_port_get_drvdata(port);
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+
+	if (rcu_access_pointer(link->imem->rom_port) != port)
+		return -EAGAIN;
+
+	return link->boot_failed ? -EIO : 0;
+}
+
+static void ipc_xmmboot_stop(struct wwan_port *port)
+{
+	/* The transport belongs to the boot phase, not an open file. */
+}
+
+static int ipc_xmmboot_tx(struct wwan_port *port, struct sk_buff *skb)
+{
+	/* A write is complete only when the modem acknowledges it. */
+	return -EOPNOTSUPP;
+}
+
+static int ipc_xmmboot_tx_blocking(struct wwan_port *port, struct sk_buff *skb)
+{
+	struct iosm_devlink *link = wwan_port_get_drvdata(port);
+	int ret;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+
+	if (!skb->len || skb->len > SZ_1M || skb_is_nonlinear(skb))
+		return -EMSGSIZE;
+
+	if (link->boot_failed)
+		return -EIO;
+
+	switch (READ_ONCE(link->imem->phase)) {
+	case IPC_P_ROM:
+	case IPC_P_PSI:
+	case IPC_P_EBL:
+		break;
+	default:
+		return -ENODEV;
+	}
+
+	ret = ipc_imem_sys_devlink_write(link, skb->data, skb->len);
+	if (ret) {
+		/* A late completion must never acknowledge another write. */
+		link->boot_failed = true;
+		return ret < 0 ? ret : -EIO;
+	}
+
+	consume_skb(skb);
+	return 0;
+}
+
+static const struct wwan_port_ops ipc_xmmboot_ops = {
+	.start = ipc_xmmboot_start,
+	.stop = ipc_xmmboot_stop,
+	.tx = ipc_xmmboot_tx,
+	.tx_blocking = ipc_xmmboot_tx_blocking,
+};
+
+int ipc_xmmboot_register(struct iosm_imem *imem)
+{
+	struct wwan_port *port;
+
+	port = wwan_create_port(imem->dev, WWAN_PORT_XMMBOOT, &ipc_xmmboot_ops,
+				NULL, imem->ipc_devlink);
+	if (IS_ERR(port))
+		return PTR_ERR(port);
+
+	rcu_assign_pointer(imem->rom_port, port);
+	return 0;
+}
+
+static void ipc_xmmboot_unregister(struct iosm_imem *imem)
+{
+	struct wwan_port *port;
+
+	port = rcu_replace_pointer(imem->rom_port, NULL, true);
+	if (port) {
+		synchronize_rcu();
+		wwan_remove_port(port);
+	}
+}
+
 /**
  * ipc_devlink_init - Initialize/register devlink to IOSM driver
  * @ipc_imem:   Pointer to struct iosm_imem
@@ -345,6 +440,17 @@ struct iosm_devlink *ipc_devlink_init(struct iosm_imem *ipc_imem)
 	struct devlink *devlink_ctx;
 	int rc;
 
+	if (ipc_chnl_cfg_get(&chnl_cfg_flash, IPC_MEM_CTRL_CHL_ID_7) < 0)
+		return NULL;
+
+	if (ipc_pcie_is_xmm7480(ipc_imem->pcie)) {
+		ipc_devlink = kzalloc_obj(*ipc_devlink);
+		if (!ipc_devlink)
+			return NULL;
+
+		goto init_channel;
+	}
+
 	devlink_ctx = devlink_alloc(&devlink_flash_ops,
 				    sizeof(struct iosm_devlink),
 				    ipc_imem->dev);
@@ -355,8 +461,6 @@ struct iosm_devlink *ipc_devlink_init(struct iosm_imem *ipc_imem)
 
 	ipc_devlink = devlink_priv(devlink_ctx);
 	ipc_devlink->devlink_ctx = devlink_ctx;
-	ipc_devlink->imem = ipc_imem;
-	ipc_devlink->pcie = ipc_imem->pcie;
 	ipc_devlink->dev = ipc_imem->dev;
 
 	rc = devlink_params_register(devlink_ctx, iosm_devlink_params,
@@ -376,9 +480,10 @@ struct iosm_devlink *ipc_devlink_init(struct iosm_imem *ipc_imem)
 		goto region_create_fail;
 	}
 
-	if (ipc_chnl_cfg_get(&chnl_cfg_flash, IPC_MEM_CTRL_CHL_ID_7) < 0)
-		goto chnl_get_fail;
-
+init_channel:
+	ipc_devlink->imem = ipc_imem;
+	ipc_devlink->pcie = ipc_imem->pcie;
+	ipc_devlink->dev = ipc_imem->dev;
 	ipc_imem_channel_init(ipc_imem, IPC_CTYPE_CTRL,
 			      chnl_cfg_flash, IRQ_MOD_OFF);
 
@@ -386,13 +491,11 @@ struct iosm_devlink *ipc_devlink_init(struct iosm_imem *ipc_imem)
 	init_completion(&ipc_devlink->devlink_sio.read_sem);
 	skb_queue_head_init(&ipc_devlink->devlink_sio.rx_list);
 
-	devlink_register(devlink_ctx);
-	dev_dbg(ipc_devlink->dev, "iosm devlink register success");
+	if (ipc_devlink->devlink_ctx)
+		devlink_register(ipc_devlink->devlink_ctx);
 
 	return ipc_devlink;
 
-chnl_get_fail:
-	ipc_devlink_destroy_region(ipc_devlink);
 region_create_fail:
 	devlink_params_unregister(devlink_ctx, iosm_devlink_params,
 				  ARRAY_SIZE(iosm_devlink_params));
@@ -409,6 +512,14 @@ devlink_alloc_fail:
 void ipc_devlink_deinit(struct iosm_devlink *ipc_devlink)
 {
 	struct devlink *devlink_ctx = ipc_devlink->devlink_ctx;
+
+	if (!devlink_ctx) {
+		ipc_xmmboot_unregister(ipc_devlink->imem);
+		ipc_imem_sys_devlink_close(ipc_devlink);
+		skb_queue_purge(&ipc_devlink->devlink_sio.rx_list);
+		kfree(ipc_devlink);
+		return;
+	}
 
 	devlink_unregister(devlink_ctx);
 	ipc_devlink_destroy_region(ipc_devlink);
