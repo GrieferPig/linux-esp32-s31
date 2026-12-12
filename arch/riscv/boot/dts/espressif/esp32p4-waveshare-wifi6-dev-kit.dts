@@ -308,11 +308,11 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 };
 
 /*
- * The camera is optional and should be enabled only when attached.
+ * Enable the onboard MIPI-CSI OV5647 camera by default alongside MIPI-DSI.
  * TRM ch.34 CSI Bridge: CSI_BRIG_CSI_EN_REG.CSI_BRIG_CSI_BRIG_EN.
  */
 &{/soc/i2c@500c5000/camera@36} {
-	status = "disabled";
+	status = "okay";
 };
 
 /* Board wiring and enabled peripherals. */
@@ -393,6 +393,14 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 };
 
 &pcnt {
+	status = "okay";
+};
+
+&{/soc/rmt@500a2000} {
+	status = "okay";
+};
+
+&lcdcam {
 	status = "okay";
 };
 
