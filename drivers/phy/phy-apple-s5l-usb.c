@@ -215,6 +215,8 @@ struct s5l_usbphy {
 	struct clk *refclk;
 	struct clk_bulk_data gates[3];	/* uperf, otg, usbreg; optional */
 	const struct s5l_usbphy_soc_data *data;
+	u32 uotgtune1_device;
+	u32 uotgtune2_device;
 	struct mutex lock;
 	unsigned int init_users;
 	struct phy *phys[3];		/* [0] OTG, [1] host/HSIC, [2] OHCI0 */
@@ -304,8 +306,8 @@ static bool s5l_usbphy_is_ready(struct s5l_usbphy *p)
 	       (readl(p->base + OPHYCLK) & OPHYCLK_CLKSEL_MASK) == clksel &&
 	       readl(p->base + OPHYPWR) == OPHYPWR_ACTIVE &&
 	       !(readl(p->base + ORSTCON) & ORSTCON_PHYSWRESET) &&
-	       readl(p->base + OPHY_UOTGTUNE1) == p->data->uotgtune1_device &&
-	       readl(p->base + OPHY_UOTGTUNE2) == OPHY_UOTGTUNE2_DEVICE &&
+	       readl(p->base + OPHY_UOTGTUNE1) == p->uotgtune1_device &&
+	       readl(p->base + OPHY_UOTGTUNE2) == p->uotgtune2_device &&
 	       readl(p->base + OPHYUNK4) == OPHYUNK4_START;
 }
 
@@ -323,8 +325,8 @@ static int s5l_usbphy_cold_init(struct s5l_usbphy *p)
 	writel(OPHYUNK4_START, p->base + OPHYUNK4);
 	writel(OPHYPWR_ACTIVE, p->base + OPHYPWR);
 	writel(OPHYUNK1_START, p->base + OPHYUNK1);
-	writel(p->data->uotgtune1_device, p->base + OPHY_UOTGTUNE1);
-	writel(OPHY_UOTGTUNE2_DEVICE, p->base + OPHY_UOTGTUNE2);
+	writel(p->uotgtune1_device, p->base + OPHY_UOTGTUNE1);
+	writel(p->uotgtune2_device, p->base + OPHY_UOTGTUNE2);
 	if (p->data->hsic_tuning)
 		writel(p->data->hsic_tuning, p->base + OPHY_HSICTUNE);
 	udelay(10);
@@ -399,8 +401,8 @@ static int s5l_usbphy_init(struct phy *phy)
 		writel(0xc, p->base + 0x14);
 		writel(OPHYUNK1_START | OPHYUNK1_OTG_ENABLE, p->base + OPHYUNK1);
 		writel(0xc00, p->base + 0x20);
-		writel(p->data->uotgtune1_device, p->base + OPHY_UOTGTUNE1);
-		writel(OPHY_UOTGTUNE2_DEVICE, p->base + OPHY_UOTGTUNE2);
+		writel(p->uotgtune1_device, p->base + OPHY_UOTGTUNE1);
+		writel(p->uotgtune2_device, p->base + OPHY_UOTGTUNE2);
 		writel(OPHYUNK4_START, p->base + OPHYUNK4);
 		writel(OPHYPWR_ACTIVE, p->base + OPHYPWR);
 		udelay(100);
@@ -915,6 +917,12 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 	p->data = device_get_match_data(&pdev->dev);
 	if (!p->data)
 		p->data = &s5l8940x_usbphy_data;
+	p->uotgtune1_device = p->data->uotgtune1_device;
+	p->uotgtune2_device = OPHY_UOTGTUNE2_DEVICE;
+	of_property_read_u32(pdev->dev.of_node, "apple,uotgtune1-device",
+			     &p->uotgtune1_device);
+	of_property_read_u32(pdev->dev.of_node, "apple,uotgtune2-device",
+			     &p->uotgtune2_device);
 	mutex_init(&p->lock);
 	if (p->data->cold_init) {
 		p->refclk = devm_clk_get(&pdev->dev, "ref");
