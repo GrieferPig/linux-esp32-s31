@@ -162,12 +162,25 @@
 		enable-active-high;
 		off-on-delay-us = <2500>;
 	};
+
+	/*
+	 * Battery rail feeding the baseband directly (SMC gP13 switches it
+	 * via bb_on); giving the modem node a supply makes pci-pwrctrl
+	 * create its power-control device.
+	 */
+	bb_vbat: regulator-baseband-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "baseband-vbat";
+		regulator-always-on;
+		regulator-boot-on;
+	};
 };
 
 &pcie0 {
-	iommu-map = <0x100 &dart_apcie2 0 1>;
+	iommu-map = <0x100 &dart_apcie2 0 1>,
+		    <0x200 &dart_apcie3 0 1>;
 	iommu-map-mask = <0xff00>;
-	pinctrl-0 = <&wifi_clkreq>;
+	pinctrl-0 = <&wifi_clkreq>, <&bb_clkreq>;
 	pinctrl-names = "default";
 	status = "okay";
 
@@ -200,15 +213,64 @@
 			brcm,ccode-map-trivial;
 		};
 	};
+
+	/*
+	 * Cellular modem (ADT /arm-io/apcie/pci-bridge3 and /baseband):
+	 * Intel XMM7560 ("ice18") on PCIe port 3 behind dart-apcie3,
+	 * PERST# on AP GPIO 107, CLKREQ# on 102, bb_on on SMC gP13,
+	 * pmu_exton (host-wake input) on SMC gP05, bb_rst on AP GPIO 207,
+	 * reset_det on 209, coredump on 210. Kept disabled until full boot
+	 * and s2idle coexistence with Wi-Fi is verified on hardware.
+	 */
+	port03: pci@3,0 {
+		device_type = "pci";
+		reg = <0x1800 0x0 0x0 0x0 0x0>;
+		bus-range = <2 2>;
+		max-link-speed = <2>;
+		reset-gpios = <&pinctrl_ap 107 GPIO_ACTIVE_LOW>;
+		status = "okay";
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port03 0 0 0 0>,
+				<0 0 0 2 &port03 0 0 0 1>,
+				<0 0 0 3 &port03 0 0 0 2>,
+				<0 0 0 4 &port03 0 0 0 3>;
+
+		baseband: modem@0,0 {
+			compatible = "apple,ice18", "pci8086,7560";
+			reg = <0x20000 0x0 0x0 0x0 0x0>;
+			vbat-supply = <&bb_vbat>;
+			bb-on-gpios = <&smc_gpio 0x13 GPIO_ACTIVE_HIGH>;
+			shutdown-gpios = <&pinctrl_ap 7 GPIO_ACTIVE_LOW>;
+			reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+			reset-detect-gpios = <&pinctrl_ap 209 GPIO_ACTIVE_LOW>;
+			coredump-gpios = <&pinctrl_ap 210 GPIO_ACTIVE_HIGH>;
+			exton-gpios = <&smc_gpio 0x05 GPIO_ACTIVE_HIGH>;
+		};
+	};
 };
 
 &dart_apcie2 {
 	status = "okay";
 };
 
+&dart_apcie3 {
+	status = "okay";
+};
+
 &pinctrl_ap {
 	wifi_clkreq: wifi-clkreq-pins {
 		pinmux = <APPLE_PINMUX(101, 1)>;
+	};
+
+	bb_clkreq: baseband-clkreq-pins {
+		pinmux = <APPLE_PINMUX(102, 1)>;
 	};
 };
 
