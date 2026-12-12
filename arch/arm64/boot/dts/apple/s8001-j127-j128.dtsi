@@ -317,6 +317,12 @@
 		compatible = "apple,aria-pmic-bl";
 		reg = <0xb00 0x2>;
 	};
+
+	/* ADT isp function-cam1_ldo: Aria pmuL(0x208), LDO9 (reg 0x313 bit 0). */
+	cam1: regulator-cam1 {
+		compatible = "apple,aria-cam1-regulator";
+		regulator-name = "cam1";
+	};
 };
 
 /*
@@ -341,4 +347,60 @@
 
 &wifi {
 	compatible = "pci14e4,43dc";
+};
+
+/*
+ * The cameras (ADT isp, verified on J128 iPadOS 16.7.16 20H392): rails
+ * cam_avdd_ldo AP GPIO 209, cam0_ldo AP GPIO 88, cam1_ldo Aria pmuL(0x208).
+ * Rear camera (channel 0: shutdown GPIO 9, clock pad 10, refclk 0), front
+ * camera (channel 1: shutdown GPIO 13, clock pad 14, refclk 1); torch
+ * enable GPIO 17. Each board file sets its ADT sensor-type as
+ * apple,platform-id and enables the ISP and its DART.
+ */
+/ {
+	cam_avdd: regulator-cam-avdd {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-avdd";
+		gpio = <&pinctrl_ap 209 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+
+	cam0: regulator-cam0 {
+		compatible = "regulator-fixed";
+		regulator-name = "cam0";
+		gpio = <&pinctrl_ap 88 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
+&pinctrl_ap {
+	/* ADT isp function-sensor_extclk and _extclk2 */
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(10, 0)>,
+			 <APPLE_PINMUX(14, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(10, 1)>,
+			 <APPLE_PINMUX(14, 1)>;
+	};
+
+	isp_refclk_f2: isp-refclk-f2-pins {
+		pinmux = <APPLE_PINMUX(10, 2)>,
+			 <APPLE_PINMUX(14, 2)>;
+	};
+};
+
+&isp {
+	cam-avdd-supply = <&cam_avdd>;
+	cam0-supply = <&cam0>;
+	cam1-supply = <&cam1>;
+	rear-shutdown-gpios = <&pinctrl_ap 9 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 13 GPIO_ACTIVE_HIGH>;
+	strobe-gpios = <&pinctrl_ap 17 GPIO_ACTIVE_HIGH>;
+	pinctrl-names = "default", "func1", "func2";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	pinctrl-2 = <&isp_refclk_f2>;
+	firmware-name = "apple/isp-s8000.bin";
 };
