@@ -185,6 +185,9 @@ static const struct mfd_cell mt6357_devs[] = {
 		.num_resources = ARRAY_SIZE(mt6357_keys_resources),
 		.resources = mt6357_keys_resources,
 		.of_compatible = "mediatek,mt6357-keys"
+	}, {
+		.name = "mt6357-battery",
+		.of_compatible = "mediatek,mt6357-battery"
 	},
 };
 
