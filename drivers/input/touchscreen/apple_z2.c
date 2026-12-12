@@ -115,7 +115,6 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_J172_WATCH_MISSES       2
 #define APPLE_Z2_J172_WATCH_RESTARTS     2
 #define APPLE_Z2_J172_WATCH_OFF_MS       500
-
 #define APPLE_Z2_CMD_SIZE                16
 #define APPLE_Z2_RAW_XFER_MAX_SIZE       64
 #define APPLE_Z2_GEN2_MIN_RESULT_SIZE    64
@@ -324,8 +323,6 @@ struct apple_z2 {
 	unsigned int watch_misses;
 	unsigned int watch_restarts;	/* per probe or resume */
 	bool irq_frame;		/* an interrupt delivered a report */
-	bool kept_powered;	/* iPad 7: suspended without a power-off */
-	bool wake_due;		/* iPad 7: resumed powered, wake in complete() */
 	struct delayed_work j72_work;
 	struct delayed_work reset_work;
 	struct apple_z2_j72_recovery j72_recovery;
@@ -6706,33 +6703,6 @@ static int apple_z2_suspend(struct device *dev)
 	/* A controller still booting from the last resume stops first */
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
-	if (apple_z2_is_j172(z2) && z2->booted) {
-		bool irq_on;
-
-		/*
-		 * iPad 7: keep the controller powered and booted, so touch is
-		 * back at once after the wake instead of after a 3 s firmware
-		 * boot. Only the interrupt is masked. Measured on a J171, this
-		 * costs about 7 mA in s2idle (144 against 137 mA).
-		 */
-		mutex_lock(&z2->io_lock);
-		z2->stopping = true;
-		irq_on = z2->irq_on;
-		z2->irq_on = false;
-		mutex_unlock(&z2->io_lock);
-		cancel_delayed_work_sync(&z2->watch_work);
-		if (irq_on)
-			disable_irq(z2->spidev->irq);
-		mutex_lock(&z2->io_lock);
-		if (z2->booted) {
-			apple_z2_release_contacts(z2);
-			z2->kept_powered = true;
-			mutex_unlock(&z2->io_lock);
-			dev_dbg(&z2->spidev->dev, "suspend: controller kept powered\n");
-			return 0;
-		}
-		mutex_unlock(&z2->io_lock);
-	}
 	apple_z2_stop(z2);
 
 	return 0;
@@ -6782,11 +6752,6 @@ static int apple_z2_resume(struct device *dev)
 	z2->stopping = false;
 	z2->recovering = false;
 	z2->watch_restarts = 0;
-	if (z2->kept_powered) {
-		z2->kept_powered = false;
-		z2->wake_due = true;
-		return 0;
-	}
 	z2->boot_due = true;
 	return 0;
 }
@@ -6795,46 +6760,9 @@ static int apple_z2_resume(struct device *dev)
 static void __maybe_unused apple_z2_complete(struct device *dev)
 {
 	struct apple_z2 *z2 = spi_get_drvdata(to_spi_device(dev));
-	int error;
 
 	if (apple_z2_spi_uses_d21_backend(to_spi_device(dev))) {
 		apple_z2_d21_complete(dev);
-		return;
-	}
-	if (z2->wake_due) {
-		/*
-		 * Powered through the sleep: unmask, and read at once what
-		 * the controller queued while the interrupt was masked. The
-		 * post-boot check reboots it if it no longer answers.
-		 */
-		z2->wake_due = false;
-		mutex_lock(&z2->io_lock);
-		z2->irq_frame = false;
-		z2->watch_polls = 0;
-		z2->watch_misses = 0;
-		/*
-		 * Without a wake the controller raises interrupts after the
-		 * sleep but queues no reports: send the wake and report setup
-		 * a boot ends with. If it does not answer, boot it.
-		 */
-		z2->protocol_state = APPLE_Z2_STATE_RUNTIME;
-		error = apple_z2_j172_init_writes_locked(z2);
-		if (!error)
-			apple_z2_irq_on(z2);
-		mutex_unlock(&z2->io_lock);
-		if (error) {
-			dev_warn(&z2->spidev->dev,
-				 "touch wake after sleep failed: %d, restarting\n",
-				 error);
-			apple_z2_stop(z2);
-			/* as resume() leaves it for a boot */
-			z2->stopping = false;
-			z2->recovering = false;
-			queue_work(system_dfl_wq, &z2->resume_work);
-			return;
-		}
-		mod_delayed_work(system_dfl_wq, &z2->watch_work, 0);
-		dev_dbg(&z2->spidev->dev, "resume: controller was kept powered, woken\n");
 		return;
 	}
 	if (!z2->boot_due)
