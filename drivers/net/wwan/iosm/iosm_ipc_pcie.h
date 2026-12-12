@@ -15,6 +15,7 @@
 /* Device ID */
 #define INTEL_CP_DEVICE_7560_ID 0x7560
 #define INTEL_CP_DEVICE_7360_ID 0x7360
+#define INTEL_CP_DEVICE_7480_ID 0x7480
 
 /* Define for BAR area usage */
 #define IPC_DOORBELL_BAR0 0
@@ -78,6 +79,11 @@ struct iosm_pcie {
 	enum ipc_pcie_sleep_state d3l2_support;
 	bool is_apple_ice18;
 };
+
+static inline bool ipc_pcie_is_xmm7480(const struct iosm_pcie *pcie)
+{
+	return pcie->pci->device == INTEL_CP_DEVICE_7480_ID;
+}
 
 /**
  * struct ipc_skb_cb - Struct definition of the socket buffer which is mapped to
