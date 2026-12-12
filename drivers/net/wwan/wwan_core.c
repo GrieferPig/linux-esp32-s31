@@ -355,6 +355,10 @@ static const struct {
 		.name = "SAHARA",
 		.devsuf = "sahara",
 	},
+	[WWAN_PORT_XMMBOOT] = {
+		.name = "XMMBOOT",
+		.devsuf = "xmmboot",
+	},
 };
 
 static ssize_t type_show(struct device *dev, struct device_attribute *attr,
