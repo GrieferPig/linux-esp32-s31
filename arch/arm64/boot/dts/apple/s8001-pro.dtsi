@@ -120,6 +120,12 @@
 				};
 			};
 		};
+
+		/* The Aria PMIC powers the tablet off; the Lightning charger can keep it on. */
+		poweroff {
+			compatible = "apple,d2257-poweroff";
+			power-supplies = <&tristar_charger>;
+		};
 	};
 };
 
