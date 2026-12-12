@@ -6,6 +6,8 @@
 #ifndef _IOSM_IPC_DEVLINK_H_
 #define _IOSM_IPC_DEVLINK_H_
 
+#include <linux/spinlock.h>
+#include <linux/wwan.h>
 #include <net/devlink.h>
 
 #include "iosm_ipc_imem.h"
@@ -161,6 +163,8 @@ struct iosm_coredump_file_info {
  * @cd_file_info:	coredump file info
  * @iosm_devlink_mdm_coredump:	region ops for coredump collection
  * @cd_regions:		coredump regions
+ * @boot_port_lock:	Protects @boot_port against concurrent RX delivery
+ * @boot_port:		WWAN XMMBOOT port for post-PSI vendor boot protocols
  */
 struct iosm_devlink {
 	struct iosm_devlink_sio devlink_sio;
@@ -172,6 +176,8 @@ struct iosm_devlink {
 	struct iosm_coredump_file_info *cd_file_info;
 	struct devlink_region_ops iosm_devlink_mdm_coredump[IOSM_NOF_CD_REGION];
 	struct devlink_region *cd_regions[IOSM_NOF_CD_REGION];
+	spinlock_t boot_port_lock;	/* protects boot_port */
+	struct wwan_port *boot_port;
 };
 
 /**

@@ -60,6 +60,7 @@ enum ipc_pcie_sleep_state {
  * @doorbell_capture:		doorbell capture resgister
  * @suspend:			S2IDLE sleep/active
  * @d3l2_support:		Read WWAN RTD3 BIOS setting for D3L2 support
+ * @is_apple_ice18:		True for Apple ICE18 (Intel XMM7560) modems
  */
 struct iosm_pcie {
 	struct pci_dev *pci;
@@ -75,6 +76,7 @@ struct iosm_pcie {
 	u32 doorbell_capture;
 	unsigned long suspend;
 	enum ipc_pcie_sleep_state d3l2_support;
+	bool is_apple_ice18;
 };
 
 /**
