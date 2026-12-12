@@ -15,9 +15,36 @@
 #define CONSUME_STATE (0)
 #define IPC_PM_ACTIVE (1)
 
+#define XMM7480_HPDA_DL_SYNC	BIT(0)
+#define XMM7480_HPDA_TD		BIT(1)
+#define XMM7480_HPDA_MSG	BIT(2)
+
+static void ipc_pm_xmm7480_queue(struct iosm_pm *pm, u32 identifier)
+{
+	switch (identifier) {
+	case IPC_HP_MR:
+		atomic_or(XMM7480_HPDA_MSG, &pm->hpda_flags);
+		break;
+	case IPC_HP_DL_SYNC:
+		atomic_or(XMM7480_HPDA_DL_SYNC, &pm->hpda_flags);
+		break;
+	case IPC_HP_PM_TRIGGER:
+		/* Replay the reasons collected while the link was asleep. */
+		break;
+	default:
+		atomic_or(XMM7480_HPDA_TD, &pm->hpda_flags);
+		break;
+	}
+}
+
 void ipc_pm_signal_hpda_doorbell(struct iosm_pm *ipc_pm, u32 identifier,
 				 bool host_slp_check)
 {
+	bool xmm7480 = ipc_pcie_is_xmm7480(ipc_pm->pcie);
+
+	if (xmm7480)
+		ipc_pm_xmm7480_queue(ipc_pm, identifier);
+
 	if (host_slp_check && ipc_pm->host_pm_state != IPC_MEM_HOST_PM_ACTIVE &&
 	    ipc_pm->host_pm_state != IPC_MEM_HOST_PM_ACTIVE_WAIT) {
 		ipc_pm->pending_hpda_update = true;
@@ -36,7 +63,15 @@ void ipc_pm_signal_hpda_doorbell(struct iosm_pm *ipc_pm, u32 identifier,
 	ipc_pm->pending_hpda_update = false;
 
 	/* Trigger the irq towards CP */
-	ipc_cp_irq_hpda_update(ipc_pm->pcie, identifier);
+	if (xmm7480) {
+		u32 flags = atomic_xchg(&ipc_pm->hpda_flags, 0);
+		u32 seq = atomic_inc_return(&ipc_pm->hpda_seq);
+
+		ipc_doorbell_fire(ipc_pm->pcie, IPC_DOORBELL_IRQ_HPDA,
+				  (seq << 16) | (flags ?: XMM7480_HPDA_TD));
+	} else {
+		ipc_cp_irq_hpda_update(ipc_pm->pcie, identifier);
+	}
 
 	ipc_pm_trigger(ipc_pm, IPC_PM_UNIT_IRQ, false);
 }

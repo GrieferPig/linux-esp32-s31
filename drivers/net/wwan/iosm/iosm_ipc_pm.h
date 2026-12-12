@@ -94,6 +94,8 @@ enum ipc_mem_dev_pm_state {
  *				initial state is IPC_MEM_DEV_PM_ACTIVE eq. 0.
  * @cp_state:			PM State of CP
  * @device_sleep_notification:	last handled device_sleep_notfication
+ * @hpda_flags:		XMM7480 update reasons deferred during sleep
+ * @hpda_seq:		XMM7480 doorbell sequence number
  * @pending_hpda_update:	is a HPDA update pending?
  */
 struct iosm_pm {
@@ -106,6 +108,8 @@ struct iosm_pm {
 	enum ipc_mem_dev_pm_state ap_state;
 	enum ipc_mem_dev_pm_state cp_state;
 	u32 device_sleep_notification;
+	atomic_t hpda_flags;
+	atomic_t hpda_seq;
 	u8 pending_hpda_update:1;
 };
 
