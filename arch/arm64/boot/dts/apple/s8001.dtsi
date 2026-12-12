@@ -148,6 +148,51 @@
 		};
 
 		/*
+		 * ADT disp0 ("disp0,s8001") and dart-disp0 ("dart,s8001").
+		 * iBoot leaves the pipe and eDP link running with dart-disp0
+		 * in bypass. Board files add the DisplayPort transmitter
+		 * window, panel supply and backlight.
+		 */
+		disp0: display-controller@206200000 {
+			compatible = "apple,s8001-display-pipe";
+			reg = <0x2 0x06200000 0x0 0x100000>,
+			      <0x2 0x06304000 0x0 0x4000>,
+			      <0x2 0x06300000 0x0 0x4000>;
+			reg-names = "adp", "dart0", "dart1";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 154 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 157 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 159 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 160 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_disp0>, <&ps_dp0>;
+			status = "disabled";
+
+			scanout {
+				iommus = <&disp0_dart 0>, <&disp0_dart 1>,
+					 <&disp0_dart 2>, <&disp0_dart 3>;
+				apple,dart-deferred-attach;
+			};
+		};
+
+		disp0_dart: iommu@206304000 {
+			compatible = "apple,s8000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x06304000 0x0 0x4000>,
+			      <0x2 0x06300000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 155 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 156 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_disp0>;
+			apple,error-reflector = /bits/ 64 <0x20fffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT scaler0 ("scaler,s8001", hardware-version 3): the M2 scaler
 		 * and colour space converter, a memory to memory engine with no
 		 * firmware. It reaches memory through dart-scaler, stream 0.
