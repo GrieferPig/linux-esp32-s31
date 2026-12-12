@@ -403,6 +403,12 @@ static const struct adbe_panel adbe_panels_s8000[] = {
 	{ }
 };
 
+static const struct adbe_panel adbe_panels_s8001[] = {
+	{ 1536, 2048, 148, 197 },	/* 9.7-inch iPad Pro (J127/J128) */
+	{ 2732, 2048, 263, 197 },	/* 12.9-inch iPad Pro (J98a/J99a) */
+	{ }
+};
+
 /* The iPad mini 4 has the 9.7-inch iPad's resolution on a 7.9-inch panel. */
 static const struct adbe_panel adbe_panels_t7000[] = {
 	{ 640, 1136, 50, 89 },		/* 4-inch iPod touch 6, 326 ppi */
@@ -432,6 +438,16 @@ static const struct adbe_hw adbe_hw_s8000 = {
 	.spds_version = ADP_SPDS_VERSION,
 	.connector_type = DRM_MODE_CONNECTOR_eDP,
 	.panels = adbe_panels_s8000,
+};
+
+/*
+ * A9X (S8001): same ADP control, parameter FIFO, layer and Analogix eDP
+ * transmitter registers as A9/A10, with ADP_SPDS reading 0x0e on silicon.
+ */
+static const struct adbe_hw adbe_hw_s8001 = {
+	.spds_version = 0x0e,
+	.connector_type = DRM_MODE_CONNECTOR_eDP,
+	.panels = adbe_panels_s8001,
 };
 
 /* A10: the A9's, and layer 1 as an overlay plane */
@@ -3840,6 +3856,7 @@ static const struct of_device_id adbe_of_match[] = {
 	{ .compatible = "apple,t7000-display-pipe", .data = &adbe_hw_t7000 },
 	{ .compatible = "apple,t8010-display-pipe", .data = &adbe_hw_t8010 },
 	{ .compatible = "apple,s8000-display-pipe", .data = &adbe_hw_s8000 },
+	{ .compatible = "apple,s8001-display-pipe", .data = &adbe_hw_s8001 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, adbe_of_match);
