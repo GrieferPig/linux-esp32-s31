@@ -1,0 +1,342 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad 2 (Mid 2012, 32 nm A5) -- iPad2,4 / K93aAP / S5L8942X.
+ *
+ * Shared 32 nm S5L8942X silicon blocks live in s5l8942x.dtsi. Every
+ * address, interrupt, regulator, and GPIO below was verified against the
+ * iPad2,4 iOS 8.4.1 (12H321) Apple DeviceTree (DeviceTree.k93aap.img3).
+ *
+ * K93aAP is a genuine silicon/peripheral hybrid with board-unique wiring:
+ *   - 32 nm S5L8942X silicon (MPIDR 0xa00/0xa01, PL310 data latency <3 2 1>,
+ *     PMGR 116-entry clock table, buttons on GPIO 0..4, ISP GPIOs 68..71,
+ *     AppleAE2I2SSwitch2, I2S0 CDMA channels 0x1b/0x1c, OTG PHY v4)
+ *   - 9.7" iPad 2 chassis peripherals (landscape 1024x768 panel, 30-pin dock,
+ *     SDIO BCM43291 Wi-Fi, UART3 BCM4329C0 Bluetooth, Z2 multi-touch,
+ *     I2S0 + CS42L63 codec + TS3A8235 headset switch, LIS331DLH/AK8975B/
+ *     TSL2581/L3G4200D sensors)
+ *   - Board-unique wiring: UART3 pins gpio48..51, touch rails (both LDO 19
+ *     and LDO 0 + PMU GPIO 0 32 kHz clock) & GPIOs (CS 103, reset 22, IRQ 131,
+ *     download 14), CS42L63 speaker amp GPIO 5, OTG PHY tuning (0x349/0x6ff3),
+ *     no /arm-io/i2c1 (all four sensors on i2c2), and raw MLC NAND (no PPN).
+ *
+ * Boot protocol (32-bit ARM):
+ *   r0 = 0, r1 = ~0 (DT-only boot, no machine ID), r2 = <dtb physical address>
+ */
+
+/dts-v1/;
+#include "s5l8942x.dtsi"
+
+/ {
+	compatible = "apple,k93aap", "apple,s5l8942x", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad 2 (Mid 2012, iPad2,4)";
+
+	aliases {
+		serial0 = &uart0;
+		serial3 = &uart3;
+		bluetooth0 = &bluetooth;
+		touchscreen0 = &touchscreen;
+		wifi0 = &wifi;
+		rtc0 = &pmu_rtc;
+	};
+
+	chosen {
+		/*
+		 * Distinct locally administered USB CDC gadget MACs in the
+		 * 02:93:0a family so a host that also connects to K93 or P105
+		 * keeps a stable interface name per iPad. iomem=relaxed is
+		 * intentionally omitted.
+		 */
+		bootargs = "earlycon=s3c6400,0x32500000 keep_bootcon lpj=5000000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:93:0a:00:00:01 g_cdc.dev_addr=02:93:0a:00:00:02 apple_pmu_charger.armed=1";
+		/* Overwritten by m1n1 kboot_prepare_dt() when an initrd is loaded. */
+		linux,initrd-start = <0x88000000>;
+		linux,initrd-end   = <0x88000000>;
+	};
+
+	/*
+	 * iBoot's default 1024x768 landscape scanout; m1n1 dt_set_fb() patches
+	 * reg, width, height, and stride from live boot_args at boot.
+	 */
+	framebuffer0: framebuffer@9f6fc000 {
+		compatible = "simple-framebuffer";
+		reg = <0x9f6fc000 0x300000>;
+		width = <1024>;
+		height = <768>;
+		stride = <4096>;
+		format = "a8r8g8b8";
+		memory-region = <&fb_region>;
+		status = "okay";
+	};
+
+	/*
+	 * BCM43291 REG_ON: ADT sdio function-device_reset is PMU GPIO 3
+	 * (register 0x64 bit 1), active high to run; mmc-pwrseq-simple holds
+	 * reset asserted (low) until MMC powers the SDIO bus.
+	 */
+	wifi_pwrseq: wifi-pwrseq {
+		compatible = "mmc-pwrseq-simple";
+		reset-gpios = <&pmu 3 1>;
+		post-power-on-delay-ms = <100>;
+	};
+};
+
+/*
+ * ADT pl310 prefetch-features = 0x30000000 (data + instruction prefetch);
+ * offset 5 matches K93 (6 lines ahead, no double linefill per erratum 752271).
+ */
+&l2 {
+	prefetch-data = <1>;
+	prefetch-instr = <1>;
+	arm,prefetch-offset = <5>;
+};
+
+&gpio {
+	/*
+	 * UART3 Bluetooth pinmux (unique to K93aAP): ADT function-tx = 0x600
+	 * (GPIO 48) and function-rts = 0x602 (GPIO 50) -> TX 48, RX 49,
+	 * RTS 50, CTS 51.
+	 */
+	uart3_pins: uart3-pins {
+		pins = "gpio48", "gpio49", "gpio50", "gpio51";
+		function = "periph";
+	};
+
+	/* I2S0 pin group 0: MCK 76, BCLK 77, LRCK 78, DOUT 79, DIN 80. */
+	i2s0_pins: i2s0-pins {
+		pins = "gpio76", "gpio77", "gpio78", "gpio79", "gpio80";
+		function = "periph";
+	};
+};
+
+/*
+ * ADT usb-complex phy-version = 4 with K93aAP-specific device-mode tuning:
+ * uotgtune1-device = 0x349, uotgtune2-device = 0x6ff3 (no HSIC Wi-Fi).
+ */
+&otgphy {
+	apple,uotgtune1-device = <0x349>;
+	apple,uotgtune2-device = <0x6ff3>;
+};
+
+&sdio_ps {
+	status = "okay";
+};
+
+/*
+ * SDIO BCM43291 Wi-Fi (ADT /arm-io/sdio, IRQ 39, SDIO-WIFI gate 0xf1010b8).
+ * m1n1 fills local-mac-address on the wifi0 alias from ADT /chosen.
+ */
+&sdio {
+	mmc-pwrseq = <&wifi_pwrseq>;
+	status = "okay";
+
+	wifi: wifi@1 {
+		compatible = "brcm,bcm4329-fmac";
+		reg = <1>;
+	};
+};
+
+/*
+ * UART3 BCM4329C0 Bluetooth (ADT /arm-io/uart3/bluetooth, "bluetooth,n88"):
+ * classic 2.1+EDR only, bt_reset = PMU GPIO 2, bt_wake = SoC GPIO 7.
+ * m1n1 fills local-bd-address via the bluetooth0 alias from ADT /chosen.
+ */
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pins>;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "brcm,bcm4329-bt";
+		shutdown-gpios = <&pmu 2 0>;
+		device-wakeup-gpios = <&gpio 7 0>;
+		max-speed = <1500000>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+
+/*
+ * SPI1 Zephyr2 digitizer (ADT /arm-io/spi1/multi-touch, "multi-touch,k94").
+ * Unique K93aAP wiring: CS GPIO 103 (0xc07), reset GPIO 22 (0x206), ATTN IRQ
+ * GPIO 131 (0x83, active low), download GPIO 14 (0x106, active low), dual PMU
+ * LDO rails (LDO 19 analog + LDO 0 digital), and PMU GPIO 0 32 kHz clock
+ * (/arm-io/pwm is absent on K93aAP).
+ *
+ * firmware-name is provisionally "K93.mtprops" until Phase 2 decrypted 12H321
+ * rootfs confirms whether iPad2,4 ships K93a.mtprops or K93.mtprops.
+ */
+&spi1 {
+	touchscreen: touch@0 {
+		compatible = "apple,k93-z2-multitouch";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		firmware-name = "K93.mtprops";
+		apple,firmware-execute-address = <0x10001800>;
+		apple,calibration-address = <0x1000c000>;
+		apple,fll-mval = <0x18da>;
+		apple,scan-start-report = [9f 0b 0b 02];
+		hv-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		pmuclk-supply = <&touch_clk>;
+		reset-gpios = <&gpio 22 0>;
+		cs-gpios = <&gpio 103 0>;
+		irq-gpios = <&gpio 131 1>;
+		download-gpios = <&gpio 14 1>;
+		clocks = <&refclk24mhz>;
+		touchscreen-swapped-x-y;
+	};
+};
+
+&i2s0_ps {
+	status = "okay";
+};
+
+&isp_ps {
+	status = "okay";
+};
+
+/*
+ * H4 ISP cameras: shared S5L8942X GPIOs 68..71 from s5l8942x.dtsi with
+ * K93aAP's camera LDO 10 and iPad 2 sensor-type 6 (no focus_ldo).
+ */
+&isp {
+	vdd-supply = <&camera_ldo>;
+	apple,sensor-type = <6>;
+	status = "okay";
+};
+
+&soc {
+	/*
+	 * NAND flash (ADT /arm-io/flash-controller0) is STRICTLY OMITTED here:
+	 * K93aAP carries raw MLC NAND behind H2FMI + BCH (bfn-max-major-version
+	 * = 0, bfn-enable-pool-format absent), NOT PPN 1.5. The PPN-only
+	 * apple,s5l8940x-fmi / mtd-apple-h2fmi driver does not apply and must
+	 * never be pointed at raw MLC flash.
+	 */
+
+	/*
+	 * Hybrid S5L8942X Switch2 + I2S0 + CS42L63 audio topology:
+	 * ADT i2s0 uses CDMA TX 0x1b (req 1) / RX 0x1c (req 0), NCO 0 (342 MHz
+	 * reference), and i2s-switch,s5l8942x (Switch2) routing aud0 -> pin0.
+	 */
+	audio: audio-controller@4190000 {
+		compatible = "apple,s5l8942x-i2s-audio";
+		reg = <0x4190000 0x1000>, <0x41e0000 0x1000>,
+		      <0x41a0000 0x1000>, <0xfa01000 0x1000>,
+		      <0xf100110 0x70>, <0x7000000 0x2d000>;
+		reg-names = "i2s", "mcs", "acs", "switch", "nco", "cdma";
+		clocks = <&i2s0_ps>;
+		clock-names = "i2s";
+		#clock-cells = <0>;
+		#sound-dai-cells = <0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&i2s0_pins>;
+		apple,dma-channel = <0x1b 1>;
+		apple,capture-dma-channel = <0x1c 0>;
+		apple,nco-reference-hz = <342000000>;
+		apple,audio-codec = <&codec>;
+	};
+};
+
+/*
+ * Dialog D1946 PMU board-specific rails and GPIO configuration.
+ * Note: Smart Cover single hall-effect switch is PMU GPIO 14 (ADT event
+ * 0x1e, event_name-gpio15 = "halleffect"); PMU IRQ chip is not modeled yet.
+ */
+&pmu {
+	/* PMU GPIO 13: CS42L63 codec reset configured as output (0x08 | level). */
+	apple,gpio-output-config = <13 0x08>;
+
+	/* ADT multi-touch function-power_ldo = LDO 0 (enable reg 0x20 bit 0x20). */
+	touch_ldo: touch_ldo@20 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x20>;
+		mask = <0x20>;
+		enable = <0x20>;
+	};
+
+	/* ADT isp function-power_enable = LDO 10 (enable reg 0x21 bit 0x80). */
+	camera_ldo: camera_ldo@21 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x21>;
+		mask = <0x80>;
+		enable = <0x80>;
+	};
+
+	/* ADT multi-touch function-power_ana = LDO 19 (enable reg 0x23 bit 0x40). */
+	touch_ana: touch_ana@23 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x23>;
+		mask = <0x40>;
+		enable = <0x40>;
+	};
+
+	/* ADT multi-touch function-clock_enable = PMU GPIO 0 32 kHz clock (0x61 bit 0x40). */
+	touch_clk: touch_clk@61 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x61>;
+		mask = <0x40>;
+		enable = <0x40>;
+	};
+};
+
+&i2c0 {
+	headset_switch: headset-switch@3b {
+		compatible = "ti,ts3a8235";
+		reg = <0x3b>;
+	};
+
+	/*
+	 * Cirrus CS42L63 codec at 0x4a: reset is PMU GPIO 13 (active low),
+	 * speaker amp enable is SoC GPIO 5 (unique to K93aAP; K93 uses GPIO 39).
+	 */
+	codec: codec@4a {
+		compatible = "cirrus,cs42l63";
+		reg = <0x4a>;
+		headset-switch = <&headset_switch>;
+		reset-gpios = <&pmu 13 1>;
+		speaker-amp-gpios = <&gpio 5 0>;
+		apple,internal-mic;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+	};
+};
+
+/*
+ * /arm-io/i2c1 is absent on K93aAP; all four I2C sensors sit on i2c2.
+ * All three motion-sensor ADT orientation matrices match K93 exactly and are
+ * rotated to the landscape 1024x768 framebuffer axes (Home button on left).
+ */
+&i2c2 {
+	/* ADT /arm-io/i2c2/compass (compass,akm8975b; unique bus i2c2 vs K93 i2c1). */
+	magnetometer@e {
+		compatible = "asahi-kasei,ak8975";
+		reg = <0x0e>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "-1", "0",
+			       "0", "0", "1";
+	};
+
+	/* ADT /arm-io/i2c2/accelerometer (IRQs GPIO 0x24, 0x23 unused by polled IIO). */
+	accelerometer@19 {
+		compatible = "st,lis331dlh-accel";
+		reg = <0x19>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "-1", "0",
+			       "0", "0", "1";
+	};
+
+	/* ADT /arm-io/i2c2/als (IRQ GPIO 0x22 / int_status GPIO 34 unused). */
+	light-sensor@39 {
+		compatible = "amstaos,tsl2581";
+		reg = <0x39>;
+	};
+
+	/* ADT /arm-io/i2c2/gyro (gyro,ap3gdl; IRQs GPIO 0x21, 0x11 unused). */
+	gyro@68 {
+		compatible = "st,l3g4200d-gyro";
+		reg = <0x68>;
+		mount-matrix = "0", "-1", "0",
+			       "1", "0", "0",
+			       "0", "0", "1";
+	};
+};
