@@ -1,0 +1,63 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Intel XMM7480 on the GSM versions of the iPhone 8, 8 Plus and X.
+ * The modem on port 2 uses a 32 MiB DMA window behind dart-apcie2.
+ */
+
+/ {
+	vbat: regulator-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "vbat";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&apcie {
+	/* Port 2 comes first: the modem is bus 1, Wi-Fi bus 2 */
+	iommu-map = <0x100 &dart_apcie2 0 0x0 0x80000000 0x0 0x02000000 1>,
+		    <0x200 &dart_apcie3 0 0x0 0x80000000 0x0 0x3ffff000 1>;
+	pinctrl-0 = <&wifi_clkreq>, <&baseband_clkreq>;
+
+	pci@2,0 {
+		device_type = "pci";
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		max-link-speed = <1>;
+		apple,manual-availability-iommu = <&dart_apcie2 0>;
+		reset-gpios = <&pinctrl_ap 166 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		modem@0,0 {
+			compatible = "pci8086,7480";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			vbat-supply = <&vbat>;
+			bb-on-gpios = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
+			reset-gpios = <&pinctrl_ap 210 GPIO_ACTIVE_LOW>;
+			shutdown-gpios = <&pinctrl_ap 39 GPIO_ACTIVE_LOW>;
+			reset-detect-gpios = <&pinctrl_ap 101 GPIO_ACTIVE_LOW>;
+			coredump-gpios = <&pinctrl_ap 209 GPIO_ACTIVE_LOW>;
+		};
+	};
+};
+
+&port03 {
+	bus-range = <2 2>;
+};
+
+&wifi0 {
+	reg = <0x20000 0x0 0x0 0x0 0x0>;
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	baseband_clkreq: baseband-clkreq-pins {
+		pinmux = <APPLE_PINMUX(162, 1)>;
+	};
+};
