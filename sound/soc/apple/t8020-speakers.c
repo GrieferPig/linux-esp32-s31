@@ -66,13 +66,24 @@ struct t8020_mic {
 	struct snd_soc_dai_link_component fe_cpu, be_cpu, platform, codec;
 };
 
+/*
+ * An optional link to the modem's voice port (the "baseband" node): both
+ * directions on one front end
+ */
+struct t8020_baseband {
+	u32 slots, slot_width;
+	char tx_sink[32], tx_source[32], rx_sink[32], rx_source[32];
+	struct snd_soc_dai_link_component fe_cpu, be_cpu, platform;
+};
+
 struct t8020_speakers {
 	struct snd_soc_card card;
-	/* The front end, a back end per port, then the microphone's two */
-	struct snd_soc_dai_link links[1 + SPEAKERS_MAX_BES + 2];
-	struct snd_soc_dapm_route routes[SPEAKERS_MAX_BES + 1];
+	/* Speaker front end and ports, then optional mic and baseband pairs */
+	struct snd_soc_dai_link links[1 + SPEAKERS_MAX_BES + 2 + 2];
+	struct snd_soc_dapm_route routes[SPEAKERS_MAX_BES + 1 + 2];
 	char route_sink[SPEAKERS_MAX_BES][32], route_source[32];
 	struct t8020_mic mic;
+	struct t8020_baseband bb;
 	u32 bclk_ratio, slots, slot_width;
 	/* The amplifiers' own slots (dai-tdm-slot-*-mask in a codec node) */
 	unsigned int codec_tx_mask[SPEAKERS_MAX_BES], codec_rx_mask[SPEAKERS_MAX_BES];
@@ -427,6 +438,134 @@ static int t8020_speakers_codecs(struct device *dev, struct t8020_speakers *sp)
 	return 0;
 }
 
+static const unsigned int t8020_baseband_rates[] = { 8000, 16000, 24000 };
+
+static const struct snd_pcm_hw_constraint_list t8020_baseband_rate_list = {
+	.count = ARRAY_SIZE(t8020_baseband_rates),
+	.list = t8020_baseband_rates,
+};
+
+static int t8020_baseband_fe_startup(struct snd_pcm_substream *substream)
+{
+	struct snd_pcm_runtime *runtime = substream->runtime;
+	int ret;
+
+	/* The two I2S slots are available independently on the PCM. */
+	ret = snd_pcm_hw_constraint_mask64(runtime, SNDRV_PCM_HW_PARAM_FORMAT,
+					   SNDRV_PCM_FMTBIT_S16_LE);
+	if (ret < 0)
+		return ret;
+	ret = snd_pcm_hw_constraint_list(runtime, 0, SNDRV_PCM_HW_PARAM_RATE,
+					 &t8020_baseband_rate_list);
+	if (ret < 0)
+		return ret;
+	return snd_pcm_hw_constraint_minmax(runtime, SNDRV_PCM_HW_PARAM_PERIODS,
+					   2, SPEAKERS_MAX_PERIODS);
+}
+
+static const struct snd_soc_ops t8020_baseband_fe_ops = {
+	.startup = t8020_baseband_fe_startup,
+};
+
+static int t8020_baseband_fe_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct t8020_speakers *sp = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	unsigned int mask = GENMASK(sp->bb.slots - 1, 0);
+	int ret;
+
+	ret = snd_soc_dai_set_tdm_slot(cpu, mask, mask, sp->bb.slots, sp->bb.slot_width);
+	if (ret)
+		return ret;
+	return snd_soc_dai_set_bclk_ratio(cpu, sp->bb.slots * sp->bb.slot_width);
+}
+
+/*
+ * The modem's voice port (ADT audio-baseband-voice): frames at the
+ * vocoder's rate (8, 16 or 24 kHz) carry the downlink from the modem and
+ * the uplink to it on the same front end. The baseband provides both clocks
+ * on the two-way voice link. The AP must leave those pins as inputs.
+ */
+static int t8020_baseband_links(struct device *dev, struct t8020_speakers *sp)
+{
+	struct device_node *np = of_get_child_by_name(dev->of_node, "baseband");
+	struct device_node *cpu_np = NULL;
+	struct t8020_baseband *bb = &sp->bb;
+	struct snd_soc_dai_link *fe, *be;
+	unsigned int fe_no, be_no, fmt;
+	int ret = 0;
+
+	if (!np)
+		return 0;
+	cpu_np = of_get_child_by_name(np, "cpu");
+	ret = snd_soc_of_parse_tdm_slot(np, NULL, NULL, &bb->slots, &bb->slot_width);
+	if (ret || !cpu_np || !bb->slots || bb->slots > 32 ||
+	    !bb->slot_width || bb->slot_width > 32) {
+		ret = dev_err_probe(dev, -EINVAL, "bad baseband node\n");
+		goto out;
+	}
+	ret = t8020_speakers_dlc(dev, cpu_np, 0, &bb->fe_cpu, NULL) ?:
+	      t8020_speakers_dlc(dev, cpu_np, 1, &bb->be_cpu, NULL);
+	if (ret)
+		goto out;
+	if (!bb->be_cpu.dai_name || sscanf(bb->be_cpu.dai_name, "mca-i2s-%u", &be_no) != 1 ||
+	    !bb->fe_cpu.dai_name || sscanf(bb->fe_cpu.dai_name, "mca-pcm-%u", &fe_no) != 1) {
+		ret = dev_err_probe(dev, -EINVAL, "invalid baseband DAIs\n");
+		goto out;
+	}
+	snd_soc_dlc_use_cpu_as_platform(&bb->platform, &bb->fe_cpu);
+
+	fmt = snd_soc_daifmt_parse_format(np, NULL);
+	if (!(fmt & SND_SOC_DAIFMT_FORMAT_MASK))
+		fmt |= SND_SOC_DAIFMT_I2S;
+	fmt &= SND_SOC_DAIFMT_FORMAT_MASK | SND_SOC_DAIFMT_INV_MASK;
+	fmt |= SND_SOC_DAIFMT_CBP_CFP;
+
+	fe = &sp->links[sp->card.num_links++];
+	be = &sp->links[sp->card.num_links++];
+
+	fe->name = "Baseband";
+	fe->stream_name = "Baseband";
+	fe->cpus = &bb->fe_cpu;
+	fe->num_cpus = 1;
+	fe->codecs = &snd_soc_dummy_dlc;
+	fe->num_codecs = 1;
+	fe->platforms = &bb->platform;
+	fe->num_platforms = 1;
+	fe->dynamic = 1;
+	fe->dai_fmt = fmt;
+	/*
+	 * MCA enforces the rate on the CPU DAI. The dummy codec is shared
+	 * with the 48 kHz speaker and microphone front ends.
+	 */
+	fe->init = t8020_baseband_fe_init;
+	fe->ops = &t8020_baseband_fe_ops;
+	fe->trigger[0] = SND_SOC_DPCM_TRIGGER_POST;
+	fe->trigger[1] = SND_SOC_DPCM_TRIGGER_POST;
+
+	be->name = "Baseband Port";
+	be->cpus = &bb->be_cpu;
+	be->num_cpus = 1;
+	be->codecs = &snd_soc_dummy_dlc;
+	be->num_codecs = 1;
+	be->no_pcm = 1;
+	be->dai_fmt = fmt;
+
+	/* "PCMn TX" -> "I2Sn TX" to the modem, "I2Sn RX" -> "PCMn RX" from it */
+	snprintf(bb->tx_sink, sizeof(bb->tx_sink), "I2S%u TX", be_no);
+	snprintf(bb->tx_source, sizeof(bb->tx_source), "PCM%u TX", fe_no);
+	snprintf(bb->rx_sink, sizeof(bb->rx_sink), "PCM%u RX", fe_no);
+	snprintf(bb->rx_source, sizeof(bb->rx_source), "I2S%u RX", be_no);
+	sp->routes[sp->card.num_dapm_routes].sink = bb->tx_sink;
+	sp->routes[sp->card.num_dapm_routes++].source = bb->tx_source;
+	sp->routes[sp->card.num_dapm_routes].sink = bb->rx_sink;
+	sp->routes[sp->card.num_dapm_routes++].source = bb->rx_source;
+out:
+	of_node_put(cpu_np);
+	of_node_put(np);
+	return ret;
+}
+
 static int t8020_speakers_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -580,7 +719,7 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	sp->card.num_dapm_routes = sp->nbes;
 	sp->card.num_links = 1 + sp->nbes;
 
-	ret = t8020_mic_links(dev, sp);
+	ret = t8020_mic_links(dev, sp) ?: t8020_baseband_links(dev, sp);
 	if (ret)
 		goto out;
 
