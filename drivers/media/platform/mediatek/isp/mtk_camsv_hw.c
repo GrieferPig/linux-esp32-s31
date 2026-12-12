@@ -355,9 +355,8 @@ static void mtk_camsv_remove(struct platform_device *pdev)
 static int mtk_camsv_runtime_suspend(struct device *dev)
 {
 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
-	struct vb2_queue *vbq = &cam_dev->vdev.vbq;
 
-	if (vb2_is_streaming(vbq)) {
+	if (media_pad_pipeline(&cam_dev->vdev.vdev_pad) == &cam_dev->pipeline) {
 		v4l2_subdev_disable_streams(&cam_dev->subdev,
 					    cam_dev->subdev_pads[MTK_CAM_CIO_PAD_VIDEO].index,
 					    BIT(0));
@@ -371,7 +370,6 @@ static int mtk_camsv_runtime_suspend(struct device *dev)
 static int mtk_camsv_runtime_resume(struct device *dev)
 {
 	struct mtk_cam_dev *cam_dev = dev_get_drvdata(dev);
-	struct vb2_queue *vbq = &cam_dev->vdev.vbq;
 	struct mtk_cam_dev_buffer *buf;
 	unsigned long flags = 0;
 	int ret;
@@ -382,8 +380,7 @@ static int mtk_camsv_runtime_resume(struct device *dev)
 		return ret;
 	}
 
-	if (vb2_is_streaming(vbq)) {
-
+	if (media_pad_pipeline(&cam_dev->vdev.vdev_pad) == &cam_dev->pipeline) {
 		spin_lock_irqsave(&cam_dev->buf_list_lock, flags);
 		buf = list_first_entry_or_null(&cam_dev->buf_list,
 					       struct mtk_cam_dev_buffer,

@@ -389,7 +389,8 @@ void mtk_cam_vb2_return_all_buffers(struct mtk_cam_dev *cam,
 
 	spin_lock_irqsave(&cam->buf_list_lock, flags);
 	list_for_each_entry_safe(buf, buf_prev, &cam->buf_list, list) {
-		buf->daddr = 0ULL;
+		if (state != VB2_BUF_STATE_QUEUED)
+			buf->daddr = 0;
 		list_del(&buf->list);
 		vb2_buffer_done(&buf->v4l2_buf.vb2_buf, state);
 	}
@@ -409,7 +410,7 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 	ret = pm_runtime_resume_and_get(dev);
 	if (ret) {
 		dev_err(dev, "failed to get pm_runtime\n");
-		return ret;
+		goto fail_return_buffers;
 	}
 
 	mtk_camsv_setup(cam, count, fmt->width, fmt->height,
@@ -421,7 +422,7 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 	/* Start streaming of the whole pipeline now. */
 	ret = video_device_pipeline_start(&vdev->vdev, &cam->pipeline);
 	if (ret)
-		goto fail_pm_put;
+		goto fail_disable;
 
 	cam->sequence = (unsigned int)-1;
 
@@ -436,10 +437,12 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 
 fail_no_stream:
 	video_device_pipeline_stop(&vdev->vdev);
-	mtk_cam_vb2_return_all_buffers(cam, VB2_BUF_STATE_QUEUED);
-fail_pm_put:
+fail_disable:
+	mtk_camsv_cmos_vf_hw_disable(cam);
 	pm_runtime_mark_last_busy(cam->dev);
 	pm_runtime_put_autosuspend(cam->dev);
+fail_return_buffers:
+	mtk_cam_vb2_return_all_buffers(cam, VB2_BUF_STATE_QUEUED);
 
 	return ret;
 }
@@ -960,8 +963,8 @@ int mtk_cam_video_register(struct mtk_cam_dev *cam)
 	vbq->timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_MONOTONIC
 			     | V4L2_BUF_FLAG_TSTAMP_SRC_EOF;
 
-	/* No minimum buffers limitation */
-	vbq->min_queued_buffers = 0;
+	/* CAMSV needs the first DMA buffer address before enabling capture. */
+	vbq->min_queued_buffers = 1;
 	vbq->drv_priv = cam;
 
 	vbq->lock = &cam_vdev->vdev_lock;
