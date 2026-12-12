@@ -120,6 +120,8 @@
 #define SW2_PIN(n)		(4 * (n))		/* 0xf014: MCA0's clocks and data */
 #define SW2_PIN_MCK(n)		(0x40 + 4 * (n))	/* 1: audN's MCK on pin n */
 #define SW2_PIN_MCA0_MASTER	0xf014
+/* I2S0 (aud0, port 0) as master on Switch2 pin 0 */
+#define SW2_PIN_I2S0_MASTER	0xf010
 #define SW2_PIN9		0x24		/* cleared on the A6, as iOS does */
 #define SW1_PIN0		0x00
 #define SW1_PIN0_I2S0		0x44		/* clocks and data from I2S0 */
@@ -168,6 +170,7 @@ struct s5l_audio;
  * A5X's, the S5L8940X's) */
 struct s5l_variant {
 	bool mca;			/* data through MCA0, else through I2S0 */
+	bool sw2;			/* I2S0 behind AppleAE2I2SSwitch2 */
 	const char *port_clk;		/* power state held while the PCM is open */
 	const char *mclk_name;
 	const struct clk_ops *mclk_ops;
@@ -357,7 +360,8 @@ static void s5x_i2s_configure(struct s5l_audio *a)
 	writel(I2S_RXCON_IOS, a->i2s + I2S_RXCON);
 	writel(0, a->i2s + I2S_RXCOM);
 	writel(I2S_CLKCON_MCK4, a->i2s + I2S_CLKCON);
-	writel(SW1_PIN0_I2S0, a->sw + SW1_PIN0);
+	writel(a->v->sw2 ? SW2_PIN_I2S0_MASTER : SW1_PIN0_I2S0,
+	       a->sw + (a->v->sw2 ? SW2_PIN(0) : SW1_PIN0));
 	writel(I2S_TXCOM_IDLE, a->i2s + I2S_TXCOM);
 }
 
@@ -369,6 +373,8 @@ static int s5x_port_run(struct s5l_audio *a, unsigned int rate)
 	if (a->port_rate == rate)
 		return 0;
 	writel(0, a->acs + AE2_LANE(S5X_AE2_I2S0));	/* registers ungated */
+	if (a->v->sw2 && a->v->mcs_mclk)
+		writel(a->v->mcs_mclk, a->mcs + AE2_LANE(S5X_AE2_I2S0));
 	ret = s5l_nco_set(a, S5X_NCO_I2S0, 32 * rate);
 	if (ret)
 		return ret;
@@ -386,7 +392,7 @@ static int s5x_mclk_enable(struct clk_hw *hw)
 	ret = s5x_port_run(a, a->rate ?: 48000);
 	if (ret)
 		return ret;
-	writel(1, a->sw + SW1_PIN0_MCK);
+	writel(1, a->sw + (a->v->sw2 ? SW2_PIN_MCK(0) : SW1_PIN0_MCK));
 	a->mclk_on = true;
 	return 0;
 }
@@ -398,8 +404,8 @@ static void s5x_mclk_disable(struct clk_hw *hw)
 	a->mclk_on = false;
 	a->port_rate = 0;
 	writel(0, a->i2s + I2S_TXCOM);
-	writel(0, a->sw + SW1_PIN0_MCK);
-	writel(0, a->sw + SW1_PIN0);
+	writel(0, a->sw + (a->v->sw2 ? SW2_PIN_MCK(0) : SW1_PIN0_MCK));
+	writel(0, a->sw + (a->v->sw2 ? SW2_PIN(0) : SW1_PIN0));
 	writel(I2S_CLKCON_STOP, a->i2s + I2S_CLKCON);
 	s5l_nco_set(a, S5X_NCO_I2S0, 0);
 }
@@ -1155,9 +1161,32 @@ static const struct s5l_variant s5l8940x_variant = {
 	.cdma_attr = CDMA_ATTR_V3,
 };
 
+/* the iPad 2 (Mid 2012, K93aAP): S5L8942X Switch2 paired with I2S0 + CS42L63 */
+static const struct s5l_variant s5l8942x_i2s_variant = {
+	.sw2 = true,
+	.port_clk = "i2s",
+	.mclk_name = "s5l-codec-mclk",
+	.mclk_ops = &s5x_mclk_ops,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.dai_name = "s5l-i2s0",
+	.stream_name = "CS42L63",
+	.codecs_prop = "apple,audio-codec",
+	.codec_dai = "cs42l63-asp",
+	.card_name = "iPad2",
+	.card_long_name = "iPad 2 (Mid 2012) speaker, headphones and microphones",
+	.dai_fmt = SND_SOC_DAIFMT_I2S | SND_SOC_DAIFMT_NB_NF | SND_SOC_DAIFMT_CBC_CFC,
+	.port_prepare = s5x_port_prepare,
+	.port_start = s5x_port_start,
+	.port_stop = s5x_port_stop,
+	.port_close = s5x_port_close,
+	.mcs_mclk = 1,
+	.cdma_attr = CDMA_ATTR_V3,
+};
+
 static const struct of_device_id s5l_audio_of_match[] = {
 	{ .compatible = "apple,s5l8950x-audio", .data = &s5l8950x_variant },
 	{ .compatible = "apple,s5l8942x-audio", .data = &s5l8942x_variant },
+	{ .compatible = "apple,s5l8942x-i2s-audio", .data = &s5l8942x_i2s_variant },
 	{ .compatible = "apple,s5l8945x-audio", .data = &s5l8945x_variant },
 	{ .compatible = "apple,s5l8940x-audio", .data = &s5l8940x_variant },
 	{ }
