@@ -522,6 +522,10 @@ struct sk_buff *ipc_pcie_alloc_skb(struct iosm_pcie *ipc_pcie, size_t size,
 		return NULL;
 	}
 
+	/* The caller fills uplink buffers after they are mapped. */
+	if (direction == DMA_TO_DEVICE)
+		dma_sync_single_for_cpu(ipc_pcie->dev, *mapping, size, direction);
+
 	BUILD_BUG_ON(sizeof(*IPC_CB(skb)) > sizeof(skb->cb));
 
 	/* Store the mapping address in skb scratch pad for later usage */
