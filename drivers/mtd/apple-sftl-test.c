@@ -4428,6 +4428,7 @@ struct t16_fixture {
 	bool closed_trim;	/* one TRIM after the data run in the new closed block */
 	bool open_repeat;	/* an open block starts on the summary's last sequence */
 	bool dirty_ring;	/* free blocks keep lane 1 of page 0 programmed until erased */
+	u16 base_spare;		/* a blank second site the base names, as 13G36 on the P105 */
 	DECLARE_BITMAP(wiped, T16_BLOCKS);	/* erased by the writer */
 	u32 erases, last_erased;
 	/* Pages the writer programmed, over the synthetic medium, in two blocks. */
@@ -4580,8 +4581,9 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 	put_unaligned_le16(start, meta + 8);
 	put_unaligned_le16(entries, meta + 10);
 	if (index == 0) {
-		put_unaligned_le32(1, payload);
+		put_unaligned_le32(f->base_spare ? 2 : 1, payload);
 		put_unaligned_le32(T16_CONTEXT, payload + 4);
+		put_unaligned_le32(f->base_spare, payload + 8);
 	} else if (index == 3 && !f->legacy) {
 		put_unaligned_le32(f->subblocks, payload + 4096 - 4);
 	} else if (index == 4 && f->stats && !f->legacy) {
@@ -4605,6 +4607,7 @@ static void t16_context_record(struct t16_fixture *f, u32 index, u8 *payload, u8
 			u32 block = start + i;
 
 			payload[8 * i] = block == T16_CONTEXT ||
+					 (f->base_spare && block == f->base_spare) ||
 					 (block == T16_REMNANT && f->remnant) ? 7 :
 					 block == T16_OLD ? 3 :
 					 block == 0 ? 8 : 9;
@@ -7057,6 +7060,148 @@ static void sftl_test_n42_checkpoint_reload(struct kunit *test)
 }
 
 /*
+ * 13G36 on the P105 names two sites in its base, its base page in the
+ * first, and leaves the second blank; its load takes a base naming one or
+ * two. A writer whose selected base names such a pair saves, uses the
+ * blank second site as its new one, as 13G36 would, and erases the first.
+ */
+#define N42_BASE_SPARE		20U
+
+static void sftl_test_n42_two_site_base(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data, *raw;
+	u32 site;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->base_spare = N42_BASE_SPARE;
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	raw = kunit_kmalloc(test, T16_RAW, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, raw);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+	memset(data, 'q', 4096);
+	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, 60000, data, 1), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.saves, 1U);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	KUNIT_EXPECT_TRUE(test, t16_page_blank(f, T16_CONTEXT, 0, 0, raw));
+
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	t16_expect_save(test, f, sftl, &site);
+	KUNIT_EXPECT_EQ(test, site, N42_BASE_SPARE);
+	KUNIT_EXPECT_EQ(test, apple_sftl_read(sftl, 60000, data), 0);
+	KUNIT_EXPECT_EQ(test, data[17], 'q');
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	KUNIT_EXPECT_EQ(test, apple_sftl_check_save(sftl), 0);
+	apple_sftl_free(sftl);
+}
+
+static const u8 *t16_image_entry(const struct apple_sftl_checkpoint *image, u32 block)
+{
+	return image->records[8 + block / 512].data + block % 512 * 8;
+}
+
+/*
+ * The 12H321 policy, which 13G36 keeps, on two-name bases. Names that do
+ * not match the save are refused before the table changes. A new base
+ * naming a site and a blank spare lists both as context, and the stats
+ * count them free as cxtSave sampled them. The selected base's second
+ * site, still blank and now unused, is saved 9 with its wear: 13G36's
+ * boot types it so from its pages. An erased block is clean with the
+ * wear its erase gave it. A base naming the old second site as its only
+ * site saves too.
+ */
+static void sftl_test_n42_two_site_policy(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	const struct apple_sftl_checkpoint_ops *ops;
+	struct apple_sftl_checkpoint *image = NULL;
+	struct apple_sftl_snapshot *snap = NULL;
+	struct apple_sftl_save_block *blocks;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_save save;
+	u32 sites[2] = { 30, 31 }, block, refused = 0;
+	u16 spare_wear;
+	const u8 *entry;
+	u8 type = 0;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->base_spare = N42_BASE_SPARE;
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	ops = apple_sftl_layout_checkpoint_ops(sftl);
+	KUNIT_ASSERT_TRUE(test, ops && ops->prepare_save);
+	blocks = kunit_kcalloc(test, N42_SUBBLOCKS, sizeof(*blocks), GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, blocks);
+	blocks[0].fixed = true;
+	for (block = 1; block < N42_SUBBLOCKS; block++)
+		blocks[block].wear = 3;
+	blocks[N42_BASE_SPARE].blank_head = true;
+	blocks[30].blank_head = true;
+	blocks[31].blank_head = true;
+	blocks[40].erased = true;
+	blocks[40].wear = 4;
+	KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, SZ_16M, &snap), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_checkpoint_build(snap, sites, 2,
+							  T16_LANES * T16_PAGES * 4, &image), 0);
+	entry = t16_image_entry(image, N42_BASE_SPARE);
+	KUNIT_EXPECT_EQ(test, entry[0], 7);
+	spare_wear = get_unaligned_le16(entry + 6);
+	blocks[N42_BASE_SPARE].wear = spare_wear;
+	save = (struct apple_sftl_save) {
+		.blocks = blocks, .nr_blocks = N42_SUBBLOCKS,
+		.site = 30, .old_site = T16_CONTEXT, .spare = T16_CONTEXT,
+		.old_spare = N42_BASE_SPARE,
+		.refused_block = &refused, .refused_type = &type,
+	};
+	KUNIT_EXPECT_EQ(test, ops->prepare_save(NULL, image, &save), -EOPNOTSUPP);
+	save.spare = 0;
+	KUNIT_EXPECT_EQ(test, ops->prepare_save(NULL, image, &save), -EOPNOTSUPP);
+	save.spare = 31;
+	save.old_spare = 30;
+	KUNIT_EXPECT_EQ(test, ops->prepare_save(NULL, image, &save), -EOPNOTSUPP);
+	KUNIT_EXPECT_EQ(test, t16_image_entry(image, 30)[0], 9);
+	save.old_spare = N42_BASE_SPARE;
+	KUNIT_ASSERT_EQ(test, ops->prepare_save(NULL, image, &save), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[0].data), 2U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[0].data + 4), 30U);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[0].data + 8), 31U);
+	KUNIT_EXPECT_EQ(test, t16_image_entry(image, 30)[0], 7);
+	KUNIT_EXPECT_EQ(test, t16_image_entry(image, 31)[0], 7);
+	entry = t16_image_entry(image, N42_BASE_SPARE);
+	KUNIT_EXPECT_EQ(test, entry[0], 9);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(entry + 6), spare_wear);
+	entry = t16_image_entry(image, 40);
+	KUNIT_EXPECT_EQ(test, entry[0], 1);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le16(entry + 6), 4);
+	/* Stat 12: the old site alone, the new ones still counted free. */
+	KUNIT_EXPECT_EQ(test, get_unaligned_le64(image->records[4].data + 4 + 11 * 16 + 8), 1ULL);
+	apple_sftl_checkpoint_free(image);
+	image = NULL;
+
+	sites[0] = N42_BASE_SPARE;
+	KUNIT_ASSERT_EQ(test, apple_sftl_checkpoint_build(snap, sites, 1,
+							  T16_LANES * T16_PAGES * 4, &image), 0);
+	save.site = N42_BASE_SPARE;
+	save.spare = 0;
+	save.old_spare = 0;
+	KUNIT_ASSERT_EQ(test, ops->prepare_save(NULL, image, &save), 0);
+	KUNIT_EXPECT_EQ(test, get_unaligned_le32(image->records[0].data), 1U);
+	KUNIT_EXPECT_EQ(test, t16_image_entry(image, N42_BASE_SPARE)[0], 7);
+	apple_sftl_checkpoint_free(image);
+	apple_sftl_snapshot_free(snap);
+	apple_sftl_free(sftl);
+}
+
+/*
  * Power is cut three pages into a save. 12H321 fails that generation ("tree
  * not fully loaded"), loads the previous one and erases the cut site; so
  * does this loader, which stays writable. Then a save completes.
@@ -7489,6 +7634,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_n42_reuse_dirty_not_blank),
 	KUNIT_CASE(sftl_test_n42_check_save),
 	KUNIT_CASE(sftl_test_n42_checkpoint_reload),
+	KUNIT_CASE(sftl_test_n42_two_site_base),
+	KUNIT_CASE(sftl_test_n42_two_site_policy),
 	KUNIT_CASE(sftl_test_n42_checkpoint_torn),
 	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_fill),
 	KUNIT_CASE_SLOW(sftl_test_n42_checkpoint_targeted),

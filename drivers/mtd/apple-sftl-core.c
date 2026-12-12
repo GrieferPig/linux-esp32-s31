@@ -156,6 +156,13 @@ struct sftl_geometry {
 	 * this many blocks are free besides the save site (sftl_collect).
 	 */
 	u8 gc_reserve;
+	/*
+	 * One-site layouts whose FTL reserves a second site for each save:
+	 * its cxtSave (s_cxt_alloc_sbs) holds sites until its worst-case
+	 * context fits, and the base names them all, though the save fills
+	 * only the first. A save here names a blank spare after its site.
+	 */
+	bool spare_site;
 	/* The FTL on the media replays the TRIM records Linux writes, and a
 	 * device has booted it after some: discard is offered by default.
 	 */
@@ -395,6 +402,12 @@ struct apple_sftl {
 	/* Retired blocks whose records this session could not account for. */
 	DECLARE_BITMAP(unverified, SFTL_MAX_BLOCKS);
 	u32 site;	/* a verified blank site held for the next save, or U32_MAX */
+	/* A second blank site the next save names and leaves unused, as 13G36
+	 * reserves two (sftl_hold_spare), or U32_MAX.
+	 */
+	u32 site_spare;
+	/* The selected base's other name when it names two, or U32_MAX. */
+	u32 base_spare;
 	u32 saves, reclaimed;
 	int refused_err;	/* why the last save was refused before a program, or 0 */
 	/* Compaction (sftl_collect): the victim being moved, and totals. */
@@ -776,13 +789,20 @@ static int sftl_read_address(struct apple_sftl *sftl, u32 address,
  * block layer, the context decode, a snapshot) read the page once. Checks
  * that read a page again to see what the media holds now never use this;
  * every program, erase and provider read clears the cache.
+ * read_cache_hits/read_cache_misses count the pages it served and read.
  */
+static ulong read_cache_hits, read_cache_misses;
+module_param(read_cache_hits, ulong, 0444);
+module_param(read_cache_misses, ulong, 0444);
+
 static int sftl_read_cached(struct apple_sftl *sftl, u32 address, unsigned int *chunk)
 {
 	if (address / sftl->lpp == sftl->cached_page && address < sftl_provider(sftl)) {
 		*chunk = address % sftl->lpp;
+		read_cache_hits++;
 		return 0;
 	}
+	read_cache_misses++;
 	return sftl_read_address(sftl, address, chunk);
 }
 
@@ -1958,8 +1978,17 @@ static int sftl_context(struct apple_sftl *sftl, const u8 *heads, struct sftl_re
 		ret = -EBADMSG;
 		goto out;
 	}
-	for_each_set_bit(block, named, SFTL_MAX_SUBBLOCKS)
-		__clear_bit(block, sftl->torn_sites);
+	/*
+	 * A cut save's site that the selected base also names, but where that
+	 * base has no page (the second site 13G36 named and left unused, which
+	 * the cut save had taken), is still the cut site: it is erased too.
+	 */
+	for (i = first; i < end; i++)
+		__clear_bit(records.items[i].address / stride, sftl->torn_sites);
+	if (bitmap_weight(named, SFTL_MAX_SUBBLOCKS) == 2)
+		for_each_set_bit(block, named, SFTL_MAX_SUBBLOCKS)
+			if (block != records.items[first].address / stride)
+				sftl->base_spare = block;
 	sftl_mark_mapped(sftl, sftl->checkpoint_used);
 	/* A native base names this save's capacity, not the previous
 	 * generation. The old base may have disappeared with its first lane.
@@ -2711,6 +2740,8 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 	sftl->next_candidate = 1;
 	sftl->spare = U32_MAX;
 	sftl->site = U32_MAX;
+	sftl->site_spare = U32_MAX;
+	sftl->base_spare = U32_MAX;
 	sftl->cached_page = U32_MAX;
 	sftl->warm = warm;
 	mutex_init(&sftl->lock);
@@ -3623,6 +3654,7 @@ static void sftl_adopt_checkpoint(struct apple_sftl *sftl, struct apple_sftl *co
 	sftl->journal_sequence = cold->journal_sequence;
 	sftl->checkpoint_sequence = cold->checkpoint_sequence;
 	sftl->checkpoint_start = cold->checkpoint_start;
+	sftl->base_spare = cold->base_spare;
 	sftl->vfl_source = cold->vfl_source;
 	sftl->vfl_degraded = cold->vfl_degraded;
 	sftl->context_degraded = cold->context_degraded;
@@ -4099,11 +4131,14 @@ static int sftl_claim_data_block(struct apple_sftl *sftl, bool compact, const u3
 /*
  * One-site native saves (checkpoint_ops->prepare_save), as 12H321's cxtSave
  * (0x80dd10e0) leaves the media: the whole live map and the selected
- * generation's tables go into one verified blank site under a base naming
- * only that site; the previous site is erased once the new generation is
- * complete and loads (0x80dd1864). Then a single generation is on the
- * media, every block its map no longer references can be retired, and the
- * erased previous site is held for the next save.
+ * generation's tables go into one verified blank site; the previous site
+ * is erased once the new generation is complete and loads (0x80dd1864).
+ * Then a single generation is on the media, every block its map no longer
+ * references can be retired, and the erased previous site is held for the
+ * next save. On a layout whose worst-case context needs two sites (13G36
+ * on the P105) the base also names a second blank one, which the save
+ * leaves unused and releases, as 13G36 does; the base page stays in the
+ * first.
  */
 static bool sftl_one_site(const struct apple_sftl *sftl)
 {
@@ -4135,16 +4170,20 @@ static bool sftl_free_site(const struct apple_sftl *sftl, u32 block)
  * (the one the previous save erased) or the site of a save cut short, then
  * any free block the writer could open.
  */
-static int sftl_hold_site(struct apple_sftl *sftl, unsigned long deadline)
+/* A blank context site that no base names, or the one a save left unused. */
+static int sftl_hold_context_site(struct apple_sftl *sftl, u32 *out, unsigned long deadline)
 {
-	u32 named = sftl_save_site(sftl), block;
+	u32 named = sftl_save_site(sftl), block, i;
 	bool blank;
 	int ret;
 
-	if (sftl->site != U32_MAX)
-		return 0;
-	for (block = 1; block < sftl->geo->vfl_first; block++) {
-		if (block == named || !sftl_free_site(sftl, block) ||
+	/* The site the selected save left unused first, as 13G36 would. */
+	for (i = 0; i < sftl->geo->vfl_first; i++) {
+		block = !i ? sftl->base_spare : i;
+		if (block >= sftl->geo->vfl_first || (i && block == sftl->base_spare))
+			continue;
+		if (!block || block == named || block == sftl->site || block == sftl->site_spare ||
+		    !sftl_free_site(sftl, block) ||
 		    (sftl->roles[block] != SFTL_CONTEXT && !test_bit(block, sftl->torn_sites)) ||
 		    !test_bit(block, sftl->reserved) || block == sftl->append_block)
 			continue;
@@ -4154,16 +4193,52 @@ static int sftl_hold_site(struct apple_sftl *sftl, unsigned long deadline)
 		if (!blank)
 			continue;
 		__set_bit(block, sftl->used);
-		sftl->site = block;
+		*out = block;
 		return 0;
 	}
-	ret = sftl_blank_reuse(sftl) ? sftl_reuse_blank_dirty(sftl, &block, deadline) : -ENOSPC;
+	return -ENOSPC;
+}
+
+/*
+ * The second site of a layout whose saves name two (geo->spare_site): a
+ * context site first, else a blank block. Without one a save names its
+ * site alone, which 13G36's load takes alike.
+ */
+static int sftl_hold_spare(struct apple_sftl *sftl, unsigned long deadline)
+{
+	u32 block;
+	int ret;
+
+	if (sftl->site_spare != U32_MAX || !sftl->geo->spare_site)
+		return 0;
+	ret = sftl_hold_context_site(sftl, &block, deadline);
+	if (ret == -ENOSPC && !sftl->failed)
+		ret = sftl_take_blank(sftl, &block, deadline);
+	if (ret == -ENOSPC && !sftl->failed)
+		return 0;
+	if (ret)
+		return ret;
+	sftl->site_spare = block;
+	return 0;
+}
+
+static int sftl_hold_site(struct apple_sftl *sftl, unsigned long deadline)
+{
+	u32 block;
+	int ret;
+
+	if (sftl->site != U32_MAX)
+		return sftl_hold_spare(sftl, deadline);
+	ret = sftl_hold_context_site(sftl, &block, deadline);
+	if (ret == -ENOSPC && !sftl->failed)
+		ret = sftl_blank_reuse(sftl) ? sftl_reuse_blank_dirty(sftl, &block, deadline) :
+					       -ENOSPC;
 	if (ret == -ENOSPC && !sftl->failed)
 		ret = sftl_take_blank(sftl, &block, deadline);
 	if (ret)
 		return ret;
 	sftl->site = block;
-	return 0;
+	return sftl_hold_spare(sftl, deadline);
 }
 
 static int sftl_save_state(struct apple_sftl *sftl, struct apple_sftl_save_block *blocks,
@@ -4267,19 +4342,20 @@ static void sftl_explain_build(struct apple_sftl *sftl, const struct apple_sftl_
 }
 
 /*
- * Build a one-site save of the live map into the given site and complete
- * its table through the policy. Reads only: nothing is programmed. On a
- * refusal *stage names the step and the log line says why.
+ * Build a one-site save of the live map into the given site, under a base
+ * that names it and the spare (U32_MAX for none), and complete its table
+ * through the policy. Reads only: nothing is programmed. On a refusal
+ * *stage names the step and the log line says why.
  */
-static int sftl_save_image(struct apple_sftl *sftl, u32 old, u32 site, unsigned long deadline,
-			   struct apple_sftl_snapshot **snap_out,
+static int sftl_save_image(struct apple_sftl *sftl, u32 old, u32 site, u32 spare,
+			   unsigned long deadline, struct apple_sftl_snapshot **snap_out,
 			   struct apple_sftl_checkpoint **image_out, const char **stage)
 {
 	struct apple_sftl_checkpoint *image = NULL;
 	struct apple_sftl_save_block *blocks = NULL;
 	struct apple_sftl_snapshot *snap = NULL;
 	struct apple_sftl_save save;
-	u32 refused = U32_MAX;
+	u32 refused = U32_MAX, names, old_spare = 0, sites[2] = { site, spare };
 	u8 type = 0;
 	int ret;
 
@@ -4287,16 +4363,27 @@ static int sftl_save_image(struct apple_sftl *sftl, u32 old, u32 site, unsigned 
 	ret = sftl_snapshot_locked(sftl, SFTL_GC_MAP_BYTES, &snap);
 	if (ret)
 		goto out;
-	/* 12H321 names the one site it allocates (s_cxt_alloc_sbs, 0x80dd1990). */
+	/*
+	 * 12H321 names the one site it allocates (s_cxt_alloc_sbs, 0x80dd1990),
+	 * 13G36 on the P105 two, with the base page in the first: the old site.
+	 * The second may since hold iOS's data, or be the one this save takes.
+	 */
 	*stage = "base";
-	if (get_unaligned_le32(snap->opaque[0].data) != 1 ||
-	    get_unaligned_le32(snap->opaque[0].data + 4) != old || old == site) {
+	names = get_unaligned_le32(snap->opaque[0].data);
+	if (names == 2)
+		old_spare = get_unaligned_le32(snap->opaque[0].data + 8);
+	if (!names || names > 2 || get_unaligned_le32(snap->opaque[0].data + 4) != old ||
+	    old == site || old == spare || site == spare ||
+	    (names == 2 && (!old_spare || old_spare >= sftl->geo->subblocks ||
+			    old_spare == old))) {
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
+	if (old_spare == site || old_spare == spare)
+		old_spare = 0;
 	*stage = "build";
-	ret = apple_sftl_checkpoint_build(snap, &site, 1, sftl_slots(sftl, sftl->lanes[site]),
-					  &image);
+	ret = apple_sftl_checkpoint_build(snap, sites, spare == U32_MAX ? 1 : 2,
+					  sftl_slots(sftl, sftl->lanes[site]), &image);
 	if (ret) {
 		/* Once per cause: a refused save is retried at every claim. */
 		if (ret == -EBADMSG && sftl->refused_err != -EBADMSG)
@@ -4315,6 +4402,7 @@ static int sftl_save_image(struct apple_sftl *sftl, u32 old, u32 site, unsigned 
 	save = (struct apple_sftl_save) {
 		.blocks = blocks, .nr_blocks = sftl->geo->subblocks,
 		.site = site, .old_site = old,
+		.spare = spare == U32_MAX ? 0 : spare, .old_spare = old_spare,
 		.refused_block = &refused, .refused_type = &type,
 	};
 	*stage = "policy";
@@ -4397,7 +4485,7 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	struct apple_sftl_checkpoint *image = NULL, *readback = NULL;
 	struct apple_sftl_snapshot *snap = NULL;
 	struct apple_sftl *cold = NULL;
-	u32 old, site, block, retired = 0, reads, stage_reads, erase_reads, check_reads = 0;
+	u32 old, site, spare, block, retired = 0, reads, stage_reads, erase_reads, check_reads = 0;
 	ktime_t start = ktime_get(), staged, checked, erased;
 	const char *stage = "site";
 	bool targeted, targeted2;
@@ -4411,7 +4499,8 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	if (ret)
 		goto refused;
 	site = sftl->site;
-	ret = sftl_save_image(sftl, old, site, deadline, &snap, &image, &stage);
+	spare = sftl->site_spare;
+	ret = sftl_save_image(sftl, old, site, spare, deadline, &snap, &image, &stage);
 	if (ret)
 		goto refused;
 	/* From the first program on, only a load of the media knows the outcome. */
@@ -4462,9 +4551,17 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	__set_bit(old, sftl->erased);
 	sftl->site = old;
 	__set_bit(old, sftl->used);
+	/*
+	 * The spare is released unused, as 13G36 releases the site its save
+	 * did not fill (0x81093848): no erase, one more wear. It stays blank
+	 * and named, and the next save names it again.
+	 */
+	if (spare != U32_MAX && sftl->wear[spare] < 0xfffe)
+		sftl->wear[spare]++;
 	/* What the save retired is free once reclaim has verified it. */
 	for (block = 1; block < sftl->geo->vfl_first; block++) {
-		if (block == old || block == site || test_bit(block, sftl->abandoned) ||
+		if (block == old || block == site || block == spare ||
+		    test_bit(block, sftl->abandoned) ||
 		    test_bit(block, sftl->torn) || !sftl_retired_candidate(sftl, block))
 			continue;
 		__clear_bit(block, sftl->used);
@@ -4472,9 +4569,14 @@ static int sftl_publish(struct apple_sftl *sftl, unsigned long deadline)
 	}
 	sftl->saves++;
 	sftl->refused_err = 0;
-	dev_info(sftl->ppn->dev,
-		 "checkpoint %llu in block %u, previous site %u erased, %u blocks retired\n",
-		 sftl->checkpoint_sequence, site, old, retired);
+	if (spare != U32_MAX)
+		dev_info(sftl->ppn->dev,
+			 "checkpoint %llu in block %u (spare %u), previous site %u erased, %u blocks retired\n",
+			 sftl->checkpoint_sequence, site, spare, old, retired);
+	else
+		dev_info(sftl->ppn->dev,
+			 "checkpoint %llu in block %u, previous site %u erased, %u blocks retired\n",
+			 sftl->checkpoint_sequence, site, old, retired);
 	dev_info(sftl->ppn->dev,
 		 "checkpoint %llu took %lld ms: stage %lld ms (%u pages, %u reads), %s check %lld ms, erase %lld ms (%u reads), %s check %lld ms; %u reads in the checks\n",
 		 sftl->checkpoint_sequence, ktime_ms_delta(ktime_get(), start),
@@ -4908,14 +5010,14 @@ static int sftl_evacuate(struct apple_sftl *sftl)
  * victim is erased only after a save that no longer references it loads.
  */
 
-/* Blocks a claim could take now, besides the held save site. */
+/* Blocks a claim could take now, besides the held save site and spare. */
 static u32 sftl_free_blocks(struct apple_sftl *sftl)
 {
 	bool reuse = sftl_blank_reuse(sftl);
 	u32 block, n = 0;
 
 	for (block = 1; block < sftl->geo->vfl_first; block++) {
-		if (test_bit(block, sftl->used) || block == sftl->site)
+		if (test_bit(block, sftl->used) || block == sftl->site || block == sftl->site_spare)
 			continue;
 		if (sftl_blank_site(sftl, block) ||
 		    (reuse && test_bit(block, sftl->candidates) && sftl_dirty_free_site(sftl, block)) ||
@@ -4933,6 +5035,7 @@ static bool sftl_gc_closed(struct apple_sftl *sftl, u32 block)
 	 * save, after the move, no longer does.
 	 */
 	if (!sftl->lanes[block] || block == sftl->append_block || block == sftl->site ||
+	    block == sftl->site_spare ||
 	    block == sftl_save_site(sftl) || test_bit(block, sftl->reserved) ||
 	    test_bit(block, sftl->vfl_reserved) || test_bit(block, sftl->unknown_lane_flags) ||
 	    test_bit(block, sftl->trim_pinned) ||
@@ -5251,19 +5354,25 @@ out:
 EXPORT_SYMBOL_GPL(apple_sftl_seal);
 
 /* A site for a save built only to be checked: the held one, or the first
- * sftl_hold_site would try, unprobed and unchanged.
+ * sftl_hold_site would try, unprobed and unchanged; never other.
  */
-static u32 sftl_probe_site(struct apple_sftl *sftl)
+static u32 sftl_probe_site(struct apple_sftl *sftl, u32 held, u32 other)
 {
-	u32 named = sftl_save_site(sftl), block;
+	u32 named = sftl_save_site(sftl), block, i;
 
-	if (sftl->site != U32_MAX)
-		return sftl->site;
-	for (block = 1; block < sftl->geo->vfl_first; block++) {
-		if (block == named || block == sftl->append_block || !sftl_free_site(sftl, block))
+	if (held != U32_MAX)
+		return held;
+	for (i = 0; i < sftl->geo->vfl_first; i++) {
+		block = !i ? sftl->base_spare : i;
+		if (block >= sftl->geo->vfl_first || (i && block == sftl->base_spare))
+			continue;
+		if (!block || block == named || block == other || block == sftl->append_block ||
+		    !sftl_free_site(sftl, block))
 			continue;
 		if (sftl->roles[block] == SFTL_CONTEXT && test_bit(block, sftl->reserved))
 			return block;
+		if (!i)
+			continue;
 		if (test_bit(block, sftl->candidates) && !test_bit(block, sftl->used) &&
 		    (sftl_blank_site(sftl, block) ||
 		     (sftl_blank_reuse(sftl) && sftl_dirty_free_site(sftl, block))))
@@ -5283,7 +5392,7 @@ int apple_sftl_check_save(struct apple_sftl *sftl)
 	struct apple_sftl_checkpoint *image = NULL;
 	struct apple_sftl_snapshot *snap = NULL;
 	const char *stage = "site";
-	u32 site;
+	u32 site, spare = U32_MAX;
 	int ret;
 
 	if (!sftl)
@@ -5293,10 +5402,12 @@ int apple_sftl_check_save(struct apple_sftl *sftl)
 		ret = -EOPNOTSUPP;
 		goto out;
 	}
-	site = sftl_probe_site(sftl);
+	site = sftl_probe_site(sftl, sftl->site, sftl->site_spare);
+	if (sftl->geo->spare_site && site != U32_MAX)
+		spare = sftl_probe_site(sftl, sftl->site_spare, site);
 	ret = site == U32_MAX ? -ENOSPC :
-	      sftl_save_image(sftl, sftl_save_site(sftl), site, jiffies + SFTL_CLAIM_TIMEOUT,
-			      &snap, &image, &stage);
+	      sftl_save_image(sftl, sftl_save_site(sftl), site, spare,
+			      jiffies + SFTL_CLAIM_TIMEOUT, &snap, &image, &stage);
 	if (ret) {
 		dev_warn(sftl->ppn->dev, "save check: %s refused (%d): no save can be published\n",
 			 stage, ret);
@@ -5318,9 +5429,14 @@ int apple_sftl_check_save(struct apple_sftl *sftl)
 							  block % (APPLE_SFTL_CHUNK / 8) * 8 + 2);
 		}
 		apple_sftl_account_stat(image, 9, &live);
-		dev_info(sftl->ppn->dev,
-			 "save check: %u records into block %u, accepted (stat 9 %llu, table valid %u, live %llu)\n",
-			 image->count, site, saved, sum, live);
+		if (spare != U32_MAX)
+			dev_info(sftl->ppn->dev,
+				 "save check: %u records into block %u (spare %u), accepted (stat 9 %llu, table valid %u, live %llu)\n",
+				 image->count, site, spare, saved, sum, live);
+		else
+			dev_info(sftl->ppn->dev,
+				 "save check: %u records into block %u, accepted (stat 9 %llu, table valid %u, live %llu)\n",
+				 image->count, site, saved, sum, live);
 	}
 	apple_sftl_checkpoint_free(image);
 	apple_sftl_snapshot_free(snap);
