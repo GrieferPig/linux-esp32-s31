@@ -177,6 +177,23 @@ static const struct sftl_geometry sftl_64gb = {
 	.map_batch = APPLE_SFTL_NATIVE_MAP_BATCH,
 	.disk_pages = 15625000, .lpages = 15625016, .writer = true,
 	.fenced_write = true, .lpp = 4,
+	/*
+	 * 13G36 keeps 12H321's context format, save and boot (s_cxt_load
+	 * 0x8108dca0, cxtSaveSB 0x8108e7e4), so the iPhone 5's facts below
+	 * hold here too, with blank_vfl_bank left off: Linux's bank
+	 * rotation models 13G36.
+	 */
+	.reused_names = true,
+	.torn_in_place = true,
+	.stale_context_role = true,
+	.type_lba_records = true,
+	.torn_context_loses = true,
+	.retire_tokens = true,
+	.checkpoint = &apple_sftl_12h321_checkpoint_ops,
+	/* 13G36's floor, as 12H321's: the context plus six superblocks. */
+	.gc_reserve = 6,
+	/* Its worst-case context needs two 16 KiB sites on this geometry. */
+	.spare_site = true,
 };
 
 /*

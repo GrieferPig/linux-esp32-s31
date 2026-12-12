@@ -1403,7 +1403,8 @@ static void sftl_test_trim_program_outcomes(struct kunit *test)
 		sftl = NULL;
 		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 		apple_sftl_get_info(sftl, &info);
-		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U);
+		/* A torn TRIM page still reads as a TRIM by type and LBA. */
+		KUNIT_EXPECT_EQ(test, info.trim_pinned, 1U + cases[i].torn);
 		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
 		sftl_test_expect_fill(test, data, 0);
 		apple_sftl_free(sftl);
@@ -1784,8 +1785,9 @@ static void sftl_test_torn_page(struct sftl_fixture *f, unsigned int page)
 }
 
 /* Cascadia's give_up_torn: something else cut a program short (its
- * 2026-11-16 incident). The load keeps the open block read-write, the
- * first write moves its live pages out, and later loads skip the page.
+ * 2026-11-16 incident). The load keeps the disk read-write. As 13G36 does
+ * (torn_in_place), the torn block keeps its pages and takes no more: the
+ * next write opens another block, and later loads skip the torn page.
  */
 static void sftl_test_torn_page_at_load(struct kunit *test)
 {
@@ -1813,16 +1815,16 @@ static void sftl_test_torn_page_at_load(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, info.sequence, TEST_APPEND_FIRST + 11);
 	memset(data, 'q', 16384);
 	KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 8, data, 4), 0);
-	/* Two moved pages and the new one land in the next block. */
-	KUNIT_EXPECT_NOT_NULL(test, sftl_test_written(f, 1, 0, 2));
-	KUNIT_EXPECT_NULL(test, sftl_test_written(f, 1, 0, 3));
+	/* Only the new page lands, in the next block. */
+	KUNIT_EXPECT_NOT_NULL(test, sftl_test_written(f, 1, 0, 0));
+	KUNIT_EXPECT_NULL(test, sftl_test_written(f, 1, 0, 1));
 	KUNIT_EXPECT_NULL(test, sftl_test_written(f, 0, 0, 3));
 	apple_sftl_free(sftl);
 	sftl = NULL;
 
 	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_get_info(sftl, &info);
-	KUNIT_EXPECT_EQ(test, info.journal_sequence, TEST_APPEND_FIRST + 23);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, TEST_APPEND_FIRST + 15);
 	for (i = 0; i < 12; i++) {
 		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE + i, data), 0);
 		sftl_test_expect_fill(test, data, i < 8 ? 'p' + i / 4 : 'q');
@@ -1864,16 +1866,19 @@ static void sftl_test_checkpointed_open_copies(struct kunit *test)
 
 	page = sftl_test_written(f, 0, 0, 0);
 	KUNIT_ASSERT_NOT_NULL(test, page);
-	/* An epoch from the future still invalidates the first page. */
+	/* 13G36 takes a record by type and LBA (type_lba_records): an epoch
+	 * from the future, or a subtype-1 record with a newer sequence, is
+	 * taken as it is.
+	 */
 	put_unaligned_le32(2, page->oob + 12);
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 
-	/* A newer record still has to pass full journal validation. */
 	sftl_test_meta(page->oob, 1, 1, f->sequence_bias + TEST_OPEN_FIRST + 4, 2);
 	put_unaligned_le32(0, page->oob + 12);
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
 }
 
 /* Only the last programmed page of an open block may be torn. */
@@ -1896,11 +1901,11 @@ static void sftl_test_torn_page_not_last(struct kunit *test)
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
-/* iOS 9's hidden-tail records (type 2, flag 1) are accepted on the 16 GB
- * layout only. On 64 GB they are a torn page, tolerated as the last
- * programmed page of an open block and refused before another page.
+/* iOS 9's hidden-tail records (type 2, flag 1) load on 64 GB too: 13G36
+ * takes a record by its type and an LBA below the logical page count
+ * (type_lba_records), alone and last or before another page.
  */
-static void sftl_test_hidden_tail_is_torn_on_64gb(struct kunit *test)
+static void sftl_test_hidden_tail_on_64gb(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
 	struct sftl_test_page *page = kunit_kzalloc(test, sizeof(*page), GFP_KERNEL);
@@ -1923,18 +1928,14 @@ static void sftl_test_hidden_tail_is_torn_on_64gb(struct kunit *test)
 				       TEST_APPEND_FIRST + 4 * i + j, 15625000 + 4 * i + j);
 		KUNIT_ASSERT_EQ(test, sftl_test_program_page(f, 0, 0, 5, i, page->data,
 							     page->oob), 0);
-		if (i == 1) {
-			/* Alone and last, it is a torn page the load survives. */
-			KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
-			apple_sftl_free(sftl);
-			sftl = NULL;
-		}
+		KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		apple_sftl_free(sftl);
+		sftl = NULL;
 	}
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 }
 
-static void sftl_test_trim_flag1_is_torn_on_64gb(struct kunit *test)
+/* A TRIM with flag 1, open or closed, loads on 64 GB as on the iPhone 5. */
+static void sftl_test_trim_flag1_on_64gb(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
 	struct sftl_test_page *page = kunit_kzalloc(test, sizeof(*page), GFP_KERNEL);
@@ -1962,12 +1963,11 @@ static void sftl_test_trim_flag1_is_torn_on_64gb(struct kunit *test)
 	KUNIT_ASSERT_NOT_NULL(test, page);
 	for (i = 0; i < 4; i++)
 		page->oob[i * APPLE_SFTL_META + 1] = 1;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 	apple_sftl_free(sftl);
 }
 
-static void sftl_test_closed_trim_flag1_is_torn_on_64gb(struct kunit *test)
+static void sftl_test_closed_trim_flag1_on_64gb(struct kunit *test)
 {
 	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_CLOSED_TRIM_FLAG0);
 	struct apple_sftl *sftl = NULL;
@@ -1978,8 +1978,8 @@ static void sftl_test_closed_trim_flag1_is_torn_on_64gb(struct kunit *test)
 	apple_sftl_free(sftl);
 	sftl = NULL;
 	f->fault = SFTL_CLOSED_TRIM_FLAG1;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
 }
 
 static void sftl_test_append_scans_entire_candidate(struct kunit *test)
@@ -2675,6 +2675,8 @@ static void sftl_test_context_pins_fallback_blocks(struct kunit *test)
 	programs = f->programs;
 	f->ops.erase_block = sftl_test_erase_block;
 	for (cut = 1; cut <= 2; cut++) {
+		unsigned int erases = f->erases;
+
 		f->written[2][1] = cut == 2 ? last : NULL;
 		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 		KUNIT_ASSERT_EQ(test, apple_sftl_snapshot(sftl, 65536, &snapshot), 0);
@@ -2684,11 +2686,19 @@ static void sftl_test_context_pins_fallback_blocks(struct kunit *test)
 		apple_sftl_snapshot_free(snapshot);
 		KUNIT_ASSERT_EQ(test, apple_sftl_read(sftl, TEST_APPEND_BASE, data), 0);
 		sftl_test_expect_fill(test, data, 'L');
-		/* The older saved map still refers to block 5, now fully superseded. */
-		KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1),
-				-ENOSPC);
+		/*
+		 * The older saved map still refers to block 5, now fully
+		 * superseded. A cut generation's site is erased first
+		 * (torn_context_loses), which this medium refuses.
+		 */
+		if (cut == 2)
+			KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480,
+							       data, 1), -ENOSPC);
+		else
+			KUNIT_EXPECT_LT(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480,
+							       data, 1), 0);
 		KUNIT_EXPECT_EQ(test, f->programs, programs);
-		KUNIT_EXPECT_EQ(test, f->erases, 0U);
+		KUNIT_EXPECT_EQ(test, f->erases - erases, cut == 1 ? 1U : 0U);
 		apple_sftl_free(sftl);
 	}
 	apple_sftl_checkpoint_free(f->checkpoint);
@@ -3692,7 +3702,8 @@ static void sftl_test_gc_native_stats_failure(struct kunit *test)
 		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 		apple_sftl_get_info(sftl, &info);
 		KUNIT_EXPECT_EQ(test, info.checkpoint_sequence, f->checkpoint->sequence);
-		KUNIT_EXPECT_EQ(test, info.read_only, true);
+		/* The cut generation loses to the previous one (torn_context_loses). */
+		KUNIT_EXPECT_FALSE(test, info.read_only);
 		sftl_test_gc_relocated_data(test, sftl, data, 0);
 		apple_sftl_free(sftl);
 		apple_sftl_checkpoint_free(f->checkpoint);
@@ -3730,7 +3741,15 @@ static void sftl_test_gc_native_prefix_cuts(struct kunit *test)
 		KUNIT_EXPECT_EQ(test, info.checkpoint_sequence,
 				cut == 24 ? first + 95 : f->checkpoint->sequence);
 		KUNIT_EXPECT_EQ(test, info.sequence, first - 1 + cut * 4);
-		if (cut && cut < 24) {
+		/*
+		 * A generation cut before its map starts (its 32 table records
+		 * fill eight pages) loses to the previous one, which stays
+		 * writable (torn_context_loses); its site is erased before the
+		 * next write. One cut inside its map leaves the disk read-only.
+		 */
+		if (cut && cut <= 8) {
+			KUNIT_EXPECT_FALSE(test, info.read_only);
+		} else if (cut && cut < 24) {
 			KUNIT_EXPECT_EQ(test, info.read_only, true);
 			KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 5, data, 1), -EROFS);
 		}
@@ -3962,8 +3981,11 @@ static void sftl_test_unlisted_context_fragments(struct kunit *test)
 	f->written[slot][129] = fragment; /* A programmed page after a blank lane head. */
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
 	f->written[slot][129] = NULL;
+	/* A context site saved with valid pages: one 13G36 has refilled. */
 	put_unaligned_le16(1, entry + 2);
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
 	put_unaligned_le16(0, entry + 2);
 	/* Even when the saved block count is zero, the saved map must agree. */
 	range = f->checkpoint->records[32].data + 8;
@@ -4038,10 +4060,9 @@ static void sftl_test_native_retired_ownership(struct kunit *test)
 		entry[0] = cases[i].role;
 		entry[1] = cases[i].flags;
 		put_unaligned_le16(cases[i].live, entry + 2);
-		if (cases[i].role == 7) {
-			KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
-			continue;
-		}
+		/* Saved as context and holding data: a former site 13G36 has
+		 * refilled, typed from its pages (stale_context_role).
+		 */
 		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 		apple_sftl_set_checkpoint_ops(sftl, &sftl_test_retired_ops, f);
 		KUNIT_EXPECT_EQ(test, apple_sftl_write(sftl, TEST_APPEND_BASE + 480, data, 1),
@@ -4221,7 +4242,8 @@ static void sftl_test_gc_relocates_on_write(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, get_unaligned_le32(page->data + 3 * 16 + 12), 5U);
 	KUNIT_ASSERT_EQ(test, get_unaligned_le32(page->data + 4 * 16 + 4), 2U);
 	put_unaligned_le32(3, page->data + 4 * 16 + 4);
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &cold), -EBADMSG);
+	/* 13G36 takes a record by type and LBA; the epoch is not looked at. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &cold), 0);
 	apple_sftl_free(cold);
 	put_unaligned_le32(2, page->data + 4 * 16 + 4);
 	page = sftl_test_written(f, 1, 0, 127);
@@ -4313,15 +4335,15 @@ static void sftl_test_gc_relocation_stops_before_erase(struct kunit *test)
 		sftl_test_gc_relocated_data(test, sftl, data, 0);
 		apple_sftl_free(sftl);
 		if (modes[mode].copy_error) {
-			/* A malformed last page is skipped as torn; a malformed
-			 * page before a valid one is still rejected.
+			/* Another user epoch on a page before a valid one: 13G36
+			 * takes records by type and LBA (type_lba_records).
 			 */
 			struct sftl_test_page *page = sftl_test_written(f, 1, 0, 0);
 
 			KUNIT_ASSERT_NOT_NULL(test, page);
 			KUNIT_ASSERT_NOT_NULL(test, sftl_test_written(f, 1, 0, 1));
 			put_unaligned_le32(3, page->oob + 12);
-			KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EBADMSG);
+			KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
 			apple_sftl_free(sftl);
 		}
 		apple_sftl_checkpoint_free(f->checkpoint);
@@ -7580,9 +7602,9 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_torn_page_at_load),
 	KUNIT_CASE(sftl_test_checkpointed_open_copies),
 	KUNIT_CASE(sftl_test_torn_page_not_last),
-	KUNIT_CASE(sftl_test_hidden_tail_is_torn_on_64gb),
-	KUNIT_CASE(sftl_test_trim_flag1_is_torn_on_64gb),
-	KUNIT_CASE(sftl_test_closed_trim_flag1_is_torn_on_64gb),
+	KUNIT_CASE(sftl_test_hidden_tail_on_64gb),
+	KUNIT_CASE(sftl_test_trim_flag1_on_64gb),
+	KUNIT_CASE(sftl_test_closed_trim_flag1_on_64gb),
 	KUNIT_CASE(sftl_test_append_scans_entire_candidate),
 	KUNIT_CASE(sftl_test_append_reserves_vfl_members),
 	KUNIT_CASE(sftl_test_append_closes_at_sequence_limit),
