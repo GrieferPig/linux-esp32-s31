@@ -25,14 +25,14 @@
  * also be driven from debugfs (t8010-isp/): "power", "boot", "cmd" (raw
  * commands on the IO ring), "queue", "frame", "setfile", "regs", "pins".
  *
- * The A9 (S8000/S8003, "H8" ISP, version 5) runs a 32-bit firmware of the
- * A8's generation through the same handshake, rings and commands. Its DART
- * sits lower in the window, its PMU gates are the A8's, it has two
- * reference clocks and three rails, and it needs three writes before its
- * CPU starts. Its buffer pools follow the A8's numbering, per channel, and
+ * The A9 (S8000/S8003, "H8" ISP, version 5) and A9X (S8001, version 5) run a
+ * 32-bit firmware of the A8's generation through the same handshake, rings and
+ * commands. Its DART sits lower in the window, its PMU gates are the A8's, it
+ * has two reference clocks and three rails, and it needs three writes before
+ * its CPU starts. Its buffer pools follow the A8's numbering, per channel, and
  * it streams with the A8's setup. Its cameras (rear channel 0, front
  * channel 1) are V4L2 devices too, NV12 at the firmware's rate, with the
- * rear's torch as the only controls; debugfs is s8000-isp/.
+ * rear's torch as the only controls; debugfs is s8000-isp/ or s8001-isp/.
  *
  * The A7 (S5L8960X, version 3) runs a firmware of the same generation and
  * protocol. It has the A8's CPU window and control register, two PMU gate
@@ -4914,6 +4914,51 @@ static const struct isp_soc isp_s8000 = {
 };
 
 /*
+ * The A9X (S8001, iPad Pro 1st gen): AppleH6CamIn's version 5 ISP, sharing
+ * the A9's register layout, pre-boot writes, PMU gates, CPU window, stop
+ * drain and PMGR reference clock setup (0x20e040210, ADT ISPC byte 0x58:
+ * source 1, divider 24; verified in iPadOS 16.7.16 20H392 AppleH6CamIn and
+ * AppleS8001PMGR). Its camera rails differ from the A9 phones' (ADT
+ * cam_avdd_ldo, cam0_ldo, cam1_ldo).
+ */
+static const char * const isp_s8001_rails[] = { "cam-avdd", "cam0", "cam1" };
+
+static const struct isp_soc isp_s8001 = {
+	.name = "s8001-isp",
+	.fw_name = "apple/isp-s8000.bin",
+	.fw_size = 0x400000,
+	.lo_end = 0x22000,		/* first window: 0..0x22000 */
+	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
+	.pmu_gates = isp_s8000_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
+	.pmu_busy = { 0x44, 0x68 },
+	.cpu = &isp_cpu_a9,
+	.clocks_on = 0x20080,
+	.irq = 0x40100,
+	.misc = 0xc0000,
+	.version_reg = 0xa0000,
+	.args_version = 0xc,
+	.n_refclk = 2,
+	.refclk_cfg = 0x81000018,	/* ADT byte 0x58: source 1, divider 24 */
+	.rails = isp_s8001_rails,
+	.n_rails = ARRAY_SIZE(isp_s8001_rails),
+	.version = 5,
+	.pre_boot = isp_s8000_pre_boot,
+	.n_pre_boot = ARRAY_SIZE(isp_s8000_pre_boot),
+	.stop_drain = 0x10081c,
+	.model = "S8001",
+	.cams = isp_s8000_cams,
+	.n_cams = ARRAY_SIZE(isp_s8000_cams),
+	.a8_stream = true,
+	.torch_max = ARRAY_SIZE(isp_s8000_torch_levels),
+	.torch_levels = isp_s8000_torch_levels,
+	.chan_pools = 15,
+	.meta_pool = 1,
+	.preview_pool = 2,
+	.meta_size = 0x2c40,
+};
+
+/*
  * The A7 (S5L8960X, version 3): AppleH6CamIn's other path, the A8's CPU
  * window, two PMU gate pairs with a busy count in each gate's top byte, the
  * reference clocks lower in the PMGR, no rails in the ADT and a 3 MB firmware
@@ -5307,6 +5352,7 @@ static const struct of_device_id isp_of_match[] = {
 	{ .compatible = "apple,t8010-isp", .data = &isp_t8010 },
 	{ .compatible = "apple,t8011-isp", .data = &isp_t8011 },
 	{ .compatible = "apple,s8000-isp", .data = &isp_s8000 },
+	{ .compatible = "apple,s8001-isp", .data = &isp_s8001 },
 	{ .compatible = "apple,s5l8960x-isp", .data = &isp_s5l8960x },
 	{ .compatible = "apple,t7000-isp", .data = &isp_t7000 },
 	{ .compatible = "apple,t7001-isp", .data = &isp_t7001 },
@@ -5325,6 +5371,6 @@ static struct platform_driver isp_driver = {
 };
 module_platform_driver(isp_driver);
 
-MODULE_DESCRIPTION("Apple A7 (S5L8960X), A8 (T7000), A8X (T7001), A9 (S8000), A10 (T8010), A11 (T8015) and A12 (T8020) camera ISP");
+MODULE_DESCRIPTION("Apple A7 (S5L8960X), A8 (T7000), A8X (T7001), A9 (S8000), A9X (S8001), A10 (T8010), A11 (T8015) and A12 (T8020) camera ISP");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_IMPORT_NS("DMA_BUF");
