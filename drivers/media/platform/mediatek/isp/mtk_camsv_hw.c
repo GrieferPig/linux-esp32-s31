@@ -118,24 +118,16 @@ void mtk_camsv_cmos_vf_hw_disable(struct mtk_cam_dev *cam_dev)
  *     Drop condition: FBC_CNT == FBC_NUM
  */
 
-void mtk_camsv_fbc_init(struct mtk_cam_dev *cam_dev,
-				 unsigned int num_buffers)
+static void mtk_camsv_fbc_init(struct mtk_cam_dev *cam_dev,
+			       unsigned int num_buffers)
 {
 	unsigned int fbc_val;
-
-	if (pm_runtime_resume_and_get(cam_dev->dev) < 0) {
-		dev_err(cam_dev->dev, "failed to get pm_runtime\n");
-		return;
-	}
 
 	fbc_val = mtk_camsv_read(cam_dev, CAMSV_IMGO_FBC);
 	fbc_val &= ~CAMSV_IMGO_FBC_FB_NUM;
 	fbc_val |= CAMSV_IMGO_FBC_EN;
 	fbc_val |= FIELD_PREP(CAMSV_IMGO_FBC_FB_NUM, num_buffers);
 	mtk_camsv_write(cam_dev, CAMSV_IMGO_FBC, fbc_val);
-
-	pm_runtime_mark_last_busy(cam_dev->dev);
-	pm_runtime_put_autosuspend(cam_dev->dev);
 }
 
 void mtk_camsv_fbc_inc(struct mtk_cam_dev *cam_dev)
@@ -150,6 +142,7 @@ void mtk_camsv_fbc_inc(struct mtk_cam_dev *cam_dev)
 }
 
 void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
+		     unsigned int num_buffers,
 		     u32 w, u32 h, u32 bpl, u32 mbus_fmt)
 {
 	const struct mtk_cam_conf *conf = cam_dev->conf;
@@ -158,9 +151,6 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
 	unsigned long flags;
 	unsigned int i;
 	u32 tmp;
-
-	for (i = 0; i < count; i++)
-		mtk_camsv_fbc_inc(cam_dev);
 
 	fmtinfo = mtk_cam_format_info_by_code(mbus_fmt);
 
@@ -184,6 +174,11 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
 					   CAMSV_IMGO_RST_ST)), 10, 200);
 
 	mtk_camsv_write(cam_dev, CAMSV_SW_CTL, 0x0U);
+
+
+	mtk_camsv_fbc_init(cam_dev, num_buffers);
+	for (i = 0; i < count; i++)
+		mtk_camsv_fbc_inc(cam_dev);
 
 	mtk_camsv_write(cam_dev, CAMSV_INT_EN, INT_ST_MASK_CAMSV);
 

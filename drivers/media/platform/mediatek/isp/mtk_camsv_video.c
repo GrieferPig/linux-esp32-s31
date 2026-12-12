@@ -314,7 +314,6 @@ static int mtk_cam_vb2_queue_setup(struct vb2_queue *vq,
 {
 	struct mtk_cam_video_device *vdev =
 		vb2_queue_to_mtk_cam_video_device(vq);
-	struct mtk_cam_dev *cam = vb2_get_drv_priv(vq);
 	const struct v4l2_pix_format_mplane *fmt = &vdev->format;
 	unsigned int size;
 
@@ -326,8 +325,6 @@ static int mtk_cam_vb2_queue_setup(struct vb2_queue *vq,
 	} else if (*num_planes != MAX_SUPPORTED_NUM_PLANES || sizes[0] < size) {
 		return -EINVAL;
 	}
-
-	mtk_camsv_fbc_init(cam, *num_buffers);
 
 	return 0;
 }
@@ -413,8 +410,9 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 		goto fail_return_buffers;
 	}
 
-	mtk_camsv_setup(cam, count, fmt->width, fmt->height,
-			fmt->plane_fmt[0].bytesperline, vdev->fmtinfo->code);
+	mtk_camsv_setup(cam, count, vb2_get_num_buffers(vq),
+			fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
+			vdev->fmtinfo->code);
 
 	/* Enable CMOS and VF */
 	mtk_camsv_cmos_vf_hw_enable(cam);
