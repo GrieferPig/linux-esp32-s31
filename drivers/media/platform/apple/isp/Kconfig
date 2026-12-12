@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
 config VIDEO_APPLE_T8010_ISP
-	tristate "Apple A7, A8, A9, A10, A11 and A12 camera ISP"
+	tristate "Apple A7, A8, A9, A9X, A10, A11 and A12 camera ISP"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on IOMMU_API && DEBUG_FS && VIDEO_DEV && LEDS_CLASS && MEDIA_CONTROLLER
 	select VIDEOBUF2_V4L2
@@ -9,7 +9,7 @@ config VIDEO_APPLE_T8010_ISP
 	  Driver for the Apple A10's camera image signal processor, a CPU of
 	  its own that runs Apple's ISP firmware (apple/isp-t8010.bin): a V4L2
 	  capture device per camera, the flash as a torch LED, and a debugfs
-	  interface to the firmware for bring-up. The A9's ISP
+	  interface to the firmware for bring-up. The A9's and A9X's ISP
 	  (apple/isp-s8000.bin) and the A7's, A8's and A8X's
 	  (apple/isp-s5l8960x.bin) have capture devices without camera
 	  controls so far. The A11's ISP takes its firmware per board (the
