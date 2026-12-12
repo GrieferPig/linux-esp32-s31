@@ -1816,13 +1816,13 @@ config FB_ESP32P4
 	depends on !MMU || (ESP32P4_MMU && ESP32P4_XIP && OF_RESERVED_MEM)
 	depends on I2C && GPIOLIB && BACKLIGHT_CLASS_DEVICE
 	select FB_ESP32P4_DSI
-	select FB_SYSMEM_HELPERS
+	select FB_SYSMEM_HELPERS_DEFERRED
 	help
 	  Use an RGB565 framebuffer and drive the ESP32-P4 DSI scanout from
-	  the kernel. Provides fbdev and framebuffer console drawing with bounded,
-	  serialized cache writeback. MMU builds allocate the framebuffer
-	  from high PSRAM when the display binds and free it on removal.
-	  Direct mmap is disabled.
+	  the kernel. Provides fbdev, framebuffer console, and deferred-I/O
+	  mmap drawing with explicit cache writeback before VDMA scanout.
+	  MMU builds allocate the framebuffer from PSRAM when the display
+	  binds and free it on removal.
 
 config DRM_ESP32P4_DSI
 	bool "ESP32-P4 DSI atomic modesetting"

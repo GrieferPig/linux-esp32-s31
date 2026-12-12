@@ -42,6 +42,7 @@ struct p4_fb {
 #else
 	resource_size_t claimed_size;
 #endif
+	struct fb_deferred_io defio;
 	bool running;
 	bool dma_stuck;
 	bool failed;
@@ -228,16 +229,83 @@ static int p4_fb_setcolreg(unsigned int reg, unsigned int red,
 	return 0;
 }
 
+static int p4_fb_flush_mmap_range(struct fb_info *info, u32 offset, u32 bytes)
+{
+	struct p4_fb *fb = info->par;
+	int ret = 0;
+
+	if (p4_fb_unavailable(fb))
+		return -EIO;
+	if (offset > P4_FB_SIZE || bytes > P4_FB_SIZE - offset)
+		return -EINVAL;
+	if (!bytes)
+		return 0;
+
+#ifdef CONFIG_ESP32P4_MMU
+	/*
+	 * Write back and invalidate all writable userspace VA aliases as well
+	 * as the linear PSRAM alias so VDMA reads the latest mmap stores.
+	 */
+	ret = esp32p4_mmu_sync_dma_aliases(fb->storage.phys + offset, bytes, true);
+	if (ret) {
+		WRITE_ONCE(fb->failed, true);
+		p4_fb_stop(fb);
+		pr_err_ratelimited("esp32p4-fb: alias writeback failed (%d); scanout stopped\n",
+				   ret);
+		return -EIO;
+	}
+	if (is_vmalloc_addr(info->screen_buffer))
+		ret = p4_fb_flush(info, offset, bytes);
+#else
+	ret = p4_fb_flush(info, offset, bytes);
+#endif
+	return ret;
+}
+
+static void p4_fb_deferred_io(struct fb_info *info, struct list_head *pagereflist)
+{
+	struct fb_deferred_io_pageref *pageref;
+
+	list_for_each_entry(pageref, pagereflist, list) {
+		u32 offset = pageref->offset;
+		u32 len;
+
+		if (offset >= P4_FB_SIZE)
+			continue;
+		len = min_t(u32, PAGE_SIZE, P4_FB_SIZE - offset);
+		if (p4_fb_flush_mmap_range(info, offset, len))
+			break;
+	}
+}
+
 static int p4_fb_mmap(struct fb_info *info, struct vm_area_struct *vma)
 {
-	/* Userspace stores would bypass dirty-range writeback. */
-	return -ENODEV;
+	unsigned long pages = PAGE_ALIGN(P4_FB_SIZE) >> PAGE_SHIFT;
+
+	if (p4_fb_unavailable(info->par))
+		return -ENODEV;
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	if (vma->vm_pgoff >= pages || vma_pages(vma) > pages - vma->vm_pgoff)
+		return -ENXIO;
+
+	return fb_deferred_io_mmap(info, vma);
+}
+
+static int p4_fb_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
+{
+	if (p4_fb_unavailable(info->par))
+		return -EIO;
+	flush_delayed_work(&info->deferred_work);
+	return p4_fb_flush_mmap_range(info, 0, P4_FB_SIZE);
 }
 
 static void p4_fb_destroy(struct fb_info *info)
 {
 	struct p4_fb *fb = info->par;
 
+	if (info->pagerefs)
+		fb_deferred_io_cleanup(info);
 	if (fb->dsi)
 		fb->dma_stuck = esp32p4_dsi_destroy(fb->dsi) != 0;
 #ifdef CONFIG_ESP32P4_MMU
@@ -259,6 +327,7 @@ static const struct fb_ops p4_fb_ops = {
 	.fb_imageblit = p4_fb_imageblit,
 	.fb_setcolreg = p4_fb_setcolreg,
 	.fb_mmap = p4_fb_mmap,
+	.fb_pan_display = p4_fb_pan_display,
 	.fb_destroy = p4_fb_destroy,
 };
 
@@ -408,6 +477,14 @@ static int p4_fb_probe(struct platform_device *pdev)
 		p4_fb_stop(fb);
 		goto free_irq;
 	}
+	fb->defio.delay = max_t(unsigned long, HZ / 30, 1);
+	fb->defio.deferred_io = p4_fb_deferred_io;
+	info->fbdefio = &fb->defio;
+	ret = fb_deferred_io_init(info);
+	if (ret) {
+		p4_fb_stop(fb);
+		goto free_irq;
+	}
 	ret = register_framebuffer(info);
 	if (ret) {
 		p4_fb_stop(fb);
@@ -430,6 +507,7 @@ static void p4_fb_remove(struct platform_device *pdev)
 	struct p4_fb *fb = info->par;
 
 	WRITE_ONCE(fb->removed, true);
+	cancel_delayed_work_sync(&info->deferred_work);
 	p4_fb_stop(fb);
 	esp32p4_dsi_report_link(fb->dsi);
 	free_irq(fb->irq, fb);
