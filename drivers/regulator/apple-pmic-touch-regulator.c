@@ -286,6 +286,23 @@ APPLE_ANTIGUA_CAM_RAIL(cam_avdd, "antigua-cam-avdd", 0x311);
 APPLE_ANTIGUA_CAM_RAIL(cam0, "antigua-cam0", 0x306);
 
 /*
+ * Aria (D2257, A9X iPad Pro): cam1_ldo pmuL(0x208), LDO index 8 (LDO9),
+ * enable-only through register 0x313 bit 0 (iPadOS 16.7.16 20H392
+ * AppleD2257PMU::_setLDO at 0xfffffff006c53dc4, 12-byte LDO table at
+ * 0xfffffff00576a738).
+ */
+static const struct regulator_desc apple_aria_cam1 = {
+	.name = "aria-cam1",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x313,
+	.enable_mask = 0x01,
+	.enable_val = 0x01,
+	.disable_val = 0,
+};
+
+/*
  * Autumn (D2401, iPad Pro 2 / A10X): the cameras' rails, enable-only, bit 0
  * of their LDO enable registers (iPadOS 17.7.11 21H461 AppleD2401PMU::_setLDO
  * LDO table at 0xfffffff005596094):
@@ -702,6 +719,10 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,antigua-touch-core-regulator",
 		.data = &apple_antigua_touch_core,
+	},
+	{
+		.compatible = "apple,aria-cam1-regulator",
+		.data = &apple_aria_cam1,
 	},
 	{
 		.compatible = "apple,angel-touch-analog-regulator",
