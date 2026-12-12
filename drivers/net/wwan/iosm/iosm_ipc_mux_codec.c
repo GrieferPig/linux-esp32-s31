@@ -3,6 +3,7 @@
  * Copyright (C) 2020-21 Intel Corporation.
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/nospec.h>
 
 #include "iosm_ipc_imem_ops.h"
@@ -693,8 +694,11 @@ void ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 {
 	u32 signature;
 
-	if (!skb->data)
-		return;
+	/* The CP has completed this TD. Decode and clone CPU-owned data. */
+	ipc_pcie_addr_unmap(ipc_mux->pcie, IPC_CB(skb)->len, IPC_CB(skb)->mapping,
+			    IPC_CB(skb)->direction);
+	if (!pskb_may_pull(skb, sizeof(signature)))
+		goto free_skb;
 
 	/* Decode the MUX header type. */
 	signature = le32_to_cpup((__le32 *)skb->data);
@@ -720,7 +724,8 @@ void ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 		dev_err(ipc_mux->dev, "invalid ABH signature");
 	}
 
-	ipc_pcie_kfree_skb(ipc_mux->pcie, skb);
+free_skb:
+	dev_kfree_skb(skb);
 }
 
 static int ipc_mux_ul_skb_alloc(struct iosm_mux *ipc_mux,
@@ -1472,6 +1477,10 @@ void ipc_mux_ul_encoded_process(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 	union mux_type_header hr;
 	u16 adgh_len;
 	int payload;
+
+	/* ADBs retain their mapping while recycled through the free list. */
+	dma_sync_single_for_cpu(ipc_mux->dev, IPC_CB(skb)->mapping,
+				IPC_CB(skb)->len, DMA_TO_DEVICE);
 
 	if (ipc_mux->protocol == MUX_LITE) {
 		hr.adgh = (struct mux_adgh *)skb->data;

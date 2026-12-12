@@ -3,6 +3,8 @@
  * Copyright (C) 2020-21 Intel Corporation.
  */
 
+#include <linux/dma-mapping.h>
+
 #include "iosm_ipc_protocol.h"
 #include "iosm_ipc_protocol_ops.h"
 
@@ -264,6 +266,8 @@ bool ipc_protocol_ul_td_send(struct iosm_protocol *ipc_protocol,
 		/* Save the reference to the uplink skbuf. */
 		pipe->skbr_start[head] = skb;
 
+		dma_sync_single_for_device(ipc_protocol->dev, IPC_CB(skb)->mapping,
+					   IPC_CB(skb)->len, DMA_TO_DEVICE);
 		td->buffer.address = IPC_CB(skb)->mapping;
 		td->scs = cpu_to_le32(skb->len) & cpu_to_le32(SIZE_MASK);
 		td->next = 0;
@@ -275,6 +279,8 @@ bool ipc_protocol_ul_td_send(struct iosm_protocol *ipc_protocol,
 		if (head >= pipe->nr_of_entries)
 			head = 0;
 
+		/* Publish the descriptor before advancing the shared head. */
+		dma_wmb();
 		ipc_protocol->p_ap_shm->head_array[pipe->pipe_nr] =
 			cpu_to_le32(head);
 	}
@@ -356,7 +362,8 @@ bool ipc_protocol_dl_td_prepare(struct iosm_protocol *ipc_protocol,
 	td->scs = cpu_to_le32(pipe->buf_size) & cpu_to_le32(SIZE_MASK);
 	td->next = 0;
 
-	/* store the new head value. */
+	/* Publish the descriptor before advancing the shared head. */
+	dma_wmb();
 	ipc_protocol->p_ap_shm->head_array[pipe->pipe_nr] =
 		cpu_to_le32(new_head);
 
