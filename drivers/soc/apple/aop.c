@@ -2236,6 +2236,13 @@ static const struct apple_aop_hw apple_aop_d10_hw = {
 	.baseband_bootarg = true,
 };
 
+/* The A11 firmware uses bbOn to start the baseband UART service. */
+static const struct apple_aop_hw apple_aop_t8015_hw = {
+	.header = 0x20,
+	.nonce = true,
+	.baseband_bootarg = true,
+};
+
 /*
  * The A12's AOP is a 64-bit core. Its firmware is a Mach-O that runs from the
  * SRAM, which its reset vector base points at, as iOS's ASCWrapV2 and the
@@ -2282,8 +2289,7 @@ static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,d10-aop", .data = &apple_aop_d10_hw },
 	{ .compatible = "apple,t8010-aop", .data = &apple_aop_t8010_hw },
 	{ .compatible = "apple,t8011-aop", .data = &apple_aop_t8011_hw },
-	/* The A11's AOP takes the A10's loader and interface. */
-	{ .compatible = "apple,t8015-aop", .data = &apple_aop_t8010_hw },
+	{ .compatible = "apple,t8015-aop", .data = &apple_aop_t8015_hw },
 	{ .compatible = "apple,t8020-aop", .data = &apple_aop_t8020_hw },
 	{ .compatible = "apple,t8027-aop", .data = &apple_aop_t8027_hw },
 	{}
