@@ -3022,6 +3022,7 @@ void pvr_apple_device_info_init(struct pvr_device *pvr_dev)
 	case PVR_PACKED_BVNC(1, 70, 4, 3):	/* A7 */
 		pvr_dev->features.num_clusters = 4;
 		break;
+	case PVR_PACKED_BVNC(9, 13, 12, 1):	/* A9X */
 	case PVR_PACKED_BVNC(13, 7, 12, 2):	/* A10X */
 		pvr_dev->features.num_clusters = 12;
 		break;
