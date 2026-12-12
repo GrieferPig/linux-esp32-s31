@@ -18,3 +18,13 @@
 &wifi {
 	brcm,board-type = "apple,simbab";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x8d>;
+	status = "okay";
+};
+
+&dart_isp {
+	status = "okay";
+};
