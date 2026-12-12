@@ -39,6 +39,13 @@ to_mtk_cam_dev_buffer(struct vb2_buffer *buf)
  * Format Information
  */
 
+/*
+ * RAW10 goes to memory unpacked: with the packer bypassed (PAK_SEL), CAMSV
+ * writes each pixel as 16 bits holding a 14-bit value, the 10-bit sample
+ * shifted left by 4 (measured on MT8168, where it matches the packed output
+ * bit for bit). That is V4L2's 14-bit Bayer format. The packed RAW10 of the
+ * packer (4 pixels in 5 bytes, LSB first) has no V4L2 format.
+ */
 static const struct mtk_cam_format_info mtk_cam_format_info[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_SBGGR8,
@@ -85,46 +92,42 @@ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
 		.imgo_stride = CAMSV_IMGO_SV_STRIDE_BUS_SIZE_EN
 			| CAMSV_IMGO_SV_STRIDE_BUS_SIZE_32,
 	}, {
-		.fourcc = V4L2_PIX_FMT_SBGGR10,
+		.fourcc = V4L2_PIX_FMT_SBGGR14,
 		.code = MEDIA_BUS_FMT_SBGGR10_1X10,
-		.bpp = 10,
+		.bpp = 16,
 		.w_factor = 1,
-		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
-		.pak = CAMSV_PAK_PAK_MODE_RAW_10
-			| CAMSV_PAK_PAK_DBL_MODE_2_PIXELS,
+		.module_en_pak = CAMSV_MODULE_EN_PAK_SEL,
+		.pak = 0, /* ignored */
 		.fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_10,
 		.imgo_stride = CAMSV_IMGO_SV_STRIDE_BUS_SIZE_EN
 			| CAMSV_IMGO_SV_STRIDE_BUS_SIZE_32,
 	}, {
-		.fourcc = V4L2_PIX_FMT_SGBRG10,
+		.fourcc = V4L2_PIX_FMT_SGBRG14,
 		.code = MEDIA_BUS_FMT_SGBRG10_1X10,
-		.bpp = 10,
+		.bpp = 16,
 		.w_factor = 1,
-		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
-		.pak = CAMSV_PAK_PAK_MODE_RAW_10
-			| CAMSV_PAK_PAK_DBL_MODE_2_PIXELS,
+		.module_en_pak = CAMSV_MODULE_EN_PAK_SEL,
+		.pak = 0, /* ignored */
 		.fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_10,
 		.imgo_stride = CAMSV_IMGO_SV_STRIDE_BUS_SIZE_EN
 			| CAMSV_IMGO_SV_STRIDE_BUS_SIZE_32,
 	}, {
-		.fourcc = V4L2_PIX_FMT_SGRBG10,
+		.fourcc = V4L2_PIX_FMT_SGRBG14,
 		.code = MEDIA_BUS_FMT_SGRBG10_1X10,
-		.bpp = 10,
+		.bpp = 16,
 		.w_factor = 1,
-		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
-		.pak = CAMSV_PAK_PAK_MODE_RAW_10
-			| CAMSV_PAK_PAK_DBL_MODE_2_PIXELS,
+		.module_en_pak = CAMSV_MODULE_EN_PAK_SEL,
+		.pak = 0, /* ignored */
 		.fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_10,
 		.imgo_stride = CAMSV_IMGO_SV_STRIDE_BUS_SIZE_EN
 			| CAMSV_IMGO_SV_STRIDE_BUS_SIZE_32,
 	}, {
-		.fourcc = V4L2_PIX_FMT_SRGGB10,
+		.fourcc = V4L2_PIX_FMT_SRGGB14,
 		.code = MEDIA_BUS_FMT_SRGGB10_1X10,
-		.bpp = 10,
+		.bpp = 16,
 		.w_factor = 1,
-		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
-		.pak = CAMSV_PAK_PAK_MODE_RAW_10
-			| CAMSV_PAK_PAK_DBL_MODE_2_PIXELS,
+		.module_en_pak = CAMSV_MODULE_EN_PAK_SEL,
+		.pak = 0, /* ignored */
 		.fmt_sel = CAMSV_FMT_SEL_TG1_FMT_RAW_10,
 		.imgo_stride = CAMSV_IMGO_SV_STRIDE_BUS_SIZE_EN
 			| CAMSV_IMGO_SV_STRIDE_BUS_SIZE_32,
@@ -884,6 +887,10 @@ static const u32 stream_out_fmts[] = {
 	V4L2_PIX_FMT_SGBRG8,
 	V4L2_PIX_FMT_SGRBG8,
 	V4L2_PIX_FMT_SRGGB8,
+	V4L2_PIX_FMT_SBGGR14,
+	V4L2_PIX_FMT_SGBRG14,
+	V4L2_PIX_FMT_SGRBG14,
+	V4L2_PIX_FMT_SRGGB14,
 	V4L2_PIX_FMT_UYVY,
 	V4L2_PIX_FMT_VYUY,
 	V4L2_PIX_FMT_YUYV,
