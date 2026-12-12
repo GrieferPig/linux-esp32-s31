@@ -8,6 +8,7 @@
  */
 
 #include <dt-bindings/clock/mediatek,mt8365-clk.h>
+#include <dt-bindings/gce/mt8365-gce.h>
 #include <dt-bindings/interrupt-controller/arm-gic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/memory/mediatek,mt8365-larb-port.h>
@@ -546,6 +547,15 @@
 			reg = <0 0x1020f000 0 0x100>;
 			clocks = <&infracfg CLK_IFR_TRNG>;
 			clock-names = "rng";
+		};
+
+		gce: mailbox@1023c000 {
+			compatible = "mediatek,mt8365-gce", "mediatek,mt8173-gce";
+			reg = <0 0x1023c000 0 0x4000>;
+			interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&infracfg CLK_IFR_GCE>;
+			clock-names = "gce";
+			#mbox-cells = <2>;
 		};
 
 		apdma: dma-controller@11000280 {
