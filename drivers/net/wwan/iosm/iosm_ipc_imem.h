@@ -319,6 +319,7 @@ enum ipc_phase {
  * @pci_device_id:		Device ID
  * @cp_version:			CP version
  * @device_sleep:		Device sleep state
+ * @boot_sleep_queued:		Device sleep was enabled during boot
  * @run_state_worker:		Pointer to worker component for device
  *				setup operations to be called when modem
  *				reaches RUN state
@@ -365,6 +366,7 @@ struct iosm_imem {
 	u16 pci_device_id;
 	int cp_version;
 	int device_sleep;
+	bool boot_sleep_queued;
 	struct work_struct run_state_worker;
 	u8 ev_irq_pending[IPC_IRQ_VECTORS];
 	unsigned long flag;
