@@ -10,6 +10,7 @@
 
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/phy/phy.h>
 
 / {
 	interrupt-parent = <&aic>;
@@ -324,6 +325,60 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 237 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		/*
+		 * USB2 DRD port 0: T8027 uses an AUSB-shaped USB2 PHY at
+		 * atc-phy0 reg[1] (0x25d000060), a 3-reg DWC3 without an M1
+		 * pipehandler, and two dart-usb0 instances (SID 3) behind
+		 * C0_USBCTL, matching T8030's fixed high-speed peripheral
+		 * bring-up path. J320 and J420 share identical tunables.
+		 * USB3 PHY and CD3217 Type-C PD control stay omitted so
+		 * USB-C charging/PD state is never mutated during bring-up.
+		 */
+		usb2phy0: phy@25d000060 {
+			compatible = "apple,t8027-ausb-phy", "apple,ausb-phy";
+			reg = <0x2 0x5d000060 0x0 0x20>;
+			#phy-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+			apple,cfg0-device = <0x27373af3>;
+			apple,cfg1-device = <0x00020c44>;
+			apple,cfg0-host = <0x27373a53>;
+			apple,cfg1-host = <0x00020c44>;
+		};
+
+		usb_drd0: usb@25d010000 {
+			compatible = "apple,t8027-dwc3", "apple,t8103-dwc3";
+			reg = <0x2 0x5d010000 0x0 0xcd00>,
+			      <0x2 0x5d01cd00 0x0 0x3200>;
+			reg-names = "dwc3-core", "dwc3-apple";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 497 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb_dart0 3>, <&usb_dart1 3>;
+			power-domains = <&ps_c0_usb31drd>;
+			resets = <&ps_c0_usb31drd>;
+			phys = <&usb2phy0 PHY_TYPE_USB2>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			maximum-speed = "high-speed";
+		};
+
+		usb_dart0: iommu@25d024000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x5d024000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 501 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+		};
+
+		usb_dart1: iommu@25d028000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x5d028000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 501 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
 		};
 	};
 
