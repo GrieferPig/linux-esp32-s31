@@ -361,6 +361,8 @@
 			phy-names = "usb2-phy";
 			dr_mode = "peripheral";
 			maximum-speed = "high-speed";
+			snps,dis_u3_susphy_quirk;
+			snps,dis-del-phy-power-chg-quirk;
 		};
 
 		usb_dart0: iommu@25d024000 {
