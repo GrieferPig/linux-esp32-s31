@@ -81,22 +81,33 @@ static int dsi_bl_dcs(struct backlight_device *bl, u8 cmd)
 			       FIELD_PREP(DSI_GEN_HDR_DATA0, cmd), NULL);
 }
 
-/* Display off then sleep in, or sleep out then display on. */
+/*
+ * Display off then sleep in, or sleep out then display on. Only sleep in and
+ * sleep out need the 120 ms before the next command, as in the DRM panel
+ * drivers; display on and display off need none.
+ */
 static int dsi_bl_set_sleep(struct backlight_device *bl, bool sleep)
 {
 	struct apple_dsi_bl *dsi_bl = bl_get_data(bl);
-	u8 first = sleep ? MIPI_DCS_SET_DISPLAY_OFF : MIPI_DCS_EXIT_SLEEP_MODE;
-	u8 second = sleep ? MIPI_DCS_ENTER_SLEEP_MODE : MIPI_DCS_SET_DISPLAY_ON;
 	int ret;
 
-	ret = dsi_bl_dcs(bl, first);
-	if (ret)
-		return ret;
-	msleep(DSI_BL_SLEEP_MS);
-	ret = dsi_bl_dcs(bl, second);
-	if (ret)
-		return ret;
-	msleep(DSI_BL_SLEEP_MS);
+	if (sleep) {
+		ret = dsi_bl_dcs(bl, MIPI_DCS_SET_DISPLAY_OFF);
+		if (ret)
+			return ret;
+		ret = dsi_bl_dcs(bl, MIPI_DCS_ENTER_SLEEP_MODE);
+		if (ret)
+			return ret;
+		msleep(DSI_BL_SLEEP_MS);
+	} else {
+		ret = dsi_bl_dcs(bl, MIPI_DCS_EXIT_SLEEP_MODE);
+		if (ret)
+			return ret;
+		msleep(DSI_BL_SLEEP_MS);
+		ret = dsi_bl_dcs(bl, MIPI_DCS_SET_DISPLAY_ON);
+		if (ret)
+			return ret;
+	}
 	dsi_bl->asleep = sleep;
 	return 0;
 }
