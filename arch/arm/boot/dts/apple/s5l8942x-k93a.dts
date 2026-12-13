@@ -198,10 +198,14 @@
 /*
  * H4 ISP cameras: shared S5L8942X GPIOs 68..71 from s5l8942x.dtsi with
  * K93aAP's camera LDO 10 and iPad 2 sensor-type 6 (no focus_ldo).
+ * Live Phase 4 calibration at Transform=180 showed the front sensor upright
+ * (0 deg) and the rear sensor inverted (180 deg).
  */
 &isp {
 	vdd-supply = <&camera_ldo>;
 	apple,sensor-type = <6>;
+	apple,rear-rotation = <180>;
+	apple,front-rotation = <0>;
 	status = "okay";
 };
 
