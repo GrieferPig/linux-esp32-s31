@@ -768,6 +768,69 @@
 			firmware-name = "apple/ave-t8015.bin";
 		};
 
+		/* ADT dart-avd: DART, DAPF and SMMU in the AVD power domain. */
+		dart_avd: iommu@229020000 {
+			compatible = "apple,t8015-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x29020000 0x0 0x4000>,
+			      <0x2 0x29010000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 242 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 241 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_avd_sys>;
+			apple,error-reflector = /bits/ 64 <0x233ffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x80000100>;
+			apple,runtime-pm;
+		};
+
+		/* The second DART shares the first DART's interrupt. */
+		dart_avd_dapf: iommu@229030000 {
+			compatible = "apple,t8015-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x29030000 0x0 0x4000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 242 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_avd_sys>;
+			apple,error-reflector = /bits/ 64 <0x233ffc000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x80000100>;
+			apple,runtime-pm;
+		};
+
+		/*
+		 * The HEVC decoder uses the upper half of the ADT avd range.
+		 * Keep the translation units outside the decoder's resources.
+		 */
+		video-decoder@229000000 {
+			compatible = "apple,t8015-avd";
+			reg = <0x2 0x29000000 0x0 0x4000>,
+			      <0x2 0x29070000 0x0 0x4000>,
+			      <0x2 0x290a0000 0x0 0x14000>,
+			      <0x2 0x29100000 0x0 0x10000>,
+			      <0x2 0x29400000 0x0 0x4000>;
+			reg-names = "control", "dma", "cpu", "decoder", "reset";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 234 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 235 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_avd_sys>;
+			/* ADT sid-mask-override covers all 16 streams on both DARTs. */
+			iommus = <&dart_avd 0>, <&dart_avd 1>, <&dart_avd 2>, <&dart_avd 3>,
+				 <&dart_avd 4>, <&dart_avd 5>, <&dart_avd 6>, <&dart_avd 7>,
+				 <&dart_avd 8>, <&dart_avd 9>, <&dart_avd 10>, <&dart_avd 11>,
+				 <&dart_avd 12>, <&dart_avd 13>, <&dart_avd 14>, <&dart_avd 15>,
+				 <&dart_avd_dapf 0>, <&dart_avd_dapf 1>, <&dart_avd_dapf 2>,
+				 <&dart_avd_dapf 3>, <&dart_avd_dapf 4>, <&dart_avd_dapf 5>,
+				 <&dart_avd_dapf 6>, <&dart_avd_dapf 7>, <&dart_avd_dapf 8>,
+				 <&dart_avd_dapf 9>, <&dart_avd_dapf 10>, <&dart_avd_dapf 11>,
+				 <&dart_avd_dapf 12>, <&dart_avd_dapf 13>, <&dart_avd_dapf 14>,
+				 <&dart_avd_dapf 15>;
+			firmware-name = "apple/avd-t8015.bin";
+			status = "okay";
+		};
+
 		/*
 		 * The camera ISP's DART and the SMMU in front of it (ADT
 		 * dart-isp: DART, DAPF at 0x212290000, SMMU). Both go off with
