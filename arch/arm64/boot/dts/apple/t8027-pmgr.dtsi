@@ -4,7 +4,7 @@
  *
  * Offsets, parent links, and always-on flags are derived from the public
  * iPadOS 18.6.2 (22G100) J320 and J420 device trees (identical PMGR tables).
- * Blocks without wired consumers (such as GFX, ISP, VENC, AVD, ANE)
+ * Blocks without wired consumers (such as ISP, VENC, AVD, ANE)
  * are omitted until their drivers are brought up so Linux does not
  * power-gate firmware-managed domains as unused.
  */
@@ -611,6 +611,20 @@
 		 * faults on the first PCIe register it reads.
 		 */
 		power-domains = <&ps_apcie>, <&ps_ans2>, <&ps_apcie_gp>;
+	};
+
+	ps_gfx: power-controller@803f8 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x803f8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "gfx";
+		/*
+		 * The GPU firmware cannot be restarted, and the driver does not
+		 * put it to sleep: keep ps_gfx on across system sleep.
+		 */
+		apple,always-on;
 	};
 
 	ps_sep: power-controller@80600 {
