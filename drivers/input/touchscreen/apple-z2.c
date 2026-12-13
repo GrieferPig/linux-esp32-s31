@@ -23,6 +23,7 @@
 #include <linux/interrupt.h>
 #include <linux/kref.h>
 #include <linux/module.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
@@ -135,6 +136,7 @@ struct hx_touch_data {
     u8 scan_start[4];
     bool powered;
     bool removed;
+    bool suspended;
     u32 generation;
     int misc_dev_inuse;
     int ready;
@@ -525,7 +527,7 @@ static void hx_touch_schedule_restart(struct hx_touch_data *hxt, int ret)
 static void hx_touch_stalled(struct hx_touch_data *hxt, int ret)
 {
     hx_touch_lift_all(hxt);
-    if(!hxt->firmware_name) {
+    if(!hxt->firmware_name || READ_ONCE(hxt->suspended)) {
         dev_warn_ratelimited(&hxt->spi->dev, "frame stalled (%d, %5ph)\n",
                              ret, hxt->rx_data);
         return;
@@ -573,7 +575,7 @@ static void hx_touch_drain_work(struct work_struct *work)
     struct hx_touch_data *hxt = container_of(work, struct hx_touch_data, drain_work);
 
     guard(mutex)(&hxt->mutex);
-    if(!READ_ONCE(hxt->removed) && hxt->ready && gpiod_get_value(hxt->gpiod_irq) > 0)
+    if(!READ_ONCE(hxt->removed) && !READ_ONCE(hxt->suspended) && hxt->ready && gpiod_get_value(hxt->gpiod_irq) > 0)
         hx_touch_read_all_reports(hxt);
 }
 
@@ -611,7 +613,8 @@ static irqreturn_t hx_touch_irq_handler(int irq, void *dev_id)
     hxt->nirq++;
     hxt_trace(hxt, "ATTN #%u, %s\n", hxt->nirq, hxt->ready ? "reading reports" : "boot phase");
     if(hxt->ready) {
-        hx_touch_read_all_reports(hxt);
+        if(!READ_ONCE(hxt->suspended))
+            hx_touch_read_all_reports(hxt);
     } else
         complete(&hxt->irq_done);
 
@@ -1456,6 +1459,9 @@ static void hx_touch_boot_work(struct work_struct *work)
 	u8 *packet;
 	int len, ret;
 
+	if (READ_ONCE(hxt->removed) || READ_ONCE(hxt->suspended))
+		return;
+
 	/* A restart after a stall: power-cycle the controller. */
 	if (hxt->powered)
 		hx_touch_power_off(hxt);
@@ -1775,10 +1781,51 @@ static const struct spi_device_id hx_touch_spi_ids[] = {
 };
 MODULE_DEVICE_TABLE(spi, hx_touch_spi_ids);
 
+static int hx_touch_suspend(struct device *dev)
+{
+	struct hx_touch_data *hxt = dev_get_drvdata(dev);
+
+	if (!hxt->firmware_name)
+		return 0;
+
+	mutex_lock(&hxt->mutex);
+	WRITE_ONCE(hxt->suspended, true);
+	hx_touch_lift_all(hxt);
+	mutex_unlock(&hxt->mutex);
+
+	cancel_delayed_work_sync(&hxt->boot_work);
+	if (hxt->powered)
+		hx_touch_power_off(hxt);
+	cancel_delayed_work_sync(&hxt->lost_work);
+	cancel_work_sync(&hxt->drain_work);
+	cancel_delayed_work_sync(&hxt->boot_work);
+	return 0;
+}
+
+static int hx_touch_resume(struct device *dev)
+{
+	struct hx_touch_data *hxt = dev_get_drvdata(dev);
+
+	if (!hxt->firmware_name)
+		return 0;
+
+	mutex_lock(&hxt->mutex);
+	WRITE_ONCE(hxt->suspended, false);
+	hxt->recovering = false;
+	mutex_unlock(&hxt->mutex);
+
+	if (!READ_ONCE(hxt->removed))
+		schedule_delayed_work(&hxt->boot_work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(hx_touch_pm_ops, hx_touch_suspend, hx_touch_resume);
+
 static struct spi_driver hx_touch_spi_driver = {
     .driver = {
         .name = "apple-z2",
         .of_match_table = of_match_ptr(hx_touch_of_match),
+        .pm = pm_sleep_ptr(&hx_touch_pm_ops),
     },
     .probe = hx_touch_spi_probe,
     .remove = hx_touch_spi_remove,
