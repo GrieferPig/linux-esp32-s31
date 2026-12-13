@@ -241,6 +241,13 @@
 		power-domains = <&ps_spi_p>;
 	};
 
+	/*
+	 * Unlike T8020/T8030/T8103, the 22G100 J320/J420 PMGR device table
+	 * lists UART_P (0x4c, flags=0x00) with no parent rather than SIO.
+	 * Keep it parentless to match the ADT (adding ps_sio would fail
+	 * genpd_add_subdomain with -EINVAL if SIO is off while UART_P is on
+	 * at boot) until hardware bring-up confirms whether serial0 needs SIO.
+	 */
 	ps_uart_p: power-controller@801e0 {
 		compatible = "apple,t8027-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
