@@ -99,14 +99,15 @@ static const struct macsmc_rail macsmc_t8020_rails[] = {
 };
 
 /*
- * A12X/Z iPad Pro (J320): Wi-Fi module power (amfm function-reg_on =
- * pKW4('gp10', 0)) and Bluetooth power (bluetooth function-power_enable =
- * pKW4('gp0f', 0)).
+ * A12X/Z iPad Pro (J320): Bluetooth power (bluetooth function-power_enable =
+ * pKW4('gp0f', 0)) and Wi-Fi module power (amfm function-reg_on =
+ * pKW4('gp10', 0)). Register bt-power before wlan-reg-on so gp0f is enabled
+ * before wlan-reg-on is published to pci-pwrctrl-apple-wifi.
  */
 static const struct macsmc_rail macsmc_t8027_rails[] = {
-	{ .name = "wlan-reg-on", .key = SMC_KEY(gp10),
-	  .on = 0x00000001, .off = 0x00000000 },
 	{ .name = "bt-power", .key = SMC_KEY(gp0f),
+	  .on = 0x00000001, .off = 0x00000000 },
+	{ .name = "wlan-reg-on", .key = SMC_KEY(gp10),
 	  .on = 0x00000001, .off = 0x00000000 },
 	{ }
 };
