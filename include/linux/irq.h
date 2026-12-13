@@ -1272,6 +1272,13 @@ void ipi_mux_process(void);
 bool ipi_mux_pending(void);
 int ipi_mux_create(unsigned int nr_ipi, void (*mux_send)(unsigned int cpu));
 
+#ifndef arch_irq_in_clic_context
+static inline bool arch_irq_in_clic_context(void)
+{
+	return false;
+}
+#endif
+
 #ifdef CONFIG_GENERIC_IRQ_MULTI_HANDLER
 /*
  * Registers a generic IRQ handling function as the top-level IRQ handler in

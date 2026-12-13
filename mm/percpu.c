@@ -106,8 +106,14 @@
 /* chunks in slots below this are subject to being sidelined on failed alloc */
 #define PCPU_SLOT_FAIL_THRESHOLD	3
 
+#ifdef CONFIG_ESP32P4_MMU
+/* Avoid pre-populating idle 64 KiB x NR_CPUS percpu chunks on 32 MiB P4 */
+#define PCPU_EMPTY_POP_PAGES_LOW	0
+#define PCPU_EMPTY_POP_PAGES_HIGH	0
+#else
 #define PCPU_EMPTY_POP_PAGES_LOW	2
 #define PCPU_EMPTY_POP_PAGES_HIGH	4
+#endif
 
 #ifdef CONFIG_SMP
 /* default addr <-> pcpu_ptr mapping, override in asm/percpu.h if necessary */
@@ -2017,7 +2023,7 @@ static void pcpu_balance_populated(void)
 	 */
 retry_pop:
 	if (pcpu_atomic_alloc_failed) {
-		nr_to_pop = PCPU_EMPTY_POP_PAGES_HIGH;
+		nr_to_pop = max(1, PCPU_EMPTY_POP_PAGES_HIGH);
 		/* best effort anyway, don't worry about synchronization */
 		pcpu_atomic_alloc_failed = false;
 	} else {

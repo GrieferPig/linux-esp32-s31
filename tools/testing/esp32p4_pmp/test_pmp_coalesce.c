@@ -167,10 +167,11 @@ static void decode_napot(uint32_t pmpaddr, uint32_t *out_base, uint32_t *out_siz
 	*out_size = size;
 }
 
-/* Full RISC-V 16-entry PMP hardware model with firmware locks & trampoline */
+/* RISC-V PMP model with 16 or 32 entries, firmware locks and trampoline. */
 struct pmp_hw_model {
 	uint32_t pmpaddr[P4_PMP_SLOTS];
 	uint8_t pmpcfg[P4_PMP_SLOTS];
+	uint32_t nr_slots;
 	uint32_t static_mask;
 	uint8_t dyn_slots[P4_PMP_DYN_MAX];
 	uint32_t nr_dyn;
@@ -184,9 +185,10 @@ struct pmp_hw_model {
 #define TRAMP_BASE       0x40210000U
 #define TRAMP_SIZE       P4_PMP_GRANULE
 
-static void hw_model_init(struct pmp_hw_model *hw)
+static void hw_model_init(struct pmp_hw_model *hw, uint32_t nr_slots)
 {
 	memset(hw, 0, sizeof(*hw));
+	hw->nr_slots = nr_slots;
 	/* Slot 0: firmware L=1 NAPOT */
 	hw->pmpaddr[0] = p4_pmp_napot_addr(FW_LOCKED_BASE, FW_LOCKED_SIZE);
 	hw->pmpcfg[0] = P4_PMP_L | P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X;
@@ -200,7 +202,7 @@ static void hw_model_init(struct pmp_hw_model *hw)
 	hw->pmpcfg[3] = P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X;
 	hw->static_mask = (1U << 0) | (1U << 1) | (1U << 2) | (1U << 3);
 	hw->nr_dyn = 0;
-	for (uint32_t i = 4; i < P4_PMP_SLOTS; i++)
+	for (uint32_t i = 4; i < hw->nr_slots; i++)
 		hw->dyn_slots[hw->nr_dyn++] = (uint8_t)i;
 	p4_pmp_table_reset(&hw->tbl, hw->nr_dyn);
 }
@@ -281,7 +283,7 @@ static void hw_load_ctx(struct pmp_hw_model *hw, const struct p4_pmp_perm_map *p
 static bool hw_pmp_lookup(const struct pmp_hw_model *hw, uint32_t addr,
 			  uint8_t *out_perms, int *out_slot)
 {
-	for (uint32_t i = 0; i < P4_PMP_SLOTS; i++) {
+	for (uint32_t i = 0; i < hw->nr_slots; i++) {
 		uint8_t cfg = hw->pmpcfg[i];
 		uint8_t mode = cfg & P4_PMP_A_MASK;
 
@@ -565,7 +567,50 @@ static void test_randomized_full_aperture(uint32_t num_cases)
 	printf("]\n");
 }
 
-static void test_stateful_hw_fuzz(uint32_t ops_per_policy)
+/* Check the production-sized permission planes at every slot and around
+ * the scratch, kmap, boot DTB, camera and framebuffer fixture carveouts.
+ */
+static void test_widened_aperture(void)
+{
+	const uint32_t start = 0x48800000U, end = 0x4bc00000U;
+	const uint32_t slots = (end - start) / PAGE_SIZE_16;
+	static const uint32_t holes[][2] = {
+		{ 0x48800000U, 0x48810000U },
+		{ 0x48900000U, 0x48f10000U },
+		{ 0x49000000U, 0x491d0000U },
+		{ 0x49300000U, 0x49600000U },
+	};
+	struct ref_ctx rc;
+	struct p4_pmp_perm_map map;
+
+	assert(slots == P4_PMP_MAX_SLOTS_CAP);
+	ctx_zero(&rc, &map);
+	for (uint32_t s = 0; s < slots; s++) {
+		uint32_t addr = start + (s << PAGE_SHIFT_16);
+		bool present = true;
+
+		for (uint32_t h = 0; h < sizeof(holes) / sizeof(holes[0]); h++)
+			if (addr >= holes[h][0] && addr < holes[h][1])
+				present = false;
+		ctx_set_slot(&rc, &map, s, present, P4_PMP_R | P4_PMP_W,
+			     (uint16_t)(s % 512U));
+	}
+	for (uint32_t s = 0; s < slots; s++) {
+		struct p4_pmp_range range;
+		bool ok = p4_pmp_select_range(&map, start, slots, PAGE_SHIFT_16,
+					      s, &range);
+
+		verify_select_against_oracle(&rc, &map, start, slots, s, NULL);
+		assert(ok == rc.present[s]);
+		if (ok)
+			for (uint32_t n = range.start_slot;
+			     n < range.start_slot + range.nr_slots; n++)
+				assert(rc.present[n]);
+	}
+	printf("WIDENED_APERTURE_HOLES PASS slots=%u\n", slots);
+}
+
+static void test_stateful_hw_fuzz(uint32_t ops_per_policy, uint32_t nr_slots)
 {
 	static const uint8_t perm_lut[3] = {
 		P4_PMP_R,
@@ -578,7 +623,7 @@ static void test_stateful_hw_fuzz(uint32_t ops_per_policy)
 
 	for (int pol = 0; pol < P4_PMP_EVICT_NR; pol++) {
 		ctx_zero(&rc, &pmap);
-		hw_model_init(&hw);
+		hw_model_init(&hw, nr_slots);
 
 		/* Seed realistic process: text + data + big mmap + stack */
 		for (uint32_t s = 0; s < 8U; s++)
@@ -690,7 +735,7 @@ static void test_stateful_hw_fuzz(uint32_t ops_per_policy)
 	       P4_PMP_EVICT_NR, ops_per_policy);
 }
 
-static void sim_eviction_policies(void)
+static void sim_eviction_policies(uint32_t nr_slots)
 {
 	struct ref_ctx rc;
 	struct p4_pmp_perm_map pmap;
@@ -704,14 +749,14 @@ static void sim_eviction_policies(void)
 		ctx_set_slot(&rc, &pmap, 200U + i * 2U, true, P4_PMP_R | P4_PMP_W, (uint16_t)(200 + i));
 
 	static const char *const names[P4_PMP_EVICT_NR] = {
-		"RR", "LRU", "SIZE_LRU", "COST_AGE"
+		"RR", "LRU", "SIZE_LRU", "COST_AGE", "EXEC_LRU", "RANDOM"
 	};
 
 	for (int pol = 0; pol < P4_PMP_EVICT_NR; pol++) {
 		uint32_t refills = 0, evictions = 0, evicted_pages = 0;
 		uint32_t access_seq = 0;
 
-		hw_model_init(&hw);
+		hw_model_init(&hw, nr_slots);
 		hw_load_ctx(&hw, &pmap, 64U, 0, 0, (enum p4_pmp_evict_policy)pol);
 		rng_state = 0xdeadbeefULL;
 
@@ -765,12 +810,158 @@ static void sim_eviction_policies(void)
 	}
 }
 
+static void test_exec_lru(void)
+{
+	const u32 base = APERTURE_START;
+	const u32 page = 1U << PAGE_SHIFT_16;
+	struct p4_pmp_table_state t, lru;
+	struct p4_pmp_install_plan plan;
+	struct p4_pmp_range code = {
+		.base = base, .size = page, .perms = P4_PMP_R | P4_PMP_X,
+	};
+	struct p4_pmp_range data = {
+		.base = base + page, .size = page, .perms = P4_PMP_R,
+	};
+	struct p4_pmp_range incoming = {
+		.base = base + 2 * page, .size = page, .perms = P4_PMP_R,
+	};
+
+	p4_pmp_table_reset(&t, 2);
+	assert(p4_pmp_plan_install(&t, &code, 0, 0, P4_PMP_EVICT_EXEC_LRU,
+				   PAGE_SHIFT_16, &plan));
+	assert(p4_pmp_plan_install(&t, &data, 0, 0, P4_PMP_EVICT_EXEC_LRU,
+				   PAGE_SHIFT_16, &plan));
+	lru = t;
+	assert(p4_pmp_plan_install(&lru, &incoming, 0, 0, P4_PMP_EVICT_LRU,
+				   PAGE_SHIFT_16, &plan));
+	assert(plan.evicted && plan.target_idx == 0);
+
+	assert(p4_pmp_plan_install(&t, &incoming, 0, 0, P4_PMP_EVICT_EXEC_LRU,
+				   PAGE_SHIFT_16, &plan));
+	assert(plan.evicted && plan.target_idx == 1);
+
+	/* Permission replacement still takes priority over the sampled PC. */
+	code.perms = P4_PMP_R;
+	assert(p4_pmp_plan_install(&t, &code, base, 0, P4_PMP_EVICT_EXEC_LRU,
+				   PAGE_SHIFT_16, &plan));
+	assert(plan.consolidated && !plan.evicted && plan.target_idx == 0);
+	assert(t.perms[0] == P4_PMP_R);
+}
+
+static void test_random_evict(void)
+{
+	const u32 page = 1U << PAGE_SHIFT_16;
+	const u32 base = APERTURE_START;
+	const u32 keep_pc = base + page;
+	const u32 keep_sp = base + 4U * page;
+	struct p4_pmp_table_state t, next;
+	struct p4_pmp_install_plan plan;
+	struct p4_pmp_range r = { .size = page, .perms = P4_PMP_R };
+	u32 rng, i, counts[6] = {};
+
+	p4_pmp_table_reset(&t, 6);
+	rng = t.random_state;
+	for (i = 0; i < 6; i++) {
+		r.base = base + i * page;
+		assert(p4_pmp_plan_install(&t, &r, keep_pc, keep_sp,
+					   P4_PMP_EVICT_RANDOM, PAGE_SHIFT_16, &plan));
+		assert(!plan.evicted && t.random_state == rng);
+	}
+	r.base = base + 7U * page;
+	for (i = 0; i < 40000; i++) {
+		next = t;
+		next.random_state = rng;
+		assert(p4_pmp_plan_install(&next, &r, keep_pc, keep_sp,
+					   P4_PMP_EVICT_RANDOM, PAGE_SHIFT_16, &plan));
+		assert(plan.evicted && plan.target_idx < 6 &&
+		       plan.target_idx != 1 && plan.target_idx != 4);
+		counts[plan.target_idx]++;
+		rng = next.random_state;
+	}
+	for (i = 0; i < 6; i++) {
+		if (i == 1 || i == 4)
+			assert(counts[i] == 0);
+		else
+			assert(counts[i] > 9500 && counts[i] < 10500);
+	}
+	/* A deterministic seed gives identical selections and post-draw state. */
+	next = t;
+	assert(p4_pmp_plan_install(&next, &r, keep_pc, keep_sp,
+				   P4_PMP_EVICT_RANDOM, PAGE_SHIFT_16, &plan));
+	i = plan.target_idx;
+	assert(p4_pmp_plan_install(&t, &r, keep_pc, keep_sp,
+				   P4_PMP_EVICT_RANDOM, PAGE_SHIFT_16, &plan));
+	assert(i == plan.target_idx && t.random_state == next.random_state);
+	/* A same-address permission change never uses the random path. */
+	r.base = keep_pc;
+	r.perms = P4_PMP_R | P4_PMP_X;
+	rng = t.random_state;
+	assert(p4_pmp_plan_install(&t, &r, keep_pc, keep_sp,
+				   P4_PMP_EVICT_RANDOM, PAGE_SHIFT_16, &plan));
+	assert(!plan.evicted && plan.consolidated && plan.target_idx == 1 &&
+	       t.random_state == rng);
+	/* All protected: fail closed, do not evict or advance the generator. */
+	p4_pmp_table_reset(&t, 1);
+	r.base = keep_pc;
+	assert(p4_pmp_plan_install(&t, &r, keep_pc, keep_sp,
+				   P4_PMP_EVICT_RANDOM, PAGE_SHIFT_16, &plan));
+	r.base = keep_pc + page;
+	assert(!p4_pmp_plan_install(&t, &r, keep_pc, keep_sp,
+				    P4_PMP_EVICT_RANDOM, PAGE_SHIFT_16, &plan));
+	assert(t.used == 1 && t.random_state == 1U);
+}
+
+static void test_last_slot_and_small_rx(void)
+{
+	struct p4_pmp_table_state t;
+	struct p4_pmp_install_plan plan;
+	struct p4_pmp_range range = {
+		.size = PAGE_SIZE_16,
+		.nr_slots = 1,
+		.perms = P4_PMP_R | P4_PMP_W,
+	};
+	u32 i;
+
+	p4_pmp_table_reset(&t, 32);
+	for (i = 0; i < 31; i++) {
+		range.base = APERTURE_START + i * PAGE_SIZE_16;
+		assert(p4_pmp_plan_install(&t, &range, 0, 0,
+					   P4_PMP_EVICT_LRU, PAGE_SHIFT_16, &plan));
+		assert(!plan.evicted && plan.target_idx == i);
+	}
+	range.base = 0x40404000U;
+	range.size = 128;
+	range.nr_slots = 0;
+	range.perms = P4_PMP_R | P4_PMP_X;
+	assert(p4_pmp_plan_install(&t, &range, range.base, APERTURE_START,
+				   P4_PMP_EVICT_LRU, PAGE_SHIFT_16, &plan));
+	assert(!plan.evicted && plan.target_idx == 31);
+	assert(t.used == 32 && t.valid_bm == UINT32_MAX);
+	assert(t.base[31] == range.base && t.size[31] == 128 && t.perms[31] == range.perms);
+	range.base = APERTURE_START + 31 * PAGE_SIZE_16;
+	range.size = PAGE_SIZE_16;
+	range.nr_slots = 1;
+	range.perms = P4_PMP_R | P4_PMP_W;
+	assert(p4_pmp_plan_install(&t, &range, 0x40404000U, APERTURE_START,
+				   P4_PMP_EVICT_LRU, PAGE_SHIFT_16, &plan));
+	assert(plan.evicted && plan.target_idx != 0 && plan.target_idx != 31);
+	puts("PASS: all 32 slots and 128-byte RX range");
+}
+
 int main(void)
 {
+	test_last_slot_and_small_rx();
+	test_exec_lru();
+	test_random_evict();
 	test_exhaustive_small();
+	test_widened_aperture();
 	test_randomized_full_aperture(1500000U);
-	test_stateful_hw_fuzz(50000U);
-	sim_eviction_policies();
+	for (uint32_t slots = P4_PMP_LEGACY_SLOTS; slots <= P4_PMP_SLOTS;
+	     slots += P4_PMP_LEGACY_SLOTS) {
+		printf("PMP hardware model: %u entries\n", slots);
+		test_stateful_hw_fuzz(50000U, slots);
+		sim_eviction_policies(slots);
+	}
 	printf("ALL HOST PROPERTY TESTS PASSED\n");
 	return 0;
 }

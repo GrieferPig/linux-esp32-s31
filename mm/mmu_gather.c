@@ -7,6 +7,7 @@
 #include <linux/pagemap.h>
 #include <linux/rcupdate.h>
 #include <linux/smp.h>
+#include <linux/slab.h>
 #include <linux/swap.h>
 #include <linux/rmap.h>
 
@@ -219,6 +220,10 @@ bool __tlb_remove_page_size(struct mmu_gather *tlb, struct page *page,
 
 #ifdef CONFIG_MMU_GATHER_TABLE_FREE
 
+#define P4_TABLE_BATCH_BYTES 256
+#define P4_TABLE_BATCH_ENTRIES \
+	((P4_TABLE_BATCH_BYTES - sizeof(struct mmu_table_batch)) / sizeof(void *))
+
 static void __tlb_remove_table_free(struct mmu_table_batch *batch)
 {
 	int i;
@@ -226,7 +231,10 @@ static void __tlb_remove_table_free(struct mmu_table_batch *batch)
 	for (i = 0; i < batch->nr; i++)
 		__tlb_remove_table(batch->tables[i]);
 
-	free_page((unsigned long)batch);
+	if (IS_ENABLED(CONFIG_ESP32P4_MMU))
+		kfree(batch);
+	else
+		free_page((unsigned long)batch);
 }
 
 #ifdef CONFIG_MMU_GATHER_RCU_TABLE_FREE
@@ -364,7 +372,10 @@ void tlb_remove_table(struct mmu_gather *tlb, void *table)
 	struct mmu_table_batch **batch = &tlb->batch;
 
 	if (*batch == NULL) {
-		*batch = (struct mmu_table_batch *)__get_free_page(GFP_NOWAIT);
+		if (IS_ENABLED(CONFIG_ESP32P4_MMU))
+			*batch = kmalloc(P4_TABLE_BATCH_BYTES, GFP_NOWAIT);
+		else
+			*batch = (void *)__get_free_page(GFP_NOWAIT);
 		if (*batch == NULL) {
 			tlb_table_invalidate(tlb);
 			tlb_remove_table_one(table);
@@ -374,7 +385,8 @@ void tlb_remove_table(struct mmu_gather *tlb, void *table)
 	}
 
 	(*batch)->tables[(*batch)->nr++] = table;
-	if ((*batch)->nr == MAX_TABLE_BATCH)
+	if ((*batch)->nr == (IS_ENABLED(CONFIG_ESP32P4_MMU) ?
+			    P4_TABLE_BATCH_ENTRIES : MAX_TABLE_BATCH))
 		tlb_table_flush(tlb);
 }
 

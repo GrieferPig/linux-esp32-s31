@@ -9,6 +9,9 @@
 #include <linux/kernel.h>
 #include <linux/sizes.h>
 #include <linux/pgtable.h>
+#ifdef CONFIG_HIGHMEM
+#include <asm/kmap_size.h>
+#endif
 #include <asm/page.h>
 
 #ifdef CONFIG_MMU
@@ -22,6 +25,10 @@
  */
 enum fixed_addresses {
 	FIX_HOLE,
+#ifdef CONFIG_HIGHMEM
+	FIX_KMAP_BEGIN,
+	FIX_KMAP_END = FIX_KMAP_BEGIN + KM_MAX_IDX * NR_CPUS - 1,
+#endif
 	/*
 	 * The fdt fixmap mapping must be PMD aligned and will be mapped
 	 * using PMD entries in fixmap_pmd in 64-bit and a PGD entry in 32-bit.

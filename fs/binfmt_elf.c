@@ -681,10 +681,27 @@ static unsigned long load_elf_interp(struct elfhdr *interp_elf_ex,
 			unsigned long k, map_addr;
 
 			vaddr = eppnt->p_vaddr;
-			if (interp_elf_ex->e_type == ET_EXEC || load_addr_set)
+			if (interp_elf_ex->e_type == ET_EXEC || load_addr_set) {
 				elf_type |= MAP_FIXED;
-			else if (no_base && interp_elf_ex->e_type == ET_DYN)
+#ifdef arch_elf_dyn_map_addr
+			} else {
+				unsigned long alignment;
+
+				alignment = maximum_alignment(interp_elf_phdata,
+							      interp_elf_ex->e_phnum);
+				map_addr = arch_elf_dyn_map_addr(ELF_PAGESTART(vaddr),
+								total_size, alignment, false);
+				if (IS_ERR_VALUE(map_addr)) {
+					error = map_addr;
+					goto out;
+				}
+				load_addr = map_addr - ELF_PAGESTART(vaddr);
+				elf_type |= MAP_FIXED_NOREPLACE;
+#else
+			} else if (no_base && interp_elf_ex->e_type == ET_DYN) {
 				load_addr = -vaddr;
+#endif
+			}
 
 			map_addr = elf_load(interpreter, load_addr + vaddr,
 					eppnt, elf_prot, elf_type, total_size);
@@ -1135,6 +1152,16 @@ out_free_interp:
 			 * See below for "brk" handling details, which is
 			 * also affected by program vs loader and ASLR.
 			 */
+#ifdef arch_elf_dyn_map_addr
+			load_bias = arch_elf_dyn_map_addr(ELF_PAGESTART(vaddr),
+							total_size, alignment, true);
+			if (IS_ERR_VALUE(load_bias)) {
+				retval = load_bias;
+				goto out_free_dentry;
+			}
+			load_bias -= ELF_PAGESTART(vaddr);
+			elf_flags |= MAP_FIXED_NOREPLACE;
+#else
 			if (interpreter) {
 				/* On ET_DYN with PT_INTERP, we do the ASLR. */
 				load_bias = ELF_ET_DYN_BASE;
@@ -1183,6 +1210,7 @@ out_free_interp:
 			 * is then page aligned.
 			 */
 			load_bias = ELF_PAGESTART(load_bias - vaddr);
+#endif
 		}
 
 		error = elf_load(bprm->file, load_bias + vaddr, elf_ppnt,
@@ -1320,6 +1348,7 @@ out_free_interp:
 	 * In the CONFIG_COMPAT_BRK case, though, everything is turned
 	 * off because we're not allowed to move the brk at all.
 	 */
+#ifdef ELF_ET_DYN_BASE
 	if (!IS_ENABLED(CONFIG_COMPAT_BRK) &&
 	    IS_ENABLED(CONFIG_ARCH_HAS_ELF_RANDOMIZE) &&
 	    elf_ex->e_type == ET_DYN && !interpreter) {
@@ -1327,6 +1356,7 @@ out_free_interp:
 		/* This counts as moving the brk, so let brk(2) know. */
 		brk_moved = true;
 	}
+#endif
 	mm->start_brk = mm->brk = ELF_PAGEALIGN(elf_brk);
 
 	if ((current->flags & PF_RANDOMIZE) && snapshot_randomize_va_space > 1) {

@@ -26,7 +26,9 @@
 #include <linux/fs_context.h>
 #include <linux/slab.h>
 #include <linux/vfs.h>
+#include <linux/vmalloc.h>
 #include <linux/mutex.h>
+#include <linux/uio.h>
 #include <uapi/linux/cramfs_fs.h>
 #include <linux/uaccess.h>
 
@@ -44,6 +46,7 @@ struct cramfs_sb_info {
 	void *linear_virt_addr;
 	resource_size_t linear_phys_addr;
 	size_t mtd_point_size;
+	bool blk_cache_acquired;
 };
 
 static inline struct cramfs_sb_info *CRAMFS_SB(struct super_block *sb)
@@ -86,6 +89,11 @@ static unsigned long cramino(const struct cramfs_inode *cino, unsigned int offse
 	return offset + 1;
 }
 
+#ifdef CONFIG_ESP32P4_MMU
+static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to);
+static const struct inode_operations cramfs_symlink_inode_operations;
+#endif
+
 static struct inode *get_cramfs_inode(struct super_block *sb,
 	const struct cramfs_inode *cramfs_inode, unsigned int offset)
 {
@@ -102,6 +110,10 @@ static struct inode *get_cramfs_inode(struct super_block *sb,
 	case S_IFREG:
 		inode->i_fop = &generic_ro_fops;
 		inode->i_data.a_ops = &cramfs_aops;
+		/* P4 regular-file folios are read through local mappings. */
+		if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM))
+			mapping_set_gfp_mask(inode->i_mapping,
+				mapping_gfp_mask(inode->i_mapping) | __GFP_HIGHMEM);
 		if (IS_ENABLED(CONFIG_CRAMFS_MTD) &&
 		    CRAMFS_SB(sb)->flags & CRAMFS_FLAG_EXT_BLOCK_POINTERS &&
 		    CRAMFS_SB(sb)->linear_phys_addr)
@@ -112,6 +124,13 @@ static struct inode *get_cramfs_inode(struct super_block *sb,
 		inode->i_fop = &cramfs_directory_operations;
 		break;
 	case S_IFLNK:
+#ifdef CONFIG_ESP32P4_MMU
+		if (IS_ENABLED(CONFIG_CRAMFS_MTD) &&
+		    CRAMFS_SB(sb)->linear_virt_addr) {
+			inode->i_op = &cramfs_symlink_inode_operations;
+			break;
+		}
+#endif
 		inode->i_op = &page_symlink_inode_operations;
 		inode_nohighmem(inode);
 		inode->i_data.a_ops = &cramfs_aops;
@@ -180,7 +199,8 @@ static struct inode *get_cramfs_inode(struct super_block *sb,
 #define BLKS_PER_BUF		(1 << BLKS_PER_BUF_SHIFT)
 #define BUFFER_SIZE		(BLKS_PER_BUF*PAGE_SIZE)
 
-static unsigned char read_buffers[READ_BUFFERS][BUFFER_SIZE];
+static unsigned char (*read_buffers)[BUFFER_SIZE];
+static unsigned int blk_cache_users;
 static unsigned buffer_blocknr[READ_BUFFERS];
 static struct super_block *buffer_dev[READ_BUFFERS];
 static int next_buffer;
@@ -400,6 +420,12 @@ static int cramfs_physmem_mmap(struct file *file, struct vm_area_struct *vma)
 		goto bailout;
 	}
 
+#ifdef CONFIG_ESP32P4_MMU
+	/* The identity Flash aperture cannot later supply writable COW pages. */
+	if (address == vma->vm_start && pages == vma_pages(vma))
+		vm_flags_clear(vma, VM_MAYWRITE);
+#endif
+
 	if (pages == vma_pages(vma)) {
 		/*
 		 * The entire vma is mappable. remap_pfn_range() will
@@ -481,8 +507,13 @@ static unsigned int cramfs_physmem_mmap_capabilities(struct file *file)
 
 static const struct file_operations cramfs_physmem_fops = {
 	.llseek			= generic_file_llseek,
+#ifdef CONFIG_ESP32P4_MMU
+	.read_iter		= cramfs_direct_read_iter,
+	.splice_read		= copy_splice_read,
+#else
 	.read_iter		= generic_file_read_iter,
 	.splice_read		= filemap_splice_read,
+#endif
 	.mmap			= cramfs_physmem_mmap,
 #ifndef CONFIG_MMU
 	.get_unmapped_area	= cramfs_physmem_get_unmapped_area,
@@ -502,6 +533,19 @@ static void cramfs_kill_sb(struct super_block *sb)
 		put_mtd_device(sb->s_mtd);
 		sb->s_mtd = NULL;
 	} else if (IS_ENABLED(CONFIG_CRAMFS_BLOCKDEV) && sb->s_bdev) {
+		if (sbi && sbi->blk_cache_acquired) {
+			int i;
+
+			mutex_lock(&read_mutex);
+			for (i = 0; i < READ_BUFFERS; i++)
+				if (buffer_dev[i] == sb)
+					buffer_dev[i] = NULL;
+			if (--blk_cache_users == 0) {
+				vfree(read_buffers);
+				read_buffers = NULL;
+			}
+			mutex_unlock(&read_mutex);
+		}
 		sync_blockdev(sb->s_bdev);
 		bdev_fput(sb->s_bdev_file);
 	}
@@ -623,9 +667,19 @@ static int cramfs_blkdev_fill_super(struct super_block *sb, struct fs_context *f
 		return -ENOMEM;
 	sb->s_fs_info = sbi;
 
-	/* Invalidate the read buffers on mount: think disk change.. */
+	/* NOR XIP mounts never need these block-device read buffers. */
+	mutex_lock(&read_mutex);
+	if (!read_buffers)
+		read_buffers = vmalloc(READ_BUFFERS * BUFFER_SIZE);
+	if (!read_buffers) {
+		mutex_unlock(&read_mutex);
+		return -ENOMEM;
+	}
+	blk_cache_users++;
+	sbi->blk_cache_acquired = true;
 	for (i = 0; i < READ_BUFFERS; i++)
-		buffer_blocknr[i] = -1;
+		buffer_dev[i] = NULL;
+	mutex_unlock(&read_mutex);
 
 	err = cramfs_read_super(sb, fc, &super);
 	if (err)
@@ -817,6 +871,83 @@ out:
 	return d_splice_alias(inode, dentry);
 }
 
+/* Caller must hold read_mutex. */
+static int cramfs_block_locate(struct inode *inode, u32 blkidx, u32 maxblock,
+			       u32 *block_start_out, u32 *block_len_out,
+			       bool *uncompressed_out)
+{
+	struct super_block *sb = inode->i_sb;
+	u32 blkptr_offset = OFFSET(inode) + blkidx * 4;
+	u32 block_ptr, block_start, block_len;
+	bool uncompressed, direct;
+
+	block_ptr = *(u32 *)cramfs_read(sb, blkptr_offset, 4);
+	uncompressed = (block_ptr & CRAMFS_BLK_FLAG_UNCOMPRESSED);
+	direct = (block_ptr & CRAMFS_BLK_FLAG_DIRECT_PTR);
+	block_ptr &= ~CRAMFS_BLK_FLAGS;
+
+	if (direct) {
+		/*
+		 * The block pointer is an absolute start pointer,
+		 * shifted by 2 bits. The size is included in the
+		 * first 2 bytes of the data block when compressed,
+		 * or PAGE_SIZE otherwise.
+		 */
+		block_start = block_ptr << CRAMFS_BLK_DIRECT_PTR_SHIFT;
+		if (uncompressed) {
+			block_len = PAGE_SIZE;
+			/* if last block: cap to file length */
+			if (blkidx == maxblock - 1)
+				block_len = offset_in_page(inode->i_size) ?: PAGE_SIZE;
+		} else {
+			block_len = *(u16 *)cramfs_read(sb, block_start, 2);
+			block_start += 2;
+		}
+	} else {
+		/*
+		 * The block pointer indicates one past the end of
+		 * the current block (start of next block). If this
+		 * is the first block then it starts where the block
+		 * pointer table ends, otherwise its start comes
+		 * from the previous block's pointer.
+		 */
+		block_start = OFFSET(inode) + maxblock * 4;
+		if (blkidx)
+			block_start = *(u32 *)cramfs_read(sb, blkptr_offset - 4, 4);
+		/* Beware... previous ptr might be a direct ptr */
+		if (unlikely(block_start & CRAMFS_BLK_FLAG_DIRECT_PTR)) {
+			/* See comments on earlier code. */
+			u32 prev_start = block_start;
+
+			block_start = prev_start & ~CRAMFS_BLK_FLAGS;
+			block_start <<= CRAMFS_BLK_DIRECT_PTR_SHIFT;
+			if (prev_start & CRAMFS_BLK_FLAG_UNCOMPRESSED) {
+				block_start += PAGE_SIZE;
+			} else {
+				block_len = *(u16 *)cramfs_read(sb, block_start, 2);
+				block_start += 2 + block_len;
+			}
+		}
+		block_start &= ~CRAMFS_BLK_FLAGS;
+		block_len = block_ptr - block_start;
+	}
+
+	if (block_len &&
+	    unlikely(block_len > 2 * PAGE_SIZE ||
+		     (uncompressed && block_len > PAGE_SIZE) ||
+		     block_len > CRAMFS_SB(sb)->size ||
+		     block_start > CRAMFS_SB(sb)->size - block_len)) {
+		pr_err("bad data blocksize %u (start %u, image %lu)\n",
+		       block_len, block_start, CRAMFS_SB(sb)->size);
+		return -EIO;
+	}
+
+	*block_start_out = block_start;
+	*block_len_out = block_len;
+	*uncompressed_out = uncompressed;
+	return 0;
+}
+
 static int cramfs_read_folio(struct file *file, struct folio *folio)
 {
 	struct inode *inode = folio->mapping->host;
@@ -831,73 +962,22 @@ static int cramfs_read_folio(struct file *file, struct folio *folio)
 
 	if (folio->index < maxblock) {
 		struct super_block *sb = inode->i_sb;
-		u32 blkptr_offset = OFFSET(inode) + folio->index * 4;
-		u32 block_ptr, block_start, block_len;
-		bool uncompressed, direct;
+		u32 block_start, block_len;
+		bool uncompressed;
+		int err;
 
 		mutex_lock(&read_mutex);
-		block_ptr = *(u32 *) cramfs_read(sb, blkptr_offset, 4);
-		uncompressed = (block_ptr & CRAMFS_BLK_FLAG_UNCOMPRESSED);
-		direct = (block_ptr & CRAMFS_BLK_FLAG_DIRECT_PTR);
-		block_ptr &= ~CRAMFS_BLK_FLAGS;
-
-		if (direct) {
-			/*
-			 * The block pointer is an absolute start pointer,
-			 * shifted by 2 bits. The size is included in the
-			 * first 2 bytes of the data block when compressed,
-			 * or PAGE_SIZE otherwise.
-			 */
-			block_start = block_ptr << CRAMFS_BLK_DIRECT_PTR_SHIFT;
-			if (uncompressed) {
-				block_len = PAGE_SIZE;
-				/* if last block: cap to file length */
-				if (folio->index == maxblock - 1)
-					block_len =
-						offset_in_page(inode->i_size);
-			} else {
-				block_len = *(u16 *)
-					cramfs_read(sb, block_start, 2);
-				block_start += 2;
-			}
-		} else {
-			/*
-			 * The block pointer indicates one past the end of
-			 * the current block (start of next block). If this
-			 * is the first block then it starts where the block
-			 * pointer table ends, otherwise its start comes
-			 * from the previous block's pointer.
-			 */
-			block_start = OFFSET(inode) + maxblock * 4;
-			if (folio->index)
-				block_start = *(u32 *)
-					cramfs_read(sb, blkptr_offset - 4, 4);
-			/* Beware... previous ptr might be a direct ptr */
-			if (unlikely(block_start & CRAMFS_BLK_FLAG_DIRECT_PTR)) {
-				/* See comments on earlier code. */
-				u32 prev_start = block_start;
-				block_start = prev_start & ~CRAMFS_BLK_FLAGS;
-				block_start <<= CRAMFS_BLK_DIRECT_PTR_SHIFT;
-				if (prev_start & CRAMFS_BLK_FLAG_UNCOMPRESSED) {
-					block_start += PAGE_SIZE;
-				} else {
-					block_len = *(u16 *)
-						cramfs_read(sb, block_start, 2);
-					block_start += 2 + block_len;
-				}
-			}
-			block_start &= ~CRAMFS_BLK_FLAGS;
-			block_len = block_ptr - block_start;
+		err = cramfs_block_locate(inode, folio->index, maxblock,
+					  &block_start, &block_len,
+					  &uncompressed);
+		if (err) {
+			mutex_unlock(&read_mutex);
+			goto err;
 		}
 
 		if (block_len == 0)
 			; /* hole */
-		else if (unlikely(block_len > 2*PAGE_SIZE ||
-				  (uncompressed && block_len > PAGE_SIZE))) {
-			mutex_unlock(&read_mutex);
-			pr_err("bad data blocksize %u\n", block_len);
-			goto err;
-		} else if (uncompressed) {
+		else if (uncompressed) {
 			memcpy(pgdata,
 			       cramfs_read(sb, block_start, block_len),
 			       block_len);
@@ -922,6 +1002,189 @@ err:
 	folio_end_read(folio, success);
 	return 0;
 }
+
+#ifdef CONFIG_ESP32P4_MMU
+/*
+ * Read directly from linear MTD cramfs without inserting 64 KiB folios into
+ * page cache; compressed blocks use a transient sub-slab or temporary folio.
+ */
+static ssize_t cramfs_direct_read_iter(struct kiocb *iocb, struct iov_iter *to)
+{
+	struct file *file = iocb->ki_filp;
+	struct inode *inode = file_inode(file);
+	struct super_block *sb = inode->i_sb;
+	loff_t pos = iocb->ki_pos;
+	loff_t size = i_size_read(inode);
+	size_t remain, total = 0;
+	u32 maxblock;
+
+	if (pos >= size || !iov_iter_count(to))
+		return 0;
+
+	remain = min_t(loff_t, iov_iter_count(to), size - pos);
+	maxblock = (size + PAGE_SIZE - 1) >> PAGE_SHIFT;
+
+	while (remain) {
+		u32 blkidx = pos >> PAGE_SHIFT;
+		size_t off_in_blk = offset_in_page(pos);
+		size_t chunk = min_t(size_t, remain, PAGE_SIZE - off_in_blk);
+		u32 block_start, block_len;
+		bool uncompressed;
+		size_t copied = 0;
+		int err;
+
+		mutex_lock(&read_mutex);
+		err = cramfs_block_locate(inode, blkidx, maxblock,
+					  &block_start, &block_len,
+					  &uncompressed);
+		if (err) {
+			mutex_unlock(&read_mutex);
+			if (total)
+				iocb->ki_pos = pos;
+			return total ? total : err;
+		}
+
+		if (block_len == 0) {
+			mutex_unlock(&read_mutex);
+			copied = iov_iter_zero(chunk, to);
+		} else if (uncompressed) {
+			const void *src = cramfs_read(sb, block_start, block_len);
+			size_t avail = off_in_blk < block_len ?
+				min_t(size_t, chunk, block_len - off_in_blk) : 0;
+
+			mutex_unlock(&read_mutex);
+			if (avail)
+				copied = copy_to_iter(src + off_in_blk, avail, to);
+			if (copied == avail && avail < chunk)
+				copied += iov_iter_zero(chunk - avail, to);
+		} else {
+			u32 blk_tail = min_t(u32, PAGE_SIZE,
+					     size - ((loff_t)blkidx << PAGE_SHIFT));
+			u32 alloc_len = min_t(u32, PAGE_SIZE,
+					      round_up(blk_tail, 64));
+			struct folio *tmp_folio = NULL;
+			void *tmp_buf;
+			int bytes_filled;
+
+			mutex_unlock(&read_mutex);
+			if (alloc_len <= SZ_32K) {
+				tmp_buf = kmalloc(alloc_len, GFP_KERNEL);
+			} else {
+				tmp_folio = folio_alloc(GFP_KERNEL, 0);
+				tmp_buf = tmp_folio ? folio_address(tmp_folio) : NULL;
+			}
+			if (!tmp_buf) {
+				if (total)
+					iocb->ki_pos = pos;
+				return total ? total : -ENOMEM;
+			}
+
+			mutex_lock(&read_mutex);
+			bytes_filled = cramfs_uncompress_block(tmp_buf, alloc_len,
+					cramfs_read(sb, block_start, block_len),
+					block_len);
+			mutex_unlock(&read_mutex);
+
+			if (bytes_filled < 0) {
+				if (tmp_folio)
+					folio_put(tmp_folio);
+				else
+					kfree(tmp_buf);
+				if (total)
+					iocb->ki_pos = pos;
+				return total ? total : bytes_filled;
+			}
+			if (off_in_blk < bytes_filled) {
+				size_t avail = min_t(size_t, chunk,
+						     bytes_filled - off_in_blk);
+				copied = copy_to_iter(tmp_buf + off_in_blk, avail, to);
+				if (copied == avail && avail < chunk)
+					copied += iov_iter_zero(chunk - avail, to);
+			} else {
+				copied = iov_iter_zero(chunk, to);
+			}
+			if (tmp_folio)
+				folio_put(tmp_folio);
+			else
+				kfree(tmp_buf);
+		}
+
+		total += copied;
+		pos += copied;
+		remain -= copied;
+		if (copied != chunk) {
+			iocb->ki_pos = pos;
+			return total ? total : -EFAULT;
+		}
+	}
+
+	iocb->ki_pos = pos;
+	return total;
+}
+
+static const char *cramfs_symlink_get_link(struct dentry *dentry,
+					   struct inode *inode,
+					   struct delayed_call *done)
+{
+	struct super_block *sb = inode->i_sb;
+	loff_t size;
+	char *link;
+	u32 block_start, block_len;
+	bool uncompressed;
+	int err, filled = 0;
+
+	if (!dentry)
+		return ERR_PTR(-ECHILD);
+
+	size = i_size_read(inode);
+	if (size < 0 || size >= PAGE_SIZE)
+		return ERR_PTR(-ENAMETOOLONG);
+
+	link = kmalloc(size + 1, GFP_KERNEL);
+	if (!link)
+		return ERR_PTR(-ENOMEM);
+
+	if (size > 0) {
+		mutex_lock(&read_mutex);
+		err = cramfs_block_locate(inode, 0, 1, &block_start,
+					  &block_len, &uncompressed);
+		if (err) {
+			mutex_unlock(&read_mutex);
+			kfree(link);
+			return ERR_PTR(err);
+		}
+		if (block_len == 0) {
+			memset(link, 0, size);
+		} else if (uncompressed) {
+			u32 copy_len = min_t(u32, size, block_len);
+
+			memcpy(link, cramfs_read(sb, block_start, copy_len),
+			       copy_len);
+			if (copy_len < size)
+				memset(link + copy_len, 0, size - copy_len);
+		} else {
+			filled = cramfs_uncompress_block(link, size,
+					cramfs_read(sb, block_start, block_len),
+					block_len);
+			if (filled < 0) {
+				mutex_unlock(&read_mutex);
+				kfree(link);
+				return ERR_PTR(filled);
+			}
+			if (filled < size)
+				memset(link + filled, 0, size - filled);
+		}
+		mutex_unlock(&read_mutex);
+	}
+	link[size] = '\0';
+	set_delayed_call(done, kfree_link, link);
+	return link;
+}
+
+static const struct inode_operations cramfs_symlink_inode_operations = {
+	.get_link	= cramfs_symlink_get_link,
+};
+#endif /* CONFIG_ESP32P4_MMU */
 
 static const struct address_space_operations cramfs_aops = {
 	.read_folio = cramfs_read_folio

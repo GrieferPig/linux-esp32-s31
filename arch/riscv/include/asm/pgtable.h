@@ -110,7 +110,11 @@
 #define PCI_IO_END       VMEMMAP_START
 #define PCI_IO_START     (PCI_IO_END - PCI_IO_SIZE)
 
-#define FIXADDR_TOP      PCI_IO_START
+#ifdef CONFIG_HIGHMEM
+#define FIXADDR_TOP	P4_MMU_KMAP_END
+#else
+#define FIXADDR_TOP	PCI_IO_START
+#endif
 #ifdef CONFIG_64BIT
 #define MAX_FDT_SIZE	 PMD_SIZE
 #define FIX_FDT_SIZE	 (MAX_FDT_SIZE + SZ_2M)
@@ -297,13 +301,25 @@ static inline unsigned long _pgd_pfn(pgd_t pgd)
 
 static inline struct page *pmd_page(pmd_t pmd)
 {
+#ifdef CONFIG_ESP32P4_MMU
+	return virt_to_page(__va(__page_val_to_pfn(pmd_val(pmd)) << 12));
+#else
 	return pfn_to_page(__page_val_to_pfn(pmd_val(pmd)));
+#endif
 }
 
 static inline unsigned long pmd_page_vaddr(pmd_t pmd)
 {
+#ifdef CONFIG_ESP32P4_MMU
+	return (unsigned long)__va(__page_val_to_pfn(pmd_val(pmd)) << 12);
+#else
 	return (unsigned long)pfn_to_virt(__page_val_to_pfn(pmd_val(pmd)));
+#endif
 }
+
+#ifdef CONFIG_ESP32P4_MMU
+#define pmd_pgtable(pmd)	((pgtable_t)pmd_page_vaddr(pmd))
+#endif
 
 static inline pte_t pmd_pte(pmd_t pmd)
 {
@@ -745,7 +761,11 @@ static inline pmd_t pmd_mkinvalid(pmd_t pmd)
 	return __pmd(pmd_val(pmd) & ~(_PAGE_PRESENT|_PAGE_PROT_NONE));
 }
 
+#ifdef CONFIG_ESP32P4_MMU
+#define __pmd_to_phys(pmd)  (__page_val_to_pfn(pmd_val(pmd)) << 12)
+#else
 #define __pmd_to_phys(pmd)  (__page_val_to_pfn(pmd_val(pmd)) << PAGE_SHIFT)
+#endif
 
 static inline unsigned long pmd_pfn(pmd_t pmd)
 {

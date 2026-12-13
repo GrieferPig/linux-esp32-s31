@@ -57,6 +57,14 @@ void clear_page(void *page);
 #define copy_user_page(vto, vfrom, vaddr, topg) \
 			memcpy((vto), (vfrom), PAGE_SIZE)
 
+#ifdef CONFIG_ESP32P4_MMU
+struct vm_area_struct;
+struct folio;
+struct folio *esp32p4_vma_alloc_zeroed_movable_folio(struct vm_area_struct *vma,
+						     unsigned long vaddr);
+#define vma_alloc_zeroed_movable_folio esp32p4_vma_alloc_zeroed_movable_folio
+#endif
+
 /*
  * Use struct definitions to apply C type checking
  */
@@ -75,7 +83,11 @@ typedef struct {
 	unsigned long pgprot;
 } pgprot_t;
 
+#ifdef CONFIG_ESP32P4_MMU
+typedef pte_t *pgtable_t;
+#else
 typedef struct page *pgtable_t;
+#endif
 
 #define pte_val(x)	((x).pte)
 #define pgd_val(x)	((x).pgd)

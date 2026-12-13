@@ -51,8 +51,10 @@ extern bool compat_elf_check_arch(Elf32_Ehdr *hdr);
  * that it will "exec", and that there is sufficient room for the brk.
  */
 #ifdef CONFIG_ESP32P4_MMU
-unsigned long esp32p4_mmu_et_dyn_base(void);
-#define ELF_ET_DYN_BASE		esp32p4_mmu_et_dyn_base()
+unsigned long esp32p4_mmu_elf_dyn_addr(unsigned long first_vaddr,
+				      unsigned long len, unsigned long alignment,
+				      bool reserve_brk);
+#define arch_elf_dyn_map_addr esp32p4_mmu_elf_dyn_addr
 #define STACK_RND_MASK		0
 #else
 #define ELF_ET_DYN_BASE		((DEFAULT_MAP_WINDOW / 3) * 2)

@@ -18,6 +18,7 @@ ifndef CONFIG_ESP32P4_MMU
 obj-$(CONFIG_MMU) += pageattr.o
 else
 obj-$(CONFIG_ESP32P4_MMU) += esp32p4_mmu.o
+CFLAGS_esp32p4_mmu.o += -O2
 endif
 obj-y += cacheflush.o
 obj-y += context.o

@@ -55,6 +55,9 @@
 #include <asm/mmu_context.h>
 #ifdef CONFIG_ESP32S31_RADIO_SMODE
 #include <asm/esp32s31_radio_map.h>
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
 #endif
 
 #define CREATE_TRACE_POINTS
@@ -894,6 +897,11 @@ __get_unmapped_area(struct file *file, unsigned long addr, unsigned long len,
 		return -EINVAL;
 #ifdef CONFIG_ESP32S31_RADIO_SMODE
 	if (s31_radio_reserved_range(addr, len, NULL, NULL))
+		return -EINVAL;
+#endif
+
+#ifdef CONFIG_ESP32P4_MMU
+	if (esp32p4_mmu_user_va_reserved(addr, len))
 		return -EINVAL;
 #endif
 

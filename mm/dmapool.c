@@ -244,7 +244,9 @@ struct dma_pool *dma_pool_create_node(const char *name, struct device *dev,
 		size = sizeof(struct dma_block);
 
 	size = ALIGN(size, align);
-	allocation = max_t(size_t, size, PAGE_SIZE);
+	allocation = max_t(size_t, size,
+			   IS_ENABLED(CONFIG_ARCH_DMA_POOL_4K_SUBPAGE) ?
+			   (1UL << 12) : PAGE_SIZE);
 
 	if (!boundary)
 		boundary = allocation;

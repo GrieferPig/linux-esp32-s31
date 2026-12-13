@@ -460,6 +460,17 @@ SYM_CODE_START_NOALIGN(ret_from_exception)
 	or a1, a1, t0
 	j .Lp4_ret_merge
 .Lp4_ret_live_level:
+	/*
+	 * TRM ch.2.13.5 Core Lock-up: a synchronous exception must leave
+	 * through an exception-class MRET to clear mexstatus.EXPT_VLD.
+	 * An exception-class MRET preserves the interrupted CLIC level.
+	 * In particular, an IRQ handler can take a fixup exception and then
+	 * take another one before returning from the IRQ.
+	 */
+	bltz a1, .Lp4_ret_live_irq_level
+	slli a1, t1, 16
+	j .Lp4_ret_merge
+.Lp4_ret_live_irq_level:
 	slli a1, t1, 16
 	li t0, 0x80000000
 	or a1, a1, t0

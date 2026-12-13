@@ -6014,6 +6014,15 @@ static void zone_set_pageset_high_and_batch(struct zone *zone, int cpu_online)
 {
 	int new_high_min, new_high_max, new_batch;
 
+#ifdef CONFIG_ARCH_COMPACT_PCP_LISTS
+	/*
+	 * Keep per-CPU page lists compact on memory-constrained large-page
+	 * architectures so idle lists do not strand scarce RAM.
+	 */
+	new_batch = 1;
+	new_high_min = 2;
+	new_high_max = 2;
+#else
 	new_batch = max(1, zone_batchsize(zone));
 	if (percpu_pagelist_high_fraction) {
 		new_high_min = zone_highsize(zone, new_batch, cpu_online,
@@ -6028,6 +6037,7 @@ static void zone_set_pageset_high_and_batch(struct zone *zone, int cpu_online)
 		new_high_max = zone_highsize(zone, new_batch, cpu_online,
 					     MIN_PERCPU_PAGELIST_HIGH_FRACTION);
 	}
+#endif
 
 	if (zone->pageset_high_min == new_high_min &&
 	    zone->pageset_high_max == new_high_max &&
@@ -6453,7 +6463,11 @@ void calculate_min_free_kbytes(void)
 	int new_min_free_kbytes;
 
 	lowmem_kbytes = nr_free_buffer_pages() * (PAGE_SIZE >> 10);
+#ifdef CONFIG_ARCH_MIN_FREE_KBYTES_CAP
+	new_min_free_kbytes = min(384, int_sqrt(lowmem_kbytes * 16));
+#else
 	new_min_free_kbytes = int_sqrt(lowmem_kbytes * 16);
+#endif
 
 	if (new_min_free_kbytes > user_min_free_kbytes)
 		min_free_kbytes = clamp(new_min_free_kbytes, 128, 262144);

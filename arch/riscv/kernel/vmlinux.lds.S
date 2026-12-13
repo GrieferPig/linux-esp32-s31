@@ -13,6 +13,7 @@
 
 #include <asm/pgtable.h>
 #ifdef CONFIG_ESP32P4_XIP
+#include <dt-bindings/memory/esp32p4-l2mem.h>
 #define LOAD_OFFSET CONFIG_ESP32P4_XIP_PHYS_ADDR
 #define RO_AFTER_INIT_DATA
 #else
@@ -43,7 +44,37 @@ SECTIONS
 	.text : {
 		_text = .;
 		_stext = .;
+#ifdef CONFIG_ESP32P4_XIP
+		ALIGN_FUNCTION();
+		*(.text.asan.* .text.tsan.*)
+		*(.text.unknown .text.unknown.*)
+		TEXT_SPLIT
+		TEXT_UNLIKELY
+		. = ALIGN(PAGE_SIZE);
+		TEXT_HOT
+		*(EXCLUDE_FILE(
+			*arch/riscv/lib/memcpy.o
+			*arch/riscv/lib/memset.o
+			*arch/riscv/lib/strlen.o
+			*arch/riscv/lib/strcmp.o
+			*mm/memory.o
+			*mm/filemap.o
+			*mm/slub.o
+			*mm/page_alloc.o
+			*fs/namei.o
+			*fs/dcache.o
+			*fs/read_write.o
+			*fs/cramfs/inode.o
+			*lib/zlib_inflate/inffast.o
+			*lib/zlib_inflate/inflate.o
+			*kernel/sched/core.o
+		) TEXT_MAIN)
+		*(.text.fixup)
+		NOINSTR_TEXT
+		*(.ref.text)
+#else
 		TEXT_TEXT
+#endif
 		SCHED_TEXT
 		LOCK_TEXT
 		KPROBES_TEXT
@@ -187,9 +218,44 @@ SECTIONS
 #endif
 	_edata = .;
 #ifdef CONFIG_ESP32P4_XIP
-	__esp32p4_xip_size = ABSOLUTE(__esp32p4_data_load - _start + _edata - __init_begin);
-	ASSERT((__esp32p4_data_load & 3) == 0 && (_edata & 3) == 0,
-	       "P4 initialized data must be word-aligned")
+	/*
+	 * Place hot P4 MMU text in cached HP L2MEM SRAM (TRM ch.9 System and Memory:
+	 * The CPU alias of the DMA pool must not overlap this section).
+	 * The same layout constants are used by the P4 DTS. Packed after initialized data in xipImage
+	 * and copied to SRAM by hart 0 in head.S before kernel init.
+	 */
+	__p4_sram_text_load = ALIGN(__esp32p4_data_load + (_edata - __init_begin), 4);
+	.p4_sram.text ESP32P4_SRAM_TEXT_BASE : AT(__p4_sram_text_load - CONFIG_ESP32P4_XIP_PHYS_ADDR) {
+		__p4_sram_text_start = .;
+		*(.p4_sram.text)
+		*arch/riscv/lib/memcpy.o(TEXT_MAIN)
+		*arch/riscv/lib/memset.o(TEXT_MAIN)
+		*arch/riscv/lib/strlen.o(TEXT_MAIN)
+		*arch/riscv/lib/strcmp.o(TEXT_MAIN)
+		*mm/memory.o(TEXT_MAIN)
+		*mm/filemap.o(TEXT_MAIN)
+		*mm/slub.o(TEXT_MAIN)
+		*mm/page_alloc.o(TEXT_MAIN)
+		*fs/namei.o(TEXT_MAIN)
+		*fs/dcache.o(TEXT_MAIN)
+		*fs/read_write.o(TEXT_MAIN)
+		*fs/cramfs/inode.o(TEXT_MAIN)
+		*lib/zlib_inflate/inffast.o(TEXT_MAIN)
+		*lib/zlib_inflate/inflate.o(TEXT_MAIN)
+		*kernel/sched/core.o(TEXT_MAIN)
+		. = ALIGN(4);
+		__p4_sram_text_end = .;
+	}
+	ASSERT(__p4_sram_text_end <= ESP32P4_DMA_BASE - ESP32P4_L2MEM_BUS_ALIAS,
+	       "P4 SRAM hot text overlaps the DMA pool")
+	ASSERT(ESP32P4_DMA_BASE + ESP32P4_DMA_SIZE <= ESP32P4_NOR_WORK_BASE,
+	       "P4 DMA pool overlaps the NOR workspace")
+	. = _edata;
+	__esp32p4_xip_size = ABSOLUTE((__p4_sram_text_load - _start) +
+				      (__p4_sram_text_end - __p4_sram_text_start));
+	ASSERT((__esp32p4_data_load & 3) == 0 && (_edata & 3) == 0 &&
+	       (__p4_sram_text_load & 3) == 0,
+	       "P4 initialized data and SRAM text must be word-aligned")
 #endif
 
 	BSS_SECTION(PAGE_SIZE, PAGE_SIZE, 0)

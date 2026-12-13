@@ -2420,8 +2420,13 @@ void *__init alloc_large_system_hash(const char *tablename,
 		else
 			numentries <<= (PAGE_SHIFT - scale);
 
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+		if (unlikely((numentries * bucketsize) < SZ_4K))
+			numentries = SZ_4K / bucketsize;
+#else
 		if (unlikely((numentries * bucketsize) < PAGE_SIZE))
 			numentries = PAGE_SIZE / bucketsize;
+#endif
 	}
 	numentries = roundup_pow_of_two(numentries);
 
@@ -2449,6 +2454,10 @@ void *__init alloc_large_system_hash(const char *tablename,
 			else
 				table = memblock_alloc_raw(size,
 							   SMP_CACHE_BYTES);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+		} else if (size <= SZ_32K) {
+			table = kmalloc(size, gfp_flags);
+#endif
 		} else if (get_order(size) > MAX_PAGE_ORDER || hashdist) {
 			table = vmalloc_huge(size, gfp_flags);
 			virt = true;
@@ -2463,7 +2472,11 @@ void *__init alloc_large_system_hash(const char *tablename,
 			table = alloc_pages_exact(size, gfp_flags);
 			kmemleak_alloc(table, size, 1, gfp_flags);
 		}
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	} while (!table && size > SZ_4K && --log2qty);
+#else
 	} while (!table && size > PAGE_SIZE && --log2qty);
+#endif
 
 	if (!table)
 		panic("Failed to allocate %s hash table\n", tablename);

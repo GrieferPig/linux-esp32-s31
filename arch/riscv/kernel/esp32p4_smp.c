@@ -8,6 +8,7 @@
 #include <linux/sizes.h>
 #include <linux/string.h>
 #include <asm/smp.h>
+#include <asm/esp32p4_mmu.h>
 
 #define P4_CORE1_CLK_REG	0x500e6014u
 #define P4_CORE1_CLK_EN		BIT(4)
@@ -73,7 +74,11 @@ int __ref esp32p4_boot_secondary(unsigned int hart)
 	void __iomem *reset = (void __iomem *)P4_CORE1_RST_REG;
 	void (*rom_boot_addr)(u32) = (void *)P4_ROM_APPBOOT;
 	phys_addr_t base = memblock_start_of_DRAM();
+	#ifdef CONFIG_ESP32P4_MMU
+	phys_addr_t size = esp32p4_boot_psram_size();
+#else
 	phys_addr_t size = memblock_end_of_DRAM() - base;
+#endif
 	size_t len = esp32p4_secondary_stub_end - esp32p4_secondary_stub;
 	u32 status;
 	int ret;

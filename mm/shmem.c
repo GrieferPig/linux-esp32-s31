@@ -45,6 +45,78 @@
 
 static struct vfsmount *shm_mnt __ro_after_init;
 
+/*
+ * These folios back ordinary userspace data. Keep explicit kernel shmem
+ * clients on the directly mapped allocation path.
+ */
+static void shmem_user_enable_highmem(struct inode *inode)
+{
+	if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM))
+		mapping_set_gfp_mask(inode->i_mapping,
+				     mapping_gfp_mask(inode->i_mapping) |
+				     __GFP_HIGHMEM);
+}
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+#define SHMEM_P4_SMALL_MAX	SZ_32K
+
+/*
+ * Materialize an inline sub-page tmpfs buffer into folio 0 when a file grows
+ * past SHMEM_P4_SMALL_MAX or is mapped/fallocated/spliced.
+ */
+static int shmem_p4_promote(struct inode *inode, bool mark_no_inline)
+{
+	struct shmem_inode_info *info = SHMEM_I(inode);
+	struct folio *folio = NULL;
+	void *old = NULL, *dst;
+	loff_t isize;
+	size_t copy_len;
+	int err;
+
+	if (mark_no_inline) {
+		spin_lock(&info->lock);
+		info->p4_small_no_inline = true;
+		spin_unlock(&info->lock);
+	}
+	if (!READ_ONCE(info->p4_small_buf))
+		return 0;
+
+	isize = i_size_read(inode);
+	err = shmem_get_folio(inode, 0, max_t(loff_t, isize, 1), &folio, SGP_WRITE);
+	if (err)
+		return err;
+
+	dst = kmap_local_folio(folio, 0);
+	spin_lock(&info->lock);
+	if (info->p4_small_buf) {
+		copy_len = min_t(size_t, i_size_read(inode), info->p4_small_cap);
+		if (copy_len)
+			memcpy(dst, info->p4_small_buf, copy_len);
+		if (copy_len < folio_size(folio))
+			memset(dst + copy_len, 0, folio_size(folio) - copy_len);
+		old = info->p4_small_buf;
+		info->p4_small_buf = NULL;
+		info->p4_small_cap = 0;
+		folio_mark_uptodate(folio);
+		folio_mark_dirty(folio);
+	}
+	spin_unlock(&info->lock);
+	kunmap_local(dst);
+	if (old)
+		flush_dcache_folio(folio);
+
+	folio_unlock(folio);
+	folio_put(folio);
+	kfree(old);
+	return 0;
+}
+#else
+static inline int shmem_p4_promote(struct inode *inode, bool mark_no_inline)
+{
+	return 0;
+}
+#endif
+
 #ifdef CONFIG_SHMEM
 /*
  * This virtual memory filesystem is heavily based on the ramfs. It
@@ -151,8 +223,14 @@ static unsigned long shmem_default_max_blocks(void)
 static unsigned long shmem_default_max_inodes(void)
 {
 	unsigned long nr_pages = totalram_pages();
+	unsigned long low_pages = nr_pages - totalhigh_pages();
 
-	return min3(nr_pages - totalhigh_pages(), nr_pages / 2,
+	if (IS_ENABLED(CONFIG_ESP32P4_MMU) && PAGE_SHIFT > 12) {
+		low_pages <<= (PAGE_SHIFT - 12);
+		nr_pages <<= (PAGE_SHIFT - 12);
+	}
+
+	return min3(low_pages, nr_pages / 2,
 			ULONG_MAX / BOGO_INODE_SIZE);
 }
 #endif
@@ -1313,11 +1391,40 @@ static int shmem_setattr(struct mnt_idmap *idmap,
 			if (info->alloced)
 				shmem_truncate_range(inode,
 							newsize, (loff_t)-1);
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+			if (READ_ONCE(info->p4_small_buf)) {
+				void *to_free = NULL;
+
+				spin_lock(&info->lock);
+				if (info->p4_small_buf) {
+					if (newsize == 0) {
+						to_free = info->p4_small_buf;
+						info->p4_small_buf = NULL;
+						info->p4_small_cap = 0;
+					} else if (newsize < oldsize &&
+						   newsize < info->p4_small_cap) {
+						size_t zend = min_t(size_t, oldsize,
+								    info->p4_small_cap);
+						memset(info->p4_small_buf + newsize,
+						       0, zend - newsize);
+					}
+				}
+				spin_unlock(&info->lock);
+				kfree(to_free);
+			}
+#endif
 			/* unmap again to remove racily COWed private pages */
 			if (oldsize > holebegin)
 				unmap_mapping_range(inode->i_mapping,
 							holebegin, 0, 1);
 		}
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+		if (newsize > SHMEM_P4_SMALL_MAX && READ_ONCE(info->p4_small_buf)) {
+			error = shmem_p4_promote(inode, true);
+			if (error)
+				return error;
+		}
+#endif
 	}
 
 	if (is_quota_modification(idmap, inode, attr)) {
@@ -1353,6 +1460,11 @@ static void shmem_evict_inode(struct inode *inode)
 	size_t freed = 0;
 
 	if (shmem_mapping(inode->i_mapping)) {
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+		kfree(info->p4_small_buf);
+		info->p4_small_buf = NULL;
+		info->p4_small_cap = 0;
+#endif
 		shmem_unacct_size(info->flags, inode->i_size);
 		inode->i_size = 0;
 		mapping_set_exiting(inode->i_mapping);
@@ -2929,6 +3041,11 @@ out_nomem:
 static int shmem_mmap(struct file *file, struct vm_area_struct *vma)
 {
 	struct inode *inode = file_inode(file);
+	int err;
+
+	err = shmem_p4_promote(inode, true);
+	if (err)
+		return err;
 
 	file_accessed(file);
 	/* This is anonymous shared memory if it is unlinked at the time of mmap */
@@ -3085,6 +3202,12 @@ static struct inode *__shmem_get_inode(struct mnt_idmap *idmap,
 		break;
 	case S_IFREG:
 		inode->i_mapping->a_ops = &shmem_aops;
+		/*
+		 * P4 named tmpfs files can use local folio mappings. Do not
+		 * change the placement contract for kernel shmem APIs.
+		 */
+		if (dir && !(sb->s_flags & SB_KERNMOUNT))
+			shmem_user_enable_highmem(inode);
 		inode->i_op = &shmem_inode_operations;
 		inode->i_fop = &shmem_file_operations;
 		mpol_shared_policy_init(&info->policy,
@@ -3280,6 +3403,10 @@ shmem_write_begin(const struct kiocb *iocb, struct address_space *mapping,
 	int ret = 0;
 
 	/* i_rwsem is held by caller */
+	ret = shmem_p4_promote(inode, true);
+	if (ret)
+		return ret;
+
 	if (unlikely(info->seals & (F_SEAL_GROW |
 				   F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))) {
 		if (info->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE))
@@ -3336,6 +3463,58 @@ static ssize_t shmem_file_read_iter(struct kiocb *iocb, struct iov_iter *to)
 	unsigned long offset;
 	int error = 0;
 	ssize_t retval = 0;
+
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	if (READ_ONCE(SHMEM_I(inode)->p4_small_buf)) {
+		struct shmem_inode_info *info = SHMEM_I(inode);
+		loff_t pos = iocb->ki_pos;
+		loff_t i_size = i_size_read(inode);
+
+		if (pos < i_size && iov_iter_count(to)) {
+			size_t want = min_t(loff_t, iov_iter_count(to),
+					    i_size - pos);
+			void *snap = kmalloc(want, GFP_KERNEL);
+			bool used_small = false;
+
+			if (!snap)
+				return -ENOMEM;
+			spin_lock(&info->lock);
+			i_size = i_size_read(inode);
+			if (info->p4_small_buf && pos < i_size) {
+				size_t cap_avail = pos < info->p4_small_cap ?
+					info->p4_small_cap - pos : 0;
+				size_t len = min_t(size_t, want, i_size - pos);
+				size_t cpy = min_t(size_t, len, cap_avail);
+
+				if (cpy)
+					memcpy(snap, info->p4_small_buf + pos, cpy);
+				if (cpy < len)
+					memset(snap + cpy, 0, len - cpy);
+				want = len;
+				used_small = true;
+			} else if (info->p4_small_buf) {
+				want = 0;
+				used_small = true;
+			}
+			spin_unlock(&info->lock);
+
+			if (used_small) {
+				size_t done = want ? copy_to_iter(snap, want, to) : 0;
+
+				kfree(snap);
+				if (want && !done)
+					return -EFAULT;
+				iocb->ki_pos += done;
+				file_accessed(file);
+				return done;
+			}
+			kfree(snap);
+		} else if (pos >= i_size) {
+			file_accessed(file);
+			return 0;
+		}
+	}
+#endif
 
 	for (;;) {
 		struct folio *folio = NULL;
@@ -3463,6 +3642,109 @@ static ssize_t shmem_file_write_iter(struct kiocb *iocb, struct iov_iter *from)
 	ret = file_update_time(file);
 	if (ret)
 		goto unlock;
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	{
+		struct shmem_inode_info *info = SHMEM_I(inode);
+		size_t count = iov_iter_count(from);
+		loff_t pos = iocb->ki_pos;
+
+		if (!count) {
+			ret = 0;
+			goto unlock;
+		}
+		if (!READ_ONCE(info->p4_small_no_inline) && !info->alloced &&
+		    pos >= 0 && pos + count <= SHMEM_P4_SMALL_MAX &&
+		    !(info->seals & (F_SEAL_WRITE | F_SEAL_FUTURE_WRITE | F_SEAL_GROW))) {
+			void *staging = kmalloc(count, GFP_KERNEL);
+			void *new_buf = NULL, *old_buf = NULL;
+			size_t cur_cap = READ_ONCE(info->p4_small_cap);
+			size_t new_cap = 0, copied;
+			bool need_folio = false;
+
+			if (!staging) {
+				ret = -ENOMEM;
+				goto unlock;
+			}
+			copied = copy_from_iter(staging, count, from);
+			if (!copied) {
+				kfree(staging);
+				ret = -EFAULT;
+				goto unlock;
+			}
+			if (pos + copied > cur_cap) {
+				new_cap = roundup_pow_of_two(max_t(size_t, pos + copied, 64));
+				new_buf = kzalloc(new_cap, GFP_KERNEL);
+				if (!new_buf) {
+					kfree(staging);
+					ret = -ENOMEM;
+					goto unlock;
+				}
+			}
+
+			spin_lock(&info->lock);
+			if (info->p4_small_no_inline || info->alloced ||
+			    (new_buf == NULL && pos + copied > info->p4_small_cap)) {
+				need_folio = true;
+			} else {
+				if (new_buf) {
+					size_t prev = min_t(size_t, i_size_read(inode),
+							    info->p4_small_cap);
+					if (info->p4_small_buf && prev)
+						memcpy(new_buf, info->p4_small_buf, prev);
+					old_buf = info->p4_small_buf;
+					info->p4_small_buf = new_buf;
+					info->p4_small_cap = new_cap;
+					new_buf = NULL;
+				}
+				memcpy(info->p4_small_buf + pos, staging, copied);
+				if (pos + copied > inode->i_size)
+					i_size_write(inode, pos + copied);
+				iocb->ki_pos = pos + copied;
+			}
+			spin_unlock(&info->lock);
+
+			kfree(old_buf);
+			kfree(new_buf);
+			if (!need_folio) {
+				kfree(staging);
+				ret = copied;
+				goto unlock;
+			}
+			ret = shmem_p4_promote(inode, true);
+			if (!ret) {
+				struct folio *folio = NULL;
+
+				ret = shmem_get_folio(inode, 0, pos + copied,
+						      &folio, SGP_WRITE);
+				if (!ret) {
+					void *dst = kmap_local_folio(folio, pos);
+
+					memcpy(dst, staging, copied);
+					kunmap_local(dst);
+					if (pos + copied > inode->i_size)
+						i_size_write(inode, pos + copied);
+					if (!folio_test_uptodate(folio)) {
+						folio_zero_segment(folio, 0, pos);
+						folio_mark_uptodate(folio);
+					}
+					flush_dcache_folio(folio);
+					folio_mark_dirty(folio);
+					folio_unlock(folio);
+					folio_put(folio);
+					iocb->ki_pos = pos + copied;
+					ret = copied;
+				}
+			}
+			kfree(staging);
+			goto unlock;
+		}
+		if (READ_ONCE(info->p4_small_buf)) {
+			ret = shmem_p4_promote(inode, true);
+			if (ret)
+				goto unlock;
+		}
+	}
+#endif
 	ret = generic_perform_write(iocb, from);
 unlock:
 	inode_unlock(inode);
@@ -3638,6 +3920,10 @@ static loff_t shmem_file_llseek(struct file *file, loff_t offset, int whence)
 		return -ENXIO;
 
 	inode_lock(inode);
+	if (shmem_p4_promote(inode, false)) {
+		inode_unlock(inode);
+		return -ENOMEM;
+	}
 	/* We're holding i_rwsem so we can access i_size directly */
 	offset = mapping_seek_hole_data(mapping, offset, inode->i_size, whence);
 	if (offset >= 0)
@@ -3660,6 +3946,10 @@ static long shmem_fallocate(struct file *file, int mode, loff_t offset,
 		return -EOPNOTSUPP;
 
 	inode_lock(inode);
+
+	error = shmem_p4_promote(inode, true);
+	if (error)
+		goto out;
 
 	if (mode & FALLOC_FL_PUNCH_HOLE) {
 		struct address_space *mapping = file->f_mapping;
@@ -5213,7 +5503,11 @@ static const struct file_operations shmem_file_operations = {
 	.read_iter	= shmem_file_read_iter,
 	.write_iter	= shmem_file_write_iter,
 	.fsync		= noop_fsync,
+#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
+	.splice_read	= copy_splice_read,
+#else
 	.splice_read	= shmem_file_splice_read,
+#endif
 	.splice_write	= iter_file_splice_write,
 	.fallocate	= shmem_fallocate,
 #endif
@@ -5866,6 +6160,26 @@ struct file *shmem_file_setup(const char *name, loff_t size, unsigned long flags
 }
 EXPORT_SYMBOL_GPL(shmem_file_setup);
 
+#if defined(CONFIG_ESP32P4_MMU) && defined(CONFIG_HIGHMEM)
+/*
+ * Create a shmem inode for an object whose data is owned by userspace,
+ * including objects on the internal mount. File-security handling is
+ * independent of placement: callers with independent LSM checks can keep
+ * S_PRIVATE, exactly as in shmem_kernel_file_setup().
+ */
+struct file *shmem_user_file_setup(const char *name, loff_t size,
+				   unsigned long flags, bool skip_inode_lsm)
+{
+	struct file *file;
+
+	file = __shmem_file_setup(shm_mnt, name, size, flags,
+				  skip_inode_lsm ? S_PRIVATE : 0);
+	if (!IS_ERR(file))
+		shmem_user_enable_highmem(file_inode(file));
+	return file;
+}
+#endif
+
 /**
  * shmem_file_setup_with_mnt - get an unlinked file living in tmpfs
  * @mnt: the tmpfs mount where the file will be created
@@ -5895,7 +6209,7 @@ int shmem_zero_setup(struct vm_area_struct *vma)
 	 * accessible to the user through its mapping, use S_PRIVATE flag to
 	 * bypass file security, in the same way as shmem_kernel_file_setup().
 	 */
-	file = shmem_kernel_file_setup("dev/zero", size, vma->vm_flags);
+	file = shmem_user_file_setup("dev/zero", size, vma->vm_flags, true);
 	if (IS_ERR(file))
 		return PTR_ERR(file);
 

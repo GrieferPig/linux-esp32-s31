@@ -430,6 +430,13 @@ int squashfs_read_inode(struct inode *inode, long long ino)
 		return -EINVAL;
 	}
 
+	/* Both the cache copy and direct decompression actors kmap file pages. */
+	if (IS_ENABLED(CONFIG_ESP32P4_MMU) && IS_ENABLED(CONFIG_HIGHMEM) &&
+	    S_ISREG(inode->i_mode))
+		mapping_set_gfp_mask(inode->i_mapping,
+				     mapping_gfp_mask(inode->i_mapping) |
+				     __GFP_HIGHMEM);
+
 	if (xattr_id != SQUASHFS_INVALID_XATTR && msblk->xattr_id_table) {
 		err = squashfs_xattr_lookup(sb, xattr_id,
 					&squashfs_i(inode)->xattr_count,
