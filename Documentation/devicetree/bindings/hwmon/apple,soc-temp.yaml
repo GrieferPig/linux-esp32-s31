@@ -27,6 +27,7 @@ properties:
       - apple,t8020-pmgr-tempsensor
       - apple,t8020-acc-tempsensor
       - apple,t8020-acce-tempsensor
+      - apple,t8027-acc-tempsensor
       - apple,t8030-pmgr-tempsensor
       - apple,t8030-acc-tempsensor
       - apple,t8030-acce-tempsensor
