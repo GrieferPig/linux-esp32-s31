@@ -509,7 +509,7 @@ static int apple_aop_macho_cmd(const u8 *data, size_t end, size_t *pos, u32 *cmd
 }
 
 static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t size,
-				 size_t *image_size, u64 *etext)
+				 size_t *image_size, u64 *ext_addr)
 {
 	u64 entry = U64_MAX, base = U64_MAX, top = 0;
 	size_t pos, end;
@@ -530,7 +530,7 @@ static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t s
 	image = kvzalloc(aop->sram_size, GFP_KERNEL);
 	if (!image)
 		return ERR_PTR(-ENOMEM);
-	*etext = U64_MAX;
+	*ext_addr = U64_MAX;
 
 	/* The entry point, its segment, then that segment and those after it */
 	for (pass = 0; pass < 3; pass++) {
@@ -538,6 +538,7 @@ static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t s
 		for (i = 0; i < ncmds; i++, pos += cmdsize) {
 			u64 vmaddr, vmsize, fileoff, filesize;
 			const u8 *seg = data + pos + 0x18;
+			bool is_etext;
 
 			cmdsize = apple_aop_macho_cmd(data, end, &pos, &cmd);
 			if (cmdsize < 0)
@@ -562,15 +563,42 @@ static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t s
 				continue;
 			}
 
-			if (!filesize || vmaddr < base || vmaddr - base >= aop->sram_size)
+			if (!filesize || vmaddr < base)
 				continue;
-			if (filesize > aop->sram_size - (vmaddr - base) ||
-			    fileoff > size || filesize > size - fileoff)
+			is_etext = !strncmp((const char *)data + pos + 8, "__ETEXT", 16);
+			if (vmaddr - base >= aop->sram_size ||
+			    filesize > aop->sram_size - (vmaddr - base)) {
+				if (!is_etext) {
+					if (vmaddr - base >= aop->sram_size)
+						continue;
+					goto err;
+				}
+				if (fileoff > size || filesize > size - fileoff || aop->ext)
+					goto err;
+				/*
+				 * External text that exceeds local SRAM (e.g.
+				 * T8027 aop-ipad8.bin, where __TEXT+__DATA is
+				 * 0x17c000 and __ETEXT is 0x15000 vs 0x190000
+				 * SRAM) is placed in DMA memory mapped through
+				 * dart-aop and handed to the firmware in EC0p.
+				 */
+				aop->ext_size = filesize;
+				aop->ext = dma_alloc_coherent(aop->dev, aop->ext_size,
+							      &aop->ext_dma, GFP_KERNEL);
+				if (!aop->ext) {
+					kvfree(image);
+					return ERR_PTR(-ENOMEM);
+				}
+				memcpy(aop->ext, data + fileoff, filesize);
+				*ext_addr = aop->ext_dma;
+				continue;
+			}
+			if (fileoff > size || filesize > size - fileoff)
 				goto err;
 			memcpy(image + (vmaddr - base), data + fileoff, filesize);
 			top = max(top, vmaddr - base + filesize);
-			if (!strncmp((const char *)data + pos + 8, "__ETEXT", 16))
-				*etext = vmaddr - base;
+			if (is_etext)
+				*ext_addr = aop->sram_base + (vmaddr - base);
 		}
 		if (pass == 1 && base == U64_MAX)
 			goto err;
@@ -636,7 +664,7 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 			ret = -EINVAL;
 			goto out_main;
 		}
-		ext_le = cpu_to_le64(aop->sram_base + etext);
+		ext_le = cpu_to_le64(etext);
 	} else {
 		ret = request_firmware(&ext_fw, ext_name, aop->dev);
 		if (ret)
@@ -1914,6 +1942,23 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 	.chip_bootargs = true,
 };
 
+/*
+ * The A12X/Z AOP runs the same 64-bit Mach-O loader as T8020; ipad8aop also
+ * carries an AOPt boot argument populated from the ADT's aop-target property.
+ */
+static const struct apple_aop_hw apple_aop_t8027_hw = {
+	.header = 0x204,
+	.boot_wait_s = 70,
+	.nonce = true,
+	.target_bootarg = true,
+	.timebase_bootarg = true,
+	.board_bootargs = true,
+	.ascv2_bootargs = true,
+	.macho = true,
+	.rvbar = true,
+	.chip_bootargs = true,
+};
+
 static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,s8000-aop", .data = &apple_aop_s8000_hw },
 	{ .compatible = "apple,d10-aop", .data = &apple_aop_d10_hw },
@@ -1922,6 +1967,7 @@ static const struct of_device_id apple_aop_of_match[] = {
 	/* The A11's AOP takes the A10's loader and interface. */
 	{ .compatible = "apple,t8015-aop", .data = &apple_aop_t8010_hw },
 	{ .compatible = "apple,t8020-aop", .data = &apple_aop_t8020_hw },
+	{ .compatible = "apple,t8027-aop", .data = &apple_aop_t8027_hw },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_aop_of_match);

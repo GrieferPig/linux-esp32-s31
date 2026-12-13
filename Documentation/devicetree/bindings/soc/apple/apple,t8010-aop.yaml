@@ -28,6 +28,7 @@ properties:
           - apple,t8011-aop
           - apple,t8015-aop
           - apple,t8020-aop
+          - apple,t8027-aop
       - items:
           - const: apple,d10-aop
           - const: apple,t8010-aop
