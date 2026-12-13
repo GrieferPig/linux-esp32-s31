@@ -4298,16 +4298,11 @@ static int apple_h9p_enable_aspm(struct pci_dev *pdev, void *data)
 
 	/*
 	 * Storage on port 0 is configured by the ANS NVMe glue before its
-	 * reset work starts. Ports with a software GPIO clkreq-gpios or an
-	 * explicit DT opt-out cannot gate REFCLK via hardware CLKREQ#.
+	 * reset work starts. Ports with a software GPIO clkreq-gpios cannot
+	 * gate REFCLK via hardware CLKREQ#.
 	 */
 	if ((!port && pcie->hw->has_nvmmu) ||
 	    port >= pcie->num_ports || pcie->clkreq[port])
-		return 0;
-	if (device_property_present(&rp->dev, "aspm-no-l1") ||
-	    device_property_present(&rp->dev, "aspm-no-l1ss") ||
-	    device_property_present(&pdev->dev, "aspm-no-l1") ||
-	    device_property_present(&pdev->dev, "aspm-no-l1ss"))
 		return 0;
 
 	/*
