@@ -2247,7 +2247,8 @@ static int bcm4377_probe_of(struct bcm4377_data *bcm4377)
 		return ret;
 	}
 
-	bcm4377->a12 = of_machine_is_compatible("apple,t8020");
+	bcm4377->a12 = of_machine_is_compatible("apple,t8020") ||
+		       of_machine_is_compatible("apple,t8027");
 	bcm4377->taurus_beamforming_cal_blob =
 		of_get_property(np, "brcm,taurus-bf-cal-blob",
 				&bcm4377->taurus_beamforming_cal_size);
