@@ -150,6 +150,9 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "gpio";
+		/* Keep AP GPIO wake interrupts alive across s2idle. */
+		apple,always-on;
+		apple,manual-pm;
 	};
 
 	ps_pms: power-controller@80138 {
