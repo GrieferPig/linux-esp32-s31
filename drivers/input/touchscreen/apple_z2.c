@@ -125,6 +125,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define LOAD_COMMAND_SET_CONFIG          4
 #define LOAD_COMMAND_RAW_XFER            5
 #define LOAD_COMMAND_SEND_CALIBRATION_V2 6
+#define LOAD_COMMAND_POLL                7
+#define APPLE_Z2_POLL_TIMEOUT_MAX_MS     60000
 #define APPLE_Z2_RAW_XFER_RX_BIT_REVERSE BIT(0)
 #define CAL_PROP_NAME                    "apple,z2-cal-blob"
 #define ORB_GAP_CAL_PROP_NAME            "apple,z2-orb-gap-cal-blob"
@@ -138,6 +140,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define PROX_CAL_PROP_NAME               "apple,z2-prox-cal-blob"
 #define PBR_CAL_PROP_NAME                "apple,z2-pbr-cal-blob"
 #define KONA_2H_CAL_PROP_NAME            "apple,z2-kona-2h-cal-blob"
+#define TTW_TOUCH_CAL_PROP_NAME          "apple,z2-ttw-touch-cal-blob"
+#define TTW_FIREFLY_CAL_PROP_NAME        "apple,z2-ttw-firefly-cal-blob"
 
 /* Classic contact reports (iPad 5), parsed like MTParse_BinaryPathOrImage. */
 #define APPLE_Z2_CLASSIC_REPORT_FIRST    0x43
@@ -301,6 +305,7 @@ struct apple_z2 {
 	struct gpio_desc *power_ldo_gpio;
 	struct gpio_desc *display_sync_gpio;
 	struct gpio_desc *display_sync1_gpio;
+	struct gpio_desc *display_eb_gpio;
 	struct pinctrl *j172_sync_pinctrl;
 	struct pinctrl_state *j172_sync_active_state;
 	struct regulator *hv_supply;
@@ -558,6 +563,15 @@ struct apple_z2_fw_calibration {
 	__le32 provider;
 };
 
+struct apple_z2_fw_poll {
+	__le32 address;
+	__le32 mask;
+	__le32 value;
+	__le32 timeout_ms;
+	__le32 read_on_error;
+} __packed;
+static_assert(sizeof(struct apple_z2_fw_poll) == 20);
+
 enum apple_z2_calibration_provider {
 	APPLE_Z2_CAL_MULTI_TOUCH,
 	APPLE_Z2_CAL_ORB_GAP,
@@ -571,6 +585,8 @@ enum apple_z2_calibration_provider {
 	APPLE_Z2_CAL_PROX = 9,
 	APPLE_Z2_CAL_PBR,
 	APPLE_Z2_CAL_KONA_2H,
+	APPLE_Z2_CAL_TTW_TOUCH = 12,
+	APPLE_Z2_CAL_TTW_FIREFLY = 13,
 };
 
 static void apple_z2_apply_z2_delays(struct apple_z2 *z2);
@@ -3027,6 +3043,16 @@ static int apple_z2_j172_sync_claim_gpios(struct apple_z2 *z2)
 		}
 	}
 
+	if (!z2->display_eb_gpio) {
+		z2->display_eb_gpio =
+			devm_gpiod_get_optional(dev, "display-eb", flags);
+		if (IS_ERR(z2->display_eb_gpio)) {
+			error = PTR_ERR(z2->display_eb_gpio);
+			z2->display_eb_gpio = NULL;
+			return error;
+		}
+	}
+
 	if (!z2->display_sync_gpio || !z2->display_sync1_gpio)
 		return -ENODEV;
 
@@ -3056,6 +3082,12 @@ static int apple_z2_j172_sync_set_inactive(struct apple_z2 *z2)
 	if (error)
 		return error;
 
+	if (z2->display_eb_gpio) {
+		error = gpiod_direction_input(z2->display_eb_gpio);
+		if (error)
+			return error;
+	}
+
 	dev_dbg(&z2->spidev->dev, "display-sync pins inactive\n");
 	return 0;
 }
@@ -3069,6 +3101,10 @@ static int apple_z2_j172_sync_set_active(struct apple_z2 *z2)
 	if (error)
 		return error;
 
+	if (z2->display_eb_gpio) {
+		devm_gpiod_put(dev, z2->display_eb_gpio);
+		z2->display_eb_gpio = NULL;
+	}
 	devm_gpiod_put(dev, z2->display_sync1_gpio);
 	z2->display_sync1_gpio = NULL;
 	devm_gpiod_put(dev, z2->display_sync_gpio);
@@ -3235,6 +3271,7 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 				 "failed to set display-sync inactive: %d\n",
 				 error);
 	} else {
+		apple_z2_set_gpio(z2->display_eb_gpio, 0);
 		apple_z2_set_gpio(z2->display_sync1_gpio, 0);
 		apple_z2_set_gpio(z2->display_sync_gpio, 0);
 	}
@@ -3309,6 +3346,7 @@ static int apple_z2_j171a_power_on(struct apple_z2 *z2)
 			return dev_err_probe(&z2->spidev->dev, error,
 					     "analog supply enable failed\n");
 		z2->ana_enabled = true;
+		usleep_range(10000, 11000);
 	}
 	if (!z2->core_enabled) {
 		error = regulator_enable(z2->core_supply);
@@ -3639,6 +3677,10 @@ static const char *apple_z2_calibration_property(u32 provider)
 		return PBR_CAL_PROP_NAME;
 	case APPLE_Z2_CAL_KONA_2H:
 		return KONA_2H_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_TTW_TOUCH:
+		return TTW_TOUCH_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_TTW_FIREFLY:
+		return TTW_FIREFLY_CAL_PROP_NAME;
 	default:
 		return NULL;
 	}
@@ -4771,6 +4813,75 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 					return error;
 			}
 			break;
+		case LOAD_COMMAND_POLL: {
+			struct apple_z2_fw_poll poll;
+			u32 mask, expected, read_on_error, val = 0;
+			unsigned long deadline;
+
+			if (apple_z2_is_n61(z2))
+				return -EINVAL;
+			if (size != sizeof(poll) || size > fw->size - fw_idx)
+				return -EINVAL;
+
+			memcpy(&poll, fw->data + fw_idx, sizeof(poll));
+			fw_idx += size;
+
+			address = le32_to_cpu(poll.address);
+			mask = le32_to_cpu(poll.mask);
+			expected = le32_to_cpu(poll.value);
+			timeout_ms = le32_to_cpu(poll.timeout_ms);
+			read_on_error = le32_to_cpu(poll.read_on_error);
+
+			if ((expected & ~mask) ||
+			    timeout_ms > APPLE_Z2_POLL_TIMEOUT_MAX_MS)
+				return -EINVAL;
+
+			if (!mask && !expected) {
+				error = apple_z2_hbpp_read_reg(z2, address,
+							       &val);
+				if (error)
+					return error;
+				break;
+			}
+
+			deadline = jiffies + msecs_to_jiffies(timeout_ms);
+			for (;;) {
+				error = apple_z2_hbpp_read_reg(z2, address,
+							       &val);
+				if (error)
+					return error;
+				if ((val & mask) == expected)
+					break;
+				if (time_after_eq(jiffies, deadline)) {
+					if (read_on_error) {
+						u32 err_val = 0;
+
+						if (!apple_z2_hbpp_read_reg(z2,
+									    read_on_error,
+									    &err_val))
+							dev_err(&z2->spidev->dev,
+								"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x err[%#x]=%#x)\n",
+								address, val,
+								mask, expected,
+								read_on_error,
+								err_val);
+						else
+							dev_err(&z2->spidev->dev,
+								"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x)\n",
+								address, val,
+								mask, expected);
+					} else {
+						dev_err(&z2->spidev->dev,
+							"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x)\n",
+							address, val, mask,
+							expected);
+					}
+					return -ETIMEDOUT;
+				}
+				usleep_range(1000, 2000);
+			}
+			break;
+		}
 		default:
 			return -EINVAL;
 		}
@@ -4960,7 +5071,8 @@ static int apple_z2_apply_initial_config(struct apple_z2 *z2)
 		if (load_cmd != LOAD_COMMAND_INIT_PAYLOAD &&
 		    load_cmd != LOAD_COMMAND_SEND_BLOB &&
 		    load_cmd != LOAD_COMMAND_RAW_XFER &&
-		    load_cmd != LOAD_COMMAND_WAIT_IRQ)
+		    load_cmd != LOAD_COMMAND_WAIT_IRQ &&
+		    load_cmd != LOAD_COMMAND_POLL)
 			return -EINVAL;
 
 		fw_idx = round_up(fw_idx + size, 4);
@@ -6076,6 +6188,13 @@ static const struct apple_z2_chip_info apple_z2_j171a_info = {
 	.surface_wait_ms = 600,
 };
 
+static const struct apple_z2_chip_info apple_z2_j320_info = {
+	.name = "iPad Pro 3 (12.9-inch) Touchscreen",
+	.variant = APPLE_Z2_VARIANT_J171A,
+	.hbpp_blob_max = 0x3f0,
+	.surface_wait_ms = 600,
+};
+
 static const struct apple_z2_chip_info apple_z2_d11_info = {
 	.name = "iPhone9,2 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_D11,
@@ -6380,6 +6499,13 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (IS_ERR(z2->display_sync1_gpio))
 		return dev_err_probe(dev, PTR_ERR(z2->display_sync1_gpio),
 				     "unable to get display-sync1 GPIO\n");
+	z2->display_eb_gpio =
+		devm_gpiod_get_optional(dev, "display-eb",
+					apple_z2_is_j171a(z2) ? GPIOD_IN :
+								GPIOD_OUT_LOW);
+	if (IS_ERR(z2->display_eb_gpio))
+		return dev_err_probe(dev, PTR_ERR(z2->display_eb_gpio),
+				     "unable to get display-eb GPIO\n");
 
 	if (apple_z2_is_n61(z2) || apple_z2_is_j72(z2) || apple_z2_is_k1(z2) ||
 	    apple_z2_is_j171a(z2))
@@ -6710,6 +6836,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j208-touchscreen", .data = &apple_z2_j208_info },
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
 	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
+	{ .compatible = "apple,j320-touchscreen", .data = &apple_z2_j320_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
 	{ .compatible = "apple,d10-touchscreen", .data = &apple_z2_d10_info },
@@ -6746,6 +6873,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j208-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j208_info },
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
 	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
+	{ .name = "j320-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j320_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
 	{ .name = "d10-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d10_info },
