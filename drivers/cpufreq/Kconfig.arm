@@ -16,15 +16,15 @@ config ARM_ALLWINNER_SUN50I_CPUFREQ_NVMEM
 	  module will be called sun50i-cpufreq-nvmem.
 
 config ARM_APPLE_S5L_CPUFREQ
-	bool "Apple S5L8950X CPU frequency scaling"
+	bool "Apple S5L8940X/S5L8950X CPU frequency scaling"
 	depends on ARCH_APPLE_S5L
 	select MFD_SYSCON
 	select PM_OPP
 	help
-	  Scale both Swift CPUs in the shared S5L8950X performance domain
-	  using the PMGR sequencer and firmware-programmed operating points.
-	  The driver verifies each device tree frequency against the PMGR
-	  slot before enabling frequency changes.
+	  Scale the shared CPU performance domain on Apple S5L8940X (A5,
+	  divider-only on PLL0 at boot voltage) and S5L8950X (A6, PMGR
+	  sequencer slots). The driver verifies each device tree frequency
+	  against live PMGR PLL registers before enabling frequency changes.
 
 config ARM_APPLE_SOC_CPUFREQ
 	tristate "Apple Silicon SoC CPUFreq support"

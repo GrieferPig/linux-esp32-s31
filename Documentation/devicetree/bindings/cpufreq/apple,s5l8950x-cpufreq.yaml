@@ -4,31 +4,34 @@
 $id: http://devicetree.org/schemas/cpufreq/apple,s5l8950x-cpufreq.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple S5L8950X Swift CPU performance controller
+title: Apple S5L8940X and S5L8950X CPU performance controller
 
 maintainers:
   - Berkay Kösebay <brkosebay@users.noreply.github.com>
 
 description: |
   Both CPUs reference one operating-points-v2 table with opp-shared.
-  Each entry gives the frequency in opp-hz and the PMGR hardware slot in
-  opp-level. PMGR sequences the clock and calibrated voltage together.
-  AMC settings depend on whether the CPUs are in the boot slot.
+  Each entry gives the frequency in opp-hz and the PMGR selector in
+  opp-level. On S5L8950X, PMGR sequences the clock and calibrated
+  voltage together, and AMC settings depend on the active slot. On
+  S5L8940X, opp-level encodes the PLL0 divider at the boot voltage.
 
 properties:
   compatible:
-    const: apple,s5l8950x-cpufreq
+    enum:
+      - apple,s5l8940x-cpufreq
+      - apple,s5l8950x-cpufreq
 
   reg:
     description: AMC register window
     maxItems: 1
 
   clocks:
-    description: 24 MHz PLL reference clock
+    description: Reference clock for PMGR PLL calculations
     maxItems: 1
 
   apple,pmgr:
-    description: Syscon containing the PMGR performance table and selector
+    description: Syscon containing the PMGR clock and performance controls
     $ref: /schemas/types.yaml#/definitions/phandle
 
   apple,amc-high-values:
@@ -42,10 +45,21 @@ properties:
 
 required:
   - compatible
-  - reg
   - clocks
   - apple,pmgr
-  - apple,amc-high-values
+
+if:
+  properties:
+    compatible:
+      const: apple,s5l8950x-cpufreq
+then:
+  required:
+    - reg
+    - apple,amc-high-values
+else:
+  properties:
+    reg: false
+    apple,amc-high-values: false
 
 additionalProperties: false
 
