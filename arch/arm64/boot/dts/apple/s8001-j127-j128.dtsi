@@ -225,6 +225,23 @@
 	status = "okay";
 };
 
+/*
+ * The panel link is eDP (ADT displayport0): the pipe gets the DisplayPort
+ * transmitter's window (0x206700000). ADT displayport0 function-lcd_ldo =
+ * Aria GPIO 17: the panel supply, off in system sleep as on iPadOS.
+ */
+&disp0 {
+	reg = <0x2 0x06200000 0x0 0x100000>,
+	      <0x2 0x06304000 0x0 0x4000>,
+	      <0x2 0x06300000 0x0 0x4000>,
+	      <0x2 0x06700000 0x0 0x1000>;
+	reg-names = "adp", "dart0", "dart1", "dp";
+	apple,lcd-ldo-gpios = <&aria_gpio 17 GPIO_ACTIVE_HIGH>;
+	backlight = <&pmic_bl>;
+	post-init-providers = <&aria_gpio>, <&pmic_bl>;
+	status = "okay";
+};
+
 &i2c0 {
 	/*
 	 * D2355 Lightning charger PMU (ADT i2c0/usb-charger): PMU events come
@@ -313,7 +330,7 @@
 	touchscreen-size-y = <2048>;
 };
 &pmic0 {
-	backlight@b00 {
+	pmic_bl: backlight@b00 {
 		compatible = "apple,aria-pmic-bl";
 		reg = <0xb00 0x2>;
 	};

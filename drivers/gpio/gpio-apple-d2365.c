@@ -1067,9 +1067,13 @@ static int apple_pmic_gpio_get_direction(struct gpio_chip *chip,
 		return ret;
 	if (value & info->function_mask)
 		return -EINVAL;
-	if (info->preserve_boot_direction)
-		return apple_pmic_gpio_is_boot_output(info, value) ?
-		       GPIO_LINE_DIRECTION_OUT : -EOPNOTSUPP;
+	if (info->preserve_boot_direction) {
+		if (apple_pmic_gpio_is_boot_output(info, value))
+			return GPIO_LINE_DIRECTION_OUT;
+		if (info->input_base && apple_pmic_gpio_is_input(info, value))
+			return GPIO_LINE_DIRECTION_IN;
+		return -EOPNOTSUPP;
+	}
 
 	if (apple_pmic_gpio_is_input(info, value))
 		return GPIO_LINE_DIRECTION_IN;
@@ -1089,8 +1093,15 @@ static int apple_pmic_gpio_direction_input(struct gpio_chip *chip,
 
 	if (info->input_only)
 		return 0;
-	if (info->preserve_boot_direction)
-		return -EOPNOTSUPP;
+	if (info->preserve_boot_direction) {
+		if (!info->input_base)
+			return -EOPNOTSUPP;
+		ret = regmap_read(gpio->regmap, info->config_reg(offset),
+				  &value);
+		if (ret)
+			return ret;
+		return apple_pmic_gpio_is_input(info, value) ? 0 : -EOPNOTSUPP;
+	}
 
 	/* As iOS: an input stays as it is, a mode change keeps bits 4:0. */
 	if (info->inputs_from_mode) {
@@ -1143,9 +1154,11 @@ static int apple_pmic_gpio_get(struct gpio_chip *chip, unsigned int offset)
 	if (ret)
 		return ret;
 	if (info->preserve_boot_direction) {
-		if (!apple_pmic_gpio_is_boot_output(info, value))
-			return -EOPNOTSUPP;
-		return !!(value & info->value_mask);
+		if (apple_pmic_gpio_is_boot_output(info, value))
+			return !!(value & info->value_mask);
+		if (info->input_base && apple_pmic_gpio_is_input(info, value))
+			goto read_input;
+		return -EOPNOTSUPP;
 	}
 	if ((value & info->direction_mask) == info->output_mode)
 		return !!(value & info->value_mask);
@@ -1333,15 +1346,24 @@ static const struct apple_pmic_event_info d2257_event_info = {
 };
 
 /*
- * D2257 has 22 GPIOs whose input levels sit at 0x186, eight lines per byte,
- * as on the D2333, D2365 and D2400. Leave direction and output setup to the
- * boot firmware for now.
+ * D2257 has 22 GPIOs whose input levels sit at 0x186 (eight lines per byte)
+ * and whose configuration slots match the D2365's split layout (0x900 + 2*n
+ * for lines 0..17, 0x8bc + 6*n for lines 18..21). iOS AppleD2257PMU counts
+ * any mode from 0x40 up as an output and drives one via
+ * cfg = (cfg & ~0x19) | level, preserving boot-configured directions.
  */
 static const struct apple_pmic_gpio_info d2257_gpio_info = {
 	.label = "d2257-pmic-gpio",
 	.ngpio = 22,
 	.input_base = 0x186,
-	.input_only = true,
+	.value_mask = D2333_GPIO_VALUE,
+	.direction_mask = D2333_GPIO_DIRECTION_MASK,
+	.input_mode = D2333_GPIO_INPUT,
+	.output_mode = D2333_GPIO_OUTPUT,
+	.config_reg = d2365_gpio_config_reg,
+	.preserve_boot_direction = true,
+	.output_any_mode = true,
+	.output_update_mask = BIT(4) | BIT(3) | BIT(0),
 	.events = &d2257_event_info,
 };
 

@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/display/apple,s8000-display-pipe.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A9 and A10 display pipe (disp0)
+title: Apple A8, A9, A9X and A10 display pipe (disp0)
 
 maintainers:
   - Berkay Kösebay <brkosebay@users.noreply.github.com>
@@ -28,6 +28,7 @@ properties:
   compatible:
     oneOf:
       - const: apple,s8000-display-pipe
+      - const: apple,s8001-display-pipe
       - const: apple,t7000-display-pipe
       - items:
           - const: apple,t8010-display-pipe
@@ -196,9 +197,48 @@ allOf:
   - if:
       properties:
         compatible:
+          contains:
+            const: apple,s8001-display-pipe
+    then:
+      properties:
+        reg:
+          minItems: 3
+          maxItems: 4
+          items:
+            - description:
+                ADP window, with the control and interrupt registers, the
+                parameter FIFO port and the pipe layer registers
+            - description: Display DART (dart-disp0), first window
+            - description: Display DART (dart-disp0), second window
+            - description: DisplayPort transmitter (displayport)
+        reg-names:
+          minItems: 3
+          maxItems: 4
+          items:
+            - const: adp
+            - const: dart0
+            - const: dart1
+            - const: dp
+        interrupts:
+          items:
+            - description:
+                Pipe interrupt; carries vblank, parameter packet completion
+                and pipe errors
+            - description: Back-end interrupt
+            - description: Third display interrupt
+            - description: Fourth display interrupt
+            - description: Fifth display interrupt
+        power-domains:
+          items:
+            - description: Display pipe (disp0)
+            - description: DisplayPort/eDP controller (dp0)
+  - if:
+      properties:
+        compatible:
           not:
             contains:
               enum:
+                - apple,s8001-display-pipe
                 - apple,t7000-display-pipe
                 - apple,t8010-display-pipe
     then:
