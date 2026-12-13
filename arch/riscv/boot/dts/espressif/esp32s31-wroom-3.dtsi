@@ -50,12 +50,12 @@
 
 				partition@22e000 {
 					label = "persist";
-					reg = <0x22e000 0x1d2000>;
+					reg = <0x22e000 0x182000>;
 				};
 
-				partition@400000 {
+				partition@3b0000 {
 					label = "linux";
-					reg = <0x400000 0x600000>;
+					reg = <0x3b0000 0x650000>;
 					read-only;
 				};
 
