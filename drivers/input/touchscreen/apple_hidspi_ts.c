@@ -242,6 +242,8 @@ struct apple_hidspi_ts {
 	bool powered;
 	u32 hbpp_mode;		/* the variant's, or mode 0 on a replaced screen */
 	bool replaced;		/* a replacement screen's controller */
+	u32 hbpp_hz;		/* the device tree's SPI clock */
+	bool kept;		/* replaced: left running over suspend */
 	bool input_ready;
 	struct task_struct *thread;
 	unsigned int fingers;	/* down in the last report */
@@ -450,6 +452,7 @@ static size_t ahts_build_blob(struct apple_hidspi_ts *ts, u8 *out, u32 addr,
  * blobs; 196 bytes (2156 / 11, word aligned) work.
  */
 #define AHTS_REPLACED_CAL_CHUNK	196
+#define AHTS_RESUME_RETRIES	5
 
 static int ahts_send_blob(struct apple_hidspi_ts *ts, u32 addr, const u8 *data,
 			  size_t len, bool cal)
@@ -751,8 +754,10 @@ static int ahts_boot(struct apple_hidspi_ts *ts)
 		 * On the XR the first power-up after the supplies were off
 		 * has answered 3e 02 (1f 01 shifted one bit). The cause is
 		 * unconfirmed; try a reset pulse before cycling the supplies.
+		 * A replacement screen's controller does so after every
+		 * power-up, so it gets the pulse in every cycle.
 		 */
-		if (ret == -ENODEV && !cycle) {
+		if (ret == -ENODEV && (!cycle || ts->replaced)) {
 			gpiod_set_value_cansleep(ts->reset, 1);
 			fsleep(10000);
 			ahts_reset_release(ts);
@@ -1575,6 +1580,7 @@ static int ahts_probe(struct spi_device *spi)
 	spi_set_drvdata(spi, ts);
 	ts->variant = v;
 	ts->hbpp_mode = v->hbpp_mode;
+	ts->hbpp_hz = spi->max_speed_hz;
 	ts->min_x = v->min_sx;
 	ts->max_x = v->max_sx;
 	ts->min_y = v->min_sy;
@@ -1739,6 +1745,17 @@ static int ahts_suspend_common(struct device *dev, bool retain)
 		return 0;
 	}
 
+	/*
+	 * A replacement screen's controller is left running over suspend.
+	 * Loaded again at resume, its firmware takes a new baseline, and a
+	 * finger on the glass then (the PIN pad right after waking) leaves
+	 * it blind to touches until the next load.
+	 */
+	if (retain && ts->replaced && ts->powered && !ts->polled) {
+		ts->kept = true;
+		return 0;
+	}
+
 power_off:
 	ts->retained = false;
 	ahts_power_off(ts);
@@ -1762,10 +1779,18 @@ static void ahts_resume_work(struct work_struct *work)
 						  resume_work);
 	struct device *dev = &ts->spi->dev;
 	ktime_t start = ktime_get();
-	int ret;
+	bool replaced = ts->replaced;
+	int ret, i;
 
 	reinit_completion(&ts->booted);
 	ts->bootloader_seen = 0;
+	if (ts->kept) {
+		ts->kept = false;
+		replaced = false;	/* nothing reloaded */
+		memset(ts->last, 0, HIDSPI_XFER);
+		dev_dbg(dev, "resume: firmware kept running\n");
+		goto restart_reports;
+	}
 	if (ts->retained) {
 		ts->retained = false;
 		ret = ahts_k1_wake(ts);
@@ -1784,7 +1809,27 @@ static void ahts_resume_work(struct work_struct *work)
 		ahts_power_off(ts);
 	}
 	dev_dbg(dev, "resume: reloading firmware\n");
+	/*
+	 * A replacement screen's controller loaded at resume straight in
+	 * mode 0 has come up without scanning, while every load as at probe
+	 * scanned. Detect it from the start again, as at probe.
+	 */
+	if (replaced) {
+		ts->replaced = false;
+		ts->hbpp_mode = ts->variant->hbpp_mode;
+		ts->spi->max_speed_hz = ts->hbpp_hz;
+	}
 	ret = ahts_boot(ts);
+	/*
+	 * After a long sleep a replacement screen's controller has not
+	 * answered at the first load after resume, and has at a later one.
+	 */
+	for (i = 0; ret && replaced && i < AHTS_RESUME_RETRIES; i++) {
+		dev_warn(dev, "firmware not loaded after resume (%d); retrying\n",
+			 ret);
+		msleep(2000);
+		ret = ahts_boot(ts);
+	}
 	if (ret) {
 		dev_err(dev, "firmware not loaded after resume: %d\n", ret);
 		ts->wake_pending = false;
@@ -1811,6 +1856,14 @@ restart_reports:
 	} else {
 		enable_irq(ts->spi->irq);
 		ts->irq_on = true;
+	}
+
+	/* And the rest of the probe's start: boot message, surface request. */
+	if (replaced && !ts->polled) {
+		if (!wait_for_completion_timeout(&ts->booted, msecs_to_jiffies(1000)))
+			dev_warn(dev, "no boot message after resume\n");
+		if (ahts_request_surface(ts))
+			dev_warn(dev, "surface request after resume failed\n");
 	}
 }
 
