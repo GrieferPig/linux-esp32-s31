@@ -96,6 +96,7 @@
 #define FENDER_CORE_HOLD		BIT(5)		/* keep the core in reset */
 
 #define S8003_PERF_STATE_MAX		4
+#define S8001_PERF_STATE_MAX		5
 
 /* Rogue registers of the boot stream that powervr has no name for */
 #define S8003_CR_E160			0xe160	/* takes the address of a spare page */
@@ -174,6 +175,8 @@
 #define S8003_IMAGE_HANDOVER		0x3ff8	/* META addresses of INIT and CONTROL */
 #define S8003_IMAGE_COREMEM		0x24000	/* core memory's contents */
 #define S8003_IMAGE_COREMEM_SIZE	0x55dc
+#define S8001_IMAGE_COREMEM		0x28000	/* core memory's contents (A9X) */
+#define S8001_IMAGE_COREMEM_SIZE	0x5a20
 #define S8003_LDR_CONF_MAX		27	/* register writes in Apple's image */
 
 /*
@@ -416,6 +419,8 @@ struct s8003_variant {
 	u32 root_channel[3];		/* if set, the channels' offsets in the root (the Apple layout) */
 	u32 ldr_conf_count;		/* the image's register writes, if a fixed number */
 	bool touch;			/* the firmware needs s8003_touch() */
+	bool slc_weaved;		/* SLC3_CTRL_MISC = WEAVED_HASH, no SLC3_SCRAMBLE (A9X) */
+	bool g5g;			/* 12-cluster / 3-phantom / 3-pipe 3D record (A9X) */
 	const struct pvr_meta_ldr_target *ldr;
 
 	int (*init)(struct pvr_apple *apple);
@@ -859,25 +864,17 @@ static u8 *s8003_object(struct pvr_apple_s8003 *s, u32 object)
  * them out. The local and core memory ranges are not zeroed here: the
  * bootloader does that.
  */
-static int s8003_ldr_mem(void *data, u32 addr, u32 size, bool zero, void **write_addr)
+static int s8003_ldr_mem_sections(struct pvr_apple_s8003 *s, u32 addr, u32 size, bool zero,
+				  void **write_addr, const struct t7000_seg *sections,
+				  unsigned int nr_sections)
 {
-	static const struct {
-		u32 base, size, offset;
-	} sections[] = {
-		{ 0x10000000, 0x18000, 0x04000 },
-		{ 0x20000000, 0x04000, 0x1c000 },
-		{ 0xc0000000, 0x04000, 0x00000 },
-		{ 0xe0001000, 0x04000, 0x20000 },
-		{ 0x80000080, S8003_IMAGE_COREMEM_SIZE, S8003_IMAGE_COREMEM },
-	};
-	struct pvr_apple_s8003 *s = data;
 	unsigned int i;
 
 	if (zero && addr >= 0x80000000 && addr < 0x88000000) {
 		*write_addr = NULL;
 		return 0;
 	}
-	for (i = 0; i < ARRAY_SIZE(sections); i++) {
+	for (i = 0; i < nr_sections; i++) {
 		if (addr >= sections[i].base && size <= sections[i].size &&
 		    addr - sections[i].base <= sections[i].size - size) {
 			*write_addr = s->image + sections[i].offset + addr - sections[i].base;
@@ -885,6 +882,35 @@ static int s8003_ldr_mem(void *data, u32 addr, u32 size, bool zero, void **write
 		}
 	}
 	return -EINVAL;
+}
+
+static int s8003_ldr_mem(void *data, u32 addr, u32 size, bool zero, void **write_addr)
+{
+	static const struct t7000_seg sections[] = {
+		{ 0x10000000, 0x18000, 0x04000 },
+		{ 0x20000000, 0x04000, 0x1c000 },
+		{ 0xc0000000, 0x04000, 0x00000 },
+		{ 0xe0001000, 0x04000, 0x20000 },
+		{ 0x80000080, S8003_IMAGE_COREMEM_SIZE, S8003_IMAGE_COREMEM },
+	};
+
+	return s8003_ldr_mem_sections(data, addr, size, zero, write_addr,
+				      sections, ARRAY_SIZE(sections));
+}
+
+/* A9X (G5G): segment 0 needs 0x1c000 bytes (7x16 KiB pages), shifting later slots by +0x4000. */
+static int s8001_ldr_mem(void *data, u32 addr, u32 size, bool zero, void **write_addr)
+{
+	static const struct t7000_seg sections[] = {
+		{ 0x10000000, 0x1c000, 0x04000 },
+		{ 0x20000000, 0x04000, 0x20000 },
+		{ 0xc0000000, 0x04000, 0x00000 },
+		{ 0xe0001000, 0x04000, 0x24000 },
+		{ 0x80000080, S8001_IMAGE_COREMEM_SIZE, S8001_IMAGE_COREMEM },
+	};
+
+	return s8003_ldr_mem_sections(data, addr, size, zero, write_addr,
+				      sections, ARRAY_SIZE(sections));
 }
 
 static int s8003_ldr_config(void *data, u32 reg, u32 value)
@@ -916,20 +942,13 @@ static int s8003_ldr_start_threads(void *data, const u32 *words, u32 count)
  * data, the bootloader itself, one more data range), the image's own register
  * writes, and where the bootloader finds the addresses of INIT and CONTROL.
  */
-static void s8003_image_configure(struct pvr_apple_s8003 *s)
+static void s8003_image_configure_segs(struct pvr_apple_s8003 *s,
+				       const struct t7000_seg segments[4])
 {
-	static const struct {
-		u32 base, size, offset;
-	} segments[] = {
-		{ 0x10000000, 0x18000, 0x04000 },
-		{ 0x20000000, 0x04000, 0x1c000 },
-		{ 0x40000000, 0x04000, 0x00000 },
-		{ 0x60001000, 0x04000, 0x20000 },
-	};
 	u8 *conf = s->image + S8003_IMAGE_CONF;
 	unsigned int i;
 
-	for (i = 0; i < ARRAY_SIZE(segments); i++) {
+	for (i = 0; i < 4; i++) {
 		u64 out = S8003_IMAGE_VA + segments[i].offset;
 
 		/* The bootloader runs in segment 2: only its cache policy is set */
@@ -961,6 +980,30 @@ static void s8003_image_configure(struct pvr_apple_s8003 *s)
 	put32(s->image + S8003_IMAGE_HANDOVER + 4, s8003_object_addr(&s->layout, S8003_CONTROL));
 }
 
+static void s8003_image_configure(struct pvr_apple_s8003 *s)
+{
+	static const struct t7000_seg segments[4] = {
+		{ 0x10000000, 0x18000, 0x04000 },
+		{ 0x20000000, 0x04000, 0x1c000 },
+		{ 0x40000000, 0x04000, 0x00000 },
+		{ 0x60001000, 0x04000, 0x20000 },
+	};
+
+	s8003_image_configure_segs(s, segments);
+}
+
+static void s8001_image_configure(struct pvr_apple_s8003 *s)
+{
+	static const struct t7000_seg segments[4] = {
+		{ 0x10000000, 0x1c000, 0x04000 },
+		{ 0x20000000, 0x04000, 0x20000 },
+		{ 0x40000000, 0x04000, 0x00000 },
+		{ 0x60001000, 0x04000, 0x24000 },
+	};
+
+	s8003_image_configure_segs(s, segments);
+}
+
 /*
  * The GPU's performance states for the firmware's governor: its clock table
  * (MHz per Fender power state, iOS's on the iPad 5) and limits that pin the
@@ -969,6 +1012,7 @@ static void s8003_image_configure(struct pvr_apple_s8003 *s)
  * that (runtime PM).
  */
 static const u32 s8003_mhz[] = { 0, 340, 474, 550, 723 };
+static const u32 s8001_mhz[] = { 0, 360, 520, 650, 723, 804 };
 
 static void s8003_init_pins(struct pvr_apple_s8003 *s, u32 q)
 {
@@ -997,8 +1041,9 @@ static void s8003_init_pins(struct pvr_apple_s8003 *s, u32 q)
 	}
 }
 
-/* The A9's PLATFORM, its clock table and CONTROL +0x104c */
-static void s8003_init_chip(struct pvr_apple *apple)
+/* Common A9/A9X PLATFORM setup, clock table and CONTROL +0x104c */
+static void s8003_init_platform(struct pvr_apple *apple, u32 major, u32 minor,
+				u32 clusters, const u32 *mhz, unsigned int nr_mhz)
 {
 	struct pvr_apple_s8003 *s = apple->chip_data;
 	const struct {
@@ -1032,10 +1077,9 @@ static void s8003_init_chip(struct pvr_apple *apple)
 	put64(platform + 0x6d8, 0x100000000ull);
 	put32(platform + 0x6e0, 1);
 	put32(platform + 0x6e4, 1);
-	/* From the core's revision (15): 1, 5, and its 6 clusters */
-	put32(platform + 0x704, 1);
-	put32(platform + 0x708, 5);
-	put32(platform + 0x70c, 6);
+	put32(platform + 0x704, major);
+	put32(platform + 0x708, minor);
+	put32(platform + 0x70c, clusters);
 	/* The interrupt to the host: its word and bit among the AIC's software sets */
 	put32(platform + 0x758, 4 * (s->irq / 32));
 	put32(platform + 0x75c, BIT(s->irq % 32));
@@ -1045,12 +1089,39 @@ static void s8003_init_chip(struct pvr_apple *apple)
 	put64(platform + 0x774, S8003_IMAGE_VA);
 	put64(platform + 0x77c, 0x300000);
 	/* +0x784: what the firmware adds to the AIC's time; Linux counts from it */
-	put32(platform + 0x710, ARRAY_SIZE(s8003_mhz) - 1);
-	put32(platform + 0x714, ARRAY_SIZE(s8003_mhz));
-	for (i = 0; i < ARRAY_SIZE(s8003_mhz); i++)
-		put32(platform + 0x718 + 4 * i, s8003_mhz[i]);
+	put32(platform + 0x710, nr_mhz - 1);
+	put32(platform + 0x714, nr_mhz);
+	for (i = 0; i < nr_mhz; i++)
+		put32(platform + 0x718 + 4 * i, mhz[i]);
 
 	put32(s8003_object(s, S8003_CONTROL) + 0x104c, 1);
+}
+
+/* The A9's PLATFORM: revision (15) -> 1, 5, and its 6 clusters */
+static void s8003_init_chip(struct pvr_apple *apple)
+{
+	s8003_init_platform(apple, 1, 5, 6, s8003_mhz, ARRAY_SIZE(s8003_mhz));
+}
+
+/* The A9X's PLATFORM: G5G B0 (revision 13) -> 2, 3, and its 12 clusters */
+static void s8001_init_chip(struct pvr_apple *apple)
+{
+	struct device *dev = apple_dev(apple);
+	u32 mhz[ARRAY_SIZE(s8001_mhz)];
+	unsigned int level;
+
+	memcpy(mhz, s8001_mhz, sizeof(mhz));
+	if (dev_pm_opp_get_opp_count(dev) > 0) {
+		for (level = 1; level < ARRAY_SIZE(mhz); level++) {
+			struct dev_pm_opp *opp = dev_pm_opp_find_level_exact(dev, level);
+
+			if (!IS_ERR(opp)) {
+				mhz[level] = dev_pm_opp_get_freq(opp) / HZ_PER_MHZ;
+				dev_pm_opp_put(opp);
+			}
+		}
+	}
+	s8003_init_platform(apple, 2, 3, 12, mhz, ARRAY_SIZE(mhz));
 }
 
 /*
@@ -1373,10 +1444,15 @@ static int s8003_release(struct pvr_apple *apple, u32 q)
 	stream_write32(&stream, ROGUE_CR_MMU_CBASE_MAPPING_CONTEXT, 0, true);
 	stream_write64(&stream, ROGUE_CR_MMU_CBASE_MAPPING,
 		       pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx) >> 12);
-	stream_write64(&stream, ROGUE_CR_SLC3_CTRL_MISC,
-		       ROGUE_CR_SLC3_CTRL_MISC_ADDR_DECODE_MODE_SCRAMBLE_PVR_HASH);
-	stream_write64(&stream, ROGUE_CR_SLC3_SCRAMBLE, S8003_SLC3_SCRAMBLE);
-	stream_write64(&stream, ROGUE_CR_SLC3_SCRAMBLE2, S8003_SLC3_SCRAMBLE);
+	if (s->v->slc_weaved) {
+		stream_write64(&stream, ROGUE_CR_SLC3_CTRL_MISC,
+			       ROGUE_CR_SLC3_CTRL_MISC_ADDR_DECODE_MODE_WEAVED_HASH);
+	} else {
+		stream_write64(&stream, ROGUE_CR_SLC3_CTRL_MISC,
+			       ROGUE_CR_SLC3_CTRL_MISC_ADDR_DECODE_MODE_SCRAMBLE_PVR_HASH);
+		stream_write64(&stream, ROGUE_CR_SLC3_SCRAMBLE, S8003_SLC3_SCRAMBLE);
+		stream_write64(&stream, ROGUE_CR_SLC3_SCRAMBLE2, S8003_SLC3_SCRAMBLE);
+	}
 	fender_write(apple, FENDER_BOOT_2010, 0xbf);
 	fender_write(apple, FENDER_BOOT_2014, 0x233);
 	stream_write64(&stream, S8003_CR_E160, spare);
@@ -2498,35 +2574,42 @@ static void s8003_fill_ta(u8 *w, const struct pvr_apple_g5p_cmd_geom *cmd,
 }
 
 /* The pixel output's partition words for @width registers and @shift (10, 11 with 4 samples) */
-static u32 s8003_fill_output(u8 *w, u32 width, u32 shift)
+static u32 s8003_fill_output(u8 *w, u32 width, u32 shift, bool g5g)
 {
 	/* Apple's code per width: 2, 4, 8 */
 	u32 code = width == 4 ? 0x10 : width == 8 ? 0x20 : 0;
 	u32 count = 0x4000 / (width << shift);
+	unsigned int clusters = g5g ? 12 : 6;
+	u32 base = g5g ? 0x140 : 0x108;
 	unsigned int i;
 
 	put32(w + 0x3c8, count & 0x1f);
-	for (i = 0; i < 6; i++)
-		put64(w + 0x108 + i * 8, code | (count - 1) << 7 | 0x43);
+	for (i = 0; i < clusters; i++)
+		put64(w + base + i * 8, code | (count - 1) << 7 | 0x43);
 	return count;
 }
 
 static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
-			 const struct pvr_hwrt_data *hwrt, const struct s8003_rt *rt)
+			 const struct pvr_hwrt_data *hwrt, const struct s8003_rt *rt,
+			 bool g5g)
 {
 	static const u32 fixed[][2] = {
-		{ 0x108, 0x000003c3 }, { 0x110, 0x000003c3 }, { 0x118, 0x000003c3 },
-		{ 0x120, 0x000003c3 }, { 0x128, 0x000003c3 }, { 0x130, 0x000003c3 },
 		{ 0x3a4, 0x3f800000 }, { 0x3a8, 0x00000300 }, { 0x3b0, 0x0000001f },
 		{ 0x3c0, 0x0023000f }, { 0x3c4, 0x00000408 }, { 0x3c8, 0x00000008 },
 		{ 0x3cc, 0x000000f8 }, { 0x6a8, 0x3f800000 }, { 0x6ac, 0x00000300 },
 		{ 0x6b0, 0x00000002 }, { 0x868, 0x08002358 },
 	};
-	/* The record's two places for each ZLS register image */
-	static const u16 zls[6][2] = {
+	/* The record's two places for each ZLS register image (A9X shifts by +0x8/+0x68) */
+	static const u16 zls_a9[6][2] = {
 		{ 0x80, 0x618 }, { 0x88, 0x628 }, { 0x90, 0x630 },
 		{ 0x98, 0x648 }, { 0xa0, 0x650 }, { 0x138, 0x6d0 },
 	};
+	static const u16 zls_a9x[6][2] = {
+		{ 0x88, 0x618 }, { 0x90, 0x628 }, { 0x98, 0x630 },
+		{ 0xa0, 0x648 }, { 0xa8, 0x650 }, { 0x1a0, 0x6d0 },
+	};
+	const u16 (*zls)[2] = g5g ? zls_a9x : zls_a9;
+	u32 pshift = g5g ? 8 : 0;	/* 3 phantoms vs 2 */
 	const struct rogue_fwif_frag_regs *regs = &cmd->cmd.regs;
 	const struct pvr_apple_g5p_frag_regs *g = &cmd->g5p;
 	bool resolve = g->flags & PVR_APPLE_G5P_FRAG_MSAA_RESOLVE;
@@ -2535,6 +2618,7 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 	u32 width = g->pixel_output_width ?: 2;
 	u32 ctl = regs->isp_ctl;
 	bool skip = false;
+	u32 count;
 	unsigned int i;
 
 	if ((width != 2 && width != 4 && width != 8) ||
@@ -2551,10 +2635,10 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 		put32(w + fixed[i][0], fixed[i][1]);
 	for (i = 0; i < 8; i++)
 		put32(w + 0x5b8 + i * 4, g->background[i]);
-	put32(w + 0xb0, g->background[0]);
-	put32(w + 0xb4, g->background[1]);
+	put32(w + 0xb0 + pshift, g->background[0]);
+	put32(w + 0xb4 + pshift, g->background[1]);
 	for (i = 4; i < 8; i++)
-		put32(w + 0xc0 + (i - 4) * 4, g->background[i]);
+		put32(w + 0xc0 + pshift + (i - 4) * 4, g->background[i]);
 	/* The kext's upload has the halves of the first end-of-tile pair swapped */
 	put32(w + 0x3b4, g->eot[1]);
 	put32(w + 0x3b8, g->eot[0]);
@@ -2574,7 +2658,9 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 	put64(w + 0x490, regs->isp_dbias_base);
 	put64(w + 0x70, regs->isp_oclqry_base);
 	put64(w + 0x78, regs->isp_oclqry_base);
-	put64(w + 0xb8, g->background_texture);
+	if (g5g)
+		put64(w + 0x80, regs->isp_oclqry_base);
+	put64(w + 0xb8 + pshift, g->background_texture);
 	put64(w + 0x5f0, g->background_texture);
 	put32(w + 0x3a4, regs->isp_bgobjdepth);
 	put32(w + 0x6a8, regs->isp_bgobjdepth);
@@ -2586,7 +2672,9 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 	}
 	put32(w + 0x3cc, (width == 4 ? 1 : width == 8 ? 2 : 0) | 0xf8);
 	put32(w + 0x6b0, width);
-	s8003_fill_output(w, width, 10);
+	count = s8003_fill_output(w, width, 10, g5g);
+	if (g5g)
+		put32(w + 0x3c4, min(count, 2u) * 0x00040404);
 
 	put64(w + 0x20, hwrt->data.rgn_header_dev_addr);
 	put64(w + 0x28, rt->positions);
@@ -2597,7 +2685,7 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 	put64(w + 0x44, rt->scale[1]);
 	put64(w + 0x4c, rt->scale[2]);
 	put64(w + 0x58, positions);
-	put32(w + 0xa8, rt->region >> 2);
+	put32(w + 0xa8 + pshift, rt->region >> 2);
 	put32(w + 0x3a0, rt->padded);
 	put64(w + 0x3d0, rt->scale[0]);
 	put64(w + 0x3d8, rt->scale[1]);
@@ -2609,13 +2697,14 @@ static int s8003_fill_3d(u8 *w, const struct pvr_apple_g5p_cmd_frag *cmd,
 	 * the resolve), and half the output partitions for the width.
 	 */
 	if (msaa) {
-		u32 count = s8003_fill_output(w, width, 11);
-		u32 mode = min(count, 2u);
+		u32 mode;
 
+		count = s8003_fill_output(w, width, 11, g5g);
+		mode = min(count, 2u);
 		put32(w + 0x3c0, (0x0023000f & ~(0xfu | BIT(21))) | 0x7 |
 				 (resolve ? BIT(17) : 0) | (mode - 1) << 21);
-		put32(w + 0x3c4, mode * 0x204);
-		put64(w + 0xd0, rt->state);
+		put32(w + 0x3c4, mode * (g5g ? 0x00040404 : 0x204));
+		put64(w + 0xd0 + pshift, rt->state);
 		put32(w + 0x86c, resolve);
 	}
 	if (skip)
@@ -3612,7 +3701,7 @@ static int s8003_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	if (hf)
 		s->fw_dep_frag_ring++;
 	gpu_ticks = s8003_job_ticks(p, seq, true);
-	err = s8003_fill_3d(p + s8003_slot_of(seq, true).w, job->cmd, job->hwrt, &rt);
+	err = s8003_fill_3d(p + s8003_slot_of(seq, true).w, job->cmd, job->hwrt, &rt, s->v->g5g);
 	if (err)
 		return s8003_submit_error(apple, vm, "fragment", err, S8003_REFUSED_FILL,
 					  "3D record fill");
@@ -6847,7 +6936,7 @@ static int t7001_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 	unsigned int i;
 	int err;
 
-	err = s8003_fill_3d(w, cmd, hwrt, rt);
+	err = s8003_fill_3d(w, cmd, hwrt, rt, false);
 	if (err)
 		return err;
 	for (i = 0; i < 8; i++) {
@@ -8203,6 +8292,12 @@ static const struct pvr_meta_ldr_target s8003_ldr_target = {
 	.start_threads = s8003_ldr_start_threads,
 };
 
+static const struct pvr_meta_ldr_target s8001_ldr_target = {
+	.mem = s8001_ldr_mem,
+	.config = s8003_ldr_config,
+	.start_threads = s8003_ldr_start_threads,
+};
+
 /* The A9: its values are the S8003_* constants, its steps the s8003_* functions */
 static const struct s8003_variant s8003_variant_a9 = {
 	.name = "A9",
@@ -8233,6 +8328,55 @@ static const struct s8003_variant s8003_variant_a9 = {
 	.coremem = S8003_IMAGE_COREMEM,
 	.coremem_size = S8003_IMAGE_COREMEM_SIZE,
 	.perf_states = ARRAY_SIZE(s8003_mhz) - 1,
+	.channels_init = s8003_channels_init,
+	.boot = s8003_boot,
+	.release = s8003_release,
+	.core_off = s8003_core_off,
+	.idle = s8003_idle,
+	.doorbell = s8003_doorbell,
+	.first_command = s8003_first_command,
+	.vm_map = s8003_vm_map,
+	.vm_put = s8003_vm_put,
+	.engine_done = s8003_engine_done,
+	.prepare_job = s8003_prepare_job,
+	.submit_geom = s8003_submit_geom,
+	.submit_frag = s8003_submit_frag,
+	.submit_compute = s8003_submit_compute,
+	.report_hang = s8003_report_hang,
+};
+
+/* The A9X (S8001 / G5G): the A9's layout with 12 clusters, weaved SLC hash and larger seg 0 */
+static const struct s8003_variant s8003_variant_a9x = {
+	.name = "A9X",
+	.page_size = SZ_16K,
+	.image_size = S8003_IMAGE_SIZE,
+	.root_size = S8003_ROOT_SIZE,
+	.shared_size = S8003_SHARED_SIZE,
+	.root_objects_end = S8003_ROOT_OBJECTS_END,
+	.shared_objects_end = S8003_TA_CHANNEL,
+	.objects = s8003_objects_a9,
+	.nr_objects = ARRAY_SIZE(s8003_objects_a9),
+	.ring_ctl_size = S8003_RING_CTL_SIZE,
+	.log_lanes = 4,
+	.slots = S8003_SLOTS,
+	.slot_first = S8003_SLOT_FIRST,
+	.vm_slots = 2,
+	.channel = { S8003_TA_CHANNEL, S8003_3D_CHANNEL, S8003_CU_CHANNEL },
+	.root_channel = { S8003_ROOT_TA_CHANNEL,
+			  S8003_ROOT_TA_CHANNEL + S8003_3D_CHANNEL - S8003_TA_CHANNEL,
+			  S8003_ROOT_TA_CHANNEL + S8003_CU_CHANNEL - S8003_TA_CHANNEL },
+	.touch = true,
+	.slc_weaved = true,
+	.g5g = true,
+	.ldr = &s8001_ldr_target,
+	.image_configure = s8001_image_configure,
+	.map = s8003_map,
+	.unmap = s8003_unmap,
+	.init_build = s8003_init_build,
+	.init_chip = s8001_init_chip,
+	.coremem = S8001_IMAGE_COREMEM,
+	.coremem_size = S8001_IMAGE_COREMEM_SIZE,
+	.perf_states = S8001_PERF_STATE_MAX,
 	.channels_init = s8003_channels_init,
 	.boot = s8003_boot,
 	.release = s8003_release,
@@ -8446,6 +8590,8 @@ static const struct s8003_variant s8003_variant_a8x = {
 
 static const struct s8003_variant *s8003_variant_of(const struct pvr_apple_chip *chip)
 {
+	if (chip == &pvr_apple_chip_s8001)
+		return &s8003_variant_a9x;
 	if (chip == &pvr_apple_chip_t7000)
 		return &s8003_variant_a8;
 	if (chip == &pvr_apple_chip_t7001)
@@ -8455,44 +8601,53 @@ static const struct s8003_variant *s8003_variant_of(const struct pvr_apple_chip 
 	return &s8003_variant_a9;
 }
 
+#define PVR_APPLE_CHIP_S8003_COMMON \
+	.geom_stream = &pvr_apple_g5p_cmd_geom_stream, \
+	.frag_stream = &pvr_apple_g5p_cmd_frag_stream, \
+	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_G5P, \
+	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_G5P_REGS, \
+	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_G5P, \
+	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G5P_REGS, \
+	.compute_stream = &pvr_apple_g5p_cmd_compute_stream, \
+	.scenes = 2, \
+	.fw_render_deps = true, \
+	.own_pm_pages = true, \
+	.gate_off_ms = 10, \
+	/* As often as s8003_touch() runs: the firmware needs those reads to go on */ \
+	.irq_poll_us = 1000, \
+	.init = pvr_apple_s8003_init, \
+	.boot = pvr_apple_s8003_boot, \
+	.start = pvr_apple_s8003_start, \
+	.stop = pvr_apple_s8003_stop, \
+	.idle = pvr_apple_s8003_idle, \
+	.fini = pvr_apple_s8003_fini, \
+	.restore_image = pvr_apple_s8003_restore_image, \
+	.report_hang = pvr_apple_s8003_report_hang, \
+	.prepare_job = pvr_apple_s8003_prepare_job, \
+	.submit = pvr_apple_s8003_submit, \
+	.engine_done = pvr_apple_s8003_engine_done, \
+	.max_power_state = pvr_apple_s8003_max_power_state, \
+	.events = pvr_apple_s8003_events, \
+	.vm_init = pvr_apple_s8003_vm_init, \
+	.vm_fini = pvr_apple_s8003_vm_fini, \
+	.vm_scenes = pvr_apple_s8003_vm_scenes, \
+	.vm_evictable = pvr_apple_s8003_vm_evictable, \
+	.debugfs_show = s8003_debugfs_show, \
+	.debugfs_reset = s8003_debugfs_reset, \
+	.job_retired = s8003_job_retired, \
+	.mmu_flush = pvr_apple_s8003_mmu_flush, \
+	.irq_ack = pvr_apple_s8003_irq_ack
+
 const struct pvr_apple_chip pvr_apple_chip_s8003 = {
 	.fw_name = "apple/gfx-s8003.bin",
 	.perf_state_max = S8003_PERF_STATE_MAX,
-	.geom_stream = &pvr_apple_g5p_cmd_geom_stream,
-	.frag_stream = &pvr_apple_g5p_cmd_frag_stream,
-	.geom_ext_type = PVR_STREAM_EXTHDR_TYPE_GEOM_G5P,
-	.geom_ext_mask = PVR_STREAM_EXTHDR_GEOM_G5P_REGS,
-	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_G5P,
-	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G5P_REGS,
-	.compute_stream = &pvr_apple_g5p_cmd_compute_stream,
-	.scenes = 2,
-	.fw_render_deps = true,
-	.own_pm_pages = true,
-	.gate_off_ms = 10,
-	/* As often as s8003_touch() runs: the firmware needs those reads to go on */
-	.irq_poll_us = 1000,
-	.init = pvr_apple_s8003_init,
-	.boot = pvr_apple_s8003_boot,
-	.start = pvr_apple_s8003_start,
-	.stop = pvr_apple_s8003_stop,
-	.idle = pvr_apple_s8003_idle,
-	.fini = pvr_apple_s8003_fini,
-	.restore_image = pvr_apple_s8003_restore_image,
-	.report_hang = pvr_apple_s8003_report_hang,
-	.prepare_job = pvr_apple_s8003_prepare_job,
-	.submit = pvr_apple_s8003_submit,
-	.engine_done = pvr_apple_s8003_engine_done,
-	.max_power_state = pvr_apple_s8003_max_power_state,
-	.events = pvr_apple_s8003_events,
-	.vm_init = pvr_apple_s8003_vm_init,
-	.vm_fini = pvr_apple_s8003_vm_fini,
-	.vm_scenes = pvr_apple_s8003_vm_scenes,
-	.vm_evictable = pvr_apple_s8003_vm_evictable,
-	.debugfs_show = s8003_debugfs_show,
-	.debugfs_reset = s8003_debugfs_reset,
-	.job_retired = s8003_job_retired,
-	.mmu_flush = pvr_apple_s8003_mmu_flush,
-	.irq_ack = pvr_apple_s8003_irq_ack,
+	PVR_APPLE_CHIP_S8003_COMMON,
+};
+
+const struct pvr_apple_chip pvr_apple_chip_s8001 = {
+	.fw_name = "apple/gfx-s8001.bin",
+	.perf_state_max = S8001_PERF_STATE_MAX,
+	PVR_APPLE_CHIP_S8003_COMMON,
 };
 
 /*
