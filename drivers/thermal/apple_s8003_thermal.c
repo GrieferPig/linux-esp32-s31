@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * Apple S8000/S8003 (A9) and T8010 (A10) on-die temperature sensors.
+ * Apple S8000/S8003 (A9), T8010 (A10) and T8015 (A11) die sensors.
  *
  * The register interface follows iOS's AppleT700XTempSensor ("tempsensor,
  * s8000"): AppleT700XTempSensor_start at 0xfffffff005f1a424 and
@@ -43,8 +43,6 @@
 #define S8003_COUNT_OVERFLOW	BIT(31)
 /* Shorter intervals may not have accumulated a sample yet. */
 #define S8003_MIN_INTERVAL_MS	100
-/* SOC0..SOC2, then TCC0..TCC2 */
-#define S8003_SENSORS		6
 
 enum s8003_page {
 	S8003_PAGE_SOC,		/* PMGR sensors */
@@ -77,7 +75,7 @@ struct s8003_sensor_desc {
  * the CPU complex sensors under load. SOC2 never reads valid on the N66
  * and is not exposed.
  */
-static const struct s8003_sensor_desc s8003_sensors[S8003_SENSORS] = {
+static const struct s8003_sensor_desc s8003_sensors[] = {
 	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x018, 0x024, 14 },
 	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x118, 0x124, 14 },
 	[3] = { S8003_PAGE_TCC, 0x000, 0x408, 0x020, 0x038, 15 },
@@ -92,7 +90,7 @@ static const struct s8003_sensor_desc s8003_sensors[S8003_SENSORS] = {
  * SOC2 with its die temperature controller on the A10, so it is exposed
  * here for that controller; no device tree gives it a thermal zone.
  */
-static const struct s8003_sensor_desc t8010_sensors[S8003_SENSORS] = {
+static const struct s8003_sensor_desc t8010_sensors[] = {
 	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x01c, 14 },
 	[1] = { S8003_PAGE_SOC, 0x100, 0x104, 0x4010, 0x11c, 14 },
 	[2] = { S8003_PAGE_SOC, 0x200, 0x204, 0x4020, 0x21c, 14 },
@@ -101,22 +99,48 @@ static const struct s8003_sensor_desc t8010_sensors[S8003_SENSORS] = {
 	[5] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x238, 15 },
 };
 
+/*
+ * T8015 (A11), D211 ADT tempsensor0..6. The four PMGR channels are
+ * 0x200 apart, including their result words. The count comes after the
+ * sum at offset 0x20. The ACC registers are still 64 bits wide. All
+ * seven channels specify sensor-accuracy 2 (sign bit 14), including ACC.
+ */
+static const struct s8003_sensor_desc t8015_sensors[] = {
+	[0] = { S8003_PAGE_SOC, 0x000, 0x004, 0x4000, 0x020, 14 },
+	[1] = { S8003_PAGE_SOC, 0x200, 0x204, 0x4200, 0x220, 14 },
+	[2] = { S8003_PAGE_SOC, 0x400, 0x404, 0x4400, 0x420, 14 },
+	[3] = { S8003_PAGE_SOC, 0x600, 0x604, 0x4600, 0x620, 14 },
+	[4] = { S8003_PAGE_TCC, 0x000, 0x408, 0x4000, 0x038, 14 },
+	[5] = { S8003_PAGE_TCC, 0x040, 0x438, 0x4010, 0x078, 14 },
+	[6] = { S8003_PAGE_TCC, 0x200, 0x468, 0x4020, 0x238, 14 },
+};
+
 /**
  * struct s8003_thermal_data - one SoC's sensor blocks
  * @sensors: sensor channels, indexed by sensor ID; unused IDs have no @bk
+ * @num_sensors: number of channel slots, including any unused IDs
  * @tcc_64bit: the CPU complex page has 64-bit registers
  */
 struct s8003_thermal_data {
 	const struct s8003_sensor_desc *sensors;
+	unsigned int num_sensors;
 	bool tcc_64bit;
 };
 
 static const struct s8003_thermal_data s8003_data = {
 	.sensors = s8003_sensors,
+	.num_sensors = ARRAY_SIZE(s8003_sensors),
 };
 
 static const struct s8003_thermal_data t8010_data = {
 	.sensors = t8010_sensors,
+	.num_sensors = ARRAY_SIZE(t8010_sensors),
+	.tcc_64bit = true,
+};
+
+static const struct s8003_thermal_data t8015_data = {
+	.sensors = t8015_sensors,
+	.num_sensors = ARRAY_SIZE(t8015_sensors),
 	.tcc_64bit = true,
 };
 
@@ -134,7 +158,8 @@ struct s8003_sensor {
 struct s8003_thermal {
 	void __iomem *page[S8003_PAGES];
 	bool wide[S8003_PAGES];
-	struct s8003_sensor sensor[S8003_SENSORS];
+	unsigned int num_sensors;
+	struct s8003_sensor sensor[] __counted_by(num_sensors);
 };
 
 /* The registers' bits are all in the low 32 bits, also on a 64-bit page. */
@@ -250,7 +275,7 @@ struct s8003_sensor *apple_s8003_thermal_get(struct device *consumer,
 	struct s8003_thermal *priv;
 	struct s8003_sensor *s;
 
-	if (spec->args_count != 1 || spec->args[0] >= S8003_SENSORS)
+	if (spec->args_count != 1)
 		return ERR_PTR(-EINVAL);
 
 	pdev = of_find_device_by_node(spec->np);
@@ -265,6 +290,8 @@ struct s8003_sensor *apple_s8003_thermal_get(struct device *consumer,
 	if (!priv)
 		return ERR_PTR(-EPROBE_DEFER);
 
+	if (spec->args[0] >= priv->num_sensors)
+		return ERR_PTR(-EINVAL);
 	s = &priv->sensor[spec->args[0]];
 	if (!s->desc)
 		return ERR_PTR(-ENODEV);
@@ -304,9 +331,10 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 	if (!data)
 		return -ENODEV;
 
-	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+	priv = devm_kzalloc(dev, struct_size(priv, sensor, data->num_sensors), GFP_KERNEL);
 	if (!priv)
 		return -ENOMEM;
+	priv->num_sensors = data->num_sensors;
 	priv->wide[S8003_PAGE_TCC] = data->tcc_64bit;
 
 	priv->page[S8003_PAGE_SOC] = devm_platform_ioremap_resource_byname(pdev, "soc");
@@ -316,7 +344,7 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 	if (IS_ERR(priv->page[S8003_PAGE_TCC]))
 		return PTR_ERR(priv->page[S8003_PAGE_TCC]);
 
-	for (i = 0; i < S8003_SENSORS; i++) {
+	for (i = 0; i < priv->num_sensors; i++) {
 		const struct s8003_sensor_desc *d = &data->sensors[i];
 		struct s8003_sensor *s = &priv->sensor[i];
 		struct thermal_zone_device *tz;
@@ -355,6 +383,7 @@ static int s8003_thermal_probe(struct platform_device *pdev)
 static const struct of_device_id s8003_thermal_of_match[] = {
 	{ .compatible = "apple,s8003-thermal", .data = &s8003_data },
 	{ .compatible = "apple,t8010-thermal", .data = &t8010_data },
+	{ .compatible = "apple,t8015-thermal", .data = &t8015_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, s8003_thermal_of_match);
@@ -368,6 +397,6 @@ static struct platform_driver s8003_thermal_driver = {
 };
 module_platform_driver(s8003_thermal_driver);
 
-MODULE_DESCRIPTION("Apple A9 and A10 on-die temperature sensors");
+MODULE_DESCRIPTION("Apple A9, A10 and A11 on-die temperature sensors");
 MODULE_AUTHOR("Berkay Kösebay <brkosebay@users.noreply.github.com>");
 MODULE_LICENSE("GPL");
