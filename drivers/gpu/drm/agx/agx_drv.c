@@ -31,7 +31,6 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/pm_runtime.h>
 #include <linux/xarray.h>
 
 #include "agx.h"
@@ -106,29 +105,55 @@ static void agx_postclose(struct drm_device *drm, struct drm_file *file)
 	kfree(af);
 }
 
+static const struct agx_soc_data agx_t8020_data = {
+	.gpu_variant = 'P',
+	.gpu_revision = 0x11,
+	.chip_id = 0x8020,
+	.num_cores_per_cluster = 4,
+	.core_mask = 0xf,
+	/* ADT sgx/perf-states (T8020 G11P) */
+	.mhz = { 0, 316, 456, 612, 740, 900, 1098 },
+	.mv = { 400, 609, 675, 734, 790, 859, 965 },
+	.mv_sram = { 400, 728, 737, 787, 850, 925, 1046 },
+};
+
+static const struct agx_soc_data agx_t8027_data = {
+	.gpu_variant = 'G',
+	.gpu_revision = 0x00,
+	.chip_id = 0x8027,
+	.num_cores_per_cluster = 8,
+	.core_mask = 0x7f,
+	/* Live J320 ADT voltage-states9 (T8027 G11G) */
+	.mhz = { 0, 316, 456, 612, 740, 900, 1098 },
+	.mv = { 400, 612, 684, 740, 800, 865, 956 },
+	.mv_sram = { 400, 725, 746, 793, 831, 912, 1046 },
+};
+
 static int agx_get_params(struct drm_device *drm, void *data, struct drm_file *file)
 {
+	struct agx_device *agx = to_agx(drm);
+	const struct agx_soc_data *soc = agx->soc;
 	struct drm_asahi_get_params *args = data;
 	struct drm_asahi_params_global p = {
 		.gpu_generation = 11,
-		.gpu_variant = 'P',
-		.gpu_revision = 0x11,
-		.chip_id = 0x8020,
+		.gpu_variant = soc->gpu_variant,
+		.gpu_revision = soc->gpu_revision,
+		.chip_id = soc->chip_id,
 		.num_dies = 1,
 		.num_clusters_total = 1,
-		.num_cores_per_cluster = 4,
-		.max_frequency_khz = 1098000,
-		.core_masks = { 0xf },
+		.num_cores_per_cluster = soc->num_cores_per_cluster,
+		.max_frequency_khz = soc->mhz[AGX_NUM_PSTATES - 1] * 1000,
+		.core_masks = { soc->core_mask },
 		.vm_start = AGX_VM_START,
 		.vm_end = AGX_VM_END,
 		.vm_kernel_min_size = AGX_PAGE,
 		.max_commands_per_submission = MAX_COMMANDS,
 		.command_timestamp_frequency_hz = 1000000000,
 	};
-	if (to_agx(drm)->ipad_memory)
+	if (agx->ipad_memory) {
 		p.command_timestamp_frequency_hz = 24000000;
-	if (to_agx(drm)->ipad_memory)
 		p.gpu_revision = 0x10; /* J171 G11P_B0, not XS's B1 */
+	}
 
 	if (args->param_group || args->pad)
 		return -EINVAL;
@@ -720,6 +745,7 @@ struct agx_device *agx21_asahi_register(struct platform_device *pdev,
 	if (IS_ERR(agx))
 		return agx;
 	agx->dev = dev;
+	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
 	agx->ipad_memory = m;
 	agx->ipad_transport = transport;
 	agx->buf = m->arena;
@@ -866,6 +892,7 @@ static int agx_probe(struct platform_device *pdev)
 	if (IS_ERR(agx))
 		return PTR_ERR(agx);
 	agx->dev = dev;
+	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
 	mutex_init(&agx->ctx_lock);
 
 	agx->segs = of_get_property(dev->of_node, "apple,segment-ranges", &len);
@@ -897,13 +924,12 @@ static int agx_probe(struct platform_device *pdev)
 	if (!agx->pd_pool || !agx->pt_pool)
 		return -ENOMEM;
 
-	ret = devm_pm_runtime_enable(dev);
-	if (ret)
-		return ret;
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret < 0)
-		return ret;
-
+	/*
+	 * platform_probe() already attached and powered on ps_gfx via genpd,
+	 * and ps_gfx stays powered on because 20G81 firmware cannot be
+	 * restarted. Leave runtime PM disabled so sysfs reports "unsupported"
+	 * rather than permanently "active" with no suspend path.
+	 */
 	ret = agx_fw_init(agx, asc);
 	if (ret)
 		return ret;
@@ -924,7 +950,8 @@ static int agx_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id agx_of_match[] = {
-	{ .compatible = "apple,t8020-agx" },
+	{ .compatible = "apple,t8020-agx", .data = &agx_t8020_data },
+	{ .compatible = "apple,t8027-agx", .data = &agx_t8027_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, agx_of_match);
@@ -941,5 +968,5 @@ static struct platform_driver agx_driver = {
 module_platform_driver(agx_driver);
 
 MODULE_AUTHOR("kiki <kieran@lavato.net>");
-MODULE_DESCRIPTION("DRM driver for the Apple A12 GPU (AGX G11P)");
+MODULE_DESCRIPTION("DRM driver for the Apple A12/A12X GPU (AGX G11P/G11G)");
 MODULE_LICENSE("Dual MIT/GPL");

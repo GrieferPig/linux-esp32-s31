@@ -34,6 +34,18 @@
 #define AGX_VM_START		SZ_16K
 #define AGX_VM_END		0x8000000000ULL
 #define AGX_PAGE		SZ_16K
+#define AGX_NUM_PSTATES		7
+
+struct agx_soc_data {
+	u32 gpu_variant;
+	u32 gpu_revision;
+	u32 chip_id;
+	u32 num_cores_per_cluster;
+	u32 core_mask;
+	u32 mhz[AGX_NUM_PSTATES];
+	u32 mv[AGX_NUM_PSTATES];
+	u32 mv_sram[AGX_NUM_PSTATES];
+};
 
 struct agx_vm;
 struct agx_bo_capture;
@@ -47,6 +59,7 @@ struct drm_gem_object;
 struct agx_device {
 	struct drm_device drm;
 	struct device *dev;
+	const struct agx_soc_data *soc;
 	/* Non-NULL only when the J171/21B91 transport owns InitData.  The
 	 * ordinary XS firmware builder must never run for this device. */
 	struct agx21_memory *ipad_memory;

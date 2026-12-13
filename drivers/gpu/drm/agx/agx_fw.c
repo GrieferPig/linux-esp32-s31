@@ -131,10 +131,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 		0x680, 0x6e0, 0x700, 0x720, 0x740, 0x760, 0x780, 0x7c0, 0x7e0,
 		0x800, 0x820, 0x840, 0x880, 0x8a0, 0x8c0, 0x8e0, 0x900,
 	};
-	/* ADT sgx/perf-states */
-	static const u32 mhz[] = { 0, 316, 456, 612, 740, 900, 1098 };
-	static const u32 mv[] = { 400, 609, 675, 734, 790, 859, 965 };
-	static const u32 mv_sram[] = { 400, 728, 737, 787, 850, 925, 1046 };
+	const struct agx_soc_data *soc = agx->soc;
 	/* hwdata A power limits, then RegionC ones (offsets above 0x2000) */
 	static const u16 limits[] = {
 		0x6d4, 0x72c, 0x770, 0x820, 0x938, 0x897c, 0x8980, 0x898c,
@@ -200,7 +197,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * 100 the firmware duty-cycles the GPU and at 0 parks every job.
 	 * +0x770 and +0x820 pin the thermal and PPM limits.
 	 */
-	top = clamp(max_pstate, 1U, (u32)ARRAY_SIZE(mhz) - 1);
+	top = clamp(max_pstate, 1U, (u32)AGX_NUM_PSTATES - 1);
 	for (i = 0; i < ARRAY_SIZE(limits); i++)
 		put32(agx, (limits[i] > 0x2000 ? C : ha) + limits[i], top * 100);
 	/* Highest pstate; the DVFS loop in FUN_00020b44 walks down from it. */
@@ -218,11 +215,11 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put32(agx, hb + 0x16d0, 3);
 	put32(agx, hb + 0x16d4, 7);
 	put32(agx, hb + 0x16d8, 1);
-	for (i = 0; i < ARRAY_SIZE(mhz); i++) {
-		put32(agx, hb + 0xa70 + 4 * i, mhz[i]);
+	for (i = 0; i < AGX_NUM_PSTATES; i++) {
+		put32(agx, hb + 0xa70 + 4 * i, soc->mhz[i]);
 		for (j = 0; j < 8; j++) {
-			put32(agx, hb + 0xab0 + 0x20 * i + 4 * j, mv[i]);
-			put32(agx, hb + 0xcb0 + 0x20 * i + 4 * j, mv_sram[i]);
+			put32(agx, hb + 0xab0 + 0x20 * i + 4 * j, soc->mv[i]);
+			put32(agx, hb + 0xcb0 + 0x20 * i + 4 * j, soc->mv_sram[i]);
 		}
 	}
 

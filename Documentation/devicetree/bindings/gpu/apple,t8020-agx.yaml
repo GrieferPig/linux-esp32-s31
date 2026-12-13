@@ -4,20 +4,24 @@
 $id: http://devicetree.org/schemas/gpu/apple,t8020-agx.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A12 GPU (AGX G11P)
+title: Apple A12/A12X GPU (AGX G11P/G11G)
 
 maintainers:
   - Henrik Klee <henrik@goat-code.com>
 
 description: |
-  The A12's GPU, run by firmware on its own coprocessor (an ASC behind a
+  The A12/A12X GPU, run by firmware on its own coprocessor (an ASC behind a
   mailbox). iBoot loads the firmware; the boot loader then reserves the
   firmware's segments, passes them and the live power tables and policy
   words from Apple's device tree, and enables the node.
 
 properties:
   compatible:
-    const: apple,t8020-agx
+    oneOf:
+      - const: apple,t8020-agx
+      - items:
+          - const: apple,t8027-agx
+          - const: apple,t8020-agx
 
   reg:
     items:
