@@ -19,6 +19,10 @@
 	#address-cells = <2>;
 	#size-cells = <2>;
 
+	aliases {
+		gpu = &gpu;	/* the bootloader fills its OPP table */
+	};
+
 	clkref: clock-ref {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -269,8 +273,10 @@
 
 	/*
 	 * The GPU's performance states (Fender power states 1 and 2, ADT sgx
-	 * gpu-num-perf-states). Left empty: without entries the driver runs
-	 * the GPU in its fastest state.
+	 * gpu-num-perf-states). The bootloader (m1n1) fills one entry per
+	 * powered state from the Apple device tree's sgx node: opp-hz,
+	 * opp-microvolt and opp-level. The table stays empty without it, in
+	 * which case the driver runs the GPU in its fastest state.
 	 */
 	gpu_opp: opp-table-gpu {
 		compatible = "operating-points-v2";
