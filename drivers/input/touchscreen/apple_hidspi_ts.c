@@ -185,6 +185,9 @@ struct apple_hidspi_finger {
  * @retained_sleep: the firmware supports the K1 system sleep handshake
  * @max_x: largest X reported, unless the device tree gives the size
  * @max_y: largest Y reported, unless the device tree gives the size
+ * @replaced_hz: if the bootloader does not answer in @hbpp_mode, try SPI
+ *	mode 0 at this clock; a replacement screen's controller that answers
+ *	there gets this clock for all transfers and @idle_packet
  * @min_sx: left edge of the sensor, if the firmware sends no surface descriptor
  * @max_sx: right edge; equal to @min_sx if the descriptor is required
  * @min_sy: bottom edge
@@ -210,6 +213,7 @@ struct ahts_variant {
 	bool finger_bytes;
 	bool retained_sleep;
 	unsigned int max_x, max_y;
+	u32 replaced_hz;
 	s16 min_sx, max_sx, min_sy, max_sy;
 };
 
@@ -236,6 +240,8 @@ struct apple_hidspi_ts {
 	bool polled;		/* no interrupt: read on a timer */
 	u8 msg_id;
 	bool powered;
+	u32 hbpp_mode;		/* the variant's, or mode 0 on a replaced screen */
+	bool replaced;		/* a replacement screen's controller */
 	bool input_ready;
 	struct task_struct *thread;
 	unsigned int fingers;	/* down in the last report */
@@ -286,7 +292,11 @@ static int ahts_hbpp_ack(struct apple_hidspi_ts *ts, u16 *reply)
 	static const u8 ack[2] = { 0x1a, 0xa1 };
 	int ret;
 
-	ret = ahts_xfer(ts, ack, ts->rx, sizeof(ack));
+	/* A replacement screen's controller answers only a whole NOP. */
+	if (ts->replaced)
+		ret = ahts_xfer(ts, hbpp_nop, ts->rx, sizeof(hbpp_nop));
+	else
+		ret = ahts_xfer(ts, ack, ts->rx, sizeof(ack));
 	if (!ret)
 		*reply = get_unaligned_be16(ts->rx);
 	return ret;
@@ -312,7 +322,8 @@ static int ahts_hbpp_send(struct apple_hidspi_ts *ts, const u8 *pkt,
 		 * packet, which starts the firmware and takes any answer,
 		 * still gets the full wait.
 		 */
-		if (ts->variant->hbpp_ack_delay_ms && want != HBPP_ACK_ANY) {
+		if (ts->variant->hbpp_ack_delay_ms && want != HBPP_ACK_ANY &&
+		    !ts->replaced) {
 			unsigned long end = jiffies + msecs_to_jiffies(
 				2 * ts->variant->hbpp_ack_delay_ms + 20);
 
@@ -324,7 +335,10 @@ static int ahts_hbpp_send(struct apple_hidspi_ts *ts, const u8 *pkt,
 			} while (time_before(jiffies, end));
 			continue;
 		}
-		if (ts->variant->hbpp_ack_delay_ms)
+		/* A replacement screen's controller, as tested: one read after 4 ms. */
+		if (ts->replaced && want != HBPP_ACK_ANY)
+			usleep_range(4000, 4500);
+		else if (ts->variant->hbpp_ack_delay_ms)
 			msleep(ts->variant->hbpp_ack_delay_ms);
 		ret = ahts_hbpp_ack(ts, &reply);
 		if (!ret && (want == HBPP_ACK_ANY || reply == want))
@@ -430,12 +444,21 @@ static size_t ahts_build_blob(struct apple_hidspi_ts *ts, u8 *out, u32 addr,
 	return 16 + padded;
 }
 
-/* @len bytes at @addr, as one blob or as many as the bootloader's limit asks. */
+/*
+ * @len bytes at @addr, as one blob or as many as the bootloader's limit asks.
+ * A replacement XR screen's controller loses its calibration in 0x3f0-byte
+ * blobs; 196 bytes (2156 / 11, word aligned) work.
+ */
+#define AHTS_REPLACED_CAL_CHUNK	196
+
 static int ahts_send_blob(struct apple_hidspi_ts *ts, u32 addr, const u8 *data,
-			  size_t len)
+			  size_t len, bool cal)
 {
 	size_t chunk = ts->variant->hbpp_chunk ?: len, off, n;
 	int ret;
+
+	if (cal && ts->replaced)
+		chunk = min_t(size_t, chunk, AHTS_REPLACED_CAL_CHUNK);
 
 	for (off = 0; off < len; off += n) {
 		n = min(len - off, chunk);
@@ -466,7 +489,8 @@ static int ahts_send_calibration(struct apple_hidspi_ts *ts, u32 addr,
 			return 0;
 		}
 		dev_info(dev, "no %s; using the firmware's default\n", name);
-		return ahts_send_blob(ts, addr, def, min_t(size_t, def_len, max));
+		return ahts_send_blob(ts, addr, def, min_t(size_t, def_len, max),
+				      true);
 	}
 	len = min_t(size_t, count, max);
 	u8 *cal __free(kfree) = kmalloc(count, GFP_KERNEL);
@@ -475,7 +499,7 @@ static int ahts_send_calibration(struct apple_hidspi_ts *ts, u32 addr,
 	ret = device_property_read_u8_array(dev, name, cal, count);
 	if (ret)
 		return ret;
-	return ahts_send_blob(ts, addr, cal, len);
+	return ahts_send_blob(ts, addr, cal, len, true);
 }
 
 static int ahts_run_ops(struct apple_hidspi_ts *ts, const u8 *d, size_t n)
@@ -623,7 +647,7 @@ static int ahts_power_on(struct apple_hidspi_ts *ts)
 	 * is asserted. Clocking a dummy byte with reset asserted may avoid
 	 * a stray SCK edge reaching the bootloader after reset release.
 	 */
-	ret = ahts_set_mode(ts, ts->variant->hbpp_mode);
+	ret = ahts_set_mode(ts, ts->hbpp_mode);
 	if (ret)
 		goto power_off;
 	ts->pkt[0] = 0;
@@ -641,6 +665,47 @@ power_off:
 supplies_off:
 	ahts_supplies_off(ts, i);
 	return ret;
+}
+
+/*
+ * The controller of some replacement iPhone XR screens answers the bootloader's
+ * NOP only in SPI mode 0, and its data is good only up to about 4 MHz: in mode
+ * 3, and in mode 0 at 8 MHz, its words arrive shifted by one or two bits. Its
+ * firmware hands out touch reports only while the host sends an empty packet,
+ * like the iPhone X's in ahts_d221. Switch to that and detect again.
+ */
+static int ahts_hbpp_detect_replaced(struct apple_hidspi_ts *ts)
+{
+	struct spi_device *spi = ts->spi;
+	u32 hz = spi->max_speed_hz;
+	int ret, i;
+
+	gpiod_set_value_cansleep(ts->reset, 1);
+	spi->max_speed_hz = ts->variant->replaced_hz;
+	ret = ahts_set_mode(ts, SPI_MODE_0);
+	if (!ret) {
+		ts->pkt[0] = 0;
+		ret = ahts_xfer(ts, ts->pkt, ts->rx, 1);
+	}
+	if (!ret) {
+		ahts_reset_release(ts);
+		/* The first NOP after power-up can come back shifted. */
+		for (i = 0; i < 2; i++) {
+			ret = ahts_hbpp_detect(ts);
+			if (ret != -ENODEV)
+				break;
+		}
+	}
+	if (ret) {
+		spi->max_speed_hz = hz;
+		ahts_set_mode(ts, ts->hbpp_mode);
+		return ret;
+	}
+	ts->hbpp_mode = SPI_MODE_0;
+	ts->replaced = true;
+	dev_info(&spi->dev, "bootloader answers in SPI mode 0 at %u Hz: replacement screen\n",
+		 spi->max_speed_hz);
+	return 0;
 }
 
 static int ahts_boot(struct apple_hidspi_ts *ts)
@@ -693,6 +758,10 @@ static int ahts_boot(struct apple_hidspi_ts *ts)
 			ahts_reset_release(ts);
 			attempt++;
 			ret = ahts_hbpp_detect(ts);
+		}
+		if (ret == -ENODEV && ts->variant->replaced_hz && !ts->replaced) {
+			attempt++;
+			ret = ahts_hbpp_detect_replaced(ts);
 		}
 		if (ctlr->auto_runtime_pm)
 			pm_runtime_put_autosuspend(ctlr->dev.parent);
@@ -799,6 +868,17 @@ static int ahts_k1_write(struct apple_hidspi_ts *ts)
 	return ret;
 }
 
+/*
+ * A host packet. A replacement screen's controller ignores those without the
+ * firmware's own padding in front.
+ */
+static void ahts_clear_tx(struct apple_hidspi_ts *ts)
+{
+	memset(ts->tx, 0, HIDSPI_XFER);
+	if (ts->replaced)
+		put_unaligned_le32(HIDSPI_PAD_WORD, ts->tx);
+}
+
 static int ahts_request_surface(struct apple_hidspi_ts *ts)
 {
 	u8 *pkt = ts->tx + HIDSPI_PAD, *h = pkt + 8;
@@ -807,7 +887,7 @@ static int ahts_request_surface(struct apple_hidspi_ts *ts)
 	int ret;
 
 	guard(mutex)(&ts->lock);
-	memset(ts->tx, 0, HIDSPI_XFER);
+	ahts_clear_tx(ts);
 	pkt[0] = HIDSPI_WRITE;
 	pkt[1] = HIDSPI_DEV_TOUCH;
 	put_unaligned_le16(10, pkt + 6);
@@ -839,7 +919,7 @@ static int ahts_set_feature(struct apple_hidspi_ts *ts, u8 id, const u8 *buf,
 		return -EMSGSIZE;
 
 	guard(mutex)(&ts->lock);
-	memset(ts->tx, 0, HIDSPI_XFER);
+	ahts_clear_tx(ts);
 	pkt[0] = HIDSPI_WRITE;
 	pkt[1] = HIDSPI_DEV_TOUCH;
 	put_unaligned_le16(10 + len, pkt + 6);
@@ -918,7 +998,7 @@ static int ahts_k1_power_msg(struct apple_hidspi_ts *ts, u8 cmd, u8 state,
 	 * position for these messages is inferred from K1 report writes.
 	 */
 	guard(mutex)(&ts->lock);
-	memset(ts->tx, 0, HIDSPI_XFER);
+	ahts_clear_tx(ts);
 	pkt[0] = HIDSPI_SYSTEM;
 	pkt[1] = HIDSPI_DEV_INFO;
 	put_unaligned_le16(4, pkt + 6);
@@ -1461,12 +1541,13 @@ static void ahts_power_off_action(void *data)
 }
 
 /* What the host clocks out while it only reads. */
-static void ahts_fill_idle(const struct ahts_variant *v, u8 *tx)
+static void ahts_fill_idle(struct apple_hidspi_ts *ts)
 {
-	u8 *pkt = tx + HIDSPI_PAD;
+	const struct ahts_variant *v = ts->variant;
+	u8 *tx = ts->irq_tx, *pkt = tx + HIDSPI_PAD;
 
 	memset(tx, v->idle_fill, HIDSPI_XFER);
-	if (!v->idle_packet)
+	if (!v->idle_packet && !ts->replaced)
 		return;
 	memset(pkt, 0, HIDSPI_PKT);
 	put_unaligned_le32(HIDSPI_PAD_WORD, tx);
@@ -1493,6 +1574,7 @@ static int ahts_probe(struct spi_device *spi)
 	ts->spi = spi;
 	spi_set_drvdata(spi, ts);
 	ts->variant = v;
+	ts->hbpp_mode = v->hbpp_mode;
 	ts->min_x = v->min_sx;
 	ts->max_x = v->max_sx;
 	ts->min_y = v->min_sy;
@@ -1512,7 +1594,6 @@ static int ahts_probe(struct spi_device *spi)
 	if (!ts->tx || !ts->rx || !ts->irq_tx || !ts->irq_rx || !ts->last ||
 	    !ts->status)
 		return -ENOMEM;
-	ahts_fill_idle(v, ts->irq_tx);
 
 	for (i = 0; i < MAX_SUPPLIES && v->supplies[i]; i++) {
 		ts->supplies[i] = devm_regulator_get(dev, v->supplies[i]);
@@ -1569,6 +1650,7 @@ static int ahts_probe(struct spi_device *spi)
 	ret = ahts_boot(ts);
 	if (ret)
 		return ret;
+	ahts_fill_idle(ts);
 
 	ts->polled = v->polled || spi->irq <= 0;
 	if (ts->polled) {
@@ -1837,6 +1919,7 @@ static const struct ahts_variant ahts_n841 = {
 	.status_stage = true,
 	.idle_fill = 0xff,
 	.read_ack = true,
+	.replaced_hz = 4000000,
 	.max_x = 827,
 	.max_y = 1791,
 	/* What the firmware's surface descriptor gives on an iPhone XR. */
