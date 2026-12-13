@@ -28,6 +28,7 @@ properties:
       - items:
           - enum:
               - apple,august-pmic-bl
+              - apple,d2483-pmic-bl
               - apple,d2652-pmic-bl
           - const: apple,aria-pmic-bl
       - const: apple,anya-pmic-bl
