@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config VIDEO_APPLE_AVD
+	tristate "Apple T8015 video decoder (AVD)"
+	depends on VIDEO_DEV && IOMMU_API
+	depends on ARCH_APPLE || COMPILE_TEST
+	select CRYPTO_LIB_SHA256
+	select FW_LOADER
+	select MEDIA_CONTROLLER
+	select VIDEOBUF2_DMA_CONTIG
+	select V4L2_MEM2MEM_DEV
+	help
+	  Stateless HEVC decoding on the first generation of Apple's video
+	  decoder, present on the A11. The decoder runs a Cortex-M3 firmware
+	  image from apple/avd-t8015.bin. It is independent of the AVE encoder
+	  and of the PowerVR VXD decoder.
+
+	  To compile this driver as a module, choose M here. The module will
+	  be called apple-avd.
