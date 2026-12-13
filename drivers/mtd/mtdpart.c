@@ -48,7 +48,7 @@ static struct mtd_info *allocate_partition(struct mtd_info *parent,
 	u64 parent_size = mtd_is_partition(parent) ?
 			  parent->part.size : parent->size;
 	struct mtd_info *child;
-	u32 remainder;
+	u32 remainder, erase_group;
 	char *name;
 	u64 tmp;
 
@@ -169,6 +169,32 @@ static struct mtd_info *allocate_partition(struct mtd_info *parent,
 	} else {
 		/* Single erase size */
 		child->erasesize = master->erasesize;
+	}
+
+	/*
+	 * The on-disk format of a fixed NOR partition may use groups of
+	 * physical eraseblocks. This does not change the master's geometry.
+	 */
+	if (part->of_node &&
+	    of_property_present(part->of_node, "linux,erase-block-size")) {
+		if (of_property_read_u32(part->of_node, "linux,erase-block-size",
+					 &erase_group) ||
+		    child->type != MTD_NORFLASH || parent->numeraseregions > 1 ||
+		    !parent->erasesize || !child->part.size ||
+		    !is_power_of_2(erase_group) || erase_group < parent->erasesize ||
+		    erase_group % parent->erasesize ||
+		    !IS_ALIGNED(mtd_get_master_ofs(child, 0), erase_group) ||
+		    !IS_ALIGNED(child->part.size, erase_group)) {
+			pr_err("mtd: invalid erase block size for partition %s\n",
+			       child->name);
+			free_partition(child);
+			return ERR_PTR(-EINVAL);
+		}
+		child->erasesize = erase_group;
+		child->part.grouped_erase = erase_group != master->erasesize;
+	} else if (mtd_is_partition(parent) && parent->part.grouped_erase) {
+		child->erasesize = parent->erasesize;
+		child->part.grouped_erase = true;
 	}
 
 	/*

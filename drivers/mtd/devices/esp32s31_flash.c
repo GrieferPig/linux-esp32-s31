@@ -9,6 +9,7 @@
 
 #include <linux/io.h>
 #include <linux/irqflags.h>
+#include <linux/ktime.h>
 #include <linux/cpu.h>
 #include <linux/mutex.h>
 #include <linux/module.h>
@@ -23,6 +24,8 @@
 
 #include <linux/soc/espressif/esp32s31-cache.h>
 
+#include "esp32_flash_geometry.h"
+
 #define ESP32S31_FLASH_WRITE_SIZE	32
 #define ESP32S31_SBI_EXT_FLASH		0x09000000
 #define ESP32S31_SBI_FLASH_WRITE	0
@@ -31,6 +34,13 @@
 #define ESP32S31_SBI_FLASH_PARK		3
 #define ESP32S31_SBI_FLASH_PARK_STATUS	4
 #define ESP32S31_SBI_FLASH_RELEASE	5
+#define ESP32S31_SBI_FLASH_GET_JEDEC_ID	6
+#define ESP32S31_SBI_FLASH_GET_4B_SIZE	7
+#define ESP32S31_SBI_FLASH_READ4	8
+#define ESP32S31_SBI_FLASH_WRITE4	9
+#define ESP32S31_SBI_FLASH_ERASE4	10
+#define ESP32S31_FLASH_FIFO_BYTES	64
+#define ESP32S31_FLASH_PARK_TIMEOUT_NS	(100ULL * NSEC_PER_MSEC)
 /* SPL maps the complete flash linearly, without a raw-offset bias. */
 #define ESP32S31_FLASH_XIP_BASE		0x40000000
 #define ESP32S31_FLASH_XIP_SIZE		0x01000000
@@ -41,6 +51,7 @@ struct esp32s31_flash {
 	phys_addr_t phys_base;
 	struct mtd_info mtd;
 	u32 raw_offset;
+	u32 mapped_size;
 	struct mutex lock;
 };
 
@@ -58,11 +69,12 @@ static void esp32s31_flash_park_peer(void *unused)
 }
 
 static struct sbiret esp32s31_flash_ecall(unsigned long funcid, u32 address,
-					  const void *buffer, u32 length)
+					  void *buffer, u32 length)
 {
 	struct sbiret ret, release;
 	int cpu, peer, error;
 	bool queued = false;
+	u64 deadline;
 
 	cpus_read_lock();
 	cpu = get_cpu();
@@ -82,6 +94,7 @@ static struct sbiret esp32s31_flash_ecall(unsigned long funcid, u32 address,
 		goto release_peer;
 	}
 	queued = true;
+	deadline = ktime_get_mono_fast_ns() + ESP32S31_FLASH_PARK_TIMEOUT_NS;
 	for (;;) {
 		ret = sbi_ecall(ESP32S31_SBI_EXT_FLASH,
 				ESP32S31_SBI_FLASH_PARK_STATUS,
@@ -90,6 +103,10 @@ static struct sbiret esp32s31_flash_ecall(unsigned long funcid, u32 address,
 			goto release_peer;
 		if (ret.value & 1)
 			break;
+		if (ktime_get_mono_fast_ns() >= deadline) {
+			ret = (struct sbiret){ .error = -1, .value = 2 };
+			goto release_peer;
+		}
 		/* A remote TLB caller can be waiting for this CPU while it is
 		 * arranging the park. Service incoming IRQs through their normal
 		 * handlers if CLIC's sentinel has delayed hardware entry.
@@ -112,34 +129,62 @@ out:
 	return ret;
 }
 
-static int esp32s31_flash_read(struct mtd_info *mtd, loff_t from,
-				       size_t len, size_t *retlen, u_char *buf)
-{
-	struct esp32s31_flash *flash = container_of(mtd, struct esp32s31_flash, mtd);
-
-	if (from < 0 || from >= mtd->size || len > mtd->size - from)
-		return -EINVAL;
-
-	/* Readers must not observe a program/erase before cache invalidation. */
-	mutex_lock(&flash->lock);
-	memcpy_fromio(buf, flash->base + from, len);
-	mutex_unlock(&flash->lock);
-	*retlen = len;
-	return 0;
-}
-
 static int esp32s31_flash_rom_result(const char *operation, struct sbiret ret)
 {
 	int result = ret.error ? ret.value ?: 1 : ret.value;
 
 	if (!result)
 		return 0;
-	pr_err("esp32s31-flash: ROM %s failed: SBI error %ld, result %#x\n",
+	pr_err("esp32s31-flash: %s failed: SBI error %ld, result %#x\n",
 	       operation, ret.error, result);
 	return result == 2 ? -ETIMEDOUT : -EIO;
 }
 
-static int esp32s31_flash_program(u32 address, const u32 *buffer, u32 length)
+static int esp32s31_flash_read(struct mtd_info *mtd, loff_t from,
+			       size_t len, size_t *retlen, u_char *buf)
+{
+	struct esp32s31_flash *flash = container_of(mtd, struct esp32s31_flash, mtd);
+	u8 *bounce = NULL;
+	size_t bytes;
+	int ret = 0;
+
+	if (from < 0 || from > mtd->size || len > mtd->size - from)
+		return -EINVAL;
+	if (from + len > flash->mapped_size) {
+		bounce = kmalloc(ESP32S31_FLASH_FIFO_BYTES, GFP_KERNEL);
+		if (!bounce)
+			return -ENOMEM;
+	}
+
+	mutex_lock(&flash->lock);
+	if (from < flash->mapped_size) {
+		bytes = min_t(size_t, len, flash->mapped_size - from);
+		memcpy_fromio(buf, flash->base + from, bytes);
+		from += bytes;
+		len -= bytes;
+		buf += bytes;
+		*retlen += bytes;
+	}
+	while (len) {
+		bytes = min_t(size_t, len, ESP32S31_FLASH_FIFO_BYTES);
+		ret = esp32s31_flash_rom_result("read4",
+			esp32s31_flash_ecall(ESP32S31_SBI_FLASH_READ4,
+					     flash->raw_offset + from, bounce, bytes));
+		if (ret)
+			break;
+		memcpy(buf, bounce, bytes);
+		from += bytes;
+		len -= bytes;
+		buf += bytes;
+		*retlen += bytes;
+		cond_resched();
+	}
+	mutex_unlock(&flash->lock);
+	kfree(bounce);
+	return ret;
+}
+
+static int esp32s31_flash_program(u32 address, u32 *buffer, u32 length)
 {
 	struct sbiret ret = esp32s31_flash_ecall(ESP32S31_SBI_FLASH_WRITE,
 						address, buffer, length);
@@ -165,27 +210,38 @@ static int esp32s31_flash_write(struct mtd_info *mtd, loff_t to, size_t len,
 	if (to < 0 || to >= mtd->size || len > mtd->size - to)
 		return -EINVAL;
 
-	write_buf = kmalloc(ESP32S31_FLASH_WRITE_SIZE + 3, GFP_KERNEL);
+	write_buf = kmalloc(ESP32S31_FLASH_FIFO_BYTES, GFP_KERNEL);
 	if (!write_buf)
 		return -ENOMEM;
 
 	mutex_lock(&flash->lock);
 	while (len) {
-		u32 aligned_to = round_down((u32)to, 4);
-		u32 head = (u32)to - aligned_to;
-		u32 bytes = min_t(size_t, len, ESP32S31_FLASH_WRITE_SIZE - head);
-		u32 write_len = round_up(head + bytes, 4);
+		u32 bytes;
 
-		memcpy_fromio(write_buf, flash->base + aligned_to, write_len);
-		memcpy(write_buf + head, buf, bytes);
-		ret = esp32s31_flash_program(flash->raw_offset + aligned_to,
-					     (const u32 *)write_buf,
-					     write_len);
-		if (ret)
-			break;
-		/* phys_base is the CPU-visible identity base, not a flash offset. */
-		ret = esp32s31_cache_invalidate(flash->phys_base + aligned_to,
-					       write_len);
+		if (to >= flash->mapped_size) {
+			bytes = min_t(size_t, len, ESP32S31_FLASH_FIFO_BYTES);
+			bytes = min_t(u32, bytes, 256 - (to & 255));
+			memcpy(write_buf, buf, bytes);
+			ret = esp32s31_flash_rom_result("write4",
+				esp32s31_flash_ecall(ESP32S31_SBI_FLASH_WRITE4,
+					flash->raw_offset + to, write_buf, bytes));
+		} else {
+			u32 aligned_to = round_down((u32)to, 4);
+			u32 head = (u32)to - aligned_to;
+			u32 write_len;
+
+			bytes = min_t(size_t, len, ESP32S31_FLASH_WRITE_SIZE - head);
+			bytes = min_t(u32, bytes, flash->mapped_size - to);
+			write_len = round_up(head + bytes, 4);
+
+			memcpy_fromio(write_buf, flash->base + aligned_to, write_len);
+			memcpy(write_buf + head, buf, bytes);
+			ret = esp32s31_flash_program(flash->raw_offset + aligned_to,
+					     (u32 *)write_buf, write_len);
+			if (!ret)
+				ret = esp32s31_cache_invalidate(flash->phys_base + aligned_to,
+							       write_len);
+		}
 		if (ret)
 			break;
 		to += bytes;
@@ -204,23 +260,36 @@ static int esp32s31_flash_erase(struct mtd_info *mtd, struct erase_info *instr)
 	u64 offset = instr->addr, len = instr->len;
 	int ret = 0;
 
-	if (!len || offset & (mtd->erasesize - 1) || len & (mtd->erasesize - 1))
+	if (!len || offset >= mtd->size || len > mtd->size - offset ||
+	    offset & (mtd->erasesize - 1) || len & (mtd->erasesize - 1))
 		return -EINVAL;
 
 	mutex_lock(&flash->lock);
 	while (len) {
-		ret = esp32s31_flash_erase_rom(flash->raw_offset + offset,
-					       mtd->erasesize);
-		if (ret) {
-			instr->fail_addr = offset;
-			break;
+		if (offset >= flash->mapped_size) {
+			u32 sector;
+
+			for (sector = 0; sector < mtd->erasesize; sector += SZ_4K) {
+				ret = esp32s31_flash_rom_result("erase4",
+					esp32s31_flash_ecall(ESP32S31_SBI_FLASH_ERASE4,
+						flash->raw_offset + offset + sector,
+						NULL, SZ_4K));
+				if (ret) {
+					instr->fail_addr = offset + sector;
+					break;
+				}
+			}
+		} else {
+			ret = esp32s31_flash_erase_rom(flash->raw_offset + offset,
+						       mtd->erasesize);
+			if (!ret)
+				ret = esp32s31_cache_invalidate(flash->phys_base + offset,
+							       mtd->erasesize);
+			if (ret)
+				instr->fail_addr = offset;
 		}
-		ret = esp32s31_cache_invalidate(flash->phys_base + offset,
-					       mtd->erasesize);
-		if (ret) {
-			instr->fail_addr = offset;
+		if (ret)
 			break;
-		}
 		offset += mtd->erasesize;
 		len -= mtd->erasesize;
 		cond_resched();
@@ -233,6 +302,9 @@ static int esp32s31_flash_probe(struct platform_device *pdev)
 {
 	struct esp32s31_flash *flash;
 	struct resource *res;
+	struct sbiret id, access;
+	u32 physical_size, mapped_size;
+	bool read_only = of_property_read_bool(pdev->dev.of_node, "read-only");
 	int ret;
 
 	flash = devm_kzalloc(&pdev->dev, sizeof(*flash), GFP_KERNEL);
@@ -249,6 +321,18 @@ static int esp32s31_flash_probe(struct platform_device *pdev)
 				     "Flash MMU resource must be 0x%08x..0x%08x\n",
 				     ESP32S31_FLASH_XIP_BASE,
 				     ESP32S31_FLASH_XIP_BASE + ESP32S31_FLASH_XIP_SIZE);
+	id = sbi_ecall(ESP32S31_SBI_EXT_FLASH,
+		       ESP32S31_SBI_FLASH_GET_JEDEC_ID, 0, 0, 0, 0, 0, 0);
+	if (id.error)
+		return dev_err_probe(&pdev->dev, sbi_err_map_linux_errno(id.error),
+				     "OpenSBI JEDEC query failed\n");
+	physical_size = esp32_flash_jedec_size(id.value);
+	if (!physical_size)
+		return dev_err_probe(&pdev->dev, -ENODEV, "unsupported JEDEC ID %#lx\n",
+				     id.value);
+	mapped_size = min_t(u32, physical_size, resource_size(res));
+	dev_info(&pdev->dev, "JEDEC %06lx: %u KiB physical, %u KiB XIP-accessible\n",
+		 id.value, physical_size / SZ_1K, mapped_size / SZ_1K);
 	flash->base = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(flash->base))
 		return PTR_ERR(flash->base);
@@ -257,14 +341,28 @@ static int esp32s31_flash_probe(struct platform_device *pdev)
 
 	flash->mtd.type = MTD_NORFLASH;
 	flash->mtd.flags = MTD_CAP_NORFLASH;
-	flash->mtd.size = resource_size(res);
-	/* JFFS2 requires an 8 KiB minimum erase sector on this NOR. */
-	flash->mtd.erasesize = SZ_8K;
+	if (read_only)
+		flash->mtd.flags = (flash->mtd.flags & ~MTD_WRITEABLE) | MTD_NO_ERASE;
+	flash->mapped_size = mapped_size;
+	flash->mtd.size = mapped_size;
+	if (physical_size > mapped_size) {
+		access = sbi_ecall(ESP32S31_SBI_EXT_FLASH,
+				  ESP32S31_SBI_FLASH_GET_4B_SIZE, 0, 0, 0, 0, 0, 0);
+		if (access.error)
+			return dev_err_probe(&pdev->dev,
+					     sbi_err_map_linux_errno(access.error),
+					     "OpenSBI four-byte capability query failed\n");
+		if (access.value == physical_size)
+			flash->mtd.size = physical_size;
+	}
+	flash->mtd.erasesize = SZ_4K;
 	flash->mtd.writesize = 1;
 	flash->mtd.writebufsize = 1;
 	flash->mtd._read = esp32s31_flash_read;
-	flash->mtd._write = esp32s31_flash_write;
-	flash->mtd._erase = esp32s31_flash_erase;
+	if (!read_only) {
+		flash->mtd._write = esp32s31_flash_write;
+		flash->mtd._erase = esp32s31_flash_erase;
+	}
 	flash->mtd.owner = THIS_MODULE;
 	flash->mtd.dev.parent = &pdev->dev;
 	flash->mtd.name = dev_name(&pdev->dev);
@@ -276,8 +374,9 @@ static int esp32s31_flash_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, ret, "failed to register MTD device\n");
 
 	platform_set_drvdata(pdev, flash);
-	dev_info(&pdev->dev, "registered %llu KiB writable XIP Flash MTD window\n",
-		 (unsigned long long)(flash->mtd.size / SZ_1K));
+	dev_info(&pdev->dev, "registered %llu KiB %s Flash MTD\n",
+		 (unsigned long long)(flash->mtd.size / SZ_1K),
+		 read_only ? "read-only" : "writable");
 	return 0;
 }
 

@@ -1443,6 +1443,10 @@ int mtd_erase(struct mtd_info *mtd, struct erase_info *instr)
 
 	if (instr->addr >= mtd->size || instr->len > mtd->size - instr->addr)
 		return -EINVAL;
+	if (mtd_is_partition(mtd) && mtd->part.grouped_erase &&
+	    (!IS_ALIGNED(instr->addr, mtd->erasesize) ||
+	     !IS_ALIGNED(instr->len, mtd->erasesize)))
+		return -EINVAL;
 	if (!(mtd->flags & MTD_WRITEABLE))
 		return -EROFS;
 
