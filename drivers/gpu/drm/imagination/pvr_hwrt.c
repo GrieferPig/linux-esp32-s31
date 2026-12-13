@@ -241,26 +241,19 @@ hwrtdata_common_init(void *cpu_ptr, void *priv)
 	memcpy(cpu_ptr, &hwrt->common, sizeof(hwrt->common));
 }
 
-static int
-hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
-			      struct drm_pvr_ioctl_create_hwrt_dataset_args *args,
-			      struct pvr_hwrt_dataset *hwrt)
+int
+pvr_hwrt_compute_tile_regs(struct pvr_device *pvr_dev,
+			   u32 width, u32 height, u32 samples,
+			   u32 tile_size_x, u32 tile_size_y,
+			   struct pvr_hwrt_tile_regs *out)
 {
-	struct drm_pvr_create_hwrt_geom_data_args *geom_data_args = &args->geom_data_args;
-	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
-	struct pvr_rt_mtile_info info;
+	struct pvr_rt_mtile_info info = {
+		.tile_size_x = tile_size_x,
+		.tile_size_y = tile_size_y,
+		.num_tiles_x = DIV_ROUND_UP(width, tile_size_x),
+		.num_tiles_y = DIV_ROUND_UP(height, tile_size_y),
+	};
 	int err;
-
-	err = PVR_FEATURE_VALUE(pvr_dev, tile_size_x, &info.tile_size_x);
-	if (WARN_ON(err))
-		return err;
-
-	err = PVR_FEATURE_VALUE(pvr_dev, tile_size_y, &info.tile_size_y);
-	if (WARN_ON(err))
-		return err;
-
-	info.num_tiles_x = DIV_ROUND_UP(args->width, info.tile_size_x);
-	info.num_tiles_y = DIV_ROUND_UP(args->height, info.tile_size_y);
 
 	if (PVR_HAS_FEATURE(pvr_dev, simple_parameter_format_version)) {
 		u32 parameter_format;
@@ -296,6 +289,50 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 		info.tile_max_y = info.num_tiles_y - 1;
 	}
 
+	out->mtile_stride = info.mtile_x[0] * info.mtile_y[0];
+	out->te_screen =
+		((info.tile_max_x << ROGUE_CR_TE_SCREEN_XMAX_SHIFT) &
+		 ~ROGUE_CR_TE_SCREEN_XMAX_CLRMSK) |
+		((info.tile_max_y << ROGUE_CR_TE_SCREEN_YMAX_SHIFT) &
+		 ~ROGUE_CR_TE_SCREEN_YMAX_CLRMSK);
+	out->te_mtile1 =
+		((info.mtile_x[0] << ROGUE_CR_TE_MTILE1_X1_SHIFT) & ~ROGUE_CR_TE_MTILE1_X1_CLRMSK) |
+		((info.mtile_x[1] << ROGUE_CR_TE_MTILE1_X2_SHIFT) & ~ROGUE_CR_TE_MTILE1_X2_CLRMSK) |
+		((info.mtile_x[2] << ROGUE_CR_TE_MTILE1_X3_SHIFT) & ~ROGUE_CR_TE_MTILE1_X3_CLRMSK);
+	out->te_mtile2 =
+		((info.mtile_y[0] << ROGUE_CR_TE_MTILE2_Y1_SHIFT) & ~ROGUE_CR_TE_MTILE2_Y1_CLRMSK) |
+		((info.mtile_y[1] << ROGUE_CR_TE_MTILE2_Y2_SHIFT) & ~ROGUE_CR_TE_MTILE2_Y2_CLRMSK) |
+		((info.mtile_y[2] << ROGUE_CR_TE_MTILE2_Y3_SHIFT) & ~ROGUE_CR_TE_MTILE2_Y3_CLRMSK);
+
+	return get_cr_isp_mtile_size_val(pvr_dev, samples, &info,
+					 &out->isp_mtile_size);
+}
+
+static int
+hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
+			      struct drm_pvr_ioctl_create_hwrt_dataset_args *args,
+			      struct pvr_hwrt_dataset *hwrt)
+{
+	struct drm_pvr_create_hwrt_geom_data_args *geom_data_args = &args->geom_data_args;
+	struct pvr_device *pvr_dev = pvr_file->pvr_dev;
+	struct pvr_hwrt_tile_regs tile_regs;
+	u32 tile_size_x, tile_size_y;
+	int err;
+
+	err = PVR_FEATURE_VALUE(pvr_dev, tile_size_x, &tile_size_x);
+	if (WARN_ON(err))
+		return err;
+
+	err = PVR_FEATURE_VALUE(pvr_dev, tile_size_y, &tile_size_y);
+	if (WARN_ON(err))
+		return err;
+
+	err = pvr_hwrt_compute_tile_regs(pvr_dev, args->width, args->height,
+					 args->samples, tile_size_x, tile_size_y,
+					 &tile_regs);
+	if (err)
+		return err;
+
 	hwrt->common.geom_caches_need_zeroing = false;
 
 	hwrt->common.isp_merge_lower_x = args->isp_merge_lower_x;
@@ -315,7 +352,7 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 	if (err)
 		return err;
 
-	hwrt->common.mtile_stride = info.mtile_x[0] * info.mtile_y[0];
+	hwrt->common.mtile_stride = tile_regs.mtile_stride;
 
 	err = get_cr_te_aa_val(pvr_dev, args->samples, &hwrt->common.teaa);
 	if (err)
@@ -327,24 +364,10 @@ hwrt_init_common_fw_structure(struct pvr_file *pvr_file,
 		(((args->height - 1) << ROGUE_CR_PPP_SCREEN_PIXYMAX_SHIFT) &
 		 ~ROGUE_CR_PPP_SCREEN_PIXYMAX_CLRMSK);
 
-	hwrt->common.te_screen =
-		((info.tile_max_x << ROGUE_CR_TE_SCREEN_XMAX_SHIFT) &
-		 ~ROGUE_CR_TE_SCREEN_XMAX_CLRMSK) |
-		((info.tile_max_y << ROGUE_CR_TE_SCREEN_YMAX_SHIFT) &
-		 ~ROGUE_CR_TE_SCREEN_YMAX_CLRMSK);
-	hwrt->common.te_mtile1 =
-		((info.mtile_x[0] << ROGUE_CR_TE_MTILE1_X1_SHIFT) & ~ROGUE_CR_TE_MTILE1_X1_CLRMSK) |
-		((info.mtile_x[1] << ROGUE_CR_TE_MTILE1_X2_SHIFT) & ~ROGUE_CR_TE_MTILE1_X2_CLRMSK) |
-		((info.mtile_x[2] << ROGUE_CR_TE_MTILE1_X3_SHIFT) & ~ROGUE_CR_TE_MTILE1_X3_CLRMSK);
-	hwrt->common.te_mtile2 =
-		((info.mtile_y[0] << ROGUE_CR_TE_MTILE2_Y1_SHIFT) & ~ROGUE_CR_TE_MTILE2_Y1_CLRMSK) |
-		((info.mtile_y[1] << ROGUE_CR_TE_MTILE2_Y2_SHIFT) & ~ROGUE_CR_TE_MTILE2_Y2_CLRMSK) |
-		((info.mtile_y[2] << ROGUE_CR_TE_MTILE2_Y3_SHIFT) & ~ROGUE_CR_TE_MTILE2_Y3_CLRMSK);
-
-	err = get_cr_isp_mtile_size_val(pvr_dev, args->samples, &info,
-					&hwrt->common.isp_mtile_size);
-	if (err)
-		return err;
+	hwrt->common.te_screen = tile_regs.te_screen;
+	hwrt->common.te_mtile1 = tile_regs.te_mtile1;
+	hwrt->common.te_mtile2 = tile_regs.te_mtile2;
+	hwrt->common.isp_mtile_size = tile_regs.isp_mtile_size;
 
 	hwrt->common.tpc_stride = geom_data_args->tpc_stride;
 	hwrt->common.tpc_size = geom_data_args->tpc_size;
