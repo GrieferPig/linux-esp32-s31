@@ -20,7 +20,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,t8030-dwc3
+            enum:
+              - apple,t8027-dwc3
+              - apple,t8030-dwc3
     then:
       properties:
         dr_mode:
@@ -42,6 +44,7 @@ properties:
           - enum:
               - apple,t6000-dwc3
               - apple,t6020-dwc3
+              - apple,t8027-dwc3
               - apple,t8030-dwc3
               - apple,t8112-dwc3
           - const: apple,t8103-dwc3
