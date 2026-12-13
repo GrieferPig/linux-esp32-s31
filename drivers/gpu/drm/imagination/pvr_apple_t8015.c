@@ -566,15 +566,21 @@ static bool pvr_apple_t8015_fault_recorded(struct pvr_apple *apple)
 	return heap_read32(apple, pvr_apple_g10p_fault_record()) != 0;
 }
 
-/* Fender in a running perf state, no transition: RGX may be accessed */
+/* Fender in a running perf state, after any DVFS switch: RGX may be accessed */
 static bool pvr_apple_t8015_rgx_up(struct pvr_apple *apple)
 {
 	u32 ctrl = readl(apple->fender + FENDER_CTRL);
-	u32 power = readl(apple->fender + FENDER_POWER_STATE);
-	u32 state = power & 0xf;
+	u32 power, state;
 
-	return !(ctrl & BIT(29)) && !(power & FENDER_POWER_REQUEST) && state &&
-	       state <= FENDER_PERF_STATE_MAX;
+	if (ctrl & BIT(29))
+		return false;
+
+	if (readl_poll_timeout_atomic(apple->fender + FENDER_POWER_STATE, power,
+				      !(power & FENDER_POWER_REQUEST), 10, 5000))
+		return false;
+
+	state = power & 0xf;
+	return state && state <= apple->perf_state_max;
 }
 
 /*
