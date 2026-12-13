@@ -160,15 +160,17 @@
  * LDO rails (LDO 19 analog + LDO 0 digital), and PMU GPIO 0 32 kHz clock
  * (/arm-io/pwm is absent on K93aAP).
  *
- * firmware-name is provisionally "K93.mtprops" until Phase 2 decrypted 12H321
- * rootfs confirms whether iPad2,4 ships K93a.mtprops or K93.mtprops.
+ * firmware-name "K93a.mtprops" matches the iPad2,4 iOS 8.4.1 (12H321) rootfs
+ * (usr/share/firmware/multitouch/K93a.mtprops). m1n1 transplants per-unit
+ * multi-touch-calibration from the live ADT into apple,z2-cal-blob via the
+ * touchscreen0 alias.
  */
 &spi1 {
 	touchscreen: touch@0 {
 		compatible = "apple,k93-z2-multitouch";
 		reg = <0>;
 		spi-max-frequency = <5000000>;
-		firmware-name = "K93.mtprops";
+		firmware-name = "K93a.mtprops";
 		apple,firmware-execute-address = <0x10001800>;
 		apple,calibration-address = <0x1000c000>;
 		apple,fll-mval = <0x18da>;
