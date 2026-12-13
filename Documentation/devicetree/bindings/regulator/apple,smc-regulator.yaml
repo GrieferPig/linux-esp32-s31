@@ -20,6 +20,7 @@ properties:
     enum:
       - apple,t8015-smc-regulator
       - apple,t8020-smc-regulator
+      - apple,t8027-smc-regulator
       - apple,t8030-smc-regulator
 
 patternProperties:
@@ -43,6 +44,12 @@ patternProperties:
     unevaluatedProperties: false
     description: Wi-Fi and Bluetooth module power (WL_REG_ON)
 
+  "^bt-power$":
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    description: Bluetooth module power enable
+
 required:
   - compatible
 
@@ -55,6 +62,7 @@ allOf:
       patternProperties:
         "^touch-(core|clock|ana|ldo)$": false
         "^wlan-reg-on$": false
+        "^bt-power$": false
     else:
       patternProperties:
         "^mesa-(1v8|3v0)$": false
@@ -65,6 +73,21 @@ allOf:
     then:
       patternProperties:
         "^wlan-reg-on$": false
+        "^bt-power$": false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8027-smc-regulator
+    then:
+      patternProperties:
+        "^touch-(core|clock|ana|ldo)$": false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8030-smc-regulator
+    then:
+      patternProperties:
+        "^bt-power$": false
 
 additionalProperties: false
 
