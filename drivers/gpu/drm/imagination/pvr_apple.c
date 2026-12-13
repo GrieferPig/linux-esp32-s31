@@ -727,6 +727,8 @@ static int pvr_apple_gpu_pages_init(struct pvr_apple *apple)
 	return 0;
 }
 
+static void pvr_apple_write_out(struct pvr_apple *apple, enum pvr_apple_engine engine);
+
 static void pvr_apple_switch_vm(struct pvr_apple *apple, struct pvr_vm_context *vm_ctx)
 {
 	struct pvr_device *pvr_dev = apple->pvr_dev;
@@ -736,6 +738,10 @@ static void pvr_apple_switch_vm(struct pvr_apple *apple, struct pvr_vm_context *
 	lockdep_assert_held(&apple->submit_lock);
 	if (root == apple->vm_root)
 		return;
+	if (apple->chip->write_out) {
+		pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
+		pvr_apple_write_out(apple, APPLE_ENGINE_COMPUTE);
+	}
 	if (apple->chip->switch_vm) {
 		apple->chip->switch_vm(apple, root);
 	} else {
@@ -2184,12 +2190,14 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 				  enum pvr_apple_engine engine, const void *job,
 				  struct pvr_free_list *fl)
 {
+	bool vm_switch;
 	u32 seq;
 	int err;
 
 	mutex_lock(&apple->submit_lock);
 	err = pvr_apple_wait_engine(apple, engine, pvr_apple_engine_last(apple, engine), 5000000);
-	if (!err && pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root)
+	vm_switch = pvr_vm_get_page_table_root_addr(vm_ctx) != apple->vm_root;
+	if (!err && vm_switch)
 		err = pvr_apple_wait_idle(apple, 5000000);
 	if (err) {
 		dev_err(apple_dev(apple), "GPU did not retire its %s job\n",
@@ -2198,44 +2206,51 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 	}
 	/*
 	 * A fragment job's stamp is written before the firmware retires it, and
-	 * the retirement unregisters the free list (fw 0x13144: table[id] = 0,
-	 * current ids -1). The next geometry job registers it again when it is
-	 * dispatched, so it must not be dispatched before that: otherwise its
-	 * Start3D finds no free list and the firmware crashes (fw 0x1703c).
+	 * the retirement unregisters the free list (fw 0x13144 / 0x8d6c).
+	 * Before reusing a scene slot, wait for the fragment job on that slot
+	 * (frag_seq with one scene or on a VM switch, frag_seq - 1 with two
+	 * alternating scenes on the same VM) to retire.
 	 */
 	if (!err && engine == APPLE_ENGINE_GEOM) {
-		u32 retired;
+		bool two_scenes = !vm_switch && apple->chip->scenes > 1 &&
+				  (!apple->chip->vm_scenes ||
+				   apple->chip->vm_scenes(apple, vm_ctx) > 1);
+		u32 next_ta = apple->ta_seq + 1;
+		u32 wait_frag = two_scenes ? (next_ta > 2 ? next_ta - 2 : 0) : apple->frag_seq;
 
-		err = read_poll_timeout(pvr_apple_frag_retired, retired,
-					!((retired ^ apple->frag_seq) & 0xff), 20, 1000000, false,
-					apple);
-		if (err)
-			dev_err(apple_dev(apple), "firmware did not retire fragment job %u\n",
-				apple->frag_seq);
-		/*
-		 * The ring index advances before the retirement has unregistered
-		 * the free list: a geometry job dispatched in between had its
-		 * registration cleared, and the next Start3D loaded a null entry and
-		 * crashed the firmware (fw 0x16634, Hyprland every few thousand
-		 * renders). The retirement stamp is written after the unregister.
-		 */
-		if (!err) {
-			u32 events;
+		if (wait_frag) {
+			u32 retired;
 
-			err = read_poll_timeout(pvr_apple_frag_events, events,
-						(s32)(events - apple->frag_seq) >= 0, 20, 1000000, false,
-						apple);
-			if (err) {
+			err = read_poll_timeout(pvr_apple_frag_retired, retired,
+						(s8)((retired & 0xff) - (wait_frag & 0xff)) >= 0,
+						20, 1000000, false, apple);
+			if (err)
 				dev_err(apple_dev(apple),
-					"fragment job %u not retired (retirement stamp %u)\n",
-					apple->frag_seq, events);
-				err = 0;
+					"firmware did not retire fragment job %u\n",
+					wait_frag);
+			/*
+			 * The ring index advances before the retirement has unregistered
+			 * the free list; the retirement stamp is written after.
+			 */
+			if (!err) {
+				u32 events;
+
+				err = read_poll_timeout(pvr_apple_frag_events, events,
+							(s32)(events - wait_frag) >= 0,
+							20, 1000000, false, apple);
+				if (err) {
+					dev_err(apple_dev(apple),
+						"fragment job %u not retired (retirement stamp %u)\n",
+						wait_frag, events);
+					err = 0;
+				}
 			}
 		}
 	}
 	if (err)
 		goto out_unlock;
-	if (apple->chip->write_out && engine == APPLE_ENGINE_GEOM)
+	if (apple->chip->write_out && engine == APPLE_ENGINE_GEOM &&
+	    pvr_apple_engine_wb_done(apple, APPLE_ENGINE_FRAG) == apple->frag_seq)
 		pvr_apple_write_out(apple, APPLE_ENGINE_FRAG);
 	/*
 	 * A fragment job without its geometry job crashes the firmware: its
@@ -2251,11 +2266,12 @@ static int pvr_apple_queue_render(struct pvr_apple *apple, struct pvr_vm_context
 		goto out_unlock;
 	}
 	pvr_apple_switch_vm(apple, vm_ctx);
-	apple->geom_pending = engine == APPLE_ENGINE_GEOM;
 	if (engine == APPLE_ENGINE_GEOM) {
+		apple->geom_pending++;
 		seq = ++apple->ta_seq;
 		apple->chip->write_geom(apple, seq, job);
 	} else {
+		apple->geom_pending--;
 		seq = ++apple->frag_seq;
 		apple->chip->write_frag(apple, seq, job);
 	}
@@ -2614,7 +2630,7 @@ int pvr_apple_job_fw_deps(struct pvr_job *job, struct pvr_apple_fw_deps *deps,
 void pvr_apple_job_armed(struct pvr_job *job, struct dma_fence *finished)
 {
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
-	bool joint = apple->chip->scenes > 1 || (apple->chip->joint && apple->chip->joint(apple));
+	bool joint = apple->chip->joint ? apple->chip->joint(apple) : (apple->chip->scenes > 1);
 	struct dma_fence **last, *old;
 
 	job->apple_armed = ktime_get();	/* statistics: pvr_apple_job_ran() */
@@ -2681,7 +2697,7 @@ static int pvr_apple_fw_start(struct pvr_apple *apple)
 	apple->ta_seq = 0;
 	apple->frag_seq = 0;
 	apple->frag_events = 0;
-	apple->geom_pending = false;
+	apple->geom_pending = 0;
 	apple->fault_reported = false;
 	WRITE_ONCE(apple->fault, false);
 	return apple->chip->start(apple);

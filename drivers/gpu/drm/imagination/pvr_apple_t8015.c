@@ -109,6 +109,11 @@ struct pvr_apple_t8015 {
 	size_t win_next;	/* RTKit buffers are carved after the image */
 	dma_addr_t heap_dma;
 	bool rtk_idle;		/* RTKit's mailbox stopped while the GPU is off */
+	u32 fl_epoch;		/* per-VM shared free-list id (1..126) */
+	dma_addr_t fl_root;	/* VM root @fl_epoch belongs to; 0 after FW reset */
+	u32 fl_id_fifo[4];	/* TA -> FRAG fl_id handoff */
+	u8 fl_head;
+	u8 fl_tail;
 };
 
 static int pvr_apple_t8015_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
@@ -323,6 +328,9 @@ static int pvr_apple_t8015_start(struct pvr_apple *apple)
 	u32 ready;
 	int err;
 
+	t->fl_root = 0;
+	t->fl_head = 0;
+	t->fl_tail = 0;
 	memset(t->win + init, 0, PVR_APPLE_G10P_WINDOW_ALLOC - init);
 	memset(apple->heap, 0, PVR_APPLE_G10P_HEAP_SIZE);
 	pvr_apple_g10p_build(t->win, t->win_dma, apple->heap, t->heap_dma, apple->vm_root);
@@ -551,25 +559,60 @@ module_param(g10p_joint, bool, 0444);
 MODULE_PARM_DESC(g10p_joint,
 		 "A11: submit a fragment job right after its geometry job, the firmware holds the 3D until the TA is done; set at module load (default 0)");
 
+static bool g10p_scenes;
+module_param(g10p_scenes, bool, 0444);
+MODULE_PARM_DESC(g10p_scenes,
+		 "A11: alternate two TA/PM scene slots sharing a per-VM free list; requires g10p_joint=1 (default 0)");
+
 static bool pvr_apple_t8015_joint(struct pvr_apple *apple)
 {
 	return READ_ONCE(g10p_joint);
 }
 
+static bool pvr_apple_t8015_two_scenes(void)
+{
+	return READ_ONCE(g10p_joint) && READ_ONCE(g10p_scenes);
+}
+
+static unsigned int pvr_apple_t8015_vm_scenes(struct pvr_apple *apple,
+					      struct pvr_vm_context *vm_ctx)
+{
+	return pvr_apple_t8015_two_scenes() ? 2 : 1;
+}
+
 static void pvr_apple_t8015_write_geom(struct pvr_apple *apple, u32 seq, const void *hw)
 {
+	struct pvr_apple_t8015 *t = apple->chip_data;
 	struct pvr_apple_g10p_ta_job ta = ((const union pvr_apple_t8015_render_job *)hw)->ta;
+	bool two = pvr_apple_t8015_two_scenes();
 
 	ta.joint = READ_ONCE(g10p_joint);
+	ta.scene = two ? ((seq - 1) & 1u) : 0;
+	if (two) {
+		if (!t->fl_root || t->fl_root != apple->vm_root) {
+			t->fl_epoch = (t->fl_epoch % 126u) + 1u;
+			t->fl_root = apple->vm_root;
+		}
+		ta.fl_id = t->fl_epoch;
+		ta.shared_fl = true;
+		t->fl_id_fifo[t->fl_head++ & 3u] = ta.fl_id;
+	}
 	pvr_apple_g10p_write_ta_job(apple->heap, seq, &ta);
 }
 
 static void pvr_apple_t8015_write_frag(struct pvr_apple *apple, u32 seq, const void *hw)
 {
+	struct pvr_apple_t8015 *t = apple->chip_data;
 	struct pvr_apple_g10p_3d_job frag = ((const union pvr_apple_t8015_render_job *)hw)->frag;
+	bool two = pvr_apple_t8015_two_scenes();
 
 	frag.joint = READ_ONCE(g10p_joint);
-	frag.wait_ta_seq = apple->ta_seq;
+	frag.wait_ta_seq = seq;
+	frag.scene = two ? ((seq - 1) & 1u) : 0;
+	if (two) {
+		frag.fl_id = t->fl_id_fifo[t->fl_tail++ & 3u];
+		frag.shared_fl = true;
+	}
 	pvr_apple_g10p_write_3d_job(apple->heap, seq, &frag);
 }
 
@@ -712,6 +755,7 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
+	.scenes = 2,
 	.compute_slots = PVR_APPLE_G10P_JOB_SLOTS,
 	.render_job_size = sizeof(union pvr_apple_t8015_render_job),
 	.geom_stream = &pvr_apple_g10p_cmd_geom_stream,
@@ -729,6 +773,7 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.restore_image = pvr_apple_t8015_restore_image,
 	.kick = pvr_apple_t8015_kick,
 	.joint = pvr_apple_t8015_joint,
+	.vm_scenes = pvr_apple_t8015_vm_scenes,
 	.engine_done = pvr_apple_t8015_engine_done,
 	.write_compute = pvr_apple_t8015_write_compute,
 	.prepare_geom = pvr_apple_t8015_prepare_geom,
