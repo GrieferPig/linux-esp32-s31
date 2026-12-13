@@ -1,0 +1,85 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The D2483 PMIC of the iPad Pro 3 (J320, Apple T8027):
+ * its RTC, the legacy scratchpad iBoot keeps its boot state in, and the
+ * SPMI WLED backlight placeholder.
+ *
+ * ADT /arm-io/spmi/spmi-pmu (pmu,d2483, USID 0xf):
+ *   info-rtc_alarm_ctrl = 0x1600, info-rtc = 0x1602, info-rtc_alarm_offset = 0x1608
+ *   info-leg_scrpad = 0x5000
+ *   info-scrpad = 0x8000 (0x1000), info-scrpad_socd = 0x8b00 (0x400)
+ *
+ * target-type: J320
+ *
+ * Copyright (c) 2026, N0mad
+ */
+
+&spmi {
+	pmic: pmic@f {
+		compatible = "apple,d2483-pmic", "apple,spmi-pmic";
+		reg = <0xf SPMI_USID>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/*
+		 * ADT spmi-pmu info-rtc_alarm_ctrl 0x1600, info-rtc 0x1602,
+		 * info-rtc_alarm_offset 0x1608: Antigua RTC register layout.
+		 */
+		rtc@1600 {
+			compatible = "apple,d2483-pmic-rtc", "apple,antigua-pmic-rtc";
+			reg = <0x1600 0x10>;
+			nvmem-cells = <&rtc_offset>;
+			nvmem-cell-names = "rtc_offset";
+		};
+
+		/*
+		 * Panel WLED backlight (ADT /backlight spmi-backlight = 1,
+		 * calibratedMaxCurrent = 0xdccbf (~13.80 mA -> DAC 1968 in
+		 * milliAmps2DACTablePart2), SMC rLDl enable left on by iBoot).
+		 *
+		 * Kept disabled until D2483's 3-phase WLED boost brightness
+		 * register offset (0x1e00 is verified only on D2652) and
+		 * byte encoding are verified read-only via live SPMI dump.
+		 */
+		backlight@1e00 {
+			compatible = "apple,d2483-pmic-bl", "apple,aria-pmic-bl";
+			reg = <0x1e00 2>;
+			max-brightness = <1968>;
+			status = "disabled";
+		};
+
+		/* ADT spmi-pmu info-leg_scrpad 0x5000: iBoot's boot state. */
+		nvmem@5000 {
+			compatible = "apple,pmic-nvmem";
+			reg = <0x5000 0x300>;
+
+			nvmem-layout {
+				compatible = "fixed-layout";
+				#address-cells = <1>;
+				#size-cells = <1>;
+
+				boot_stage: boot-stage@1 {
+					reg = <0x1 0x1>;
+				};
+
+				boot_error_count: boot-error-count@2,0 {
+					reg = <0x2 0x1>;
+					bits = <0 4>;
+				};
+
+				panic_count: panic-count@2,4 {
+					reg = <0x2 0x1>;
+					bits = <4 4>;
+				};
+
+				rtc_offset: rtc-offset@4 {
+					reg = <0x4 0x4>;
+				};
+
+				shutdown_flag: shutdown-flag@f {
+					reg = <0xf 0x1>;
+				};
+			};
+		};
+	};
+};
