@@ -12,13 +12,14 @@ maintainers:
 description:
   Fixed supply switches, for the touchscreens and other parts such as the
   iPhone 7's and iPad Pro 2's cameras, provided by the D2089, D2186, D2207,
-  Adelyn, Angel, August, Autumn, Chestnut and Acorn PMICs. The compatible
+  D2257, Adelyn, Angel, August, Autumn, Chestnut and Acorn PMICs. The compatible
   identifies both the PMIC and the physical supply; register layout is an
   implementation detail of the regulator driver. The D2089 also switches the
   supplies of the A7 iPads' M7 motion coprocessor, and the D2207 those of
   the iPad Air 2's and iPad mini 4's M8 (on the mini 4 the M8's core runs
   from the D2207's LDO14, apple,d2207-ldo14-regulator). The D2207's LDO5
-  powers the Touch ID sensor of the iPad Air 2 and iPad mini 4.
+  powers the Touch ID sensor of the iPad Air 2 and iPad mini 4, and the
+  D2257's LDO8 and LDO16 power the Touch ID sensor of the 9.7-inch iPad Pro.
 
 allOf:
   - $ref: regulator.yaml#
@@ -66,6 +67,8 @@ properties:
       - apple,d2207-oscar-io-regulator
       - apple,d2207-oscar-sensors-regulator
       - apple,d2207-touch-analog-regulator
+      - apple,d2257-ldo16-regulator
+      - apple,d2257-ldo8-regulator
 
 required:
   - compatible

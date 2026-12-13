@@ -323,6 +323,22 @@
 		compatible = "apple,aria-cam1-regulator";
 		regulator-name = "cam1";
 	};
+
+	/*
+	 * The Touch ID sensor's two supplies (ADT spi2/mesa function-mesa_pwr,
+	 * pmuL(0x307) = LDO8, and function-mesa_pwr1v8, pmuL(0x30f) = LDO16).
+	 * Linux cannot use the sensor, so nothing claims these and the
+	 * regulator core switches both rails off after boot.
+	 */
+	regulator-touch-id {
+		compatible = "apple,d2257-ldo8-regulator";
+		regulator-name = "touch-id";
+	};
+
+	regulator-touch-id-1v8 {
+		compatible = "apple,d2257-ldo16-regulator";
+		regulator-name = "touch-id-1v8";
+	};
 };
 
 /*
