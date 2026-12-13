@@ -2512,8 +2512,17 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 						 "af");
 	if (error)
 		return error;
-	if (status != 2 || len)
+	/*
+	 * J172 and J171a report 0xaf as unsupported (status 2, length 0),
+	 * while J320 (K1F18,4) exposes a 38-byte readable report.
+	 */
+	if (apple_z2_is_j171a(z2) && !status && len && len <= 512) {
+		error = apple_z2_read_report_locked(z2, 0xaf, len, "af-read");
+		if (error)
+			return error;
+	} else if (status != 2 || len) {
 		return -EPROTO;
+	}
 
 	dev_dbg(&z2->spidev->dev, "J172 report initialization complete\n");
 	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_RUNTIME,
@@ -6295,6 +6304,17 @@ static const struct apple_z2_chip_info apple_z2_n56_info = {
 	.cs_inactive_us = 1000,
 };
 
+/* J171a/J320 supplies stay on across boots; drop them on probe error or unbind. */
+static void apple_z2_j171a_disable_supplies(struct apple_z2 *z2)
+{
+	if (!apple_z2_is_j171a(z2))
+		return;
+	if (z2->core_enabled && !regulator_disable(z2->core_supply))
+		z2->core_enabled = false;
+	if (z2->ana_enabled && !regulator_disable(z2->ana_supply))
+		z2->ana_enabled = false;
+}
+
 static int apple_z2_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -6658,7 +6678,10 @@ static int apple_z2_probe(struct spi_device *spi)
 				     "unable to register input device\n");
 
 	usleep_range(5000, 10000);
-	return apple_z2_boot(z2);
+	error = apple_z2_boot(z2);
+	if (error)
+		apple_z2_j171a_disable_supplies(z2);
+	return error;
 }
 
 static void apple_z2_stop(struct apple_z2 *z2)
@@ -6719,13 +6742,7 @@ static void apple_z2_remove(struct spi_device *spi)
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
 	apple_z2_stop(z2);
-	/* The iPad 8's supplies stay on across boots; drop them on unbind. */
-	if (apple_z2_is_j171a(z2)) {
-		if (z2->core_enabled && !regulator_disable(z2->core_supply))
-			z2->core_enabled = false;
-		if (z2->ana_enabled && !regulator_disable(z2->ana_supply))
-			z2->ana_enabled = false;
-	}
+	apple_z2_j171a_disable_supplies(z2);
 }
 
 static void apple_z2_shutdown(struct spi_device *spi)
