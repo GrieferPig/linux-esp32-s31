@@ -28,6 +28,8 @@
 	};
 
 	cpus {
+		/* PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S8000: 0xd4000) */
+		apple,cpu-start = <0x2 0x3b0d4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 
