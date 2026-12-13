@@ -13,6 +13,7 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/apple.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	interrupt-parent = <&aic>;
@@ -272,11 +273,9 @@
 	};
 
 	/*
-	 * The GPU's performance states (Fender power states 1 and 2, ADT sgx
-	 * gpu-num-perf-states). The bootloader (m1n1) fills one entry per
-	 * powered state from the Apple device tree's sgx node: opp-hz,
-	 * opp-microvolt and opp-level. The table stays empty without it, in
-	 * which case the driver runs the GPU in its fastest state.
+	 * m1n1 fills one OPP per powered state from the Apple device tree's
+	 * sgx node, with opp-level giving the Fender state number. Without
+	 * that table the GPU driver falls back to state 2.
 	 */
 	gpu_opp: opp-table-gpu {
 		compatible = "operating-points-v2";
@@ -1059,6 +1058,7 @@
 			power-domains = <&ps_gfx>;
 			resets = <&ps_gfx>;
 			operating-points-v2 = <&gpu_opp>;
+			#cooling-cells = <2>;
 			firmware-name = "apple/gfx-t8015.bin";
 		};
 
@@ -1302,6 +1302,8 @@
  * D211 ADT dietempctl0 groups the sensors by the domain they limit:
  * TCC0 for the efficiency cluster, TCC1/2 and SOC0/1 for the performance
  * cluster, and SOC2/3 for the GPU. Keep the physical sensor names.
+ * SOC2 stops converting during GPU runtime suspend on D211. SOC3
+ * remains available. Either zone can limit the GPU through devfreq.
  */
 / {
 	thermal-zones {
@@ -1314,11 +1316,57 @@
 		};
 
 		soc2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
 			thermal-sensors = <&tempsensor 2>;
+
+			trips {
+				soc2_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc2_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 
 		soc3-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <250>;
 			thermal-sensors = <&tempsensor 3>;
+
+			trips {
+				soc3_passive: passive {
+					temperature = <80000>;
+					hysteresis = <15000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc3_passive>;
+					cooling-device = <&gpu THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
 		};
 
 		tcc0-thermal {
