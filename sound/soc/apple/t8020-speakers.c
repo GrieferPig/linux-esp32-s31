@@ -36,6 +36,7 @@
 #define SPEAKERS_RATE	48000
 
 #define SPEAKERS_MAX_PERIODS	16
+#define SPEAKERS_MAX_BES	2
 #define SPEAKERS_FMT	(SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_NF)
 
 /* An optional microphone link (the "mic" node): its own TDM layout */
@@ -48,9 +49,9 @@ struct t8020_mic {
 
 struct t8020_speakers {
 	struct snd_soc_card card;
-	struct snd_soc_dai_link links[4];
-	struct snd_soc_dapm_route routes[2];
-	char route_sink[32], route_source[32];
+	struct snd_soc_dai_link links[5];
+	struct snd_soc_dapm_route routes[3];
+	char route_sink[SPEAKERS_MAX_BES][32], route_source[32];
 	struct t8020_mic mic;
 	u32 bclk_ratio, slots, slot_width;
 	/* The amplifiers' own slots (dai-tdm-slot-*-mask in the codec node) */
@@ -217,7 +218,8 @@ static int t8020_mic_links(struct device *dev, struct t8020_speakers *sp)
 	struct device_node *np = of_get_child_by_name(dev->of_node, "mic");
 	struct device_node *cpu_np = NULL, *codec_np = NULL;
 	struct t8020_mic *mic = &sp->mic;
-	struct snd_soc_dai_link *fe = &sp->links[2], *be = &sp->links[3];
+	struct snd_soc_dai_link *fe = &sp->links[sp->card.num_links];
+	struct snd_soc_dai_link *be = &sp->links[sp->card.num_links + 1];
 	unsigned int fe_no, be_no, tx;
 	int ret = 0;
 
@@ -276,10 +278,10 @@ static int t8020_mic_links(struct device *dev, struct t8020_speakers *sp)
 	/* The back end's stream feeds the front end's: "I2Sn RX" -> "PCMn RX" */
 	snprintf(mic->route_sink, sizeof(mic->route_sink), "PCM%u RX", fe_no);
 	snprintf(mic->route_source, sizeof(mic->route_source), "I2S%u RX", be_no);
-	sp->routes[1].sink = mic->route_sink;
-	sp->routes[1].source = mic->route_source;
-	sp->card.num_dapm_routes = 2;
-	sp->card.num_links = 4;
+	sp->routes[sp->card.num_dapm_routes].sink = mic->route_sink;
+	sp->routes[sp->card.num_dapm_routes].source = mic->route_source;
+	sp->card.num_dapm_routes++;
+	sp->card.num_links += 2;
 out:
 	of_node_put(cpu_np);
 	of_node_put(codec_np);
@@ -290,19 +292,17 @@ out:
 static int t8020_speakers_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct snd_soc_dai_link_component *fe_cpu, *be_cpu, *platform, *codecs;
+	struct snd_soc_dai_link_component *fe_cpu, *be_cpus, *platform, *codecs;
 	struct device_node *cpu_np, *codec_np;
 	struct snd_soc_dai_link *fe, *be;
 	struct t8020_speakers *sp;
-	int ncodecs, i, ret;
-	u32 cluster = 0;
+	int ncpus, nbe, ncodecs, i, ret;
 	unsigned int fe_no, be_no;
 
 	sp = devm_kzalloc(dev, sizeof(*sp), GFP_KERNEL);
 	fe_cpu = devm_kzalloc(dev, sizeof(*fe_cpu), GFP_KERNEL);
-	be_cpu = devm_kzalloc(dev, sizeof(*be_cpu), GFP_KERNEL);
 	platform = devm_kzalloc(dev, sizeof(*platform), GFP_KERNEL);
-	if (!sp || !fe_cpu || !be_cpu || !platform)
+	if (!sp || !fe_cpu || !platform)
 		return -ENOMEM;
 
 	if (of_property_read_u32(dev->of_node, "apple,bclk-ratio", &sp->bclk_ratio) ||
@@ -318,9 +318,23 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 		goto out;
 	}
 
+	ncpus = of_count_phandle_with_args(cpu_np, "sound-dai", "#sound-dai-cells");
+	if (ncpus < 2 || ncpus > 1 + SPEAKERS_MAX_BES) {
+		ret = dev_err_probe(dev, -EINVAL,
+				    "cpu needs one front end and 1-%u back end DAIs\n",
+				    SPEAKERS_MAX_BES);
+		goto out;
+	}
+	nbe = ncpus - 1;
+	be_cpus = devm_kcalloc(dev, nbe, sizeof(*be_cpus), GFP_KERNEL);
+	if (!be_cpus) {
+		ret = -ENOMEM;
+		goto out;
+	}
+
 	ret = t8020_speakers_dlc(dev, cpu_np, 0, fe_cpu, NULL);
-	if (!ret)
-		ret = t8020_speakers_dlc(dev, cpu_np, 1, be_cpu, &cluster);
+	for (i = 0; !ret && i < nbe; i++)
+		ret = t8020_speakers_dlc(dev, cpu_np, 1 + i, &be_cpus[i], NULL);
 	if (ret) {
 		dev_err_probe(dev, ret, "cpu needs the front and back end DAIs\n");
 		goto out;
@@ -391,31 +405,46 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	/* offer only the sample formats the amplifiers take (16 and 24 bits) */
 	fe->dpcm_merged_format = 1;
 
-	be = &sp->links[1];
-	be->name = "Speaker Amplifiers";
-	be->cpus = be_cpu;
-	be->num_cpus = 1;
-	be->codecs = codecs;
-	be->num_codecs = ncodecs;
-	be->no_pcm = 1;
-	be->playback_only = 1;
-	be->dai_fmt = SPEAKERS_FMT | SND_SOC_DAIFMT_CBC_CFC;
-	be->be_hw_params_fixup = t8020_speakers_fixup;
-	be->init = t8020_speakers_be_init;
-
-	/* The front end's stream feeds the back end's: "PCMn TX" -> "I2Sn TX" */
-	if (!be_cpu->dai_name || sscanf(be_cpu->dai_name, "mca-i2s-%u", &be_no) != 1 ||
-	    !fe_cpu->dai_name || sscanf(fe_cpu->dai_name, "mca-pcm-%u", &fe_no) != 1) {
-		ret = dev_err_probe(dev, -EINVAL, "cpu DAIs are not an MCA front and back end\n");
+	if (!fe_cpu->dai_name || sscanf(fe_cpu->dai_name, "mca-pcm-%u", &fe_no) != 1) {
+		ret = dev_err_probe(dev, -EINVAL, "cpu DAI 0 is not an MCA front end\n");
 		goto out;
 	}
-	snprintf(sp->route_sink, sizeof(sp->route_sink), "I2S%u TX", be_no);
 	snprintf(sp->route_source, sizeof(sp->route_source), "PCM%u TX", fe_no);
-	sp->routes[0].sink = sp->route_sink;
-	sp->routes[0].source = sp->route_source;
+
+	for (i = 0; i < nbe; i++) {
+		if (!be_cpus[i].dai_name ||
+		    sscanf(be_cpus[i].dai_name, "mca-i2s-%u", &be_no) != 1) {
+			ret = dev_err_probe(dev, -EINVAL,
+					    "cpu DAI %d is not an MCA back end\n", 1 + i);
+			goto out;
+		}
+
+		be = &sp->links[1 + i];
+		be->name = i == 0 ? "Speaker Amplifiers" : "Speaker Amplifiers 2";
+		be->cpus = &be_cpus[i];
+		be->num_cpus = 1;
+		if (i == 0) {
+			be->codecs = codecs;
+			be->num_codecs = ncodecs;
+			be->init = t8020_speakers_be_init;
+		} else {
+			be->codecs = &snd_soc_dummy_dlc;
+			be->num_codecs = 1;
+		}
+		be->no_pcm = 1;
+		be->playback_only = 1;
+		be->dai_fmt = SPEAKERS_FMT | SND_SOC_DAIFMT_CBC_CFC;
+		be->be_hw_params_fixup = t8020_speakers_fixup;
+
+		/* The front end's stream feeds each back end: "PCMn TX" -> "I2Sn TX" */
+		snprintf(sp->route_sink[i], sizeof(sp->route_sink[i]), "I2S%u TX", be_no);
+		sp->routes[i].sink = sp->route_sink[i];
+		sp->routes[i].source = sp->route_source;
+	}
+
 	sp->card.dapm_routes = sp->routes;
-	sp->card.num_dapm_routes = 1;
-	sp->card.num_links = 2;
+	sp->card.num_dapm_routes = nbe;
+	sp->card.num_links = 1 + nbe;
 
 	ret = t8020_mic_links(dev, sp);
 	if (ret)

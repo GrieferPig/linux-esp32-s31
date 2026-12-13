@@ -45,9 +45,9 @@ properties:
     additionalProperties: false
     properties:
       sound-dai:
-        description: The MCA front end, then the switch port's back end.
+        description: The MCA front end, followed by one or two switch port back ends.
         minItems: 2
-        maxItems: 2
+        maxItems: 3
       dai-tdm-slot-tx-mask: true
     required:
       - sound-dai
