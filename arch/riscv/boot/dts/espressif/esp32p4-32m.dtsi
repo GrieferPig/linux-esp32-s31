@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * ESP32-P4 32 MiB SPI NOR flash overlay: extends persist across the upper 16 MiB.
+ */
+
+&flash {
+	partitions {
+		partition@e8c000 {
+			label = "persist";
+			reg = <0x00e8c000 0x01174000>;
+		};
+	};
+};

@@ -1,0 +1,15 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "parlio";
+	espressif,resource-claims = "parlio";
+};
+
+&parlio {
+	espressif,param-name = "clock-frequency";
+	espressif,param-values = <1000000 2000000 5000000 10000000>;
+	clock-frequency = <1000000>;
+	status = "okay";
+};

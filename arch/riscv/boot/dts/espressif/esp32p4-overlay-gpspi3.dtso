@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "gpspi3";
+	espressif,resource-claims = "gpspi-header";
+	espressif,gpio-claims = <20 21 22 23>;
+};
+
+&gpspi3 {
+	status = "okay";
+};

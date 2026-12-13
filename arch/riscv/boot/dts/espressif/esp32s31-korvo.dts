@@ -17,44 +17,39 @@
 	};
 };
 
-&{/soc} {
-	lcd: lcd@20396000 {
-		/* S31 TRM ch.39 LCD_CAM — LCD_RGB_MODE_EN and LCD_VSYNC_INT. */
-		compatible = "espressif,esp32s31-lcd-rgb";
-		reg = <0x20396000 0x1000>, <0x2058714c 0x0c>;
-		reg-names = "lcdcam", "clkrst";
-		interrupt-parent = <&intmtx>;
-		interrupts = <13 IRQ_TYPE_LEVEL_HIGH>;
-		clocks = <&clkc ESP32S31_CLK_PLL_F160>, <&clkc ESP32S31_CLK_PLL_F120>;
-		clock-names = "lcd", "core";
-		dmas = <&axi_gdma 0 0>;
-		dma-names = "tx";
-		pinctrl-names = "default";
-		pinctrl-0 = <&korvo_lcd_rgb>;
-		enable-gpios = <&gpio 38 GPIO_ACTIVE_HIGH>;
-		bus-width = <16>;
-		status = "okay";
+&lcd {
+	pinctrl-names = "default";
+	pinctrl-0 = <&korvo_lcd_rgb>;
+	enable-gpios = <&gpio 38 GPIO_ACTIVE_HIGH>;
+	bus-width = <16>;
+	status = "okay";
 
-		/* ESP-BSP Korvo-1 BSP_DISPLAY_PANEL_RGB_TIMING(). */
-		panel-timing {
-			clock-frequency = <18000000>;
-			hactive = <800>;
-			hfront-porch = <48>;
-			hback-porch = <40>;
-			hsync-len = <40>;
-			hsync-active = <0>;
-			vactive = <480>;
-			vfront-porch = <13>;
-			vback-porch = <32>;
-			vsync-len = <23>;
-			vsync-active = <0>;
-			de-active = <1>;
-			pixelclk-active = <0>;
-		};
+	/* ESP-BSP Korvo-1 BSP_DISPLAY_PANEL_RGB_TIMING(). */
+	panel-timing {
+		clock-frequency = <18000000>;
+		hactive = <800>;
+		hfront-porch = <48>;
+		hback-porch = <40>;
+		hsync-len = <40>;
+		hsync-active = <0>;
+		vactive = <480>;
+		vfront-porch = <13>;
+		vback-porch = <32>;
+		vsync-len = <23>;
+		vsync-active = <0>;
+		de-active = <1>;
+		pixelclk-active = <0>;
 	};
 };
 
 &gpio {
+	korvo_rmt: rmt-pins {
+		led-pins {
+			pinmux = <ESP32S31_MATRIX_OUT(37, 246, 0)>;
+			drive-strength = <20>;
+		};
+	};
+
 	korvo_i2c0: i2c0-pins {
 		scl-pins {
 			espressif,route-name = "i2c0.scl";
@@ -154,5 +149,16 @@
 };
 
 &rmt {
+	pinctrl-0 = <&korvo_rmt>;
+	status = "okay";
+};
+
+&dma2d {
+	status = "okay";
+};
+
+/* The board routes the high-speed OTG port to a host Type-A connector. */
+&usb_otghs {
+	dr_mode = "host";
 	status = "okay";
 };

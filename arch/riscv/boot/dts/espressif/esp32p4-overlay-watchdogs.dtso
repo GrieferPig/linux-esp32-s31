@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "watchdogs";
+	espressif,resource-claims = "watchdogs";
+};
+
+&mwdt0 {
+	status = "okay";
+};
+
+&mwdt1 {
+	status = "okay";
+};

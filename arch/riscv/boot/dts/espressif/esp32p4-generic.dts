@@ -6,4 +6,9 @@
 / {
 	model = "Espressif ESP32-P4 v1.3 (generic)";
 	compatible = "espressif,esp32p4-generic", "espressif,esp32p4";
+
+	chosen {
+		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
+		stdout-path = "usbserial0:115200n8";
+	};
 };

@@ -1,0 +1,12 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "i2s1";
+	espressif,resource-claims = "i2s1";
+};
+
+&i2s1 {
+	status = "okay";
+};

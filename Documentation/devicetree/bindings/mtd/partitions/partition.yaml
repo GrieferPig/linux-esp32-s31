@@ -52,6 +52,14 @@ properties:
       immune to paired-pages corruptions
     type: boolean
 
+  linux,erase-block-size:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: |
+      Logical erase group size in bytes for a uniform NOR partition whose
+      on-disk format groups physical eraseblocks. It must be a power-of-two
+      multiple of the physical erase size and align both the partition's
+      absolute offset and size. It does not change the hardware geometry.
+
   linux,rootfs:
     description: Marks partition that contains root filesystem to mount and boot
       user space from

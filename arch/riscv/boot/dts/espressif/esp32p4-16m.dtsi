@@ -3,7 +3,7 @@
 / {
 	chosen {
 		espressif,chip-revision = <0x67>;
-		bootargs = "clk_ignore_unused root=/dev/mtdblock0 ro";
+		bootargs = "slub_max_order=0 console=ttyS0,115200n8 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 
 	memory@48000000 {
@@ -16,20 +16,69 @@
 		#size-cells = <0x01>;
 		ranges;
 
+		/* 256 KiB L2 on v1.3 and v3.x leaves this shared HP SRAM
+		 * span above the SPL handoff and the shared coherent DMA pool.
+		 * Use its uncached bus alias for the mailbox and stacks.
+		 */
+		p4_nor_sram: nor-work@8ff7d000 {
+			reg = <ESP32P4_NOR_WORK_BASE ESP32P4_NOR_WORK_SIZE>;
+			no-map;
+		};
+
 		boot-dtb@48f00000 {
 			reg = <0x48f00000 0x10000>;
 			no-map;
 		};
 	};
 
-	/* TRM ch.9, External Memory Address Mapping: SPL maps the SPI NOR window.
-	 * Keep the bootloader, kernel and DTB outside this read-only MTD device.
-	 */
-	rootfs@40c00000 {
-		compatible = "mtd-rom";
-		linux,mtd-name = "rootfs";
-		/* Leave the last MiB of NOR available for persistent data. */
-		reg = <0x40c00000 0x00300000>;
-		bank-width = <1>;
+	/* TRM ch.9, External Memory Address Mapping: SPL maps the full 16 MiB SPI NOR window. */
+	flash: flash@40000000 {
+		compatible = "espressif,esp32p4-flash-mtd";
+		memory-region = <&p4_nor_sram>;
+		reg = <0x40000000 0x01000000>;
+		clocks = <&periphclk ESP32P4_CLK_FLASH>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		partitions {
+			compatible = "fixed-partitions";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			partition@2000 {
+				label = "spl";
+				reg = <0x00002000 0x0000c000>;
+				read-only;
+			};
+
+			partition@e000 {
+				label = "u-boot";
+				reg = <0x0000e000 0x00030000>;
+				read-only;
+			};
+
+			partition@40000 {
+				label = "linux";
+				reg = <0x00040000 0x00800000>;
+				read-only;
+			};
+
+			partition@840000 {
+				label = "rootfs";
+				reg = <0x00840000 0x00640000>;
+				read-only;
+			};
+
+			partition@e80000 {
+				label = "dtb";
+				reg = <0x00e80000 0x0000c000>;
+				read-only;
+			};
+
+			partition@e8c000 {
+				label = "persist";
+				reg = <0x00e8c000 0x00174000>;
+			};
+		};
 	};
 };

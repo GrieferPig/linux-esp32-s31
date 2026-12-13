@@ -47,6 +47,7 @@
 					   "PA INL", "OUT", "MIC1", "Mic";
 
 		coreboard_cpu_dai: simple-audio-card,cpu {
+			system-clock-direction-out;
 			sound-dai = <&i2s0>;
 		};
 
@@ -61,6 +62,13 @@
 };
 
 &gpio {
+	coreboard_rmt: rmt-pins {
+		led-pins {
+			pinmux = <ESP32S31_MATRIX_OUT(60, 246, 0)>;
+			drive-strength = <20>;
+		};
+	};
+
 	coreboard_i2c0: i2c0-pins {
 		scl-pins {
 			espressif,route-name = "i2c0.scl";
@@ -124,15 +132,12 @@
 
 &i2s0 {
 	#sound-dai-cells = <0>;
+	espressif,external-card;
 	pinctrl-0 = <&coreboard_i2s0>;
 	status = "okay";
 };
 
 &ana_i2c {
-	status = "okay";
-};
-
-&cam {
 	status = "okay";
 };
 
@@ -153,5 +158,16 @@
 };
 
 &rmt {
+	pinctrl-0 = <&coreboard_rmt>;
+	status = "okay";
+};
+
+&dma2d {
+	status = "okay";
+};
+
+/* The board routes the high-speed OTG port to a host Type-A connector. */
+&usb_otghs {
+	dr_mode = "host";
 	status = "okay";
 };

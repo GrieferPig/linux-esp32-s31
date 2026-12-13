@@ -11,6 +11,10 @@
 				   50 51 52 53 54 55 56 57>;
 };
 
+&ana_i2c {
+	status = "okay";
+};
+
 &adc {
 	pinctrl-names = "default";
 	pinctrl-0 = <&adc_test>;

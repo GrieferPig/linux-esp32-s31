@@ -1,0 +1,283 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Device Tree for Waveshare ESP32-P4-Pico (ESP32-P4 rev3.x, 32 MiB PSRAM).
+ * Pin assignments verified against Waveshare BSP (waveshare/esp32_p4_platform
+ * v2.0.1, esp32_p4_pico.h) and ESP32-P4 TRM / ESP-IDF hw_ver3 headers.
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/clock/esp32p4-peripheral-clock.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+
+/dts-v1/;
+#include "esp32p4-generic.dtsi"
+#include "esp32p4-32m.dtsi"
+
+/ {
+	model = "Waveshare ESP32-P4-Pico";
+	compatible = "waveshare,esp32p4-pico",
+		     "espressif,esp32p4-generic", "espressif,esp32p4";
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+		/* TRM ch.46 UART — sole USB Type-C port connects to CH343 -> UART0 (serial0). */
+		stdout-path = "serial0:115200n8";
+		bootargs = "slub_max_order=0 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
+
+		/*
+		 * J2: 22-pin two-lane DSI connector. The native fb driver
+		 * supports the 720x1280 ILI9881C Touch Display 2 only.
+		 * Apply the matching boot-time overlay for that display.
+		 */
+		p4_fb: framebuffer {
+			compatible = "espressif,esp32p4-idf-framebuffer";
+
+			width = <720>;
+			height = <1280>;
+			stride = <1440>;
+			format = "r5g6b5";
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
+			espressif,mipi-supplier = <&mipi_fabric>;
+			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
+				 <&periphclk ESP32P4_CLK_DSI_PHY>,
+				 <&periphclk ESP32P4_CLK_DSI_DPI>;
+			clock-names = "bus", "phy", "dpi";
+			assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
+					  <&periphclk ESP32P4_CLK_DSI_DPI>;
+			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
+						 <&periphclk ESP32P4_CLK_PLL_F240M>;
+			assigned-clock-rates = <0>, <80000000>;
+
+			status = "okay";
+		};
+	};
+
+	aliases {
+		mmc0 = &sd_slot;
+		watchdog0 = &mwdt0;
+		watchdog1 = &mwdt1;
+	};
+
+	board_5v: regulator-board-5v {
+		compatible = "regulator-fixed";
+		regulator-name = "VCC_5V";
+		regulator-min-microvolt = <5000000>;
+		regulator-max-microvolt = <5000000>;
+		regulator-always-on;
+	};
+
+	/* BSP_POWER_AMP_IO = GPIO53 on Waveshare ESP32-P4-Pico. */
+	speaker_amp: audio-amplifier {
+		compatible = "simple-audio-amplifier";
+		enable-gpios = <&p4_pinctrl 53 GPIO_ACTIVE_HIGH>;
+		VCC-supply = <&board_5v>;
+		sound-name-prefix = "PA";
+	};
+
+	sound {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "Waveshare ES8311";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&codec_dai>;
+		simple-audio-card,frame-master = <&codec_dai>;
+		simple-audio-card,mclk-fs = <256>;
+		simple-audio-card,aux-devs = <&speaker_amp>;
+		simple-audio-card,widgets = "Speaker", "Speaker", "Microphone", "Mic";
+		simple-audio-card,routing = "Speaker", "PA OUTL", "PA INL", "OUT",
+					   "MIC1", "Mic";
+
+		simple-audio-card,cpu {
+			sound-dai = <&i2s0>;
+			system-clock-direction-out;
+		};
+
+		codec_dai: simple-audio-card,codec {
+			sound-dai = <&codec>;
+		};
+	};
+};
+
+&{/memory@48000000} {
+	/* TRM ch.9 System and Memory - 32 MiB in-package AP Hex PSRAM. */
+	reg = <0x48000000 0x02000000>;
+};
+
+/* TRM ch.48 I2C Controller — I2C1 on GPIO7 (SDA) and GPIO8 (SCL) with ES8311. */
+&i2c1 {
+	status = "okay";
+
+	/*
+	 * J1: 22-pin two-lane CSI connector. The media driver matches the
+	 * Waveshare-supported OV5647 at 0x36, not the connector itself.
+	 * J1 shares this already active 100 kHz GPIO7/8 bus with J2/codec.
+	 */
+	pico_ov5647: camera@36 {
+		compatible = "espressif,esp32p4-ov5647";
+		reg = <0x36>;
+		interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+		interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
+
+		espressif,mipi-supplier = <&mipi_fabric>;
+		clocks = <&periphclk ESP32P4_CLK_ISP>;
+		resets = <&periphclk ESP32P4_RST_ISP>;
+		status = "okay";
+	};
+
+	backlight@45 {
+		compatible = "raspberrypi,touch-display-2-backlight";
+		reg = <0x45>;
+	};
+
+	codec: codec@18 {
+		compatible = "everest,es8311";
+		reg = <0x18>;
+		clocks = <&periphclk ESP32P4_CLK_I2S0>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+	};
+};
+
+&{/soc/jpeg@50086000} {
+	status = "okay";
+};
+
+&isp {
+	status = "okay";
+};
+
+&dma2d {
+	status = "okay";
+};
+
+&axi_dma {
+	status = "okay";
+};
+
+&ahb_dma {
+	status = "okay";
+};
+
+&rtc_counter {
+	status = "okay";
+};
+
+&gptimer0 {
+	status = "okay";
+};
+
+&gptimer1 {
+	status = "okay";
+};
+
+&mwdt0 {
+	status = "okay";
+	timeout-sec = <30>;
+};
+
+&mwdt1 {
+	status = "okay";
+	timeout-sec = <30>;
+};
+
+/*
+ * TRM ch.56 USB Serial/JTAG — sole Type-C port on Waveshare ESP32-P4-Pico is
+ * wired to the CH343 UART0 bridge, so disable USB Serial/JTAG to keep UART0
+ * as the only serial port.
+ */
+&usb_serial_jtag {
+	status = "disabled";
+};
+
+/* Board wiring and enabled peripherals. */
+&p4_pinctrl {
+	gpio-reserved-ranges = <0 2>, <7 7>, <24 2>, <28 4>,
+			       <34 2>, <37 9>, <49 4>, <55 2>;
+};
+
+&sd_vdd {
+	status = "okay";
+};
+
+&usb_phy {
+	status = "okay";
+};
+
+&usbhs {
+	status = "okay";
+};
+
+&crypto {
+	status = "okay";
+};
+
+&mcpwm0 {
+	status = "okay";
+};
+
+&mcpwm1 {
+	status = "okay";
+};
+
+&ledc {
+	status = "okay";
+};
+
+&analog_power {
+	status = "okay";
+};
+
+&analog_i2c {
+	status = "okay";
+};
+
+&p4_adc {
+	status = "okay";
+};
+
+&tsens {
+	status = "okay";
+};
+
+&pcnt {
+	status = "okay";
+};
+
+&i2s0 {
+	espressif,external-card;
+	status = "okay";
+};
+
+&i2s1 {
+	espressif,external-card;
+};
+
+&i2s2 {
+	espressif,external-card;
+};
+
+&sdmmc {
+	status = "okay";
+
+	sd_slot: slot@0 {
+		reg = <0>;
+		vmmc-supply = <&sd_vdd>;
+		bus-width = <4>;
+		cap-sd-highspeed;
+		max-frequency = <40000000>;
+		no-1-8-v;
+		disable-wp;
+		broken-cd;
+		no-mmc;
+		no-sdio;
+	};
+};
+
+&mipi_fabric {
+	status = "okay";
+};
+
+&ppa {
+	status = "okay";
+};

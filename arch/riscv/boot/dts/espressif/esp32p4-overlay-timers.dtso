@@ -1,0 +1,16 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "timers";
+	espressif,resource-claims = "gptimers";
+};
+
+&gptimer0 {
+	status = "okay";
+};
+
+&gptimer1 {
+	status = "okay";
+};

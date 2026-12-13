@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0+
 /*
- * Espressif ESP32-S31 minimal Device Tree Source.
+ * ESP32-S31 SoC resources and default pin routes.
  */
 
 #include <dt-bindings/interrupt-controller/irq.h>
@@ -195,7 +195,7 @@
 			resets = <&clkc ESP32S31_RST_JPEG>;
 			dmas = <&dma2d 0>;
 			dma-names = "codec";
-			status = "okay";
+			status = "disabled";
 		};
 
 		/* S31 TRM ch.6 2D-DMA and ch.12 Interrupt Matrix — two M2M TX/RX pairs. */
@@ -211,7 +211,7 @@
 			clocks = <&clkc ESP32S31_CLK_DMA2D>;
 			resets = <&clkc ESP32S31_RST_DMA2D>;
 			#dma-cells = <1>;
-			status = "okay";
+			status = "disabled";
 		};
 
 		/* S31 TRM ch.52 RMT and ch.12 Interrupt Matrix (ETS_RMT_INTR_SOURCE = 22). */
@@ -224,7 +224,7 @@
 			resets = <&clkc ESP32S31_RST_RMT>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&rmt_default>;
-			status = "okay";
+			status = "disabled";
 		};
 
 		/* S31 TRM ch.5: BitScrambler bank; HP_SYSTEM control in IDF LL. */
@@ -358,6 +358,7 @@
 			regulator-name = "ana-i2c";
 			regulator-always-on;
 			regulator-boot-on;
+			status = "disabled";
 		};
 
 		gp_ldo1: regulator@20704218 {
@@ -379,6 +380,7 @@
 			 */
 			reg = <0x2071502c 0x13c>;
 			read-only;
+			status = "disabled";
 
 			nvmem-layout {
 				compatible = "fixed-layout";
@@ -988,8 +990,7 @@
 			phys = <&usb_phy>;
 			phy-names = "usb2-phy";
 			power-domains = <&pmu ESP32S31_PD_HPCNNT>;
-			dr_mode = "host";
-			status = "okay";
+			status = "disabled";
 		};
 
 		ledc0: pwm@20392000 {
@@ -1297,7 +1298,7 @@
 			resets = <&clkc ESP32S31_RST_PPA>;
 			dmas = <&dma2d 0>, <&dma2d 1>;
 			dma-names = "srm", "fg";
-			status = "okay";
+			status = "disabled";
 		};
 
 		/* S31 TRM ch.5 System and Memory, CORDIC address aperture. */
@@ -1306,6 +1307,24 @@
 			reg = <0x2039b000 0x1000>;
 			clocks = <&clkc ESP32S31_CLK_CORDIC>;
 			resets = <&clkc ESP32S31_RST_CORDIC>;
+			status = "disabled";
+		};
+
+		/*
+		 * LCD half of LCD_CAM (TRM ch.39). Boards select the LCD mode
+		 * and provide the panel wiring; the same block also hosts DVP.
+		 */
+		lcd: lcd@20396000 {
+			compatible = "espressif,esp32s31-lcd-rgb";
+			reg = <0x20396000 0x1000>, <0x2058714c 0x0c>;
+			reg-names = "lcdcam", "clkrst";
+			interrupt-parent = <&intmtx>;
+			interrupts = <13 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkc ESP32S31_CLK_PLL_F160>, <&clkc ESP32S31_CLK_PLL_F120>;
+			clock-names = "lcd", "core";
+			dmas = <&axi_gdma 0 0>;
+			dma-names = "tx";
+			status = "disabled";
 		};
 
 		/* S31 TRM ch.39 LCD_CAM DVP / IDF cam_ll.h + gdma_channel.h (CAM0=0). */

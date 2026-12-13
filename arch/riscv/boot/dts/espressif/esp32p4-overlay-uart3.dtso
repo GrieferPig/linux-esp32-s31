@@ -1,0 +1,13 @@
+// SPDX-License-Identifier: GPL-2.0+
+/dts-v1/;
+/plugin/;
+
+/ {
+	espressif,overlay-name = "uart3";
+	espressif,resource-claims = "uart-header";
+	espressif,gpio-claims = <4 5>;
+};
+
+&uart3 {
+	status = "okay";
+};
