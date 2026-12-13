@@ -176,6 +176,15 @@ struct mca_cluster {
 
 	unsigned int bclk_ratio;
 
+	/*
+	 * Bit clock polarity and data start picked up via the set_fmt method,
+	 * per direction. They go to the SERDES with each stream's hw_params:
+	 * set_fmt runs once, when the card comes up, and the registers lose
+	 * them when the power domain is switched off (as in system sleep).
+	 */
+	u32 serdes_bclk_pol[SNDRV_PCM_STREAM_LAST + 1];
+	u32 serdes_bitstart[SNDRV_PCM_STREAM_LAST + 1];
+
 	/* Masks etc. picked up via the set_tdm_slot method */
 	int tdm_slots;
 	int tdm_slot_width;
@@ -650,10 +659,13 @@ static int mca_configure_serdes(struct mca_cluster *cl, int serdes_unit,
 				int slot_width, bool is_tx, int portmask)
 {
 	__iomem void *serdes_base = cl->base + serdes_unit;
+	int stream = is_tx ? SNDRV_PCM_STREAM_PLAYBACK : SNDRV_PCM_STREAM_CAPTURE;
 	u32 serdes_conf, serdes_conf_mask;
 
-	serdes_conf_mask = SERDES_CONF_WIDTH_MASK | SERDES_CONF_NCHANS;
-	serdes_conf = FIELD_PREP(SERDES_CONF_NCHANS, max(slots, 1) - 1);
+	serdes_conf_mask = SERDES_CONF_WIDTH_MASK | SERDES_CONF_NCHANS |
+			   SERDES_CONF_BCLK_POL;
+	serdes_conf = FIELD_PREP(SERDES_CONF_NCHANS, max(slots, 1) - 1) |
+		      cl->serdes_bclk_pol[stream];
 	switch (slot_width) {
 	case 16:
 		serdes_conf |= SERDES_CONF_WIDTH_16BIT;
@@ -691,6 +703,8 @@ static int mca_configure_serdes(struct mca_cluster *cl, int serdes_unit,
 		   serdes_unit +
 			   (is_tx ? REG_TX_SERDES_CONF : REG_RX_SERDES_CONF),
 		   serdes_conf_mask, serdes_conf);
+	writel_relaxed(cl->serdes_bitstart[stream], serdes_base +
+		       (is_tx ? REG_TX_SERDES_BITSTART : REG_RX_SERDES_BITSTART));
 
 	if (is_tx) {
 		writel_relaxed(0xffffffff,
@@ -817,10 +831,8 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 	if (!fpol_inv)
 		goto err;
 
-	mca_modify(cl, CLUSTER_TX_OFF + REG_TX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_TX_OFF + REG_TX_SERDES_BITSTART);
+	cl->serdes_bclk_pol[SNDRV_PCM_STREAM_PLAYBACK] = serdes_conf;
+	cl->serdes_bitstart[SNDRV_PCM_STREAM_PLAYBACK] = bitstart;
 	/*
 	 * A12 receiving from a codec that provides the clocks, as iOS records
 	 * the iPhone XR's microphone: the other bit clock edge from sending,
@@ -830,10 +842,8 @@ static int mca_fe_set_fmt(struct snd_soc_dai *dai, unsigned int fmt)
 		serdes_conf ^= SERDES_CONF_BCLK_POL;
 		bitstart = 1;
 	}
-	mca_modify(cl, CLUSTER_RX_OFF + REG_RX_SERDES_CONF,
-		   SERDES_CONF_BCLK_POL, serdes_conf);
-	writel_relaxed(bitstart,
-		       cl->base + CLUSTER_RX_OFF + REG_RX_SERDES_BITSTART);
+	cl->serdes_bclk_pol[SNDRV_PCM_STREAM_CAPTURE] = serdes_conf;
+	cl->serdes_bitstart[SNDRV_PCM_STREAM_CAPTURE] = bitstart;
 
 	return 0;
 
