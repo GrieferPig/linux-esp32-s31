@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Apple S8000/S8003 (A9) and T8010 (A10) on-die temperature sensors:
+ * Apple S8000/S8003 (A9), T8010 (A10) and T8015 (A11) die sensors:
  * readings for the die temperature controller.
  */
 
