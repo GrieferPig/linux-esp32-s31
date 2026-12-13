@@ -327,6 +327,37 @@
 			interrupts = <AIC_IRQ 237 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		smc: smc@23e400000 {
+			compatible = "apple,t8027-smc", "apple,t8103-smc";
+			reg = <0x2 0x3e400000 0x0 0x20000>,
+			      <0x2 0x3fe00000 0x0 0x60000>;
+			reg-names = "smc", "sram";
+			mboxes = <&smc_mbox>;
+
+			smc_gpio: gpio {
+				compatible = "apple,smc-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+
+			smc_hwmon: hwmon {
+				compatible = "apple,smc-hwmon";
+			};
+		};
+
+		smc_mbox: mbox@23e408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x3e408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 260 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 261 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 262 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 263 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
 		/*
 		 * USB2 DRD port 0: T8027 uses an AUSB-shaped USB2 PHY at
 		 * atc-phy0 reg[1] (0x25d000060), a 3-reg DWC3 without an M1

@@ -99,6 +99,19 @@ static const struct macsmc_rail macsmc_t8020_rails[] = {
 };
 
 /*
+ * A12X/Z iPad Pro (J320): Wi-Fi module power (amfm function-reg_on =
+ * pKW4('gp10', 0)) and Bluetooth power (bluetooth function-power_enable =
+ * pKW4('gp0f', 0)).
+ */
+static const struct macsmc_rail macsmc_t8027_rails[] = {
+	{ .name = "wlan-reg-on", .key = SMC_KEY(gp10),
+	  .on = 0x00000001, .off = 0x00000000 },
+	{ .name = "bt-power", .key = SMC_KEY(gp0f),
+	  .on = 0x00000001, .off = 0x00000000 },
+	{ }
+};
+
+/*
  * A13 iPhones, from their ADTs: the iPhone 11, 11 Pro and 11 Pro Max touch
  * controller's core supply and clock enable, as on the iPhone XR, and on
  * every A13 iPhone the Wi-Fi and Bluetooth module's power, the amfm node's
@@ -164,6 +177,7 @@ static int macsmc_regulator_probe(struct platform_device *pdev)
 static const struct of_device_id macsmc_regulator_of_match[] = {
 	{ .compatible = "apple,t8015-smc-regulator", .data = macsmc_t8015_rails },
 	{ .compatible = "apple,t8020-smc-regulator", .data = macsmc_t8020_rails },
+	{ .compatible = "apple,t8027-smc-regulator", .data = macsmc_t8027_rails },
 	{ .compatible = "apple,t8030-smc-regulator", .data = macsmc_t8030_rails },
 	{ }
 };
