@@ -4,8 +4,8 @@
  *
  * Offsets, parent links, and always-on flags are derived from the public
  * iPadOS 18.6.2 (22G100) J320 and J420 device trees (identical PMGR tables).
- * Blocks without wired consumers (such as ANS2, APCIE, GFX, Debug, ISP, VENC,
- * AVD, ANE) are omitted until their drivers are brought up so Linux does not
+ * Blocks without wired consumers (such as GFX, Debug, ISP, VENC, AVD, ANE)
+ * are omitted until their drivers are brought up so Linux does not
  * power-gate firmware-managed domains as unused.
  */
 
@@ -147,6 +147,15 @@
 		#reset-cells = <0>;
 		label = "pms";
 		apple,always-on;
+	};
+
+	ps_pcie_ref: power-controller@80160 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80160 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "pcie_ref";
 	};
 
 	ps_sio_busif: power-controller@80168 {
@@ -521,6 +530,51 @@
 		#reset-cells = <0>;
 		label = "pms_sram";
 		apple,always-on;
+	};
+
+	ps_apcie: power-controller@803d8 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x803d8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "apcie";
+		power-domains = <&ps_imx>;
+	};
+
+	ps_apcie_gp: power-controller@803e0 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x803e0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "apcie_gp";
+		/* The PCIe complex's reference clock. */
+		power-domains = <&ps_apcie>, <&ps_pcie_ref>;
+	};
+
+	ps_ans2: power-controller@803e8 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x803e8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ans2";
+	};
+
+	ps_apcie_st: power-controller@803f0 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x803f0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "apcie_st";
+		/*
+		 * The storage link runs through the PCIe complex: with its
+		 * general block or its reference clock off, the ANS firmware
+		 * faults on the first PCIe register it reads.
+		 */
+		power-domains = <&ps_apcie>, <&ps_ans2>, <&ps_apcie_gp>;
 	};
 
 	ps_sep: power-controller@80600 {
