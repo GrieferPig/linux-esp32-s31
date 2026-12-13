@@ -4,12 +4,25 @@
  *
  * Offsets, parent links, and always-on flags are derived from the public
  * iPadOS 18.6.2 (22G100) J320 and J420 device trees (identical PMGR tables).
- * Blocks without wired consumers (such as GFX, Debug, ISP, VENC, AVD, ANE)
+ * Blocks without wired consumers (such as GFX, ISP, VENC, AVD, ANE)
  * are omitted until their drivers are brought up so Linux does not
  * power-gate firmware-managed domains as unused.
  */
 
 &pmgr {
+	/*
+	 * Touch controller 24 MHz reference clock (ADT multi-touch
+	 * function-clock_enable TCLK), same PMGR offset as T8020.
+	 */
+	touchclk: clock-controller@78000 {
+		compatible = "apple,t8027-touch-clock", "apple,t8010-touch-clock";
+		reg = <0x78000 0x8>;
+		#clock-cells = <0>;
+		clocks = <&clkref>;
+		clock-output-names = "touchclk";
+		clock-frequency = <24000000>;
+	};
+
 	ps_ecpu0: power-controller@80000 {
 		compatible = "apple,t8027-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -180,6 +193,16 @@
 		power-domains = <&ps_sio_busif>;
 	};
 
+	ps_sio_cpu: power-controller@80178 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80178 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "sio_cpu";
+		power-domains = <&ps_sio>;
+	};
+
 	ps_i2c0: power-controller@80188 {
 		compatible = "apple,t8027-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -294,6 +317,16 @@
 		#reset-cells = <0>;
 		label = "uart6";
 		power-domains = <&ps_uart_p>;
+	};
+
+	ps_audio: power-controller@80248 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80248 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "audio";
+		power-domains = <&ps_sio>;
 	};
 
 	ps_mcc: power-controller@80298 {
@@ -589,6 +622,15 @@
 };
 
 &pmgr_mini {
+	ps_debug: power-controller@80058 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80058 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "debug";
+	};
+
 	ps_spmi: power-controller@80060 {
 		compatible = "apple,t8027-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";

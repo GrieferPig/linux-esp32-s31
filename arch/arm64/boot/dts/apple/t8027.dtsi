@@ -204,6 +204,22 @@
 				     <AIC_IRQ 107 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		/*
+		 * SmartIO's DART (ADT dart-sio, mapper-sio is stream 0).
+		 * Stream 15 bypasses to 0x2_xxxx_xxxx (ADT bypass 0x8000,
+		 * bypass-address byte 15 = 2).
+		 */
+		dart_sio: iommu@235004000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x35004000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 482 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_sio_cpu>;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
 		i2c0: i2c@235010000 {
 			compatible = "apple,t8020-i2c", "apple,i2c";
 			reg = <0x2 0x35010000 0x0 0x1000>;
@@ -313,6 +329,40 @@
 			status = "disabled";
 		};
 
+		sio_mbox: mbox@236408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x36408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 484 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 486 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 487 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_sio_cpu>;
+			status = "disabled";
+		};
+
+		/*
+		 * SmartIO RTKit DMA coprocessor (ADT /arm-io/sio). Kept
+		 * disabled until m1n1 finds resident firmware (segment-ranges),
+		 * reserves its memory, passes firmware params, and enables it
+		 * via the sio alias.
+		 */
+		sio: dma-controller@236400000 {
+			compatible = "apple,t8020-sio", "apple,sio";
+			reg = <0x2 0x36400000 0x0 0x8000>;
+			mboxes = <&sio_mbox>;
+			iommus = <&dart_sio 0>;
+			power-domains = <&ps_sio_cpu>, <&ps_spi_p>, <&ps_uart_p>,
+					<&ps_audio>;
+			power-domain-names = "cpu", "spi", "uart", "audio";
+			dma-channels = <128>;
+			#dma-cells = <1>;
+			status = "disabled";
+		};
+
 		pmgr_mini: power-management@23d200000 {
 			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
 				     "syscon", "simple-mfd";
@@ -354,6 +404,93 @@
 			interrupt-names = "send-empty", "send-not-empty",
 					  "recv-empty", "recv-not-empty";
 			#mbox-cells = <0>;
+		};
+
+		/*
+		 * Always-On Processor DART, mailbox, coprocessor, and GPIO
+		 * controller (ADT dart-aop, aop, aop-gpio). Disabled by default
+		 * so boards opt in with their firmware-name and sensor setup.
+		 */
+		dart_aop: iommu@24ac00000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x4ac00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 224 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		aop_mbox: mbox@24a408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x4a408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 209 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 210 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 211 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 212 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		aop: aop@24a400000 {
+			compatible = "apple,t8027-aop";
+			reg = <0x2 0x4a400000 0x0 0x4000>,
+			      <0x2 0x4a050000 0x0 0x4000>,
+			      <0x2 0x4ae00000 0x0 0x190000>;
+			reg-names = "akf", "control", "sram";
+			mboxes = <&aop_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dart_aop 0>;
+			power-domains = <&ps_debug>;
+			status = "disabled";
+
+			aop_accel: accel {
+				compatible = "apple,t8010-aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8010-aop-gyro";
+			};
+
+			aop_compass: compass {
+				compatible = "apple,t8020-aop-compass", "apple,t8015-aop-compass";
+			};
+
+			aop_pressure: pressure {
+				compatible = "apple,t8020-aop-pressure", "apple,t8010-aop-pressure";
+			};
+
+			aop_als: als {
+				compatible = "apple,t8020-aop-als";
+			};
+		};
+
+		/* Always-On Processor GPIOs (ADT /arm-io/aop-gpio, 43 pins). */
+		pinctrl_aop: pinctrl@24a820000 {
+			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
+			reg = <0x2 0x4a820000 0x0 0x4000>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_aop 0 0 43>;
+			apple,npins = <43>;
+			/* ADT aop-gpio supported-int-groups = 4, 5, 6 */
+			apple,irq-group = <6>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 196 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 197 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 198 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 199 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 200 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 201 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 202 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
 		};
 
 		/*
