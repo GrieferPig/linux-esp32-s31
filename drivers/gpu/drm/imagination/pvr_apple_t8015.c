@@ -430,6 +430,24 @@ static void pvr_apple_t8015_write_compute(struct pvr_apple *apple, u32 seq, u64 
 	pvr_apple_g10p_write_compute_job(apple->heap, seq, stream, ctx_state);
 }
 
+/*
+ * Decode G10P tile_mode (RGX 0x10008): width 32=0x2000/16=0x1000, height
+ * 32=0x8000/16=0x4000. Recompute TE/ISP macrotile registers when userspace
+ * selects a tile size other than the 32x32 default precomputed in HWRT.
+ */
+static bool pvr_apple_t8015_tile_regs(const struct pvr_hwrt_dataset *set, u64 tile_mode,
+				      struct pvr_hwrt_tile_regs *out)
+{
+	u32 tw = (tile_mode & 0x2000ull) ? 32 : ((tile_mode & 0x1000ull) ? 16 : 32);
+	u32 th = (tile_mode & 0x8000ull) ? 32 : ((tile_mode & 0x4000ull) ? 16 : 32);
+
+	if (tw == 32 && th == 32)
+		return false;
+
+	return !pvr_hwrt_compute_tile_regs(set->pvr_dev, set->width, set->height,
+					   set->samples, tw, th, out);
+}
+
 /* StartTA's register blocks from the Rogue geometry command, HWRT dataset and G10P extension */
 static void pvr_apple_t8015_prepare_geom(void *hw, struct pvr_job *job)
 {
@@ -441,6 +459,7 @@ static void pvr_apple_t8015_prepare_geom(void *hw, struct pvr_job *job)
 	const struct pvr_hwrt_dataset *set = hwrt->hwrt_dataset;
 	const struct rogue_fwif_hwrtdata_common *common = &set->common;
 	struct pvr_free_list *fl = set->free_lists[0];
+	struct pvr_hwrt_tile_regs tile_regs;
 	u64 offset;
 
 	memset(ta, 0, sizeof(*ta));
@@ -448,10 +467,17 @@ static void pvr_apple_t8015_prepare_geom(void *hw, struct pvr_job *job)
 	ta->regs32[1] = g10p->r_10130;
 	ta->regs32[2] = cmd->cmd.regs.ppp_ctrl;
 	ta->regs32[3] = common->screen_pixel_max;
-	ta->regs32[4] = common->te_screen;
-	ta->regs32[5] = common->te_mtile1;
-	ta->regs32[6] = common->te_mtile2;
-	ta->regs32[7] = common->mtile_stride;
+	if (pvr_apple_t8015_tile_regs(set, g10p->tile_mode, &tile_regs)) {
+		ta->regs32[4] = tile_regs.te_screen;
+		ta->regs32[5] = tile_regs.te_mtile1;
+		ta->regs32[6] = tile_regs.te_mtile2;
+		ta->regs32[7] = tile_regs.mtile_stride;
+	} else {
+		ta->regs32[4] = common->te_screen;
+		ta->regs32[5] = common->te_mtile1;
+		ta->regs32[6] = common->te_mtile2;
+		ta->regs32[7] = common->mtile_stride;
+	}
 
 	ta->regs64[0] = g10p->r64_0;
 	ta->regs64[1] = g10p->wclamp;
@@ -486,12 +512,16 @@ static void pvr_apple_t8015_prepare_frag(void *hw, struct pvr_job *job)
 	const struct rogue_fwif_frag_regs *regs = &cmd->cmd.regs;
 	const struct pvr_apple_g10p_frag_regs *g10p = &cmd->g10p;
 	struct pvr_hwrt_data *hwrt = job->hwrt;
+	const struct pvr_hwrt_dataset *set = hwrt->hwrt_dataset;
+	struct pvr_hwrt_tile_regs tile_regs;
 
 	memset(frag, 0, sizeof(*frag));
 	frag->regs32[0] = g10p->eot[0];
 	frag->regs32[1] = g10p->eot[1];
 	memcpy(&frag->regs32[2], g10p->line, sizeof(g10p->line));
-	frag->regs32[8] = hwrt->hwrt_dataset->common.isp_mtile_size;
+	frag->regs32[8] = pvr_apple_t8015_tile_regs(set, g10p->tile_mode, &tile_regs)
+				  ? tile_regs.isp_mtile_size
+				  : set->common.isp_mtile_size;
 	frag->regs32[9] = g10p->tib;
 	frag->regs32[10] = regs->isp_bgobjdepth;
 	frag->regs32[11] = regs->isp_bgobjvals;

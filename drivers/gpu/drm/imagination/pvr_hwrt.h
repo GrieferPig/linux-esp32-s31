@@ -130,6 +130,19 @@ struct pvr_hwrt_dataset {
 	} apple_rgn;
 };
 
+struct pvr_hwrt_tile_regs {
+	u32 te_screen;
+	u32 te_mtile1;
+	u32 te_mtile2;
+	u32 mtile_stride;
+	u32 isp_mtile_size;
+};
+
+int pvr_hwrt_compute_tile_regs(struct pvr_device *pvr_dev,
+			       u32 width, u32 height, u32 samples,
+			       u32 tile_size_x, u32 tile_size_y,
+			       struct pvr_hwrt_tile_regs *out);
+
 struct drm_gem_object *pvr_hwrt_data_resv_obj(struct pvr_hwrt_data *hwrt_data);
 
 int pvr_hwrt_dataset_bind_vm(struct pvr_hwrt_dataset *hwrt,
