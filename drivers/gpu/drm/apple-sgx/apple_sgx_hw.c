@@ -73,6 +73,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/seq_file.h>
 #include <linux/sizes.h>
@@ -2198,7 +2199,7 @@ static int sgx_blt_run(struct apple_sgx *sgx, const struct sgx_surf *src, u32 fi
 		spin_lock_irqsave(&sgx->blt_lock, flags);
 		sgx_blt_reap(sgx);
 		raced = !sgx->blt_broken && sgx->blt_pending;
-		ret = sgx->blt_broken ? -EIO : raced ? -EBUSY :
+		ret = (sgx->blt_broken || sgx->suspended) ? -EIO : raced ? -EBUSY :
 		      __sgx_blt_submit(sgx, src, fill, dst, rot, over, &seq);
 		spin_unlock_irqrestore(&sgx->blt_lock, flags);
 		/* (another's job got in between: wait for it too) */
@@ -2525,6 +2526,8 @@ static int sgx_boot(struct apple_sgx *sgx)
 	ret = sgx_boot_ukernel(sgx);
 	spin_lock_irqsave(&sgx->blt_lock, flags);
 	sgx->boot_result = ret ? ret : 1;
+	if (!ret)
+		sgx->suspended = false;
 	sgx->boots++;
 	sgx->blt_broken = false;
 	sgx->blt_pending = 0;
@@ -3045,6 +3048,61 @@ static void apple_sgx_remove(struct platform_device *pdev)
 	debugfs_remove_recursive(sgx->debugfs);
 }
 
+static int apple_sgx_suspend(struct device *dev)
+{
+	struct apple_sgx *sgx = dev_get_drvdata(dev);
+	unsigned long flags;
+	int ret;
+
+	cancel_work_sync(&sgx->boot_work);
+	ret = apple_sgx_drm_suspend(sgx);
+	if (ret)
+		return ret;
+
+	spin_lock_irqsave(&sgx->blt_lock, flags);
+	sgx->suspended = true;
+	spin_unlock_irqrestore(&sgx->blt_lock, flags);
+	apple_sgx_blt_sync(sgx);
+
+	mutex_lock(&sgx->lock);
+	if (sgx->boot_result == 1)
+		ret = sgx_power_cmd(sgx, SGX_POWERCMD_IDLE);
+	mutex_unlock(&sgx->lock);
+	if (ret) {
+		spin_lock_irqsave(&sgx->blt_lock, flags);
+		sgx->suspended = false;
+		spin_unlock_irqrestore(&sgx->blt_lock, flags);
+		apple_sgx_drm_resume(sgx);
+	}
+	return ret;
+}
+
+static int apple_sgx_resume(struct device *dev)
+{
+	struct apple_sgx *sgx = dev_get_drvdata(dev);
+	unsigned long flags;
+	int ret = 0;
+
+	mutex_lock(&sgx->lock);
+	if (sgx->suspended && sgx->boot_result == 1) {
+		ret = sgx_power_cmd(sgx, SGX_POWERCMD_RESUME);
+		if (ret) {
+			dev_warn(dev, "SGX resume failed (%d), restarting microkernel\n", ret);
+			ret = sgx_boot(sgx);
+		}
+	}
+	mutex_unlock(&sgx->lock);
+	if (!ret) {
+		spin_lock_irqsave(&sgx->blt_lock, flags);
+		sgx->suspended = false;
+		spin_unlock_irqrestore(&sgx->blt_lock, flags);
+	}
+	apple_sgx_drm_resume(sgx);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_sgx_pm_ops, apple_sgx_suspend, apple_sgx_resume);
+
 static const struct of_device_id apple_sgx_of_match[] = {
 	{ .compatible = "apple,s5l8940x-sgx", .data = &sgx_a5 },
 	{ .compatible = "apple,s5l8950x-sgx", .data = &sgx_a6 },
@@ -3061,6 +3119,7 @@ static struct platform_driver apple_sgx_driver = {
 	.driver = {
 		.name = "apple-sgx",
 		.of_match_table = apple_sgx_of_match,
+		.pm = pm_sleep_ptr(&apple_sgx_pm_ops),
 		/* the render node's buffers outlive an unbind */
 		.suppress_bind_attrs = true,
 	},
