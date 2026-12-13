@@ -369,11 +369,18 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	 * drives the port's bit clock and frame (the iPhone XR's CS42L75, as
 	 * iOS runs it); the SoC sends on the bit clock's other edge then.
 	 */
+	/*
+	 * Otherwise the MCA drives the clocks to the amplifiers (the iPad 8's
+	 * MAX98357A bank) and, as iOS runs that port, sends with the SERDES
+	 * bit clock polarity bit clear: the inverted-clock format here. With
+	 * the bit set the amplifiers sound harsh and noisy.
+	 */
 	if (of_property_read_bool(dev->of_node, "apple,codec-clock-provider"))
 		fe->dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_IB_NF |
 			      SND_SOC_DAIFMT_CBP_CFP;
 	else
-		fe->dai_fmt = SPEAKERS_FMT | SND_SOC_DAIFMT_CBC_CFC;
+		fe->dai_fmt = SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_IB_NF |
+			      SND_SOC_DAIFMT_CBC_CFC;
 	fe->init = t8020_speakers_fe_init;
 	fe->ops = &t8020_speakers_fe_ops;
 	if (t8020_speakers_has_haptics(sp)) {
