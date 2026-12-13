@@ -3,38 +3,41 @@
  * Reconstructed ESP32-P4 framebuffer, not recovered original source.
  * The display pipeline belongs to Linux: this driver owns the RGB565 PSRAM
  * framebuffer and delegates DSI host, panel and VDMA programming to
- * esp32p4-dsi.c. The loader only publishes the shared cache service, which
- * writeback of the pixels the VDMA reads still goes through.
+ * esp32p4-dsi.c. Pixels are written back through the SoC cache service before
+ * VDMA reads them, using the in-kernel service on XIP builds.
  */
 #include <linux/fb.h>
 #include <linux/interrupt.h>
 #include <linux/irq.h>
 #include <linux/ioport.h>
+#include <linux/memblock.h>
+#include <linux/mm.h>
 #include <linux/module.h>
-#include <linux/sizes.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/soc/espressif/esp32p4.h>
 #include <linux/uaccess.h>
 
+#include <asm/esp32p4_mmu.h>
+
 #include "esp32p4-dsi.h"
 
-#define P4_FB_BASE 0x49000000U
-#define P4_FB_SIZE 0x001c2000U
 #define P4_FB_WIDTH 720U
 #define P4_FB_HEIGHT 1280U
 #define P4_FB_STRIDE 1440U
-#define P4_FB_CHUNK SZ_16K
+#define P4_FB_SIZE (P4_FB_WIDTH * P4_FB_HEIGHT * 2U)
+#define P4_FB_CHUNK ESP32P4_CACHE_CHUNK
 #define P4_FB_COMPAT "espressif,esp32p4-idf-framebuffer"
 
 struct p4_fb {
-	struct fb_info *info;
 	raw_spinlock_t service_lock;
 	struct esp32p4_dsi *dsi;
 	int irq;
-	bool mem_claimed;
+	struct esp32p4_media_buffer storage;
+	struct fb_deferred_io defio;
 	bool running;
+	bool dma_stuck;
 	bool failed;
 	bool removed;
 	u32 palette[16];
@@ -47,7 +50,7 @@ static void p4_fb_stop(struct p4_fb *fb)
 
 	raw_spin_lock_irqsave(&fb->service_lock, flags);
 	if (fb->running) {
-		esp32p4_dsi_stop(fb->dsi);
+		fb->dma_stuck = esp32p4_dsi_stop(fb->dsi) != 0;
 		fb->running = false;
 	}
 	raw_spin_unlock_irqrestore(&fb->service_lock, flags);
@@ -63,7 +66,7 @@ static irqreturn_t p4_fb_irq(int irq, void *data)
 	if (fb->running) {
 		ret = esp32p4_dsi_irq(fb->dsi);
 		if (ret < 0) {
-			esp32p4_dsi_stop(fb->dsi);
+			fb->dma_stuck = esp32p4_dsi_stop(fb->dsi) != 0;
 			fb->running = false;
 			WRITE_ONCE(fb->failed, true);
 		}
@@ -101,7 +104,8 @@ static int p4_fb_flush(struct fb_info *info, u32 offset, u32 bytes)
 	offset &= ~63U;
 	while (offset < end) {
 		size = min_t(u32, end - offset, P4_FB_CHUNK);
-		ret = esp32p4_display_cache_writeback(P4_FB_BASE + offset, size);
+		ret = esp32p4_display_cache_writeback(
+			(unsigned long)info->screen_buffer + offset, size);
 		if (ret) {
 			WRITE_ONCE(fb->failed, true);
 			/* Cache lock has already been released by the wrapper. */
@@ -218,19 +222,83 @@ static int p4_fb_setcolreg(unsigned int reg, unsigned int red,
 	return 0;
 }
 
+static int p4_fb_flush_mmap_range(struct fb_info *info, u32 offset, u32 bytes)
+{
+	struct p4_fb *fb = info->par;
+	int ret = 0;
+
+	if (p4_fb_unavailable(fb))
+		return -EIO;
+	if (offset > P4_FB_SIZE || bytes > P4_FB_SIZE - offset)
+		return -EINVAL;
+	if (!bytes)
+		return 0;
+
+	/*
+	 * Write back and invalidate all writable userspace VA aliases as well
+	 * as the linear PSRAM alias so VDMA reads the latest mmap stores.
+	 */
+	ret = esp32p4_mmu_sync_dma_aliases(fb->storage.phys + offset, bytes, true);
+	if (ret) {
+		WRITE_ONCE(fb->failed, true);
+		p4_fb_stop(fb);
+		pr_err_ratelimited("esp32p4-fb: alias writeback failed (%d); scanout stopped\n",
+				   ret);
+		return -EIO;
+	}
+	if (is_vmalloc_addr(info->screen_buffer))
+		ret = p4_fb_flush(info, offset, bytes);
+	return ret;
+}
+
+static void p4_fb_deferred_io(struct fb_info *info, struct list_head *pagereflist)
+{
+	struct fb_deferred_io_pageref *pageref;
+
+	list_for_each_entry(pageref, pagereflist, list) {
+		u32 offset = pageref->offset;
+		u32 len;
+
+		if (offset >= P4_FB_SIZE)
+			continue;
+		len = min_t(u32, PAGE_SIZE, P4_FB_SIZE - offset);
+		if (p4_fb_flush_mmap_range(info, offset, len))
+			break;
+	}
+}
+
 static int p4_fb_mmap(struct fb_info *info, struct vm_area_struct *vma)
 {
-	/* Userspace stores would bypass dirty-range writeback. */
-	return -ENODEV;
+	unsigned long pages = PAGE_ALIGN(P4_FB_SIZE) >> PAGE_SHIFT;
+
+	if (p4_fb_unavailable(info->par))
+		return -ENODEV;
+	if (!(vma->vm_flags & VM_SHARED))
+		return -EINVAL;
+	if (vma->vm_pgoff >= pages || vma_pages(vma) > pages - vma->vm_pgoff)
+		return -ENXIO;
+
+	return fb_deferred_io_mmap(info, vma);
+}
+
+static int p4_fb_pan_display(struct fb_var_screeninfo *var, struct fb_info *info)
+{
+	if (p4_fb_unavailable(info->par))
+		return -EIO;
+	flush_delayed_work(&info->deferred_work);
+	return p4_fb_flush_mmap_range(info, 0, P4_FB_SIZE);
 }
 
 static void p4_fb_destroy(struct fb_info *info)
 {
 	struct p4_fb *fb = info->par;
 
-	esp32p4_dsi_destroy(fb->dsi);
-	if (fb->mem_claimed)
-		release_mem_region(P4_FB_BASE, P4_FB_SIZE);
+	if (info->pagerefs)
+		fb_deferred_io_cleanup(info);
+	if (fb->dsi)
+		fb->dma_stuck = esp32p4_dsi_destroy(fb->dsi) != 0;
+	if (!WARN_ON_ONCE(fb->dma_stuck))
+		esp32p4_media_buffer_free(&fb->storage);
 	framebuffer_release(info);
 }
 
@@ -243,6 +311,7 @@ static const struct fb_ops p4_fb_ops = {
 	.fb_imageblit = p4_fb_imageblit,
 	.fb_setcolreg = p4_fb_setcolreg,
 	.fb_mmap = p4_fb_mmap,
+	.fb_pan_display = p4_fb_pan_display,
 	.fb_destroy = p4_fb_destroy,
 };
 
@@ -252,20 +321,13 @@ static int p4_fb_probe(struct platform_device *pdev)
 	struct fb_info *info;
 	struct p4_fb *fb;
 	const char *format;
-	u32 reg[2], interrupts[2], width, height, stride, cache;
+	u32 interrupts[2], width, height, stride;
+	u32 base;
 	unsigned long flags;
-	bool mem_claimed;
 	int ret;
 
-	if (of_n_addr_cells(node) != 1 || of_n_size_cells(node) != 1) {
-		dev_err(&pdev->dev, "node needs one address and size cell\n");
+	if (of_property_read_u32_array(node, "interrupts", interrupts, 2))
 		return -EINVAL;
-	}
-	if (of_property_read_u32_array(node, "reg", reg, 2) ||
-	    of_property_read_u32_array(node, "interrupts", interrupts, 2)) {
-		dev_err(&pdev->dev, "node needs reg and interrupts\n");
-		return -EINVAL;
-	}
 	if (of_property_read_u32(node, "width", &width) ||
 	    of_property_read_u32(node, "height", &height) ||
 	    of_property_read_u32(node, "stride", &stride) ||
@@ -273,11 +335,10 @@ static int p4_fb_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "node is missing framebuffer geometry\n");
 		return -EINVAL;
 	}
-	if (reg[0] != P4_FB_BASE || reg[1] != P4_FB_SIZE ||
-	    width != P4_FB_WIDTH || height != P4_FB_HEIGHT ||
+	if (width != P4_FB_WIDTH || height != P4_FB_HEIGHT ||
 	    stride != P4_FB_STRIDE || strcmp(format, "r5g6b5")) {
-		dev_err(&pdev->dev, "unexpected geometry: %ux%u stride %u %s reg %x+%x\n",
-			width, height, stride, format, reg[0], reg[1]);
+		dev_err(&pdev->dev, "unexpected geometry: %ux%u stride %u %s\n",
+			width, height, stride, format);
 		return -EINVAL;
 	}
 	if (interrupts[0] != 24 || interrupts[1] != IRQ_TYPE_LEVEL_HIGH) {
@@ -285,35 +346,22 @@ static int p4_fb_probe(struct platform_device *pdev)
 			interrupts[0], interrupts[1]);
 		return -EINVAL;
 	}
-	if (!IS_ENABLED(CONFIG_ESP32P4_XIP) &&
-	    (of_property_read_u32(node, "espressif,cache-writeback-entry", &cache) ||
-	     !esp32p4_retained_entry_valid(cache))) {
-		dev_err(&pdev->dev, "invalid retained cache writeback entry\n");
-		return -EINVAL;
-	}
-	/*
-	 * The framebuffer is described by /reserved-memory, so the OF layer has
-	 * already inserted the range into iomem_resource and request_mem_region()
-	 * reports it busy. That is success for us: the memory is ours by DT.
-	 */
-	mem_claimed = request_mem_region(P4_FB_BASE, P4_FB_SIZE, "esp32p4-fb") != NULL;
 	info = framebuffer_alloc(sizeof(*fb), &pdev->dev);
-	if (!info) {
-		if (mem_claimed)
-			release_mem_region(P4_FB_BASE, P4_FB_SIZE);
+	if (!info)
 		return -ENOMEM;
-	}
 	fb = info->par;
-	fb->info = info;
-	fb->mem_claimed = mem_claimed;
+	ret = esp32p4_media_buffer_alloc(&fb->storage, P4_FB_SIZE, true);
+	if (ret)
+		goto release;
+	base = fb->storage.phys;
+	info->screen_buffer = fb->storage.vaddr;
 	raw_spin_lock_init(&fb->service_lock);
 	info->fbops = &p4_fb_ops;
 	info->flags = FBINFO_VIRTFB;
-	info->screen_buffer = (void *)(unsigned long)P4_FB_BASE;
 	info->screen_size = P4_FB_SIZE;
 	info->pseudo_palette = fb->palette;
 	strscpy(info->fix.id, "esp32p4-idf", sizeof(info->fix.id));
-	info->fix.smem_start = P4_FB_BASE;
+	info->fix.smem_start = base;
 	info->fix.smem_len = P4_FB_SIZE;
 	info->fix.type = FB_TYPE_PACKED_PIXELS;
 	info->fix.visual = FB_VISUAL_TRUECOLOR;
@@ -330,7 +378,13 @@ static int p4_fb_probe(struct platform_device *pdev)
 	info->var.vmode = FB_VMODE_NONINTERLACED;
 	{
 		struct esp32p4_dsi_config cfg = {
-			.fb_phys = P4_FB_BASE,
+			/*
+			 * TRM ch.9.3.3.1 & ch.9.3.4 System and Memory:
+			 * VDMA accesses external RAM (0x4800_0000..0x4BFF_FFFF)
+			 * through the MSPI0 MMU. Under CONFIG_ESP32P4_MMU the
+			 * HighMem framebuffer is mapped at storage.vaddr.
+			 */
+			.fb_dma = (dma_addr_t)(unsigned long)fb->storage.vaddr,
 			.width = P4_FB_WIDTH,
 			.height = P4_FB_HEIGHT,
 		};
@@ -355,6 +409,8 @@ static int p4_fb_probe(struct platform_device *pdev)
 		ret = (int)fb->irq;
 		goto release;
 	}
+	/* Blank while scanout is idle, then write back the entire first frame. */
+	memset(info->screen_buffer, 0, P4_FB_SIZE);
 	ret = p4_fb_flush(info, 0, P4_FB_SIZE);
 	if (ret)
 		goto release;
@@ -374,6 +430,14 @@ static int p4_fb_probe(struct platform_device *pdev)
 	}
 	/* Turn on the backlight once the stream is running. */
 	ret = esp32p4_dsi_late_init(fb->dsi);
+	if (ret) {
+		p4_fb_stop(fb);
+		goto free_irq;
+	}
+	fb->defio.delay = max_t(unsigned long, HZ / 30, 1);
+	fb->defio.deferred_io = p4_fb_deferred_io;
+	info->fbdefio = &fb->defio;
+	ret = fb_deferred_io_init(info);
 	if (ret) {
 		p4_fb_stop(fb);
 		goto free_irq;
@@ -400,9 +464,14 @@ static void p4_fb_remove(struct platform_device *pdev)
 	struct p4_fb *fb = info->par;
 
 	WRITE_ONCE(fb->removed, true);
+	cancel_delayed_work_sync(&info->deferred_work);
 	p4_fb_stop(fb);
 	esp32p4_dsi_report_link(fb->dsi);
 	free_irq(fb->irq, fb);
+	/* Tear down devres-backed DSI state before remove returns. */
+	if (fb->dsi)
+		fb->dma_stuck = esp32p4_dsi_destroy(fb->dsi) != 0;
+	fb->dsi = NULL;
 	/* Existing file references keep info alive through fb_destroy. */
 	unregister_framebuffer(info);
 }

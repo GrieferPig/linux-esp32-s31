@@ -8,6 +8,10 @@ struct esp_dma2d_image {
 	dma_addr_t address;
 	u16 width;
 	u16 height;
+	u16 block_width;
+	u16 block_height;
+	u16 x;
+	u16 y;
 };
 
 /* ESP32-P4 TRM ch.40, Table 40.5-4 and Table 40.5-5. */
@@ -52,6 +56,7 @@ struct esp_dma2d_jpeg_cfg {
 	enum esp_dma2d_mb_size mb_size;
 	enum esp_dma2d_rx_csc rx_csc;
 	u8 rx_post_scramble;		/* 0=210 (BGR), 1=201 (RGB565), 5=012 (RGB888) */
+	bool rx_full_range;		/* P4 JPEG full-range YCbCr input */
 	u32 *rx_bytes_out;		/* optional: filled on RX EOF with actual 1D RX bytes */
 };
 

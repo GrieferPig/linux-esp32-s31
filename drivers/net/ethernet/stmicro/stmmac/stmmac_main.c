@@ -84,123 +84,27 @@ MODULE_PARM_DESC(phyaddr, "Physical device address");
 #define STMMAC_TX_XSK_AVAIL		16
 #define STMMAC_RX_FILL_BATCH		16
 
-#ifdef CONFIG_SOC_ESP32S31
-#define ESP32S31_PSRAM_CACHED_BASE	0x50000000UL
-#define ESP32S31_PSRAM_DIRECT_BASE	0xc0000000UL
-#define ESP32S31_PSRAM_SIZE		0x01000000UL
-
-/*
- * Sv32 has no S31 memory-type PTE bits, so dma_alloc_coherent() cannot turn a
- * normal 0x50000000 PSRAM mapping into an uncached mapping.  The SoC provides
- * a hardware direct alias at 0xc0000000 for the same PSRAM storage.  Keep the
- * cached address only for DMA map/free bookkeeping and use the direct alias
- * for CPU descriptor ownership accesses.
- */
-static void *stmmac_esp32s31_alloc_desc(struct stmmac_priv *priv, size_t size,
-					dma_addr_t *dma_addr, void **alloc)
+static void *stmmac_alloc_desc(struct stmmac_priv *priv, size_t size,
+			       dma_addr_t *dma_addr, void **alloc)
 {
-	phys_addr_t phys, direct;
-	void __iomem *uncached;
-	void *cached;
+	if (priv->plat->alloc_desc)
+		return priv->plat->alloc_desc(priv->device, size, dma_addr,
+					      alloc);
 
-	if (!of_device_is_compatible(priv->device->of_node,
-				     "espressif,esp32s31-gmac"))
-		return dma_alloc_coherent(priv->device, size, dma_addr,
-					  GFP_KERNEL);
-
-	cached = kzalloc(size, GFP_KERNEL);
-	if (!cached)
-		return NULL;
-
-	phys = virt_to_phys(cached);
-	if (phys < ESP32S31_PSRAM_CACHED_BASE ||
-	    phys + size > ESP32S31_PSRAM_CACHED_BASE + ESP32S31_PSRAM_SIZE)
-		goto err_free;
-
-	*dma_addr = dma_map_single(priv->device, cached, size,
-				   DMA_BIDIRECTIONAL);
-	if (dma_mapping_error(priv->device, *dma_addr))
-		goto err_free;
-
-	direct = ESP32S31_PSRAM_DIRECT_BASE +
-		 (phys - ESP32S31_PSRAM_CACHED_BASE);
-	uncached = ioremap(direct, size);
-	if (!uncached)
-		goto err_unmap;
-
-	*alloc = cached;
-	return (__force void *)uncached;
-
-err_unmap:
-	dma_unmap_single(priv->device, *dma_addr, size, DMA_BIDIRECTIONAL);
-err_free:
-	kfree(cached);
-	return NULL;
-}
-
-static void stmmac_esp32s31_free_desc(struct stmmac_priv *priv, size_t size,
-				      void *addr, dma_addr_t dma_addr,
-				      void *alloc)
-{
-	if (!alloc) {
-		dma_free_coherent(priv->device, size, addr, dma_addr);
-		return;
-	}
-
-	iounmap((void __iomem __force *)addr);
-	dma_unmap_single(priv->device, dma_addr, size, DMA_BIDIRECTIONAL);
-	kfree(alloc);
-}
-
-static void stmmac_esp32s31_set_rgmii_txc(struct stmmac_priv *priv, int speed)
-{
-	unsigned long rate;
-	int ret;
-
-	if (!of_device_is_compatible(priv->device->of_node,
-				     "espressif,esp32s31-gmac"))
-		return;
-	if (!priv->plat->clk_tx)
-		return;
-
-	switch (speed) {
-	case SPEED_1000:
-		rate = 125000000;
-		break;
-	case SPEED_100:
-		rate = 25000000;
-		break;
-	case SPEED_10:
-		rate = 2500000;
-		break;
-	default:
-		return;
-	}
-
-	ret = clk_set_rate(priv->plat->clk_tx, rate);
-	if (ret)
-		netdev_warn(priv->dev, "failed to set S31 RGMII TX clock: %d\n",
-			    ret);
-}
-
-#else
-static void *stmmac_esp32s31_alloc_desc(struct stmmac_priv *priv, size_t size,
-					dma_addr_t *dma_addr, void **alloc)
-{
 	return dma_alloc_coherent(priv->device, size, dma_addr, GFP_KERNEL);
 }
 
-static void stmmac_esp32s31_free_desc(struct stmmac_priv *priv, size_t size,
-				      void *addr, dma_addr_t dma_addr,
-				      void *alloc)
+static void stmmac_free_desc(struct stmmac_priv *priv, size_t size,
+			     void *addr, dma_addr_t dma_addr, void *alloc)
 {
+	if (priv->plat->free_desc) {
+		priv->plat->free_desc(priv->device, size, addr, dma_addr,
+				      alloc);
+		return;
+	}
+
 	dma_free_coherent(priv->device, size, addr, dma_addr);
 }
-
-static void stmmac_esp32s31_set_rgmii_txc(struct stmmac_priv *priv, int speed)
-{
-}
-#endif
 
 #define STMMAC_XDP_PASS		0
 #define STMMAC_XDP_CONSUMED	BIT(0)
@@ -1070,8 +974,6 @@ static void stmmac_mac_link_up(struct phylink_config *config,
 	if (priv->plat->fix_mac_speed)
 		priv->plat->fix_mac_speed(priv->plat->bsp_priv, speed, mode);
 
-	stmmac_esp32s31_set_rgmii_txc(priv, speed);
-
 	if (!duplex)
 		ctrl &= ~priv->hw->link.duplex;
 	else
@@ -1583,7 +1485,7 @@ static int stmmac_init_rx_buffers(struct stmmac_priv *priv,
 	if (priv->dma_cap.host_dma_width <= 32)
 		gfp |= GFP_DMA32;
 
-	if (!buf->page) {
+	if (!rx_q->coherent_rx && !buf->page) {
 		buf->page = page_pool_alloc_pages(rx_q->page_pool, gfp);
 		if (!buf->page)
 			return -ENOMEM;
@@ -2073,12 +1975,12 @@ static void __free_dma_rx_desc_resources(struct stmmac_priv *priv,
 
 	/* Free DMA regions of consistent memory previously allocated */
 	if (!priv->extend_desc)
-		stmmac_esp32s31_free_desc(priv, dma_conf->dma_rx_size *
+		stmmac_free_desc(priv, dma_conf->dma_rx_size *
 					 sizeof(struct dma_desc),
 					 rx_q->dma_rx, rx_q->dma_rx_phy,
 					 rx_q->dma_rx_alloc);
 	else
-		stmmac_esp32s31_free_desc(priv, dma_conf->dma_rx_size *
+		stmmac_free_desc(priv, dma_conf->dma_rx_size *
 					 sizeof(struct dma_extended_desc),
 					 rx_q->dma_erx, rx_q->dma_rx_phy,
 					 rx_q->dma_rx_alloc);
@@ -2139,7 +2041,7 @@ static void __free_dma_tx_desc_resources(struct stmmac_priv *priv,
 
 	size *= dma_conf->dma_tx_size;
 
-	stmmac_esp32s31_free_desc(priv, size, addr, tx_q->dma_tx_phy,
+	stmmac_free_desc(priv, size, addr, tx_q->dma_tx_phy,
 				 tx_q->dma_tx_alloc);
 	tx_q->dma_tx_alloc = NULL;
 
@@ -2216,8 +2118,17 @@ static int __alloc_dma_rx_desc_resources(struct stmmac_priv *priv,
 	if (!rx_q->buf_pool)
 		return -ENOMEM;
 
+	if (priv->plat->rx_coherent_slots) {
+		size_t size = dma_conf->dma_rx_size * dma_conf->dma_buf_sz;
+
+		rx_q->coherent_rx = dma_alloc_coherent(priv->device, size,
+					      &rx_q->coherent_rx_dma, GFP_KERNEL);
+		if (!rx_q->coherent_rx)
+			return -ENOMEM;
+	}
+
 	if (priv->extend_desc) {
-		rx_q->dma_erx = stmmac_esp32s31_alloc_desc(priv,
+		rx_q->dma_erx = stmmac_alloc_desc(priv,
 						   dma_conf->dma_rx_size *
 						   sizeof(struct dma_extended_desc),
 						   &rx_q->dma_rx_phy,
@@ -2226,21 +2137,12 @@ static int __alloc_dma_rx_desc_resources(struct stmmac_priv *priv,
 			return -ENOMEM;
 
 	} else {
-		rx_q->dma_rx = stmmac_esp32s31_alloc_desc(priv,
+		rx_q->dma_rx = stmmac_alloc_desc(priv,
 						  dma_conf->dma_rx_size *
 						  sizeof(struct dma_desc),
 						  &rx_q->dma_rx_phy,
 						  &rx_q->dma_rx_alloc);
 		if (!rx_q->dma_rx)
-			return -ENOMEM;
-	}
-
-	if (priv->plat->rx_coherent_slots) {
-		size_t size = dma_conf->dma_rx_size * dma_conf->dma_buf_sz;
-
-		rx_q->coherent_rx = dma_alloc_coherent(priv->device, size,
-					      &rx_q->coherent_rx_dma, GFP_KERNEL);
-		if (!rx_q->coherent_rx)
 			return -ENOMEM;
 	}
 
@@ -2325,7 +2227,7 @@ static int __alloc_dma_tx_desc_resources(struct stmmac_priv *priv,
 
 	size *= dma_conf->dma_tx_size;
 
-	addr = stmmac_esp32s31_alloc_desc(priv, size, &tx_q->dma_tx_phy,
+	addr = stmmac_alloc_desc(priv, size, &tx_q->dma_tx_phy,
 					 &tx_q->dma_tx_alloc);
 	if (!addr)
 		return -ENOMEM;
@@ -2580,19 +2482,10 @@ static void stmmac_dma_operation_mode(struct stmmac_priv *priv)
 		rxmode = SF_DMA_MODE;
 	}
 
-#ifdef CONFIG_SOC_ESP32S31
-	if (of_device_is_compatible(priv->device->of_node,
-				    "espressif,esp32s31-gmac")) {
-		/*
-		 * S31 keeps the RX FIFO in threshold mode like ESP-IDF because
-		 * the DWMAC1000 RX FIFO is only 256 bytes.  TX still needs
-		 * store-and-forward when packet buffers live in PSRAM, otherwise
-		 * small software-checksummed packets can underflow or stall.
-		 */
+	if (priv->plat->force_tx_sf_rx_thresh_mode) {
 		txmode = SF_DMA_MODE;
 		rxmode = tc;
 	}
-#endif
 
 	/* configure all channels */
 	for (chan = 0; chan < rx_channels_count; chan++) {
@@ -4987,7 +4880,7 @@ static inline void stmmac_rx_refill(struct stmmac_priv *priv, u32 queue)
 		else
 			p = rx_q->dma_rx + entry;
 
-		if (!buf->page) {
+		if (!rx_q->coherent_rx && !buf->page) {
 			buf->page = page_pool_alloc_pages(rx_q->page_pool, gfp);
 			if (!buf->page)
 				break;
@@ -5605,6 +5498,36 @@ read_again:
  * Description :  this the function called by the napi poll method.
  * It gets all the frames inside the ring.
  */
+static void stmmac_coherent_rx_copy(void *dst, const void *src, unsigned int len)
+{
+	const u32 *in = src;
+	unsigned long daddr = (unsigned long)dst;
+
+	if (likely(((unsigned long)src & 3) == 0 && (daddr & 3) == 2 && len >= 6)) {
+		u16 *out16 = dst;
+		u32 *out32;
+		u32 prev = *in++;
+
+		*out16++ = (u16)prev;
+		out32 = (u32 *)out16;
+		len -= 2;
+		while (len >= 6) {
+			u32 cur = *in++;
+
+			*out32++ = (prev >> 16) | (cur << 16);
+			prev = cur;
+			len -= 4;
+		}
+		out16 = (u16 *)out32;
+		*out16++ = (u16)(prev >> 16);
+		len -= 2;
+		if (len)
+			memcpy(out16, in, len);
+		return;
+	}
+	memcpy(dst, src, len);
+}
+
 static int stmmac_rx(struct stmmac_priv *priv, int limit, u32 queue)
 {
 	u32 rx_errors = 0, rx_dropped = 0, rx_bytes = 0, rx_packets = 0;
@@ -5727,12 +5650,40 @@ read_again:
 			}
 		}
 
-		if (rx_q->coherent_rx && buf1_len) {
+		if (rx_q->coherent_rx) {
 			size_t slot_size = priv->dma_conf.dma_buf_sz;
 
-			dma_rmb();
-			memcpy(page_address(buf->page) + buf->page_offset,
-			       rx_q->coherent_rx + entry * slot_size, buf1_len);
+			/*
+			 * TRM ch.57 EMAC: frames are staged in coherent
+			 * HP SRAM. Copy directly into a right-sized skb
+			 * with aligned 32-bit accesses so 64 KiB page_pool
+			 * truesize does not collapse the TCP receive window.
+			 */
+			if (likely(!skb && buf1_len)) {
+				skb = napi_alloc_skb(&ch->rx_napi, buf1_len);
+				if (unlikely(!skb)) {
+					rx_dropped++;
+					count++;
+					goto drain_data;
+				}
+				dma_rmb();
+				stmmac_coherent_rx_copy(skb_put(skb, buf1_len),
+							rx_q->coherent_rx + entry * slot_size,
+							buf1_len);
+			} else if (skb && buf1_len) {
+				if (unlikely(skb_tailroom(skb) < buf1_len)) {
+					dev_kfree_skb(skb);
+					skb = NULL;
+					rx_dropped++;
+					count++;
+					goto drain_data;
+				}
+				dma_rmb();
+				memcpy(skb_put(skb, buf1_len),
+				       rx_q->coherent_rx + entry * slot_size,
+				       buf1_len);
+			}
+			goto drain_data;
 		}
 
 		if (!skb) {
@@ -7378,25 +7329,8 @@ static int stmmac_hw_init(struct stmmac_priv *priv)
 		else
 			priv->plat->tx_coe = priv->dma_cap.tx_coe;
 
-		/*
-		 * S31's checksum insertion corrupts some TCP packets (notably
-		 * pure ACKs).  Its ESP-IDF HAL also avoids 32-beat AXI bursts
-		 * and keeps the DWMAC1000 in threshold mode because the RX FIFO
-		 * is only 256 bytes.  Mirror those DMA constraints here.
-		 */
-		if (of_device_is_compatible(priv->device->of_node,
-					    "espressif,esp32s31-gmac")) {
+		if (priv->plat->disable_tx_coe)
 			priv->plat->tx_coe = 0;
-			priv->plat->force_thresh_dma_mode = 1;
-			priv->plat->force_sf_dma_mode = 0;
-			priv->plat->dma_cfg->pbl = 16;
-			priv->plat->dma_cfg->txpbl = 0;
-			priv->plat->dma_cfg->rxpbl = 0;
-			priv->plat->dma_cfg->pblx8 = false;
-			priv->plat->dma_cfg->mixed_burst = true;
-			priv->plat->dma_cfg->aal = true;
-			priv->plat->dma_cfg->fixed_burst = false;
-		}
 
 		/* In case of GMAC4 rx_coe is from HW cap register. */
 		priv->plat->rx_coe = priv->dma_cap.rx_coe;
@@ -7406,8 +7340,7 @@ static int stmmac_hw_init(struct stmmac_priv *priv)
 		else if (priv->dma_cap.rx_coe_type1)
 			priv->plat->rx_coe = STMMAC_RX_COE_TYPE1;
 
-		if (of_device_is_compatible(priv->device->of_node,
-					    "espressif,esp32s31-gmac"))
+		if (priv->plat->disable_rx_coe)
 			priv->plat->rx_coe = STMMAC_RX_COE_NONE;
 
 	} else {
@@ -7803,18 +7736,12 @@ int stmmac_dvr_probe(struct device *device,
 	}
 
 	ndev->features |= ndev->hw_features | NETIF_F_HIGHDMA;
-#ifdef CONFIG_SOC_ESP32S31
-	if (of_device_is_compatible(priv->device->of_node,
-				    "espressif,esp32s31-gmac")) {
-		netdev_features_t s31_bad_tx_csum;
-
-		s31_bad_tx_csum = NETIF_F_CSUM_MASK | NETIF_F_TSO |
-				   NETIF_F_TSO6 | NETIF_F_GSO_UDP_L4;
-		ndev->hw_features &= ~s31_bad_tx_csum;
-		ndev->features &= ~s31_bad_tx_csum;
-		priv->tso = false;
+	if (priv->plat->disable_features) {
+		ndev->hw_features &= ~priv->plat->disable_features;
+		ndev->features &= ~priv->plat->disable_features;
+		if (priv->plat->disable_features & (NETIF_F_TSO | NETIF_F_TSO6))
+			priv->tso = false;
 	}
-#endif
 	ndev->watchdog_timeo = msecs_to_jiffies(watchdog);
 #ifdef STMMAC_VLAN_TAG_USED
 	/* Both mac100 and gmac support receive VLAN tag detection */

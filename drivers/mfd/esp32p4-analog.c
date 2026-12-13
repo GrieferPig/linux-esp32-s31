@@ -2,6 +2,7 @@
 /* Shared SAR ADC and temperature sensor register bus on ESP32-P4. */
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -34,6 +35,7 @@
 struct esp32p4_analog {
 	struct device *dev;
 	void __iomem *base;
+	struct clk *clk;
 	struct regmap *lpperi;
 	unsigned int old_clk;
 };
@@ -143,22 +145,30 @@ static int esp32p4_analog_probe(struct platform_device *pdev)
 	ana->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(ana->base))
 		return PTR_ERR(ana->base);
-	ana->lpperi = syscon_regmap_lookup_by_phandle(dev->of_node, "espressif,lpperi");
-	if (IS_ERR(ana->lpperi))
-		return PTR_ERR(ana->lpperi);
 
 	ret = devm_regulator_get_enable(dev, "analog");
 	if (ret)
 		return dev_err_probe(dev, ret, "analog supply unavailable\n");
-	ret = regmap_read(ana->lpperi, LPPERI_CLK_EN, &ana->old_clk);
-	if (ret)
-		return ret;
-	ret = regmap_set_bits(ana->lpperi, LPPERI_CLK_EN, LPPERI_ANA_I2C_CLK);
-	if (ret)
-		return ret;
-	ret = devm_add_action_or_reset(dev, esp32p4_analog_restore_clock, ana);
-	if (ret)
-		return ret;
+
+	ana->clk = devm_clk_get_optional_enabled(dev, NULL);
+	if (IS_ERR(ana->clk))
+		return dev_err_probe(dev, PTR_ERR(ana->clk),
+				     "analog I2C clock unavailable\n");
+	if (!ana->clk) {
+		ana->lpperi = syscon_regmap_lookup_by_phandle(dev->of_node,
+							      "espressif,lpperi");
+		if (IS_ERR(ana->lpperi))
+			return PTR_ERR(ana->lpperi);
+		ret = regmap_read(ana->lpperi, LPPERI_CLK_EN, &ana->old_clk);
+		if (ret)
+			return ret;
+		ret = regmap_set_bits(ana->lpperi, LPPERI_CLK_EN, LPPERI_ANA_I2C_CLK);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(dev, esp32p4_analog_restore_clock, ana);
+		if (ret)
+			return ret;
+	}
 
 	map = devm_regmap_init(dev, NULL, ana, &esp32p4_analog_regmap);
 	return PTR_ERR_OR_ZERO(map);

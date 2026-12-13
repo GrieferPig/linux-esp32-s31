@@ -126,6 +126,7 @@ obj-$(CONFIG_FB_SIMPLE)           += simplefb.o
 
 obj-$(CONFIG_FB_ESP32P4)         += esp32p4fb.o
 obj-$(CONFIG_FB_ESP32P4_DSI)     += esp32p4-dsi.o
+obj-$(CONFIG_DRM_ESP32P4_DSI)    += esp32p4-dsi-kms.o
 
 # the test framebuffer is last
 obj-$(CONFIG_FB_VIRTUAL)          += vfb.o

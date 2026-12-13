@@ -2,7 +2,6 @@
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
-#include <linux/dmapool.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
@@ -47,6 +46,7 @@
 #define D2D_TX_RESET_AVAIL	BIT(24)
 #define D2D_RX_RESET_AVAIL	BIT(23)
 #define D2D_RX_M2M		BIT(0)
+#define D2D_RX_CSC_BYPASS	((7U << 3) | 1U)
 #define D2D_OUT_EOF_MODE	BIT(1)
 #define D2D_DSCR_BURST_EN	BIT(2)
 #define D2D_MEM_BURST_128	(4U << 6)
@@ -108,8 +108,9 @@ struct esp_dma2d_desc {
 		D2D_JPEG_GRAY,
 		D2D_JPEG_XFER,
 	} mode;
-	/* S31 JPEG decode/encode transfer options (D2D_JPEG_XFER only). */
+	/* JPEG decode/encode transfer options (D2D_JPEG_XFER only). */
 	bool jpeg_encode;
+	bool jpeg_full_range;
 	u8 mb_size;
 	u8 rx_csc;
 	u8 rx_post_scramble;
@@ -122,20 +123,19 @@ struct esp_dma2d_soc {
 	u32 ext_start;
 	u32 ext_end;
 	bool has_srm;
-	bool noncoherent_desc;
+	bool s31_quirks;
 };
 
 struct esp_dma2d_chan {
 	struct virt_dma_chan vc;
 	struct esp_dma2d_desc *active;
-	struct dma_pool *pool;
 	void __iomem *tx;
 	void __iomem *rx;
 	dma_cookie_t error_cookie;
 	int tx_irq;
 	int rx_irq;
 	bool has_srm;
-	bool noncoherent_desc;
+	bool s31_quirks;
 };
 
 struct esp_dma2d {
@@ -151,20 +151,14 @@ static struct esp_dma2d_chan *to_dma2d_chan(struct dma_chan *chan)
 static void esp_dma2d_desc_free(struct virt_dma_desc *vd)
 {
 	struct esp_dma2d_desc *desc = container_of(vd, struct esp_dma2d_desc, vd);
-	struct esp_dma2d_chan *chan = to_dma2d_chan(vd->tx.chan);
+	struct device *dev = vd->tx.chan->device->dev;
 
-	if (chan->noncoherent_desc) {
-		if (desc->dma)
-			dma_unmap_single(chan->vc.chan.device->dev, desc->dma,
-					 2 * sizeof(*desc->hw), DMA_BIDIRECTIONAL);
-		kfree(desc->hw);
-	} else {
-		dma_pool_free(chan->pool, desc->hw, desc->dma);
-	}
+	dma_unmap_single(dev, desc->dma, 2 * sizeof(*desc->hw), DMA_BIDIRECTIONAL);
+	kfree(desc->hw);
 	kfree(desc);
 }
 
-static struct esp_dma2d_desc *esp_dma2d_alloc(struct esp_dma2d_chan *chan)
+static struct esp_dma2d_desc *esp_dma2d_alloc(void)
 {
 	struct esp_dma2d_desc *desc;
 
@@ -172,11 +166,14 @@ static struct esp_dma2d_desc *esp_dma2d_alloc(struct esp_dma2d_chan *chan)
 	if (!desc)
 		return NULL;
 
-	if (chan->noncoherent_desc)
-		desc->hw = kzalloc(ALIGN(2 * sizeof(*desc->hw), ARCH_DMA_MINALIGN),
-				   GFP_ATOMIC);
-	else
-		desc->hw = dma_pool_zalloc(chan->pool, GFP_ATOMIC, &desc->dma);
+	/*
+	 * Both SoCs support descriptors in PSRAM. Keep the pair in private
+	 * cache lines: DMA can write descriptor ownership/status bits and the
+	 * CPU doesn't touch them until it syncs or unmaps the pair. Unlike
+	 * dma_pool, this doesn't need a full coherent page in internal SRAM.
+	 */
+	desc->hw = kzalloc(ALIGN(2 * sizeof(*desc->hw), ARCH_DMA_MINALIGN),
+			   GFP_ATOMIC);
 	if (!desc->hw) {
 		kfree(desc);
 		return NULL;
@@ -190,16 +187,20 @@ static int esp_dma2d_map_desc(struct esp_dma2d_chan *chan,
 {
 	struct device *dev = chan->vc.chan.device->dev;
 
-	if (!chan->noncoherent_desc)
-		return 0;
-
 	desc->dma = dma_map_single(dev, desc->hw, 2 * sizeof(*desc->hw),
 				   DMA_BIDIRECTIONAL);
 	if (dma_mapping_error(dev, desc->dma)) {
-		desc->dma = 0;
 		kfree(desc->hw);
 		kfree(desc);
 		return -ENOMEM;
+	}
+	if (!IS_ALIGNED(desc->dma, __alignof__(*desc->hw)) ||
+	    upper_32_bits(desc->dma)) {
+		dma_unmap_single(dev, desc->dma, 2 * sizeof(*desc->hw),
+				 DMA_BIDIRECTIONAL);
+		kfree(desc->hw);
+		kfree(desc);
+		return -ERANGE;
 	}
 
 	return 0;
@@ -217,7 +218,7 @@ esp_dma2d_prep_memcpy(struct dma_chan *dchan, dma_addr_t dst,
 	if (!len || len > D2D_COPY_MAX)
 		return NULL;
 
-	desc = esp_dma2d_alloc(chan);
+	desc = esp_dma2d_alloc();
 	if (!desc)
 		return NULL;
 
@@ -258,11 +259,11 @@ esp_dma2d_prep_interleaved(struct dma_chan *dchan,
 	    src_stride > D2D_COUNT_MAX || dst_stride > D2D_COUNT_MAX)
 		return NULL;
 	/* S31 PSRAM writes have 2-byte minimum granularity; odd widths overwrite the first gap byte. */
-	if (chan->noncoherent_desc &&
+	if (chan->s31_quirks &&
 	    !IS_ALIGNED(xt->dst_start | width | dst_stride, 2))
 		return NULL;
 
-	desc = esp_dma2d_alloc(chan);
+	desc = esp_dma2d_alloc();
 	if (!desc)
 		return NULL;
 
@@ -292,6 +293,7 @@ static void esp_dma2d_srm_desc(struct esp_dma2d_hw_desc *hw,
 				  FIELD_PREP(D2D_DESC_HORIZ, width) | height);
 	hw->frame = cpu_to_le32(FIELD_PREP(D2D_DESC_PIXEL, D2D_SRM_RGB565) |
 				FIELD_PREP(D2D_DESC_HORIZ, image->width) | image->height);
+	hw->position = cpu_to_le32(FIELD_PREP(D2D_DESC_HORIZ, image->x) | image->y);
 	hw->buffer = cpu_to_le32(image->address);
 }
 
@@ -299,31 +301,49 @@ struct dma_async_tx_descriptor *
 esp_dma2d_prep_ppa_srm(struct dma_chan *dchan, const struct esp_dma2d_image *src,
 		      const struct esp_dma2d_image *dst, unsigned long flags)
 {
+	struct device *dev = dchan->device->dev;
 	struct esp_dma2d_chan *chan;
 	struct esp_dma2d_desc *desc;
+	u16 sw = src->block_width ?: src->width;
+	u16 sh = src->block_height ?: src->height;
+	u16 dw = dst->block_width ?: dst->width;
+	u16 dh = dst->block_height ?: dst->height;
 
-	if (dchan->device->device_prep_interleaved_dma != esp_dma2d_prep_interleaved)
+	if (dchan->device->device_prep_interleaved_dma != esp_dma2d_prep_interleaved) {
+		dev_err_ratelimited(dev, "SRM requires the ESP 2D DMA provider\n");
 		return NULL;
+	}
 	chan = to_dma2d_chan(dchan);
 	if (!chan->has_srm || !IS_ALIGNED(src->address | dst->address, 4) ||
 	    !IS_ALIGNED(src->width | dst->width, 2) ||
-	    !src->width || !src->height || !dst->width || !dst->height ||
+	    !sw || !sh || !dw || !dh ||
+	    src->x + sw > src->width || src->y + sh > src->height ||
+	    dst->x + dw > dst->width || dst->y + dh > dst->height ||
 	    src->width > D2D_COUNT_MAX || src->height > D2D_COUNT_MAX ||
 	    dst->width > D2D_COUNT_MAX || dst->height > D2D_COUNT_MAX ||
-	    upper_32_bits(src->address) || upper_32_bits(dst->address))
+	    upper_32_bits(src->address) || upper_32_bits(dst->address)) {
+		dev_err_ratelimited(dev,
+				    "invalid SRM DMA: has_srm=%d src=%pad %ux%u+%u,%u/%ux%u dst=%pad %ux%u+%u,%u/%ux%u\n",
+				    chan->has_srm, &src->address, sw, sh,
+				    src->x, src->y, src->width, src->height,
+				    &dst->address, dw, dh,
+				    dst->x, dst->y, dst->width, dst->height);
 		return NULL;
+	}
 
-	desc = esp_dma2d_alloc(chan);
-	if (!desc)
+	desc = esp_dma2d_alloc();
+	if (!desc) {
+		dev_err_ratelimited(dev, "cannot allocate DMA2D SRM descriptor\n");
 		return NULL;
+	}
 
 	desc->mode = D2D_PPA;
-	esp_dma2d_srm_desc(&desc->hw[0], src, src->width, src->height);
+	esp_dma2d_srm_desc(&desc->hw[0], src, sw, sh);
 	/* With the descriptor port enabled, SRM supplies actual RX blocks. */
 	esp_dma2d_srm_desc(&desc->hw[1], dst, D2D_SRM_RX_BLOCK, D2D_SRM_RX_BLOCK);
 
 	if (esp_dma2d_map_desc(chan, desc)) {
-		esp_dma2d_desc_free(&desc->vd);
+		dev_err_ratelimited(dev, "cannot map DMA2D SRM descriptor\n");
 		return NULL;
 	}
 
@@ -367,17 +387,15 @@ esp_dma2d_prep_ppa_fill(struct dma_chan *dchan,
 	if (!chan->has_srm || !esp_dma2d_ppa_rect_valid(dst))
 		return NULL;
 
-	desc = esp_dma2d_alloc(chan);
+	desc = esp_dma2d_alloc();
 	if (!desc)
 		return NULL;
 
 	desc->mode = D2D_PPA_FILL;
 	esp_dma2d_fill_rect_desc(&desc->hw[1], dst);
 
-	if (esp_dma2d_map_desc(chan, desc)) {
-		esp_dma2d_desc_free(&desc->vd);
+	if (esp_dma2d_map_desc(chan, desc))
 		return NULL;
-	}
 
 	return vchan_tx_prep(&chan->vc, &desc->vd, flags);
 }
@@ -399,7 +417,7 @@ esp_dma2d_prep_ppa_blend_bg(struct dma_chan *dchan,
 	    !esp_dma2d_ppa_rect_valid(dst))
 		return NULL;
 
-	desc = esp_dma2d_alloc(chan);
+	desc = esp_dma2d_alloc();
 	if (!desc)
 		return NULL;
 
@@ -407,10 +425,8 @@ esp_dma2d_prep_ppa_blend_bg(struct dma_chan *dchan,
 	esp_dma2d_fill_rect_desc(&desc->hw[0], bg);
 	esp_dma2d_fill_rect_desc(&desc->hw[1], dst);
 
-	if (esp_dma2d_map_desc(chan, desc)) {
-		esp_dma2d_desc_free(&desc->vd);
+	if (esp_dma2d_map_desc(chan, desc))
 		return NULL;
-	}
 
 	return vchan_tx_prep(&chan->vc, &desc->vd, flags);
 }
@@ -430,17 +446,15 @@ esp_dma2d_prep_ppa_blend_fg(struct dma_chan *dchan,
 	if (!chan->has_srm || !esp_dma2d_ppa_rect_valid(fg))
 		return NULL;
 
-	desc = esp_dma2d_alloc(chan);
+	desc = esp_dma2d_alloc();
 	if (!desc)
 		return NULL;
 
 	desc->mode = D2D_PPA_BLEND_FG;
 	esp_dma2d_fill_rect_desc(&desc->hw[0], fg);
 
-	if (esp_dma2d_map_desc(chan, desc)) {
-		esp_dma2d_desc_free(&desc->vd);
+	if (esp_dma2d_map_desc(chan, desc))
 		return NULL;
-	}
 
 	return vchan_tx_prep(&chan->vc, &desc->vd, flags);
 }
@@ -465,7 +479,7 @@ esp_dma2d_prep_jpeg_gray(struct dma_chan *dchan, dma_addr_t src, size_t len,
 	    dst->width > D2D_COUNT_MAX || dst->height > D2D_COUNT_MAX)
 		return NULL;
 
-	desc = esp_dma2d_alloc(chan);
+	desc = esp_dma2d_alloc();
 	if (!desc)
 		return NULL;
 
@@ -511,12 +525,15 @@ esp_dma2d_prep_jpeg_xfer(struct dma_chan *dchan,
 	    cfg->block_w > D2D_COUNT_MAX || cfg->block_h > D2D_COUNT_MAX)
 		return NULL;
 
-	desc = esp_dma2d_alloc(chan);
+	desc = esp_dma2d_alloc();
 	if (!desc)
 		return NULL;
 
 	desc->mode = D2D_JPEG_XFER;
 	desc->jpeg_encode = cfg->encode;
+	desc->jpeg_full_range = !cfg->encode &&
+		of_device_is_compatible(dchan->device->dev->of_node, "espressif,esp32p4-dma2d") &&
+		cfg->rx_full_range;
 	desc->mb_size = cfg->mb_size;
 	desc->rx_csc = cfg->rx_csc;
 	desc->rx_post_scramble = cfg->rx_post_scramble;
@@ -559,10 +576,8 @@ esp_dma2d_prep_jpeg_xfer(struct dma_chan *dchan,
 		desc->hw[1].buffer = cpu_to_le32(cfg->buf_2d);
 	}
 
-	if (esp_dma2d_map_desc(chan, desc)) {
-		esp_dma2d_desc_free(&desc->vd);
+	if (esp_dma2d_map_desc(chan, desc))
 		return NULL;
-	}
 
 	return vchan_tx_prep(&chan->vc, &desc->vd, flags);
 }
@@ -592,6 +607,11 @@ static int esp_dma2d_stop(struct esp_dma2d_chan *chan)
 	writel(D2D_CH_RST | D2D_CMD_DISABLE, chan->rx + D2D_CONF0);
 	writel(0, chan->tx + D2D_CONF0);
 	writel(chan->has_srm ? 0 : D2D_RX_M2M, chan->rx + D2D_CONF0);
+	if (chan->active && chan->active->jpeg_full_range) {
+		/* TRM ch.6.4.7 2D-DMA — release RX0 with CSC and byte swap off. */
+		writel(D2D_RX_CSC_BYPASS, chan->rx + D2D_RX_COLOR_CONV);
+		writel(0, chan->rx + D2D_RX_SCRAMBLE);
+	}
 	writel(U32_MAX, chan->tx + D2D_INT_CLR);
 	writel(U32_MAX, chan->rx + D2D_INT_CLR);
 	return 0;
@@ -616,17 +636,17 @@ static void esp_dma2d_start(struct esp_dma2d_chan *chan)
 		/* TRM ch.8.7.3–4: reset the channel FSMs before configuring a port. */
 		writel(D2D_CH_RST, chan->tx + D2D_CONF0);
 		writel(D2D_CH_RST, chan->rx + D2D_CONF0);
-		if (chan->noncoherent_desc) {
+		if (chan->s31_quirks) {
 			/* S31 IDF dma2d_connect() / ppa_srm.c: MB_NONE + burst + page_bound + disable RX CSC. */
 			conf |= D2D_DSCR_BURST_EN | D2D_MEM_BURST_128 | D2D_PAGE_BOUND_EN |
 				((u32)ESP_DMA2D_MB_NONE << D2D_MB_SIZE_SHIFT);
 			writel((7U << 3) | 1U, chan->rx + D2D_RX_COLOR_CONV);
 			writel(0, chan->rx + D2D_RX_SCRAMBLE);
 		}
-		writel(conf | (chan->noncoherent_desc ? D2D_OUT_EOF_MODE : 0),
+		writel(conf | (chan->s31_quirks ? D2D_OUT_EOF_MODE : 0),
 		       chan->tx + D2D_CONF0);
 		writel(conf, chan->rx + D2D_CONF0);
-		if (chan->noncoherent_desc) {
+		if (chan->s31_quirks) {
 			/* S31 IDF ppa_srm.c: default 32x32 MB -> 34x34 RGB port block. */
 			writel(D2D_SRM_RGB_PADDING_32 | (D2D_SRM_RGB_PADDING_32 << 14),
 			       chan->tx + D2D_TX_PORT_BLK);
@@ -690,9 +710,20 @@ static void esp_dma2d_start(struct esp_dma2d_chan *chan)
 		static const u32 bt601_yuv2rgb[6] = {
 			298U, 210164121U, 1995050U, 35540784U, 528682U, 195899392U,
 		};
+		/*
+		 * P4 TRM ch.6.4.7 — DMA2D_IN_COLOR_PARAM_H/M/L.
+		 * JFIF uses Y in [0, 255] with Cb and Cr centered at 128.
+		 * Pack each row's signed coefficients for 256 * RGB.
+		 */
+		static const u32 jfif_ycbcr2rgb[6] = {
+			256, 359 | ((-359 * 128 & 0x3ffff) << 10),
+			256 | ((-88 & 0x7ff) << 10),
+			(-183 & 0x3ff) | (((88 + 183) * 128) << 10),
+			256 | (454 << 10), (-454 * 128 & 0x3ffff) << 10,
+		};
 		u32 tx_conf = D2D_DSCR_BURST_EN | D2D_MEM_BURST_128;
 		u32 rx_conf = D2D_DSCR_BURST_EN | D2D_MEM_BURST_128;
-		u32 csc = (7U << 3) | 1U; /* input_sel=7 (disabled), output_sel=1 */
+		u32 csc = D2D_RX_CSC_BYPASS;
 		bool load_bt601 = false;
 
 		writel(D2D_CH_RST, chan->tx + D2D_CONF0);
@@ -730,11 +761,12 @@ static void esp_dma2d_start(struct esp_dma2d_chan *chan)
 		writel(csc, chan->rx + D2D_RX_COLOR_CONV);
 		writel((u32)desc->rx_post_scramble << 3, chan->rx + D2D_RX_SCRAMBLE);
 		if (load_bt601) {
-			int k;
+			const u32 *params = desc->jpeg_full_range ?
+					    jfif_ycbcr2rgb : bt601_yuv2rgb;
+			unsigned int k;
 
-			for (k = 0; k < 6; k++)
-				writel(bt601_yuv2rgb[k],
-				       chan->rx + D2D_RX_COLOR_PARAM0 + k * 4);
+			for (k = 0; k < ARRAY_SIZE(bt601_yuv2rgb); k++)
+				writel(params[k], chan->rx + D2D_RX_COLOR_PARAM0 + k * 4);
 		}
 		writel(D2D_JPEG, chan->tx + D2D_TX_PERI);
 		writel(D2D_JPEG, chan->rx + D2D_RX_PERI);
@@ -788,8 +820,7 @@ static irqreturn_t esp_dma2d_irq(int irq, void *data)
 	if (desc) {
 		dma_rmb();
 		if (desc->rx_bytes_out) {
-			if (chan->noncoherent_desc)
-				dma_sync_single_for_cpu(chan->vc.chan.device->dev,
+			dma_sync_single_for_cpu(chan->vc.chan.device->dev,
 							desc->dma,
 							2 * sizeof(*desc->hw),
 							DMA_FROM_DEVICE);
@@ -877,7 +908,6 @@ static int esp_dma2d_probe(struct platform_device *pdev)
 	struct dma_device *engine;
 	struct esp_dma2d *dma;
 	void __iomem *base;
-	struct dma_pool *pool;
 	struct clk *clk;
 	unsigned int i;
 	int ret;
@@ -912,16 +942,6 @@ static int esp_dma2d_probe(struct platform_device *pdev)
 	if (!dma)
 		return -ENOMEM;
 
-	if (soc->noncoherent_desc) {
-		pool = NULL;
-	} else {
-		pool = dmam_pool_create("esp-dma2d", dev,
-					2 * sizeof(struct esp_dma2d_hw_desc),
-					__alignof__(struct esp_dma2d_hw_desc), 0);
-		if (!pool)
-			return -ENOMEM;
-	}
-
 	engine = &dma->engine;
 	engine->dev = dev;
 	engine->device_free_chan_resources = esp_dma2d_free_chan_resources;
@@ -940,9 +960,8 @@ static int esp_dma2d_probe(struct platform_device *pdev)
 	for (i = 0; i < ARRAY_SIZE(dma->chan); i++) {
 		struct esp_dma2d_chan *chan = &dma->chan[i];
 
-		chan->pool = pool;
 		chan->has_srm = soc->has_srm;
-		chan->noncoherent_desc = soc->noncoherent_desc;
+		chan->s31_quirks = soc->s31_quirks;
 		chan->tx = base + i * D2D_CH_STRIDE;
 		chan->rx = base + D2D_RX_BASE + i * D2D_CH_STRIDE;
 		chan->tx_irq = platform_get_irq(pdev, 2 * i);
@@ -990,17 +1009,14 @@ static const struct esp_dma2d_soc esp32p4_dma2d = {
 	.has_srm = true,
 };
 
-/* The S31 uses the same descriptor and channel registers with its bus apertures.
- * S31 PSRAM is non-coherent without Svpbmt, so descriptors must be streamed via
- * dma_map_single() to flush D-cache before starting 2D-DMA.
- */
+/* S31 uses the same descriptors and registers, with different bus apertures. */
 static const struct esp_dma2d_soc esp32s31_dma2d = {
 	.sram_start = 0x2f000000,
 	.sram_end = 0x2f07ffff,
 	.ext_start = 0x50000000,
 	.ext_end = 0x53ffffff,
 	.has_srm = true,
-	.noncoherent_desc = true,
+	.s31_quirks = true,
 };
 
 static const struct of_device_id esp_dma2d_of_match[] = {

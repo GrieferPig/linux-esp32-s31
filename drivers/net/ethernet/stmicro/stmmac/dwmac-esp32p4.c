@@ -51,13 +51,13 @@ static int esp32p4_dwmac_netdev_event(struct notifier_block *notifier,
 		return NOTIFY_DONE;
 
 	/*
-	 * TRM v1.3 ch.50 EMAC: TDES0.IC signals TX completion. The
-	 * default 25-frame interval can fill the eight-slot SRAM ring
-	 * before an interrupt, leaving reclamation to the TX timer.
-	 * Apply the P4 threshold after stmmac initializes coalescing.
+	 * TRM ch.57 EMAC: TDES0.IC signals TX completion. The default
+	 * 25-frame interval exceeds the 16-slot SRAM TX ring, leaving
+	 * reclamation to the TX timer. Apply half-ring coalescing after
+	 * stmmac initializes coalescing.
 	 */
 	priv = netdev_priv(netdev);
-	WRITE_ONCE(priv->tx_coal_frames[0], 4);
+	WRITE_ONCE(priv->tx_coal_frames[0], 8);
 	return NOTIFY_DONE;
 }
 
@@ -75,22 +75,45 @@ static void esp32p4_dwmac_release_dma(void *data)
 
 static void esp32p4_dwmac_tx_copy(void *dst, const void *src, unsigned int len)
 {
-	const u16 *in = src;
 	u32 *out = dst;
+	unsigned long saddr = (unsigned long)src;
 
 	/*
 	 * TRM ch.57 EMAC - TDES2 points at the TX buffer in coherent SRAM.
-	 * Leave that address word-aligned. For the usual skb alignment,
-	 * assemble each word from two aligned halfword loads.
+	 * Leave that address word-aligned. Use aligned 32-bit loads and
+	 * stores for both 2-byte-aligned Ethernet skbs and word-aligned skbs.
 	 */
 	static_assert(STMMAC_COHERENT_TX_SLOT_SIZE % sizeof(u32) == 0);
-	if (((unsigned long)src & (sizeof(u32) - 1)) == sizeof(u16)) {
-		for (; len >= sizeof(u32); len -= sizeof(u32)) {
-			*out++ = in[0] | ((u32)in[1] << 16);
-			in += 2;
+	if (likely((saddr & 3) == 2 && len >= 6)) {
+		const u16 *in16 = src;
+		const u32 *in32;
+		u32 prev = *in16++;
+
+		in32 = (const u32 *)in16;
+		while (len >= 6) {
+			u32 cur = *in32++;
+
+			*out++ = prev | (cur << 16);
+			prev = cur >> 16;
+			len -= 4;
 		}
+		*(u16 *)out = (u16)prev;
+		if (len > 2)
+			memcpy((u8 *)out + 2, in32, len - 2);
+		return;
 	}
-	memcpy(out, in, len);
+	if ((saddr & 3) == 0) {
+		const u32 *in32 = src;
+
+		while (len >= 4) {
+			*out++ = *in32++;
+			len -= 4;
+		}
+		if (len)
+			memcpy(out, in32, len);
+		return;
+	}
+	memcpy(dst, src, len);
 }
 
 static int esp32p4_dwmac_probe(struct platform_device *pdev)
@@ -131,10 +154,15 @@ static int esp32p4_dwmac_probe(struct platform_device *pdev)
 	 * 100 Mb/s caused TX underruns and RX errors. Stage both directions
 	 * in coherent low SRAM, as in IDF emac_esp_dma_{transmit,receive}_frame().
 	 */
-	/* Keep the two descriptor rings within one SRAM page each. */
-	plat->tx_coherent_slots = 8;
+	/*
+	 * TRM ch.9 / ch.57 EMAC: keep both descriptor rings and staging
+	 * buffers in the 192 KiB HP SRAM emac_dma pool (64 RX slots = 128 KiB,
+	 * 16 TX slots = 32 KiB, 2 x 4 KiB descriptor rings) so 100 Mb/s RX
+	 * bursts do not overflow the ring between NAPI polls.
+	 */
+	plat->tx_coherent_slots = 16;
 	plat->tx_coherent_copy = esp32p4_dwmac_tx_copy;
-	plat->rx_coherent_slots = 8;
+	plat->rx_coherent_slots = 64;
 	plat->maxmtu = ETH_DATA_LEN;
 	plat->bsp_priv = dwmac;
 	plat->fix_mac_speed = esp32p4_dwmac_set_speed;

@@ -271,6 +271,44 @@ static void p4_ipi_send(unsigned int cpu)
 }
 #endif
 
+static void p4_clic_irq_level_complete(void)
+{
+	unsigned long status, epc, cause, tmp;
+	u32 mil;
+
+	if (hardirq_count() != HARDIRQ_OFFSET)
+		return;
+	mil = esp32p4_clic_rev1 ? csr_read(0x346) : csr_read(0xfb1);
+	if (!(mil >> 24))
+		return;
+
+	/*
+	 * TRM ch.2.9 CLIC: mstatus.MIE=1 does not lower mintstatus.MIL. Unwind
+	 * the outer hardware level before irq_exit() enables MIE for softirq
+	 * processing so SYSTIMER and IPIs remain deliverable.
+	 */
+	asm volatile(
+		"csrr %0, mstatus\n"
+		"csrci mstatus, 8\n"
+		"csrr %1, mepc\n"
+		"csrr %2, mcause\n"
+		"li %3, 0xb0000000\n"
+		"csrw mcause, %3\n"
+		"or %3, %0, %4\n"
+		"and %3, %3, %5\n"
+		"csrw mstatus, %3\n"
+		"la %3, 1f\n"
+		"csrw mepc, %3\n"
+		"mret\n"
+		"1:\n"
+		"csrw mcause, %2\n"
+		"csrw mepc, %1\n"
+		"csrw mstatus, %0\n"
+		: "=&r"(status), "=&r"(epc), "=&r"(cause), "=&r"(tmp)
+		: "r"(SR_MPP), "r"(~(SR_MIE | SR_MPIE))
+		: "memory");
+}
+
 static void p4_handle_irq(struct pt_regs *regs)
 {
 	unsigned int slot = regs->cause & 0xfff;
@@ -292,14 +330,18 @@ static void p4_handle_irq(struct pt_regs *regs)
 			smp_mb();
 		} while (readl(p4_ipi + P4_IPI_OFFSET(hart)) ||
 			 ipi_mux_pending());
+		p4_clic_irq_level_complete();
 		return;
 	}
 #endif
 	source = READ_ONCE(p4_slot_source[hart][slot]);
-	if (source && !generic_handle_domain_irq(p4_domain, source - 1))
+	if (source && !generic_handle_domain_irq(p4_domain, source - 1)) {
+		p4_clic_irq_level_complete();
 		return;
+	}
 bad_irq:
 	pr_warn_ratelimited("unexpected hart %u CLIC slot %u\n", hart, slot);
+	p4_clic_irq_level_complete();
 }
 
 int esp32p4_irq_cpu_starting(unsigned int cpu)
@@ -352,11 +394,11 @@ static int __init p4_irq_init(struct device_node *node,
 	chosen = of_find_node_by_path("/chosen");
 	ret = of_property_read_u32(chosen, "espressif,chip-revision", &revision);
 	of_node_put(chosen);
-	if (ret || revision != 103) {
-		pr_err("requires an explicit, verified revision 1.3 firmware handoff\n");
+	if (ret || (revision != 103 && (revision < 300 || revision >= 400))) {
+		pr_err("requires an explicit, verified revision 1.3 or 3.x firmware handoff\n");
 		return -ENODEV;
 	}
-	esp32p4_clic_rev1 = 1;
+	esp32p4_clic_rev1 = (revision == 103);
 	p4_clic = of_iomap(node, 0);
 	p4_matrix = of_iomap(node, 1);
 	p4_ipi = of_iomap(node, 2);
@@ -384,7 +426,8 @@ static int __init p4_irq_init(struct device_node *node,
 		return ret ?: -EINVAL;
 	riscv_ipi_set_virq_range(ret, P4_IPI_COUNT);
 #endif
-	pr_info("revision 1.3, hart-relative CLIC, two hardware IPI doorbells\n");
+	pr_info("revision %u.%u, hart-relative CLIC, two hardware IPI doorbells\n",
+		revision / 100, revision % 100);
 	return 0;
 }
 IRQCHIP_DECLARE(esp32p4, "espressif,esp32p4-interrupt-controller", p4_irq_init);

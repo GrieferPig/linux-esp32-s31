@@ -24,11 +24,7 @@
 #include <linux/usb/ch11.h>
 #include <linux/usb/of.h>
 
-#ifdef CONFIG_SOC_ESP32S31
-#include <asm/csr.h>
-#define ESP32S31_CSR_SINTSTATUS		0xdb1
-#define ESP32S31_SINTSTATUS_SIL_MASK	0xff00
-#endif
+#include <linux/irq.h>
 
 #include "core.h"
 #include "hcd.h"
@@ -4924,18 +4920,15 @@ static void dwc2_irq_reenable_work(struct work_struct *work)
 		container_of(to_delayed_work(work), struct dwc2_hsotg,
 			     irq_reenable_work);
 
-#ifdef CONFIG_SOC_ESP32S31
 	/*
 	 * A worker can be scheduled by the interrupt-return path before the
 	 * final sret.  Do not expose the level interrupt until the CLIC hardware
 	 * stack confirms that the outer S-mode interrupt has been unwound.
 	 */
-	if (csr_read(ESP32S31_CSR_SINTSTATUS) &
-	    ESP32S31_SINTSTATUS_SIL_MASK) {
+	if (arch_irq_in_clic_context()) {
 		schedule_delayed_work(&hsotg->irq_reenable_work, 1);
 		return;
 	}
-#endif
 
 	dwc2_enable_global_interrupts(hsotg);
 }

@@ -240,6 +240,14 @@ struct plat_stmmacenet_data {
 #if IS_ENABLED(CONFIG_DWMAC_ESP32P4)
 	void (*tx_coherent_copy)(void *dst, const void *src, unsigned int len);
 #endif
+	void *(*alloc_desc)(struct device *dev, size_t size,
+			    dma_addr_t *dma_addr, void **alloc);
+	void (*free_desc)(struct device *dev, size_t size, void *addr,
+			  dma_addr_t dma_addr, void *alloc);
+	netdev_features_t disable_features;
+	bool force_tx_sf_rx_thresh_mode;
+	bool disable_tx_coe;
+	bool disable_rx_coe;
 	u32 host_dma_width;
 	u32 rx_queues_to_use;
 	u32 tx_queues_to_use;

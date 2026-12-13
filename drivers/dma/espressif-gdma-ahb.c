@@ -140,9 +140,10 @@ static const struct ahb_layout esp32p4_ahb_layout = {
 	.date = 0x68,
 	.mem_start = 0x3c4,
 	.mem_end = 0x3c8,
-	/* TRM ch.6 AHB_DMA_ACCESS_INTR_MEM covers PSRAM buffers and SRAM links. */
+	/* TRM ch.6 §6.4.8 AHB_DMA_ACCESS_INTR_MEM covers PSRAM buffers and the
+	 * full 768 KiB HP L2MEM span (TRM ch.9, 0x4ff00000..0x4ffbffff). */
 	.mem_first = 0x48000000,
-	.mem_last = 0x4ff3ffff,
+	.mem_last = 0x4ffbffff,
 	.channel_regs = {
 		[AHB_RX_CONF0] = 0x70, [AHB_RX_CONF1] = 0x74,
 		[AHB_RX_LINK] = 0x80, [AHB_RX_LINK_ADDR] = 0x3ac,

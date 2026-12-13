@@ -171,6 +171,14 @@
 #define HP_TWAI_RST_EN			BIT(4)
 #define HP_TWAI_FORCE_NORST		BIT(5)
 
+/* ESP32-S31 HP_SYS_CLKRST MCPWMn_CTRL0 / ESP-IDF mcpwm_ll.h. */
+#define HP_MCPWM_CLK_SRC_SEL		GENMASK(4, 3)
+#define HP_MCPWM_CLK_DIV_NUM		GENMASK(13, 6)
+#define HP_MCPWM_APB_CLK_EN		BIT(0)
+#define HP_MCPWM_RST_EN			BIT(1)
+#define HP_MCPWM_FORCE_NORST		BIT(2)
+#define HP_MCPWM_CLK_EN			BIT(5)
+
 #define HP_TIMERGRP_APB_CLK_EN		BIT(0)
 #define HP_TIMERGRP_RST_EN		BIT(1)
 #define HP_TIMERGRP_FORCE_NORST		BIT(2)
@@ -351,6 +359,7 @@ enum esp32s31_clk_kind {
 	ESP32S31_CLK_KIND_CAM,
 	ESP32S31_CLK_KIND_PARLIO_RX,
 	ESP32S31_CLK_KIND_PARLIO_TX,
+	ESP32S31_CLK_KIND_MCPWM,
 	ESP32S31_CLK_KIND_GENERIC,
 };
 
@@ -950,6 +959,7 @@ static int esp32s31_clk_prepare(struct clk_hw *hw)
 	case ESP32S31_CLK_KIND_PARLIO_TX:
 		esp32s31_rmw(priv->hp, clk->reg, 0, HP_PARLIO_CORE_CLK_EN);
 		break;
+	case ESP32S31_CLK_KIND_MCPWM:
 	case ESP32S31_CLK_KIND_GENERIC:
 		if (!clk->initialized) {
 			esp32s31_rmw(priv->hp, clk->reg, clk->reset_mask,
@@ -1090,6 +1100,7 @@ static void esp32s31_clk_unprepare(struct clk_hw *hw)
 	case ESP32S31_CLK_KIND_PARLIO_TX:
 		esp32s31_rmw(priv->hp, clk->reg, HP_PARLIO_CORE_CLK_EN, 0);
 		break;
+	case ESP32S31_CLK_KIND_MCPWM:
 	case ESP32S31_CLK_KIND_GENERIC:
 		esp32s31_rmw(priv->hp, clk->reg, clk->enable_mask, 0);
 		clk->initialized = false;
@@ -1165,6 +1176,7 @@ static int esp32s31_clk_is_prepared(struct clk_hw *hw)
 	case ESP32S31_CLK_KIND_PARLIO_RX:
 	case ESP32S31_CLK_KIND_PARLIO_TX:
 		return !!(readl(priv->hp + clk->reg) & HP_PARLIO_CORE_CLK_EN);
+	case ESP32S31_CLK_KIND_MCPWM:
 	case ESP32S31_CLK_KIND_GENERIC:
 		reg = readl(priv->hp + clk->reg);
 		return (reg & clk->enable_mask) == clk->enable_mask;
@@ -1222,6 +1234,10 @@ static unsigned long esp32s31_clk_recalc_rate(struct clk_hw *hw,
 		break;
 	case ESP32S31_CLK_KIND_PLL_DIV:
 		div = FIELD_GET(HP_REF_CLK_DIV_NUM,
+				readl(priv->hp + clk->reg)) + 1;
+		return parent_rate / div;
+	case ESP32S31_CLK_KIND_MCPWM:
+		div = FIELD_GET(HP_MCPWM_CLK_DIV_NUM,
 				readl(priv->hp + clk->reg)) + 1;
 		return parent_rate / div;
 	case ESP32S31_CLK_KIND_EMAC_TXC:
@@ -1485,6 +1501,22 @@ static const struct clk_ops esp32s31_gate_ops = {
 	.recalc_rate = esp32s31_clk_recalc_rate,
 };
 
+static u8 esp32s31_mcpwm_get_parent(struct clk_hw *hw)
+{
+	struct esp32s31_clk *clk = to_esp32s31_clk(hw);
+
+	return FIELD_GET(HP_MCPWM_CLK_SRC_SEL,
+			 readl(clk->priv->hp + clk->reg));
+}
+
+static const struct clk_ops esp32s31_mcpwm_ops = {
+	.prepare = esp32s31_clk_prepare,
+	.unprepare = esp32s31_clk_unprepare,
+	.is_prepared = esp32s31_clk_is_prepared,
+	.get_parent = esp32s31_mcpwm_get_parent,
+	.recalc_rate = esp32s31_clk_recalc_rate,
+};
+
 static const struct clk_ops esp32s31_txc_ops = {
 	.prepare = esp32s31_clk_prepare,
 	.unprepare = esp32s31_clk_unprepare,
@@ -1634,6 +1666,9 @@ static int __esp32s31_register_clk(struct device *dev,
 	case ESP32S31_CLK_KIND_CPU:
 		ops = &esp32s31_cpu_ops;
 		break;
+	case ESP32S31_CLK_KIND_MCPWM:
+		ops = &esp32s31_mcpwm_ops;
+		break;
 	case ESP32S31_CLK_KIND_EMAC_TXC:
 		ops = &esp32s31_txc_ops;
 		break;
@@ -1734,6 +1769,28 @@ static int esp32s31_register_gate(struct device *dev,
 	clk->enable_mask = enable_mask;
 	clk->reset_mask = reset_mask;
 	clk->force_norst_mask = force_norst_mask;
+
+	return 0;
+}
+
+static int esp32s31_register_mcpwm_clk(struct device *dev,
+				      struct esp32s31_clk_priv *priv,
+				      unsigned int id, const char *name, u16 reg)
+{
+	static const char * const parents[] = { "xtal", "rc-fast", "pll-f160" };
+	struct esp32s31_clk *clk;
+	int ret;
+
+	ret = __esp32s31_register_clk(dev, priv, id, name,
+				      ESP32S31_CLK_KIND_MCPWM, 0, reg,
+				      parents, ARRAY_SIZE(parents));
+	if (ret)
+		return ret;
+
+	clk = to_esp32s31_clk(priv->onecell->hws[id]);
+	clk->enable_mask = HP_MCPWM_APB_CLK_EN | HP_MCPWM_CLK_EN;
+	clk->reset_mask = HP_MCPWM_RST_EN;
+	clk->force_norst_mask = HP_MCPWM_FORCE_NORST;
 
 	return 0;
 }
@@ -2044,24 +2101,20 @@ static int esp32s31_clk_probe(struct platform_device *pdev)
 				     BIT(6) | BIT(11), BIT(7), BIT(8));
 	if (ret)
 		return ret;
-	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_MCPWM0, "mcpwm0",
-				     sys_rate, 0x124,
-				     BIT(0) | BIT(5), BIT(1), BIT(2));
+	ret = esp32s31_register_mcpwm_clk(dev, priv, ESP32S31_CLK_MCPWM0,
+					  "mcpwm0", 0x124);
 	if (ret)
 		return ret;
-	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_MCPWM1, "mcpwm1",
-				     sys_rate, 0x128,
-				     BIT(0) | BIT(5), BIT(1), BIT(2));
+	ret = esp32s31_register_mcpwm_clk(dev, priv, ESP32S31_CLK_MCPWM1,
+					  "mcpwm1", 0x128);
 	if (ret)
 		return ret;
-	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_MCPWM2, "mcpwm2",
-				     sys_rate, 0x12c,
-				     BIT(0) | BIT(5), BIT(1), BIT(2));
+	ret = esp32s31_register_mcpwm_clk(dev, priv, ESP32S31_CLK_MCPWM2,
+					  "mcpwm2", 0x12c);
 	if (ret)
 		return ret;
-	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_MCPWM3, "mcpwm3",
-				     sys_rate, 0x130,
-				     BIT(0) | BIT(5), BIT(1), BIT(2));
+	ret = esp32s31_register_mcpwm_clk(dev, priv, ESP32S31_CLK_MCPWM3,
+					  "mcpwm3", 0x130);
 	if (ret)
 		return ret;
 	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_PCNT0, "pcnt0",

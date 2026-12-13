@@ -52,6 +52,7 @@
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
+#include <linux/clk.h>
 #include <linux/err.h>
 #include <linux/gpio/consumer.h>
 #include <linux/gcd.h>
@@ -63,6 +64,7 @@
 #include <linux/of.h>
 #include <linux/of_irq.h>
 #include <linux/platform_device.h>
+#include <linux/soc/espressif/esp32p4-mipi.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
@@ -72,8 +74,6 @@
 #include <video/esp32p4-dsi/mipi_dsi_host_struct.h>
 
 #include "esp32p4-dsi-panel.h"
-
-#include <linux/soc/espressif/esp32p4.h>
 
 #define P4_DSI_FB_COMPAT	"espressif,esp32p4-idf-framebuffer"
 
@@ -234,8 +234,11 @@ static const struct soc_mipi_dsi_phy_pll_range dsi_phy_pll_ranges[] = {
 };
 
 struct esp32p4_dsi {
+	struct clk_bulk_data *clocks;
 	struct device *dev;
-	phys_addr_t fb_phys;
+	dma_addr_t fb_dma;
+	dma_addr_t pending_dma;
+	bool frame_flip;
 	u32 width;
 	u32 height;
 
@@ -263,6 +266,7 @@ struct esp32p4_dsi {
 	bool started;
 	bool fatal;
 	bool ldo_on;
+	bool fabric_managed;
 	bool hw_ready;
 	bool lli_in_sram;
 	u32 block_size;
@@ -558,45 +562,9 @@ static void dsi_enable_bus_clocks(struct esp32p4_dsi *dsi)
 {
 	void __iomem *rst = dsi->clkrst + HP_SYS_HP_RST_EN0;
 
-	/* APB clock for the DSI host/bridge and both GDMA clocks. */
-	dsi_update_bits(dsi->clkrst + HP_SYS_SOC_CLK_CTRL1,
-			HP_SYS_DSI_SYS_CLK_EN | HP_SYS_GDMA_SYS_CLK_EN,
-			HP_SYS_DSI_SYS_CLK_EN | HP_SYS_GDMA_SYS_CLK_EN);
-	dsi_update_bits(dsi->clkrst + HP_SYS_SOC_CLK_CTRL0,
-			HP_SYS_GDMA_CPU_CLK_EN, HP_SYS_GDMA_CPU_CLK_EN);
-
 	dsi_reset_pulse(rst, HP_SYS_DSI_BRG_RST_EN);
-	dsi_reset_pulse(rst, HP_SYS_GDMA_RST_EN);
-}
-
-static void dsi_enable_phy_clocks(struct esp32p4_dsi *dsi)
-{
-	/*
-	 * PHY configuration clock and PHY PLL reference: PLL_F20M (clk_src_sel
-	 * = 0), divider 1.  That is what esp_lcd_new_dsi_bus() selects on this
-	 * silicon, so the PLL factors are computed against 20 MHz.
-	 * TODO(verify): pre-v3.0 silicon uses PERI_CLK_CTRL02 bit 31:30 for the
-	 * PLL reference source and a different divider layout.
-	 */
-	/* PHY PLL reference source: PLL_F20M (clk_src_sel == 0). */
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL02, GENMASK(31, 30), 0);
-	/* PHY configuration clock (bit 0) and PLL reference clock (bit 1). */
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL03,
-			BIT(0) | BIT(1), BIT(0) | BIT(1));
-}
-
-static void dsi_enable_dpi_clock(struct esp32p4_dsi *dsi)
-{
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL03,
-			GENMASK(15, 5),
-			dsi_field_prep(DSI_DPI_CLK_SRC_SEL, GENMASK(6, 5)) |
-			BIT(7) |
-			dsi_field_prep(dsi->dpi_div - 1, GENMASK(15, 8)));
-}
-
-static void dsi_disable_dpi_clock(struct esp32p4_dsi *dsi)
-{
-	dsi_update_bits(dsi->clkrst + HP_SYS_PERI_CLK_CTRL03, BIT(7), 0);
+	if (!dsi->fabric_managed)
+		dsi_reset_pulse(rst, HP_SYS_GDMA_RST_EN);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -1148,7 +1116,6 @@ static int dsi_dpi_init(struct esp32p4_dsi *dsi)
 	dsi->dpi_div = DSI_DPI_CLK_DIV;
 	dsi->dpi_real_uhz = div_u64((u64)dsi->dpi_src_mhz * 1000000,
 				    dsi->dpi_div);
-	dsi_enable_dpi_clock(dsi);
 
 	/* mipi_dsi_host_ll_dpi_* configuration. */
 	host->dpi_vcid.dpi_vcid = 0;
@@ -1239,6 +1206,11 @@ static int dsi_dma_reset(struct esp32p4_dsi *dsi)
 	return 0;
 }
 
+static bool dsi_autoreload(const struct esp32p4_dsi *dsi)
+{
+	return !dsi->frame_flip;
+}
+
 static void dsi_dma_channel_config(struct esp32p4_dsi *dsi)
 {
 	dmac_channel_reg_t *ch =
@@ -1246,7 +1218,7 @@ static void dsi_dma_channel_config(struct esp32p4_dsi *dsi)
 
 	/* Memory -> peripheral, DMA as flow controller. */
 	ch->cfg1.tt_fc = 1;
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP)) {
+	if (dsi_autoreload(dsi)) {
 		ch->cfg0.src_multblk_type = DSI_DMA_MULTBLK_RELOAD;
 		ch->cfg0.dst_multblk_type = DSI_DMA_MULTBLK_RELOAD;
 	} else {
@@ -1272,7 +1244,7 @@ static void dsi_dma_channel_config(struct esp32p4_dsi *dsi)
 	ch->int_clr0.val = UINT_MAX;
 }
 
-/* The descriptor is written through the SRAM non-cache alias. */
+/* Retained SRAM uses its uncached alias; otherwise the DMA API owns coherency. */
 static struct esp32p4_dsi_lli *dsi_lli_view(struct esp32p4_dsi *dsi)
 {
 	if (!dsi->lli_in_sram)
@@ -1302,7 +1274,7 @@ static void dsi_dma_program(struct esp32p4_dsi *dsi)
 	};
 	struct esp32p4_dsi_lli *lli;
 
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP)) {
+	if (dsi_autoreload(dsi)) {
 		dmac_channel_reg_t *ch =
 			(dmac_channel_reg_t *)&dsi->gdma->ch[DSI_GDMA_CHANNEL];
 
@@ -1312,7 +1284,7 @@ static void dsi_dma_program(struct esp32p4_dsi *dsi)
 		 * every block boundary. Leave block completion disabled so the
 		 * next frame can start without the CPU servicing an interrupt.
 		 */
-		ch->sar0.val = lower_32_bits(dsi->fb_phys);
+		ch->sar0.val = lower_32_bits(dsi->fb_dma);
 		ch->dar0.val = DSI_BRIDGE_MEM_BASE;
 		ch->block_ts0.val = dsi->block_size - 1;
 		ch->ctl0.val = ctl0.val;
@@ -1324,7 +1296,7 @@ static void dsi_dma_program(struct esp32p4_dsi *dsi)
 
 	lli = dsi_lli_view(dsi);
 	memset(lli, 0, sizeof(*lli));
-	lli->sar_lo.sar0 = lower_32_bits(dsi->fb_phys);
+	lli->sar_lo.sar0 = lower_32_bits(dsi->fb_dma);
 	lli->dar_lo.dar0 = DSI_BRIDGE_MEM_BASE;
 	lli->block_ts_lo.block_ts = dsi->block_size - 1;
 	lli->ctrl_lo.val = ctl0.val;
@@ -1351,10 +1323,12 @@ static int dsi_dma_init(struct esp32p4_dsi *dsi)
 		return -EINVAL;
 	}
 
-	ret = dsi_dma_reset(dsi);
-	if (ret) {
-		dev_err(dsi->dev, "DW-GDMA reset timed out\n");
-		return ret;
+	if (!dsi->fabric_managed) {
+		ret = dsi_dma_reset(dsi);
+		if (ret) {
+			dev_err(dsi->dev, "DW-GDMA reset timed out\n");
+			return ret;
+		}
 	}
 
 	dsi->block_size = block_size;
@@ -1362,7 +1336,7 @@ static int dsi_dma_init(struct esp32p4_dsi *dsi)
 
 	dev_info(dsi->dev, "VDMA channel %d, %llu bytes, %u x 64-bit (%s)\n",
 		 DSI_GDMA_CHANNEL, frame_bytes, block_size,
-		 IS_ENABLED(CONFIG_ESP32P4_XIP) ? "address reload" :
+		 dsi_autoreload(dsi) ? "address reload" :
 							"linked list");
 	return 0;
 }
@@ -1382,7 +1356,7 @@ static void dsi_channel_enable(struct esp32p4_dsi *dsi)
 }
 
 /*
- * Re-arm the legacy single LLI. VDMA clears its valid bit on descriptor
+ * Re-arm the single LLI. VDMA clears its valid bit on descriptor
  * writeback, so it must be set before every enable.
  * See mipi_dsi_dma_trans_done_cb() in esp_lcd_panel_dpi.c.
  */
@@ -1390,12 +1364,10 @@ static void dsi_lli_rearm(struct esp32p4_dsi *dsi)
 {
 	struct esp32p4_dsi_lli *lli = dsi_lli_view(dsi);
 
+	lli->sar_lo.sar0 = lower_32_bits(dsi->fb_dma);
 	lli->ctrl_hi.shadowreg_or_lli_last = 1;
 	lli->ctrl_hi.shadowreg_or_lli_valid = 1;
 	dma_wmb();
-	if (!dsi->lli_in_sram)
-		esp32p4_display_cache_writeback((u32)dsi->lli_dma,
-						(u32)sizeof(*lli));
 
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].llp0.lms = DSI_GDMA_MASTER_PORT_MEMORY;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].llp0.loc0 =
@@ -1411,26 +1383,20 @@ static int dsi_stream_on(struct esp32p4_dsi *dsi)
 	u32 depth;
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_ESP32P4_XIP))
+	if (!dsi_autoreload(dsi))
 		events |= DSI_DMA_EVENT_FRAME_DONE;
 
 	/* Drop any bridge event left by command-mode initialization. */
 	dsi->bridge->int_clr.val = UINT_MAX;
 
-	/* Blank the buffer while the channel is idle so no stale pixels appear. */
-	if (dsi->fb_phys) {
-		size_t bytes = (size_t)dsi->width * dsi->height * 2;
-
-		memset((void *)(uintptr_t)dsi->fb_phys, 0, bytes);
-		esp32p4_display_cache_writeback((u32)dsi->fb_phys, (u32)bytes);
-	}
-
+	/* The framebuffer driver writes back the initial frame before start. */
+	dma_wmb();
 	/* Clear and arm the events before the channel can complete a block. */
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_clr0.val = UINT_MAX;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_st_ena0.val = events;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_sig_ena0.val = events;
 	dsi_dma_program(dsi);
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP))
+	if (dsi_autoreload(dsi))
 		dsi_channel_enable(dsi);
 	else
 		dsi_lli_rearm(dsi);
@@ -1473,6 +1439,10 @@ int esp32p4_dsi_start(struct esp32p4_dsi *dsi)
 		ret = dsi->fatal ? -EIO : 0;
 		goto out;
 	}
+	if (!dsi->fb_dma) {
+		ret = -EINVAL;
+		goto out;
+	}
 
 	ret = dsi_stream_on(dsi);
 	if (!ret)
@@ -1482,12 +1452,35 @@ out:
 	return ret;
 }
 
-void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
+int esp32p4_dsi_queue_frame(struct esp32p4_dsi *dsi, dma_addr_t dma)
 {
 	unsigned long flags;
+	u64 bytes = (u64)dsi->width * dsi->height * 2;
+	int ret = 0;
+
+	if (!dsi->frame_flip || !dma || (dma & 7) || dma > U32_MAX ||
+	    bytes > (u64)U32_MAX + 1 - dma)
+		return -EINVAL;
+
+	spin_lock_irqsave(&dsi->lock, flags);
+	if (dsi->fatal)
+		ret = -EIO;
+	else if (dsi->started)
+		dsi->pending_dma = dma;
+	else
+		dsi->fb_dma = dma;
+	spin_unlock_irqrestore(&dsi->lock, flags);
+	return ret;
+}
+
+int esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
+{
+	unsigned long flags;
+	u32 status;
+	int ret;
 
 	if (!dsi->hw_ready)
-		return;
+		return 0;
 
 	spin_lock_irqsave(&dsi->lock, flags);
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_st_ena0.val = 0;
@@ -1495,6 +1488,10 @@ void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
 	dsi->bridge->dpi_misc_config.dpi_en = 0;
 	dsi->bridge->dpi_config_update.dpi_config_update = 1;
 	dsi_channel_disable(dsi);
+	/* TRM VDMA: wait for DMAC_CHEN.CH_EN to clear before freeing pixels. */
+	ret = read_poll_timeout_atomic(READ_ONCE, status,
+				       !(status & BIT(DSI_GDMA_CHANNEL)),
+				       1, 1000, false, dsi->gdma->chen0.val);
 	dsi->host->mode_cfg.cmd_video_mode = 1;
 	dsi->gdma->ch[DSI_GDMA_CHANNEL].int_clr0.val = UINT_MAX;
 	if (dsi->lli) {
@@ -1502,7 +1499,9 @@ void esp32p4_dsi_stop(struct esp32p4_dsi *dsi)
 		dma_wmb();
 	}
 	dsi->started = false;
+	dsi->pending_dma = 0;
 	spin_unlock_irqrestore(&dsi->lock, flags);
+	return ret;
 }
 
 static int dsi_handle_irq_locked(struct esp32p4_dsi *dsi)
@@ -1532,11 +1531,19 @@ static int dsi_handle_irq_locked(struct esp32p4_dsi *dsi)
 		return -EIO;
 	}
 
-	if (IS_ENABLED(CONFIG_ESP32P4_XIP) ||
+	if (dsi_autoreload(dsi) ||
 	    !(status & DSI_DMA_EVENT_FRAME_DONE))
 		return 0;
 
-	/* Restore the legacy descriptor after VDMA writes it back. */
+	/*
+	 * The preceding frame's buffer is no longer read by VDMA. Update
+	 * the descriptor only now, then restart scanout (ESP-IDF DPI's
+	 * mipi_dsi_dma_trans_done_cb follows the same frame boundary).
+	 */
+	if (dsi->pending_dma) {
+		dsi->fb_dma = dsi->pending_dma;
+		dsi->pending_dma = 0;
+	}
 	dsi_lli_rearm(dsi);
 	ret = 1;
 
@@ -1646,11 +1653,13 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 	u64 frame_bytes;
 	int ret;
 
-	if (!dev || !cfg || !cfg->fb_phys || !cfg->width || !cfg->height)
+	if (!dev || !cfg || !cfg->width || !cfg->height ||
+	    (!cfg->frame_flip && !cfg->fb_dma))
 		return ERR_PTR(-EINVAL);
 
 	frame_bytes = (u64)cfg->width * cfg->height * 2;
-	if (frame_bytes > SIZE_MAX)
+	if ((cfg->fb_dma & 7) || cfg->fb_dma > U32_MAX ||
+	    frame_bytes > (u64)U32_MAX + 1 - cfg->fb_dma)
 		return ERR_PTR(-EINVAL);
 
 	dsi = devm_kzalloc(dev, sizeof(*dsi), GFP_KERNEL);
@@ -1659,11 +1668,15 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 
 	dsi->dev = dev;
 	/*
-	 * TODO(verify): cache maintenance for the RGB565 framebuffer is the fb
-	 * driver's responsibility; the VDMA reads it through the memory port and
-	 * this driver never flushes or invalidates it.
+	 * Keep DSI, VDMA and PLL_F20M referenced through clk_disable_unused().
+	 * Devres releases the clocks on probe failure and remove.
 	 */
-	dsi->fb_phys = cfg->fb_phys;
+	ret = devm_clk_bulk_get_all_enabled(dev, &dsi->clocks);
+	if (ret < 0)
+		return ERR_PTR(ret);
+	/* CPU access and cache maintenance are owned by the fb driver. */
+	dsi->fb_dma = cfg->fb_dma;
+	dsi->frame_flip = cfg->frame_flip;
 	dsi->width = cfg->width;
 	dsi->height = cfg->height;
 	spin_lock_init(&dsi->lock);
@@ -1707,7 +1720,7 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		}
 	}
 
-	if (!IS_ENABLED(CONFIG_ESP32P4_XIP)) {
+	if (!dsi_autoreload(dsi)) {
 		struct device_node *fb_node;
 		u32 lli_addr = 0;
 
@@ -1715,7 +1728,8 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		if (ret)
 			goto err_mcu;
 
-		fb_node = of_get_compatible_child(of_chosen, P4_DSI_FB_COMPAT);
+		fb_node = dsi->frame_flip ? NULL :
+			of_get_compatible_child(of_chosen, P4_DSI_FB_COMPAT);
 		if (fb_node) {
 			of_property_read_u32(fb_node, "espressif,dsi-lli",
 					     &lli_addr);
@@ -1766,14 +1780,15 @@ int esp32p4_dsi_probe(struct esp32p4_dsi *dsi)
 	 * Wake the panel controller while the PHY is still quiet: once the PLL is
 	 * locked and the clock lane runs in HS it stops acknowledging on I2C.
 	 */
-	ret = dsi_ldo_enable(dsi, 2500);
-	if (ret) {
-		dev_err(dsi->dev, "PHY LDO enable failed: %d\n", ret);
-		return ret;
-	}
+	ret = devm_esp32p4_mipi_fabric_get(dsi->dev);
+	if (!ret)
+		dsi->fabric_managed = true;
+	else if (ret == -ENOENT)
+		ret = dsi_ldo_enable(dsi, 2500);
+	if (ret)
+		return dev_err_probe(dsi->dev, ret, "MIPI fabric power\n");
 
 	dsi_enable_bus_clocks(dsi);
-	dsi_enable_phy_clocks(dsi);
 
 	ret = dsi_host_init(dsi);
 	if (ret)
@@ -1862,24 +1877,26 @@ void esp32p4_dsi_report_link(struct esp32p4_dsi *dsi)
 		 errors, power);
 }
 
-void esp32p4_dsi_destroy(struct esp32p4_dsi *dsi)
+int esp32p4_dsi_destroy(struct esp32p4_dsi *dsi)
 {
+	int ret = 0;
+
 	if (!dsi)
-		return;
+		return 0;
 
 	if (dsi->backlight)
 		backlight_disable(dsi->backlight);
 
 	if (dsi->hw_ready) {
-		esp32p4_dsi_stop(dsi);
+		ret = esp32p4_dsi_stop(dsi);
 		dsi->bridge->en.dsi_en = 0;
-		dsi_disable_dpi_clock(dsi);
 	}
 	dsi_ldo_disable(dsi);
 
-	if (dsi->lli && !dsi->lli_in_sram)
+	if (!ret && dsi->lli && !dsi->lli_in_sram)
 		dma_free_coherent(dsi->dev, sizeof(*dsi->lli), dsi->lli,
 				  dsi->lli_dma);
 	if (dsi->mcu)
 		put_device(&dsi->mcu->dev);
+	return ret;
 }
