@@ -6770,7 +6770,7 @@ static struct spi_driver apple_z2_driver = {
 		.name	= "apple-z2",
 		.pm	= pm_sleep_ptr(&apple_z2_pm),
 		.of_match_table = apple_z2_of_match,
-		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
+		.probe_type = PROBE_FORCE_SYNCHRONOUS,
 	},
 	.id_table = apple_z2_of_id,
 	.probe    = apple_z2_probe,
