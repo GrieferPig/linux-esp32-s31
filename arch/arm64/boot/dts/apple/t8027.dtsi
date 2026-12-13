@@ -161,6 +161,26 @@
 		nonposted-mmio;
 		ranges;
 
+		/*
+		 * Die temperature sensors (ADT tempsensor0..13):
+		 *   - tempsensor0..4: PMGR die (5x 32-bit, identical to T8020)
+		 *   - tempsensor5..12: ACCp (8x 32-bit at 0x700 + 0x20 * i)
+		 *   - tempsensor13: ACCe (1x 64-bit, identical to T8020)
+		 */
+		tempsensor_acce: tempsensor@210e30000 {
+			compatible = "apple,t8020-acce-tempsensor";
+			reg = <0x2 0x10e30000 0x0 0x8000>;
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
+		};
+
+		tempsensor_acc: tempsensor@211e30000 {
+			compatible = "apple,t8027-acc-tempsensor";
+			reg = <0x2 0x11e30000 0x0 0xb0000>;
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
+		};
+
 		pmgr: power-management@23b000000 {
 			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
 				     "syscon", "simple-mfd";
@@ -180,6 +200,12 @@
 			#interrupt-cells = <3>;
 			interrupt-controller;
 			power-domains = <&ps_aic>;
+		};
+
+		tempsensor_pmgr: tempsensor@23b288000 {
+			compatible = "apple,t8020-pmgr-tempsensor";
+			reg = <0x2 0x3b288000 0x0 0x34000>;
+			status = "disabled";
 		};
 
 		pinctrl_ap: pinctrl@23c100000 {
