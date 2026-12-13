@@ -98,12 +98,76 @@ MODULE_PARM_DESC(release, "write 1: hand a held controller to the MMC core");
 
 struct sdhci_apple_s5l {
 	struct clk *gate;
+	bool gate_enabled;	/* priv->gate's enable count is held: this driver's, not devres' */
+	bool host_added;	/* sdhci_add_host() succeeded; false while held, or if release failed */
 	unsigned int base_hz;
 	u32 cis;		/* the common CIS's address */
 	u32 known_cis;		/* its first word, and CCCR 0x08..0x0b */
 	u32 known_cccr;		/* (0 until read: CCCR 0x08 is never 0 here) */
 	unsigned int realigned;
 };
+
+/*
+ * Register accessors (Kconfig selects MMC_SDHCI_IO_ACCESSORS).  While
+ * priv->gate_enabled is false the PMGR power state is off and the window is
+ * dead: a read there returns what the bus hands back, and a write is not
+ * known to be harmless.  Every SDHCI register access made through
+ * sdhci_readX()/sdhci_writeX() therefore comes here, and none reaches the
+ * window unpowered: a read returns all ones (the value the core already takes
+ * for a dead controller), a write is dropped.  That covers the writes
+ * sdhci_remove_host() makes to INT_ENABLE and SIGNAL_ENABLE after a failed
+ * resume.  The gate flag only changes with the host quiesced (suspend, resume,
+ * probe, start and remove), so no lock is needed.
+ */
+static bool sdhci_apple_s5l_off(struct sdhci_host *host)
+{
+	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
+	struct sdhci_apple_s5l *priv = sdhci_pltfm_priv(pltfm_host);
+
+	return unlikely(!priv->gate_enabled);
+}
+
+static u32 sdhci_apple_s5l_read_l(struct sdhci_host *host, int reg)
+{
+	if (sdhci_apple_s5l_off(host))
+		return 0xffffffff;
+	return readl(host->ioaddr + reg);
+}
+
+static u16 sdhci_apple_s5l_read_w(struct sdhci_host *host, int reg)
+{
+	if (sdhci_apple_s5l_off(host))
+		return 0xffff;
+	return readw(host->ioaddr + reg);
+}
+
+static u8 sdhci_apple_s5l_read_b(struct sdhci_host *host, int reg)
+{
+	if (sdhci_apple_s5l_off(host))
+		return 0xff;
+	return readb(host->ioaddr + reg);
+}
+
+static void sdhci_apple_s5l_write_l(struct sdhci_host *host, u32 val, int reg)
+{
+	if (sdhci_apple_s5l_off(host))
+		return;
+	writel(val, host->ioaddr + reg);
+}
+
+static void sdhci_apple_s5l_write_w(struct sdhci_host *host, u16 val, int reg)
+{
+	if (sdhci_apple_s5l_off(host))
+		return;
+	writew(val, host->ioaddr + reg);
+}
+
+static void sdhci_apple_s5l_write_b(struct sdhci_host *host, u8 val, int reg)
+{
+	if (sdhci_apple_s5l_off(host))
+		return;
+	writeb(val, host->ioaddr + reg);
+}
 
 static unsigned int sdhci_apple_s5l_get_max_clock(struct sdhci_host *host)
 {
@@ -394,6 +458,12 @@ static void sdhci_apple_s5l_reset(struct sdhci_host *host, u8 mask)
 }
 
 static const struct sdhci_ops sdhci_apple_s5l_ops = {
+	.read_l			= sdhci_apple_s5l_read_l,
+	.read_w			= sdhci_apple_s5l_read_w,
+	.read_b			= sdhci_apple_s5l_read_b,
+	.write_l		= sdhci_apple_s5l_write_l,
+	.write_w		= sdhci_apple_s5l_write_w,
+	.write_b		= sdhci_apple_s5l_write_b,
 	.set_clock		= sdhci_apple_s5l_set_clock,
 	.set_bus_width		= sdhci_set_bus_width,
 	.reset			= sdhci_apple_s5l_reset,
@@ -423,11 +493,17 @@ static int sdhci_apple_s5l_probe(struct platform_device *pdev)
 
 	/* The PMGR power state first: until it is on, the window reads what
 	 * the bus hands back for a dead address. */
-	priv->gate = devm_clk_get_optional_enabled(&pdev->dev, "gate");
+	priv->gate = devm_clk_get_optional(&pdev->dev, "gate");
 	if (IS_ERR(priv->gate)) {
 		ret = dev_err_probe(&pdev->dev, PTR_ERR(priv->gate), "no power state\n");
 		goto err;
 	}
+	ret = clk_prepare_enable(priv->gate);
+	if (ret) {
+		dev_err_probe(&pdev->dev, ret, "power state will not enable\n");
+		goto err;
+	}
+	priv->gate_enabled = true;
 
 	ver = sdhci_readw(host, SDHCI_HOST_VERSION);
 	caps = sdhci_readl(host, SDHCI_CAPABILITIES);
@@ -440,10 +516,14 @@ static int sdhci_apple_s5l_probe(struct platform_device *pdev)
 		held = pdev;
 		return 0;
 	}
-	return sdhci_apple_s5l_start(pdev);
+	ret = sdhci_apple_s5l_start(pdev);
+	if (!ret)
+		return 0;
+	clk_disable_unprepare(priv->gate);
 
 err:
 	sdhci_pltfm_free(pdev);
+	platform_set_drvdata(pdev, NULL);
 	return ret;
 }
 
@@ -452,9 +532,19 @@ static int sdhci_apple_s5l_start(struct platform_device *pdev)
 	struct sdhci_host *host = platform_get_drvdata(pdev);
 	struct sdhci_pltfm_host *pltfm_host = sdhci_priv(host);
 	struct sdhci_apple_s5l *priv = sdhci_pltfm_priv(pltfm_host);
-	u32 caps = sdhci_readl(host, SDHCI_CAPABILITIES);
+	u32 caps;
 	u16 spec;
 	int ret;
+
+	/* A held host whose resume failed has the gate off: raise it before
+	 * any register is read, and give up cleanly if it will not rise. */
+	if (!priv->gate_enabled) {
+		ret = clk_prepare_enable(priv->gate);
+		if (ret)
+			return dev_err_probe(&pdev->dev, ret, "power state will not enable\n");
+		priv->gate_enabled = true;
+	}
+	caps = sdhci_readl(host, SDHCI_CAPABILITIES);
 
 	priv->base_hz = base_hz;
 	if (!priv->base_hz)
@@ -491,13 +581,120 @@ static int sdhci_apple_s5l_start(struct platform_device *pdev)
 	ret = sdhci_add_host(host);
 	if (ret)
 		goto err;
+	priv->host_added = true;
 	dev_info(&pdev->dev, "base clock %u Hz, %s\n", priv->base_hz,
 		 use_dma ? "the controller's DMA" : "PIO");
 	return 0;
 
 err:
-	sdhci_pltfm_free(pdev);
+	/* The host storage stays: probe frees it, and after a failed release
+	 * the driver stays bound, held and powered, host_added false. */
 	return ret;
+}
+
+/*
+ * System sleep.  sdhci_pltfm_pmops suspends the SDHCI host but gates only
+ * pltfm_host->clk, which this driver never sets: the PMGR SDIO-WIFI power
+ * state is priv->gate, and it would stay on for the whole sleep.  Gate it
+ * here, after the host is suspended, and raise it again before the host's
+ * registers are touched.  sdhci_resume_host() resets the controller, and the
+ * MMC core then powers the bus and re-initialises the card.
+ *
+ * priv->gate_enabled says whether this driver holds the power state's enable
+ * count.  No register is touched while it is false, so a resume that failed
+ * leaves the next suspend, and remove(), nothing to double-disable and no
+ * unpowered window to read.  The gate is not a devres-enabled clock for this
+ * reason: devres would disable it once more at unbind.
+ *
+ * priv->host_added is false while hold=1 holds the controller, and after a
+ * release that failed: there is no MMC host to suspend, so the power state
+ * alone is gated for the sleep.
+ */
+static int sdhci_apple_s5l_suspend(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct sdhci_apple_s5l *priv;
+	int ret;
+
+	if (!host)
+		return 0;
+	priv = sdhci_pltfm_priv(sdhci_priv(host));
+	if (!priv->gate_enabled)
+		return 0;
+
+	if (priv->host_added) {
+		ret = sdhci_pltfm_suspend(dev);
+		if (ret)
+			return ret;
+	}
+	clk_disable_unprepare(priv->gate);
+	priv->gate_enabled = false;
+	return 0;
+}
+
+static int sdhci_apple_s5l_resume(struct device *dev)
+{
+	struct sdhci_host *host = dev_get_drvdata(dev);
+	struct sdhci_apple_s5l *priv;
+	int ret;
+
+	if (!host)
+		return 0;
+	priv = sdhci_pltfm_priv(sdhci_priv(host));
+
+	if (!priv->gate_enabled) {
+		ret = clk_prepare_enable(priv->gate);
+		if (ret)
+			return ret;
+		priv->gate_enabled = true;
+	}
+	if (!priv->host_added)
+		return 0;
+
+	ret = sdhci_pltfm_resume(dev);
+	if (ret) {
+		clk_disable_unprepare(priv->gate);
+		priv->gate_enabled = false;
+	}
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(sdhci_apple_s5l_pm_ops,
+				sdhci_apple_s5l_suspend, sdhci_apple_s5l_resume);
+
+/*
+ * sdhci_pltfm_remove() reads SDHCI_INT_STATUS and calls sdhci_remove_host()
+ * on a host that hold=1 never added.  Neither is safe here: the gate may be
+ * off after a failed resume, and a held host was never added.  Raise the
+ * power state again if it is off.  If that fails, pass dead = true, so the
+ * controller reset is skipped.  sdhci_remove_host() still writes INT_ENABLE
+ * and SIGNAL_ENABLE (and the card-detect pair), but through the accessors
+ * above: with the gate off they are dropped, so no register is written to the
+ * unpowered window.  Free the host last: priv is part of it.
+ */
+static void sdhci_apple_s5l_remove(struct platform_device *pdev)
+{
+	struct sdhci_host *host = platform_get_drvdata(pdev);
+	struct sdhci_apple_s5l *priv;
+
+	if (held == pdev)
+		held = NULL;
+	if (!host)
+		return;
+	priv = sdhci_pltfm_priv(sdhci_priv(host));
+
+	if (!priv->gate_enabled && !clk_prepare_enable(priv->gate))
+		priv->gate_enabled = true;
+
+	if (priv->host_added) {
+		bool dead = !priv->gate_enabled ||
+			    sdhci_readl(host, SDHCI_INT_STATUS) == 0xffffffff;
+
+		sdhci_remove_host(host, dead);
+	}
+	if (priv->gate_enabled)
+		clk_disable_unprepare(priv->gate);
+	sdhci_pltfm_free(pdev);
 }
 
 static const struct of_device_id sdhci_apple_s5l_of_match[] = {
@@ -511,10 +708,10 @@ static struct platform_driver sdhci_apple_s5l_driver = {
 		.name = "sdhci-apple-s5l",
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 		.of_match_table = sdhci_apple_s5l_of_match,
-		.pm = &sdhci_pltfm_pmops,
+		.pm = pm_sleep_ptr(&sdhci_apple_s5l_pm_ops),
 	},
 	.probe = sdhci_apple_s5l_probe,
-	.remove = sdhci_pltfm_remove,
+	.remove = sdhci_apple_s5l_remove,
 };
 module_platform_driver(sdhci_apple_s5l_driver);
 
