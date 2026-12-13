@@ -1,2 +1,6 @@
 # SPDX-License-Identifier: GPL-2.0-only
-# The ESP32-S31 frontend is compiled into drivers/platform/esp32s31-radio.ko.
+obj-$(CONFIG_ESP32S31_WIFI) += esp32s31_wifi.o
+esp32s31_wifi-y := esp32s31_softmac.o
+
+# RX buffering and ACK submission are throughput critical.
+CFLAGS_esp32s31_softmac.o += -Os

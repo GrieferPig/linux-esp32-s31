@@ -12,6 +12,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/poll.h>
 #include <linux/printk.h>
 #include <linux/skbuff.h>
@@ -24,6 +25,7 @@
 
 struct s31_hci {
 	struct hci_dev *hdev;
+	struct device *dev;
 	struct delayed_work register_work;
 	struct miscdevice direct_miscdev;
 	wait_queue_head_t direct_waitq;
@@ -35,6 +37,7 @@ struct s31_hci {
 	bool radio_registered;
 	bool suspended;
 	bool reset_pending;
+	u32 suspend_generation;
 	struct sk_buff_head tx_queue;
 	bool tx_stopped;
 	u8 direct_write_buf[1 + 8 * (2 + ESP32S31_RADIO_HCI_FRAME_MAX)];
@@ -67,8 +70,7 @@ static int s31_hci_open(struct hci_dev *hdev)
 static int s31_hci_close(struct hci_dev *hdev)
 {
 	s31_hci_native_tx_purge(hci_get_drvdata(hdev), true);
-	/* The S31 controller is initialised for the lifetime of the unified radio
-	 * module.  Its closed Classic page-scan state is not restart-safe after
+	/* The S31 controller is initialised for the lifetime of the radio core.  Its closed Classic page-scan state is not restart-safe after
 	 * esp_bt_controller_disable(): the next enable asserts in olc_pscan.  Let
 	 * modem sleep quiesce an idle controller instead; the measured idle path
 	 * is below 0.04 CPU and avoids turning an hci0 close into a fatal restart. */
@@ -106,7 +108,7 @@ static void s31_hci_receive(void *context, const u8 *frame, size_t length)
 	struct sk_buff *skb;
 	u16 opcode;
 
-	if (!radio->hdev || length < 2)
+	if (READ_ONCE(radio->suspended) || !radio->hdev || length < 2)
 		return;
 	/* The BTDM controller emits an unsolicited NOP command-complete
 	 * (04 0e 03 01 00 00) before the first host command is sent.  If we
@@ -241,6 +243,10 @@ static ssize_t s31_hci_direct_read(struct file *file, char __user *buffer,
 	if (mutex_lock_interruptible(&radio->direct_read_lock))
 		return -ERESTARTSYS;
 	for (;;) {
+		if (READ_ONCE(radio->direct_detached)) {
+			ret = -ENODEV;
+			break;
+		}
 		if (READ_ONCE(radio->suspended)) {
 			ret = -EAGAIN;
 			break;
@@ -321,6 +327,10 @@ static ssize_t s31_hci_direct_write(struct file *file,
 		return -EMSGSIZE;
 	if (mutex_lock_interruptible(&radio->direct_write_lock))
 		return -ERESTARTSYS;
+	if (READ_ONCE(radio->direct_detached)) {
+		ret = -ENODEV;
+		goto out;
+	}
 	if (READ_ONCE(radio->suspended)) {
 		ret = -EAGAIN;
 		goto out;
@@ -346,6 +356,8 @@ static __poll_t s31_hci_direct_poll(struct file *file, poll_table *wait)
 	__poll_t mask = 0;
 
 	poll_wait(file, &radio->direct_waitq, wait);
+	if (READ_ONCE(radio->direct_detached))
+		return EPOLLERR | EPOLLHUP;
 	if (READ_ONCE(radio->suspended))
 		return 0;
 	if (READ_ONCE(radio->reset_pending) || esp32s31_radio_hci_rx_pending())
@@ -407,6 +419,7 @@ static void s31_hci_register_work(struct work_struct *work)
 	}
 	radio->hdev = hdev;
 	hdev->bus = HCI_VIRTUAL;
+	SET_HCIDEV_DEV(hdev, radio->dev);
 	hci_set_drvdata(hdev, radio);
 	hdev->open = s31_hci_open;
 	hdev->close = s31_hci_close;
@@ -429,20 +442,29 @@ static void s31_hci_register_work(struct work_struct *work)
 	ret = hci_register_dev(hdev);
 	if (ret) {
 		pr_err("esp32s31-hci: cannot register HCI device: %d\n", ret);
+		esp32s31_radio_hci_unregister(&s31_hci_ops, radio);
 		radio->hdev = NULL;
 		hci_free_dev(hdev);
-		esp32s31_radio_hci_unregister(&s31_hci_ops, radio);
 		radio->radio_registered = false;
 		return;
 	}
 	pr_info("esp32s31-hci: registered hci%d over serialized VHCI\n", hdev->id);
 }
 
-int s31_radio_btdm_frontend_init(struct device *parent, bool direct_hci)
+static void s31_bt_release_role(void *unused)
 {
+	esp32s31_radio_role_put(ESP32S31_RADIO_BT);
+}
+
+static int s31_bt_probe(struct platform_device *pdev)
+{
+	const bool *direct = dev_get_platdata(&pdev->dev);
+	bool direct_hci;
 	int ret;
 
-	(void)parent;
+	if (!direct)
+		return -EINVAL;
+	direct_hci = *direct;
 	if (esp32s31_radio_is_disabled()) {
 		pr_info("esp32s31-hci: disabled with radio core\n");
 		return 0;
@@ -451,14 +473,23 @@ int s31_radio_btdm_frontend_init(struct device *parent, bool direct_hci)
 	 * this static object. Its release is still legal while disconnected. */
 	if (atomic_read(&s31_hci.direct_open))
 		return -EBUSY;
+	ret = esp32s31_radio_role_get(ESP32S31_RADIO_BT);
+	if (ret)
+		return dev_err_probe(&pdev->dev, ret, "Bluetooth XIP role unavailable\n");
+	ret = devm_add_action_or_reset(&pdev->dev, s31_bt_release_role, NULL);
+	if (ret)
+		return ret;
+
 	WRITE_ONCE(s31_hci.suspended, false);
 	WRITE_ONCE(s31_hci.reset_pending, false);
 	WRITE_ONCE(s31_hci.direct_detached, false);
 	s31_hci.direct_hci = direct_hci;
+	s31_hci.dev = &pdev->dev;
 	if (direct_hci) {
 		s31_hci.direct_miscdev.minor = MISC_DYNAMIC_MINOR;
 		s31_hci.direct_miscdev.name = "s31-hci";
 		s31_hci.direct_miscdev.fops = &s31_hci_direct_fops;
+		s31_hci.direct_miscdev.parent = &pdev->dev;
 		s31_hci.direct_miscdev.mode = 0600;
 		pr_info("esp32s31-hci: using direct BTstack H4 transport\n");
 		ret = misc_register(&s31_hci.direct_miscdev);
@@ -466,10 +497,13 @@ int s31_radio_btdm_frontend_init(struct device *parent, bool direct_hci)
 			s31_hci.direct_hci = false;
 			WRITE_ONCE(s31_hci.direct_detached, true);
 			WRITE_ONCE(s31_hci.suspended, true);
+			return ret;
 		}
-		return ret;
+		platform_set_drvdata(pdev, &s31_hci);
+		return 0;
 	}
 
+	platform_set_drvdata(pdev, &s31_hci);
 	skb_queue_head_init(&s31_hci.tx_queue);
 	s31_hci.tx_stopped = true;
 	INIT_DELAYED_WORK(&s31_hci.register_work, s31_hci_register_work);
@@ -477,12 +511,14 @@ int s31_radio_btdm_frontend_init(struct device *parent, bool direct_hci)
 	return 0;
 }
 
-int s31_radio_btdm_frontend_suspend(void)
+static int s31_bt_suspend(struct device *dev)
 {
 	int ret;
 
-	if (READ_ONCE(s31_hci.suspended))
+	if (!dev_get_drvdata(dev) || READ_ONCE(s31_hci.suspended))
 		return 0;
+
+	s31_hci.suspend_generation = esp32s31_radio_get_generation();
 	if (!s31_hci.direct_hci) {
 		cancel_delayed_work_sync(&s31_hci.register_work);
 		if (s31_hci.hdev) {
@@ -492,60 +528,76 @@ int s31_radio_btdm_frontend_suspend(void)
 		}
 		s31_hci_native_tx_purge(&s31_hci, true);
 		WRITE_ONCE(s31_hci.suspended, true);
-		s31_radio_hci_rx_quiesce();
 		return 0;
 	}
 	mutex_lock(&s31_hci.direct_read_lock);
 	mutex_lock(&s31_hci.direct_write_lock);
 	WRITE_ONCE(s31_hci.suspended, true);
-	s31_radio_hci_rx_quiesce();
 	mutex_unlock(&s31_hci.direct_write_lock);
 	mutex_unlock(&s31_hci.direct_read_lock);
 	wake_up_interruptible(&s31_hci.direct_waitq);
 	return 0;
 }
 
-int s31_radio_btdm_frontend_resume(void)
+static int s31_bt_resume(struct device *dev)
 {
+	bool reset;
 	int ret = 0;
 
+	if (!dev_get_drvdata(dev) || !READ_ONCE(s31_hci.suspended))
+		return 0;
+
+	/* On suspend rollback another device may have failed before the core
+	 * powered down. Only signal lost controller state on a new generation. */
+	reset = s31_hci.suspend_generation != esp32s31_radio_get_generation();
 	if (s31_hci.direct_hci) {
-		if (atomic_read(&s31_hci.direct_open)) {
+		if (reset && atomic_read(&s31_hci.direct_open)) {
 			ret = esp32s31_radio_bt_enable();
 			if (ret && ret != -EALREADY)
 				return ret;
-			/* BTstack's Hardware Error handler restarts its HCI state
-			 * machine; stale connection handles must not survive reset. */
+			/* BTstack must drop connection handles from the old controller. */
 			WRITE_ONCE(s31_hci.reset_pending, true);
 		}
 		WRITE_ONCE(s31_hci.suspended, false);
 		wake_up_interruptible(&s31_hci.direct_waitq);
-	} else {
-		WRITE_ONCE(s31_hci.suspended, false);
-		if (s31_hci.hdev) {
-			ret = esp32s31_radio_bt_enable();
-			if (ret && ret != -EALREADY)
-				return ret;
-			s31_hci_native_tx_start(&s31_hci);
-			ret = hci_resume_dev(s31_hci.hdev);
-			if (ret)
-				s31_hci_native_tx_purge(&s31_hci, true);
-			if (!ret) {
-				const u8 reset[] = { HCI_EVENT_PKT, HCI_EV_HARDWARE_ERROR, 1, 1 };
-
-				s31_hci_receive(&s31_hci, reset, sizeof(reset));
-			}
-		} else {
-			schedule_delayed_work(&s31_hci.register_work, 0);
-		}
+		return 0;
 	}
-	return ret == -EALREADY ? 0 : ret;
+
+	if (!s31_hci.hdev) {
+		WRITE_ONCE(s31_hci.suspended, false);
+		schedule_delayed_work(&s31_hci.register_work, 0);
+		return 0;
+	}
+
+	if (reset) {
+		ret = esp32s31_radio_bt_enable();
+		if (ret && ret != -EALREADY)
+			return ret;
+	}
+	WRITE_ONCE(s31_hci.suspended, false);
+	s31_hci_native_tx_start(&s31_hci);
+	ret = hci_resume_dev(s31_hci.hdev);
+	if (ret) {
+		s31_hci_native_tx_purge(&s31_hci, true);
+		WRITE_ONCE(s31_hci.suspended, true);
+	} else if (reset) {
+		const u8 event[] = { HCI_EVENT_PKT, HCI_EV_HARDWARE_ERROR, 1, 1 };
+
+		s31_hci_receive(&s31_hci, event, sizeof(event));
+	}
+	return ret;
 }
 
-void s31_radio_btdm_frontend_exit(void)
+static void s31_bt_remove(struct platform_device *pdev)
 {
+	if (!platform_get_drvdata(pdev))
+		return;
+	platform_set_drvdata(pdev, NULL);
+
 	if (s31_hci.direct_hci) {
 		misc_deregister(&s31_hci.direct_miscdev);
+		/* Do not retire the payload while a read borrows a ring slot. */
+		mutex_lock(&s31_hci.direct_read_lock);
 		mutex_lock(&s31_hci.direct_write_lock);
 		WRITE_ONCE(s31_hci.suspended, true);
 		WRITE_ONCE(s31_hci.direct_detached, true);
@@ -556,18 +608,38 @@ void s31_radio_btdm_frontend_exit(void)
 		}
 		s31_hci.direct_hci = false;
 		mutex_unlock(&s31_hci.direct_write_lock);
+		mutex_unlock(&s31_hci.direct_read_lock);
 		wake_up_interruptible(&s31_hci.direct_waitq);
 		return;
 	}
 
 	cancel_delayed_work_sync(&s31_hci.register_work);
+	if (s31_hci.radio_registered) {
+		esp32s31_radio_hci_unregister(&s31_hci_ops, &s31_hci);
+		s31_hci.radio_registered = false;
+		esp32s31_radio_hci_purge();
+	}
 	if (s31_hci.hdev) {
 		hci_unregister_dev(s31_hci.hdev);
 		hci_free_dev(s31_hci.hdev);
 		s31_hci.hdev = NULL;
 	}
-	if (s31_hci.radio_registered) {
-		esp32s31_radio_hci_unregister(&s31_hci_ops, &s31_hci);
-		s31_hci.radio_registered = false;
-	}
+	esp32s31_radio_hci_purge();
 }
+
+static DEFINE_SIMPLE_DEV_PM_OPS(s31_bt_pm, s31_bt_suspend, s31_bt_resume);
+
+static struct platform_driver s31_bt_driver = {
+	.probe = s31_bt_probe,
+	.remove = s31_bt_remove,
+	.shutdown = s31_bt_remove,
+	.driver = {
+		.name = "esp32s31-bt",
+		.pm = pm_sleep_ptr(&s31_bt_pm),
+	},
+};
+module_platform_driver(s31_bt_driver);
+
+MODULE_ALIAS("platform:esp32s31-bt");
+MODULE_DESCRIPTION("ESP32-S31 Bluetooth HCI frontend");
+MODULE_LICENSE("GPL");

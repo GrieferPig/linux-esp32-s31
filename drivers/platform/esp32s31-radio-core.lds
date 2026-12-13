@@ -15,6 +15,8 @@ SECTIONS
 	.init.data : { KEEP(*(.init.data)) KEEP(*(.init.data.*)) }
 	.exit.data : { KEEP(*(.exit.data)) KEEP(*(.exit.data.*)) }
 	.export_symbol : { KEEP(*(.export_symbol)) }
+	/* The module loader initializes static SRCU domains through this table. */
+	___srcu_struct_ptrs : { KEEP(*(___srcu_struct_ptrs)) }
 	.rodata.s31_fw_imports : {
 		KEEP(*(.rodata.s31_fw_imports))
 		KEEP(*(.rodata.s31_fw_import_names))

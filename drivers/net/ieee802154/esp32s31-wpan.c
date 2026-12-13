@@ -366,6 +366,11 @@ static const struct ieee802154_ops s31_wpan_ops = {
 	.set_promiscuous_mode = s31_wpan_set_promisc,
 };
 
+static void s31_wpan_release_role(void *unused)
+{
+	esp32s31_radio_role_put(ESP32S31_RADIO_WPAN);
+}
+
 static int s31_wpan_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -387,6 +392,13 @@ static int s31_wpan_probe(struct platform_device *pdev)
 	put_device(&radio->dev);
 	if (!link)
 		return -EINVAL;
+
+	ret = esp32s31_radio_role_get(ESP32S31_RADIO_WPAN);
+	if (ret)
+		return dev_err_probe(dev, ret, "WPAN XIP role unavailable\n");
+	ret = devm_add_action_or_reset(dev, s31_wpan_release_role, NULL);
+	if (ret)
+		return ret;
 
 	ret = esp32s31_radio_wpan_control(&request);
 	if (ret)
@@ -460,6 +472,11 @@ static int s31_wpan_resume(struct device *dev)
 	return wpan->suspended ? s31_wpan_start(hw) : 0;
 }
 
+static void s31_wpan_shutdown(struct platform_device *pdev)
+{
+	s31_wpan_suspend(&pdev->dev);
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(s31_wpan_pm, s31_wpan_suspend, s31_wpan_resume);
 
 static const struct of_device_id s31_wpan_of[] = {
@@ -471,6 +488,7 @@ MODULE_DEVICE_TABLE(of, s31_wpan_of);
 static struct platform_driver s31_wpan_driver = {
 	.probe = s31_wpan_probe,
 	.remove = s31_wpan_remove,
+	.shutdown = s31_wpan_shutdown,
 	.driver = {
 		.name = "esp32s31-wpan",
 		.of_match_table = s31_wpan_of,

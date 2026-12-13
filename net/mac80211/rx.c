@@ -2661,10 +2661,8 @@ static void ieee80211_deliver_skb_to_local_stack(struct sk_buff *skb,
 		/* deliver to local stack */
 		if (rx->list)
 			list_add_tail(&skb->list, rx->list);
-		else {
-
+		else
 			netif_receive_skb(skb);
-		}
 	}
 }
 
@@ -5363,7 +5361,6 @@ static void __ieee80211_rx_handle_packet(struct ieee80211_hw *hw,
 void ieee80211_rx_list(struct ieee80211_hw *hw, struct ieee80211_sta *pubsta,
 		       struct sk_buff *skb, struct list_head *list)
 {
-
 	struct ieee80211_local *local = hw_to_local(hw);
 	struct ieee80211_rate *rate = NULL;
 	struct ieee80211_supported_band *sband;
@@ -5501,7 +5498,6 @@ EXPORT_SYMBOL(ieee80211_rx_list);
 void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *pubsta,
 		       struct sk_buff *skb, struct napi_struct *napi)
 {
-
 	struct sk_buff *tmp;
 	LIST_HEAD(list);
 
@@ -5515,9 +5511,7 @@ void ieee80211_rx_napi(struct ieee80211_hw *hw, struct ieee80211_sta *pubsta,
 	rcu_read_unlock();
 
 	if (!napi) {
-		{
-		  netif_receive_skb_list(&list);
-		}
+		netif_receive_skb_list(&list);
 		return;
 	}
 

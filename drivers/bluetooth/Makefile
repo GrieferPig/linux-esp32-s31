@@ -4,7 +4,8 @@
 #
 
 obj-$(CONFIG_BT_HCIVHCI)	+= hci_vhci.o
-# ESP32-S31 BTDM is compiled into drivers/platform/esp32s31-radio.ko.
+obj-$(CONFIG_BT_ESP32S31) += esp32s31_bt.o
+esp32s31_bt-y := hci_esp32s31.o
 obj-$(CONFIG_BT_HCIUART)	+= hci_uart.o
 obj-$(CONFIG_BT_HCIBCM203X)	+= bcm203x.o
 obj-$(CONFIG_BT_HCIBCM4377)	+= hci_bcm4377.o

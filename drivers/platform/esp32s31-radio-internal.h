@@ -82,6 +82,8 @@ int s31_radio_wifi_frontend_resume(void);
 int s31_radio_btdm_frontend_suspend(void);
 int s31_radio_btdm_frontend_resume(void);
 int s31_radio_fw_load(struct device *device);
+int s31_radio_fw_attach(unsigned int role);
+bool s31_radio_fw_present(unsigned int role);
 void s31_radio_fw_unload(void);
 u32 *s31_radio_fw_isr_depth(void);
 void s31_radio_wifi_clock_enable(void);
