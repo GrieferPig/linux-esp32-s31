@@ -14,8 +14,10 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
+#include <linux/reboot.h>
 #include <linux/regmap.h>
 #include <linux/rtc.h>
+#include <linux/string.h>
 #include <linux/mfd/mt6397/rtc.h>
 
 static int mtk_rtc_write_trigger(struct mt6397_rtc *rtc)
@@ -241,6 +243,36 @@ exit:
 	return ret;
 }
 
+/*
+ * The MediaTek bootloaders read the reboot reason from the RTC spare
+ * register PDN1, which keeps its value over a reset: bit 13 makes LK start
+ * fastboot. The vendor kernels set it for "reboot bootloader"
+ * (mtk_rtc_common.c rtc_mark_fast). Android init asks for
+ * "bootloader,<reason>" after a fatal error in early boot, so every command
+ * that starts with "bootloader" sets it.
+ */
+#define RTC_PDN1		0x002c
+#define RTC_PDN1_FAST_BOOT	BIT(13)
+
+static int mtk_rtc_reboot_notify(struct notifier_block *nb, unsigned long action,
+				 void *data)
+{
+	struct mt6397_rtc *rtc = container_of(nb, struct mt6397_rtc, reboot_nb);
+	const char *cmd = data;
+
+	if (action != SYS_RESTART || !cmd || !str_has_prefix(cmd, "bootloader"))
+		return NOTIFY_DONE;
+
+	mutex_lock(&rtc->lock);
+	if (regmap_update_bits(rtc->regmap, rtc->addr_base + RTC_PDN1,
+			       RTC_PDN1_FAST_BOOT, RTC_PDN1_FAST_BOOT) < 0 ||
+	    mtk_rtc_write_trigger(rtc) < 0)
+		dev_err(rtc->rtc_dev->dev.parent, "cannot mark the fastboot reboot\n");
+	mutex_unlock(&rtc->lock);
+
+	return NOTIFY_DONE;
+}
+
 static const struct rtc_class_ops mtk_rtc_ops = {
 	.read_time  = mtk_rtc_read_time,
 	.set_time   = mtk_rtc_set_time,
@@ -388,6 +420,13 @@ static int mtk_rtc_probe(struct platform_device *pdev)
 		rtc->rtc_dev->range_max = mktime64(2027, 12, 31, 23, 59, 59);
 		rtc->rtc_dev->start_secs = mktime64(1968, 1, 2, 0, 0, 0);
 		rtc->rtc_dev->set_start_time = true;
+	}
+
+	if (device_property_read_bool(&pdev->dev, "mediatek,pdn1-reboot-reason")) {
+		rtc->reboot_nb.notifier_call = mtk_rtc_reboot_notify;
+		ret = devm_register_reboot_notifier(&pdev->dev, &rtc->reboot_nb);
+		if (ret)
+			return ret;
 	}
 
 	ret = devm_rtc_register_device(rtc->rtc_dev);

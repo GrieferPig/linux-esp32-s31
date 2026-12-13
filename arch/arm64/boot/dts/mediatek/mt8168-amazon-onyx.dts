@@ -71,14 +71,16 @@
 		 */
 		/*
 		 * androidboot.hardware and firmware_class.path as in the stock
-		 * DTB; SELinux permissive while Android is brought up on 6.18
-		 * (LineageOS 20 userdebug honours it). androidboot.onyx_gfx=mesa
+		 * DTB. SELinux is enforcing (no androidboot.selinux): the
+		 * bring-up's androidboot.selinux=permissive was left out of the
+		 * release (docs/adr/0010); a test image can append it to the boot
+		 * image cmdline. androidboot.onyx_gfx=mesa
 		 * selects the Mesa graphics stack in the shared vendor, which the
 		 * 4.14 kernel does not get (tools/make-onyx-618-vendor-files.py, removed; git 5168344).
 		 * Android passes androidboot.* in bootconfig on newer boot images;
 		 * the stock LK loads header v1 only, so they stay here.
 		 */
-		bootargs = "console=tty0 androidboot.hardware=mt8168 androidboot.selinux=permissive firmware_class.path=/vendor/firmware androidboot.onyx_gfx=mesa";
+		bootargs = "console=tty0 androidboot.hardware=mt8168 firmware_class.path=/vendor/firmware androidboot.onyx_gfx=mesa";
 
 		/*
 		 * LK leaves the panel scanning out this buffer (/chosen
@@ -525,6 +527,8 @@
 	 */
 	rtc {
 		mediatek,year-base-1968;
+		/* LK starts fastboot after "reboot bootloader[,<reason>]" */
+		mediatek,pdn1-reboot-reason;
 	};
 
 	/*
