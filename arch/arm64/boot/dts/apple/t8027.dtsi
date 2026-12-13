@@ -382,6 +382,47 @@
 			#iommu-cells = <1>;
 			power-domains = <&ps_c0_usbctl>;
 		};
+
+		ans_mbox: mbox@277408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x77408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 415 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 416 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 417 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 418 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_ans2>;
+		};
+
+		sart: iommu@27ac50000 {
+			compatible = "apple,t8027-sart", "apple,t8020-sart";
+			reg = <0x2 0x7ac50000 0x0 0x8000>;
+			power-domains = <&ps_ans2>;
+		};
+
+		/*
+		 * ANS2 NVMe controller. Keep apple,write-ranges empty so all
+		 * writes, discards, and mutating admin commands are refused
+		 * until read-only probing and DFU recovery are validated on
+		 * T8027 hardware.
+		 */
+		nvme@27acc0000 {
+			compatible = "apple,t8027-nvme-ans2", "apple,t8020-nvme-ans2";
+			reg = <0x2 0x7acc0000 0x0 0x60000>,
+			      <0x2 0x77400000 0x0 0x4000>;
+			reg-names = "nvme", "ans";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 422 IRQ_TYPE_LEVEL_HIGH>;
+			mboxes = <&ans_mbox>;
+			apple,sart = <&sart>;
+			power-domains = <&ps_ans2>, <&ps_apcie_st>;
+			power-domain-names = "ans", "apcie0";
+			resets = <&ps_ans2>;
+			apple,write-ranges;
+		};
 	};
 
 	timer {
