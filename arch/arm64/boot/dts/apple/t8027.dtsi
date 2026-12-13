@@ -404,6 +404,40 @@
 		ranges;
 
 		/*
+		 * GPU coprocessor (ADT /arm-io/gfx-asc, /arm-io/sgx). Kept
+		 * disabled until m1n1 finds resident firmware (segment-ranges),
+		 * reserves its memory, and enables both nodes via the gfxasc
+		 * alias. ADT mailbox interrupts [0x197, 0x196, 0x199, 0x198]
+		 * map to send-empty/send-not-empty/recv-empty/recv-not-empty
+		 * = 406, 407, 408, 409.
+		 */
+		gfx_asc: gpu@206400000 {
+			compatible = "apple,t8027-agx", "apple,t8020-agx";
+			reg = <0x2 0x06400000 0x0 0x8000>,
+			      <0x2 0x04000000 0x0 0x100000>,
+			      <0x2 0x04d00000 0x0 0x20000>;
+			reg-names = "asc", "sgx", "fender";
+			mboxes = <&gfx_asc_mbox>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
+		gfx_asc_mbox: mbox@206408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x06408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 406 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 407 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 408 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 409 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
+		/*
 		 * Cluster DVFS controllers (ADT /arm-io/pmgr reg[3]/reg[7] and
 		 * reg[12]/reg[16]) and their PMGR voltage rail registers.
 		 *
