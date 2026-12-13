@@ -2236,6 +2236,7 @@ static const struct apple_nvme_hw apple_nvme_t8132_hw = {
 static const struct of_device_id apple_nvme_of_match[] = {
 	{ .compatible = "apple,t8015-nvme-ans2", .data = &apple_nvme_t8015_hw },
 	{ .compatible = "apple,t8020-nvme-ans2", .data = &apple_nvme_t8020_hw },
+	{ .compatible = "apple,t8027-nvme-ans2", .data = &apple_nvme_t8020_hw },
 	{ .compatible = "apple,t8030-nvme-ans2", .data = &apple_nvme_t8030_hw },
 	{ .compatible = "apple,t8103-nvme-ans2", .data = &apple_nvme_t8103_hw },
 	{ .compatible = "apple,t8132-nvme-ans2", .data = &apple_nvme_t8132_hw },

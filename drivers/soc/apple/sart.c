@@ -432,6 +432,10 @@ static const struct of_device_id apple_sart_of_match[] = {
 		.data = &sart_ops_t8030,
 	},
 	{
+		.compatible = "apple,t8027-sart",
+		.data = &sart_ops_v1,
+	},
+	{
 		.compatible = "apple,t8020-sart",
 		.data = &sart_ops_v1,
 	},
