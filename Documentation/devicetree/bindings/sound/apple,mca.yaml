@@ -79,6 +79,9 @@ properties:
           - apple,t8015-mca
           - apple,t8020-mca
       - items:
+          - const: apple,t8027-mca
+          - const: apple,t8020-mca
+      - items:
           - const: apple,t6020-mca
           - const: apple,t8103-mca
       - items:
