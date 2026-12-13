@@ -1501,9 +1501,10 @@ static void hx_touch_boot_work(struct work_struct *work)
 {
 	struct hx_touch_data *hxt = container_of(to_delayed_work(work), struct hx_touch_data, boot_work);
 	struct device *dev = &hxt->spi->dev;
-	const struct firmware *fw, *cal = NULL;
+	const struct firmware *fw, *cal = NULL, *cal_data = NULL;
+	struct firmware dt_cal = {};
 	u8 *packet;
-	int len, ret;
+	int len, cal_len, ret;
 
 	if (READ_ONCE(hxt->removed) || READ_ONCE(hxt->suspended))
 		return;
@@ -1538,24 +1539,40 @@ static void hx_touch_boot_work(struct work_struct *work)
 		return;
 	}
 
-	ret = firmware_request_nowarn(&cal, HXT_CALIBRATION_FW, dev);
-	if (ret && ret != -ENOENT)
-		goto free_packet;
+	/*
+	 * Prefer per-unit calibration transplanted from the ADT by m1n1
+	 * (apple,z2-cal-blob on touchscreen0), falling back to mtcal.bin.
+	 */
+	dt_cal.data = of_get_property(dev->of_node, "apple,z2-cal-blob", &cal_len);
+	if (dt_cal.data && cal_len > 0 && memchr_inv(dt_cal.data, 0, cal_len)) {
+		dt_cal.size = cal_len;
+		cal_data = &dt_cal;
+		dev_info(dev, "using %zu-byte panel calibration from DT\n",
+			 dt_cal.size);
+	} else {
+		ret = firmware_request_nowarn(&cal, HXT_CALIBRATION_FW, dev);
+		if (ret && ret != -ENOENT)
+			goto free_packet;
+		cal_data = cal;
+	}
 	/* The N1 calibration area ends at the proximity slot, 0x600 later;
 	 * the Z2's has no such neighbour. */
-	if (cal && (!cal->size || cal->size > (hxt->z2_bootloader ? SZ_64K : 0x600))) {
+	if (cal_data && (!cal_data->size ||
+			 cal_data->size > (hxt->z2_bootloader ? SZ_64K : 0x600))) {
 		ret = -EINVAL;
-		dev_err(dev, "invalid %s size: %zu\n", HXT_CALIBRATION_FW, cal->size);
+		dev_err(dev, "invalid %s size: %zu\n",
+			cal ? HXT_CALIBRATION_FW : "apple,z2-cal-blob",
+			cal_data->size);
 		goto release_cal;
 	}
-	if (!cal)
-		dev_warn(dev, "no %s; starting without panel calibration\n",
+	if (!cal_data)
+		dev_warn(dev, "no apple,z2-cal-blob or %s; starting without panel calibration\n",
 			 HXT_CALIBRATION_FW);
 
 	ret = hx_touch_power_on(hxt);
 	if (ret)
 		goto release_cal;
-	ret = hx_touch_n1_boot(hxt, packet, len, cal);
+	ret = hx_touch_n1_boot(hxt, packet, len, cal_data);
 	if (ret) {
 		hx_touch_power_off(hxt);
 		goto release_cal;
@@ -1957,5 +1974,6 @@ module_exit(hx_touch_exit);
 MODULE_DESCRIPTION("S5L8940X multi-touch driver");
 MODULE_AUTHOR("Corellium LLC");
 MODULE_FIRMWARE("K93.mtprops");
+MODULE_FIRMWARE("K93a.mtprops");
 MODULE_FIRMWARE("P105.mtprops");
 MODULE_LICENSE("GPL v2");
