@@ -2417,9 +2417,12 @@ bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
 	struct pvr_apple *apple = to_apple(job->pvr_dev);
 	struct drm_sched_fence *s;
 	struct pvr_queue *queue;
+	bool joint_only;
 
-	if (!apple || !apple->chip->fw_render_deps ||
-	    !READ_ONCE(pvr_apple_fw_deps_param))
+	if (!apple || !READ_ONCE(pvr_apple_fw_deps_param))
+		return false;
+	joint_only = !apple->chip->fw_render_deps;
+	if (joint_only && !(apple->chip->joint && apple->chip->joint(apple)))
 		return false;
 	if (job->type != DRM_PVR_JOB_TYPE_GEOMETRY &&
 	    job->type != DRM_PVR_JOB_TYPE_FRAGMENT)
@@ -2432,6 +2435,9 @@ bool pvr_apple_fw_dep(struct pvr_job *job, struct dma_fence *f)
 	if (!pvr_apple_sched_is_render(s->sched))
 		return false;
 	queue = container_of(s->sched, struct pvr_queue, scheduler);
+	if (joint_only && (job->type != DRM_PVR_JOB_TYPE_FRAGMENT ||
+			   queue->type != DRM_PVR_JOB_TYPE_GEOMETRY))
+		return false;
 	return queue->ctx->pvr_dev == job->pvr_dev &&
 	       queue->ctx->vm_ctx == job->ctx->vm_ctx;
 }

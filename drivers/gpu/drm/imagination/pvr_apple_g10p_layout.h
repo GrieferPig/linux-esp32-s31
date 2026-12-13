@@ -48,6 +48,7 @@ struct pvr_apple_g10p_ta_job {
 	u32 free_list_pages;
 	u64 fl_buf[2];		/* free list +0x38 / +0x58 scratch buffers */
 	u64 mlist, mtile_array, vheap_table;
+	bool joint;		/* emit monotonic DAG token for firmware-side 3D wait */
 };
 
 void pvr_apple_g10p_build_ta(u8 *heap);
@@ -59,6 +60,8 @@ struct pvr_apple_g10p_3d_job {
 	u32 regs32[15];		/* cmd +0x3b0: EOT[2], line[6], mtile_size, tib, bgdepth, bgvals, 0x15358, 0, 0 */
 	u64 regs64[19];		/* cmd +0x68: tile_mode, bg[2], sample_pos, scissor, dbias, oclqry, zlsctl, 0x15048, zls, rgn, sls, 0x15328[4], mtile, isp_rgn, 0x10038 */
 	u64 units[3];		/* cmd +0x100: per-unit buffers */
+	bool joint;		/* prepend type-4 stamp wait on TA and alternate 3D record slots */
+	u32 wait_ta_seq;	/* TA sequence number to wait for when @joint is set */
 };
 
 void pvr_apple_g10p_build_3d(u8 *heap);

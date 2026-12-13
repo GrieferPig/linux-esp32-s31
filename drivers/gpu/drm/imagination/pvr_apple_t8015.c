@@ -516,18 +516,55 @@ static void pvr_apple_t8015_prepare_frag(void *hw, struct pvr_job *job)
 	memcpy(frag->units, g10p->units, sizeof(frag->units));
 }
 
+static bool g10p_joint;
+module_param(g10p_joint, bool, 0444);
+MODULE_PARM_DESC(g10p_joint,
+		 "A11: submit a fragment job right after its geometry job, the firmware holds the 3D until the TA is done; set at module load (default 0)");
+
+static bool pvr_apple_t8015_joint(struct pvr_apple *apple)
+{
+	return READ_ONCE(g10p_joint);
+}
+
 static void pvr_apple_t8015_write_geom(struct pvr_apple *apple, u32 seq, const void *hw)
 {
-	const union pvr_apple_t8015_render_job *render = hw;
+	struct pvr_apple_g10p_ta_job ta = ((const union pvr_apple_t8015_render_job *)hw)->ta;
 
-	pvr_apple_g10p_write_ta_job(apple->heap, seq, &render->ta);
+	ta.joint = READ_ONCE(g10p_joint);
+	pvr_apple_g10p_write_ta_job(apple->heap, seq, &ta);
 }
 
 static void pvr_apple_t8015_write_frag(struct pvr_apple *apple, u32 seq, const void *hw)
 {
-	const union pvr_apple_t8015_render_job *render = hw;
+	struct pvr_apple_g10p_3d_job frag = ((const union pvr_apple_t8015_render_job *)hw)->frag;
 
-	pvr_apple_g10p_write_3d_job(apple->heap, seq, &render->frag);
+	frag.joint = READ_ONCE(g10p_joint);
+	frag.wait_ta_seq = apple->ta_seq;
+	pvr_apple_g10p_write_3d_job(apple->heap, seq, &frag);
+}
+
+/*
+ * In joint mode, FinalizeTA/3D stamps carry the monotonic DAG token
+ * ((seq << 8) | (seq & 0xff)), so shift right by 8 to recover the plain
+ * sequence number, and cap fragment completion at its retirement watermark.
+ */
+static u32 pvr_apple_t8015_engine_done(struct pvr_apple *apple, enum pvr_apple_engine engine)
+{
+	u32 raw = heap_read32(apple, apple->layout.stamp[engine]);
+	bool joint = READ_ONCE(g10p_joint);
+	u32 done = (joint && engine != APPLE_ENGINE_COMPUTE) ? (raw >> 8) : raw;
+
+	if (engine == APPLE_ENGINE_FRAG) {
+		u32 seq = READ_ONCE(apple->frag_seq), mark, retired;
+
+		/* Order frag_seq read before firmware's retirement watermark */
+		rmb();
+		mark = heap_read32(apple, apple->layout.frag_retired);
+		retired = seq - (u8)(seq - mark);
+		if ((s32)(retired - done) < 0)
+			done = retired;
+	}
+	return done;
 }
 
 /*
@@ -661,6 +698,8 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.idle = pvr_apple_t8015_idle,
 	.restore_image = pvr_apple_t8015_restore_image,
 	.kick = pvr_apple_t8015_kick,
+	.joint = pvr_apple_t8015_joint,
+	.engine_done = pvr_apple_t8015_engine_done,
 	.write_compute = pvr_apple_t8015_write_compute,
 	.prepare_geom = pvr_apple_t8015_prepare_geom,
 	.prepare_frag = pvr_apple_t8015_prepare_frag,
