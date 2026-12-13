@@ -32,6 +32,10 @@ properties:
               - apple,t8020-nco
           - const: apple,t8010-nco
       - items:
+          - const: apple,t8027-nco
+          - const: apple,t8020-nco
+          - const: apple,t8010-nco
+      - items:
           - const: apple,t6020-nco
           - const: apple,t8103-nco
       - items:

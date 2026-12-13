@@ -28,6 +28,14 @@
 		clock-output-names = "clkref";
 	};
 
+	/* ADT /arm-io clock-frequencies, NCO input 0 */
+	nco_clkref: clock-nco-ref {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <900000000>;
+		clock-output-names = "nco_ref";
+	};
+
 	cpus {
 		/* PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S8000: 0xd4000) */
 		apple,cpu-start = <0x2 0x3b0d4000>;
@@ -493,6 +501,14 @@
 			reg = <0x2 0x3b000000 0x0 0x8c000>;
 		};
 
+		nco: clock-controller@23b044000 {
+			compatible = "apple,t8027-nco", "apple,t8020-nco",
+				     "apple,t8010-nco";
+			reg = <0x2 0x3b044000 0x0 0x14000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+		};
+
 		/*
 		 * Public J320/J420 ADTs list compatible = "aic,1" with
 		 * aic-version = 2 and reg[1] = 0x23b108000 (aic-timebase),
@@ -533,6 +549,16 @@
 				     <AIC_IRQ 105 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 106 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 107 IRQ_TYPE_LEVEL_HIGH>;
+
+			i2c1_pins: i2c1-pins {
+				pinmux = <APPLE_PINMUX(21, 1)>,
+					 <APPLE_PINMUX(20, 1)>;
+			};
+
+			i2c2_pins: i2c2-pins {
+				pinmux = <APPLE_PINMUX(141, 1)>,
+					 <APPLE_PINMUX(140, 1)>;
+			};
 		};
 
 		/*
@@ -691,6 +717,32 @@
 			power-domain-names = "cpu", "spi", "uart", "audio";
 			dma-channels = <128>;
 			#dma-cells = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/mca0..5 and mca-switch. PMGR MCLK generator
+		 * block (reg[2]) sits at 0x23b0400b4 (+0x10 vs T8020).
+		 */
+		mca: i2s@238400000 {
+			compatible = "apple,t8027-mca", "apple,t8020-mca";
+			reg = <0x2 0x38400000 0x0 0x3000>,
+			      <0x2 0x38300000 0x0 0x30000>,
+			      <0x2 0x3b0400b4 0x0 0x18>;
+			#clock-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 449 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 450 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 451 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 452 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 453 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 454 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&nco 0>, <&nco 1>, <&nco 2>, <&nco 3>,
+				 <&nco 4>, <&nco 4>;
+			power-domains = <&ps_audio>, <&ps_mca0>, <&ps_mca1>,
+					<&ps_mca2>, <&ps_mca3>, <&ps_mca4>,
+					<&ps_mca5>;
+			#sound-dai-cells = <1>;
 			status = "disabled";
 		};
 
