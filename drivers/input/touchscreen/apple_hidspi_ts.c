@@ -76,6 +76,7 @@
 #define HIDSPI_PKT		512
 #define HIDSPI_XFER		(HIDSPI_PAD + HIDSPI_PKT)
 #define HIDSPI_SYSTEM		0x10
+#define HIDSPI_IDLE		0x80	/* nothing to send */
 #define HIDSPI_READ		0x20
 #define HIDSPI_WRITE		0x40
 #define HIDSPI_DEV_INFO		0xd0
@@ -169,6 +170,9 @@ struct apple_hidspi_finger {
  * @cs_delay_us: MTFW "CS Delay"
  * @status_stage: HIDSPI packets are followed by the status stage
  * @idle_fill: what the host clocks out while it only reads
+ * @idle_packet: instead, the host clocks out an empty packet as the firmware's
+ *	own (padding, flags 0x80, CRC); some controllers hand out their reports
+ *	only then
  * @read_ack: every packet read is answered with a status word (no padding)
  *	in the same chip-select window; without it the firmware hands out the
  *	same packet again and keeps its interrupt line asserted
@@ -198,6 +202,7 @@ struct ahts_variant {
 	u16 cs_delay_us;
 	bool status_stage;
 	u8 idle_fill;
+	bool idle_packet;
 	bool read_ack;
 	bool polled;
 	u8 touch_report;
@@ -1455,6 +1460,20 @@ static void ahts_power_off_action(void *data)
 	ahts_power_off(ts);
 }
 
+/* What the host clocks out while it only reads. */
+static void ahts_fill_idle(const struct ahts_variant *v, u8 *tx)
+{
+	u8 *pkt = tx + HIDSPI_PAD;
+
+	memset(tx, v->idle_fill, HIDSPI_XFER);
+	if (!v->idle_packet)
+		return;
+	memset(pkt, 0, HIDSPI_PKT);
+	put_unaligned_le32(HIDSPI_PAD_WORD, tx);
+	pkt[0] = HIDSPI_IDLE;
+	put_unaligned_le16(crc16(0, pkt, HIDSPI_PKT - 2), pkt + HIDSPI_PKT - 2);
+}
+
 static int ahts_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
@@ -1493,7 +1512,7 @@ static int ahts_probe(struct spi_device *spi)
 	if (!ts->tx || !ts->rx || !ts->irq_tx || !ts->irq_rx || !ts->last ||
 	    !ts->status)
 		return -ENOMEM;
-	memset(ts->irq_tx, v->idle_fill, HIDSPI_XFER);
+	ahts_fill_idle(v, ts->irq_tx);
 
 	for (i = 0; i < MAX_SUPPLIES && v->supplies[i]; i++) {
 		ts->supplies[i] = devm_regulator_get(dev, v->supplies[i]);
@@ -1753,6 +1772,9 @@ static const struct dev_pm_ops ahts_pm_ops = {
  * measured on a d221; the sizes are the panel's pixels and the surface
  * descriptor that unit's firmware sent. Its MTFW and the XS family's
  * declare "Always Powered" and the same HIDSPI sleep and resume timings.
+ * The controller of an iPhone X with a replaced screen answers constant 0x00
+ * with its bootloader's words and constant 0xff with empty packets, also while
+ * touched; it hands out its touch reports when the host sends an empty packet.
  */
 static const struct ahts_variant ahts_d221 = {
 	.name = "Apple iPhone X Touchscreen",
@@ -1761,6 +1783,7 @@ static const struct ahts_variant ahts_d221 = {
 	.hbpp_mode = SPI_MODE_3,
 	.hbpp_version = 0x105,
 	.cs_delay_us = 200,
+	.idle_packet = true,
 	.retained_sleep = true,
 	.max_x = 1124,
 	.max_y = 2435,
