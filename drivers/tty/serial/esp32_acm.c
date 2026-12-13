@@ -13,6 +13,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/serial_core.h>
 #include <linux/slab.h>
+#include <linux/timekeeping.h>
 #include <linux/tty_flip.h>
 #include <asm/serial.h>
 
@@ -28,6 +29,9 @@
 #define USB_SERIAL_JTAG_WR_DONE				BIT(0)
 #define USB_SERIAL_JTAG_SERIAL_IN_EP_DATA_FREE		BIT(1)
 #define USB_SERIAL_JTAG_SERIAL_OUT_EP_DATA_AVAIL	BIT(2)
+#define USB_SERIAL_JTAG_INT_RAW_REG	0x08
+#define USB_SERIAL_JTAG_SOF_INT_RAW			BIT(1)
+#define USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_RAW		BIT(3)
 #define USB_SERIAL_JTAG_INT_ST_REG	0x0c
 #define USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ST	BIT(2)
 #define USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ST		BIT(3)
@@ -35,6 +39,9 @@
 #define USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ENA	BIT(2)
 #define USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_ENA		BIT(3)
 #define USB_SERIAL_JTAG_INT_CLR_REG	0x14
+#define USB_SERIAL_JTAG_SOF_INT_CLR			BIT(1)
+#define USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_CLR	BIT(2)
+#define USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_CLR		BIT(3)
 #define USB_SERIAL_JTAG_IN_EP1_ST_REG	0x2c
 #define USB_SERIAL_JTAG_IN_EP1_WR_ADDR			GENMASK(8, 2)
 
@@ -153,33 +160,56 @@ static void esp32s3_acm_put_char(struct uart_port *port, u8 c)
 	esp32s3_acm_write(port, USB_SERIAL_JTAG_EP1_REG, c);
 }
 
-static unsigned long esp32s3_acm_drop_until[UART_NR];
+static u64 esp32s3_acm_drop_until_ns[UART_NR];
 static bool esp32s3_acm_dropping[UART_NR];
+
+/*
+ * ESP-IDF usb_serial_jtag_connection_monitor.c / usb_serial_jtag_reg.h:
+ * A connected USB Full-Speed host sends SOF every 1 ms, latching SOF_INT_RAW
+ * in INT_RAW_REG (offset 0x08, BIT(1) on ESP32-S3, ESP32-P4, and ESP32-S31).
+ */
+static bool esp32s3_acm_host_present(struct uart_port *port)
+{
+	return !!(esp32s3_acm_read(port, USB_SERIAL_JTAG_INT_RAW_REG) &
+		  USB_SERIAL_JTAG_SOF_INT_RAW);
+}
 
 static bool esp32s3_acm_wait_tx_fifo(struct uart_port *port)
 {
 	unsigned int idx = port->line < UART_NR ? port->line : 0;
 	unsigned int tries = 400;
+	u64 now;
 
 	/*
-	 * TRM ch.56 USB Serial/JTAG Controller: SERIAL_IN_EP_DATA_FREE is 0
-	 * when the 64-byte IN EP1 buffer is full or awaits USB host IN tokens.
-	 * Wait >1 USB Full-Speed frame (4 ms) when a host may be present, and
-	 * back off briefly if no host drained EP1 to avoid stalling IRQs.
+	 * TRM USB Serial/JTAG Controller: SERIAL_IN_EP_DATA_FREE is 0 when
+	 * the 64-byte IN EP1 buffer is full or while no USB host is attached.
+	 * Drop immediately if no host SOF has been seen so console writes do
+	 * not stall boot or IRQ-off paths when the USB cable is unplugged.
 	 */
 	if (esp32s3_acm_tx_fifo_free(port)) {
 		WRITE_ONCE(esp32s3_acm_dropping[idx], false);
 		return true;
 	}
-	if (!oops_in_progress && system_state == SYSTEM_RUNNING &&
-	    READ_ONCE(esp32s3_acm_dropping[idx]) &&
-	    time_before(jiffies, READ_ONCE(esp32s3_acm_drop_until[idx])))
+	if (!esp32s3_acm_host_present(port))
 		return false;
+
+	now = ktime_get_mono_fast_ns();
+	if (!oops_in_progress && now &&
+	    READ_ONCE(esp32s3_acm_dropping[idx]) &&
+	    now < READ_ONCE(esp32s3_acm_drop_until_ns[idx]))
+		return false;
+
 	while (!esp32s3_acm_tx_fifo_free(port)) {
 		if (!tries--) {
-			if (!oops_in_progress && system_state == SYSTEM_RUNNING) {
-				WRITE_ONCE(esp32s3_acm_drop_until[idx],
-					   jiffies + msecs_to_jiffies(250));
+			/*
+			 * Clear SOF_INT_RAW so a subsequent cable unplug is
+			 * detected immediately once the backoff expires.
+			 */
+			esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_CLR_REG,
+					  USB_SERIAL_JTAG_SOF_INT_CLR);
+			if (!oops_in_progress && now) {
+				WRITE_ONCE(esp32s3_acm_drop_until_ns[idx],
+					   now + 250ULL * NSEC_PER_MSEC);
 				WRITE_ONCE(esp32s3_acm_dropping[idx], true);
 			}
 			return false;
@@ -216,13 +246,28 @@ static void esp32s3_acm_transmit_buffer(struct uart_port *port)
 	lockdep_assert_held(&port->lock);
 
 	/*
-	 * TRM ch.56 USB Serial/JTAG - SERIAL_IN_EP_DATA_FREE goes low
-	 * after WR_DONE or a full packet and rises when the host reads it.
-	 * Arm IN_EMPTY even when this write cannot enter the endpoint yet.
+	 * TRM USB Serial/JTAG - SERIAL_IN_EP_DATA_FREE is 0 after WR_DONE,
+	 * after a full packet, or while disconnected. When no host SOF has
+	 * been observed, discard pending TX bytes and keep IN_EMPTY masked
+	 * so tty writers (e.g. getty) never hang or trigger spurious IRQs
+	 * from power-on SERIAL_IN_EMPTY_INT_RAW.
 	 */
 	if (!esp32s3_acm_tx_fifo_free(port)) {
-		esp32s3_acm_enable_tx_irq(port);
-		return;
+		if (!esp32s3_acm_host_present(port)) {
+			esp32s3_acm_stop_tx(port);
+			uart_port_tx(port, ch, true, ({}));
+			return;
+		}
+		esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_CLR_REG,
+				  USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_CLR);
+		if (!esp32s3_acm_tx_fifo_free(port)) {
+			if (esp32s3_acm_read(port, USB_SERIAL_JTAG_INT_RAW_REG) &
+			    USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_RAW)
+				esp32s3_acm_stop_tx(port);
+			else
+				esp32s3_acm_enable_tx_irq(port);
+			return;
+		}
 	}
 
 	pending = uart_port_tx_limited(port, ch, ESP32S3_ACM_TX_FIFO_SIZE,
@@ -290,6 +335,9 @@ static int esp32s3_acm_startup(struct uart_port *port)
 		pm_runtime_put_sync_suspend(port->dev);
 		return ret;
 	}
+	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_CLR_REG,
+			  USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_CLR |
+			  USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_CLR);
 	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG,
 			  USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ENA);
 

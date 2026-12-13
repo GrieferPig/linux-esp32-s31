@@ -7,6 +7,21 @@
 #ifndef _ASM_RISCV_IRQ_H
 #define _ASM_RISCV_IRQ_H
 
+#if defined(CONFIG_SOC_ESP32S31) && !defined(CONFIG_RISCV_M_MODE)
+#include <linux/types.h>
+#include <asm/csr.h>
+
+#define ESP32S31_CSR_SINTSTATUS		0xdb1
+#define ESP32S31_SINTSTATUS_SIL_MASK	0xff00
+
+static inline bool arch_irq_in_clic_context(void)
+{
+	return (csr_read(ESP32S31_CSR_SINTSTATUS) &
+		ESP32S31_SINTSTATUS_SIL_MASK) != 0;
+}
+#define arch_irq_in_clic_context arch_irq_in_clic_context
+#endif
+
 #include <linux/interrupt.h>
 #include <linux/linkage.h>
 
@@ -15,11 +30,6 @@
 #define INVALID_CONTEXT UINT_MAX
 
 #if defined(CONFIG_SOC_ESP32S31) && !defined(CONFIG_RISCV_M_MODE)
-#include <asm/csr.h>
-
-#define ESP32S31_CSR_SINTSTATUS		0xdb1
-#define ESP32S31_SINTSTATUS_SIL_MASK	0xff00
-
 void esp32s31_clic_irq_level_complete(void);
 static inline void arch_irq_exit_prepare(void)
 {
@@ -31,13 +41,6 @@ static inline void arch_irq_exit_prepare(void)
 		esp32s31_clic_irq_level_complete();
 }
 #define arch_irq_exit_prepare arch_irq_exit_prepare
-
-static inline bool arch_irq_in_clic_context(void)
-{
-	return (csr_read(ESP32S31_CSR_SINTSTATUS) &
-		ESP32S31_SINTSTATUS_SIL_MASK) != 0;
-}
-#define arch_irq_in_clic_context arch_irq_in_clic_context
 #endif
 
 #ifdef CONFIG_SMP

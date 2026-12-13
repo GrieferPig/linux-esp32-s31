@@ -21,6 +21,7 @@ enum esp32s31_radio_role {
 	ESP32S31_RADIO_ROLES,
 };
 
+int esp32s31_radio_role_get_dev(enum esp32s31_radio_role role, struct device *dev);
 int esp32s31_radio_role_get(enum esp32s31_radio_role role);
 void esp32s31_radio_role_put(enum esp32s31_radio_role role);
 
@@ -106,6 +107,8 @@ int esp32s31_radio_hci_register(const struct esp32s31_radio_hci_ops *ops,
 void esp32s31_radio_hci_unregister(const struct esp32s31_radio_hci_ops *ops,
 				   void *context);
 int esp32s31_radio_hci_send(u8 packet_type, const u8 *data, size_t length);
+int esp32s31_radio_hci_send_nowake(u8 packet_type, const u8 *data, size_t length);
+void esp32s31_radio_hci_tx_kick(void);
 /* 0xff followed by up to eight LE16-length-prefixed H4 frames. */
 int esp32s31_radio_hci_send_batch(const u8 *data, size_t length);
 bool esp32s31_radio_hci_tx_has_space(void);

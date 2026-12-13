@@ -393,7 +393,7 @@ static int s31_wpan_probe(struct platform_device *pdev)
 	if (!link)
 		return -EINVAL;
 
-	ret = esp32s31_radio_role_get(ESP32S31_RADIO_WPAN);
+	ret = esp32s31_radio_role_get_dev(ESP32S31_RADIO_WPAN, dev);
 	if (ret)
 		return dev_err_probe(dev, ret, "WPAN XIP role unavailable\n");
 	ret = devm_add_action_or_reset(dev, s31_wpan_release_role, NULL);

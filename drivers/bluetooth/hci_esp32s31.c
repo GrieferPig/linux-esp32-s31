@@ -116,37 +116,24 @@ static void s31_hci_receive(void *context, const u8 *frame, size_t length)
 	 * pending and logs "unexpected event for opcode 0x0000".  It is a
 	 * boot quirk, not a transport error; drop only that exact frame.
 	 */
-	if (length == 6 && frame[0] == 0x04 && frame[1] == 0x0e &&
-	    frame[2] == 0x03 && frame[3] == 0x01 &&
-	    frame[4] == 0x00 && frame[5] == 0x00) {
-		pr_info_once("esp32s31-hci: dropped unsolicited initial NOP complete\n");
-		return;
+	if (unlikely(frame[0] == HCI_EVENT_PKT && frame[1] == 0x0e)) {
+		if (length == 6 && frame[2] == 0x03 && frame[3] == 0x01 &&
+		    frame[4] == 0x00 && frame[5] == 0x00) {
+			pr_info_once("esp32s31-hci: dropped unsolicited initial NOP complete\n");
+			return;
+		}
 	}
-	if (length >= 7 && frame[0] == HCI_EVENT_PKT && frame[1] == 0x0e)
-  opcode = frame[4] | (frame[5] << 8);
 	skb = bt_skb_alloc(length - 1, GFP_KERNEL);
-	if (!skb) {
+	if (unlikely(!skb)) {
 		radio->hdev->stat.err_rx++;
 		return;
 	}
 	hci_skb_pkt_type(skb) = frame[0];
 	skb_put_data(skb, frame + 1, length - 1);
-	/* ESP-IDF's S31 controller-only VHCI transport currently reports two
-	 * capabilities inconsistently in dual mode:
-	 *
-	 *  - Read Local Supported Features sets No BR/EDR even though the BR/EDR
-	 *    stack is linked, initialized and enabled.
-	 *  - Read LE Local Supported Features advertises extended advertising
-	 *    and extended scanner filter policy while the matching extended
-	 *    command path is not reliable over this controller build.
-	 *
-	 * Correct the feature replies at this compatibility boundary.  Linux then
-	 * initializes the compiled-in classic controller and uses legacy LE
-	 * advertising/scanning instead of repeatedly issuing unsupported extended
-	 * commands.
-	 */
-	if (length >= 15 && frame[0] == HCI_EVENT_PKT && frame[1] == 0x0e &&
-	    frame[6] == 0) {
+	/* Correct Read Local Supported Features / LE Features quirks on cmd complete. */
+	if (unlikely(frame[0] == HCI_EVENT_PKT && frame[1] == 0x0e &&
+		     length >= 15 && frame[6] == 0)) {
+		opcode = frame[4] | (frame[5] << 8);
 		if (opcode == 0x1003)
 			skb->data[10] &= ~LMP_NO_BREDR;
 		else if (opcode == 0x2003) {
@@ -456,15 +443,16 @@ static void s31_bt_release_role(void *unused)
 	esp32s31_radio_role_put(ESP32S31_RADIO_BT);
 }
 
+static bool s31_bt_direct_hci;
+module_param_named(direct_hci, s31_bt_direct_hci, bool, 0444);
+MODULE_PARM_DESC(direct_hci, "Expose /dev/s31-hci instead of Linux hci0");
+
 static int s31_bt_probe(struct platform_device *pdev)
 {
 	const bool *direct = dev_get_platdata(&pdev->dev);
-	bool direct_hci;
+	bool direct_hci = s31_bt_direct_hci || (direct ? *direct :
+		of_property_read_bool(pdev->dev.of_node, "espressif,direct-hci"));
 	int ret;
-
-	if (!direct)
-		return -EINVAL;
-	direct_hci = *direct;
 	if (esp32s31_radio_is_disabled()) {
 		pr_info("esp32s31-hci: disabled with radio core\n");
 		return 0;
@@ -473,7 +461,7 @@ static int s31_bt_probe(struct platform_device *pdev)
 	 * this static object. Its release is still legal while disconnected. */
 	if (atomic_read(&s31_hci.direct_open))
 		return -EBUSY;
-	ret = esp32s31_radio_role_get(ESP32S31_RADIO_BT);
+	ret = esp32s31_radio_role_get_dev(ESP32S31_RADIO_BT, &pdev->dev);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Bluetooth XIP role unavailable\n");
 	ret = devm_add_action_or_reset(&pdev->dev, s31_bt_release_role, NULL);
@@ -629,12 +617,19 @@ static void s31_bt_remove(struct platform_device *pdev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(s31_bt_pm, s31_bt_suspend, s31_bt_resume);
 
+static const struct of_device_id s31_bt_of_match[] = {
+	{ .compatible = "espressif,esp32s31-btdm" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, s31_bt_of_match);
+
 static struct platform_driver s31_bt_driver = {
 	.probe = s31_bt_probe,
 	.remove = s31_bt_remove,
 	.shutdown = s31_bt_remove,
 	.driver = {
 		.name = "esp32s31-bt",
+		.of_match_table = s31_bt_of_match,
 		.pm = pm_sleep_ptr(&s31_bt_pm),
 	},
 };

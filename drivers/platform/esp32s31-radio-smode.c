@@ -24,6 +24,7 @@
 #include <linux/moduleparam.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
+#include <linux/of_address.h>
 #include <linux/percpu.h>
 #include <linux/sched.h>
 #include <linux/slab.h>
@@ -68,12 +69,12 @@ typedef unsigned int (*s31_rom_cpu_freq_t)(void);
 
 static bool s31_radio_disabled;
 
-static unsigned int s31_radio_bt_hci_rx_slots = 8;
+static unsigned int s31_radio_bt_hci_rx_slots = 64;
 module_param_named(bt_hci_rx_slots, s31_radio_bt_hci_rx_slots, uint, 0444);
-MODULE_PARM_DESC(bt_hci_rx_slots, "BT-only HCI RX ring slots: 8,16,32 (default 8)");
-static unsigned int s31_radio_bt_hci_tx_slots = 4;
+MODULE_PARM_DESC(bt_hci_rx_slots, "HCI RX ring slots: 8,16,32 (default 32)");
+static unsigned int s31_radio_bt_hci_tx_slots = 16;
 module_param_named(bt_hci_tx_slots, s31_radio_bt_hci_tx_slots, uint, 0444);
-MODULE_PARM_DESC(bt_hci_tx_slots, "BT-only HCI TX ring slots: 4,8,16 (default 4)");
+MODULE_PARM_DESC(bt_hci_tx_slots, "HCI TX ring slots: 4,8,16 (default 16)");
 
 #ifndef MODULE
 static int __init s31_radio_disable_setup(char *value)
@@ -111,6 +112,12 @@ EXPORT_SYMBOL_GPL(esp32s31_radio_is_disabled);
  * tail above the running firmware's reported exclusive end. */
 #define S31_RADIO_HEAP_LOW_BASE	0x2f018000UL
 #define S31_RADIO_HEAP_LOW_END	0x2f030000UL
+#define S31_RADIO_DMA_AXI_BASE	0x2f072380UL
+#define S31_RADIO_DMA_AXI_END	0x2f075380UL
+#define S31_RADIO_DMA_AHB_BASE	0x2f075380UL
+#define S31_RADIO_DMA_AHB_END	0x2f076380UL
+#define S31_RADIO_DMA_UHCI_BASE	0x2f076400UL
+#define S31_RADIO_DMA_UHCI_END	0x2f078c00UL
 
 extern char __s31_radio_data_start[];
 extern char __s31_radio_data_end[];
@@ -164,6 +171,11 @@ static void *s31_radio_heap_low_linux;
 static unsigned long s31_radio_heap_low_base;
 static size_t s31_radio_heap_low_size;
 static void *s31_radio_heap2_linux;
+static unsigned long s31_radio_heap2_base = S31_RADIO_HEAP2_BASE;
+static size_t s31_radio_heap2_size = S31_RADIO_HEAP2_SIZE;
+static void *s31_radio_heap_dma_linux;
+static unsigned long s31_radio_heap_dma_base;
+static size_t s31_radio_heap_dma_size;
 static unsigned long s31_radio_heap_base;
 static unsigned long s31_radio_heap_end;
 static unsigned long s31_radio_heap_tail_base;
@@ -195,26 +207,58 @@ static void *s31_radio_heap_alloc_algo(size_t size, genpool_algo_t algo, void *d
 /* Function 6 returns the complete running OpenSBI footprint, including
  * hart stacks, scratch and its heap; ELF section bounds exclude these. An
  * older firmware without this query must keep all low SRAM reserved. */
+static bool s31_radio_dt_sram_in_use(phys_addr_t start, phys_addr_t end)
+{
+	struct device_node *np;
+	struct resource res;
+	int idx;
+
+	for_each_node_with_property(np, "reg") {
+		if (!of_device_is_available(np))
+			continue;
+		for (idx = 0; idx < 8; idx++) {
+			if (of_address_to_resource(np, idx, &res))
+				break;
+			if (res.start < end && res.end >= start) {
+				of_node_put(np);
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
 static unsigned long s31_radio_low_heap_start(void)
 {
 	struct sbiret bounds = sbi_ecall(0x09000003, 6, 0, 0, 0, 0, 0, 0);
+	unsigned long aligned;
+
 	if (bounds.error || bounds.value < 0x2f010000UL ||
 	    bounds.value > S31_RADIO_HEAP_LOW_END) {
 		pr_warn("esp32s31-radio: OpenSBI SRAM bounds unavailable; low heap disabled\n");
 		return S31_RADIO_HEAP_LOW_END;
 	}
 
-	return ALIGN(max(bounds.value, S31_RADIO_HEAP_LOW_BASE), 64);
+	aligned = ALIGN(bounds.value, 64);
+	pr_info("esp32s31-radio: OpenSBI SRAM end=%#lx (low heap start=%#lx, +%lu B below 0x2f030000)\n",
+		bounds.value, aligned, S31_RADIO_HEAP_LOW_END - aligned);
+	return aligned;
 }
 
 static void *s31_radio_sram_linux_alias(const void *ptr)
 {
 	unsigned long p = (unsigned long)ptr;
 
-	if (p >= s31_radio_heap_low_base && p < S31_RADIO_HEAP_LOW_END)
+	if (s31_radio_heap_low_linux &&
+	    p >= s31_radio_heap_low_base && p < S31_RADIO_HEAP_LOW_END)
 		return s31_radio_heap_low_linux + (p - s31_radio_heap_low_base);
-	if (p >= S31_RADIO_HEAP2_BASE && p < S31_RADIO_HEAP2_END)
-		return s31_radio_heap2_linux + (p - S31_RADIO_HEAP2_BASE);
+	if (s31_radio_heap_dma_linux &&
+	    p >= s31_radio_heap_dma_base &&
+	    p < s31_radio_heap_dma_base + s31_radio_heap_dma_size)
+		return s31_radio_heap_dma_linux + (p - s31_radio_heap_dma_base);
+	if (s31_radio_heap2_linux &&
+	    p >= s31_radio_heap2_base && p < S31_RADIO_HEAP2_END)
+		return s31_radio_heap2_linux + (p - s31_radio_heap2_base);
 	return s31_radio_heap_linux + (p - s31_radio_heap_base);
 }
 
@@ -788,8 +832,8 @@ enum s31_radio_command_type {
 
 /* H4 type plus Linux HCI_MAX_FRAME_SIZE (1028-byte ACL header/payload). */
 #define S31_HCI_FRAME_SIZE	ESP32S31_RADIO_HCI_FRAME_MAX
-#define S31_HCI_RX_SLOTS_DEFAULT	8
-#define S31_HCI_TX_SLOTS_DEFAULT	4
+#define S31_HCI_RX_SLOTS_DEFAULT	64
+#define S31_HCI_TX_SLOTS_DEFAULT	16
 static unsigned int s31_hci_rx_slots = S31_HCI_RX_SLOTS_DEFAULT;
 static unsigned int s31_hci_tx_slots = S31_HCI_TX_SLOTS_DEFAULT;
 
@@ -800,6 +844,7 @@ struct s31_hci_frame {
 
 static struct s31_hci_frame *s31_hci_rx;
 static struct s31_hci_frame *s31_hci_tx;
+static u8 *s31_hci_tx_bounce;
 static unsigned int s31_hci_rx_head;
 static unsigned int s31_hci_rx_tail;
 static unsigned int s31_hci_tx_head;
@@ -807,6 +852,8 @@ static unsigned int s31_hci_tx_tail;
 /* Written/consumed only by the single radio executor, outside init. */
 static bool s31_hci_tx_room_ready;
 static DEFINE_SPINLOCK(s31_hci_lock);
+static DEFINE_SPINLOCK(s31_hci_tx_lock);
+static bool s31_hci_has_rx_ready;
 /* Protected by s31_hci_lock; reopening requires fresh runtime rings. */
 static bool s31_hci_rx_accepting;
 /* Sleepable HCI callbacks can run on the Linux control/dispatcher tasks.
@@ -2065,6 +2112,9 @@ static void s31_radio_queue(void)
 	 * producer just before it was unpublished. No per-wake pin is needed.
 	 * The worker drops its internal lock before entering any callback.
 	 */
+	smp_mb();
+	if (atomic_read(&s31_radio_immediate_pending))
+		return;
 	spin_lock_irqsave(&s31_radio_q_lock, flags);
 	worker = s31_radio_worker;
 	if ((!worker) ||
@@ -2359,8 +2409,8 @@ static void s31_radio_hci_process_tx(void)
 			if (coex_result != -EOPNOTSUPP) {
 				complete[6] = coex_result ? 0x12 : 0;
 				s31_radio_vhci_receive(complete, sizeof(complete));
-				s31_hci_tx_tail = (s31_hci_tx_tail + 1) &
-						 (s31_hci_tx_slots - 1);
+				smp_store_release(&s31_hci_tx_tail,
+						  (s31_hci_tx_tail + 1) & (s31_hci_tx_slots - 1));
 
 				freed = true;
 				continue;
@@ -2369,7 +2419,11 @@ static void s31_radio_hci_process_tx(void)
 
 		{
 
-			send_result=s31_radio_vhci_try_send(frame->data, frame->length);
+			u8 *tx_buf = s31_hci_tx_bounce ? s31_hci_tx_bounce : frame->data;
+
+			if (s31_hci_tx_bounce)
+				memcpy(s31_hci_tx_bounce, frame->data, frame->length);
+			send_result = s31_radio_vhci_try_send(tx_buf, frame->length);
 
 		}
 		if (send_result) {
@@ -2378,7 +2432,8 @@ static void s31_radio_hci_process_tx(void)
 			break;
 		}
 
-		s31_hci_tx_tail = (s31_hci_tx_tail + 1) & (s31_hci_tx_slots - 1);
+		smp_store_release(&s31_hci_tx_tail,
+				  (s31_hci_tx_tail + 1) & (s31_hci_tx_slots - 1));
 
 		freed = true;
 	}
@@ -2393,10 +2448,12 @@ static void s31_radio_hci_process_tx(void)
 	 * receive callback does not provide rx_ready(). */
 	if (freed) {
 		s31_hci_tx_room_ready = true;
-		spin_lock_irqsave(&s31_hci_lock, flags);
-		if (s31_hci_ops && s31_hci_ops->rx_ready)
-			s31_hci_ops->rx_ready(s31_hci_context);
-		spin_unlock_irqrestore(&s31_hci_lock, flags);
+		if (READ_ONCE(s31_hci_has_rx_ready)) {
+			spin_lock_irqsave(&s31_hci_lock, flags);
+			if (s31_hci_ops && s31_hci_ops->rx_ready)
+				s31_hci_ops->rx_ready(s31_hci_context);
+			spin_unlock_irqrestore(&s31_hci_lock, flags);
+		}
 	}
 #endif
 }
@@ -2405,46 +2462,44 @@ static void s31_radio_hci_process_tx(void)
 
 static void s31_radio_hci_deliver_rx(void)
 {
-	unsigned int budget = 8;
+	const struct esp32s31_radio_hci_ops *ops;
+	struct s31_hci_frame *ring;
+	void *context;
+	unsigned int budget = min(s31_hci_rx_slots, 32U);
+	unsigned int mask = s31_hci_rx_slots - 1;
+	unsigned int tail, head;
+	int cookie;
 
-	for (;;) {
-		const struct esp32s31_radio_hci_ops *ops;
+	tail = READ_ONCE(s31_hci_rx_tail);
+	head = smp_load_acquire(&s31_hci_rx_head);
+	if (tail == head)
+		return;
+
+	cookie = srcu_read_lock(&s31_hci_srcu);
+	ops = smp_load_acquire(&s31_hci_ops);
+	context = READ_ONCE(s31_hci_context);
+	if (!READ_ONCE(s31_hci_rx_accepting) || !ops || !ops->receive) {
+		srcu_read_unlock(&s31_hci_srcu, cookie);
+		return;
+	}
+	ring = s31_hci_rx;
+	while (budget--) {
 		struct s31_hci_frame *frame;
-		void *context;
-		unsigned long flags;
-		int cookie;
 
-		/* Continuous A2DP can keep the direct-HCI ring nonempty indefinitely.
-		 * Deliver a bounded batch, then return to the blob for Wi-Fi RX/TX and
-		 * coexist callbacks.  The worker wait predicate below immediately starts
-		 * another round while frames remain, so this is fairness, not throttling. */
-		if (!budget--)
-			break;
-
-		cookie = srcu_read_lock(&s31_hci_srcu);
-		spin_lock_irqsave(&s31_hci_lock, flags);
-		if (!s31_hci_rx_accepting || s31_hci_rx_tail == s31_hci_rx_head) {
-			spin_unlock_irqrestore(&s31_hci_lock, flags);
-			srcu_read_unlock(&s31_hci_srcu, cookie);
-			break;
+		if (tail == head) {
+			head = smp_load_acquire(&s31_hci_rx_head);
+			if (tail == head)
+				break;
 		}
-		ops = s31_hci_ops;
-		context = s31_hci_context;
-		frame = &((struct s31_hci_frame *)
-			  s31_radio_sram_linux_alias(s31_hci_rx))[s31_hci_rx_tail];
-		if (!ops || !ops->receive) {
-			spin_unlock_irqrestore(&s31_hci_lock, flags);
-			srcu_read_unlock(&s31_hci_srcu, cookie);
+		if (!READ_ONCE(s31_hci_rx_accepting))
 			break;
-		}
-		spin_unlock_irqrestore(&s31_hci_lock, flags);
-
+		frame = &ring[tail];
 		ops->receive(context, frame->data, frame->length);
 		/* Publish the completed copy before the producer may reuse this slot. */
-		smp_store_release(&s31_hci_rx_tail,
-				  (s31_hci_rx_tail + 1) & (s31_hci_rx_slots - 1));
-		srcu_read_unlock(&s31_hci_srcu, cookie);
+		tail = (tail + 1) & mask;
+		smp_store_release(&s31_hci_rx_tail, tail);
 	}
+	srcu_read_unlock(&s31_hci_srcu, cookie);
 }
 
 void s31_radio_wifi_scan_complete(const struct esp32s31_radio_wifi_ap *aps,
@@ -2480,17 +2535,14 @@ static void s31_radio_hci_notify_tx_ready(void)
 {
 	const struct esp32s31_radio_hci_ops *ops;
 	void *context;
-	unsigned long flags;
 	int cookie;
 
 	if (!s31_hci_tx_room_ready)
 		return;
 	s31_hci_tx_room_ready = false;
 	cookie = srcu_read_lock(&s31_hci_srcu);
-	spin_lock_irqsave(&s31_hci_lock, flags);
-	ops = s31_hci_ops;
-	context = s31_hci_context;
-	spin_unlock_irqrestore(&s31_hci_lock, flags);
+	ops = smp_load_acquire(&s31_hci_ops);
+	context = READ_ONCE(s31_hci_context);
 	if (ops && ops->tx_ready)
 		ops->tx_ready(context);
 	srcu_read_unlock(&s31_hci_srcu, cookie);
@@ -3365,6 +3417,7 @@ int esp32s31_radio_hci_register(const struct esp32s31_radio_hci_ops *ops,
 		ret = -EBUSY;
 	else {
 		s31_hci_context = context;
+		WRITE_ONCE(s31_hci_has_rx_ready, ops->rx_ready != NULL);
 		smp_store_release(&s31_hci_ops, ops);
 	}
 	spin_unlock_irqrestore(&s31_hci_lock, flags);
@@ -3382,7 +3435,8 @@ void esp32s31_radio_hci_unregister(const struct esp32s31_radio_hci_ops *ops,
 
 	spin_lock_irqsave(&s31_hci_lock, flags);
 	if (s31_hci_ops == ops && s31_hci_context == context) {
-		s31_hci_ops = NULL;
+		smp_store_release(&s31_hci_ops, NULL);
+		WRITE_ONCE(s31_hci_has_rx_ready, false);
 		s31_hci_context = NULL;
 		registered = true;
 	}
@@ -3408,22 +3462,18 @@ static int s31_hci_enqueue_validated(u8 packet_type, const u8 *data, size_t leng
 
 	if (atomic_read(&s31_radio_state) != ESP32S31_RADIO_READY)
 		return -ENODEV;
-	spin_lock_irqsave(&s31_hci_lock, flags);
+	spin_lock_irqsave(&s31_hci_tx_lock, flags);
 	next = (s31_hci_tx_head + 1) & (s31_hci_tx_slots - 1);
-	if (next == s31_hci_tx_tail) {
-		spin_unlock_irqrestore(&s31_hci_lock, flags);
+	if (next == smp_load_acquire(&s31_hci_tx_tail)) {
+		spin_unlock_irqrestore(&s31_hci_tx_lock, flags);
 		return -EAGAIN;
 	}
-	frame = &((struct s31_hci_frame *)
-		  s31_radio_sram_linux_alias(s31_hci_tx))[s31_hci_tx_head];
+	frame = &s31_hci_tx[s31_hci_tx_head];
 	frame->data[0] = packet_type;
 	memcpy(frame->data + 1, data, length);
 	frame->length = length + 1;
 	smp_store_release(&s31_hci_tx_head, next);
-	if (packet_type == HCI_ACLDATA_PKT) {
-
-	}
-	spin_unlock_irqrestore(&s31_hci_lock, flags);
+	spin_unlock_irqrestore(&s31_hci_tx_lock, flags);
 
 	if (wake)
 		s31_radio_tx_wake();
@@ -3438,6 +3488,20 @@ int esp32s31_radio_hci_send(u8 packet_type, const u8 *data, size_t length)
 	return s31_hci_enqueue_validated(packet_type, data, length, true);
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_hci_send);
+
+int esp32s31_radio_hci_send_nowake(u8 packet_type, const u8 *data, size_t length)
+{
+	if (!data || length > S31_HCI_FRAME_SIZE - 1)
+		return -EMSGSIZE;
+	return s31_hci_enqueue_validated(packet_type, data, length, false);
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_hci_send_nowake);
+
+void esp32s31_radio_hci_tx_kick(void)
+{
+	s31_radio_tx_wake();
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_hci_tx_kick);
 
 /* Validate the complete batch before any side effect. Return a byte count
  * ending at an accepted record boundary; caller retains the unsent suffix.
@@ -3509,8 +3573,7 @@ int esp32s31_radio_hci_peek(const u8 **data, size_t *length)
 	tail = READ_ONCE(s31_hci_rx_tail);
 	if (tail == smp_load_acquire(&s31_hci_rx_head))
 		return -ENODATA;
-	frame = &((struct s31_hci_frame *)
-		  s31_radio_sram_linux_alias(s31_hci_rx))[tail];
+	frame = &s31_hci_rx[tail];
 	frame_length = READ_ONCE(frame->length);
 	if (!frame_length || frame_length > S31_HCI_FRAME_SIZE)
 		return -EIO;
@@ -3545,8 +3608,7 @@ int esp32s31_radio_hci_dequeue(u8 *data, size_t capacity)
 		spin_unlock_irqrestore(&s31_hci_lock, flags);
 		return -ENODATA;
 	}
-	frame = &((struct s31_hci_frame *)
-		  s31_radio_sram_linux_alias(s31_hci_rx))[s31_hci_rx_tail];
+	frame = &s31_hci_rx[s31_hci_rx_tail];
 	length = READ_ONCE(frame->length);
 	if (length > capacity) {
 		spin_unlock_irqrestore(&s31_hci_lock, flags);
@@ -3564,7 +3626,7 @@ static void s31_radio_hci_rx_quiesce(void)
 	unsigned long flags;
 
 	spin_lock_irqsave(&s31_hci_lock, flags);
-	s31_hci_rx_accepting = false;
+	WRITE_ONCE(s31_hci_rx_accepting, false);
 	spin_unlock_irqrestore(&s31_hci_lock, flags);
 	/* Wait for an HCI callback that still holds a slot before clearing it. */
 	synchronize_srcu(&s31_hci_srcu);
@@ -4322,15 +4384,11 @@ static int s31_radio_initialize_rtos(void)
 static bool s31_radio_hci_rx_deliverable(void)
 {
 	const struct esp32s31_radio_hci_ops *ops;
-	bool pending;
-	unsigned long flags;
 
-	spin_lock_irqsave(&s31_hci_lock, flags);
-	ops = s31_hci_ops;
-	pending = s31_hci_rx_accepting && ops && ops->receive &&
-		  READ_ONCE(s31_hci_rx_tail) != smp_load_acquire(&s31_hci_rx_head);
-	spin_unlock_irqrestore(&s31_hci_lock, flags);
-	return pending;
+	if (READ_ONCE(s31_hci_rx_tail) == smp_load_acquire(&s31_hci_rx_head))
+		return false;
+	ops = smp_load_acquire(&s31_hci_ops);
+	return READ_ONCE(s31_hci_rx_accepting) && ops && ops->receive;
 }
 
 /* A bounded Linux control pass; vendor execution belongs to the managed
@@ -4466,12 +4524,12 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 
 	s31_hci_rx_slots = S31_HCI_RX_SLOTS_DEFAULT;
 	s31_hci_tx_slots = S31_HCI_TX_SLOTS_DEFAULT;
-	if (enable_bt && !enable_wifi) {
+	if (enable_bt) {
 		unsigned int rx = s31_radio_bt_hci_rx_slots;
 		unsigned int tx = s31_radio_bt_hci_tx_slots;
 
-		if ((rx != 8 && rx != 16 && rx != 32) ||
-		    (tx != 4 && tx != 8 && tx != 16))
+		if ((rx != 8 && rx != 16 && rx != 32 && rx != 64 && rx != 128) ||
+		    (tx != 4 && tx != 8 && tx != 16 && tx != 32))
 			return -EINVAL;
 		s31_hci_rx_slots = rx;
 		s31_hci_tx_slots = tx;
@@ -4534,7 +4592,7 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 	WRITE_ONCE(s31_bt_init_result, -EINPROGRESS);
 
 #ifdef CONFIG_ESP32S31_RADIO_BLOBS
-	#ifdef MODULE
+	#if defined(MODULE) || defined(CONFIG_ESP32S31_RADIO_XIP)
 	/* A loadable radio bundle cannot use the vmlinux XIP linker script.  Its
 	 * compatibility objects are relocated by the module loader, while the
 	 * controller heap still uses loader-reserved, cache-independent SRAM. */
@@ -4558,20 +4616,60 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 		return -ENOMEM;
 	if (s31_radio_heap_base >= s31_radio_heap_end)
 		return -ENOMEM;
+	s31_radio_heap_low_base = s31_radio_low_heap_start();
+	s31_radio_heap_low_size = S31_RADIO_HEAP_LOW_END - s31_radio_heap_low_base;
+	/* Coalesce low heap with main heap when adjacent (XIP/module builds)
+	 * to form one large contiguous SRAM pool instead of splitting at 0x2f030000. */
+	if (s31_radio_heap_base == S31_RADIO_HEAP_LOW_END &&
+	    s31_radio_heap_low_size > 0) {
+		s31_radio_heap_base = s31_radio_heap_low_base;
+		s31_radio_heap_low_size = 0;
+		s31_radio_heap_low_linux = NULL;
+	}
 	s31_radio_heap_size = s31_radio_heap_end - s31_radio_heap_base;
 	s31_radio_heap_linux = memremap(s31_radio_heap_base,
 					S31_RADIO_HEAP_END - s31_radio_heap_base,
 					MEMREMAP_WB);
 	if (!s31_radio_heap_linux)
 		return -ENOMEM;
-	s31_radio_heap_low_base = s31_radio_low_heap_start();
-	s31_radio_heap_low_size = S31_RADIO_HEAP_LOW_END - s31_radio_heap_low_base;
 	s31_radio_heap_low_linux = s31_radio_heap_low_size ?
 		memremap(s31_radio_heap_low_base, s31_radio_heap_low_size, MEMREMAP_WB) : NULL;
 	if (s31_radio_heap_low_size && !s31_radio_heap_low_linux)
 		pr_warn("esp32s31-radio: cannot map low heap chunk\n");
-	s31_radio_heap2_linux = memremap(S31_RADIO_HEAP2_BASE,
-					 S31_RADIO_HEAP2_SIZE, MEMREMAP_WB);
+
+	/* Reclaim DT-disabled DMA descriptor pools in upper SRAM while strictly
+	 * preserving enabled devices (such as usb_otghs at 0x2f076380..0x2f0763c0). */
+	{
+		bool axi_free = !s31_radio_dt_sram_in_use(S31_RADIO_DMA_AXI_BASE,
+							  S31_RADIO_DMA_AXI_END);
+		bool ahb_free = !s31_radio_dt_sram_in_use(S31_RADIO_DMA_AHB_BASE,
+							  S31_RADIO_DMA_AHB_END);
+		bool uhci_free = !s31_radio_dt_sram_in_use(S31_RADIO_DMA_UHCI_BASE,
+							   S31_RADIO_DMA_UHCI_END);
+
+		s31_radio_heap_dma_base = 0;
+		s31_radio_heap_dma_size = 0;
+		if (axi_free && ahb_free) {
+			s31_radio_heap_dma_base = S31_RADIO_DMA_AXI_BASE;
+			s31_radio_heap_dma_size = S31_RADIO_DMA_AHB_END - S31_RADIO_DMA_AXI_BASE;
+		} else if (axi_free) {
+			s31_radio_heap_dma_base = S31_RADIO_DMA_AXI_BASE;
+			s31_radio_heap_dma_size = S31_RADIO_DMA_AXI_END - S31_RADIO_DMA_AXI_BASE;
+		} else if (ahb_free) {
+			s31_radio_heap_dma_base = S31_RADIO_DMA_AHB_BASE;
+			s31_radio_heap_dma_size = S31_RADIO_DMA_AHB_END - S31_RADIO_DMA_AHB_BASE;
+		}
+		s31_radio_heap_dma_linux = s31_radio_heap_dma_size ?
+			memremap(s31_radio_heap_dma_base, s31_radio_heap_dma_size, MEMREMAP_WB) : NULL;
+		if (s31_radio_heap_dma_size && !s31_radio_heap_dma_linux)
+			pr_warn("esp32s31-radio: cannot map reclaimed DMA SRAM chunk\n");
+
+		/* UHCI buffer (0x2f076400..0x2f078c00) is contiguous with heap2. */
+		s31_radio_heap2_base = uhci_free ? S31_RADIO_DMA_UHCI_BASE : S31_RADIO_HEAP2_BASE;
+		s31_radio_heap2_size = S31_RADIO_HEAP2_END - s31_radio_heap2_base;
+	}
+	s31_radio_heap2_linux = memremap(s31_radio_heap2_base,
+					 s31_radio_heap2_size, MEMREMAP_WB);
 	if (!s31_radio_heap2_linux)
 		pr_warn("esp32s31-radio: cannot map heap2 chunk\n");
 
@@ -4580,13 +4678,8 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 		ret = -ENOMEM;
 		goto unmap_heaps;
 	}
-	/* Wi-Fi esf_bufs (~1848 bytes), BT controller objects and small RTOS
-	 * bridge allocations have very different lifetimes.  First-fit leaves
-	 * the three non-contiguous SRAM chunks peppered with holes and can reject
-	 * an RX buffer while tens of KiB remain free.  Best-fit preserves the
-	 * larger extents needed by the RX pool during sustained traffic. */
 	gen_pool_set_algo(s31_radio_heap_pool,
-                  s31_heap_first_fit, NULL);
+			  s31_heap_first_fit, NULL);
 	ret = gen_pool_add(s31_radio_heap_pool, s31_radio_heap_base,
 			   s31_radio_heap_size, -1);
 	if (ret) {
@@ -4594,19 +4687,24 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 		s31_radio_heap_pool = NULL;
 		goto unmap_heaps;
 	}
-	#ifndef MODULE
 
-	#else
-
-	#endif
-
-	/* These rings are accessed from callbacks executing inside the blob gate.
-	 * Keep both sides in the same internal-SRAM ownership domain as the blob. */
+	/* Keep HCI RX/TX rings in Linux PSRAM (accessible from init_mm inside the
+	 * blob gate and from user contexts) and reserve only a single 1-slot TX
+	 * bounce buffer in internal SRAM for the BT controller blob. */
 	if (enable_bt) {
-		s31_hci_rx = s31_radio_sram_alloc(sizeof(*s31_hci_rx) *
-						 s31_hci_rx_slots);
-		s31_hci_tx = s31_radio_sram_alloc(sizeof(*s31_hci_tx) *
-						 s31_hci_tx_slots);
+		while (s31_hci_rx_slots >= 8) {
+			s31_hci_rx = kvcalloc(s31_hci_rx_slots, sizeof(*s31_hci_rx), GFP_KERNEL);
+			if (s31_hci_rx)
+				break;
+			s31_hci_rx_slots >>= 1;
+		}
+		while (s31_hci_tx_slots >= 4) {
+			s31_hci_tx = kvcalloc(s31_hci_tx_slots, sizeof(*s31_hci_tx), GFP_KERNEL);
+			if (s31_hci_tx)
+				break;
+			s31_hci_tx_slots >>= 1;
+		}
+		s31_hci_tx_bounce = s31_radio_sram_alloc(S31_HCI_FRAME_SIZE);
 	}
 	if (enable_wifi) {
 		/* RX is copied directly into frontend-owned skbs before callback
@@ -4623,7 +4721,7 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 	/* The serialized wire also carries common security and WPAN requests. */
 	s31_wifi_control_buffer = s31_radio_sram_alloc(sizeof(*s31_wifi_control_buffer));
 	if (!s31_wifi_control_buffer ||
-	    (enable_bt && (!s31_hci_rx || !s31_hci_tx)) ||
+	    (enable_bt && (!s31_hci_rx || !s31_hci_tx || !s31_hci_tx_bounce)) ||
 	    (enable_wifi && (!s31_wifi_tx || !s31_wifi_connect_params ||
 			     !s31_wifi_disconnect_reason))) {
 		pr_err("esp32s31-radio: cannot allocate blob buffers in SRAM\n");
@@ -4632,23 +4730,22 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 	}
 
 	/* No controller producer exists until runtime initialization below. */
-
 	s31_hci_rx_accepting = enable_bt;
-	/*
-	 * Reclaim the parked factory app's idle upper-heap chunk as a second
-	 * blob-heap chunk.  It must be added only now: the Linux rings above
-	 * were just carved from the main chunk, so s31_radio_sram_linux_alias()
-	 * will never be handed a pointer that lives in this non-contiguous
-	 * chunk.  The blob's own heap_caps allocations touch it directly
-	 * through the init_mm identity mapping instead.
-	 */
-	ret = gen_pool_add(s31_radio_heap_pool, S31_RADIO_HEAP2_BASE,
-			   S31_RADIO_HEAP2_SIZE, -1);
-	if (ret) {
-		pr_warn("esp32s31-radio: cannot add SRAM heap2 %#lx..%#lx: %d\n",
-			S31_RADIO_HEAP2_BASE, S31_RADIO_HEAP2_END, ret);
-	} else {
 
+	if (s31_radio_heap2_linux) {
+		ret = gen_pool_add(s31_radio_heap_pool, s31_radio_heap2_base,
+				   s31_radio_heap2_size, -1);
+		if (ret)
+			pr_warn("esp32s31-radio: cannot add SRAM heap2 %#lx..%#lx: %d\n",
+				s31_radio_heap2_base, S31_RADIO_HEAP2_END, ret);
+	}
+	if (s31_radio_heap_dma_linux) {
+		ret = gen_pool_add(s31_radio_heap_pool, s31_radio_heap_dma_base,
+				   s31_radio_heap_dma_size, -1);
+		if (ret)
+			pr_warn("esp32s31-radio: cannot add reclaimed DMA SRAM %#lx..%#lx: %d\n",
+				s31_radio_heap_dma_base,
+				s31_radio_heap_dma_base + s31_radio_heap_dma_size, ret);
 	}
 	/* Reuse only bytes after the executable image, never the code itself. */
 	if (s31_radio_heap_tail_base < S31_RADIO_HEAP_END) {
@@ -4664,8 +4761,15 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 				   s31_radio_heap_low_size, -1);
 		if (ret)
 			pr_warn("esp32s31-radio: cannot add SRAM heap-low: %d\n", ret);
-
 	}
+	pr_info("esp32s31-radio: SRAM pool total=%zu B avail=%zu B (main=%#lx..%#lx wifi_iram=%zu B tail=%#lx..%#lx dma=%#lx+%zu heap2=%#lx..%#lx, HCI rx=%u tx=%u in PSRAM)\n",
+		gen_pool_size(s31_radio_heap_pool), gen_pool_avail(s31_radio_heap_pool),
+		s31_radio_heap_base, s31_radio_heap_end,
+		s31_radio_fw_wifi_iram_size(),
+		s31_radio_heap_tail_base, S31_RADIO_HEAP_END,
+		s31_radio_heap_dma_base, s31_radio_heap_dma_size,
+		s31_radio_heap2_base, S31_RADIO_HEAP2_END,
+		s31_hci_rx_slots, s31_hci_tx_slots);
 #endif
 
 #ifdef CONFIG_ESP32S31_RADIO_BLOBS
@@ -4755,11 +4859,13 @@ free_rings:
 	s31_radio_wifi_tx_release();
 	s31_radio_sram_free(s31_wifi_tx);
 	s31_radio_sram_free(s31_wifi_rx);
-	s31_radio_sram_free(s31_hci_tx);
-	s31_radio_sram_free(s31_hci_rx);
+	s31_radio_sram_free(s31_hci_tx_bounce);
+	kvfree(s31_hci_tx);
+	kvfree(s31_hci_rx);
 	s31_wifi_tx = NULL;
 	s31_wifi_rx = NULL;
 	s31_wifi_rx_data = NULL;
+	s31_hci_tx_bounce = NULL;
 	s31_hci_tx = NULL;
 	s31_hci_rx = NULL;
  s31_idf_rx_cache_flush();
@@ -4767,6 +4873,10 @@ free_rings:
 	s31_radio_heap_pool = NULL;
 unmap_heaps:
 
+	if (s31_radio_heap_dma_linux) {
+		memunmap(s31_radio_heap_dma_linux);
+		s31_radio_heap_dma_linux = NULL;
+	}
 	if (s31_radio_heap2_linux) {
 		memunmap(s31_radio_heap2_linux);
 		s31_radio_heap2_linux = NULL;
@@ -4795,8 +4905,13 @@ int s31_radio_runtime_wait_ready(void)
 		if (state == ESP32S31_RADIO_FAILED ||
 		    (bt != -EINPROGRESS && bt))
 			return -EIO;
-		if (state == ESP32S31_RADIO_READY && !bt)
+		if (state == ESP32S31_RADIO_READY && !bt) {
+			if (s31_radio_heap_pool)
+				pr_info("esp32s31-radio: ready (post-init avail SRAM=%zu / %zu B)\n",
+					gen_pool_avail(s31_radio_heap_pool),
+					gen_pool_size(s31_radio_heap_pool));
 			return 0;
+		}
 		msleep(20);
 	} while (time_before(jiffies, timeout));
 	return -ETIMEDOUT;
@@ -4963,16 +5078,22 @@ int s31_radio_runtime_shutdown(void)
 	s31_radio_wifi_tx_release();
 	s31_radio_sram_free(s31_wifi_tx);
 	s31_radio_sram_free(s31_wifi_rx);
-	s31_radio_sram_free(s31_hci_tx);
-	s31_radio_sram_free(s31_hci_rx);
+	s31_radio_sram_free(s31_hci_tx_bounce);
+	kvfree(s31_hci_tx);
+	kvfree(s31_hci_rx);
 	s31_wifi_disconnect_reason = NULL;
 	s31_wifi_connect_params = NULL;
 	s31_wifi_rx_data = NULL;
 	s31_wifi_tx = NULL;
 	s31_wifi_rx = NULL;
+	s31_hci_tx_bounce = NULL;
 	s31_hci_tx = NULL;
 	s31_hci_rx = NULL;
 	s31_radio_heap_destroy();
+	if (s31_radio_heap_dma_linux) {
+		memunmap(s31_radio_heap_dma_linux);
+		s31_radio_heap_dma_linux = NULL;
+	}
 	if (s31_radio_heap2_linux) {
 		memunmap(s31_radio_heap2_linux);
 		s31_radio_heap2_linux = NULL;

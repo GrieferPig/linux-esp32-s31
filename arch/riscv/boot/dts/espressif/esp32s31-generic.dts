@@ -7,3 +7,19 @@
 	model = "Espressif ESP32-S31 S-mode (generic)";
 	compatible = "espressif,esp32s31";
 };
+
+&radio {
+	status = "okay";
+};
+
+&wifi {
+	status = "okay";
+};
+
+&bluetooth {
+	status = "okay";
+};
+
+&wpan {
+	status = "okay";
+};

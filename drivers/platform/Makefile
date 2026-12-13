@@ -18,11 +18,13 @@ S31_RADIO_IMPORTS ?= $(objtree)/include/generated/esp32s31-radio-imports.S
 $(obj)/esp32s31-radio-imports.o: $(S31_RADIO_IMPORTS) FORCE
 	$(call if_changed_dep,as_o_S)
 
+ifeq ($(CONFIG_ESP32S31_RADIO_SMODE_DRIVER),m)
 $(obj)/esp32s31-radio.o: $(src)/esp32s31-radio-core.lds
 
 LDFLAGS_esp32s31-radio.o += --gc-sections \
 	-T $(src)/esp32s31-radio-core.lds --undefined=init_module \
 	--undefined=s31_radio_modinfo_anchor
+endif
 
 obj-$(CONFIG_X86)		+= x86/
 obj-$(CONFIG_LOONGARCH)		+= loongarch/

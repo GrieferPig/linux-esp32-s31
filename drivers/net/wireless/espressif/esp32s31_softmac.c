@@ -5,6 +5,7 @@
 #include <linux/esp32s31-radio.h>
 #include <linux/workqueue.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/pm.h>
 #include <linux/mutex.h>
@@ -2530,7 +2531,7 @@ static int s31_wifi_probe(struct platform_device *pdev)
 
 	if (esp32s31_radio_is_disabled())
 		return 0;
-	ret = esp32s31_radio_role_get(ESP32S31_RADIO_WIFI);
+	ret = esp32s31_radio_role_get_dev(ESP32S31_RADIO_WIFI, &pdev->dev);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "Wi-Fi XIP role unavailable\n");
 	ret = devm_add_action_or_reset(&pdev->dev, s31_wifi_release_role, NULL);
@@ -2713,12 +2714,19 @@ static int s31_wifi_suspend(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(s31_wifi_pm, s31_wifi_suspend, NULL);
 
+static const struct of_device_id s31_wifi_of_match[] = {
+	{ .compatible = "espressif,esp32s31-wifi" },
+	{ }
+};
+MODULE_DEVICE_TABLE(of, s31_wifi_of_match);
+
 static struct platform_driver s31_wifi_driver = {
 	.probe = s31_wifi_probe,
 	.remove = s31_wifi_remove,
 	.shutdown = s31_wifi_remove,
 	.driver = {
 		.name = "esp32s31-wifi",
+		.of_match_table = s31_wifi_of_match,
 		.pm = pm_sleep_ptr(&s31_wifi_pm),
 	},
 };

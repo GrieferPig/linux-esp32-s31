@@ -6,6 +6,7 @@
 #include <linux/mutex.h>
 #include <linux/esp32s31-radio.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/pm.h>
 #include <linux/platform_device.h>
 #include <linux/stringify.h>
@@ -30,10 +31,8 @@ u32 esp32s31_radio_get_generation(void)
 	return READ_ONCE(s31_radio_generation);
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_get_generation);
-static struct platform_device *s31_wifi_child;
-static struct platform_device *s31_bt_child;
 static char *s31_radio_mode = "combo";
-static bool s31_radio_direct_hci = true;
+static bool s31_radio_direct_hci = false;
 module_param_named(mode, s31_radio_mode, charp, 0400);
 MODULE_PARM_DESC(mode, "radio profile: wifi, bt, wpan, or combo");
 module_param_named(direct_hci, s31_radio_direct_hci, bool, 0400);
@@ -122,7 +121,7 @@ static int s31_radio_stop_locked(void)
 	return ret;
 }
 
-int esp32s31_radio_role_get(enum esp32s31_radio_role role)
+int esp32s31_radio_role_get_dev(enum esp32s31_radio_role role, struct device *dev)
 {
 	unsigned long needed = 0, active;
 	int ret;
@@ -154,6 +153,11 @@ int esp32s31_radio_role_get(enum esp32s31_radio_role role)
 		goto out;
 	}
 
+	if (dev && dev->of_node) {
+		ret = s31_radio_fw_register_extent(role, dev->of_node);
+		if (ret)
+			goto out;
+	}
 	ret = s31_radio_fw_attach(role);
 	if (ret)
 		goto out;
@@ -167,6 +171,12 @@ int esp32s31_radio_role_get(enum esp32s31_radio_role role)
 out:
 	mutex_unlock(&s31_radio_lifetime_lock);
 	return ret;
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_role_get_dev);
+
+int esp32s31_radio_role_get(enum esp32s31_radio_role role)
+{
+	return esp32s31_radio_role_get_dev(role, NULL);
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_role_get);
 
@@ -189,6 +199,21 @@ out:
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_role_put);
 
+static bool s31_radio_child_enabled(struct device_node *parent, const char *compatible,
+				    enum esp32s31_radio_role role)
+{
+	struct device_node *child = of_get_compatible_child(parent, compatible);
+	bool enabled = false;
+
+	if (!child)
+		return false;
+	if (of_device_is_available(child) &&
+	    (of_property_present(child, "espressif,xip-extent") || s31_radio_fw_present(role)))
+		enabled = true;
+	of_node_put(child);
+	return enabled;
+}
+
 static int esp32s31_radio_probe(struct platform_device *pdev)
 {
 	bool enable_bt, enable_wifi;
@@ -198,10 +223,6 @@ static int esp32s31_radio_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "invalid radio mode=%s\n", s31_radio_mode);
 
-	if ((enable_wifi && !IS_ENABLED(CONFIG_ESP32S31_WIFI)) ||
-	    (enable_bt && !IS_ENABLED(CONFIG_BT_ESP32S31)))
-		return dev_err_probe(&pdev->dev, -ENODEV, "radio profile has no built frontend\n");
-
 	mutex_lock(&s31_radio_lifetime_lock);
 	if (s31_radio_device) {
 		ret = -EBUSY;
@@ -210,11 +231,18 @@ static int esp32s31_radio_probe(struct platform_device *pdev)
 	ret = s31_radio_fw_load(&pdev->dev);
 	if (ret)
 		goto unlock;
-	if ((enable_wifi && !s31_radio_fw_present(ESP32S31_RADIO_WIFI)) ||
-	    (enable_bt && !s31_radio_fw_present(ESP32S31_RADIO_BT)) ||
-	    (!enable_wifi && !enable_bt && !s31_radio_fw_present(ESP32S31_RADIO_WPAN))) {
+
+	if (enable_wifi && !s31_radio_child_enabled(pdev->dev.of_node, "espressif,esp32s31-wifi",
+						    ESP32S31_RADIO_WIFI))
+		enable_wifi = false;
+	if (enable_bt && !s31_radio_child_enabled(pdev->dev.of_node, "espressif,esp32s31-btdm",
+						  ESP32S31_RADIO_BT))
+		enable_bt = false;
+
+	if ((enable_wifi && !IS_ENABLED(CONFIG_ESP32S31_WIFI)) ||
+	    (enable_bt && !IS_ENABLED(CONFIG_BT_ESP32S31))) {
 		s31_radio_fw_unload();
-		ret = dev_err_probe(&pdev->dev, -ENOENT, "S31P image missing for radio profile\n");
+		ret = dev_err_probe(&pdev->dev, -ENODEV, "radio profile has no built frontend\n");
 		goto unlock;
 	}
 
@@ -225,31 +253,11 @@ static int esp32s31_radio_probe(struct platform_device *pdev)
 	s31_radio_removing = false;
 	mutex_unlock(&s31_radio_lifetime_lock);
 
-	if (enable_wifi && IS_ENABLED(CONFIG_ESP32S31_WIFI)) {
-		s31_wifi_child = platform_device_register_data(&pdev->dev, "esp32s31-wifi",
-							       PLATFORM_DEVID_NONE, NULL, 0);
-		if (IS_ERR(s31_wifi_child)) {
-			ret = PTR_ERR(s31_wifi_child);
-			s31_wifi_child = NULL;
-			goto unload;
-		}
-	}
-	if (enable_bt && IS_ENABLED(CONFIG_BT_ESP32S31)) {
-		s31_bt_child = platform_device_register_data(&pdev->dev, "esp32s31-bt",
-							     PLATFORM_DEVID_NONE,
-							     &s31_radio_direct_hci,
-							     sizeof(s31_radio_direct_hci));
-		if (IS_ERR(s31_bt_child)) {
-			ret = PTR_ERR(s31_bt_child);
-			s31_bt_child = NULL;
-			goto detach_wifi;
-		}
-	}
+	ret = of_platform_populate(pdev->dev.of_node, NULL, NULL, &pdev->dev);
+	if (ret)
+		goto unload;
 	return 0;
 
-detach_wifi:
-	platform_device_unregister(s31_wifi_child);
-	s31_wifi_child = NULL;
 unload:
 	mutex_lock(&s31_radio_lifetime_lock);
 	s31_radio_stop_locked();
@@ -266,11 +274,8 @@ static void esp32s31_radio_remove(struct platform_device *pdev)
 	mutex_lock(&s31_radio_lifetime_lock);
 	s31_radio_removing = true;
 	mutex_unlock(&s31_radio_lifetime_lock);
-	/* Retire children and WPAN's supplier link while the runtime is live. */
-	platform_device_unregister(s31_bt_child);
-	s31_bt_child = NULL;
-	platform_device_unregister(s31_wifi_child);
-	s31_wifi_child = NULL;
+	/* Retire DT children and WPAN's supplier link while the runtime is live. */
+	of_platform_depopulate(&pdev->dev);
 
 	mutex_lock(&s31_radio_lifetime_lock);
 	if (s31_radio_stop_locked())

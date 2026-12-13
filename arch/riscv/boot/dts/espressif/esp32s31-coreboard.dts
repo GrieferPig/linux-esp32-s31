@@ -171,3 +171,19 @@
 	dr_mode = "host";
 	status = "okay";
 };
+
+&radio {
+	status = "okay";
+};
+
+&wifi {
+	status = "okay";
+};
+
+&bluetooth {
+	status = "okay";
+};
+
+&wpan {
+	status = "okay";
+};

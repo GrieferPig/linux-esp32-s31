@@ -323,16 +323,24 @@ static int esp32s31_flash_probe(struct platform_device *pdev)
 				     ESP32S31_FLASH_XIP_BASE + ESP32S31_FLASH_XIP_SIZE);
 	id = sbi_ecall(ESP32S31_SBI_EXT_FLASH,
 		       ESP32S31_SBI_FLASH_GET_JEDEC_ID, 0, 0, 0, 0, 0, 0);
-	if (id.error)
+	if (id.error == SBI_ERR_NOT_SUPPORTED || id.error == SBI_ERR_INVALID_PARAM) {
+		physical_size = resource_size(res);
+		mapped_size = resource_size(res);
+		dev_info(&pdev->dev,
+			 "OpenSBI JEDEC query unsupported (%ld); using %u KiB XIP window\n",
+			 id.error, mapped_size / SZ_1K);
+	} else if (id.error) {
 		return dev_err_probe(&pdev->dev, sbi_err_map_linux_errno(id.error),
 				     "OpenSBI JEDEC query failed\n");
-	physical_size = esp32_flash_jedec_size(id.value);
-	if (!physical_size)
-		return dev_err_probe(&pdev->dev, -ENODEV, "unsupported JEDEC ID %#lx\n",
-				     id.value);
-	mapped_size = min_t(u32, physical_size, resource_size(res));
-	dev_info(&pdev->dev, "JEDEC %06lx: %u KiB physical, %u KiB XIP-accessible\n",
-		 id.value, physical_size / SZ_1K, mapped_size / SZ_1K);
+	} else {
+		physical_size = esp32_flash_jedec_size(id.value);
+		if (!physical_size)
+			return dev_err_probe(&pdev->dev, -ENODEV, "unsupported JEDEC ID %#lx\n",
+					     id.value);
+		mapped_size = min_t(u32, physical_size, resource_size(res));
+		dev_info(&pdev->dev, "JEDEC %06lx: %u KiB physical, %u KiB XIP-accessible\n",
+			 id.value, physical_size / SZ_1K, mapped_size / SZ_1K);
+	}
 	flash->base = devm_ioremap_resource(&pdev->dev, res);
 	if (IS_ERR(flash->base))
 		return PTR_ERR(flash->base);

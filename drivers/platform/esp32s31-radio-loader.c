@@ -583,60 +583,129 @@ int s31_radio_fw_reset(void)
 	return 0;
 }
 
+static int s31_fw_register_extent_locked(unsigned int role, u32 offset, u32 span)
+{
+	unsigned int j;
+
+	if (role >= ESP32S31_RADIO_ROLES || !s31_radio_rootfs)
+		return -EINVAL;
+	if (s31_roles[role].flash_span) {
+		if (s31_roles[role].flash_offset == offset &&
+		    s31_roles[role].flash_span == span)
+			return 0;
+		return -EINVAL;
+	}
+	if (!IS_ALIGNED(offset, PAGE_SIZE) || !IS_ALIGNED(span, PAGE_SIZE) ||
+	    span < 2 * PAGE_SIZE ||
+	    !s31_fw_in_range(offset, span, s31_radio_root_offset, s31_radio_rootfs->size))
+		return -EINVAL;
+	for (j = 0; j < ESP32S31_RADIO_ROLES; j++)
+		if (s31_fw_overlaps(offset, span, s31_roles[j].flash_offset, s31_roles[j].flash_span))
+			return -EINVAL;
+	s31_roles[role].flash_offset = offset;
+	s31_roles[role].flash_span = span;
+	return 0;
+}
+
+int s31_radio_fw_register_extent(enum esp32s31_radio_role role, struct device_node *np)
+{
+	u32 extent[2];
+	int ret;
+
+	if (role >= ESP32S31_RADIO_ROLES)
+		return -EINVAL;
+	if (!np)
+		return s31_roles[role].flash_span ? 0 : -ENOENT;
+	ret = of_property_read_u32_array(np, "espressif,xip-extent", extent, 2);
+	if (ret == -EINVAL)
+		return s31_roles[role].flash_span ? 0 : -ENOENT;
+	if (ret)
+		return ret;
+	return s31_fw_register_extent_locked(role, extent[0], extent[1]);
+}
+
+static int s31_fw_open_mtd_for_extent(u32 hint_offset, u32 hint_span)
+{
+	static const char *const candidates[] = { "radio-bundle", "rootfs" };
+	bool any_found = false;
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(candidates); i++) {
+		struct mtd_info *mtd = get_mtd_device_nm(candidates[i]);
+		u64 ofs;
+
+		if (IS_ERR(mtd))
+			continue;
+		any_found = true;
+		ofs = mtd_get_master_ofs(mtd, 0);
+		if (!(mtd->flags & MTD_WRITEABLE) &&
+		    ofs < S31_XIP_FLASH_MAP_SIZE &&
+		    mtd->size <= S31_XIP_FLASH_MAP_SIZE - ofs &&
+		    s31_fw_in_range(hint_offset, hint_span, ofs, mtd->size)) {
+			s31_radio_rootfs = mtd;
+			s31_radio_root_offset = ofs;
+			return 0;
+		}
+		put_mtd_device(mtd);
+	}
+	return any_found ? -EINVAL : -EPROBE_DEFER;
+}
+
 int s31_radio_fw_load(struct device *device)
 {
 	u32 records[ESP32S31_RADIO_ROLES * 3];
+	u32 extent[2];
+	bool has_single = false;
 	int count, i, ret;
 
-	count = of_property_count_u32_elems(device->of_node, "espressif,cramfs-xip-extents");
-	if (count <= 0 || count % 3 || count > ARRAY_SIZE(records))
-		return dev_err_probe(device, -EINVAL, "missing S31P CramFS role extents\n");
-	ret = of_property_read_u32_array(device->of_node, "espressif,cramfs-xip-extents", records, count);
-	if (ret)
-		return ret;
 	if (esp32s31_radio_wifi_iram_get() != (void *)S31_XIP_WIFI_IRAM_BASE)
 		return -ENODEV;
 
-	s31_radio_rootfs = get_mtd_device_nm("rootfs");
-	if (IS_ERR(s31_radio_rootfs)) {
-		ret = PTR_ERR(s31_radio_rootfs);
-		s31_radio_rootfs = NULL;
-		return ret == -ENODEV ? -EPROBE_DEFER : ret;
+	ret = of_property_read_u32_array(device->of_node, "espressif,xip-extent", extent, 2);
+	if (!ret) {
+		has_single = true;
+	} else if (ret != -EINVAL) {
+		return dev_err_probe(device, ret, "invalid espressif,xip-extent\n");
 	}
-	s31_radio_root_offset = mtd_get_master_ofs(s31_radio_rootfs, 0);
 
-	/* Only immutable bytes in the bootloader's mapped NOR may execute. */
-	if ((s31_radio_rootfs->flags & MTD_WRITEABLE) ||
-	    s31_radio_root_offset >= S31_XIP_FLASH_MAP_SIZE ||
-	    s31_radio_rootfs->size > S31_XIP_FLASH_MAP_SIZE - s31_radio_root_offset) {
-		ret = -EINVAL;
-		goto fail;
+	count = of_property_count_u32_elems(device->of_node, "espressif,cramfs-xip-extents");
+	if (count > 0) {
+		if (count % 3 || count > ARRAY_SIZE(records))
+			return dev_err_probe(device, -EINVAL, "invalid espressif,cramfs-xip-extents\n");
+		ret = of_property_read_u32_array(device->of_node, "espressif,cramfs-xip-extents",
+						 records, count);
+		if (ret)
+			return dev_err_probe(device, ret, "failed to read espressif,cramfs-xip-extents\n");
+	} else {
+		count = 0;
 	}
-	for (i = 0; i < count; i += 3) {
-		u32 role = records[i], offset = records[i + 1], span = records[i + 2];
-		unsigned int j;
 
-		if (role >= ESP32S31_RADIO_ROLES || s31_roles[role].flash_span ||
-		    !IS_ALIGNED(offset, PAGE_SIZE) || !IS_ALIGNED(span, PAGE_SIZE) ||
-		    span < 2 * PAGE_SIZE ||
-		    !s31_fw_in_range(offset, span, s31_radio_root_offset, s31_radio_rootfs->size)) {
-			ret = -EINVAL;
+	if (!has_single && !count)
+		return dev_err_probe(device, -EINVAL, "missing S31P XIP extent\n");
+
+	ret = s31_fw_open_mtd_for_extent(has_single ? extent[0] : records[1],
+					 has_single ? extent[1] : records[2]);
+	if (ret)
+		return dev_err_probe(device, ret, "no immutable MTD partition for S31P XIP firmware\n");
+
+	if (has_single) {
+		ret = s31_fw_register_extent_locked(ESP32S31_RADIO_COMMON, extent[0], extent[1]);
+		if (ret)
 			goto fail;
-		}
-		for (j = 0; j < ESP32S31_RADIO_ROLES; j++)
-			if (s31_fw_overlaps(offset, span, s31_roles[j].flash_offset, s31_roles[j].flash_span)) {
-				ret = -EINVAL;
-				goto fail;
-			}
-		s31_roles[role].flash_offset = offset;
-		s31_roles[role].flash_span = span;
 	}
+
+	for (i = 0; i < count; i += 3) {
+		ret = s31_fw_register_extent_locked(records[i], records[i + 1], records[i + 2]);
+		if (ret)
+			goto fail;
+	}
+
 	ret = s31_radio_fw_attach(ESP32S31_RADIO_COMMON);
 	if (!ret)
 		return 0;
 fail:
 	s31_radio_fw_unload();
-	return dev_err_probe(device, ret, "invalid S31P CramFS firmware\n");
+	return dev_err_probe(device, ret, "invalid S31P XIP firmware\n");
 }
 
 void s31_radio_fw_unload(void)
