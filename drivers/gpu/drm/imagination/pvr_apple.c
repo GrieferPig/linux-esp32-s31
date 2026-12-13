@@ -2004,6 +2004,33 @@ static gfp_t pvr_apple_job_gfp(struct pvr_apple *apple)
 	return apple->chip->vm_evictable ? GFP_NOWAIT : GFP_KERNEL;
 }
 
+/**
+ * pvr_apple_job_fence_alloc() - Allocate a job's fence with the job
+ *
+ * Called in the submitting process, which may wait for memory. The job
+ * worker could only allocate without reclaim on a chip whose BOs can be
+ * evicted, and under memory pressure that failed: the job then never ran,
+ * while the job paired with it still reached the firmware.
+ *
+ * Return: the fence for pvr_apple_take_fence(), or NULL.
+ */
+void *pvr_apple_job_fence_alloc(void)
+{
+	return kzalloc(sizeof(struct pvr_apple_fence), GFP_KERNEL);
+}
+
+/* The job's own fence if it has one, else one allocated here, in the job worker */
+static struct pvr_apple_fence *pvr_apple_take_fence(struct pvr_apple *apple, struct pvr_job *job)
+{
+	struct pvr_apple_fence *fence = job->apple_fence;
+
+	if (fence) {
+		job->apple_fence = NULL;
+		return fence;
+	}
+	return kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
+}
+
 struct dma_fence *pvr_apple_submit_compute_job(struct pvr_device *pvr_dev,
 					       struct pvr_vm_context *vm_ctx, u64 stream,
 					       u64 ctx_state)
@@ -2265,7 +2292,7 @@ struct dma_fence *pvr_apple_submit_render_job(struct pvr_job *job)
 	if (apple->chip->submit)
 		return pvr_apple_submit_job(job);
 
-	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
+	fence = pvr_apple_take_fence(apple, job);
 	hw = kmalloc(apple->chip->render_job_size, pvr_apple_job_gfp(apple));
 	if (!fence || !hw) {
 		kfree(fence);
@@ -2303,7 +2330,7 @@ struct dma_fence *pvr_apple_submit_job(struct pvr_job *job)
 	struct pvr_apple_fence *fence;
 	s64 irqs_before;
 
-	fence = kzalloc(sizeof(*fence), pvr_apple_job_gfp(apple));
+	fence = pvr_apple_take_fence(apple, job);
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
 	irqs_before = atomic64_read(&apple->irqs);

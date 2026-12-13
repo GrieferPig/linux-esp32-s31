@@ -187,11 +187,17 @@ int pvr_apple_queue_job_init(struct pvr_job *job, u64 drm_client_id)
 	queue = pvr_context_get_queue_for_job(job->ctx, job->type);
 	if (!queue)
 		return -EINVAL;
+	job->apple_fence = pvr_apple_job_fence_alloc();
+	if (!job->apple_fence)
+		return -ENOMEM;
 	return drm_sched_job_init(&job->base, &queue->entity, 1, THIS_MODULE, drm_client_id);
 }
 
 void pvr_apple_queue_job_cleanup(struct pvr_job *job)
 {
+	/* a job that never ran still holds its fence; one that ran gave it to the firmware's list */
+	kfree(job->apple_fence);
+	job->apple_fence = NULL;
 	if (job->base.s_fence)
 		drm_sched_job_cleanup(&job->base);
 }
