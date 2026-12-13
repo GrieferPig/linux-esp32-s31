@@ -644,6 +644,7 @@
 			rear-enable-gpios = <&gpio 192 0>;
 			front-enable-gpios = <&gpio 194 1>;
 			apple,sensor-type = <6>;
+			rotation = <180>;
 		};
 
 		/*

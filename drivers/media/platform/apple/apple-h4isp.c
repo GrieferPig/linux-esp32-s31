@@ -76,6 +76,7 @@
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
 #include <media/v4l2-event.h>
+#include <media/v4l2-fwnode.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-sg.h>
 #include <media/videobuf2-v4l2.h>
@@ -2142,6 +2143,7 @@ static int h4isp_cam_register(struct h4isp *isp, unsigned int ch)
 	struct h4isp_cam *cam = &isp->cams[ch];
 	struct video_device *vdev = &cam->vdev;
 	struct vb2_queue *q = &cam->queue;
+	struct v4l2_fwnode_device_properties props;
 	unsigned int i;
 	int ret;
 
@@ -2166,11 +2168,17 @@ static int h4isp_cam_register(struct h4isp *isp, unsigned int ch)
 	v4l2_ctrl_handler_init(&cam->ctrls, 3 + H4ISP_PICS);
 	v4l2_ctrl_new_std_menu(&cam->ctrls, NULL, V4L2_CID_CAMERA_ORIENTATION,
 			       V4L2_CAMERA_ORIENTATION_EXTERNAL, 0, cam->desc->orientation);
-	/*
-	 * both pictures come out upright with the screen in its landscape
-	 * scanout, the front one unmirrored (seen on the iPad, 2026-11-10)
-	 */
-	v4l2_ctrl_new_std(&cam->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 0, 0, 1, 0);
+	ret = v4l2_fwnode_device_parse(isp->dev, &props);
+	if (ret)
+		goto err_ctrls;
+
+	/* The ISP shares rotation; orientation belongs to each camera. */
+	props.orientation = V4L2_FWNODE_PROPERTY_UNSET;
+	if (props.rotation == V4L2_FWNODE_PROPERTY_UNSET)
+		props.rotation = 0;
+	ret = v4l2_ctrl_new_fwnode_properties(&cam->ctrls, NULL, &props);
+	if (ret)
+		goto err_ctrls;
 	v4l2_ctrl_new_std(&cam->ctrls, &h4isp_ctrl_ops, V4L2_CID_EXPOSURE_AUTO_PRIORITY,
 			  0, 1, 1, 1);
 	cam->pic[0] = v4l2_ctrl_new_int_menu(&cam->ctrls, &h4isp_ctrl_ops,
