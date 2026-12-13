@@ -280,6 +280,8 @@ struct apple_z2_n1_info {
  *			packet; 0 for no limit
  * @surface_wait_ms:	time the firmware needs after the ready interrupt
  *			before it reports its surface descriptor
+ * @keep_reported_mode:	read report 0xbf and write the firmware's value back
+ *			instead of writing the active touch mode
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -293,6 +295,7 @@ struct apple_z2_chip_info {
 	unsigned int upload_hz;	/* firmware upload clock, if above the device's */
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
 	unsigned int surface_wait_ms;
+	bool keep_reported_mode;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -2496,8 +2499,14 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 		return error;
 	if (status || len != sizeof(repbf))
 		return -EPROTO;
-	/* The iPad 8 writes back the mode its firmware reports. */
-	if (apple_z2_is_j171a(z2)) {
+	/*
+	 * The iPad 8 writes back the mode its firmware reports. On J320
+	 * (K1F18,4), the firmware boots with tap-to-wake standby mode
+	 * (9d 31 09 00, bit 12 set), so writing back the reported mode
+	 * leaves scanning parked in standby; write the active touch mode
+	 * (9d 81 09 00) as on J172.
+	 */
+	if (z2->info->keep_reported_mode) {
 		error = apple_z2_read_report_locked(z2, 0xbf, len, "bf-read");
 		if (error)
 			return error;
@@ -6195,6 +6204,7 @@ static const struct apple_z2_chip_info apple_z2_j171a_info = {
 	 * 500 ms "Normal Boot" time before it talks to it.
 	 */
 	.surface_wait_ms = 600,
+	.keep_reported_mode = true,
 };
 
 static const struct apple_z2_chip_info apple_z2_j320_info = {
