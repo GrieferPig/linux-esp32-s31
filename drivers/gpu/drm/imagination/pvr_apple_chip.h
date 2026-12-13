@@ -121,7 +121,7 @@ struct pvr_apple {
 	 * A geometry job reached the firmware since the last fragment job (or
 	 * its start): only then does the next Start3D find a free list
 	 */
-	bool geom_pending;
+	unsigned int geom_pending;
 	spinlock_t event_lock;		/* event ring consumer, frag_events */
 	dma_addr_t vm_root;		/* page-table root GPU context 0 runs on */
 

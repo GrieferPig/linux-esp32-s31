@@ -238,6 +238,11 @@ static inline u32 rd32(const u8 *base, u32 offset)
 	       (u32)base[offset + 3] << 24;
 }
 
+static inline u64 rd64(const u8 *base, u32 offset)
+{
+	return (u64)rd32(base, offset) | ((u64)rd32(base, offset + 4) << 32);
+}
+
 /* Firmware VA of a heap offset */
 static inline u32 fw_va(u32 offset)
 {
@@ -709,10 +714,20 @@ static void build_render_queue(u8 *heap, unsigned int engine)
 #define R_3D_SLOT1_CMD		(R_3D_SLOT1_BASE + 0x0000u)
 #define R_3D_SLOT1_USEQ		(R_3D_SLOT1_BASE + 0x1000u)
 #define R_3D_SLOT1_CHANNEL	(R_3D_SLOT1_BASE + 0x2000u)
+#define R_3D_SLOT1_PM		(R_3D_SLOT1_BASE + 0x2400u)
 #define R_3D_SLOT1_SIZE		0x3000u
 
-static_assert(2 * R_SIZE + R_3D_SLOT1_SIZE <= HEAP_GEOM_FRAG_SIZE,
-	      "3D slot 1 overruns HEAP_GEOM_FRAG");
+/* Second TA + PM + free-list scene slot inside the unused tail of HEAP_GEOM_FRAG */
+#define R_TA_SLOT1_BASE		(R_3D_SLOT1_BASE + R_3D_SLOT1_SIZE)
+#define R_TA_SLOT1_CMD		(R_TA_SLOT1_BASE + 0x0000u)
+#define R_TA_SLOT1_USEQ		(R_TA_SLOT1_BASE + 0x1000u)
+#define R_TA_SLOT1_PM_SLOT	(R_TA_SLOT1_BASE + 0x2000u)
+#define R_TA_SLOT1_FREE_LIST	(R_TA_SLOT1_BASE + 0x2400u)
+#define R_TA_SLOT1_CHANNEL	(R_TA_SLOT1_BASE + 0x2800u)
+#define R_TA_SLOT1_SIZE		0x3000u
+
+static_assert(2 * R_SIZE + R_3D_SLOT1_SIZE + R_TA_SLOT1_SIZE <= HEAP_GEOM_FRAG_SIZE,
+	      "scene slot 1 overruns HEAP_GEOM_FRAG");
 
 /*
  * Monotonic DAG stamp token for joint submit (cmd +0x550 / +0x8a4, TA type-5
@@ -743,8 +758,13 @@ void pvr_apple_g10p_build_ta(u8 *heap)
  */
 void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_ta_job *job)
 {
-	u32 b = render_base(0), cmd = b + R_CMD, useq = b + R_USEQ, u = useq;
-	u32 slot = b + R_PM_SLOT, fl = b + R_FREE_LIST, ctx = b + R_CTX, chan = b + R_CHANNEL;
+	u32 b = render_base(0), ctx = b + R_CTX;
+	bool s1 = job->scene != 0;
+	u32 cmd = s1 ? R_TA_SLOT1_CMD : (b + R_CMD);
+	u32 useq = s1 ? R_TA_SLOT1_USEQ : (b + R_USEQ), u = useq;
+	u32 slot = s1 ? R_TA_SLOT1_PM_SLOT : (b + R_PM_SLOT);
+	u32 fl = (!job->shared_fl && s1) ? R_TA_SLOT1_FREE_LIST : (b + R_FREE_LIST);
+	u32 chan = s1 ? R_TA_SLOT1_CHANNEL : (b + R_CHANNEL);
 	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(0, 0)), st1 = fw_va(render_stamp(0, 1));
 	u32 work = ring_entries(0) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
 	u32 cidx = (2 * (seq - 1)) % RING_ENTRIES;
@@ -752,11 +772,15 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	u32 obj = cmd + 0xc00;
 	u32 end_at;
 	unsigned int i;
+	bool reuse_fl = job->shared_fl &&
+			(rd32(heap, fl + 0x08) == job->fl_id) &&
+			(rd64(heap, fl + 0x1c) != 0);
 
 	memset(heap + cmd, 0, 0x1000);
 	memset(heap + useq, 0, 0x1000);
 	memset(heap + slot, 0, 0x400);
-	memset(heap + fl, 0, 0x400);
+	if (!reuse_fl)
+		memset(heap + fl, 0, 0x400);
 	memset(heap + chan, 0, 0x400);
 
 	/* Parameter-manager slot: macrotile list, macrotile array, VHEAP table */
@@ -772,25 +796,29 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	 * (+0x30 == PM state +4 == 0). *(fl +0x60) != fl +0 selects the plain
 	 * clear-state path on retirement (fw 0x3422).
 	 */
-	wr64(heap, fl + 0x1c, job->free_list);
-	wr32(heap, fl + 0x24, job->free_list_pages * 4);
-	wr32(heap, fl + 0x28, 0);
-	wr32(heap, fl + 0x2c, job->free_list_pages / 32);
-	wr32(heap, fl + 0x30, 0);
-	wr64(heap, fl + 0x38, job->fl_buf[0]);
-	wr32(heap, fl + 0x40, fw_va(fl + 0x200));
-	wr32(heap, fl + 0x44, job->free_list_pages - 1);
-	wr32(heap, fl + 0x50, fw_va(fl + 0x240));
-	wr32(heap, fl + 0x54, 0x20000);
-	wr64(heap, fl + 0x58, job->fl_buf[1]);
-	wr32(heap, fl + 0x60, fw_va(fl + 0x100));
-	wr32(heap, fl + 0x100, 1);
+	if (!reuse_fl) {
+		wr32(heap, fl + 0x08, job->fl_id);
+		wr64(heap, fl + 0x1c, job->free_list);
+		wr32(heap, fl + 0x24, job->free_list_pages * 4);
+		wr32(heap, fl + 0x28, 0);
+		wr32(heap, fl + 0x2c, job->free_list_pages / 32);
+		wr32(heap, fl + 0x30, 0);
+		wr64(heap, fl + 0x38, job->fl_buf[0]);
+		wr32(heap, fl + 0x40, fw_va(fl + 0x200));
+		wr32(heap, fl + 0x44, job->free_list_pages - 1);
+		wr32(heap, fl + 0x50, fw_va(fl + 0x240));
+		wr32(heap, fl + 0x54, 0x20000);
+		wr64(heap, fl + 0x58, job->fl_buf[1]);
+		wr32(heap, fl + 0x60, fw_va(fl + 0x100));
+		wr32(heap, fl + 0x100, 1);
+	}
 
 	/* Command: type 0 (geometry), registers inline at +0x30 / +0x88 / +0x3b4 */
 	wr32(heap, cmd + 0x000, 0);
 	wr64(heap, cmd + 0x004, seq);
 	wr32(heap, cmd + 0x00c, 0);			/* context id */
 	wr32(heap, cmd + 0x014, fw_va(ctx));
+	wr32(heap, cmd + 0x018, job->fl_id);		/* free-list id (fw 0xc382) */
 	wr32(heap, cmd + 0x020, fw_va(fl));
 	wr32(heap, cmd + 0x024, fw_va(slot));
 	for (i = 0; i < 11; i++)
@@ -814,6 +842,7 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, u + 0x14, fw_va(HEAP_UNIT_STATE_0) + 4);
 	wr32(heap, u + 0x18, fw_va(chan));
 	wr32(heap, u + 0x1c, 0);			/* context id */
+	wr32(heap, u + 0x28, job->fl_id);		/* free-list id (fw 0xe198) */
 	wr32(heap, u + 0x34, 0);
 	wr32(heap, u + 0x3c, c + 0x474);
 	wr32(heap, u + 0x40, c + 0x56c);
@@ -849,7 +878,7 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	 */
 	wr32(heap, obj + 0x00, 5);
 	wr32(heap, obj + 0x04, 0);
-	wr32(heap, obj + 0x08, 0);
+	wr32(heap, obj + 0x08, job->fl_id);
 	wr32(heap, obj + 0x0c, fw_va(fl));
 	wr32(heap, obj + 0x10, token);
 
@@ -880,12 +909,16 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 {
 	u32 b = render_base(1);
 	bool slot1 = job->joint && !(seq & 1u);
+	bool s1 = job->scene != 0;
 	u32 cmd = slot1 ? R_3D_SLOT1_CMD : (b + R_CMD);
 	u32 useq = slot1 ? R_3D_SLOT1_USEQ : (b + R_USEQ);
 	u32 chan = slot1 ? R_3D_SLOT1_CHANNEL : (b + R_CHANNEL);
+	u32 pm_cnt = slot1 ? R_3D_SLOT1_PM : (b + R_PM_SLOT);
 	u32 u = useq, ctx = b + R_CTX;
 	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(1, 0)), st1 = fw_va(render_stamp(1, 1));
-	u32 slot = fw_va(render_base(0) + R_PM_SLOT), fl = fw_va(render_base(0) + R_FREE_LIST);
+	u32 slot = fw_va(s1 ? R_TA_SLOT1_PM_SLOT : (render_base(0) + R_PM_SLOT));
+	u32 fl = fw_va((!job->shared_fl && s1) ? R_TA_SLOT1_FREE_LIST :
+						 (render_base(0) + R_FREE_LIST));
 	u32 units = fw_va(HEAP_UNIT_STATE_1) + 8;
 	u32 work = ring_entries(1) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
 	u32 token = job->joint ? g10p_joint_token(seq) : seq;
@@ -895,7 +928,7 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 
 	memset(heap + cmd, 0, 0x1000);
 	memset(heap + useq, 0, 0x1000);
-	memset(heap + b + R_PM_SLOT, 0, 0x400);
+	memset(heap + pm_cnt, 0, 0x400);
 	memset(heap + chan, 0, 0x400);
 
 	/* Command: type 1 (fragment), registers inline at +0x68 / +0x100 / +0x3b0 */
@@ -930,6 +963,7 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, u + 0x20, fw_va(chan));
 	wr32(heap, u + 0x24, c);
 	wr32(heap, u + 0x28, 0);			/* context id */
+	wr32(heap, u + 0x34, job->fl_id);		/* free-list id (fw 0xe7e0) */
 	wr32(heap, u + 0x48, c + 0x748);
 	wr32(heap, u + 0x4c, c + 0x8c0);
 	wr32(heap, u + 0x64, seq);
@@ -948,7 +982,7 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, u + 0x08, st1);
 	wr32(heap, u + 0x0c, token);
 	wr32(heap, u + 0x10, slot);
-	wr32(heap, u + 0x14, fw_va(b + R_PM_SLOT + 0x200));	/* counter */
+	wr32(heap, u + 0x14, fw_va(pm_cnt + 0x200));		/* counter */
 	wr32(heap, u + 0x18, 1);
 	wr32(heap, u + 0x1c, units);
 	wr32(heap, u + 0x20, c + 0x890);
