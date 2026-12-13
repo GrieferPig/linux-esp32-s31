@@ -976,6 +976,7 @@ struct apple_h9p_hw {
 	bool nvmmu_inv_fifo;
 	bool nvmmu_optional;
 	bool j172_bridge_quirk;
+	bool l1ss_enable;
 };
 
 struct apple_h9p_pcie {
@@ -4270,6 +4271,66 @@ static void apple_h9p_port_lost(struct apple_h9p_pcie *pcie, unsigned int port,
 	apple_h9p_disconnect_port(pcie, port);
 }
 
+struct apple_h9p_aspm_ctx {
+	struct apple_h9p_pcie *pcie;
+	int only_port;
+};
+
+static int apple_h9p_enable_aspm(struct pci_dev *pdev, void *data)
+{
+	struct apple_h9p_aspm_ctx *ctx = data;
+	struct apple_h9p_pcie *pcie = ctx->pcie;
+	struct pci_dev *rp;
+	unsigned int port;
+
+	if (!pci_is_pcie(pdev) ||
+	    (pci_pcie_type(pdev) != PCI_EXP_TYPE_ENDPOINT &&
+	     pci_pcie_type(pdev) != PCI_EXP_TYPE_LEG_END))
+		return 0;
+
+	rp = pcie_find_root_port(pdev);
+	if (!rp)
+		return 0;
+
+	port = PCI_SLOT(rp->devfn);
+	if (ctx->only_port >= 0 && port != (unsigned int)ctx->only_port)
+		return 0;
+
+	/*
+	 * Storage on port 0 is configured by the ANS NVMe glue before its
+	 * reset work starts. Ports with a software GPIO clkreq-gpios or an
+	 * explicit DT opt-out cannot gate REFCLK via hardware CLKREQ#.
+	 */
+	if ((!port && pcie->hw->has_nvmmu) ||
+	    port >= pcie->num_ports || pcie->clkreq[port])
+		return 0;
+	if (device_property_present(&rp->dev, "aspm-no-l1") ||
+	    device_property_present(&rp->dev, "aspm-no-l1ss") ||
+	    device_property_present(&pdev->dev, "aspm-no-l1") ||
+	    device_property_present(&pdev->dev, "aspm-no-l1ss"))
+		return 0;
+
+	/*
+	 * Downstream devices must be in D0 before enabling PCI-PM L1 PM
+	 * Substates (PCIe r6.0, sec 5.5.4).
+	 */
+	if (pci_set_power_state_locked(pdev, PCI_D0))
+		return 0;
+	pci_enable_link_state_locked(pdev, PCIE_LINK_STATE_ALL);
+	return 0;
+}
+
+static void apple_h9p_configure_aspm(struct apple_h9p_pcie *pcie, int only_port)
+{
+	struct apple_h9p_aspm_ctx ctx = {
+		.pcie = pcie,
+		.only_port = only_port,
+	};
+
+	if (IS_ENABLED(CONFIG_PCIEASPM) && pcie->hw->l1ss_enable)
+		pci_walk_bus(pcie->bridge->bus, apple_h9p_enable_aspm, &ctx);
+}
+
 /*
  * Runs when the system is up again, so the endpoint's power control works.
  * The devices of the port resumed without their hardware: their drivers have
@@ -4321,6 +4382,7 @@ static void apple_h9p_recover_ports_work(struct work_struct *work)
 			pci_dev_put(rp);
 		}
 		pci_rescan_bus(pcie->bridge->bus);
+		apple_h9p_configure_aspm(pcie, port);
 		pci_unlock_rescan_remove();
 		dev_info(pcie->dev, "port %u back after an endpoint power cycle\n",
 			 port);
@@ -4904,6 +4966,8 @@ static int apple_h9p_pcie_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	apple_h9p_configure_aspm(pcie, -1);
+
 	if (pcie->late_ports)
 		schedule_delayed_work(&pcie->late_work,
 				      msecs_to_jiffies(S8003_LATE_PORT_RETRY_MS));
@@ -4932,6 +4996,7 @@ static const struct apple_h9p_hw apple_h9p_hw_t8011 = {
 	.has_phy = true,
 	.has_nvmmu = true,
 	.nvmmu_optional = true,
+	.l1ss_enable = true,
 };
 
 static const struct apple_h9p_hw apple_h9p_hw_t8010 = {
@@ -4946,6 +5011,7 @@ static const struct apple_h9p_hw apple_h9p_hw_t8010 = {
 	.has_phy_ip = true,
 	.has_nvmmu = true,
 	.port3_link_events = true,
+	.l1ss_enable = true,
 };
 
 static const struct apple_h9p_hw apple_h9p_hw_j172 = {
@@ -4961,6 +5027,7 @@ static const struct apple_h9p_hw apple_h9p_hw_j172 = {
 	.has_nvmmu = true,
 	.port3_link_events = true,
 	.j172_bridge_quirk = true,
+	.l1ss_enable = true,
 };
 
 /*
@@ -4975,6 +5042,7 @@ static const struct apple_h9p_hw apple_h9p_hw_t8015 = {
 	.has_clocks = true,
 	.has_phy = true,
 	.has_phy_ip = true,
+	.l1ss_enable = true,
 	.phy_tunables = H9P_TUNABLES(t8015_phy_tunables),
 	.common_tunables = H9P_TUNABLES(t8015_rc_common_tunables),
 	.config_tunables = H9P_TUNABLES(t8015_config_tunables),
