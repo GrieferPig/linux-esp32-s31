@@ -10,20 +10,23 @@ maintainers:
   - Chris Durham <47431093+cDurham@users.noreply.github.com>
 
 description: |
-  The display subsystem of the Apple A7 SoC (S5L8960X) as the iPads use it:
-  "disp0" (compatible "adbe0,s5l8960x") and "displayport" in the Apple
-  device tree. The bootloader leaves the display pipe, the back end with
-  its timing generator, the eDP transmitter and the panel running, and the
-  picture is scanned out of the bootloader's framebuffer, which a
-  simple-framebuffer node describes. Powering the display's domains off
-  resets all three blocks; this node lets the operating system save their
-  state before system sleep and restore it on wake.
+  The display subsystem of the Apple A7 SoC (S5L8960X): "disp0" (compatible
+  "adbe0,s5l8960x") and, on the boards with an eDP panel, "displayport" in
+  the Apple device tree. The bootloader leaves the display pipe, the back
+  end with its timing generator, the panel link and the panel running, with
+  the picture scanned out of the bootloader's framebuffer, which a
+  simple-framebuffer node describes. The pipe reads a layer's picture
+  through page tables of its own, so the operating system can show any
+  pages. Powering the display's domains off resets all blocks; with the
+  eDP transmitter described, the operating system can save their state
+  before system sleep and restore it on wake.
 
 properties:
   compatible:
     const: apple,s5l8960x-display-pipe
 
   reg:
+    minItems: 2
     items:
       - description: The display pipe.
       - description:
@@ -31,26 +34,40 @@ properties:
       - description: The eDP transmitter.
 
   reg-names:
+    minItems: 2
     items:
       - const: adp
       - const: be
       - const: dp
 
+  interrupts:
+    items:
+      - description: The display pipe.
+      - description: The back end.
+
   power-domains:
+    minItems: 1
     items:
       - description: The display pipe's and the back end's domain (DISP0).
       - description: The eDP transmitter's domain (DP).
+
+  lcd-supply:
+    description: The panel's supply, which is off during system sleep.
 
 required:
   - compatible
   - reg
   - reg-names
+  - interrupts
   - power-domains
 
 additionalProperties: false
 
 examples:
   - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
     soc {
         #address-cells = <2>;
         #size-cells = <2>;
@@ -61,6 +78,10 @@ examples:
                   <0x2 0x06300000 0x0 0x100000>,
                   <0x2 0x06500000 0x0 0x2000>;
             reg-names = "adp", "be", "dp";
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 64 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 66 IRQ_TYPE_LEVEL_HIGH>;
             power-domains = <&ps_disp0>, <&ps_dp>;
+            lcd-supply = <&panel_ldo>;
         };
     };
