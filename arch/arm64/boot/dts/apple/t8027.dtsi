@@ -2,9 +2,8 @@
 /*
  * Apple T8027 "A12X/Z" SoC
  *
- * This is an initial compile-only scaffold from the public J420 device
- * tree. It deliberately omits blocks whose Linux representation is not yet
- * established, most importantly PMGR and its power domains.
+ * Addresses, interrupts, and PMGR power domains are verified against the
+ * public iPadOS 18.6.2 (22G100) J320 and J420 device trees.
  *
  * Copyright (c) 2026, Mohammad Al Akkaoui
  */
@@ -159,23 +158,31 @@
 		nonposted-mmio;
 		ranges;
 
+		pmgr: power-management@23b000000 {
+			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
+				     "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x3b000000 0x0 0x8c000>;
+		};
+
 		/*
-		 * The public ADT identifies the interrupt controller generically
-		 * as aic,1, but its aic-version is 2 and it has separate core and
-		 * event register ranges.
+		 * Public J320/J420 ADTs list compatible = "aic,1" with
+		 * aic-version = 2 and reg[1] = 0x23b108000 (aic-timebase),
+		 * matching T8020 and T8030 AIC1 rather than M1 Pro/Max AIC2.
 		 */
 		aic: interrupt-controller@23b100000 {
-			compatible = "apple,t8027-aic", "apple,aic2";
-			reg = <0x2 0x3b100000 0x0 0x8000>,
-			      <0x2 0x3b108000 0x0 0x1000>;
-			reg-names = "core", "event";
+			compatible = "apple,t8027-aic", "apple,aic";
+			reg = <0x2 0x3b100000 0x0 0x8000>;
 			#interrupt-cells = <3>;
 			interrupt-controller;
+			power-domains = <&ps_aic>;
 		};
 
 		pinctrl_ap: pinctrl@23c100000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
 			reg = <0x2 0x3c100000 0x0 0x100000>;
+			power-domains = <&ps_gpio>;
 
 			gpio-controller;
 			#gpio-cells = <2>;
@@ -200,6 +207,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 457 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -211,6 +219,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 458 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -222,6 +231,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 459 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -233,6 +243,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 460 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -244,6 +255,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 461 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c4>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -256,6 +268,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>;
+			power-domains = <&ps_spi3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -267,9 +280,9 @@
 			reg-io-width = <4>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 435 IRQ_TYPE_LEVEL_HIGH>;
-			/* Use the bootloader-enabled clocks for now. */
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart0>;
 			status = "disabled";
 		};
 
@@ -281,6 +294,7 @@
 			interrupts = <AIC_IRQ 438 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart3>;
 			status = "disabled";
 		};
 
@@ -292,7 +306,16 @@
 			interrupts = <AIC_IRQ 441 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart6>;
 			status = "disabled";
+		};
+
+		pmgr_mini: power-management@23d200000 {
+			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
+				     "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x3d200000 0x0 0x8c000>;
 		};
 
 		wdt: watchdog@23d2b0000 {
@@ -314,3 +337,5 @@
 			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
 };
+
+#include "t8027-pmgr.dtsi"
