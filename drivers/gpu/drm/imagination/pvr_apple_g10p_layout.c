@@ -698,6 +698,37 @@ static void build_render_queue(u8 *heap, unsigned int engine)
 	wr64(heap, ctx + CTX_CANCEL, ~0ull);
 }
 
+/*
+ * Second 3D record slot inside the unused tail of HEAP_GEOM_FRAG
+ * (0x10000..0x17fff): with joint submit, a fragment job is written as soon as
+ * its geometry job is submitted, while the firmware may still be retiring the
+ * previous fragment job. Alternating two 3D cmd/useq/channel slots prevents
+ * overwriting an in-flight retirement record.
+ */
+#define R_3D_SLOT1_BASE		(HEAP_GEOM_FRAG + 2 * R_SIZE)
+#define R_3D_SLOT1_CMD		(R_3D_SLOT1_BASE + 0x0000u)
+#define R_3D_SLOT1_USEQ		(R_3D_SLOT1_BASE + 0x1000u)
+#define R_3D_SLOT1_CHANNEL	(R_3D_SLOT1_BASE + 0x2000u)
+#define R_3D_SLOT1_SIZE		0x3000u
+
+static_assert(2 * R_SIZE + R_3D_SLOT1_SIZE <= HEAP_GEOM_FRAG_SIZE,
+	      "3D slot 1 overruns HEAP_GEOM_FRAG");
+
+/*
+ * Monotonic DAG stamp token for joint submit (cmd +0x550 / +0x8a4, TA type-5
+ * obj +0x10, FinalizeTA/3D stamps, type-4 CMD_WAIT):
+ *   - bits [31:8] = seq: strictly increasing across all 256-boundaries so
+ *     fw 0x14f38's signed compare (wait_value - *stamp < 1) never wraps early;
+ *   - bits [14:8] = seq & 0x7f: DAG scheduling-pool entryIdx advancing by 1
+ *     mod 128 per job (fw 0x14efa, 0x14ff0);
+ *   - bits [7:0]  = seq & 0xff: matches pvr_apple_frag_retired_seq() low-byte
+ *     watermark polling.
+ */
+static inline u32 g10p_joint_token(u32 seq)
+{
+	return (seq << 8) | (seq & 0xffu);
+}
+
 /* Geometry (TA) queue on work ring 0, command type 0 */
 void pvr_apple_g10p_build_ta(u8 *heap)
 {
@@ -717,6 +748,7 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(0, 0)), st1 = fw_va(render_stamp(0, 1));
 	u32 work = ring_entries(0) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
 	u32 cidx = (2 * (seq - 1)) % RING_ENTRIES;
+	u32 token = job->joint ? g10p_joint_token(seq) : seq;
 	u32 obj = cmd + 0xc00;
 	u32 end_at;
 	unsigned int i;
@@ -770,8 +802,8 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, cmd + 0x464, fw_va(useq));
 	wr32(heap, cmd + 0x548, st0);
 	wr32(heap, cmd + 0x54c, st1);
-	wr32(heap, cmd + 0x550, seq);			/* token */
-	heap[cmd + 0x554] = 0;				/* slot */
+	wr32(heap, cmd + 0x550, token);			/* token */
+	heap[cmd + 0x554] = 0;				/* slot 0 (TA) */
 
 	/* StartTA (0x60 bytes) */
 	wr32(heap, u + 0x00, SKU_START_TA);
@@ -803,7 +835,7 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, u + 0x14, 0);
 	wr32(heap, u + 0x1c, c + 0x474);
 	wr32(heap, u + 0x28, st1);
-	wr32(heap, u + 0x2c, seq);
+	wr32(heap, u + 0x2c, token);
 	wr32(heap, u + 0x30, fw_va(end_at));
 	u += 0x34;
 
@@ -819,7 +851,7 @@ void pvr_apple_g10p_write_ta_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, obj + 0x04, 0);
 	wr32(heap, obj + 0x08, 0);
 	wr32(heap, obj + 0x0c, fw_va(fl));
-	wr32(heap, obj + 0x10, seq);
+	wr32(heap, obj + 0x10, token);
 
 	wr32(heap, b + R_CMDRING + 4 * cidx, c);
 	wr32(heap, b + R_CMDRING + 4 * ((cidx + 1) % RING_ENTRIES), fw_va(obj));
@@ -835,18 +867,29 @@ void pvr_apple_g10p_build_3d(u8 *heap)
 /*
  * Queue fragment job @seq on the geometry engine's parameter-manager slot and
  * free list: Start3D (0x24), wait (0x201), Finalize3D (0x25), End. Finalize
- * writes @seq to the fragment stamp (HEAP_STAMP + 0x20); retirement writes the
- * token to the retirement stamp (HEAP_STAMP + 0x24) after unregistering the
- * free list.
+ * writes @seq (or its DAG token in joint mode) to the fragment stamp
+ * (HEAP_STAMP + 0x20); retirement writes the token to the retirement stamp
+ * (HEAP_STAMP + 0x24) after unregistering the free list.
+ *
+ * When @job->joint is set, prepend a type-4 stamp-wait object (0x1c bytes,
+ * fw 0x14da6 -> 0x14ef2) ahead of the 3D command on R_CMDRING so the firmware
+ * holds Start3D until TA's FinalizeTA stamp (st1) reaches @job->wait_ta_seq,
+ * and alternate two 3D record slots so an earlier retirement is never clobbered.
  */
 void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_3d_job *job)
 {
-	u32 b = render_base(1), cmd = b + R_CMD, useq = b + R_USEQ, u = useq;
-	u32 ctx = b + R_CTX, chan = b + R_CHANNEL;
+	u32 b = render_base(1);
+	bool slot1 = job->joint && !(seq & 1u);
+	u32 cmd = slot1 ? R_3D_SLOT1_CMD : (b + R_CMD);
+	u32 useq = slot1 ? R_3D_SLOT1_USEQ : (b + R_USEQ);
+	u32 chan = slot1 ? R_3D_SLOT1_CHANNEL : (b + R_CHANNEL);
+	u32 u = useq, ctx = b + R_CTX;
 	u32 c = fw_va(cmd), st0 = fw_va(render_stamp(1, 0)), st1 = fw_va(render_stamp(1, 1));
 	u32 slot = fw_va(render_base(0) + R_PM_SLOT), fl = fw_va(render_base(0) + R_FREE_LIST);
 	u32 units = fw_va(HEAP_UNIT_STATE_1) + 8;
 	u32 work = ring_entries(1) + ((seq - 1) % RING_ENTRIES) * RING_ENTRY_STRIDE;
+	u32 token = job->joint ? g10p_joint_token(seq) : seq;
+	u8 work_slot = job->joint ? 1 : 0;
 	u32 end_at;
 	unsigned int i;
 
@@ -871,8 +914,8 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 		wr32(heap, cmd + 0x3b0 + 4 * i, job->regs32[i]);
 	wr32(heap, cmd + 0x89c, st0);
 	wr32(heap, cmd + 0x8a0, st1);
-	wr32(heap, cmd + 0x8a4, seq);			/* token */
-	heap[cmd + 0x8a8] = 0;				/* slot */
+	wr32(heap, cmd + 0x8a4, token);			/* token */
+	heap[cmd + 0x8a8] = work_slot;			/* slot */
 	wr32(heap, cmd + 0x8b4, seq);
 
 	/* Start3D (0x74 bytes) */
@@ -903,7 +946,7 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	wr32(heap, u + 0x00, SKU_FINALIZE_3D);
 	wr32(heap, u + 0x04, seq);
 	wr32(heap, u + 0x08, st1);
-	wr32(heap, u + 0x0c, seq);
+	wr32(heap, u + 0x0c, token);
 	wr32(heap, u + 0x10, slot);
 	wr32(heap, u + 0x14, fw_va(b + R_PM_SLOT + 0x200));	/* counter */
 	wr32(heap, u + 0x18, 1);
@@ -921,8 +964,35 @@ void pvr_apple_g10p_write_3d_job(u8 *heap, u32 seq, const struct pvr_apple_g10p_
 	u += 4;
 	wr32(heap, cmd + 0x018, (u - useq + 63) & ~63u);
 
-	wr32(heap, b + R_CMDRING + 4 * ((seq - 1) % RING_ENTRIES), c);
-	write_work_entry(heap, work, 1, b + R_QUEUE, seq % RING_ENTRIES, 0);
+	if (job->joint) {
+		u32 cidx = (2 * (seq - 1)) % RING_ENTRIES;
+		u32 wait = cmd + 0xc00;
+
+		/*
+		 * Type-4 stamp-wait object (0x1c bytes, fw 0x14da6 -> 0x14ef2):
+		 *   +0x00: type = 4
+		 *   +0x04: stamp_fw_va (TA FinalizeTA stamp st1)
+		 *   +0x08: wait_value (monotonic TA DAG token)
+		 *   +0x0c: producer_slot = 0 (TA work slot for DAG link)
+		 *   +0x10: consumer token (3D DAG token)
+		 *   +0x14: reserved = 0
+		 *   +0x18: flags = 0 (link DAG edge when producer not yet done)
+		 */
+		wr32(heap, wait + 0x00, 4);
+		wr32(heap, wait + 0x04, fw_va(render_stamp(0, 1)));
+		wr32(heap, wait + 0x08, g10p_joint_token(job->wait_ta_seq));
+		wr32(heap, wait + 0x0c, 0);
+		wr32(heap, wait + 0x10, token);
+		wr32(heap, wait + 0x14, 0);
+		wr32(heap, wait + 0x18, 0);
+
+		wr32(heap, b + R_CMDRING + 4 * cidx, fw_va(wait));
+		wr32(heap, b + R_CMDRING + 4 * ((cidx + 1) % RING_ENTRIES), c);
+		write_work_entry(heap, work, 1, b + R_QUEUE, (cidx + 2) % RING_ENTRIES, work_slot);
+	} else {
+		wr32(heap, b + R_CMDRING + 4 * ((seq - 1) % RING_ENTRIES), c);
+		write_work_entry(heap, work, 1, b + R_QUEUE, seq % RING_ENTRIES, 0);
+	}
 }
 
 /*
