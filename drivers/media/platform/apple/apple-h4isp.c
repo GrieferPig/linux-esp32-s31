@@ -2518,12 +2518,35 @@ static const struct of_device_id h4isp_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, h4isp_of_match);
 
+/*
+ * A camera that streams across a system sleep would leave the ISP, its
+ * sensors' supplies and clock powered, and the firmware running into buffers
+ * nobody services, with the userspace that owns the stream frozen.  The ISP
+ * is only powered while a camera streams (or briefly, to discover modes under
+ * isp->lock), so refuse the sleep rather than leak: the stream has to be
+ * stopped first.
+ */
+static int h4isp_suspend(struct device *dev)
+{
+	struct h4isp *isp = dev_get_drvdata(dev);
+	int ret = 0;
+
+	mutex_lock(&isp->lock);
+	if (isp->streaming)
+		ret = -EBUSY;
+	mutex_unlock(&isp->lock);
+	return ret;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(h4isp_pm_ops, h4isp_suspend, NULL);
+
 static struct platform_driver h4isp_driver = {
 	.probe = h4isp_probe,
 	.remove = h4isp_remove,
 	.driver = {
 		.name = "apple-h4isp",
 		.of_match_table = h4isp_of_match,
+		.pm = pm_sleep_ptr(&h4isp_pm_ops),
 	},
 };
 module_platform_driver(h4isp_driver);
