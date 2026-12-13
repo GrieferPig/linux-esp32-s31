@@ -39,6 +39,7 @@
 
 struct ausb_usbphy_hw {
 	void (*errata)(void __iomem *base);
+	bool sig_host;
 };
 
 struct ausb_usbphy {
@@ -76,6 +77,9 @@ static inline void clear32(void __iomem *reg, u32 clear)
 
 static void ausb_phy_write_tunables(struct ausb_usbphy *aphy)
 {
+	if (aphy->hw && aphy->hw->sig_host)
+		mask32(aphy->base + AUSB_SIG, AUSB_SIG_HOST,
+		       aphy->host ? AUSB_SIG_HOST : 0);
 	writel(aphy->host ? aphy->cfg0_host : aphy->cfg0_device,
 	       aphy->base + AUSB_CFG0);
 	writel(aphy->host ? aphy->cfg1_host : aphy->cfg1_device,
@@ -234,8 +238,13 @@ static const struct ausb_usbphy_hw ausb_usbphy_t8020 = {
 	.errata = ausb_phy_errata_t8020,
 };
 
+static const struct ausb_usbphy_hw ausb_usbphy_t8027 = {
+	.sig_host = true,
+};
+
 static const struct of_device_id ausb_usbphy_of_match[] = {
 	{ .compatible = "apple,t8020-ausb-phy", .data = &ausb_usbphy_t8020 },
+	{ .compatible = "apple,t8027-ausb-phy", .data = &ausb_usbphy_t8027 },
 	{ .compatible = "apple,ausb-phy" },
 	{},
 };
