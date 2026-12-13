@@ -937,6 +937,7 @@ static int s5l_card_probe(struct platform_device *pdev)
 static struct platform_driver s5l_card_driver = {
 	.driver = {
 		.name = "s5l-audio-card",
+		.pm = &snd_soc_pm_ops,
 	},
 	.probe = s5l_card_probe,
 };
