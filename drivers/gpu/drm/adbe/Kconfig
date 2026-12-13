@@ -19,3 +19,28 @@ config DRM_APPLE_ADBE
 	  the panel back after a sleep with its supply off.
 
 	  If M is selected, the module is called apple_adbe_drm.
+
+config DRM_APPLE_ADBE_H4
+	tristate "DRM support for the Apple A7 display pipe"
+	depends on DRM && OF && ARM64 && MMU && PM
+	depends on ARCH_APPLE || COMPILE_TEST
+	default ARCH_APPLE
+	select APERTURE_HELPERS
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_KMS_HELPER
+	select FB_IOMEM_HELPERS if DRM_FBDEV_EMULATION
+	help
+	  KMS driver for the display pipe (disp0) of the Apple A7 SoC
+	  (S5L8960X), as used in the iPad Air, the iPad mini 2 and 3 and the
+	  iPhone 5s. It adopts the mode the bootloader leaves running, takes
+	  the display over from simpledrm, and adds page flips and vblank
+	  interrupts. Framebuffers are ordinary pages, which the pipe reads
+	  through its own page tables. It never programs timings or clocks.
+
+	  On the iPads it also saves the display controller's registers
+	  before system sleep and writes them back on wake, so that the
+	  display power domains go off in sleep; the device trees of those
+	  boards rely on it to bring the picture back on wake.
+
+	  If M is selected, the module is called apple_adbe_h4_drm.
