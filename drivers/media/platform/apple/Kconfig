@@ -8,6 +8,7 @@ config VIDEO_APPLE_H4ISP
 	depends on VIDEO_DEV
 	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on HAS_DMA && OF && COMMON_CLK
+	select V4L2_FWNODE
 	select VIDEOBUF2_DMA_SG
 	select GENERIC_ALLOCATOR
 	help
