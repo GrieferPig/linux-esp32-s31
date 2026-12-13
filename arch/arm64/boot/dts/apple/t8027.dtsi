@@ -14,6 +14,7 @@
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/apple.h>
 #include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	interrupt-parent = <&aic>;
@@ -73,73 +74,113 @@
 		cpu_e0: cpu@0 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x0>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e1: cpu@1 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x1>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e2: cpu@2 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x2>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e3: cpu@3 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x3>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p0: cpu@10100 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10100>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p1: cpu@10101 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10101>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p2: cpu@10102 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10102>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p3: cpu@10103 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10103>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -157,12 +198,229 @@
 		};
 	};
 
+	/*
+	 * Performance states from the live J320 iBoot runtime ADT
+	 * (voltage-states1-sram for E-cluster, voltage-states5-sram for
+	 * P-cluster). opp-level is 1-based hardware pstate; state 1 of each
+	 * cluster (528 MHz E / 504 MHz P) is omitted as on T8020 because a
+	 * switch to pstate 1 never reports completion in DVFS_STATUS.
+	 */
+	tempest_opp: opp-table-0 {
+		compatible = "operating-points-v2";
+		opp02 {
+			opp-hz = /bits/ 64 <804000000>;
+			opp-level = <2>;
+			opp-microvolt = <665000>;
+			clock-latency-ns = <140000>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <1056000000>;
+			opp-level = <3>;
+			opp-microvolt = <731000>;
+			clock-latency-ns = <105000>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <1308000000>;
+			opp-level = <4>;
+			opp-microvolt = <800000>;
+			clock-latency-ns = <115000>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <1572000000>;
+			opp-level = <5>;
+			opp-microvolt = <878000>;
+			clock-latency-ns = <125000>;
+		};
+	};
+
+	vortex_opp: opp-table-1 {
+		compatible = "operating-points-v2";
+		opp02 {
+			opp-hz = /bits/ 64 <804000000>;
+			opp-level = <2>;
+			opp-microvolt = <684000>;
+			clock-latency-ns = <140000>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <1176000000>;
+			opp-level = <3>;
+			opp-microvolt = <765000>;
+			clock-latency-ns = <110000>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <1704000000>;
+			opp-level = <4>;
+			opp-microvolt = <887000>;
+			clock-latency-ns = <110000>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <2136000000>;
+			opp-level = <5>;
+			opp-microvolt = <1012000>;
+			clock-latency-ns = <125000>;
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <2316000000>;
+			opp-level = <6>;
+			opp-microvolt = <1065000>;
+			clock-latency-ns = <130000>;
+		};
+		opp07 {
+			opp-hz = /bits/ 64 <2376000000>;
+			opp-level = <7>;
+			opp-microvolt = <1093000>;
+			clock-latency-ns = <130000>;
+		};
+		opp08 {
+			opp-hz = /bits/ 64 <2436000000>;
+			opp-level = <8>;
+			opp-microvolt = <1106000>;
+			clock-latency-ns = <130000>;
+			turbo-mode;
+		};
+		opp09 {
+			opp-hz = /bits/ 64 <2496000000>;
+			opp-level = <9>;
+			opp-microvolt = <1143000>;
+			clock-latency-ns = <130000>;
+			turbo-mode;
+		};
+	};
+
+	thermal-zones {
+		pcpu-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			sustainable-power = <1800>;
+			thermal-sensors = <&tempsensor_acc 0>;
+
+			trips {
+				pcpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				pcpu_alert: pcpu-alert {
+					temperature = <85000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				pcpu-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&pcpu_alert>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		ecpu-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			sustainable-power = <1000>;
+			thermal-sensors = <&tempsensor_acce 0>;
+
+			trips {
+				ecpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				ecpu_alert: ecpu-alert {
+					temperature = <85000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				ecpu-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&ecpu_alert>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tempsensor_pmgr 0>;
+
+			trips {
+				soc_alert: soc-alert {
+					temperature = <90000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				soc-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_alert>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
 		#size-cells = <2>;
 		nonposted-mmio;
 		ranges;
+
+		/*
+		 * Cluster DVFS controllers (ADT /arm-io/pmgr reg[3]/reg[7] and
+		 * reg[12]/reg[16]) and their PMGR voltage rail registers.
+		 *
+		 * Kept disabled until m1n1's cpufreq_init_t8020() is verified
+		 * and enabled for T8027 (clearing PMGR 0x23b0a0000 bits 14:8
+		 * to hand voltage rails to software, and confirming the rail
+		 * offsets 0x23b0a0024 / 0x23b0a0020 live on hardware). Switching
+		 * P-states above boot OPP without rail handover hangs the SoC.
+		 */
+		cpufreq_e: performance-controller@210e20000 {
+			compatible = "apple,t8027-cluster-cpufreq",
+				     "apple,t8020-cluster-cpufreq";
+			reg = <0x2 0x10e20000 0 0x60000>,
+			      <0x2 0x3b0a0024 0 0x4>;
+			#performance-domain-cells = <0>;
+			status = "disabled";
+		};
 
 		/*
 		 * Die temperature sensors (ADT tempsensor0..13):
@@ -174,6 +432,15 @@
 			compatible = "apple,t8020-acce-tempsensor";
 			reg = <0x2 0x10e30000 0x0 0x8000>;
 			#thermal-sensor-cells = <1>;
+			status = "disabled";
+		};
+
+		cpufreq_p: performance-controller@211e20000 {
+			compatible = "apple,t8027-cluster-cpufreq",
+				     "apple,t8020-cluster-cpufreq";
+			reg = <0x2 0x11e20000 0 0x60000>,
+			      <0x2 0x3b0a0020 0 0x4>;
+			#performance-domain-cells = <0>;
 			status = "disabled";
 		};
 
@@ -208,6 +475,7 @@
 		tempsensor_pmgr: tempsensor@23b288000 {
 			compatible = "apple,t8020-pmgr-tempsensor";
 			reg = <0x2 0x3b288000 0x0 0x34000>;
+			#thermal-sensor-cells = <1>;
 			status = "disabled";
 		};
 
