@@ -186,6 +186,8 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put64(agx, B + 0x1a0, fw_va(hb));
 	put64(agx, B + 0x1a8, fw_va(hb));
 	ha = fw_off(get_unaligned_le64(agx->buf + B + 0x188));
+	agx->fwst = st;
+	agx->fault_info = fw_off(get_unaligned_le64(agx->buf + B + 0x190));
 	agx->stats_cp = fw_off(get_unaligned_le64(agx->buf + B + 0x180));
 	agx->gen_fw = fw_off(get_unaligned_le64(agx->buf + B + 0x1b0));
 
@@ -452,6 +454,7 @@ static void agx_fly(struct agx_device *agx, u32 i, struct dma_fence *fence, u32 
 	agx->fl[i].value = value;
 	agx->fl[i].ts_end = agx->ts_next;
 	agx->fl[i].seq = agx->fence_seqno;
+	agx->fl[i].lost = false;
 	spin_unlock_irq(&agx->fence_lock);
 }
 
@@ -839,6 +842,78 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 }
 
 /*
+ * The firmware halted: on an MMU fault or a hung unit it records the
+ * culprit in the fault info (+0 2 for a fault, 1 for a hang; +0x34 the
+ * stage), sends event 4, counts the halt at status +0x10, sets "halted" at
+ * +0x20 and waits for "resume" at +0x30. Then it resets the GPU, drops the
+ * jobs in its units, clears the fault info and goes on with the queues. The
+ * status block is G13's FwStatus, 0x10 further down.
+ *
+ * Every job in flight gets an error and is marked lost: the reset loses
+ * them all, and agx_fw_timeout() fails those whose stamp never lands.
+ */
+static bool agx_recover(struct agx_device *agx, bool event)
+{
+	u32 st = agx->fwst, fi = agx->fault_info, i, n = 0;
+
+	mutex_lock(&agx->rec_lock);
+	/* The event comes first, "halted" a moment later. */
+	for (i = 0; event && i < 100 && !get32(agx, st + 0x20); i++)
+		usleep_range(500, 1000);
+	if (!get32(agx, st + 0x20) || agx->wedged) {
+		mutex_unlock(&agx->rec_lock);
+		return false;
+	}
+	/*
+	 * Nothing may go into the queues until the reset is through: the
+	 * dropped job's stamp comes before the firmware clears its unit
+	 * tables, and a command pushed in between is lost. Taken before the
+	 * jobs are marked, so that every job pushed into the halted firmware
+	 * is marked lost.
+	 */
+	mutex_lock(&agx->q_lock);
+	spin_lock_irq(&agx->fence_lock);
+	for (i = 0; i < AGX_FLIGHTS; i++) {
+		if (agx->fl[i].fence) {
+			dma_fence_set_error(agx->fl[i].fence, -EIO);
+			agx->fl[i].lost = true;
+			n++;
+		}
+	}
+	spin_unlock_irq(&agx->fence_lock);
+	agx->faults++;
+	dev_err_ratelimited(agx->dev,
+			    "GPU halt %u (%s, stage flags %u/%u/%u/%u), %u jobs lost; resuming\n",
+			    agx->faults, get32(agx, fi) == 2 ? "fault" : "hang",
+			    get32(agx, fi + 0x1c), get32(agx, fi + 0x24),
+			    get32(agx, fi + 0x2c), get32(agx, fi + 0x34), n);
+	put32(agx, st + 0x20, 0);
+	wmb();	/* "halted" cleared before "resume" is set */
+	put32(agx, st + 0x30, 1);
+	wmb();	/* and "resume" out before the polls below */
+	for (i = 0; i < 2000 && (get32(agx, st + 0x30) || get32(agx, fi)); i++)
+		usleep_range(500, 1000);
+	/* then the dropped compute jobs' stamps, and time to settle */
+	for (n = 0; n < 100; n++) {
+		u32 k, busy = 0;
+
+		for (k = AGX_FL_CP; k < AGX_FLIGHTS; k++)
+			if (agx->fl[k].fence && !(agx->cp_pend && agx->cp_pend_fl == k) &&
+			    get32(agx, agx->fl[k].stamp) != agx->fl[k].value)
+				busy++;
+		if (!busy)
+			break;
+		usleep_range(500, 1000);
+	}
+	msleep(20);
+	mutex_unlock(&agx->q_lock);
+	if (i == 2000)
+		dev_err(agx->dev, "firmware did not finish the GPU reset\n");
+	mutex_unlock(&agx->rec_lock);
+	return true;
+}
+
+/*
  * Grow requests (event 7: vm slot, buffer slot, counter, TA unit, cookie):
  * a TA job ran out of heap and the firmware stopped its unit. More blocks and
  * the answer let it go on; the answer "not grown" asks for a partial render.
@@ -846,11 +921,15 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 static u32 agx_grow_requests(struct agx_device *agx)
 {
 	u32 st = agx->chan_state[CH_EVENT], w, e, got, handled = 0;
+	bool fault = false;
 
 	mutex_lock(&agx->grow_lock);
 	w = get32(agx, st + 0x20);
 	for (; w < 0x100 && agx->ev_seen != w; agx->ev_seen = (agx->ev_seen + 1) % 0x100) {
 		e = agx->chan_ring[CH_EVENT] + agx->ev_seen * 0x38;
+		/* event 4: the firmware halted on a fault or a hang */
+		if (get32(agx, e) == 4)
+			fault = true;
 		if (get32(agx, e) != 7)
 			continue;
 		/* the buffer manager slot; there is only slot 0 */
@@ -865,6 +944,8 @@ static u32 agx_grow_requests(struct agx_device *agx)
 		handled++;
 	}
 	mutex_unlock(&agx->grow_lock);
+	if (fault)
+		agx_recover(agx, true);
 	return handled;
 }
 
@@ -1429,6 +1510,19 @@ static void agx_dump_trace(struct agx_device *agx)
 	}
 }
 
+/* Is a job in flight that a firmware reset dropped (agx_recover())? */
+static bool agx_any_lost(struct agx_device *agx)
+{
+	bool lost = false;
+	u32 i;
+
+	spin_lock_irq(&agx->fence_lock);
+	for (i = 0; i < AGX_FLIGHTS; i++)
+		lost |= agx->fl[i].fence && agx->fl[i].lost;
+	spin_unlock_irq(&agx->fence_lock);
+	return lost;
+}
+
 void agx_fw_timeout(struct agx_device *agx)
 {
 	struct dma_fence *fence;
@@ -1443,6 +1537,56 @@ void agx_fw_timeout(struct agx_device *agx)
 	if (agx_complete(agx)) {
 		dev_warn(agx->dev, "job finished without an event\n");
 		return;
+	}
+	/*
+	 * Halted without an event seen, or a job the reset lost without a
+	 * stamp: wait for the firmware, then fail the jobs that were in flight
+	 * at the halt without giving up the GPU. Jobs started after the reset
+	 * are left alone: the firmware may still be running them, and failing
+	 * them would hand their memory back while the GPU uses it.
+	 */
+	if (agx_recover(agx, false) || agx_any_lost(agx)) {
+		u32 fi = agx->fault_info, st = agx->fwst, left = 0, k;
+
+		for (i = 0; i < 200 && (get32(agx, st + 0x30) || get32(agx, fi)); i++)
+			usleep_range(10000, 11000);
+		/* the dropped jobs' stamps, and the commands that waited for them */
+		for (k = 0; k < 100; k++) {
+			agx_complete(agx);
+			mutex_lock(&agx->q_lock);
+			agx_pending(agx);
+			mutex_unlock(&agx->q_lock);
+			if (!agx_any_lost(agx))
+				return;
+			usleep_range(10000, 11000);
+		}
+		mutex_lock(&agx->q_lock);
+		if (agx->cp_pend && agx->fl[agx->cp_pend_fl].lost)
+			agx->cp_pend = 0;
+		mutex_unlock(&agx->q_lock);
+		for (i = 0; i < AGX_FLIGHTS; i++) {
+			spin_lock_irq(&agx->fence_lock);
+			fence = agx->fl[i].lost ? agx->fl[i].fence : NULL;
+			if (fence) {
+				agx->fl[i].fence = NULL;
+				agx->fl[i].ts_end = NULL;
+				dma_fence_set_error(fence, -EIO);
+				dma_fence_signal_locked(fence);
+				left++;
+			}
+			spin_unlock_irq(&agx->fence_lock);
+			if (fence)
+				dma_fence_put(fence);
+		}
+		dev_warn(agx->dev,
+			 "after a GPU reset: %u jobs without a stamp failed, firmware %s\n", left,
+			 get32(agx, st + 0x30) || get32(agx, fi) ? "still resetting" : "running");
+		if (!(get32(agx, st + 0x30) || get32(agx, fi))) {
+			mutex_lock(&agx->q_lock);
+			agx_pending(agx);
+			mutex_unlock(&agx->q_lock);
+			return;
+		}
 	}
 	/*
 	 * A TA job that ran out of heap: the firmware keeps the unit stopped
