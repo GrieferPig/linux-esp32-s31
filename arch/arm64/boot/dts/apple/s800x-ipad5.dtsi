@@ -227,6 +227,19 @@
 				     <77 IRQ_TYPE_EDGE_RISING>;
 			apple,tristar = <&tristar>;
 			input-current-limit-microamp = <2400000>;
+			/*
+			 * The ADT charger node's battery charge-current table,
+			 * byte for byte (iOS 16.7.10, the same on J71s, J71t,
+			 * J72s and J72t): three temperature bands (centi-degrees
+			 * C) of three voltage tiers each (mV, mA). iOS charges
+			 * 10-45 C and lowers the current by temperature and
+			 * voltage instead of cutting the USB input.
+			 */
+			apple,charge-currents = [
+				e8 03 dc 05 03 00 00 00 04 10 f5 03 68 10 f5 03 ff ff f5 03
+				dc 05 d0 07 03 00 00 00 04 10 e4 09 68 10 e9 07 ff ff f5 03
+				d0 07 94 11 03 00 00 00 04 10 e4 09 68 10 e4 09 ff ff e9 07
+			];
 
 			/* The charger decides when USB data may come on. */
 			port {
