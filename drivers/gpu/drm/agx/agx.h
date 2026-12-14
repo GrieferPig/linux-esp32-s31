@@ -101,6 +101,9 @@ struct agx_device {
 	bool wedged;
 	u32 ev_seen;	/* event ring entries looked at, see agx_grow_requests() */
 	struct mutex grow_lock;
+	/* firmware status block and fault info, see agx_recover() */
+	u32 fwst, fault_info, faults;
+	struct mutex rec_lock;
 	/* a compute command that waits for the one in the firmware, and its record */
 	u32 cp_pend, cp_pend_fl;
 	struct mutex q_lock;	/* the queues' rings and run messages */
@@ -117,6 +120,7 @@ struct agx_device {
 		u32 stamp, value;
 		u64 seq;
 		u64 *ts_end;	/* end timestamp, written as the fence signals */
+		bool lost;	/* in flight at a firmware halt, see agx_recover() */
 	} fl[AGX_FLIGHTS];
 	/*
 	 * The last compute and the last render job submitted: a job waits for
