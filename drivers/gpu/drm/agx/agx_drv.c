@@ -11,9 +11,9 @@
  *    Sampler heaps are accepted and ignored. Timestamps are the CPU's
  *    ktime in ns as the job starts and as its fence signals.
  *  - Each compute or render command is one scheduler job. Every queue is an entity
- *    on the one scheduler, which runs one job at a time, so the commands
- *    of a submit run in order. In-syncs gate the first, out-syncs get the
- *    last one's fence.
+ *    on the one scheduler. A render runs alone, two compute jobs may be
+ *    in the firmware at once; the commands of a submit run in order.
+ *    In-syncs gate the first, out-syncs get the last one's fence.
  *
  * Copyright (c) 2026 kiki <kieran@lavato.net>
  */
@@ -599,6 +599,7 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct drm_asahi_submit *args = data;
 	struct agx_file *af = file->driver_priv;
+	struct agx_device *agx = to_agx(drm);
 	struct drm_asahi_sync *syncs = NULL;
 	struct agx_job *jobs[MAX_COMMANDS] = {};
 	struct agx_out *outs = NULL;
@@ -662,7 +663,8 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			ret = -ENOMEM;
 			goto out_jobs;
 		}
-		ret = drm_sched_job_init(&jobs[i]->base, &q->entity, 1, q, file->client_id);
+		ret = drm_sched_job_init(&jobs[i]->base, &q->entity,
+					 agx_fw_credits(agx, !!renders[i]), q, file->client_id);
 		if (ret) {
 			kfree(jobs[i]);
 			jobs[i] = NULL;
@@ -694,13 +696,27 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			goto out_jobs;
 	}
 
-	/* Nothing fails from here on. */
+	/*
+	 * Nothing fails from here on. Each job waits for the last job of the
+	 * other kind: a render and a compute job never overlap in the firmware,
+	 * which runs their queues side by side, and neither kind starves the
+	 * other.
+	 */
+	mutex_lock(&agx->dep_lock);
 	for (i = 0; i < n; i++) {
+		bool kind = jobs[i]->render;
+
+		if (agx->last[!kind] && !dma_fence_is_signaled(agx->last[!kind]) &&
+		    drm_sched_job_add_dependency(&jobs[i]->base, dma_fence_get(agx->last[!kind])))
+			dev_warn_once(drm->dev, "job without its order dependency\n");
 		drm_sched_job_arm(&jobs[i]->base);
+		dma_fence_put(agx->last[kind]);
+		agx->last[kind] = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		if (i == n - 1)
 			done = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		drm_sched_entity_push_job(&jobs[i]->base);
 	}
+	mutex_unlock(&agx->dep_lock);
 	mutex_unlock(&af->lock);
 
 	for (i = 0; i < args->out_sync_count; i++) {
@@ -749,16 +765,10 @@ static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 		return agx_vm_run(job->vm, job->stream, job->render);
 	if (start)
 		WRITE_ONCE(*start, ktime_get_ns());
-	/* The previous job has signalled, so nothing reads ts_end now. */
-	spin_lock_irq(&agx->fence_lock);
-	agx->ts_end = agx_ts_ptr(&job->ts[1]);
-	spin_unlock_irq(&agx->fence_lock);
+	/* The job's flight record takes this over, see agx_fly(). */
+	agx->ts_next = agx_ts_ptr(&job->ts[1]);
 	fence = agx_vm_run(job->vm, job->stream, job->render);
-	if (IS_ERR(fence)) {
-		spin_lock_irq(&agx->fence_lock);
-		agx->ts_end = NULL;
-		spin_unlock_irq(&agx->fence_lock);
-	}
+	agx->ts_next = NULL;
 	return fence;
 }
 
@@ -842,6 +852,8 @@ struct agx_device *agx21_asahi_register(struct platform_device *pdev,
 		return agx;
 	agx->dev = dev;
 	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
+	mutex_init(&agx->q_lock);
+	mutex_init(&agx->dep_lock);
 	agx->ipad_memory = m;
 	agx->ipad_transport = transport;
 	agx->buf = m->arena;
@@ -990,6 +1002,8 @@ static int agx_probe(struct platform_device *pdev)
 	agx->dev = dev;
 	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
 	mutex_init(&agx->ctx_lock);
+	mutex_init(&agx->q_lock);
+	mutex_init(&agx->dep_lock);
 
 	agx->segs = of_get_property(dev->of_node, "apple,segment-ranges", &len);
 	agx->nsegs = agx->segs ? len / 32 : 0;
@@ -1032,7 +1046,8 @@ static int agx_probe(struct platform_device *pdev)
 	ret = drm_sched_init(&agx->sched, &(struct drm_sched_init_args){
 		.ops = &agx_sched_ops,
 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
-		.credit_limit = 1,
+		/* a render takes both credits, a compute job one */
+		.credit_limit = 2,
 		.timeout = msecs_to_jiffies(JOB_TIMEOUT_MS),
 		.name = "agx",
 		.dev = dev,

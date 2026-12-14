@@ -425,14 +425,60 @@ static const struct dma_fence_ops agx_fence_ops = {
 };
 
 /*
+ * Scheduler credits of a job, of two: a render runs alone, compute jobs in
+ * pairs. The 21B91 backend's scheduler has one credit and runs one job at
+ * a time.
+ */
+unsigned int agx_fw_credits(struct agx_device *agx, bool render)
+{
+	if (agx->ipad_memory)
+		return 1;
+	return render ? 2 : 1;
+}
+
+/* The compute flight record next to record k */
+static u32 agx_cp_other(u32 k)
+{
+	return 2 * AGX_FL_CP + 1 - k;
+}
+
+/* The job in flight record i is in the firmware; stamp reaching value ends it. */
+static void agx_fly(struct agx_device *agx, u32 i, struct dma_fence *fence, u32 stamp,
+		    u32 value)
+{
+	spin_lock_irq(&agx->fence_lock);
+	agx->fl[i].fence = dma_fence_get(fence);
+	agx->fl[i].stamp = stamp;
+	agx->fl[i].value = value;
+	agx->fl[i].ts_end = agx->ts_next;
+	agx->fl[i].seq = agx->fence_seqno;
+	spin_unlock_irq(&agx->fence_lock);
+}
+
+/*
+ * Two compute commands in its queue crash the firmware, so the second one
+ * waits in the driver and goes in as the first one ends, which saves the
+ * way through the scheduler. Called with q_lock held, from agx_fw_run() and
+ * after every event.
+ */
+static void agx_pending(struct agx_device *agx)
+{
+	if (agx->cp_pend && !READ_ONCE(agx->fl[agx_cp_other(agx->cp_pend_fl)].fence)) {
+		agx_push(agx, &agx->cpq, agx->cp_pend);
+		agx_kick(agx, &agx->cpq, CH_CP, EV);
+		agx->cp_pend = 0;
+	}
+}
+
+/*
  * A compute command in MMU context ctx that runs the CDM control stream at
  * GPU VA stream. args is a zeroed scratch page mapped in that context, for
  * RGX 0x14020. Microsequence as the kext builds it (FUN_fffffff0084d0f08):
  * StartCompute, wait for the CDM interrupt, finalize, end, which writes
  * DONE_STAMP and raises event EV.
  *
- * The scheduler runs one job at a time, so this never overtakes a running
- * one. Returns the job's fence, signalled by agx_complete().
+ * Up to AGX_CP_FLIGHTS compute jobs are in flight, see agx_pending().
+ * Returns the job's fence, signalled by agx_complete().
  */
 struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stream)
 {
@@ -462,11 +508,17 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 	u32 cmd = agx->slot[n % NR_SLOTS].cmd, evc = agx->slot[n % NR_SLOTS].evc;
 	u32 useq = agx->slot[n % NR_SLOTS].useq;
 	u32 scratch = agx->slot[n % NR_SLOTS].scratch;
-	u32 fin = useq + 0x64 + 4;
+	u32 fin = useq + 0x64 + 4, k;
 
 	/* After a timeout the firmware may still own a job slot. */
 	if (agx->wedged)
 		return ERR_PTR(-EIO);
+	/* The scheduler's credits leave a record free, see agx_fw_credits(). */
+	for (k = AGX_FL_CP; k < AGX_FLIGHTS; k++)
+		if (!READ_ONCE(agx->fl[k].fence))
+			break;
+	if (WARN_ON(k == AGX_FLIGHTS))
+		return ERR_PTR(-EBUSY);
 	fence = kzalloc(sizeof(*fence), GFP_KERNEL);
 	if (!fence)
 		return ERR_PTR(-ENOMEM);
@@ -519,15 +571,19 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 
 	dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock, agx->fence_ctx,
 		       ++agx->fence_seqno);
-	spin_lock_irq(&agx->fence_lock);
-	agx->active = dma_fence_get(fence);
-	agx->active_stamp = scratch + 0x10;
-	agx->active_value = DONE_STAMP;
-	spin_unlock_irq(&agx->fence_lock);
-
 	agx->nr_cmds++;
-	agx_push(agx, &agx->cpq, cmd);
-	agx_kick(agx, &agx->cpq, CH_CP, EV);
+	mutex_lock(&agx->q_lock);
+	/* record k is free, so a command that waited for its job can go */
+	agx_pending(agx);
+	agx_fly(agx, k, fence, scratch + 0x10, DONE_STAMP);
+	if (READ_ONCE(agx->fl[agx_cp_other(k)].fence)) {
+		agx->cp_pend = cmd;
+		agx->cp_pend_fl = k;
+	} else {
+		agx_push(agx, &agx->cpq, cmd);
+		agx_kick(agx, &agx->cpq, CH_CP, EV);
+	}
+	mutex_unlock(&agx->q_lock);
 	return fence;
 }
 
@@ -1088,6 +1144,9 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 
 	if (agx->wedged)
 		return ERR_PTR(-EIO);
+	/* The scheduler runs a render alone, see agx_fw_credits(). */
+	if (!agx->ipad_memory && WARN_ON(READ_ONCE(agx->fl[AGX_FL_RENDER].fence)))
+		return ERR_PTR(-EBUSY);
 	if (agx->ipad_memory) {
 		int ret = agx21_render_next_stamp(agx->ipad_transport, &render_stamp);
 
@@ -1150,11 +1209,8 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 
 	dma_fence_init(fence, &agx_fence_ops, &agx->fence_lock, agx->fence_ctx,
 		       ++agx->fence_seqno);
-	spin_lock_irq(&agx->fence_lock);
-	agx->active = dma_fence_get(fence);
-	agx->active_stamp = sc + 0x40;
-	agx->active_value = agx->rn.frag_stamp;
-	spin_unlock_irq(&agx->fence_lock);
+	mutex_lock(&agx->q_lock);
+	agx_fly(agx, AGX_FL_RENDER, fence, sc + 0x40, agx->rn.frag_stamp);
 
 	/*
 	 * InitBuffer {6, ctx, slot, start, flag, descriptor, stamp} before every
@@ -1187,36 +1243,56 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 
 	agx_kick(agx, &agx->taq, CH_TA, EV_TA);
 	agx_kick(agx, &agx->fragq, CH_3D, EV_3D);
-	return fence;
-}
-
-/* Signal the running job's fence if its stamp has landed. */
-static bool agx_complete(struct agx_device *agx)
-{
-	struct dma_fence *fence = NULL;
-	unsigned long flags;
-
-	spin_lock_irqsave(&agx->fence_lock, flags);
-	if (agx->active &&
-	    READ_ONCE(*(u32 *)(agx->buf + agx->active_stamp)) == agx->active_value) {
-		dma_rmb();
-		fence = agx->active;
-		agx->active = NULL;
-		if (agx->ts_end) {
-			WRITE_ONCE(*agx->ts_end, ktime_get_ns());
-			agx->ts_end = NULL;
-		}
-		dma_fence_signal_locked(fence);
-	}
-	spin_unlock_irqrestore(&agx->fence_lock, flags);
-	if (fence)
-		dma_fence_put(fence);
+	mutex_unlock(&agx->q_lock);
 	return fence;
 }
 
 /*
- * The running job timed out. The firmware cannot be reset, so unless the
- * job finished unnoticed this fails it and every later one.
+ * Signal the fences of the jobs whose stamps have landed, the older compute
+ * job first.
+ */
+static bool agx_complete(struct agx_device *agx)
+{
+	struct dma_fence *done[AGX_FLIGHTS];
+	unsigned long flags;
+	u32 i, k, n = 0, cfirst = 0;
+
+	spin_lock_irqsave(&agx->fence_lock, flags);
+	if (agx->fl[AGX_FL_CP].fence && agx->fl[AGX_FL_CP + 1].fence &&
+	    agx->fl[AGX_FL_CP].seq > agx->fl[AGX_FL_CP + 1].seq)
+		cfirst = 1;
+	for (k = 0; k < AGX_FLIGHTS; k++) {
+		struct agx_flight *f;
+		u32 v;
+
+		i = k < AGX_FL_CP ? k : AGX_FL_CP + ((k - AGX_FL_CP) ^ cfirst);
+		f = &agx->fl[i];
+		if (!f->fence)
+			continue;
+		v = READ_ONCE(*(u32 *)(agx->buf + f->stamp));
+		if (i == AGX_FL_RENDER ? (s32)(v - f->value) < 0 : v != f->value)
+			continue;
+		dma_rmb();
+		if (f->ts_end)
+			WRITE_ONCE(*f->ts_end, ktime_get_ns());
+		/*
+		 * Free the record first: the signal frees scheduler credits,
+		 * and agx_fw_run() looks for a free record without this lock.
+		 */
+		done[n] = f->fence;
+		WRITE_ONCE(f->fence, NULL);
+		f->ts_end = NULL;
+		dma_fence_signal_locked(done[n++]);
+	}
+	spin_unlock_irqrestore(&agx->fence_lock, flags);
+	for (i = 0; i < n; i++)
+		dma_fence_put(done[i]);
+	return n;
+}
+
+/*
+ * The oldest job timed out. The firmware cannot be reset, so unless a job
+ * finished unnoticed this fails every job in flight and every later one.
  */
 /*
  * The last firmware trace entries other than the power thread's, which
@@ -1252,6 +1328,7 @@ static void agx_dump_trace(struct agx_device *agx)
 void agx_fw_timeout(struct agx_device *agx)
 {
 	struct dma_fence *fence;
+	u32 i;
 
 	if (agx->ipad_memory) {
 		agx->wedged = true;
@@ -1269,7 +1346,7 @@ void agx_fw_timeout(struct agx_device *agx)
 	 * reset the phone. Report what shared memory holds instead.
 	 */
 	dev_err(agx->dev, "job timed out, GPU wedged; reboot required\n");
-	if (agx->active_stamp == agx->rn.scratch + 0x40 &&
+	if (agx->fl[AGX_FL_RENDER].fence &&
 	    READ_ONCE(*(u32 *)(agx->buf + agx->rn.scratch)) != agx->rn.ta_stamp)
 		dev_err(agx->dev, "render stuck in its TA job\n");
 	dev_err(agx->dev, "stamps: ta %#x of %#x, 3d %#x of %#x\n",
@@ -1277,17 +1354,23 @@ void agx_fw_timeout(struct agx_device *agx)
 		get32(agx, agx->rn.scratch + 0x40), agx->rn.frag_stamp);
 	agx_dump_trace(agx);
 	agx->wedged = true;
-	spin_lock_irq(&agx->fence_lock);
-	fence = agx->active;
-	agx->active = NULL;
-	agx->ts_end = NULL;
-	if (fence) {
-		dma_fence_set_error(fence, -ETIMEDOUT);
-		dma_fence_signal_locked(fence);
+	/* a compute command held back for the failed job never goes in */
+	mutex_lock(&agx->q_lock);
+	agx->cp_pend = 0;
+	mutex_unlock(&agx->q_lock);
+	for (i = 0; i < AGX_FLIGHTS; i++) {
+		spin_lock_irq(&agx->fence_lock);
+		fence = agx->fl[i].fence;
+		agx->fl[i].fence = NULL;
+		agx->fl[i].ts_end = NULL;
+		if (fence) {
+			dma_fence_set_error(fence, -ETIMEDOUT);
+			dma_fence_signal_locked(fence);
+		}
+		spin_unlock_irq(&agx->fence_lock);
+		if (fence)
+			dma_fence_put(fence);
 	}
-	spin_unlock_irq(&agx->fence_lock);
-	if (fence)
-		dma_fence_put(fence);
 }
 
 static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
@@ -1342,6 +1425,9 @@ static void agx_recv(void *cookie, u8 ep, u64 msg)
 	if (msg == MSG_CHECK && READ_ONCE(agx->ready)) {
 		agx_drain(agx);
 		agx_complete(agx);
+		mutex_lock(&agx->q_lock);
+		agx_pending(agx);
+		mutex_unlock(&agx->q_lock);
 	} else if (msg != MSG_CHECK)
 		dev_info(agx->dev, "ep %#x: %#018llx\n", ep, msg);
 }
