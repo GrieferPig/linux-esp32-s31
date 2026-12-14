@@ -1,0 +1,36 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 12.9-inch (4th generation, Wi-Fi + Cellular), J421 iPad8,12
+ *
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
+ */
+
+/dts-v1/;
+
+#include "t8027.dtsi"
+#include "t8027-ipad-pro-2020.dtsi"
+
+/ {
+	compatible = "apple,j421", "apple,t8027", "apple,arm-platform";
+	model = "Apple iPad Pro 12.9-inch (4th generation, Wi-Fi + Cellular)";
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,mushub";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,mushub";
+};
+
+/* The level of the ADT's calibratedMaxCurrent, 13.8 mA */
+&{/soc/spmi@23d180700/pmic@f/backlight@1e00} {
+	max-brightness = <1967>;
+};
+
+/*
+ * Touch (personality K1F18,5, Firmware/J420_Multitouch.im4p) stays off: the
+ * controller's orientation against this board's framebuffer is not
+ * established, so its size and axis properties cannot be set yet.
+ */

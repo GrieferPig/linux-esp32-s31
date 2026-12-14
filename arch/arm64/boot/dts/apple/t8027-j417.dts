@@ -24,6 +24,11 @@
 	brcm,board-type = "apple,mulana";
 };
 
+/* The level of the ADT's calibratedMaxCurrent, 10.9 mA */
+&{/soc/spmi@23d180700/pmic@f/backlight@1e00} {
+	max-brightness = <1941>;
+};
+
 /*
  * Touch personality K1F19,7 (Firmware/J417_Multitouch.im4p, the same on
  * the J417 and J418). The controller reports in the panel's portrait
