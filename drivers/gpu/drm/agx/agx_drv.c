@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * DRM driver for the Apple A12 GPU (AGX G11P). It speaks the
- * Asahi uAPI (include/uapi/drm/asahi_drm.h) where the hardware allows:
+ * DRM driver for the Apple A12, A12X and A12Z GPUs (AGX G11P and G11G). It
+ * speaks the Asahi uAPI (include/uapi/drm/asahi_drm.h) where the hardware
+ * allows:
  *
  *  - USC addresses are relative to AGX_USC_BASE, which the firmware loads
  *    for every context, so queues must use it as usc_exec_base.
@@ -31,6 +32,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/xarray.h>
 
 #include "agx.h"
@@ -142,6 +144,7 @@ static int agx_get_params(struct drm_device *drm, void *data, struct drm_file *f
 	struct agx_device *agx = to_agx(drm);
 	const struct agx_soc_data *soc = agx->soc;
 	struct drm_asahi_get_params *args = data;
+	u32 core_mask;
 	struct drm_asahi_params_global p = {
 		.gpu_generation = 11,
 		.gpu_variant = soc->gpu_variant,
@@ -162,6 +165,13 @@ static int agx_get_params(struct drm_device *drm, void *data, struct drm_file *f
 		p.command_timestamp_frequency_hz = 24000000;
 		p.gpu_revision = 0x10; /* J171 G11P_B0, not XS's B1 */
 	}
+
+	/*
+	 * The A12X enables seven of the G11G's eight cores, the A12Z all
+	 * eight; the board says which where it differs from the SoC's data.
+	 */
+	if (!device_property_read_u32(drm->dev, "apple,gpu-core-mask", &core_mask))
+		p.core_masks[0] = core_mask;
 
 	if (args->param_group || args->pad)
 		return -EINVAL;
@@ -804,7 +814,7 @@ static const struct drm_driver agx_drm_driver = {
 	.dumb_create = drm_gem_shmem_dumb_create,
 	/* Mesa picks its driver by this name; this is the Asahi uAPI. */
 	.name = "asahi",
-	.desc = "Apple A12 GPU",
+	.desc = "Apple A12/A12X/A12Z GPU",
 	.major = 0,
 	.minor = 1,
 };

@@ -58,6 +58,13 @@ properties:
       - 20g81
       - 21b91
 
+  apple,gpu-core-mask:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The GPU cores the chip enables, where the board's chip differs from
+      the SoC's default: the A12X enables seven of the G11G's eight, the
+      A12Z all eight.
+
   apple,g11-core-perf-states:
     $ref: /schemas/types.yaml#/definitions/uint32-array
     description: The GPU's performance states, frequency and voltage pairs.

@@ -1298,13 +1298,20 @@ static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 
 	for (i = 0; i < agx->nsegs; i++) {
 		u64 iova = le64_to_cpu(agx->segs[i].iova);
+		u64 phys = le64_to_cpu(agx->segs[i].phys);
 		u32 size = le32_to_cpu(agx->segs[i].size);
 
+		/* The G11G firmware names its buffers by physical address. */
+		if (bfr->iova >= phys && bfr->iova + bfr->size <= phys + size) {
+			bfr->buffer = devm_memremap(agx->dev, bfr->iova, bfr->size,
+						    MEMREMAP_WB);
+			return PTR_ERR_OR_ZERO(bfr->buffer);
+		}
 		if (bfr->iova < iova || bfr->iova + bfr->size > iova + size)
 			continue;
 
-		bfr->buffer = devm_memremap(agx->dev, le64_to_cpu(agx->segs[i].phys) +
-					    bfr->iova - iova, bfr->size, MEMREMAP_WB);
+		bfr->buffer = devm_memremap(agx->dev, phys + bfr->iova - iova,
+					    bfr->size, MEMREMAP_WB);
 		return PTR_ERR_OR_ZERO(bfr->buffer);
 	}
 
