@@ -85,6 +85,20 @@ properties:
     $ref: video-interface-devices.yaml#/properties/rotation
     description: Common sensor rotation for the rear and front cameras.
 
+  apple,rear-rotation:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 90, 180, 270]
+    description:
+      Per-camera V4L2 sensor rotation override for the rear camera (channel 0)
+      when its mounting rotation differs from the shared rotation property.
+
+  apple,front-rotation:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [0, 90, 180, 270]
+    description:
+      Per-camera V4L2 sensor rotation override for the front camera (channel 1)
+      when its mounting rotation differs from the shared rotation property.
+
   apple,sensor-type:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
