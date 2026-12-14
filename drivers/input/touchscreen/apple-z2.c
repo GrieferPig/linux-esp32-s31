@@ -1586,24 +1586,28 @@ failed:
 
 static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
 {
+    struct device *dev = &hxt->spi->dev;
     struct input_dev *input;
-    int ret;
+    u32 x_mm, y_mm;
+    int abs_max, ret;
 
-    input = devm_input_allocate_device(&hxt->spi->dev);
+    input = devm_input_allocate_device(dev);
     if(!input)
         return -ENOMEM;
 
     hxt->input_dev = input;
 
-    if (hxt->z2_bootloader) {
-        input_set_abs_params(input, ABS_MT_POSITION_X, 0, HXT_ABS_MAX_Z2, 0, 0);
-        input_abs_set_res(input, ABS_MT_POSITION_X, 111);
-        input_set_abs_params(input, ABS_MT_POSITION_Y, 0, HXT_ABS_MAX_Z2, 0, 0);
-        input_abs_set_res(input, ABS_MT_POSITION_Y, 83);
+    abs_max = hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY;
+    input_set_abs_params(input, ABS_MT_POSITION_X, 0, abs_max, 0, 0);
+    input_set_abs_params(input, ABS_MT_POSITION_Y, 0, abs_max, 0, 0);
+    /* the panel's size, before any touchscreen-swapped-x-y, gives units/mm */
+    if (!device_property_read_u32(dev, "touchscreen-x-mm", &x_mm) &&
+        !device_property_read_u32(dev, "touchscreen-y-mm", &y_mm) &&
+        x_mm && y_mm) {
+        input_abs_set_res(input, ABS_MT_POSITION_X, DIV_ROUND_CLOSEST(abs_max, x_mm));
+        input_abs_set_res(input, ABS_MT_POSITION_Y, DIV_ROUND_CLOSEST(abs_max, y_mm));
     } else {
-        input_set_abs_params(input, ABS_MT_POSITION_X, 0, HXT_ABS_MAX_LEGACY, 0, 0);
         input_abs_set_res(input, ABS_MT_POSITION_X, 1);
-        input_set_abs_params(input, ABS_MT_POSITION_Y, 0, HXT_ABS_MAX_LEGACY, 0, 0);
         input_abs_set_res(input, ABS_MT_POSITION_Y, 1);
     }
     input_set_abs_params(input, ABS_MT_WIDTH_MAJOR, 0, 65535, 0, 0);
