@@ -1693,6 +1693,23 @@ static int apple_nvme_alloc_tagsets(struct apple_nvme *anv)
 	return 0;
 }
 
+struct apple_nvme_sart_region {
+	struct apple_nvme *anv;
+	dma_addr_t start;
+	size_t size;
+};
+
+static void apple_nvme_sart_release(void *data)
+{
+	struct apple_nvme_sart_region *region = data;
+	struct apple_nvme *anv = region->anv;
+
+	if (apple_sart_remove_allowed_region(anv->sart, region->start,
+					     region->size))
+		dev_warn(anv->dev, "queue SART entry at %pad was already gone\n",
+			 &region->start);
+}
+
 /*
  * Where the SART is all that stands between ANS and memory, a queue needs an
  * entry of its own, rounded out to the SART's step, or the firmware's fetch
@@ -1702,13 +1719,30 @@ static int apple_nvme_sart_allow(struct apple_nvme *anv, dma_addr_t addr,
 				 size_t size)
 {
 	size_t granule = apple_nvme_sart_granule(anv);
-	dma_addr_t start = ALIGN_DOWN(addr, granule);
+	struct apple_nvme_sart_region *region;
+	int ret;
 
 	if (!anv->hw->sart_filters_queues)
 		return 0;
 
-	return apple_sart_add_allowed_region(anv->sart, start,
-					     ALIGN(addr + size, granule) - start);
+	region = devm_kmalloc(anv->dev, sizeof(*region), GFP_KERNEL);
+	if (!region)
+		return -ENOMEM;
+
+	region->anv = anv;
+	region->start = ALIGN_DOWN(addr, granule);
+	region->size = ALIGN(addr + size, granule) - region->start;
+	ret = apple_sart_add_allowed_region(anv->sart, region->start,
+					    region->size);
+	if (ret)
+		return ret;
+
+	/*
+	 * Registered after the buffer's own devres entry, so the SART entry
+	 * goes before the memory it covers is freed.
+	 */
+	return devm_add_action_or_reset(anv->dev, apple_nvme_sart_release,
+					region);
 }
 
 /*
