@@ -3668,6 +3668,7 @@ struct t16_fixture {
 	bool closed_trim;	/* one TRIM after the data run in the new closed block */
 	bool open_repeat;	/* an open block starts on the summary's last sequence */
 	bool refresh;		/* pages with data answer 0x42, as a package that wants them refreshed */
+	u16 retired_block;	/* when set, every page of it on lane 0 answers 0x45 */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -4030,6 +4031,13 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 	memset(data, 0xff, APPLE_PPN_PAGE_SIZE);
 	memset(oob, 0xff, APPLE_PPN_OOB_SIZE);
 	*status = 0x49;
+	if (f->retired_block && block == f->retired_block && !lane) {
+		/* A retired page has no data phase: the provider hands zeros. */
+		memset(data, 0, APPLE_PPN_PAGE_SIZE);
+		memset(oob, 0, APPLE_PPN_OOB_SIZE);
+		*status = 0x45;
+		return 0;
+	}
 	if (context)
 		return t16_vfl(f, lane, block, page, data, oob, status);
 	if (block >= f->subblocks || t16_usage(f, lane, block))
@@ -4741,7 +4749,21 @@ static void sftl_test_n42_sandisk_read_only(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 
+	/* A block the package retired, which the VFL still lists: a read-only
+	 * scan takes it as holding no records; with a writer it is an error.
+	 */
 	f->ops.program_page = NULL;
+	f->subblocks = N42_SUBBLOCKS;
+	f->retired_block = 300;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->ops.program_page = t16_no_program;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EIO);
+	f->ops.program_page = NULL;
+	f->retired_block = 0;
 	f->subblocks = N42_SUBBLOCKS - 17;
 	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
 	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);

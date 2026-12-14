@@ -92,6 +92,18 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
 }
 
 /*
+ * The SanDisk package (1056 blocks a CAU) answers 49, clean, for pages
+ * whose data phase is not all FF: on the iPhone 5 and, with the same
+ * package, on an iPad mini 1 (linux#333, two blocks of one unit). iBEC
+ * never looks at the data of a 49 page. It is the package that does this,
+ * so a read-only driver takes 49 alone as erased wherever it is fitted.
+ */
+static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
+{
+	return g->caus == 2 && g->blocks == 1056;
+}
+
+/*
  * Program and erase are offered only on the two P105 profiles they were
  * measured on. Any other accepted profile is read-only whatever the
  * platform compatible says.
