@@ -56,6 +56,13 @@ properties:
   connector:
     $ref: /schemas/connector/usb-connector.yaml#
 
+  apple,keep-s0:
+    type: boolean
+    description:
+      The controller leaves system power state S0 on its own and has to be
+      put back whenever it does, as on the A12X/A12Z iPads after a DFU
+      boot. Only for apple,cd321x.
+
   firmware-name:
     description: |
       Should contain the name of the default patch binary
@@ -91,6 +98,16 @@ allOf:
       properties:
         reg:
           maxItems: 1
+
+  - if:
+      properties:
+        compatible:
+          not:
+            contains:
+              const: apple,cd321x
+    then:
+      properties:
+        apple,keep-s0: false
 
 additionalProperties: false
 
