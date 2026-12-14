@@ -46,7 +46,7 @@ struct avd_mem {
 struct avd_dev {
 	struct device *dev;
 	const struct avd_variant *variant;
-	const struct firmware *fw;
+	const u8 *fw_image;
 	void __iomem *control;
 	void __iomem *dma;
 	void __iomem *cpu;
