@@ -265,9 +265,9 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 	apple->perf_state_max = apple->chip->perf_state_max;
 	err = devm_pm_opp_of_add_table(dev);
 	if (apple->chip->fixed_perf_state) {
-		u32 level = pvr_apple_perf_state;
+		u32 level = pvr_apple_perf_state ?: apple->chip->fixed_perf_state_limit;
 
-		if (level <= apple->perf_state_max)
+		if (!level || level == apple->perf_state_max)
 			return;
 		if (level > apple->chip->fixed_perf_state_limit) {
 			dev_warn(dev,
@@ -284,7 +284,7 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 		}
 		dev_pm_opp_put(opp);
 		apple->perf_state_max = level;
-		dev_info(dev, "fixed GPU start state %u requested from the OPP table\n", level);
+		dev_info(dev, "fixed GPU start state %u from the OPP table\n", level);
 		return;
 	}
 	if (err || dev_pm_opp_get_opp_count(dev) <= 0)

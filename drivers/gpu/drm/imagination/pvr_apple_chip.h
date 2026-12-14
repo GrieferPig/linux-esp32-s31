@@ -253,8 +253,8 @@ struct pvr_apple {
  * @perf_state_max: Fastest Fender power state, used without an OPP table.
  * @fixed_perf_state: Start in @perf_state_max unless explicitly overridden.
  *	The host makes no frequency changes while running (no devfreq cooling).
- * @fixed_perf_state_limit: Highest fixed override with a matching OPP.
- *	Zero leaves overrides bounded by @perf_state_max.
+ * @fixed_perf_state_limit: Highest fixed state, and the default one, if it
+ *	has a matching OPP. Zero leaves the chip in @perf_state_max.
  * @compute_slots: Compute jobs the firmware's memory holds at a time.
  * @render_job_size: Bytes @prepare_geom and @prepare_frag fill.
  * @geom_stream: How a geometry job's command stream from userspace is decoded.

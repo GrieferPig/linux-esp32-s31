@@ -5083,6 +5083,10 @@ static unsigned int a8_perf_max = 1;
 module_param(a8_perf_max, uint, 0644);
 MODULE_PARM_DESC(a8_perf_max, "A8: highest GPU performance state for firmware DVFS (1=365 MHz, 2=450 MHz, 3=500 MHz; default 1)");
 
+static unsigned int a7_util_target = 40;
+module_param(a7_util_target, uint, 0644);
+MODULE_PARM_DESC(a7_util_target, "A7: GPU utilisation in percent the firmware's governor aims for (1..100; Apple's is 95; default 40); takes effect on firmware boot");
+
 /*
  * The floor and ceiling the firmware's governor gets, from the start state
  * @q up. Only where the SoC data has the A8's perf records (a8_globals): the
@@ -5255,6 +5259,8 @@ static void t7000_init_build(struct pvr_apple *apple, u32 q)
 		put32(policy + t7000_policy_40[i][0], t7000_policy_40[i][1]);
 	for (i = 0; i < ARRAY_SIZE(t7000_policy_gov); i++)
 		put32(policy + t7000_policy_gov[i][0], t7000_policy_gov[i][1]);
+	if (!soc->a8_globals)
+		put32(policy + 0x72c, clamp(READ_ONCE(a7_util_target), 1u, 100u));
 	put64(policy + 0x1008, arch_timer_read_counter());	/* the governor's last sample */
 
 	put32(control + 0x28, 1);
@@ -8777,14 +8783,13 @@ const struct pvr_apple_chip pvr_apple_chip_s5l8960x = {
 	/*
 	 * No devfreq: on the J85 (iPad mini 2) its state changes time out
 	 * ("Fender power state 3 not reached", "dvfs failed (-110)", 33 in
-	 * 18 minutes of desktop use, one GPU hang), while a boot fixed in
-	 * state 1 ran without one. Fixed higher states have logged PLL5
-	 * relocks, so keep state 1 as the default.
+	 * 18 minutes of desktop use, one GPU hang), while fixed states ran
+	 * without one: state 1, and state 3 for 10 hours of desktop load.
 	 */
 	.fixed_perf_state = true,
 	/*
 	 * t7000_perf_range() sets equal A7 firmware floor and ceiling
-	 * values for states 1 through 3.
+	 * values for states 1 through 3. The A7 starts in state 3.
 	 */
 	.fixed_perf_state_limit = 3,
 	.geom_stream = &pvr_apple_g5p_cmd_geom_stream,
