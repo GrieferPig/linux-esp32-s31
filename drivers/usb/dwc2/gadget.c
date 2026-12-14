@@ -2151,6 +2151,14 @@ static void dwc2_hsotg_complete_request(struct dwc2_hsotg *hsotg,
 	if (hs_req->req.status == -EINPROGRESS)
 		hs_req->req.status = result;
 
+	/*
+	 * NAK the OUT endpoint before unmapping DMA or releasing hsotg->lock
+	 * for giveback, so back-to-back host packets cannot enter the shared
+	 * RX FIFO while no transfer is programmed. Starting the next request
+	 * clears NAK with DXEPCTL_CNAK.
+	 */
+	dwc2_hsotg_nak_idle_out(hsotg, hs_ep);
+
 	if (using_dma(hsotg))
 		dwc2_hsotg_unmap_dma(hsotg, hs_ep, hs_req);
 
