@@ -392,6 +392,14 @@ static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 		dev_warn_ratelimited(sftl->ppn->dev,
 				     "bus %u CAU %u block %u page %u%s: page status %#04x\n",
 				     bus, cau, block, page, context ? " (SLC)" : "", status);
+		/*
+		 * A page the package retired (45) holds nothing to read. On a
+		 * read-only disk the block scan passes over a block whose first
+		 * page says so (Project Cascadia's reader reads past it too);
+		 * anything that needs data there still fails.
+		 */
+		if (status == 0x45 && sftl_read_only(sftl))
+			return -ENXIO;
 		return -EIO;
 	}
 	if (status == 0x49 && (!sftl_erased(data, sftl->psize) ||
@@ -2202,6 +2210,9 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		if (!sftl->lanes[block])
 			continue;
 		ret = sftl_read_open(sftl, block * sftl_stride(sftl), &chunk);
+		/* Retired by the package, on a read-only disk: it holds nothing. */
+		if (ret == -ENXIO)
+			continue;
 		if (ret && ret != -EBADMSG)
 			goto failed;
 		/* A torn first page is scanned as an open block with no records. */
