@@ -102,7 +102,9 @@ static inline int h2fmi_parse_geometry(const u8 *params, size_t len,
  * whose data phase is not all FF: on the iPhone 5 and, with the same
  * package, on an iPad mini 1 (linux#333, two blocks of one unit). iBEC
  * never looks at the data of a 49 page. It is the package that does this,
- * so a read-only driver takes 49 alone as erased wherever it is fitted.
+ * so the driver takes 49 alone as erased wherever it is fitted, and the
+ * SFTL writer erases a block before it programs it (apple_ppn
+ * clean_by_status).
  */
 static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
 {
@@ -110,26 +112,19 @@ static inline bool h2fmi_clean_by_status_package(const struct h2fmi_geometry *g)
 }
 
 /*
- * Program and erase are offered only on the profiles they were measured on:
- * the two P105 packages and the iPhone 5's SanDisk package (1056 blocks),
- * whose single-page program and single-row erase were run with read-back
- * through several Linux installs and iOS 8.4.1 round trips. Any other
- * accepted profile is read-only whatever the platform compatible says.
- * The SanDisk package was measured on the S5L8950X only: on any other SoC
- * (an iPad mini 1 fitted with it, linux#333) it stays read-only
- * (h2fmi_instance_writable()).
+ * Program and erase are offered on the two P105 packages and the SanDisk
+ * package (1056 blocks), whose single-page program and single-row erase
+ * were run with read-back through several Linux installs and iOS 8.4.1
+ * round trips on the iPhone 5. It is the package that is programmed, so
+ * it is writable on every SoC it is fitted to (an iPad mini 1, linux#333).
+ * Any other accepted profile is read-only whatever the platform
+ * compatible says.
  */
 static inline bool h2fmi_geometry_writable(const struct h2fmi_geometry *g)
 {
 	return (g->caus == 2 && g->blocks == 1064) ||
 	       (g->caus == 8 && g->blocks == 2088) ||
 	       (g->caus == 2 && g->blocks == 1056);
-}
-
-static inline bool h2fmi_instance_writable(const struct h2fmi_geometry *g, bool s5l8950x)
-{
-	return h2fmi_geometry_writable(g) &&
-	       (s5l8950x || !h2fmi_clean_by_status_package(g));
 }
 
 static inline int h2fmi_page_row(const struct h2fmi_geometry *g,
