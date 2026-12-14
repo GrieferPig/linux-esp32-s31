@@ -1387,13 +1387,6 @@ static int h4_kms_init(struct h4 *h4, struct platform_device *pdev)
 		return dev_err_probe(dev, ret,
 				     "cannot take over the boot framebuffer\n");
 
-	ret = drm_dev_register(&h4->drm, 0);
-	if (ret)
-		return ret;
-	h4->kms = true;
-
-	drm_client_setup(&h4->drm, NULL);
-
 	return 0;
 
 put_fb:
@@ -1669,8 +1662,20 @@ static int h4_probe(struct platform_device *pdev)
 		pm_runtime_put_noidle(dev);
 		return ret;
 	}
-	if (ret)
+	if (ret) {
 		dev_warn(dev, "display left to the boot framebuffer (%d)\n", ret);
+		return 0;
+	}
+
+	/* simpledrm is gone by now: nothing else drives the display. */
+	ret = drm_dev_register(&h4->drm, 0);
+	if (ret) {
+		dev_err(dev, "cannot register the display (%d)\n", ret);
+		return 0;
+	}
+	h4->kms = true;
+
+	drm_client_setup(&h4->drm, NULL);
 
 	return 0;
 }
