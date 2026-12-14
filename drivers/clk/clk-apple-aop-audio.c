@@ -29,11 +29,16 @@
  * amplifier bus like the loudspeaker, so the component offers it as a second
  * output behind a "Haptics" switch: while that is on, a playing stream turns
  * the actuator's amplifier on too.
+ *
+ * Other parts of the service, such as the A12Z's microphones, are child
+ * nodes of the service's node, with drivers of their own; this driver
+ * creates their devices. The A12Z's service has no clock to offer here.
  */
 
 #include <linux/clk-provider.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/soc/apple/aop.h>
 #include <sound/soc.h>
@@ -373,6 +378,10 @@ static int aop_audio_probe(struct platform_device *pdev)
 	if (!service)
 		return -ENODEV;
 
+	/* The A12Z: only the children */
+	if (of_device_is_compatible(dev->of_node, "apple,t8027-aop-audio"))
+		return devm_of_platform_populate(dev);
+
 	audio = devm_kzalloc(dev, sizeof(*audio), GFP_KERNEL);
 	if (!audio)
 		return -ENOMEM;
@@ -431,13 +440,18 @@ static int aop_audio_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to register the clock\n");
 
-	return devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &audio->hw);
+	ret = devm_of_clk_add_hw_provider(dev, of_clk_hw_simple_get, &audio->hw);
+	if (ret)
+		return ret;
+
+	return devm_of_platform_populate(dev);
 }
 
 static const struct of_device_id aop_audio_of_match[] = {
 	{ .compatible = "apple,t8010-aop-audio" },
 	{ .compatible = "apple,t8015-aop-audio" },
 	{ .compatible = "apple,t8020-aop-audio" },
+	{ .compatible = "apple,t8027-aop-audio" },
 	{}
 };
 MODULE_DEVICE_TABLE(of, aop_audio_of_match);
