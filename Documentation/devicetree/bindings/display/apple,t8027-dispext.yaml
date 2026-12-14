@@ -1,0 +1,91 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/apple,t8027-dispext.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A12X/A12Z external display pipe
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: |
+  The A12X/Z's second display pipe (ADT dispext0) behind the USB-C port's
+  DisplayPort alternate mode, with its DART (dart-dispext0), DisplayPort
+  transmitter (ext-displayport0) and PHY (ext-dp-phy0). The driver runs the
+  DART, the PMGR power states, the PLL and the clocks itself, and learns the
+  port's state from the Type-C controller.
+
+properties:
+  compatible:
+    const: apple,t8027-dispext
+
+  reg:
+    items:
+      - description: the pipe
+      - description: its DART
+      - description: the DisplayPort transmitter
+      - description: the DisplayPort PHY
+      - description: the PMGR power-state words DISPEXT_FE to DISPEXT_DSC
+      - description: the display PLL
+      - description: the display clock registers
+
+  reg-names:
+    items:
+      - const: pipe
+      - const: dart
+      - const: dptx
+      - const: phy
+      - const: ps
+      - const: pll
+      - const: clk
+
+  interrupts:
+    maxItems: 1
+    description: The frame interrupt.
+
+  dmas:
+    maxItems: 1
+    description: The SmartIO channel that feeds the transmitter's audio.
+
+  dma-names:
+    const: tx
+
+  apple,usbc-controller:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The USB-C port's Type-C controller.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - apple,usbc-controller
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        display-pipe@232000000 {
+            compatible = "apple,t8027-dispext";
+            reg = <0x2 0x32000000 0x0 0x400000>,
+                  <0x2 0x32704000 0x0 0x4000>,
+                  <0x2 0x32500000 0x0 0x4000>,
+                  <0x2 0x32580000 0x0 0x4000>,
+                  <0x2 0x3b080378 0x0 0x38>,
+                  <0x2 0x3b018000 0x0 0x40>,
+                  <0x2 0x3b040000 0x0 0x100>;
+            reg-names = "pipe", "dart", "dptx", "phy", "ps", "pll", "clk";
+            interrupts = <AIC_IRQ 331 IRQ_TYPE_LEVEL_HIGH>;
+            dmas = <&sio 0x66>;
+            dma-names = "tx";
+            apple,usbc-controller = <&hpm0>;
+        };
+    };

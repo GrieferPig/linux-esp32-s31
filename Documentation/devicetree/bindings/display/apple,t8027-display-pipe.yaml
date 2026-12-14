@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/apple,t8027-display-pipe.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A12X/A12Z (H11G) display pipe
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: |
+  The A12X/Z's display pipe (ADT disp0, "disp0,t8027"), which drives the
+  iPad Pro's panel through an eDP link (ADT displayport0). iBoot brings the
+  panel and the pipe up and leaves a running scanout; the operating system
+  takes over the plane, and switches the pipe's PMGR states and the panel
+  supply itself while the screen is off. Its scanout buffers must lie in
+  the 4 GiB window of iBoot's framebuffer, which a reserved pool provides.
+
+properties:
+  compatible:
+    const: apple,t8027-display-pipe
+
+  reg:
+    items:
+      - description: the block's read view
+      - description: its write view
+      - description: the DisplayPort transmitter
+      - description:
+          the PMGR power-state words of DISP0_FE, DISP0_BE, DP, DISP0_GP0,
+          DISP0_GP1 and DISP0_PPP
+
+  reg-names:
+    items:
+      - const: read
+      - const: write
+      - const: dptx
+      - const: ps
+
+  interrupts:
+    maxItems: 1
+    description: The frame interrupt.
+
+  panel-supply-gpios:
+    maxItems: 1
+    description: The panel's supply, switched off with the screen.
+
+  backlight:
+    $ref: /schemas/types.yaml#/definitions/phandle
+
+  memory-region:
+    maxItems: 1
+    description: A pool for the scanout buffers in iBoot's framebuffer window.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        display-pipe@230000000 {
+            compatible = "apple,t8027-display-pipe";
+            reg = <0x2 0x30000000 0x0 0x200000>,
+                  <0x2 0x30200000 0x0 0xf0000>,
+                  <0x2 0x30500000 0x0 0x4000>,
+                  <0x2 0x3b080348 0x0 0x30>;
+            reg-names = "read", "write", "dptx", "ps";
+            interrupts = <AIC_IRQ 314 IRQ_TYPE_LEVEL_HIGH>;
+        };
+    };
