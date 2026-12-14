@@ -44,24 +44,24 @@
 
 				partition@6e000 {
 					label = "radio-bundle";
-					reg = <0x6e000 0x1c0000>;
+					reg = <0x6e000 0x1a0000>;
 					read-only;
 				};
 
-				partition@22e000 {
+				partition@20e000 {
 					label = "persist";
-					reg = <0x22e000 0x182000>;
+					reg = <0x20e000 0x82000>;
 				};
 
-				partition@3b0000 {
+				partition@290000 {
 					label = "linux";
-					reg = <0x3b0000 0x650000>;
+					reg = <0x290000 0x6d0000>;
 					read-only;
 				};
 
-				partition@a00000 {
+				partition@960000 {
 					label = "rootfs";
-					reg = <0xa00000 0x600000>;
+					reg = <0x960000 0x6a0000>;
 					linux,rootfs;
 					read-only;
 				};
