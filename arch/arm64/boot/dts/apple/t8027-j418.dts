@@ -31,14 +31,10 @@
 
 /*
  * Touch personality K1F19,7 (Firmware/J417_Multitouch.im4p, the same on
- * the J417 and J418). The controller reports in the panel's portrait
- * orientation; the framebuffer is the 2388x1668 landscape one.
+ * the J417 and J418), on the 1668x2388 portrait panel.
  */
 &touchscreen {
 	firmware-name = "apple/dfrmtfw-j41x-k1f19-7.bin";
 	touchscreen-size-x = <1668>;
 	touchscreen-size-y = <2388>;
-	touchscreen-inverted-x;
-	touchscreen-swapped-x-y;
-	status = "okay";
 };
