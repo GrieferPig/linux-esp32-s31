@@ -1285,12 +1285,8 @@ static int h4_modeset_init(struct h4 *h4)
 	if (ret)
 		return ret;
 	drm_crtc_helper_add(&h4->crtc, &h4_crtc_helper_funcs);
-	if (h4->dpb_ctrl & DPB_CTRL_GAMMA) {
-		ret = drm_mode_crtc_set_gamma_size(&h4->crtc, H4_LUT_SIZE);
-		if (ret)
-			return ret;
+	if (h4->dpb_ctrl & DPB_CTRL_GAMMA)
 		drm_crtc_enable_color_mgmt(&h4->crtc, 0, false, H4_LUT_SIZE);
-	}
 
 	ret = drmm_encoder_init(drm, &h4->encoder, NULL, DRM_MODE_ENCODER_NONE,
 				NULL);
