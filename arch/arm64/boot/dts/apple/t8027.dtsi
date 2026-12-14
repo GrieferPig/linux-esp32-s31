@@ -1178,6 +1178,37 @@
 			dma-names = "tx";
 			status = "disabled";
 		};
+
+		/*
+		 * The video decoder (ADT avd, avd,t8020, avd-version 2), the
+		 * generation Apple calls Clover: the M1's decode block with its
+		 * Cortex-M3 and mailbox elsewhere. The driver takes its
+		 * interrupt by index 1.
+		 */
+		dart_avd: iommu@269010000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x69010000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 383 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_avd_sys>;
+		};
+
+		avd: video-codec@269070000 {
+			compatible = "apple,t8027-avd";
+			reg = <0x2 0x69070000 0x0 0x4000>,
+			      <0x2 0x690a0000 0x0 0x8000>,
+			      <0x2 0x690a8000 0x0 0x8000>,
+			      <0x2 0x690b0000 0x0 0x4000>,
+			      <0x2 0x69100000 0x0 0x10000>;
+			reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 376 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 377 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&dart_avd 0>;
+			power-domains = <&ps_avd_sys>;
+			resets = <&ps_avd_sys>;
+		};
 	};
 
 	timer {
