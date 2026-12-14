@@ -1196,6 +1196,10 @@ static bool agx_complete(struct agx_device *agx)
 		dma_rmb();
 		fence = agx->active;
 		agx->active = NULL;
+		if (agx->ts_end) {
+			WRITE_ONCE(*agx->ts_end, ktime_get_ns());
+			agx->ts_end = NULL;
+		}
 		dma_fence_signal_locked(fence);
 	}
 	spin_unlock_irqrestore(&agx->fence_lock, flags);
@@ -1270,6 +1274,7 @@ void agx_fw_timeout(struct agx_device *agx)
 	spin_lock_irq(&agx->fence_lock);
 	fence = agx->active;
 	agx->active = NULL;
+	agx->ts_end = NULL;
 	if (fence) {
 		dma_fence_set_error(fence, -ETIMEDOUT);
 		dma_fence_signal_locked(fence);

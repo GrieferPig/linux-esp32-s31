@@ -7,8 +7,8 @@
  *    for every context, so queues must use it as usc_exec_base.
  *  - No helper programs, layered or very large renders, or single-page
  *    binds yet.
- *    Sampler heaps and timestamps are accepted and ignored; timestamp
- *    objects are only kept so that Mesa can bind them.
+ *    Sampler heaps are accepted and ignored. Timestamps are the CPU's
+ *    ktime in ns as the job starts and as its fence signals.
  *  - Each compute or render command is one scheduler job. Every queue is an entity
  *    on the one scheduler, which runs one job at a time, so the commands
  *    of a submit run in order. In-syncs gate the first, out-syncs get the
@@ -46,12 +46,20 @@ struct agx_queue {
 	struct drm_sched_entity entity;
 };
 
+/* A timestamp target, mapped from submit until the job is freed. */
+struct agx_ts {
+	struct drm_gem_object *obj;
+	struct iosys_map map;
+	u32 offset;
+};
+
 struct agx_job {
 	struct drm_sched_job base;
 	struct agx_vm *vm;
 	u64 stream;
 	struct drm_asahi_cmd_render *render;	/* or a compute stream */
 	struct agx_bo_capture *bo_capture;
+	struct agx_ts ts[2];			/* start, end */
 };
 
 #define to_job(j) container_of(j, struct agx_job, base)
@@ -436,7 +444,8 @@ static int agx_queue_destroy(struct drm_device *drm, void *data, struct drm_file
  * hints and are skipped. Returns the number of commands.
  */
 static int agx_walk(const u8 *cmdbuf, u32 size, u64 *streams,
-		    const struct drm_asahi_cmd_render **renders)
+		    const struct drm_asahi_cmd_render **renders,
+		    struct drm_asahi_timestamps *ts)
 {
 	u32 o = 0, n = 0;
 
@@ -458,6 +467,7 @@ static int agx_walk(const u8 *cmdbuf, u32 size, u64 *streams,
 				return -EINVAL;
 			if (n == MAX_COMMANDS)
 				return -EINVAL;
+			ts[n] = c.ts;
 			streams[n++] = c.cdm_ctrl_stream_base;
 			break;
 		case DRM_ASAHI_CMD_RENDER:
@@ -466,7 +476,12 @@ static int agx_walk(const u8 *cmdbuf, u32 size, u64 *streams,
 			if (h.size != sizeof(**renders) || n == MAX_COMMANDS ||
 			    agx_fw_render_check((const void *)(cmdbuf + o)))
 				return -EINVAL;
-			renders[n++] = (const void *)(cmdbuf + o);
+			renders[n] = (const void *)(cmdbuf + o);
+			ts[n].start = renders[n]->ts_vtx.start.handle ?
+				      renders[n]->ts_vtx.start : renders[n]->ts_frag.start;
+			ts[n].end = renders[n]->ts_frag.end.handle ?
+				    renders[n]->ts_frag.end : renders[n]->ts_vtx.end;
+			n++;
 			break;
 		case DRM_ASAHI_SET_VERTEX_ATTACHMENTS:
 		case DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS:
@@ -519,8 +534,50 @@ static void agx_put_outs(struct agx_out *outs, u32 n)
 	}
 }
 
+static int agx_ts_get(struct agx_file *af, const struct drm_asahi_timestamp *t,
+		      struct agx_ts *ts)
+{
+	struct drm_gem_object *obj;
+	int ret;
+
+	if (!t->handle)
+		return 0;
+	xa_lock(&af->objects);
+	obj = xa_load(&af->objects, t->handle);
+	if (obj)
+		drm_gem_object_get(obj);
+	xa_unlock(&af->objects);
+	if (!obj)
+		return -ENOENT;
+	if (t->offset % 8 || t->offset >= obj->size) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+	ret = drm_gem_vmap(obj, &ts->map);
+	if (ret) {
+		drm_gem_object_put(obj);
+		return ret;
+	}
+	ts->obj = obj;
+	ts->offset = t->offset;
+	return 0;
+}
+
+static u64 *agx_ts_ptr(struct agx_ts *ts)
+{
+	return ts->obj ? ts->map.vaddr + ts->offset : NULL;
+}
+
 static void agx_job_free(struct agx_job *job)
 {
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(job->ts); i++) {
+		if (job->ts[i].obj) {
+			drm_gem_vunmap(job->ts[i].obj, &job->ts[i].map);
+			drm_gem_object_put(job->ts[i].obj);
+		}
+	}
 	agx_vm_capture_end(job->bo_capture);
 	drm_sched_job_cleanup(&job->base);
 	agx_vm_job_end(job->vm);
@@ -537,6 +594,7 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 	struct agx_out *outs = NULL;
 	struct dma_fence *done;
 	const struct drm_asahi_cmd_render **renders = NULL;
+	struct drm_asahi_timestamps *ts = NULL;
 	struct agx_queue *q;
 	u64 *streams;
 	u8 *cmdbuf;
@@ -551,8 +609,9 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		return PTR_ERR(cmdbuf);
 	streams = kcalloc(MAX_COMMANDS, sizeof(*streams), GFP_KERNEL);
 	renders = kcalloc(MAX_COMMANDS, sizeof(*renders), GFP_KERNEL);
+	ts = kcalloc(MAX_COMMANDS, sizeof(*ts), GFP_KERNEL);
 	outs = kcalloc(args->out_sync_count, sizeof(*outs), GFP_KERNEL);
-	if (!streams || !renders || (args->out_sync_count && !outs)) {
+	if (!streams || !renders || !ts || (args->out_sync_count && !outs)) {
 		ret = -ENOMEM;
 		goto out_free;
 	}
@@ -565,7 +624,7 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			goto out_free;
 		}
 	}
-	n = ret = agx_walk(cmdbuf, args->cmdbuf_size, streams, renders);
+	n = ret = agx_walk(cmdbuf, args->cmdbuf_size, streams, renders, ts);
 	if (ret < 0)
 		goto out_free;
 	if (to_agx(drm)->ipad_memory &&
@@ -601,6 +660,11 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		}
 		jobs[i]->vm = agx_vm_job_start(q->vm);
 		jobs[i]->stream = streams[i];
+		ret = agx_ts_get(af, &ts[i].start, &jobs[i]->ts[0]);
+		if (!ret)
+			ret = agx_ts_get(af, &ts[i].end, &jobs[i]->ts[1]);
+		if (ret)
+			goto out_jobs;
 		if (renders[i]) {
 			jobs[i]->render = kmemdup(renders[i], sizeof(*renders[i]), GFP_KERNEL);
 			if (!jobs[i]->render) {
@@ -651,6 +715,7 @@ out_outs:
 out_free:
 	kfree(syncs);
 	kfree(outs);
+	kfree(ts);
 	kfree(renders);
 	kfree(streams);
 	kfree(cmdbuf);
@@ -659,11 +724,32 @@ out_free:
 
 static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 {
+	struct agx_device *agx = container_of(sj->sched, struct agx_device, sched);
 	struct agx_job *job = to_job(sj);
+	u64 *start = agx_ts_ptr(&job->ts[0]);
+	struct dma_fence *fence;
 
 	if (job->render)
 		job->bo_capture = agx_vm_capture_begin(job->vm);
-	return agx_vm_run(job->vm, job->stream, job->render);
+	/*
+	 * The 21B91 backend reports a 24 MHz timestamp clock and runs each job
+	 * to its end before returning; it writes no timestamps.
+	 */
+	if (agx->ipad_memory)
+		return agx_vm_run(job->vm, job->stream, job->render);
+	if (start)
+		WRITE_ONCE(*start, ktime_get_ns());
+	/* The previous job has signalled, so nothing reads ts_end now. */
+	spin_lock_irq(&agx->fence_lock);
+	agx->ts_end = agx_ts_ptr(&job->ts[1]);
+	spin_unlock_irq(&agx->fence_lock);
+	fence = agx_vm_run(job->vm, job->stream, job->render);
+	if (IS_ERR(fence)) {
+		spin_lock_irq(&agx->fence_lock);
+		agx->ts_end = NULL;
+		spin_unlock_irq(&agx->fence_lock);
+	}
+	return fence;
 }
 
 /*
