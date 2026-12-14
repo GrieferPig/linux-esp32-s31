@@ -103,6 +103,10 @@ struct dispext_seq { u8 op; u16 off; u32 mask; u32 val; };
 /* pauses the userspace prototype had implicitly: after power-off, and between power-on and training */
 #define DISPEXT_OFF_MS		500
 #define DISPEXT_SETTLE_MS	1000
+/* The hot plug poll: every second around a change, backing off when idle */
+#define DISPEXT_HPD_MIN_MS	1000
+#define DISPEXT_HPD_IDLE_MS	8000
+#define DISPEXT_HPD_NOSINK_MS	32000
 /*
  * Pause after each register step of the power-on sequence. The userspace
  * prototype was slow enough to give every reset pulse tens of microseconds;
@@ -152,10 +156,11 @@ struct dispext {
 	unsigned int audio_rate, audio_channels;
 	struct mutex lock;		/* hardware state */
 	struct delayed_work hpd_work;
+	unsigned int hpd_ms;	/* the next look, see dispext_hpd_work() */
 	/* the USB-C port's controller, asked whether DisplayPort alternate mode is on */
 	struct device_node *hpm_node;
 	struct i2c_client *hpm;
-	bool powered, connected, running, usb3;
+	bool powered, connected, running, usb3, altmode;
 	u8 caps[16];
 	u8 rate, lanes;
 	u32 stride, width, height;	/* of the running scanout */
@@ -1612,12 +1617,17 @@ static bool dispext_altmode_active(struct dispext *x)
 static void dispext_hpd_work(struct work_struct *work)
 {
 	struct dispext *x = container_of(work, struct dispext, hpd_work.work);
-	bool now, changed = false;
+	bool now, changed = false, nosink = false;
 	u8 sink;
 
 	now = dispext_altmode_active(x);
 
 	mutex_lock(&x->lock);
+	if (now != x->altmode) {
+		/* the port changed: look closely again */
+		x->altmode = now;
+		x->hpd_ms = DISPEXT_HPD_MIN_MS;
+	}
 	if (now && !x->connected) {
 		/* power up for AUX (from a clean state) and see whether a sink answers */
 		dispext_power_off(x);
@@ -1629,7 +1639,10 @@ static void dispext_hpd_work(struct work_struct *work)
 				changed = true;
 			} else {
 				dispext_power_off(x);
+				nosink = true;
 			}
+		} else {
+			nosink = true;
 		}
 	} else if (!now && x->connected) {
 		dispext_power_off(x);
@@ -1656,11 +1669,23 @@ static void dispext_hpd_work(struct work_struct *work)
 			}
 		}
 	}
+	/*
+	 * Connected, the sink is watched every second. Otherwise back off: with
+	 * nothing on the port to an idle interval, and with the alternate mode
+	 * up but no sink answering further, since every look powers the
+	 * transmitter up and down again.
+	 */
+	if (changed || x->connected)
+		x->hpd_ms = DISPEXT_HPD_MIN_MS;
+	else
+		x->hpd_ms = min_t(unsigned int,
+				  2 * max_t(unsigned int, x->hpd_ms, DISPEXT_HPD_MIN_MS / 2),
+				  nosink ? DISPEXT_HPD_NOSINK_MS : DISPEXT_HPD_IDLE_MS);
 	mutex_unlock(&x->lock);
 	if (changed)
 		drm_kms_helper_hotplug_event(&x->drm);
 	dispext_audio_hotplug(x);
-	schedule_delayed_work(&x->hpd_work, HZ);
+	schedule_delayed_work(&x->hpd_work, msecs_to_jiffies(x->hpd_ms));
 }
 
 /* ---- audio ---- */
@@ -2176,6 +2201,7 @@ static int dispext_suspend(struct device *dev)
 	int ret;
 
 	cancel_delayed_work_sync(&x->hpd_work);
+	x->hpd_ms = DISPEXT_HPD_MIN_MS;
 	ret = drm_mode_config_helper_suspend(&x->drm);
 	if (ret) {
 		schedule_delayed_work(&x->hpd_work, HZ);
