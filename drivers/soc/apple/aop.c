@@ -2276,7 +2276,6 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 	.macho = true,
 	.rvbar = true,
 	.chip_bootargs = true,
-	.ap_sleep = true,
 };
 
 /*
