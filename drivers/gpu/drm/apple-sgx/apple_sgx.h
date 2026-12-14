@@ -185,6 +185,7 @@ struct apple_sgx {
 	struct sgx_buf extra[SGX_MAX_EXTRA];
 	int nextra;
 	int boot_result;	/* 0 never tried, 1 acknowledged, -errno */
+	bool suspended;		/* microkernel idled across system suspend */
 	unsigned int boots;
 
 	/* the interrupt */
@@ -242,6 +243,8 @@ int apple_sgx_blt_sync(struct apple_sgx *sgx);
 /* apple_sgx_drm.c */
 int apple_sgx_drm_init(struct apple_sgx *sgx);
 void apple_sgx_drm_fini(struct apple_sgx *sgx);
+int apple_sgx_drm_suspend(struct apple_sgx *sgx);
+void apple_sgx_drm_resume(struct apple_sgx *sgx);
 bool apple_sgx_drm_busy(struct apple_sgx *sgx);
 void apple_sgx_drm_irq(struct apple_sgx *sgx);
 int apple_sgx_drm_reserve(struct apple_sgx *sgx, int slot, u32 va, u32 size);

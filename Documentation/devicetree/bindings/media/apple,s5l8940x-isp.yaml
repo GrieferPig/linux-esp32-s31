@@ -81,6 +81,10 @@ properties:
     maxItems: 1
     description: The flash's power enable, raised with the sensor enables
 
+  rotation:
+    $ref: video-interface-devices.yaml#/properties/rotation
+    description: Common sensor rotation for the rear and front cameras.
+
   apple,sensor-type:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:

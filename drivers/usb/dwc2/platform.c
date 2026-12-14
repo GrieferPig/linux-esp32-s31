@@ -430,6 +430,7 @@ static const struct dwc2_platform_quirks s5l8942x_quirks = {
 };
 
 static const struct of_device_id dwc2_platform_quirks_match[] = {
+	{ .compatible = "apple,s5l8940x-dwc2", .data = &s5l8942x_quirks },
 	{ .compatible = "apple,s5l8942x-dwc2", .data = &s5l8942x_quirks },
 	{ }
 };

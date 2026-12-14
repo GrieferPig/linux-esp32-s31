@@ -11,6 +11,7 @@
 
 #include <linux/base64.h>
 #include <linux/ctype.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/completion.h>
 #include <linux/clk.h>
@@ -23,9 +24,11 @@
 #include <linux/interrupt.h>
 #include <linux/kref.h>
 #include <linux/module.h>
+#include <linux/pm.h>
 #include <linux/property.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/of.h>
 #include <linux/spi/spi.h>
@@ -64,6 +67,11 @@ static int hxt_dbg;
 module_param_named(debug, hxt_dbg, int, 0644);
 MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
 
+static struct dentry *hx_touch_debugfs_root;
+
+#define HXT_ABS_MAX_LEGACY	4096
+#define HXT_ABS_MAX_Z2		16383
+
 #define hxt_trace(hxt, fmt, ...) do {                                   \
         if(hxt_dbg > 0) {                                               \
             hxt_dbg--;                                                  \
@@ -84,11 +92,15 @@ MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
  * the way AppleMultitouchZ2SPI's MTSPIBootloader_Z2 does it rather than the
  * N1 way: enable_download held from before the reset until EXECUTE, the Z2
  * calibration sequence, and no wake command after EXECUTE.
+ * cs_delay_us: once the controller runs, the wait either side of a
+ * transfer when the device tree gives no cs-setup/cs-hold; 0 keeps the
+ * 1 ms the boot needs.
  */
 struct hx_touch_variant {
     bool raw_packet;
     bool n1spi_reads;
     bool z2_bootloader;
+    unsigned int cs_delay_us;
 };
 
 /*
@@ -128,6 +140,7 @@ struct hx_touch_data {
     bool raw_packet;
     bool n1spi_reads;
     bool z2_bootloader;
+    unsigned int cs_delay_us;
     u32 ref_clk_div;
     u32 execute_addr;
     u32 cal_addr;
@@ -135,6 +148,7 @@ struct hx_touch_data {
     u8 scan_start[4];
     bool powered;
     bool removed;
+    bool suspended;
     u32 generation;
     int misc_dev_inuse;
     int ready;
@@ -225,10 +239,27 @@ static void hx_touch_process_report(struct hx_touch_data *hxt, u8 *data, unsigne
         hxt_trace(hxt, "touch id %u state %u x %lld y %lld w %u/%u\n",
                   finger, state, posx, posy, widthm, widthu);
 
-        posx = div_s64((s64)4096 * (posx - hxt->metrics.left), hxt->metrics.right - hxt->metrics.left);
-        posy = div_s64((s64)4096 * (posy - hxt->metrics.top), hxt->metrics.bottom - hxt->metrics.top);
-        posx = clamp_val(posx, 0, 4096);
-        posy = clamp_val(posy, 0, 4096);
+        {
+            const s64 spanx = (s64)hxt->metrics.right - hxt->metrics.left;
+            const s64 spany = (s64)hxt->metrics.bottom - hxt->metrics.top;
+
+            if (spanx <= 0 || spany <= 0)
+                continue;
+            if (hxt->z2_bootloader) {
+                s64 numx = (s64)HXT_ABS_MAX_Z2 * (posx - hxt->metrics.left);
+                s64 numy = (s64)HXT_ABS_MAX_Z2 * (posy - hxt->metrics.top);
+
+                posx = div64_s64(numx >= 0 ? numx + spanx / 2 : numx - spanx / 2, spanx);
+                posy = div64_s64(numy >= 0 ? numy + spany / 2 : numy - spany / 2, spany);
+                posx = clamp_val(posx, 0, HXT_ABS_MAX_Z2);
+                posy = clamp_val(posy, 0, HXT_ABS_MAX_Z2);
+            } else {
+                posx = div64_s64((s64)HXT_ABS_MAX_LEGACY * (posx - hxt->metrics.left), spanx);
+                posy = div64_s64((s64)HXT_ABS_MAX_LEGACY * (posy - hxt->metrics.top), spany);
+                posx = clamp_val(posx, 0, HXT_ABS_MAX_LEGACY);
+                posy = clamp_val(posy, 0, HXT_ABS_MAX_LEGACY);
+            }
+        }
         angle = 0x4000 - angle;
 
         slot = input_mt_get_slot_by_key(hxt->input_dev, finger);
@@ -258,8 +289,23 @@ static u16 hx_touch_sum16(const u8 *p, unsigned n)
     return s;
 }
 
+static void hx_touch_cs_delay(struct hx_touch_data *hxt)
+{
+	unsigned int d = hxt->cs_delay_us;
+
+	if (d && READ_ONCE(hxt->ready)) {
+		if (d <= 50)
+			udelay(d);
+		else
+			usleep_range(d, d + 20);
+	} else {
+		usleep_range(1000, 1200);
+	}
+}
+
 /* One chip-select window, n bytes each way -- z2-boot's xfer(), whose
- * 1 ms either side of the transfer the chip has been happy with. */
+ * 1 ms either side of the transfer the chip has been happy with while it
+ * boots. */
 static int hx_touch_xfer(struct hx_touch_data *hxt, const u8 *tx, u8 *rx, unsigned n)
 {
     struct spi_transfer xfer = { .tx_buf = tx, .rx_buf = rx, .len = n };
@@ -271,13 +317,13 @@ static int hx_touch_xfer(struct hx_touch_data *hxt, const u8 *tx, u8 *rx, unsign
     if (hxt->spi->cs_setup.value)
         spi_delay_exec(&hxt->spi->cs_setup, &xfer);
     else
-        usleep_range(1000, 1200);
+        hx_touch_cs_delay(hxt);
     ret = spi_sync_transfer(hxt->spi, &xfer, 1);
     if (hxt->spi->cs_hold.value)
         spi_delay_exec(&hxt->spi->cs_hold, &xfer);
     cs_ret = gpiod_direction_output(hxt->gpiod_cs, 1);
     if (!hxt->spi->cs_hold.value)
-        usleep_range(1000, 1200);
+        hx_touch_cs_delay(hxt);
     return ret ?: cs_ret;
 }
 
@@ -525,7 +571,7 @@ static void hx_touch_schedule_restart(struct hx_touch_data *hxt, int ret)
 static void hx_touch_stalled(struct hx_touch_data *hxt, int ret)
 {
     hx_touch_lift_all(hxt);
-    if(!hxt->firmware_name) {
+    if(!hxt->firmware_name || READ_ONCE(hxt->suspended)) {
         dev_warn_ratelimited(&hxt->spi->dev, "frame stalled (%d, %5ph)\n",
                              ret, hxt->rx_data);
         return;
@@ -573,7 +619,7 @@ static void hx_touch_drain_work(struct work_struct *work)
     struct hx_touch_data *hxt = container_of(work, struct hx_touch_data, drain_work);
 
     guard(mutex)(&hxt->mutex);
-    if(!READ_ONCE(hxt->removed) && hxt->ready && gpiod_get_value(hxt->gpiod_irq) > 0)
+    if(!READ_ONCE(hxt->removed) && !READ_ONCE(hxt->suspended) && hxt->ready && gpiod_get_value(hxt->gpiod_irq) > 0)
         hx_touch_read_all_reports(hxt);
 }
 
@@ -611,7 +657,8 @@ static irqreturn_t hx_touch_irq_handler(int irq, void *dev_id)
     hxt->nirq++;
     hxt_trace(hxt, "ATTN #%u, %s\n", hxt->nirq, hxt->ready ? "reading reports" : "boot phase");
     if(hxt->ready) {
-        hx_touch_read_all_reports(hxt);
+        if(!READ_ONCE(hxt->suspended))
+            hx_touch_read_all_reports(hxt);
     } else
         complete(&hxt->irq_done);
 
@@ -653,9 +700,11 @@ static int hx_touch_power_on(struct hx_touch_data *hxt)
 		goto disable_core;
 	usleep_range(2000, 2500);
 
+	mutex_lock(&hxt->mutex);
 	hxt->read_tag = 0;
 	hxt->nirq = hxt->nxfer = hxt->nbytes = hxt->nframes = hxt->nretries = 0;
 	hxt->powered = true;
+	mutex_unlock(&hxt->mutex);
 	enable_irq(hxt->virq);
 	return 0;
 
@@ -1456,6 +1505,9 @@ static void hx_touch_boot_work(struct work_struct *work)
 	u8 *packet;
 	int len, ret;
 
+	if (READ_ONCE(hxt->removed) || READ_ONCE(hxt->suspended))
+		return;
+
 	/* A restart after a stall: power-cycle the controller. */
 	if (hxt->powered)
 		hx_touch_power_off(hxt);
@@ -1517,7 +1569,11 @@ ready:
 	if (hxt->ready)
 		hxt->recovering = false;
 	mutex_unlock(&hxt->mutex);
-	dev_info(dev, "touch controller ready\n");
+	dev_info(dev, "touch controller ready (metrics x=%d..%d y=%d..%d abs=%d cs_delay_us=%u)\n",
+		 hxt->metrics.left, hxt->metrics.right,
+		 hxt->metrics.top, hxt->metrics.bottom,
+		 hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY,
+		 hxt->cs_delay_us ?: 1000u);
 
 release_cal:
 	release_firmware(cal);
@@ -1535,19 +1591,30 @@ failed:
 
 static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
 {
+    struct device *dev = &hxt->spi->dev;
     struct input_dev *input;
-    int ret;
+    u32 x_mm, y_mm;
+    int abs_max, ret;
 
-    input = devm_input_allocate_device(&hxt->spi->dev);
+    input = devm_input_allocate_device(dev);
     if(!input)
         return -ENOMEM;
 
     hxt->input_dev = input;
 
-    input_set_abs_params(input, ABS_MT_POSITION_X, 0, 4096, 0, 0);
-    input_abs_set_res(input, ABS_MT_POSITION_X, 1);
-    input_set_abs_params(input, ABS_MT_POSITION_Y, 0, 4096, 0, 0);
-    input_abs_set_res(input, ABS_MT_POSITION_Y, 1);
+    abs_max = hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY;
+    input_set_abs_params(input, ABS_MT_POSITION_X, 0, abs_max, 0, 0);
+    input_set_abs_params(input, ABS_MT_POSITION_Y, 0, abs_max, 0, 0);
+    /* the panel's size, before any touchscreen-swapped-x-y, gives units/mm */
+    if (!device_property_read_u32(dev, "touchscreen-x-mm", &x_mm) &&
+        !device_property_read_u32(dev, "touchscreen-y-mm", &y_mm) &&
+        x_mm && y_mm) {
+        input_abs_set_res(input, ABS_MT_POSITION_X, DIV_ROUND_CLOSEST(abs_max, x_mm));
+        input_abs_set_res(input, ABS_MT_POSITION_Y, DIV_ROUND_CLOSEST(abs_max, y_mm));
+    } else {
+        input_abs_set_res(input, ABS_MT_POSITION_X, 1);
+        input_abs_set_res(input, ABS_MT_POSITION_Y, 1);
+    }
     input_set_abs_params(input, ABS_MT_WIDTH_MAJOR, 0, 65535, 0, 0);
     input_set_abs_params(input, ABS_MT_WIDTH_MINOR, 0, 65535, 0, 0);
     input_set_abs_params(input, ABS_MT_ORIENTATION, -32768, 32767, 0, 0);
@@ -1569,6 +1636,41 @@ static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
     }
 
     return 0;
+}
+
+static int hx_touch_stats_show(struct seq_file *s, void *data)
+{
+	struct hx_touch_data *hxt = s->private;
+	unsigned int nirq, nframes, nretries, cs_us;
+
+	mutex_lock(&hxt->mutex);
+	nirq = hxt->nirq;
+	nframes = hxt->nframes;
+	nretries = hxt->nretries;
+	mutex_unlock(&hxt->mutex);
+
+	cs_us = hxt->cs_delay_us ?: 1000u;
+	seq_printf(s, "nirq=%u nframes=%u nretries=%u cs_delay_us=%u abs_max=%d\n",
+		   nirq, nframes, nretries, cs_us,
+		   hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(hx_touch_stats);
+
+static void hx_touch_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+/* <debugfs>/apple-z2/<device>/stats: the counters, to check for SPI retries */
+static int hx_touch_debugfs_init(struct hx_touch_data *hxt)
+{
+	struct device *dev = &hxt->spi->dev;
+	struct dentry *dir;
+
+	dir = debugfs_create_dir(dev_name(dev), hx_touch_debugfs_root);
+	debugfs_create_file("stats", 0444, dir, hxt, &hx_touch_stats_fops);
+	return devm_add_action_or_reset(dev, hx_touch_debugfs_remove, dir);
 }
 
 static int hx_touch_spi_probe(struct spi_device *spi)
@@ -1607,6 +1709,7 @@ static int hx_touch_spi_probe(struct spi_device *spi)
         hxt->raw_packet = variant->raw_packet;
         hxt->n1spi_reads = variant->n1spi_reads;
         hxt->z2_bootloader = variant->z2_bootloader;
+        hxt->cs_delay_us = variant->cs_delay_us;
         hxt->ref_clk_div = 0x20;
         of_property_read_u32(np, "apple,ref-clk-div-val", &hxt->ref_clk_div);
         if (of_property_read_string(np, "firmware-name", &hxt->firmware_name) ||
@@ -1689,6 +1792,10 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     if(ret)
         return ret;
 
+    ret = hx_touch_debugfs_init(hxt);
+    if(ret)
+        return ret;
+
     INIT_DELAYED_WORK(&hxt->lost_work, hx_touch_lost_work);
     INIT_WORK(&hxt->drain_work, hx_touch_drain_work);
     ret = devm_add_action_or_reset(&spi->dev, hx_touch_cancel_lost, hxt);
@@ -1751,6 +1858,8 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 static const struct hx_touch_variant hx_touch_p105 = { };
 static const struct hx_touch_variant hx_touch_k93 = {
     .z2_bootloader = true,
+    /* 10 us gave retries after resume; 50 us none */
+    .cs_delay_us = 50,
 };
 static const struct hx_touch_variant hx_touch_n42 = {
     .raw_packet = true,
@@ -1775,17 +1884,75 @@ static const struct spi_device_id hx_touch_spi_ids[] = {
 };
 MODULE_DEVICE_TABLE(spi, hx_touch_spi_ids);
 
+static int hx_touch_suspend(struct device *dev)
+{
+	struct hx_touch_data *hxt = dev_get_drvdata(dev);
+
+	if (!hxt->firmware_name)
+		return 0;
+
+	mutex_lock(&hxt->mutex);
+	WRITE_ONCE(hxt->suspended, true);
+	hx_touch_lift_all(hxt);
+	mutex_unlock(&hxt->mutex);
+
+	cancel_delayed_work_sync(&hxt->boot_work);
+	if (hxt->powered)
+		hx_touch_power_off(hxt);
+	cancel_delayed_work_sync(&hxt->lost_work);
+	cancel_work_sync(&hxt->drain_work);
+	cancel_delayed_work_sync(&hxt->boot_work);
+	return 0;
+}
+
+static int hx_touch_resume(struct device *dev)
+{
+	struct hx_touch_data *hxt = dev_get_drvdata(dev);
+
+	if (!hxt->firmware_name)
+		return 0;
+
+	mutex_lock(&hxt->mutex);
+	WRITE_ONCE(hxt->suspended, false);
+	hxt->recovering = false;
+	mutex_unlock(&hxt->mutex);
+
+	if (!READ_ONCE(hxt->removed))
+		schedule_delayed_work(&hxt->boot_work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(hx_touch_pm_ops, hx_touch_suspend, hx_touch_resume);
+
 static struct spi_driver hx_touch_spi_driver = {
     .driver = {
         .name = "apple-z2",
         .of_match_table = of_match_ptr(hx_touch_of_match),
+        .pm = pm_sleep_ptr(&hx_touch_pm_ops),
     },
     .probe = hx_touch_spi_probe,
     .remove = hx_touch_spi_remove,
     .id_table = hx_touch_spi_ids,
 };
 
-module_spi_driver(hx_touch_spi_driver);
+static int __init hx_touch_init(void)
+{
+	int ret;
+
+	hx_touch_debugfs_root = debugfs_create_dir("apple-z2", NULL);
+	ret = spi_register_driver(&hx_touch_spi_driver);
+	if (ret)
+		debugfs_remove_recursive(hx_touch_debugfs_root);
+	return ret;
+}
+module_init(hx_touch_init);
+
+static void __exit hx_touch_exit(void)
+{
+	spi_unregister_driver(&hx_touch_spi_driver);
+	debugfs_remove_recursive(hx_touch_debugfs_root);
+}
+module_exit(hx_touch_exit);
 
 MODULE_DESCRIPTION("S5L8940X multi-touch driver");
 MODULE_AUTHOR("Corellium LLC");

@@ -121,6 +121,8 @@
 			compatible = "arm,cortex-a9";
 			reg = <0x900>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@901 {
@@ -128,7 +130,41 @@
 			compatible = "arm,cortex-a9";
 			reg = <0x901>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
 		};
+	};
+
+	/*
+	 * Divider-only OPP table on PLL0 (1000 MHz) at boot voltage (1175 mV
+	 * fused on K93AP): opp-level encodes the PMGR+0x38 [4:0] divider.
+	 * Safe without DWI Buck0 voltage scaling because every point is at or
+	 * below the boot frequency and never switches to disabled PLL1.
+	 */
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-250000000 {
+			opp-hz = /bits/ 64 <250000000>;
+			opp-level = <4>;
+		};
+
+		opp-500000000 {
+			opp-hz = /bits/ 64 <500000000>;
+			opp-level = <2>;
+		};
+
+		opp-1000000000 {
+			opp-hz = /bits/ 64 <1000000000>;
+			opp-level = <1>;
+		};
+	};
+
+	cpufreq {
+		compatible = "apple,s5l8940x-cpufreq";
+		apple,pmgr = <&pmgr>;
+		clocks = <&refclk24mhz>;
+		status = "okay";
 	};
 
 	/*
@@ -399,6 +435,10 @@
 				 * digitizer's y and screen y = its x, both growing,
 				 * no inversion */
 				touchscreen-swapped-x-y;
+				/* the 9.7" panel's active area, 147.8 x 197.1 mm,
+				 * in the digitizer's own (portrait) axes */
+				touchscreen-x-mm = <148>;
+				touchscreen-y-mm = <197>;
 			};
 		};
 
@@ -608,6 +648,7 @@
 			rear-enable-gpios = <&gpio 192 0>;
 			front-enable-gpios = <&gpio 194 1>;
 			apple,sensor-type = <6>;
+			rotation = <180>;
 		};
 
 		/*

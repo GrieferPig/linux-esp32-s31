@@ -893,7 +893,7 @@ static void cs42l63_jack_work(struct work_struct *w)
 	if (src_moved)
 		cs42l63_notify(card, "Capture Source");
 out:
-	queue_delayed_work(system_power_efficient_wq, &c->jack_work,
+	queue_delayed_work(system_freezable_power_efficient_wq, &c->jack_work,
 			   msecs_to_jiffies(CS42L63_JACK_POLL_MS));
 }
 
@@ -1088,7 +1088,7 @@ static int cs42l63_component_probe(struct snd_soc_component *comp)
 	if (ret)
 		dev_warn(c->dev, "no jack device (%d); the jack is still followed\n", ret);
 	INIT_DELAYED_WORK(&c->jack_work, cs42l63_jack_work);
-	queue_delayed_work(system_power_efficient_wq, &c->jack_work, 0);
+	queue_delayed_work(system_freezable_power_efficient_wq, &c->jack_work, 0);
 	return 0;
 }
 

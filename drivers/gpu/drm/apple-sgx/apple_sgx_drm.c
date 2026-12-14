@@ -1583,3 +1583,34 @@ void apple_sgx_drm_fini(struct apple_sgx *sgx)
 	hrtimer_cancel(&sdrm->poll);
 	cancel_work_sync(&sdrm->rekick);
 }
+
+int apple_sgx_drm_suspend(struct apple_sgx *sgx)
+{
+	struct apple_sgx_drm *sdrm = sgx->drm;
+	unsigned long flags;
+	bool busy;
+
+	if (!sdrm)
+		return 0;
+	drm_sched_wqueue_stop(&sdrm->sched);
+	sgx_wait_idle(sdrm);
+	spin_lock_irqsave(&sdrm->job_lock, flags);
+	busy = sdrm->nactive > 0;
+	spin_unlock_irqrestore(&sdrm->job_lock, flags);
+	if (busy) {
+		drm_sched_wqueue_start(&sdrm->sched);
+		return -EBUSY;
+	}
+	hrtimer_cancel(&sdrm->poll);
+	cancel_work_sync(&sdrm->rekick);
+	return 0;
+}
+
+void apple_sgx_drm_resume(struct apple_sgx *sgx)
+{
+	struct apple_sgx_drm *sdrm = sgx->drm;
+
+	if (!sdrm)
+		return;
+	drm_sched_wqueue_start(&sdrm->sched);
+}
