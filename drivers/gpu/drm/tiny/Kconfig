@@ -1,5 +1,23 @@
 # SPDX-License-Identifier: GPL-2.0-only
 
+config DRM_APPLE_DISPEXT
+	tristate "Apple T8027 external display (DisplayPort over USB-C)"
+	depends on DRM && OF && SND && I2C
+	depends on ARCH_APPLE || COMPILE_TEST
+	depends on IOMMU_SUPPORT
+	select DRM_GEM_SHMEM_HELPER
+	select DRM_KMS_HELPER
+	select IOMMU_IO_PGTABLE_DART
+	select SND_PCM
+	select SND_DMAENGINE_PCM
+	help
+	  External display of the Apple A12X and A12Z (T8027, iPad Pro):
+	  the second display pipe, its DART, the DisplayPort transmitter and
+	  PHY behind the USB-C port's DisplayPort alternate mode, with audio.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called apple-dispext.
+
 config DRM_APPLE_H11P
 	tristate "Apple H11P display pipe"
 	depends on DRM && OF
