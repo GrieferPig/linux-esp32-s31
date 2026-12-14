@@ -16,6 +16,7 @@
 
 #include <linux/aperture.h>
 #include <linux/dma-mapping.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -52,6 +53,15 @@
 
 /* What the kext writes to commit a plane: which planes changed, plus bit 8. */
 #define GP_COMMIT_PLANE0	0x101
+
+/*
+ * Interrupt status (write 1 to clear, through the write window) and enable,
+ * as iOS's filter uses them. Bit 20 comes once per frame; iOS takes its
+ * vblank timestamp there. iBoot leaves only bit 3, underrun, enabled.
+ */
+#define IRQ_STATUS		0x45818
+#define IRQ_ENABLE		0x4581c
+#define IRQ_VBLANK		BIT(20)
 
 /*
  * The hardware masks both addresses to 64 bytes, and the stride has to be a
@@ -104,6 +114,8 @@ struct apple_h11p {
 	/* The format word iBoot left, kept on every flip (apple_h11p_boot_formats) */
 	u32 boot_format;
 	const struct apple_h11p_boot_format *keep;
+	/* the frame interrupt, 0 if the device tree gives none */
+	int irq;
 };
 
 static struct apple_h11p *to_h11p(struct drm_device *drm)
@@ -180,24 +192,70 @@ static void apple_h11p_flip(struct apple_h11p *h11p, struct drm_plane_state *sta
 }
 
 /*
- * There is no vblank interrupt here yet, so nothing else will ever complete a
- * commit that asked for a flip event. Without this the first pan from fbcon
- * waits forever: the screen goes black, having flipped to a buffer nothing has
- * painted yet, and the boot stops there.
+ * A flip's event goes out on the next frame interrupt. Sending it straight
+ * away let the compositor render the next frame at once and paced its frames
+ * by whenever the flips happened to land, which made animations stutter.
+ *
+ * Without a frame interrupt (none in the device tree, or vblank off) nothing
+ * else would ever complete a commit that asked for an event, and the first
+ * pan from fbcon would wait forever, so the event goes out at once then.
  */
 static void apple_h11p_send_event(struct drm_simple_display_pipe *pipe)
 {
 	struct drm_crtc *crtc = &pipe->crtc;
 	struct drm_device *drm = crtc->dev;
+	struct drm_pending_vblank_event *event;
 	unsigned long flags;
 
 	if (!crtc->state || !crtc->state->event)
 		return;
 
 	spin_lock_irqsave(&drm->event_lock, flags);
-	drm_crtc_send_vblank_event(crtc, crtc->state->event);
+	event = crtc->state->event;
 	crtc->state->event = NULL;
+	if (to_h11p(drm)->irq > 0 && drm_crtc_vblank_get(crtc) == 0)
+		drm_crtc_arm_vblank_event(crtc, event);
+	else
+		drm_crtc_send_vblank_event(crtc, event);
 	spin_unlock_irqrestore(&drm->event_lock, flags);
+}
+
+static void apple_h11p_vblank_mask(struct drm_simple_display_pipe *pipe,
+				   bool on)
+{
+	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
+	u32 en = readl(h11p->read + IRQ_ENABLE);
+
+	writel(on ? en | IRQ_VBLANK : en & ~IRQ_VBLANK,
+	       h11p->write + IRQ_ENABLE);
+}
+
+static int apple_h11p_enable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	if (to_h11p(pipe->crtc.dev)->irq <= 0)
+		return -EINVAL;
+	apple_h11p_vblank_mask(pipe, true);
+	return 0;
+}
+
+static void apple_h11p_disable_vblank(struct drm_simple_display_pipe *pipe)
+{
+	if (to_h11p(pipe->crtc.dev)->irq > 0)
+		apple_h11p_vblank_mask(pipe, false);
+}
+
+static irqreturn_t apple_h11p_irq(int irq, void *data)
+{
+	struct apple_h11p *h11p = data;
+	/* bit 0 is not an event: iOS never clears it */
+	u32 status = readl(h11p->read + IRQ_STATUS) & ~1;
+
+	if (!status)
+		return IRQ_NONE;
+	writel(status, h11p->write + IRQ_STATUS);
+	if (status & IRQ_VBLANK)
+		drm_crtc_handle_vblank(&h11p->pipe.crtc);
+	return IRQ_HANDLED;
 }
 
 static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
@@ -207,7 +265,17 @@ static void apple_h11p_pipe_enable(struct drm_simple_display_pipe *pipe,
 	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
 
 	apple_h11p_flip(h11p, plane_state);
+	if (h11p->irq > 0)
+		drm_crtc_vblank_on(&pipe->crtc);
 	apple_h11p_send_event(pipe);
+}
+
+static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
+{
+	struct apple_h11p *h11p = to_h11p(pipe->crtc.dev);
+
+	if (h11p->irq > 0)
+		drm_crtc_vblank_off(&pipe->crtc);
 }
 
 static void apple_h11p_pipe_update(struct drm_simple_display_pipe *pipe,
@@ -269,13 +337,17 @@ static int apple_h11p_pipe_check(struct drm_simple_display_pipe *pipe,
 
 static const struct drm_simple_display_pipe_funcs apple_h11p_pipe_funcs = {
 	.enable = apple_h11p_pipe_enable,
+	.disable = apple_h11p_pipe_disable,
 	.update = apple_h11p_pipe_update,
 	.check = apple_h11p_pipe_check,
+	.enable_vblank = apple_h11p_enable_vblank,
+	.disable_vblank = apple_h11p_disable_vblank,
 	/*
-	 * No .disable: blanking needs the run mode registers, which are not
-	 * mapped, and a running scanout keeps the console readable. No
-	 * .prepare_fb: the default waits on the implicit fence, which is all
-	 * a contiguous buffer the hardware scans directly needs.
+	 * .disable leaves the scanout running: blanking needs the run mode
+	 * registers, which are not mapped, and a running scanout keeps the
+	 * console readable. No .prepare_fb: the default waits on the implicit
+	 * fence, which is all a contiguous buffer the hardware scans directly
+	 * needs.
 	 */
 };
 
@@ -570,6 +642,23 @@ static int apple_h11p_probe(struct platform_device *pdev)
 					   &h11p->connector);
 	if (ret)
 		return ret;
+
+	/*
+	 * The frame interrupt is optional: without it flips complete at once,
+	 * as they did before the interrupt was known.
+	 */
+	h11p->irq = platform_get_irq_optional(pdev, 0);
+	if (h11p->irq == -EPROBE_DEFER)
+		return h11p->irq;
+	if (h11p->irq > 0) {
+		ret = drm_vblank_init(drm, 1);
+		if (ret)
+			return ret;
+		ret = devm_request_irq(&pdev->dev, h11p->irq, apple_h11p_irq, 0,
+				       dev_name(&pdev->dev), h11p);
+		if (ret)
+			return ret;
+	}
 
 	drm_mode_config_reset(drm);
 
