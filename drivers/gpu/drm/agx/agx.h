@@ -47,6 +47,15 @@ struct agx_soc_data {
 	u32 mv_sram[AGX_NUM_PSTATES];
 };
 
+/*
+ * Jobs in the firmware at once, each with a flight record: the render, then
+ * AGX_CP_FLIGHTS compute jobs.
+ */
+#define AGX_FL_RENDER		0
+#define AGX_FL_CP		1
+#define AGX_CP_FLIGHTS		2
+#define AGX_FLIGHTS		(AGX_FL_CP + AGX_CP_FLIGHTS)
+
 struct agx_vm;
 struct agx_bo_capture;
 struct agx21_memory;
@@ -88,14 +97,30 @@ struct agx_device {
 		u32 ta_stamp, frag_stamp;
 	} rn;
 	bool wedged;
+	/* a compute command that waits for the one in the firmware, and its record */
+	u32 cp_pend, cp_pend_fl;
+	struct mutex q_lock;	/* the queues' rings and run messages */
 
-	/* One job runs at a time; its fence is signalled from agx_recv(). */
+	/*
+	 * Jobs in the firmware: the render, or up to AGX_CP_FLIGHTS compute
+	 * jobs. Their fences are signalled from agx_recv().
+	 */
 	struct drm_gpu_scheduler sched;
 	spinlock_t fence_lock;
 	u64 fence_ctx, fence_seqno;
-	struct dma_fence *active;
-	u32 active_stamp, active_value;
-	u64 *ts_end;	/* the active job's end timestamp, written as it signals */
+	struct agx_flight {
+		struct dma_fence *fence;
+		u32 stamp, value;
+		u64 seq;
+		u64 *ts_end;	/* end timestamp, written as the fence signals */
+	} fl[AGX_FLIGHTS];
+	/*
+	 * The last compute and the last render job submitted: a job waits for
+	 * the last one of the other kind, so only compute jobs overlap.
+	 */
+	struct mutex dep_lock;
+	struct dma_fence *last[2];
+	u64 *ts_next;	/* ts_end of the job agx_run_job() is starting */
 
 	struct mutex ctx_lock;
 	unsigned long ctx_used[BITS_TO_LONGS(AGX_NR_CTX)];
@@ -119,6 +144,7 @@ int agx_fw_render_check(const struct drm_asahi_cmd_render *r);
 struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 				const struct drm_asahi_cmd_render *r);
 void agx_fw_timeout(struct agx_device *agx);
+unsigned int agx_fw_credits(struct agx_device *agx, bool render);
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);
 extern const struct apple_rtkit_ops agx_rtk_ops;
 
