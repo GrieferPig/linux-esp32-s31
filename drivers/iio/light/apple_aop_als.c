@@ -68,7 +68,6 @@
 
 /* CT720: the report has R, G, B and clear, then the gain and integration time */
 #define AOP_ALS_CT720_CAL_LEN		0x91
-#define AOP_ALS_CT720_CAL_VERSION	0x17	/* 4 in a calibration it takes */
 #define AOP_ALS_CT720_REPORT_LEN	0x37
 #define AOP_ALS_CT720_NUM_CHANNELS	4
 #define AOP_ALS_CT720_CLEAR		3
@@ -170,18 +169,20 @@ static void apple_aop_als_report(void *cookie, u16 subtype, const void *data, si
 		return;
 	dev_dbg_ratelimited(als->dev, "report 0x%x, %zu bytes\n", subtype, len);
 
+	/* A calibrated CT720 reports lux as it always has; test mode, raw counts */
 	if (len < als->sensor->lux_offset + sizeof(u32) ||
-	    (als->sensor->num_raw && (len < als->sensor->report_len ||
-				      report[0] != AOP_ALS_CT72X_REPORT_ID))) {
+	    (als->sensor->num_raw &&
+	     (!als->sensor->gain_control || !als->calibrated) &&
+	     (len < als->sensor->report_len || report[0] != AOP_ALS_CT72X_REPORT_ID))) {
 		dev_dbg_ratelimited(als->dev, "invalid ALS report (%zu bytes)\n", len);
 		return;
 	}
 
 	spin_lock_irqsave(&als->sample_lock, flags);
-	for (i = 0; i < als->sensor->num_raw; i++)
+	for (i = 0; len >= als->sensor->report_len && i < als->sensor->num_raw; i++)
 		als->raw[i] = get_unaligned_le32(report + AOP_ALS_CT72X_RAW_OFFSET +
 						 i * sizeof(u32));
-	if (als->sensor->gain_control) {
+	if (als->sensor->gain_control && !als->calibrated) {
 		als->gain = get_unaligned_le16(report + AOP_ALS_CT720_GAIN);
 		als->integration_us = get_unaligned_le32(report + AOP_ALS_CT720_INTEGRATION);
 	}
@@ -378,7 +379,8 @@ static int apple_aop_als_write_raw(struct iio_dev *indio_dev,
 	if (!micro_hz)
 		return -EINVAL;
 	interval = clamp_t(u64, div64_u64((u64)USEC_PER_SEC * USEC_PER_SEC, micro_hz),
-			   AOP_ALS_MIN_US, als->sensor->max_us);
+			   AOP_ALS_MIN_US,
+			   als->calibrated ? AOP_ALS_MAX_US : als->sensor->max_us);
 
 	mutex_lock(&als->lock);
 	if (als->streaming)
@@ -479,12 +481,11 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 
 	if (!len || len > AOP_ALS_CAL_MAX)
 		return -EINVAL;
-	if (als->sensor->cal_len && len != als->sensor->cal_len)
+	/* The CT720's calibration goes in as it always has */
+	if (!als->sensor->gain_control && als->sensor->cal_len && len != als->sensor->cal_len)
 		return -EINVAL;
 	if (als->sensor->num_raw == AOP_ALS_CT721_NUM_CHANNELS &&
 	    blob[AOP_ALS_CT721_CAL_CHANNELS] != AOP_ALS_CT721_NUM_CHANNELS)
-		return -EINVAL;
-	if (als->sensor->gain_control && blob[AOP_ALS_CT720_CAL_VERSION] != 4)
 		return -EINVAL;
 	buf = kmalloc(8 + len, GFP_KERNEL);
 	if (!buf)
@@ -499,10 +500,12 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 	kfree(buf);
 	if (ret)
 		return ret;
-	/* The CT720's firmware answers 0xe00002bc whether it took it or not */
-	if (status && !als->sensor->gain_control)
-		return -EIO;
-	return 0;
+	/*
+	 * A calibration the firmware did not take leaves the sensor
+	 * uncalibrated: the CT720 then runs in test mode (its firmware on the
+	 * A12Z answers 0xe00002bc), the others not at all.
+	 */
+	return status ? -EIO : 0;
 }
 
 /*
