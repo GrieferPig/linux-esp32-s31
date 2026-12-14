@@ -374,8 +374,12 @@ static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 	if (ret)
 		return ret;
 	/* Refresh requires a writer. A reader must not hide that requirement. */
-	if (status != 0x40 && status != 0x49)
+	if (status != 0x40 && status != 0x49) {
+		dev_warn_ratelimited(sftl->ppn->dev,
+				     "bus %u CAU %u block %u page %u%s: page status %#04x\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", status);
 		return -EIO;
+	}
 	if (status == 0x49 && (!sftl_erased(data, sftl->psize) ||
 			       !sftl_erased(oob, sftl->osize)))
 		return -EBADMSG;
@@ -648,15 +652,21 @@ static int sftl_vfl_members(struct apple_sftl *sftl)
 			ret = sftl->ppn->ops->read_page(sftl->ppn->priv, lane & 1, lane >> 1,
 							block, 0, true, sftl->page,
 							sftl->oob, &status);
-			if (ret)
+			if (ret) {
+				dev_warn(sftl->ppn->dev, "VFL bootstrap block %u lane %u: read failed (%d)\n",
+					 block, lane, ret);
 				return ret;
+			}
 			/* Some nonmembers report 45 at the bootstrap coordinate. Once
 			 * discovered, every actual member is reread with strict status.
 			 */
 			if (status == 0x45)
 				continue;
-			if (status != 0x40 && status != 0x49)
+			if (status != 0x40 && status != 0x49) {
+				dev_warn(sftl->ppn->dev, "VFL bootstrap block %u lane %u: page status %#04x\n",
+					 block, lane, status);
 				return -EIO;
+			}
 			if (status == 0x40 && get_unaligned_le32(sftl->oob) == 0x00ffff20)
 				break;
 			if (!sftl_erased(sftl->page, sftl->psize) ||
@@ -2095,6 +2105,7 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	struct apple_sftl *sftl;
 	const struct sftl_geometry *geo = NULL;
 	struct sftl_records journal = {};
+	const char *step = "the VFL";
 	u8 *heads;
 	u32 block;
 	unsigned int chunk;
@@ -2114,8 +2125,12 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		    g->lpp * SFTL_CHUNK)
 			geo = g;
 	}
-	if (!geo)
+	if (!geo) {
+		dev_warn(provider->dev,
+			 "no layout for %u buses of %u CAUs, %u blocks of %u pages\n",
+			 provider->buses, provider->caus, provider->blocks, provider->pages);
 		return -EOPNOTSUPP;
+	}
 	sftl = kzalloc(sizeof(*sftl), GFP_KERNEL);
 	if (!sftl)
 		return -ENOMEM;
@@ -2144,6 +2159,7 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	ret = sftl_vfl(sftl);
 	if (ret)
 		goto failed;
+	step = "the block scan";
 	for (block = 1; block < geo->subblocks; block++) {
 		if (!sftl->lanes[block])
 			continue;
@@ -2162,15 +2178,19 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 		} else if (sftl->oob[0] == 0x1f || sftl->oob[0] == 1 || sftl->oob[0] == 2) {
 			memcpy(heads + block * SFTL_META, sftl->oob, SFTL_META);
 		} else {
+			dev_warn(provider->dev, "block %u: first page of unknown kind %#04x\n",
+				 block, sftl->oob[0]);
 			ret = -EOPNOTSUPP;
 			goto failed;
 		}
 	}
+	step = "the context";
 	ret = sftl_context(sftl, heads, &journal);
 	if (ret)
 		goto failed;
 	sftl_rebuild_live_refs(sftl);
 	/* A map entry superseded by journal replay still belongs to the saved map. */
+	step = "the journal";
 	ret = sftl_journal(sftl, heads, &journal);
 	if (ret)
 		goto failed;
@@ -2181,6 +2201,10 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	*out = sftl;
 	return 0;
 failed:
+	if (ret != -ENOMEM)
+		dev_warn(provider->dev,
+			 "layout of %u buses of %u CAUs, %u blocks: reading %s failed (%d)\n",
+			 geo->buses, geo->caus, geo->blocks, step, ret);
 	kvfree(journal.items);
 	kfree(heads);
 	apple_sftl_free(sftl);
