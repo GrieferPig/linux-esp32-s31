@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad mini (1st generation), Global -- iPad2,7 / P107AP / S5L8942X
+ * (Apple A5).
+ *
+ * P107 is P105 (iPad2,5) plus the cellular parts.  Its device tree (12H321)
+ * adds /baseband (baseband,n41), an HSIC baseband port on EHCI port 2 and
+ * /arm-io/uart4, and changes identity values; everything the P105 tree
+ * describes, including the Wi-Fi on EHCI port 3, the touch, the PMU and the
+ * flash controller, is the same.  No baseband pin (GPIO 8, 10, 12, 13, 15,
+ * 17, 23, 24, 128, 130; PMU GPIO 4 and 8; PMU LDO 14) is one this tree
+ * uses, and Linux leaves the modem unclaimed.
+ *
+ * Booted on hardware, RAM only, with the P105 tree and this identity
+ * (OrchardLinux/orchard#812).
+ */
+
+#include "s5l8942x-p105.dts"
+
+/ {
+	compatible = "apple,p107ap", "apple,s5l8942x", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad mini (iPad2,7)";
+};

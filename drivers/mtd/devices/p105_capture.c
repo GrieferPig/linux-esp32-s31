@@ -282,7 +282,8 @@ static int __init capture_init(void)
 	int ret;
 
 	static_assert(sizeof(struct ppns_record) == 16 + 16448);
-	if (!of_machine_is_compatible("apple,p105ap"))
+	if (!of_machine_is_compatible("apple,p105ap") &&
+	    !of_machine_is_compatible("apple,p107ap"))
 		return -ENODEV;
 	parent = bus_find_device(&platform_bus_type, NULL, NULL, match_controller);
 	if (!parent)
