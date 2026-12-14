@@ -836,6 +836,12 @@
 		#reset-cells = <0>;
 		label = "isp_sys";
 		power-domains = <&ps_rmx>;
+		/*
+		 * iBoot leaves it off with the device-disable bit set (0x700,
+		 * seen on the iPhone XR), and the ISP's DARTs read their
+		 * registers first thing in their probe.
+		 */
+		apple,bus-enable;
 	};
 
 	/*
@@ -845,11 +851,10 @@
 	 * such as the XR, and it is left out here. Chained, so they go on in
 	 * this order and off in reverse.
 	 *
-	 * They stay disabled until ISP_SYS's device-disable bit is handled,
-	 * then are enabled here for every A12: iBoot leaves the bit set and
-	 * nothing clears it yet, so nothing behind ISP_SYS is described as
-	 * enabled. (Their probe touches only their own register; this is
-	 * caution, not a measured failure.)
+	 * They stay disabled until clearing ISP_SYS's device-disable bit at
+	 * power-on (apple,bus-enable) has been seen working on a device, then
+	 * are enabled here for every A12. (Their probe touches only their own
+	 * register; this is caution, not a measured failure.)
 	 */
 	ps_isp_c0: power-controller@84000 {
 		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
