@@ -1061,10 +1061,11 @@
 		};
 
 		/*
-		 * ANS2 NVMe controller. Keep apple,write-ranges empty so all
-		 * writes, discards, and mutating admin commands are refused
-		 * until read-only probing and DFU recovery are validated on
-		 * T8027 hardware.
+		 * ANS2 NVMe controller. The empty apple,write-ranges refuses
+		 * every write, discard and mutating admin command: namespace 1
+		 * is iPadOS's APFS container, and no write through this driver
+		 * has been tested on a T8027 board yet. A board opens it only
+		 * after such a test.
 		 */
 		nvme@27acc0000 {
 			compatible = "apple,t8027-nvme-ans2", "apple,t8020-nvme-ans2";
