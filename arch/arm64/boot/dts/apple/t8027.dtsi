@@ -957,41 +957,69 @@
 		};
 
 		/*
-		 * USB2 DRD port 0: T8027 uses an AUSB-shaped USB2 PHY at
-		 * atc-phy0 reg[1] (0x25d000060), a 3-reg DWC3 without an M1
-		 * pipehandler, and two dart-usb0 instances (SID 3) behind
-		 * C0_USBCTL, matching T8030's fixed high-speed peripheral
-		 * bring-up path. J320 and J420 share identical tunables.
-		 * USB3 PHY and CD3217 Type-C PD control stay omitted so
-		 * USB-C charging/PD state is never mutated during bring-up.
+		 * The USB-C port (ADT atc-phy0, usb3-phy, usb-drd0, dart-usb0):
+		 * the device controller iBoot's DFU mode uses, a dwc2 at
+		 * 0x25d100000 with interrupt 495, which the ADT does not list,
+		 * the dwc3 for host mode, and the AUSB and USB 3 PHYs, which
+		 * switch the port between them. The T8027 has no usb-complex:
+		 * the port control register leads atc-phy0's range, which runs
+		 * on to the remap register at +0x48; the USB 3 PHY's pipe range
+		 * covers its tunables up to +0x240, and "usb3-cfg" is usb3-phy
+		 * reg 2 + 0x10000. The tunables are the values iBSS writes
+		 * (device) and atc-phy0 tunable-host. The dwc3 reaches memory
+		 * through stream 3 of both DARTs, the dwc2 through stream 0 of
+		 * the first.
 		 */
 		usb2phy0: phy@25d000060 {
 			compatible = "apple,t8027-ausb-phy", "apple,ausb-phy";
-			reg = <0x2 0x5d000060 0x0 0x20>;
+			reg = <0x2 0x5d000060 0x0 0x20>,
+			      <0x2 0x5d000000 0x0 0x60>,
+			      <0x2 0x5d880014 0x0 0x8>,
+			      <0x2 0x5d900000 0x0 0x4000>,
+			      <0x2 0x5d990000 0x0 0x1000>,
+			      <0x2 0x5d9b0000 0x0 0x8000>;
+			reg-names = "phy", "ctl", "usb3-ctl", "usb3-pipe",
+				    "usb3-cfg", "usb3-sram";
 			#phy-cells = <1>;
 			power-domains = <&ps_c0_usbctl>;
+			usb-role-switch;
+			apple,drd = <&usb_drd0>;
 			apple,cfg0-device = <0x27373af3>;
 			apple,cfg1-device = <0x00020c44>;
 			apple,cfg0-host = <0x27373a53>;
 			apple,cfg1-host = <0x00020c44>;
+			status = "disabled";
+		};
+
+		usbdev: usb@25d100000 {
+			compatible = "apple,t8027-dwc2", "apple,dwc2";
+			reg = <0x2 0x5d100000 0x0 0x10000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 495 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			clock-names = "otg";
+			phys = <&usb2phy0 PHY_TYPE_USB2>;
+			phy-names = "usb2-phy";
+			iommus = <&usb_dart0 0>;
+			dr_mode = "peripheral";
+			status = "disabled";
 		};
 
 		usb_drd0: usb@25d010000 {
-			compatible = "apple,t8027-dwc3", "apple,t8103-dwc3";
-			reg = <0x2 0x5d010000 0x0 0xcd00>,
-			      <0x2 0x5d01cd00 0x0 0x3200>;
-			reg-names = "dwc3-core", "dwc3-apple";
+			compatible = "snps,dwc3";
+			reg = <0x2 0x5d010000 0x0 0x10000>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 497 IRQ_TYPE_LEVEL_HIGH>;
 			iommus = <&usb_dart0 3>, <&usb_dart1 3>;
 			power-domains = <&ps_c0_usb31drd>;
 			resets = <&ps_c0_usb31drd>;
-			phys = <&usb2phy0 PHY_TYPE_USB2>;
+			phys = <&usb2phy0 PHY_TYPE_USB3>;
 			phy-names = "usb2-phy";
-			dr_mode = "peripheral";
-			maximum-speed = "high-speed";
+			dr_mode = "host";
+			maximum-speed = "super-speed";
 			snps,dis_u3_susphy_quirk;
-			snps,dis-del-phy-power-chg-quirk;
+			snps,dis_u2_susphy_quirk;
+			status = "disabled";
 		};
 
 		usb_dart0: iommu@25d024000 {
