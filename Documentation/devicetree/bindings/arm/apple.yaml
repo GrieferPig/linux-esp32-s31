@@ -319,7 +319,10 @@ properties:
       - description: Apple A12X/Z SoC based platforms
         items:
           - enum:
+              - apple,j417 # iPad Pro (11-inch, 2nd generation) (Wi-Fi)
+              - apple,j418 # iPad Pro (11-inch, 2nd generation) (Wi-Fi + Cellular)
               - apple,j420 # iPad Pro 4 (12.9-inch) (Wi-Fi)
+              - apple,j421 # iPad Pro 4 (12.9-inch) (Wi-Fi + Cellular)
           - const: apple,t8027
           - const: apple,arm-platform
 
