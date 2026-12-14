@@ -1634,7 +1634,7 @@ static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 		u32 size = le32_to_cpu(agx->segs[i].size);
 
 		/* The G11G firmware names its buffers by physical address. */
-		if (bfr->iova >= phys && bfr->iova + bfr->size <= phys + size) {
+		if (agx_g11g(agx) && bfr->iova >= phys && bfr->iova + bfr->size <= phys + size) {
 			bfr->buffer = devm_memremap(agx->dev, bfr->iova, bfr->size,
 						    MEMREMAP_WB);
 			return PTR_ERR_OR_ZERO(bfr->buffer);
