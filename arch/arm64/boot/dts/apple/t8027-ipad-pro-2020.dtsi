@@ -64,12 +64,15 @@
 		 * framebuffer, which sits near the top of the 6 GiB at
 		 * 0x8_0000_0000, in the 0x9 window. A pool of its own, not CMA:
 		 * with other pages moved in, a new buffer could not be placed
-		 * in the window.
+		 * in the window. 96 MiB holds four XRGB8888 buffers of the
+		 * 12.9-inch panel (2732x2048: 21.3 MiB, 24 MiB at the pool's
+		 * 4 MiB alignment), the compositor's pair and a new pair while
+		 * it changes mode or rotation.
 		 */
 		disp0_pool: disp0-pool {
 			compatible = "shared-dma-pool";
 			no-map;
-			size = <0x0 0xc000000>;
+			size = <0x0 0x6000000>;
 			alignment = <0x0 0x400000>;
 			alloc-ranges = <0x9 0x0 0x0 0x50000000>;
 		};
