@@ -1079,15 +1079,7 @@ static struct platform_driver agx_driver = {
 	.probe = agx_probe,
 };
 
-/*
- * No module_exit: there is no remove path, the firmware keeps running and
- * cannot be started again, so the module stays loaded once it is.
- */
-static int __init agx_init(void)
-{
-	return platform_driver_register(&agx_driver);
-}
-module_init(agx_init);
+module_platform_driver(agx_driver);
 
 MODULE_AUTHOR("kiki <kieran@lavato.net>");
 MODULE_DESCRIPTION("DRM driver for the Apple A12/A12X GPU (AGX G11P/G11G)");

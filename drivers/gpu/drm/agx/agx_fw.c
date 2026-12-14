@@ -15,6 +15,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
+#include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/unaligned.h>
@@ -1722,22 +1723,37 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	msleep(500);
 
 	/*
-	 * Not device managed: once the firmware and agx_recv() may see these,
-	 * they must outlive a failed probe (the RTKit instance is torn down
-	 * after devm memory allocated later, and the firmware keeps running).
-	 * They are only freed here, before anyone knows them.
+	 * On the G11G not device managed: once its firmware and agx_recv() may
+	 * see these, they must outlive a failed probe (the RTKit instance is
+	 * torn down after devm memory allocated later, and the firmware keeps
+	 * running). They are only freed here, before anyone knows them. The
+	 * A12's driver can be unbound and loaded again, so its memory goes
+	 * with the device.
 	 */
-	init = dma_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
-	table = dma_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
-	buf = dma_alloc_coherent(dev, AGX_CHUNK_SIZE, &agx->pa, GFP_KERNEL);
-	if (!init || !table || !buf) {
-		if (init)
-			dma_free_coherent(dev, SZ_16K, init, init_pa);
-		if (table)
-			dma_free_coherent(dev, SZ_16K, table, table_pa);
-		if (buf)
-			dma_free_coherent(dev, AGX_CHUNK_SIZE, buf, agx->pa);
-		return -ENOMEM;
+	if (!agx_g11g(agx)) {
+		init = dmam_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
+		table = dmam_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
+		buf = dmam_alloc_coherent(dev, AGX_CHUNK_SIZE, &agx->pa, GFP_KERNEL);
+		if (!init || !table || !buf)
+			return -ENOMEM;
+	} else {
+		init = dma_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
+		table = dma_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
+		buf = dma_alloc_coherent(dev, AGX_CHUNK_SIZE, &agx->pa, GFP_KERNEL);
+		if (!init || !table || !buf) {
+			if (init)
+				dma_free_coherent(dev, SZ_16K, init, init_pa);
+			if (table)
+				dma_free_coherent(dev, SZ_16K, table, table_pa);
+			if (buf)
+				dma_free_coherent(dev, AGX_CHUNK_SIZE, buf, agx->pa);
+			return -ENOMEM;
+		}
+		/*
+		 * The G11G's firmware keeps running on this memory and cannot
+		 * be started again: the module stays loaded from here on.
+		 */
+		__module_get(THIS_MODULE);
 	}
 	agx->buf = buf;
 	agx_build(agx, init, table, table_pa);
