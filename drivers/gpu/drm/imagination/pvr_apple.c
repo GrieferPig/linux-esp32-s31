@@ -88,10 +88,21 @@ MODULE_PARM_DESC(apple_perf_state,
 		 "Apple GPU performance state: 0 uses the chip default; "
 		 "a nonzero value requests a fixed state");
 
+static bool pvr_apple_devfreq_param;
+module_param_named(apple_devfreq, pvr_apple_devfreq_param, bool, 0444);
+MODULE_PARM_DESC(apple_devfreq,
+		 "Apple GPU: scale the clock with devfreq on chips that run at a fixed state by default (A7, A11) (default 0)");
+
 static bool pvr_apple_fw_deps_param = true;
 module_param_named(apple_fw_deps, pvr_apple_fw_deps_param, bool, 0644);
 MODULE_PARM_DESC(apple_fw_deps,
 		 "Apple A9: order a render job behind earlier render jobs in the firmware (stamp waits) instead of on the CPU; read when a job is armed (default 1)");
+
+/* The chip runs at one state, unless apple_devfreq asks for scaling */
+static bool pvr_apple_fixed_perf_state(struct pvr_apple *apple)
+{
+	return apple->chip->fixed_perf_state && !pvr_apple_devfreq_param;
+}
 
 static struct pvr_apple *to_apple(struct pvr_device *pvr_dev)
 {
@@ -131,7 +142,7 @@ u32 pvr_apple_start_power_state(struct pvr_apple *apple)
 {
 	u32 state;
 
-	if (apple->chip->fixed_perf_state)
+	if (pvr_apple_fixed_perf_state(apple))
 		return apple->perf_state_max ?: 1;
 
 	if (pvr_apple_perf_state)
@@ -264,7 +275,7 @@ static void pvr_apple_opp_init(struct pvr_apple *apple)
 
 	apple->perf_state_max = apple->chip->perf_state_max;
 	err = devm_pm_opp_of_add_table(dev);
-	if (apple->chip->fixed_perf_state) {
+	if (pvr_apple_fixed_perf_state(apple)) {
 		u32 level = pvr_apple_perf_state ?: apple->chip->fixed_perf_state_limit;
 
 		if (!level || level == apple->perf_state_max)
@@ -330,7 +341,7 @@ static void pvr_apple_devfreq_start(struct pvr_apple *apple)
 	unsigned long freq = 0;
 	struct dev_pm_opp *opp;
 
-	if (apple->devfreq || apple->chip->fixed_perf_state || pvr_apple_perf_state ||
+	if (apple->devfreq || pvr_apple_fixed_perf_state(apple) || pvr_apple_perf_state ||
 	    dev_pm_opp_get_opp_count(dev) <= 0)
 		return;
 	opp = dev_pm_opp_find_freq_ceil(dev, &freq);
