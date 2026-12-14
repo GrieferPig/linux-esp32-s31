@@ -7,8 +7,9 @@
  * status from PMIC registers 0x60 and 0x62 (plus optional read-only hardware
  * averaged charge current at 0x4e2). With a board input-current maximum in
  * the device tree, it also sets the USB input-current limit to what the USB
- * host grants (see "USB input-current grant" below); it never writes the
- * battery charge current, the charge voltage or the input-suspend control.
+ * host grants (see "USB input-current grant" below). It writes the battery
+ * charge current only for the charge controls from user space (see "Charge
+ * control" below), never the charge voltage or the input-suspend control.
  *
  * State-of-charge estimation follows AppleARMPMUCharger's pmu-measured model
  * for battery-family 6 (N102): 10-sample VBAT burst averaging, the 100-point
@@ -64,6 +65,14 @@
 #define D2186_CHG_CHARGE_CURRENT	0x4c6
 #define D2186_CHG_CHARGE_CURRENT_MASK	GENMASK(5, 0)
 #define D2186_CHG_CHARGE_CURRENT_STEP_MA 30
+
+/* Charge control: see "Charge control" below */
+#define D2186_CC_FLOOR_PCT		10
+#define D2186_CC_FLOOR_HYST_PCT		5
+#define D2186_CC_HYST_PCT		5
+#define D2186_CHARGE_BEHAVIOURS \
+	(BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO) | \
+	 BIT(POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE))
 
 #define D2186_ILIM_HANDOFF_CODE		0x03	/* 100 mA */
 #define D2186_ILIM_FALLBACK_CODE	0x2b	/* 500 mA, a USB 2.0 port */
@@ -151,6 +160,18 @@ struct apple_d2186_battery {
 	int display_upct;
 	int reported_cap;
 	unsigned int low_vbat_count;
+
+	/* Charge control, under lock */
+	bool cc_supported;		/* the boot charge current was read */
+	unsigned int boot_charge;	/* 0x4c6 as the boot loader left it */
+	enum power_supply_charge_behaviour behaviour;
+	unsigned int charge_end;
+	int charge_start;		/* < 0: charge_end - D2186_CC_HYST_PCT */
+	bool cc_low;			/* below the floor: charge as normal */
+	bool charge_held;		/* user space holds the charge */
+	bool sleep_held;		/* held over a sleep inside the band */
+	bool charge_forced;		/* 0x4c6 is held at 0 */
+	bool cc_stopped;		/* removed or shut down: hands off */
 
 	/* USB input-current grant; grant_lock protects everything below. */
 	struct mutex grant_lock;
@@ -569,6 +590,107 @@ static int apple_d2186_update_locked(struct apple_d2186_battery *bat,
 	return 0;
 }
 
+/*
+ * Charge control
+ *
+ * charge_behaviour inhibit-charge holds the battery charge current (0x4c6)
+ * at 0 while the USB input keeps powering the iPod, and the charge limit
+ * (charge_control_end_threshold) holds it the same way from the end
+ * threshold until the charge falls below the start threshold, by default
+ * D2186_CC_HYST_PCT below the end. Neither discharges the battery. iOS
+ * holds the charge the same way: AppleARMPMUCharger's charge limit is 0 mA
+ * then, and AppleD2186PMUPowerSource's charge-current setter (iOS 12.5.8)
+ * writes only 0x4c6 = min(mA, 1890) / 30, so 0 for 0 mA, leaving the input
+ * limit alone. Off by default (end 100, auto): 0x4c6 is then never written.
+ *
+ * The decision uses the estimated charge (est_upct), not the reported
+ * capacity: with USB present the reported capacity never falls, the
+ * estimate follows the rest voltage. Below D2186_CC_FLOOR_PCT the battery
+ * charges as normal. Caller holds lock.
+ */
+static unsigned int apple_d2186_cc_start(struct apple_d2186_battery *bat)
+{
+	int start = bat->charge_start;
+
+	if (start < 0)
+		start = max_t(int, bat->charge_end - D2186_CC_HYST_PCT, 0);
+	return min_t(unsigned int, start, bat->charge_end);
+}
+
+static bool apple_d2186_cc_hold(struct apple_d2186_battery *bat, int charge)
+{
+	if (bat->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO &&
+	    bat->charge_end >= 100)
+		return false;
+	if (!bat->soc_valid)
+		return false;
+	if (charge <= D2186_CC_FLOOR_PCT)
+		bat->cc_low = true;
+	else if (charge > D2186_CC_FLOOR_PCT + D2186_CC_FLOOR_HYST_PCT)
+		bat->cc_low = false;
+	if (bat->cc_low)
+		return false;
+	if (bat->behaviour == POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE)
+		return true;
+	if (bat->charge_end >= 100)
+		return false;
+	if (charge >= bat->charge_end)
+		return true;
+	if (charge < apple_d2186_cc_start(bat))
+		return false;
+	return bat->charge_held;
+}
+
+/* Write 0 while held, the boot charge current once released. */
+static void apple_d2186_cc_apply(struct apple_d2186_battery *bat)
+{
+	bool held = (bat->charge_held || bat->sleep_held) && !bat->cc_stopped;
+	unsigned int code = held ? 0 : bat->boot_charge, hw;
+	int ret;
+
+	if (held == bat->charge_forced)
+		return;
+	ret = regmap_write(bat->regmap, D2186_CHG_CHARGE_CURRENT, code);
+	if (!ret)
+		ret = regmap_read(bat->regmap, D2186_CHG_CHARGE_CURRENT, &hw);
+	if (!ret && hw != code)
+		ret = -EIO;
+	if (ret) {
+		dev_err_ratelimited(bat->dev, "battery charge current %s failed: %d\n",
+				    held ? "hold" : "restore", ret);
+		return;
+	}
+	bat->charge_forced = held;
+}
+
+static void apple_d2186_charge_control(struct apple_d2186_battery *bat)
+{
+	int charge = DIV_ROUND_CLOSEST(bat->est_upct, D2186_UPCT_SCALE);
+	bool held;
+
+	if (!bat->cc_supported)
+		return;
+	held = apple_d2186_cc_hold(bat, charge);
+	if (held != bat->charge_held)
+		dev_info(bat->dev, "battery charging %s at %d%%\n",
+			 held ? "held" : "resumed", charge);
+	bat->charge_held = held;
+	apple_d2186_cc_apply(bat);
+}
+
+static void apple_d2186_cc_stop(struct apple_d2186_battery *bat)
+{
+	mutex_lock(&bat->lock);
+	bat->cc_stopped = true;
+	apple_d2186_cc_apply(bat);
+	mutex_unlock(&bat->lock);
+}
+
+static void apple_d2186_cc_stop_action(void *data)
+{
+	apple_d2186_cc_stop(data);
+}
+
 static void apple_d2186_poll_work(struct work_struct *work)
 {
 	struct apple_d2186_battery *bat =
@@ -578,6 +700,8 @@ static void apple_d2186_poll_work(struct work_struct *work)
 
 	mutex_lock(&bat->lock);
 	ret = apple_d2186_update_locked(bat, &bat_changed, &chg_changed);
+	if (!ret)
+		apple_d2186_charge_control(bat);
 	mutex_unlock(&bat->lock);
 
 	if (!ret) {
@@ -700,9 +824,71 @@ static int apple_d2186_bat_get_property(struct power_supply *psy,
 			val->intval = D2186_DEFAULT_VMAX_UV;
 		return 0;
 
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		if (!bat->cc_supported)
+			return -ENODATA;
+		mutex_lock(&bat->lock);
+		if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
+			val->intval = apple_d2186_cc_start(bat);
+		else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD)
+			val->intval = bat->charge_end;
+		else
+			val->intval = bat->behaviour;
+		mutex_unlock(&bat->lock);
+		return 0;
+
 	default:
 		return -EINVAL;
 	}
+}
+
+static int apple_d2186_bat_set_property(struct power_supply *psy,
+					enum power_supply_property psp,
+					const union power_supply_propval *val)
+{
+	struct apple_d2186_battery *bat = power_supply_get_drvdata(psy);
+	int value = val->intval;
+
+	if (!bat->cc_supported)
+		return -EOPNOTSUPP;
+	switch (psp) {
+	case POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR:
+		if (value < 0 || value >= BITS_PER_LONG ||
+		    !(D2186_CHARGE_BEHAVIOURS & BIT(value)))
+			return -EINVAL;
+		break;
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD:
+	case POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD:
+		if (value < 0 || value > 100)
+			return -EINVAL;
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* Either threshold may be written first: the start applies up to the end. */
+	mutex_lock(&bat->lock);
+	if (psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR)
+		bat->behaviour = value;
+	else if (psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD)
+		bat->charge_start = value;
+	else
+		bat->charge_end = value;
+	apple_d2186_charge_control(bat);
+	mutex_unlock(&bat->lock);
+
+	power_supply_changed(psy);
+	return 0;
+}
+
+static int apple_d2186_bat_property_is_writeable(struct power_supply *psy,
+						 enum power_supply_property psp)
+{
+	return psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD ||
+	       psp == POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR;
 }
 
 /*
@@ -1176,14 +1362,20 @@ static const enum power_supply_property apple_d2186_bat_props[] = {
 	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MIN_DESIGN,
 	POWER_SUPPLY_PROP_VOLTAGE_MAX_DESIGN,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_START_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_CONTROL_END_THRESHOLD,
+	POWER_SUPPLY_PROP_CHARGE_BEHAVIOUR,
 };
 
 static const struct power_supply_desc apple_d2186_bat_desc = {
 	.name = "apple-d2186-battery",
 	.type = POWER_SUPPLY_TYPE_BATTERY,
+	.charge_behaviours = D2186_CHARGE_BEHAVIOURS,
 	.properties = apple_d2186_bat_props,
 	.num_properties = ARRAY_SIZE(apple_d2186_bat_props),
 	.get_property = apple_d2186_bat_get_property,
+	.set_property = apple_d2186_bat_set_property,
+	.property_is_writeable = apple_d2186_bat_property_is_writeable,
 };
 
 static const enum power_supply_property apple_d2186_chg_props[] = {
@@ -1255,8 +1447,20 @@ static int apple_d2186_battery_probe(struct platform_device *pdev)
 	bat->r_int_uohm = D2186_DEFAULT_RINT_UOHM;
 	bat->v_shutdown_uv = D2186_DEFAULT_VMIN_UV;
 	bat->last_status = POWER_SUPPLY_STATUS_UNKNOWN;
+	bat->behaviour = POWER_SUPPLY_CHARGE_BEHAVIOUR_AUTO;
+	bat->charge_end = 100;
+	bat->charge_start = -1;
 
 	ret = devm_mutex_init(dev, &bat->lock);
+	if (ret)
+		return ret;
+
+	if (!regmap_read(regmap, D2186_CHG_CHARGE_CURRENT, &bat->boot_charge))
+		bat->cc_supported = true;
+	else
+		dev_warn(dev, "battery charge current unreadable: no charge control\n");
+	/* Runs last, after the poll is cancelled: the boot charge current stays. */
+	ret = devm_add_action_or_reset(dev, apple_d2186_cc_stop_action, bat);
 	if (ret)
 		return ret;
 
@@ -1343,6 +1547,7 @@ static int apple_d2186_battery_probe(struct platform_device *pdev)
 	apple_d2186_update_locked(bat, NULL, NULL);
 	mutex_unlock(&bat->lock);
 
+	platform_set_drvdata(pdev, bat);
 	ret = devm_add_action_or_reset(dev, apple_d2186_cancel_poll, bat);
 	if (ret)
 		return ret;
@@ -1363,8 +1568,30 @@ static void apple_d2186_battery_shutdown(struct platform_device *pdev)
 {
 	struct apple_d2186_battery *bat = platform_get_drvdata(pdev);
 
-	if (bat)
+	if (bat) {
 		apple_d2186_grant_stop(bat);
+		apple_d2186_cc_stop(bat);
+	}
+}
+
+/*
+ * Asleep, nothing estimates the charge: inside the band of the charge
+ * limit, hold the charge until the system is back, so a night on the
+ * charger does not charge through the end threshold.
+ */
+static void apple_d2186_cc_prepare(struct apple_d2186_battery *bat)
+{
+	int charge;
+
+	mutex_lock(&bat->lock);
+	charge = DIV_ROUND_CLOSEST(bat->est_upct, D2186_UPCT_SCALE);
+	if (bat->cc_supported && !bat->charge_held && bat->soc_valid &&
+	    bat->charge_end < 100 && !bat->cc_low &&
+	    charge >= (int)apple_d2186_cc_start(bat)) {
+		bat->sleep_held = true;
+		apple_d2186_cc_apply(bat);
+	}
+	mutex_unlock(&bat->lock);
 }
 
 static int apple_d2186_battery_prepare(struct device *dev)
@@ -1376,6 +1603,7 @@ static int apple_d2186_battery_prepare(struct device *dev)
 		bat->sleeping = true;
 		bat->usb_report_held = false;
 		mutex_unlock(&bat->grant_lock);
+		apple_d2186_cc_prepare(bat);
 	}
 	return 0;
 }
@@ -1387,6 +1615,13 @@ static void apple_d2186_battery_complete(struct device *dev)
 
 	if (!bat)
 		return;
+
+	mutex_lock(&bat->lock);
+	if (bat->sleep_held) {
+		bat->sleep_held = false;
+		apple_d2186_charge_control(bat);
+	}
+	mutex_unlock(&bat->lock);
 
 	mutex_lock(&bat->grant_lock);
 	bat->sleeping = false;
