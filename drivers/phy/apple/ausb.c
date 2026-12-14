@@ -37,15 +37,29 @@
 #define AUSB_TRIM_ERRATA_T8020		0x388
 #define AUSB_TRIM_ERRATA_PULSE_T8020	0x2388
 
+/*
+ * T8027: the port's control register ("ctl"), the first register of the
+ * ADT's atc-phy0. Bits 2:0 select who drives the USB2 lines.
+ */
+#define AUSB_PORT_CTL			0x00
+#define AUSB_PORT_CTL_MODE		GENMASK(2, 0)
+/* DMA enables of both directions and the address splice of bits 35:32 */
+#define AUSB_PORT_REMAP			0x48
+#define AUSB_PORT_REMAP_FIELDS		0x030000ff
+#define AUSB_PORT_REMAP_DMA_EN		(BIT(24) | BIT(25))
+
 struct ausb_usbphy_hw {
 	void (*errata)(void __iomem *base);
 	bool sig_host;
+	/* The port is shared with a dwc3 through the "ctl" register. */
+	bool port_ctl;
 };
 
 struct ausb_usbphy {
 	struct device *dev;
 	struct phy *phy;
 	void __iomem *base;
+	void __iomem *ctl;
 	struct phy_provider *phy_provider;
 	const struct ausb_usbphy_hw *hw;
 	u32 cfg0_device;
@@ -149,9 +163,26 @@ static void ausb_phy_errata_t8020(void __iomem *base)
 	writel(AUSB_TRIM_ERRATA_T8020, base + AUSB_TRIM);
 }
 
+/*
+ * T8027 (A12Z): the dwc2 and a dwc3 share this PHY. iBSS clears the mode
+ * bits of the port control register before it runs DFU on the dwc2; with
+ * bit 0 set, as on the T8020, the dwc2 sees bus resets but its replies
+ * never reach the wire. The DMA enables of the remap register go on with
+ * an address splice of zero: the DART behind it is what reaches DRAM.
+ */
+static void ausb_phy_port_to_dwc2(struct ausb_usbphy *aphy)
+{
+	clear32(aphy->ctl + AUSB_PORT_CTL, AUSB_PORT_CTL_MODE);
+	mask32(aphy->ctl + AUSB_PORT_REMAP, AUSB_PORT_REMAP_FIELDS,
+	       AUSB_PORT_REMAP_DMA_EN);
+}
+
 static int ausb_phy_usb2_power_on(struct phy *phy)
 {
 	struct ausb_usbphy *aphy = phy_get_drvdata(phy);
+
+	if (aphy->ctl)
+		ausb_phy_port_to_dwc2(aphy);
 
 	/* set a sane tunable: device mode unless a host user asked first */
 	ausb_phy_write_tunables(aphy);
@@ -222,6 +253,12 @@ static int ausb_usbphy_probe(struct platform_device *pdev) {
 	if (IS_ERR(aphy->base))
 		return PTR_ERR(aphy->base);
 
+	if (aphy->hw && aphy->hw->port_ctl) {
+		aphy->ctl = devm_platform_ioremap_resource_byname(pdev, "ctl");
+		if (IS_ERR(aphy->ctl))
+			return PTR_ERR(aphy->ctl);
+	}
+
 	aphy->phy = devm_phy_create(aphy->dev, NULL, &ausb_phy_usb2_ops);
 	if (IS_ERR(aphy->phy))
 		return PTR_ERR(aphy->phy);
@@ -240,6 +277,7 @@ static const struct ausb_usbphy_hw ausb_usbphy_t8020 = {
 
 static const struct ausb_usbphy_hw ausb_usbphy_t8027 = {
 	.sig_host = true,
+	.port_ctl = true,
 };
 
 static const struct of_device_id ausb_usbphy_of_match[] = {
