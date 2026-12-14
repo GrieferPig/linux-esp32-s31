@@ -102,6 +102,12 @@ static int hcd_prepare(struct platform_device *consumer, void __iomem *ehci)
   saved_ports[i] = readl(ehci + 0x54 + i * 4);
   /* No existing device, powered port, reset or OHCI transaction to disturb. */
   if (saved_ports[i] == PORT_OWNER) continue;
+	/* Boot reset requires the measured unpowered port, without wake bits. */
+	if (pmu_before == J72_PMU_RELEASED) {
+		dev_warn(&consumer->dev, "port %d PORTSC=%08x, boot reset requires %08x\n",
+			 i + 1, saved_ports[i], PORT_OWNER);
+		return -EBUSY;
+	}
   pr_warn(DRV_NAME ": %s port%d=%08x, J72 measured %08x on every port\n",
           board->name, i + 1, saved_ports[i], PORT_OWNER);
   /* Never take over an enabled or resetting port. */

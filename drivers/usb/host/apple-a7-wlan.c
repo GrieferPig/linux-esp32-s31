@@ -61,6 +61,7 @@
 #define J72_PHY_CONFIG 0x153
 #define J72_WIDGET 0x108
 #define J72_PMU_RESET 0x09
+#define J72_PMU_RELEASED 0x0b
 #define J72_HOST_READY_CFG 0x00072602
 #define J72_DEVICE_READY_CFG 0x00070200
 #define J72_EHCI_CAPLENGTH 0x01000010
@@ -314,7 +315,13 @@ static int status_get(char *buf, const struct kernel_param *unused)
 		widgets_before[3], widgets_active[3], widgets_after[3]);
 	return len;
 }
-static const struct kernel_param_ops ops = { .get = status_get };
+
+static int reject_param_set(const char *value, const struct kernel_param *kp)
+{
+	return -EPERM;
+}
+
+static const struct kernel_param_ops ops = { .get = status_get, .set = reject_param_set };
 module_param_cb(status, &ops, NULL, 0400);
 
 static struct device_node *np = NULL, *parent = NULL, *host_np = NULL;
@@ -324,11 +331,12 @@ static struct resource resource;
 static u32 provider_reg[2], host_reg[2];
 static void __iomem *phy = NULL, *host = NULL, *base = NULL, *complex = NULL, *gpio = NULL, *ehci = NULL;
 static bool attached = false, pm_enabled = false, resumed = false, host_pending = false;
-static bool keep_active, session_active, stopping;
+static bool keep_active, session_active;
 static DEFINE_MUTEX(ready_lock);
-static DEFINE_MUTEX(lifecycle_lock);
+static const struct kernel_param_ops session_active_ops = { .get = param_get_bool,
+							    .set = reject_param_set };
 module_param(keep_active, bool, 0400);
-module_param(session_active, bool, 0400);
+module_param_cb(session_active, &session_active_ops, &session_active, 0400);
 static int cleanup_session(void);
 
 /* Raise (cycle: lower, then raise) HOST_READY for the retained radio. */
@@ -337,8 +345,8 @@ int apple_a7_wlan_host_ready(struct usb_device *udev, bool cycle)
 {
  int ret = -ENODEV, high_ret;
  mutex_lock(&ready_lock);
- if (!session_active || stopping || !host_ready || !radio_hcd || !hcd_added ||
-     !udev || udev->bus != &radio_hcd->self ||
+	if (!session_active || !host_ready || !radio_hcd || !hcd_added ||
+	    !udev || udev->bus != &radio_hcd->self ||
      udev->parent != radio_hcd->self.root_hub || udev->portnum != board->port ||
      le16_to_cpu(udev->descriptor.idVendor) != 0x0a5c ||
      le16_to_cpu(udev->descriptor.idProduct) != board->usb_pid ||
@@ -362,18 +370,20 @@ EXPORT_SYMBOL_GPL(apple_a7_wlan_host_ready);
 
 static int stop_set(const char *value, const struct kernel_param *unused)
 {
- bool requested;
- int ret = kstrtobool(value, &requested);
- if (ret || !requested) return -EINVAL;
- mutex_lock(&lifecycle_lock);
- if (!session_active) ret = -EALREADY;
- else {
-  cleanup_session();
-  ret = retain_controller || !consumer_removed || !restored ||
-        !gpio_released ? -EIO : 0;
- }
- mutex_unlock(&lifecycle_lock);
- return ret;
+	bool requested;
+
+	if (kstrtobool(value, &requested) || !requested)
+		return -EINVAL;
+	/* The parameter core serializes this setter with session publication. */
+	if (!session_active)
+		return -EALREADY;
+
+	mutex_lock(&ready_lock);
+	session_active = false;
+	mutex_unlock(&ready_lock);
+	cleanup_session();
+	return retain_controller || !consumer_removed || !restored ||
+	       !gpio_released ? -EIO : 0;
 }
 static const struct kernel_param_ops stop_ops = { .set = stop_set };
 module_param_cb(stop, &stop_ops, NULL, 0200);
@@ -475,11 +485,14 @@ static int __init observer_init(void)
         return -EPERM;
 	/* No radio described: nothing to own on this machine. */
 	if (radio_from_dt()) {
+		of_node_put(radio.pmu_np);
 		of_node_put(host_np);
 		of_node_put(np);
 		np = host_np = NULL;
 		return -ENODEV;
 	}
+	/* Pin before taking hardware ownership. Stop can only reach a published session. */
+	__module_get(THIS_MODULE);
 	if (!of_device_is_compatible(np, "apple,pmgr-pwrstate") ||
 	    np->parent != host_np->parent ||
 	    of_property_read_u32_array(np, "reg", provider_reg, 2) ||
@@ -575,13 +588,12 @@ static int __init observer_init(void)
     if (result) goto cleanup;
     host_ready_before = host_ready_reg(gpio);
     device_ready_before = readl(gpio + board->device_ready_gpio * 4);
-    /* The reset write 0b is only known from the 09 baseline. */
-    if (!gate("PMU reset", pmu_before, J72_PMU_RESET) ||
-        !observe("HOST_READY config", host_ready_before, J72_HOST_READY_CFG) ||
-        !observe("DEVICE_READY config", device_ready_before & ~1U, J72_DEVICE_READY_CFG)) {
-        result = -EPROTO;
-        goto cleanup;
-    }
+	if (pmu_before != J72_PMU_RELEASED && !gate("PMU reset", pmu_before, J72_PMU_RESET)) {
+		result = -EPROTO;
+		goto cleanup;
+	}
+	observe("HOST_READY config", host_ready_before, J72_HOST_READY_CFG);
+	observe("DEVICE_READY config", device_ready_before & ~1U, J72_DEVICE_READY_CFG);
     /* HOST_READY must start low: it is restored to this word. */
     if (host_ready_before & 1) {
         pr_warn(DRV_NAME ": %s HOST_READY not low (%08x/%08x)\n",
@@ -589,20 +601,7 @@ static int __init observer_init(void)
         result = -EPROTO;
         goto cleanup;
     }
-    /* DEVICE_READY is the radio's output and only describes the starting
-     * state. With HOST_READY low and the radio in reset (PMU GPIO3 09,
-     * gated above), a high level is left from an earlier session in this
-     * boot: the BCM4324's Bluetooth half keeps the combo chip powered, so
-     * the WLAN reset does not lower it (J71, 2026-11-28; with Bluetooth
-     * unbound it went low). Releasing the reset does: the radio must read
-     * low before HOST_READY rises, checked after the low window below.
-     */
-    if (device_ready_before & 1) {
-        device_ready_stale = true;
-        pr_info(DRV_NAME ": %s DEVICE_READY high (%08x) with the radio in reset and HOST_READY low: left from an earlier session\n",
-                board->name, device_ready_before);
-    }
-    reset_restored = true;
+	reset_restored = pmu_before == J72_PMU_RESET;
     host_restored = true;
     result = acquire_host_ready(&pdev->dev);
     if (host_ready) host_restored = host_ready_reg(gpio) == host_ready_before;
@@ -643,20 +642,53 @@ static int __init observer_init(void)
     pr_info(DRV_NAME ": phase prepare bound HCD\n");
     result = hcd_prepare(pdev, ehci);
     if (result) goto cleanup;
+	if (pmu_before == J72_PMU_RELEASED) {
+		u32 pmu_reset, ready;
+
+		/* HOST_READY is held low and EHCI is halted. Change only the level. */
+		reset_touched = true;
+		result = regmap_write(pmu_map, board->pmu_reg, J72_PMU_RESET);
+		if (!result) {
+			msleep(100);
+			result = regmap_read_bypassed(pmu_map, board->pmu_reg, &pmu_reset);
+		}
+		if (result || !gate("asserted PMU reset", pmu_reset, J72_PMU_RESET)) {
+			/* An unverified reset must not be followed by another write. */
+			result = result ?: -EPROTO;
+			retain_controller = true;
+			goto cleanup;
+		}
+		reset_restored = true;
+		ready = readl(gpio + board->device_ready_gpio * 4);
+		host_restored = host_ready_reg(gpio) == host_ready_before;
+		if (!host_restored ||
+		    !gate("DEVICE_READY config after boot reset", ready & ~1U,
+			  device_ready_before & ~1U)) {
+			result = -EIO;
+			goto cleanup;
+		}
+		device_ready_before = ready;
+		pr_info(DRV_NAME ": %s asserted PMU reset=%02x from %02x\n",
+			board->name, pmu_reset, pmu_before);
+	}
+	/* On J71 Bluetooth kept DEVICE_READY high even in WLAN reset. */
+	device_ready_stale = device_ready_before & 1;
+	if (device_ready_stale)
+		pr_info(DRV_NAME ": %s DEVICE_READY high (%08x) while in WLAN reset\n",
+			board->name, device_ready_before);
     /* Mark before attempting the write: an I2C error may follow a write. */
     reset_touched = true;
     reset_restored = false;
-    /* Known full byte avoids consulting a potentially cached RMW value.
-     * Exact native function yields0b from our required raw baseline09.
-     */
-    result = regmap_write(pmu_map, board->pmu_reg, 0x0b);
-    if (result) goto cleanup;
+	/* Use the full byte to avoid consulting a potentially cached RMW value. */
+	result = regmap_write(pmu_map, board->pmu_reg, J72_PMU_RELEASED);
+	if (result)
+		goto cleanup;
     result = regmap_read_bypassed(pmu_map, board->pmu_reg, &pmu_released);
     if (result) goto cleanup;
-    if (pmu_released != 0x0b) {
-        result = -EIO;
-        goto cleanup;
-    }
+	if (pmu_released != J72_PMU_RELEASED) {
+		result = -EIO;
+		goto cleanup;
+	}
     /* Compare low/high/low ready phases without registering a USB host.
      * Each window retains 50 samples; a low response is not a fault verdict.
      */
@@ -687,9 +719,13 @@ static int __init observer_init(void)
             result = -EPROTO;
             goto cleanup;
         }
-        session_active = true;
         pr_info(DRV_NAME ": %s ROM %04x rev %u ram %#x remap %#x; HCD retained ACTIVE for opt-in firmware driver; root-only stop available\n",
                 board->name, rom_words[0], rom_words[1], rom_words[2], rom_words[3]);
+		kernel_param_lock(THIS_MODULE);
+		mutex_lock(&ready_lock);
+		session_active = true;
+		mutex_unlock(&ready_lock);
+		kernel_param_unlock(THIS_MODULE);
         return 0;
     }
 cleanup:
@@ -701,17 +737,16 @@ out:
 static int cleanup_session(void)
 {
     int i;
-    mutex_lock(&ready_lock);
-    stopping = true;
-    session_active = false;
-    mutex_unlock(&ready_lock);
     if (!pdev) goto out;
     if (!hcd_finish(ehci, ehci_initial)) {
         result = -EIO;
         retain_controller = true;
-        if (pdev && pm_enabled) pm_runtime_disable(&pdev->dev);
-        goto out;
     }
+	if (retain_controller) {
+		if (pm_enabled)
+			pm_runtime_disable(&pdev->dev);
+		goto out;
+	}
     if (host_pending) {
         int host_ret = gpiod_set_raw_value_cansleep(host_ready, 0);
         host_after = host_ready_reg(gpio);
@@ -734,10 +769,10 @@ static int cleanup_session(void)
         retain_controller = true;
         goto out;
     }
-    if (reset_touched) {
-        int reset_ret = regmap_write(pmu_map, board->pmu_reg, pmu_before);
+	if (reset_touched && !reset_restored) {
+		int reset_ret = regmap_write(pmu_map, board->pmu_reg, J72_PMU_RESET);
         int read_ret = regmap_read_bypassed(pmu_map, board->pmu_reg, &pmu_after);
-        reset_restored = !reset_ret && !read_ret && pmu_after == pmu_before;
+		reset_restored = !reset_ret && !read_ret && pmu_after == J72_PMU_RESET;
         if (!reset_restored) {
             result = -EIO;
             /* Keep PHY and domain owner intact if radio reset is uncertain. */
@@ -797,10 +832,11 @@ static int cleanup_session(void)
 	if (!restored && !result)
 		result = -EIO;
 out:
-    if (retain_controller) {
-        pr_err(DRV_NAME ": halted/restoration check failed; retaining DMA, GPIO, PHY and domain owners until reboot\n");
-        return 0;
-    }
+	if (retain_controller) {
+		pr_err(DRV_NAME ": retaining hardware owners and module until reboot (result=%d)\n",
+		       result);
+		return 0;
+	}
     if (consumer_driver_registered && (!pdev || consumer_removed)) {
         platform_driver_unregister(&consumer_driver);
         consumer_driver_registered = false;
@@ -829,6 +865,8 @@ out:
 	of_node_put(parent);
 	of_node_put(host_np);
 	of_node_put(np);
+	of_node_put(radio.pmu_np);
+	module_put(THIS_MODULE);
 	/* Keep diagnostic status available on hardware failure. No retry API. */
 	return 0;
 }
