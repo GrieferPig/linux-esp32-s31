@@ -2300,10 +2300,14 @@ static struct bcm_device_data bcm43342a1_n51_device_data = {
  * XR): its firmware lists LE Set Extended Scan Parameters among its
  * commands and then fails it, so nothing is ever found, and it sets
  * reserved bits in the event type of its advertising reports, as the
- * BCM4355 does. The unit's address comes from the loader.
+ * BCM4355 does. It also lists LE Extended Create Connection, and answers
+ * it with Command Disallowed after the legacy scan, so it connects with
+ * the legacy command too, as the iPhone 8 Plus BCM4357B1 does. The
+ * unit's address comes from the loader.
  */
 static struct bcm_device_data bcm4357_device_data = {
 	.broken_ext_scan = true,
+	.broken_ext_create_conn = true,
 	.fixup_le_adv_report_evt_type = true,
 	.use_bdaddr_property = true,
 };
