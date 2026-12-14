@@ -38,7 +38,12 @@
 #include "dmaengine.h"
 #include "virt-dma.h"
 
-#define NCHANNELS_MAX	0x80
+/*
+ * The channel number is the 8-bit endpoint field of the messages. The A12Z's
+ * AOP audio channels sit at 0x8c and up (0x8d is AOP_LEAP0_RX, the
+ * microphones).
+ */
+#define NCHANNELS_MAX	0x100
 
 #define REG_CPU_CONTROL	0x44
 #define CPU_CONTROL_RUN BIT(4)
