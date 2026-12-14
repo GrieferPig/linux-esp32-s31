@@ -23,6 +23,7 @@
 		als0 = &als0;
 		aop = &aop;
 		bluetooth0 = &bluetooth;
+		sound0 = &speakers;	/* card 0, the default sound card */
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi;
 	};

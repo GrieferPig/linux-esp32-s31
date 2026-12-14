@@ -62,6 +62,7 @@
 	aliases {
 		bluetooth0 = &bluetooth;	/* the loader adds the device address */
 		serial1 = &serial1;
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 		wifi0 = &wifi0;		/* the loader adds the MAC and calibration */
 	};
 
@@ -228,7 +229,7 @@
 	 * clocks this link from the CS42L71 codec, which has no driver yet;
 	 * here MCA2 provides the clocks and the codec's port stays untouched.
 	 */
-	sound-speaker {
+	sound_speakers: sound-speaker {
 		compatible = "simple-audio-card";
 		simple-audio-card,name = "iPhone Speaker";
 		simple-audio-card,format = "dsp_a";

@@ -15,6 +15,7 @@
 	chassis-type = "handset";
 
 	aliases {
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 		touchscreen0 = &touchscreen;	/* the loader copies the ADT calibration */
 	};
 
@@ -75,7 +76,7 @@
 	};
 
 	/* The loudspeaker: MCA2 TX to the CS35L19, slot 0 of an 8-slot 16-bit TDM frame */
-	sound-speaker {
+	sound_speakers: sound-speaker {
 		compatible = "simple-audio-card";
 		simple-audio-card,name = "iPhone Speaker";
 		simple-audio-card,format = "dsp_a";
