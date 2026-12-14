@@ -3084,6 +3084,7 @@ static const struct dev_pm_ops brcmf_pciedrvr_pm = {
 	.resume = brcmf_pcie_pm_leave_D3,
 	.complete = brcmf_pcie_pm_complete,
 	.freeze = brcmf_pcie_pm_freeze,
+	.thaw = brcmf_pcie_pm_leave_D3,
 	.restore = brcmf_pcie_pm_leave_D3,
 };
 
