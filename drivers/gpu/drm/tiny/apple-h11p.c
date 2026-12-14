@@ -97,12 +97,12 @@
 #define GP_DEGAMMA_ENTRIES	514
 
 /*
- * Plane commits from process context keep this far apart. Switching the
- * screen off and on again quickly could leave it solid red until reboot: the
- * pipe underran at the end of a frame and stopped for good (underrun status,
- * interrupt bit 3; red is the timing generator's fill colour), and nothing
- * short of powering the pipe down gets it out of that. Commits in quick
- * succession were what caused it.
+ * On the T8027, plane commits from process context keep this far apart.
+ * Switching the screen off and on again quickly could leave it solid red
+ * until reboot: the pipe underran at the end of a frame and stopped for
+ * good (underrun status, interrupt bit 3; red is the timing generator's
+ * fill colour), and nothing short of powering the pipe down gets it out of
+ * that. Commits in quick succession were what caused it.
  */
 #define H11P_COMMIT_GAP_MS	25
 
@@ -158,6 +158,10 @@ struct apple_h11p_soc {
 	 * always has.
 	 */
 	bool screen_off_power;
+	/* keep process-context plane commits this far apart, see below */
+	unsigned int commit_gap_ms;
+	/* time the refresh rate at probe rather than take 60 Hz */
+	bool measure_refresh;
 };
 
 static const struct apple_h11p_boot_format apple_h11p_t8020_formats[] = {
@@ -182,6 +186,8 @@ static const struct apple_h11p_soc apple_h11p_t8027 = {
 	.connector_type = DRM_MODE_CONNECTOR_eDP,
 	.idle_subframes = 0,
 	.screen_off_power = true,
+	.commit_gap_ms = H11P_COMMIT_GAP_MS,
+	.measure_refresh = true,
 };
 
 /* sRGB to linear */
@@ -338,10 +344,14 @@ static struct apple_h11p *to_h11p(struct drm_device *drm)
 
 static void apple_h11p_commit_gap(struct apple_h11p *h11p)
 {
-	s64 since = ktime_ms_delta(ktime_get(), READ_ONCE(h11p->last_commit));
+	unsigned int gap = h11p->soc->commit_gap_ms;
+	s64 since;
 
-	if (since >= 0 && since < H11P_COMMIT_GAP_MS)
-		msleep(H11P_COMMIT_GAP_MS - since);
+	if (!gap)
+		return;
+	since = ktime_ms_delta(ktime_get(), READ_ONCE(h11p->last_commit));
+	if (since >= 0 && since < gap)
+		msleep(gap - since);
 }
 
 /* also called from the frame interrupt */
@@ -1442,7 +1452,7 @@ static int apple_h11p_probe(struct platform_device *pdev)
 		writel(soc->idle_subframes, h11p->write + VFTG_IDLE_SUBFRAMES);
 		msleep(50);
 	}
-	h11p->refresh = apple_h11p_measure_refresh(h11p);
+	h11p->refresh = soc->measure_refresh ? apple_h11p_measure_refresh(h11p) : 60;
 	apple_h11p_read_mode(h11p);
 	drm_info(drm, "%ux%u@%u, surface high bits 0x%x\n", h11p->mode.hdisplay,
 		 h11p->mode.vdisplay, h11p->refresh, h11p->surface_hi);
