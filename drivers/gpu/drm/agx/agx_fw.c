@@ -1390,11 +1390,24 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 		return dev_err_probe(dev, ret, "endpoints did not start\n");
 	msleep(500);
 
-	init = dmam_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
-	table = dmam_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
-	buf = dmam_alloc_coherent(dev, AGX_CHUNK_SIZE, &agx->pa, GFP_KERNEL);
-	if (!init || !table || !buf)
+	/*
+	 * Not device managed: once the firmware and agx_recv() may see these,
+	 * they must outlive a failed probe (the RTKit instance is torn down
+	 * after devm memory allocated later, and the firmware keeps running).
+	 * They are only freed here, before anyone knows them.
+	 */
+	init = dma_alloc_coherent(dev, SZ_16K, &init_pa, GFP_KERNEL);
+	table = dma_alloc_coherent(dev, SZ_16K, &table_pa, GFP_KERNEL);
+	buf = dma_alloc_coherent(dev, AGX_CHUNK_SIZE, &agx->pa, GFP_KERNEL);
+	if (!init || !table || !buf) {
+		if (init)
+			dma_free_coherent(dev, SZ_16K, init, init_pa);
+		if (table)
+			dma_free_coherent(dev, SZ_16K, table, table_pa);
+		if (buf)
+			dma_free_coherent(dev, AGX_CHUNK_SIZE, buf, agx->pa);
 		return -ENOMEM;
+	}
 	agx->buf = buf;
 	agx_build(agx, init, table, table_pa);
 	ret = agx_vm_map_chunk(agx);
