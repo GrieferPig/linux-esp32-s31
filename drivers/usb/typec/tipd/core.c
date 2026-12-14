@@ -122,6 +122,8 @@ struct tps6598x_intel_vid_status_reg {
 
 /* Debounce delay for mode changes, in milliseconds */
 #define CD321X_DEBOUNCE_DELAY_MS 500
+#define CD321X_KEEP_S0_INTERVAL_MS	2000
+#define CD321X_KEEP_S0_MAX_MS		64000
 
 enum {
 	TPS_MODE_APP,
@@ -222,6 +224,7 @@ struct cd321x {
 	/* "apple,keep-s0": put the controller back into S0 whenever it leaves it */
 	struct delayed_work power_work;
 	bool keep_s0;
+	unsigned int keep_s0_ms;	/* the next check, see cd321x_power_work() */
 	/* update_work was pending when the system went to sleep */
 	bool update_pending;
 };
@@ -912,6 +915,12 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	 */
 	cancel_delayed_work(&cd321x->update_work);
 	schedule_delayed_work(&cd321x->update_work, msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
+	/* something happened on the port: look at the power state again soon */
+	if (cd321x->keep_s0 && delayed_work_pending(&cd321x->power_work)) {
+		cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
+		mod_delayed_work(system_wq, &cd321x->power_work,
+				 msecs_to_jiffies(CD321X_KEEP_S0_INTERVAL_MS));
+	}
 
 	return 0;
 }
@@ -1338,7 +1347,6 @@ static int cd321x_register_port_altmodes(struct cd321x *cd321x)
 	return 0;
 }
 
-#define CD321X_KEEP_S0_INTERVAL_MS	2000
 
 static void cd321x_power_work(struct work_struct *work)
 {
@@ -1353,11 +1361,16 @@ static void cd321x_power_work(struct work_struct *work)
 		dev_info_ratelimited(tps->dev, "power state %u, back to S0\n",
 				     state);
 		cd321x_switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+		cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
+	} else {
+		/* back off while it stays in S0, to keep the bus quiet */
+		cd321x->keep_s0_ms = min(2 * cd321x->keep_s0_ms,
+					 CD321X_KEEP_S0_MAX_MS);
 	}
 	mutex_unlock(&tps->lock);
 
 	schedule_delayed_work(&cd321x->power_work,
-			      msecs_to_jiffies(CD321X_KEEP_S0_INTERVAL_MS));
+			      msecs_to_jiffies(cd321x->keep_s0_ms));
 }
 
 static int
@@ -1978,9 +1991,11 @@ static int tps6598x_probe(struct i2c_client *client)
 	if (device_is_compatible(tps->dev, "apple,cd321x")) {
 		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
-		if (cd321x->keep_s0)
+		if (cd321x->keep_s0) {
+			cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
 			schedule_delayed_work(&cd321x->power_work,
 					      msecs_to_jiffies(CD321X_KEEP_S0_INTERVAL_MS));
+		}
 	}
 
 	return 0;
@@ -2102,9 +2117,11 @@ static int __maybe_unused tps6598x_resume(struct device *dev)
 			schedule_delayed_work(&cd321x->update_work,
 					      msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
 		}
-		if (cd321x->keep_s0)
+		if (cd321x->keep_s0) {
+			cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
 			schedule_delayed_work(&cd321x->power_work,
 					      msecs_to_jiffies(500));
+		}
 	}
 
 	return 0;
