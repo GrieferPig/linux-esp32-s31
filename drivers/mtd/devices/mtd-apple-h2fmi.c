@@ -78,7 +78,7 @@
 struct h2fmi_soc {
 	bool sftl_only;
 	bool no_sdr_reset;
-	bool clean_by_status;	/* status 49 means erased, within bounded disturb */
+	bool clean_by_status;	/* status 49 means erased (h2fmi_clean_by_status()) */
 	bool ibec_erase_status;
 	bool cdma;		/* page data may move by the CDMA engine (cdma-version 5) */
 };
@@ -438,7 +438,7 @@ struct h2fmi {
 	 * iBEC drives them (h2fmi_dma_init(), h2fmi_seq_init()). */
 	bool a6;
 	bool sdr_allowed;	/* the packages may be reset to SDR */
-	bool clean_by_status;	/* a 49 page is erased within bounded disturb */
+	bool clean_by_status;	/* a 49 page is erased; bounded disturb if writable */
 	bool ibec_erase_status;	/* erase statuses judged by bits 6 and 4 */
 	unsigned int clean_logged;
 };
@@ -1849,13 +1849,16 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
  * block the VFL lists.  iBEC (N42 12H321, single-page PPN read at
  * 0xbff09810, status switch at 0xbff09914) never looks at the data of a 49
  * page: 40 is good, 42 good with a refresh note, 43..45 an error, 49
- * "clean".  Where clean_by_status is set (S5L8950X), take a 49 page as
- * erased when its data phase is within the bounded read disturb of
- * h2fmi_raw_page_erased_bounded(), and its data and metadata read as FF.
- * A 49 page with more than that is a programmed or torn page and is
- * refused, since this driver also programs and erases.  The first few
- * accepted pages and every refused one are logged with what the data
- * phase really held.
+ * "clean".  Where clean_by_status is set (the S5L8950X, or the SanDisk
+ * package wherever it is fitted on a read-only instance,
+ * h2fmi_clean_by_status_package()), do the same: the page is erased and
+ * its data and metadata read as FF.  An instance that also programs and
+ * erases takes a 49 page as erased only when its data phase is within the
+ * bounded read disturb of h2fmi_raw_page_erased_bounded(); one with more
+ * than that is a programmed or torn page and is refused.  A read-only
+ * instance changes nothing on the disk and takes 49 alone, as iBEC does.
+ * The first few accepted pages and every refused one are logged with what
+ * the data phase really held.
  * Caller holds b->lock.
  */
 static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row)
@@ -1865,9 +1868,11 @@ static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 ro
 
 	if (!fmi->clean_by_status)
 		return false;
-	bounded = h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, b->page,
-						H2FMI_CLEAN_MAX_NON_FF_BYTES,
-						H2FMI_CLEAN_MAX_ZERO_BITS);
+	/* Bounded where the instance also programs and erases. */
+	bounded = fmi->read_only ||
+		  h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, b->page,
+						 H2FMI_CLEAN_MAX_NON_FF_BYTES,
+						 H2FMI_CLEAN_MAX_ZERO_BITS);
 	if (!bounded || fmi->clean_logged < 8) {
 		for (i = 0; i < H2FMI_PAGE_RAW; i++) {
 			ff += b->page[i] == 0xff;
@@ -1882,7 +1887,7 @@ static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 ro
 		}
 		fmi->clean_logged++;
 		dev_dbg(fmi->dev,
-			"row %08x status 49 with bounded disturb: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
+			"row %08x status 49 with data: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
 			row, ff, zero, H2FMI_PAGE_RAW, b->page, b->page + H2FMI_CHUNK_LO,
 			fmi->clean_logged);
 	}
@@ -1922,9 +1927,11 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 	if (!ret && h2fmi_page_status(st) >= 0) {
 		if (st == PPN_ST_ERASED &&
 		    memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
-		    !h2fmi_clean_by_status(fmi, b, row))
+		    !h2fmi_clean_by_status(fmi, b, row)) {
+			dev_err_ratelimited(fmi->dev, "%s: row %08x: status 49 with data that is not erased\n",
+					    mtd->name, row);
 			ret = -EBADMSG;
-		else
+		} else
 			h2fmi_split_page(b->page, data, oob);
 	}
 	mutex_unlock(&b->lock);
@@ -1965,12 +1972,21 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	ret = h2fmi_read_raw_page(fmi, b, row, status);
 	if (!ret && h2fmi_page_status(*status) >= 0) {
 		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
-		    !h2fmi_clean_by_status(fmi, b, row))
+		    !h2fmi_clean_by_status(fmi, b, row)) {
+			dev_warn_ratelimited(fmi->dev,
+					     "bus %u CAU %u block %u page %u%s: status 49 with data that is not erased\n",
+					     bus, cau, block, page, context ? " (SLC)" : "");
 			ret = -EIO;
-		else
+		} else {
 			h2fmi_split_page(b->page, data, oob);
+		}
 	} else if (!ret && *status != PPN_ST_RETIRED) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: page status %#04x\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", *status);
 		ret = -EIO;
+	} else if (ret) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: read failed (%d)\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", ret);
 	}
 	mutex_unlock(&b->lock);
 	return ret;
@@ -3150,8 +3166,10 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, -EINVAL,
 					     "PPN package geometries disagree\n");
 	}
-	fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry);
+	fmi->read_only = !h2fmi_instance_writable(&fmi->bus[0].geometry, fmi->a6);
 	fmi->raw_read_only = fmi->read_only || soc->sftl_only;
+	if (fmi->read_only && h2fmi_clean_by_status_package(&fmi->bus[0].geometry))
+		fmi->clean_by_status = true;
 	if (fmi->a6) {
 		for (i = 0; i < H2FMI_BUSES; i++)
 			h2fmi_seq_init(pdev, fmi, i);

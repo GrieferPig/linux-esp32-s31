@@ -2138,12 +2138,19 @@ static const struct v4l2_ctrl_ops h4isp_ctrl_ops = {
 	.s_ctrl = h4isp_s_ctrl,
 };
 
+static bool h4isp_valid_rotation(int deg)
+{
+	return deg == 0 || deg == 90 || deg == 180 || deg == 270;
+}
+
 static int h4isp_cam_register(struct h4isp *isp, unsigned int ch)
 {
 	struct h4isp_cam *cam = &isp->cams[ch];
 	struct video_device *vdev = &cam->vdev;
 	struct vb2_queue *q = &cam->queue;
 	struct v4l2_fwnode_device_properties props;
+	const char *rot_prop = ch == 0 ? "apple,rear-rotation" : "apple,front-rotation";
+	u32 cam_rot;
 	unsigned int i;
 	int ret;
 
@@ -2176,6 +2183,12 @@ static int h4isp_cam_register(struct h4isp *isp, unsigned int ch)
 	props.orientation = V4L2_FWNODE_PROPERTY_UNSET;
 	if (props.rotation == V4L2_FWNODE_PROPERTY_UNSET)
 		props.rotation = 0;
+	if (!of_property_read_u32(isp->dev->of_node, rot_prop, &cam_rot)) {
+		if (h4isp_valid_rotation(cam_rot))
+			props.rotation = cam_rot;
+		else
+			dev_warn(isp->dev, "ignoring invalid %s=%u\n", rot_prop, cam_rot);
+	}
 	ret = v4l2_ctrl_new_fwnode_properties(&cam->ctrls, NULL, &props);
 	if (ret)
 		goto err_ctrls;

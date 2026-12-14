@@ -354,7 +354,12 @@ struct sftl_records {
 
 struct apple_sftl {
 	struct apple_ppn *ppn;
-	const struct sftl_geometry *geo;
+	const struct sftl_geometry *profile;	/* the table entry the provider matched */
+	const struct sftl_geometry *geo;	/* &medium below */
+	/* The layout as this medium has it: the profile, with the superblock
+	 * count of its own VFL header on a read-only disk (sftl_vfl_load_refs).
+	 */
+	struct sftl_geometry medium;
 	struct apple_sftl_vfl_source vfl_source;
 	bool vfl_degraded, context_degraded, native_context;
 	u8 roles[SFTL_MAX_SUBBLOCKS], block_flags[SFTL_MAX_SUBBLOCKS];
@@ -579,6 +584,12 @@ static bool sftl_erased(const void *data, size_t size)
 	return !memchr_inv(data, 0xff, size);
 }
 
+/* The provider can neither program nor erase: nothing on the disk changes. */
+static bool sftl_read_only(const struct apple_sftl *sftl)
+{
+	return !sftl->ppn->ops->program_page && !sftl->ppn->ops->erase_block;
+}
+
 static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 			  unsigned int cau, unsigned int block,
 			  unsigned int page, bool context, u8 *data, u8 *oob)
@@ -592,9 +603,25 @@ static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 					 page, context, data, oob, &status);
 	if (ret)
 		return ret;
-	/* Refresh requires a writer. A reader must not hide that requirement. */
-	if (status != 0x40 && status != 0x49)
+	/* Refresh requires a writer. A reader must not hide that requirement
+	 * from one; a read-only disk has no writer, the data of such a page is
+	 * good, and iOS refreshes it when it next runs.
+	 */
+	if (status != 0x40 && status != 0x49 &&
+	    !(status == 0x42 && sftl_read_only(sftl))) {
+		dev_warn_ratelimited(sftl->ppn->dev,
+				     "bus %u CAU %u block %u page %u%s: page status %#04x\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", status);
+		/*
+		 * A page the package retired (45) holds nothing to read. On a
+		 * read-only disk the block scan passes over a block whose first
+		 * page says so (Project Cascadia's reader reads past it too);
+		 * anything that needs data there still fails.
+		 */
+		if (status == 0x45 && sftl_read_only(sftl))
+			return -ENXIO;
 		return -EIO;
+	}
 	if (status == 0x49 && (!sftl_erased(data, sftl->psize) ||
 			       !sftl_erased(oob, sftl->osize)))
 		return -EBADMSG;
@@ -1126,15 +1153,23 @@ static int sftl_vfl_members(struct apple_sftl *sftl)
 			ret = sftl->ppn->ops->read_page(sftl->ppn->priv, lane & 1, lane >> 1,
 							block, 0, true, sftl->page,
 							sftl->oob, &status);
-			if (ret)
+			if (ret) {
+				dev_warn(sftl->ppn->dev, "VFL bootstrap block %u lane %u: read failed (%d)\n",
+					 block, lane, ret);
 				return ret;
+			}
 			/* Some nonmembers report 45 at the bootstrap coordinate. Once
 			 * discovered, every actual member is reread with strict status.
 			 */
 			if (status == 0x45)
 				continue;
-			if (status != 0x40 && status != 0x49)
+			if (status == 0x42 && sftl_read_only(sftl))
+				status = 0x40;
+			if (status != 0x40 && status != 0x49) {
+				dev_warn(sftl->ppn->dev, "VFL bootstrap block %u lane %u: page status %#04x\n",
+					 block, lane, status);
 				return -EIO;
+			}
 			if (status == 0x40 && get_unaligned_le32(sftl->oob) == 0x00ffff20)
 				break;
 			if (!sftl_erased(sftl->page, sftl->psize) ||
@@ -1311,7 +1346,27 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 		return ret;
 	/* The 13G36 loader compares FTLSuBlks (+12) with VFLSuBlks
 	 * (+14). An older, smaller FTL is a different address space.
+	 *
+	 * Units of one package carry different counts: two iPad mini 1 with
+	 * the 1056-block SanDisk package have 1046 and 1047 superblocks, and
+	 * iOS sized each one's context by its own header (Project Cascadia's
+	 * reader takes the count from there, sftl_geo_set_num_sb()). A
+	 * read-only disk takes the header's count when both fields agree,
+	 * it stays below the VFL blocks and within 16 of the profile's; a
+	 * writable disk keeps the count its writer was measured on.
 	 */
+	{
+		u16 ftl = get_unaligned_le16(scan->sample + 12);
+
+		if (sftl_read_only(sftl) && ftl != sftl->geo->subblocks &&
+		    ftl == get_unaligned_le16(scan->sample + 14) && ftl &&
+		    ftl <= sftl->geo->vfl_first && ftl <= SFTL_MAX_SUBBLOCKS &&
+		    ftl + 16 >= sftl->geo->subblocks) {
+			dev_info(sftl->ppn->dev, "%u superblocks, as the VFL header says (profile %u)\n",
+				 ftl, sftl->geo->subblocks);
+			sftl->medium.subblocks = ftl;
+		}
+	}
 	if (get_unaligned_le16(scan->sample + 10) != 16 ||
 	    get_unaligned_le16(scan->sample + 12) != sftl->geo->subblocks ||
 	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks) {
@@ -1502,7 +1557,9 @@ int apple_sftl_rotate_vfl(struct apple_sftl *sftl, const struct apple_sftl_vfl_o
 	if (ret)
 		goto out;
 	cold->ppn = sftl->ppn;
-	cold->geo = sftl->geo;
+	cold->profile = sftl->profile;
+	cold->medium = sftl->medium;
+	cold->geo = &cold->medium;
 	cold->lpp = sftl->lpp;
 	cold->psize = sftl->psize;
 	cold->osize = sftl->osize;
@@ -2692,6 +2749,9 @@ static int sftl_scan_head(struct apple_sftl *sftl, u32 block, u8 *heads)
 	memset(heads + block * SFTL_META, 0xff, SFTL_META);
 	__clear_bit(block, sftl->candidates);
 	ret = sftl_read_open(sftl, block * sftl_stride(sftl), &chunk);
+	/* Retired by the package, on a read-only disk: it holds nothing. */
+	if (ret == -ENXIO)
+		return 0;
 	if (ret && ret != -EBADMSG)
 		return ret;
 	/* A torn first page is scanned as an open block with no records. */
@@ -2701,12 +2761,15 @@ static int sftl_scan_head(struct apple_sftl *sftl, u32 block, u8 *heads)
 		heads[block * SFTL_META] = 1;
 		return 0;
 	}
-	if (sftl_erased(sftl->oob, sftl->osize))
+	if (sftl_erased(sftl->oob, sftl->osize)) {
 		__set_bit(block, sftl->candidates);
-	else if (sftl->oob[0] == 0x1f || sftl->oob[0] == 1 || sftl->oob[0] == 2)
+	} else if (sftl->oob[0] == 0x1f || sftl->oob[0] == 1 || sftl->oob[0] == 2) {
 		memcpy(heads + block * SFTL_META, sftl->oob, SFTL_META);
-	else
+	} else {
+		dev_warn(sftl->ppn->dev, "block %u: first page of unknown kind %#04x\n",
+			 block, sftl->oob[0]);
 		return -EOPNOTSUPP;
+	}
 	return 0;
 }
 
@@ -2724,6 +2787,7 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 	struct apple_sftl *sftl;
 	const struct sftl_geometry *geo = NULL;
 	struct sftl_records journal = {};
+	const char *step = "the VFL";
 	u8 *heads;
 	u32 block, i;
 	int ret;
@@ -2742,13 +2806,22 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 		    g->lpp * SFTL_CHUNK)
 			geo = g;
 	}
-	if (!geo || (warm && (!warm->known || warm->geo != geo)))
+	if (!geo) {
+		dev_warn(provider->dev,
+			 "no layout for %u buses of %u CAUs, %u blocks of %u pages\n",
+			 provider->buses, provider->caus, provider->blocks, provider->pages);
+		return -EOPNOTSUPP;
+	}
+	if (warm && (!warm->known || warm->profile != geo))
 		return -EOPNOTSUPP;
 	sftl = kzalloc(sizeof(*sftl), GFP_KERNEL);
 	if (!sftl)
 		return -ENOMEM;
 	sftl->ppn = provider;
-	sftl->geo = geo;
+	sftl->profile = geo;
+	sftl->medium = *geo;
+	sftl->geo = &sftl->medium;
+	geo = sftl->geo;
 	sftl->lpp = geo->lpp;
 	sftl->psize = geo->lpp * SFTL_CHUNK;
 	sftl->osize = geo->lpp * SFTL_META;
@@ -2776,6 +2849,7 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 	}
 	memset(heads, 0xff, geo->blocks * SFTL_META);
 	if (warm) {
+		step = "the block scan";
 		/* Under the writer's lock: its read-ahead buffers are free to use. */
 		sftl->prefetch = warm->prefetch;
 		sftl->prefetch_borrowed = true;
@@ -2808,6 +2882,7 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 		ret = sftl_vfl(sftl);
 		if (ret)
 			goto failed;
+		step = "the block scan";
 		for (block = 1, i = 1; block < geo->subblocks; block++) {
 			if (!sftl->lanes[block])
 				continue;
@@ -2826,11 +2901,13 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 		}
 		bitmap_copy(sftl->known_blank_head, sftl->candidates, SFTL_MAX_BLOCKS);
 	}
+	step = "the context";
 	ret = sftl_context(sftl, heads, &journal);
 	if (ret)
 		goto failed;
 	sftl_rebuild_live_refs(sftl);
 	/* A map entry superseded by journal replay still belongs to the saved map. */
+	step = "the journal";
 	ret = sftl_journal(sftl, heads, &journal);
 	if (ret)
 		goto failed;
@@ -2848,6 +2925,10 @@ static int sftl_load(struct apple_ppn *provider, const struct apple_sftl *warm,
 	*out = sftl;
 	return 0;
 failed:
+	if (ret != -ENOMEM)
+		dev_warn(provider->dev,
+			 "layout of %u buses of %u CAUs, %u blocks: reading %s failed (%d)\n",
+			 geo->buses, geo->caus, geo->blocks, step, ret);
 	kvfree(journal.items);
 	kfree(heads);
 	sftl->warm = NULL;
