@@ -319,6 +319,7 @@ patternProperties:
               - apple,t8010-aop-compass
               - apple,t8010-aop-pressure
               - apple,t8015-aop-compass
+              - apple,t8015-aop-als
               - apple,t8020-aop-als
           - items:
               - const: apple,t8020-aop-compass
@@ -332,7 +333,7 @@ patternProperties:
         maxItems: 1024
         description:
           The unit's light sensor calibration from the Apple device tree.
-          No bootloader sets this property on A12 devices yet. The driver
+          No bootloader sets this property on A11 or A12 devices yet. The driver
           hands the calibration to the firmware as a property of the als
           service.
 
@@ -345,7 +346,9 @@ patternProperties:
             compatible:
               not:
                 contains:
-                  const: apple,t8020-aop-als
+                  enum:
+                    - apple,t8015-aop-als
+                    - apple,t8020-aop-als
         then:
           properties:
             apple,als-calibration: false
