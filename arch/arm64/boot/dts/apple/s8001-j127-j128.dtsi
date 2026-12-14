@@ -12,6 +12,7 @@
 / {
 	aliases {
 		als0 = &als0;
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 	};
 
 	/*
