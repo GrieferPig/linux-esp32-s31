@@ -15,6 +15,7 @@
 	aliases {
 		als0 = &als;
 		bluetooth0 = &bluetooth;
+		sound0 = &speakers;	/* card 0, the default sound card */
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi;
 	};

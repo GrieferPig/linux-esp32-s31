@@ -18,6 +18,7 @@
 		 * counter samsung_tty falls back to without an alias is past it */
 		serial1 = &serial8;
 		serial3 = &serial3;
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi0;
 	};
@@ -449,7 +450,7 @@
  * (0x34, the right speaker).
  */
 / {
-	sound-speakers {
+	sound_speakers: sound-speakers {
 		compatible = "audio-graph-card2";
 		label = "J81 Speakers";
 		links = <&mca3_port>;

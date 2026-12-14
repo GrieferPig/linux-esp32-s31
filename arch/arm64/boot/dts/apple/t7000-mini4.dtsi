@@ -20,6 +20,7 @@
 		serial1 = &serial1;
 		serial5 = &serial5;
 		serial7 = &serial7;
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 		touchscreen0 = &touchscreen;
 		wifi0 = &wifi0;
 	};
@@ -512,7 +513,7 @@
  * with the Home button at the bottom, 0x31 is the left grille.
  */
 / {
-	sound-speakers {
+	sound_speakers: sound-speakers {
 		compatible = "audio-graph-card2";
 		label = "Mini4 Speakers";
 		links = <&mca1_port>;

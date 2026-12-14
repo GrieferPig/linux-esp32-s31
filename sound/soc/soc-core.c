@@ -2003,6 +2003,45 @@ static void snd_soc_unbind_card(struct snd_soc_card *card)
 	}
 }
 
+/*
+ * The indexes a card without a "sound" alias may take: those after the
+ * highest alias, so that no such card takes the index of an aliased card
+ * that probes later.
+ */
+static int soc_card_index_mask(void)
+{
+	int highest = of_alias_get_highest_id("sound");
+
+	if (highest < 0 || highest >= 31)
+		return SNDRV_DEFAULT_IDX1;
+	return (int)(~0U << (highest + 1));
+}
+
+/*
+ * Create the sound card. A card whose device tree node has a "sound" alias
+ * takes the alias's id as its index, so a board decides which of its cards
+ * is card 0 (the default device of ALSA) whatever order they probe in. If
+ * that index is taken, or the card has no alias, it takes the first free
+ * index after the aliased ones.
+ */
+static int soc_card_new(struct snd_soc_card *card)
+{
+	struct device_node *np = card->dev->of_node;
+	int idx = np ? of_alias_get_id(np, "sound") : -ENODEV;
+	int ret;
+
+	if (idx >= 0) {
+		ret = snd_card_new(card->dev, idx, SNDRV_DEFAULT_STR1,
+				   card->owner, 0, &card->snd_card);
+		if (ret != -EBUSY)
+			return ret;
+		dev_warn(card->dev, "ASoC: sound card index %d is taken\n", idx);
+	}
+
+	return snd_card_new(card->dev, soc_card_index_mask(), SNDRV_DEFAULT_STR1,
+			    card->owner, 0, &card->snd_card);
+}
+
 static int snd_soc_bind_card(struct snd_soc_card *card)
 {
 	struct snd_soc_pcm_runtime *rtd;
@@ -2031,8 +2070,7 @@ static int snd_soc_bind_card(struct snd_soc_card *card)
 		goto probe_end;
 
 	/* card bind complete so register a sound card */
-	ret = snd_card_new(card->dev, SNDRV_DEFAULT_IDX1, SNDRV_DEFAULT_STR1,
-			card->owner, 0, &card->snd_card);
+	ret = soc_card_new(card);
 	if (ret < 0) {
 		dev_err(card->dev,
 			"ASoC: can't create sound card for card %s: %d\n",

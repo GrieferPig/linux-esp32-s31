@@ -61,6 +61,7 @@
 	aliases {
 		bluetooth0 = &bluetooth;	/* the loader adds the device address */
 		serial1 = &serial1;
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
 		wifi0 = &wifi0;		/* the loader adds the MAC and calibration */
 	};
 
@@ -169,7 +170,7 @@
  * this phone; ADT mca2/audio-speaker). MCA2 provides the clocks from NCO 2.
  */
 / {
-	sound-speaker {
+	sound_speakers: sound-speaker {
 		compatible = "simple-audio-card";
 		simple-audio-card,name = "iPhone Speaker";
 		simple-audio-card,format = "dsp_a";

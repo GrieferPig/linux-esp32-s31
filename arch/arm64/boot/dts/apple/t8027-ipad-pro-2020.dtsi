@@ -85,7 +85,9 @@
 	 * I2C2) and 2 (the FH amplifiers, on I2C1), in 16 slots of 16 bits;
 	 * each amplifier plays one slot and returns its sense data in two
 	 * others. Nothing protects the speakers yet, so the card binds only
-	 * when the user asks for it.
+	 * when the user asks for it. For that reason it has no sound0 alias,
+	 * unlike the other boards' speaker cards: card 0 would stay empty
+	 * whenever it is not bound.
 	 */
 	sound {
 		compatible = "apple,t8020-speakers";
