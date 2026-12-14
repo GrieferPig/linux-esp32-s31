@@ -786,8 +786,18 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 		fsleep(delay_us);
 
 	while (rx_done < words) {
+		/*
+		 * This loop can be scheduled away for longer than the timeout:
+		 * take the deadline before reading the status, and give up
+		 * only when the FIFOs, looked at after it passed, hold
+		 * nothing more.
+		 */
+		bool late = time_after(jiffies, deadline);
+
 		status = reg_read(spi, APPLE_SPI_STATUS);
-		if (time_after(jiffies, deadline)) {
+		rx_level = apple_spi_t8010_rx_level(spi, status);
+		tx_space = apple_spi_t8010_tx_space(spi, status);
+		if (late && !rx_level) {
 			dev_err(&ctlr->dev,
 				"T8010 PIO timed out: tx %u/%u rx %u/%u status=%#x fifo=%#x\n",
 				tx_done, words, rx_done, words, status,
@@ -795,8 +805,6 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 			apple_spi_t8010_finish_xfer(spi, cfg, use_descriptor);
 			return -ETIMEDOUT;
 		}
-		rx_level = apple_spi_t8010_rx_level(spi, status);
-		tx_space = apple_spi_t8010_tx_space(spi, status);
 		if (!rx_level && !tx_space) {
 			udelay(1);
 			continue;

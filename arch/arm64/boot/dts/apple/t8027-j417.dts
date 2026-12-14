@@ -1,0 +1,44 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 11-inch (2nd generation, Wi-Fi), J417 iPad8,9
+ *
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
+ */
+
+/dts-v1/;
+
+#include "t8027.dtsi"
+#include "t8027-ipad-pro-2020.dtsi"
+
+/ {
+	compatible = "apple,j417", "apple,t8027", "apple,arm-platform";
+	model = "Apple iPad Pro 11-inch (2nd generation, Wi-Fi)";
+};
+
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,mulana";
+};
+
+&bluetooth0 {
+	brcm,board-type = "apple,mulana";
+};
+
+/* The level of the ADT's calibratedMaxCurrent, 10.9 mA */
+&{/soc/spmi@23d180700/pmic@f/backlight@1e00} {
+	max-brightness = <1941>;
+};
+
+/*
+ * Touch personality K1F19,7 (Firmware/J417_Multitouch.im4p, the same on
+ * the J417 and J418). The controller reports in the panel's portrait
+ * orientation; the framebuffer is the 2388x1668 landscape one.
+ */
+&touchscreen {
+	firmware-name = "apple/dfrmtfw-j41x-k1f19-7.bin";
+	touchscreen-size-x = <1668>;
+	touchscreen-size-y = <2388>;
+	touchscreen-inverted-x;
+	touchscreen-swapped-x-y;
+	status = "okay";
+};

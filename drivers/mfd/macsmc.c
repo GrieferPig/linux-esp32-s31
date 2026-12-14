@@ -47,6 +47,7 @@
 #define SMC_TYPE_T8012		0x8012
 #define SMC_TYPE_T8015		0x8015
 #define SMC_TYPE_T8020		0x8020
+#define SMC_TYPE_T8027		0x8027
 #define SMC_TYPE_T8030		0x8030
 #define SMC_TYPE_T8103		0x8103
 
@@ -67,6 +68,16 @@ static const struct mfd_cell apple_smc_t8020_devs[] = {
 	MFD_CELL_OF("macsmc-hwmon", NULL, NULL, 0, 0, "apple,smc-hwmon"),
 	MFD_CELL_OF("macsmc-reboot", NULL, NULL, 0, 0, "apple,t8015-smc-reboot"),
 	MFD_CELL_OF("macsmc-regulator", NULL, NULL, 0, 0, "apple,t8020-smc-regulator"),
+};
+
+/* As the A12's, with the A12X/Z's own switched rails */
+static const struct mfd_cell apple_smc_t8027_devs[] = {
+	MFD_CELL_NAME("macsmc-input"),
+	MFD_CELL_NAME("macsmc-power"),
+	MFD_CELL_OF("macsmc-gpio", NULL, NULL, 0, 0, "apple,smc-gpio"),
+	MFD_CELL_OF("macsmc-hwmon", NULL, NULL, 0, 0, "apple,smc-hwmon"),
+	MFD_CELL_OF("macsmc-reboot", NULL, NULL, 0, 0, "apple,t8015-smc-reboot"),
+	MFD_CELL_OF("macsmc-regulator", NULL, NULL, 0, 0, "apple,t8027-smc-regulator"),
 };
 
 /* As the M1's, with the A13's own switched rails */
@@ -467,6 +478,10 @@ static int apple_smc_probe(struct platform_device *pdev)
 			devs = apple_smc_t8020_devs;
 			dev_cnt = ARRAY_SIZE(apple_smc_t8020_devs);
 			break;
+		case SMC_TYPE_T8027:
+			devs = apple_smc_t8027_devs;
+			dev_cnt = ARRAY_SIZE(apple_smc_t8027_devs);
+			break;
 		case SMC_TYPE_T8030:
 			devs = apple_smc_t8030_devs;
 			dev_cnt = ARRAY_SIZE(apple_smc_t8030_devs);
@@ -558,6 +573,7 @@ static const struct of_device_id apple_smc_of_match[] = {
 	{ .compatible = "apple,t8012-smc", .data = (void*)SMC_TYPE_T8012 },
 	{ .compatible = "apple,t8015-smc", .data = (void*)SMC_TYPE_T8015 },
 	{ .compatible = "apple,t8020-smc", .data = (void*)SMC_TYPE_T8020 },
+	{ .compatible = "apple,t8027-smc", .data = (void *)SMC_TYPE_T8027 },
 	{ .compatible = "apple,t8030-smc", .data = (void *)SMC_TYPE_T8030 },
 	{ .compatible = "apple,t8103-smc", .data = (void*)SMC_TYPE_T8103 },
 	{ .compatible = "apple,smc", .data = (void*)SMC_TYPE_T8103 },

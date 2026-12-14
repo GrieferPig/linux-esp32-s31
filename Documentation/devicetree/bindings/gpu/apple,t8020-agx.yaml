@@ -4,20 +4,24 @@
 $id: http://devicetree.org/schemas/gpu/apple,t8020-agx.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A12 GPU (AGX G11P)
+title: Apple A12/A12X GPU (AGX G11P/G11G)
 
 maintainers:
   - Henrik Klee <henrik@goat-code.com>
 
 description: |
-  The A12's GPU, run by firmware on its own coprocessor (an ASC behind a
+  The A12/A12X GPU, run by firmware on its own coprocessor (an ASC behind a
   mailbox). iBoot loads the firmware; the boot loader then reserves the
   firmware's segments, passes them and the live power tables and policy
   words from Apple's device tree, and enables the node.
 
 properties:
   compatible:
-    const: apple,t8020-agx
+    oneOf:
+      - const: apple,t8020-agx
+      - items:
+          - const: apple,t8027-agx
+          - const: apple,t8020-agx
 
   reg:
     items:
@@ -44,7 +48,7 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint8-array
     description:
       The firmware's segments as Apple's device tree lists them (32 bytes
-      each: physical address, address in the firmware's space, size).
+      each, physical address, address in the firmware's space, size).
 
   apple,firmware-build:
     description:
@@ -53,6 +57,13 @@ properties:
     enum:
       - 20g81
       - 21b91
+
+  apple,gpu-core-mask:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      The GPU cores the chip enables, where the board's chip differs from
+      the SoC's default; the A12X enables seven of the G11G's eight, the
+      A12Z all eight.
 
   apple,g11-core-perf-states:
     $ref: /schemas/types.yaml#/definitions/uint32-array

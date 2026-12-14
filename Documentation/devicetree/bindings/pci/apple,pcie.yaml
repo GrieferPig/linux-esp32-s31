@@ -37,6 +37,7 @@ properties:
       - items:
           - enum:
               - apple,t8020-pcie
+              - apple,t8027-pcie
               - apple,t8103-pcie
               - apple,t8030-pcie
               - apple,t8112-pcie

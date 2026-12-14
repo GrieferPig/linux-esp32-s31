@@ -238,6 +238,18 @@ static int apple_soc_cpufreq_set_target_rail(struct apple_cpu_priv *priv,
 			 readq_relaxed(priv->reg_base + APPLE_DVFS_ROWS +
 				       pstate * APPLE_DVFS_ROW_STRIDE));
 
+	/*
+	 * An empty row would drive the rail to its lowest code once the clock
+	 * has switched. Refuse the switch rather than run the cluster out of
+	 * spec.
+	 */
+	if (!want) {
+		dev_warn_ratelimited(priv->cpu_dev,
+				     "pstate %u has no voltage in its row, not switching\n",
+				     pstate);
+		return -EINVAL;
+	}
+
 	/* Raise the voltage before the clock, and lower it after. */
 	have = FIELD_GET(APPLE_RAIL_CODE, readl_relaxed(priv->rail));
 	if (want > have) {
@@ -320,6 +332,11 @@ static int apple_soc_cpufreq_find_cluster(struct cpufreq_policy *policy,
 	if (ret < 0)
 		return ret;
 
+	if (!of_device_is_available(args.np)) {
+		of_node_put(args.np);
+		return -ENODEV;
+	}
+
 	match = of_match_node(apple_soc_cpufreq_of_match, args.np);
 	if (!match) {
 		of_node_put(args.np);
@@ -362,7 +379,10 @@ static int apple_soc_cpufreq_init(struct cpufreq_policy *policy)
 
 	ret = apple_soc_cpufreq_find_cluster(policy, &reg_base, &rail, &info);
 	if (ret) {
-		dev_err(cpu_dev, "%s: failed to get cluster info: %d\n", __func__, ret);
+		if (ret == -ENODEV)
+			dev_dbg(cpu_dev, "%s: cluster performance domain unavailable\n", __func__);
+		else
+			dev_err(cpu_dev, "%s: failed to get cluster info: %d\n", __func__, ret);
 		goto out_free_priv;
 	}
 

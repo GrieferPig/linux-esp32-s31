@@ -34,6 +34,27 @@
 #define AGX_VM_START		SZ_16K
 #define AGX_VM_END		0x8000000000ULL
 #define AGX_PAGE		SZ_16K
+#define AGX_NUM_PSTATES		7
+
+struct agx_soc_data {
+	u32 gpu_variant;
+	u32 gpu_revision;
+	u32 chip_id;
+	u32 num_cores_per_cluster;
+	u32 core_mask;
+	u32 mhz[AGX_NUM_PSTATES];
+	u32 mv[AGX_NUM_PSTATES];
+	u32 mv_sram[AGX_NUM_PSTATES];
+};
+
+/*
+ * Jobs in the firmware at once, each with a flight record: the render, then
+ * AGX_CP_FLIGHTS compute jobs.
+ */
+#define AGX_FL_RENDER		0
+#define AGX_FL_CP		1
+#define AGX_CP_FLIGHTS		2
+#define AGX_FLIGHTS		(AGX_FL_CP + AGX_CP_FLIGHTS)
 
 struct agx_vm;
 struct agx_bo_capture;
@@ -47,6 +68,7 @@ struct drm_gem_object;
 struct agx_device {
 	struct drm_device drm;
 	struct device *dev;
+	const struct agx_soc_data *soc;
 	/* Non-NULL only when the J171/21B91 transport owns InitData.  The
 	 * ordinary XS firmware builder must never run for this device. */
 	struct agx21_memory *ipad_memory;
@@ -73,15 +95,40 @@ struct agx_device {
 		    pre;
 		/* last stamp values, see agx_fw_render() */
 		u32 ta_stamp, frag_stamp;
+		/* block list, block control, blocks in the list */
+		u32 blist, bctl, blocks;
 	} rn;
 	bool wedged;
+	u32 ev_seen;	/* event ring entries looked at, see agx_grow_requests() */
+	struct mutex grow_lock;
+	/* firmware status block and fault info, see agx_recover() */
+	u32 fwst, fault_info, faults;
+	struct mutex rec_lock;
+	/* a compute command that waits for the one in the firmware, and its record */
+	u32 cp_pend, cp_pend_fl;
+	struct mutex q_lock;	/* the queues' rings and run messages */
 
-	/* One job runs at a time; its fence is signalled from agx_recv(). */
+	/*
+	 * Jobs in the firmware: the render, or up to AGX_CP_FLIGHTS compute
+	 * jobs. Their fences are signalled from agx_recv().
+	 */
 	struct drm_gpu_scheduler sched;
 	spinlock_t fence_lock;
 	u64 fence_ctx, fence_seqno;
-	struct dma_fence *active;
-	u32 active_stamp, active_value;
+	struct agx_flight {
+		struct dma_fence *fence;
+		u32 stamp, value;
+		u64 seq;
+		u64 *ts_end;	/* end timestamp, written as the fence signals */
+		bool lost;	/* in flight at a firmware halt, see agx_recover() */
+	} fl[AGX_FLIGHTS];
+	/*
+	 * The last compute and the last render job submitted: a job waits for
+	 * the last one of the other kind, so only compute jobs overlap.
+	 */
+	struct mutex dep_lock;
+	struct dma_fence *last[2];
+	u64 *ts_next;	/* ts_end of the job agx_run_job() is starting */
 
 	struct mutex ctx_lock;
 	unsigned long ctx_used[BITS_TO_LONGS(AGX_NR_CTX)];
@@ -105,6 +152,7 @@ int agx_fw_render_check(const struct drm_asahi_cmd_render *r);
 struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 				const struct drm_asahi_cmd_render *r);
 void agx_fw_timeout(struct agx_device *agx);
+unsigned int agx_fw_credits(struct agx_device *agx, bool render);
 void agx_fw_flush_tlb(struct agx_device *agx, u32 ctx);
 extern const struct apple_rtkit_ops agx_rtk_ops;
 

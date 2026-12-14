@@ -125,6 +125,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define LOAD_COMMAND_SET_CONFIG          4
 #define LOAD_COMMAND_RAW_XFER            5
 #define LOAD_COMMAND_SEND_CALIBRATION_V2 6
+#define LOAD_COMMAND_POLL                7
+#define APPLE_Z2_POLL_TIMEOUT_MAX_MS     60000
 #define APPLE_Z2_RAW_XFER_RX_BIT_REVERSE BIT(0)
 #define CAL_PROP_NAME                    "apple,z2-cal-blob"
 #define ORB_GAP_CAL_PROP_NAME            "apple,z2-orb-gap-cal-blob"
@@ -138,6 +140,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define PROX_CAL_PROP_NAME               "apple,z2-prox-cal-blob"
 #define PBR_CAL_PROP_NAME                "apple,z2-pbr-cal-blob"
 #define KONA_2H_CAL_PROP_NAME            "apple,z2-kona-2h-cal-blob"
+#define TTW_TOUCH_CAL_PROP_NAME          "apple,z2-ttw-touch-cal-blob"
+#define TTW_FIREFLY_CAL_PROP_NAME        "apple,z2-ttw-firefly-cal-blob"
 
 /* Classic contact reports (iPad 5), parsed like MTParse_BinaryPathOrImage. */
 #define APPLE_Z2_CLASSIC_REPORT_FIRST    0x43
@@ -201,7 +205,10 @@ enum apple_z2_variant {
 	APPLE_Z2_VARIANT_D20,
 	APPLE_Z2_VARIANT_D201,
 	APPLE_Z2_VARIANT_D21,
-	/* iPad 8: the iPad 7's runtime on the HID-transport HBPP 0x104 bootloader */
+	/*
+	 * iPad 8 and iPad Pro 2020: the iPad 7's runtime on the HID-transport
+	 * HBPP bootloader (0x104 and 0x105)
+	 */
 	APPLE_Z2_VARIANT_J171A,
 };
 
@@ -276,6 +283,8 @@ struct apple_z2_n1_info {
  *			packet; 0 for no limit
  * @surface_wait_ms:	time the firmware needs after the ready interrupt
  *			before it reports its surface descriptor
+ * @keep_reported_mode:	read report 0xbf and write the firmware's value back
+ *			instead of writing the active touch mode
  */
 struct apple_z2_chip_info {
 	const char *name;
@@ -289,6 +298,7 @@ struct apple_z2_chip_info {
 	unsigned int upload_hz;	/* firmware upload clock, if above the device's */
 	unsigned int hbpp_blob_max; /* most payload bytes per HBPP data packet */
 	unsigned int surface_wait_ms;
+	bool keep_reported_mode;
 };
 
 #define APPLE_Z2_K1_MAX_PACKET_SIZE 16384
@@ -301,6 +311,7 @@ struct apple_z2 {
 	struct gpio_desc *power_ldo_gpio;
 	struct gpio_desc *display_sync_gpio;
 	struct gpio_desc *display_sync1_gpio;
+	struct gpio_desc *display_eb_gpio;
 	struct pinctrl *j172_sync_pinctrl;
 	struct pinctrl_state *j172_sync_active_state;
 	struct regulator *hv_supply;
@@ -558,6 +569,15 @@ struct apple_z2_fw_calibration {
 	__le32 provider;
 };
 
+struct apple_z2_fw_poll {
+	__le32 address;
+	__le32 mask;
+	__le32 value;
+	__le32 timeout_ms;
+	__le32 read_on_error;
+} __packed;
+static_assert(sizeof(struct apple_z2_fw_poll) == 20);
+
 enum apple_z2_calibration_provider {
 	APPLE_Z2_CAL_MULTI_TOUCH,
 	APPLE_Z2_CAL_ORB_GAP,
@@ -571,6 +591,8 @@ enum apple_z2_calibration_provider {
 	APPLE_Z2_CAL_PROX = 9,
 	APPLE_Z2_CAL_PBR,
 	APPLE_Z2_CAL_KONA_2H,
+	APPLE_Z2_CAL_TTW_TOUCH = 12,
+	APPLE_Z2_CAL_TTW_FIREFLY = 13,
 };
 
 static void apple_z2_apply_z2_delays(struct apple_z2 *z2);
@@ -2480,8 +2502,14 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 		return error;
 	if (status || len != sizeof(repbf))
 		return -EPROTO;
-	/* The iPad 8 writes back the mode its firmware reports. */
-	if (apple_z2_is_j171a(z2)) {
+	/*
+	 * The iPad 8 writes back the mode its firmware reports. On J320
+	 * (K1F18,4), the firmware boots with tap-to-wake standby mode
+	 * (9d 31 09 00, bit 12 set), so writing back the reported mode
+	 * leaves scanning parked in standby; write the active touch mode
+	 * (9d 81 09 00) as on J172.
+	 */
+	if (z2->info->keep_reported_mode) {
 		error = apple_z2_read_report_locked(z2, 0xbf, len, "bf-read");
 		if (error)
 			return error;
@@ -2496,8 +2524,17 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 						 "af");
 	if (error)
 		return error;
-	if (status != 2 || len)
+	/*
+	 * J172 and J171a report 0xaf as unsupported (status 2, length 0),
+	 * while J320 (K1F18,4) exposes a 38-byte readable report.
+	 */
+	if (apple_z2_is_j171a(z2) && !status && len && len <= 512) {
+		error = apple_z2_read_report_locked(z2, 0xaf, len, "af-read");
+		if (error)
+			return error;
+	} else if (status != 2 || len) {
 		return -EPROTO;
+	}
 
 	dev_dbg(&z2->spidev->dev, "J172 report initialization complete\n");
 	return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_RUNTIME,
@@ -3027,6 +3064,16 @@ static int apple_z2_j172_sync_claim_gpios(struct apple_z2 *z2)
 		}
 	}
 
+	if (!z2->display_eb_gpio) {
+		z2->display_eb_gpio =
+			devm_gpiod_get_optional(dev, "display-eb", flags);
+		if (IS_ERR(z2->display_eb_gpio)) {
+			error = PTR_ERR(z2->display_eb_gpio);
+			z2->display_eb_gpio = NULL;
+			return error;
+		}
+	}
+
 	if (!z2->display_sync_gpio || !z2->display_sync1_gpio)
 		return -ENODEV;
 
@@ -3056,6 +3103,12 @@ static int apple_z2_j172_sync_set_inactive(struct apple_z2 *z2)
 	if (error)
 		return error;
 
+	if (z2->display_eb_gpio) {
+		error = gpiod_direction_input(z2->display_eb_gpio);
+		if (error)
+			return error;
+	}
+
 	dev_dbg(&z2->spidev->dev, "display-sync pins inactive\n");
 	return 0;
 }
@@ -3069,6 +3122,10 @@ static int apple_z2_j172_sync_set_active(struct apple_z2 *z2)
 	if (error)
 		return error;
 
+	if (z2->display_eb_gpio) {
+		devm_gpiod_put(dev, z2->display_eb_gpio);
+		z2->display_eb_gpio = NULL;
+	}
 	devm_gpiod_put(dev, z2->display_sync1_gpio);
 	z2->display_sync1_gpio = NULL;
 	devm_gpiod_put(dev, z2->display_sync_gpio);
@@ -3235,6 +3292,7 @@ static void apple_z2_platform_power_off(struct apple_z2 *z2)
 				 "failed to set display-sync inactive: %d\n",
 				 error);
 	} else {
+		apple_z2_set_gpio(z2->display_eb_gpio, 0);
 		apple_z2_set_gpio(z2->display_sync1_gpio, 0);
 		apple_z2_set_gpio(z2->display_sync_gpio, 0);
 	}
@@ -3309,6 +3367,7 @@ static int apple_z2_j171a_power_on(struct apple_z2 *z2)
 			return dev_err_probe(&z2->spidev->dev, error,
 					     "analog supply enable failed\n");
 		z2->ana_enabled = true;
+		usleep_range(10000, 11000);
 	}
 	if (!z2->core_enabled) {
 		error = regulator_enable(z2->core_supply);
@@ -3639,6 +3698,10 @@ static const char *apple_z2_calibration_property(u32 provider)
 		return PBR_CAL_PROP_NAME;
 	case APPLE_Z2_CAL_KONA_2H:
 		return KONA_2H_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_TTW_TOUCH:
+		return TTW_TOUCH_CAL_PROP_NAME;
+	case APPLE_Z2_CAL_TTW_FIREFLY:
+		return TTW_FIREFLY_CAL_PROP_NAME;
 	default:
 		return NULL;
 	}
@@ -4771,6 +4834,75 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 					return error;
 			}
 			break;
+		case LOAD_COMMAND_POLL: {
+			struct apple_z2_fw_poll poll;
+			u32 mask, expected, read_on_error, val = 0;
+			unsigned long deadline;
+
+			if (apple_z2_is_n61(z2))
+				return -EINVAL;
+			if (size != sizeof(poll) || size > fw->size - fw_idx)
+				return -EINVAL;
+
+			memcpy(&poll, fw->data + fw_idx, sizeof(poll));
+			fw_idx += size;
+
+			address = le32_to_cpu(poll.address);
+			mask = le32_to_cpu(poll.mask);
+			expected = le32_to_cpu(poll.value);
+			timeout_ms = le32_to_cpu(poll.timeout_ms);
+			read_on_error = le32_to_cpu(poll.read_on_error);
+
+			if ((expected & ~mask) ||
+			    timeout_ms > APPLE_Z2_POLL_TIMEOUT_MAX_MS)
+				return -EINVAL;
+
+			if (!mask && !expected) {
+				error = apple_z2_hbpp_read_reg(z2, address,
+							       &val);
+				if (error)
+					return error;
+				break;
+			}
+
+			deadline = jiffies + msecs_to_jiffies(timeout_ms);
+			for (;;) {
+				error = apple_z2_hbpp_read_reg(z2, address,
+							       &val);
+				if (error)
+					return error;
+				if ((val & mask) == expected)
+					break;
+				if (time_after_eq(jiffies, deadline)) {
+					if (read_on_error) {
+						u32 err_val = 0;
+
+						if (!apple_z2_hbpp_read_reg(z2,
+									    read_on_error,
+									    &err_val))
+							dev_err(&z2->spidev->dev,
+								"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x err[%#x]=%#x)\n",
+								address, val,
+								mask, expected,
+								read_on_error,
+								err_val);
+						else
+							dev_err(&z2->spidev->dev,
+								"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x)\n",
+								address, val,
+								mask, expected);
+					} else {
+						dev_err(&z2->spidev->dev,
+							"HBPP poll %#x timed out (val=%#x mask=%#x expected=%#x)\n",
+							address, val, mask,
+							expected);
+					}
+					return -ETIMEDOUT;
+				}
+				usleep_range(1000, 2000);
+			}
+			break;
+		}
 		default:
 			return -EINVAL;
 		}
@@ -4960,7 +5092,8 @@ static int apple_z2_apply_initial_config(struct apple_z2 *z2)
 		if (load_cmd != LOAD_COMMAND_INIT_PAYLOAD &&
 		    load_cmd != LOAD_COMMAND_SEND_BLOB &&
 		    load_cmd != LOAD_COMMAND_RAW_XFER &&
-		    load_cmd != LOAD_COMMAND_WAIT_IRQ)
+		    load_cmd != LOAD_COMMAND_WAIT_IRQ &&
+		    load_cmd != LOAD_COMMAND_POLL)
 			return -EINVAL;
 
 		fw_idx = round_up(fw_idx + size, 4);
@@ -6074,6 +6207,24 @@ static const struct apple_z2_chip_info apple_z2_j171a_info = {
 	 * 500 ms "Normal Boot" time before it talks to it.
 	 */
 	.surface_wait_ms = 600,
+	.keep_reported_mode = true,
+};
+
+/*
+ * iPad Pro (11-inch, 2nd generation), J417 and J418, and (12.9-inch, 4th
+ * generation), J420 and J421: one K1 controller behind the iPad 8's
+ * HID-transport, the same ADT multi-touch node on all four boards but for
+ * the personality (K1F19,7 on the 11-inch, K1F18,5 on the 12.9-inch). Their
+ * firmware's configuration matches the iPad 8's (Z2 protocol, SPI mode 3,
+ * 41 ns clock period, 10 us chip-select postamble, results rounded to one
+ * byte, 500 ms normal boot); only its bootloader is HBPP 0x105, which the
+ * firmware file carries.
+ */
+static const struct apple_z2_chip_info apple_z2_j417_info = {
+	.name = "iPad Pro (2020) Touchscreen",
+	.variant = APPLE_Z2_VARIANT_J171A,
+	.hbpp_blob_max = 0x3f0,
+	.surface_wait_ms = 600,
 };
 
 static const struct apple_z2_chip_info apple_z2_d11_info = {
@@ -6175,6 +6326,17 @@ static const struct apple_z2_chip_info apple_z2_n56_info = {
 	.cs_hold_us = 1000,
 	.cs_inactive_us = 1000,
 };
+
+/* J171a/J320 supplies stay on across boots; drop them on probe error or unbind. */
+static void apple_z2_j171a_disable_supplies(struct apple_z2 *z2)
+{
+	if (!apple_z2_is_j171a(z2))
+		return;
+	if (z2->core_enabled && !regulator_disable(z2->core_supply))
+		z2->core_enabled = false;
+	if (z2->ana_enabled && !regulator_disable(z2->ana_supply))
+		z2->ana_enabled = false;
+}
 
 static int apple_z2_probe(struct spi_device *spi)
 {
@@ -6380,6 +6542,13 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (IS_ERR(z2->display_sync1_gpio))
 		return dev_err_probe(dev, PTR_ERR(z2->display_sync1_gpio),
 				     "unable to get display-sync1 GPIO\n");
+	z2->display_eb_gpio =
+		devm_gpiod_get_optional(dev, "display-eb",
+					apple_z2_is_j171a(z2) ? GPIOD_IN :
+								GPIOD_OUT_LOW);
+	if (IS_ERR(z2->display_eb_gpio))
+		return dev_err_probe(dev, PTR_ERR(z2->display_eb_gpio),
+				     "unable to get display-eb GPIO\n");
 
 	if (apple_z2_is_n61(z2) || apple_z2_is_j72(z2) || apple_z2_is_k1(z2) ||
 	    apple_z2_is_j171a(z2))
@@ -6532,7 +6701,10 @@ static int apple_z2_probe(struct spi_device *spi)
 				     "unable to register input device\n");
 
 	usleep_range(5000, 10000);
-	return apple_z2_boot(z2);
+	error = apple_z2_boot(z2);
+	if (error)
+		apple_z2_j171a_disable_supplies(z2);
+	return error;
 }
 
 static void apple_z2_stop(struct apple_z2 *z2)
@@ -6593,13 +6765,7 @@ static void apple_z2_remove(struct spi_device *spi)
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
 	apple_z2_stop(z2);
-	/* The iPad 8's supplies stay on across boots; drop them on unbind. */
-	if (apple_z2_is_j171a(z2)) {
-		if (z2->core_enabled && !regulator_disable(z2->core_supply))
-			z2->core_enabled = false;
-		if (z2->ana_enabled && !regulator_disable(z2->ana_supply))
-			z2->ana_enabled = false;
-	}
+	apple_z2_j171a_disable_supplies(z2);
 }
 
 static void apple_z2_shutdown(struct spi_device *spi)
@@ -6710,6 +6876,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j208-touchscreen", .data = &apple_z2_j208_info },
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
 	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
+	{ .compatible = "apple,j417-touchscreen", .data = &apple_z2_j417_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
 	{ .compatible = "apple,d10-touchscreen", .data = &apple_z2_d10_info },
@@ -6746,6 +6913,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j208-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j208_info },
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
 	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
+	{ .name = "j417-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j417_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
 	{ .name = "d10-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d10_info },

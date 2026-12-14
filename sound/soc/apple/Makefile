@@ -11,3 +11,5 @@ obj-$(CONFIG_SND_SOC_APPLE_MAGGIE)	+= snd-soc-apple-maggie.o
 obj-$(CONFIG_SND_SOC_APPLE_J120_SPEAKERS) += j120-speaker-amps.o
 snd-soc-apple-t8020-speakers-y	:= t8020-speakers.o
 obj-$(CONFIG_SND_SOC_APPLE_T8020_SPEAKERS) += snd-soc-apple-t8020-speakers.o
+snd-soc-apple-aop-mic-y	:= aop-mic.o
+obj-$(CONFIG_SND_SOC_APPLE_AOP_MIC) += snd-soc-apple-aop-mic.o

@@ -1,18 +1,19 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * DRM driver for the Apple A12 GPU (AGX G11P). It speaks the
- * Asahi uAPI (include/uapi/drm/asahi_drm.h) where the hardware allows:
+ * DRM driver for the Apple A12, A12X and A12Z GPUs (AGX G11P and G11G). It
+ * speaks the Asahi uAPI (include/uapi/drm/asahi_drm.h) where the hardware
+ * allows:
  *
  *  - USC addresses are relative to AGX_USC_BASE, which the firmware loads
  *    for every context, so queues must use it as usc_exec_base.
  *  - No helper programs, layered or very large renders, or single-page
  *    binds yet.
- *    Sampler heaps and timestamps are accepted and ignored; timestamp
- *    objects are only kept so that Mesa can bind them.
+ *    Sampler heaps are accepted and ignored. Timestamps are the CPU's
+ *    ktime in ns as the job starts and as its fence signals.
  *  - Each compute or render command is one scheduler job. Every queue is an entity
- *    on the one scheduler, which runs one job at a time, so the commands
- *    of a submit run in order. In-syncs gate the first, out-syncs get the
- *    last one's fence.
+ *    on the one scheduler. A render runs alone, two compute jobs may be
+ *    in the firmware at once; the commands of a submit run in order.
+ *    In-syncs gate the first, out-syncs get the last one's fence.
  *
  * Copyright (c) 2026 kiki <kieran@lavato.net>
  */
@@ -31,7 +32,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
-#include <linux/pm_runtime.h>
+#include <linux/property.h>
 #include <linux/xarray.h>
 
 #include "agx.h"
@@ -47,12 +48,20 @@ struct agx_queue {
 	struct drm_sched_entity entity;
 };
 
+/* A timestamp target, mapped from submit until the job is freed. */
+struct agx_ts {
+	struct drm_gem_object *obj;
+	struct iosys_map map;
+	u32 offset;
+};
+
 struct agx_job {
 	struct drm_sched_job base;
 	struct agx_vm *vm;
 	u64 stream;
 	struct drm_asahi_cmd_render *render;	/* or a compute stream */
 	struct agx_bo_capture *bo_capture;
+	struct agx_ts ts[2];			/* start, end */
 };
 
 #define to_job(j) container_of(j, struct agx_job, base)
@@ -106,29 +115,63 @@ static void agx_postclose(struct drm_device *drm, struct drm_file *file)
 	kfree(af);
 }
 
+static const struct agx_soc_data agx_t8020_data = {
+	.gpu_variant = 'P',
+	.gpu_revision = 0x11,
+	.chip_id = 0x8020,
+	.num_cores_per_cluster = 4,
+	.core_mask = 0xf,
+	/* ADT sgx/perf-states (T8020 G11P) */
+	.mhz = { 0, 316, 456, 612, 740, 900, 1098 },
+	.mv = { 400, 609, 675, 734, 790, 859, 965 },
+	.mv_sram = { 400, 728, 737, 787, 850, 925, 1046 },
+};
+
+static const struct agx_soc_data agx_t8027_data = {
+	.gpu_variant = 'G',
+	.gpu_revision = 0x00,
+	.chip_id = 0x8027,
+	.num_cores_per_cluster = 8,
+	.core_mask = 0x7f,
+	/* Live J320 ADT voltage-states9 (T8027 G11G) */
+	.mhz = { 0, 316, 456, 612, 740, 900, 1098 },
+	.mv = { 400, 612, 684, 740, 800, 865, 956 },
+	.mv_sram = { 400, 725, 746, 793, 831, 912, 1046 },
+};
+
 static int agx_get_params(struct drm_device *drm, void *data, struct drm_file *file)
 {
+	struct agx_device *agx = to_agx(drm);
+	const struct agx_soc_data *soc = agx->soc;
 	struct drm_asahi_get_params *args = data;
+	u32 core_mask;
 	struct drm_asahi_params_global p = {
 		.gpu_generation = 11,
-		.gpu_variant = 'P',
-		.gpu_revision = 0x11,
-		.chip_id = 0x8020,
+		.gpu_variant = soc->gpu_variant,
+		.gpu_revision = soc->gpu_revision,
+		.chip_id = soc->chip_id,
 		.num_dies = 1,
 		.num_clusters_total = 1,
-		.num_cores_per_cluster = 4,
-		.max_frequency_khz = 1098000,
-		.core_masks = { 0xf },
+		.num_cores_per_cluster = soc->num_cores_per_cluster,
+		.max_frequency_khz = soc->mhz[AGX_NUM_PSTATES - 1] * 1000,
+		.core_masks = { soc->core_mask },
 		.vm_start = AGX_VM_START,
 		.vm_end = AGX_VM_END,
 		.vm_kernel_min_size = AGX_PAGE,
 		.max_commands_per_submission = MAX_COMMANDS,
 		.command_timestamp_frequency_hz = 1000000000,
 	};
-	if (to_agx(drm)->ipad_memory)
+	if (agx->ipad_memory) {
 		p.command_timestamp_frequency_hz = 24000000;
-	if (to_agx(drm)->ipad_memory)
 		p.gpu_revision = 0x10; /* J171 G11P_B0, not XS's B1 */
+	}
+
+	/*
+	 * The A12X enables seven of the G11G's eight cores, the A12Z all
+	 * eight; the board says which where it differs from the SoC's data.
+	 */
+	if (!device_property_read_u32(drm->dev, "apple,gpu-core-mask", &core_mask))
+		p.core_masks[0] = core_mask;
 
 	if (args->param_group || args->pad)
 		return -EINVAL;
@@ -411,7 +454,8 @@ static int agx_queue_destroy(struct drm_device *drm, void *data, struct drm_file
  * hints and are skipped. Returns the number of commands.
  */
 static int agx_walk(const u8 *cmdbuf, u32 size, u64 *streams,
-		    const struct drm_asahi_cmd_render **renders)
+		    const struct drm_asahi_cmd_render **renders,
+		    struct drm_asahi_timestamps *ts)
 {
 	u32 o = 0, n = 0;
 
@@ -433,6 +477,7 @@ static int agx_walk(const u8 *cmdbuf, u32 size, u64 *streams,
 				return -EINVAL;
 			if (n == MAX_COMMANDS)
 				return -EINVAL;
+			ts[n] = c.ts;
 			streams[n++] = c.cdm_ctrl_stream_base;
 			break;
 		case DRM_ASAHI_CMD_RENDER:
@@ -441,7 +486,12 @@ static int agx_walk(const u8 *cmdbuf, u32 size, u64 *streams,
 			if (h.size != sizeof(**renders) || n == MAX_COMMANDS ||
 			    agx_fw_render_check((const void *)(cmdbuf + o)))
 				return -EINVAL;
-			renders[n++] = (const void *)(cmdbuf + o);
+			renders[n] = (const void *)(cmdbuf + o);
+			ts[n].start = renders[n]->ts_vtx.start.handle ?
+				      renders[n]->ts_vtx.start : renders[n]->ts_frag.start;
+			ts[n].end = renders[n]->ts_frag.end.handle ?
+				    renders[n]->ts_frag.end : renders[n]->ts_vtx.end;
+			n++;
 			break;
 		case DRM_ASAHI_SET_VERTEX_ATTACHMENTS:
 		case DRM_ASAHI_SET_FRAGMENT_ATTACHMENTS:
@@ -494,8 +544,50 @@ static void agx_put_outs(struct agx_out *outs, u32 n)
 	}
 }
 
+static int agx_ts_get(struct agx_file *af, const struct drm_asahi_timestamp *t,
+		      struct agx_ts *ts)
+{
+	struct drm_gem_object *obj;
+	int ret;
+
+	if (!t->handle)
+		return 0;
+	xa_lock(&af->objects);
+	obj = xa_load(&af->objects, t->handle);
+	if (obj)
+		drm_gem_object_get(obj);
+	xa_unlock(&af->objects);
+	if (!obj)
+		return -ENOENT;
+	if (t->offset % 8 || t->offset >= obj->size) {
+		drm_gem_object_put(obj);
+		return -EINVAL;
+	}
+	ret = drm_gem_vmap(obj, &ts->map);
+	if (ret) {
+		drm_gem_object_put(obj);
+		return ret;
+	}
+	ts->obj = obj;
+	ts->offset = t->offset;
+	return 0;
+}
+
+static u64 *agx_ts_ptr(struct agx_ts *ts)
+{
+	return ts->obj ? ts->map.vaddr + ts->offset : NULL;
+}
+
 static void agx_job_free(struct agx_job *job)
 {
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(job->ts); i++) {
+		if (job->ts[i].obj) {
+			drm_gem_vunmap(job->ts[i].obj, &job->ts[i].map);
+			drm_gem_object_put(job->ts[i].obj);
+		}
+	}
 	agx_vm_capture_end(job->bo_capture);
 	drm_sched_job_cleanup(&job->base);
 	agx_vm_job_end(job->vm);
@@ -507,11 +599,13 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 {
 	struct drm_asahi_submit *args = data;
 	struct agx_file *af = file->driver_priv;
+	struct agx_device *agx = to_agx(drm);
 	struct drm_asahi_sync *syncs = NULL;
 	struct agx_job *jobs[MAX_COMMANDS] = {};
 	struct agx_out *outs = NULL;
 	struct dma_fence *done;
 	const struct drm_asahi_cmd_render **renders = NULL;
+	struct drm_asahi_timestamps *ts = NULL;
 	struct agx_queue *q;
 	u64 *streams;
 	u8 *cmdbuf;
@@ -526,8 +620,9 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		return PTR_ERR(cmdbuf);
 	streams = kcalloc(MAX_COMMANDS, sizeof(*streams), GFP_KERNEL);
 	renders = kcalloc(MAX_COMMANDS, sizeof(*renders), GFP_KERNEL);
+	ts = kcalloc(MAX_COMMANDS, sizeof(*ts), GFP_KERNEL);
 	outs = kcalloc(args->out_sync_count, sizeof(*outs), GFP_KERNEL);
-	if (!streams || !renders || (args->out_sync_count && !outs)) {
+	if (!streams || !renders || !ts || (args->out_sync_count && !outs)) {
 		ret = -ENOMEM;
 		goto out_free;
 	}
@@ -540,7 +635,7 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			goto out_free;
 		}
 	}
-	n = ret = agx_walk(cmdbuf, args->cmdbuf_size, streams, renders);
+	n = ret = agx_walk(cmdbuf, args->cmdbuf_size, streams, renders, ts);
 	if (ret < 0)
 		goto out_free;
 	if (to_agx(drm)->ipad_memory &&
@@ -568,7 +663,8 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			ret = -ENOMEM;
 			goto out_jobs;
 		}
-		ret = drm_sched_job_init(&jobs[i]->base, &q->entity, 1, q, file->client_id);
+		ret = drm_sched_job_init(&jobs[i]->base, &q->entity,
+					 agx_fw_credits(agx, !!renders[i]), q, file->client_id);
 		if (ret) {
 			kfree(jobs[i]);
 			jobs[i] = NULL;
@@ -576,6 +672,11 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 		}
 		jobs[i]->vm = agx_vm_job_start(q->vm);
 		jobs[i]->stream = streams[i];
+		ret = agx_ts_get(af, &ts[i].start, &jobs[i]->ts[0]);
+		if (!ret)
+			ret = agx_ts_get(af, &ts[i].end, &jobs[i]->ts[1]);
+		if (ret)
+			goto out_jobs;
 		if (renders[i]) {
 			jobs[i]->render = kmemdup(renders[i], sizeof(*renders[i]), GFP_KERNEL);
 			if (!jobs[i]->render) {
@@ -595,13 +696,27 @@ static int agx_submit(struct drm_device *drm, void *data, struct drm_file *file)
 			goto out_jobs;
 	}
 
-	/* Nothing fails from here on. */
+	/*
+	 * Nothing fails from here on. Each job waits for the last job of the
+	 * other kind: a render and a compute job never overlap in the firmware,
+	 * which runs their queues side by side, and neither kind starves the
+	 * other.
+	 */
+	mutex_lock(&agx->dep_lock);
 	for (i = 0; i < n; i++) {
+		bool kind = jobs[i]->render;
+
+		if (agx->last[!kind] && !dma_fence_is_signaled(agx->last[!kind]) &&
+		    drm_sched_job_add_dependency(&jobs[i]->base, dma_fence_get(agx->last[!kind])))
+			dev_warn_once(drm->dev, "job without its order dependency\n");
 		drm_sched_job_arm(&jobs[i]->base);
+		dma_fence_put(agx->last[kind]);
+		agx->last[kind] = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		if (i == n - 1)
 			done = dma_fence_get(&jobs[i]->base.s_fence->finished);
 		drm_sched_entity_push_job(&jobs[i]->base);
 	}
+	mutex_unlock(&agx->dep_lock);
 	mutex_unlock(&af->lock);
 
 	for (i = 0; i < args->out_sync_count; i++) {
@@ -626,6 +741,7 @@ out_outs:
 out_free:
 	kfree(syncs);
 	kfree(outs);
+	kfree(ts);
 	kfree(renders);
 	kfree(streams);
 	kfree(cmdbuf);
@@ -634,11 +750,26 @@ out_free:
 
 static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 {
+	struct agx_device *agx = container_of(sj->sched, struct agx_device, sched);
 	struct agx_job *job = to_job(sj);
+	u64 *start = agx_ts_ptr(&job->ts[0]);
+	struct dma_fence *fence;
 
 	if (job->render)
 		job->bo_capture = agx_vm_capture_begin(job->vm);
-	return agx_vm_run(job->vm, job->stream, job->render);
+	/*
+	 * The 21B91 backend reports a 24 MHz timestamp clock and runs each job
+	 * to its end before returning; it writes no timestamps.
+	 */
+	if (agx->ipad_memory)
+		return agx_vm_run(job->vm, job->stream, job->render);
+	if (start)
+		WRITE_ONCE(*start, ktime_get_ns());
+	/* The job's flight record takes this over, see agx_fly(). */
+	agx->ts_next = agx_ts_ptr(&job->ts[1]);
+	fence = agx_vm_run(job->vm, job->stream, job->render);
+	agx->ts_next = NULL;
+	return fence;
 }
 
 /*
@@ -693,7 +824,7 @@ static const struct drm_driver agx_drm_driver = {
 	.dumb_create = drm_gem_shmem_dumb_create,
 	/* Mesa picks its driver by this name; this is the Asahi uAPI. */
 	.name = "asahi",
-	.desc = "Apple A12 GPU",
+	.desc = "Apple A12/A12X/A12Z GPU",
 	.major = 0,
 	.minor = 1,
 };
@@ -720,6 +851,9 @@ struct agx_device *agx21_asahi_register(struct platform_device *pdev,
 	if (IS_ERR(agx))
 		return agx;
 	agx->dev = dev;
+	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
+	mutex_init(&agx->q_lock);
+	mutex_init(&agx->dep_lock);
 	agx->ipad_memory = m;
 	agx->ipad_transport = transport;
 	agx->buf = m->arena;
@@ -866,7 +1000,12 @@ static int agx_probe(struct platform_device *pdev)
 	if (IS_ERR(agx))
 		return PTR_ERR(agx);
 	agx->dev = dev;
+	agx->soc = of_device_get_match_data(dev) ?: &agx_t8020_data;
 	mutex_init(&agx->ctx_lock);
+	mutex_init(&agx->q_lock);
+	mutex_init(&agx->dep_lock);
+	mutex_init(&agx->grow_lock);
+	mutex_init(&agx->rec_lock);
 
 	agx->segs = of_get_property(dev->of_node, "apple,segment-ranges", &len);
 	agx->nsegs = agx->segs ? len / 32 : 0;
@@ -897,20 +1036,20 @@ static int agx_probe(struct platform_device *pdev)
 	if (!agx->pd_pool || !agx->pt_pool)
 		return -ENOMEM;
 
-	ret = devm_pm_runtime_enable(dev);
-	if (ret)
-		return ret;
-	ret = pm_runtime_resume_and_get(dev);
-	if (ret < 0)
-		return ret;
-
+	/*
+	 * platform_probe() already attached and powered on ps_gfx via genpd,
+	 * and ps_gfx stays powered on because 20G81 firmware cannot be
+	 * restarted. Leave runtime PM disabled so sysfs reports "unsupported"
+	 * rather than permanently "active" with no suspend path.
+	 */
 	ret = agx_fw_init(agx, asc);
 	if (ret)
 		return ret;
 	ret = drm_sched_init(&agx->sched, &(struct drm_sched_init_args){
 		.ops = &agx_sched_ops,
 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
-		.credit_limit = 1,
+		/* a render takes both credits, a compute job one */
+		.credit_limit = 2,
 		.timeout = msecs_to_jiffies(JOB_TIMEOUT_MS),
 		.name = "agx",
 		.dev = dev,
@@ -924,7 +1063,8 @@ static int agx_probe(struct platform_device *pdev)
 }
 
 static const struct of_device_id agx_of_match[] = {
-	{ .compatible = "apple,t8020-agx" },
+	{ .compatible = "apple,t8020-agx", .data = &agx_t8020_data },
+	{ .compatible = "apple,t8027-agx", .data = &agx_t8027_data },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, agx_of_match);
@@ -938,8 +1078,17 @@ static struct platform_driver agx_driver = {
 	},
 	.probe = agx_probe,
 };
-module_platform_driver(agx_driver);
+
+/*
+ * No module_exit: there is no remove path, the firmware keeps running and
+ * cannot be started again, so the module stays loaded once it is.
+ */
+static int __init agx_init(void)
+{
+	return platform_driver_register(&agx_driver);
+}
+module_init(agx_init);
 
 MODULE_AUTHOR("kiki <kieran@lavato.net>");
-MODULE_DESCRIPTION("DRM driver for the Apple A12 GPU (AGX G11P)");
+MODULE_DESCRIPTION("DRM driver for the Apple A12/A12X GPU (AGX G11P/G11G)");
 MODULE_LICENSE("Dual MIT/GPL");

@@ -1,0 +1,83 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/media/apple,t8027-avd.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A12X/A12Z video decoder (AVD, Clover)
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: |
+  The second-generation Apple Video Decoder of the A12X/Z (ADT avd,
+  avd-version 2), which Apple calls Clover: the M1's decode block, run by a
+  Cortex-M3 with its code, SRAM and mailbox at the A12X/Z's offsets. The
+  operating system loads the Cortex-M3's firmware.
+
+properties:
+  compatible:
+    const: apple,t8027-avd
+
+  reg:
+    items:
+      - description: the PIO DMA block
+      - description: the Cortex-M3's code
+      - description: its SRAM
+      - description: its mailbox
+      - description: the decoder's control registers
+
+  reg-names:
+    items:
+      - const: piodma
+      - const: code
+      - const: sram
+      - const: mbox
+      - const: ctrl
+
+  interrupts:
+    maxItems: 2
+
+  iommus:
+    maxItems: 1
+
+  power-domains:
+    maxItems: 1
+
+  resets:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - iommus
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        video-codec@269070000 {
+            compatible = "apple,t8027-avd";
+            reg = <0x2 0x69070000 0x0 0x4000>,
+                  <0x2 0x690a0000 0x0 0x8000>,
+                  <0x2 0x690a8000 0x0 0x8000>,
+                  <0x2 0x690b0000 0x0 0x4000>,
+                  <0x2 0x69100000 0x0 0x10000>;
+            reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+            interrupts = <AIC_IRQ 376 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 377 IRQ_TYPE_LEVEL_HIGH>;
+            iommus = <&dart_avd 0>;
+            power-domains = <&ps_avd_sys>;
+            resets = <&ps_avd_sys>;
+        };
+    };

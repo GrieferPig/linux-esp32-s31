@@ -77,6 +77,8 @@ config SND_SOC_ALL_CODECS
 	imply SND_SOC_CS35L56_I2C
 	imply SND_SOC_CS35L56_SPI
 	imply SND_SOC_CS35L56_SDW
+	imply SND_SOC_CS35L91
+	imply SND_SOC_CS37L90
 	imply SND_SOC_CS40L50
 	imply SND_SOC_CS42L42
 	imply SND_SOC_CS42L42_SDW
@@ -1006,6 +1008,22 @@ config SND_SOC_CS35L56_SHARED_TEST
 	  Documentation/dev-tools/kunit/.
 	  If in doubt, say "N".
 endmenu
+
+config SND_SOC_CS35L91
+	tristate "Cirrus Logic CS35L91 speaker amplifier"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  The speaker amplifiers of the 2020 iPad Pro, each playing one TDM
+	  slot, driven with Apple's register sequence.
+
+config SND_SOC_CS37L90
+	tristate "Cirrus Logic CS37L90 boost converter"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  The boost converters that supply the CS35L91 speaker amplifiers
+	  of the 2020 iPad Pro.
 
 config SND_SOC_CS40L50
 	tristate "Cirrus Logic CS40L50 CODEC"

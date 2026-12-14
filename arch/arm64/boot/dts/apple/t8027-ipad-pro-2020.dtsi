@@ -1,0 +1,532 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Apple iPad Pro 11-inch (2nd generation) and 12.9-inch (4th generation)
+ *
+ * Parts common to the four 2020 iPad Pros, from Apple's device trees
+ * (iPadOS 18.6.2, j417ap, j418ap, j420ap, j421ap), which describe them
+ * alike apart from the panel, the touch controller's firmware, the Wi-Fi
+ * module and, on the cellular boards, the modem. Paul Praschl (Pauli1Go)
+ * brought these up on a J417.
+ *
+ * target-type: J417, J418, J420, J421
+ *
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
+ */
+
+#include <dt-bindings/gpio/gpio.h>
+#include "t8027-pmic-d2483.dtsi"
+
+/ {
+	chassis-type = "tablet";
+
+	aliases {
+		serial0 = &serial0;
+		/* Used by the loader to fill in properties */
+		sio = &sio;
+		smc = &smc;
+		gfxasc = &gfx_asc;
+		aop = &aop;
+		wifi0 = &wifi0;
+		bluetooth0 = &bluetooth0;
+		touchscreen0 = &touchscreen;
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		stdout-path = "serial0";
+
+		framebuffer0: framebuffer@0 {
+			compatible = "apple,simple-framebuffer", "simple-framebuffer";
+			reg = <0 0 0 0>; /* To be filled by loader */
+			/* Format properties will be added by loader */
+			status = "disabled";
+		};
+	};
+
+	memory@800000000 {
+		device_type = "memory";
+		reg = <0x8 0 0 0>; /* To be filled by loader */
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/* To be filled by loader */
+
+		/*
+		 * The display pipe's scanout buffers. The pipe takes 32 address
+		 * bits and supplies bits 35:32 itself, those of iBoot's
+		 * framebuffer, which sits near the top of the 6 GiB at
+		 * 0x8_0000_0000, in the 0x9 window. A pool of its own, not CMA:
+		 * with other pages moved in, a new buffer could not be placed
+		 * in the window. 96 MiB holds four XRGB8888 buffers of the
+		 * 12.9-inch panel (2732x2048: 21.3 MiB, 24 MiB at the pool's
+		 * 4 MiB alignment), the compositor's pair and a new pair while
+		 * it changes mode or rotation.
+		 */
+		disp0_pool: disp0-pool {
+			compatible = "shared-dma-pool";
+			no-map;
+			size = <0x0 0x6000000>;
+			alignment = <0x0 0x400000>;
+			alloc-ranges = <0x9 0x0 0x0 0x50000000>;
+		};
+	};
+
+	/*
+	 * The speakers: four, each a woofer and a tweeter with a CS35L91
+	 * amplifier of its own, two CS37L90 boost converters supplying them.
+	 * MCA cluster 1 feeds them on switch ports 1 (the CN amplifiers, on
+	 * I2C2) and 2 (the FH amplifiers, on I2C1), in 16 slots of 16 bits;
+	 * each amplifier plays one slot and returns its sense data in two
+	 * others. Nothing protects the speakers yet, so the card binds only
+	 * when the user asks for it.
+	 */
+	sound {
+		compatible = "apple,t8020-speakers";
+		model = "iPad Pro Speakers";
+		#address-cells = <1>;
+		#size-cells = <0>;
+		apple,bclk-ratio = <256>;
+		apple,tdm-slots = <16>;
+		apple,tdm-slot-width = <16>;
+		apple,needs-speaker-protection;
+		dai-format = "i2s";
+		bitclock-inversion;
+		frame-inversion;
+		aux-devs = <&boost_m>, <&boost_s>;
+		audio-routing = "CN Left Woofer SPK", "Boost Master VBST",
+				"CN Left Woofer SPK", "Boost Slave VBST",
+				"CN Left Tweeter SPK", "Boost Master VBST",
+				"CN Left Tweeter SPK", "Boost Slave VBST",
+				"CN Right Woofer SPK", "Boost Master VBST",
+				"CN Right Woofer SPK", "Boost Slave VBST",
+				"CN Right Tweeter SPK", "Boost Master VBST",
+				"CN Right Tweeter SPK", "Boost Slave VBST",
+				"FH Left Woofer SPK", "Boost Master VBST",
+				"FH Left Woofer SPK", "Boost Slave VBST",
+				"FH Left Tweeter SPK", "Boost Master VBST",
+				"FH Left Tweeter SPK", "Boost Slave VBST",
+				"FH Right Woofer SPK", "Boost Master VBST",
+				"FH Right Woofer SPK", "Boost Slave VBST",
+				"FH Right Tweeter SPK", "Boost Master VBST",
+				"FH Right Tweeter SPK", "Boost Slave VBST";
+
+		cpu {
+			sound-dai = <&mca 7>, <&mca 1>, <&mca 2>;
+			dai-tdm-slot-tx-mask = <1 1 1 1>;
+		};
+
+		codec@0 {
+			reg = <0>;
+			sound-dai = <&amp_cn_lw>, <&amp_cn_lt>, <&amp_cn_rw>,
+				    <&amp_cn_rt>;
+		};
+
+		codec@1 {
+			reg = <1>;
+			sound-dai = <&amp_fh_lw>, <&amp_fh_lt>, <&amp_fh_rw>,
+				    <&amp_fh_rt>;
+		};
+	};
+};
+
+&serial0 {
+	status = "okay";
+};
+
+/*
+ * The panel's LEDs take the PMIC's 11-bit level at 0x1e00 in the Aria
+ * layout, as iOS's AppleSPMIBacklight writes it (iBoot leaves 0x592), seen
+ * on a J417; each board caps it at its ADT calibratedMaxCurrent.
+ */
+&{/soc/spmi@23d180700/pmic@f/backlight@1e00} {
+	status = "okay";
+};
+
+/*
+ * The loader hands the CPU rails to software (m1n1 at or after its #47
+ * merge), so the clusters may switch performance states.
+ */
+&cpufreq_e {
+	status = "okay";
+};
+
+&cpufreq_p {
+	status = "okay";
+};
+
+&tempsensor_pmgr {
+	status = "okay";
+};
+
+&tempsensor_acc {
+	status = "okay";
+};
+
+&tempsensor_acce {
+	status = "okay";
+};
+
+/* Input and battery rails, 48.16 fixed point ("ioft") */
+&smc {
+	smc_hwmon: hwmon {
+		compatible = "apple,smc-hwmon";
+
+		voltage-VP0u {
+			apple,key-id = "VP0u";
+			label = "USB Input Voltage";
+		};
+
+		current-IQ0u {
+			apple,key-id = "IQ0u";
+			label = "USB Input Current";
+		};
+
+		voltage-VQ0B {
+			apple,key-id = "VQ0B";
+			label = "Battery Voltage";
+		};
+
+		current-IQ0B {
+			apple,key-id = "IQ0B";
+			label = "Battery Current";
+		};
+	};
+};
+
+/*
+ * Wi-Fi and Bluetooth (ADT /arm-io/apcie/pci-bridge0: wlan and
+ * bluetooth-pcie, a BCM4378 on PCIe port 0 at up to 5 GT/s), PERST# on AP
+ * GPIO 98, CLKREQ# on 92, REG_ON the SMC key gp10 (ADT /amfm
+ * function-reg_on). Each board sets the module's board type from the
+ * ADT's wlan module-instance; the loader fills in the addresses and
+ * calibration.
+ */
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie0 0 1>;
+	iommu-map-mask = <0xff00>;
+	pinctrl-0 = <&wifi_clkreq>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	port00: pci@0,0 {
+		device_type = "pci";
+		reg = <0x0 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		max-link-speed = <2>;
+		reset-gpios = <&pinctrl_ap 98 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port00 0 0 0 0>,
+				<0 0 0 2 &port00 0 0 0 1>,
+				<0 0 0 3 &port00 0 0 0 2>,
+				<0 0 0 4 &port00 0 0 0 3>;
+
+		wifi0: wifi@0,0 {
+			compatible = "pci14e4,4425";
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			vdd-supply = <&wlan_reg_on>;
+			local-mac-address = [00 00 00 00 00 00];
+		};
+
+		bluetooth0: bluetooth@0,1 {
+			compatible = "pci14e4,5f69";
+			reg = <0x10100 0x0 0x0 0x0 0x0>;
+			local-bd-address = [00 00 00 00 00 00];
+		};
+	};
+};
+
+&dart_apcie0 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	wifi_clkreq: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(92, 1)>;
+	};
+};
+
+/*
+ * The USB-C port: its CD3217 (ADT i2c0/ace, usbc,cd3217) at 0x38 with its
+ * interrupt on AP GPIO 211, the data role going to the PHY's role switch.
+ * After a boot from DFU the controller leaves S0 again and again; the
+ * driver puts it back.
+ */
+&i2c0 {
+	status = "okay";
+
+	hpm0: usb-pd@38 {
+		compatible = "apple,cd321x";
+		reg = <0x38>;
+		interrupt-parent = <&pinctrl_ap>;
+		interrupts = <211 IRQ_TYPE_LEVEL_LOW>;
+		interrupt-names = "irq";
+		apple,keep-s0;
+
+		typec0: connector {
+			compatible = "usb-c-connector";
+			label = "USB-C";
+			power-role = "dual";
+			data-role = "dual";
+			usb-role-switch = <&usb2phy0>;
+		};
+	};
+};
+
+&usb2phy0 {
+	status = "okay";
+};
+
+&usbdev {
+	status = "okay";
+};
+
+&usb_drd0 {
+	status = "okay";
+};
+
+/*
+ * The speaker amplifiers (ADT i2c1 and i2c2 audio-spkr-*, audio-control,
+ * cs35l91) share their reset on AP GPIO 207, the boost converters (i2c2
+ * audio-boost-borris0/1, audio-control,cs37l90) theirs on 73.
+ */
+&i2c1 {
+	status = "okay";
+
+	amp_fh_rt: amplifier@38 {
+		compatible = "cirrus,cs35l91";
+		reg = <0x38>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "FH Right Tweeter";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <3>;
+		cirrus,sense-slot = <12>;
+	};
+
+	amp_fh_rw: amplifier@39 {
+		compatible = "cirrus,cs35l91";
+		reg = <0x39>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "FH Right Woofer";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <1>;
+		cirrus,sense-slot = <14>;
+	};
+
+	amp_fh_lt: amplifier@3a {
+		compatible = "cirrus,cs35l91";
+		reg = <0x3a>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "FH Left Tweeter";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <2>;
+		cirrus,sense-slot = <8>;
+	};
+
+	amp_fh_lw: amplifier@3b {
+		compatible = "cirrus,cs35l91";
+		reg = <0x3b>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "FH Left Woofer";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <0>;
+		cirrus,sense-slot = <10>;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	boost_m: boost@30 {
+		compatible = "cirrus,cs37l90";
+		reg = <0x30>;
+		reset-gpios = <&pinctrl_ap 73 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "Boost Master";
+		cirrus,master;
+	};
+
+	boost_s: boost@31 {
+		compatible = "cirrus,cs37l90";
+		reg = <0x31>;
+		reset-gpios = <&pinctrl_ap 73 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "Boost Slave";
+	};
+
+	amp_cn_rt: amplifier@3c {
+		compatible = "cirrus,cs35l91";
+		reg = <0x3c>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "CN Right Tweeter";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <3>;
+		cirrus,sense-slot = <4>;
+	};
+
+	amp_cn_rw: amplifier@3d {
+		compatible = "cirrus,cs35l91";
+		reg = <0x3d>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "CN Right Woofer";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <1>;
+		cirrus,sense-slot = <6>;
+	};
+
+	amp_cn_lt: amplifier@3e {
+		compatible = "cirrus,cs35l91";
+		reg = <0x3e>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "CN Left Tweeter";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <2>;
+		cirrus,sense-slot = <0>;
+		cirrus,sync-master;
+	};
+
+	amp_cn_lw: amplifier@3f {
+		compatible = "cirrus,cs35l91";
+		reg = <0x3f>;
+		reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+		sound-name-prefix = "CN Left Woofer";
+		#sound-dai-cells = <0>;
+		cirrus,asp-rx-slot = <0>;
+		cirrus,sense-slot = <2>;
+	};
+};
+
+&mca {
+	dmas = <&sio 0x2c>;
+	dma-names = "tx1a";
+	status = "okay";
+};
+
+/*
+ * The panel: its supply is the SMC key gP12 (ADT displayport0
+ * function-lcd_ldo), switched off with the screen.
+ */
+&disp0 {
+	panel-supply-gpios = <&smc_gpio 18 GPIO_ACTIVE_HIGH>;
+	backlight = <&{/soc/spmi@23d180700/pmic@f/backlight@1e00}>;
+	memory-region = <&disp0_pool>;
+	status = "okay";
+};
+
+&dispext {
+	apple,usbc-controller = <&hpm0>;
+	status = "okay";
+};
+
+/* The A12Z enables all eight of the G11G's GPU cores. */
+&gfx_asc {
+	apple,gpu-core-mask = <0xff>;
+};
+
+/* The AOP firmware comes from the IPSW (Firmware/AOP/aopfw-ipad8baop). */
+&aop {
+	firmware-name = "apple/aop-ipad8b.bin";
+	/* From the ADT's iop-aop-nub; iBoot passes them to the firmware */
+	apple,aop-memory-alignment = <0x80>;
+	apple,aop-target = <1>;
+	apple,enable-doppler;
+	status = "okay";
+};
+
+&aop_mbox {
+	status = "okay";
+};
+
+&dart_aop {
+	status = "okay";
+};
+
+&pinctrl_aop {
+	status = "okay";
+};
+
+&dart_sio {
+	status = "okay";
+};
+
+&sio_mbox {
+	status = "okay";
+};
+
+/* ADT alc0: the five PDM microphones */
+&aop_mic {
+	status = "okay";
+};
+
+/*
+ * Touch (ADT /arm-io/spi3/multi-touch, "hid-transport,spi"): chip select
+ * on AP GPIO 72, reset on 165, interrupt on AOP GPIO 26 (level), the
+ * display sync pins 105 and 106 in their peripheral function, its analog
+ * and LDO supplies the SMC keys rLDi and rLDd, its 24 MHz reference the
+ * PMGR touch clock; SPI3 sends through SmartIO, endpoint 0x1a. Its firmware's configuration is the iPad 8's: Z2, SPI
+ * mode 3, a 41 ns clock period, so the iPad 8's SPI speed applies. Each
+ * board names the firmware of its personality and the panel's size.
+ */
+&smc {
+	regulators {
+		compatible = "apple,t8027-smc-regulator";
+
+		/* ADT /amfm function-reg_on = pKW4('gp10') */
+		wlan_reg_on: wlan-reg-on {
+			regulator-name = "wlan-reg-on";
+		};
+
+		touch_ana: touch-ana {
+			regulator-name = "touch-ana";
+		};
+
+		touch_ldo: touch-ldo {
+			regulator-name = "touch-ldo";
+		};
+	};
+};
+
+&pinctrl_ap {
+	touch_display_sync_active: touch-display-sync-active-pins {
+		pinmux = <APPLE_PINMUX(105, 2)>,
+			 <APPLE_PINMUX(106, 2)>;
+	};
+};
+
+&spi3 {
+	cs-gpios = <&pinctrl_ap 72 GPIO_ACTIVE_LOW>;
+	dmas = <&sio 0x1a>;
+	dma-names = "tx";
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		compatible = "apple,j417-touchscreen";
+		reg = <0>;
+		spi-max-frequency = <2666667>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		apple,spi-full-duplex-descriptor;
+		interrupts-extended = <&pinctrl_aop 26 IRQ_TYPE_LEVEL_LOW>;
+		reset-gpios = <&pinctrl_ap 165 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "display-sync-active";
+		pinctrl-0 = <&touch_display_sync_active>;
+		display-sync-gpios = <&pinctrl_ap 105 GPIO_ACTIVE_HIGH>;
+		display-sync1-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_HIGH>;
+		ana-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		clocks = <&touchclk>;
+		status = "disabled";
+	};
+};

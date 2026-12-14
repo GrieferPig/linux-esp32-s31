@@ -123,6 +123,8 @@ struct tps6598x_intel_vid_status_reg {
 
 /* Debounce delay for mode changes, in milliseconds */
 #define CD321X_DEBOUNCE_DELAY_MS 500
+#define CD321X_KEEP_S0_INTERVAL_MS	2000
+#define CD321X_KEEP_S0_MAX_MS		64000
 
 enum {
 	TPS_MODE_APP,
@@ -219,6 +221,12 @@ struct cd321x {
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct usb_pd_identity cur_partner_identity;
+	/* "apple,keep-s0": put the controller back into S0 whenever it leaves it */
+	struct delayed_work power_work;
+	bool keep_s0;
+	unsigned int keep_s0_ms;	/* the next check, see cd321x_power_work() */
+	/* update_work was pending when the system went to sleep */
+	bool update_pending;
 };
 
 static enum power_supply_property tps6598x_psy_props[] = {
@@ -899,6 +907,12 @@ static int cd321x_connect(struct tps6598x *tps, u32 status)
 	 */
 	cancel_delayed_work(&cd321x->update_work);
 	schedule_delayed_work(&cd321x->update_work, msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
+	/* something happened on the port: look at the power state again soon */
+	if (cd321x->keep_s0 && delayed_work_pending(&cd321x->power_work)) {
+		cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
+		mod_delayed_work(system_wq, &cd321x->power_work,
+				 msecs_to_jiffies(CD321X_KEEP_S0_INTERVAL_MS));
+	}
 
 	return 0;
 }
@@ -1106,6 +1120,24 @@ static int tps6598x_check_mode(struct tps6598x *tps)
 	if (ret)
 		return ret;
 
+	/*
+	 * After a DFU boot the CD3217 of the A12X/A12Z iPads stays in "DFUf"
+	 * (forced DFU, the port pinned to USB2 device). Its firmware is
+	 * running; a cold reset brings it back to "APP " without touching the
+	 * AP, as Apple's AppleHPM does ("out of ADFU").
+	 */
+	if (!strcmp(mode, "DFUf") && device_is_compatible(tps->dev, "apple,cd321x")) {
+		dev_info(tps->dev, "controller in mode DFUf, resetting it\n");
+		/* The reset may cut the command short; the mode read decides. */
+		ret = tps6598x_exec_cmd(tps, "GAID", 0, NULL, 0, NULL);
+		if (ret)
+			dev_dbg(tps->dev, "GAID returned %d\n", ret);
+		msleep(1500);
+		ret = tps6598x_read32(tps, TPS_REG_MODE, (void *)mode);
+		if (ret)
+			return ret;
+	}
+
 	ret = match_string(modes, ARRAY_SIZE(modes), mode);
 
 	switch (ret) {
@@ -1306,6 +1338,32 @@ static int cd321x_register_port_altmodes(struct cd321x *cd321x)
 	return 0;
 }
 
+
+static void cd321x_power_work(struct work_struct *work)
+{
+	struct cd321x *cd321x = container_of(to_delayed_work(work),
+					     struct cd321x, power_work);
+	struct tps6598x *tps = &cd321x->tps;
+	u8 state = 0;
+
+	mutex_lock(&tps->lock);
+	if (!tps6598x_read8(tps, TPS_REG_SYSTEM_POWER_STATE, &state) &&
+	    state != TPS_SYSTEM_POWER_STATE_S0) {
+		dev_info_ratelimited(tps->dev, "power state %u, back to S0\n",
+				     state);
+		cd321x_switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+		cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
+	} else {
+		/* back off while it stays in S0, to keep the bus quiet */
+		cd321x->keep_s0_ms = min(2 * cd321x->keep_s0_ms,
+					 CD321X_KEEP_S0_MAX_MS);
+	}
+	mutex_unlock(&tps->lock);
+
+	schedule_delayed_work(&cd321x->power_work,
+			      msecs_to_jiffies(cd321x->keep_s0_ms));
+}
+
 static int
 cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 {
@@ -1313,6 +1371,9 @@ cd321x_register_port(struct tps6598x *tps, struct fwnode_handle *fwnode)
 	int ret;
 
 	INIT_DELAYED_WORK(&cd321x->update_work, cd321x_update_work);
+	/* Started at the end of a successful probe, see tps6598x_probe(). */
+	INIT_DELAYED_WORK(&cd321x->power_work, cd321x_power_work);
+	cd321x->keep_s0 = device_property_read_bool(tps->dev, "apple,keep-s0");
 
 	ret = tps6598x_register_port(tps, fwnode);
 	if (ret)
@@ -1776,6 +1837,7 @@ static void cd321x_remove(struct tps6598x *tps)
 	struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
 
 	cancel_delayed_work_sync(&cd321x->update_work);
+	cancel_delayed_work_sync(&cd321x->power_work);
 }
 
 static int tps6598x_probe(struct i2c_client *client)
@@ -1914,6 +1976,17 @@ static int tps6598x_probe(struct i2c_client *client)
 		enable_irq_wake(client->irq);
 	}
 
+	/* Only now: nothing on the error paths above has to cancel it. */
+	if (device_is_compatible(tps->dev, "apple,cd321x")) {
+		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+		if (cd321x->keep_s0) {
+			cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
+			schedule_delayed_work(&cd321x->power_work,
+					      msecs_to_jiffies(CD321X_KEEP_S0_INTERVAL_MS));
+		}
+	}
+
 	return 0;
 
 err_disconnect:
@@ -1961,6 +2034,23 @@ static int __maybe_unused tps6598x_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct tps6598x *tps = i2c_get_clientdata(client);
 
+	/*
+	 * CD321x: asleep, the I2C bus is powered down and a read of the
+	 * controller hangs the machine, so the "apple,keep-s0" work stops and
+	 * without wakeup the interrupt has to be off. Done first, before the
+	 * controller may be held in reset. A status update still waiting for
+	 * its debounce is redone on resume: its interrupt has already been
+	 * acknowledged.
+	 */
+	if (device_is_compatible(dev, "apple,cd321x")) {
+		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+		if (!tps->wakeup && client->irq)
+			disable_irq(client->irq);
+		cancel_delayed_work_sync(&cd321x->power_work);
+		cd321x->update_pending = cancel_delayed_work_sync(&cd321x->update_work);
+	}
+
 	if (tps->wakeup) {
 		disable_irq(client->irq);
 		enable_irq_wake(client->irq);
@@ -1978,16 +2068,18 @@ static int __maybe_unused tps6598x_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct tps6598x *tps = i2c_get_clientdata(client);
+	bool cd321x_irq_off = device_is_compatible(dev, "apple,cd321x") &&
+			      !tps->wakeup && client->irq;
 	int ret;
 
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)
-		return ret;
+		goto err_irq;
 
 	if (ret == TPS_MODE_PTCH) {
 		ret = tps->data->init(tps);
 		if (ret)
-			return ret;
+			goto err_irq;
 	}
 
 	if (tps->wakeup) {
@@ -2002,7 +2094,31 @@ static int __maybe_unused tps6598x_resume(struct device *dev)
 		queue_delayed_work(system_power_efficient_wq, &tps->wq_poll,
 				   msecs_to_jiffies(POLL_INTERVAL));
 
+	if (device_is_compatible(dev, "apple,cd321x")) {
+		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+		/* A change while asleep still holds the level interrupt. */
+		if (cd321x_irq_off)
+			enable_irq(client->irq);
+		if (cd321x->update_pending) {
+			cd321x->update_pending = false;
+			schedule_delayed_work(&cd321x->update_work,
+					      msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
+		}
+		if (cd321x->keep_s0) {
+			cd321x->keep_s0_ms = CD321X_KEEP_S0_INTERVAL_MS;
+			schedule_delayed_work(&cd321x->power_work,
+					      msecs_to_jiffies(500));
+		}
+	}
+
 	return 0;
+
+err_irq:
+	/* Do not leave the interrupt disabled by tps6598x_suspend() behind. */
+	if (cd321x_irq_off)
+		enable_irq(client->irq);
+	return ret;
 }
 
 static const struct dev_pm_ops tps6598x_pm_ops = {

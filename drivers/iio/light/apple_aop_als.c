@@ -14,6 +14,15 @@
  *   FireFish2	(CT720)		0x1d
  *   IceFish	(CT721)		0x25
  *   IceFish2	(CT723)		0x25 (assumed to match IceFish)
+ *
+ * The CT720 and CT721 report without a calibration only in test mode
+ * (property 0xd), with the raw counts of their colour channels in the
+ * report and no lux. In test mode the CT720 takes its gain from property 7
+ * (bit n for gain 2^n, at most 2^9); the driver keeps the clear count
+ * between 400 and 40000 with it and offers the clear count normalised to
+ * gain 2^11 and 256 integration cycles of 2.78 ms as illuminance, with a
+ * scale that defaults to 0.002 lux and can be set to a measured one. The
+ * report interval sets the CT720's integration time: 256 cycles at most.
  */
 
 #include <linux/completion.h>
@@ -39,6 +48,7 @@
 #define AOP_REPORT_FAKEHID		0xc4
 
 #define AOP_ALS_PROP_REPORT_INTERVAL	0x00
+#define AOP_ALS_PROP_GAIN		0x07
 #define AOP_ALS_PROP_RAW_CHANNELS	0x0a
 #define AOP_ALS_PROP_CALIBRATION	0x0b
 #define AOP_ALS_PROP_TEST_MODE		0x0d
@@ -50,10 +60,25 @@
 
 #define AOP_ALS_CT721_CAL_LEN		220
 #define AOP_ALS_CT721_CAL_CHANNELS	0x1a
-#define AOP_ALS_CT721_REPORT_ID		0xec
+#define AOP_ALS_CT72X_REPORT_ID		0xec
 #define AOP_ALS_CT721_REPORT_LEN		75
-#define AOP_ALS_CT721_RAW_OFFSET	0x0d
+#define AOP_ALS_CT72X_RAW_OFFSET	0x0d
 #define AOP_ALS_CT721_NUM_CHANNELS	6
+#define AOP_ALS_MAX_CHANNELS		6
+
+/* CT720: the report has R, G, B and clear, then the gain and integration time */
+#define AOP_ALS_CT720_CAL_LEN		0x91
+#define AOP_ALS_CT720_REPORT_LEN	0x37
+#define AOP_ALS_CT720_NUM_CHANNELS	4
+#define AOP_ALS_CT720_CLEAR		3
+#define AOP_ALS_CT720_GAIN		0x29	/* le16, the factor */
+#define AOP_ALS_CT720_INTEGRATION	0x2f	/* le32, microseconds */
+#define AOP_ALS_CT720_CYCLE_NS		2780000
+#define AOP_ALS_CT720_MAX_US		(256 * AOP_ALS_CT720_CYCLE_NS / 1000)
+#define AOP_ALS_CT720_GAIN_MAX		9
+#define AOP_ALS_CT720_GAIN_DEFAULT	6
+#define AOP_ALS_CT720_GAIN_REF		11
+#define AOP_ALS_CT720_SCALE_MICRO	2000
 
 #define AOP_ALS_DEFAULT_US		200000	/* 5 Hz, as Asahi */
 #define AOP_ALS_MIN_US			20000	/* 50 Hz */
@@ -62,14 +87,23 @@
 struct apple_aop_als_sensor {
 	const char *name;
 	unsigned int lux_offset;
-	bool ct721;
+	/* Raw counts in the report, and a test mode to report without calibration */
+	unsigned int num_raw;
+	unsigned int report_len;
+	unsigned int cal_len;
+	unsigned int max_us;
+	/* CT720: the gain in test mode is the driver's to set */
+	bool gain_control;
 };
 
 static const struct apple_aop_als_sensor apple_aop_als_sensors[] = {
-	{ "Redbird", 0x28 },
-	{ "FireFish2", 0x1d },
-	{ "IceFish", 0x25, true },
-	{ "IceFish2", 0x25, true },
+	{ "Redbird", 0x28, .max_us = AOP_ALS_MAX_US },
+	{ "FireFish2", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
+	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, true },
+	{ "IceFish", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
+	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_MAX_US },
+	{ "IceFish2", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
+	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_MAX_US },
 };
 
 struct apple_aop_als {
@@ -86,8 +120,15 @@ struct apple_aop_als {
 
 	spinlock_t sample_lock; /* sample values and completion reset */
 	u32 lux;
-	u32 raw[AOP_ALS_CT721_NUM_CHANNELS];
+	u32 raw[AOP_ALS_MAX_CHANNELS];
+	u32 gain;
+	u32 integration_us;
 	struct completion sample_ready;
+
+	/* CT720 without calibration */
+	struct work_struct gain_work;
+	unsigned int gain_index;
+	int scale_micro;
 };
 
 /*
@@ -128,22 +169,70 @@ static void apple_aop_als_report(void *cookie, u16 subtype, const void *data, si
 		return;
 	dev_dbg_ratelimited(als->dev, "report 0x%x, %zu bytes\n", subtype, len);
 
+	/* A calibrated CT720 reports lux as it always has; test mode, raw counts */
 	if (len < als->sensor->lux_offset + sizeof(u32) ||
-	    (als->sensor->ct721 && (len < AOP_ALS_CT721_REPORT_LEN ||
-				   report[0] != AOP_ALS_CT721_REPORT_ID))) {
+	    (als->sensor->num_raw &&
+	     (!als->sensor->gain_control || !als->calibrated) &&
+	     (len < als->sensor->report_len || report[0] != AOP_ALS_CT72X_REPORT_ID))) {
 		dev_dbg_ratelimited(als->dev, "invalid ALS report (%zu bytes)\n", len);
 		return;
 	}
 
 	spin_lock_irqsave(&als->sample_lock, flags);
-	if (als->sensor->ct721)
-		for (i = 0; i < ARRAY_SIZE(als->raw); i++)
-			als->raw[i] = get_unaligned_le32(report + AOP_ALS_CT721_RAW_OFFSET +
-							 i * sizeof(u32));
+	for (i = 0; len >= als->sensor->report_len && i < als->sensor->num_raw; i++)
+		als->raw[i] = get_unaligned_le32(report + AOP_ALS_CT72X_RAW_OFFSET +
+						 i * sizeof(u32));
+	if (als->sensor->gain_control && !als->calibrated) {
+		als->gain = get_unaligned_le16(report + AOP_ALS_CT720_GAIN);
+		als->integration_us = get_unaligned_le32(report + AOP_ALS_CT720_INTEGRATION);
+	}
 	if (als->calibrated)
 		als->lux = get_unaligned_le32(report + als->sensor->lux_offset);
 	complete_all(&als->sample_ready);
 	spin_unlock_irqrestore(&als->sample_lock, flags);
+
+	if (als->sensor->gain_control && !als->calibrated)
+		schedule_work(&als->gain_work);
+}
+
+/* CT720 in test mode: keep the clear count between 400 and 40000 */
+static void apple_aop_als_gain_work(struct work_struct *work)
+{
+	struct apple_aop_als *als = container_of(work, struct apple_aop_als, gain_work);
+	unsigned int index = als->gain_index;
+	unsigned long flags;
+	u32 clear, gain;
+	__le32 le;
+
+	spin_lock_irqsave(&als->sample_lock, flags);
+	clear = als->raw[AOP_ALS_CT720_CLEAR];
+	gain = als->gain;
+	spin_unlock_irqrestore(&als->sample_lock, flags);
+
+	/* The last change has not reached the reports yet */
+	if (gain != BIT(index))
+		return;
+	if (clear > 40000 && index > 0)
+		index = index > 2 ? index - 2 : 0;
+	else if (clear < 400 && index < AOP_ALS_CT720_GAIN_MAX)
+		index = min_t(unsigned int, index + 2, AOP_ALS_CT720_GAIN_MAX);
+	if (index == als->gain_index)
+		return;
+
+	le = cpu_to_le32(BIT(index));
+	if (!apple_aop_set_property(als->service, AOP_ALS_PROP_GAIN, &le, sizeof(le)))
+		als->gain_index = index;
+}
+
+/* CT720: the clear count at gain 2^11 and 256 cycles */
+static u32 apple_aop_als_ct720_normalised(struct apple_aop_als *als)
+{
+	u64 count = (u64)als->raw[AOP_ALS_CT720_CLEAR] << AOP_ALS_CT720_GAIN_REF;
+
+	count = div64_u64(count * 256 * AOP_ALS_CT720_CYCLE_NS,
+			  (u64)max(als->gain, 1U) * max(als->integration_us, 1U) *
+			  NSEC_PER_USEC);
+	return min_t(u64, count, INT_MAX);
 }
 
 static int apple_aop_als_set_u32(struct apple_aop_als *als, u32 key, u32 value)
@@ -211,10 +300,12 @@ static int apple_aop_als_read_sample(struct apple_aop_als *als,
 	ret = wait_for_completion_interruptible_timeout(&als->sample_ready, timeout);
 	if (ret > 0) {
 		spin_lock_irqsave(&als->sample_lock, flags);
-		if (chan->type == IIO_LIGHT)
+		if (chan->type != IIO_LIGHT)
+			*sample = als->raw[chan->channel];
+		else if (als->calibrated)
 			*sample = als->lux;
 		else
-			*sample = als->raw[chan->channel];
+			*sample = apple_aop_als_ct720_normalised(als);
 		spin_unlock_irqrestore(&als->sample_lock, flags);
 		ret = 0;
 	} else if (!ret) {
@@ -255,6 +346,10 @@ static int apple_aop_als_read_raw(struct iio_dev *indio_dev,
 		*val = USEC_PER_SEC / interval_us;
 		*val2 = (u64)(USEC_PER_SEC % interval_us) * USEC_PER_SEC / interval_us;
 		return IIO_VAL_INT_PLUS_MICRO;
+	case IIO_CHAN_INFO_SCALE:
+		*val = READ_ONCE(als->scale_micro);
+		*val2 = MICRO;
+		return IIO_VAL_FRACTIONAL;
 	default:
 		return -EINVAL;
 	}
@@ -269,16 +364,23 @@ static int apple_aop_als_write_raw(struct iio_dev *indio_dev,
 	u32 interval;
 	int ret = 0;
 
-	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
-		return -EINVAL;
 	if (val < 0 || val2 < 0)
+		return -EINVAL;
+	if (mask == IIO_CHAN_INFO_SCALE && chan->type == IIO_LIGHT) {
+		if ((s64)val * MICRO + val2 > INT_MAX)
+			return -EINVAL;
+		WRITE_ONCE(als->scale_micro, val * MICRO + val2);
+		return 0;
+	}
+	if (mask != IIO_CHAN_INFO_SAMP_FREQ)
 		return -EINVAL;
 
 	micro_hz = (u64)val * USEC_PER_SEC + val2;
 	if (!micro_hz)
 		return -EINVAL;
 	interval = clamp_t(u64, div64_u64((u64)USEC_PER_SEC * USEC_PER_SEC, micro_hz),
-			   AOP_ALS_MIN_US, AOP_ALS_MAX_US);
+			   AOP_ALS_MIN_US,
+			   als->calibrated ? AOP_ALS_MAX_US : als->sensor->max_us);
 
 	mutex_lock(&als->lock);
 	if (als->streaming)
@@ -314,9 +416,29 @@ static const struct iio_chan_spec apple_aop_als_channels[] = {
 	AOP_ALS_RAW_CHAN(5),
 };
 
+/* CT720 without calibration: the normalised clear count */
+static const struct iio_chan_spec apple_aop_als_ct720_channels[] = {
+	{
+		.type = IIO_LIGHT,
+		.info_mask_separate = BIT(IIO_CHAN_INFO_RAW) | BIT(IIO_CHAN_INFO_SCALE),
+		.info_mask_shared_by_all = BIT(IIO_CHAN_INFO_SAMP_FREQ),
+	},
+	AOP_ALS_RAW_CHAN(0),
+	AOP_ALS_RAW_CHAN(1),
+	AOP_ALS_RAW_CHAN(2),
+	AOP_ALS_RAW_CHAN(3),
+};
+
+static int apple_aop_als_write_raw_get_fmt(struct iio_dev *indio_dev,
+					   struct iio_chan_spec const *chan, long mask)
+{
+	return IIO_VAL_INT_PLUS_MICRO;
+}
+
 static const struct iio_info apple_aop_als_info = {
 	.read_raw = apple_aop_als_read_raw,
 	.write_raw = apple_aop_als_write_raw,
+	.write_raw_get_fmt = apple_aop_als_write_raw_get_fmt,
 };
 
 static int apple_aop_als_identify(struct apple_aop_als *als)
@@ -353,13 +475,17 @@ static int apple_aop_als_identify(struct apple_aop_als *als)
 static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *blob,
 					  size_t len)
 {
+	u32 status;
 	u8 *buf;
 	int ret;
 
 	if (!len || len > AOP_ALS_CAL_MAX)
 		return -EINVAL;
-	if (als->sensor->ct721 && (len != AOP_ALS_CT721_CAL_LEN ||
-				  blob[AOP_ALS_CT721_CAL_CHANNELS] != AOP_ALS_CT721_NUM_CHANNELS))
+	/* The CT720's calibration goes in as it always has */
+	if (!als->sensor->gain_control && als->sensor->cal_len && len != als->sensor->cal_len)
+		return -EINVAL;
+	if (als->sensor->num_raw == AOP_ALS_CT721_NUM_CHANNELS &&
+	    blob[AOP_ALS_CT721_CAL_CHANNELS] != AOP_ALS_CT721_NUM_CHANNELS)
 		return -EINVAL;
 	buf = kmalloc(8 + len, GFP_KERNEL);
 	if (!buf)
@@ -369,9 +495,17 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 	memcpy(buf + 8, blob, len);
 
 	/* Larger than apple_aop_set_property() takes */
-	ret = apple_aop_call(als->service, APPLE_AOP_SET_PROPERTY, buf, 8 + len, NULL, 0);
+	ret = apple_aop_call_status(als->service, APPLE_AOP_SET_PROPERTY, buf, 8 + len,
+				    NULL, 0, &status);
 	kfree(buf);
-	return ret > 0 ? -EIO : ret;
+	if (ret)
+		return ret;
+	/*
+	 * A calibration the firmware did not take leaves the sensor
+	 * uncalibrated: the CT720 then runs in test mode (its firmware on the
+	 * A12Z answers 0xe00002bc), the others not at all.
+	 */
+	return status ? -EIO : 0;
 }
 
 /*
@@ -416,12 +550,13 @@ static void apple_aop_als_stop(void *data)
 	cancel_delayed_work_sync(&als->idle_work);
 	if (als->streaming)
 		apple_aop_als_set_u32(als, AOP_ALS_PROP_REPORT_INTERVAL, 0);
-	if (als->sensor->ct721) {
+	apple_aop_unlisten(als->service);
+	cancel_work_sync(&als->gain_work);
+	if (als->sensor->num_raw) {
 		ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_TEST_MODE, 0);
 		if (ret)
 			dev_dbg(als->dev, "failed to clear test mode: %d\n", ret);
 	}
-	apple_aop_unlisten(als->service);
 }
 
 static int apple_aop_als_probe(struct platform_device *pdev)
@@ -442,6 +577,9 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	als->dev = dev;
 	als->service = service;
 	als->interval_us = AOP_ALS_DEFAULT_US;
+	als->gain_index = AOP_ALS_CT720_GAIN_DEFAULT;
+	als->scale_micro = AOP_ALS_CT720_SCALE_MICRO;
+	INIT_WORK(&als->gain_work, apple_aop_als_gain_work);
 	mutex_init(&als->lock);
 	spin_lock_init(&als->sample_lock);
 	init_completion(&als->sample_ready);
@@ -452,7 +590,7 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 		return ret;
 
 	als->calibrated = apple_aop_als_calibrate(als);
-	if (!als->sensor->ct721 && !als->calibrated)
+	if (!als->sensor->num_raw && !als->calibrated)
 		return dev_err_probe(dev, -ENODEV, "sensor requires calibration\n");
 
 	ret = apple_aop_listen(service, apple_aop_als_report, als);
@@ -463,11 +601,19 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (als->sensor->ct721) {
+	if (als->sensor->num_raw) {
 		/* Without calibration the firmware only reports in test mode. */
 		ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_TEST_MODE, !als->calibrated);
 		if (ret)
 			return dev_err_probe(dev, ret, "failed to set test mode\n");
+
+		/* Test mode has just set the reference gain; ask for ours */
+		if (als->sensor->gain_control && !als->calibrated) {
+			ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_GAIN,
+						    BIT(als->gain_index));
+			if (ret)
+				return dev_err_probe(dev, ret, "failed to set the gain\n");
+		}
 
 		if (als->calibrated) {
 			/* Disassembly suggests this selects raw rather than scaled channels. */
@@ -483,8 +629,11 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	indio_dev->info = &apple_aop_als_info;
 	indio_dev->channels = apple_aop_als_channels;
 	indio_dev->num_channels = 1;
-	if (als->sensor->ct721) {
-		indio_dev->num_channels = ARRAY_SIZE(apple_aop_als_channels);
+	if (als->sensor->gain_control && !als->calibrated) {
+		indio_dev->channels = apple_aop_als_ct720_channels;
+		indio_dev->num_channels = ARRAY_SIZE(apple_aop_als_ct720_channels);
+	} else if (als->sensor->num_raw) {
+		indio_dev->num_channels = 1 + als->sensor->num_raw;
 		if (!als->calibrated) {
 			indio_dev->channels++;
 			indio_dev->num_channels--;
@@ -507,6 +656,7 @@ static int apple_aop_als_suspend(struct device *dev)
 	int ret;
 
 	cancel_delayed_work_sync(&als->idle_work);
+	cancel_work_sync(&als->gain_work);
 
 	mutex_lock(&als->lock);
 	if (als->streaming) {

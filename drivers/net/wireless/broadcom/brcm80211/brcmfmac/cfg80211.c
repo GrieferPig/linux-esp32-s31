@@ -5797,6 +5797,16 @@ static int brcmf_cfg80211_get_channel(struct wiphy *wiphy,
 	chandef->center_freq1 = ieee80211_channel_to_frequency(ch.chnum, band);
 	chandef->center_freq2 = 0;
 
+	/*
+	 * While down or unassociated the BCM4378 reports a chanspec that
+	 * decodes to no usable channel definition. Handing that to nl80211
+	 * trips the WARN in nl80211_send_chandef() and fails the whole
+	 * interface dump, so "iw dev" is empty and NetworkManager never sees
+	 * the device.
+	 */
+	if (!cfg80211_chandef_valid(chandef))
+		return -ENODATA;
+
 	return 0;
 }
 

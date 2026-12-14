@@ -919,6 +919,18 @@ static int apple_rtkit_set_iop_power_state(struct apple_rtkit *rtk,
 	return 0;
 }
 
+int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, unsigned int state)
+{
+	if (rtk->crashed)
+		return -EINVAL;
+	/* Some firmware (the AOP's) panics when told the state it is in. */
+	if (rtk->ap_power_state == state)
+		return 0;
+
+	return apple_rtkit_set_ap_power_state(rtk, state);
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_set_ap_power);
+
 int apple_rtkit_boot(struct apple_rtkit *rtk)
 {
 	int ret;

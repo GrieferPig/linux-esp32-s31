@@ -16,6 +16,9 @@ properties:
           - apple,t8015-nvme-ans2
           - apple,t8020-nvme-ans2
       - items:
+          - const: apple,t8027-nvme-ans2
+          - const: apple,t8020-nvme-ans2
+      - items:
           - const: apple,t6020-nvme-ans2
           - const: apple,t8103-nvme-ans2
       - const: apple,t8030-nvme-ans2

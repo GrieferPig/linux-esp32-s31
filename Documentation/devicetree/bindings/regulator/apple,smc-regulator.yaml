@@ -20,7 +20,20 @@ properties:
     enum:
       - apple,t8015-smc-regulator
       - apple,t8020-smc-regulator
+      - apple,t8027-smc-regulator
       - apple,t8030-smc-regulator
+
+  wlan-reg-on:
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    description: Wi-Fi and Bluetooth module power (WL_REG_ON)
+
+  bt-power:
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    description: Bluetooth module power enable
 
 patternProperties:
   "^mesa-(1v8|3v0)$":
@@ -37,12 +50,6 @@ patternProperties:
       Touch controller core, analog and LDO supplies, and the switch of the
       touch controller's clock
 
-  "^wlan-reg-on$":
-    type: object
-    $ref: regulator.yaml#
-    unevaluatedProperties: false
-    description: Wi-Fi and Bluetooth module power (WL_REG_ON)
-
 required:
   - compatible
 
@@ -54,7 +61,9 @@ allOf:
     then:
       patternProperties:
         "^touch-(core|clock|ana|ldo)$": false
-        "^wlan-reg-on$": false
+      properties:
+        wlan-reg-on: false
+        bt-power: false
     else:
       patternProperties:
         "^mesa-(1v8|3v0)$": false
@@ -63,8 +72,23 @@ allOf:
         compatible:
           const: apple,t8020-smc-regulator
     then:
+      properties:
+        wlan-reg-on: false
+        bt-power: false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8027-smc-regulator
+    then:
       patternProperties:
-        "^wlan-reg-on$": false
+        "^touch-(core|clock)$": false
+  - if:
+      properties:
+        compatible:
+          const: apple,t8030-smc-regulator
+    then:
+      properties:
+        bt-power: false
 
 additionalProperties: false
 

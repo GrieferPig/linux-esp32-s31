@@ -30,6 +30,7 @@ properties:
           - apple,j99a-touchscreen
           - apple,j171a-touchscreen
           - apple,j172-touchscreen
+          - apple,j417-touchscreen
           - apple,j207-touchscreen
           - apple,j208-touchscreen
           - apple,d11-touchscreen
@@ -91,6 +92,9 @@ properties:
     maxItems: 1
 
   display-sync1-gpios:
+    maxItems: 1
+
+  display-eb-gpios:
     maxItems: 1
 
   spi-cpha: true
@@ -265,7 +269,9 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,j171a-touchscreen
+          enum:
+            - apple,j171a-touchscreen
+            - apple,j417-touchscreen
     then:
       properties:
         pinctrl-names:
@@ -426,6 +432,8 @@ allOf:
             - apple,n66-touchscreen
             - apple,n69-touchscreen
             - apple,n71-touchscreen
+            - apple,j171a-touchscreen
+            - apple,j417-touchscreen
     then:
       properties:
         ana-supply: true

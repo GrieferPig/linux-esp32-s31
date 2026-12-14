@@ -28,6 +28,7 @@ properties:
           - apple,t8011-aop
           - apple,t8015-aop
           - apple,t8020-aop
+          - apple,t8027-aop
       - items:
           - const: apple,d10-aop
           - const: apple,t8010-aop
@@ -101,6 +102,18 @@ properties:
     description:
       The SoC's chip revision, filled in by the bootloader. The S8000
       firmware's boot arguments carry it.
+
+  memory-region:
+    maxItems: 1
+    description:
+      T8027 only. IOVAs below 1 GiB kept from the DMA allocator, where the
+      loader maps the firmware's DRAM segments and register windows.
+
+  apple,enable-doppler:
+    type: boolean
+    description:
+      From the Apple device tree's AOP nub (enable-doppler), as iBoot passes
+      it to the A12X/Z's firmware (boot argument "pxen").
 
   apple,aop-memory-alignment:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -194,6 +207,7 @@ properties:
           - enum:
               - apple,t8015-aop-audio
               - apple,t8020-aop-audio
+              - apple,t8027-aop-audio
 
       "#clock-cells":
         const: 0
@@ -204,9 +218,42 @@ properties:
           A12 only. The amplifiers the firmware runs, the bottom speaker's
           and the Taptic Engine's, as a DAI.
 
+      microphones:
+        type: object
+        description:
+          A12X/Z only. The PDM microphones the firmware captures (the Apple
+          device tree's alc0), whose samples SmartIO carries.
+        properties:
+          compatible:
+            const: apple,t8027-aop-mic
+          apple,pmgr:
+            $ref: /schemas/types.yaml#/definitions/phandle
+            description: The mini PMGR with the LEAP block's clock and power words.
+          dmas:
+            maxItems: 1
+          dma-names:
+            const: rx
+        required:
+          - compatible
+          - apple,pmgr
+          - dmas
+          - dma-names
+        additionalProperties: false
+
     required:
       - compatible
-      - "#clock-cells"
+    allOf:
+      - if:
+          properties:
+            compatible:
+              not:
+                contains:
+                  const: apple,t8027-aop-audio
+        then:
+          required:
+            - "#clock-cells"
+          properties:
+            microphones: false
     additionalProperties: false
 
   spuapp:
@@ -255,7 +302,7 @@ properties:
     additionalProperties: false
 
 patternProperties:
-  "^(accel|gyro|compass|pressure|als)$":
+  "^(accel|gyro|compass|pressure|als|als2)$":
     type: object
     description:
       A sensor served by the AOP firmware, named like the firmware's service.
@@ -329,7 +376,9 @@ allOf:
   - if:
       properties:
         compatible:
-          const: apple,t8020-aop
+          enum:
+            - apple,t8020-aop
+            - apple,t8027-aop
     then:
       properties:
         firmware-name:

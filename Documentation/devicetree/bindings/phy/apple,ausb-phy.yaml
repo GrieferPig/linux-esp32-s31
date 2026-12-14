@@ -13,7 +13,10 @@ description:
   Apple AUSB PHY is the USB PHY used in Apple SoCs before the introduced
   of the Apple Type-C PHY (ATCPHY). It supports USB 2.0, and, on T8011,
   USB 3.0 operation. This binding describes USB 2.0 operation only as
-  supported by the driver.
+  supported by the driver, except on T8027, where the PHY also hands the
+  port to a DWC3 controller and powers that port's USB3 PHY. There the
+  second phandle cell selects the view, PHY_TYPE_USB2 for the device
+  controller, PHY_TYPE_USB3 for the DWC3.
 
 properties:
   compatible:
@@ -26,11 +29,23 @@ properties:
           - apple,t8011-ausb-phy
           - apple,t8015-ausb-phy
           - apple,t8020-ausb-phy
+          - apple,t8027-ausb-phy
           - apple,t8030-ausb-phy
       - const: apple,ausb-phy
 
   reg:
-    maxItems: 1
+    minItems: 1
+    maxItems: 6
+
+  reg-names:
+    minItems: 1
+    items:
+      - const: phy
+      - const: ctl
+      - const: usb3-ctl
+      - const: usb3-pipe
+      - const: usb3-cfg
+      - const: usb3-sram
 
   "#phy-cells":
     const: 1
@@ -42,6 +57,18 @@ properties:
 
   power-domains:
     maxItems: 1
+
+  usb-role-switch:
+    type: boolean
+    description:
+      The PHY is the role switch of the port and hands it to the DWC3
+      controller in apple,drd for the host role.
+
+  apple,drd:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The DWC3 controller that takes the port in the host role. It is
+      unbound and bound again on every role change.
 
   apple,cfg0-device:
     $ref: /schemas/types.yaml#/definitions/uint32
@@ -68,6 +95,31 @@ required:
   - reg
   - "#phy-cells"
   # The binding also requires tunables and they are filled by loader
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8027-ausb-phy
+    then:
+      properties:
+        reg:
+          minItems: 2
+        reg-names:
+          minItems: 2
+      required:
+        - reg-names
+    else:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names: false
+        usb-role-switch: false
+        apple,drd: false
+
+dependentRequired:
+  usb-role-switch: [ "apple,drd" ]
 
 additionalProperties: false
 

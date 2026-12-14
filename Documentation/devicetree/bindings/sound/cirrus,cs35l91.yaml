@@ -1,0 +1,80 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/cirrus,cs35l91.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Cirrus Logic CS35L91 speaker amplifier
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: |
+  Speaker amplifier with a TDM serial port, run with Apple's register
+  sequence. The 2020 iPad Pro has eight, a tweeter and a woofer amplifier
+  for each of its four speakers, on two serial ports. Each amplifier plays
+  one 16-bit slot of the frame and sends its voltage and current sense
+  data back in two slots of its own. One amplifier is the sync master:
+  enabling it starts all of them.
+
+allOf:
+  - $ref: dai-common.yaml#
+
+properties:
+  compatible:
+    const: cirrus,cs35l91
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+    description: Shared by all the amplifiers of a board.
+
+  '#sound-dai-cells':
+    const: 0
+
+  cirrus,asp-rx-slot:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 15
+    default: 0
+    description: The slot of the frame the amplifier plays at start.
+
+  cirrus,sense-slot:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 14
+    default: 0
+    description:
+      The first of the two slots the amplifier sends its voltage and
+      current sense data in.
+
+  cirrus,sync-master:
+    type: boolean
+    description: This amplifier's enable starts every amplifier.
+
+required:
+  - compatible
+  - reg
+  - '#sound-dai-cells'
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        amplifier@3e {
+            compatible = "cirrus,cs35l91";
+            reg = <0x3e>;
+            reset-gpios = <&pinctrl 207 GPIO_ACTIVE_LOW>;
+            #sound-dai-cells = <0>;
+            sound-name-prefix = "CN Left Tweeter";
+            cirrus,asp-rx-slot = <2>;
+            cirrus,sense-slot = <0>;
+            cirrus,sync-master;
+        };
+    };

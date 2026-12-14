@@ -2,15 +2,19 @@
 /*
  * Apple T8027 "A12X/Z" SoC
  *
- * This is an initial compile-only scaffold from the public J420 device
- * tree. It deliberately omits blocks whose Linux representation is not yet
- * established, most importantly PMGR and its power domains.
+ * Addresses, interrupts, and PMGR power domains are verified against the
+ * public iPadOS 18.6.2 (22G100) J320 and J420 device trees.
  *
  * Copyright (c) 2026, Mohammad Al Akkaoui
  */
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/apple-aic.h>
 #include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/phy/phy.h>
+#include <dt-bindings/pinctrl/apple.h>
+#include <dt-bindings/spmi/spmi.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	interrupt-parent = <&aic>;
@@ -24,7 +28,51 @@
 		clock-output-names = "clkref";
 	};
 
+	/* ADT /arm-io clock-frequencies, NCO input 0 */
+	nco_clkref: clock-nco-ref {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <900000000>;
+		clock-output-names = "nco_ref";
+	};
+
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * SmartIO reaches the AOP's audio DMA shim and the mini PMGR
+		 * with its own bus accesses, through its DART, at the low 32
+		 * bits of their addresses (ADT mapper-sio pio-range). Without
+		 * these mappings the DART faults and the SIO firmware dies as
+		 * soon as the microphones' channel starts.
+		 */
+		sio_pio_aaud: sio-pio@24ab00000 {
+			reg = <0x2 0x4ab00000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x4ab00000 0x0 0x100000>;
+			no-map;
+		};
+
+		sio_pio_mini: sio-pio@23d200000 {
+			reg = <0x2 0x3d200000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x3d200000 0x0 0x100000>;
+			no-map;
+		};
+
+		/*
+		 * IOVAs the AOP loader maps behind the DMA API: the firmware's
+		 * DRAM segments at 0 and 0x20000 and its register windows at the
+		 * low 32 bits of their addresses.
+		 */
+		aop_iova: aop-iova {
+			iommu-addresses = <&aop 0x0 0x0 0x0 0x40000000>;
+		};
+	};
+
 	cpus {
+		/* PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S8000: 0xd4000) */
+		apple,cpu-start = <0x2 0x3b0d4000>;
 		#address-cells = <2>;
 		#size-cells = <0>;
 
@@ -68,73 +116,113 @@
 		cpu_e0: cpu@0 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x0>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e1: cpu@1 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x1>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e2: cpu@2 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x2>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_e3: cpu@3 {
 			compatible = "apple,tempest";
 			reg = <0x0 0x3>;
+			capacity-dmips-mhz = <500>;
+			dynamic-power-coefficient = <250>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_e>;
+			operating-points-v2 = <&tempest_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p0: cpu@10100 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10100>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p1: cpu@10101 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10101>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p2: cpu@10102 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10102>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		cpu_p3: cpu@10103 {
 			compatible = "apple,vortex";
 			reg = <0x0 0x10103>;
+			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <550>;
 			cpu-release-addr = <0 0>; /* To be filled by loader */
+			performance-domains = <&cpufreq_p>;
+			operating-points-v2 = <&vortex_opp>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache_0: l2-cache-0 {
@@ -152,6 +240,204 @@
 		};
 	};
 
+	/*
+	 * Performance states from the live J320 iBoot runtime ADT
+	 * (voltage-states1-sram for E-cluster, voltage-states5-sram for
+	 * P-cluster). opp-level is 1-based hardware pstate; state 1 of each
+	 * cluster (528 MHz E / 504 MHz P) is omitted as on T8020 because a
+	 * switch to pstate 1 never reports completion in DVFS_STATUS.
+	 */
+	tempest_opp: opp-table-0 {
+		compatible = "operating-points-v2";
+		opp02 {
+			opp-hz = /bits/ 64 <804000000>;
+			opp-level = <2>;
+			opp-microvolt = <665000>;
+			clock-latency-ns = <140000>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <1056000000>;
+			opp-level = <3>;
+			opp-microvolt = <731000>;
+			clock-latency-ns = <105000>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <1308000000>;
+			opp-level = <4>;
+			opp-microvolt = <800000>;
+			clock-latency-ns = <115000>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <1572000000>;
+			opp-level = <5>;
+			opp-microvolt = <878000>;
+			clock-latency-ns = <125000>;
+		};
+	};
+
+	vortex_opp: opp-table-1 {
+		compatible = "operating-points-v2";
+		opp02 {
+			opp-hz = /bits/ 64 <804000000>;
+			opp-level = <2>;
+			opp-microvolt = <684000>;
+			clock-latency-ns = <140000>;
+		};
+		opp03 {
+			opp-hz = /bits/ 64 <1176000000>;
+			opp-level = <3>;
+			opp-microvolt = <765000>;
+			clock-latency-ns = <110000>;
+		};
+		opp04 {
+			opp-hz = /bits/ 64 <1704000000>;
+			opp-level = <4>;
+			opp-microvolt = <887000>;
+			clock-latency-ns = <110000>;
+		};
+		opp05 {
+			opp-hz = /bits/ 64 <2136000000>;
+			opp-level = <5>;
+			opp-microvolt = <1012000>;
+			clock-latency-ns = <125000>;
+		};
+		opp06 {
+			opp-hz = /bits/ 64 <2316000000>;
+			opp-level = <6>;
+			opp-microvolt = <1065000>;
+			clock-latency-ns = <130000>;
+		};
+		opp07 {
+			opp-hz = /bits/ 64 <2376000000>;
+			opp-level = <7>;
+			opp-microvolt = <1093000>;
+			clock-latency-ns = <130000>;
+		};
+		opp08 {
+			opp-hz = /bits/ 64 <2436000000>;
+			opp-level = <8>;
+			opp-microvolt = <1106000>;
+			clock-latency-ns = <130000>;
+			turbo-mode;
+		};
+		opp09 {
+			opp-hz = /bits/ 64 <2496000000>;
+			opp-level = <9>;
+			opp-microvolt = <1143000>;
+			clock-latency-ns = <130000>;
+			turbo-mode;
+		};
+	};
+
+	thermal-zones {
+		pcpu-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			sustainable-power = <1800>;
+			thermal-sensors = <&tempsensor_acc 0>;
+
+			trips {
+				pcpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				pcpu_alert: pcpu-alert {
+					temperature = <85000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				pcpu-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&pcpu_alert>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		ecpu-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			sustainable-power = <1000>;
+			thermal-sensors = <&tempsensor_acce 0>;
+
+			trips {
+				ecpu-switch-on {
+					temperature = <25000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				ecpu_alert: ecpu-alert {
+					temperature = <85000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				ecpu-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&ecpu_alert>;
+					cooling-device =
+						<&cpu_e0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_e3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&tempsensor_pmgr 0>;
+
+			trips {
+				soc_alert: soc-alert {
+					temperature = <90000>;
+					hysteresis = <10000>;
+					type = "passive";
+				};
+
+				soc-crit {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc_alert>;
+					cooling-device =
+						<&cpu_p0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu_p3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+
 	soc {
 		compatible = "simple-bus";
 		#address-cells = <2>;
@@ -160,22 +446,127 @@
 		ranges;
 
 		/*
-		 * The public ADT identifies the interrupt controller generically
-		 * as aic,1, but its aic-version is 2 and it has separate core and
-		 * event register ranges.
+		 * GPU coprocessor (ADT /arm-io/gfx-asc, /arm-io/sgx). Kept
+		 * disabled until m1n1 finds resident firmware (segment-ranges),
+		 * reserves its memory, and enables both nodes via the gfxasc
+		 * alias. ADT mailbox interrupts [0x197, 0x196, 0x199, 0x198]
+		 * map to send-empty/send-not-empty/recv-empty/recv-not-empty
+		 * = 406, 407, 408, 409.
+		 */
+		gfx_asc: gpu@206400000 {
+			compatible = "apple,t8027-agx", "apple,t8020-agx";
+			reg = <0x2 0x06400000 0x0 0x8000>,
+			      <0x2 0x04000000 0x0 0x100000>,
+			      <0x2 0x04d00000 0x0 0x20000>;
+			reg-names = "asc", "sgx", "fender";
+			mboxes = <&gfx_asc_mbox>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
+		gfx_asc_mbox: mbox@206408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x06408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 406 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 407 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 408 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 409 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_gfx>;
+			status = "disabled";
+		};
+
+		/*
+		 * Cluster DVFS controllers (ADT /arm-io/pmgr reg[3]/reg[7] and
+		 * reg[12]/reg[16]) and their PMGR voltage rail registers.
+		 *
+		 * Kept disabled until m1n1's cpufreq_init_t8020() is verified
+		 * and enabled for T8027 (clearing PMGR 0x23b0a0000 bits 14:8
+		 * to hand voltage rails to software, and confirming the rail
+		 * offsets 0x23b0a0024 / 0x23b0a0020 live on hardware). Switching
+		 * P-states above boot OPP without rail handover hangs the SoC.
+		 */
+		cpufreq_e: performance-controller@210e20000 {
+			compatible = "apple,t8027-cluster-cpufreq",
+				     "apple,t8020-cluster-cpufreq";
+			reg = <0x2 0x10e20000 0 0x60000>,
+			      <0x2 0x3b0a0024 0 0x4>;
+			#performance-domain-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * Die temperature sensors (ADT tempsensor0..13):
+		 *   - tempsensor0..4: PMGR die (5x 32-bit, identical to T8020)
+		 *   - tempsensor5..12: ACCp (8x 32-bit at 0x700 + 0x20 * i)
+		 *   - tempsensor13: ACCe (1x 64-bit, identical to T8020)
+		 */
+		tempsensor_acce: tempsensor@210e30000 {
+			compatible = "apple,t8020-acce-tempsensor";
+			reg = <0x2 0x10e30000 0x0 0x8000>;
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
+		};
+
+		cpufreq_p: performance-controller@211e20000 {
+			compatible = "apple,t8027-cluster-cpufreq",
+				     "apple,t8020-cluster-cpufreq";
+			reg = <0x2 0x11e20000 0 0x60000>,
+			      <0x2 0x3b0a0020 0 0x4>;
+			#performance-domain-cells = <0>;
+			status = "disabled";
+		};
+
+		tempsensor_acc: tempsensor@211e30000 {
+			compatible = "apple,t8027-acc-tempsensor";
+			reg = <0x2 0x11e30000 0x0 0xb0000>;
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
+		};
+
+		pmgr: power-management@23b000000 {
+			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
+				     "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x3b000000 0x0 0x8c000>;
+		};
+
+		nco: clock-controller@23b044000 {
+			compatible = "apple,t8027-nco", "apple,t8020-nco",
+				     "apple,t8010-nco";
+			reg = <0x2 0x3b044000 0x0 0x14000>;
+			clocks = <&nco_clkref>;
+			#clock-cells = <1>;
+		};
+
+		/*
+		 * Public J320/J420 ADTs list compatible = "aic,1" with
+		 * aic-version = 2 and reg[1] = 0x23b108000 (aic-timebase),
+		 * matching T8020 and T8030 AIC1 rather than M1 Pro/Max AIC2.
 		 */
 		aic: interrupt-controller@23b100000 {
-			compatible = "apple,t8027-aic", "apple,aic2";
-			reg = <0x2 0x3b100000 0x0 0x8000>,
-			      <0x2 0x3b108000 0x0 0x1000>;
-			reg-names = "core", "event";
+			compatible = "apple,t8027-aic", "apple,aic";
+			reg = <0x2 0x3b100000 0x0 0x8000>;
 			#interrupt-cells = <3>;
 			interrupt-controller;
+			power-domains = <&ps_aic>;
+		};
+
+		tempsensor_pmgr: tempsensor@23b288000 {
+			compatible = "apple,t8020-pmgr-tempsensor";
+			reg = <0x2 0x3b288000 0x0 0x34000>;
+			#thermal-sensor-cells = <1>;
+			status = "disabled";
 		};
 
 		pinctrl_ap: pinctrl@23c100000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
 			reg = <0x2 0x3c100000 0x0 0x100000>;
+			power-domains = <&ps_gpio>;
 
 			gpio-controller;
 			#gpio-cells = <2>;
@@ -192,6 +583,32 @@
 				     <AIC_IRQ 105 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 106 IRQ_TYPE_LEVEL_HIGH>,
 				     <AIC_IRQ 107 IRQ_TYPE_LEVEL_HIGH>;
+
+			i2c1_pins: i2c1-pins {
+				pinmux = <APPLE_PINMUX(21, 1)>,
+					 <APPLE_PINMUX(20, 1)>;
+			};
+
+			i2c2_pins: i2c2-pins {
+				pinmux = <APPLE_PINMUX(141, 1)>,
+					 <APPLE_PINMUX(140, 1)>;
+			};
+		};
+
+		/*
+		 * SmartIO's DART (ADT dart-sio, mapper-sio is stream 0).
+		 * Stream 15 bypasses to 0x2_xxxx_xxxx (ADT bypass 0x8000,
+		 * bypass-address byte 15 = 2).
+		 */
+		dart_sio: iommu@235004000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x35004000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 482 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_sio_cpu>;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
 		};
 
 		i2c0: i2c@235010000 {
@@ -200,6 +617,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 457 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c0>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -211,6 +629,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 458 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c1>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -222,6 +641,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 459 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c2>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -233,6 +653,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 460 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -244,6 +665,7 @@
 			clocks = <&clkref>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 461 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_i2c4>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -256,6 +678,7 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>;
+			power-domains = <&ps_spi3>;
 			#address-cells = <1>;
 			#size-cells = <0>;
 			status = "disabled";
@@ -267,9 +690,9 @@
 			reg-io-width = <4>;
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 435 IRQ_TYPE_LEVEL_HIGH>;
-			/* Use the bootloader-enabled clocks for now. */
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart0>;
 			status = "disabled";
 		};
 
@@ -281,6 +704,7 @@
 			interrupts = <AIC_IRQ 438 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart3>;
 			status = "disabled";
 		};
 
@@ -292,7 +716,98 @@
 			interrupts = <AIC_IRQ 441 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart6>;
 			status = "disabled";
+		};
+
+		sio_mbox: mbox@236408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x36408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 484 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 485 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 486 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 487 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_sio_cpu>;
+			status = "disabled";
+		};
+
+		/*
+		 * SmartIO RTKit DMA coprocessor (ADT /arm-io/sio). Kept
+		 * disabled until m1n1 finds resident firmware (segment-ranges),
+		 * reserves its memory, passes firmware params, and enables it
+		 * via the sio alias.
+		 */
+		sio: dma-controller@236400000 {
+			compatible = "apple,t8020-sio", "apple,sio";
+			reg = <0x2 0x36400000 0x0 0x8000>;
+			mboxes = <&sio_mbox>;
+			iommus = <&dart_sio 0>;
+			power-domains = <&ps_sio_cpu>, <&ps_spi_p>, <&ps_uart_p>,
+					<&ps_audio>;
+			power-domain-names = "cpu", "spi", "uart", "audio";
+			/* The loader appends the firmware's regions */
+			memory-region = <&sio_pio_aaud>, <&sio_pio_mini>;
+			memory-region-names = "pio-aaud", "pio-mini";
+			/* The AOP microphones' endpoint is 0x8d */
+			dma-channels = <256>;
+			#dma-cells = <1>;
+			/*
+			 * The ADT's dma-channels records of mca1a (the speakers),
+			 * ext-displayport0 and alc0 (the AOP microphones)
+			 */
+			apple,dma-configs = <0x2c 0x21 0x0 0x300 0x180 0x0 0x0 0x0>,
+					    <0x66 0x02 0x0 0x800 0x800 0x0 0x0 0x0>,
+					    <0x8d 0x22 0x0 0x960 0x3c0 0x0 0x0 0x0>;
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/mca0..5 and mca-switch. PMGR MCLK generator
+		 * block (reg[2]) sits at 0x23b0400b4 (+0x10 vs T8020).
+		 */
+		mca: i2s@238400000 {
+			compatible = "apple,t8027-mca", "apple,t8020-mca";
+			reg = <0x2 0x38400000 0x0 0x3000>,
+			      <0x2 0x38300000 0x0 0x30000>,
+			      <0x2 0x3b0400b4 0x0 0x18>;
+			#clock-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 449 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 450 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 451 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 452 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 453 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 454 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&nco 0>, <&nco 1>, <&nco 2>, <&nco 3>,
+				 <&nco 4>, <&nco 4>;
+			power-domains = <&ps_audio>, <&ps_mca0>, <&ps_mca1>,
+					<&ps_mca2>, <&ps_mca3>, <&ps_mca4>,
+					<&ps_mca5>;
+			#sound-dai-cells = <1>;
+			status = "disabled";
+		};
+
+		spmi: spmi@23d180700 {
+			compatible = "apple,t8027-spmi", "apple,t8103-spmi";
+			reg = <0x2 0x3d180700 0x0 0x100>;
+			#address-cells = <2>;
+			#size-cells = <0>;
+			/*
+			 * PMIC at USID 15 is board-specific (e.g. D2483 on J320
+			 * via t8027-pmic-d2483.dtsi).
+			 */
+		};
+
+		pmgr_mini: power-management@23d200000 {
+			compatible = "apple,t8027-pmgr", "apple,t8103-pmgr",
+				     "syscon", "simple-mfd";
+			#address-cells = <1>;
+			#size-cells = <1>;
+			reg = <0x2 0x3d200000 0x0 0x8c000>;
 		};
 
 		wdt: watchdog@23d2b0000 {
@@ -302,5 +817,410 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 237 IRQ_TYPE_LEVEL_HIGH>;
 		};
+
+		smc: smc@23e400000 {
+			compatible = "apple,t8027-smc", "apple,t8103-smc";
+			reg = <0x2 0x3e400000 0x0 0x20000>,
+			      <0x2 0x3fe00000 0x0 0x60000>;
+			reg-names = "smc", "sram";
+			mboxes = <&smc_mbox>;
+
+			smc_gpio: gpio {
+				compatible = "apple,smc-gpio";
+				gpio-controller;
+				#gpio-cells = <2>;
+			};
+		};
+
+		smc_mbox: mbox@23e408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x3e408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 260 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 261 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 262 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 263 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+		};
+
+		/*
+		 * Always-On Processor DART, mailbox, coprocessor, and GPIO
+		 * controller (ADT dart-aop, aop, aop-gpio). Disabled by default
+		 * so boards opt in with their firmware-name and sensor setup.
+		 */
+		dart_aop: iommu@24ac00000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x4ac00000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 224 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			apple,bypass-address = <15 0x2>;
+			status = "disabled";
+		};
+
+		aop_mbox: mbox@24a408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x4a408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 209 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 210 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 211 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 212 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			status = "disabled";
+		};
+
+		aop: aop@24a400000 {
+			compatible = "apple,t8027-aop";
+			reg = <0x2 0x4a400000 0x0 0x4000>,
+			      <0x2 0x4a050000 0x0 0x4000>,
+			      <0x2 0x4ae00000 0x0 0x190000>;
+			reg-names = "akf", "control", "sram";
+			mboxes = <&aop_mbox>;
+			mbox-names = "mbox";
+			iommus = <&dart_aop 0>;
+			memory-region = <&aop_iova>;
+			power-domains = <&ps_debug>;
+			status = "disabled";
+
+			aop_accel: accel {
+				compatible = "apple,t8010-aop-accel";
+			};
+
+			aop_gyro: gyro {
+				compatible = "apple,t8010-aop-gyro";
+			};
+
+			aop_compass: compass {
+				compatible = "apple,t8020-aop-compass", "apple,t8015-aop-compass";
+			};
+
+			aop_pressure: pressure {
+				compatible = "apple,t8020-aop-pressure", "apple,t8010-aop-pressure";
+			};
+
+			aop_als: als {
+				compatible = "apple,t8020-aop-als";
+			};
+
+			/* The second ambient light sensor, where a board has one */
+			aop_als2: als2 {
+				compatible = "apple,t8020-aop-als";
+			};
+
+			/*
+			 * The audio service. Its child is the PDM microphones the
+			 * firmware captures (ADT alc0), whose samples SmartIO
+			 * carries on endpoint 0x8d; their LEAP block's clock and
+			 * power words are in the mini PMGR.
+			 */
+			aop_audio: aop-audio {
+				compatible = "apple,t8027-aop-audio";
+
+				aop_mic: microphones {
+					compatible = "apple,t8027-aop-mic";
+					apple,pmgr = <&pmgr_mini>;
+					dmas = <&sio 0x8d>;
+					dma-names = "rx";
+					status = "disabled";
+				};
+			};
+		};
+
+		/* Always-On Processor GPIOs (ADT /arm-io/aop-gpio, 43 pins). */
+		pinctrl_aop: pinctrl@24a820000 {
+			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
+			reg = <0x2 0x4a820000 0x0 0x4000>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_aop 0 0 43>;
+			apple,npins = <43>;
+			/* ADT aop-gpio supported-int-groups = 4, 5, 6 */
+			apple,irq-group = <6>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 196 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 197 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 198 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 199 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 200 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 201 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 202 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		/*
+		 * The USB-C port (ADT atc-phy0, usb3-phy, usb-drd0, dart-usb0):
+		 * the device controller iBoot's DFU mode uses, a dwc2 at
+		 * 0x25d100000 with interrupt 495, which the ADT does not list,
+		 * the dwc3 for host mode, and the AUSB and USB 3 PHYs, which
+		 * switch the port between them. The T8027 has no usb-complex:
+		 * the port control register leads atc-phy0's range, which runs
+		 * on to the remap register at +0x48; the USB 3 PHY's pipe range
+		 * covers its tunables up to +0x240, and "usb3-cfg" is usb3-phy
+		 * reg 2 + 0x10000. The tunables are the values iBSS writes
+		 * (device) and atc-phy0 tunable-host. The dwc3 reaches memory
+		 * through stream 3 of both DARTs, the dwc2 through stream 0 of
+		 * the first.
+		 */
+		usb2phy0: phy@25d000060 {
+			compatible = "apple,t8027-ausb-phy", "apple,ausb-phy";
+			reg = <0x2 0x5d000060 0x0 0x20>,
+			      <0x2 0x5d000000 0x0 0x60>,
+			      <0x2 0x5d880014 0x0 0x8>,
+			      <0x2 0x5d900000 0x0 0x4000>,
+			      <0x2 0x5d990000 0x0 0x1000>,
+			      <0x2 0x5d9b0000 0x0 0x8000>;
+			reg-names = "phy", "ctl", "usb3-ctl", "usb3-pipe",
+				    "usb3-cfg", "usb3-sram";
+			#phy-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+			usb-role-switch;
+			apple,drd = <&usb_drd0>;
+			apple,cfg0-device = <0x27373af3>;
+			apple,cfg1-device = <0x00020c44>;
+			apple,cfg0-host = <0x27373a53>;
+			apple,cfg1-host = <0x00020c44>;
+			status = "disabled";
+		};
+
+		usbdev: usb@25d100000 {
+			compatible = "apple,t8027-dwc2", "apple,dwc2";
+			reg = <0x2 0x5d100000 0x0 0x10000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 495 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>;
+			clock-names = "otg";
+			phys = <&usb2phy0 PHY_TYPE_USB2>;
+			phy-names = "usb2-phy";
+			iommus = <&usb_dart0 0>;
+			dr_mode = "peripheral";
+			status = "disabled";
+		};
+
+		usb_drd0: usb@25d010000 {
+			compatible = "snps,dwc3";
+			reg = <0x2 0x5d010000 0x0 0x10000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 497 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&usb_dart0 3>, <&usb_dart1 3>;
+			power-domains = <&ps_c0_usb31drd>;
+			resets = <&ps_c0_usb31drd>;
+			phys = <&usb2phy0 PHY_TYPE_USB3>;
+			phy-names = "usb2-phy";
+			dr_mode = "host";
+			maximum-speed = "super-speed";
+			snps,dis_u3_susphy_quirk;
+			snps,dis_u2_susphy_quirk;
+			status = "disabled";
+		};
+
+		usb_dart0: iommu@25d024000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x5d024000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 501 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+		};
+
+		usb_dart1: iommu@25d028000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x5d028000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 501 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_c0_usbctl>;
+		};
+
+		ans_mbox: mbox@277408000 {
+			compatible = "apple,t8027-asc-mailbox", "apple,t8015-asc-mailbox";
+			reg = <0x2 0x77408000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 415 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 416 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 417 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 418 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "send-empty", "send-not-empty",
+					  "recv-empty", "recv-not-empty";
+			#mbox-cells = <0>;
+			power-domains = <&ps_ans2>;
+		};
+
+		sart: iommu@27ac50000 {
+			compatible = "apple,t8027-sart", "apple,t8020-sart";
+			reg = <0x2 0x7ac50000 0x0 0x8000>;
+			power-domains = <&ps_ans2>;
+		};
+
+		/*
+		 * ANS2 NVMe controller. The empty apple,write-ranges refuses
+		 * every write, discard and mutating admin command: namespace 1
+		 * is iPadOS's APFS container, and no write through this driver
+		 * has been tested on a T8027 board yet. A board opens it only
+		 * after such a test.
+		 */
+		nvme@27acc0000 {
+			compatible = "apple,t8027-nvme-ans2", "apple,t8020-nvme-ans2";
+			reg = <0x2 0x7acc0000 0x0 0x60000>,
+			      <0x2 0x77400000 0x0 0x4000>;
+			reg-names = "nvme", "ans";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 422 IRQ_TYPE_LEVEL_HIGH>;
+			mboxes = <&ans_mbox>;
+			apple,sart = <&sart>;
+			power-domains = <&ps_ans2>, <&ps_apcie_st>;
+			power-domain-names = "ans", "apcie0";
+			resets = <&ps_ans2>;
+			apple,write-ranges;
+		};
+
+		dart_apcie0: iommu@601008000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x6 0x01008000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 533 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_apcie_gp>;
+			status = "disabled";
+		};
+
+		/*
+		 * Four-port PCIe root complex (ADT apcie,t8027). Explicit phy0..3
+		 * reg windows are required because T8027 places phy0 at +0x8c000
+		 * rather than the M1 default +0x84000. The 64-bit window is
+		 * trimmed to 512 MiB so it does not overlap the 32-bit window.
+		 */
+		pcie0: pcie@610000000 {
+			compatible = "apple,t8027-pcie", "apple,pcie";
+			device_type = "pci";
+
+			reg = <0x6 0x10000000 0x0 0x1000000>,
+			      <0x6 0x00000000 0x0 0x4000>,
+			      <0x6 0x01000000 0x0 0x8000>,
+			      <0x6 0x02000000 0x0 0x8000>,
+			      <0x6 0x03000000 0x0 0x8000>,
+			      <0x6 0x04000000 0x0 0x8000>,
+			      <0x6 0x0008c000 0x0 0x4000>,
+			      <0x6 0x00090000 0x0 0x4000>,
+			      <0x6 0x00094000 0x0 0x4000>,
+			      <0x6 0x00098000 0x0 0x4000>;
+			reg-names = "config", "rc", "port0", "port1", "port2", "port3",
+				    "phy0", "phy1", "phy2", "phy3";
+
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 532 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 535 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 538 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 541 IRQ_TYPE_LEVEL_HIGH>;
+
+			msi-controller;
+			msi-parent = <&pcie0>;
+			msi-ranges = <&aic AIC_IRQ 544 IRQ_TYPE_EDGE_RISING 32>;
+
+			bus-range = <0 8>;
+			#address-cells = <3>;
+			#size-cells = <2>;
+			ranges = <0x43000000 0x6 0x20000000 0x6 0x20000000 0x0 0x20000000>,
+				 <0x02000000 0x0 0x40000000 0x6 0x40000000 0x0 0x40000000>;
+
+			power-domains = <&ps_apcie_gp>;
+			status = "disabled";
+		};
+
+		/*
+		 * The display pipe (ADT disp0, displayport0 and its eDP link to
+		 * the panel's Parade DP825): its register block read through the
+		 * first view and written through the mirror 0x200000 in, the
+		 * DisplayPort transmitter, and the PMGR power-state words of
+		 * DISP0_FE, DISP0_BE, DP, DISP0_GP0, DISP0_GP1 and DISP0_PPP,
+		 * which the driver clock-gates itself while the panel is off.
+		 * Interrupt 314 (the ADT's third) is the frame interrupt.
+		 */
+		disp0: display-pipe@230000000 {
+			compatible = "apple,t8027-display-pipe";
+			reg = <0x2 0x30000000 0x0 0x200000>,
+			      <0x2 0x30200000 0x0 0xf0000>,
+			      <0x2 0x30500000 0x0 0x4000>,
+			      <0x2 0x3b080348 0x0 0x30>;
+			reg-names = "read", "write", "dptx", "ps";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 314 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		/*
+		 * The external display pipe behind the USB-C port's DisplayPort
+		 * alternate mode (ADT dispext0, dart-dispext0, ext-displayport0
+		 * and ext-dp-phy0), its PMGR power-state words (DISPEXT_FE to
+		 * DISPEXT_DSC), PLL and clock registers. The driver runs the
+		 * DART itself. The SIO channel feeds the transmitter's audio.
+		 */
+		dispext: display-pipe@232000000 {
+			compatible = "apple,t8027-dispext";
+			reg = <0x2 0x32000000 0x0 0x400000>,
+			      <0x2 0x32704000 0x0 0x4000>,
+			      <0x2 0x32500000 0x0 0x4000>,
+			      <0x2 0x32580000 0x0 0x4000>,
+			      <0x2 0x3b080378 0x0 0x38>,
+			      <0x2 0x3b018000 0x0 0x40>,
+			      <0x2 0x3b040000 0x0 0x100>;
+			reg-names = "pipe", "dart", "dptx", "phy", "ps", "pll", "clk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 331 IRQ_TYPE_LEVEL_HIGH>;
+			dmas = <&sio 0x66>;
+			dma-names = "tx";
+			status = "disabled";
+		};
+
+		/*
+		 * The video decoder (ADT avd, avd,t8020, avd-version 2), the
+		 * generation Apple calls Clover: the M1's decode block with its
+		 * Cortex-M3 and mailbox elsewhere. The driver takes its
+		 * interrupt by index 1.
+		 */
+		dart_avd: iommu@269010000 {
+			compatible = "apple,t8020-dart", "apple,t8103-dart";
+			reg = <0x2 0x69010000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 383 IRQ_TYPE_LEVEL_HIGH>;
+			#iommu-cells = <1>;
+			power-domains = <&ps_avd_sys>;
+		};
+
+		avd: video-codec@269070000 {
+			compatible = "apple,t8027-avd";
+			reg = <0x2 0x69070000 0x0 0x4000>,
+			      <0x2 0x690a0000 0x0 0x8000>,
+			      <0x2 0x690a8000 0x0 0x8000>,
+			      <0x2 0x690b0000 0x0 0x4000>,
+			      <0x2 0x69100000 0x0 0x10000>;
+			reg-names = "piodma", "code", "sram", "mbox", "ctrl";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 376 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 377 IRQ_TYPE_LEVEL_HIGH>;
+			iommus = <&dart_avd 0>;
+			power-domains = <&ps_avd_sys>;
+			resets = <&ps_avd_sys>;
+		};
+	};
+
+	timer {
+		compatible = "arm,armv8-timer";
+		interrupt-parent = <&aic>;
+		interrupt-names = "phys", "virt", "hyp-phys", "hyp-virt";
+		interrupts = <AIC_FIQ AIC_TMR_GUEST_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_GUEST_VIRT IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_PHYS IRQ_TYPE_LEVEL_HIGH>,
+			     <AIC_FIQ AIC_TMR_HV_VIRT IRQ_TYPE_LEVEL_HIGH>;
 	};
 };
+
+#include "t8027-pmgr.dtsi"

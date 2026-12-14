@@ -7,7 +7,9 @@
  * arguments filled in. On the S8000 (A9) the AOP sees its SRAM through a window
  * that has to be set up first, and its firmware takes more boot arguments.
  * The A12's AOP is a 64-bit core whose firmware is a single Mach-O image,
- * which the driver lays out in the SRAM the way iBoot does on iOS.
+ * which the driver lays out in the SRAM the way iBoot does on iOS. The A12X
+ * and A12Z firmware runs its external text and data from DRAM instead,
+ * through the AOP's DART.
  * Its services talk AFK/EPIC over shared ring buffers on the RTKit
  * application endpoints, as on later SoCs (see the Asahi Linux AOP
  * driver). Each service with a device tree child node of the same name gets a
@@ -25,6 +27,7 @@
 #include <linux/firmware.h>
 #include <linux/io.h>
 #include <linux/io-64-nonatomic-lo-hi.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/list.h>
@@ -34,6 +37,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/random.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/aop.h>
 #include <linux/soc/apple/rtkit.h>
@@ -109,6 +113,8 @@
 #define APPLE_AOP_BOOTARG_ECID		APPLE_AOP_FOURCC('E', 'C', 'I', 'D')
 #define APPLE_AOP_BOOTARG_NONC		APPLE_AOP_FOURCC('N', 'O', 'N', 'C')
 #define APPLE_AOP_BOOTARG_EC0P		APPLE_AOP_FOURCC('E', 'C', '0', 'p')
+#define APPLE_AOP_BOOTARG_ED0P		APPLE_AOP_FOURCC('E', 'D', '0', 'p')
+#define APPLE_AOP_BOOTARG_PXEN		APPLE_AOP_FOURCC('p', 'x', 'e', 'n')
 #define APPLE_AOP_BOOTARG_AOPT		APPLE_AOP_FOURCC('A', 'O', 'P', 't')
 #define APPLE_AOP_BOOTARG_NCAL		APPLE_AOP_FOURCC('n', 'C', 'a', 'l')
 #define APPLE_AOP_BOOTARG_WRAD		APPLE_AOP_FOURCC('W', 'r', 'A', 'd')
@@ -123,9 +129,28 @@
 
 /* ASCWrapV2: the reset vector base, in the coprocessor's own register block */
 #define APPLE_AOP_ASCV2_RVBAR_OFFSET	0x50000
-#define APPLE_AOP_MAX_BOOTARGS		16
+#define APPLE_AOP_MAX_BOOTARGS		20
+
+/*
+ * T8027: the firmware's static map puts __ETEXT and __EDATA at physical
+ * address 0 and takes their real addresses from EC0p and ED0p. They run from
+ * DRAM through dart-aop (16 KiB pages), at these IOVAs. The registers the
+ * firmware lists in __MISC ({u64 address, u64 size} pairs) it reaches through
+ * the same DART with the address cut to 32 bits, so each is mapped 1:1 at
+ * that IOVA. All of it lies below 1 GiB, which the device tree keeps out of
+ * the DMA allocator's way (iommu-addresses).
+ */
+#define APPLE_AOP_ETEXT_IOVA		0x0
+#define APPLE_AOP_EDATA_IOVA		0x20000
+#define APPLE_AOP_IOVA_PAGE		SZ_16K
+#define APPLE_AOP_IOVA_LIMIT		SZ_1G
 
 #define APPLE_AOP_HALT_TIMEOUT_US	10000
+#define APPLE_AOP_EP_ACK_TIMEOUT_MS	500
+
+/* The AP's power state as RTKit's management endpoint carries it */
+#define APPLE_AOP_AP_POWER_ON		0x20
+#define APPLE_AOP_AP_POWER_IDLE		0x201
 #define APPLE_AOP_HELLO_DELAY_MS	20
 
 #define AFK_ENDPOINT_START		0x20
@@ -141,6 +166,7 @@
 #define AFK_OPC_INIT			0x80
 #define AFK_OPC_RECV			0x85
 #define AFK_OPC_START_ACK		0x86
+#define AFK_OPC_STOP_ACK		0x87
 #define AFK_OPC_GET_BUF			0x89
 #define AFK_OPC_INIT_TX			0x8a
 #define AFK_OPC_INIT_RX			0x8b
@@ -149,6 +175,7 @@
 #define AFK_OPC_GET_BUF_ACK		0xa1
 #define AFK_OPC_SEND			0xa2
 #define AFK_OPC_START			0xa3
+#define AFK_OPC_STOP			0xa4
 #define AFK_OPC_SHUTDOWN_ACK		0xc1
 
 #define AFK_BLOCK_STEP			0x40
@@ -248,6 +275,10 @@ struct apple_aop_ep {
 	struct mutex lock; /* tx ring, seq and calls */
 	u16 seq;
 	struct apple_aop_call *calls[APPLE_AOP_MAX_CALLS];
+
+	/* System sleep: the firmware's answer to a stop or start */
+	struct completion ack;
+	bool stopped;
 };
 
 struct apple_aop_listener {
@@ -282,6 +313,8 @@ struct apple_aop_hw {
 	bool target_bootarg;
 	/* A 64-bit Mach-O image, without an external segment */
 	bool macho;
+	/* Its __ETEXT and __EDATA run from DRAM; its __MISC registers are mapped */
+	bool dram_segments;
 	/* The "control" registers hold the reset vector base, not a boot flag */
 	bool rvbar;
 	/* SOC_ and SOCR boot arguments, which select the chip's tunables */
@@ -298,6 +331,8 @@ struct apple_aop_hw {
 	u32 header;
 	/* Seconds to wait for the firmware's hello */
 	int boot_wait_s;
+	/* System sleep: stop the endpoints and tell the firmware the AP is idle */
+	bool ap_sleep;
 };
 
 struct apple_aop {
@@ -318,6 +353,11 @@ struct apple_aop {
 	dma_addr_t ext_dma;
 	size_t ext_size;
 
+	/* T8027: DRAM copies of __ETEXT and __EDATA, mapped by hand */
+	struct iommu_domain *domain;
+	struct page *seg_pages[2];
+	size_t seg_size[2];
+
 	struct apple_aop_ep *eps;
 
 	struct mutex listeners_lock; /* listeners */
@@ -326,6 +366,8 @@ struct apple_aop {
 	struct mutex children_lock; /* children, removing */
 	struct list_head children;
 	bool removing;
+
+	bool ap_idle;
 };
 
 static bool apple_aop_is_started(struct apple_aop *aop)
@@ -509,7 +551,7 @@ static int apple_aop_macho_cmd(const u8 *data, size_t end, size_t *pos, u32 *cmd
 }
 
 static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t size,
-				 size_t *image_size, u64 *etext)
+				 size_t *image_size, u64 *ext_addr)
 {
 	u64 entry = U64_MAX, base = U64_MAX, top = 0;
 	size_t pos, end;
@@ -530,7 +572,7 @@ static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t s
 	image = kvzalloc(aop->sram_size, GFP_KERNEL);
 	if (!image)
 		return ERR_PTR(-ENOMEM);
-	*etext = U64_MAX;
+	*ext_addr = U64_MAX;
 
 	/* The entry point, its segment, then that segment and those after it */
 	for (pass = 0; pass < 3; pass++) {
@@ -538,6 +580,7 @@ static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t s
 		for (i = 0; i < ncmds; i++, pos += cmdsize) {
 			u64 vmaddr, vmsize, fileoff, filesize;
 			const u8 *seg = data + pos + 0x18;
+			bool is_etext;
 
 			cmdsize = apple_aop_macho_cmd(data, end, &pos, &cmd);
 			if (cmdsize < 0)
@@ -562,15 +605,23 @@ static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t s
 				continue;
 			}
 
-			if (!filesize || vmaddr < base || vmaddr - base >= aop->sram_size)
+			if (!filesize || vmaddr < base)
 				continue;
-			if (filesize > aop->sram_size - (vmaddr - base) ||
-			    fileoff > size || filesize > size - fileoff)
+			if (aop->hw->dram_segments &&
+			    (!strncmp((const char *)data + pos + 8, "__ETEXT", 16) ||
+			     !strncmp((const char *)data + pos + 8, "__EDATA", 16)))
+				continue;
+			is_etext = !strncmp((const char *)data + pos + 8, "__ETEXT", 16);
+			if (vmaddr - base >= aop->sram_size)
+				continue;
+			if (filesize > aop->sram_size - (vmaddr - base))
+				goto err;
+			if (fileoff > size || filesize > size - fileoff)
 				goto err;
 			memcpy(image + (vmaddr - base), data + fileoff, filesize);
 			top = max(top, vmaddr - base + filesize);
-			if (!strncmp((const char *)data + pos + 8, "__ETEXT", 16))
-				*etext = vmaddr - base;
+			if (is_etext)
+				*ext_addr = aop->sram_base + (vmaddr - base);
 		}
 		if (pass == 1 && base == U64_MAX)
 			goto err;
@@ -586,6 +637,187 @@ err:
 	return ERR_PTR(-EINVAL);
 }
 
+/* T8027: find a Mach-O segment by name; its file contents, or NULL */
+static const u8 *apple_aop_macho_segment(const u8 *data, size_t size, const char *name,
+					 u64 *filesize)
+{
+	size_t pos = MACHO_HEADER_SIZE, end;
+	u32 i, ncmds, cmd;
+	int cmdsize;
+
+	ncmds = get_unaligned_le32(data + 0x10);
+	end = MACHO_HEADER_SIZE + get_unaligned_le32(data + 0x14);
+	for (i = 0; i < ncmds; i++, pos += cmdsize) {
+		const u8 *seg = data + pos + 0x18;
+		u64 fileoff;
+
+		cmdsize = apple_aop_macho_cmd(data, end, &pos, &cmd);
+		if (cmdsize < 0)
+			return NULL;
+		if (cmd != MACHO_LC_SEGMENT_64 || cmdsize < MACHO_SEGMENT_SIZE ||
+		    strncmp((const char *)data + pos + 8, name, 16))
+			continue;
+
+		fileoff = get_unaligned_le64(seg + 16);
+		*filesize = get_unaligned_le64(seg + 24);
+		if (fileoff > size || *filesize > size - fileoff)
+			return NULL;
+		return data + fileoff;
+	}
+	return NULL;
+}
+
+/* T8027: copy a segment into fresh pages and map them at @iova for the AOP */
+static int apple_aop_map_segment(struct apple_aop *aop, unsigned int index, u64 iova,
+				 const u8 *src, size_t len, const char *name)
+{
+	size_t size = ALIGN(len, APPLE_AOP_IOVA_PAGE);
+	struct page *pages;
+	dma_addr_t dma;
+	int ret;
+
+	if (iommu_iova_to_phys(aop->domain, iova) ||
+	    iommu_iova_to_phys(aop->domain, iova + size - 1)) {
+		dev_err(aop->dev, "%s: IOVA %#llx in use\n", name, iova);
+		return -EBUSY;
+	}
+
+	pages = alloc_pages(GFP_KERNEL | __GFP_ZERO, get_order(size));
+	if (!pages)
+		return -ENOMEM;
+	memcpy(page_address(pages), src, len);
+
+	/* Clean the copy to the point of coherency */
+	dma = dma_map_page(aop->dev, pages, 0, size, DMA_TO_DEVICE);
+	if (dma_mapping_error(aop->dev, dma)) {
+		__free_pages(pages, get_order(size));
+		return -ENOMEM;
+	}
+	dma_unmap_page(aop->dev, dma, size, DMA_TO_DEVICE);
+
+	ret = iommu_map(aop->domain, iova, page_to_phys(pages), size,
+			IOMMU_READ | IOMMU_WRITE, GFP_KERNEL);
+	if (ret) {
+		__free_pages(pages, get_order(size));
+		dev_err(aop->dev, "%s: mapping at %#llx failed: %d\n", name, iova, ret);
+		return ret;
+	}
+	aop->seg_pages[index] = pages;
+	aop->seg_size[index] = size;
+	return 0;
+}
+
+static int apple_aop_map_registers(struct apple_aop *aop, const u8 *misc, u64 len)
+{
+	for (; len >= 16 && get_unaligned_le64(misc); misc += 16, len -= 16) {
+		u64 start = get_unaligned_le64(misc), size = get_unaligned_le64(misc + 8);
+		u64 addr;
+		int ret;
+
+		/* Page by page: ranges may share pages with earlier ones */
+		for (addr = ALIGN_DOWN(start, APPLE_AOP_IOVA_PAGE); addr < start + size;
+		     addr += APPLE_AOP_IOVA_PAGE) {
+			u32 iova = lower_32_bits(addr);
+			phys_addr_t old = iommu_iova_to_phys(aop->domain, iova);
+
+			if (old == addr)
+				continue;
+			if (old || iova >= APPLE_AOP_IOVA_LIMIT ||
+			    iova < APPLE_AOP_EDATA_IOVA + APPLE_AOP_IOVA_PAGE) {
+				dev_err(aop->dev, "register %#llx: IOVA %#x in use or not reserved\n",
+					addr, iova);
+				return -EBUSY;
+			}
+			ret = iommu_map(aop->domain, iova, addr, APPLE_AOP_IOVA_PAGE,
+					IOMMU_READ | IOMMU_WRITE | IOMMU_MMIO, GFP_KERNEL);
+			if (ret)
+				return ret;
+		}
+	}
+	return 0;
+}
+
+/* T8027: undo the hand-made mappings, before the AOP has run */
+static void apple_aop_unmap_dram(struct apple_aop *aop)
+{
+	unsigned long iova;
+	int i;
+
+	if (!aop->domain)
+		return;
+	for (iova = 0; iova < APPLE_AOP_IOVA_LIMIT; iova += APPLE_AOP_IOVA_PAGE)
+		if (iommu_iova_to_phys(aop->domain, iova))
+			iommu_unmap(aop->domain, iova, APPLE_AOP_IOVA_PAGE);
+	for (i = 0; i < ARRAY_SIZE(aop->seg_pages); i++) {
+		if (aop->seg_pages[i])
+			__free_pages(aop->seg_pages[i], get_order(aop->seg_size[i]));
+		aop->seg_pages[i] = NULL;
+	}
+}
+
+/* The IOVAs below 1 GiB must be kept from the DMA allocator */
+static bool apple_aop_iova_reserved(struct device *dev)
+{
+	struct iommu_resv_region *region;
+	bool reserved = false;
+	LIST_HEAD(regions);
+
+	iommu_get_resv_regions(dev, &regions);
+	list_for_each_entry(region, &regions, list)
+		if (region->start == 0 && region->length >= APPLE_AOP_IOVA_LIMIT)
+			reserved = true;
+	iommu_put_resv_regions(dev, &regions);
+	return reserved;
+}
+
+static int apple_aop_map_dram(struct apple_aop *aop, const u8 *data, size_t size)
+{
+	const u8 *seg;
+	u64 len;
+	int ret;
+
+	aop->domain = iommu_get_domain_for_dev(aop->dev);
+	if (!aop->domain || !(aop->domain->type & __IOMMU_DOMAIN_PAGING)) {
+		aop->domain = NULL;
+		dev_err(aop->dev, "no translating dart-aop domain\n");
+		return -ENODEV;
+	}
+	if (!apple_aop_iova_reserved(aop->dev)) {
+		aop->domain = NULL;
+		dev_err(aop->dev, "IOVAs below 1 GiB not reserved (iommu-addresses)\n");
+		return -EINVAL;
+	}
+
+	seg = apple_aop_macho_segment(data, size, "__ETEXT", &len);
+	if (!seg || !len || len > APPLE_AOP_EDATA_IOVA - APPLE_AOP_ETEXT_IOVA) {
+		dev_err(aop->dev, "no usable external text\n");
+		return -EINVAL;
+	}
+	ret = apple_aop_map_segment(aop, 0, APPLE_AOP_ETEXT_IOVA, seg, len, "__ETEXT");
+	if (ret)
+		goto err;
+
+	seg = apple_aop_macho_segment(data, size, "__EDATA", &len);
+	if (seg && len) {
+		ret = apple_aop_map_segment(aop, 1, APPLE_AOP_EDATA_IOVA, seg, len,
+					    "__EDATA");
+		if (ret)
+			goto err;
+	}
+
+	seg = apple_aop_macho_segment(data, size, "__MISC", &len);
+	if (seg) {
+		ret = apple_aop_map_registers(aop, seg, len);
+		if (ret)
+			goto err;
+	}
+	return 0;
+
+err:
+	apple_aop_unmap_dram(aop);
+	return ret;
+}
+
 static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 {
 	struct apple_aop_bootarg args[APPLE_AOP_MAX_BOOTARGS];
@@ -593,8 +825,9 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 	const char *main_name, *ext_name;
 	struct device_node *np = aop->dev->of_node;
 	u8 prng[32], nonce[8], guard[4], ncal = 0;
-	__le64 ecid_le = cpu_to_le64(ecid), ext_le, wrapper_le, coproc_le;
+	__le64 ecid_le = cpu_to_le64(ecid), ext_le, wrapper_le, coproc_le, edata_le;
 	__le32 target_le = 0, chip_le, revision_le, timebase_le, align_le, baseband_le;
+	__le32 doppler_le;
 	u8 arc;
 	unsigned int count = 0;
 	bool has_target = aop->hw->target_bootarg &&
@@ -630,13 +863,21 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 			ret = PTR_ERR(image);
 			goto out_main;
 		}
-		if (etext == U64_MAX) {
+		if (aop->hw->dram_segments) {
+			ret = apple_aop_map_dram(aop, main_fw->data, main_fw->size);
+			if (ret) {
+				kvfree(image);
+				goto out_main;
+			}
+			ext_le = cpu_to_le64(APPLE_AOP_ETEXT_IOVA);
+		} else if (etext == U64_MAX) {
 			dev_err(aop->dev, "no external text in %s\n", main_name);
 			kvfree(image);
 			ret = -EINVAL;
 			goto out_main;
+		} else {
+			ext_le = cpu_to_le64(etext);
 		}
-		ext_le = cpu_to_le64(aop->sram_base + etext);
 	} else {
 		ret = request_firmware(&ext_fw, ext_name, aop->dev);
 		if (ret)
@@ -671,6 +912,18 @@ static int apple_aop_load(struct apple_aop *aop, u64 ecid)
 	apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PRNG, prng, sizeof(prng));
 	apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_ECID, &ecid_le, sizeof(ecid_le));
 	apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_EC0P, &ext_le, sizeof(ext_le));
+	if (aop->hw->dram_segments) {
+		/* Without ED0p the firmware would place __EDATA on top of __ETEXT */
+		edata_le = cpu_to_le64(APPLE_AOP_EDATA_IOVA);
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_ED0P,
+				      &edata_le, sizeof(edata_le));
+	}
+	if (of_property_read_bool(np, "apple,enable-doppler")) {
+		/* The AOP nub's enable-doppler, as iBoot passes it */
+		doppler_le = cpu_to_le32(1);
+		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_PXEN,
+				      &doppler_le, sizeof(doppler_le));
+	}
 	if (aop->hw->nonce) {
 		get_random_bytes(nonce, sizeof(nonce));
 		apple_aop_add_bootarg(args, &count, APPLE_AOP_BOOTARG_NONC, nonce, sizeof(nonce));
@@ -1087,8 +1340,11 @@ static void apple_aop_recv_message(void *cookie, u8 endpoint, u64 msg)
 	case AFK_OPC_RECV:
 		apple_aop_recv(ep);
 		break;
-	case AFK_OPC_INIT_UNK:
 	case AFK_OPC_START_ACK:
+	case AFK_OPC_STOP_ACK:
+		complete(&ep->ack);
+		break;
+	case AFK_OPC_INIT_UNK:
 	case AFK_OPC_SHUTDOWN_ACK:
 		break;
 	default:
@@ -1645,6 +1901,7 @@ static void apple_aop_free_buffers(struct apple_aop *aop)
 					  aop->eps[i].buf_dma);
 	if (aop->ext)
 		dma_free_coherent(aop->dev, aop->ext_size, aop->ext, aop->ext_dma);
+	apple_aop_unmap_dram(aop);
 }
 
 static int apple_aop_probe(struct platform_device *pdev)
@@ -1731,6 +1988,7 @@ static int apple_aop_probe(struct platform_device *pdev)
 		aop->eps[i].aop = aop;
 		aop->eps[i].index = AFK_ENDPOINT_START + i;
 		mutex_init(&aop->eps[i].lock);
+		init_completion(&aop->eps[i].ack);
 	}
 
 	ret = apple_aop_power_on(aop);
@@ -1840,6 +2098,89 @@ err_free:
 	return ret;
 }
 
+static int apple_aop_ep_command(struct apple_aop_ep *ep, u8 opcode)
+{
+	int ret;
+
+	reinit_completion(&ep->ack);
+	ret = apple_aop_send(ep, opcode, 0);
+	if (ret)
+		return ret;
+	if (!wait_for_completion_timeout(&ep->ack,
+					 msecs_to_jiffies(APPLE_AOP_EP_ACK_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+/*
+ * The AOP keeps running while the system sleeps, as on iOS. Stop the
+ * application endpoints, then tell the firmware that the AP is idle: only
+ * then does it drop its DRAM request and, on the A12X and A12Z, stop using
+ * the code it runs from DRAM. Sending it its own power state is not part of
+ * this, as iOS does not either. Nothing here holds up system sleep.
+ */
+static int apple_aop_suspend(struct device *dev)
+{
+	struct apple_aop *aop = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (!aop || !aop->hw->ap_sleep || aop->removing ||
+	    apple_rtkit_is_crashed(aop->rtk))
+		return 0;
+
+	for (i = 0; i < AFK_ENDPOINT_COUNT; i++) {
+		struct apple_aop_ep *ep = &aop->eps[i];
+
+		if (!ep->tx.valid || !ep->rx.valid)
+			continue;
+		ret = apple_aop_ep_command(ep, AFK_OPC_STOP);
+		if (ret) {
+			dev_warn(dev, "endpoint 0x%02x did not stop: %d\n", ep->index, ret);
+			continue;
+		}
+		ep->stopped = true;
+	}
+
+	ret = apple_rtkit_set_ap_power(aop->rtk, APPLE_AOP_AP_POWER_IDLE);
+	if (ret)
+		dev_warn(dev, "AP idle not acknowledged: %d\n", ret);
+	else
+		aop->ap_idle = true;
+	return 0;
+}
+
+static int apple_aop_resume(struct device *dev)
+{
+	struct apple_aop *aop = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (!aop || !aop->hw->ap_sleep || aop->removing ||
+	    apple_rtkit_is_crashed(aop->rtk))
+		return 0;
+
+	if (aop->ap_idle) {
+		ret = apple_rtkit_set_ap_power(aop->rtk, APPLE_AOP_AP_POWER_ON);
+		if (ret)
+			dev_warn(dev, "AP on not acknowledged: %d\n", ret);
+		aop->ap_idle = false;
+	}
+
+	for (i = 0; i < AFK_ENDPOINT_COUNT; i++) {
+		struct apple_aop_ep *ep = &aop->eps[i];
+
+		if (!ep->stopped)
+			continue;
+		ep->stopped = false;
+		ret = apple_aop_ep_command(ep, AFK_OPC_START);
+		if (ret)
+			dev_warn(dev, "endpoint 0x%02x did not start again: %d\n",
+				 ep->index, ret);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_pm_ops, apple_aop_suspend, apple_aop_resume);
+
 static void apple_aop_shutdown(struct platform_device *pdev)
 {
 	struct apple_aop *aop = platform_get_drvdata(pdev);
@@ -1914,6 +2255,28 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 	.chip_bootargs = true,
 };
 
+/*
+ * The A12X and A12Z run the A12's loader, but their firmware (ipad8baop)
+ * runs __ETEXT and the newer firmware's __EDATA from DRAM through dart-aop
+ * and reaches the registers listed in __MISC through it as well. Its SRAM
+ * holds only __TEXT and __DATA, written 32 bits at a time.
+ */
+static const struct apple_aop_hw apple_aop_t8027_hw = {
+	.header = 0x204,
+	.boot_wait_s = 70,
+	.nonce = true,
+	.timebase_bootarg = true,
+	.board_bootargs = true,
+	.target_bootarg = true,
+	.ascv2_bootargs = true,
+	.macho = true,
+	.dram_segments = true,
+	.sram_32bit = true,
+	.rvbar = true,
+	.chip_bootargs = true,
+	.ap_sleep = true,
+};
+
 static const struct of_device_id apple_aop_of_match[] = {
 	{ .compatible = "apple,s8000-aop", .data = &apple_aop_s8000_hw },
 	{ .compatible = "apple,d10-aop", .data = &apple_aop_d10_hw },
@@ -1922,6 +2285,7 @@ static const struct of_device_id apple_aop_of_match[] = {
 	/* The A11's AOP takes the A10's loader and interface. */
 	{ .compatible = "apple,t8015-aop", .data = &apple_aop_t8010_hw },
 	{ .compatible = "apple,t8020-aop", .data = &apple_aop_t8020_hw },
+	{ .compatible = "apple,t8027-aop", .data = &apple_aop_t8027_hw },
 	{}
 };
 MODULE_DEVICE_TABLE(of, apple_aop_of_match);
@@ -1931,6 +2295,7 @@ static struct platform_driver apple_aop_driver = {
 		.name = "apple-aop",
 		.of_match_table = apple_aop_of_match,
 		.suppress_bind_attrs = true,
+		.pm = pm_sleep_ptr(&apple_aop_pm_ops),
 	},
 	.probe = apple_aop_probe,
 	.shutdown = apple_aop_shutdown,

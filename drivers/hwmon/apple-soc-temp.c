@@ -77,6 +77,23 @@ static const struct apple_temp_soc t8020_acce = {
 	.wide = true,
 };
 
+/* /arm-io/tempsensor5 to 12 on T8027, 8x 32-bit P-cluster sensors (0x700+0x20*i). */
+static const struct apple_temp_sensor t8027_acc_sensors[] = {
+	{ "ACCp0", 0x700 },
+	{ "ACCp1", 0x720 },
+	{ "ACCp2", 0x740 },
+	{ "ACCp3", 0x760 },
+	{ "ACCp4", 0x780 },
+	{ "ACCp5", 0x7a0 },
+	{ "ACCp6", 0x7c0 },
+	{ "ACCp7", 0x7e0 },
+};
+
+static const struct apple_temp_soc t8027_acc = {
+	.sensors = t8027_acc_sensors,
+	.count = ARRAY_SIZE(t8027_acc_sensors),
+};
+
 /* /arm-io/tempsensor0 and 1 (tempsensor2 at +0x28000 reads zero on D431). */
 static const struct apple_temp_sensor t8030_pmgr_sensors[] = {
 	{ "SOC die 0", 0x20000 },
@@ -182,6 +199,9 @@ static const struct hwmon_channel_info * const apple_temp_info[] = {
 			   HWMON_T_INPUT | HWMON_T_LABEL,
 			   HWMON_T_INPUT | HWMON_T_LABEL,
 			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
+			   HWMON_T_INPUT | HWMON_T_LABEL,
 			   HWMON_T_INPUT | HWMON_T_LABEL),
 	NULL
 };
@@ -218,6 +238,7 @@ static const struct of_device_id apple_temp_of_table[] = {
 	{ .compatible = "apple,t8020-pmgr-tempsensor", .data = &t8020_pmgr },
 	{ .compatible = "apple,t8020-acc-tempsensor", .data = &t8020_acc },
 	{ .compatible = "apple,t8020-acce-tempsensor", .data = &t8020_acce },
+	{ .compatible = "apple,t8027-acc-tempsensor", .data = &t8027_acc },
 	{ .compatible = "apple,t8030-pmgr-tempsensor", .data = &t8030_pmgr },
 	{ .compatible = "apple,t8030-acc-tempsensor", .data = &t8030_acc },
 	{ .compatible = "apple,t8030-acce-tempsensor", .data = &t8030_acce },
