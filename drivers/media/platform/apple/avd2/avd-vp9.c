@@ -198,6 +198,7 @@ static void set_refs(struct avd_ctx *ctx, struct avd_vp9_run *run)
 {
 	const struct v4l2_ctrl_vp9_frame *frame = run->decode_params;
 	struct avd_decoded_buffer *dst, *ref_buf[4];
+	struct avd_dev *avd = ctx->dev;
 	dma_addr_t addr;
 	int xscale, yscale;
 
@@ -217,7 +218,13 @@ static void set_refs(struct avd_ctx *ctx, struct avd_vp9_run *run)
 			       &ref_buf[i]->base.vb.vb2_buf, 0) +
 		       ref_buf[i]->comp.start_offset;
 
-		push(AVD_REF_FLAG_CONST, "hdr_9c_ref_100");
+		/*
+		 * Clover takes six words per reference instead of seven: no
+		 * header word (found by trying on the device, checked against
+		 * a software decoder)
+		 */
+		if (!(avd->variant->quirks & AVD_QUIRK_CLOVER_HDR))
+			push(AVD_REF_FLAG_CONST, "hdr_9c_ref_100");
 		push(AVD_HDR_HEIGHT(ref_buf[i]->vp9.height - 1) |
 			     AVD_HDR_WIDTH(ref_buf[i]->vp9.width - 1),
 		     "hdr_70_ref_height_width");
@@ -354,10 +361,12 @@ static void set_header(struct avd_ctx *ctx, struct avd_vp9_run *run)
 
 	push(AVD_HDR_CODEC_MODE(AVD_CODEC_VP9), "hdr_38_mode");
 
-	push(AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
-		     AVD_HDR_WIDTH(frame->frame_width_minus_1),
-	     "hdr_28_height_width_shift3");
-	push(0, "");
+	if (!(avd->variant->quirks & AVD_QUIRK_CLOVER_HDR)) {
+		push(AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
+			     AVD_HDR_WIDTH(frame->frame_width_minus_1),
+		     "hdr_28_height_width_shift3");
+		push(0, "");
+	}
 	push(AVD_HDR_HEIGHT(frame->frame_height_minus_1) |
 		     AVD_HDR_WIDTH(frame->frame_width_minus_1),
 	     "hdr_38_height_width_shift3");
@@ -427,7 +436,9 @@ static void set_header(struct avd_ctx *ctx, struct avd_vp9_run *run)
 	pusha((u64)0, "hdr_e8_sps0_tile_addr_lsb8", 0);
 	pusha(vp9_ctx->bufs.lf_left.addr, "lf_left", 0);
 	pusha(vp9_ctx->bufs.lf_left_info.addr, "lf_left_info", 0);
-	pusha(vp9_ctx->bufs.az_left.addr, "az_left", 0);
+	/* Clover has one buffer less here */
+	if (!(avd->variant->quirks & AVD_QUIRK_CLOVER_HDR))
+		pusha(vp9_ctx->bufs.az_left.addr, "az_left", 0);
 
 	push(0, "");
 

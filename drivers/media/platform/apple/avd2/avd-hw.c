@@ -58,8 +58,11 @@ int avd_boot(struct avd_dev *avd)
 	/* wait for cm3 to boot */
 	ret = readl_poll_timeout(avd->mbox + AVD_REG_FLAG0_SET,
 			val, val == 1, 10, 10000);
-	if (ret)
-		return ret;
+	if (ret) {
+		if (!(avd->variant->quirks & AVD_QUIRK_NO_BOOT_FLAG))
+			return ret;
+		dev_info_once(avd->dev, "no boot flag (%#x), going on", val);
+	}
 
 	return 0;
 }

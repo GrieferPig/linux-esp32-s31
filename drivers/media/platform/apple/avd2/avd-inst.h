@@ -16,7 +16,12 @@
 #define AVD_OP_EXEC_REV3_VP9_MASK	FIELD_PREP(GENMASK(23, 12), 0xfff)
 
 #define AVD_OP_HDR			FIELD_PREP(GENMASK(31, 20), 0x2db)
-#define AVD_OP_HDR_CONST		FIELD_PREP(GENMASK(10, 0), 0x2e0)
+#define AVD_OP_HDR_CONST_V3		FIELD_PREP(GENMASK(10, 0), 0x2e0)
+#define AVD_OP_HDR_CONST_CLOVER		FIELD_PREP(GENMASK(10, 0), 0x2ab)
+/* all users have struct avd_dev *avd in scope */
+#define AVD_OP_HDR_CONST \
+	((avd->variant->quirks & AVD_QUIRK_CLOVER_HDR) ? \
+	 AVD_OP_HDR_CONST_CLOVER : AVD_OP_HDR_CONST_V3)
 
 /*
  * only for 10 bit.
@@ -150,6 +155,9 @@
 #define AVD_REF_FLAG_CONST		FIELD_PREP(BIT(24), 1)
 #define AVD_REF_FLAG_LONG(v)		FIELD_PREP(BIT(17), !!(v))
 #define AVD_REF_DELTA_POC(v)		FIELD_PREP(GENMASK(16, 0), v)
+/* Clover: 16 bit POC difference, long term flag right above (CAHDecCloverAvc) */
+#define AVD_REF_CLOVER_FLAG_LONG(v)	FIELD_PREP(BIT(16), !!(v))
+#define AVD_REF_CLOVER_DELTA_POC(v)	FIELD_PREP(GENMASK(15, 0), v)
 
 static inline u32 fifo_size(void)
 {
@@ -184,7 +192,11 @@ static inline void push_address(struct avd_ctx *ctx, dma_addr_t addr)
 static inline void push_comp(struct avd_ctx *ctx, dma_addr_t addr,
 			     u32 offsets[4])
 {
-	if (ctx->dev->variant->quirks & AVD_QUIRK_LSR) {
+	if (ctx->dev->variant->quirks & AVD_QUIRK_CLOVER_HDR) {
+		/* Clover takes these like every other address (the DART faults say so) */
+		for (int i = 0; i < 4; i++)
+			push(ctx, (addr + offsets[i]) >> 8);
+	} else if (ctx->dev->variant->quirks & AVD_QUIRK_LSR) {
 		for (int i = 0; i < 4; i++)
 			push(ctx, (addr + offsets[i]) >> 7);
 	} else {
