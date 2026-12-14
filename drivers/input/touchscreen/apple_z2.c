@@ -120,6 +120,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_CONTROL_GAP_MS          250
 #define APPLE_Z2_CONTROL_RESTARTS        3
 #define APPLE_Z2_CONTROL_RETRY_MS        1000
+/* iPads: reads at the handover that must reach an empty report queue. */
+#define APPLE_Z2_HANDOVER_READS          16
 #define APPLE_Z2_CMD_SIZE                16
 #define APPLE_Z2_RAW_XFER_MAX_SIZE       64
 #define APPLE_Z2_GEN2_MIN_RESULT_SIZE    64
@@ -5138,8 +5140,7 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 	 * another header, and after the wake the controller stopped
 	 * interrupting for good. The iPad 7 shows the same dead touch after
 	 * resume, and the iPad 8 shares its boot sequence. Masked, the touches
-	 * wait in the controller instead; an edge seen meanwhile is replayed
-	 * when the interrupt is enabled.
+	 * wait in the controller instead and are read at the handover below.
 	 * The J71b takes the wake command at once; the J172 sequence waits.
 	 */
 	if (!apple_z2_is_j71b(z2))
@@ -5150,22 +5151,31 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		unsigned int i;
 
 		/*
-		 * Control replies can still be queued at the handoff, and an
-		 * edge during setup was taken as a boot interrupt: read them.
-		 * On the iPad 7 a touch during the boot leaves a report queued
-		 * whose edge came while the interrupt was masked; until it is
-		 * read the controller raises no further interrupt. One read is
-		 * not enough when a control reply comes back first, so keep
-		 * reading until the report is out or the queue is empty.
+		 * Touches during the boot leave reports queued, and the
+		 * controller holds its falling-edge interrupt line low until
+		 * the queue is read empty. Their edges came while the pin was
+		 * masked, and a masked Apple GPIO latches no edge, so enabling
+		 * the interrupt with the line already low gives no interrupt
+		 * at all: touch stays dead until the controller is booted
+		 * again. Arm the interrupt first, then read until the
+		 * controller reports an empty queue. The line goes high, and
+		 * any report queued after that is a new edge on an armed pin.
+		 * The interrupt thread waits for io_lock meanwhile.
 		 */
 		z2->runtime_resync = true;
 		z2->booted = true;
-		for (i = 0; i < 4; i++) {
+		if (z2->upload_irq_masked) {
+			z2->upload_irq_masked = false;
+			apple_z2_irq_on(z2);
+		}
+		for (i = 0; i < APPLE_Z2_HANDOVER_READS; i++) {
 			error = apple_z2_read_packet(z2);
-			if (error || z2->runtime_queue_empty ||
-			    z2->runtime_frame_valid)
+			if (error || z2->runtime_queue_empty)
 				break;
 		}
+		if (!error && !z2->runtime_queue_empty)
+			dev_warn(&z2->spidev->dev,
+				 "report queue not empty after %u reads\n", i);
 	}
 	if (!error && z2->upload_irq_masked) {
 		z2->upload_irq_masked = false;
