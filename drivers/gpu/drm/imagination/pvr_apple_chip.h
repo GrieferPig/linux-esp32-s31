@@ -478,7 +478,10 @@ static inline struct device *apple_dev(struct pvr_apple *apple)
 
 void pvr_apple_report_mmu_fault(struct pvr_apple *apple);
 void pvr_apple_firmware_fault(struct pvr_apple *apple);
+struct pvr_context;
 bool pvr_apple_fence_faulted(struct dma_fence *fence);
+void pvr_apple_mark_guilty(struct pvr_device *pvr_dev, struct dma_fence *fence,
+			  struct pvr_context *ctx);
 void pvr_apple_job_ran(struct pvr_job *job, ktime_t start);
 void pvr_apple_fence_bind(struct pvr_device *pvr_dev, struct dma_fence *fence,
 			  struct drm_gpu_scheduler *sched);
