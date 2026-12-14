@@ -1118,6 +1118,10 @@
 				compatible = "apple,t8015-aop-compass";
 			};
 
+			aop_als: als {
+				compatible = "apple,t8015-aop-als";
+			};
+
 			/*
 			 * The audio service: the 24 MHz second master clock of
 			 * the audio codec (ADT function-external_24mhz_mclk,
