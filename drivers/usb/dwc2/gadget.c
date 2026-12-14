@@ -5177,6 +5177,14 @@ int dwc2_gadget_init(struct dwc2_hsotg *hsotg)
 	if (hsotg->params.lpm)
 		hsotg->gadget.lpm_capable = true;
 
+	/*
+	 * DWC2 AMBA DMA requires 32-bit aligned buffers; avoiding NET_IP_ALIGN
+	 * skb_reserve() in u_ether prevents per-packet GFP_ATOMIC bounce-buffer
+	 * allocations and copies on CDC/NCM RX paths.
+	 */
+	if (using_dma(hsotg))
+		hsotg->gadget.quirk_avoids_skb_reserve = 1;
+
 	if (hsotg->dr_mode == USB_DR_MODE_OTG)
 		hsotg->gadget.is_otg = 1;
 	else if (hsotg->dr_mode == USB_DR_MODE_PERIPHERAL)
