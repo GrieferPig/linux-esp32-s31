@@ -149,6 +149,18 @@
 	status = "okay";
 };
 
+/*
+ * The loader hands the CPU rails to software (m1n1 at or after its #47
+ * merge), so the clusters may switch performance states.
+ */
+&cpufreq_e {
+	status = "okay";
+};
+
+&cpufreq_p {
+	status = "okay";
+};
+
 &tempsensor_pmgr {
 	status = "okay";
 };
