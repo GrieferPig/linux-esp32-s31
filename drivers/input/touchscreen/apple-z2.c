@@ -11,6 +11,7 @@
 
 #include <linux/base64.h>
 #include <linux/ctype.h>
+#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/completion.h>
 #include <linux/clk.h>
@@ -27,6 +28,7 @@
 #include <linux/property.h>
 #include <linux/rwsem.h>
 #include <linux/slab.h>
+#include <linux/seq_file.h>
 #include <linux/sizes.h>
 #include <linux/of.h>
 #include <linux/spi/spi.h>
@@ -64,6 +66,8 @@ struct hxt_metrics {
 static int hxt_dbg;
 module_param_named(debug, hxt_dbg, int, 0644);
 MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
+
+static struct dentry *hx_touch_debugfs_root;
 
 #define HXT_ABS_MAX_LEGACY	4096
 #define HXT_ABS_MAX_Z2		16383
@@ -1634,6 +1638,41 @@ static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
     return 0;
 }
 
+static int hx_touch_stats_show(struct seq_file *s, void *data)
+{
+	struct hx_touch_data *hxt = s->private;
+	unsigned int nirq, nframes, nretries, cs_us;
+
+	mutex_lock(&hxt->mutex);
+	nirq = hxt->nirq;
+	nframes = hxt->nframes;
+	nretries = hxt->nretries;
+	mutex_unlock(&hxt->mutex);
+
+	cs_us = hxt->cs_delay_us ?: 1000u;
+	seq_printf(s, "nirq=%u nframes=%u nretries=%u cs_delay_us=%u abs_max=%d\n",
+		   nirq, nframes, nretries, cs_us,
+		   hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY);
+	return 0;
+}
+DEFINE_SHOW_ATTRIBUTE(hx_touch_stats);
+
+static void hx_touch_debugfs_remove(void *data)
+{
+	debugfs_remove_recursive(data);
+}
+
+/* <debugfs>/apple-z2/<device>/stats: the counters, to check for SPI retries */
+static int hx_touch_debugfs_init(struct hx_touch_data *hxt)
+{
+	struct device *dev = &hxt->spi->dev;
+	struct dentry *dir;
+
+	dir = debugfs_create_dir(dev_name(dev), hx_touch_debugfs_root);
+	debugfs_create_file("stats", 0444, dir, hxt, &hx_touch_stats_fops);
+	return devm_add_action_or_reset(dev, hx_touch_debugfs_remove, dir);
+}
+
 static int hx_touch_spi_probe(struct spi_device *spi)
 {
     struct hx_touch_data *hxt;
@@ -1750,6 +1789,10 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     gpiod_direction_output(hxt->gpiod_cs, 0);
 
     ret = hx_touch_spi_create_touch_input(hxt);
+    if(ret)
+        return ret;
+
+    ret = hx_touch_debugfs_init(hxt);
     if(ret)
         return ret;
 
@@ -1881,35 +1924,9 @@ static int hx_touch_resume(struct device *dev)
 
 static DEFINE_SIMPLE_DEV_PM_OPS(hx_touch_pm_ops, hx_touch_suspend, hx_touch_resume);
 
-static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
-			  char *buf)
-{
-	struct hx_touch_data *hxt = dev_get_drvdata(dev);
-	unsigned int nirq, nframes, nretries, cs_us;
-
-	mutex_lock(&hxt->mutex);
-	nirq = hxt->nirq;
-	nframes = hxt->nframes;
-	nretries = hxt->nretries;
-	mutex_unlock(&hxt->mutex);
-
-	cs_us = hxt->cs_delay_us ?: 1000u;
-	return sysfs_emit(buf, "nirq=%u nframes=%u nretries=%u cs_delay_us=%u abs_max=%d\n",
-			  nirq, nframes, nretries, cs_us,
-			  hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY);
-}
-static DEVICE_ATTR_RO(stats);
-
-static struct attribute *hx_touch_attrs[] = {
-	&dev_attr_stats.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(hx_touch);
-
 static struct spi_driver hx_touch_spi_driver = {
     .driver = {
         .name = "apple-z2",
-        .dev_groups = hx_touch_groups,
         .of_match_table = of_match_ptr(hx_touch_of_match),
         .pm = pm_sleep_ptr(&hx_touch_pm_ops),
     },
@@ -1918,7 +1935,24 @@ static struct spi_driver hx_touch_spi_driver = {
     .id_table = hx_touch_spi_ids,
 };
 
-module_spi_driver(hx_touch_spi_driver);
+static int __init hx_touch_init(void)
+{
+	int ret;
+
+	hx_touch_debugfs_root = debugfs_create_dir("apple-z2", NULL);
+	ret = spi_register_driver(&hx_touch_spi_driver);
+	if (ret)
+		debugfs_remove_recursive(hx_touch_debugfs_root);
+	return ret;
+}
+module_init(hx_touch_init);
+
+static void __exit hx_touch_exit(void)
+{
+	spi_unregister_driver(&hx_touch_spi_driver);
+	debugfs_remove_recursive(hx_touch_debugfs_root);
+}
+module_exit(hx_touch_exit);
 
 MODULE_DESCRIPTION("S5L8940X multi-touch driver");
 MODULE_AUTHOR("Corellium LLC");
