@@ -31,6 +31,17 @@
 /* Shifts addreses right and bytesperline?? */
 #define AVD_QUIRK_LSR	BIT(0)
 #define AVD_QUIRK_NO_PIPE_STATE	 BIT(1)
+/* the firmware's boot flag is not known to work: do not fail without it */
+#define AVD_QUIRK_NO_BOOT_FLAG	 BIT(2)
+/*
+ * "Clover" (A12X/A12Z) frame header: no height/width and zero word after the
+ * mode word, another constant in the start word. From the order in which
+ * Apple's Clover firmware feeds its VP.
+ */
+#define AVD_QUIRK_CLOVER_HDR	 BIT(3)
+
+/* alignment of the private areas inside a decoded buffer */
+#define AVD_BUF_ALIGN		 0x4000
 
 #define VP_SLOT_NONE		255
 #define INST_FIFO_SLOT_NONE	255
@@ -183,6 +194,7 @@ struct avd_variant {
 	u32 submit_offset;
 	u32 submit_queue_max_offset;
 	u32 submit_queue_status_offset;
+	u32 mbox_delta; /* see avd-regs.h */
 	unsigned int quirks;
 };
 

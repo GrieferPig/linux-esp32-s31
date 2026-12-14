@@ -73,7 +73,7 @@ void fill_comp(struct avd_comp *comp, enum avd_image_fmt image_fmt, u32 width,
 	comp->offsets[2] = y + y_meta + uv;
 	comp->offsets[3] = y + y_meta;
 
-	comp->size = y_meta + y + uv_meta + uv;
+	comp->size = ALIGN(y_meta + y + uv_meta + uv, AVD_BUF_ALIGN);
 }
 
 int avd_buf_alloc(struct avd_dev *avd, struct avd_buf *buf, size_t size)
@@ -275,6 +275,7 @@ static irqreturn_t avd_irq_handler(int irq, void *data)
 		goto done;
 	} else {
 		dev_err(avd->dev, "H%d error", status);
+		avd_status(avd, status & 0xf);
 		/* let watchdog handle */
 		goto done;
 	}
@@ -526,6 +527,32 @@ static const struct avd_variant avd_t8103_variant = {
 	.submit_queue_status_offset = 0x402c, /* (vp slots + 1) * 4 */
 };
 
+/*
+ * A12X/A12Z ("Clover" in AppleAVD, avd-version 2): the decode block of the
+ * M1's with the CM3 at another address and an older mailbox block.
+ */
+static const struct avd_variant avd_t8027_variant = {
+	.vp_slots = {
+		[AVD_CODEC_HEVC] = 2,
+		[AVD_CODEC_H264] = 1,
+		[AVD_CODEC_VP9] = 1,
+	},
+	.fifo_slots = 7,
+	.capabilities = AVD_CAPABILITY_HEVC |
+			AVD_CAPABILITY_H264 |
+			AVD_CAPABILITY_VP9,
+	.configure_stream = t8103_configure_stream,
+	.fw_name = "apple/avd-fw-v2-clover.bin",
+	.revision = 3,
+	.quirks = AVD_QUIRK_LSR | AVD_QUIRK_NO_PIPE_STATE |
+		  AVD_QUIRK_NO_BOOT_FLAG | AVD_QUIRK_CLOVER_HDR,
+	.vp_slot_offset = 0x4004,
+	.submit_offset = 0x4014,
+	.submit_queue_max_offset = 0x4018,
+	.submit_queue_status_offset = 0x402c,
+	.mbox_delta = 0x20,
+};
+
 static const struct avd_variant avd_t6000_variant = {
 	.vp_slots = {
 		[AVD_CODEC_HEVC] = 4,
@@ -651,6 +678,10 @@ static const struct avd_variant avd_t8132_variant = {
 
 /* can also be derived from a version register */
 static const struct of_device_id avd_of_match[] = {
+	{
+		.compatible = "apple,t8027-avd",
+		.data = &avd_t8027_variant
+	},
 	{
 		.compatible = "apple,t8103-avd",
 		.data = &avd_t8103_variant
@@ -835,6 +866,7 @@ module_platform_driver(avd_driver);
 MODULE_LICENSE("GPL v2");
 MODULE_DESCRIPTION("Apple avd v4l2 sl m2m");
 MODULE_FIRMWARE("apple/avd-fw-v2-t0.bin");
+MODULE_FIRMWARE("apple/avd-fw-v2-clover.bin");
 MODULE_FIRMWARE("apple/avd-fw-v3-t0.bin");
 MODULE_FIRMWARE("apple/avd-fw-v3-t1.bin");
 MODULE_FIRMWARE("apple/avd-fw-v4-t0.bin");

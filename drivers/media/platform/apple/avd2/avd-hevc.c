@@ -47,7 +47,7 @@
 static inline u32 mv_color_size(u32 w, u32 h)
 {
 	/* this will waste some memory when max cu size != 64 */
-	return DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h, 64) * 256;
+	return ALIGN(DIV_ROUND_UP(w, 64) * DIV_ROUND_UP(h, 64) * 256, AVD_BUF_ALIGN);
 }
 
 struct avd_hevc_tile_info {
@@ -125,14 +125,25 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_hevc_run *run)
 					       &ref_buf->base.vb.vb2_buf, 0) +
 				       ref_buf->comp.start_offset;
 
-		push(AVD_REF_NUM(decode->num_active_dpb_entries - 1) |
-			     AVD_REF_FLAG_CONST |
-			     AVD_REF_FLAG_LONG(
-				     dpb->flags &
-				     V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE) |
-			     AVD_REF_DELTA_POC(sl->slice_pic_order_cnt -
-					       dpb->pic_order_cnt_val),
-		     "hdr_d0_ref_hdr");
+		if (ctx->dev->variant->quirks & AVD_QUIRK_CLOVER_HDR)
+			push(AVD_REF_NUM(decode->num_active_dpb_entries - 1) |
+				     AVD_REF_CLOVER_FLAG_LONG(
+					     dpb->flags &
+					     V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE) |
+				     AVD_REF_CLOVER_DELTA_POC(
+					     sl->slice_pic_order_cnt -
+					     dpb->pic_order_cnt_val),
+			     "hdr_c8_ref_hdr");
+		else
+			push(AVD_REF_NUM(decode->num_active_dpb_entries - 1) |
+				     AVD_REF_FLAG_CONST |
+				     AVD_REF_FLAG_LONG(
+					     dpb->flags &
+					     V4L2_HEVC_DPB_ENTRY_LONG_TERM_REFERENCE) |
+				     AVD_REF_DELTA_POC(
+					     sl->slice_pic_order_cnt -
+					     dpb->pic_order_cnt_val),
+			     "hdr_d0_ref_hdr");
 
 		push_comp(ctx, comp_addr, ref_buf->comp.offsets);
 	}
@@ -304,9 +315,11 @@ static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	     "hdr_34_start_hdr");
 
 	push(AVD_HDR_CODEC_MODE(AVD_CODEC_HEVC), "hdr_50_mode");
-	push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
-	     "hdr_54_height_width");
-	push(0, "hdr_58_pixfmt_zero");
+	if (!(avd->variant->quirks & AVD_QUIRK_CLOVER_HDR)) {
+		push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
+		     "hdr_54_height_width");
+		push(0, "hdr_58_pixfmt_zero");
+	}
 
 	push(AVD_HDR_HEIGHT((height - 1) >> 3) |
 		     AVD_HDR_WIDTH((width - 1) >> 3),
@@ -359,8 +372,11 @@ static void set_header(struct avd_ctx *ctx, struct avd_hevc_run *run)
 	pusha(hevc_ctx->bufs.lf_above_info.addr, "lf_above_info", 2);
 	pusha(hevc_ctx->bufs.lf_left.addr, "lf_left", 3);
 	pusha(hevc_ctx->bufs.lf_left_info.addr, "lf_left_info", 4);
-	pusha(hevc_ctx->bufs.az_above.addr, "az_above", 8);
-	pusha(hevc_ctx->bufs.sw_left.addr, "sw_left", 9);
+	/* Clover has five buffers here instead of seven */
+	if (!(avd->variant->quirks & AVD_QUIRK_CLOVER_HDR)) {
+		pusha(hevc_ctx->bufs.az_above.addr, "az_above", 8);
+		pusha(hevc_ctx->bufs.sw_left.addr, "sw_left", 9);
+	}
 
 	push(0, "");
 

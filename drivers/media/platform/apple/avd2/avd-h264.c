@@ -90,7 +90,8 @@ static const u32 default_8x8_inter[] = {
 
 static inline u32 mv_color_size(u32 w, u32 h)
 {
-	return (DIV_ROUND_UP(w, 16) + 1) * (DIV_ROUND_UP(h, 16) + 1) * 64;
+	return ALIGN((DIV_ROUND_UP(w, 16) + 1) * (DIV_ROUND_UP(h, 16) + 1) * 64,
+		     AVD_BUF_ALIGN);
 }
 
 /* sorry for the formatting */
@@ -123,13 +124,25 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_h264_run *run)
 		addr = vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
 		       ref->comp.start_offset;
 
-		push(AVD_REF_NUM(run->num_valid - 1) | AVD_REF_FLAG_CONST |
-			     AVD_REF_FLAG_LONG(
-				     dpb[i].flags &
-				     V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) |
-			     AVD_REF_DELTA_POC(run->cur_poc -
-					       dpb[i].top_field_order_cnt),
-		     "hdr_d0_ref_hdr");
+		if (ctx->dev->variant->quirks & AVD_QUIRK_CLOVER_HDR)
+			push(AVD_REF_NUM(run->num_valid - 1) |
+				     AVD_REF_CLOVER_FLAG_LONG(
+					     dpb[i].flags &
+					     V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) |
+				     AVD_REF_CLOVER_DELTA_POC(
+					     run->cur_poc -
+					     dpb[i].top_field_order_cnt),
+			     "hdr_c8_ref_hdr");
+		else
+			push(AVD_REF_NUM(run->num_valid - 1) |
+				     AVD_REF_FLAG_CONST |
+				     AVD_REF_FLAG_LONG(
+					     dpb[i].flags &
+					     V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) |
+				     AVD_REF_DELTA_POC(
+					     run->cur_poc -
+					     dpb[i].top_field_order_cnt),
+			     "hdr_d0_ref_hdr");
 
 		push_comp(ctx, addr, ctx->comp.offsets);
 	}
@@ -212,10 +225,12 @@ static void stream_hdr(struct avd_ctx *ctx, struct avd_h264_run *run)
 
 	push(AVD_HDR_CODEC_MODE(AVD_CODEC_H264), "hdr_38_mode");
 
-	push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
-	     "hdr_3c_height_width");
+	if (!(avd->variant->quirks & AVD_QUIRK_CLOVER_HDR)) {
+		push(AVD_HDR_HEIGHT(height - 1) | AVD_HDR_WIDTH(width - 1),
+		     "hdr_3c_height_width");
 
-	push(0, "hdr_40_zero");
+		push(0, "hdr_40_zero");
+	}
 
 	push(AVD_HDR_HEIGHT((height - 1) >> 3) |
 		     AVD_HDR_WIDTH((width - 1) >> 3),

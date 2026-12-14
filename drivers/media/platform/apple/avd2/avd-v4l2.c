@@ -79,6 +79,16 @@ static void avd_fill_decoded_pixfmt(struct avd_ctx *ctx,
 	v4l2_fill_pixfmt_mp(pix_mp, pix_mp->pixelformat, pix_mp->width,
 			    pix_mp->height);
 
+	/*
+	 * The private data behind the picture (compressed reference, motion
+	 * vectors) starts at an aligned offset. The A12Z decoder predicts
+	 * from wrong motion vectors when these areas are aligned to 512
+	 * bytes or 4 KiB only; with 16 KiB every test clip is bit exact
+	 * (Apple's driver keeps the low 6 bits of such address words for
+	 * other things).
+	 */
+	pix_mp->plane_fmt[0].sizeimage =
+		ALIGN(pix_mp->plane_fmt[0].sizeimage, AVD_BUF_ALIGN);
 	ctx->comp.start_offset = pix_mp->plane_fmt[0].sizeimage;
 	fill_comp(&ctx->comp, ctx->image_fmt, pix_mp->width, pix_mp->height);
 	pix_mp->plane_fmt[0].sizeimage += ctx->comp.size;

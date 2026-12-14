@@ -651,7 +651,7 @@ static void set_header(struct avd_ctx *ctx, struct avd_av1_run *run)
 
 	push(AVD_OP_HDR | AVD_OP_HDR_FLAG_DECOMP(ctx->decomp) |
 		     AVD_OP_HDR_FLAG_INTRA(intra_only && !intrabc) |
-		     AVD_OP_HDR_CONST | AVD_OP_HDR_FLAG_PIPE_STATE(1),
+		     AVD_OP_HDR_CONST_V3 | AVD_OP_HDR_FLAG_PIPE_STATE(1),
 	     "op_hdr");
 
 	push(AVD_HDR_CODEC_MODE(AVD_CODEC_AV1) |
