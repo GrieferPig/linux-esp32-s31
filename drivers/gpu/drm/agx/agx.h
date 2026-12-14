@@ -95,8 +95,12 @@ struct agx_device {
 		    pre;
 		/* last stamp values, see agx_fw_render() */
 		u32 ta_stamp, frag_stamp;
+		/* block list, block control, blocks in the list */
+		u32 blist, bctl, blocks;
 	} rn;
 	bool wedged;
+	u32 ev_seen;	/* event ring entries looked at, see agx_grow_requests() */
+	struct mutex grow_lock;
 	/* a compute command that waits for the one in the firmware, and its record */
 	u32 cp_pend, cp_pend_fl;
 	struct mutex q_lock;	/* the queues' rings and run messages */
