@@ -398,6 +398,9 @@ struct adbe_panel {
 };
 
 static const struct adbe_panel adbe_panels_s8000[] = {
+	{ 640, 1136, 50, 89 },		/* 4-inch iPhone SE, 326 ppi */
+	{ 750, 1334, 58, 104 },		/* 4.7-inch iPhone 6s and 7, 326 ppi */
+	{ 1080, 1920, 68, 122 },	/* 5.5-inch iPhone 6s Plus and 7 Plus, 401 ppi */
 	{ 1536, 2048, 148, 197 },	/* 9.7-inch iPad 5 and iPad 6 */
 	{ 1620, 2160, 155, 207 },	/* 10.2-inch iPad 7 */
 	{ }
