@@ -438,6 +438,16 @@ unsigned int agx_fw_credits(struct agx_device *agx, bool render)
 	return render ? 2 : 1;
 }
 
+/*
+ * The fault, heap and grow protocol of the firmware the A12X/Z's G11G runs
+ * was worked out on that firmware alone: the A12's G11P keeps today's
+ * handling until it is checked there.
+ */
+static bool agx_g11g(struct agx_device *agx)
+{
+	return agx->soc && agx->soc->gpu_variant == 'G';
+}
+
 /* The compute flight record next to record k */
 static u32 agx_cp_other(u32 k)
 {
@@ -605,9 +615,8 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
  */
 #define RN_BUDGET_W	8192
 #define RN_BUDGET_H	4096
-#define RN_BLOCKS	64		/* parameter heap at first, 128K blocks */
-#define RN_MAX_BLOCKS	(4 * RN_BLOCKS)	/* list size; the heap grows up to it */
-#define RN_GROW_BLOCKS	64		/* blocks per allocation, 8M */
+#define RN_BLOCKS	64		/* parameter heap, 128K blocks */
+#define RN_MAX_BLOCKS	128
 
 static u64 gva(u32 o)
 {
@@ -789,37 +798,6 @@ int agx21_render_init(struct agx_device *agx)
 	return 0;
 }
 
-/*
- * Append blocks to the parameter heap. The firmware takes them when the
- * block control names more than it has, also for a TA unit it stopped.
- */
-static u32 agx_heap_grow(struct agx_device *agx, u32 want)
-{
-	u32 got = 0, n, i;
-	dma_addr_t pages;
-
-	/* the block ring wraps at max_blocks, so it must exceed the count */
-	want = min(want, RN_MAX_BLOCKS - 1 - agx->rn.blocks);
-	while (got < want) {
-		n = min(RN_GROW_BLOCKS, want - got);
-		if (!dmam_alloc_coherent(agx->dev, n * SZ_128K, &pages,
-					 GFP_KERNEL | __GFP_NOWARN))
-			break;
-		for (i = 0; i < n * 8; i++)
-			put32(agx, agx->rn.blist + (agx->rn.blocks * 8 + i) * 4,
-			      pages / SZ_4K + i * 4);
-		agx->rn.blocks += n;
-		got += n;
-	}
-	if (got) {
-		/* the list entries before the count that names them */
-		wmb();
-		put32(agx, agx->rn.bctl, agx->rn.blocks);
-		put32(agx, agx->rn.bctl + 4, agx->rn.blocks);
-	}
-	return got;
-}
-
 /* Device control 0xe: the answer to a grow request, with its cookie. */
 static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 {
@@ -858,6 +836,9 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 static bool agx_recover(struct agx_device *agx, bool event)
 {
 	u32 st = agx->fwst, fi = agx->fault_info, i, n = 0;
+
+	if (!agx_g11g(agx))
+		return false;
 
 	mutex_lock(&agx->rec_lock);
 	/* The event comes first, "halted" a moment later. */
@@ -920,12 +901,13 @@ static bool agx_recover(struct agx_device *agx, bool event)
 
 /*
  * Grow requests (event 7: vm slot, buffer slot, counter, TA unit, cookie):
- * a TA job ran out of heap and the firmware stopped its unit. More blocks and
- * the answer let it go on; the answer "not grown" asks for a partial render.
+ * a TA job ran out of heap and the firmware stopped its unit. The heap does
+ * not grow, so that the GPU takes no more memory than its fixed 8 MiB: the
+ * answer "not grown" asks for a partial render, which flushes the heap.
  */
 static u32 agx_grow_requests(struct agx_device *agx)
 {
-	u32 st = agx->chan_state[CH_EVENT], w, e, got, handled = 0;
+	u32 st = agx->chan_state[CH_EVENT], w, e, handled = 0;
 	bool fault = false;
 
 	mutex_lock(&agx->grow_lock);
@@ -937,15 +919,8 @@ static u32 agx_grow_requests(struct agx_device *agx)
 			fault = true;
 		if (get32(agx, e) != 7)
 			continue;
-		/* the buffer manager slot; there is only slot 0 */
-		got = get32(agx, e + 8) ? 0 :
-		      agx_heap_grow(agx, max(RN_GROW_BLOCKS, agx->rn.blocks / 4));
-		if (got)
-			dev_info_ratelimited(agx->dev, "parameter heap grown to %u blocks\n",
-					     agx->rn.blocks);
-		else
-			dev_warn_ratelimited(agx->dev, "parameter heap full\n");
-		agx_grow_ack(agx, e, got);
+		dev_dbg_ratelimited(agx->dev, "parameter heap full, partial render\n");
+		agx_grow_ack(agx, e, false);
 		handled++;
 	}
 	mutex_unlock(&agx->grow_lock);
@@ -1062,7 +1037,7 @@ static void rn_ta(struct agx_device *agx, u32 ctx, const struct drm_asahi_cmd_re
 	put32(agx, fin + 0x54, 0x18 | 0x40 << 24);
 	put64(agx, cmd + 0x474, fw_va(useq));
 	put32(agx, cmd + 0x47c, fin + 0x58 - useq);
-	if (agx->ipad_memory)
+	if (agx->ipad_memory || !agx_g11g(agx))
 		return;
 	/*
 	 * The render's 3D job, by event slot and stamp value (Asahi's
@@ -1368,7 +1343,8 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
 		 * firmware waits for an older scene to free pages instead of
 		 * asking for more.
 		 */
-		put32(agx, agx->rn.bmd, get32(agx, agx->rn.bmd + 0x14));
+		if (agx_g11g(agx))
+			put32(agx, agx->rn.bmd, get32(agx, agx->rn.bmd + 0x14));
 	}
 	put64(agx, sc + 0x20, 1);
 	put64(agx, sc + 0x60, 1);
@@ -1595,7 +1571,7 @@ void agx_fw_timeout(struct agx_device *agx)
 	 * A TA job that ran out of heap: the firmware keeps the unit stopped
 	 * until the block control names more blocks.
 	 */
-	if (agx->fl[AGX_FL_RENDER].fence &&
+	if (agx_g11g(agx) && agx->fl[AGX_FL_RENDER].fence &&
 	    (s32)(get32(agx, agx->rn.scratch) - agx->rn.ta_stamp) < 0 &&
 	    agx_grow_requests(agx)) {
 		for (i = 0; i < 30; i++) {
@@ -1690,7 +1666,8 @@ static void agx_recv(void *cookie, u8 ep, u64 msg)
 
 	/* 0x42 only says "check the channels"; a job's end is one reason. */
 	if (msg == MSG_CHECK && READ_ONCE(agx->ready)) {
-		agx_grow_requests(agx);
+		if (agx_g11g(agx))
+			agx_grow_requests(agx);
 		agx_drain(agx);
 		agx_complete(agx);
 		mutex_lock(&agx->q_lock);
