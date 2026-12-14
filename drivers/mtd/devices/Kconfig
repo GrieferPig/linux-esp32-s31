@@ -242,8 +242,9 @@ config MTD_APPLE_H2FMI_P105_CAPTURE
 
 	  The device is read-only. It is root-only (mode 0400), needs
 	  CAP_SYS_RAWIO, refuses an open for writing with -EROFS, and has
-	  no write, program or erase path. It loads only on an apple,p105ap
-	  machine with the apple-sftl provider bound to apple-h2fmi.
+	  no write, program or erase path. It loads only on an iPad mini 1
+	  (apple,p105ap or apple,p107ap, which share the flash) with the
+	  apple-sftl provider bound to apple-h2fmi.
 
 	  To compile this as a module, choose M here: the module will be
 	  called p105_capture. If unsure, say N.
