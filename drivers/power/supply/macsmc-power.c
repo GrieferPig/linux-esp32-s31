@@ -284,6 +284,11 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 		return 0;
 
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_INHIBIT_CHARGE:
+		if (power->has_ch0i) {
+			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 0);
+			if (ret)
+				return ret;
+		}
 		if (power->has_chte)
 			return apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 1);
 		else if (power->has_ch0c)
@@ -294,6 +299,15 @@ static int macsmc_battery_set_charge_behaviour(struct macsmc_power *power, int v
 	case POWER_SUPPLY_CHARGE_BEHAVIOUR_FORCE_DISCHARGE:
 		if (!power->has_ch0i)
 			return -EOPNOTSUPP;
+		if (power->has_chte) {
+			ret = apple_smc_write_u32(power->smc, SMC_KEY(CHTE), 0);
+			if (ret)
+				return ret;
+		} else if (power->has_ch0c) {
+			ret = apple_smc_write_u8(power->smc, SMC_KEY(CH0C), 0);
+			if (ret)
+				return ret;
+		}
 		return apple_smc_write_u8(power->smc, SMC_KEY(CH0I), 1);
 
 	default:
