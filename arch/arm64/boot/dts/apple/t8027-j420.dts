@@ -1,44 +1,37 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Apple iPad Pro 4 (12.9-inch, Wi-Fi), J420 iPad8,11
- *
- * Initial compile-only scaffold. This is not a hardware support or boot
- * claim.
+ * Apple iPad Pro 12.9-inch (4th generation, Wi-Fi), J420 iPad8,11
  *
  * Copyright (c) 2026, Mohammad Al Akkaoui
+ * Copyright (c) 2026, Henrik Klee <henrik@goat-code.com>
  */
 
 /dts-v1/;
 
 #include "t8027.dtsi"
+#include "t8027-ipad-pro-2020.dtsi"
 
 / {
 	compatible = "apple,j420", "apple,t8027", "apple,arm-platform";
-	model = "Apple iPad Pro 4 (12.9-inch, Wi-Fi)";
-	chassis-type = "tablet";
-
-	aliases {
-		serial0 = &serial0;
-	};
-
-	chosen {
-		stdout-path = "serial0";
-	};
-
-	memory@800000000 {
-		device_type = "memory";
-		reg = <0x8 0 0 0>; /* To be filled by loader */
-	};
-
-	reserved-memory {
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		/* To be filled by loader */
-	};
+	model = "Apple iPad Pro 12.9-inch (4th generation, Wi-Fi)";
 };
 
-&serial0 {
-	status = "okay";
+/* ADT /arm-io/wlan module-instance */
+&wifi0 {
+	brcm,board-type = "apple,mushua";
 };
+
+&bluetooth0 {
+	brcm,board-type = "apple,mushua";
+};
+
+/* The level of the ADT's calibratedMaxCurrent, 13.8 mA */
+&{/soc/spmi@23d180700/pmic@f/backlight@1e00} {
+	max-brightness = <1967>;
+};
+
+/*
+ * Touch (personality K1F18,5, Firmware/J420_Multitouch.im4p) stays off: the
+ * controller's orientation against this board's framebuffer is not
+ * established, so its size and axis properties cannot be set yet.
+ */
