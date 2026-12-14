@@ -65,11 +65,6 @@ static int hxt_dbg;
 module_param_named(debug, hxt_dbg, int, 0644);
 MODULE_PARM_DESC(debug, "lines of boot/report tracing left to print");
 
-static unsigned int hxt_cs_delay_us = 50;
-module_param_named(cs_delay_us, hxt_cs_delay_us, uint, 0644);
-MODULE_PARM_DESC(cs_delay_us,
-		 "K93 runtime CS setup/hold delay in us when DT omits cs-setup/cs-hold (default 50)");
-
 #define HXT_ABS_MAX_LEGACY	4096
 #define HXT_ABS_MAX_Z2		16383
 
@@ -93,11 +88,15 @@ MODULE_PARM_DESC(cs_delay_us,
  * the way AppleMultitouchZ2SPI's MTSPIBootloader_Z2 does it rather than the
  * N1 way: enable_download held from before the reset until EXECUTE, the Z2
  * calibration sequence, and no wake command after EXECUTE.
+ * cs_delay_us: once the controller runs, the wait either side of a
+ * transfer when the device tree gives no cs-setup/cs-hold; 0 keeps the
+ * 1 ms the boot needs.
  */
 struct hx_touch_variant {
     bool raw_packet;
     bool n1spi_reads;
     bool z2_bootloader;
+    unsigned int cs_delay_us;
 };
 
 /*
@@ -137,6 +136,7 @@ struct hx_touch_data {
     bool raw_packet;
     bool n1spi_reads;
     bool z2_bootloader;
+    unsigned int cs_delay_us;
     u32 ref_clk_div;
     u32 execute_addr;
     u32 cal_addr;
@@ -285,13 +285,11 @@ static u16 hx_touch_sum16(const u8 *p, unsigned n)
     return s;
 }
 
-/* One chip-select window, n bytes each way -- z2-boot's xfer(), whose
- * 1 ms either side of the transfer the chip has been happy with. */
 static void hx_touch_cs_delay(struct hx_touch_data *hxt)
 {
-	if (hxt->z2_bootloader && READ_ONCE(hxt->ready)) {
-		unsigned int d = clamp_val(READ_ONCE(hxt_cs_delay_us), 5u, 2000u);
+	unsigned int d = hxt->cs_delay_us;
 
+	if (d && READ_ONCE(hxt->ready)) {
 		if (d <= 50)
 			udelay(d);
 		else
@@ -301,6 +299,9 @@ static void hx_touch_cs_delay(struct hx_touch_data *hxt)
 	}
 }
 
+/* One chip-select window, n bytes each way -- z2-boot's xfer(), whose
+ * 1 ms either side of the transfer the chip has been happy with while it
+ * boots. */
 static int hx_touch_xfer(struct hx_touch_data *hxt, const u8 *tx, u8 *rx, unsigned n)
 {
     struct spi_transfer xfer = { .tx_buf = tx, .rx_buf = rx, .len = n };
@@ -1568,7 +1569,7 @@ ready:
 		 hxt->metrics.left, hxt->metrics.right,
 		 hxt->metrics.top, hxt->metrics.bottom,
 		 hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY,
-		 hxt->z2_bootloader ? clamp_val(READ_ONCE(hxt_cs_delay_us), 5u, 2000u) : 1000u);
+		 hxt->cs_delay_us ?: 1000u);
 
 release_cal:
 	release_firmware(cal);
@@ -1669,6 +1670,7 @@ static int hx_touch_spi_probe(struct spi_device *spi)
         hxt->raw_packet = variant->raw_packet;
         hxt->n1spi_reads = variant->n1spi_reads;
         hxt->z2_bootloader = variant->z2_bootloader;
+        hxt->cs_delay_us = variant->cs_delay_us;
         hxt->ref_clk_div = 0x20;
         of_property_read_u32(np, "apple,ref-clk-div-val", &hxt->ref_clk_div);
         if (of_property_read_string(np, "firmware-name", &hxt->firmware_name) ||
@@ -1813,6 +1815,8 @@ static void hx_touch_spi_remove(struct spi_device *spi)
 static const struct hx_touch_variant hx_touch_p105 = { };
 static const struct hx_touch_variant hx_touch_k93 = {
     .z2_bootloader = true,
+    /* 10 us gave retries after resume; 50 us none */
+    .cs_delay_us = 50,
 };
 static const struct hx_touch_variant hx_touch_n42 = {
     .raw_packet = true,
@@ -1889,8 +1893,7 @@ static ssize_t stats_show(struct device *dev, struct device_attribute *attr,
 	nretries = hxt->nretries;
 	mutex_unlock(&hxt->mutex);
 
-	cs_us = hxt->z2_bootloader ?
-		clamp_val(READ_ONCE(hxt_cs_delay_us), 5u, 2000u) : 1000u;
+	cs_us = hxt->cs_delay_us ?: 1000u;
 	return sysfs_emit(buf, "nirq=%u nframes=%u nretries=%u cs_delay_us=%u abs_max=%d\n",
 			  nirq, nframes, nretries, cs_us,
 			  hxt->z2_bootloader ? HXT_ABS_MAX_Z2 : HXT_ABS_MAX_LEGACY);
