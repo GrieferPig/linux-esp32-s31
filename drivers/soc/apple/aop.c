@@ -612,33 +612,10 @@ static u8 *apple_aop_macho_image(struct apple_aop *aop, const u8 *data, size_t s
 			     !strncmp((const char *)data + pos + 8, "__EDATA", 16)))
 				continue;
 			is_etext = !strncmp((const char *)data + pos + 8, "__ETEXT", 16);
-			if (vmaddr - base >= aop->sram_size ||
-			    filesize > aop->sram_size - (vmaddr - base)) {
-				if (!is_etext) {
-					if (vmaddr - base >= aop->sram_size)
-						continue;
-					goto err;
-				}
-				if (fileoff > size || filesize > size - fileoff || aop->ext)
-					goto err;
-				/*
-				 * External text that exceeds local SRAM (e.g.
-				 * T8027 aop-ipad8.bin, where __TEXT+__DATA is
-				 * 0x17c000 and __ETEXT is 0x15000 vs 0x190000
-				 * SRAM) is placed in DMA memory mapped through
-				 * dart-aop and handed to the firmware in EC0p.
-				 */
-				aop->ext_size = filesize;
-				aop->ext = dma_alloc_coherent(aop->dev, aop->ext_size,
-							      &aop->ext_dma, GFP_KERNEL);
-				if (!aop->ext) {
-					kvfree(image);
-					return ERR_PTR(-ENOMEM);
-				}
-				memcpy(aop->ext, data + fileoff, filesize);
-				*ext_addr = aop->ext_dma;
+			if (vmaddr - base >= aop->sram_size)
 				continue;
-			}
+			if (filesize > aop->sram_size - (vmaddr - base))
+				goto err;
 			if (fileoff > size || filesize > size - fileoff)
 				goto err;
 			memcpy(image + (vmaddr - base), data + fileoff, filesize);
