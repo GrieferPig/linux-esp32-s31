@@ -93,6 +93,18 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_J172_CONTACT_SIZE        48
 #define APPLE_Z2_J172_MAX_CONTACTS        32
 #define APPLE_Z2_J172_FLOAT_FORMAT        BIT(1)
+/*
+ * iOS MultitouchSupport (MTParse_V4PrecisePathAndImage) reads Apple Pencil
+ * tip contacts from report 0x77, in the 0x76 frame layout with longer
+ * records. Byte 2 of every contact is its identity: 1-5 fingers, 6-11 palm,
+ * 12-14 edge; iOS turns neither palms nor edge contacts into touches.
+ */
+#define APPLE_Z2_PEN_REPORT_ID            0x77
+#define APPLE_Z2_PEN_MAX_CONTACTS         2
+#define APPLE_Z2_IDENTITY_PALM_FIRST      6
+#define APPLE_Z2_IDENTITY_EDGE_LAST       14
+#define APPLE_Z2_STATE_HOVER_FIRST        1
+#define APPLE_Z2_STATE_OUT_OF_RANGE       7
 #define APPLE_Z2_REPORT_SURFACE           0xd9
 #define APPLE_Z2_SURFACE_DESCRIPTOR_SIZE  16
 #define APPLE_Z2_CMD_DEVICE_INFO         0xE2
@@ -355,6 +367,10 @@ struct apple_z2 {
 	bool stopping;
 	struct clk *clk;
 	struct input_dev *input_dev;
+	struct input_dev *pen_dev;	/* Apple Pencil, iPad float boards */
+	struct touchscreen_properties pen_props;
+	bool pen_registered;
+	bool pen_in_range;
 	struct completion boot_irq;
 	struct mutex io_lock; /* Serializes command and IRQ transfers. */
 	enum apple_z2_variant variant;
@@ -613,6 +629,7 @@ static int apple_z2_j72_finish_boot(struct apple_z2 *z2);
 static void apple_z2_j72_work(struct work_struct *work);
 static void apple_z2_resume_work(struct work_struct *work);
 static void apple_z2_stop(struct apple_z2 *z2);
+static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev);
 static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor);
 
 static bool apple_z2_float_to_integer(const u8 *raw, s64 *value)
@@ -698,6 +715,98 @@ static bool apple_z2_scale_iphone7_coord(s16 coordinate, s16 maximum,
 	return true;
 }
 
+/* A resting palm or a grip on the edge: libinput ignores MT_TOOL_PALM. */
+static int apple_z2_contact_tool(u8 identity)
+{
+	return identity >= APPLE_Z2_IDENTITY_PALM_FIRST &&
+	       identity <= APPLE_Z2_IDENTITY_EDGE_LAST ?
+	       MT_TOOL_PALM : MT_TOOL_FINGER;
+}
+
+static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
+{
+	if (!z2->pen_in_range)
+		return;
+	z2->pen_in_range = false;
+	input_report_key(z2->pen_dev, BTN_TOUCH, 0);
+	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 0);
+	input_sync(z2->pen_dev);
+}
+
+/*
+ * Report 0x77: Apple Pencil contacts in the 0x76 frame layout, up to two
+ * records whose length is the contact bytes over the count. iOS takes the
+ * pen as in range from hover (state 1) to linger (6) and touching in make
+ * (3) and touch (4). The controller reports no tip force: the Pencil sends
+ * it over Bluetooth.
+ */
+static void apple_z2_parse_pen(struct apple_z2 *z2, const u8 *msg,
+			       size_t msg_len)
+{
+	unsigned int offset, bytes, count, stride, i, x, y;
+	const u8 *contact = NULL;
+
+	if (!z2->pen_registered || msg_len < APPLE_Z2_J172_HEADER_SIZE)
+		return;
+
+	offset = msg[2] + msg[14];
+	bytes = get_unaligned_le16(msg + 16);
+	count = msg[22];
+	stride = count ? bytes / count : 0;
+	if (msg[2] < APPLE_Z2_J172_HEADER_SIZE ||
+	    !(get_unaligned_le16(msg + 12) & APPLE_Z2_J172_FLOAT_FORMAT) ||
+	    count > APPLE_Z2_PEN_MAX_CONTACTS || offset > msg_len ||
+	    bytes > msg_len - offset ||
+	    (count && (bytes % count || stride < APPLE_Z2_J172_CONTACT_SIZE))) {
+		dev_warn_ratelimited(&z2->spidev->dev,
+				     "invalid pen report len=%zu header=%u contacts=%u bytes=%u\n",
+				     msg_len, msg[2], count, bytes);
+		return;
+	}
+	if (count && !z2->surface_descriptor_valid)
+		return;
+
+	for (i = 0; i < count; i++) {
+		const u8 *c = msg + offset + i * stride;
+
+		if (c[1] >= APPLE_Z2_STATE_HOVER_FIRST &&
+		    c[1] < APPLE_Z2_STATE_OUT_OF_RANGE) {
+			contact = c;
+			break;
+		}
+	}
+
+	if (!contact ||
+	    !apple_z2_scale_j172_coord(contact + 4, z2->sensor_max_x,
+				       z2->sensor_min_x, z2->props.max_x, &x) ||
+	    !apple_z2_scale_j172_coord(contact + 8, z2->sensor_max_y,
+				       z2->sensor_min_y, z2->props.max_y, &y)) {
+		apple_z2_pen_out_of_range(z2);
+		return;
+	}
+
+	z2->pen_in_range = true;
+	touchscreen_report_pos(z2->pen_dev, &z2->pen_props, x,
+			       z2->props.max_y - y, false);
+	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 1);
+	input_report_key(z2->pen_dev, BTN_TOUCH,
+			 contact[1] == APPLE_Z2_TOUCH_STARTED ||
+			 contact[1] == APPLE_Z2_TOUCH_MOVED);
+	input_sync(z2->pen_dev);
+}
+
+/* Report 0x77 is the Pencil; which interface carries it is not yet known. */
+static bool apple_z2_report_pen(struct apple_z2 *z2, u8 interface,
+				const u8 *report, size_t report_len)
+{
+	if (!report_len || report[0] != APPLE_Z2_PEN_REPORT_ID)
+		return false;
+	dev_info_once(&z2->spidev->dev, "pen report on interface %#x\n",
+		      interface);
+	apple_z2_parse_pen(z2, report, report_len);
+	return true;
+}
+
 static void apple_z2_parse_j172_touches(struct apple_z2 *z2,
 					const u8 *msg, size_t msg_len)
 {
@@ -772,7 +881,9 @@ static void apple_z2_parse_j172_touches(struct apple_z2 *z2,
 		active = contact[1] == APPLE_Z2_TOUCH_STARTED ||
 			 contact[1] == APPLE_Z2_TOUCH_MOVED;
 		input_mt_slot(z2->input_dev, slot);
-		if (!input_mt_report_slot_state(z2->input_dev, MT_TOOL_FINGER, active))
+		if (!input_mt_report_slot_state(z2->input_dev,
+						apple_z2_contact_tool(contact[2]),
+						active))
 			continue;
 
 		if (!apple_z2_is_k1(z2) &&
@@ -1027,7 +1138,9 @@ static void apple_z2_dispatch_frame(struct apple_z2 *z2, const u8 *payload,
 			if (report_len > payload_len - 4)
 				goto malformed;
 			report = payload + 4;
-			if ((payload[1] & APPLE_Z2_INTERFACE_GRAPE) && report_len &&
+			if (!apple_z2_report_pen(z2, payload[1], report,
+						 report_len) &&
+			    (payload[1] & APPLE_Z2_INTERFACE_GRAPE) && report_len &&
 			    report[0] == APPLE_Z2_HID_REPORT_ID)
 				apple_z2_parse_touches(z2, report, report_len);
 			payload += 4 + report_len;
@@ -1052,10 +1165,13 @@ malformed:
 		return;
 	}
 
+	report = payload + 4;
+	if (apple_z2_report_pen(z2, payload[1], report, report_len))
+		return;
+
 	if (!(payload[1] & APPLE_Z2_INTERFACE_GRAPE) || !report_len)
 		return;
 
-	report = payload + 4;
 	if (report[0] != APPLE_Z2_HID_REPORT_ID)
 		return;
 
@@ -1261,7 +1377,7 @@ static int apple_z2_k1_short_xfer(struct apple_z2 *z2, u8 *buffer, size_t length
 	return spi_sync_transfer(z2->spidev, chunks, count);
 }
 
-/* Only the K1 float-contact report envelope reaches Linux input. */
+/* Only the K1 float-contact and pen reports reach Linux input. */
 static void apple_z2_k1_report_input(struct apple_z2 *z2, const u8 *wire)
 {
 	size_t length = get_unaligned_le16(wire + 2) - 2;
@@ -1270,11 +1386,14 @@ static void apple_z2_k1_report_input(struct apple_z2 *z2, const u8 *wire)
 	size_t report_len;
 
 	if (!z2->k1_input_registered || length < 4 ||
-	    payload[0] != APPLE_Z2_FRAME_INPUT_REPORT ||
-	    !(payload[1] & APPLE_Z2_INTERFACE_GRAPE))
+	    payload[0] != APPLE_Z2_FRAME_INPUT_REPORT)
 		return;
 	report_len = get_unaligned_le16(payload + 2);
-	if (report_len < APPLE_Z2_J172_HEADER_SIZE || report_len != length - 4 ||
+	if (report_len != length - 4 ||
+	    apple_z2_report_pen(z2, payload[1], report, report_len))
+		return;
+	if (!(payload[1] & APPLE_Z2_INTERFACE_GRAPE) ||
+	    report_len < APPLE_Z2_J172_HEADER_SIZE ||
 	    report[0] != APPLE_Z2_HID_REPORT_ID || report[3] != 4)
 		return;
 	apple_z2_parse_j172_touches(z2, report, report_len);
@@ -2649,6 +2768,7 @@ static void apple_z2_release_contacts(struct apple_z2 *z2)
 	}
 	input_mt_sync_frame(z2->input_dev);
 	input_sync(z2->input_dev);
+	apple_z2_pen_out_of_range(z2);
 }
 
 /*
@@ -4925,6 +5045,12 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 				return error;
 			z2->k1_input_registered = true;
 		}
+		if (!z2->pen_registered) {
+			error = input_register_device(z2->pen_dev);
+			if (error)
+				return error;
+			z2->pen_registered = true;
+		}
 		mutex_lock(&z2->io_lock);
 		/* Stopped while this boot ran (suspend, unbind): stay off. */
 		if (z2->stopping) {
@@ -6630,6 +6756,9 @@ static int apple_z2_probe(struct spi_device *spi)
 		touchscreen_parse_properties(z2->input_dev, true, &z2->props);
 		if (!z2->props.max_x || !z2->props.max_y)
 			return -EINVAL;
+		error = apple_z2_alloc_pen(z2, dev);
+		if (error)
+			return error;
 		error = input_mt_init_slots(z2->input_dev, APPLE_Z2_J172_MAX_CONTACTS,
 					    INPUT_MT_DIRECT | INPUT_MT_DROP_UNUSED);
 		if (error)
@@ -6680,6 +6809,9 @@ static int apple_z2_probe(struct spi_device *spi)
 
 	if (apple_z2_uses_ipad_protocol(z2)) {
 		slots = APPLE_Z2_J172_MAX_CONTACTS;
+		error = apple_z2_alloc_pen(z2, dev);
+		if (error)
+			return error;
 	} else if (apple_z2_uses_n1(z2)) {
 		slots = apple_z2_is_j72(z2) ? APPLE_Z2_J72_MAX_CONTACTS :
 			APPLE_Z2_CLASSIC_MAX_CONTACTS;
@@ -6699,12 +6831,50 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (error)
 		return dev_err_probe(dev, error,
 				     "unable to register input device\n");
+	if (z2->pen_dev) {
+		error = input_register_device(z2->pen_dev);
+		if (error)
+			return dev_err_probe(dev, error,
+					     "unable to register pen device\n");
+		z2->pen_registered = true;
+	}
 
 	usleep_range(5000, 10000);
 	error = apple_z2_boot(z2);
 	if (error)
 		apple_z2_j171a_disable_supplies(z2);
 	return error;
+}
+
+/*
+ * Every board with the float contact format takes an Apple Pencil. Its tip
+ * is a pen device beside the touchscreen, on the same parent and phys, so
+ * libinput pairs them and ignores the hand while the pen is in range. Palm
+ * contacts carry MT_TOOL_PALM.
+ */
+static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
+{
+	struct input_dev *pen;
+
+	input_set_abs_params(z2->input_dev, ABS_MT_TOOL_TYPE, 0, MT_TOOL_MAX,
+			     0, 0);
+
+	pen = devm_input_allocate_device(dev);
+	if (!pen)
+		return -ENOMEM;
+	pen->name = devm_kasprintf(dev, GFP_KERNEL, "%s Pen", z2->info->name);
+	if (!pen->name)
+		return -ENOMEM;
+	pen->phys = z2->input_dev->phys;
+	pen->id.bustype = BUS_SPI;
+	__set_bit(INPUT_PROP_DIRECT, pen->propbit);
+	input_set_capability(pen, EV_KEY, BTN_TOOL_PEN);
+	input_set_capability(pen, EV_KEY, BTN_TOUCH);
+	input_set_abs_params(pen, ABS_X, 0, 0, 0, 0);
+	input_set_abs_params(pen, ABS_Y, 0, 0, 0, 0);
+	touchscreen_parse_properties(pen, false, &z2->pen_props);
+	z2->pen_dev = pen;
+	return 0;
 }
 
 static void apple_z2_stop(struct apple_z2 *z2)
