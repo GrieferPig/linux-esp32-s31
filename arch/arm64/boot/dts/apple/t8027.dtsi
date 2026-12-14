@@ -1133,6 +1133,51 @@
 			power-domains = <&ps_apcie_gp>;
 			status = "disabled";
 		};
+
+		/*
+		 * The display pipe (ADT disp0, displayport0 and its eDP link to
+		 * the panel's Parade DP825): its register block read through the
+		 * first view and written through the mirror 0x200000 in, the
+		 * DisplayPort transmitter, and the PMGR power-state words of
+		 * DISP0_FE, DISP0_BE, DP, DISP0_GP0, DISP0_GP1 and DISP0_PPP,
+		 * which the driver clock-gates itself while the panel is off.
+		 * Interrupt 314 (the ADT's third) is the frame interrupt.
+		 */
+		disp0: display-pipe@230000000 {
+			compatible = "apple,t8027-display-pipe";
+			reg = <0x2 0x30000000 0x0 0x200000>,
+			      <0x2 0x30200000 0x0 0xf0000>,
+			      <0x2 0x30500000 0x0 0x4000>,
+			      <0x2 0x3b080348 0x0 0x30>;
+			reg-names = "read", "write", "dptx", "ps";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 314 IRQ_TYPE_LEVEL_HIGH>;
+			status = "disabled";
+		};
+
+		/*
+		 * The external display pipe behind the USB-C port's DisplayPort
+		 * alternate mode (ADT dispext0, dart-dispext0, ext-displayport0
+		 * and ext-dp-phy0), its PMGR power-state words (DISPEXT_FE to
+		 * DISPEXT_DSC), PLL and clock registers. The driver runs the
+		 * DART itself. The SIO channel feeds the transmitter's audio.
+		 */
+		dispext: display-pipe@232000000 {
+			compatible = "apple,t8027-dispext";
+			reg = <0x2 0x32000000 0x0 0x400000>,
+			      <0x2 0x32704000 0x0 0x4000>,
+			      <0x2 0x32500000 0x0 0x4000>,
+			      <0x2 0x32580000 0x0 0x4000>,
+			      <0x2 0x3b080378 0x0 0x38>,
+			      <0x2 0x3b018000 0x0 0x40>,
+			      <0x2 0x3b040000 0x0 0x100>;
+			reg-names = "pipe", "dart", "dptx", "phy", "ps", "pll", "clk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 331 IRQ_TYPE_LEVEL_HIGH>;
+			dmas = <&sio 0x66>;
+			dma-names = "tx";
+			status = "disabled";
+		};
 	};
 
 	timer {
