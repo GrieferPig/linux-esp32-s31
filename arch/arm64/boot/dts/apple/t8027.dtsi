@@ -1060,13 +1060,6 @@
 			power-domains = <&ps_ans2>;
 		};
 
-		/*
-		 * ANS2 NVMe controller. The empty apple,write-ranges refuses
-		 * every write, discard and mutating admin command: namespace 1
-		 * is iPadOS's APFS container, and no write through this driver
-		 * has been tested on a T8027 board yet. A board opens it only
-		 * after such a test.
-		 */
 		nvme@27acc0000 {
 			compatible = "apple,t8027-nvme-ans2", "apple,t8020-nvme-ans2";
 			reg = <0x2 0x7acc0000 0x0 0x60000>,
@@ -1079,7 +1072,6 @@
 			power-domains = <&ps_ans2>, <&ps_apcie_st>;
 			power-domain-names = "ans", "apcie0";
 			resets = <&ps_ans2>;
-			apple,write-ranges;
 		};
 
 		dart_apcie0: iommu@601008000 {
