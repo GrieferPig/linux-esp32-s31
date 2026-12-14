@@ -60,6 +60,8 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, g.blocks, 1056U);
 	KUNIT_EXPECT_EQ(test, g.slc_pages, 128U);
 	KUNIT_EXPECT_FALSE(test, h2fmi_geometry_writable(&g));
+	/* The package takes 49 alone as erased, on any SoC (linux#333). */
+	KUNIT_EXPECT_TRUE(test, h2fmi_clean_by_status_package(&g));
 	KUNIT_EXPECT_EQ(test, h2fmi_bad_block_bytes(&g), 132U);
 	KUNIT_ASSERT_EQ(test, h2fmi_page_row(&g, 1, 1055, 255, &row), 0);
 	KUNIT_EXPECT_EQ(test, row, 0xc1fffU);
@@ -70,9 +72,11 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	h2fmi_test_params(params, ppn_16gb);
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
+	KUNIT_EXPECT_FALSE(test, h2fmi_clean_by_status_package(&g));
 	h2fmi_test_params(params, ppn_64gb);
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
+	KUNIT_EXPECT_FALSE(test, h2fmi_clean_by_status_package(&g));
 }
 
 static void h2fmi_invalid_geometry_test(struct kunit *test)

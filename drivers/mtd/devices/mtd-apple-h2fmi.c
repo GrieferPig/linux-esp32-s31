@@ -1430,7 +1430,8 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
  * block the VFL lists.  iBEC (N42 12H321, single-page PPN read at
  * 0xbff09810, status switch at 0xbff09914) never looks at the data of a 49
  * page: 40 is good, 42 good with a refresh note, 43..45 an error, 49
- * "clean".  Where clean_by_status is set (read-only S5L8950X only), do the
+ * "clean".  Where clean_by_status is set (read-only: the S5L8950X, or the SanDisk
+ * package wherever it is fitted, h2fmi_clean_by_status_package()), do the
  * same: the page is erased and its data and metadata read as FF.  The first
  * few such pages are logged with what the data phase really held.
  * Caller holds b->lock.
@@ -1485,9 +1486,11 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 	if (!ret && h2fmi_page_status(st) >= 0) {
 		if (st == PPN_ST_ERASED &&
 		    memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
-		    !h2fmi_clean_by_status(fmi, b, row))
+		    !h2fmi_clean_by_status(fmi, b, row)) {
+			dev_err_ratelimited(fmi->dev, "%s: row %08x: status 49 with data that is not erased\n",
+					    mtd->name, row);
 			ret = -EBADMSG;
-		else
+		} else
 			h2fmi_split_page(b->page, data, oob);
 	}
 	mutex_unlock(&b->lock);
@@ -1525,12 +1528,21 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	ret = h2fmi_read_raw_page(fmi, b, row, status);
 	if (!ret && h2fmi_page_status(*status) >= 0) {
 		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
-		    !h2fmi_clean_by_status(fmi, b, row))
+		    !h2fmi_clean_by_status(fmi, b, row)) {
+			dev_warn_ratelimited(fmi->dev,
+					     "bus %u CAU %u block %u page %u%s: status 49 with data that is not erased\n",
+					     bus, cau, block, page, context ? " (SLC)" : "");
 			ret = -EIO;
-		else
+		} else {
 			h2fmi_split_page(b->page, data, oob);
+		}
 	} else if (!ret && *status != PPN_ST_RETIRED) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: page status %#04x\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", *status);
 		ret = -EIO;
+	} else if (ret) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: read failed (%d)\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", ret);
 	}
 	mutex_unlock(&b->lock);
 	return ret;
@@ -2039,6 +2051,8 @@ static int h2fmi_probe(struct platform_device *pdev)
 	}
 	if (!h2fmi_geometry_writable(&fmi->bus[0].geometry))
 		fmi->read_only = true;
+	if (fmi->read_only && h2fmi_clean_by_status_package(&fmi->bus[0].geometry))
+		fmi->clean_by_status = true;
 	h2fmi_dma_init(pdev, fmi, soc);
 	fmi->ndies = H2FMI_BUSES * fmi->bus[0].geometry.caus;
 	fmi->mtd = devm_kcalloc(&pdev->dev, fmi->ndies, sizeof(*fmi->mtd), GFP_KERNEL);
