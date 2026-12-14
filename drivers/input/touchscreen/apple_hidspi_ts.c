@@ -1702,6 +1702,27 @@ static int ahts_probe(struct spi_device *spi)
 	return 0;
 }
 
+/*
+ * A restart may hand the phone to another kernel (kexec) with the pads and
+ * the rails as this one leaves them. Left alone, the controller keeps running
+ * and its interrupt can stay armed at the pin: disable_irq() may leave a line
+ * unmasked until it next fires. The next kernel could then take that
+ * interrupt before it has anything to read the report and quiet the line.
+ * Freeing the interrupt masks it at the pin, and the controller goes into
+ * reset with its supplies off before those shut down themselves.
+ */
+static void ahts_shutdown(struct spi_device *spi)
+{
+	struct apple_hidspi_ts *ts = spi_get_drvdata(spi);
+
+	ahts_stop_reports(ts);
+	if (!ts->polled)
+		devm_free_irq(&spi->dev, spi->irq, ts);
+	ts->retained = false;
+	ts->kept = false;
+	ahts_power_off(ts);
+}
+
 static int ahts_suspend_common(struct device *dev, bool retain)
 {
 	struct apple_hidspi_ts *ts = dev_get_drvdata(dev);
@@ -2081,6 +2102,7 @@ static struct spi_driver ahts_driver = {
 	},
 	.id_table = ahts_spi_id,
 	.probe = ahts_probe,
+	.shutdown = ahts_shutdown,
 };
 module_spi_driver(ahts_driver);
 
