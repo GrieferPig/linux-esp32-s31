@@ -30,6 +30,7 @@ properties:
           - apple,j99a-touchscreen
           - apple,j171a-touchscreen
           - apple,j172-touchscreen
+          - apple,j417-touchscreen
           - apple,j207-touchscreen
           - apple,j208-touchscreen
           - apple,j320-touchscreen
@@ -272,6 +273,7 @@ allOf:
           enum:
             - apple,j171a-touchscreen
             - apple,j320-touchscreen
+            - apple,j417-touchscreen
     then:
       properties:
         pinctrl-names:
