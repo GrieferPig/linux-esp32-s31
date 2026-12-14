@@ -48,6 +48,7 @@ MODULE_PARM_DESC(max_pstate, "highest GPU pstate, 1 (316 MHz) to 6 (1098 MHz)");
 #define CH_DEVCTRL		12
 #define CH_EVENT		13
 #define CH_KTRACE		15
+#define CH_STATS		16
 #define NR_CHANNELS		17
 
 #define ASC_CPU_CONTROL		0x44
@@ -322,11 +323,16 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	put_unaligned_le64(1, init + 0x14 * 8);
 }
 
-/* Event and KTrace: mark everything read, so the rings never fill. */
+/*
+ * Event, KTrace and statistics: mark everything read, so the rings never
+ * fill. With the statistics ring full (the firmware adds an entry every
+ * 16 ms while the GPU is on) every further entry costs a message to the
+ * host, 60 interrupts a second with nothing to do.
+ */
 static void agx_drain(struct agx_device *agx)
 {
 	static const struct { int ch; u32 count; } rings[] = {
-		{ CH_EVENT, 0x100 }, { CH_KTRACE, 0x200 },
+		{ CH_EVENT, 0x100 }, { CH_KTRACE, 0x200 }, { CH_STATS, 0x100 },
 	};
 	int i;
 
