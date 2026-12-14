@@ -477,6 +477,13 @@
  * PMGR touch clock; SPI3 sends through SmartIO, endpoint 0x1a. Its firmware's configuration is the iPad 8's: Z2, SPI
  * mode 3, a 41 ns clock period, so the iPad 8's SPI speed applies. Each
  * board names the firmware of its personality and the panel's size.
+ *
+ * The controller reports in the panel's portrait orientation; the
+ * framebuffer is the landscape one. Apple's data gives no orientation
+ * (the ADT multi-touch node and the firmware's configuration carry none,
+ * and every board's /chosen has display-rotation 0), and the four
+ * boards' multi-touch nodes are the same but for the personality, so
+ * the 12.9-inch boards take the axes the J417 runs with.
  */
 &smc {
 	regulators {
@@ -527,6 +534,7 @@
 		ana-supply = <&touch_ana>;
 		core-supply = <&touch_ldo>;
 		clocks = <&touchclk>;
-		status = "disabled";
+		touchscreen-inverted-x;
+		touchscreen-swapped-x-y;
 	};
 };

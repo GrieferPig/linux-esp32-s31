@@ -30,7 +30,11 @@
 };
 
 /*
- * Touch (personality K1F18,5, Firmware/J420_Multitouch.im4p) stays off: the
- * controller's orientation against this board's framebuffer is not
- * established, so its size and axis properties cannot be set yet.
+ * Touch personality K1F18,5 (Firmware/J420_Multitouch.im4p, the same on
+ * the J420 and J421), on the 2048x2732 portrait panel.
  */
+&touchscreen {
+	firmware-name = "apple/dfrmtfw-j42x-k1f18-5.bin";
+	touchscreen-size-x = <2048>;
+	touchscreen-size-y = <2732>;
+};
