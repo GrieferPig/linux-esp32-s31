@@ -152,6 +152,12 @@ struct apple_h11p_soc {
 	int connector_type;
 	/* idle subframes to set, or -1 to leave iBoot's refresh rate */
 	int idle_subframes;
+	/*
+	 * Stop the plane while the screen is off and power the pipe down for
+	 * system sleep; elsewhere a blanked screen keeps scanning out, as it
+	 * always has.
+	 */
+	bool screen_off_power;
 };
 
 static const struct apple_h11p_boot_format apple_h11p_t8020_formats[] = {
@@ -175,6 +181,7 @@ static const struct apple_h11p_soc apple_h11p_t8027 = {
 	.num_formats = ARRAY_SIZE(apple_h11p_t8027_formats),
 	.connector_type = DRM_MODE_CONNECTOR_eDP,
 	.idle_subframes = 0,
+	.screen_off_power = true,
 };
 
 /* sRGB to linear */
@@ -269,6 +276,7 @@ static const u32 apple_h11p_srgb_degamma[GP_DEGAMMA_ENTRIES] = {
 
 struct apple_h11p {
 	struct drm_device drm;
+	const struct apple_h11p_soc *soc;
 	struct drm_simple_display_pipe pipe;
 	struct drm_connector connector;
 	struct drm_display_mode mode;
@@ -955,8 +963,10 @@ static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * and the transmitter must not stall while the chain is still clocked.
 	 */
 	if (!h11p->panel_supply) {
-		apple_h11p_scanout(h11p, false);
-		apple_h11p_commit(h11p);
+		if (h11p->soc->screen_off_power) {
+			apple_h11p_scanout(h11p, false);
+			apple_h11p_commit(h11p);
+		}
 		return;
 	}
 	msleep(H11P_PANEL_OFF_DELAY_MS);
@@ -1322,6 +1332,7 @@ static int apple_h11p_probe(struct platform_device *pdev)
 		return PTR_ERR(h11p);
 
 	drm = &h11p->drm;
+	h11p->soc = soc;
 	platform_set_drvdata(pdev, h11p);
 
 	h11p->backlight = devm_of_find_backlight(&pdev->dev);
@@ -1561,7 +1572,11 @@ static void apple_h11p_shutdown(struct platform_device *pdev)
 static int apple_h11p_suspend(struct device *dev)
 {
 	struct apple_h11p *h11p = dev_get_drvdata(dev);
-	int ret = drm_mode_config_helper_suspend(&h11p->drm);
+	int ret;
+
+	if (!h11p->soc->screen_off_power)
+		return 0;
+	ret = drm_mode_config_helper_suspend(&h11p->drm);
 
 	/* the chain should sleep too: do now what the delayed work would later */
 	if (!ret && cancel_delayed_work_sync(&h11p->gate_work)) {
@@ -1575,6 +1590,8 @@ static int apple_h11p_resume(struct device *dev)
 {
 	struct apple_h11p *h11p = dev_get_drvdata(dev);
 
+	if (!h11p->soc->screen_off_power)
+		return 0;
 	return drm_mode_config_helper_resume(&h11p->drm);
 }
 
