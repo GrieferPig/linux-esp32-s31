@@ -684,7 +684,7 @@ static void sftl_test_reject_incomplete_or_ambiguous(struct kunit *test)
 		SFTL_CHECKPOINT_COPY, SFTL_LANE_COPY, SFTL_BOOTSTRAP_DUPLICATE,
 		SFTL_INCOMPLETE_CONTEXT, SFTL_JOURNAL_GAP,
 		SFTL_JOURNAL_DUPLICATE, SFTL_BAD_FOOTER,
-		SFTL_READ_FAILURE, SFTL_REFRESH, SFTL_UNKNOWN_STATUS,
+		SFTL_READ_FAILURE, SFTL_UNKNOWN_STATUS,
 		SFTL_TORN_FOOTER,
 	};
 	unsigned int i;
@@ -699,6 +699,32 @@ static void sftl_test_reject_incomplete_or_ambiguous(struct kunit *test)
 		KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
 		apple_sftl_free(sftl);
 	}
+}
+
+/*
+ * A page the package wants rewritten (42) holds good data: the load reads
+ * it, and a disk with a writer notes its block for a refresh; one without
+ * leaves it to iOS.
+ */
+static void sftl_test_refresh_page(struct kunit *test)
+{
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_REFRESH);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.refresh_due, 1U);
+	KUNIT_EXPECT_EQ(test, info.refreshed, 0U);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->ops.program_page = NULL;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_EQ(test, info.refresh_due, 0U);
+	apple_sftl_free(sftl);
 }
 
 static int sftl_test_slc_erase(void *priv, const struct apple_sftl_vfl_member *m)
@@ -4455,6 +4481,7 @@ struct t16_fixture {
 	u16 base_spare;		/* a blank second site the base names, as 13G36 on the P105 */
 	DECLARE_BITMAP(wiped, T16_BLOCKS);	/* erased by the writer */
 	u32 erases, last_erased;
+	u32 unerased_programs;	/* clean by status: programs into a block not erased first */
 	/* Pages the writer programmed, over the synthetic medium, in two blocks. */
 	u8 *store[2];
 	u16 store_block[2];
@@ -5008,6 +5035,11 @@ static int t16_program_page(void *priv, unsigned int bus, unsigned int cau,
 
 	if (bus >= 2 || cau >= 2 || block >= f->blocks || page >= T16_PAGES)
 		return -EINVAL;
+	/* A page the package calls clean may hold data: the writer erases first. */
+	if (f->provider.clean_by_status && !test_bit(block, f->wiped)) {
+		f->unerased_programs++;
+		return -EIO;
+	}
 	page_buf = kmalloc(APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
 	if (!page_buf)
 		return -ENOMEM;
@@ -6120,64 +6152,64 @@ static int t16_no_program(void *priv, unsigned int bus, unsigned int cau,
 /*
  * The 1056-block SanDisk package on the iPad mini 1: units carry 1046 or
  * 1047 superblocks in their VFL header (Project Cascadia's reader takes the
- * header's), and its pages may ask to be refreshed. A read-only disk loads
- * with the header's count and reads such pages; a header far from the
- * profile is still refused, and a disk with a writer keeps both rules.
+ * header's), and its pages may ask to be refreshed or be retired. A disk
+ * loads with the header's count, reads such pages and passes over a block
+ * whose first page is retired, with a writer as without one (linux#333);
+ * a header far from the profile is still refused.
  */
 static void sftl_test_n42_sandisk_read_only(struct kunit *test)
 {
 	struct t16_fixture *f = t16_fixture(test);
 	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	unsigned int writer;
 
 	KUNIT_ASSERT_NOT_NULL(test, f);
 	f->legacy = true;
 	f->provider.blocks = N42_BLOCKS;
 	f->blocks = N42_BLOCKS;
 	f->vfl_block = N42_BLOCKS - 1;
-	f->subblocks = N42_SUBBLOCKS + 1;
-	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
-	t16_expect_page(test, sftl, 0, 'o', 0);
-	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
-	apple_sftl_free(sftl);
+	for (writer = 0; writer < 2; writer++) {
+		f->ops.program_page = writer ? t16_no_program : NULL;
+		f->subblocks = N42_SUBBLOCKS + 1;
+		f->refresh = false;
+		f->retired_block = 0;
+		sftl = NULL;
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		t16_expect_page(test, sftl, 0, 'o', 0);
+		t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.refresh_due, 0U);
+		apple_sftl_free(sftl);
 
-	f->refresh = true;
-	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
-	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
-	apple_sftl_free(sftl);
+		/* Refresh pages read; a writer notes their blocks. */
+		f->refresh = true;
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+		apple_sftl_get_info(sftl, &info);
+		if (writer)
+			KUNIT_EXPECT_GT(test, info.refresh_due, 0U);
+		else
+			KUNIT_EXPECT_EQ(test, info.refresh_due, 0U);
+		apple_sftl_free(sftl);
+		f->refresh = false;
 
-	/* With a writer: a refresh page stops the load, and so does a header
-	 * whose count is not the measured one.
-	 */
-	f->ops.program_page = t16_no_program;
-	f->subblocks = N42_SUBBLOCKS;
-	sftl = NULL;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EIO);
-	f->refresh = false;
-	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
-	apple_sftl_free(sftl);
-	sftl = NULL;
-	f->subblocks = N42_SUBBLOCKS + 1;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+		/* A block the package retired, which the VFL still lists. */
+		f->subblocks = N42_SUBBLOCKS;
+		f->retired_block = 300;
+		KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+		t16_expect_page(test, sftl, 0, 'o', 0);
+		t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+		apple_sftl_get_info(sftl, &info);
+		KUNIT_EXPECT_EQ(test, info.package_retired, 1U);
+		apple_sftl_free(sftl);
+		f->retired_block = 0;
 
-	/* A block the package retired, which the VFL still lists: a read-only
-	 * scan takes it as holding no records; with a writer it is an error.
-	 */
-	f->ops.program_page = NULL;
-	f->subblocks = N42_SUBBLOCKS;
-	f->retired_block = 300;
-	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
-	t16_expect_page(test, sftl, 0, 'o', 0);
-	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
-	apple_sftl_free(sftl);
-	sftl = NULL;
-	f->ops.program_page = t16_no_program;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EIO);
-	f->ops.program_page = NULL;
-	f->retired_block = 0;
-	f->subblocks = N42_SUBBLOCKS - 17;
-	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
-	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+		sftl = NULL;
+		f->subblocks = N42_SUBBLOCKS - 17;
+		KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
+		KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+	}
 }
 
 /*
@@ -6583,6 +6615,116 @@ static void t16_expect_save(struct kunit *test, struct t16_fixture *f, struct ap
 	apple_sftl_snapshot_free(snap);
 	if (site_out)
 		*site_out = site;
+}
+
+/* No page of the block was programmed by the writer. */
+static bool t16_block_unwritten(struct t16_fixture *f, u32 block)
+{
+	u32 i;
+
+	for (i = 0; i < T16_LANES * T16_PAGES; i++)
+		if (f->sparse[block * T16_LANES * T16_PAGES + i])
+			return false;
+	return true;
+}
+
+/*
+ * The SanDisk package on an iPad mini 1 (P105) is written as on the iPhone
+ * 5, with the provider taking status 49 alone as erased: the writer erases
+ * every block before its first program, never touches a block whose first
+ * page the package retired, and keeps working through saves and reclaim.
+ */
+static void sftl_test_n42_sandisk_p105_writer(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, N42_FILL_FIRST, N42_FILL_BLOCKS);
+	u32 rounds = 2 * (N42_FILL_BLOCKS - 1) * 1008 / N42_FILL_SET + 1, round;
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->provider.clean_by_status = true;
+	f->retired_block = N42_FILL_FIRST;
+	data = kunit_kmalloc(test, 4 * 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.package_retired, 1U);
+	KUNIT_EXPECT_EQ(test, info.free_dirty, N42_FILL_BLOCKS - 1);
+	for (round = 0; round < rounds; round++)
+		KUNIT_ASSERT_EQ(test, t16_write_round(sftl, data, round), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.saves, 1U);
+	KUNIT_EXPECT_GT(test, info.reclaimed, 0U);
+	KUNIT_EXPECT_EQ(test, f->unerased_programs, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(N42_FILL_FIRST, f->wiped));
+	KUNIT_EXPECT_TRUE(test, t16_block_unwritten(f, N42_FILL_FIRST));
+	t16_expect_round(test, sftl, data, rounds - 1, false);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_EQ(test, info.journal_sequence, info.checkpoint_sequence);
+	t16_expect_round(test, sftl, data, rounds - 1, false);
+	t16_expect_save(test, f, sftl, NULL);
+	apple_sftl_free(sftl);
+}
+
+/*
+ * A unit whose VFL header counts 1047 superblocks, one more than the
+ * profile, and whose pages ask to be refreshed: the writer loads it, moves
+ * the live pages of a closed block with refresh pages to its open block,
+ * and leaves the superblock past the profile's count alone, whose blocks
+ * the provider keeps.
+ */
+static void sftl_test_n42_sandisk_refresh(struct kunit *test)
+{
+	struct t16_fixture *f = t16_n42_writer(test, 0, 0);
+	struct apple_sftl *sftl = NULL;
+	struct apple_sftl_info info;
+	u32 lba;
+	u8 *data;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->provider.clean_by_status = true;
+	f->subblocks = N42_SUBBLOCKS + 1;
+	f->refresh = true;
+	data = kunit_kmalloc(test, 4096, GFP_KERNEL);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_EQ(test, t16_load_saving(f, &sftl), 0);
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_ASSERT_FALSE(test, info.read_only);
+	KUNIT_EXPECT_GT(test, info.refresh_due, 0U);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_block_has_live_mapping(sftl, T16_OLD));
+	for (lba = 0; lba < 8; lba++) {
+		memset(data, 'w', 4096);
+		put_unaligned_le32(T16_NEXT_LBA + 500 + lba, data);
+		KUNIT_ASSERT_EQ(test, apple_sftl_write(sftl, T16_NEXT_LBA + 500 + lba, data, 1), 0);
+	}
+	apple_sftl_get_info(sftl, &info);
+	KUNIT_EXPECT_GE(test, info.refreshed, 1U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, T16_OLD));
+	KUNIT_EXPECT_EQ(test, f->unerased_programs, 0U);
+	KUNIT_EXPECT_FALSE(test, test_bit(N42_SUBBLOCKS, f->wiped));
+	KUNIT_EXPECT_TRUE(test, t16_block_unwritten(f, N42_SUBBLOCKS));
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
+	KUNIT_ASSERT_EQ(test, apple_sftl_seal(sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+
+	f->refresh = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_block_has_live_mapping(sftl, T16_OLD));
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, 1023, 'o' + 1023 % 7, 1023);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	t16_expect_page(test, sftl, T16_NEXT_LBA + 507, 'w', T16_NEXT_LBA + 507);
+	apple_sftl_free(sftl);
 }
 
 /*
@@ -7702,6 +7844,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_scan_after_open_lane_hole),
 	KUNIT_CASE(sftl_test_runtime_failure_stops_reads),
 	KUNIT_CASE(sftl_test_reject_incomplete_or_ambiguous),
+	KUNIT_CASE(sftl_test_refresh_page),
 	KUNIT_CASE(sftl_test_trim_then_overwrite),
 	KUNIT_CASE(sftl_test_live_refs_release_after_publish),
 	KUNIT_CASE(sftl_test_live_refs_keep_partially_mapped_block),
@@ -7748,6 +7891,8 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE_SLOW(sftl_test_n42_trim_fill),
 	KUNIT_CASE(sftl_test_64gb_8k_reuse_blank_dirty),
 	KUNIT_CASE(sftl_test_n42_sandisk_read_only),
+	KUNIT_CASE(sftl_test_n42_sandisk_p105_writer),
+	KUNIT_CASE(sftl_test_n42_sandisk_refresh),
 	{}
 };
 
