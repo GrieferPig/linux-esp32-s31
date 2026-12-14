@@ -1242,6 +1242,46 @@ bool pvr_apple_fence_faulted(struct dma_fence *base)
 	return READ_ONCE(fence->firmware_fault);
 }
 
+/**
+ * pvr_apple_mark_guilty() - Mark the context whose job hung the GPU
+ * @pvr_dev: Target device.
+ * @fence: Hardware fence of the job whose scheduler timed out.
+ * @ctx: That job's context.
+ *
+ * Each queue's scheduler times out on its own, so the job that timed out
+ * may be one that waited on a firmware ring behind another context's hung
+ * job. An engine runs its jobs in order: the oldest pending one on @fence's
+ * engine is the one the GPU is stuck on. Its context accepts no more jobs
+ * (its owner sees the device lost); the others only lose the jobs that the
+ * reset cancels. With no such job, @ctx is the guilty one.
+ */
+void pvr_apple_mark_guilty(struct pvr_device *pvr_dev, struct dma_fence *fence,
+			   struct pvr_context *ctx)
+{
+	struct pvr_apple *apple = to_apple(pvr_dev);
+	u64 engine = fence && fence->ops == &pvr_apple_fence_ops ?
+		     fence->context - apple->fence_context : APPLE_ENGINES;
+	struct pvr_apple_fence *head;
+	unsigned long flags;
+
+	spin_lock_irqsave(&apple->fence_lock, flags);
+	head = engine < APPLE_ENGINES ?
+	       list_first_entry_or_null(&apple->pending[engine], struct pvr_apple_fence, node) :
+	       NULL;
+	/* a fence with a scheduler is a queue's job (pvr_apple_fence_bind()) */
+	if (head && head->sched && &head->base != fence) {
+		struct pvr_queue *queue = container_of(head->sched, struct pvr_queue, scheduler);
+
+		atomic_set(&queue->ctx->faulty, 1);
+		if (queue->ctx != ctx)
+			drm_warn(from_pvr_device(pvr_dev),
+				 "Apple GPU job of another context hung: this one goes on\n");
+	} else {
+		atomic_set(&ctx->faulty, 1);
+	}
+	spin_unlock_irqrestore(&apple->fence_lock, flags);
+}
+
 /* Bind only hardware fences returned by a successful Apple submission. */
 void pvr_apple_fence_bind(struct pvr_device *pvr_dev, struct dma_fence *base,
 			  struct drm_gpu_scheduler *sched)
