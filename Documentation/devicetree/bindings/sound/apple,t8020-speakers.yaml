@@ -10,15 +10,25 @@ maintainers:
   - Henrik Klee <henrik@goat-code.com>
 
 description: |
-  The speakers of an A12 device: one MCA cluster's front end, which moves
-  the samples, linked to the switch port its amplifiers (or the codec in
-  front of them) listen on, in TDM slots of a DSP_A frame at 48 kHz.
+  The speakers of an A12 or A12X/Z device: one MCA cluster's front end,
+  which moves the samples, linked to the switch ports its amplifiers (or
+  the codec in front of them) listen on, in TDM slots of a frame at 48 kHz,
+  DSP_A unless dai-format says otherwise. Amplifiers on several ports (the
+  2020 iPad Pro's eight, four on each of two ports) take a back end per
+  port, listed after the front end, with their amplifiers in codec@N for
+  back end N.
   Optionally also a microphone: another cluster's front end, receiving from
   the switch port a codec sends its recording on, with its own frame layout.
 
 properties:
   compatible:
     const: apple,t8020-speakers
+
+  '#address-cells':
+    const: 1
+
+  '#size-cells':
+    const: 0
 
   model:
     $ref: /schemas/types.yaml#/definitions/string
@@ -40,26 +50,39 @@ properties:
       The codec in front of the amplifiers drives the port's bit clock and
       frame (as the iPhone XR's CS42L75 does); otherwise the MCA does.
 
+  dai-format:
+    enum: [i2s, left_j, dsp_a]
+    description:
+      The frame format of the front and back ends, with bitclock-inversion
+      and frame-inversion. Without it, DSP_A as the A12 phones run it.
+
+  bitclock-inversion:
+    type: boolean
+
+  frame-inversion:
+    type: boolean
+
+  aux-devs:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    description: Auxiliary devices of the card, such as boost converters.
+
+  audio-routing:
+    $ref: /schemas/types.yaml#/definitions/non-unique-string-array
+    description:
+      Pairs of sink and source widgets, such as an amplifier's output and
+      the boost converter that supplies it.
+
   cpu:
     type: object
     additionalProperties: false
     properties:
       sound-dai:
-        description: The MCA front end, followed by one or two switch port back ends.
+        description:
+          The MCA front end, then the back end of each switch port the
+          amplifiers listen on.
         minItems: 2
-        maxItems: 3
+        maxItems: 5
       dai-tdm-slot-tx-mask: true
-    required:
-      - sound-dai
-
-  codec:
-    type: object
-    additionalProperties: false
-    properties:
-      sound-dai:
-        minItems: 1
-      dai-tdm-slot-tx-mask: true
-      dai-tdm-slot-rx-mask: true
     required:
       - sound-dai
 
@@ -103,13 +126,27 @@ properties:
       - cpu
       - codec
 
+patternProperties:
+  '^codec(@[0-3])?$':
+    type: object
+    additionalProperties: false
+    description: The amplifiers of back end N (codec alone is back end 0).
+    properties:
+      reg:
+        maximum: 3
+      sound-dai:
+        minItems: 1
+      dai-tdm-slot-tx-mask: true
+      dai-tdm-slot-rx-mask: true
+    required:
+      - sound-dai
+
 required:
   - compatible
   - apple,bclk-ratio
   - apple,tdm-slots
   - apple,tdm-slot-width
   - cpu
-  - codec
 
 additionalProperties: false
 
@@ -146,5 +183,36 @@ examples:
             codec {
                 sound-dai = <&audio_codec>;
             };
+        };
+    };
+  - |
+    sound {
+        compatible = "apple,t8020-speakers";
+        model = "iPad Pro Speakers";
+        #address-cells = <1>;
+        #size-cells = <0>;
+        apple,bclk-ratio = <256>;
+        apple,tdm-slots = <16>;
+        apple,tdm-slot-width = <16>;
+        dai-format = "i2s";
+        bitclock-inversion;
+        frame-inversion;
+        aux-devs = <&boost_m>, <&boost_s>;
+        audio-routing = "CN Left Woofer SPK", "Boost Master VBST",
+                        "FH Left Woofer SPK", "Boost Master VBST";
+
+        cpu {
+            sound-dai = <&mca 7>, <&mca 1>, <&mca 2>;
+            dai-tdm-slot-tx-mask = <1 1 1 1>;
+        };
+
+        codec@0 {
+            reg = <0>;
+            sound-dai = <&amp_cn_lw>;
+        };
+
+        codec@1 {
+            reg = <1>;
+            sound-dai = <&amp_fh_lw>;
         };
     };
