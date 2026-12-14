@@ -4,9 +4,10 @@
  *
  * Offsets, parent links, and always-on flags are derived from the public
  * iPadOS 18.6.2 (22G100) J320 and J420 device trees (identical PMGR tables).
- * Blocks without wired consumers (such as ISP, VENC, AVD, ANE)
- * are omitted until their drivers are brought up so Linux does not
- * power-gate firmware-managed domains as unused.
+ * Blocks without wired consumers (such as VENC and ANE) are omitted until
+ * their drivers are brought up so Linux does not power-gate
+ * firmware-managed domains as unused; the cameras' are described so that
+ * it does.
  */
 
 &pmgr {
@@ -163,6 +164,46 @@
 		#reset-cells = <0>;
 		label = "pms";
 		apple,always-on;
+	};
+
+	/*
+	 * The cameras' blocks: iBoot leaves them on and nothing drives them
+	 * yet, so Linux switches them off as unused (55 mW on a J417).
+	 */
+	ps_ispsens0: power-controller@80140 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80140 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ispsens0";
+	};
+
+	ps_ispsens1: power-controller@80148 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80148 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ispsens1";
+	};
+
+	ps_ispsens2: power-controller@80150 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80150 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ispsens2";
+	};
+
+	ps_ispsens3: power-controller@80158 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80158 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "ispsens3";
 	};
 
 	ps_pcie_ref: power-controller@80160 {
@@ -511,6 +552,15 @@
 		label = "rmx";
 	};
 
+	ps_mmx: power-controller@802f8 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x802f8 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "mmx";
+	};
+
 	ps_usb: power-controller@80300 {
 		compatible = "apple,t8027-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -685,6 +735,27 @@
 		 * put it to sleep: keep ps_gfx on across system sleep.
 		 */
 		apple,always-on;
+	};
+
+	ps_isp_sys: power-controller@80410 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80410 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "isp_sys";
+		power-domains = <&ps_rmx>;
+	};
+
+	/* The video decoder, under MMX */
+	ps_avd_sys: power-controller@80428 {
+		compatible = "apple,t8027-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80428 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "avd_sys";
+		power-domains = <&ps_mmx>;
 	};
 
 	ps_sep: power-controller@80600 {
