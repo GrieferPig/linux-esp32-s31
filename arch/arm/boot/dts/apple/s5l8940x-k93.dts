@@ -435,6 +435,10 @@
 				 * digitizer's y and screen y = its x, both growing,
 				 * no inversion */
 				touchscreen-swapped-x-y;
+				/* the 9.7" panel's active area, 147.8 x 197.1 mm,
+				 * in the digitizer's own (portrait) axes */
+				touchscreen-x-mm = <148>;
+				touchscreen-y-mm = <197>;
 			};
 		};
 
