@@ -434,7 +434,7 @@ struct h2fmi {
 	 * iBEC drives them (h2fmi_dma_init(), h2fmi_seq_init()). */
 	bool a6;
 	bool sdr_allowed;	/* the packages may be reset to SDR */
-	bool clean_by_status;	/* a 49 page is erased; bounded disturb if writable */
+	bool clean_by_status;	/* a 49 page is erased (h2fmi_clean_by_status()) */
 	unsigned int clean_logged;
 };
 
@@ -1839,46 +1839,30 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
 /*
  * A page the package reports clean (49) whose data phase was not all FF.
  * On the A5 an erased page always read back FF, and the driver insists on
- * it, since erase and program verification rely on it.  The iPhone 5's
- * SanDisk package does not: its first boot read 49 with other bytes on a
- * block the VFL lists.  iBEC (N42 12H321, single-page PPN read at
- * 0xbff09810, status switch at 0xbff09914) never looks at the data of a 49
- * page: 40 is good, 42 good with a refresh note, 43..45 an error, 49
- * "clean".  Where clean_by_status is set (the S5L8950X, or the SanDisk
- * package wherever it is fitted on a read-only instance,
+ * it, since erase and program verification rely on it.  The SanDisk
+ * package does not: the iPhone 5's first boot read 49 with other bytes on
+ * a block the VFL lists, and an iPad mini 1 with it did too.  iBEC (N42
+ * 12H321, single-page PPN read at 0xbff09810, status switch at 0xbff09914)
+ * never looks at the data of a 49 page: 40 is good, 42 good with a refresh
+ * note, 43..45 an error, 49 "clean".  Where clean_by_status is set (the
+ * S5L8950X, or the SanDisk package wherever it is fitted,
  * h2fmi_clean_by_status_package()), do the same: the page is erased and
- * its data and metadata read as FF.  An instance that also programs and
- * erases takes a 49 page as erased only when its data phase is within the
- * bounded read disturb of h2fmi_raw_page_erased_bounded(); one with more
- * than that is a programmed or torn page and is refused.  A read-only
- * instance changes nothing on the disk and takes 49 alone, as iBEC does.
- * The first few accepted pages and every refused one are logged with what
- * the data phase really held.
+ * its data and metadata read as FF.  The SFTL writer does not program such
+ * a page as it is: the provider says clean_by_status, and the writer
+ * erases a block before its first program.  The first few such pages are
+ * logged with what the data phase really held.
  * Caller holds b->lock.
  */
 static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row)
 {
 	unsigned int i, ff = 0, zero = 0;
-	bool bounded;
 
 	if (!fmi->clean_by_status)
 		return false;
-	/* Bounded where the instance also programs and erases. */
-	bounded = fmi->read_only ||
-		  h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, b->page,
-						 H2FMI_CLEAN_MAX_NON_FF_BYTES,
-						 H2FMI_CLEAN_MAX_ZERO_BITS);
-	if (!bounded || fmi->clean_logged < 8) {
+	if (fmi->clean_logged < 8) {
 		for (i = 0; i < H2FMI_PAGE_RAW; i++) {
 			ff += b->page[i] == 0xff;
 			zero += !b->page[i];
-		}
-		if (!bounded) {
-			dev_err(fmi->dev,
-				"row %08x status 49 refused: %u FF, %u 00 of %u bytes, data %16ph meta %16ph\n",
-				row, ff, zero, H2FMI_PAGE_RAW, b->page,
-				b->page + H2FMI_CHUNK_LO);
-			return false;
 		}
 		fmi->clean_logged++;
 		dev_dbg(fmi->dev,
@@ -2419,7 +2403,7 @@ static int h2fmi_ppn_read_pages(void *priv, struct apple_ppn_read *pages, unsign
 /* A sequencer exception can end the data stream before every row has
  * produced bytes. In that case the caller retries the window individually.
  * For exceptional rows of a completed stream use the canonical reader:
- * it owns retirement, uECC and the bounded clean-status normalization.
+ * it owns retirement, uECC and the clean-status normalization.
  */
 static int h2fmi_ppn_read_scan_pages(void *priv, struct apple_ppn_read *pages, unsigned int n)
 {
@@ -2667,6 +2651,7 @@ static int h2fmi_register_sftl(struct h2fmi *fmi)
 		.caus = g->caus,
 		.blocks = g->blocks,
 		.pages = g->pages,
+		.clean_by_status = fmi->clean_by_status,
 	};
 
 	/* The recovery supports the measured 64 GB and 16 GB profiles. */
@@ -3146,9 +3131,9 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, -EINVAL,
 					     "PPN package geometries disagree\n");
 	}
-	fmi->read_only = !h2fmi_instance_writable(&fmi->bus[0].geometry, fmi->a6);
+	fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry);
 	fmi->raw_read_only = fmi->read_only || soc->sftl_only;
-	if (fmi->read_only && h2fmi_clean_by_status_package(&fmi->bus[0].geometry))
+	if (h2fmi_clean_by_status_package(&fmi->bus[0].geometry))
 		fmi->clean_by_status = true;
 	if (fmi->a6) {
 		for (i = 0; i < H2FMI_BUSES; i++)

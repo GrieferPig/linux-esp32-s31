@@ -116,6 +116,9 @@ struct apple_sftl_info {
 	u32 reclaimed;		/* retired blocks it erased and reused */
 	u32 gc_victims;		/* partly live blocks it compacted */
 	u32 gc_moved;		/* logical pages those compactions moved */
+	u32 package_retired;	/* blocks whose first page the package retired (45) */
+	u32 refresh_due;	/* blocks with a page the package wants rewritten (42) */
+	u32 refreshed;		/* such blocks whose live pages the writer moved */
 	bool native_trim;	/* the layout's own FTL replays the TRIM records Linux writes */
 	u64 checkpoint_sequence;
 	u64 sequence;

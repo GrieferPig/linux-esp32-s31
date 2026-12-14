@@ -62,11 +62,11 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	KUNIT_EXPECT_EQ(test, g.caus, 2U);
 	KUNIT_EXPECT_EQ(test, g.blocks, 1056U);
 	KUNIT_EXPECT_EQ(test, g.slc_pages, 128U);
+	/* The package is programmed and erased on every SoC it is fitted
+	 * to, the iPad mini 1 (P105) as the iPhone 5, and takes 49 alone as
+	 * erased there (linux#333): its writer erases before it programs.
+	 */
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
-	/* Measured writable on the S5L8950X only: the iPad mini 1 reads it. */
-	KUNIT_EXPECT_TRUE(test, h2fmi_instance_writable(&g, true));
-	KUNIT_EXPECT_FALSE(test, h2fmi_instance_writable(&g, false));
-	/* The package takes 49 alone as erased, on any SoC (linux#333). */
 	KUNIT_EXPECT_TRUE(test, h2fmi_clean_by_status_package(&g));
 	KUNIT_EXPECT_EQ(test, h2fmi_bad_block_bytes(&g), 132U);
 	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1046U);
@@ -103,7 +103,6 @@ static void h2fmi_n42_geometry_test(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, h2fmi_parse_geometry(params, sizeof(params), &g), 0);
 	KUNIT_EXPECT_TRUE(test, h2fmi_geometry_writable(&g));
 	KUNIT_EXPECT_FALSE(test, h2fmi_clean_by_status_package(&g));
-	KUNIT_EXPECT_TRUE(test, h2fmi_instance_writable(&g, false));
 	/* The P105 limits are unchanged. */
 	KUNIT_EXPECT_EQ(test, h2fmi_program_block_limit(&g), 1062U);
 	KUNIT_EXPECT_EQ(test, h2fmi_erase_block_limit(&g), 1032U);
