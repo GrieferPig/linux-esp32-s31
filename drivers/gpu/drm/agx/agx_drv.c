@@ -1004,6 +1004,7 @@ static int agx_probe(struct platform_device *pdev)
 	mutex_init(&agx->ctx_lock);
 	mutex_init(&agx->q_lock);
 	mutex_init(&agx->dep_lock);
+	mutex_init(&agx->grow_lock);
 
 	agx->segs = of_get_property(dev->of_node, "apple,segment-ranges", &len);
 	agx->nsegs = agx->segs ? len / 32 : 0;
