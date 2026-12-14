@@ -91,7 +91,7 @@ MODULE_PARM_DESC(apple_perf_state,
 static bool pvr_apple_devfreq_param;
 module_param_named(apple_devfreq, pvr_apple_devfreq_param, bool, 0444);
 MODULE_PARM_DESC(apple_devfreq,
-		 "Apple GPU: scale the clock with devfreq on chips that run at a fixed state by default (A7, A11) (default 0)");
+		 "Apple GPU: scale the clock with devfreq on chips that run at a fixed state by default (A7) (default 0)");
 
 static bool pvr_apple_fw_deps_param = true;
 module_param_named(apple_fw_deps, pvr_apple_fw_deps_param, bool, 0644);
