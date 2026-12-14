@@ -565,6 +565,7 @@ static int
 pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 {
 	struct pvr_vm_bind_op *ctx = op_ctx;
+	struct pvr_vm_gpuva *old_va;
 	u64 va_start = 0, va_range = 0;
 	int err;
 
@@ -574,15 +575,25 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 		if (err)
 			return err;
 	}
-	ctx->prev_va->evicted = to_pvr_vm_gpuva(op->remap.unmap->va)->evicted;
-	ctx->next_va->evicted = ctx->prev_va->evicted;
+	/*
+	 * The parts kept take the old mapping's state. Only those parts have their
+	 * preallocated gpuva: one unmap that cuts the end of one mapping and the
+	 * start of the next remaps twice, and the first remap took prev_va.
+	 */
+	old_va = to_pvr_vm_gpuva(op->remap.unmap->va);
+	if (op->remap.prev) {
+		ctx->prev_va->evicted = old_va->evicted;
+		ctx->prev_va->pinned = old_va->pinned;
+	}
+	if (op->remap.next) {
+		ctx->next_va->evicted = old_va->evicted;
+		ctx->next_va->pinned = old_va->pinned;
+	}
 	/* prev and next keep their part of the pin; only the removed middle is dropped. */
-	ctx->prev_va->pinned = to_pvr_vm_gpuva(op->remap.unmap->va)->pinned;
-	ctx->next_va->pinned = ctx->prev_va->pinned;
-	if (ctx->prev_va->pinned) {
+	if (old_va->pinned) {
 		struct drm_gpuva *old = op->remap.unmap->va;
 
-		if (ctx->prev_va->evicted)
+		if (old_va->evicted)
 			ctx->unpins_need_flush = true;
 		pvr_vm_defer_unpin(ctx, old->gem.obj,
 				   old->gem.offset + (va_start - old->va.addr), va_range);
