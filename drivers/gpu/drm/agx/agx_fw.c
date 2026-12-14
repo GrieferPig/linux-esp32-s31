@@ -849,8 +849,11 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
  * jobs in its units, clears the fault info and goes on with the queues. The
  * status block is G13's FwStatus, 0x10 further down.
  *
- * Every job in flight gets an error and is marked lost: the reset loses
- * them all, and agx_fw_timeout() fails those whose stamp never lands.
+ * Every job the firmware had in flight gets an error and is marked lost:
+ * the reset drops them, and agx_fw_timeout() fails those whose stamp never
+ * lands. A compute command the driver still holds back (cp_pend) never
+ * reached the firmware: it is neither failed nor lost, and goes in once the
+ * reset is through.
  */
 static bool agx_recover(struct agx_device *agx, bool event)
 {
@@ -874,6 +877,8 @@ static bool agx_recover(struct agx_device *agx, bool event)
 	mutex_lock(&agx->q_lock);
 	spin_lock_irq(&agx->fence_lock);
 	for (i = 0; i < AGX_FLIGHTS; i++) {
+		if (agx->cp_pend && agx->cp_pend_fl == i)
+			continue;
 		if (agx->fl[i].fence) {
 			dma_fence_set_error(agx->fl[i].fence, -EIO);
 			agx->fl[i].lost = true;
@@ -1560,10 +1565,12 @@ void agx_fw_timeout(struct agx_device *agx)
 				return;
 			usleep_range(10000, 11000);
 		}
-		mutex_lock(&agx->q_lock);
-		if (agx->cp_pend && agx->fl[agx->cp_pend_fl].lost)
-			agx->cp_pend = 0;
-		mutex_unlock(&agx->q_lock);
+		/*
+		 * A lost job's memory goes back only once the firmware is through
+		 * its reset: until then the GPU may still touch it.
+		 */
+		if (get32(agx, st + 0x30) || get32(agx, fi))
+			goto wedged;
 		for (i = 0; i < AGX_FLIGHTS; i++) {
 			spin_lock_irq(&agx->fence_lock);
 			fence = agx->fl[i].lost ? agx->fl[i].fence : NULL;
@@ -1578,15 +1585,11 @@ void agx_fw_timeout(struct agx_device *agx)
 			if (fence)
 				dma_fence_put(fence);
 		}
-		dev_warn(agx->dev,
-			 "after a GPU reset: %u jobs without a stamp failed, firmware %s\n", left,
-			 get32(agx, st + 0x30) || get32(agx, fi) ? "still resetting" : "running");
-		if (!(get32(agx, st + 0x30) || get32(agx, fi))) {
-			mutex_lock(&agx->q_lock);
-			agx_pending(agx);
-			mutex_unlock(&agx->q_lock);
-			return;
-		}
+		dev_warn(agx->dev, "after a GPU reset: %u jobs without a stamp failed\n", left);
+		mutex_lock(&agx->q_lock);
+		agx_pending(agx);
+		mutex_unlock(&agx->q_lock);
+		return;
 	}
 	/*
 	 * A TA job that ran out of heap: the firmware keeps the unit stopped
@@ -1608,6 +1611,7 @@ void agx_fw_timeout(struct agx_device *agx)
 	 * status here took an SError on the iPhone XR (the block was off) and
 	 * reset the phone. Report what shared memory holds instead.
 	 */
+wedged:
 	dev_err(agx->dev, "job timed out, GPU wedged; reboot required\n");
 	if (agx->fl[AGX_FL_RENDER].fence &&
 	    READ_ONCE(*(u32 *)(agx->buf + agx->rn.scratch)) != agx->rn.ta_stamp)
