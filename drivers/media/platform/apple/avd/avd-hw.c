@@ -79,10 +79,9 @@ const struct avd_variant avd_t8015 = {
 	},
 };
 
-static bool avd_firmware_valid(struct avd_dev *avd)
+static bool avd_firmware_valid(struct avd_dev *avd, const struct firmware *fw)
 {
 	const struct avd_variant *v = avd->variant;
-	const struct firmware *fw = avd->fw;
 	u8 hash[SHA256_DIGEST_SIZE];
 	const u8 *image;
 
@@ -198,7 +197,7 @@ static void avd_init_pipes(struct avd_dev *avd)
 static int avd_boot(struct avd_dev *avd)
 {
 	const struct avd_variant *v = avd->variant;
-	const u8 *image = avd->fw->data + v->fw_offset;
+	const u8 *image = avd->fw_image;
 	u32 msg[AVD_MSG_WORDS] = { AVD_OP_INIT };
 	unsigned int i;
 	int ret;
@@ -334,6 +333,7 @@ int avd_hw_suspend(struct device *dev)
 int avd_hw_init(struct avd_dev *avd, struct platform_device *pdev)
 {
 	struct device *dev = avd->dev;
+	const struct firmware *fw;
 	struct iommu_domain *domain;
 	const char *name;
 	struct resource *res;
@@ -367,13 +367,20 @@ int avd_hw_init(struct avd_dev *avd, struct platform_device *pdev)
 	ret = device_property_read_string(dev, "firmware-name", &name);
 	if (ret)
 		return ret;
-	ret = request_firmware(&avd->fw, name, dev);
+	ret = request_firmware(&fw, name, dev);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot load %s\n", name);
-	if (!avd_firmware_valid(avd)) {
-		release_firmware(avd->fw);
+	if (!avd_firmware_valid(avd, fw)) {
+		release_firmware(fw);
 		return dev_err_probe(dev, -EINVAL, "invalid A11 M3 image in %s\n", name);
 	}
+
+	/* Keep only the M3 image, not the rest of the section. */
+	avd->fw_image = devm_kmemdup(dev, fw->data + avd->variant->fw_offset,
+				     avd->variant->fw_size, GFP_KERNEL);
+	release_firmware(fw);
+	if (!avd->fw_image)
+		return -ENOMEM;
 
 	pm_runtime_set_autosuspend_delay(dev, 500);
 	pm_runtime_use_autosuspend(dev);
@@ -387,5 +394,4 @@ void avd_hw_remove(struct avd_dev *avd)
 	if (avd->running)
 		avd_reset(avd);
 	pm_runtime_dont_use_autosuspend(avd->dev);
-	release_firmware(avd->fw);
 }
