@@ -46,6 +46,18 @@
 #define SPEAKERS_FMT	(SND_SOC_DAIFMT_DSP_A | SND_SOC_DAIFMT_NB_NF)
 #define SPEAKERS_MAX_BES	4
 
+/*
+ * Some boards' speakers need protection the card does not give: a limiter,
+ * a thermal and excursion model, the amplifiers' voltage and current sense
+ * feedback and a crossover between tweeter and woofer (the 2020 iPad Pro's;
+ * iPadOS protects them in software). Their device trees say so, and their
+ * card binds only when asked for.
+ */
+static bool unsafe_speakers;
+module_param(unsafe_speakers, bool, 0444);
+MODULE_PARM_DESC(unsafe_speakers,
+		 "Bind speaker cards that need protection this driver does not give (can damage the speakers)");
+
 /* An optional microphone link (the "mic" node): its own TDM layout */
 struct t8020_mic {
 	u32 bclk_ratio, slots, slot_width;
@@ -382,6 +394,11 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	struct t8020_speakers *sp;
 	unsigned int fe_no, be_no, n;
 	int ncpus, ret;
+
+	if (of_property_read_bool(np, "apple,needs-speaker-protection") && !unsafe_speakers) {
+		dev_warn(dev, "speakers not enabled: they need protection (limiter, V/I sense feedback, crossover) that this driver does not give, so loud audio can damage them; boot with snd_soc_apple_t8020_speakers.unsafe_speakers=1 to enable them anyway\n");
+		return -ENODEV;
+	}
 
 	sp = devm_kzalloc(dev, sizeof(*sp), GFP_KERNEL);
 	fe_cpu = devm_kzalloc(dev, sizeof(*fe_cpu), GFP_KERNEL);
