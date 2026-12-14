@@ -72,14 +72,12 @@
  * are never reset to SDR (NAND reset 0xff, set feature 0xef), neither at
  * probe nor to recover from a failed transaction. The driver only runs on
  * the DDR interface iBoot leaves, and a failed transaction stops it.
- * ibec_erase_status: an erase is judged by the ready and failure bits of
- * its queue and completion statuses, as the 12H321 iBEC judges them.
  */
 struct h2fmi_soc {
 	bool sftl_only;
 	bool no_sdr_reset;
-	bool clean_by_status;	/* status 49 means erased, within bounded disturb */
-	bool ibec_erase_status;
+	bool clean_by_status;	/* status 49 means erased (h2fmi_clean_by_status()) */
+	bool cdma;		/* page data may move by the CDMA engine (cdma-version 5) */
 };
 
 /* A5 (P105): the measured platform, writes and SDR recovery as before. */
@@ -90,7 +88,7 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
 	.sftl_only = true,
 	.no_sdr_reset = true,
 	.clean_by_status = true,
-	.ibec_erase_status = true,
+	.cdma = true,
 };
 
 /*
@@ -106,6 +104,14 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
 #define H2FMI_DMA		(H2FMI_DMA_READ | H2FMI_DMA_PROGRAM)
 
 /*
+ * The first H2FMI_DMA_VERIFY good pages each bus reads by CDMA one at a
+ * time are read again by PIO and compared.  A CDMA transfer that fails,
+ * or a page that differs, turns CDMA off until the next boot and the page
+ * is read by PIO: the PIO path stays the reference.
+ */
+#define H2FMI_DMA_VERIFY	64
+
+/*
  * Transfer counters for measuring a flight, read from debugfs
  * (apple-h2fmi/stats). Data-phase time and pages are [0] PIO and [1] CDMA;
  * status waits [0] program/erase (79 and its 77/7D) and [1] reads: count,
@@ -117,6 +123,9 @@ static ulong xfer_read_us[2], xfer_read_pages[2], xfer_prog_us[2], xfer_prog_pag
 static ulong xfer_wait_us[2], xfer_waits[2], xfer_irq_waits[2], xfer_irq_misses;
 static ulong xfer_bus_resets;
 static ulong xfer_erases, xfer_erase_us;
+/* Whole single-page read transactions (0A 37 to 77), and CDMA transfers
+ * that failed or pages that differed from their PIO read. */
+static ulong xfer_pages, xfer_page_us, xfer_dma_fallbacks;
 /* CDMA completion waits woken by their interrupt; 16 misses in a row with
  * none turn the CDMA interrupt waits off (the waits then poll, as before). */
 static ulong xfer_dma_irqs;
@@ -173,10 +182,26 @@ static int h2fmi_stats_show(struct seq_file *m, void *unused)
 		   xfer_irq_waits[0], xfer_irq_waits[1], xfer_irq_misses);
 	seq_printf(m, "erases %lu us %lu dma_irqs %lu bus_resets %lu\n",
 		   xfer_erases, xfer_erase_us, xfer_dma_irqs, xfer_bus_resets);
+	seq_printf(m, "page_reads %lu us %lu dma_fallbacks %lu\n",
+		   xfer_pages, xfer_page_us, xfer_dma_fallbacks);
 	spin_unlock(&h2fmi_stats_lock);
 	return 0;
 }
 DEFINE_SHOW_ATTRIBUTE(h2fmi_stats);
+
+/*
+ * The same counters as module parameters, writable so a test can zero
+ * them: xfer_pages/xfer_page_us, xfer_read_pages/xfer_read_us ([0] PIO,
+ * [1] CDMA), xfer_waits/xfer_wait_us ([0] program/erase, [1] reads) and
+ * xfer_dma_fallbacks.
+ */
+module_param(xfer_pages, ulong, 0644);
+module_param(xfer_page_us, ulong, 0644);
+module_param_array(xfer_waits, ulong, NULL, 0644);
+module_param_array(xfer_wait_us, ulong, NULL, 0644);
+module_param_array(xfer_read_pages, ulong, NULL, 0644);
+module_param_array(xfer_read_us, ulong, NULL, 0644);
+module_param(xfer_dma_fallbacks, ulong, 0444);
 
 /*
  * Status waits on the FMC interrupt, as iBEC does (h2fmi_wait_status,
@@ -324,6 +349,8 @@ struct h2fmi_bus {
 	dma_addr_t cmds_bus;
 	u32 fifo;		/* bus address of FMI_DATA */
 	u32 dma_ch, dma_req;
+	u8 *verify;		/* a page read by CDMA, while it is checked */
+	unsigned int verify_left;	/* CDMA pages still to check, under lock */
 	void __iomem *seq;
 	u32 seq_clock, delay100, delay60;
 	bool seq_loaded;
@@ -389,7 +416,8 @@ struct h2fmi {
 	struct device *dev;
 	struct workqueue_struct *wq;	/* independent bus requests */
 	struct h2fmi_bus bus[H2FMI_BUSES];
-	void __iomem *cdma;
+	void __iomem *cdma;	/* the CDMA engine; NULL: PIO only */
+	unsigned long dma_off;	/* bit 0: CDMA failed in this boot, PIO only */
 	struct mtd_info *mtd;
 	struct h2fmi_die *die;
 	unsigned int ndies;
@@ -406,8 +434,7 @@ struct h2fmi {
 	 * iBEC drives them (h2fmi_dma_init(), h2fmi_seq_init()). */
 	bool a6;
 	bool sdr_allowed;	/* the packages may be reset to SDR */
-	bool clean_by_status;	/* a 49 page is erased within bounded disturb */
-	bool ibec_erase_status;	/* erase statuses judged by bits 6 and 4 */
+	bool clean_by_status;	/* a 49 page is erased; bounded disturb if writable */
 	unsigned int clean_logged;
 };
 
@@ -727,7 +754,8 @@ static void h2fmi_cdma_start(struct h2fmi *fmi, unsigned int channel, u32 dcr,
  * (0xbff063ac): start the channel (dma_execute_cmd, dma_continue_async),
  * start the FMI, wait for its last sector, then for the channel, which
  * iBEC polls for 2 s with the interrupt masked.  Caller holds b->lock and
- * has mapped the memory.
+ * has mapped the memory.  -EAGAIN: the run failed and the channel is
+ * stopped; -EIO: the channel would not stop, and CDMA is off until reboot.
  */
 static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
 			 u32 len, bool tx, u32 config, u32 burst)
@@ -742,7 +770,7 @@ static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
 	if (!ret)
 		ret = h2fmi_cdma_commands(b->cmds, b->cmds_bus, addr, len, tx);
 	if (ret)
-		return ret;
+		return -EAGAIN;
 
 	h2fmi_cdma_start(fmi, b->dma_ch, dcr, b->fifo, len, b->cmds_bus);
 
@@ -764,19 +792,28 @@ static int h2fmi_dma_run(struct h2fmi *fmi, struct h2fmi_bus *b, u32 addr,
 			readl(ch + CDMA_DBR), readl(ch + CDMA_MAR),
 			readl(ch + CDMA_CAR), readl(ch + CDMA_ERR),
 			readl(b->fmi + FMI_STATUS), readl(b->fmi + FMI_DMA_STATUS));
-		h2fmi_cdma_cancel(fmi, b->dma_ch);
-		return ret;
+		if (!h2fmi_cdma_cancel(fmi, b->dma_ch))
+			return -EAGAIN;
+		/* A channel that may still write: no more CDMA, and the
+		 * transaction fails as any other. */
+		set_bit(0, &fmi->dma_off);
+		return -EIO;
 	}
 	writel(CDMA_CSR_HALTED, ch + CDMA_CSR);
 	h2fmi_cdma_clock(fmi, b->dma_ch, false);
 	return 0;
 }
 
-/* CDMA moves whole raw pages only, and only out of the linear map. */
-static bool h2fmi_dma_ok(struct h2fmi_bus *b, const u8 *buf, u32 len,
-			 unsigned int direction)
+static bool h2fmi_dma_on(struct h2fmi *fmi, struct h2fmi_bus *b)
 {
-	return (H2FMI_DMA & direction) && b->cmds &&
+	return b->cmds && !test_bit(0, &fmi->dma_off);
+}
+
+/* CDMA moves whole raw pages only, and only out of the linear map. */
+static bool h2fmi_dma_ok(struct h2fmi *fmi, struct h2fmi_bus *b, const u8 *buf,
+			 u32 len, unsigned int direction)
+{
+	return (H2FMI_DMA & direction) && h2fmi_dma_on(fmi, b) &&
 	       len == H2FMI_PAGE_RAW && virt_addr_valid(buf) &&
 	       virt_addr_valid(buf + len - 1);
 }
@@ -787,7 +824,8 @@ static bool h2fmi_dma_ok(struct h2fmi_bus *b, const u8 *buf, u32 len,
  * words, then the rest as one short sector with FMI_CONFIG 0 and
  * single-word requests.  iBEC takes the two lengths from its fmi state
  * (+0x38 and +0x24 rounded up to words); here they are the 16384 and 64
- * bytes the PIO path already splits a page into.
+ * bytes the PIO path already splits a page into.  The same error
+ * convention as h2fmi_dma_run.
  */
 static int h2fmi_dma_page_in(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *buf)
 {
@@ -796,7 +834,7 @@ static int h2fmi_dma_page_in(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *buf)
 
 	addr = dma_map_single(fmi->dev, buf, H2FMI_PAGE_RAW, DMA_FROM_DEVICE);
 	if (dma_mapping_error(fmi->dev, addr))
-		return -ENOMEM;
+		return -EAGAIN;
 	ret = h2fmi_dma_run(fmi, b, addr, H2FMI_DMA_BODY, false, 5, 32);
 	if (!ret)
 		ret = h2fmi_dma_run(fmi, b, addr + H2FMI_DMA_BODY, H2FMI_DMA_TAIL,
@@ -807,13 +845,13 @@ static int h2fmi_dma_page_in(struct h2fmi *fmi, struct h2fmi_bus *b, u8 *buf)
 
 /*
  * h2fmi_ppn_read_data_out: 7A, then the bytes: a whole page by CDMA where
- * the node has it, else by PIO in runs of at most 0x400.
- * FMI_PIO_CONFIG is (bytes << 8) | sectors.
+ * the caller asks for it and the node has it, else by PIO in runs of at
+ * most 0x400.  FMI_PIO_CONFIG is (bytes << 8) | sectors.
  */
 static int h2fmi_data_out(struct h2fmi *fmi, struct h2fmi_bus *b,
-			  u8 *buf, u32 len)
+			  u8 *buf, u32 len, bool dma)
 {
-	bool by_dma = h2fmi_dma_ok(b, buf, len, H2FMI_DMA_READ);
+	bool by_dma = dma && h2fmi_dma_ok(fmi, b, buf, len, H2FMI_DMA_READ);
 	ktime_t start;
 	u32 off;
 	int ret;
@@ -1367,12 +1405,20 @@ static int h2fmi_sdr_read(struct h2fmi *fmi, struct h2fmi_bus *b, u8 op, u32 row
 	return ret ? ret : end_ret;
 }
 
-/* Caller holds b->lock. All exits release CE and restore inherited state. */
+/*
+ * Caller holds b->lock. All exits release CE and restore inherited state.
+ * by_dma: a whole raw page read in DDR moves by CDMA.  -EAGAIN: the CDMA
+ * data phase failed but the operation still ended cleanly (77), so the
+ * package is not suspect and no reset is asked for; the caller reads the
+ * page again by PIO.
+ */
 static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 				  u8 op, u8 op2, u32 address, int naddr,
-				  u8 *buffer, u32 length, u8 *status)
+				  u8 *buffer, u32 length, u8 *status, bool by_dma)
 {
+	bool page = op == 0x0a && length == H2FMI_PAGE_RAW;
 	struct h2fmi_ddr_state state;
+	ktime_t start = ktime_get();
 	int ret, end_ret;
 
 	*status = 0;
@@ -1401,17 +1447,84 @@ static int h2fmi_read_transaction(struct h2fmi *fmi, struct h2fmi_bus *b,
 	 */
 	if (!ret && (op == 0x92 ? *status == PPN_ST_GOOD :
 		     h2fmi_page_status(*status) >= 0))
-		ret = h2fmi_data_out(fmi, b, buffer, length);
+		ret = h2fmi_data_out(fmi, b, buffer, length, by_dma && page);
 
 	/* A status timeout goes directly to controller recovery. */
 	if (!(state.status_timeout && b->gate)) {
 		writel(6, b->fmi + FMI_CONTROL);
 		end_ret = h2fmi_cmd1(fmi, b, 0x77);
-		if (!ret)
+		if (!ret || (ret == -EAGAIN && end_ret))
 			ret = end_ret;
 	}
-	h2fmi_finish_transaction(fmi, b, &state, ret);
+	h2fmi_finish_transaction(fmi, b, &state, ret == -EAGAIN ? 0 : ret);
+	if (!ret && page)
+		h2fmi_count(&xfer_page_us, &xfer_pages, start);
 	return ret;
+}
+
+static void h2fmi_dma_disable(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row,
+			      const char *why)
+{
+	spin_lock(&h2fmi_stats_lock);
+	xfer_dma_fallbacks++;
+	spin_unlock(&h2fmi_stats_lock);
+	if (!test_and_set_bit(0, &fmi->dma_off))
+		dev_warn(fmi->dev, "bus %u row %08x: %s; page data by PIO until reboot\n",
+			 (unsigned int)(b - fmi->bus), row, why);
+}
+
+/*
+ * Caller holds b->lock. A normal page read into b->page, by CDMA where it
+ * is on.  A CDMA transfer that fails, or one of the first verify_left good
+ * pages that differs from the same page read again by PIO, turns CDMA off
+ * until reboot; the PIO read is then the answer.  A PIO read that fails
+ * is a failed transaction as before.
+ */
+static int h2fmi_read_raw_page(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row, u8 *st)
+{
+	bool fallback = false;
+	u8 first_st;
+	int ret;
+
+	if (!h2fmi_dma_on(fmi, b))
+		return h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
+					      b->page, H2FMI_PAGE_RAW, st, false);
+	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
+				     b->page, H2FMI_PAGE_RAW, st, true);
+	if (ret == -EAGAIN) {
+		h2fmi_dma_disable(fmi, b, row, "a CDMA transfer failed");
+		/* What an aborted run leaves in the FMI is not known: the page
+		 * is read twice by PIO, and the two reads must agree. */
+		fallback = true;
+		ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
+					     b->page, H2FMI_PAGE_RAW, st, false);
+		if (ret)
+			return ret;
+	} else if (ret || !b->verify_left ||
+		   (*st != PPN_ST_GOOD && *st != PPN_ST_REFRESH)) {
+		return ret;
+	}
+
+	first_st = *st;
+	memcpy(b->verify, b->page, H2FMI_PAGE_RAW);
+	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
+				     b->page, H2FMI_PAGE_RAW, st, false);
+	if (ret)
+		return ret;
+	if (*st == first_st && !memcmp(b->verify, b->page, H2FMI_PAGE_RAW)) {
+		if (!fallback && !--b->verify_left)
+			dev_info(fmi->dev, "bus %u: %u CDMA pages matched their PIO reads\n",
+				 (unsigned int)(b - fmi->bus), H2FMI_DMA_VERIFY);
+		return 0;
+	}
+	if (!fallback) {
+		h2fmi_dma_disable(fmi, b, row, "a CDMA page differs from its PIO read");
+		return 0;
+	}
+	dev_err(fmi->dev, "bus %u row %08x: two PIO reads after a CDMA failure disagree\n",
+		(unsigned int)(b - fmi->bus), row);
+	h2fmi_fail(fmi);
+	return -EIO;
 }
 
 static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
@@ -1421,7 +1534,7 @@ static int h2fmi_read_geometry(struct h2fmi *fmi, struct h2fmi_bus *b)
 
 	mutex_lock(&b->lock);
 	ret = h2fmi_read_transaction(fmi, b, 0x92, 0x97, 0, 1,
-				     b->page, H2FMI_PARAMS_SIZE, &status);
+				     b->page, H2FMI_PARAMS_SIZE, &status, false);
 	if (!ret && status != PPN_ST_GOOD)
 		ret = -EIO;
 	if (!ret) {
@@ -1483,7 +1596,7 @@ static int h2fmi_write_address(struct h2fmi *fmi, struct h2fmi_bus *b,
 static int h2fmi_data_in(struct h2fmi *fmi, struct h2fmi_bus *b,
 			 const u8 *buffer, u32 length)
 {
-	bool by_dma = h2fmi_dma_ok(b, buffer, length, H2FMI_DMA_PROGRAM);
+	bool by_dma = h2fmi_dma_ok(fmi, b, buffer, length, H2FMI_DMA_PROGRAM);
 	ktime_t start = ktime_get();
 	u32 offset = 0, index, value;
 	int ret;
@@ -1498,8 +1611,9 @@ static int h2fmi_data_in(struct h2fmi *fmi, struct h2fmi_bus *b,
 			return -ENOMEM;
 		ret = h2fmi_dma_run(fmi, b, addr, H2FMI_DMA_BODY, true, 5, 32);
 		dma_unmap_single(fmi->dev, addr, H2FMI_DMA_BODY, DMA_TO_DEVICE);
+		/* A program whose data phase failed is a failed program. */
 		if (ret)
-			return ret;
+			return ret == -EAGAIN ? -EIO : ret;
 		offset = H2FMI_DMA_BODY;
 	}
 	for (; offset < length; ) {
@@ -1651,8 +1765,7 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 		kfree(expected);
 		return ret;
 	}
-	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, &status);
+	ret = h2fmi_read_raw_page(fmi, b, row, &status);
 	if (ret)
 		goto out;
 	if (!h2fmi_page_erased(fmi, status, b->page)) {
@@ -1667,8 +1780,7 @@ static int h2fmi_program_page(struct h2fmi *fmi, struct h2fmi_bus *b,
 	ret = h2fmi_program_transaction(fmi, b, row, expected);
 	if (ret)
 		goto landed;
-	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, &status);
+	ret = h2fmi_read_raw_page(fmi, b, row, &status);
 	if (ret || status != PPN_ST_GOOD ||
 	    memcmp(b->page, expected, H2FMI_PAGE_RAW)) {
 		if (!ret) {
@@ -1732,13 +1844,16 @@ static int h2fmi_mtd_write_oob(struct mtd_info *mtd, loff_t to,
  * block the VFL lists.  iBEC (N42 12H321, single-page PPN read at
  * 0xbff09810, status switch at 0xbff09914) never looks at the data of a 49
  * page: 40 is good, 42 good with a refresh note, 43..45 an error, 49
- * "clean".  Where clean_by_status is set (S5L8950X), take a 49 page as
- * erased when its data phase is within the bounded read disturb of
- * h2fmi_raw_page_erased_bounded(), and its data and metadata read as FF.
- * A 49 page with more than that is a programmed or torn page and is
- * refused, since this driver also programs and erases.  The first few
- * accepted pages and every refused one are logged with what the data
- * phase really held.
+ * "clean".  Where clean_by_status is set (the S5L8950X, or the SanDisk
+ * package wherever it is fitted on a read-only instance,
+ * h2fmi_clean_by_status_package()), do the same: the page is erased and
+ * its data and metadata read as FF.  An instance that also programs and
+ * erases takes a 49 page as erased only when its data phase is within the
+ * bounded read disturb of h2fmi_raw_page_erased_bounded(); one with more
+ * than that is a programmed or torn page and is refused.  A read-only
+ * instance changes nothing on the disk and takes 49 alone, as iBEC does.
+ * The first few accepted pages and every refused one are logged with what
+ * the data phase really held.
  * Caller holds b->lock.
  */
 static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 row)
@@ -1748,9 +1863,11 @@ static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 ro
 
 	if (!fmi->clean_by_status)
 		return false;
-	bounded = h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, b->page,
-						H2FMI_CLEAN_MAX_NON_FF_BYTES,
-						H2FMI_CLEAN_MAX_ZERO_BITS);
+	/* Bounded where the instance also programs and erases. */
+	bounded = fmi->read_only ||
+		  h2fmi_raw_page_erased_bounded(PPN_ST_ERASED, b->page,
+						 H2FMI_CLEAN_MAX_NON_FF_BYTES,
+						 H2FMI_CLEAN_MAX_ZERO_BITS);
 	if (!bounded || fmi->clean_logged < 8) {
 		for (i = 0; i < H2FMI_PAGE_RAW; i++) {
 			ff += b->page[i] == 0xff;
@@ -1765,7 +1882,7 @@ static bool h2fmi_clean_by_status(struct h2fmi *fmi, struct h2fmi_bus *b, u32 ro
 		}
 		fmi->clean_logged++;
 		dev_dbg(fmi->dev,
-			"row %08x status 49 with bounded disturb: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
+			"row %08x status 49 with data: %u FF, %u 00 of %u bytes, data %16ph meta %16ph; taken as erased (%u/8)\n",
 			row, ff, zero, H2FMI_PAGE_RAW, b->page, b->page + H2FMI_CHUNK_LO,
 			fmi->clean_logged);
 	}
@@ -1801,14 +1918,15 @@ static int h2fmi_read_page_at(struct mtd_info *mtd, loff_t from,
 	/* Supported PPN 1.5 packages require four row cycles, even when the
 	 * fourth byte is zero. This is independent of the geometry's width.
 	 */
-	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, &st);
+	ret = h2fmi_read_raw_page(fmi, b, row, &st);
 	if (!ret && h2fmi_page_status(st) >= 0) {
 		if (st == PPN_ST_ERASED &&
 		    memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
-		    !h2fmi_clean_by_status(fmi, b, row))
+		    !h2fmi_clean_by_status(fmi, b, row)) {
+			dev_err_ratelimited(fmi->dev, "%s: row %08x: status 49 with data that is not erased\n",
+					    mtd->name, row);
 			ret = -EBADMSG;
-		else
+		} else
 			h2fmi_split_page(b->page, data, oob);
 	}
 	mutex_unlock(&b->lock);
@@ -1846,16 +1964,24 @@ static int h2fmi_ppn_read(void *priv, unsigned int bus, unsigned int cau,
 	ret = h2fmi_lock(fmi, b);
 	if (ret)
 		return ret;
-	ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row, 4,
-				     b->page, H2FMI_PAGE_RAW, status);
+	ret = h2fmi_read_raw_page(fmi, b, row, status);
 	if (!ret && h2fmi_page_status(*status) >= 0) {
 		if (*status == PPN_ST_ERASED && memchr_inv(b->page, 0xff, H2FMI_PAGE_RAW) &&
-		    !h2fmi_clean_by_status(fmi, b, row))
+		    !h2fmi_clean_by_status(fmi, b, row)) {
+			dev_warn_ratelimited(fmi->dev,
+					     "bus %u CAU %u block %u page %u%s: status 49 with data that is not erased\n",
+					     bus, cau, block, page, context ? " (SLC)" : "");
 			ret = -EIO;
-		else
+		} else {
 			h2fmi_split_page(b->page, data, oob);
+		}
 	} else if (!ret && *status != PPN_ST_RETIRED) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: page status %#04x\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", *status);
 		ret = -EIO;
+	} else if (ret) {
+		dev_warn_ratelimited(fmi->dev, "bus %u CAU %u block %u page %u%s: read failed (%d)\n",
+				     bus, cau, block, page, context ? " (SLC)" : "", ret);
 	}
 	mutex_unlock(&b->lock);
 	return ret;
@@ -2227,7 +2353,7 @@ static bool h2fmi_multi_read_enabled(void *priv)
 {
 	struct h2fmi *fmi = priv;
 
-	return (H2FMI_DMA & H2FMI_DMA_READ) &&
+	return (H2FMI_DMA & H2FMI_DMA_READ) && !test_bit(0, &fmi->dma_off) &&
 	       !READ_ONCE(fmi->bus[0].sdr) && !READ_ONCE(fmi->bus[1].sdr);
 }
 
@@ -2380,22 +2506,8 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 	if (!ret)
 		ret = h2fmi_cmd1(fmi, b, 0x77);
 done:
-	if (!ret && fmi->ibec_erase_status) {
-		/*
-		 * As the 12H321 iBEC's erase queue judges it (0xbff08204,
-		 * 0xbff079a4): a status counts once ready (40) is set, and
-		 * the erase failed only if bit 4 (10) is set in the queue or
-		 * the completion status. The iPhone 5's package answers the
-		 * queue with 44 on almost every erase, a pass there. Every
-		 * erased page is still read back afterwards.
-		 */
-		if (!(queued & PPN_ST_GOOD) || (queued & 0x10) ||
-		    !(completed & PPN_ST_GOOD) || (completed & 0x10)) {
-			dev_err(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x\n",
-				row, queued, completed);
-			ret = -EIO;
-		}
-	} else if (!ret && (queued != PPN_ST_GOOD || completed != PPN_ST_GOOD)) {
+	/* As the iBEC judges an erase, on every SoC (h2fmi_erase_status()). */
+	if (!ret && h2fmi_erase_status(queued, completed)) {
 		dev_err(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x\n",
 			row, queued, completed);
 		ret = -EIO;
@@ -2437,8 +2549,7 @@ static int h2fmi_ppn_erase(void *priv, unsigned int bus, unsigned int cau,
 	start = ktime_get();
 	ret = h2fmi_erase_transaction(fmi, b, row);
 	for (page = 0; !ret && page < b->geometry.pages; page++) {
-		ret = h2fmi_read_transaction(fmi, b, 0x0a, 0x37, row + page, 4,
-					     b->page, H2FMI_PAGE_RAW, &status);
+		ret = h2fmi_read_raw_page(fmi, b, row + page, &status);
 		if (!ret && !h2fmi_page_erased(fmi, status, b->page)) {
 			h2fmi_fail(fmi);
 			dev_err(fmi->dev, "PPN erase readback row %08x: status %02x\n",
@@ -2814,13 +2925,16 @@ static int h2fmi_clocks(struct h2fmi *fmi)
  * CDMA for page data: the node's seventh window and one <channel request>
  * pair per bus in "apple,dma-channels".  Anything missing leaves PIO.
  */
-static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi)
+static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi,
+			   const struct h2fmi_soc *soc)
 {
 	struct device *dev = &pdev->dev;
 	struct resource *cdma, *res;
 	u32 pair[2 * H2FMI_BUSES];
 	int i;
 
+	if (!soc->cdma)
+		return;
 	cdma = platform_get_resource(pdev, IORESOURCE_MEM, H2FMI_BUSES * 3);
 	if (!cdma || of_property_read_u32_array(dev->of_node, "apple,dma-channels",
 						pair, ARRAY_SIZE(pair))) {
@@ -2846,11 +2960,14 @@ static void h2fmi_dma_init(struct platform_device *pdev, struct h2fmi *fmi)
 		b->fifo = res->start + FMI_DATA;
 		b->dma_ch = pair[2 * i];
 		b->dma_req = pair[2 * i + 1];
-		b->cmds = dmam_alloc_coherent(dev, 4 * CDMA_CMD_SIZE, &b->cmds_bus,
+		b->verify_left = H2FMI_DMA_VERIFY;
+		b->verify = devm_kmalloc(dev, H2FMI_PAGE_RAW, GFP_KERNEL);
+		b->cmds = dmam_alloc_coherent(dev, CDMA_CMD_BYTES, &b->cmds_bus,
 					      GFP_KERNEL);
-		if (!b->cmds) {
+		if (!b->verify || !b->cmds) {
 			fmi->bus[0].cmds = NULL;
-			dev_warn(dev, "no CDMA command memory: page data by PIO\n");
+			fmi->bus[1].cmds = NULL;
+			dev_warn(dev, "no CDMA memory: page data by PIO\n");
 			return;
 		}
 		dev_info(dev, "bus %d: CDMA channel %u, request %u, FIFO 0x%08x\n",
@@ -2959,7 +3076,6 @@ static int h2fmi_probe(struct platform_device *pdev)
 	fmi->read_only = true;
 	fmi->sdr_allowed = !soc->no_sdr_reset;
 	fmi->clean_by_status = soc->clean_by_status;
-	fmi->ibec_erase_status = soc->ibec_erase_status;
 	apple_ppn_access_init(&fmi->access);
 
 	ret = h2fmi_clocks(fmi);
@@ -3002,7 +3118,7 @@ static int h2fmi_probe(struct platform_device *pdev)
 			 i, readl(b->fmc + FMC_ON), readl(b->fmc + FMC_IF_CTRL));
 	}
 
-	h2fmi_dma_init(pdev, fmi);
+	h2fmi_dma_init(pdev, fmi, soc);
 
 	/* Without iBoot's DDR state, bring both packages up in SDR first. */
 	if (readl(fmi->bus[0].fmc + FMC_ON) != FMC_ON_DDR ||
@@ -3030,8 +3146,10 @@ static int h2fmi_probe(struct platform_device *pdev)
 			return dev_err_probe(&pdev->dev, -EINVAL,
 					     "PPN package geometries disagree\n");
 	}
-	fmi->read_only = !h2fmi_geometry_writable(&fmi->bus[0].geometry);
+	fmi->read_only = !h2fmi_instance_writable(&fmi->bus[0].geometry, fmi->a6);
 	fmi->raw_read_only = fmi->read_only || soc->sftl_only;
+	if (fmi->read_only && h2fmi_clean_by_status_package(&fmi->bus[0].geometry))
+		fmi->clean_by_status = true;
 	if (fmi->a6) {
 		for (i = 0; i < H2FMI_BUSES; i++)
 			h2fmi_seq_init(pdev, fmi, i);
