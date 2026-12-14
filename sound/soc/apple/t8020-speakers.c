@@ -193,6 +193,42 @@ static const struct snd_soc_ops haptic_speakers_ops = {
 	.hw_params = haptic_speakers_hw_params,
 };
 
+/*
+ * Channel maps for a front end with more than two channels (the 2020 iPad
+ * Pro's woofer pair, then its tweeter pair), so the stream is not taken for
+ * surround with rear speakers: the first two are front left and right, the
+ * others have no standard position and are left unknown, so a channel mixer
+ * does not upmix into them.
+ */
+static const struct snd_pcm_chmap_elem t8020_speakers_chmaps[] = {
+	{ .channels = 1, .map = { SNDRV_CHMAP_MONO } },
+	{ .channels = 2, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR } },
+	{ .channels = 3, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR,
+				  SNDRV_CHMAP_UNKNOWN } },
+	{ .channels = 4, .map = { SNDRV_CHMAP_FL, SNDRV_CHMAP_FR,
+				  SNDRV_CHMAP_UNKNOWN, SNDRV_CHMAP_UNKNOWN } },
+	{ }
+};
+
+/* The front end's PCM exists only once every link is set up. */
+static int t8020_speakers_late_probe(struct snd_soc_card *card)
+{
+	struct t8020_speakers *sp = snd_soc_card_get_drvdata(card);
+	unsigned int chans = hweight32(sp->cpu_tx_mask);
+	struct snd_soc_pcm_runtime *rtd;
+
+	if (chans < 3 || chans > 4 || t8020_speakers_has_haptics(sp))
+		return 0;
+
+	for_each_card_rtds(card, rtd) {
+		if (rtd->dai_link != &sp->links[0] || !rtd->pcm)
+			continue;
+		return snd_pcm_add_chmap_ctls(rtd->pcm, SNDRV_PCM_STREAM_PLAYBACK,
+					      t8020_speakers_chmaps, chans, 0, NULL);
+	}
+	return 0;
+}
+
 static const struct snd_soc_ops t8020_speakers_fe_ops = {
 	.startup = t8020_speakers_fe_startup,
 };
@@ -552,6 +588,7 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 
 	sp->card.owner = THIS_MODULE;
 	sp->card.dai_link = sp->links;
+	sp->card.late_probe = t8020_speakers_late_probe;
 	ret = snd_soc_of_parse_card_name(&sp->card, "model");
 	if (ret)
 		goto out;
