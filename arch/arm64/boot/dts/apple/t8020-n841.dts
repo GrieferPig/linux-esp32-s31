@@ -219,8 +219,7 @@
 	 * Intel XMM7560 ("ice18") on PCIe port 3 behind dart-apcie3,
 	 * PERST# on AP GPIO 107, CLKREQ# on 102, bb_on on SMC gP13,
 	 * pmu_exton (host-wake input) on SMC gP05, bb_rst on AP GPIO 207,
-	 * reset_det on 209, coredump on 210. Kept disabled until full boot
-	 * and s2idle coexistence with Wi-Fi is verified on hardware.
+	 * reset_det on 209, coredump on 210.
 	 */
 	port03: pci@3,0 {
 		device_type = "pci";
