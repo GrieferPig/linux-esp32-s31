@@ -134,7 +134,28 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	const struct agx_soc_data *soc = agx->soc;
 	/* hwdata A power limits, then RegionC ones (offsets above 0x2000) */
 	static const u16 limits[] = {
-		0x6d4, 0x72c, 0x770, 0x820, 0x938, 0x897c, 0x8980, 0x898c,
+		0x6d4, 0x72c, 0x770, 0x938, 0x897c, 0x8980, 0x898c,
+	};
+	/*
+	 * Utilization controller (FUN_000123d8), offset and value. The ADT's
+	 * sgx gpu-perf-* values: filter time constants 5 and 50 periods, gains
+	 * 0.197 and 6.85 (it only has the second set, so both use it). Its 95%
+	 * target ramped too late and Plasma stuttered; 75% felt as smooth as
+	 * the fixed clock. 6 catch-up periods after idle, as on M1.
+	 */
+	static const struct { u16 off; u32 val; } perf[] = {
+		{ 0x788, 75 }, { 0x7ec, 75 },		/* target, % */
+		{ 0x7a0, 6 },				/* catch-up periods */
+		{ 0x7ac, 0x3f4ccccd }, { 0x7b4, 0x3e4ccccd },	/* 0.8, 0.2 */
+		{ 0x7b0, 0x3f7ae148 }, { 0x7b8, 0x3ca3d70a },	/* 0.98, 0.02 */
+		{ 0x7bc, 0x3e4a2121 }, { 0x7c0, 0x3e4a2121 },	/* ki */
+		{ 0x7cc, 0x40db53d0 }, { 0x7d0, 0x40db53d0 },	/* kp */
+		{ 0x7c8, 0x42be0000 },			/* output clamp, 95.0 */
+		{ 0x7e0, 100 },				/* base, pstate 1 */
+	};
+	/* Output to pstate * 100 scale, (top - 1) * 100 / 95, per top pstate */
+	static const u32 perf_k[] = {
+		0, 0, 0x3f86bca2, 0x4006bca2, 0x404a1af3, 0x4086bca2, 0x40a86bca,
 	};
 	/* page size, PA shift, index shift, entries, table size, valid, PA mask, index mask */
 	static const struct { u8 esz, pas, pas2, ish; u16 n; u16 valid; u64 pam, im; } lv[] = {
@@ -195,11 +216,16 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	/*
 	 * Power limits in pstate * 100; FUN_00013190 takes the lowest. Below
 	 * 100 the firmware duty-cycles the GPU and at 0 parks every job.
-	 * +0x770 and +0x820 pin the thermal and PPM limits.
+	 * +0x770 pins the thermal and PPM limit. +0x820 is not a limit: when
+	 * set, the utilization controller uses it as the demand, which held
+	 * the GPU at the top pstate even when idle.
 	 */
 	top = clamp(max_pstate, 1U, (u32)AGX_NUM_PSTATES - 1);
 	for (i = 0; i < ARRAY_SIZE(limits); i++)
 		put32(agx, (limits[i] > 0x2000 ? C : ha) + limits[i], top * 100);
+	for (i = 0; i < ARRAY_SIZE(perf); i++)
+		put32(agx, ha + perf[i].off, perf[i].val);
+	put32(agx, ha + 0x7d4, perf_k[top]);
 	/* Highest pstate; the DVFS loop in FUN_00020b44 walks down from it. */
 	put32(agx, hb + 0xa6c, top);
 	/* VA bases; power-up loads +0x18 into RGX 0x10000. */
