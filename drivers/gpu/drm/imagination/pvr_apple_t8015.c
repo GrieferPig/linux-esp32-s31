@@ -769,17 +769,6 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.fw_name = "apple/gfx-t8015.bin",
 	.perf_state_max = FENDER_PERF_STATE_MAX,
-	/*
-	 * No devfreq by default: with simple_ondemand changing the clock
-	 * between 326 and 1140 MHz while jobs run, Ladybird hangs a compute
-	 * job on the iPhone 8 Plus (D21), then a fragment job, then loops in
-	 * GPU MMU faults and resets (OrchardLinux/mesa#171). Pinned to 632 MHz
-	 * through devfreq's min_freq and max_freq, the same run had no hang or
-	 * fault. apple_devfreq=1 scales the clock again, until the transition
-	 * is safe while jobs run.
-	 */
-	.fixed_perf_state = true,
-	.fixed_perf_state_limit = 3,	/* 632 MHz in the bootloader's OPP table */
 	.scenes = 2,
 	.compute_slots = PVR_APPLE_G10P_JOB_SLOTS,
 	.render_job_size = sizeof(union pvr_apple_t8015_render_job),
