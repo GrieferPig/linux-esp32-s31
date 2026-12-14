@@ -205,7 +205,10 @@ enum apple_z2_variant {
 	APPLE_Z2_VARIANT_D20,
 	APPLE_Z2_VARIANT_D201,
 	APPLE_Z2_VARIANT_D21,
-	/* iPad 8: the iPad 7's runtime on the HID-transport HBPP 0x104 bootloader */
+	/*
+	 * iPad 8 and iPad Pro 2020: the iPad 7's runtime on the HID-transport
+	 * HBPP bootloader (0x104 and 0x105)
+	 */
 	APPLE_Z2_VARIANT_J171A,
 };
 
@@ -6214,6 +6217,23 @@ static const struct apple_z2_chip_info apple_z2_j320_info = {
 	.surface_wait_ms = 600,
 };
 
+/*
+ * iPad Pro (11-inch, 2nd generation), J417 and J418, and (12.9-inch, 4th
+ * generation), J420 and J421: one K1 controller behind the iPad 8's
+ * HID-transport, the same ADT multi-touch node on all four boards but for
+ * the personality (K1F19,7 on the 11-inch, K1F18,5 on the 12.9-inch). Their
+ * firmware's configuration matches the iPad 8's (Z2 protocol, SPI mode 3,
+ * 41 ns clock period, 10 us chip-select postamble, results rounded to one
+ * byte, 500 ms normal boot); only its bootloader is HBPP 0x105, which the
+ * firmware file carries.
+ */
+static const struct apple_z2_chip_info apple_z2_j417_info = {
+	.name = "iPad Pro (2020) Touchscreen",
+	.variant = APPLE_Z2_VARIANT_J171A,
+	.hbpp_blob_max = 0x3f0,
+	.surface_wait_ms = 600,
+};
+
 static const struct apple_z2_chip_info apple_z2_d11_info = {
 	.name = "iPhone9,2 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_D11,
@@ -6864,6 +6884,7 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
 	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
 	{ .compatible = "apple,j320-touchscreen", .data = &apple_z2_j320_info },
+	{ .compatible = "apple,j417-touchscreen", .data = &apple_z2_j417_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
 	{ .compatible = "apple,d10-touchscreen", .data = &apple_z2_d10_info },
@@ -6901,6 +6922,7 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
 	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
 	{ .name = "j320-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j320_info },
+	{ .name = "j417-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j417_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
 	{ .name = "d10-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d10_info },
