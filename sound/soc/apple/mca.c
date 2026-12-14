@@ -142,6 +142,8 @@ struct mca_hw {
 	 * room for the other.
 	 */
 	unsigned int max_periods;
+	/* Fill the TX FIFO with whole frames of zeros before a stream starts */
+	bool tx_zero_fill;
 	/*
 	 * A11: MCLK generator N passes NCO channel N on (its PMGR word comes
 	 * up as 0x80100000 with source 5 + N); the NCO makes the 12 MHz.
@@ -290,7 +292,9 @@ static struct mca_cluster *mca_sync_cluster(struct mca_cluster *cl, int portmask
  */
 #define MCA_RX_SYNC_DELAY_MS	20
 #define REG_DMA_FIFO_STATUS	0x8
+#define DMA_FIFO_TX_LEVEL	GENMASK(6, 0)
 #define DMA_FIFO_RX_LEVEL	GENMASK(20, 16)
+#define REG_DMA_FIFO_DATA	0xc
 
 static void mca_rx_sync_work(struct work_struct *work)
 {
@@ -323,6 +327,49 @@ static struct mca_cluster *mca_rx_gated_sync(struct mca_cluster *cl, bool is_tx)
 	if (is_tx || !sc || sc == cl->sync_cl[SNDRV_PCM_STREAM_PLAYBACK])
 		return NULL;
 	return sc;
+}
+
+static unsigned int mca_tx_fifo_level(void __iomem *adapter)
+{
+	return FIELD_GET(DMA_FIFO_TX_LEVEL,
+			 readl_relaxed(adapter + REG_DMA_FIFO_STATUS));
+}
+
+/*
+ * iOS's fifoZeroFill: before transmit starts, fill the FIFO with zeros, a
+ * whole number of frames. Without it the serializer may run on an empty FIFO
+ * when the DMA starts late, as SmartIO's does, and the stream's first sample
+ * lands in whatever slot comes up: with two channels, left and right swap on
+ * some streams.
+ *
+ * A stopped stream leaves up to a millisecond of its last frames in the
+ * FIFO, and nothing found so far clears it; iOS expects it empty. Whole
+ * frames keep the channels in place, so top those up.
+ */
+static void mca_tx_fifo_zero_fill(struct mca_cluster *cl, unsigned int nchans)
+{
+	void __iomem *adapter = cl->host->switch_base + REG_DMA_ADAPTER_A(cl->no);
+	u32 cfg = readl_relaxed(adapter);
+	unsigned int depth = 0x40 - (1 << FIELD_GET(DMA_ADAPTER_TX_NCHANS, cfg));
+	unsigned int level = mca_tx_fifo_level(adapter);
+	unsigned int i;
+
+	if (!nchans)
+		return;
+	if (level % nchans) {
+		dev_warn(cl->host->dev,
+			 "cluster %d: TX FIFO holds %u words, not whole frames\n",
+			 cl->no, level);
+		return;
+	}
+	for (i = level; i < depth / nchans * nchans; i++) {
+		writel_relaxed(0, adapter + REG_DMA_FIFO_DATA);
+		if (mca_tx_fifo_level(adapter) != i + 1) {
+			dev_warn(cl->host->dev, "cluster %d: zero fill stuck at %u\n",
+				 cl->no, i);
+			return;
+		}
+	}
 }
 
 /* called before PCM trigger */
@@ -360,6 +407,8 @@ static void mca_fe_early_trigger(struct snd_pcm_substream *substream, int cmd,
 		sync = mca_sync_cluster(cl, mca_fe_get_portmask(substream))->no + 1;
 		mca_modify(cl, serdes_conf, SERDES_CONF_SYNC_SEL,
 			   FIELD_PREP(SERDES_CONF_SYNC_SEL, sync));
+		if (is_tx && cl->host->hw->tx_zero_fill)
+			mca_tx_fifo_zero_fill(cl, substream->runtime->channels);
 		/*
 		 * ADMAC gets started right after this. This delay seems
 		 * to be needed for that to be reliable, e.g. ensure the
@@ -1586,6 +1635,7 @@ static const struct mca_hw mca_t8020_hw = {
 	.stride = T8020_CLUSTER_STRIDE,
 	.t8020 = true,
 	.max_periods = 32,
+	.tx_zero_fill = true,
 };
 
 /*
