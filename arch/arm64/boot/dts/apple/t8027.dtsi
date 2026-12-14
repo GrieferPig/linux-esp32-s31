@@ -59,6 +59,15 @@
 			iommu-addresses = <&sio 0x0 0x3d200000 0x0 0x100000>;
 			no-map;
 		};
+
+		/*
+		 * IOVAs the AOP loader maps behind the DMA API: the firmware's
+		 * DRAM segments at 0 and 0x20000 and its register windows at the
+		 * low 32 bits of their addresses.
+		 */
+		aop_iova: aop-iova {
+			iommu-addresses = <&aop 0x0 0x0 0x0 0x40000000>;
+		};
 	};
 
 	cpus {
@@ -874,6 +883,7 @@
 			mboxes = <&aop_mbox>;
 			mbox-names = "mbox";
 			iommus = <&dart_aop 0>;
+			memory-region = <&aop_iova>;
 			power-domains = <&ps_debug>;
 			status = "disabled";
 
@@ -895,6 +905,29 @@
 
 			aop_als: als {
 				compatible = "apple,t8020-aop-als";
+			};
+
+			/* The second ambient light sensor, where a board has one */
+			aop_als2: als2 {
+				compatible = "apple,t8020-aop-als";
+			};
+
+			/*
+			 * The audio service. Its child is the PDM microphones the
+			 * firmware captures (ADT alc0), whose samples SmartIO
+			 * carries on endpoint 0x8d; their LEAP block's clock and
+			 * power words are in the mini PMGR.
+			 */
+			aop_audio: aop-audio {
+				compatible = "apple,t8027-aop-audio";
+
+				aop_mic: microphones {
+					compatible = "apple,t8027-aop-mic";
+					apple,pmgr = <&pmgr_mini>;
+					dmas = <&sio 0x8d>;
+					dma-names = "rx";
+					status = "disabled";
+				};
 			};
 		};
 
