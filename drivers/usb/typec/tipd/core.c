@@ -1106,6 +1106,24 @@ static int tps6598x_check_mode(struct tps6598x *tps)
 	if (ret)
 		return ret;
 
+	/*
+	 * After a DFU boot the CD3217 of the A12X/A12Z iPads stays in "DFUf"
+	 * (forced DFU, the port pinned to USB2 device). Its firmware is
+	 * running; a cold reset brings it back to "APP " without touching the
+	 * AP, as Apple's AppleHPM does ("out of ADFU").
+	 */
+	if (!strcmp(mode, "DFUf") && device_is_compatible(tps->dev, "apple,cd321x")) {
+		dev_info(tps->dev, "controller in mode DFUf, resetting it\n");
+		/* The reset may cut the command short; the mode read decides. */
+		ret = tps6598x_exec_cmd(tps, "GAID", 0, NULL, 0, NULL);
+		if (ret)
+			dev_dbg(tps->dev, "GAID returned %d\n", ret);
+		msleep(1500);
+		ret = tps6598x_read32(tps, TPS_REG_MODE, (void *)mode);
+		if (ret)
+			return ret;
+	}
+
 	ret = match_string(modes, ARRAY_SIZE(modes), mode);
 
 	switch (ret) {
