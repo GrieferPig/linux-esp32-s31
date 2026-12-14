@@ -599,6 +599,8 @@
 		#reset-cells = <0>;
 		label = "disp0_fe";
 		power-domains = <&ps_rmx>;
+		apple,always-on; /* Gated by the display pipe itself */
+		apple,manual-pm;
 	};
 
 	/* The boot loader set up the display; keep it alive across boot. */
@@ -634,6 +636,8 @@
 		#reset-cells = <0>;
 		label = "disp0_gp0";
 		power-domains = <&ps_disp0_be>;
+		apple,always-on; /* Gated by the display pipe itself */
+		apple,manual-pm;
 	};
 
 	ps_disp0_gp1: power-controller@80368 {
@@ -644,6 +648,8 @@
 		#reset-cells = <0>;
 		label = "disp0_gp1";
 		power-domains = <&ps_disp0_gp0>;
+		apple,always-on; /* Gated by the display pipe itself */
+		apple,manual-pm;
 	};
 
 	ps_disp0_ppp: power-controller@80370 {
