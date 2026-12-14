@@ -135,6 +135,14 @@ struct mca_hw {
 	/* The A12's way of running the clusters (see mca_data.t8020) */
 	bool t8020;
 	/*
+	 * Most periods a stream may have, 0 for no limit. The A12's SmartIO
+	 * keeps one descriptor per period in a table of 64 that all its
+	 * channels (SPI, UART, audio) share; with two streams running, such
+	 * as the speakers and an external display's audio, each must leave
+	 * room for the other.
+	 */
+	unsigned int max_periods;
+	/*
 	 * A11: MCLK generator N passes NCO channel N on (its PMGR word comes
 	 * up as 0x80100000 with source 5 + N); the NCO makes the 12 MHz.
 	 */
@@ -1186,6 +1194,7 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 				    struct snd_pcm_substream *substream,
 				    struct dma_chan *chan)
 {
+	struct mca_data *mca = dev_get_drvdata(component->dev);
 	struct device *dma_dev = chan->device->dev;
 	struct snd_dmaengine_dai_dma_data dma_data = {};
 	int ret;
@@ -1197,7 +1206,7 @@ static int mca_set_runtime_hwparams(struct snd_soc_component *component,
 	hw.info = SNDRV_PCM_INFO_MMAP | SNDRV_PCM_INFO_MMAP_VALID |
 		  SNDRV_PCM_INFO_INTERLEAVED;
 	hw.periods_min = 2;
-	hw.periods_max = UINT_MAX;
+	hw.periods_max = mca->hw->max_periods ?: UINT_MAX;
 	hw.period_bytes_min = 256;
 	hw.period_bytes_max = dma_get_max_seg_size(dma_dev);
 	hw.buffer_bytes_max = SIZE_MAX;
@@ -1576,6 +1585,7 @@ static const struct mca_hw mca_generic_hw = {
 static const struct mca_hw mca_t8020_hw = {
 	.stride = T8020_CLUSTER_STRIDE,
 	.t8020 = true,
+	.max_periods = 32,
 };
 
 /*
