@@ -143,6 +143,7 @@ patternProperties:
         maximum: 3
       sound-dai:
         minItems: 1
+        maxItems: 8
       dai-tdm-slot-tx-mask: true
       dai-tdm-slot-rx-mask: true
     required:

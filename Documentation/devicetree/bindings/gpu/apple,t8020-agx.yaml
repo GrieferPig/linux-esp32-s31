@@ -48,7 +48,7 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint8-array
     description:
       The firmware's segments as Apple's device tree lists them (32 bytes
-      each: physical address, address in the firmware's space, size).
+      each, physical address, address in the firmware's space, size).
 
   apple,firmware-build:
     description:
@@ -62,7 +62,7 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
       The GPU cores the chip enables, where the board's chip differs from
-      the SoC's default: the A12X enables seven of the G11G's eight, the
+      the SoC's default; the A12X enables seven of the G11G's eight, the
       A12Z all eight.
 
   apple,g11-core-perf-states:

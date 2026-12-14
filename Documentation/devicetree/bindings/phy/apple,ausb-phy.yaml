@@ -15,7 +15,7 @@ description:
   USB 3.0 operation. This binding describes USB 2.0 operation only as
   supported by the driver, except on T8027, where the PHY also hands the
   port to a DWC3 controller and powers that port's USB3 PHY. There the
-  second phandle cell selects the view: PHY_TYPE_USB2 for the device
+  second phandle cell selects the view, PHY_TYPE_USB2 for the device
   controller, PHY_TYPE_USB3 for the DWC3.
 
 properties:
