@@ -219,6 +219,8 @@ struct cd321x {
 	struct cd321x_status update_status;
 	struct delayed_work update_work;
 	struct usb_pd_identity cur_partner_identity;
+	/* update_work was pending when the system went to sleep */
+	bool update_pending;
 };
 
 static enum power_supply_property tps6598x_psy_props[] = {
@@ -1991,6 +1993,21 @@ static int __maybe_unused tps6598x_suspend(struct device *dev)
 	struct i2c_client *client = to_i2c_client(dev);
 	struct tps6598x *tps = i2c_get_clientdata(client);
 
+	/*
+	 * CD321x: asleep, the I2C bus is powered down and a read of the
+	 * controller hangs the machine, so without wakeup the interrupt has to
+	 * be off. Done first, before the controller may be held in reset. A
+	 * status update still waiting for its debounce is redone on resume:
+	 * its interrupt has already been acknowledged.
+	 */
+	if (device_is_compatible(dev, "apple,cd321x")) {
+		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+		if (!tps->wakeup && client->irq)
+			disable_irq(client->irq);
+		cd321x->update_pending = cancel_delayed_work_sync(&cd321x->update_work);
+	}
+
 	if (tps->wakeup) {
 		disable_irq(client->irq);
 		enable_irq_wake(client->irq);
@@ -2008,16 +2025,18 @@ static int __maybe_unused tps6598x_resume(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct tps6598x *tps = i2c_get_clientdata(client);
+	bool cd321x_irq_off = device_is_compatible(dev, "apple,cd321x") &&
+			      !tps->wakeup && client->irq;
 	int ret;
 
 	ret = tps6598x_check_mode(tps);
 	if (ret < 0)
-		return ret;
+		goto err_irq;
 
 	if (ret == TPS_MODE_PTCH) {
 		ret = tps->data->init(tps);
 		if (ret)
-			return ret;
+			goto err_irq;
 	}
 
 	if (tps->wakeup) {
@@ -2032,7 +2051,26 @@ static int __maybe_unused tps6598x_resume(struct device *dev)
 		queue_delayed_work(system_power_efficient_wq, &tps->wq_poll,
 				   msecs_to_jiffies(POLL_INTERVAL));
 
+	if (device_is_compatible(dev, "apple,cd321x")) {
+		struct cd321x *cd321x = container_of(tps, struct cd321x, tps);
+
+		/* A change while asleep still holds the level interrupt. */
+		if (cd321x_irq_off)
+			enable_irq(client->irq);
+		if (cd321x->update_pending) {
+			cd321x->update_pending = false;
+			schedule_delayed_work(&cd321x->update_work,
+					      msecs_to_jiffies(CD321X_DEBOUNCE_DELAY_MS));
+		}
+	}
+
 	return 0;
+
+err_irq:
+	/* Do not leave the interrupt disabled by tps6598x_suspend() behind. */
+	if (cd321x_irq_off)
+		enable_irq(client->irq);
+	return ret;
 }
 
 static const struct dev_pm_ops tps6598x_pm_ops = {
