@@ -36,6 +36,31 @@
 		clock-output-names = "nco_ref";
 	};
 
+	reserved-memory {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		/*
+		 * SmartIO reaches the AOP's audio DMA shim and the mini PMGR
+		 * with its own bus accesses, through its DART, at the low 32
+		 * bits of their addresses (ADT mapper-sio pio-range). Without
+		 * these mappings the DART faults and the SIO firmware dies as
+		 * soon as the microphones' channel starts.
+		 */
+		sio_pio_aaud: sio-pio@24ab00000 {
+			reg = <0x2 0x4ab00000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x4ab00000 0x0 0x100000>;
+			no-map;
+		};
+
+		sio_pio_mini: sio-pio@23d200000 {
+			reg = <0x2 0x3d200000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x3d200000 0x0 0x100000>;
+			no-map;
+		};
+	};
+
 	cpus {
 		/* PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S8000: 0xd4000) */
 		apple,cpu-start = <0x2 0x3b0d4000>;
@@ -715,8 +740,19 @@
 			power-domains = <&ps_sio_cpu>, <&ps_spi_p>, <&ps_uart_p>,
 					<&ps_audio>;
 			power-domain-names = "cpu", "spi", "uart", "audio";
-			dma-channels = <128>;
+			/* The loader appends the firmware's regions */
+			memory-region = <&sio_pio_aaud>, <&sio_pio_mini>;
+			memory-region-names = "pio-aaud", "pio-mini";
+			/* The AOP microphones' endpoint is 0x8d */
+			dma-channels = <256>;
 			#dma-cells = <1>;
+			/*
+			 * The ADT's dma-channels records of mca1a (the speakers),
+			 * ext-displayport0 and alc0 (the AOP microphones)
+			 */
+			apple,dma-configs = <0x2c 0x21 0x0 0x300 0x180 0x0 0x0 0x0>,
+					    <0x66 0x02 0x0 0x800 0x800 0x0 0x0 0x0>,
+					    <0x8d 0x22 0x0 0x960 0x3c0 0x0 0x0 0x0>;
 			status = "disabled";
 		};
 
