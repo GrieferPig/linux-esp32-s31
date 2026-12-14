@@ -69,10 +69,14 @@
 #define ASP_LBA_SHIFT	12
 #define ASP_LBA_SIZE	BIT(ASP_LBA_SHIFT)
 
+/* An unmap command carries at most this many ranges */
+#define ASP_UNMAP_MAX_RANGES	30
+
 /* ASP Commands */
 #define ASP_CMD_IDENTIFY	0x0
 #define ASP_CMD_READ_USERAREA	0x10
 #define ASP_CMD_WRITE_USERAREA	0x11
+#define ASP_CMD_UNMAP		0x12
 #define ASP_CMD_FLUSH		0x13
 
 #define ASP_CMD_FORMAT_ALL	0x15
@@ -205,6 +209,11 @@ struct asp_ppn_fw {
 
 struct asp_rw {
 	u32 sglist[ASP_CMD_MAX_SECTORS];
+};
+
+struct asp_unmap_range {
+	u32 slba;
+	u32 length;
 };
 
 struct asp_cmd_hdr {
@@ -341,7 +350,7 @@ static bool asp_is_write(struct asp_cmd_hdr *cmd)
 
 /*
  * The only commands that may reach the controller: identify, the user
- * area's read, write and flush, the write unlock, and reads of the
+ * area's read, write, unmap and flush, the write unlock, and reads of the
  * auxiliary namespaces. The write unlock opens the whole controller, not
  * one namespace, so this is what keeps writes to the auxiliary namespaces
  * (0x40-0x48: LLB, firmware, defect maps, control bits, effaceable
@@ -355,6 +364,7 @@ static bool asp_cmd_allowed(const struct asp_cmd_hdr *cmd)
 	case ASP_CMD_IDENTIFY:
 	case ASP_CMD_READ_USERAREA:
 	case ASP_CMD_WRITE_USERAREA:
+	case ASP_CMD_UNMAP:
 	case ASP_CMD_FLUSH:
 	case ASP_CMD_WRITE_UNLOCK:
 	case ASP_CMD_OP_READ_LLB:
@@ -487,6 +497,42 @@ out_free_sg:
 }
 
 /*
+ * The ranges follow the header where reads and writes keep their block list,
+ * and the header's length is the number of ranges.
+ */
+static blk_status_t asp_setup_discard(struct asp_queue *qd, struct request *req)
+{
+	struct asp_iod *iod = blk_mq_rq_to_pdu(req);
+	struct asp_cmd_hdr *cmd = &iod->cmd;
+	struct apple_asp *asp = queue_to_apple_asp(qd);
+	struct asp_unmap_range *range;
+	struct bio *bio;
+	u32 n = 0;
+
+	memset(cmd, 0, sizeof(*cmd));
+	cmd->tag = req->tag;
+	cmd->op = ASP_CMD_UNMAP;
+
+	range = asp_q_cmd_data(asp, cmd);
+
+	__rq_for_each_bio(bio, req) {
+		if (WARN_ON_ONCE(n >= ASP_UNMAP_MAX_RANGES))
+			return BLK_STS_IOERR;
+
+		range[n].slba = bio->bi_iter.bi_sector >> 3;
+		range[n].length = bio->bi_iter.bi_size >> ASP_LBA_SHIFT;
+		n++;
+	}
+
+	if (!n)
+		return BLK_STS_IOERR;
+
+	cmd->length = n;
+
+	return BLK_STS_OK;
+}
+
+/*
  * The controller requires writes to auxiliary storage to start at sector 0,
  * so do not bother with their write support for now.
  */
@@ -528,7 +574,8 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 	 */
 	if (req_op(req) == REQ_OP_DRV_OUT)
 		return BLK_STS_NOTSUPP;
-	if ((req_op(req) == REQ_OP_WRITE || req_op(req) == REQ_OP_FLUSH) &&
+	if ((req_op(req) == REQ_OP_WRITE || req_op(req) == REQ_OP_FLUSH ||
+	     req_op(req) == REQ_OP_DISCARD) &&
 	    qd->type != ASP_QUEUE_TYPE_USERAREA)
 		return BLK_STS_NOTSUPP;
 
@@ -547,6 +594,9 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 			cmd->tag = req->tag;
 			cmd->op = ASP_CMD_FLUSH;
 			ret = BLK_STS_OK;
+			break;
+		case REQ_OP_DISCARD:
+			ret = asp_setup_discard(qd, req);
 			break;
 
 		default:
@@ -984,8 +1034,15 @@ static int apple_asp_start_disk(struct apple_asp *asp)
 
 	for (int i = ASP_QUEUE_TYPE_USERAREA; i < ASP_QUEUE_TYPE_COUNT; i++) {
 		struct gendisk *disk;
+		struct queue_limits qlim = lim;
 
-		asp->q_data[i].disk = blk_mq_alloc_disk(&asp->tagset, &lim,
+		if (i == ASP_QUEUE_TYPE_USERAREA) {
+			qlim.max_hw_discard_sectors = UINT_MAX >> SECTOR_SHIFT;
+			qlim.max_discard_segments = ASP_UNMAP_MAX_RANGES;
+			qlim.discard_granularity = ASP_LBA_SIZE;
+		}
+
+		asp->q_data[i].disk = blk_mq_alloc_disk(&asp->tagset, &qlim,
 							&asp->q_data[i]);
 		disk = asp->q_data[i].disk;
 
