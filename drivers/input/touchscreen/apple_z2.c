@@ -6210,13 +6210,6 @@ static const struct apple_z2_chip_info apple_z2_j171a_info = {
 	.keep_reported_mode = true,
 };
 
-static const struct apple_z2_chip_info apple_z2_j320_info = {
-	.name = "iPad Pro 3 (12.9-inch) Touchscreen",
-	.variant = APPLE_Z2_VARIANT_J171A,
-	.hbpp_blob_max = 0x3f0,
-	.surface_wait_ms = 600,
-};
-
 /*
  * iPad Pro (11-inch, 2nd generation), J417 and J418, and (12.9-inch, 4th
  * generation), J420 and J421: one K1 controller behind the iPad 8's
@@ -6883,7 +6876,6 @@ static const struct of_device_id apple_z2_of_match[] = {
 	{ .compatible = "apple,j208-touchscreen", .data = &apple_z2_j208_info },
 	{ .compatible = "apple,j172-touchscreen", .data = &apple_z2_j172_info },
 	{ .compatible = "apple,j171a-touchscreen", .data = &apple_z2_j171a_info },
-	{ .compatible = "apple,j320-touchscreen", .data = &apple_z2_j320_info },
 	{ .compatible = "apple,j417-touchscreen", .data = &apple_z2_j417_info },
 	{ .compatible = "apple,d11-touchscreen", .data = &apple_z2_d11_info },
 	{ .compatible = "apple,d111-touchscreen", .data = &apple_z2_d111_info },
@@ -6921,7 +6913,6 @@ static struct spi_device_id apple_z2_of_id[] = {
 	{ .name = "j208-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j208_info },
 	{ .name = "j172-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j172_info },
 	{ .name = "j171a-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j171a_info },
-	{ .name = "j320-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j320_info },
 	{ .name = "j417-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_j417_info },
 	{ .name = "d11-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d11_info },
 	{ .name = "d111-touchscreen", .driver_data = (kernel_ulong_t)&apple_z2_d111_info },
