@@ -72,14 +72,11 @@
  * are never reset to SDR (NAND reset 0xff, set feature 0xef), neither at
  * probe nor to recover from a failed transaction. The driver only runs on
  * the DDR interface iBoot leaves, and a failed transaction stops it.
- * ibec_erase_status: an erase is judged by the ready and failure bits of
- * its queue and completion statuses, as the 12H321 iBEC judges them.
  */
 struct h2fmi_soc {
 	bool sftl_only;
 	bool no_sdr_reset;
 	bool clean_by_status;	/* status 49 means erased (h2fmi_clean_by_status()) */
-	bool ibec_erase_status;
 	bool cdma;		/* page data may move by the CDMA engine (cdma-version 5) */
 };
 
@@ -91,7 +88,6 @@ static const struct h2fmi_soc h2fmi_s5l8950x = {
 	.sftl_only = true,
 	.no_sdr_reset = true,
 	.clean_by_status = true,
-	.ibec_erase_status = true,
 	.cdma = true,
 };
 
@@ -439,7 +435,6 @@ struct h2fmi {
 	bool a6;
 	bool sdr_allowed;	/* the packages may be reset to SDR */
 	bool clean_by_status;	/* a 49 page is erased; bounded disturb if writable */
-	bool ibec_erase_status;	/* erase statuses judged by bits 6 and 4 */
 	unsigned int clean_logged;
 };
 
@@ -2511,22 +2506,8 @@ static int h2fmi_erase_transaction(struct h2fmi *fmi, struct h2fmi_bus *b, u32 r
 	if (!ret)
 		ret = h2fmi_cmd1(fmi, b, 0x77);
 done:
-	if (!ret && fmi->ibec_erase_status) {
-		/*
-		 * As the 12H321 iBEC's erase queue judges it (0xbff08204,
-		 * 0xbff079a4): a status counts once ready (40) is set, and
-		 * the erase failed only if bit 4 (10) is set in the queue or
-		 * the completion status. The iPhone 5's package answers the
-		 * queue with 44 on almost every erase, a pass there. Every
-		 * erased page is still read back afterwards.
-		 */
-		if (!(queued & PPN_ST_GOOD) || (queued & 0x10) ||
-		    !(completed & PPN_ST_GOOD) || (completed & 0x10)) {
-			dev_err(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x\n",
-				row, queued, completed);
-			ret = -EIO;
-		}
-	} else if (!ret && (queued != PPN_ST_GOOD || completed != PPN_ST_GOOD)) {
+	/* As the iBEC judges an erase, on every SoC (h2fmi_erase_status()). */
+	if (!ret && h2fmi_erase_status(queued, completed)) {
 		dev_err(fmi->dev, "PPN erase row %08x: queue %02x, completion %02x\n",
 			row, queued, completed);
 		ret = -EIO;
@@ -3095,7 +3076,6 @@ static int h2fmi_probe(struct platform_device *pdev)
 	fmi->read_only = true;
 	fmi->sdr_allowed = !soc->no_sdr_reset;
 	fmi->clean_by_status = soc->clean_by_status;
-	fmi->ibec_erase_status = soc->ibec_erase_status;
 	apple_ppn_access_init(&fmi->access);
 
 	ret = h2fmi_clocks(fmi);

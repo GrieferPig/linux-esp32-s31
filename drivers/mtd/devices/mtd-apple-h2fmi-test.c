@@ -319,6 +319,26 @@ static void h2fmi_program_status_test(struct kunit *test)
 	}
 }
 
+static void h2fmi_erase_status_test(struct kunit *test)
+{
+	unsigned int queued, completed;
+
+	for (queued = 0; queued <= 0xff; queued++)
+		for (completed = 0; completed <= 0xff; completed += 0x11) {
+			bool pass = (queued & 0x40) && !(queued & 0x10) &&
+				    (completed & 0x40) && !(completed & 0x10);
+
+			KUNIT_EXPECT_EQ(test, h2fmi_erase_status(queued, completed), pass ? 0 : -EIO);
+		}
+	/* The statuses seen on devices: all passes. */
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x40, 0x40), 0);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x44, 0x40), 0);	/* iPhone 5, SanDisk */
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x64, 0x40), 0);	/* iPad mini 1, 64 GB Hynix */
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x50, 0x40), -EIO);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x40, 0x50), -EIO);
+	KUNIT_EXPECT_EQ(test, h2fmi_erase_status(0x00, 0x40), -EIO);
+}
+
 static void h2fmi_raw_write_ownership_test(struct kunit *test)
 {
 	struct apple_ppn_access access;
@@ -516,6 +536,7 @@ static struct kunit_case h2fmi_test_cases[] = {
 	KUNIT_CASE(h2fmi_status_test),
 	KUNIT_CASE(h2fmi_slc_row_test),
 	KUNIT_CASE(h2fmi_program_status_test),
+	KUNIT_CASE(h2fmi_erase_status_test),
 	KUNIT_CASE(h2fmi_sdr_facts_test),
 	KUNIT_CASE(h2fmi_ppn13_64gb_test),
 	KUNIT_CASE(h2fmi_cdma_test),

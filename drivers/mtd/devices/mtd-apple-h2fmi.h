@@ -415,6 +415,22 @@ static inline void h2fmi_full_address(u32 row, u32 *addr0, u32 *addr1)
 	*addr1 = row;
 }
 
+/*
+ * An erase's queue (79) and completion (77/7D) statuses, as the 12H321 iBEC's
+ * erase queue judges them (0xbff08204, 0xbff079a4): each counts once ready
+ * (bit 6) is set, and the erase failed only if bit 4 is set in either. The
+ * other bits are the package's own: the iPhone 5's SanDisk package answers
+ * the queue with 44, the iPad mini 1's 64 GB Hynix package with 64
+ * (linux#333), both passes, and Project Cascadia's reader takes the 64 GB
+ * package's erases by the completion status alone. Every erased page is
+ * read back afterwards whatever the statuses said.
+ */
+static inline int h2fmi_erase_status(u8 queued, u8 completed)
+{
+	return (queued & BIT(6)) && !(queued & BIT(4)) &&
+	       (completed & BIT(6)) && !(completed & BIT(4)) ? 0 : -EIO;
+}
+
 /* CMD 79 reports ready at bit 6 and program failure at bits 0 and 4. */
 static inline int h2fmi_program_status(u8 status)
 {
