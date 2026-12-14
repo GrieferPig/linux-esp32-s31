@@ -3667,6 +3667,7 @@ struct t16_fixture {
 	bool trim_last;		/* omit ordinary records after the TRIM slots */
 	bool closed_trim;	/* one TRIM after the data run in the new closed block */
 	bool open_repeat;	/* an open block starts on the summary's last sequence */
+	bool refresh;		/* pages with data answer 0x42, as a package that wants them refreshed */
 };
 
 /* Fixed records before the ranges: the native base, statistics and tables. */
@@ -4042,7 +4043,7 @@ static int t16_read_page(void *priv, unsigned int bus, unsigned int cau,
 		t16_slot(f, block, (page * width + index) * 4 + chunk,
 			 data + chunk * 4096, oob + chunk * 16);
 	if (memchr_inv(oob, 0xff, APPLE_PPN_OOB_SIZE))
-		*status = 0x40;
+		*status = f->refresh ? 0x42 : 0x40;
 	return 0;
 }
 
@@ -4690,6 +4691,62 @@ static void sftl_test_live_refs_8k_map(struct kunit *test)
 	apple_sftl_free(sftl);
 }
 
+static int t16_no_program(void *priv, unsigned int bus, unsigned int cau,
+			  unsigned int block, unsigned int page,
+			  const u8 *data, const u8 *oob)
+{
+	return -EROFS;
+}
+
+/*
+ * The 1056-block SanDisk package on the iPad mini 1: units carry 1046 or
+ * 1047 superblocks in their VFL header (Project Cascadia's reader takes the
+ * header's), and its pages may ask to be refreshed. A read-only disk loads
+ * with the header's count and reads such pages; a header far from the
+ * profile is still refused, and a disk with a writer keeps both rules.
+ */
+static void sftl_test_n42_sandisk_read_only(struct kunit *test)
+{
+	struct t16_fixture *f = t16_fixture(test);
+	struct apple_sftl *sftl = NULL;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	f->legacy = true;
+	f->provider.blocks = N42_BLOCKS;
+	f->blocks = N42_BLOCKS;
+	f->vfl_block = N42_BLOCKS - 1;
+	f->subblocks = N42_SUBBLOCKS + 1;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, 0, 'o', 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+
+	f->refresh = true;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	t16_expect_page(test, sftl, T16_NEW_LBA + 3, 'n', T16_NEW_LBA + 3);
+	apple_sftl_free(sftl);
+
+	/* With a writer: a refresh page stops the load, and so does a header
+	 * whose count is not the measured one.
+	 */
+	f->ops.program_page = t16_no_program;
+	f->subblocks = N42_SUBBLOCKS;
+	sftl = NULL;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EIO);
+	f->refresh = false;
+	KUNIT_ASSERT_EQ(test, apple_sftl_load(&f->provider, &sftl), 0);
+	apple_sftl_free(sftl);
+	sftl = NULL;
+	f->subblocks = N42_SUBBLOCKS + 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+
+	f->ops.program_page = NULL;
+	f->subblocks = N42_SUBBLOCKS - 17;
+	KUNIT_EXPECT_EQ(test, apple_sftl_load(&f->provider, &sftl), -EOPNOTSUPP);
+	KUNIT_EXPECT_PTR_EQ(test, sftl, NULL);
+}
+
 /*
  * On the iPhone 5 profile a record that repeats the previous sequence is
  * replayed in block order and the journal goes on; the P105 16 GB profile
@@ -4813,6 +4870,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_64gb_8k_load),
 	KUNIT_CASE(sftl_test_live_refs_8k_map),
 	KUNIT_CASE(sftl_test_n42_repeated_sequence),
+	KUNIT_CASE(sftl_test_n42_sandisk_read_only),
 	{}
 };
 

@@ -210,7 +210,11 @@ struct sftl_records {
 
 struct apple_sftl {
 	struct apple_ppn *ppn;
-	const struct sftl_geometry *geo;
+	const struct sftl_geometry *geo;	/* &medium below */
+	/* The layout as this medium has it: the profile, with the superblock
+	 * count of its own VFL header on a read-only disk (sftl_vfl_load_refs).
+	 */
+	struct sftl_geometry medium;
 	struct apple_sftl_vfl_source vfl_source;
 	bool vfl_degraded, context_degraded, native_context;
 	u8 roles[SFTL_MAX_SUBBLOCKS], block_flags[SFTL_MAX_SUBBLOCKS];
@@ -362,6 +366,12 @@ static bool sftl_erased(const void *data, size_t size)
 	return !memchr_inv(data, 0xff, size);
 }
 
+/* The provider can neither program nor erase: nothing on the disk changes. */
+static bool sftl_read_only(const struct apple_sftl *sftl)
+{
+	return !sftl->ppn->ops->program_page && !sftl->ppn->ops->erase_block;
+}
+
 static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 			  unsigned int cau, unsigned int block,
 			  unsigned int page, bool context, u8 *data, u8 *oob)
@@ -373,8 +383,12 @@ static int sftl_read_page(struct apple_sftl *sftl, unsigned int bus,
 					 page, context, data, oob, &status);
 	if (ret)
 		return ret;
-	/* Refresh requires a writer. A reader must not hide that requirement. */
-	if (status != 0x40 && status != 0x49) {
+	/* Refresh requires a writer. A reader must not hide that requirement
+	 * from one; a read-only disk has no writer, the data of such a page is
+	 * good, and iOS refreshes it when it next runs.
+	 */
+	if (status != 0x40 && status != 0x49 &&
+	    !(status == 0x42 && sftl_read_only(sftl))) {
 		dev_warn_ratelimited(sftl->ppn->dev,
 				     "bus %u CAU %u block %u page %u%s: page status %#04x\n",
 				     bus, cau, block, page, context ? " (SLC)" : "", status);
@@ -662,6 +676,8 @@ static int sftl_vfl_members(struct apple_sftl *sftl)
 			 */
 			if (status == 0x45)
 				continue;
+			if (status == 0x42 && sftl_read_only(sftl))
+				status = 0x40;
 			if (status != 0x40 && status != 0x49) {
 				dev_warn(sftl->ppn->dev, "VFL bootstrap block %u lane %u: page status %#04x\n",
 					 block, lane, status);
@@ -839,7 +855,27 @@ static int sftl_vfl_load_refs(struct apple_sftl *sftl, struct sftl_vfl_scan *sca
 		return ret;
 	/* The 13G36 loader compares FTLSuBlks (+12) with VFLSuBlks
 	 * (+14). An older, smaller FTL is a different address space.
+	 *
+	 * Units of one package carry different counts: two iPad mini 1 with
+	 * the 1056-block SanDisk package have 1046 and 1047 superblocks, and
+	 * iOS sized each one's context by its own header (Project Cascadia's
+	 * reader takes the count from there, sftl_geo_set_num_sb()). A
+	 * read-only disk takes the header's count when both fields agree,
+	 * it stays below the VFL blocks and within 16 of the profile's; a
+	 * writable disk keeps the count its writer was measured on.
 	 */
+	{
+		u16 ftl = get_unaligned_le16(scan->sample + 12);
+
+		if (sftl_read_only(sftl) && ftl != sftl->geo->subblocks &&
+		    ftl == get_unaligned_le16(scan->sample + 14) && ftl &&
+		    ftl <= sftl->geo->vfl_first && ftl <= SFTL_MAX_SUBBLOCKS &&
+		    ftl + 16 >= sftl->geo->subblocks) {
+			dev_info(sftl->ppn->dev, "%u superblocks, as the VFL header says (profile %u)\n",
+				 ftl, sftl->geo->subblocks);
+			sftl->medium.subblocks = ftl;
+		}
+	}
 	if (get_unaligned_le16(scan->sample + 10) != 16 ||
 	    get_unaligned_le16(scan->sample + 12) != sftl->geo->subblocks ||
 	    get_unaligned_le16(scan->sample + 14) != sftl->geo->subblocks) {
@@ -2135,7 +2171,9 @@ int apple_sftl_load(struct apple_ppn *provider, struct apple_sftl **out)
 	if (!sftl)
 		return -ENOMEM;
 	sftl->ppn = provider;
-	sftl->geo = geo;
+	sftl->medium = *geo;
+	sftl->geo = &sftl->medium;
+	geo = sftl->geo;
 	sftl->lpp = geo->lpp;
 	sftl->psize = geo->lpp * SFTL_CHUNK;
 	sftl->osize = geo->lpp * SFTL_META;
