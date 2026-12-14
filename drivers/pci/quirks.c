@@ -6340,6 +6340,40 @@ DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_INTEL, 0x56c1, aspm_l1_acceptable_latency
  * ASPM L1 from being enabled despite the controller supporting L1/L1SS.
  */
 DECLARE_PCI_FIXUP_HEADER(PCI_VENDOR_ID_APPLE, 0x2002, aspm_l1_acceptable_latency);
+
+/*
+ * The Intel XMM7480 and XMM7560 modems of the Apple A11 and A12 iPhones
+ * raise a constant stream of IOSM interrupts on an idle LTE connection
+ * while ASPM L1.2 is enabled on their link.  On an iPhone XR (XMM7560),
+ * clearing only ASPM L1.2 took the rate from ~850/s to ~0.2/s and whole
+ * phone power from ~1.22 W to 0.94 W; enabling it again brought both
+ * back.  The XMM7480 on the iPhone 8 Plus went from ~0.8/s to ~500/s
+ * when L1.1 and L1.2 were enabled on its link.
+ *
+ * iOS runs these links in L1.2, but it also programs the modem's LTR Max
+ * Snoop and No-Snoop Latency (0x1008, ~8 ms) and an LTR_L1.2_THRESHOLD
+ * of ~87 us.  Linux leaves the LTR latencies at zero on these platforms
+ * and computes its own threshold.  Keep the link out of ASPM L1.2 when
+ * nothing has programmed the LTR latencies.  L1 and L1.1 stay available.
+ */
+static void quirk_intel_xmm_l1_2_ltr(struct pci_dev *pdev)
+{
+	u16 pos = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
+	u16 snoop = 0, nosnoop = 0;
+
+	if (pos) {
+		pci_read_config_word(pdev, pos + PCI_LTR_MAX_SNOOP_LAT, &snoop);
+		pci_read_config_word(pdev, pos + PCI_LTR_MAX_NOSNOOP_LAT,
+				     &nosnoop);
+		if (snoop || nosnoop)
+			return;
+	}
+
+	if (!pci_disable_link_state(pdev, PCIE_LINK_STATE_L1_2))
+		pci_info(pdev, "ASPM: LTR latency not programmed, disabling L1.2\n");
+}
+DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_INTEL, 0x7480, quirk_intel_xmm_l1_2_ltr);
+DECLARE_PCI_FIXUP_FINAL(PCI_VENDOR_ID_INTEL, 0x7560, quirk_intel_xmm_l1_2_ltr);
 #endif
 
 #ifdef CONFIG_PCIE_DPC
