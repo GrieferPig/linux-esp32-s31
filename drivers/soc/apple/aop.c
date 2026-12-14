@@ -146,6 +146,11 @@
 #define APPLE_AOP_IOVA_LIMIT		SZ_1G
 
 #define APPLE_AOP_HALT_TIMEOUT_US	10000
+#define APPLE_AOP_EP_ACK_TIMEOUT_MS	500
+
+/* The AP's power state as RTKit's management endpoint carries it */
+#define APPLE_AOP_AP_POWER_ON		0x20
+#define APPLE_AOP_AP_POWER_IDLE		0x201
 #define APPLE_AOP_HELLO_DELAY_MS	20
 
 #define AFK_ENDPOINT_START		0x20
@@ -161,6 +166,7 @@
 #define AFK_OPC_INIT			0x80
 #define AFK_OPC_RECV			0x85
 #define AFK_OPC_START_ACK		0x86
+#define AFK_OPC_STOP_ACK		0x87
 #define AFK_OPC_GET_BUF			0x89
 #define AFK_OPC_INIT_TX			0x8a
 #define AFK_OPC_INIT_RX			0x8b
@@ -169,6 +175,7 @@
 #define AFK_OPC_GET_BUF_ACK		0xa1
 #define AFK_OPC_SEND			0xa2
 #define AFK_OPC_START			0xa3
+#define AFK_OPC_STOP			0xa4
 #define AFK_OPC_SHUTDOWN_ACK		0xc1
 
 #define AFK_BLOCK_STEP			0x40
@@ -268,6 +275,10 @@ struct apple_aop_ep {
 	struct mutex lock; /* tx ring, seq and calls */
 	u16 seq;
 	struct apple_aop_call *calls[APPLE_AOP_MAX_CALLS];
+
+	/* System sleep: the firmware's answer to a stop or start */
+	struct completion ack;
+	bool stopped;
 };
 
 struct apple_aop_listener {
@@ -320,6 +331,8 @@ struct apple_aop_hw {
 	u32 header;
 	/* Seconds to wait for the firmware's hello */
 	int boot_wait_s;
+	/* System sleep: stop the endpoints and tell the firmware the AP is idle */
+	bool ap_sleep;
 };
 
 struct apple_aop {
@@ -353,6 +366,8 @@ struct apple_aop {
 	struct mutex children_lock; /* children, removing */
 	struct list_head children;
 	bool removing;
+
+	bool ap_idle;
 };
 
 static bool apple_aop_is_started(struct apple_aop *aop)
@@ -1348,8 +1363,11 @@ static void apple_aop_recv_message(void *cookie, u8 endpoint, u64 msg)
 	case AFK_OPC_RECV:
 		apple_aop_recv(ep);
 		break;
-	case AFK_OPC_INIT_UNK:
 	case AFK_OPC_START_ACK:
+	case AFK_OPC_STOP_ACK:
+		complete(&ep->ack);
+		break;
+	case AFK_OPC_INIT_UNK:
 	case AFK_OPC_SHUTDOWN_ACK:
 		break;
 	default:
@@ -1993,6 +2011,7 @@ static int apple_aop_probe(struct platform_device *pdev)
 		aop->eps[i].aop = aop;
 		aop->eps[i].index = AFK_ENDPOINT_START + i;
 		mutex_init(&aop->eps[i].lock);
+		init_completion(&aop->eps[i].ack);
 	}
 
 	ret = apple_aop_power_on(aop);
@@ -2102,6 +2121,89 @@ err_free:
 	return ret;
 }
 
+static int apple_aop_ep_command(struct apple_aop_ep *ep, u8 opcode)
+{
+	int ret;
+
+	reinit_completion(&ep->ack);
+	ret = apple_aop_send(ep, opcode, 0);
+	if (ret)
+		return ret;
+	if (!wait_for_completion_timeout(&ep->ack,
+					 msecs_to_jiffies(APPLE_AOP_EP_ACK_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+/*
+ * The AOP keeps running while the system sleeps, as on iOS. Stop the
+ * application endpoints, then tell the firmware that the AP is idle: only
+ * then does it drop its DRAM request and, on the A12X and A12Z, stop using
+ * the code it runs from DRAM. Sending it its own power state is not part of
+ * this, as iOS does not either. Nothing here holds up system sleep.
+ */
+static int apple_aop_suspend(struct device *dev)
+{
+	struct apple_aop *aop = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (!aop || !aop->hw->ap_sleep || aop->removing ||
+	    apple_rtkit_is_crashed(aop->rtk))
+		return 0;
+
+	for (i = 0; i < AFK_ENDPOINT_COUNT; i++) {
+		struct apple_aop_ep *ep = &aop->eps[i];
+
+		if (!ep->tx.valid || !ep->rx.valid)
+			continue;
+		ret = apple_aop_ep_command(ep, AFK_OPC_STOP);
+		if (ret) {
+			dev_warn(dev, "endpoint 0x%02x did not stop: %d\n", ep->index, ret);
+			continue;
+		}
+		ep->stopped = true;
+	}
+
+	ret = apple_rtkit_set_ap_power(aop->rtk, APPLE_AOP_AP_POWER_IDLE);
+	if (ret)
+		dev_warn(dev, "AP idle not acknowledged: %d\n", ret);
+	else
+		aop->ap_idle = true;
+	return 0;
+}
+
+static int apple_aop_resume(struct device *dev)
+{
+	struct apple_aop *aop = dev_get_drvdata(dev);
+	int i, ret;
+
+	if (!aop || !aop->hw->ap_sleep || aop->removing ||
+	    apple_rtkit_is_crashed(aop->rtk))
+		return 0;
+
+	if (aop->ap_idle) {
+		ret = apple_rtkit_set_ap_power(aop->rtk, APPLE_AOP_AP_POWER_ON);
+		if (ret)
+			dev_warn(dev, "AP on not acknowledged: %d\n", ret);
+		aop->ap_idle = false;
+	}
+
+	for (i = 0; i < AFK_ENDPOINT_COUNT; i++) {
+		struct apple_aop_ep *ep = &aop->eps[i];
+
+		if (!ep->stopped)
+			continue;
+		ep->stopped = false;
+		ret = apple_aop_ep_command(ep, AFK_OPC_START);
+		if (ret)
+			dev_warn(dev, "endpoint 0x%02x did not start again: %d\n",
+				 ep->index, ret);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_pm_ops, apple_aop_suspend, apple_aop_resume);
+
 static void apple_aop_shutdown(struct platform_device *pdev)
 {
 	struct apple_aop *aop = platform_get_drvdata(pdev);
@@ -2174,6 +2276,7 @@ static const struct apple_aop_hw apple_aop_t8020_hw = {
 	.macho = true,
 	.rvbar = true,
 	.chip_bootargs = true,
+	.ap_sleep = true,
 };
 
 /*
@@ -2195,6 +2298,7 @@ static const struct apple_aop_hw apple_aop_t8027_hw = {
 	.sram_32bit = true,
 	.rvbar = true,
 	.chip_bootargs = true,
+	.ap_sleep = true,
 };
 
 static const struct of_device_id apple_aop_of_match[] = {
@@ -2215,6 +2319,7 @@ static struct platform_driver apple_aop_driver = {
 		.name = "apple-aop",
 		.of_match_table = apple_aop_of_match,
 		.suppress_bind_attrs = true,
+		.pm = pm_sleep_ptr(&apple_aop_pm_ops),
 	},
 	.probe = apple_aop_probe,
 	.shutdown = apple_aop_shutdown,
