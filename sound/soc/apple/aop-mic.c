@@ -96,6 +96,8 @@ struct aop_mic {
 	struct dma_chan *chan;
 	struct snd_card *card;
 	u32 cookie;
+	/* the LEAP clock mux as found, put back when capture ends */
+	u32 leap_clkcfg;
 };
 
 /* The wrapped calls */
@@ -319,18 +321,23 @@ static int aop_mic_setup(struct aop_mic *mic)
 #define PS_DEV_DISABLE		BIT(10)
 #define PS_RESET		BIT(31)
 
+static const u8 aop_mic_leap_pre[] = { 0x50, 0x58, 0xc0, 0xd0 };
+
 static int aop_mic_leap_reset(struct aop_mic *mic)
 {
-	static const u8 pre[] = { 0x50, 0x58, 0xc0, 0xd0 };
+	const u8 *pre = aop_mic_leap_pre;
 	unsigned int ps = mic->hw->leap_block + LEAP_PS;
 	u32 v;
 	int i, ret;
 
+	ret = regmap_read(mic->pmgr, mic->hw->leap_clkcfg, &mic->leap_clkcfg);
+	if (ret)
+		return ret;
 	ret = regmap_write(mic->pmgr, mic->hw->leap_clkcfg, LEAP_CLKCFG_ON);
 	if (ret)
 		return ret;
 	usleep_range(10000, 11000);
-	for (i = 0; i < ARRAY_SIZE(pre); i++)
+	for (i = 0; i < ARRAY_SIZE(aop_mic_leap_pre); i++)
 		regmap_update_bits(mic->pmgr, mic->hw->leap_block + pre[i], PS_TARGET,
 				   PS_TARGET);
 	regmap_update_bits(mic->pmgr, ps, PS_AUTO | PS_TARGET, PS_TARGET);
@@ -348,6 +355,21 @@ static int aop_mic_leap_reset(struct aop_mic *mic)
 	regmap_clear_bits(mic->pmgr, ps, PS_DEV_DISABLE);
 	usleep_range(10000, 11000);
 	return 0;
+}
+
+/*
+ * After the firmware has powered LEAP off: switch off what the reset
+ * switched on, the PDM reference clocks, the LEAP clock gate and the audio
+ * shim, and put the LEAP clock mux back as it was.
+ */
+static void aop_mic_leap_off(struct aop_mic *mic)
+{
+	int i;
+
+	for (i = ARRAY_SIZE(aop_mic_leap_pre) - 1; i >= 0; i--)
+		regmap_update_bits(mic->pmgr, mic->hw->leap_block + aop_mic_leap_pre[i],
+				   PS_TARGET, 0);
+	regmap_write(mic->pmgr, mic->hw->leap_clkcfg, mic->leap_clkcfg);
 }
 
 static int aop_mic_hw_params(struct snd_pcm_substream *substream,
@@ -406,6 +428,7 @@ static int aop_mic_open(struct snd_pcm_substream *substream)
 	aop_mic_power(mic, PSTATE_IDLE, 1);
 off:
 	aop_mic_power(mic, PSTATE_OFF, 0);
+	aop_mic_leap_off(mic);
 	return ret;
 }
 
@@ -416,6 +439,7 @@ static int aop_mic_close(struct snd_pcm_substream *substream)
 	aop_mic_power(mic, PSTATE_IDLE, 1);
 	snd_dmaengine_pcm_close(substream);
 	aop_mic_power(mic, PSTATE_OFF, 0);
+	aop_mic_leap_off(mic);
 	return 0;
 }
 
