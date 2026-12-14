@@ -95,6 +95,7 @@ struct agx_device {
 	u64 fence_ctx, fence_seqno;
 	struct dma_fence *active;
 	u32 active_stamp, active_value;
+	u64 *ts_end;	/* the active job's end timestamp, written as it signals */
 
 	struct mutex ctx_lock;
 	unsigned long ctx_used[BITS_TO_LONGS(AGX_NR_CTX)];
