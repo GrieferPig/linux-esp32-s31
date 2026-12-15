@@ -1,0 +1,158 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/usb/apple,s8000-hsic-baseband.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple S8000/S8003 HSIC baseband controller
+
+maintainers:
+  - Yojx21 <yoyocabaud@gmail.com>
+
+description: |
+  Apple S8000 and S8003 SoCs connect an internal Qualcomm MDM9625M baseband
+  modem over an HSIC link on EHCI1 behind the HSIC0 PHY and USB_CTL block.
+  The node describes the controller registers, PHY, interrupt, power domain,
+  HSIC tuning values, and the board-specific power, reset, and handshake
+  GPIOs.
+
+properties:
+  compatible:
+    const: apple,s8000-hsic-baseband
+
+  reg:
+    items:
+      - description: HSIC PHY registers
+      - description: USB_CTL clock and burst configuration registers
+      - description: EHCI1 host controller registers
+
+  reg-names:
+    items:
+      - const: phy
+      - const: ctl
+      - const: ehci
+
+  interrupts:
+    maxItems: 1
+    description: The EHCI1 controller's interrupt
+
+  power-domains:
+    maxItems: 1
+    description: The HSIC0 PHY power state
+
+  apple,ehci-port:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    default: 1
+    description: The EHCI1 root port routed to the HSIC PHY
+
+  apple,hsic-cfg:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: HSIC PHY configuration register value
+
+  apple,cfg-incr:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: USB_CTL burst configuration value
+
+  bb-on-gpios:
+    maxItems: 1
+    description: PMIC GPIO enabling the baseband power rail
+
+  bb-ldo-gpios:
+    maxItems: 1
+    description: PMIC GPIO enabling the 1.2V HSIC LDO
+
+  pmu-exton-gpios:
+    maxItems: 1
+    description: PMIC EXTON input driven by the baseband PMIC
+
+  bb-rst-gpios:
+    maxItems: 1
+    description: Baseband reset output (active-low open-drain)
+
+  radio-on-gpios:
+    maxItems: 1
+    description: Radio power-on pulse output (active-low open-drain)
+
+  reset-det-gpios:
+    maxItems: 1
+    description: Baseband reset-detect input
+
+  coredump-gpios:
+    maxItems: 1
+    description: Baseband coredump indicator input
+
+  backpower-gpios:
+    maxItems: 1
+    description: Optional GPIO to quiesce backpowering during power cycle
+
+  hsic-ready-gpios:
+    maxItems: 1
+    description: HSIC_READY output to the baseband
+
+  host-ready-gpios:
+    maxItems: 1
+    description: HOST_READY output to the baseband
+
+  device-ready-gpios:
+    maxItems: 1
+    description: DEVICE_READY input from the baseband
+
+  time-sync-gpios:
+    maxItems: 1
+    description: Optional TIME_SYNC output to the baseband
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - power-domains
+  - bb-on-gpios
+  - bb-ldo-gpios
+  - bb-rst-gpios
+  - radio-on-gpios
+  - reset-det-gpios
+  - coredump-gpios
+  - hsic-ready-gpios
+  - host-ready-gpios
+  - device-ready-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    bus {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        usb@20c000050 {
+            compatible = "apple,s8000-hsic-baseband";
+            reg = <0x2 0x0c000050 0x0 0x10>,
+                  <0x2 0x0c000010 0x0 0x8>,
+                  <0x2 0x0c400000 0x0 0x10000>;
+            reg-names = "phy", "ctl", "ehci";
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>;
+            power-domains = <&ps_hsic0_phy>;
+            apple,ehci-port = <1>;
+            apple,hsic-cfg = <0x1f7>;
+            apple,cfg-incr = <0xf>;
+            bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+            bb-ldo-gpios = <&pmu_gpio 14 GPIO_ACTIVE_HIGH>;
+            pmu-exton-gpios = <&pmu_gpio 1 GPIO_ACTIVE_HIGH>;
+            bb-rst-gpios = <&pinctrl_ap 72 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+            radio-on-gpios = <&pinctrl_ap 140 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+            reset-det-gpios = <&pinctrl_ap 121 GPIO_ACTIVE_LOW>;
+            coredump-gpios = <&pinctrl_ap 147 GPIO_ACTIVE_HIGH>;
+            backpower-gpios = <&pinctrl_ap 90 GPIO_ACTIVE_HIGH>;
+            hsic-ready-gpios = <&pinctrl_ap 116 GPIO_ACTIVE_HIGH>;
+            host-ready-gpios = <&pinctrl_ap 120 GPIO_ACTIVE_HIGH>;
+            device-ready-gpios = <&pinctrl_ap 118 GPIO_ACTIVE_HIGH>;
+            time-sync-gpios = <&pinctrl_ap 119 GPIO_ACTIVE_HIGH>;
+        };
+    };
