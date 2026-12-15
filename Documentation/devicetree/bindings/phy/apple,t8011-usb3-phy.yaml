@@ -1,0 +1,95 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/phy/apple,t8011-usb3-phy.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple T8011 USB3 PHY
+
+maintainers:
+  - neatsorg <113081316+neatsorg@users.noreply.github.com>
+
+description:
+  SuperSpeed PHY of the A10X (T8011) Lightning port, used by its xHCI.
+  The port's high-speed lines belong to the AUSB PHY.
+
+properties:
+  compatible:
+    const: apple,t8011-usb3-phy
+
+  reg:
+    minItems: 3
+    items:
+      - description: PHY control word
+      - description: PHY
+      - description: USB_CTL of the USB complex
+      - description: xHCI window for apple,xhci-tunables
+
+  reg-names:
+    minItems: 3
+    items:
+      - const: ctl
+      - const: phy
+      - const: usb-ctl
+      - const: xhci
+
+  "#phy-cells":
+    const: 1
+
+  phys:
+    maxItems: 1
+    description: AUSB PHY of the port, returned to the device role on power-off.
+
+  power-domains:
+    minItems: 1
+    maxItems: 2
+
+  apple,tunables:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: offset
+        - description: mask
+        - description: value
+    description: The ADT's usb3phy_setting.
+
+  apple,xhci-tunables:
+    $ref: /schemas/types.yaml#/definitions/uint32-matrix
+    items:
+      items:
+        - description: offset
+        - description: mask
+        - description: value
+    description: The ADT's usb3host_setting.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - "#phy-cells"
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/phy/phy.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        phy@20c0000a0 {
+            compatible = "apple,t8011-usb3-phy";
+            reg = <0x2 0x0c0000a0 0x0 0x8>,
+                  <0x2 0x0c500000 0x0 0x40000>,
+                  <0x2 0x0c000000 0x0 0x4>,
+                  <0x2 0x0c408000 0x0 0x200>;
+            reg-names = "ctl", "phy", "usb-ctl", "xhci";
+            #phy-cells = <1>;
+            phys = <&ausbphy0 PHY_TYPE_USB2>;
+            power-domains = <&ps_hsic0_phy>, <&ps_usb3dev>;
+            apple,tunables = <0x18c 0xf0 0x30>, <0x204 0x801f 0x800f>;
+            apple,xhci-tunables = <0x128 0x7000 0x5000>;
+        };
+    };
