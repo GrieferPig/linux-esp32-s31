@@ -173,6 +173,10 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 	if (wsize > SMC_MAX_SIZE)
 		return -EINVAL;
 
+	/* Reject late requests before they can overwrite shared SRAM. */
+	if (smc->atomic_mode)
+		return -EIO;
+
 	if (rsize && wsize) {
 		cmd = SMC_MSG_RW_KEY;
 		memcpy_toio(smc->shmem.iomem, wbuf, wsize);
