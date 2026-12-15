@@ -9,6 +9,7 @@
 #include "t8020.dtsi"
 #include "t8020-common.dtsi"
 #include "t8020-ipad.dtsi"
+#include "t8020-smart-connector.dtsi"
 
 / {
 	compatible = "apple,j217", "apple,t8020", "apple,arm-platform";
