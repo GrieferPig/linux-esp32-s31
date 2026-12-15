@@ -1213,9 +1213,10 @@
 		 * SMMU after the first two that is left alone), one stream each,
 		 * on one interrupt. They hang off ISP_SYS. Only the ISP uses them,
 		 * and it needs its board's camera platform, so a board with
-		 * cameras enables them with it. Not yet, though: iBoot leaves
-		 * ISP_SYS with its device-disable bit set, nothing clears it yet,
-		 * and these DARTs probing behind it hung the iPhone XR at boot.
+		 * cameras enables them with it. iBoot leaves ISP_SYS with its
+		 * device-disable bit set, and these DARTs probing behind it
+		 * hung the iPhone XR at boot until ISP_SYS cleared the bit at
+		 * power-on (apple,bus-enable).
 		 */
 		dart_isp0: iommu@22ba88000 {
 			compatible = "apple,t8020-dart", "apple,t8103-dart";
@@ -1224,6 +1225,7 @@
 			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
 			apple,bypass-address = <15 0x2>;
 			status = "disabled";
 		};
@@ -1235,6 +1237,7 @@
 			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
 			apple,bypass-address = <15 0x2>;
 			status = "disabled";
 		};
@@ -1246,6 +1249,7 @@
 			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
 			apple,bypass-address = <15 0x2>;
 			status = "disabled";
 		};

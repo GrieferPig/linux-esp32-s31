@@ -332,6 +332,7 @@ struct isp_soc {
 	 */
 	bool a8_stream;
 	u32 refclk_cfg;			/* the sensors' reference clock setting (PMGR) */
+	u32 refclk_override[3];		/* per clock, zero uses refclk_cfg */
 	/*
 	 * The A8's pool numbering (A9), if chan_pools is set: each channel's
 	 * pools as its CH_BUFFER_POOL_CONFIG_GET reports them. Until it has,
@@ -1485,10 +1486,16 @@ static void isp_refclk(struct t8010_isp *isp, unsigned int n, bool on)
 	void __iomem *r = isp->refclk + 4 * n;
 	u32 v = readl(r);
 
-	if (on)
-		v = (v & REFCLK_KEEP) | isp->soc->refclk_cfg;
-	else
+	if (on) {
+		u32 cfg = isp->soc->refclk_cfg;
+
+		if (n < ARRAY_SIZE(isp->soc->refclk_override) &&
+		    isp->soc->refclk_override[n])
+			cfg = isp->soc->refclk_override[n];
+		v = (v & REFCLK_KEEP) | cfg;
+	} else {
 		v &= ~REFCLK_EN;
+	}
 	writel(v, r);
 	if (readl_poll_timeout(r, v, !(v & REFCLK_BUSY), 100, 200000))
 		dev_warn(isp->dev, "reference clock %u busy (%#x)\n", n, v);
@@ -5301,12 +5308,14 @@ static const struct isp_soc isp_t8020 = {
 	 * conf_isp_refN_clk_freq writes source 3 (the 24 MHz crystal, divider
 	 * unused) for the rear camera's clock 0; iBoot leaves 0 and 1 on
 	 * source 0 (PLL0 / 5), which no sensor answers on, and 2 (infrared,
-	 * the one sensor found) on source 3. iOS's default for the front
-	 * camera is source 2 / 30 (frequency not checked); the crystal is used
-	 * here for all three.
+	 * the one sensor found) on source 3. iOS gives clocks 1 and 2 (the
+	 * iPhone XR's front and infrared sensors) source 2 (PLL1 / 5),
+	 * divider 30; on the crystal the front camera's LPDP link does not
+	 * train and the infrared sensor does not boot.
 	 */
 	.n_refclk = 3,
 	.refclk_cfg = 0x83000001,
+	.refclk_override = { [1] = 0x8200001e, [2] = 0x8200001e },
 	.dma_bits = 31,
 	.base0 = true,
 	/*

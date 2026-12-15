@@ -836,6 +836,12 @@
 		#reset-cells = <0>;
 		label = "isp_sys";
 		power-domains = <&ps_rmx>;
+		/*
+		 * iBoot leaves it off with the device-disable bit set (0x700,
+		 * seen on the iPhone XR), and the ISP's DARTs read their
+		 * registers first thing in their probe.
+		 */
+		apple,bus-enable;
 	};
 
 	/*
@@ -845,11 +851,8 @@
 	 * such as the XR, and it is left out here. Chained, so they go on in
 	 * this order and off in reverse.
 	 *
-	 * They stay disabled until ISP_SYS's device-disable bit is handled,
-	 * then are enabled here for every A12: iBoot leaves the bit set and
-	 * nothing clears it yet, so nothing behind ISP_SYS is described as
-	 * enabled. (Their probe touches only their own register; this is
-	 * caution, not a measured failure.)
+	 * Their probe touches only their own register, and nothing powers
+	 * them on before a board enables its ISP.
 	 */
 	ps_isp_c0: power-controller@84000 {
 		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
@@ -858,7 +861,6 @@
 		#reset-cells = <0>;
 		label = "isp_c0";
 		power-domains = <&ps_isp_sys>;
-		status = "disabled";
 	};
 
 	ps_isp_c1: power-controller@84008 {
@@ -868,7 +870,6 @@
 		#reset-cells = <0>;
 		label = "isp_c1";
 		power-domains = <&ps_isp_c0>;
-		status = "disabled";
 	};
 
 	ps_isp_c2: power-controller@84010 {
@@ -878,7 +879,6 @@
 		#reset-cells = <0>;
 		label = "isp_c2";
 		power-domains = <&ps_isp_c1>;
-		status = "disabled";
 	};
 
 	ps_isp_c3: power-controller@84018 {
@@ -888,7 +888,6 @@
 		#reset-cells = <0>;
 		label = "isp_c3";
 		power-domains = <&ps_isp_c2>;
-		status = "disabled";
 	};
 
 	ps_isp_c4: power-controller@84020 {
@@ -898,7 +897,6 @@
 		#reset-cells = <0>;
 		label = "isp_c4";
 		power-domains = <&ps_isp_c3>;
-		status = "disabled";
 	};
 
 	ps_isp_c5: power-controller@84028 {
@@ -908,7 +906,6 @@
 		#reset-cells = <0>;
 		label = "isp_c5";
 		power-domains = <&ps_isp_c4>;
-		status = "disabled";
 	};
 
 	ps_isp_c6: power-controller@84030 {
@@ -918,7 +915,6 @@
 		#reset-cells = <0>;
 		label = "isp_c6";
 		power-domains = <&ps_isp_c5>;
-		status = "disabled";
 	};
 
 	ps_isp_c7: power-controller@84038 {
@@ -928,7 +924,6 @@
 		#reset-cells = <0>;
 		label = "isp_c7";
 		power-domains = <&ps_isp_c6>;
-		status = "disabled";
 	};
 
 	ps_isp_c8: power-controller@84040 {
@@ -938,7 +933,6 @@
 		#reset-cells = <0>;
 		label = "isp_c8";
 		power-domains = <&ps_isp_c7>;
-		status = "disabled";
 	};
 
 	ps_venc_sys: power-controller@803a8 {

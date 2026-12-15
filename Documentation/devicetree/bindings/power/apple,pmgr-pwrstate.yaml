@@ -87,6 +87,14 @@ properties:
       Forces this power domain to always be powered up.
     type: boolean
 
+  apple,bus-enable:
+    description:
+      The domain's device-disable bit is cleared whenever the domain is
+      powered on. For a domain that comes up with the bit set and whose
+      devices cannot release it through the reset before their first
+      register access.
+    type: boolean
+
   apple,clock-gate-only:
     description:
       Registers this PMGR state exclusively as a clock gate. This is used
@@ -130,6 +138,8 @@ allOf:
               - power-domains
           - required:
               - apple,always-on
+          - required:
+              - apple,bus-enable
           - required:
               - apple,min-state
     else:
