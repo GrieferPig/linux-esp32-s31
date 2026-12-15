@@ -2090,6 +2090,9 @@ static const struct spi_device_id ahts_spi_id[] = {
 	{ "d321-touchscreen", (kernel_ulong_t)&ahts_xs },
 	{ "d331-touchscreen", (kernel_ulong_t)&ahts_xs },
 	{ "d331p-touchscreen", (kernel_ulong_t)&ahts_xs },
+	{ "n104-touchscreen", (kernel_ulong_t)&ahts_n104 },
+	{ "d421-touchscreen", (kernel_ulong_t)&ahts_d421 },
+	{ "d431-touchscreen", (kernel_ulong_t)&ahts_d421 },
 	{ }
 };
 MODULE_DEVICE_TABLE(spi, ahts_spi_id);
@@ -2113,3 +2116,6 @@ MODULE_FIRMWARE("apple/n841-touch-*.bin");
 MODULE_FIRMWARE("apple/d321-touch-*.bin");
 MODULE_FIRMWARE("apple/d331-touch-*.bin");
 MODULE_FIRMWARE("apple/d331p-touch-*.bin");
+MODULE_FIRMWARE("apple/n104-touch-*.bin");
+MODULE_FIRMWARE("apple/d421-touch-*.bin");
+MODULE_FIRMWARE("apple/d431-touch-*.bin");
