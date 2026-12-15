@@ -760,3 +760,11 @@ config APPLE_A7_WLAN
 	  board a value that differs from it is logged, and any write that
 	  depends on it is refused unless the board matches it.
 	  Requires the confirm_native parameter; there is no DT probe.
+
+config USB_APPLE_HSIC_BASEBAND
+	tristate "Apple S8000/S8003 internal HSIC baseband transport"
+	depends on ARCH_APPLE && USB_EHCI_HCD && GPIOLIB && PM_GENERIC_DOMAINS
+	help
+	  Owns the S8000/S8003 EHCI1 controller, its USB_CTL block, the
+	  HSIC0 PHY, and the baseband power, reset, 1.2V HSIC LDO, and
+	  HOST_READY/DEVICE_READY handshake lines.

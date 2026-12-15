@@ -91,3 +91,4 @@ obj-$(CONFIG_USB_MAX3421_HCD)	+= max3421-hcd.o
 obj-$(CONFIG_USB_XEN_HCD)	+= xen-hcd.o
 
 obj-$(CONFIG_APPLE_A7_WLAN) += apple-a7-wlan.o
+obj-$(CONFIG_USB_APPLE_HSIC_BASEBAND) += apple-hsic-baseband.o
