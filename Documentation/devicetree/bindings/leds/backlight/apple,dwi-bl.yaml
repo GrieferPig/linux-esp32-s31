@@ -30,6 +30,7 @@ properties:
           - apple,t8010-dwi-bl
           - apple,t8015-dwi-bl
           - apple,t8020-dwi-bl
+          - apple,t8030-dwi-bl
       - const: apple,dwi-bl
 
   reg:
