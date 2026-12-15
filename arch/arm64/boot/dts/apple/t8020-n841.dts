@@ -331,10 +331,10 @@
 
 /*
  * The cameras: rear 12 MP, front 7 MP and the infrared camera (ADT isp,
- * sensor-type 0xc4); only the rear one is registered so far. Their rails come
- * from the camera PMU, which the ISP's firmware programs once its reset line
- * (function-anselpmu_reset, AP GPIO 133) is released. The sensors' reference
- * clock pads are function-sensor_extclk, _extclk2 and _extclk3.
+ * sensor-type 0xc4). Their rails come from the camera PMU, which the ISP's
+ * firmware programs once its reset line (function-anselpmu_reset, AP GPIO
+ * 133) is released. The sensors' reference clock pads are
+ * function-sensor_extclk, _extclk2 and _extclk3.
  */
 &pinctrl_ap {
 	isp_refclk_gpio: isp-refclk-gpio-pins {
