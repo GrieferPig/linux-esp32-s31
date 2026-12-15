@@ -12,6 +12,7 @@
  */
 
 #include "t8020-ipad.dtsi"
+#include "t8020-smart-connector.dtsi"
 
 /*
  * The PMP's DRAM configuration: the first entry of the ADT's
