@@ -430,17 +430,32 @@ config APPLE_TRISTAR_ACCESSORY
 	depends on APPLE_TRISTAR_CHARGER
 	depends on USB_ROLE_SWITCH=y || USB_ROLE_SWITCH=APPLE_TRISTAR_CHARGER
 	depends on USB_ROLES_APPLE_S8000=y || USB_ROLES_APPLE_S8000=APPLE_TRISTAR_CHARGER
+	select AUXILIARY_BUS
 	help
 	  Say Y here to let the Tristar charger identify Lightning
 	  accessories over the Lightning ID bus and make the port a USB host
 	  while a Lightning-to-USB camera adapter is attached, as iOS does.
-	  A charger on the adapter's power port is not identified and is
-	  allowed 500 mA.
+	  On the A10X this includes the Lightning to USB 3 Camera Adapter,
+	  which asks for a USB host over an iAP2 link on the ID bus.
+	  A charger on the power port of the older camera adapter is not
+	  identified and is allowed 500 mA; behind the USB 3 adapter it is
+	  allowed 1.5 A.
 
 	  It needs the port's USB role switch (USB_ROLES_APPLE_S8000) and
 	  is active only on boards whose device tree names that switch for
 	  the charger. The SN2400 charger of the iPhone 7 runs the same
 	  policy when it is built in, or as a module with this one.
+
+config APPLE_TRISTAR_IAP2
+	tristate "Lightning USB 3 camera adapter session"
+	depends on APPLE_TRISTAR_ACCESSORY && APPLE_TRISTAR_CHARGER
+	help
+	  The ID-bus session that the Lightning to USB 3 Camera Adapter
+	  needs before it asks for a USB host: bulk data, its authentication
+	  chip and a minimal iAP2 link. The accessory policy loads this
+	  module the first time it identifies the adapter.
+
+	  If M is selected the module will be called apple_tristar_iap2.
 
 config BATTERY_BQ27XXX_DT_UPDATES_NVM
 	bool "BQ27xxx support for update of NVM/flash data memory"

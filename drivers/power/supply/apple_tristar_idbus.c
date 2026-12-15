@@ -112,6 +112,7 @@ u8 tristar_idbus_crc8(const u8 *buf, unsigned int len)
 	}
 	return crc;
 }
+EXPORT_SYMBOL_GPL(tristar_idbus_crc8);
 
 /*
  * A response is its opcode, rx_len - 1 data bytes and a CRC over the first
@@ -428,6 +429,7 @@ int tristar_idbus_command(struct tristar_idbus *ib, const u8 *tx, unsigned int t
 	}
 	return ret;
 }
+EXPORT_SYMBOL_GPL(tristar_idbus_command);
 
 /**
  * tristar_idbus_status - read the Tristar status register
@@ -605,6 +607,7 @@ int tristar_idbus_host_info(struct tristar_idbus *ib,
 		ib->break_pending = false;
 	return ret;
 }
+EXPORT_SYMBOL_GPL(tristar_idbus_host_info);
 
 /**
  * tristar_idbus_power_handshake - agree on accessory power
@@ -651,3 +654,4 @@ int tristar_idbus_power_handshake(struct tristar_idbus *ib, bool acc_on, bool ne
 	return tristar_idbus_transfer(ib, request, sizeof(request), 1,
 				      TRISTAR_IDBUS_POWER_ACK, false, ack);
 }
+EXPORT_SYMBOL_GPL(tristar_idbus_power_handshake);
