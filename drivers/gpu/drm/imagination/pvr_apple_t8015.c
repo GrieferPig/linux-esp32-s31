@@ -284,7 +284,10 @@ static int pvr_apple_t8015_reset(struct pvr_apple *apple)
 	err = reset_control_assert(t->reset);
 	if (err)
 		return err;
-	usleep_range(2000, 3000);
+	if (apple->fw_ready)
+		msleep(40);
+	else
+		usleep_range(2000, 3000);
 	return reset_control_deassert(t->reset);
 }
 
@@ -294,18 +297,18 @@ static int pvr_apple_t8015_boot(struct pvr_apple *apple)
 	struct device *dev = apple_dev(apple);
 	int err;
 
+	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
+	err = pvr_apple_t8015_reset(apple);
+	if (err) {
+		dev_err(dev, "GFX reset failed: %d\n", err);
+		return err;
+	}
 	/* The mailbox first: the firmware talks as soon as it runs */
 	if (t->rtk_idle) {
 		err = apple_rtkit_reinit(t->rtk);
 		if (err)
 			return err;
 		t->rtk_idle = false;
-	}
-	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
-	err = pvr_apple_t8015_reset(apple);
-	if (err) {
-		dev_err(dev, "GFX reset failed: %d\n", err);
-		return err;
 	}
 	pvr_apple_t8015_set_window(apple);
 	writel(readl(apple->fender + FENDER_RUN) | FENDER_RUN_ENABLE, apple->fender + FENDER_RUN);
@@ -371,6 +374,17 @@ static int pvr_apple_t8015_start(struct pvr_apple *apple)
 	return 0;
 }
 
+static void pvr_apple_t8015_idle(struct pvr_apple *apple)
+{
+	struct pvr_apple_t8015 *t = apple->chip_data;
+
+	/* its mailbox would keep the GPU's power domain on */
+	if (READ_ONCE(apple->stopping))
+		t->rtk_idle = true;
+	else
+		t->rtk_idle = !apple_rtkit_mbox_stop(t->rtk);
+}
+
 /*
  * Shut the firmware down and power the GPU off through state 0. A wedged or
  * crashed firmware may not answer: go on regardless; the next boot resets
@@ -387,17 +401,8 @@ static void pvr_apple_t8015_stop(struct pvr_apple *apple, bool recover)
 		apple_rtkit_reinit(t->rtk);
 	writel(readl(apple->fender + FENDER_RUN) & ~FENDER_RUN_ENABLE,
 	       apple->fender + FENDER_RUN);
-}
-
-static void pvr_apple_t8015_idle(struct pvr_apple *apple)
-{
-	struct pvr_apple_t8015 *t = apple->chip_data;
-
-	/* its mailbox would keep the GPU's power domain on */
-	if (READ_ONCE(apple->stopping))
-		t->rtk_idle = true;
-	else
-		t->rtk_idle = !apple_rtkit_mbox_stop(t->rtk);
+	if (recover)
+		pvr_apple_t8015_idle(apple);
 }
 
 static void pvr_apple_t8015_restore_image(struct pvr_apple *apple)
@@ -659,11 +664,23 @@ static u32 pvr_apple_t8015_engine_done(struct pvr_apple *apple, enum pvr_apple_e
  * it. A faulting job does not finish; the firmware records the fault in
  * memory (pvr_apple_t8015_fault_recorded()) and posts an event of type 4.
  */
+static bool pvr_apple_t8015_rgx_up(struct pvr_apple *apple);
+
 static void pvr_apple_t8015_report_fault(struct pvr_apple *apple)
 {
-	u64 v = pvr_cr_read64(apple->pvr_dev, G10P_RGX_MMU_FAULT);
-	u32 status = pvr_cr_read32(apple->pvr_dev, G10P_RGX_FAULT_STATUS);
 	u32 rec = pvr_apple_g10p_fault_record();
+	u64 v;
+	u32 status;
+
+	guard(mutex)(&apple->perf_lock);
+	if (!pvr_apple_t8015_rgx_up(apple)) {
+		dev_warn(apple_dev(apple),
+			 "GPU MMU fault skipped: RGX powered down (firmware record %u class %u)\n",
+			 heap_read32(apple, rec), heap_read32(apple, rec + 4));
+		return;
+	}
+	v = pvr_cr_read64(apple->pvr_dev, G10P_RGX_MMU_FAULT);
+	status = pvr_cr_read32(apple->pvr_dev, G10P_RGX_FAULT_STATUS);
 
 	if (!(v & 1)) {
 		dev_warn(apple_dev(apple),
@@ -690,17 +707,17 @@ static bool pvr_apple_t8015_fault_recorded(struct pvr_apple *apple)
 	return heap_read32(apple, pvr_apple_g10p_fault_record()) != 0;
 }
 
-/* Fender in a running perf state, after any DVFS switch: RGX may be accessed */
+/* Fender in a running perf state, after any DVFS/power transition: RGX may be accessed */
 static bool pvr_apple_t8015_rgx_up(struct pvr_apple *apple)
 {
-	u32 ctrl = readl(apple->fender + FENDER_CTRL);
-	u32 power, state;
-
-	if (ctrl & BIT(29))
-		return false;
+	u32 ctrl, power, state;
 
 	if (readl_poll_timeout_atomic(apple->fender + FENDER_POWER_STATE, power,
 				      !(power & FENDER_POWER_REQUEST), 10, 5000))
+		return false;
+
+	ctrl = readl(apple->fender + FENDER_CTRL);
+	if (ctrl & BIT(29))
 		return false;
 
 	state = power & 0xf;
@@ -720,6 +737,7 @@ static void pvr_apple_t8015_switch_vm(struct pvr_apple *apple, dma_addr_t root)
 
 	pvr_apple_g10p_set_root(apple->heap, root);
 	wmb();
+	guard(mutex)(&apple->perf_lock);
 	if (!pvr_apple_t8015_rgx_up(apple))
 		return;
 	pvr_cr_write32(pvr_dev, G10P_RGX_MMU_CONTEXT, 0);
@@ -754,12 +772,16 @@ static int pvr_apple_t8015_write_out(struct pvr_apple *apple)
 	u64 status;
 	int err;
 
-	if (!pvr_apple_t8015_rgx_up(apple))
+	mutex_lock(&apple->perf_lock);
+	if (!pvr_apple_t8015_rgx_up(apple)) {
+		mutex_unlock(&apple->perf_lock);
 		return -EAGAIN;
+	}
 	pvr_cr_write32(pvr_dev, G10P_RGX_CACHE_CMD, G10P_CACHE_WRITE_OUT);
 	udelay(10);
 	err = read_poll_timeout(pvr_cr_read64, status, status & 1, 10, 10000, false, pvr_dev,
 				G10P_RGX_CACHE_STATUS);
+	mutex_unlock(&apple->perf_lock);
 	delay_us = min(READ_ONCE(apple_writeout_us), 100000u);
 	if (delay_us)
 		fsleep(delay_us);
@@ -779,6 +801,7 @@ const struct pvr_apple_chip pvr_apple_chip_t8015 = {
 	.frag_ext_type = PVR_STREAM_EXTHDR_TYPE_FRAG_G10P,
 	.frag_ext_mask = PVR_STREAM_EXTHDR_FRAG_G10P_REGS,
 	.fw_events = true,
+	.gate_off_ms = 40,
 	.irq_poll_us = 1000,
 	.read_gpu_id = pvr_apple_t8015_read_gpu_id,
 	.init = pvr_apple_t8015_init,
