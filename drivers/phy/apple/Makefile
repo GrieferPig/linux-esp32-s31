@@ -5,3 +5,6 @@ phy-apple-atc-y			:= atc.o
 
 obj-$(CONFIG_PHY_APPLE_AUSB)		+= phy-apple-ausb.o
 phy-apple-ausb-y			:= ausb.o
+
+obj-$(CONFIG_PHY_APPLE_T8011_USB3)	+= phy-apple-t8011-usb3.o
+phy-apple-t8011-usb3-y		:= t8011-usb3.o
