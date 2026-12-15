@@ -614,7 +614,7 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 					      msecs_to_jiffies(TRISTAR_ACCESSORY_ID_WINDOW_MS)))
 			ret = -ENOLINK;
 		else
-			ret = tristar_idbus_power_handshake(&acc->ib);
+			ret = tristar_idbus_power_handshake(&acc->ib, false, true);
 		old = ta->phase;
 		tristar_auto_handshake_done(ta, &tristar_auto_cfg, ret);
 		dev_dbg(acc->dev, "accessory: power handshake %s (%d), try %u\n",
