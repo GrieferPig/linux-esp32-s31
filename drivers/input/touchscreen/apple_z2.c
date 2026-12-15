@@ -169,6 +169,13 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_HBPP_ACK_BLOB           0x4bc1
 #define APPLE_Z2_HBPP_ACK_WRITE          0x4ad1
 #define APPLE_Z2_HBPP_ATTEMPTS           5
+/*
+ * The bootloader checks a packet after chip select goes up and only then
+ * loads its reply. Read earlier, the reply comes back a byte late (0x004b
+ * for 0x4bc1, 0x794a for 0x4ad1 after the 0x4879 before it) or is the
+ * previous one. 125 us was enough on an iPhone 6s Plus.
+ */
+#define APPLE_Z2_HBPP_REPLY_DELAY_US     500
 #define APPLE_Z2_N1_VERSION_REG          0x10008ffc
 #define APPLE_Z2_N1_APU_EN_REG           0x10003800
 #define APPLE_Z2_N1_CONST_CAL_REG        0x10003000
@@ -239,6 +246,8 @@ struct apple_z2_hbpp_reg {
  * @execute_arg:	execute command argument
  * @firmware_delay_ms:	delay before the final firmware packet
  * @execute_delay_ms:	delay after execute; zero retains the 40 ms + 2 ms default
+ * @boot_hz:		most SPI clock for the bootloader's commands and packets;
+ *			zero for the device's
  * @cal_size:		size of the unit's multi-touch calibration (MtCl)
  * @cal_chunk_size:	largest calibration payload per HBPP packet
  * @control_delay_us:	delay between the two phases of a control command
@@ -265,6 +274,7 @@ struct apple_z2_n1_info {
 	u32 execute_arg;
 	unsigned int firmware_delay_ms;
 	unsigned int execute_delay_ms;
+	unsigned int boot_hz;
 	unsigned int cal_size;
 	unsigned int cal_chunk_size;
 	unsigned int control_delay_us;
@@ -4040,6 +4050,13 @@ static u16 apple_z2_hbpp_sum(const u8 *p, size_t len)
 	return sum;
 }
 
+/* The N1 bootloader's transfers run at most at its boot clock. */
+static void apple_z2_hbpp_speed(struct apple_z2 *z2, struct spi_transfer *xfer)
+{
+	if (apple_z2_uses_n1(z2) && z2->info->n1->boot_hz)
+		xfer->speed_hz = z2->info->n1->boot_hz;
+}
+
 /* Full-duplex transfer of the first @len bytes of tx_buf into rx_buf. */
 static int apple_z2_hbpp_xfer(struct apple_z2 *z2, unsigned int len)
 {
@@ -4050,8 +4067,17 @@ static int apple_z2_hbpp_xfer(struct apple_z2 *z2, unsigned int len)
 		.bits_per_word = 8,
 	};
 
+	apple_z2_hbpp_speed(z2, &xfer);
 	memset(z2->rx_buf, 0, len);
 	return apple_z2_spi_transfer(z2, &xfer, 1);
+}
+
+/* Give the N1 bootloader time to load the reply to the previous transfer. */
+static void apple_z2_hbpp_reply_wait(struct apple_z2 *z2)
+{
+	if (apple_z2_uses_n1(z2))
+		usleep_range(APPLE_Z2_HBPP_REPLY_DELAY_US,
+			     APPLE_Z2_HBPP_REPLY_DELAY_US + 100);
 }
 
 /* ATN_ACK (iOS 0xfffffff005ea23c0): 1a a1, the reply is a BE16 status. */
@@ -4059,6 +4085,7 @@ static int apple_z2_hbpp_ack(struct apple_z2 *z2, u16 *reply)
 {
 	int error;
 
+	apple_z2_hbpp_reply_wait(z2);
 	z2->tx_buf[0] = 0x1a;
 	z2->tx_buf[1] = 0xa1;
 	error = apple_z2_hbpp_xfer(z2, 2);
@@ -4116,6 +4143,7 @@ static int apple_z2_hbpp_read_reg(struct apple_z2 *z2, u32 addr, u32 *value)
 	if (error)
 		return error;
 
+	apple_z2_hbpp_reply_wait(z2);
 	memcpy(z2->tx_buf, result, sizeof(result));
 	error = apple_z2_hbpp_xfer(z2, sizeof(result));
 	if (!error && apple_z2_is_j72(z2) &&
@@ -4172,6 +4200,8 @@ static int apple_z2_hbpp_send(struct apple_z2 *z2, const u8 *data, size_t len)
 	unsigned int i;
 	u16 reply = 0;
 	int error = 0;
+
+	apple_z2_hbpp_speed(z2, &xfer);
 
 	for (i = 0; i < (apple_z2_is_j72(z2) ? 1 : APPLE_Z2_HBPP_ATTEMPTS); i++) {
 		if (i)
@@ -6217,7 +6247,11 @@ static const struct apple_z2_chip_info apple_z2_j72_info = {
 	.n1 = &apple_z2_j72_n1,
 };
 
-/* iPod touch 6 (N102), AppleMultitouchN1SPI personality C1F58,1. */
+/*
+ * iPod touch 6 (N102), AppleMultitouchN1SPI personality C1F58,1, and the
+ * A9 iPhones' C1F5x. An iPhone 6s Plus took its boot at 2 MHz with the
+ * reply delay; at 1 or 2 MHz without that delay it failed as at 8 MHz.
+ */
 static const struct apple_z2_hbpp_reg apple_z2_n102_calib_regs[] = {
 	{ 0x10003060, 6099 },	/* fll-mval */
 	{ 0x1000305c, 2 },	/* ref-clk-div */
@@ -6231,6 +6265,7 @@ static const struct apple_z2_n1_info apple_z2_n102_n1 = {
 	.num_calib_regs = ARRAY_SIZE(apple_z2_n102_calib_regs),
 	.execute_addr = 0x10003400,
 	.execute_arg = 0x100,
+	.boot_hz = 2000000,
 	.cal_size = 0x400,
 	.cal_chunk_size = 0x3f0,
 	.control_delay_us = 25,
