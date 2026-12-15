@@ -53,7 +53,7 @@
 };
 
 &spi1 {
-	touch@0 {
+	touchscreen: touch@0 {
 		compatible = "apple,p105-z2-multitouch";
 		reg = <0>;
 		spi-max-frequency = <5000000>;
