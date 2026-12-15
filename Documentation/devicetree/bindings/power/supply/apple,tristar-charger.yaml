@@ -107,6 +107,14 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: The Tristar (CBTL1610) port controller on its I2C bus.
 
+  apple,idbus-system-id:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    minimum: 1
+    maximum: 0xffff
+    description:
+      The host's system ID in the ID-bus GetID, as iOS sends it on this
+      board; 2 when absent. The Lightning to USB 3 Camera Adapter needs it.
+
   apple,usb-role-switch:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: |
