@@ -228,6 +228,8 @@
 					      <&d2355_events 53 IRQ_TYPE_EDGE_RISING>;
 			apple,tristar = <&tristar>;
 			apple,adc-pmic = <&august_pmic>;
+			apple,usb-role-switch = <&usb_role>;
+			apple,idbus-system-id = <188>;
 			/* The boot loader adds this unit's ADT calibration table. */
 			/*
 			 * A conservative window; the battery's voltage maximum
@@ -562,6 +564,14 @@
 		pinctrl-0 = <&touch_sync_active>;
 		pinctrl-1 = <&touch_sync_inactive>;
 	};
+};
+
+/* usb_hs_enable: the ADT dock's function-usb_hs_enable */
+&usb_role {
+	apple,pmic = <&august_pmic>;
+	apple,tristar = <&tristar>;
+	apple,usb-hs-enable-gpios = <&pinctrl_ap 23 GPIO_ACTIVE_HIGH>;
+	status = "okay";
 };
 
 /* The Lightning charger sets the data role and receives the USB host budget. */
