@@ -226,18 +226,35 @@ allOf:
         compatible:
           const: apple,t8020-isp
     then:
+      oneOf:
+        - properties:
+            power-domains:
+              maxItems: 4
+            power-domain-names:
+              maxItems: 4
+        - properties:
+            power-domains:
+              minItems: 5
+            power-domain-names:
+              minItems: 5
       properties:
         interrupts:
           maxItems: 1
         power-domains:
+          description: |
+            The ISP core and three sensors. The optional fifth domain is
+            ISP_SYS, the bus shared by the ISP CPU and its three DARTs.
+            It must power off between firmware boots.
           minItems: 4
-          maxItems: 4
+          maxItems: 5
         power-domain-names:
+          minItems: 4
           items:
             - const: sys
             - const: sens0
             - const: sens1
             - const: sens2
+            - const: bus
         iommus:
           description: stream 0 of each of the ISP's three DARTs
           maxItems: 3
