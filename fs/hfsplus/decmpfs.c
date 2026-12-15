@@ -57,6 +57,7 @@ struct hfsplus_decmpfs {
 	u8 *cache;			/* the last block inflated (type 3: the file) */
 	s64 cache_idx;
 	void *workspace;
+	unsigned int users;		/* open files */
 };
 
 static int decmpfs_inflate(struct hfsplus_decmpfs *d, const u8 *src, u32 srclen,
@@ -179,10 +180,47 @@ static int decmpfs_load_table(struct hfsplus_decmpfs *d)
 		max = max(max, le32_to_cpu(d->table[2 * i + 1]));
 	if (max > 2 * DECMPFS_BLOCK)
 		return -EIO;
-	d->in = kvmalloc(max ? max : 1, GFP_KERNEL);
 	d->in_len = max;
-	d->cache = kvmalloc(DECMPFS_BLOCK, GFP_KERNEL);
-	return d->in && d->cache ? 0 : -ENOMEM;
+	return 0;
+}
+
+/*
+ * The buffers a read inflates with: some 40 KB of zlib workspace, and for
+ * type 4 up to 128 KB in and 64 KB out. Made for a read and kept while the
+ * file is open (the next page is usually in the same block), not for every
+ * inode looked up: a find over an iOS System partition stats 58,000 files,
+ * and 50 KB held by each cached inode ran a 512 MB iPad out of memory.
+ */
+static int decmpfs_get_buffers(struct hfsplus_decmpfs *d)
+{
+	if (!d->workspace) {
+		d->workspace = kvmalloc(zlib_inflate_workspacesize(), GFP_KERNEL);
+		if (!d->workspace)
+			return -ENOMEM;
+	}
+	if (d->type == DECMPFS_ZLIB_RSRC && !d->in) {
+		d->in = kvmalloc(d->in_len ? d->in_len : 1, GFP_KERNEL);
+		if (!d->in)
+			return -ENOMEM;
+	}
+	if (!d->cache) {
+		d->cache = kvmalloc(d->type == DECMPFS_ZLIB_RSRC ? DECMPFS_BLOCK :
+				    max_t(u64, d->size, 1), GFP_KERNEL);
+		if (!d->cache)
+			return -ENOMEM;
+	}
+	return 0;
+}
+
+static void decmpfs_put_buffers(struct hfsplus_decmpfs *d)
+{
+	kvfree(d->in);
+	d->in = NULL;
+	kvfree(d->cache);
+	d->cache = NULL;
+	d->cache_idx = -1;
+	kvfree(d->workspace);
+	d->workspace = NULL;
 }
 
 /* Inflate block idx (type 3: the whole file) into d->cache. */
@@ -193,12 +231,10 @@ static int decmpfs_load(struct hfsplus_decmpfs *d, s64 idx)
 	if (d->cache_idx == idx)
 		return 0;
 	d->cache_idx = -1;
+	err = decmpfs_get_buffers(d);
+	if (err)
+		return err;
 	if (d->type == DECMPFS_ZLIB_XATTR) {
-		if (!d->cache) {
-			d->cache = kvmalloc(max_t(u64, d->size, 1), GFP_KERNEL);
-			if (!d->cache)
-				return -ENOMEM;
-		}
 		err = decmpfs_inflate(d, d->xattr + sizeof(struct decmpfs_header),
 				      d->xattr_len - sizeof(struct decmpfs_header),
 				      d->cache, d->size);
@@ -262,9 +298,30 @@ static const struct address_space_operations hfsplus_decmpfs_aops = {
 
 static int hfsplus_decmpfs_open(struct inode *inode, struct file *file)
 {
+	struct hfsplus_decmpfs *d = HFSPLUS_I(inode)->decmpfs;
+	int err;
+
 	if (file->f_mode & FMODE_WRITE)
 		return -EOPNOTSUPP;
-	return generic_file_open(inode, file);
+	err = generic_file_open(inode, file);
+	if (err)
+		return err;
+	mutex_lock(&d->lock);
+	d->users++;
+	mutex_unlock(&d->lock);
+	return 0;
+}
+
+/* The last close lets the buffers go; the page cache keeps what was read. */
+static int hfsplus_decmpfs_release(struct inode *inode, struct file *file)
+{
+	struct hfsplus_decmpfs *d = HFSPLUS_I(inode)->decmpfs;
+
+	mutex_lock(&d->lock);
+	if (!--d->users)
+		decmpfs_put_buffers(d);
+	mutex_unlock(&d->lock);
+	return 0;
 }
 
 static const struct file_operations hfsplus_decmpfs_file_operations = {
@@ -273,6 +330,7 @@ static const struct file_operations hfsplus_decmpfs_file_operations = {
 	.mmap		= generic_file_readonly_mmap,
 	.splice_read	= filemap_splice_read,
 	.open		= hfsplus_decmpfs_open,
+	.release	= hfsplus_decmpfs_release,
 };
 
 static void decmpfs_free(struct hfsplus_decmpfs *d)
@@ -284,9 +342,7 @@ static void decmpfs_free(struct hfsplus_decmpfs *d)
 	}
 	kfree(d->xattr);
 	kvfree(d->table);
-	kvfree(d->in);
-	kvfree(d->cache);
-	kvfree(d->workspace);
+	decmpfs_put_buffers(d);
 	kfree(d);
 }
 
@@ -315,8 +371,7 @@ void hfsplus_decmpfs_init(struct inode *inode)
 	mutex_init(&d->lock);
 	d->cache_idx = -1;
 	d->xattr = kmalloc(len, GFP_KERNEL);
-	d->workspace = kvmalloc(zlib_inflate_workspacesize(), GFP_KERNEL);
-	if (!d->xattr || !d->workspace)
+	if (!d->xattr)
 		goto fail;
 	err = -EIO;
 	if (__hfsplus_getxattr(inode, DECMPFS_XATTR, d->xattr, len) != len)
