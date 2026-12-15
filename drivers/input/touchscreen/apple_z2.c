@@ -2172,6 +2172,11 @@ static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor)
 		input_abs_set_res(z2->input_dev, ABS_X, x_res);
 	if (test_bit(ABS_Y, z2->input_dev->absbit))
 		input_abs_set_res(z2->input_dev, ABS_Y, y_res);
+	/* The pen shares the surface; libinput ignores a pen without resolution. */
+	if (z2->pen_dev) {
+		input_abs_set_res(z2->pen_dev, ABS_X, x_res);
+		input_abs_set_res(z2->pen_dev, ABS_Y, y_res);
+	}
 
 	dev_dbg(&z2->spidev->dev,
 		"surface %ux%u, bounds x=%d..%d y=%d..%d, resolution %ux%u units/mm\n",
