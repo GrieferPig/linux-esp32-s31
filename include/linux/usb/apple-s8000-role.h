@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: GPL-2.0-only */
 /*
- * Apple A8, A9 and A10 Lightning port role switch: the interface
+ * Apple A8, A9, A10 and A10X Lightning port role switch: the interface
  * of the Lightning accessory policy (apple_tristar_charger).
  *
  * The policy is the only user that sets the host role. It powers the
@@ -20,6 +20,7 @@ struct usb_role_switch;
 int apple_s8000_usb_role_monitor(struct usb_role_switch *sw,
 				 int (*sample)(void *data), void *data);
 int apple_s8000_usb_role_accessory_power(struct usb_role_switch *sw, bool on);
+int apple_s8000_usb_role_connect_usb(struct usb_role_switch *sw);
 #else
 static inline int apple_s8000_usb_role_monitor(struct usb_role_switch *sw,
 					       int (*sample)(void *data), void *data)
@@ -28,6 +29,11 @@ static inline int apple_s8000_usb_role_monitor(struct usb_role_switch *sw,
 }
 
 static inline int apple_s8000_usb_role_accessory_power(struct usb_role_switch *sw, bool on)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int apple_s8000_usb_role_connect_usb(struct usb_role_switch *sw)
 {
 	return -EOPNOTSUPP;
 }

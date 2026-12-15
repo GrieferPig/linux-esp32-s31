@@ -19,6 +19,9 @@
  *    ACC2 the same, shifted left by 4.
  *
  * For the adapter in orientation 1 this gives ACC_CTRL 0x30 and dxctrl 0xa1.
+ *
+ * The USB 3 camera adapter (18 fe) decodes to {usb0, usbc}. The A10X has no
+ * USB-C controller there, so iOS routes usb0 only.
  */
 #ifndef APPLE_S8000_TRISTAR_ROUTE_H
 #define APPLE_S8000_TRISTAR_ROUTE_H
@@ -32,6 +35,30 @@
 #define TRISTAR_ROUTE_ACC_O2		0x03	/* ACC1 apwr, ACC2 idbs */
 #define TRISTAR_ROUTE_DX_O1		0xa1	/* usb0 | urt0 << 4 | override of pair 2 */
 #define TRISTAR_ROUTE_DX_O2		0x1a	/* urt0 | usb0 << 4 | override of pair 1 */
+#define TRISTAR_ROUTE_USB_DX_O1		0x01	/* usb0, the other pair open */
+#define TRISTAR_ROUTE_USB_DX_O2		0x10
+
+/**
+ * struct tristar_route_targets - the values for one accessory
+ * @dx_o1: dxctrl in orientation 1
+ * @dx_o2: dxctrl in orientation 2
+ */
+struct tristar_route_targets {
+	u8 dx_o1;
+	u8 dx_o2;
+};
+
+/* The camera adapter, 11 f0: usb0 and urt0 */
+static const struct tristar_route_targets tristar_route_camera = {
+	.dx_o1 = TRISTAR_ROUTE_DX_O1,
+	.dx_o2 = TRISTAR_ROUTE_DX_O2,
+};
+
+/* The USB 3 camera adapter on an xHCI port: usb0 only */
+static const struct tristar_route_targets tristar_route_usb_only = {
+	.dx_o1 = TRISTAR_ROUTE_USB_DX_O1,
+	.dx_o2 = TRISTAR_ROUTE_USB_DX_O2,
+};
 
 /**
  * struct tristar_route_plan - Tristar writes for the camera adapter
@@ -58,8 +85,12 @@ static inline unsigned int tristar_route_orientation(u8 status)
 	return status & TRISTAR_ROUTE_STATUS_ORIENT2 ? 2 : 1;
 }
 
-/* @status is register 0x0c and @dx_cur register 0x01. False without a plug. */
+/*
+ * @status is register 0x0c and @dx_cur register 0x01; @t the accessory's
+ * route. False without a plug.
+ */
 static inline bool tristar_route_plan_for(u8 status, u8 dx_cur,
+					  const struct tristar_route_targets *t,
 					  struct tristar_route_plan *plan)
 {
 	u8 norm = dx_cur, lo, hi;
@@ -68,7 +99,7 @@ static inline bool tristar_route_plan_for(u8 status, u8 dx_cur,
 	if (!plan->orientation)
 		return false;
 	plan->acc = plan->orientation == 1 ? TRISTAR_ROUTE_ACC_O1 : TRISTAR_ROUTE_ACC_O2;
-	plan->dx_target = plan->orientation == 1 ? TRISTAR_ROUTE_DX_O1 : TRISTAR_ROUTE_DX_O2;
+	plan->dx_target = plan->orientation == 1 ? t->dx_o1 : t->dx_o2;
 	plan->dx_write = dx_cur != plan->dx_target;
 	/* A pair without its override bit is at the default: USB on the oriented pair. */
 	if (plan->orientation == 1) {
