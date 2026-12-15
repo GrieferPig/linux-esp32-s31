@@ -571,6 +571,7 @@
 			interrupts = <AIC_IRQ 435 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart0>;
 		};
 
 		usb2phy: phy@239000060 {
