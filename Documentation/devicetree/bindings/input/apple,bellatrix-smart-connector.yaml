@@ -1,0 +1,65 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/apple,bellatrix-smart-connector.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Bellatrix Smart Connector controller
+
+maintainers:
+  - Bjoern Schilberg <bjoern.schilberg@posteo.de>
+
+description: |
+  Bellatrix ("orion,bellatrix" in Apple's device tree, node orion-ic) is the
+  I2C controller behind the Smart Connector of several iPads. It switches the
+  connector's power and runs the ID bus to an attached keyboard case. The case
+  is reached through the controller's ID-bus registers; authentication, iAP2
+  and the keyboard's HID reports are handled outside the kernel.
+
+  This binding describes the controller where it serves the Smart Connector.
+  The A10 and A10X iPads describe the same chip for their USB power status
+  (apple,bellatrix) and VBUS measurement (apple,orion-bellatrix-vbus).
+
+properties:
+  compatible:
+    items:
+      - enum:
+          - apple,t8020-bellatrix
+          - apple,t8030-bellatrix
+      - const: apple,bellatrix-smart-connector
+
+  reg:
+    maxItems: 1
+
+  interrupts:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+    description:
+      The controller's function-enable line in Apple's device tree. Held
+      asserted, it resets the controller.
+
+required:
+  - compatible
+  - reg
+  - interrupts
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        smart-connector@13 {
+            compatible = "apple,t8020-bellatrix", "apple,bellatrix-smart-connector";
+            reg = <0x13>;
+            interrupts-extended = <&pinctrl_aop 22 IRQ_TYPE_LEVEL_HIGH>;
+            reset-gpios = <&pinctrl_aop 23 GPIO_ACTIVE_LOW>;
+        };
+    };
