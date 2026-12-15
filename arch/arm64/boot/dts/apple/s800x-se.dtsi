@@ -400,3 +400,34 @@
 &dart_isp {
 	status = "okay";
 };
+
+/*
+ * Unreserve D2255 PMIC GPIO lines 1 (pmu_exton), 2 (bb_on), and 14 (bb_ldo) in
+ * addition to 8 (Bluetooth), 10 (Wi-Fi), and 12 (CS42L71 LDO pulldown).
+ */
+&pmu_gpio {
+	gpio-reserved-ranges = <0 1>, <3 5>, <9 1>, <11 1>, <13 1>, <15 6>;
+};
+
+/*
+ * Qualcomm MDM9625M (ADT baseband,n41) on EHCI1 root port 1 over HSIC0 PHY,
+ * shared identically by N69 (S8003) and N69u (S8000).
+ */
+&hsic_baseband {
+	apple,ehci-port = <1>;
+	apple,hsic-cfg = <0x1f7>;
+	apple,cfg-incr = <0xf>;
+	bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+	bb-ldo-gpios = <&pmu_gpio 14 GPIO_ACTIVE_HIGH>;
+	pmu-exton-gpios = <&pmu_gpio 1 GPIO_ACTIVE_HIGH>;
+	bb-rst-gpios = <&pinctrl_ap 72 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+	radio-on-gpios = <&pinctrl_ap 140 (GPIO_ACTIVE_LOW | GPIO_OPEN_DRAIN)>;
+	reset-det-gpios = <&pinctrl_ap 121 GPIO_ACTIVE_LOW>;
+	coredump-gpios = <&pinctrl_ap 147 GPIO_ACTIVE_HIGH>;
+	backpower-gpios = <&pinctrl_ap 90 GPIO_ACTIVE_HIGH>;
+	hsic-ready-gpios = <&pinctrl_ap 116 GPIO_ACTIVE_HIGH>;
+	host-ready-gpios = <&pinctrl_ap 120 GPIO_ACTIVE_HIGH>;
+	device-ready-gpios = <&pinctrl_ap 118 GPIO_ACTIVE_HIGH>;
+	time-sync-gpios = <&pinctrl_ap 119 GPIO_ACTIVE_HIGH>;
+	status = "okay";
+};

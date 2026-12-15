@@ -644,6 +644,17 @@
 					power-domains = <&ps_usb2host0_ohci>;
 				};
 			};
+
+			hsic_baseband: usb@20c000050 {
+				compatible = "apple,s8000-hsic-baseband";
+				reg = <0x2 0x0c000050 0x0 0x10>,
+				      <0x2 0x0c000010 0x0 0x8>,
+				      <0x2 0x0c400000 0x0 0x10000>;
+				reg-names = "phy", "ctl", "ehci";
+				interrupts = <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>;
+				power-domains = <&ps_hsic0_phy>;
+				status = "disabled";
+			};
 #if 0
 			ehci1: usb-ehci@20c400000 {
 				compatible = "apple,s8000-ehci", "generic-ehci";
