@@ -10,6 +10,7 @@
 #include <linux/device.h>
 #include <linux/io.h>
 #include <linux/ioport.h>
+#include <linux/kexec.h>
 #include <linux/math.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
@@ -173,6 +174,10 @@ static int apple_smc_rw_locked(struct apple_smc *smc, smc_key key,
 		return -EINVAL;
 	if (wsize > SMC_MAX_SIZE)
 		return -EINVAL;
+
+	/* Reject late requests before they can overwrite shared SRAM. */
+	if (smc->atomic_mode)
+		return -EIO;
 
 	if (rsize && wsize) {
 		cmd = SMC_MSG_RW_KEY;
@@ -446,6 +451,26 @@ static void apple_smc_rtkit_shutdown(void *data)
 		apple_rtkit_quiesce(smc->rtk);
 }
 
+static void apple_smc_shutdown(struct platform_device *pdev)
+{
+	struct apple_smc *smc = platform_get_drvdata(pdev);
+	int ret;
+
+	/* Normal restart and poweroff still need the SMC for the final command. */
+	if (!kexec_reboot_in_progress() || !apple_rtkit_is_running(smc->rtk))
+		return;
+
+	/*
+	 * Kexec shuts devices down without unbinding them. Stop notifications
+	 * and block new sleeping commands before quiescing RTKit so the next
+	 * kernel can wake the SMC and discover its endpoints again.
+	 */
+	apple_smc_enter_atomic(smc);
+	ret = apple_rtkit_quiesce(smc->rtk);
+	if (ret)
+		dev_warn(&pdev->dev, "Failed to quiesce SMC for kexec: %d\n", ret);
+}
+
 static void apple_smc_disable_notifications(void *data)
 {
 	struct apple_smc *smc = data;
@@ -586,6 +611,7 @@ static struct platform_driver apple_smc_driver = {
 		.name = "macsmc",
 		.of_match_table = apple_smc_of_match,
 	},
+	.shutdown = apple_smc_shutdown,
 	.probe = apple_smc_probe,
 };
 module_platform_driver(apple_smc_driver);

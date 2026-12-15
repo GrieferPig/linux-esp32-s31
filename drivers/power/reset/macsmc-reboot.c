@@ -5,6 +5,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/kexec.h>
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
@@ -154,6 +155,10 @@ static int macsmc_reboot_notify(struct notifier_block *this, unsigned long actio
 
 	switch (action) {
 	case SYS_RESTART:
+		/* Kexec replaces the kernel without a hardware restart. */
+		if (kexec_reboot_in_progress())
+			return NOTIFY_DONE;
+
 		val = SMC_KEY(rest);
 		shutdown_flag = 0;
 		break;
