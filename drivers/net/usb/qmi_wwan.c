@@ -59,6 +59,7 @@ enum qmi_wwan_flags {
 	QMI_WWAN_FLAG_RAWIP = 1 << 0,
 	QMI_WWAN_FLAG_MUX = 1 << 1,
 	QMI_WWAN_FLAG_PASS_THROUGH = 1 << 2,
+	QMI_WWAN_FLAG_DTR = 1 << 3,
 };
 
 enum qmi_wwan_quirks {
@@ -782,6 +783,27 @@ static int qmi_wwan_bind(struct usbnet *dev, struct usb_interface *intf)
 		}
 	}
 
+	/*
+	 * Apple Mav10 (MDM9625M) pairs each 1-endpoint Interrupt IN control
+	 * interface with the next vendor Bulk IN/OUT data interface without a
+	 * CDC Union descriptor.
+	 */
+	if (!cdc_union && desc->bNumEndpoints == 1 &&
+	    le16_to_cpu(dev->udev->descriptor.idVendor) == 0x05c6 &&
+	    le16_to_cpu(dev->udev->descriptor.idProduct) == 0x9011 &&
+	    usb_endpoint_is_int_in(&intf->cur_altsetting->endpoint[0].desc)) {
+		struct usb_interface *next =
+			usb_ifnum_to_if(dev->udev, desc->bInterfaceNumber + 1);
+
+		if (next &&
+		    next->cur_altsetting->desc.bInterfaceClass == USB_CLASS_VENDOR_SPEC &&
+		    next->cur_altsetting->desc.bInterfaceSubClass == 0x01 &&
+		    next->cur_altsetting->desc.bNumEndpoints == 2) {
+			info->data = next;
+			info->flags |= QMI_WWAN_FLAG_DTR;
+		}
+	}
+
 	/* errors aren't fatal - we can live with the dynamic address */
 	if (cdc_ether && cdc_ether->wMaxSegmentSize) {
 		dev->hard_mtu = le16_to_cpu(cdc_ether->wMaxSegmentSize);
@@ -819,6 +841,7 @@ static int qmi_wwan_bind(struct usbnet *dev, struct usb_interface *intf)
 	 * need a quirk flag in the device ID table.
 	 */
 	if (dev->driver_info->data & QMI_WWAN_QUIRK_DTR ||
+	    info->flags & QMI_WWAN_FLAG_DTR ||
 	    le16_to_cpu(dev->udev->descriptor.bcdUSB) >= 0x0201) {
 		qmi_wwan_manage_power(dev, 1);
 		qmi_wwan_change_dtr(dev, true);
@@ -856,7 +879,8 @@ static void qmi_wwan_unbind(struct usbnet *dev, struct usb_interface *intf)
 		info->subdriver->disconnect(info->control);
 
 	/* disable MDM9x30 quirk */
-	if (le16_to_cpu(dev->udev->descriptor.bcdUSB) >= 0x0201) {
+	if (info->flags & QMI_WWAN_FLAG_DTR ||
+	    le16_to_cpu(dev->udev->descriptor.bcdUSB) >= 0x0201) {
 		qmi_wwan_change_dtr(dev, false);
 		qmi_wwan_manage_power(dev, 0);
 	}
@@ -1122,6 +1146,9 @@ static const struct usb_device_id products[] = {
 	{QMI_FIXED_INTF(0x05c6, 0x9010, 5)},
 	{QMI_FIXED_INTF(0x05c6, 0x9011, 3)},
 	{QMI_FIXED_INTF(0x05c6, 0x9011, 4)},
+	{QMI_FIXED_INTF(0x05c6, 0x9011, 5)},
+	{QMI_FIXED_INTF(0x05c6, 0x9011, 7)},
+	{QMI_FIXED_INTF(0x05c6, 0x9011, 9)},
 	{QMI_FIXED_INTF(0x05c6, 0x9021, 1)},
 	{QMI_FIXED_INTF(0x05c6, 0x9022, 2)},
 	{QMI_QUIRK_SET_DTR(0x05c6, 0x9025, 4)},	/* Alcatel-sbell ASB TL131 TDD LTE (China Mobile) */
@@ -1576,6 +1603,14 @@ static int qmi_wwan_probe(struct usb_interface *intf,
 	 * equals the number for the diag interface (two).
 	 */
 	if (desc->bNumEndpoints == 2)
+		return -ENODEV;
+
+	/*
+	 * Interfaces 5, 7, and 9 of 05c6:9011 are only QMI control interfaces
+	 * on split control/data compositions (e.g. Apple Mav10).
+	 */
+	if (id->idVendor == 0x05c6 && id->idProduct == 0x9011 &&
+	    desc->bInterfaceNumber >= 5 && desc->bNumEndpoints != 1)
 		return -ENODEV;
 
 	return usbnet_probe(intf, id);
