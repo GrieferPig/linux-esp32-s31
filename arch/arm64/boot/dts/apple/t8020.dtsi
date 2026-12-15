@@ -1226,6 +1226,7 @@
 			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
 			apple,bypass-address = <15 0x2>;
 			status = "disabled";
 		};
@@ -1237,6 +1238,7 @@
 			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
 			apple,bypass-address = <15 0x2>;
 			status = "disabled";
 		};
@@ -1248,6 +1250,7 @@
 			interrupts = <AIC_IRQ 158 IRQ_TYPE_LEVEL_HIGH>;
 			#iommu-cells = <1>;
 			power-domains = <&ps_isp_sys>;
+			apple,runtime-pm;
 			apple,bypass-address = <15 0x2>;
 			status = "disabled";
 		};
