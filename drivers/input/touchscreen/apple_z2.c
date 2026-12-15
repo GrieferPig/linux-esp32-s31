@@ -1222,7 +1222,7 @@ static bool apple_z2_gen2_packet_valid(const u8 *buf, size_t buf_len,
  * The iPad 8's result length (iOS deviceGetResultLength, Round To Bytes 1):
  * an E1 reply with a valid checksum, the pending byte count at 1, and a
  * transfer of exactly that count and the five header bytes. Zero pending is
- * a valid idle reply.
+ * a valid idle reply, and its data phase is the five header bytes alone.
  */
 static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 {
@@ -1236,8 +1236,6 @@ static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 	if (!apple_z2_z2_checksum_valid(reply, APPLE_Z2_CMD_SIZE))
 		return -EBADMSG;
 	pending = get_unaligned_le16(reply + 1);
-	if (!pending)
-		return 0;
 	total = (size_t)pending + 5;
 	if (total > z2->max_packet_size || total > z2->rx_buf_size)
 		return -EMSGSIZE;
@@ -1275,13 +1273,12 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 			return error;
 	} while (--queries);
 
-	if (!pkt_len) {
-		/* iOS accepts an idle reply and moves on to the other tag. */
-		z2->runtime_queue_empty = true;
-		z2->index_parity = !z2->index_parity;
-		return 0;
-	}
-
+	/*
+	 * An idle reply opens a data phase too. Without it the controller
+	 * takes the next length request as that data phase, and stays a
+	 * transfer ahead: it answers the requests after it with zeros or
+	 * with the frame itself, and touch is dead until the next boot.
+	 */
 	memset(z2->rx_buf, 0xa5, pkt_len);
 	xfer.tx_buf = z2->rx_buf;
 	xfer.rx_buf = z2->rx_buf;
@@ -1289,6 +1286,13 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	error = apple_z2_spi_transfer(z2, &xfer, 1);
 	if (error)
 		return error;
+
+	if (pkt_len == 5) {
+		/* iOS accepts an idle reply and moves on to the other tag. */
+		z2->runtime_queue_empty = true;
+		z2->index_parity = !z2->index_parity;
+		return 0;
+	}
 
 	if (!apple_z2_gen2_packet_valid(z2->rx_buf, pkt_len, counter, true,
 					true))
