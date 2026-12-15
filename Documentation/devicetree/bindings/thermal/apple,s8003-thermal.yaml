@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/thermal/apple,s8003-thermal.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple S8003 and T8010 on-die temperature sensors
+title: Apple S8003, T8010 and T8015 on-die temperature sensors
 
 maintainers:
   - Berkay Kösebay <brkosebay@users.noreply.github.com>
@@ -18,8 +18,14 @@ description: |
   The Apple A10 (T8010) has the same six sensors ("tempsensor,t8010") at
   other offsets in larger pages; the CPU complex page has 64-bit registers.
 
-  The sensor specifier is the channel: 0 to 2 select SOC0 to SOC2, 3 to 5
-  select TCC0 to TCC2.
+  The Apple A11 (T8015) has four power manager sensors and three CPU
+  complex sensors. The last two power manager sensors are used for GPU
+  thermal control.
+
+  The sensor specifier is the hardware channel. On S8003 and T8010,
+  channels 0 to 2 select SOC0 to SOC2 and 3 to 5 select TCC0 to TCC2.
+  On T8015, channels 0 to 3 select SOC0 to SOC3 and 4 to 6 select
+  TCC0 to TCC2.
 
 allOf:
   - $ref: thermal-sensor.yaml#
@@ -29,6 +35,7 @@ properties:
     enum:
       - apple,s8003-thermal
       - apple,t8010-thermal
+      - apple,t8015-thermal
 
   reg:
     items:

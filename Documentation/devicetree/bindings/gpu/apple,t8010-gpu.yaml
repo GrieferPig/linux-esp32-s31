@@ -54,6 +54,9 @@ properties:
       The GPU's power domain, pulsed before every boot of the coprocessor
       (A11).
 
+  '#cooling-cells':
+    const: 2
+
   operating-points-v2:
     description:
       The GPU's performance states, one entry per powered state with its
@@ -121,6 +124,7 @@ examples:
             mboxes = <&gpu_mbox>;
             power-domains = <&ps_gfx>;
             resets = <&ps_gfx>;
+            #cooling-cells = <2>;
             operating-points-v2 = <&gpu_opp>;
             firmware-name = "apple/gfx-t8015.bin";
         };
