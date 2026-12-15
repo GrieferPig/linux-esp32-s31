@@ -243,9 +243,11 @@ config MTD_APPLE_SFTL
 	  it writes TRIM records into the journal that iOS replays.
 
 	  The LwVM partition parser adds only partitions stored in order on
-	  applesftlN. Those that iOS stored in scattered chunks are added
-	  read-only as partitions of a second disk, applesftlNlwvm, with their
-	  LwVM number, PARTUUID and name.
+	  applesftlN. Those that iOS stored in scattered chunks are added as
+	  partitions of a second disk, applesftlNlwvm, with their LwVM
+	  number, PARTUUID and name. Its Linux and XBOOTLDR partitions are
+	  writable through the same fence: a write lands only in the chunks
+	  of its own partition, in the partition's order.
 
 config MTD_APPLE_SFTL_KUNIT_TEST
 	tristate "KUnit tests for Apple VFL/SwissPPNFTL" if !KUNIT_ALL_TESTS

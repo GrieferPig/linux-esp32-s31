@@ -42,6 +42,7 @@ struct sftl_disk {
 	 * from the medium before the next write that needs it. foreign holds
 	 * every chunk a header gave to an iOS partition since this disk was
 	 * probed: no later header opens those for writing before a reboot.
+	 * A header write makes the view's map stale too (view_stale).
 	 */
 	bool fenced;
 	bool fence_open;
@@ -52,13 +53,17 @@ struct sftl_disk {
 	struct apple_sftl_lwvm_fence fence;
 	DECLARE_BITMAP(foreign, APPLE_SFTL_LWVM_CHUNKS);
 	struct sftl_view *view;
+	bool view_stale;
 };
 
 /*
  * The LwVM partitions that iOS stored in scattered chunks, which the
- * partition parser cannot add to the main disk. The view disk reads the
- * parent's pages through the chunk map, under the parent's lock and with
- * its buffer. There is no write path.
+ * partition parser cannot add to the main disk. The view disk reads and
+ * writes the parent's pages through the chunk map, under the parent's
+ * lock and with its buffer. A write goes through the parent's fence page
+ * run by page run, so it lands only in chunks of a Linux partition, in
+ * the partition's order. After a header write the map is read again from
+ * the medium before the view's next request.
  */
 struct sftl_view {
 	struct sftl_disk *parent;
@@ -213,10 +218,38 @@ static bool sftl_fence_admits(struct sftl_disk *sftl, u32 first, u32 pages, bool
 	       apple_sftl_lwvm_range_writable(&sftl->fence, first, pages);
 }
 
+/*
+ * Whether a request of the view may change these view pages: every page
+ * is stored data of a listed partition, and every run of them that lies
+ * back to back on the disk passes the parent's fence on its own. A view
+ * never reaches a header page.
+ */
+static bool sftl_view_admits(struct sftl_disk *sftl, const struct apple_sftl_lwvm_view *view,
+			     u32 first, u32 pages)
+{
+	while (pages) {
+		bool header = false;
+		u32 disk, n;
+
+		n = apple_sftl_lwvm_view_run(view, first, pages, &disk);
+		if (!n)
+			return false;
+		if (sftl->fenced && (!sftl_fence_admits(sftl, disk, n, &header) || header))
+			return false;
+		first += n;
+		pages -= n;
+	}
+	return true;
+}
+
 /* Preserve untouched sectors at both ends and collect up to lpp 4 KiB
  * pages per physical program. Request segments can split a logical page.
+ * With a view, request pages are view pages, each written to the disk
+ * page the view maps it to; a program takes only pages that lie back to
+ * back on the disk.
  */
-static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
+static int sftl_write_request(struct sftl_disk *sftl, struct request *request,
+			      const struct apple_sftl_lwvm_view *view)
 {
 	struct req_iterator iterator;
 	struct bio_vec bvec;
@@ -227,7 +260,14 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	bool header = false;
 	int ret;
 
-	if (sftl->fenced) {
+	if (view) {
+		u64 bytes = blk_rq_bytes(request);
+		u32 first_page = position >> 12;
+
+		if (bytes && !sftl_view_admits(sftl, view, first_page,
+					       ((position + bytes - 1) >> 12) - first_page + 1))
+			return -EROFS;
+	} else if (sftl->fenced) {
 		u64 bytes = blk_rq_bytes(request);
 
 		if (bytes) {
@@ -248,14 +288,24 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 		unsigned int done = 0;
 
 		while (done < bvec.bv_len) {
-			u32 logical = position >> 12;
+			u32 page = position >> 12, logical = page;
 			unsigned int offset = position & (SFTL_LOGICAL_BYTES - 1);
 			unsigned int length = min(bvec.bv_len - done,
 						  SFTL_LOGICAL_BYTES - offset);
 			void *mapped;
 
-			if (logical != cached) {
-				if (count == sftl->lpp) {
+			if (page != cached) {
+				u64 disk;
+
+				/* Admitted above: every page is stored data. */
+				if (view) {
+					if (apple_sftl_lwvm_view_map(view, (u64)page << 12,
+								     &disk) !=
+					    APPLE_SFTL_LWVM_PAGE_DISK)
+						return -EROFS;
+					logical = disk >> 12;
+				}
+				if (count == sftl->lpp || (count && logical != first + count)) {
 					ret = apple_sftl_write(sftl->ftl, first,
 							       sftl->buffer, count);
 					if (ret)
@@ -265,15 +315,15 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 				if (!count)
 					first = logical;
 				/* Only a page the request covers in part keeps old bytes. */
-				if ((u64)logical * SFTL_LOGICAL_BYTES < start ||
-				    (u64)(logical + 1) * SFTL_LOGICAL_BYTES > end) {
+				if ((u64)page * SFTL_LOGICAL_BYTES < start ||
+				    (u64)(page + 1) * SFTL_LOGICAL_BYTES > end) {
 					ret = apple_sftl_read(sftl->ftl, logical,
 							      sftl->buffer + count * SFTL_LOGICAL_BYTES);
 					if (ret)
 						return ret;
 				}
 				count++;
-				cached = logical;
+				cached = page;
 			}
 			mapped = kmap_local_page(bvec.bv_page);
 			memcpy(sftl->buffer + (count - 1) * SFTL_LOGICAL_BYTES + offset,
@@ -290,8 +340,9 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 					     "refused an LwVM header page that is not a sound header of this medium\n");
 			return -EINVAL;
 		}
-		/* From here the fence no longer describes the medium. */
+		/* From here the fence and the view no longer describe the medium. */
 		sftl->fence_stale = true;
+		sftl->view_stale = true;
 	}
 	if (count) {
 		ret = apple_sftl_write(sftl->ftl, first, sftl->buffer, count);
@@ -304,7 +355,8 @@ static int sftl_write_request(struct sftl_disk *sftl, struct request *request)
 	return request->cmd_flags & REQ_FUA ? apple_sftl_flush(sftl->ftl) : 0;
 }
 
-static int sftl_discard_request(struct sftl_disk *sftl, struct request *request)
+static int sftl_discard_request(struct sftl_disk *sftl, struct request *request,
+				const struct apple_sftl_lwvm_view *view)
 {
 	const unsigned int sectors_per_page = SFTL_LOGICAL_BYTES >> SECTOR_SHIFT;
 	sector_t sector = blk_rq_pos(request), sectors = blk_rq_sectors(request);
@@ -316,11 +368,12 @@ static int sftl_discard_request(struct sftl_disk *sftl, struct request *request)
 		return -EINVAL;
 	logical_page = sector / sectors_per_page;
 	pages = sectors / sectors_per_page;
-	/* The complete discard must fit one exact Linux-owned extent. This
-	 * check precedes flushes, programs and every other change. A header
-	 * page is never discarded.
+	/* The complete discard must fit one exact Linux-owned extent, or
+	 * through a view, runs that each do. This check precedes flushes,
+	 * trims and every other change. A header page is never discarded.
 	 */
-	if (sftl->fenced &&
+	if (view ? !sftl_view_admits(sftl, view, logical_page, pages) :
+	    sftl->fenced &&
 	    (!sftl_fence_admits(sftl, logical_page, pages, &header) || header))
 		return -EROFS;
 	if (request->cmd_flags & REQ_PREFLUSH) {
@@ -328,7 +381,20 @@ static int sftl_discard_request(struct sftl_disk *sftl, struct request *request)
 		if (ret)
 			return ret;
 	}
-	return apple_sftl_trim(sftl->ftl, logical_page, pages);
+	if (!view)
+		return apple_sftl_trim(sftl->ftl, logical_page, pages);
+	while (pages) {
+		u32 disk, n = apple_sftl_lwvm_view_run(view, logical_page, pages, &disk);
+
+		if (!n)
+			return -EROFS;
+		ret = apple_sftl_trim(sftl->ftl, disk, n);
+		if (ret)
+			return ret;
+		logical_page += n;
+		pages -= n;
+	}
+	return 0;
 }
 
 static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
@@ -356,14 +422,14 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 		   blk_rq_sectors(request) > capacity - blk_rq_pos(request)) {
 		ret = -EIO;
 	} else if (req_op(request) == REQ_OP_WRITE) {
-		ret = sftl->writable ? sftl_write_request(sftl, request) : -EROFS;
+		ret = sftl->writable ? sftl_write_request(sftl, request, NULL) : -EROFS;
 	} else if (req_op(request) == REQ_OP_DISCARD) {
 		if (!sftl->writable)
 			ret = -EROFS;
 		else if (!sftl->discard)
 			ret = -EOPNOTSUPP;
 		else
-			ret = sftl_discard_request(sftl, request);
+			ret = sftl_discard_request(sftl, request, NULL);
 	} else {
 		ret = sftl_read_request(sftl, request, NULL);
 	}
@@ -374,7 +440,13 @@ static blk_status_t sftl_queue_rq(struct blk_mq_hw_ctx *hctx,
 	return BLK_STS_OK;
 }
 
-/* Reads only: anything else ends here and never reaches the FTL. */
+static int sftl_view_load(struct sftl_disk *sftl, struct device *dev,
+			  struct apple_sftl_lwvm_view *map);
+
+/*
+ * Reads, and on a read-write medium writes, flushes and discards, as the
+ * parent takes them. The map is read again first after a header write.
+ */
 static blk_status_t sftl_view_queue_rq(struct blk_mq_hw_ctx *hctx,
 				       const struct blk_mq_queue_data *data)
 {
@@ -382,13 +454,14 @@ static blk_status_t sftl_view_queue_rq(struct blk_mq_hw_ctx *hctx,
 	struct sftl_view *view = request->q->queuedata;
 	struct sftl_disk *sftl = view->parent;
 	sector_t capacity = get_capacity(view->disk);
+	enum req_op op = req_op(request);
 	unsigned int noio_flags;
-	int ret;
+	int ret = 0;
 
-	if (req_op(request) != REQ_OP_READ) {
+	if (op != REQ_OP_READ && op != REQ_OP_WRITE && op != REQ_OP_FLUSH &&
+	    op != REQ_OP_DISCARD) {
 		blk_mq_start_request(request);
-		ret = req_op(request) == REQ_OP_WRITE ? -EROFS : -EOPNOTSUPP;
-		blk_mq_end_request(request, errno_to_blk_status(ret));
+		blk_mq_end_request(request, BLK_STS_NOTSUPP);
 		return BLK_STS_OK;
 	}
 	mutex_lock(&sftl->io_lock);
@@ -396,11 +469,23 @@ static blk_status_t sftl_view_queue_rq(struct blk_mq_hw_ctx *hctx,
 	blk_mq_start_request(request);
 	if (sftl->dead)
 		ret = -ENODEV;
+	else if (sftl->view_stale)
+		ret = min(sftl_view_load(sftl, disk_to_dev(view->disk), &view->map), 0);
+	if (ret)
+		goto done;
+	if (op == REQ_OP_FLUSH)
+		ret = sftl->writable ? apple_sftl_flush(sftl->ftl) : 0;
 	else if (blk_rq_pos(request) > capacity ||
 		 blk_rq_sectors(request) > capacity - blk_rq_pos(request))
 		ret = -EIO;
+	else if (op == REQ_OP_WRITE)
+		ret = sftl->writable ? sftl_write_request(sftl, request, &view->map) : -EROFS;
+	else if (op == REQ_OP_DISCARD)
+		ret = !sftl->writable ? -EROFS : !sftl->discard ? -EOPNOTSUPP :
+		      sftl_discard_request(sftl, request, &view->map);
 	else
 		ret = sftl_read_request(sftl, request, &view->map);
+done:
 	memalloc_noio_restore(noio_flags);
 	mutex_unlock(&sftl->io_lock);
 	blk_mq_end_request(request, errno_to_blk_status(ret));
@@ -422,54 +507,82 @@ static const struct block_device_operations sftl_block_ops = {
 /*
  * Read the LwVM header (or its copy in the last page of the first chunk if
  * it fails its CRC, as the partition parser does) and build the view of
- * the partitions the parser skips because they are scattered. NULL when
- * there are none or the header is not usable; the parser reports that.
+ * the partitions the parser skips because they are scattered. Called with
+ * the I/O lock held. Returns how many the view lists; a medium without a
+ * usable header gets an empty view, and only a failed read keeps the map
+ * as it was (and stale) and returns the error.
  */
-static struct sftl_view *sftl_view_alloc(struct platform_device *pdev,
-					 struct sftl_disk *sftl, u64 media)
+static int sftl_view_load(struct sftl_disk *sftl, struct device *dev,
+			  struct apple_sftl_lwvm_view *map)
 {
+	u64 media = map->media_bytes;
 	struct apple_sftl_lwvm *lwvm;
-	struct sftl_view *view;
-	unsigned int noio_flags, i;
+	unsigned int i;
 	u8 *header;
 	int ret = -ENOMEM;
 
-	view = kzalloc(sizeof(*view), GFP_KERNEL);
 	lwvm = kzalloc(sizeof(*lwvm), GFP_KERNEL);
 	header = kmalloc(SFTL_LOGICAL_BYTES, GFP_KERNEL);
-	if (!view || !lwvm || !header)
+	if (!lwvm || !header)
 		goto out;
-	mutex_lock(&sftl->io_lock);
-	noio_flags = memalloc_noio_save();
 	ret = apple_sftl_read(sftl->ftl, 0, header);
-	if (!ret)
-		ret = apple_sftl_lwvm_decode(header, media, lwvm);
+	if (ret)
+		goto out;
+	ret = apple_sftl_lwvm_decode(header, media, lwvm);
 	if (ret == -EBADMSG) {
 		u32 copy = (1U << (apple_sftl_lwvm_chunk_shift(media) - 12)) - 1;
 
 		ret = apple_sftl_read(sftl->ftl, copy, header);
-		if (!ret)
-			ret = apple_sftl_lwvm_decode(header, media, lwvm);
+		if (ret)
+			goto out;
+		ret = apple_sftl_lwvm_decode(header, media, lwvm);
 	}
-	memalloc_noio_restore(noio_flags);
-	mutex_unlock(&sftl->io_lock);
-	if (ret)
+	sftl->view_stale = false;
+	if (ret) {
+		/* Nothing to list: no partition, no stored page. */
+		memset(map->header, 0, sizeof(map->header));
+		memset(map->chunk, 0xff, sizeof(map->chunk));
+		map->nr_parts = 0;
+		ret = 0;
 		goto out;
+	}
 	/* Empty or oversized entries are skipped silently, as by the parser. */
 	for (i = 0; i < lwvm->nr_parts; i++)
 		if (lwvm->parts[i].error && lwvm->parts[i].error != -EINVAL &&
 		    lwvm->parts[i].error != -EFBIG)
-			dev_warn(&pdev->dev, "LwVM partition %u \"%s\" has a broken chunk map (%d), not added\n",
+			dev_warn(dev, "LwVM partition %u \"%s\" has a broken chunk map (%d), not added\n",
 				 i + 1, lwvm->parts[i].name, lwvm->parts[i].error);
-	if (apple_sftl_lwvm_view(header, lwvm, &view->map))
-		goto out;
-	ret = -ENOENT;
+	ret = apple_sftl_lwvm_view(header, lwvm, map);
 out:
-	if (ret && ret != -ENOENT)
-		dev_warn(&pdev->dev, "LwVM header not read (%d), no scattered partitions\n", ret);
+	if (ret < 0)
+		dev_warn(dev, "LwVM header not read (%d), no scattered partitions\n", ret);
 	kfree(header);
 	kfree(lwvm);
-	if (ret) {
+	return ret;
+}
+
+static struct sftl_view *sftl_view_alloc(struct platform_device *pdev,
+					 struct sftl_disk *sftl, u64 media)
+{
+	struct sftl_view *view;
+	unsigned int noio_flags;
+	int ret;
+
+	view = kzalloc(sizeof(*view), GFP_KERNEL);
+	if (!view)
+		return NULL;
+	view->map.media_bytes = media;
+	view->map.chunk_shift = apple_sftl_lwvm_chunk_shift(media);
+	if (!view->map.chunk_shift) {
+		kfree(view);
+		return NULL;
+	}
+	mutex_lock(&sftl->io_lock);
+	noio_flags = memalloc_noio_save();
+	ret = sftl_view_load(sftl, &pdev->dev, &view->map);
+	memalloc_noio_restore(noio_flags);
+	mutex_unlock(&sftl->io_lock);
+	if (ret <= 0) {
 		kfree(view);
 		return NULL;
 	}
@@ -479,10 +592,10 @@ out:
 /*
  * Give the scattered LwVM partitions a disk of their own, applesftlNlwvm,
  * whose partitions keep their LwVM number, PARTUUID and name. It is
- * read-only on every medium. On a read-write medium a write through the
- * main disk into one of its chunks leaves its page cache stale, as a write
- * to a whole disk does for a partition. Every failure here leaves the main
- * disk as it is.
+ * writable where the main disk is, through the same fence. A write through
+ * the main disk into one of its chunks leaves its page cache stale, as a
+ * write to a whole disk does for a partition, and the other way round.
+ * Every failure here leaves the main disk as it is.
  */
 static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 			  const struct apple_sftl_info *info)
@@ -501,6 +614,14 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 	if (!view)
 		return;
 	view->parent = sftl;
+	if (sftl->writable)
+		limits.features |= BLK_FEAT_FUA;
+	if (sftl->discard) {
+		limits.max_hw_discard_sectors =
+			round_down(UINT_MAX >> SECTOR_SHIFT,
+				   SFTL_LOGICAL_BYTES >> SECTOR_SHIFT);
+		limits.discard_granularity = SFTL_LOGICAL_BYTES;
+	}
 	ret = blk_mq_alloc_sq_tag_set(&view->tags, &sftl_view_mq_ops, 8,
 				      BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING);
 	if (ret)
@@ -518,13 +639,14 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 	disk->private_data = view;
 	snprintf(disk->disk_name, DISK_NAME_LEN, "applesftl%ulwvm", sftl->id);
 	set_capacity(disk, media >> SECTOR_SHIFT);
-	set_disk_ro(disk, true);
+	set_disk_ro(disk, !sftl->writable);
 	ret = device_add_disk(&pdev->dev, disk, NULL);
 	if (ret)
 		goto put_disk;
 	sftl->view = view;
-	dev_info(&pdev->dev, "%s: %u scattered LwVM partitions, read-only\n",
-		 disk->disk_name, view->map.nr_parts);
+	dev_info(&pdev->dev, "%s: %u scattered LwVM partitions, %s\n",
+		 disk->disk_name, view->map.nr_parts,
+		 sftl->writable ? "read-write through the write fence" : "read-only");
 	return;
 
 put_disk:

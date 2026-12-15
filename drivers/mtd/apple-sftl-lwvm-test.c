@@ -482,7 +482,7 @@ static void lwvm_64gb_write_fence(struct kunit *test)
 	u32 chunks = media >> 26;		/* 953 chunks */
 	u8 *primary = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
 	u8 *backup = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
-	struct apple_sftl_lwvm_fence fence;
+	struct apple_sftl_lwvm_fence *fence = kunit_kzalloc(test, sizeof(*fence), GFP_KERNEL);
 	u32 range_start, range_pages;
 	bool writable;
 	u32 k;
@@ -490,6 +490,7 @@ static void lwvm_64gb_write_fence(struct kunit *test)
 
 	KUNIT_ASSERT_NOT_NULL(test, primary);
 	KUNIT_ASSERT_NOT_NULL(test, backup);
+	KUNIT_ASSERT_NOT_NULL(test, fence);
 
 	/* 1. Stock 64 GB iPad 3 layout: System (chunks 1..44) + pieced Data (chunks 45..946). */
 	header_init(primary, media, 2);
@@ -510,15 +511,15 @@ static void lwvm_64gb_write_fence(struct kunit *test)
 	header_seal(primary);
 	memcpy(backup, primary, APPLE_SFTL_LWVM_HEADER_BYTES);
 
-	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(primary, backup, media, &fence), 0);
-	KUNIT_EXPECT_EQ(test, fence.writable_count, 0U);
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 0));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 16384));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 55 * 16384));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(primary, backup, media, fence), 0);
+	KUNIT_EXPECT_EQ(test, fence->writable_count, 0U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 0));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 16384));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 55 * 16384));
 
 	/* 2. Backup mismatch is rejected with -EUCLEAN. */
 	backup[0x30] ^= 1;
-	ret = apple_sftl_lwvm_build_fence(primary, backup, media, &fence);
+	ret = apple_sftl_lwvm_build_fence(primary, backup, media, fence);
 	KUNIT_EXPECT_EQ(test, ret, -EUCLEAN);
 	backup[0x30] ^= 1;
 
@@ -549,47 +550,51 @@ static void lwvm_64gb_write_fence(struct kunit *test)
 	header_seal(primary);
 	memcpy(backup, primary, APPLE_SFTL_LWVM_HEADER_BYTES);
 
-	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(primary, backup, media, &fence), 0);
-	KUNIT_EXPECT_EQ(test, fence.writable_count, 265U);
-	KUNIT_EXPECT_EQ(test, fence.nr_extents, (u8)2);
-	KUNIT_EXPECT_EQ(test, fence.extent[0].first_page, 682U * 16384U);
-	KUNIT_EXPECT_EQ(test, fence.extent[0].nr_pages, 4202923U);
-	KUNIT_EXPECT_EQ(test, fence.extent[1].first_page, 939U * 16384U);
-	KUNIT_EXPECT_EQ(test, fence.extent[1].nr_pages, 131072U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(primary, backup, media, fence), 0);
+	KUNIT_EXPECT_EQ(test, fence->writable_count, 265U);
+	KUNIT_EXPECT_EQ(test, fence->nr_parts, (u8)2);
+	KUNIT_EXPECT_EQ(test, fence->owner[681], (u8)0);
+	KUNIT_EXPECT_EQ(test, fence->owner[682], (u8)1);
+	KUNIT_EXPECT_EQ(test, fence->owner[938], (u8)1);
+	KUNIT_EXPECT_EQ(test, fence->part[0].last_chunk, (u16)938);
+	KUNIT_EXPECT_EQ(test, fence->part[0].last_pages, 4202923U - 256U * 16384U);
+	KUNIT_EXPECT_EQ(test, fence->owner[939], (u8)2);
+	KUNIT_EXPECT_EQ(test, fence->part[1].last_chunk, (u16)946);
+	KUNIT_EXPECT_EQ(test, fence->part[1].last_pages, 16384U);
 	/* The header, System, Data, and unowned tail stay read-only. */
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 0));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 16383));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 16384));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 681 * 16384 + 16383));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 947 * 16384));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 0));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 16383));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 16384));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 681 * 16384 + 16383));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 947 * 16384));
 	/* The two mapped Linux partitions are writable. */
-	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 682 * 16384));
-	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 938 * 16384 + 8618));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(&fence, 938 * 16384 + 8619));
-	writable = apple_sftl_lwvm_range_writable(&fence, 682 * 16384, 4202923);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 682 * 16384));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 938 * 16384 + 8618));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 938 * 16384 + 8619));
+	writable = apple_sftl_lwvm_range_writable(fence, 682 * 16384, 4202923);
 	KUNIT_EXPECT_TRUE(test, writable);
-	writable = apple_sftl_lwvm_range_writable(&fence, 938 * 16384 + 8618, 1);
+	writable = apple_sftl_lwvm_range_writable(fence, 938 * 16384 + 8618, 1);
 	KUNIT_EXPECT_TRUE(test, writable);
-	writable = apple_sftl_lwvm_range_writable(&fence, 938 * 16384 + 8618, 2);
+	writable = apple_sftl_lwvm_range_writable(fence, 938 * 16384 + 8618, 2);
 	KUNIT_EXPECT_FALSE(test, writable);
 	range_start = 938 * 16384 + 8618;
 	range_pages = 939 * 16384 - range_start + 1;
-	writable = apple_sftl_lwvm_range_writable(&fence, range_start, range_pages);
+	writable = apple_sftl_lwvm_range_writable(fence, range_start, range_pages);
 	KUNIT_EXPECT_FALSE(test, writable);
-	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 939 * 16384));
-	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(&fence, 946 * 16384 + 16383));
-	writable = apple_sftl_lwvm_range_writable(&fence, 939 * 16384, 131072);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 939 * 16384));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 946 * 16384 + 16383));
+	writable = apple_sftl_lwvm_range_writable(fence, 939 * 16384, 131072);
 	KUNIT_EXPECT_TRUE(test, writable);
-	writable = apple_sftl_lwvm_range_writable(&fence, 946 * 16384 + 16383, 2);
+	writable = apple_sftl_lwvm_range_writable(fence, 946 * 16384 + 16383, 2);
 	KUNIT_EXPECT_FALSE(test, writable);
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(&fence, 939 * 16384, 0));
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(&fence, U32_MAX, 2));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(fence, 939 * 16384, 0));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(fence, U32_MAX, 2));
 
 	/* 4. A descriptor ending beyond the exported medium is rejected. */
 	put_unaligned_le64(media + 4096, primary + 0x380 + 40);
 	header_seal(primary);
 	memcpy(backup, primary, APPLE_SFTL_LWVM_HEADER_BYTES);
-	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_build_fence(primary, backup, media, &fence), -EINVAL);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_build_fence(primary, backup, media, fence), -EINVAL);
 }
 
 /*
@@ -613,10 +618,11 @@ static void lwvm_fence_table_update(struct kunit *test)
 	u8 *h = kunit_kzalloc(test, APPLE_SFTL_LWVM_HEADER_BYTES, GFP_KERNEL);
 	unsigned long *foreign = kunit_kzalloc(test,
 			BITS_TO_LONGS(APPLE_SFTL_LWVM_CHUNKS) * sizeof(long), GFP_KERNEL);
-	struct apple_sftl_lwvm_fence fence;
+	struct apple_sftl_lwvm_fence *fence = kunit_kzalloc(test, sizeof(*fence), GFP_KERNEL);
 
 	KUNIT_ASSERT_NOT_NULL(test, h);
 	KUNIT_ASSERT_NOT_NULL(test, foreign);
+	KUNIT_ASSERT_NOT_NULL(test, fence);
 
 	/* After iOS shrank itself: System 1..41, Data 42..681, the rest free. */
 	header_init(h, media, 2);
@@ -638,9 +644,9 @@ static void lwvm_fence_table_update(struct kunit *test)
 	KUNIT_EXPECT_TRUE(test, test_bit(1, foreign));
 	KUNIT_EXPECT_TRUE(test, test_bit(681, foreign));
 	KUNIT_EXPECT_FALSE(test, test_bit(682, foreign));
-	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, &fence), 0);
-	KUNIT_EXPECT_EQ(test, fence.writable_count, 0U);
-	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_fence_spares(&fence, foreign));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, fence), 0);
+	KUNIT_EXPECT_EQ(test, fence->writable_count, 0U);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_fence_spares(fence, foreign));
 
 	/* The install system adds Linux over the free chunks: it opens. */
 	put_unaligned_le32(3, h + 0x28);
@@ -649,9 +655,9 @@ static void lwvm_fence_table_update(struct kunit *test)
 	header_run(h, 2, 0, 682, 257);
 	header_seal(h);
 	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_header_sound(h, media));
-	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, &fence), 0);
-	KUNIT_EXPECT_EQ(test, fence.writable_count, 257U);
-	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_fence_spares(&fence, foreign));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, fence), 0);
+	KUNIT_EXPECT_EQ(test, fence->writable_count, 257U);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_fence_spares(fence, foreign));
 	/* Reading the new header marks nothing more: Linux is not foreign. */
 	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_foreign_chunks(h, media, foreign), 0);
 	KUNIT_EXPECT_EQ(test, bitmap_weight(foreign, APPLE_SFTL_LWVM_CHUNKS), 681U);
@@ -667,9 +673,9 @@ static void lwvm_fence_table_update(struct kunit *test)
 	memcpy(h + 0x300, type_linux, 16);
 	header_run(h, 2, 0, 642, 297);
 	header_seal(h);
-	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, &fence), 0);
-	KUNIT_EXPECT_EQ(test, fence.writable_count, 297U);
-	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_fence_spares(&fence, foreign));
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, fence), 0);
+	KUNIT_EXPECT_EQ(test, fence->writable_count, 297U);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_fence_spares(fence, foreign));
 
 	/* A damaged page is not a header and marks nothing. */
 	h[0x900] ^= 1;
@@ -677,6 +683,124 @@ static void lwvm_fence_table_update(struct kunit *test)
 	bitmap_zero(foreign, APPLE_SFTL_LWVM_CHUNKS);
 	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_foreign_chunks(h, media, foreign), -EBADMSG);
 	KUNIT_EXPECT_TRUE(test, bitmap_empty(foreign, APPLE_SFTL_LWVM_CHUNKS));
+}
+
+/*
+ * The 16 GB iPad mini 1 as iOS 9 left it (see lwvm_p105_16gb), with
+ * Linux scattered over three runs: every one of Linux's chunks is
+ * writable, up to its end and in no other chunk, System's and Data's
+ * stay read-only, and a write through the view lands in Linux's chunks in
+ * the partition's order, also across two chunks that lie apart.
+ */
+static void lwvm_scattered_write_fence(struct kunit *test)
+{
+	static const u8 type_hfs[16] = {
+		0x48, 0x46, 0x53, 0x00, 0x00, 0x00, 0x11, 0xaa,
+		0xaa, 0x11, 0x00, 0x30, 0x65, 0x43, 0xec, 0xac,
+	};
+	static const u8 type_linux[16] = {
+		0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
+		0x8e, 0x79, 0x3d, 0x69, 0xd8, 0x47, 0x7d, 0xe4,
+	};
+	const u64 media = 3906250ULL * 4096;
+	const u32 per = 4096;	/* pages per 16 MiB chunk */
+	/* Linux in the view: from chunk 137, after System's 136. */
+	const u32 base = 137 * per, linux_pages = 20226408 / 8;
+	struct lwvm_fixture *f = test->priv;
+	struct apple_sftl_lwvm_fence *fence = kunit_kzalloc(test, sizeof(*fence), GFP_KERNEL);
+	unsigned long *foreign = kunit_kzalloc(test,
+			BITS_TO_LONGS(APPLE_SFTL_LWVM_CHUNKS) * sizeof(long), GFP_KERNEL);
+	u32 disk = 0, page, n, k;
+	u8 *h = f->header;
+
+	KUNIT_ASSERT_NOT_NULL(test, fence);
+	KUNIT_ASSERT_NOT_NULL(test, foreign);
+	header_init(h, media, 3);
+	h[0x10] = 0xa1;
+	for (k = 953; k < APPLE_SFTL_LWVM_CHUNKS; k++)
+		put_unaligned_le16(0xf3ff, h + 0x800 + 2 * k);
+	header_part(h, 0, 0x6000, 0x87bd9000, "System");
+	memcpy(h + 0x200, type_hfs, 16);
+	header_part(h, 1, 0x87bd9000, 0x147bd9000, "Data");
+	memcpy(h + 0x280, type_hfs, 16);
+	header_part(h, 2, 0x147bd9000, 0x3b1006000, "Linux");
+	memcpy(h + 0x300, type_linux, 16);
+	header_run(h, 0, 0, 1, 81);
+	header_run(h, 0, 81, 924, 3);
+	header_run(h, 0, 84, 913, 4);
+	header_run(h, 0, 88, 870, 43);
+	header_run(h, 0, 131, 927, 3);
+	header_run(h, 0, 134, 922, 2);
+	header_run(h, 1, 0, 82, 192);
+	header_run(h, 2, 0, 274, 596);
+	header_run(h, 2, 596, 917, 5);
+	header_run(h, 2, 601, 930, 17);
+	header_seal(h);
+
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_build_fence(h, h, media, fence), 0);
+	KUNIT_EXPECT_EQ(test, fence->nr_parts, (u8)1);
+	KUNIT_EXPECT_EQ(test, fence->writable_count, 618U);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_foreign_chunks(h, media, foreign), 0);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_fence_spares(fence, foreign));
+
+	/* Each run of Linux is writable to its last page, the gaps are not. */
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 273 * per + per - 1));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_range_writable(fence, 274 * per, 596 * per));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(fence, 274 * per, 596 * per + 1));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_range_writable(fence, 917 * per, 5 * per));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 922 * per));	/* System */
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 916 * per + per - 1));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 930 * per));
+	/* The third run, 532840 sectors, ends 1069 pages into its last chunk. */
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 946 * per + 1068));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 946 * per + 1069));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(fence, 946 * per + 1068, 2));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 947 * per));
+	/* A range over Linux's last chunk and past its end into a free one. */
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_range_writable(fence, 946 * per, per + 1));
+	/* Data and the header chunk. */
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 82 * per));
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, 1));
+
+	/* Through the view: in order, run by run. */
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_decode(h, media, f->lwvm), 0);
+	KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_view(h, f->lwvm, f->view), 2);
+	n = apple_sftl_lwvm_view_run(f->view, base, linux_pages, &disk);
+	KUNIT_EXPECT_EQ(test, n, 596 * per);
+	KUNIT_EXPECT_EQ(test, disk, 274 * per);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_range_writable(fence, disk, n));
+	/* Two pages over the end of the first run: two runs, chunks apart. */
+	page = base + 596 * per - 1;
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_run(f->view, page, 2, &disk), 1U);
+	KUNIT_EXPECT_EQ(test, disk, 870 * per - 1);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_run(f->view, page + 1, 1, &disk), 1U);
+	KUNIT_EXPECT_EQ(test, disk, 917 * per);
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 870 * per - 1));
+	KUNIT_EXPECT_TRUE(test, apple_sftl_lwvm_lba_writable(fence, 917 * per));
+	/* Every page of Linux maps into one of its own chunks, in order. */
+	for (page = base; page < base + linux_pages; page += n) {
+		u64 expect;
+
+		n = apple_sftl_lwvm_view_run(f->view, page, base + linux_pages - page, &disk);
+		KUNIT_ASSERT_GT(test, n, 0U);
+		KUNIT_ASSERT_TRUE(test, apple_sftl_lwvm_range_writable(fence, disk, n));
+		KUNIT_ASSERT_EQ(test, apple_sftl_lwvm_map(&f->lwvm->parts[2],
+							  (u64)(page - base) << 12, &expect), 0);
+		KUNIT_EXPECT_EQ(test, (u64)disk << 12, expect);
+	}
+	KUNIT_EXPECT_EQ(test, page, base + linux_pages);
+	/* The padding of Linux's last chunk maps, and the fence refuses it. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_run(f->view, page, 1, &disk), 1U);
+	KUNIT_EXPECT_EQ(test, disk, 946 * per + 1069);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, disk));
+	/* The view's header and what lies past the listed partitions are no data. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_run(f->view, 0, 1, &disk), 0U);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_run(f->view, 1, 1, &disk), 0U);
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_run(f->view, (137 + 618) * per, 1, &disk), 0U);
+	/* System, in the view too, is iOS's: listed, mapped, never writable. */
+	KUNIT_EXPECT_EQ(test, apple_sftl_lwvm_view_run(f->view, per, 1, &disk), 1U);
+	KUNIT_EXPECT_EQ(test, disk, per);
+	KUNIT_EXPECT_FALSE(test, apple_sftl_lwvm_lba_writable(fence, disk));
 }
 
 static struct kunit_case lwvm_cases[] = {
@@ -691,6 +815,7 @@ static struct kunit_case lwvm_cases[] = {
 	KUNIT_CASE(lwvm_p105_16gb),
 	KUNIT_CASE(lwvm_64gb_write_fence),
 	KUNIT_CASE(lwvm_fence_table_update),
+	KUNIT_CASE(lwvm_scattered_write_fence),
 	{}
 };
 
