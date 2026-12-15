@@ -8,7 +8,9 @@
  * every partition, the map from partition chunk to disk chunk. From it the
  * SFTL block frontend serves a read-only view disk whose header lists only
  * the scattered partitions, each in order and back to back, so that the
- * partition parser adds them as it adds the others.
+ * partition parser adds them as it adds the others. A write through the
+ * view goes to the disk chunk by chunk, through the same write fence as
+ * one through the disk itself.
  *
  * A map entry is the partition index in the top four bits and the partition
  * chunk in the low twelve; owner 0xf is the header chunk or a free chunk.
@@ -238,6 +240,33 @@ enum apple_sftl_lwvm_page apple_sftl_lwvm_view_map(const struct apple_sftl_lwvm_
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_view_map);
 
+u32 apple_sftl_lwvm_view_run(const struct apple_sftl_lwvm_view *view, u32 view_page,
+			     u32 pages, u32 *disk_page)
+{
+	unsigned int shift;
+	u32 n = 0, per_chunk;
+	u64 disk;
+
+	if (view->chunk_shift <= 12 || !pages || pages - 1 > U32_MAX - view_page ||
+	    apple_sftl_lwvm_view_map(view, (u64)view_page << 12, &disk) !=
+	    APPLE_SFTL_LWVM_PAGE_DISK)
+		return 0;
+	shift = view->chunk_shift - 12;
+	per_chunk = 1U << shift;
+	*disk_page = disk >> 12;
+	/* Chunk by chunk: a run ends where the next chunk lies elsewhere. */
+	while (n < pages) {
+		u32 at = view_page + n;
+
+		if (n && (apple_sftl_lwvm_view_map(view, (u64)at << 12, &disk) !=
+			  APPLE_SFTL_LWVM_PAGE_DISK || disk >> 12 != (u64)*disk_page + n))
+			break;
+		n += min(per_chunk - (at & (per_chunk - 1)), pages - n);
+	}
+	return n;
+}
+EXPORT_SYMBOL_GPL(apple_sftl_lwvm_view_run);
+
 /* 0fc63daf-8483-4772-8e79-3d69d8477de4 (Linux filesystem data), LwVM network byte order. */
 static const u8 lwvm_type_linux[16] = {
 	0x0f, 0xc6, 0x3d, 0xaf, 0x84, 0x83, 0x47, 0x72,
@@ -265,6 +294,7 @@ int apple_sftl_lwvm_build_fence(const u8 *primary, const u8 *backup,
 				u64 media_bytes, struct apple_sftl_lwvm_fence *fence)
 {
 	struct apple_sftl_lwvm *lwvm;
+	unsigned int shift;
 	u32 i, j, k;
 	int ret;
 
@@ -314,28 +344,30 @@ int apple_sftl_lwvm_build_fence(const u8 *primary, const u8 *backup,
 			goto out;
 		}
 	}
-	fence->chunk_shift = lwvm->chunk_shift;
+	shift = lwvm->chunk_shift;
+	if (shift <= 12 || ((u64)lwvm->chunks << (shift - 12)) - 1 > U32_MAX) {
+		ret = -EOVERFLOW;
+		goto out;
+	}
+	fence->chunk_shift = shift;
 	fence->chunks = lwvm->chunks;
 	for (i = 0; i < lwvm->nr_parts; i++) {
 		const struct apple_sftl_lwvm_part *p = &lwvm->parts[i];
 		const u8 *e = primary + LWVM_PARTS_OFFSET + i * LWVM_PART_BYTES;
-		u64 bytes = p->end - p->begin;
-		u64 first_page, nr_pages;
+		u32 pages = (p->end - p->begin) >> 12, per_chunk = 1U << (shift - 12);
 
-		/* Only contiguous Linux/XBOOTLDR partitions are writable on applesftlN. */
-		if (p->pieced || !lwvm_writable_type(e))
+		/*
+		 * Linux's own partitions, in one piece or scattered: each of
+		 * its chunks is writable up to the partition's end.
+		 */
+		if (!lwvm_writable_type(e))
 			continue;
-		first_page = (u64)p->chunk[0] << (lwvm->chunk_shift - 12);
-		nr_pages = bytes >> 12;
-		if (!nr_pages || first_page > U32_MAX || nr_pages > U32_MAX ||
-		    nr_pages - 1 > U32_MAX - first_page ||
-		    fence->nr_extents == ARRAY_SIZE(fence->extent)) {
-			ret = -EOVERFLOW;
-			goto out;
-		}
-		fence->extent[fence->nr_extents].first_page = first_page;
-		fence->extent[fence->nr_extents].nr_pages = nr_pages;
-		fence->nr_extents++;
+		fence->nr_parts++;
+		fence->part[fence->nr_parts - 1].last_chunk = p->chunk[p->nr_chunks - 1];
+		fence->part[fence->nr_parts - 1].last_pages =
+			pages - (p->nr_chunks - 1) * per_chunk;
+		for (k = 0; k < p->nr_chunks; k++)
+			fence->owner[p->chunk[k]] = fence->nr_parts;
 		fence->writable_count += p->nr_chunks;
 	}
 	ret = 0;
@@ -352,24 +384,35 @@ bool apple_sftl_lwvm_lba_writable(const struct apple_sftl_lwvm_fence *fence,
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_lba_writable);
 
+/*
+ * Every page of the range lies in a chunk of one and the same Linux
+ * partition, and none past its end.
+ */
 bool apple_sftl_lwvm_range_writable(const struct apple_sftl_lwvm_fence *fence,
 				    u32 logical_page, u32 pages)
 {
-	u64 end;
-	u32 i;
+	unsigned int shift;
+	u64 end, first, last, c, limit;
+	u8 owner;
 
-	if (!fence || !fence->chunk_shift || !pages ||
+	if (!fence || fence->chunk_shift <= 12 || !pages ||
 	    pages - 1 > U32_MAX - logical_page)
 		return false;
+	shift = fence->chunk_shift - 12;
 	end = (u64)logical_page + pages;
-	for (i = 0; i < fence->nr_extents; i++) {
-		u64 first = fence->extent[i].first_page;
-		u64 limit = first + fence->extent[i].nr_pages;
-
-		if (logical_page >= first && end <= limit)
-			return true;
-	}
-	return false;
+	first = logical_page >> shift;
+	last = (end - 1) >> shift;
+	if (last >= APPLE_SFTL_LWVM_CHUNKS)
+		return false;
+	owner = fence->owner[first];
+	if (!owner || owner > fence->nr_parts)
+		return false;
+	for (c = first + 1; c <= last; c++)
+		if (fence->owner[c] != owner)
+			return false;
+	c = fence->part[owner - 1].last_chunk;
+	limit = (c << shift) + fence->part[owner - 1].last_pages;
+	return c < first || c > last || end <= limit;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_range_writable);
 
@@ -415,20 +458,13 @@ EXPORT_SYMBOL_GPL(apple_sftl_lwvm_foreign_chunks);
 bool apple_sftl_lwvm_fence_spares(const struct apple_sftl_lwvm_fence *fence,
 				  const unsigned long *foreign)
 {
-	u32 i;
+	u32 k;
 
 	if (!fence || !foreign || fence->chunk_shift <= 12)
 		return false;
-	for (i = 0; i < fence->nr_extents; i++) {
-		unsigned int shift = fence->chunk_shift - 12;
-		u64 first = fence->extent[i].first_page >> shift;
-		u64 last = ((u64)fence->extent[i].first_page +
-			    fence->extent[i].nr_pages - 1) >> shift;
-
-		if (last >= APPLE_SFTL_LWVM_CHUNKS ||
-		    find_next_bit(foreign, APPLE_SFTL_LWVM_CHUNKS, first) <= last)
+	for (k = 0; k < APPLE_SFTL_LWVM_CHUNKS; k++)
+		if (fence->owner[k] && test_bit(k, foreign))
 			return false;
-	}
 	return true;
 }
 EXPORT_SYMBOL_GPL(apple_sftl_lwvm_fence_spares);

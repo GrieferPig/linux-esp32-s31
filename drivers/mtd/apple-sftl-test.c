@@ -189,9 +189,27 @@ static void sftl_test_lwvm_header_as(u8 *header, u32 linux_pages, char second)
 			   header + 0x2c);
 }
 
+/*
+ * Linux scattered: its first chunk stored in disk chunk 3, its second,
+ * two pages long, in disk chunk 1, and iOS's one-page HFS+ partition in
+ * chunk 2 between them. linux_pages is Linux's size past its first chunk.
+ */
+static void sftl_test_lwvm_scattered(u8 *header, u32 linux_pages)
+{
+	sftl_test_lwvm_header_as(header, TEST_LINUX_LBA + linux_pages, 'h');
+	put_unaligned_le16(0x0001, header + 0x800 + 2);
+	put_unaligned_le16(0x0000, header + 0x800 + 6);
+	put_unaligned_le32(0, header + 0x2c);
+	put_unaligned_le32(~crc32_le(~0, header, APPLE_SFTL_LWVM_HEADER_BYTES),
+			   header + 0x2c);
+}
+
 static void sftl_test_lwvm_header(u8 *header, char second)
 {
-	sftl_test_lwvm_header_as(header, 1, second);
+	if (second == 's')
+		sftl_test_lwvm_scattered(header, 2);
+	else
+		sftl_test_lwvm_header_as(header, 1, second);
 }
 
 static void sftl_test_members(struct sftl_fixture *f, u8 *data)
@@ -3587,6 +3605,114 @@ static void sftl_test_block_fence_keeps_ios(struct kunit *test)
 	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
 	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, TEST_LINUX_LBA, data), 0);
 	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * TEST_LINUX_LBA, data), 0);
+	__fput_sync(file);
+	platform_device_unregister(pdev);
+	apple_sftl_checkpoint_free(f->checkpoint);
+}
+
+static int sftl_test_view_match(struct device *dev, void *data)
+{
+	return !!strstr(dev_name(dev), "lwvm");
+}
+
+/* The view disk of the fixture's medium, applesftlNlwvm. */
+static struct file *sftl_test_view_file(struct platform_device *pdev, blk_mode_t mode)
+{
+	struct device *child = device_find_child(&pdev->dev, NULL, sftl_test_view_match);
+	struct file *file;
+
+	if (!child)
+		return ERR_PTR(-ENODEV);
+	file = bdev_file_open_by_dev(child->devt, mode, NULL, NULL);
+	put_device(child);
+	return file;
+}
+
+static int sftl_test_write_pages(struct file *file, u32 key, const u8 *data, u32 pages)
+{
+	loff_t start = (loff_t)key * APPLE_SFTL_CHUNK, pos = start;
+	ssize_t bytes;
+
+	bytes = kernel_write(file, data, pages * APPLE_SFTL_CHUNK, &pos);
+	if (bytes != pages * APPLE_SFTL_CHUNK)
+		return bytes < 0 ? bytes : -EIO;
+	return vfs_fsync_range(file, start, pos - 1, 1);
+}
+
+/*
+ * A Linux partition iOS stored in pieces is written through the view
+ * disk: each page lands in the disk chunk the partition's map gives it,
+ * in the partition's order, also when one write spans two chunks that lie
+ * apart; nothing lands past the partition's end, in the view's header or
+ * in iOS's chunk between the pieces. A new header shrinks the partition
+ * and the view follows it before its next write.
+ */
+static void sftl_test_block_scattered_view(struct kunit *test)
+{
+	const u32 per = TEST_LINUX_LBA;	/* pages per chunk */
+	struct sftl_fixture *f = sftl_test_fixture(test, SFTL_NO_FAULT);
+	u8 *data = kunit_kmalloc(test, APPLE_PPN_PAGE_SIZE, GFP_KERNEL);
+	u8 *header = kunit_kmalloc(test, APPLE_SFTL_CHUNK, GFP_KERNEL);
+	struct platform_device *pdev = NULL;
+	struct file *file, *view;
+	unsigned int programs;
+
+	KUNIT_ASSERT_NOT_NULL(test, f);
+	KUNIT_ASSERT_NOT_NULL(test, data);
+	KUNIT_ASSERT_NOT_NULL(test, header);
+	f->lwvm_second = 's';
+	file = sftl_test_fenced_disk(test, f, data, &pdev);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(file));
+	view = sftl_test_view_file(pdev, BLK_OPEN_READ | BLK_OPEN_WRITE);
+	KUNIT_ASSERT_FALSE(test, IS_ERR(view));
+	KUNIT_EXPECT_FALSE(test, bdev_read_only(file_bdev(view)));
+
+	/* View chunk 1 is disk chunk 3, view chunk 2 disk chunk 1. */
+	memset(data, 'A', APPLE_SFTL_CHUNK);
+	memset(data + APPLE_SFTL_CHUNK, 'B', APPLE_SFTL_CHUNK);
+	memset(data + 2 * APPLE_SFTL_CHUNK, 'C', APPLE_SFTL_CHUNK);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_pages(view, 2 * per - 2, data, 3), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, 4 * per - 2, data), 0);
+	sftl_test_expect_fill(test, data, 'A');
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, 4 * per - 1, data), 0);
+	sftl_test_expect_fill(test, data, 'B');
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, per, data), 0);
+	sftl_test_expect_fill(test, data, 'C');
+
+	/* The partition's last page; past it, the header and iOS stay as they are. */
+	memset(data, 'D', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(view, 2 * per + 1, data), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, per + 1, data), 0);
+	sftl_test_expect_fill(test, data, 'D');
+	programs = f->programs;
+	memset(data, 'X', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(view, 2 * per + 2, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(view, 0, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(view, 3 * per, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, 2 * per, data), 0);
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(file, per + 2, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+
+	/* The disk itself takes Linux's pieces too, and the view reads them. */
+	memset(data, 'E', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(file, 3 * per + 5, data), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(view, per + 5, data), 0);
+	sftl_test_expect_fill(test, data, 'E');
+
+	/* One page shorter, the copy first: the last page closes. */
+	sftl_test_lwvm_scattered(header, 1);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, TEST_LWVM_COPY, header), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_write_disk_page(file, 0, header), 0);
+	programs = f->programs;
+	KUNIT_EXPECT_NE(test, sftl_test_write_disk_page(view, 2 * per + 1, data), 0);
+	KUNIT_EXPECT_EQ(test, f->programs, programs);
+	/* Each cache reads a page once: the two disks do not share one. */
+	memset(data, 'F', APPLE_SFTL_CHUNK);
+	KUNIT_EXPECT_EQ(test, sftl_test_write_disk_page(view, per + 7, data), 0);
+	KUNIT_ASSERT_EQ(test, sftl_test_read_disk_page(file, 3 * per + 7, data), 0);
+	sftl_test_expect_fill(test, data, 'F');
+
+	__fput_sync(view);
 	__fput_sync(file);
 	platform_device_unregister(pdev);
 	apple_sftl_checkpoint_free(f->checkpoint);
@@ -7786,6 +7912,7 @@ static struct kunit_case apple_sftl_cases[] = {
 	KUNIT_CASE(sftl_test_gc_through_block_device),
 	KUNIT_CASE(sftl_test_block_requires_erase_and_policy),
 	KUNIT_CASE(sftl_test_block_fence_table_update),
+	KUNIT_CASE(sftl_test_block_scattered_view),
 	KUNIT_CASE(sftl_test_block_fence_keeps_ios),
 	KUNIT_CASE(sftl_test_block_session_end),
 	KUNIT_CASE(sftl_test_gc_native_event_stats),
