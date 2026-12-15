@@ -100,3 +100,9 @@
 		touchscreen-size-y = <1334>;
 	};
 };
+
+/* LCD panel backlight driven via DWI (/arm-io/dwi). */
+&dwi_bl {
+	status = "okay";
+};
+
