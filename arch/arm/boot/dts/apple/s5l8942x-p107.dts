@@ -21,3 +21,8 @@
 	compatible = "apple,p107ap", "apple,s5l8942x", "apple,s5l8940x", "apple,arm";
 	model = "Apple iPad mini (iPad2,7)";
 };
+
+/* Orchard's P107 firmware recipe installs the file under this board's name. */
+&touchscreen {
+	firmware-name = "P107.mtprops";
+};
