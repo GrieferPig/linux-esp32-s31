@@ -34,6 +34,8 @@
 
 #define AUSB_SIG			0x04
 #define AUSB_SIG_VBUSDET_FORCE_EN	BIT(1)
+/* AppleT8011USBPhy::enableDeviceMode(); clear for the host role */
+#define AUSB_SIG_DEVICE_T8011		GENMASK(5, 4)
 #define AUSB_SIG_CABLE_CONNECTED	BIT(8)
 #define AUSB_SIG_HOST			(7 << 12)
 
@@ -67,6 +69,7 @@ struct ausb_usbphy_hw {
 	bool sig_host;
 	/* The port is shared with a dwc3 through the "ctl" register. */
 	bool port_ctl;
+	bool sig_device_bits;
 };
 
 struct ausb_usbphy {
@@ -179,12 +182,20 @@ static int ausb_phy_usb2_set_mode(struct phy *phy, enum phy_mode mode,
 	if (!aphy->powered)
 		return 0;
 
+	if (host && aphy->hw && aphy->hw->sig_device_bits) {
+		clear32(aphy->base + AUSB_SIG, AUSB_SIG_DEVICE_T8011);
+		clear32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
+	}
 	ausb_phy_write_tunables(aphy);
 	writel(0, aphy->base + AUSB_TRIM);
 	set32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
 	usleep_range(20, 40);
 	clear32(aphy->base + AUSB_CTL, AUSB_CTL_RESET);
 	usleep_range(1000, 1500);
+	if (!host && aphy->hw && aphy->hw->sig_device_bits) {
+		set32(aphy->base + AUSB_SIG, AUSB_SIG_VBUSDET_FORCE_EN);
+		set32(aphy->base + AUSB_SIG, AUSB_SIG_DEVICE_T8011);
+	}
 	dev_dbg(aphy->dev, "%s mode\n", host ? "host" : "device");
 
 	return 0;
@@ -712,9 +723,14 @@ static const struct ausb_usbphy_hw ausb_usbphy_t8027 = {
 	.port_ctl = true,
 };
 
+static const struct ausb_usbphy_hw ausb_usbphy_t8011 = {
+	.sig_device_bits = true,
+};
+
 static const struct of_device_id ausb_usbphy_of_match[] = {
 	{ .compatible = "apple,t8020-ausb-phy", .data = &ausb_usbphy_t8020 },
 	{ .compatible = "apple,t8027-ausb-phy", .data = &ausb_usbphy_t8027 },
+	{ .compatible = "apple,t8011-ausb-phy", .data = &ausb_usbphy_t8011 },
 	{ .compatible = "apple,ausb-phy" },
 	{},
 };
