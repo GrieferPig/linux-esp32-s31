@@ -189,4 +189,14 @@
 		label = "mipi_dsi";
 		power-domains = <&ps_disp0_be>;
 	};
+
+	/* ADT /arm-io/pmgr device 0x32 ("DWI") */
+	ps_dwi: power-controller@80110 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80110 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dwi";
+	};
 };

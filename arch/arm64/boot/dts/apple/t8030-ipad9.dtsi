@@ -48,3 +48,9 @@
 		reset-gpios = <&pinctrl_aop 22 GPIO_ACTIVE_LOW>;
 	};
 };
+
+/* LCD panel backlight driven via DWI (/arm-io/dwi), shared by J181 and J182. */
+&dwi_bl {
+	status = "okay";
+};
+
