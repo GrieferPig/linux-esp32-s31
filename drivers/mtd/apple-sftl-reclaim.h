@@ -17,6 +17,10 @@
  * context with batches of 16 range records and at least 32 of them.
  */
 #define APPLE_SFTL_N42_SUBBLOCKS 1046U
+/* Its first VFL block. Units of the 1056-block package carry 1046 or 1047
+ * superblocks, as their VFL header says; the count stays below this block.
+ */
+#define APPLE_SFTL_N42_VFL_FIRST 1054U
 #define APPLE_SFTL_16GB_STRIDE 4096U
 #define APPLE_SFTL_16GB_LOGICAL_PAGES 3906266U
 #define APPLE_SFTL_16GB_MAP_BATCH 16U

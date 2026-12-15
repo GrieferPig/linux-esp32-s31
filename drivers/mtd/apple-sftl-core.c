@@ -282,7 +282,7 @@ static const struct sftl_geometry sftl_64gb_8k = {
 static const struct sftl_geometry sftl_16gb_n42 = {
 	.lpp = 4,
 	.buses = 2, .caus = 2, .lanes = 4, .blocks = 1056, .pages = 256,
-	.subblocks = 1046, .vfl_pages = 128, .vfl_first = 1054,
+	.subblocks = 1046, .vfl_pages = 128, .vfl_first = APPLE_SFTL_N42_VFL_FIRST,
 	.bootstrap = { 1055, 1054 }, .nr_bootstrap = 2,
 	.map_batch = 16,
 	.disk_pages = 3906250, .lpages = 3906266,

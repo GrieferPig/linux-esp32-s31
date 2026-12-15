@@ -53,7 +53,13 @@ bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out)
 		layout.map_batch = APPLE_SFTL_64GB_8K_MAP_BATCH;
 		layout.map_min = APPLE_SFTL_64GB_8K_MAP_MIN;
 		layout.footer_max = 32;
-	} else if (subblocks == APPLE_SFTL_N42_SUBBLOCKS && (!lpp || lpp == 4)) {
+	} else if (subblocks + 16 >= APPLE_SFTL_N42_SUBBLOCKS &&
+		   subblocks < APPLE_SFTL_N42_VFL_FIRST && (!lpp || lpp == 4)) {
+		/* The superblock count is the VFL header's, as the loader takes
+		 * it (sftl_vfl_load_refs()): within 16 of the profile's and below
+		 * the first VFL block. An iPad mini 1 Global's header says 1047.
+		 * The sections below are sized from it.
+		 */
 		/* 12H321 on the iPhone 5: 4096 slots a superblock, unmapped
 		 * runs at 0x7fffff, 32 or more range records in batches of 16,
 		 * summaries of 4 to 16 chunks (linux#69's measurements).
