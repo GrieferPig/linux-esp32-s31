@@ -6881,19 +6881,28 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (error)
 		return dev_err_probe(dev, error,
 				     "unable to register input device\n");
-	if (z2->pen_dev) {
-		error = input_register_device(z2->pen_dev);
-		if (error)
-			return dev_err_probe(dev, error,
-					     "unable to register pen device\n");
-		z2->pen_registered = true;
-	}
 
 	usleep_range(5000, 10000);
 	error = apple_z2_boot(z2);
-	if (error)
+	if (error) {
 		apple_z2_j171a_disable_supplies(z2);
-	return error;
+		return error;
+	}
+
+	/*
+	 * The pen takes its resolution from the surface the boot read, and
+	 * libinput looks at a tablet only once, when it appears: register it
+	 * now, as the K1 boot does.
+	 */
+	if (z2->pen_dev) {
+		error = input_register_device(z2->pen_dev);
+		if (error)
+			dev_warn(dev, "unable to register pen device: %d\n",
+				 error);
+		else
+			z2->pen_registered = true;
+	}
+	return 0;
 }
 
 /*
