@@ -33,3 +33,18 @@
 		};
 	};
 };
+
+/*
+ * The Smart Connector: Bellatrix on i2c2, from Apple's device trees
+ * (orion-ic). The iPad 9 swaps the A12 iPads' interrupt and reset lines.
+ */
+&i2c2 {
+	status = "okay";
+
+	smart_connector: smart-connector@13 {
+		compatible = "apple,t8030-bellatrix", "apple,bellatrix-smart-connector";
+		reg = <0x13>;
+		interrupts-extended = <&pinctrl_aop 23 IRQ_TYPE_LEVEL_HIGH>;
+		reset-gpios = <&pinctrl_aop 22 GPIO_ACTIVE_LOW>;
+	};
+};

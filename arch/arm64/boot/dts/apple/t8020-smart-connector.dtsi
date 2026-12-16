@@ -1,0 +1,17 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * The Smart Connector of the A12 iPads that have one (iPad 8, iPad Air 3):
+ * Bellatrix on i2c2, from Apple's device trees (orion-ic). The iPad mini 5
+ * has no Smart Connector, so this is not part of t8020-ipad.dtsi.
+ */
+
+&i2c2 {
+	status = "okay";
+
+	smart_connector: smart-connector@13 {
+		compatible = "apple,t8020-bellatrix", "apple,bellatrix-smart-connector";
+		reg = <0x13>;
+		interrupts-extended = <&pinctrl_aop 22 IRQ_TYPE_LEVEL_HIGH>;
+		reset-gpios = <&pinctrl_aop 23 GPIO_ACTIVE_LOW>;
+	};
+};
