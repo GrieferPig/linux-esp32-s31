@@ -70,6 +70,8 @@ struct mmio_offset {
  * @dev:		Pointer to device structure
  * @offset:		Start offset
  * @context_info_addr:	Physical base address of context info structure
+ * @ap_win_base:	First DMA address accessible to the modem
+ * @ap_win_end:		Last DMA address accessible to the modem
  * @chip_info_version:	Version of chip info structure
  * @chip_info_size:	Size of chip info structure
  * @mux_protocol:	mux protocol
@@ -82,6 +84,8 @@ struct iosm_mmio {
 	struct device *dev;
 	struct mmio_offset offset;
 	phys_addr_t context_info_addr;
+	u64 ap_win_base;
+	u64 ap_win_end;
 	unsigned int chip_info_version;
 	unsigned int chip_info_size;
 	u32 mux_protocol;

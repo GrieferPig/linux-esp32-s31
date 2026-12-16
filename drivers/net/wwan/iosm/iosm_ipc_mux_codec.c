@@ -3,6 +3,7 @@
  * Copyright (C) 2020-21 Intel Corporation.
  */
 
+#include <linux/dma-mapping.h>
 #include <linux/nospec.h>
 
 #include "iosm_ipc_imem_ops.h"
@@ -234,6 +235,7 @@ static int ipc_mux_dl_cmds_decode_process(struct iosm_mux *ipc_mux,
 {
 	struct mux_session *session;
 	struct hrtimer *adb_timer;
+	bool stopped;
 
 	dev_dbg(ipc_mux->dev, "if_id[%d]: dlcmds decode process %d",
 		if_id, le32_to_cpu(command_type));
@@ -251,7 +253,17 @@ static int ipc_mux_dl_cmds_decode_process(struct iosm_mux *ipc_mux,
 		session = &ipc_mux->session[if_id];
 		adb_timer = &ipc_mux->imem->adb_timer;
 
-		if (param->flow_ctl.mask == cpu_to_le32(0xFFFFFFFF)) {
+		if (ipc_mux_is_adam(ipc_mux)) {
+			if (cmd_len != cpu_to_le16(size))
+				return -EINVAL;
+
+			/* ADAM treats any nonzero mask as a session-wide stop. */
+			stopped = param->flow_ctl.mask != 0;
+		} else {
+			stopped = param->flow_ctl.mask == cpu_to_le32(U32_MAX);
+		}
+
+		if (stopped) {
 			/* Backward Compatibility */
 			if (cmd_len == cpu_to_le16(size))
 				session->flow_ctl_mask =
@@ -314,9 +326,25 @@ static int ipc_mux_dl_cmds_decode_process(struct iosm_mux *ipc_mux,
 /* Decode and Send appropriate response to a command block. */
 static void ipc_mux_dl_cmd_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 {
-	struct mux_lite_cmdh *cmdh = (struct mux_lite_cmdh *)skb->data;
-	__le32 trans_id = cmdh->transaction_id;
+	const size_t header_len = offsetof(struct mux_lite_cmdh, param);
+	struct mux_lite_cmdh cmd = {};
+	struct mux_lite_cmdh *cmdh = &cmd;
+	__le32 trans_id;
 	int size;
+
+	if (skb->len < header_len)
+		return;
+
+	/* Short commands carry only the active member of the union. */
+	memcpy(cmdh, skb->data, min_t(size_t, skb->len, sizeof(cmd)));
+	size = le16_to_cpu(cmdh->cmd_len);
+	if (size < header_len || size > skb->len)
+		return;
+	if (cmdh->command_type == cpu_to_le32(MUX_CMD_OPEN_SESSION_RESP) &&
+	    size < header_len + sizeof(cmdh->param.open_session_resp))
+		return;
+
+	trans_id = cmdh->transaction_id;
 
 	if (ipc_mux_dl_cmdresps_decode_process(ipc_mux, cmdh->param,
 					       cmdh->command_type, cmdh->if_id,
@@ -437,6 +465,9 @@ static void ipc_mux_dl_adgh_decode(struct iosm_mux *ipc_mux,
 	int rc = 0;
 	u8 if_id;
 
+	if (skb->len < sizeof(*adgh))
+		return;
+
 	adgh = (struct mux_adgh *)block;
 
 	if (adgh->signature != cpu_to_le32(IOSM_AGGR_MUX_SIG_ADGH)) {
@@ -472,6 +503,8 @@ static void ipc_mux_dl_adgh_decode(struct iosm_mux *ipc_mux,
 
 	if_id += ipc_mux->wwan_q_offset;
 	adgh_len = le16_to_cpu(adgh->length);
+	if (adgh_len <= packet_offset || adgh_len > skb->len)
+		return;
 
 	/* Pass the packet to the netif layer */
 	rc = ipc_mux_net_receive(ipc_mux, if_id, wwan, packet_offset,
@@ -693,8 +726,11 @@ void ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 {
 	u32 signature;
 
-	if (!skb->data)
-		return;
+	/* The CP has completed this TD. Decode and clone CPU-owned data. */
+	ipc_pcie_addr_unmap(ipc_mux->pcie, IPC_CB(skb)->len, IPC_CB(skb)->mapping,
+			    IPC_CB(skb)->direction);
+	if (!pskb_may_pull(skb, sizeof(signature)))
+		goto free_skb;
 
 	/* Decode the MUX header type. */
 	signature = le32_to_cpup((__le32 *)skb->data);
@@ -720,7 +756,8 @@ void ipc_mux_dl_decode(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 		dev_err(ipc_mux->dev, "invalid ABH signature");
 	}
 
-	ipc_pcie_kfree_skb(ipc_mux->pcie, skb);
+free_skb:
+	dev_kfree_skb(skb);
 }
 
 static int ipc_mux_ul_skb_alloc(struct iosm_mux *ipc_mux,
@@ -1472,6 +1509,10 @@ void ipc_mux_ul_encoded_process(struct iosm_mux *ipc_mux, struct sk_buff *skb)
 	union mux_type_header hr;
 	u16 adgh_len;
 	int payload;
+
+	/* ADBs retain their mapping while recycled through the free list. */
+	dma_sync_single_for_cpu(ipc_mux->dev, IPC_CB(skb)->mapping,
+				IPC_CB(skb)->len, DMA_TO_DEVICE);
 
 	if (ipc_mux->protocol == MUX_LITE) {
 		hr.adgh = (struct mux_adgh *)skb->data;

@@ -13,6 +13,23 @@ Host platform & Intel M.2 Modem. The driver exposes interface conforming to the
 MBIM protocol [1]. Any front end application ( eg: Modem Manager) could easily
 manage the MBIM interface to enable data communication towards WWAN.
 
+Intel XMM7480 RAM boot
+======================
+
+The XMM7480 starts in ROM. Its temporary WWAN port is named
+``/dev/wwan0xmmboot0`` for the first modem. A privileged loader opens
+this port for blocking reads and writes. Starting the transport and
+submitting data require ``CAP_SYS_RAWIO``. The first write is a complete
+signed primary boot image. Subsequent writes carry the boot loader's
+request and response protocol, with a maximum of 1 MiB per write. Use
+poll with a timeout before reading. The port disappears as the firmware
+enters its running state. A failed transfer requires a fresh modem boot.
+
+The loader supplies the modem's own signed images and calibration data.
+The driver does not persist these inputs. At runtime, use the XMMRPC
+port and WWAN network links. The MBIM instructions below apply to
+modems that expose an MBIM port.
+
 Basic usage
 ===========
 MBIM functions are inactive when unmanaged. The IOSM driver only provides a

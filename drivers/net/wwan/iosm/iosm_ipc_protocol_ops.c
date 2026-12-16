@@ -3,8 +3,14 @@
  * Copyright (C) 2020-21 Intel Corporation.
  */
 
+#include <linux/dma-mapping.h>
+
 #include "iosm_ipc_protocol.h"
 #include "iosm_ipc_protocol_ops.h"
+
+#define XMM7480_PIPE_IRQ	GENMASK(4, 0)
+#define XMM7480_PIPE_OC		BIT(5)
+#define XMM7480_PIPE_RELIABLE	BIT(6)
 
 /* Get the next free message element.*/
 static union ipc_mem_msg_entry *
@@ -95,9 +101,21 @@ static int ipc_protocol_msg_prepipe_open(struct iosm_protocol *ipc_protocol,
 	msg->open_pipe.pipe_nr = pipe->pipe_nr;
 	msg->open_pipe.tdr_addr = cpu_to_le64(pipe->phy_tdr_start);
 	msg->open_pipe.tdr_entries = cpu_to_le16(pipe->nr_of_entries);
-	msg->open_pipe.accumulation_backoff =
-				cpu_to_le32(pipe->accumulation_backoff);
-	msg->open_pipe.irq_vector = cpu_to_le32(pipe->irq);
+	if (ipc_pcie_is_xmm7480(ipc_protocol->pcie)) {
+		u32 irq = (pipe->irq & XMM7480_PIPE_IRQ) | XMM7480_PIPE_OC;
+
+		/* The two control pipe pairs require reliable delivery. */
+		if (pipe->pipe_nr >= 2 && pipe->pipe_nr <= 5)
+			irq |= XMM7480_PIPE_RELIABLE;
+
+		ipc_protocol->p_ap_shm->tail_array[pipe->pipe_nr] = 0;
+		msg->open_pipe.accumulation_backoff = 0;
+		msg->open_pipe.irq_vector = cpu_to_le32(irq);
+	} else {
+		msg->open_pipe.accumulation_backoff =
+			cpu_to_le32(pipe->accumulation_backoff);
+		msg->open_pipe.irq_vector = cpu_to_le32(pipe->irq);
+	}
 
 	return index;
 }
@@ -264,6 +282,8 @@ bool ipc_protocol_ul_td_send(struct iosm_protocol *ipc_protocol,
 		/* Save the reference to the uplink skbuf. */
 		pipe->skbr_start[head] = skb;
 
+		dma_sync_single_for_device(ipc_protocol->dev, IPC_CB(skb)->mapping,
+					   IPC_CB(skb)->len, DMA_TO_DEVICE);
 		td->buffer.address = IPC_CB(skb)->mapping;
 		td->scs = cpu_to_le32(skb->len) & cpu_to_le32(SIZE_MASK);
 		td->next = 0;
@@ -275,6 +295,8 @@ bool ipc_protocol_ul_td_send(struct iosm_protocol *ipc_protocol,
 		if (head >= pipe->nr_of_entries)
 			head = 0;
 
+		/* Publish the descriptor before advancing the shared head. */
+		dma_wmb();
 		ipc_protocol->p_ap_shm->head_array[pipe->pipe_nr] =
 			cpu_to_le32(head);
 	}
@@ -356,7 +378,8 @@ bool ipc_protocol_dl_td_prepare(struct iosm_protocol *ipc_protocol,
 	td->scs = cpu_to_le32(pipe->buf_size) & cpu_to_le32(SIZE_MASK);
 	td->next = 0;
 
-	/* store the new head value. */
+	/* Publish the descriptor before advancing the shared head. */
+	dma_wmb();
 	ipc_protocol->p_ap_shm->head_array[pipe->pipe_nr] =
 		cpu_to_le32(new_head);
 

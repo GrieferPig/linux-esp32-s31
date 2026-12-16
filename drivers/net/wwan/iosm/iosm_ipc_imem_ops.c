@@ -80,7 +80,9 @@ out:
 int ipc_imem_wwan_channel_init(struct iosm_imem *ipc_imem,
 			       enum ipc_mux_protocol mux_type)
 {
+	u32 channel_id = ipc_imem->nr_of_channels;
 	struct ipc_chnl_cfg chnl_cfg = { 0 };
+	int ret;
 
 	ipc_imem->cp_version = ipc_mmio_get_cp_version(ipc_imem->mmio);
 
@@ -90,7 +92,9 @@ int ipc_imem_wwan_channel_init(struct iosm_imem *ipc_imem,
 		return -EIO;
 	}
 
-	ipc_chnl_cfg_get(&chnl_cfg, ipc_imem->nr_of_channels);
+	ret = ipc_chnl_cfg_get(&chnl_cfg, channel_id);
+	if (ret)
+		return ret;
 
 	if (ipc_imem->mmio->mux_protocol == MUX_AGGREGATION &&
 	    ipc_imem->nr_of_channels == IPC_MEM_IP_CHL_ID_0) {
@@ -101,10 +105,14 @@ int ipc_imem_wwan_channel_init(struct iosm_imem *ipc_imem,
 
 	ipc_imem_channel_init(ipc_imem, IPC_CTYPE_WWAN, chnl_cfg,
 			      IRQ_MOD_OFF);
+	if (ipc_imem->nr_of_channels == channel_id)
+		return -ENOSPC;
 
 	/* WWAN registration. */
 	ipc_imem->wwan = ipc_wwan_init(ipc_imem, ipc_imem->dev);
 	if (!ipc_imem->wwan) {
+		/* No netdev owns this channel. Reuse the slot on retry. */
+		ipc_imem->nr_of_channels = channel_id;
 		dev_err(ipc_imem->dev,
 			"failed to register the ipc_wwan interfaces");
 		return -ENOMEM;
@@ -399,14 +407,17 @@ error:
 /* Release a SIO channel link to CP. */
 void ipc_imem_sys_devlink_close(struct iosm_devlink *ipc_devlink)
 {
-	struct iosm_imem *ipc_imem = ipc_devlink->pcie->imem;
+	struct iosm_imem *ipc_imem = ipc_devlink->imem;
 	int boot_check_timeout = BOOT_CHECK_DEFAULT_TIMEOUT;
 	enum ipc_mem_exec_stage exec_stage;
 	struct ipc_mem_channel *channel;
 	int status = 0;
 	u32 tail = 0;
 
-	channel = ipc_imem->ipc_devlink->devlink_sio.channel;
+	channel = ipc_devlink->devlink_sio.channel;
+	if (!channel)
+		return;
+
 	/* Increase the total wait time to boot_check_timeout */
 	do {
 		exec_stage = ipc_mmio_get_exec_stage(ipc_imem->mmio);
@@ -460,6 +471,7 @@ void ipc_imem_sys_devlink_close(struct iosm_devlink *ipc_devlink)
 	ipc_imem_pipe_cleanup(ipc_imem, &channel->ul_pipe);
 	ipc_imem_pipe_cleanup(ipc_imem, &channel->dl_pipe);
 	ipc_imem->nr_of_channels--;
+	ipc_devlink->devlink_sio.channel = NULL;
 }
 
 void ipc_imem_sys_devlink_notify_rx(struct iosm_devlink *ipc_devlink,
@@ -506,6 +518,7 @@ static int ipc_imem_sys_psi_transfer(struct iosm_imem *ipc_imem,
 		 msecs_to_jiffies(IPC_PSI_TRANSFER_TIMEOUT));
 
 	if (ret <= 0) {
+		ret = ret ?: -ETIMEDOUT;
 		dev_err(ipc_imem->dev, "Failed PSI transfer to CP, Error-%d",
 			ret);
 		goto psi_transfer_fail;
@@ -513,7 +526,7 @@ static int ipc_imem_sys_psi_transfer(struct iosm_imem *ipc_imem,
 	/* If the PSI download fails, return the CP boot ROM exit code */
 	if (ipc_imem->rom_exit_code != IMEM_ROM_EXIT_OPEN_EXT &&
 	    ipc_imem->rom_exit_code != IMEM_ROM_EXIT_CERT_EXT) {
-		ret = (-1) * ((int)ipc_imem->rom_exit_code);
+		ret = -EIO;
 		goto psi_transfer_fail;
 	}
 
@@ -549,6 +562,7 @@ static int ipc_imem_sys_psi_transfer(struct iosm_imem *ipc_imem,
 	ret = wait_for_completion_interruptible_timeout
 		(&channel->ul_sem, msecs_to_jiffies(IPC_PSI_TRANSFER_TIMEOUT));
 	if (ret <= 0) {
+		ret = ret ?: -ETIMEDOUT;
 		dev_err(ipc_imem->dev,
 			"Failed PSI RUNNING state on CP, Error-%d", ret);
 		goto psi_transfer_fail;
@@ -581,13 +595,15 @@ pcie_addr_map_fail:
 int ipc_imem_sys_devlink_write(struct iosm_devlink *ipc_devlink,
 			       unsigned char *buf, int count)
 {
-	struct iosm_imem *ipc_imem = ipc_devlink->pcie->imem;
+	struct iosm_imem *ipc_imem = ipc_devlink->imem;
 	struct ipc_mem_channel *channel;
 	struct sk_buff *skb;
 	dma_addr_t mapping;
 	int ret;
 
-	channel = ipc_imem->ipc_devlink->devlink_sio.channel;
+	channel = ipc_devlink->devlink_sio.channel;
+	if (!channel)
+		return -ENODEV;
 
 	/* In the ROM phase the PSI image is passed to CP about a specific
 	 *  shared memory area and doorbell scratchpad directly.
@@ -620,18 +636,19 @@ int ipc_imem_sys_devlink_write(struct iosm_devlink *ipc_devlink,
 	skb_queue_tail(&channel->ul_list, skb);
 
 	/* Inform the IPC tasklet to pass uplink IP packets to CP. */
-	if (!ipc_imem_call_cdev_write(ipc_imem)) {
-		ret = wait_for_completion_interruptible(&channel->ul_sem);
+	ret = ipc_imem_call_cdev_write(ipc_imem);
+	if (ret)
+		goto out;
 
-		if (ret < 0) {
-			dev_err(ipc_imem->dev,
-				"ch[%d] no CP confirmation, status = %d",
-				channel->channel_id, ret);
-			ipc_pcie_kfree_skb(ipc_devlink->pcie, skb);
-			goto out;
-		}
+	if (ipc_pcie_is_xmm7480(ipc_devlink->pcie)) {
+		if (!wait_for_completion_timeout(&channel->ul_sem,
+						 msecs_to_jiffies(IPC_PSI_TRANSFER_TIMEOUT)))
+			ret = -ETIMEDOUT;
+		goto out;
 	}
-	ret = 0;
+
+	/* The tasklet owns the queued buffer even on interruption. */
+	ret = wait_for_completion_interruptible(&channel->ul_sem);
 out:
 	return ret;
 }
@@ -639,21 +656,22 @@ out:
 int ipc_imem_sys_devlink_read(struct iosm_devlink *devlink, u8 *data,
 			      u32 bytes_to_read, u32 *bytes_read)
 {
+	struct completion *done = &devlink->devlink_sio.read_sem;
+	unsigned long timeout = msecs_to_jiffies(IPC_READ_TIMEOUT);
 	struct sk_buff *skb = NULL;
 	int rc = 0;
 
 	/* check skb is available in rx_list or wait for skb */
 	devlink->devlink_sio.devlink_read_pend = 1;
 	while (!skb && !(skb = skb_dequeue(&devlink->devlink_sio.rx_list))) {
-		if (!wait_for_completion_interruptible_timeout
-				(&devlink->devlink_sio.read_sem,
-				 msecs_to_jiffies(IPC_READ_TIMEOUT))) {
-			dev_err(devlink->dev, "Read timedout");
-			rc =  -ETIMEDOUT;
+		long ret;
+
+		ret = wait_for_completion_interruptible_timeout(done, timeout);
+		if (ret <= 0) {
+			rc = ret ?: -ETIMEDOUT;
 			goto devlink_read_fail;
 		}
 	}
-	devlink->devlink_sio.devlink_read_pend = 0;
 	if (bytes_to_read < skb->len) {
 		dev_err(devlink->dev, "Invalid size,expected len %d", skb->len);
 		rc = -EINVAL;
@@ -663,6 +681,7 @@ int ipc_imem_sys_devlink_read(struct iosm_devlink *devlink, u8 *data,
 	memcpy(data, skb->data, skb->len);
 
 devlink_read_fail:
+	devlink->devlink_sio.devlink_read_pend = 0;
 	dev_kfree_skb(skb);
 	return rc;
 }

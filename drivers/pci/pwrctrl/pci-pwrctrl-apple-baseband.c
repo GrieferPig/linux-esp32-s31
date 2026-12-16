@@ -36,6 +36,7 @@
 
 struct apple_bb_pwrctrl_data {
 	bool has_radio_on;
+	bool power_cycle;
 	unsigned int reset_timeout_us;
 };
 
@@ -138,10 +139,67 @@ static int apple_bb_power_off(struct pci_pwrctrl *pwrctrl)
 	return ret;
 }
 
+/*
+ * XMM7480 has a shutdown request instead of a power key. Allow the
+ * modem to shut down before asserting reset and dropping the supply.
+ * Drive the dump line low while powered off to avoid back-powering it.
+ */
+static int apple_xmm7480_power_off(struct pci_pwrctrl *pwrctrl)
+{
+	struct apple_bb_pwrctrl *bb =
+		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
+	int ret, reset, power, dump;
+
+	ret = apple_bb_assert(bb->sw_sdn);
+	msleep(100);
+	reset = apple_bb_assert(bb->bb_rst);
+	power = gpiod_set_value_cansleep(bb->bb_on, 0);
+	dump = gpiod_set_value_cansleep(bb->coredump, 1);
+	msleep(350);
+
+	return ret ?: reset ?: power ?: dump;
+}
+
+static int apple_xmm7480_power_on(struct pci_pwrctrl *pwrctrl)
+{
+	struct apple_bb_pwrctrl *bb =
+		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
+	int ret;
+
+	/* The boot loader may have left the endpoint running. */
+	ret = apple_xmm7480_power_off(pwrctrl);
+	if (ret)
+		return ret;
+
+	ret = apple_bb_release(bb->sw_sdn);
+	if (ret)
+		return ret;
+
+	ret = gpiod_set_value_cansleep(bb->bb_on, 1);
+	if (ret)
+		goto power_off;
+
+	ret = gpiod_set_value_cansleep(bb->coredump, 0);
+	if (ret)
+		goto power_off;
+
+	ret = apple_bb_release(bb->bb_rst);
+	if (ret)
+		goto power_off;
+
+	msleep(100);
+	return 0;
+
+power_off:
+	apple_xmm7480_power_off(pwrctrl);
+	return ret;
+}
+
 static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct apple_bb_pwrctrl *bb;
+	enum gpiod_flags flags;
 	int ret;
 
 	bb = devm_kzalloc(dev, sizeof(*bb), GFP_KERNEL);
@@ -152,11 +210,15 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 	if (!bb->data)
 		return -ENODEV;
 
-	/* iOS raises bb_on at driver init and keeps it high */
-	bb->bb_on = devm_gpiod_get(dev, "bb-on", GPIOD_OUT_HIGH);
+	/* Only the XMM7480 starts with the power rail disabled. */
+	flags = bb->data->power_cycle ? GPIOD_OUT_LOW : GPIOD_OUT_HIGH;
+	bb->bb_on = devm_gpiod_get(dev, "bb-on", flags);
 	if (IS_ERR(bb->bb_on))
 		return dev_err_probe(dev, PTR_ERR(bb->bb_on), "bb-on GPIO\n");
-	bb->sw_sdn = devm_gpiod_get_optional(dev, "shutdown", GPIOD_OUT_HIGH);
+	if (bb->data->power_cycle)
+		bb->sw_sdn = devm_gpiod_get(dev, "shutdown", GPIOD_IN);
+	else
+		bb->sw_sdn = devm_gpiod_get_optional(dev, "shutdown", GPIOD_OUT_HIGH);
 	if (IS_ERR(bb->sw_sdn))
 		return dev_err_probe(dev, PTR_ERR(bb->sw_sdn), "shutdown GPIO\n");
 	if (bb->data->has_radio_on) {
@@ -168,7 +230,8 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 	bb->bb_rst = devm_gpiod_get(dev, "reset", GPIOD_IN);
 	if (IS_ERR(bb->bb_rst))
 		return dev_err_probe(dev, PTR_ERR(bb->bb_rst), "reset GPIO\n");
-	bb->coredump = devm_gpiod_get_optional(dev, "coredump", GPIOD_OUT_LOW);
+	flags = bb->data->power_cycle ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW;
+	bb->coredump = devm_gpiod_get_optional(dev, "coredump", flags);
 	if (IS_ERR(bb->coredump))
 		return dev_err_probe(dev, PTR_ERR(bb->coredump), "coredump GPIO\n");
 	bb->reset_det = devm_gpiod_get_optional(dev, "reset-detect", GPIOD_IN);
@@ -178,8 +241,13 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 	if (IS_ERR(bb->exton))
 		return dev_err_probe(dev, PTR_ERR(bb->exton), "exton GPIO\n");
 
-	bb->pwrctrl.power_on = apple_bb_power_on;
-	bb->pwrctrl.power_off = apple_bb_power_off;
+	if (bb->data->power_cycle) {
+		bb->pwrctrl.power_on = apple_xmm7480_power_on;
+		bb->pwrctrl.power_off = apple_xmm7480_power_off;
+	} else {
+		bb->pwrctrl.power_on = apple_bb_power_on;
+		bb->pwrctrl.power_off = apple_bb_power_off;
+	}
 	pci_pwrctrl_init(&bb->pwrctrl, dev);
 
 	ret = devm_pci_pwrctrl_device_set_ready(dev, &bb->pwrctrl);
@@ -199,9 +267,14 @@ static const struct apple_bb_pwrctrl_data apple_bb_ice18_data = {
 	.reset_timeout_us = APPLE_BB_ICE18_RESET_US,
 };
 
+static const struct apple_bb_pwrctrl_data apple_bb_xmm7480_data = {
+	.power_cycle = true,
+};
+
 static const struct of_device_id apple_bb_pwrctrl_of_match[] = {
 	/* Qualcomm MDM9x35, iPhone 6s and 6s Plus */
 	{ .compatible = "pci17cb,300", .data = &apple_bb_mav13_data },
+	{ .compatible = "pci8086,7480", .data = &apple_bb_xmm7480_data },
 	/* Intel XMM7560 ("ice18"), Apple A12 iPhones */
 	{ .compatible = "apple,ice18", .data = &apple_bb_ice18_data },
 	{ }
