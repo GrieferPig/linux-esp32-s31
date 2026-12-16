@@ -2916,6 +2916,13 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 			dev_warn(isp->dev, "channel %u: AE rate %u..%u fps not taken\n", ch,
 				 m->max_fps / 2, m->max_fps);
 	}
+	if (!ret && v->cam->af) {
+		u32 af_en[2] = { ch, 1 };
+
+		if (isp_cmd_simple(isp, CMD_CH_AF_CONTINUOUS, 0x10, af_en, 2, NULL) ||
+		    isp_cmd_simple(isp, CMD_CH_AF_ONE_SHOT, 0xc, &ch, 1, NULL))
+			dev_warn(isp->dev, "channel %u: continuous AF not taken\n", ch);
+	}
 	return ret;
 }
 
