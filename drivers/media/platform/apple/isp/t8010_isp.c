@@ -57,7 +57,7 @@
  * reset vector register instead of a base and mask) and three fabric
  * registers in place of the A11's PMU gates. A new firmware boot needs
  * a power cycle of the ISP, including the ISP_SYS domain shared with its DARTs.
- * Only the rear camera is registered so far. Debugfs is t8020-isp/.
+ * The front camera needs its own signed boot sequence. Debugfs is t8020-isp/.
  */
 
 #include <linux/bitfield.h>
@@ -84,6 +84,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/refcount.h>
 #include <linux/regulator/consumer.h>
+#include <linux/sizes.h>
 #include <linux/slab.h>
 #include <linux/unaligned.h>
 #include <linux/vmalloc.h>
@@ -163,6 +164,9 @@
 #define CMD_CH_FOCUS_POSITION	0x702	/* u8 0-255; u32 tag */
 #define CMD_CH_AF_CONTINUOUS	0x840f	/* u8 enable, u8 mode */
 #define CMD_CH_SET_FILE_LOAD	0x111
+#define CMD_CH_DATA_FILE_LOAD	0x118
+#define DATA_FILE_BOOT_SEQ	5
+#define BOOT_SEQ_HEADER_SIZE	0x20
 #define CMD_CH_OUTPUT_CONFIG	0xb01
 #define CMD_CH_PREVIEW_STREAM	0xb0d
 #define META_BUFS		4
@@ -217,6 +221,7 @@ struct isp_mode;
 struct isp_cam {
 	const char *name;		/* in the node, media and subdevice names */
 	const char *label;		/* the video device's name */
+	const char *boot_file;		/* required for a provisioned sensor */
 	unsigned int ch;
 	unsigned int shutdown;
 	bool optional;
@@ -469,6 +474,12 @@ struct isp_vbuf {
 	bool own;		/* out of the window: vmalloc'ed, cached */
 };
 
+struct isp_boot_seq {
+	const void *data;
+	u32 size;
+	int status;			/* upload result for this firmware boot */
+};
+
 struct t8010_isp {
 	struct device *dev;
 	const struct isp_soc *soc;
@@ -486,6 +497,7 @@ struct t8010_isp {
 	struct completion bus_off;
 	u32 platform_id;
 	const char *fw_default;
+	struct isp_boot_seq boot_seq[MAX_CAM_CHANS];
 	u32 pool_id[MAX_CAM_CHANS][2];	/* A9: each channel's metadata and frame pools */
 	u32 meta_size[MAX_CAM_CHANS];	/* A9: each channel's metadata size */
 
@@ -530,7 +542,7 @@ struct t8010_isp {
 	int irq;
 
 	struct isp_video video[3];	/* the cameras the board has, in cams order */
-	unsigned int n_video;
+	unsigned int n_video;		/* slots to clean up, including a disconnected camera */
 	struct isp_video *streaming;
 	unsigned int users;		/* queues holding the firmware */
 	unsigned int vbufs;		/* vb2 buffers alive (maybe still mmapped) */
@@ -1253,6 +1265,73 @@ static int isp_cmd_simple(struct t8010_isp *isp, u16 op, u32 len, const u32 *arg
 	isp->last_reply_len = len;
 	dev_dbg(isp->dev, "cmd %#x: %d, status %#x\n", op, ret, buf[1] >> 16);
 	return ret;
+}
+
+/*
+ * A provisioned IMX414 needs its own signed YonkersPatch.DAT from iOS
+ * Preboot. Check the two section lengths before handing it to the ISP.
+ * The sensor authenticates the sequence.
+ */
+static int isp_request_boot_seq(struct t8010_isp *isp, const struct isp_cam *cam)
+{
+	struct isp_boot_seq *seq = &isp->boot_seq[cam->ch];
+	const struct firmware *fw;
+	u32 first, second;
+	int ret;
+
+	ret = request_firmware_direct(&fw, cam->boot_file, isp->dev);
+	if (ret)
+		return ret;
+
+	ret = -EINVAL;
+	if (fw->size <= BOOT_SEQ_HEADER_SIZE || fw->size > SZ_64K)
+		goto out;
+	first = get_unaligned_le32(fw->data + 4);
+	second = get_unaligned_le32(fw->data + 8);
+	if (!first || !second || (u64)first + second != fw->size - BOOT_SEQ_HEADER_SIZE)
+		goto out;
+
+	seq->data = devm_kmemdup(isp->dev, fw->data, fw->size, GFP_KERNEL);
+	if (!seq->data) {
+		ret = -ENOMEM;
+		goto out;
+	}
+	seq->size = fw->size;
+	ret = 0;
+out:
+	release_firmware(fw);
+	return ret;
+}
+
+/*
+ * The ISP accepts the sequence once per firmware boot, before START.
+ * Keep the copy in the ISP window until shutdown, like the set-files.
+ */
+static void isp_upload_boot_seqs(struct t8010_isp *isp)
+{
+	unsigned int ch;
+
+	for (ch = 0; ch < ARRAY_SIZE(isp->boot_seq); ch++) {
+		struct isp_boot_seq *seq = &isp->boot_seq[ch];
+		u32 args[] = { ch, DATA_FILE_BOOT_SEQ, 0, seq->size };
+		void *p;
+
+		if (!seq->data)
+			continue;
+		p = isp_alloc(isp, &isp->heap, seq->size, &args[2]);
+		if (p) {
+			memcpy(p, seq->data, seq->size);
+			/* Publish the sequence before the firmware reads its address. */
+			wmb();
+			seq->status = isp_cmd_simple(isp, CMD_CH_DATA_FILE_LOAD, 0x18,
+						     args, ARRAY_SIZE(args), NULL);
+		} else {
+			seq->status = -ENOMEM;
+		}
+		if (seq->status)
+			dev_warn(isp->dev, "channel %u: boot sequence upload failed: %d\n",
+				 ch, seq->status);
+	}
 }
 
 /*
@@ -2151,6 +2230,7 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		unsigned int o;
 
 		isp_cmd_simple(isp, 0x4, 0xc, &one, 1, NULL);		/* PRINT_ENABLE */
+		isp_upload_boot_seqs(isp);
 		isp_cmd_simple(isp, 0x0, 0x8, NULL, 0, NULL);		/* START */
 		if (!isp_cmd_simple(isp, 0x3, 0x1c, NULL, 0, reply)) {	/* CONFIG_GET */
 			dev_dbg(isp->dev, "config: %*ph\n", 0x1c, reply);
@@ -3370,6 +3450,8 @@ static int isp_start_streaming(struct vb2_queue *q, unsigned int count)
 
 	mutex_lock(&isp->lock);
 	ret = isp->streaming ? -EBUSY : isp->booted ? 0 : -EIO;
+	if (!ret && v->cam->boot_file)
+		ret = isp->boot_seq[v->ch].status;
 	if (!ret) {
 		v->stopping = false;
 		v->sequence = 0;
@@ -4019,7 +4101,7 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	} else {
 		if (cam->torch && isp_has_torch(isp))	/* the A9: the torch only */
 			isp_torch_ctrls(v);
-		if (isp->soc->rate_cmds)	/* the A12: 4K behind the switch, as elsewhere */
+		if (isp->soc->rate_cmds && !cam->front)	/* the A12 rear camera has 4K */
 			v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
 		ret = v->ctrls.error;
 		/*
@@ -4234,8 +4316,7 @@ static int isp_sensor_register(struct t8010_isp *isp, unsigned int i)
 	return ret;
 }
 
-/* undo isp_video_register() and isp_sensor_register(), however far they got */
-static void isp_camera_unregister(struct isp_video *v)
+static void isp_camera_disconnect(struct isp_video *v)
 {
 	struct v4l2_subdev *sd = &v->sensor;
 
@@ -4243,10 +4324,16 @@ static void isp_camera_unregister(struct isp_video *v)
 		media_device_unregister(&v->mdev);
 	if (sd->v4l2_dev)
 		v4l2_device_unregister_subdev(sd);
-	v4l2_subdev_cleanup(sd);
-	media_entity_cleanup(&sd->entity);
 	if (video_is_registered(&v->vdev))
 		video_unregister_device(&v->vdev);
+}
+
+/* undo isp_video_register() and isp_sensor_register(), however far they got */
+static void isp_camera_unregister(struct isp_video *v)
+{
+	isp_camera_disconnect(v);
+	v4l2_subdev_cleanup(&v->sensor);
+	media_entity_cleanup(&v->sensor.entity);
 	v4l2_ctrl_handler_free(&v->ctrls);
 	if (v->v4l2.dev)
 		v4l2_device_unregister(&v->v4l2);
@@ -4641,6 +4728,27 @@ static int isp_probe(struct platform_device *pdev)
 	if (isp->irq < 0)
 		return isp->irq;
 
+	cams = isp->soc->cams;
+	n_cams = isp->soc->n_cams;
+	for (i = 0; i < isp->soc->n_boards; i++)
+		if (isp->soc->boards[i].platform_id == isp->platform_id) {
+			cams = isp->soc->boards[i].cams;
+			n_cams = isp->soc->boards[i].n_cams;
+		}
+	/* Even a rear-only client can boot the ISP as soon as its node exists. */
+	for (i = 0; i < n_cams; i++) {
+		const struct isp_cam *cam = &cams[i];
+
+		if (!cam->boot_file)
+			continue;
+		if (WARN_ON(cam->ch >= ARRAY_SIZE(isp->boot_seq)))
+			return -EINVAL;
+		ret = isp_request_boot_seq(isp, cam);
+		if (ret)
+			dev_info(dev, "%s unavailable: %s: %pe\n",
+				 cam->label, cam->boot_file, ERR_PTR(ret));
+	}
+
 	isp->dbg = debugfs_create_dir(isp->soc->name, NULL);
 	debugfs_create_file("power", 0200, isp->dbg, isp, &isp_power_fops);
 	debugfs_create_file("boot", 0200, isp->dbg, isp, &isp_boot_fops);
@@ -4659,16 +4767,11 @@ static int isp_probe(struct platform_device *pdev)
 
 	if (isp->soc->chan_pools)
 		isp_pool_defaults(isp);
-	cams = isp->soc->cams;
-	n_cams = isp->soc->n_cams;
-	for (i = 0; i < isp->soc->n_boards; i++)
-		if (isp->soc->boards[i].platform_id == isp->platform_id) {
-			cams = isp->soc->boards[i].cams;
-			n_cams = isp->soc->boards[i].n_cams;
-		}
 	for (i = 0; i < n_cams; i++) {
 		const struct isp_cam *cam = &cams[i];
 
+		if (cam->boot_file && !isp->boot_seq[cam->ch].data)
+			continue;
 		if (cam->optional && !isp->shutdown[cam->shutdown] &&
 		    !of_property_read_bool(dev->of_node, "apple,telephoto"))
 			continue;	/* not on this board */
@@ -4677,8 +4780,22 @@ static int isp_probe(struct platform_device *pdev)
 		ret = isp_video_register(isp, isp->n_video++, cam);
 		if (!ret)
 			ret = isp_sensor_register(isp, isp->n_video - 1);
-		if (ret)
+		if (!ret)
+			continue;
+		if (!cam->boot_file || isp->n_video == 1)
 			goto err_cameras;
+
+		/*
+		 * The rear camera may already be streaming. Withdraw only the
+		 * provisioned camera, keeping its state until remove in case
+		 * someone opened its video node before sensor registration failed.
+		 */
+		isp_camera_disconnect(&isp->video[isp->n_video - 1]);
+		mutex_lock(&isp->lock);
+		isp->boot_seq[cam->ch] = (struct isp_boot_seq){ .status = ret };
+		mutex_unlock(&isp->lock);
+		dev_warn(dev, "%s unavailable: registration failed: %pe\n",
+			 cam->label, ERR_PTR(ret));
 	}
 	/* desktop torch toggles look for a "*:flash" LED */
 	isp->torch_led.name = "white:flash";
@@ -4691,8 +4808,9 @@ static int isp_probe(struct platform_device *pdev)
 	dev_info(dev, "%u power domains, platform %#x; debugfs %s/\n",
 		 isp->pds->num_pds, isp->platform_id, isp->soc->name);
 	for (i = 0; i < isp->n_video; i++)
-		dev_info(dev, "%s camera: %s\n", isp->video[i].cam->name,
-			 video_device_node_name(&isp->video[i].vdev));
+		if (video_is_registered(&isp->video[i].vdev))
+			dev_info(dev, "%s camera: %s\n", isp->video[i].cam->name,
+				 video_device_node_name(&isp->video[i].vdev));
 	return 0;
 
 err_cameras:
@@ -5304,9 +5422,8 @@ static const struct isp_reg_val isp_t8020_power_on[] = {
  * 4224x3168 exposures) 30, 2 4224x2376 60, 3 4224x3176 60, 4 2112x1188
  * binned 240, 5 4224x2376 120, 6 2112x1588 binned 60, 7 4224x6048 (2 x
  * 4224x3024) 30, 8 4032x3024 60); channel 2 the front colour camera
- * (sensor 0x414, a provisioned sensor that needs iOS's secure boot script,
- * not registered yet); channel 3 the infrared camera (1104x1312). Rates are
- * the reply's u16 at +0x1c / 256. The rear runs its binned presets and 4K
+ * (sensor 0x414, provisioned); channel 3 the infrared camera (1104x1312).
+ * Rates are the reply's u16 at +0x1c / 256. The rear runs its binned presets and 4K
  * from preset 2 (4224x2376), AE capped at 30 fps (the firmware's own rate
  * on preset 4 is 120; 4K runs at about 23); raw_mb is what CH_START
  * allocates (preset 6: 160 MB, preset 8: 224 MB). win_mb stays at WIN_MB:
@@ -5323,9 +5440,25 @@ static const struct isp_mode isp_t8020_rear_modes[] = {
 	{ 4032, 3024, 8, 30, 192, 232, true },
 };
 
+/*
+ * IMX414: binned 1696x956 (preset 2) and 1776x1220 (7), 3392x1908
+ * (1) for 1080p, and 3392x2324 (0) for full resolution. Use preset 7
+ * at its own size only: scaling it to 4:3 would need a crop.
+ */
+static const struct isp_mode isp_t8020_front_modes[] = {
+	{ 1280, 720, 2, 30, 192, 160 }, { 640, 360, 2, 30, 192, 160 },
+	{ 1696, 956, 2, 30, 192, 160, true },
+	{ 1776, 1220, 7, 30, 192, 160, true },
+	{ 1920, 1080, 1, 30, 192, 176 },
+	{ 3392, 2324, 0, 30, 192, 232, true },
+};
+
 static const struct isp_cam isp_t8020_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
 	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
+	  .boot_file = "apple/isp-t8020-yonkers.dat",
+	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes) },
 };
 
 static const struct isp_soc isp_t8020 = {
