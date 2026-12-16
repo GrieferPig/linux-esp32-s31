@@ -4353,7 +4353,7 @@ static unsigned long lruvec_evictable_size(struct lruvec *lruvec, int swappiness
 }
 
 static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc,
-			      bool apply_protection)
+			      int priority, bool apply_protection)
 {
 	unsigned long total;
 	int swappiness = get_swappiness(lruvec, sc);
@@ -4365,13 +4365,13 @@ static bool lruvec_is_sizable(struct lruvec *lruvec, struct scan_control *sc,
 		total = apply_proportional_protection(memcg, sc, total);
 
 	/* whether the size is big enough to be helpful */
-	return mem_cgroup_online(memcg) ? (total >> sc->priority) : total;
+	return mem_cgroup_online(memcg) ? (total >> priority) : total;
 }
 
 static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc,
 				  unsigned long min_ttl)
 {
-	int gen;
+	int gen, priority;
 	unsigned long birth;
 	int swappiness = get_swappiness(lruvec, sc);
 	struct mem_cgroup *memcg = lruvec_memcg(lruvec);
@@ -4380,7 +4380,12 @@ static bool lruvec_is_reclaimable(struct lruvec *lruvec, struct scan_control *sc
 	if (mem_cgroup_below_min(NULL, memcg))
 		return false;
 
-	if (!lruvec_is_sizable(lruvec, sc, false))
+	/*
+	 * Cap the priority to avoid premature OOM when small memcgs have a
+	 * zero scan budget at high priorities.
+	 */
+	priority = min(sc->priority, DEF_PRIORITY / 2);
+	if (!lruvec_is_sizable(lruvec, sc, priority, false))
 		return false;
 
 	gen = lru_gen_from_seq(evictable_min_seq(min_seq, swappiness));
@@ -4406,8 +4411,6 @@ static void lru_gen_age_node(struct pglist_data *pgdat, struct scan_control *sc)
 	 */
 	if (!sc->may_writepage || !sc->may_unmap)
 		return;
-
-	set_initial_priority(pgdat, sc);
 
 	memcg = mem_cgroup_iter(NULL, NULL, NULL);
 	do {
@@ -5346,7 +5349,7 @@ static int shrink_one(struct lruvec *lruvec, struct scan_control *sc)
 	if (need_rotate && mem_cgroup_online(memcg))
 		return MEMCG_LRU_YOUNG;
 
-	if (!need_rotate && lruvec_is_sizable(lruvec, sc, true))
+	if (!need_rotate && lruvec_is_sizable(lruvec, sc, sc->priority, true))
 		return 0;
 
 	/* one retry if offlined or too small */
