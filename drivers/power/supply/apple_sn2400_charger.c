@@ -61,6 +61,8 @@
 #define SN2400_MAX_VBUS_DROOP_UV	400000
 /* Below this a droop counts; above it VBUS is healthy whatever the no-load value */
 #define SN2400_DROOP_FLOOR_UV		4600000
+/* A limit learned from a droop is tried again after this long without one */
+#define SN2400_RELEARN_MS		120000
 #define SN2400_MIN_VBUS_UV		4000000
 #define SN2400_FAST_POLL_MS		300
 #define SN2400_STABLE_POLL_MS		2000
@@ -182,6 +184,8 @@ struct sn2400_charger {
 	bool session_reset;
 	/* What the USB host allows (dwc2 vbus_draw); 0 = no USB session */
 	unsigned int usb_grant_ua;
+	/* When VBUS last drooped (the limit was lowered) */
+	unsigned long droop_at;
 	/* The cap the probe stopped at; 0 when VBUS droop stopped it */
 	unsigned int settle_cap_ua;
 	/* A USB host configured the device during this VBUS session */
@@ -1223,6 +1227,7 @@ static void sn2400_charger_work(struct work_struct *work)
 			ret = sn2400_lower_input_limit(charger, &input_limit_ua);
 			if (ret)
 				goto fail_safe;
+			charger->droop_at = jiffies;
 			charger->settle_cap_ua = 0;
 			charger->state = input_limit_ua ?
 				SN2400_FOLDBACK_SETTLE : SN2400_FOLDBACK_NOLOAD;
@@ -1243,6 +1248,7 @@ static void sn2400_charger_work(struct work_struct *work)
 			ret = sn2400_lower_input_limit(charger, &input_limit_ua);
 			if (ret)
 				goto fail_safe;
+			charger->droop_at = jiffies;
 			charger->settle_cap_ua = 0;
 			if (!input_limit_ua)
 				charger->state = SN2400_FOLDBACK_NOLOAD;
@@ -1258,10 +1264,26 @@ static void sn2400_charger_work(struct work_struct *work)
 				next_poll_ms = SN2400_FAST_POLL_MS;
 			}
 		} else if (charger->target_limit_ua) {
-			/* VBUS droop found this source's limit: keep it. */
+			/*
+			 * VBUS droop found this source's limit: keep it, for a
+			 * while. A droop can also be the phone's own load step
+			 * (the camera flash) on a source that gives more:
+			 * after SN2400_RELEARN_MS without one, probe up again.
+			 */
 			charger->session_max_input_ua =
 				min(charger->session_max_input_ua,
 				    charger->target_limit_ua);
+			if (charger->session_max_input_ua < charger->max_input_ua &&
+			    time_is_before_jiffies(charger->droop_at +
+					msecs_to_jiffies(SN2400_RELEARN_MS))) {
+				dev_info(charger->dev,
+					 "no VBUS droop for %u s: probing above %u mA again\n",
+					 SN2400_RELEARN_MS / 1000,
+					 charger->session_max_input_ua / 1000);
+				charger->session_max_input_ua = charger->max_input_ua;
+				charger->state = SN2400_FOLDBACK_PROBE;
+				next_poll_ms = SN2400_FAST_POLL_MS;
+			}
 		}
 		break;
 	}
