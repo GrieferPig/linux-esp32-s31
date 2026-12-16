@@ -1294,8 +1294,13 @@ static void sn2400_put_battery(void *data)
 {
 	struct sn2400_charger *charger = data;
 
+	/*
+	 * sn2400_match_gauge() took a device reference only, not a power
+	 * supply one: power_supply_put() would also drop the gauge's use
+	 * count, after which all its properties read -ENODEV.
+	 */
 	if (charger->gauge)
-		power_supply_put(charger->gauge);
+		put_device(&charger->gauge->dev);
 	fwnode_handle_put(charger->battery);
 }
 
