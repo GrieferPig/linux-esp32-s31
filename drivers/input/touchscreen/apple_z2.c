@@ -142,6 +142,13 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 /* ADT power-sequence delays of the iPhone 7 controllers */
 #define APPLE_Z2_IPHONE7_ON_DELAY_MS     10
 #define APPLE_Z2_IPHONE7_OFF_DELAY_MS    10
+/*
+ * Some iPhone 7 Plus replacement panels never raise the boot interrupt and
+ * answer the HBPP readiness poll only on the third try, about 130 ms after
+ * the first: poll for up to half a second.
+ */
+#define APPLE_Z2_IPHONE7_READY_POLLS     10
+#define APPLE_Z2_IPHONE7_READY_POLL_MS   50
 #define LOAD_COMMAND_INIT_PAYLOAD        0
 #define LOAD_COMMAND_SEND_BLOB           1
 #define LOAD_COMMAND_SEND_CALIBRATION    2
@@ -4663,6 +4670,12 @@ retry:
 
 	if (apple_z2_uses_hbpp14(z2) && init) {
 		ready = z2->rx_buf[0] == 0x1f && z2->rx_buf[1] == 0x01;
+		if (!ready && apple_z2_is_iphone7_plus(z2) &&
+		    attempt < APPLE_Z2_IPHONE7_READY_POLLS) {
+			msleep(APPLE_Z2_IPHONE7_READY_POLL_MS);
+			memset(z2->rx_buf, 0, size);
+			goto retry;
+		}
 		if (!ready)
 			return dev_err_probe(&z2->spidev->dev, -EPROTO,
 					     "touch controller not ready\n");
@@ -5563,12 +5576,20 @@ static int apple_z2_boot(struct apple_z2 *z2)
 	if (error)
 		goto err_stop;
 
-	/* The iPad 8's bootloader may not interrupt; HBPP readiness decides. */
+	/*
+	 * The iPad 8's bootloader may not interrupt, nor may the controller of
+	 * some iPhone 7 Plus replacement panels; HBPP readiness decides.
+	 */
 	if (!wait_for_completion_timeout(&z2->boot_irq,
 					 msecs_to_jiffies(z2->boot_timeout_ms)) &&
 	    !apple_z2_is_j171a(z2)) {
-		error = -ETIMEDOUT;
-		goto err_stop;
+		if (apple_z2_is_iphone7_plus(z2)) {
+			dev_info(&z2->spidev->dev,
+				 "no boot interrupt, polling the bootloader\n");
+		} else {
+			error = -ETIMEDOUT;
+			goto err_stop;
+		}
 	}
 	if (apple_z2_uses_hbpp14(z2)) {
 		error = apple_z2_advance_protocol(z2,
