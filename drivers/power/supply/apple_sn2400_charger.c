@@ -213,8 +213,10 @@ struct sn2400_charger {
 	/* Charge limit: thresholds in percent, and whether it holds now */
 	unsigned int charge_start, charge_end;
 	bool charge_held;
-	/* The thresholds are registered on the gauge's power supply */
+	/* The thresholds were offered on the gauge's power supply... */
 	bool charge_ext;
+	/* ... and are registered there, with their remove action */
+	bool charge_ext_reg;
 	/* The input is known to be off (0x10 OFF, 0x09 = 0) */
 	bool input_off;
 	/* 0x0d may be changed at runtime: control mode, no keep-charge-limit */
@@ -685,7 +687,10 @@ static void sn2400_charge_limit_unregister(void *data)
 {
 	struct sn2400_charger *charger = data;
 
-	power_supply_unregister_extension(charger->gauge, &sn2400_charge_limit_ext);
+	/* A gauge being unregistered has taken its sysfs files along */
+	if (!READ_ONCE(charger->gauge->removing))
+		power_supply_unregister_extension(charger->gauge,
+						  &sn2400_charge_limit_ext);
 }
 
 /* The thresholds on the gauge's power supply, once it is found */
@@ -703,6 +708,7 @@ static void sn2400_charge_limit_register(struct sn2400_charger *charger)
 		ret = devm_add_action_or_reset(charger->dev,
 					       sn2400_charge_limit_unregister,
 					       charger);
+	charger->charge_ext_reg = !ret;
 	if (ret)
 		dev_warn(charger->dev, "no charge limit on %s: %pe\n",
 			 charger->gauge->desc->name, ERR_PTR(ret));
@@ -713,8 +719,31 @@ static void sn2400_charge_limit_register(struct sn2400_charger *charger)
  * may change its charge limit then gives the gauge's battery the thresholds
  * and charge_behaviour, where desktops look for them.
  */
+/*
+ * The gauge was unregistered (its driver unbound, its 1-Wire slave removed):
+ * let it go, so that the gauge registered after it is found. Its power
+ * supply is gone from sysfs, the charge limit's files with it, so the
+ * extension is not unregistered from it (that would remove the files
+ * again); its small registration stays with the old power supply.
+ */
+static void sn2400_drop_gauge(struct sn2400_charger *charger)
+{
+	if (charger->charge_ext_reg)
+		devm_remove_action(charger->dev, sn2400_charge_limit_unregister,
+				   charger);
+	charger->charge_ext = false;
+	charger->charge_ext_reg = false;
+	/* (its driver may be gone too: the device's name, not its desc) */
+	dev_info(charger->dev, "gauge %s went away\n",
+		 dev_name(&charger->gauge->dev));
+	put_device(&charger->gauge->dev);
+	charger->gauge = NULL;
+}
+
 static void sn2400_find_gauge(struct sn2400_charger *charger)
 {
+	if (charger->gauge && READ_ONCE(charger->gauge->removing))
+		sn2400_drop_gauge(charger);
 	if (!charger->gauge) {
 		struct sn2400_gauge_match match = { .battery = charger->battery };
 
