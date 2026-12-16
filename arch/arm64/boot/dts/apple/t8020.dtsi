@@ -1257,9 +1257,10 @@
 		/*
 		 * The camera ISP (ADT isp, isp,t8020): its registers split around
 		 * the DARTs as on the A11, and the PMGR's ISP_REF0..2_CLK_CFG, the
-		 * sensors' reference clocks. It sits behind the last of the ISP's
-		 * own power states, so powering it off resets its CPU while the
-		 * DARTs stay up. The board gives its camera platform (ADT isp
+		 * sensors' reference clocks. The ISP uses the last of its core
+		 * power states and also shares ISP_SYS with the DARTs. The CPU
+		 * needs ISP_SYS to turn off between firmware boots.
+		 * The board gives its camera platform (ADT isp
 		 * sensor-type), the camera PMU's reset line, the reference
 		 * clock pads and its firmware (iOS's adc-petra-<board>), and
 		 * enables it.
@@ -1273,8 +1274,8 @@
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 153 IRQ_TYPE_LEVEL_HIGH>;
 			power-domains = <&ps_isp_c8>, <&ps_ispsens0>, <&ps_ispsens1>,
-					<&ps_ispsens2>;
-			power-domain-names = "sys", "sens0", "sens1", "sens2";
+					<&ps_ispsens2>, <&ps_isp_sys>;
+			power-domain-names = "sys", "sens0", "sens1", "sens2", "bus";
 			iommus = <&dart_isp0 0>, <&dart_isp1 0>, <&dart_isp2 0>;
 			status = "disabled";
 		};

@@ -55,12 +55,13 @@
  * The A12 (T8020, ISP version 9) runs the A11's protocol from a Mach-O image
  * too, with the register blocks lower in its window, the M1's CPU block (a
  * reset vector register instead of a base and mask) and three fabric
- * registers in place of the A11's PMU gates. Its firmware cannot be
- * restarted without a cold boot of the SoC, so it stays on once booted.
+ * registers in place of the A11's PMU gates. A new firmware boot needs
+ * a power cycle of the ISP, including the ISP_SYS domain shared with its DARTs.
  * The front camera needs its own signed boot sequence. Debugfs is t8020-isp/.
  */
 
 #include <linux/bitfield.h>
+#include <linux/completion.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-buf.h>
@@ -347,11 +348,7 @@ struct isp_soc {
 	u32 chan_pools, meta_pool, preview_pool, meta_size;
 	u32 pool_records;		/* CH_BUFFER_POOL_CONFIG_GET's records; 0: POOL_RECORDS */
 	u32 buf_entry;			/* a buffer message's entry; 0: BUF_ENTRY_SIZE */
-	/*
-	 * No restart without a cold boot of the SoC (A12, so far): never
-	 * powered off when idle, and a second boot is refused at once
-	 */
-	bool stay_on;
+	bool needs_power_cycle;		/* one firmware boot per power cycle (A12) */
 	bool start_gpio7;		/* the CPU starts with GPIO7 = 1 (A12) */
 	u16 fw_mem_off;			/* the image's own main memory size, at this VA */
 	/*
@@ -495,6 +492,9 @@ struct t8010_isp {
 	struct pinctrl_state *pins[3];		/* GPIO, function 1, function 2 */
 	unsigned int pin_func;
 	struct dev_pm_domain_list *pds;
+	struct device *bus_pd;
+	struct notifier_block bus_nb;
+	struct completion bus_off;
 	u32 platform_id;
 	const char *fw_default;
 	struct isp_boot_seq boot_seq[MAX_CAM_CHANS];
@@ -503,7 +503,7 @@ struct t8010_isp {
 
 	struct mutex lock;		/* the firmware: power, rings, buffers, streams */
 	bool powered, booted;
-	bool fw_started;		/* stay_on: a boot has started the CPU */
+	bool fw_started;		/* the CPU has run since the last power-off */
 
 	/* the window: firmware at offset 0, then the IPC memory, then the rest */
 	void *win;
@@ -1592,10 +1592,60 @@ static u32 isp_version(struct t8010_isp *isp)
 	return isp->soc->version_reg ? isp_rd(isp, isp->soc->version_reg) : 0;
 }
 
+static int isp_bus_notify(struct notifier_block *nb, unsigned long event, void *data)
+{
+	struct t8010_isp *isp = container_of(nb, struct t8010_isp, bus_nb);
+
+	if (event == GENPD_NOTIFY_OFF)
+		complete(&isp->bus_off);
+	return NOTIFY_OK;
+}
+
+static void isp_unwatch_bus(void *data)
+{
+	dev_pm_genpd_remove_notifier(data);
+}
+
+static int isp_watch_bus(struct t8010_isp *isp)
+{
+	struct device *dev = isp->dev;
+	int idx, ret;
+
+	if (!isp->soc->needs_power_cycle)
+		return 0;
+
+	idx = of_property_match_string(dev->of_node, "power-domain-names", "bus");
+	if (idx == -ENODATA || idx == -EINVAL)
+		return 0;	/* older device trees lack the shared bus domain */
+	if (idx < 0 || idx >= isp->pds->num_pds)
+		return -EINVAL;
+
+	isp->bus_pd = isp->pds->pd_devs[idx];
+	init_completion(&isp->bus_off);
+	isp->bus_nb.notifier_call = isp_bus_notify;
+	ret = dev_pm_genpd_add_notifier(isp->bus_pd, &isp->bus_nb);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, isp_unwatch_bus, isp->bus_pd);
+}
+
 static int isp_power_on(struct t8010_isp *isp)
 {
 	unsigned int i;
 	int ret;
+
+	/*
+	 * The ISP can be suspended while its DARTs still hold ISP_SYS.
+	 * Wait before resuming the suppliers, or we might cancel their
+	 * pending suspend and try to restart the A12 CPU without a reset.
+	 */
+	if (isp->bus_pd && isp->fw_started) {
+		if (!wait_for_completion_timeout(&isp->bus_off, msecs_to_jiffies(300))) {
+			dev_err_ratelimited(isp->dev, "ISP_SYS still powered\n");
+			return -EBUSY;
+		}
+		isp->fw_started = false;
+	}
 
 	/* dart-isp (and with it ISP_SYS) comes up with us: a device link */
 	ret = pm_runtime_resume_and_get(isp->dev);
@@ -1623,6 +1673,9 @@ static int isp_power_on(struct t8010_isp *isp)
 			return ret;
 		}
 	}
+	/* We now hold the bus on. Discard any earlier off notifications. */
+	if (isp->bus_pd)
+		reinit_completion(&isp->bus_off);
 	isp_wr(isp, ISP_CLOCKS_ON(isp), 1);
 	/* the interrupt only while the ISP is powered: unpowered, its line reads high */
 	isp_wr(isp, ISP_IRQ_ENABLE(isp), 0);
@@ -1740,7 +1793,8 @@ static void isp_power_off(struct t8010_isp *isp)
 	for (i = isp->soc->n_rails - 1; i >= 0; i--)
 		regulator_disable(isp->rails[i].consumer);
 	isp->powered = false;
-	pm_runtime_put_sync(isp->dev);	/* the window is gone: dart-isp may go down */
+	/* The window is gone. Drop the DART references so ISP_SYS can turn off. */
+	pm_runtime_put_sync(isp->dev);
 	dev_dbg(isp->dev, "off\n");
 }
 
@@ -1925,12 +1979,12 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 	unsigned int i;
 	int ret;
 
-	if (isp->soc->stay_on && isp->fw_started) {
-		dev_err(isp->dev, "the firmware cannot restart without a cold boot of the SoC\n");
-		return -EIO;
-	}
 	if (!isp->powered)
 		return -EIO;
+	if (isp->soc->needs_power_cycle && isp->fw_started) {
+		dev_err(isp->dev, "power cycle the ISP before restarting the firmware\n");
+		return -EIO;
+	}
 	isp_unboot(isp);
 
 	ret = request_firmware(&fw, fw_name, isp->dev);
@@ -2026,9 +2080,8 @@ static int isp_boot(struct t8010_isp *isp, const char *fw_name)
 		void __iomem *r = isp_reg(isp, cpu->rvbar);
 
 		/*
-		 * CONTROL lives in ISP_SYS, which the DARTs keep on: a run left
-		 * from the last boot needs 0 first, or 0x10 is no edge (Asahi
-		 * writes 0, then 0x10, too)
+		 * Clear CONTROL in ISP_SYS first so that writing 0x10
+		 * always produces a rising edge.
 		 */
 		isp_wr(isp, cpu->ctrl, 0);
 		/*
@@ -2278,7 +2331,8 @@ static void isp_off_work(struct work_struct *work)
 {
 	struct t8010_isp *isp = container_of(work, struct t8010_isp, off_work.work);
 
-	if (isp->soc->stay_on)
+	/* Without an ISP_SYS notifier we cannot tell when it is safe to restart. */
+	if (isp->soc->needs_power_cycle && !isp->bus_pd)
 		return;
 	mutex_lock(&isp->lock);
 	if (!isp->users && !isp->vbufs && isp->powered)
@@ -4657,6 +4711,9 @@ static int isp_probe(struct platform_device *pdev)
 	ret = devm_pm_domain_attach_list(dev, &pd_data, &isp->pds);
 	if (ret <= 0)
 		return dev_err_probe(dev, ret ? ret : -ENODEV, "no power domains\n");
+	ret = isp_watch_bus(isp);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot monitor the ISP bus domain\n");
 	of_property_read_u32(dev->of_node, "apple,platform-id", &isp->platform_id);
 	if (of_property_read_string(dev->of_node, "firmware-name", &isp->fw_default))
 		isp->fw_default = isp->soc->fw_name;
@@ -5370,9 +5427,9 @@ static const struct isp_reg_val isp_t8020_power_on[] = {
  * from preset 2 (4224x2376), AE capped at 30 fps (the firmware's own rate
  * on preset 4 is 120; 4K runs at about 23); raw_mb is what CH_START
  * allocates (preset 6: 160 MB, preset 8: 224 MB). win_mb stays at WIN_MB:
- * a bigger window would mean a firmware restart, which the A12 can't do
- * (stay_on), so win_pad_mb carries the largest preset; with less, preset
- * 8's start asserts when its 12 MB 'TATS' buffer does not fit.
+ * win_pad_mb covers the largest preset so switching modes doesn't require
+ * a power cycle. With less, preset 8's start asserts when its 12 MB 'TATS'
+ * buffer does not fit.
  */
 static const struct isp_mode isp_t8020_rear_modes[] = {
 	{ 1920, 1080, 4, 30, 192, 160 }, { 1280, 720, 4, 30, 192, 160 },
@@ -5476,10 +5533,10 @@ static const struct isp_soc isp_t8020 = {
 	 */
 	.win_pad_mb = 256,
 	/*
-	 * A second boot without a cold boot of the phone times out (GPIO7 = 1,
-	 * no handshake), so the firmware stays on once it has booted.
+	 * Restarting the CPU while ISP_SYS stays on times out at GPIO7.
+	 * The three DARTs use runtime PM and can now suspend with the ISP.
 	 */
-	.stay_on = true,
+	.needs_power_cycle = true,
 	.start_gpio7 = true,
 	.fw_mem_off = 0x4014,
 	/* the rear camera: 120 -> 30.01 fps, the same scene twice as bright */
