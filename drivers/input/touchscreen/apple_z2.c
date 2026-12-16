@@ -2138,6 +2138,8 @@ static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor)
 	unsigned int y_pixels;
 	unsigned int x_res;
 	unsigned int y_res;
+	u32 x_size;
+	u32 y_size;
 	s16 max_x;
 	s16 min_x;
 	s16 max_y;
@@ -2164,14 +2166,22 @@ static int apple_z2_set_surface(struct apple_z2 *z2, const u8 *descriptor)
 		   input_abs_get_min(z2->input_dev, ABS_MT_POSITION_X) + 1;
 	y_pixels = input_abs_get_max(z2->input_dev, ABS_MT_POSITION_Y) -
 		   input_abs_get_min(z2->input_dev, ABS_MT_POSITION_Y) + 1;
-	x_res = max(DIV_ROUND_CLOSEST(x_pixels * 100, width), 1U);
-	y_res = max(DIV_ROUND_CLOSEST(y_pixels * 100, height), 1U);
+	/* With the axes swapped, the input's x runs along the sensor's height. */
+	x_size = z2->props.swap_x_y ? height : width;
+	y_size = z2->props.swap_x_y ? width : height;
+	x_res = max(DIV_ROUND_CLOSEST(x_pixels * 100, x_size), 1U);
+	y_res = max(DIV_ROUND_CLOSEST(y_pixels * 100, y_size), 1U);
 	input_abs_set_res(z2->input_dev, ABS_MT_POSITION_X, x_res);
 	input_abs_set_res(z2->input_dev, ABS_MT_POSITION_Y, y_res);
 	if (test_bit(ABS_X, z2->input_dev->absbit))
 		input_abs_set_res(z2->input_dev, ABS_X, x_res);
 	if (test_bit(ABS_Y, z2->input_dev->absbit))
 		input_abs_set_res(z2->input_dev, ABS_Y, y_res);
+	/* The pen shares the surface; libinput ignores a pen without resolution. */
+	if (z2->pen_dev) {
+		input_abs_set_res(z2->pen_dev, ABS_X, x_res);
+		input_abs_set_res(z2->pen_dev, ABS_Y, y_res);
+	}
 
 	dev_dbg(&z2->spidev->dev,
 		"surface %ux%u, bounds x=%d..%d y=%d..%d, resolution %ux%u units/mm\n",
@@ -6876,19 +6886,28 @@ static int apple_z2_probe(struct spi_device *spi)
 	if (error)
 		return dev_err_probe(dev, error,
 				     "unable to register input device\n");
-	if (z2->pen_dev) {
-		error = input_register_device(z2->pen_dev);
-		if (error)
-			return dev_err_probe(dev, error,
-					     "unable to register pen device\n");
-		z2->pen_registered = true;
-	}
 
 	usleep_range(5000, 10000);
 	error = apple_z2_boot(z2);
-	if (error)
+	if (error) {
 		apple_z2_j171a_disable_supplies(z2);
-	return error;
+		return error;
+	}
+
+	/*
+	 * The pen takes its resolution from the surface the boot read, and
+	 * libinput looks at a tablet only once, when it appears: register it
+	 * now, as the K1 boot does.
+	 */
+	if (z2->pen_dev) {
+		error = input_register_device(z2->pen_dev);
+		if (error)
+			dev_warn(dev, "unable to register pen device: %d\n",
+				 error);
+		else
+			z2->pen_registered = true;
+	}
+	return 0;
 }
 
 /*
