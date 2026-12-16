@@ -12,6 +12,7 @@
 #include <linux/ctype.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
+#include <linux/fixp-arith.h>
 #include <linux/gpio/consumer.h>
 #include <linux/input.h>
 #include <linux/input/mt.h>
@@ -101,6 +102,15 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
  */
 #define APPLE_Z2_PEN_REPORT_ID            0x77
 #define APPLE_Z2_PEN_MAX_CONTACTS         2
+/*
+ * A pen contact runs to 60 bytes. It holds the pen's angle from the surface
+ * normal in radians at 48, and the pen's shadow on the surface (its length
+ * there in micrometres, in sensor x and y) at 52 and 56, all as floats.
+ */
+#define APPLE_Z2_PEN_TILT_OFFSET          48
+#define APPLE_Z2_PEN_SHADOW_X_OFFSET      52
+#define APPLE_Z2_PEN_SHADOW_Y_OFFSET      56
+#define APPLE_Z2_PEN_TILT_CONTACT_SIZE    60
 #define APPLE_Z2_IDENTITY_PALM_FIRST      6
 #define APPLE_Z2_IDENTITY_EDGE_LAST       14
 #define APPLE_Z2_STATE_HOVER_FIRST        1
@@ -745,6 +755,88 @@ static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
 	input_sync(z2->pen_dev);
 }
 
+/* atan(2^-i) in degrees, in 1/65536 degree, for the CORDIC steps below */
+static const u32 apple_z2_atan_table[] = {
+	2949120, 1740967, 919879, 466945, 234379, 117304, 58666, 29335,
+	14668, 7334, 3667, 1833, 917, 458, 229, 115,
+};
+
+/* atan2(y, x) in whole degrees, for x >= 0, by CORDIC vectoring */
+static int apple_z2_atan2_degrees(s64 y, s64 x)
+{
+	s64 angle = 0, next;
+	unsigned int i;
+
+	/* Vectoring cannot place y = 0 when x is 0 too (a pen lying flat). */
+	if (!y)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(apple_z2_atan_table); i++) {
+		if (y > 0) {
+			next = x + (y >> i);
+			y -= x >> i;
+			angle += apple_z2_atan_table[i];
+		} else {
+			next = x - (y >> i);
+			y += x >> i;
+			angle -= apple_z2_atan_table[i];
+		}
+		x = next;
+	}
+
+	return angle >= 0 ? (angle + BIT(15)) >> 16 :
+			    -((-angle + BIT(15)) >> 16);
+}
+
+/*
+ * The tilt as the input layer takes it (Wacom's convention): the pen's angle
+ * from the normal in the x-z and the y-z planes, in degrees, positive when
+ * the top leans to the right and toward the user. The contact gives the
+ * angle from the normal and, through the shadow, its direction.
+ */
+static void apple_z2_report_pen_tilt(struct apple_z2 *z2, const u8 *contact)
+{
+	u32 bits = get_unaligned_le32(contact + APPLE_Z2_PEN_TILT_OFFSET);
+	s64 angle, shadow_x, shadow_y, sine, cosine;
+	int tilt_x = 0, tilt_y = 0;
+	unsigned int decidegrees;
+	u32 shadow;
+	u8 raw[4];
+
+	/* Scale the angle by 2^16 through its exponent, before the rounding. */
+	if (((bits >> 23) & 0xff) && ((bits >> 23) & 0xff) < 0xff - 16)
+		bits += 16 << 23;
+	put_unaligned_le32(bits, raw);
+	if (!apple_z2_float_to_integer(raw, &angle) ||
+	    !apple_z2_float_to_integer(contact + APPLE_Z2_PEN_SHADOW_X_OFFSET,
+				       &shadow_x) ||
+	    !apple_z2_float_to_integer(contact + APPLE_Z2_PEN_SHADOW_Y_OFFSET,
+				       &shadow_y))
+		return;
+
+	/* 2^16 radians over pi * 2^16, in tenths of a degree, 0 to 90 degrees */
+	decidegrees = clamp_val(div_s64(angle * 1800 + 102944, 205887), 0, 900);
+	shadow = int_sqrt64(shadow_x * shadow_x + shadow_y * shadow_y);
+	if (shadow) {
+		sine = fixp_sin32_rad(decidegrees, 3600);
+		cosine = fixp_cos32_rad(decidegrees, 3600);
+		tilt_x = apple_z2_atan2_degrees(div_s64(sine * shadow_x, shadow),
+						cosine);
+		/* Sensor y grows away from the user. */
+		tilt_y = -apple_z2_atan2_degrees(div_s64(sine * shadow_y, shadow),
+						 cosine);
+	}
+
+	if (z2->pen_props.invert_x)
+		tilt_x = -tilt_x;
+	if (z2->pen_props.invert_y)
+		tilt_y = -tilt_y;
+	if (z2->pen_props.swap_x_y)
+		swap(tilt_x, tilt_y);
+	input_report_abs(z2->pen_dev, ABS_TILT_X, tilt_x);
+	input_report_abs(z2->pen_dev, ABS_TILT_Y, tilt_y);
+}
+
 /*
  * Report 0x77: Apple Pencil contacts in the 0x76 frame layout, up to two
  * records whose length is the contact bytes over the count. iOS takes the
@@ -800,6 +892,8 @@ static void apple_z2_parse_pen(struct apple_z2 *z2, const u8 *msg,
 	z2->pen_in_range = true;
 	touchscreen_report_pos(z2->pen_dev, &z2->pen_props, x,
 			       z2->props.max_y - y, false);
+	if (stride >= APPLE_Z2_PEN_TILT_CONTACT_SIZE)
+		apple_z2_report_pen_tilt(z2, contact);
 	input_report_key(z2->pen_dev, BTN_TOOL_PEN, 1);
 	input_report_key(z2->pen_dev, BTN_TOUCH,
 			 contact[1] == APPLE_Z2_TOUCH_STARTED ||
@@ -6936,6 +7030,11 @@ static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
 	input_set_capability(pen, EV_KEY, BTN_TOUCH);
 	input_set_abs_params(pen, ABS_X, 0, 0, 0, 0);
 	input_set_abs_params(pen, ABS_Y, 0, 0, 0, 0);
+	/* in degrees: 57 per radian, as Wacom pens report it */
+	input_set_abs_params(pen, ABS_TILT_X, -90, 90, 0, 0);
+	input_set_abs_params(pen, ABS_TILT_Y, -90, 90, 0, 0);
+	input_abs_set_res(pen, ABS_TILT_X, 57);
+	input_abs_set_res(pen, ABS_TILT_Y, 57);
 	touchscreen_parse_properties(pen, false, &z2->pen_props);
 	z2->pen_dev = pen;
 	return 0;
