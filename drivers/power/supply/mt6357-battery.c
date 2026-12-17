@@ -1,25 +1,31 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
  * MT6357 fuel gauge: the battery voltage from the PMIC AUXADC (BATADC), the
- * battery current from the fuel gauge ADC (FGADC) and the capacity estimated
- * from the open-circuit voltage by adc-battery-helper. Optionally the
+ * battery current from the fuel gauge ADC (FGADC) and the capacity counted by
+ * its coulomb counter (FG_CAR), started from and corrected toward the
+ * open-circuit voltage that adc-battery-helper estimates. Optionally the
  * temperature from the battery NTC (AUXADC BAT_TEMP), pulled up to a fixed
  * voltage, with a resistance table from the device tree.
  *
  * The current is read as the MediaTek vendor driver does it
  * (mt6357_gauge.c, fgauge_read_current): ask the FGADC to latch
  * FG_CURRENT_OUT, wait for the latch, read it and clear the latch. The
- * driver writes nothing else; the FGADC is expected to be running
- * (FG_ON, left set by the bootloader).
+ * coulomb counter is latched by the same command (fgauge_get_coulomb).
+ * The driver writes nothing else and never resets the counter: it counts
+ * from its first reading. The FGADC is expected to be running (FG_ON, left
+ * set by the bootloader).
  */
 
 #include <linux/bits.h>
+#include <linux/cleanup.h>
+#include <linux/devm-helpers.h>
 #include <linux/iio/consumer.h>
 #include <linux/math64.h>
 #include <linux/mfd/mt6357/registers.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/mod_devicetable.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
 #include <linux/property.h>
@@ -44,6 +50,30 @@
 #define MT6357_FG_CURRENT_UNIT		314331
 #define MT6357_FG_CURRENT_DIV		1000	/* to uA: x 100 / 100000 */
 
+/*
+ * FG_CAR (32 bits, signed, positive while charging) counts 19.646 uC with a
+ * 10 mOhm sense resistor (vendor UNIT_FGCAR_ZCV, UNIT_FGCAR = 19646 * 2^11 /
+ * 3600 for the counter without its low 11 bits).
+ */
+#define MT6357_FG_CAR_NC		19646
+#define MT6357_NC_PER_UAH		3600000
+
+/*
+ * Capacity correction, every MT6357_SOC_POLL. Below MT6357_REST_UA for
+ * MT6357_REST_POLLS polls (5 minutes) the open-circuit voltage is trusted:
+ * a counted capacity more than MT6357_SOC_DEADBAND_PCT away from it moves
+ * toward it by at most MT6357_SOC_STEP_PCT a poll. Near empty
+ * (MT6357_SOC_LOW_PCT by the voltage) a higher count moves down at any
+ * current, so that a drifted count cannot run the battery flat while
+ * showing charge left.
+ */
+#define MT6357_SOC_POLL			(30 * HZ)
+#define MT6357_REST_UA			50000
+#define MT6357_REST_POLLS		10
+#define MT6357_SOC_DEADBAND_PCT		3
+#define MT6357_SOC_STEP_PCT		1
+#define MT6357_SOC_LOW_PCT		5
+
 /* BATADC: 15 bits, BAT_TEMP: 12 bits */
 #define MT6357_BATADC_BITS		15
 #define MT6357_BAT_TEMP_BITS		12
@@ -65,6 +95,16 @@ struct mt6357_battery {
 	struct power_supply *psy;
 	/* Board current gain in permille (vendor CAR_TUNE_VALUE x 10) */
 	u32 current_gain;
+	/* The FGADC latch; taken after helper.lock when both are held */
+	struct mutex fg_lock;
+	/* Coulomb counter: charge at the last reading of FG_CAR */
+	struct delayed_work soc_work;
+	u32 car_last;
+	s64 charge_uah;
+	int charge_full_uah;
+	int rest_polls;
+	int soc_reported;
+	bool counting;
 	/* NTC: pull-up and resistance by rising temperature */
 	u32 ntc_pull_up_ohms;
 	u32 ntc_pull_up_uv;
@@ -81,13 +121,62 @@ static const enum power_supply_property mt6357_battery_props[] = {
 	POWER_SUPPLY_PROP_PRESENT,
 	POWER_SUPPLY_PROP_SCOPE,
 	POWER_SUPPLY_PROP_TEMP,
+	POWER_SUPPLY_PROP_CHARGE_NOW,
+	POWER_SUPPLY_PROP_CHARGE_COUNTER,
+	POWER_SUPPLY_PROP_CHARGE_FULL,
+	POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN,
 };
 
-static int mt6357_battery_read_current(struct mt6357_battery *bat, int *ua)
+/* Charge in uAh of a change of FG_CAR */
+static s64 mt6357_car_to_uah(s32 delta, u32 gain_permille)
 {
-	unsigned int val, st, raw = 0;
+	/* The divisor does not fit in the 32 bits of div_s64() */
+	return div64_s64((s64)delta * MT6357_FG_CAR_NC * gain_permille,
+			 (s64)MT6357_NC_PER_UAH * 1000);
+}
+
+/*
+ * The counted charge after one correction step: full when the helper sees
+ * the battery full, toward the open-circuit voltage at rest or near empty,
+ * and never outside 0..full.
+ */
+static s64 mt6357_soc_correct(s64 charge, int full, int ocv_pct, bool is_full,
+			      int rest_polls)
+{
+	s64 target = div_s64((s64)full * ocv_pct, 100);
+	s64 step = div_s64((s64)full * MT6357_SOC_STEP_PCT, 100);
+	s64 deadband = div_s64((s64)full * MT6357_SOC_DEADBAND_PCT, 100);
+
+	if (is_full)
+		return full;
+
+	if (ocv_pct <= MT6357_SOC_LOW_PCT && charge > target)
+		charge -= min(charge - target, step);
+	else if (rest_polls >= MT6357_REST_POLLS &&
+		 abs(charge - target) > deadband)
+		charge += clamp(target - charge, -step, step);
+
+	return clamp_t(s64, charge, 0, full);
+}
+
+/* Percent shown: 100 only once the helper reports the battery full */
+static int mt6357_soc_percent(s64 charge, int full, bool is_full)
+{
+	int pct = div_s64(charge * 100 + full / 2, full);
+
+	if (is_full)
+		return 100;
+	return clamp(pct, 0, 99);
+}
+
+/* Latch the FGADC and read the current and the coulomb counter */
+static int mt6357_battery_latch(struct mt6357_battery *bat, int *ua, u32 *car)
+{
+	unsigned int val, st, raw = 0, car_lo = 0, car_hi = 0;
 	int ret, err;
 	s64 cur;
+
+	guard(mutex)(&bat->fg_lock);
 
 	ret = regmap_update_bits(bat->regmap, MT6357_FGADC_CON1,
 				 MT6357_FG_SW_CMD, MT6357_FG_SW_READ_PRE);
@@ -99,6 +188,10 @@ static int mt6357_battery_read_current(struct mt6357_battery *bat, int *ua)
 				       MT6357_FG_POLL_US, MT6357_FG_TIMEOUT_US);
 	if (!ret)
 		ret = regmap_read(bat->regmap, MT6357_FGADC_CUR_CON0, &raw);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_FGADC_CAR_CON0, &car_lo);
+	if (!ret)
+		ret = regmap_read(bat->regmap, MT6357_FGADC_CAR_CON1, &car_hi);
 
 	/* Clear the latch even when the read failed */
 	err = regmap_update_bits(bat->regmap, MT6357_FGADC_CON1,
@@ -118,9 +211,30 @@ static int mt6357_battery_read_current(struct mt6357_battery *bat, int *ua)
 
 	cur = (s64)(s16)raw * MT6357_FG_CURRENT_UNIT * bat->current_gain;
 	*ua = div_s64(cur, MT6357_FG_CURRENT_DIV * 1000);
+	*car = (car_hi & 0xffff) << 16 | (car_lo & 0xffff);
 
 	return 0;
 }
+
+/* Add the charge counted since the last reading; with fg_lock not held */
+static int mt6357_battery_count(struct mt6357_battery *bat, int *ua)
+{
+	int ret, dummy;
+	u32 car;
+
+	ret = mt6357_battery_latch(bat, ua ? ua : &dummy, &car);
+	if (ret)
+		return ret;
+
+	scoped_guard(mutex, &bat->fg_lock) {
+		bat->charge_uah += mt6357_car_to_uah((s32)(car - bat->car_last),
+						     bat->current_gain);
+		bat->car_last = car;
+	}
+
+	return 0;
+}
+
 
 static int mt6357_battery_get_voltage_and_current_now(struct power_supply *psy,
 						      int *volt, int *curr)
@@ -138,7 +252,7 @@ static int mt6357_battery_get_voltage_and_current_now(struct power_supply *psy,
 
 	*volt = div_s64((s64)raw * scale * 1000, BIT(MT6357_BATADC_BITS));
 
-	return mt6357_battery_read_current(bat, curr);
+	return mt6357_battery_count(bat, curr);
 }
 
 /* Battery temperature in tenths of a degree Celsius */
@@ -190,14 +304,83 @@ static int mt6357_battery_get_property(struct power_supply *psy,
 				       union power_supply_propval *val)
 {
 	struct mt6357_battery *bat = power_supply_get_drvdata(psy);
+	bool is_full;
+	s64 charge;
+	int ret;
 
-	if (psp == POWER_SUPPLY_PROP_TEMP) {
+	switch (psp) {
+	case POWER_SUPPLY_PROP_TEMP:
 		if (!bat->bat_temp)
 			return -ENODATA;
 		return mt6357_battery_read_temp(bat, &val->intval);
+	case POWER_SUPPLY_PROP_CHARGE_FULL:
+	case POWER_SUPPLY_PROP_CHARGE_FULL_DESIGN:
+		val->intval = bat->charge_full_uah;
+		return 0;
+	case POWER_SUPPLY_PROP_CAPACITY:
+	case POWER_SUPPLY_PROP_CHARGE_NOW:
+	case POWER_SUPPLY_PROP_CHARGE_COUNTER:
+		/* Not counting yet: probe has not started from the voltage */
+		if (!smp_load_acquire(&bat->counting))
+			return -ENODATA;
+		scoped_guard(mutex, &bat->helper.lock) {
+			ret = mt6357_battery_count(bat, NULL);
+			if (ret)
+				return ret;
+			is_full = bat->helper.status == POWER_SUPPLY_STATUS_FULL;
+			scoped_guard(mutex, &bat->fg_lock)
+				charge = clamp_t(s64, bat->charge_uah, 0,
+						 bat->charge_full_uah);
+		}
+		if (psp == POWER_SUPPLY_PROP_CAPACITY)
+			val->intval = mt6357_soc_percent(charge,
+							 bat->charge_full_uah,
+							 is_full);
+		else
+			val->intval = charge;
+		return 0;
+	default:
+		return adc_battery_helper_get_property(psy, psp, val);
+	}
+}
+
+static void mt6357_battery_soc_work(struct work_struct *work)
+{
+	struct mt6357_battery *bat = container_of(work, struct mt6357_battery,
+						  soc_work.work);
+	struct adc_battery_helper *help = &bat->helper;
+	bool is_full, changed;
+	int pct;
+
+	scoped_guard(mutex, &help->lock) {
+		if (mt6357_battery_count(bat, NULL))
+			goto out;
+
+		if (abs(help->curr_ua) < MT6357_REST_UA)
+			bat->rest_polls++;
+		else
+			bat->rest_polls = 0;
+
+		is_full = help->status == POWER_SUPPLY_STATUS_FULL;
+		scoped_guard(mutex, &bat->fg_lock) {
+			bat->charge_uah = mt6357_soc_correct(bat->charge_uah,
+							     bat->charge_full_uah,
+							     help->capacity,
+							     is_full,
+							     bat->rest_polls);
+			pct = mt6357_soc_percent(bat->charge_uah,
+						 bat->charge_full_uah, is_full);
+		}
+		dev_dbg(bat->dev, "%lld uAh %d %%, OCV %d %%, rest %d\n",
+			bat->charge_uah, pct, help->capacity, bat->rest_polls);
 	}
 
-	return adc_battery_helper_get_property(psy, psp, val);
+	changed = pct != bat->soc_reported;
+	bat->soc_reported = pct;
+	if (changed)
+		power_supply_changed(bat->psy);
+out:
+	queue_delayed_work(system_percpu_wq, &bat->soc_work, MT6357_SOC_POLL);
 }
 
 static const struct power_supply_desc mt6357_battery_desc = {
@@ -263,6 +446,9 @@ static int mt6357_battery_probe(struct platform_device *pdev)
 
 	bat->dev = dev;
 	bat->regmap = pmic->regmap;
+	ret = devm_mutex_init(dev, &bat->fg_lock);
+	if (ret)
+		return ret;
 	bat->current_gain = 1000;
 	device_property_read_u32(dev, "mediatek,current-gain-permille",
 				 &bat->current_gain);
@@ -292,21 +478,65 @@ static int mt6357_battery_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(bat->psy),
 				     "failed to register the battery\n");
 
+	bat->charge_full_uah = bat->psy->battery_info ?
+			       bat->psy->battery_info->charge_full_design_uah : -EINVAL;
+	if (bat->charge_full_uah <= 0)
+		return dev_err_probe(dev, -EINVAL,
+				     "no charge-full-design-microamp-hours\n");
+
+	ret = devm_delayed_work_autocancel(dev, &bat->soc_work,
+					   mt6357_battery_soc_work);
+	if (ret)
+		return ret;
+
 	ret = adc_battery_helper_init(&bat->helper, bat->psy,
 				      mt6357_battery_get_voltage_and_current_now,
 				      NULL);
 	if (ret)
 		return ret;
 
-	dev_info(dev, "FGADC_CON0 0x%x, current gain %u/1000\n", con0,
-		 bat->current_gain);
+	/* Start counting from the capacity of the first open-circuit voltage */
+	scoped_guard(mutex, &bat->helper.lock) {
+		ret = mt6357_battery_count(bat, NULL);
+		scoped_guard(mutex, &bat->fg_lock)
+			bat->charge_uah = div_s64((s64)bat->charge_full_uah *
+						  bat->helper.capacity, 100);
+	}
+	if (ret)
+		return ret;
+	/* Pairs with get_property: the start and full charge are set */
+	smp_store_release(&bat->counting, true);
+	queue_delayed_work(system_percpu_wq, &bat->soc_work, MT6357_SOC_POLL);
+
+	dev_info(dev, "FGADC_CON0 0x%x, current gain %u/1000, start %d %%\n",
+		 con0, bat->current_gain, bat->helper.capacity);
 
 	return 0;
 }
 
+static int mt6357_battery_suspend(struct device *dev)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+
+	cancel_delayed_work_sync(&bat->soc_work);
+	return adc_battery_helper_suspend(dev);
+}
+
+/* The counter ran through the suspend: the next reading adds its charge */
+static int mt6357_battery_resume(struct device *dev)
+{
+	struct mt6357_battery *bat = dev_get_drvdata(dev);
+	int ret;
+
+	ret = adc_battery_helper_resume(dev);
+	bat->rest_polls = 0;
+	queue_delayed_work(system_percpu_wq, &bat->soc_work, 0);
+	return ret;
+}
+
 static DEFINE_SIMPLE_DEV_PM_OPS(mt6357_battery_pm_ops,
-				adc_battery_helper_suspend,
-				adc_battery_helper_resume);
+				mt6357_battery_suspend,
+				mt6357_battery_resume);
 
 static const struct of_device_id mt6357_battery_of_match[] = {
 	{ .compatible = "mediatek,mt6357-battery" },

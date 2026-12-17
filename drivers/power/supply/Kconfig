@@ -1308,7 +1308,8 @@ config BATTERY_MT6357
 	help
 	  Battery voltage, current and capacity from the MT6357 PMIC: the
 	  voltage from its AUXADC, the current from its fuel gauge ADC and
-	  the capacity estimated from the open-circuit voltage.
+	  the capacity counted by its coulomb counter, started from and
+	  corrected toward the open-circuit voltage.
 
 config BATTERY_UG3105
 	tristate "uPI uG3105 battery monitor driver"
