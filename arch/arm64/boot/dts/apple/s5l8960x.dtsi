@@ -224,6 +224,15 @@
 			power-domains = <&ps_disp0>;
 		};
 
+		vxd: video-codec@207f00000 {
+			compatible = "apple,s5l8960x-vxd";
+			reg = <0x2 0x07f00000 0x0 0x100000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 80 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec>;
+			status = "okay";
+		};
+
 		ans: block@208040000 {
 			compatible = "apple,s5l8960x-ans";
 			reg = <0x2 0x08040000 0x0 0x1000>;
