@@ -201,6 +201,11 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200000000 {
+			compatible = "apple,t8010-mcc";
+			reg = <0x2 0x00000000 0x0 0x300000>;
+		};
+
 		i2s_switch: syscon@20a004000 {
 			compatible = "apple,t8010-i2s-switch", "syscon";
 			reg = <0x2 0x0a004000 0x0 0x1000>;

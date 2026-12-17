@@ -113,6 +113,12 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200000000 {
+			compatible = "apple,s8000-mcc";
+			reg = <0x2 0x00000000 0x0 0x300000>;
+			apple,power-config = <0x5>;
+		};
+
 		cpufreq: performance-controller@202220000 {
 			compatible = "apple,s8000-cluster-cpufreq", "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x02220000 0 0x1000>;
