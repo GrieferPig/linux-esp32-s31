@@ -12,6 +12,7 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 #include <dt-bindings/phy/phy.h>
 #include <dt-bindings/pinctrl/apple.h>
+#include <dt-bindings/thermal/thermal.h>
 
 / {
 	interrupt-parent = <&aic>;
@@ -83,6 +84,7 @@
 			next-level-cache = <&l2_cache>;
 			i-cache-size = <0x10000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -96,6 +98,7 @@
 			next-level-cache = <&l2_cache>;
 			i-cache-size = <0x10000>;
 			d-cache-size = <0x10000>;
+			#cooling-cells = <2>;
 		};
 
 		l2_cache: l2-cache {
@@ -644,6 +647,19 @@
 			reg-names = "soc-ps";
 		};
 
+		/*
+		 * ADT tempsensor0..5, tempsensor,s8000 (AppleT700XTempSensor): the
+		 * PMGR SOC and the ACC (TCC) blocks, at the same addresses and
+		 * offsets on the S8000 and the S8003.
+		 */
+		die_temp: thermal-sensor@20e0c0000 {
+			compatible = "apple,s8003-thermal";
+			reg = <0x2 0x0e0c0000 0x0 0x1000>,
+			      <0x2 0x02230000 0x0 0x1000>;
+			reg-names = "soc", "tcc";
+			#thermal-sensor-cells = <1>;
+		};
+
 		aic:interrupt-controller@20e100000 {
 			compatible = "apple,s8000-aic", "apple,aic";
 			reg = <0x2 0x0e100000 0x0 0x100000>;
@@ -787,6 +803,113 @@
 		interrupts = <AIC_IRQ 76 IRQ_TYPE_LEVEL_HIGH>,
 			     <AIC_IRQ 79 IRQ_TYPE_LEVEL_HIGH>;
 		interrupt-affinity = <&cpu0 &cpu1>;
+	};
+};
+
+/ {
+	/*
+	 * Trips are margins below the 100 C alarm iBoot programs, not iOS's
+	 * skin temperature policy.
+	 */
+	thermal-zones {
+		soc0-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <100>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				soc0_passive: passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				hot {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc0_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		soc1-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <100>;
+			thermal-sensors = <&die_temp 1>;
+
+			trips {
+				soc1_passive: passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				hot {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&soc1_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		tcc2-thermal {
+			polling-delay-passive = <100>;
+			polling-delay = <100>;
+			thermal-sensors = <&die_temp 5>;
+
+			trips {
+				tcc2_passive: passive {
+					temperature = <80000>;
+					hysteresis = <5000>;
+					type = "passive";
+				};
+
+				hot {
+					temperature = <90000>;
+					hysteresis = <5000>;
+					type = "hot";
+				};
+
+				critical {
+					temperature = <100000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&tcc2_passive>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
 	};
 };
 
