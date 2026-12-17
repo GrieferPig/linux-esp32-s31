@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * Apple VXD - the A8 (T7000) core: a classic MSVDX running AppleVXD393's
+ * Apple VXD - the A7 and A8 cores: classic MSVDX running AppleVXD393's
  * FSA firmware (REL_1667.0_4__FSA).
  *
  * The firmware is not fetched from DRAM as on the A9: the host writes it
@@ -95,6 +95,12 @@ int apple_vxd_msvdx_probe_hw(struct apple_vxd_dev *vxd)
 	}
 	vxd->mtx_bank_size = bank;
 	vxd->mtx_mem_size = ((banks - 1) * bank + last) / SZ_1K;
+	if (vxd->variant->vxd_version == 4 &&
+	    (vxd->mtx_mem_size != 56 || bank != SZ_16K)) {
+		dev_err(vxd->dev, "unexpected A7 MTX RAM layout: %u KiB, %u-byte banks\n",
+			vxd->mtx_mem_size, bank);
+		return -ENODEV;
+	}
 	vxd->num_entropy_pipes = 1;
 	vxd->num_pixel_pipes = 1;
 	vxd->num_pipes = 1;
