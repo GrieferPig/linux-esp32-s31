@@ -1100,8 +1100,11 @@ pvr_vm_unmap_obj_locked(struct pvr_vm_context *vm_ctx,
 	struct pvr_vm_bind_op bind_op = {0};
 	struct drm_gpuvm_exec vm_exec = {
 		.vm = &vm_ctx->gpuvm_mgr,
-		.flags = DRM_EXEC_INTERRUPTIBLE_WAIT |
-			 DRM_EXEC_IGNORE_DUPLICATES,
+		/*
+		 * Not interruptible: teardown must succeed, and a killed
+		 * task still has its signal pending when it gets here.
+		 */
+		.flags = DRM_EXEC_IGNORE_DUPLICATES,
 		.extra = {
 			.fn = pvr_vm_lock_extra,
 			.priv = &bind_op,
