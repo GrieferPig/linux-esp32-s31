@@ -214,6 +214,14 @@
 		nonposted-mmio;
 		interrupt-parent = <&aic>;
 
+		mcc: memory-controller@200100000 {
+			compatible = "apple,t8030-mcc", "apple,t8020-mcc";
+			reg = <0x2 0x00100000 0x0 0x4000>,
+			      <0x2 0x00000000 0x0 0x100000>;
+			reg-names = "global", "plane";
+			apple,cache-ways = <16>;
+		};
+
 		pmgr: power-management@23b000000 {
 			compatible = "apple,t8030-pmgr", "apple,t8103-pmgr",
 				     "syscon", "simple-mfd";

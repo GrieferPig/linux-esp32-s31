@@ -294,6 +294,11 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200000000 {
+			compatible = "apple,t8015-mcc";
+			reg = <0x2 0x00000000 0x0 0x300000>;
+		};
+
 		cpufreq_e: performance-controller@208e20000 {
 			compatible = "apple,t8015-cluster-cpufreq", "apple,t8103-cluster-cpufreq", "apple,cluster-cpufreq";
 			reg = <0x2 0x08e20000 0 0x1000>;

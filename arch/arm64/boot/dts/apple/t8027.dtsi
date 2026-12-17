@@ -445,6 +445,14 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200100000 {
+			compatible = "apple,t8027-mcc", "apple,t8020-mcc";
+			reg = <0x2 0x00100000 0x0 0x4000>,
+			      <0x2 0x00000000 0x0 0x100000>;
+			reg-names = "global", "plane";
+			apple,cache-ways = <16>;
+		};
+
 		/*
 		 * GPU coprocessor (ADT /arm-io/gfx-asc, /arm-io/sgx). Kept
 		 * disabled until m1n1 finds resident firmware (segment-ranges),

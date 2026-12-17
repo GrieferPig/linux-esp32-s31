@@ -1,0 +1,110 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/memory-controllers/apple,s5l8960x-mcc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple SoC memory controller cache
+
+maintainers:
+  - Chris Durham <47431093+cDurham@users.noreply.github.com>
+
+description: |
+  The memory controller ("mcc" in the Apple device tree) of Apple's A7 to
+  A13 holds a cache between the memory and everything that uses it. The
+  boot loader leaves it off.
+
+properties:
+  compatible:
+    oneOf:
+      - enum:
+          - apple,s5l8960x-mcc
+          - apple,s8000-mcc
+          - apple,t7000-mcc
+          - apple,t8010-mcc
+          - apple,t8015-mcc
+          - apple,t8020-mcc
+      - items:
+          - const: apple,t7001-mcc
+          - const: apple,t7000-mcc
+      - items:
+          - enum:
+              - apple,t8027-mcc
+              - apple,t8030-mcc
+          - const: apple,t8020-mcc
+
+  reg:
+    minItems: 1
+    maxItems: 2
+
+  reg-names:
+    items:
+      - const: global
+      - const: plane
+
+  apple,cache-ways:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 16
+    description:
+      Number of cache ways to turn on, the first entry of the Apple device
+      tree's config-data.
+
+  apple,power-config:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Value for the cache's power register (0x880), from the last entry of
+      each mode in the Apple device tree's config-data. It differs between
+      boards with the same SoC.
+
+required:
+  - compatible
+  - reg
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,t8020-mcc
+    then:
+      properties:
+        reg:
+          minItems: 2
+      required:
+        - reg-names
+        - apple,cache-ways
+    else:
+      properties:
+        reg:
+          maxItems: 1
+        reg-names: false
+        apple,cache-ways: false
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            enum:
+              - apple,s8000-mcc
+              - apple,t7000-mcc
+    then:
+      required:
+        - apple,power-config
+    else:
+      properties:
+        apple,power-config: false
+
+additionalProperties: false
+
+examples:
+  - |
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        memory-controller@200000000 {
+            compatible = "apple,t7000-mcc";
+            reg = <0x2 0x00000000 0x0 0x200000>;
+            apple,power-config = <0x11>;
+        };
+    };

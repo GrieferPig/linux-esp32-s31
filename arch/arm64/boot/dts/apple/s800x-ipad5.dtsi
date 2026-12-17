@@ -545,3 +545,7 @@
 			      <&pmu_adc 0x61>, <&pmu_adc 0x58>, <&pmu_adc 0x59>;
 	};
 };
+
+&mcc {
+	apple,power-config = <0x1>;
+};

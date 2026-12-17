@@ -85,11 +85,19 @@ config APPLE_MESA
 
 	  Say 'y' or 'm' here if you have an iPhone 8 Plus.
 
-config APPLE_MCC_T8020
-	bool "Apple A12 memory controller system level cache"
+config APPLE_MCC_S5L8960X
+	bool "Apple A7 to A11 memory cache"
 	depends on ARCH_APPLE || COMPILE_TEST
 	help
-	  Turns on the A12's system level cache, which the boot loader
+	  Turns on the memory controller's cache on the A7, A8, A8X, A9, A10
+	  and A11, which the boot loader leaves off, and turns it off again
+	  before a restart.
+
+config APPLE_MCC_T8020
+	bool "Apple A12 and A13 memory controller system level cache"
+	depends on ARCH_APPLE || COMPILE_TEST
+	help
+	  Turns on the A12, A12X and A13's system level cache, which the boot loader
 	  leaves off, and turns it off again before a restart.
 
 config APPLE_PMP_T8020
