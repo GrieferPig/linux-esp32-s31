@@ -90,7 +90,7 @@ static const u8 cs35l19_default_cfg[CS35L19_CFG_LEN] = {
 struct cs35l19 {
 	struct device *dev;
 	struct regmap *regmap;
-	struct clk *mclk;
+	struct clk *mclk;		/* held while the amp is powered */
 	struct gpio_desc *reset;
 	struct gpio_desc *keepalive;
 	struct delayed_work alive_work;
@@ -300,39 +300,46 @@ static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs35l19 *cs = snd_soc_component_get_drvdata(component);
+	struct clk *mclk;
 	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		/*
-		 * Looked up here, not at probe: MCLK's provider is the sound
-		 * card's own driver, which waits for this one to probe.
+		 * Taken for each power-up, not held from probe: MCLK's provider
+		 * is the MCA, which can be unbound and bound again while this
+		 * driver stays bound, and a clock kept across that only fails.
 		 */
-		if (!cs->mclk) {
-			struct clk *mclk = devm_clk_get(cs->dev, "mclk");
-
-			if (IS_ERR(mclk))
-				return dev_err_probe(cs->dev, PTR_ERR(mclk), "no MCLK\n");
-			cs->mclk = mclk;
-		}
-		ret = clk_prepare_enable(cs->mclk);
-		if (ret)
+		mclk = clk_get(cs->dev, "mclk");
+		if (IS_ERR(mclk))
+			return dev_err_probe(cs->dev, PTR_ERR(mclk), "no MCLK\n");
+		ret = clk_prepare_enable(mclk);
+		if (ret) {
+			clk_put(mclk);
 			return ret;
+		}
 		cs35l19_alive_start(cs);
 		ret = cs35l19_power_on(cs);
 		if (ret) {
 			cs35l19_alive_stop(cs);
-			clk_disable_unprepare(cs->mclk);
+			clk_disable_unprepare(mclk);
+			clk_put(mclk);
 			return ret;
 		}
+		cs->mclk = mclk;
 		schedule_delayed_work(&cs->watch_work,
 				      msecs_to_jiffies(CS35L19_WATCH_MS));
 		return 0;
 	case SND_SOC_DAPM_POST_PMD:
+		/* DAPM powers a widget down even when its power-up failed */
+		if (!cs->mclk)
+			return 0;
 		cancel_delayed_work_sync(&cs->watch_work);
 		cs35l19_power_off(cs);
 		cs35l19_alive_stop(cs);
 		clk_disable_unprepare(cs->mclk);
+		clk_put(cs->mclk);
+		cs->mclk = NULL;
 		return 0;
 	}
 	return 0;
