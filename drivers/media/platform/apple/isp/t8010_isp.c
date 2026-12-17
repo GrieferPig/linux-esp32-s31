@@ -5326,6 +5326,12 @@ static const struct isp_cam isp_t7000_n56_cams[] = {
 	  .n_modes = ARRAY_SIZE(isp_t7000_n56_front_modes) },
 };
 
+/*
+ * The tables are chosen by the ADT isp sensor-type. The iPhone 6 (N61)
+ * reports 0x2a, not the 6 Plus's 0x1a (t7000-n61.dts, t7000-n56.dts), and
+ * which sensor that is, with which presets, is not known: it keeps the A7's
+ * table, which streams on it, until its sensor's presets are read.
+ */
 static const struct isp_board isp_t7000_boards[] = {
 	{ 0x1a, isp_t7000_n56_cams, ARRAY_SIZE(isp_t7000_n56_cams) },
 };
