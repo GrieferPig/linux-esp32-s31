@@ -1,0 +1,64 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Intel XMM7360 baseband on the GSM versions of the iPhone 7 and 7 Plus.
+ * The modem sits behind port 3 of the PCIe root complex (dart-apcie3), and
+ * its power enables and reset are driven before link training.
+ */
+
+/ {
+	vbat: regulator-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "vbat";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&pcie0 {
+	iommu-map = <0x100 &pcie0_dart0 0 0x0 0x80000000 0x0 0x3c000000 1>,
+		    <0x200 &pcie0_dart2 0 0x0 0x80000000 0x0 0x3ffff000 1>,
+		    <0x300 &pcie0_dart3 0 0x0 0x80000000 0x0 0x3ffff000 1>;
+	pinctrl-0 = <&wifi_clkreq>, <&baseband_clkreq>;
+	pinctrl-names = "default";
+
+	pci@3,0 {
+		device_type = "pci";
+		reg = <0x1800 0x0 0x0 0x0 0x0>;
+		bus-range = <3 3>;
+		max-link-speed = <1>;
+		apple,manual-availability-iommu = <&pcie0_dart3 0>;
+		reset-gpios = <&pinctrl_ap 15 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		baseband: modem@0,0 {
+			compatible = "apple,ice16", "pci8086,7360";
+			reg = <0x30000 0x0 0x0 0x0 0x0>;
+			vbat-supply = <&vbat>;
+			exton-gpios = <&pmu_gpio 1 GPIO_ACTIVE_HIGH>;
+			bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+			bb-ldo-gpios = <&pmu_gpio 14 GPIO_ACTIVE_HIGH>;
+			shutdown-gpios = <&pinctrl_ap 170 GPIO_ACTIVE_LOW>;
+			reset-gpios = <&pinctrl_ap 25 GPIO_ACTIVE_LOW>;
+			reset-detect-gpios = <&pinctrl_ap 38 GPIO_ACTIVE_HIGH>;
+			coredump-gpios = <&pinctrl_ap 163 GPIO_ACTIVE_HIGH>;
+		};
+	};
+};
+
+&pmu_gpio {
+	/* Free the baseband PMU GPIOs (1, 2 and 14). */
+	gpio-reserved-ranges = <0 1>, <3 5>, <9 1>, <12 2>, <15 6>;
+};
+
+&pcie0_dart3 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	baseband_clkreq: baseband-clkreq-pins {
+		pinmux = <APPLE_PINMUX(19, 1)>;
+	};
+};

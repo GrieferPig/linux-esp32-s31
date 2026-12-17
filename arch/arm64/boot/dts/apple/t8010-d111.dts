@@ -7,6 +7,7 @@
 /dts-v1/;
 
 #include "t8010-7.dtsi"
+#include "t8010-xmm7360.dtsi"
 
 / {
 	compatible = "apple,d111", "apple,t8010", "apple,arm-platform";
@@ -19,11 +20,6 @@
 };
 
 &pcie0 {
-	iommu-map = <0x100 &pcie0_dart0 0 0x0 0x80000000 0x0 0x3c000000 1>,
-		    <0x200 &pcie0_dart2 0 0x0 0x80000000 0x0 0x3ffff000 1>;
-	pinctrl-0 = <&wifi_clkreq>;
-	pinctrl-names = "default";
-
 	pci@2,0 {
 		device_type = "pci";
 		reg = <0x1000 0x0 0x0 0x0 0x0>;
