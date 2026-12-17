@@ -21,6 +21,12 @@
  * entry per location ID; version 2 records, as on the iPhone 8 Plus, go to
  * the firmware unchanged, and so does any record here. Without the
  * sensitivity matrix the firmware reports the field uncorrected.
+ *
+ * The A9's firmware (S8000, S8001) starts out in a raw mode: the sensor's
+ * counts (0.075 uT each) on the sensor's own axes, with neither the
+ * cross-axis trim nor compass-orientation applied. Setting property 0xd
+ * ("CompassFactoryMode" in iOS's AppleSPU) to 0, as iOS does, selects the
+ * normal mode with the report described above.
  */
 
 #include <linux/iio/buffer.h>
@@ -30,9 +36,12 @@
 #include <linux/module.h>
 #include <linux/mod_devicetable.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/soc/apple/aop.h>
 #include <linux/spinlock.h>
 #include <linux/unaligned.h>
+
+#define AOP_PROP_FACTORY_MODE		0x0d
 
 #define AOP_REPORT_COMPASS		0xc3
 #define AOP_COMPASS_LEN			22
@@ -44,6 +53,14 @@
 
 /* 1/65536 microtesla = 1/6553600 gauss */
 #define AOP_COMPASS_SCALE_DIV		6553600
+
+struct apple_aop_compass_hw {
+	bool factory_mode;	/* raw counts until property 0xd is 0 */
+};
+
+static const struct apple_aop_compass_hw apple_aop_compass_s8000 = {
+	.factory_mode = true,
+};
 
 struct apple_aop_compass {
 	struct device *dev;
@@ -224,6 +241,7 @@ static int apple_aop_compass_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	const struct apple_aop_service *service = dev_get_platdata(dev);
+	const struct apple_aop_compass_hw *hw;
 	struct apple_aop_compass *compass;
 	struct iio_dev *indio_dev;
 	int ret;
@@ -263,6 +281,17 @@ static int apple_aop_compass_probe(struct platform_device *pdev)
 	if (ret)
 		dev_warn(dev, "calibration state not set: %d\n", ret);
 
+	hw = device_get_match_data(dev);
+	if (hw && hw->factory_mode) {
+		__le32 normal = cpu_to_le32(0);
+
+		ret = apple_aop_set_property(service, AOP_PROP_FACTORY_MODE,
+					     &normal, sizeof(normal));
+		if (ret)
+			dev_warn(dev, "normal mode not set (%d): raw counts on the sensor's axes\n",
+				 ret);
+	}
+
 	ret = devm_add_action_or_reset(dev, apple_aop_compass_stop, compass);
 	if (ret)
 		return ret;
@@ -292,7 +321,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_compass_pm_ops,
 				apple_aop_compass_resume);
 
 static const struct of_device_id apple_aop_compass_of_match[] = {
-	{ .compatible = "apple,s8000-aop-compass" },
+	{ .compatible = "apple,s8000-aop-compass", .data = &apple_aop_compass_s8000 },
 	{ .compatible = "apple,t8010-aop-compass" },
 	{ .compatible = "apple,t8015-aop-compass" },
 	{ }
