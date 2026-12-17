@@ -374,6 +374,31 @@
 		};
 
 		/*
+		 * ADT /arm-io/mca1: the Taptic Engine's TDM link of the iPhone
+		 * 6s and 6s Plus (iOS merges it onto pad 2, the speaker's),
+		 * SmartIO endpoint 0x2a, bitclock from NCO 1. The iPhone SE's
+		 * MCA1 is its Bluetooth link instead.
+		 */
+		mca1: mca@20a0a4000 {
+			compatible = "apple,s8000-mca-tdm";
+			reg = <0x2 0x0a0a4000 0x0 0x4000>,
+			      <0x2 0x0a002004 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 202 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca1>;
+			clocks = <&nco 1>;
+			clock-names = "bitclk";
+			dmas = <&sio 0x2a>;
+			dma-names = "tx";
+			apple,sio-fifo = <0xcc 0xac>;
+			#clock-cells = <0>;
+			clock-output-names = "mca1-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT /arm-io/mca2: the speaker TDM link of the iPhone 6s and 6s
 		 * Plus (pad 2), SmartIO endpoint 0x2c, bitclock from NCO 2. The
 		 * compatible names that link's setup, so the boards that have

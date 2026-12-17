@@ -217,44 +217,101 @@
 };
 
 /*
- * The loudspeaker of the iPhone 6s and 6s Plus: the IPSW device trees of
- * N66, N66m, N71 and N71m (iOS 15.8.8) describe the same amplifier, link
- * and route (i2c1/audio-speaker, mca2/audio-speaker). The iPhone SE's
- * MCA2 link differs (other slots and SmartIO FIFO words).
+ * The loudspeaker and the Taptic Engine of the iPhone 6s and 6s Plus: the
+ * IPSW device trees of N66, N66m, N71 and N71m (iOS 15.8.8) describe the
+ * same amplifiers, links and routes (i2c1/audio-speaker, i2c1/audio-actuator,
+ * mca2/audio-speaker, mca1/audio-actuator). The iPhone SE's MCA2 link
+ * differs (other slots and SmartIO FIFO words), and it has no actuator.
  */
 / {
 	/*
-	 * The loudspeaker: MCA2 to the CS35L19 at i2c1 0x40 on the TDM link of
-	 * pad 2, speaker in slot 1 of 8 x 16 bit (ADT mca2/audio-speaker). iOS
-	 * clocks this link from the CS42L71 codec, which has no driver yet;
-	 * here MCA2 provides the clocks and the codec's port stays untouched.
+	 * MCA2 to the two CS35L19s at i2c1 0x40 and 0x41, on the TDM link of
+	 * pad 2: 8 x 16-bit slots, the speaker in slot 1 (ADT
+	 * mca2/audio-speaker). iOS clocks this link from the CS42L71 codec,
+	 * which has no driver yet; here MCA2 provides the clocks and the
+	 * codec's port stays untouched.
+	 *
+	 * iOS feeds the Taptic Engine from MCA1 (slot 0, ADT
+	 * mca1/audio-actuator), which the i2s-switch merges onto the same pad;
+	 * Linux does not know that merge, and two MCAs routed to one pad
+	 * would take it from each other. So MCA2 alone owns the pad and
+	 * carries the actuator in slot 3, the speaker staying in slot 1. A
+	 * mono stream reaches the speaker only, as before. With the card's
+	 * "Haptics" switch on, a four-channel stream has a pad, the speaker,
+	 * a pad and the actuator; the card advertises it as
+	 * cfg-haptic-pcm:4, the layout the A12 iPhones use, so that UCM
+	 * splits the speaker off as a sink of its own and a force-feedback
+	 * daemon plays into the last channel. The MCA bounds the actuator
+	 * channel's run time and duty, the amplifier its level, and it plays
+	 * only with its "Taptic Haptics" switch on.
 	 */
 	sound_speakers: sound-speaker {
-		compatible = "simple-audio-card";
-		simple-audio-card,name = "iPhone Speaker";
-		simple-audio-card,format = "dsp_a";
-		simple-audio-card,bitclock-master = <&speaker_cpu>;
-		simple-audio-card,frame-master = <&speaker_cpu>;
-		simple-audio-card,widgets = "Speaker", "Speaker";
-		simple-audio-card,routing = "Speaker", "SPK";
+		compatible = "audio-graph-card2";
+		label = "iPhone Speaker";
+		links = <&mca2_port>;
+		widgets = "Speaker", "Speaker",
+			  "Speaker", "Taptic Engine";
+		routing = "Speaker", "SPK",
+			  "Taptic Engine", "Taptic SPK";
 
-		speaker_cpu: simple-audio-card,cpu {
-			sound-dai = <&mca2>;
-		};
+		multi {
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-		simple-audio-card,codec {
-			sound-dai = <&speaker_amp>;
-			dai-tdm-slot-num = <8>;
-			dai-tdm-slot-width = <16>;
-			dai-tdm-slot-rx-mask = <0 1 0 0 0 0 0 0>;
+			ports@0 {
+				reg = <0>;
+				#address-cells = <1>;
+				#size-cells = <0>;
+
+				port@0 {
+					reg = <0>;
+					speaker_cpu_ep: endpoint {
+						remote-endpoint = <&mca2_ep>;
+					};
+				};
+
+				port@1 {
+					reg = <1>;
+					speaker_amp_link_ep: endpoint {
+						remote-endpoint = <&speaker_amp_ep>;
+					};
+				};
+
+				port@2 {
+					reg = <2>;
+					taptic_amp_link_ep: endpoint {
+						remote-endpoint = <&taptic_amp_ep>;
+					};
+				};
+			};
 		};
 	};
+};
+
+/*
+ * MCA1 is not routed to any pad here: it only gives the actuator
+ * amplifier the 12 MHz MCLK iOS turns on for it (ADT mca1 iisConfig).
+ */
+&mca1 {
+	status = "okay";
 };
 
 /* ADT mca2 function-i2s_route: aud2 -> pin2 */
 &mca2 {
 	apple,i2s-switch = <&i2s_switch 2 2>;
 	status = "okay";
+
+	mca2_port: port {
+		mca2_ep: endpoint {
+			remote-endpoint = <&speaker_cpu_ep>;
+			format = "dsp_a";
+			bitclock-master;
+			frame-master;
+			dai-tdm-slot-num = <8>;
+			dai-tdm-slot-width = <16>;
+			dai-tdm-slot-tx-mask = <0 1 0 1>;	/* slots 1, 3 */
+		};
+	};
 };
 
 &i2c1 {
@@ -262,8 +319,7 @@
 	 * ADT i2c1/audio-speaker: audio-control,cs35l19 @0x40, reset AP GPIO
 	 * 70 (0x46), interrupt AP GPIO 68 (unused). speaker-config is the
 	 * IPSW device tree's 20-byte record, the same in the 6s and 6s Plus
-	 * (iOS 15.8.8); iBoot may adjust it per unit. The Taptic Engine's
-	 * CS35L19 (@0x41, reset 116) is left alone.
+	 * (iOS 15.8.8); iBoot may adjust it per unit.
 	 */
 	speaker_amp: amplifier@40 {
 		compatible = "cirrus,cs35l19";
@@ -275,6 +331,44 @@
 						 0x1e 0x02 0x04 0x14 0x89 0x8a 0x10
 						 0x73 0x03 0x05 0xd0 0x04 0x40>;
 		#sound-dai-cells = <0>;
+
+		port {
+			speaker_amp_ep: endpoint {
+				remote-endpoint = <&speaker_amp_link_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 1>;		/* slot 1 */
+			};
+		};
+	};
+
+	/*
+	 * ADT i2c1/audio-actuator ("Actuator"): audio-control,cs35l19 @0x41,
+	 * reset AP GPIO 116 (0x74), interrupt AP GPIO 118 (unused), the IPSW
+	 * device tree's speaker-config (boost peak 2.35 A, its own class-H
+	 * tuning). Its MCLK is MCA1's; MCA2's runs as well while it plays.
+	 */
+	taptic_amp: amplifier@41 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x41>;
+		reset-gpios = <&pinctrl_ap 116 GPIO_ACTIVE_LOW>;
+		clocks = <&mca1>;
+		clock-names = "mclk";
+		apple,speaker-config = /bits/ 8 <0x90 0x30 0x02 0x70 0x6a 0x01 0x24
+						 0x02 0x02 0x04 0x14 0x89 0x8a 0x10
+						 0x73 0x03 0x05 0xd0 0x04 0x00>;
+		apple,actuator;
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Taptic";
+
+		port {
+			taptic_amp_ep: endpoint {
+				remote-endpoint = <&taptic_amp_link_ep>;
+				dai-tdm-slot-num = <8>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-rx-mask = <0 0 0 1>;	/* slot 3 */
+			};
+		};
 	};
 };
 
