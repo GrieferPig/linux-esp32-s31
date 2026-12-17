@@ -14,22 +14,27 @@
  *   - the directory table address is programmed through MTX_MMU_DIR_ADR
  *     (0x1020) as (PA >> 8) in ProcessorInitialise [E]
  *
- * GART pages are 4 KiB whatever the kernel page size: every table walk
- * below steps VXD_GART_PAGE_SIZE, never PAGE_SIZE (the device kernel runs
- * 16 KiB pages).
+ * GART pages are 4 KiB on both 4 KiB and 16 KiB kernels. Every table
+ * walk below steps VXD_GART_PAGE_SIZE, never PAGE_SIZE.
  *
  * Page tables are allocated on demand in PAGE_SIZE chunks (covering up to
  * variant->num_gart_pts 4 KiB tables = 4 GiB of 32-bit device VA) and
- * identity-map the low 32 bits of every DMA address, so mapping works across
+ * identity-map the low 32 bits of coherent DMA addresses. SG video buffers
+ * on the A7 use a separate VA range. Other chips continue to map across
  * the full 4 GiB RAM range on 3–4 GiB devices without requiring a large
  * contiguous DMA allocation at probe time.  The tables are dma_alloc_coherent
  * memory, so no cache maintenance is needed when they change.
  */
 #include <linux/dma-mapping.h>
+#include <linux/genalloc.h>
 #include <linux/io.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
 
 #include "apple-vxd.h"
+
+#define VXD_SG_BASE	0x60000000UL
+#define VXD_SG_BYTES	SZ_256M
 
 /*
  * Coherent buffer with a bus-address alignment beyond PAGE_SIZE.  The
@@ -95,6 +100,19 @@ int apple_vxd_gart_init(struct apple_vxd_dev *vxd)
 
 	mutex_init(&gart->lock);
 	INIT_LIST_HEAD(&gart->mappings);
+
+	if (vxd->variant->sg_frames) {
+		if (VXD_SG_BASE + VXD_SG_BYTES > (u64)num_pts << 22)
+			return -ERANGE;
+		gart->sg_pool = devm_gen_pool_create(dev, VXD_GART_PAGE_SHIFT,
+						     NUMA_NO_NODE, "vxd-frames");
+		if (IS_ERR(gart->sg_pool))
+			return PTR_ERR(gart->sg_pool);
+		ret = gen_pool_add(gart->sg_pool, VXD_SG_BASE, VXD_SG_BYTES,
+				   NUMA_NO_NODE);
+		if (ret)
+			return ret;
+	}
 
 	ret = apple_vxd_dma_alloc_aligned(vxd,
 					  VXD_GART_DIR_ENTRIES * sizeof(u32),
@@ -262,8 +280,13 @@ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
 	if (!size || !IS_ALIGNED(size, VXD_GART_PAGE_SIZE) ||
 	    !IS_ALIGNED(dma, VXD_GART_PAGE_SIZE) ||
 	    !IS_ALIGNED(va_base, VXD_GART_PAGE_SIZE) ||
-	    upper_32_bits(dma + size - 1) >> (VXD_GART_PA_BITS - 32))
+	    dma >= BIT_ULL(VXD_GART_PA_BITS) ||
+	    size > BIT_ULL(VXD_GART_PA_BITS) - dma)
 		return -EINVAL;
+
+	if (gart->sg_pool && va_base < VXD_SG_BASE + VXD_SG_BYTES &&
+	    (u64)va_base + size > VXD_SG_BASE)
+		return -ERANGE;
 
 	npages = size >> VXD_GART_PAGE_SHIFT;
 	if ((u64)va_base + size > (u64)gart->num_pts << 22) {
@@ -293,6 +316,7 @@ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
 	map->dma = dma;
 	map->size = size;
 	map->va = va_base;
+	map->from_sg_pool = false;
 	list_add_tail(&map->list, &gart->mappings);
 	gart->dirty = true;
 	mutex_unlock(&gart->lock);
@@ -303,6 +327,86 @@ int apple_vxd_gart_map(struct apple_vxd_dev *vxd, dma_addr_t dma, size_t size,
 		       struct apple_vxd_mapping *map)
 {
 	return apple_vxd_gart_map_at(vxd, dma, size, (u32)dma, map);
+}
+
+/*
+ * Give scattered DMA segments a contiguous device address. On the 1 GiB
+ * A7, coherent VXD allocations occupy the low GiB of the GART. Reserve
+ * a disjoint window for the queues and H.264 side buffers.
+ */
+int apple_vxd_gart_map_sg(struct apple_vxd_dev *vxd, struct sg_table *sgt,
+			  size_t size, struct apple_vxd_mapping *map)
+{
+	struct apple_vxd_gart *gart = &vxd->gart;
+	struct scatterlist *sg;
+	size_t left, bytes;
+	unsigned long base;
+	u32 idx, va;
+	unsigned int i;
+	int ret;
+
+	if (!gart->sg_pool || !sgt || !sgt->sgl || !sgt->nents ||
+	    !size || size > VXD_SG_BYTES)
+		return -EINVAL;
+
+	bytes = ALIGN(size, VXD_GART_PAGE_SIZE);
+	left = bytes;
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		dma_addr_t dma = sg_dma_address(sg);
+		size_t len = min_t(size_t, sg_dma_len(sg), left);
+
+		if (!len || !IS_ALIGNED(dma, VXD_GART_PAGE_SIZE) ||
+		    !IS_ALIGNED(len, VXD_GART_PAGE_SIZE) ||
+		    dma >= BIT_ULL(VXD_GART_PA_BITS) ||
+		    len > BIT_ULL(VXD_GART_PA_BITS) - dma)
+			return -EINVAL;
+		left -= len;
+		if (!left)
+			break;
+	}
+	if (left)
+		return -EINVAL;
+
+	base = gen_pool_alloc(gart->sg_pool, bytes);
+	if (!base)
+		return -ENOSPC;
+
+	mutex_lock(&gart->lock);
+	for (idx = base >> 22; idx <= (base + bytes - 1) >> 22; idx++) {
+		ret = vxd_gart_ensure_pt(vxd, idx);
+		if (ret)
+			goto out_free;
+	}
+
+	va = base;
+	left = bytes;
+	for_each_sgtable_dma_sg(sgt, sg, i) {
+		dma_addr_t dma = sg_dma_address(sg);
+		size_t len = min_t(size_t, sg_dma_len(sg), left);
+		size_t off;
+
+		for (off = 0; off < len; off += VXD_GART_PAGE_SIZE) {
+			*vxd_gart_slot(gart, va) = VXD_GART_PTE(dma + off);
+			va += VXD_GART_PAGE_SIZE;
+		}
+		left -= len;
+		if (!left)
+			break;
+	}
+	dma_wmb();
+	memset(map, 0, sizeof(*map));
+	map->va = base;
+	map->size = bytes;
+	map->from_sg_pool = true;
+	list_add_tail(&map->list, &gart->mappings);
+	gart->dirty = true;
+	mutex_unlock(&gart->lock);
+	return 0;
+
+out_free:
+	mutex_unlock(&gart->lock);
+	gen_pool_free(gart->sg_pool, base, bytes);
+	return ret;
 }
 
 void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd, struct apple_vxd_mapping *map)
@@ -326,6 +430,8 @@ void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd, struct apple_vxd_mapping *m
 	list_del(&map->list);
 	gart->dirty = true;
 	mutex_unlock(&gart->lock);
+	if (map->from_sg_pool)
+		gen_pool_free(gart->sg_pool, map->va, map->size);
 	memset(map, 0, sizeof(*map));
 }
 

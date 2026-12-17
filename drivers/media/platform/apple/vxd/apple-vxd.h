@@ -26,6 +26,7 @@
 #include <linux/io.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/sizes.h>
 #include <linux/spinlock.h>
 #include <linux/types.h>
@@ -46,7 +47,7 @@
 #define APPLE_VXD_DRV_NAME		"apple-vxd"
 #define APPLE_VXD_FW_NAME		"apple/vxd-deva.bin"
 #define APPLE_VXD_FW_MAX_WORDS		0x10000
-/* A8: AppleVXD393's FSA image, text and data laid out as in MTX RAM. */
+/* A7 and A8: AppleVXD393's FSA image, text and data laid out as in MTX RAM. */
 #define APPLE_VXD_FSA_FW_NAME		"apple/vxd-fsa.bin"
 
 struct firmware;
@@ -75,7 +76,7 @@ enum apple_vxd_image_fmt {
 
 /*
  * Where a core keeps its message rings and host interrupt.  The A9 and
- * later (PVDEC, DEVA firmware) and the A8 (MSVDX, FSA firmware) run the
+ * later (PVDEC, DEVA firmware) and A7/A8 (MSVDX, FSA firmware) run the
  * same ring protocol through different registers; an MSVDX header counts
  * bytes, not words, and an MSVDX message never wraps the ring.
  */
@@ -98,7 +99,8 @@ struct apple_vxd_variant {
 	const struct apple_vxd_comms *comms;
 	const char *fw_name;
 	unsigned int vxd_version;	/* ADT "vxd-version" */
-	bool msvdx;			/* A8: MSVDX core, FSA firmware */
+	bool msvdx;
+	bool sg_frames;			/* vb2 SG buffers in a separate GART window */
 	u32 num_gart_pts;		/* max page tables (1024 = 4 GiB) */
 	bool hevc_supported;
 	bool has_integration;		/* second reg range, see VXD_INTEG_CTRL */
@@ -124,7 +126,7 @@ struct apple_vxd_variant {
  * message carries (MMU_DIR_ADR value & ~0xff) | hwContextID in one word
  * (SubmitCommandBufferInternal, ds-vxd-decode-protocol.md correction).
  *
- * We identity-map the low 32 bits of every DMA address, so device address
+ * Except for SG frames we map the low 32 bits of each DMA address: VA
  * == dma_addr & 0xffffffff for the 4 GiB VXD VA space on this device, and
  * the mapped page tables (indices 0..num_gart_pts) cover it.
  */
@@ -143,7 +145,8 @@ struct apple_vxd_mapping {
 	struct list_head list;
 	dma_addr_t dma;
 	size_t size;
-	u32 va;				/* device address, == low 32 of dma */
+	u32 va;				/* address in the VXD GART */
+	bool from_sg_pool;
 };
 
 /*
@@ -168,6 +171,7 @@ struct apple_vxd_dev_buf {
 };
 
 struct apple_vxd_gart {
+	struct gen_pool *sg_pool;
 	struct mutex lock;		/* serializes table updates */
 	struct apple_vxd_dma_buf dir_buf; /* directory, 64 KiB aligned */
 	u32 *dir;			/* directory table, VXD_GART_DIR_ENTRIES */
@@ -280,6 +284,7 @@ struct apple_vxd_buffer {
 	 * register 0x62ec), allocated with the buffer.
 	 */
 	struct apple_vxd_dev_buf aux;
+	struct sg_table colocated_sgt;	/* A7 device-only H.264 side data */
 	/* DPB identity when this CAPTURE's H.264 stored motion was written. */
 	u64 h264_ref_ts[V4L2_H264_NUM_DPB_ENTRIES];
 	u16 h264_ref_valid;
@@ -549,6 +554,8 @@ int apple_vxd_gart_map(struct apple_vxd_dev *vxd, dma_addr_t dma, size_t size,
 int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
 			  size_t size, u32 va_base,
 			  struct apple_vxd_mapping *map);
+int apple_vxd_gart_map_sg(struct apple_vxd_dev *vxd, struct sg_table *sgt,
+			  size_t size, struct apple_vxd_mapping *map);
 void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd,
 			  struct apple_vxd_mapping *map);
 int apple_vxd_dev_buf_alloc(struct apple_vxd_dev *vxd, size_t size,
