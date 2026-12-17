@@ -314,7 +314,7 @@ static void ipc_imem_boot_rx(struct iosm_imem *imem, struct sk_buff *skb)
 {
 	struct wwan_port *port;
 
-	if (!ipc_pcie_is_xmm7480(imem->pcie)) {
+	if (!ipc_pcie_uses_xmmboot(imem->pcie)) {
 		ipc_imem_sys_devlink_notify_rx(imem->ipc_devlink, skb);
 		return;
 	}
@@ -613,6 +613,15 @@ static bool ipc_imem_configure_port(struct iosm_imem *imem, struct ipc_chnl_cfg 
 		cfg->dl_nr_of_entries = IPC_MEM_MAX_TDS_APPLE_ARI;
 		return true;
 	case INTEL_CP_DEVICE_7360_ID:
+		if (imem->pcie->is_apple_ice16) {
+			/* Apple ICE16 uses ARI over RPC for all control traffic. */
+			if (type != WWAN_PORT_XMMRPC)
+				return false;
+
+			cfg->ul_nr_of_entries = IPC_MEM_MAX_TDS_APPLE_ARI;
+			cfg->dl_nr_of_entries = IPC_MEM_MAX_TDS_APPLE_ARI;
+			return true;
+		}
 		return type != WWAN_PORT_MBIM;
 	default:
 		return true;

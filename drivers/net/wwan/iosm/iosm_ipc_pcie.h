@@ -62,6 +62,7 @@ enum ipc_pcie_sleep_state {
  * @suspend:			S2IDLE sleep/active
  * @d3l2_support:		Read WWAN RTD3 BIOS setting for D3L2 support
  * @is_apple_ice18:		True for Apple ICE18 (Intel XMM7560) modems
+ * @is_apple_ice16:		True for Apple ICE16 (Intel XMM7360) modems
  */
 struct iosm_pcie {
 	struct pci_dev *pci;
@@ -78,11 +79,22 @@ struct iosm_pcie {
 	unsigned long suspend;
 	enum ipc_pcie_sleep_state d3l2_support;
 	bool is_apple_ice18;
+	bool is_apple_ice16;
 };
 
 static inline bool ipc_pcie_is_xmm7480(const struct iosm_pcie *pcie)
 {
 	return pcie->pci->device == INTEL_CP_DEVICE_7480_ID;
+}
+
+static inline bool ipc_pcie_is_apple_ice16(const struct iosm_pcie *pcie)
+{
+	return pcie->is_apple_ice16;
+}
+
+static inline bool ipc_pcie_uses_xmmboot(const struct iosm_pcie *pcie)
+{
+	return ipc_pcie_is_xmm7480(pcie) || pcie->is_apple_ice16;
 }
 
 /**

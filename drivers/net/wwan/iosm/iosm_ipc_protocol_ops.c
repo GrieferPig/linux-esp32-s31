@@ -111,6 +111,21 @@ static int ipc_protocol_msg_prepipe_open(struct iosm_protocol *ipc_protocol,
 		ipc_protocol->p_ap_shm->tail_array[pipe->pipe_nr] = 0;
 		msg->open_pipe.accumulation_backoff = 0;
 		msg->open_pipe.irq_vector = cpu_to_le32(irq);
+	} else if (ipc_pcie_is_apple_ice16(ipc_protocol->pcie) &&
+		   ipc_protocol->imem->phase == IPC_P_RUN) {
+		u32 irq = pipe->irq;
+
+		if (pipe->pipe_nr == IPC_MEM_PIPE_2 ||
+		    pipe->pipe_nr == IPC_MEM_PIPE_3)
+			irq = (pipe->irq & XMM7480_PIPE_IRQ) |
+			      XMM7480_PIPE_OC | XMM7480_PIPE_RELIABLE;
+		else if (pipe->pipe_nr == IPC_MEM_PIPE_8 ||
+			 pipe->pipe_nr == IPC_MEM_PIPE_9)
+			irq = (pipe->irq & XMM7480_PIPE_IRQ) | XMM7480_PIPE_OC;
+
+		msg->open_pipe.accumulation_backoff =
+			cpu_to_le32(pipe->accumulation_backoff);
+		msg->open_pipe.irq_vector = cpu_to_le32(irq);
 	} else {
 		msg->open_pipe.accumulation_backoff =
 			cpu_to_le32(pipe->accumulation_backoff);

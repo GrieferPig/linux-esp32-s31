@@ -640,7 +640,7 @@ int ipc_imem_sys_devlink_write(struct iosm_devlink *ipc_devlink,
 	if (ret)
 		goto out;
 
-	if (ipc_pcie_is_xmm7480(ipc_devlink->pcie)) {
+	if (ipc_pcie_uses_xmmboot(ipc_devlink->pcie)) {
 		if (!wait_for_completion_timeout(&channel->ul_sem,
 						 msecs_to_jiffies(IPC_PSI_TRANSFER_TIMEOUT)))
 			ret = -ETIMEDOUT;
