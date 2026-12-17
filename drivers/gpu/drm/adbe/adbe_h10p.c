@@ -4,8 +4,16 @@
  *
  * The boot loader leaves the MIPI DSI link, the panel, the timing generator
  * and the first layer pipe running. This driver adopts that mode and never
- * programs timings, clocks or the link. It offers one primary plane in the
- * boot layer's pixel format, whose format word it keeps.
+ * programs timings, clocks or the link. It offers one primary plane.
+ *
+ * iBoot's layer holds linear light in Apple's extended range, and the pipe
+ * behind it encodes for the panel. The layer pipe has its own colour stage
+ * (a matrix, a lookup table per channel, another matrix) that iBoot leaves
+ * bypassed; iOS fills the table with the sRGB curve and decodes ordinary
+ * sRGB layers with it. So does this driver: the plane takes XRGB8888, shown
+ * through the sRGB table, and the boot layer's format and colour stage come
+ * back whenever the boot framebuffer is shown again. With srgb=0 the plane
+ * takes the boot layer's own format instead, unconverted.
  *
  * The block is iOS's UnifiedPipeline (IOMFB::UPPipe_H10P), not the A8 to A10
  * pipe of adbe_drv.c: there is no parameter FIFO. iOS programs the pipe's
@@ -108,9 +116,27 @@
 #define GP_ENABLE		0x04
 #define GP_ENABLE_ON		BIT(31)
 #define GP_FORMAT		0x1c
+/* RGB, plane count, pixel size, layout and two options for YCbCr. */
+#define GP_FORMAT_PIXEL		GENMASK(29, 21)
+/* iOS sets both for every RGB layer; iBoot's layer has only bit 22. */
+#define GP_FORMAT_RGB		GENMASK(22, 21)
+#define GP_FORMAT_SIZE		GENMASK(25, 24)
+#define GP_FORMAT_SIZE_32	1
+#define GP_FORMAT_LAYOUT	GENMASK(27, 26)
+#define GP_FORMAT_LAYOUT_8888	1
 #define GP_BASE			0x20
 #define GP_STRIDE		0x28
 #define GP_SRC_SIZE		0x38	/* width << 16 | height */
+/* The colour stage: a set bit bypasses that step, bit 0 all of them. */
+#define GP_COLOR		0xb0
+#define GP_COLOR_BYPASS		BIT(0)
+#define GP_COLOR_CSC_IN_OFF	BIT(4)
+#define GP_COLOR_LUT_OFF	BIT(8)
+#define GP_COLOR_CSC_OUT_OFF	BIT(12)
+#define GP_COLOR_SRGB		(GP_COLOR_CSC_IN_OFF | GP_COLOR_CSC_OUT_OFF)
+#define GP_LUT(ch)		(0x4000 + 0x808 * (ch))
+#define GP_LUT_CHANNELS		3
+#define GP_LUT_ENTRIES		514
 
 /* The display DART (T8015) and the SMMU in front of it, read only. */
 #define DART_TCR(sid)		(0x100 + 4 * (sid))
@@ -135,6 +161,11 @@ module_param(takeover, bool, 0444);
 MODULE_PARM_DESC(takeover,
 		 "Take the display over after the checks (default: on; off only reports what probe found)");
 
+static bool srgb = true;
+module_param(srgb, bool, 0444);
+MODULE_PARM_DESC(srgb,
+		 "Offer XRGB8888 shown through the pipe's sRGB table (default: on; off offers the boot layer's format)");
+
 static int commit_bank = -1;
 module_param(commit_bank, int, 0444);
 MODULE_PARM_DESC(commit_bank,
@@ -157,6 +188,15 @@ struct h10p {
 	u64 bus_offset;		/* CPU address of bus address 0 */
 	u32 boot_base[H10P_BANKS];
 	u32 boot_stride[H10P_BANKS];
+	u32 boot_format[H10P_BANKS];
+	u32 boot_color[H10P_BANKS];
+
+	/* The plane's format; with srgb, its layer format word. */
+	u32 plane_format;
+	bool srgb;
+	u32 srgb_format;
+	/* Under drm.event_lock: the layer is in the plane's format. */
+	bool layer_srgb;
 	u32 saved_inten;
 
 	/* The bank flips are written to; latched: the first bank follows. */
@@ -212,6 +252,121 @@ static void h10p_write_layer(struct h10p *h10p, unsigned int bank, u32 base,
 {
 	writel(stride, h10p_gp0(h10p, bank, GP_STRIDE));
 	writel(base, h10p_gp0(h10p, bank, GP_BASE));
+}
+
+/*
+ * The sRGB transfer function, from code value to linear light, as iOS
+ * computes it for a layer's table: entry i for code value i / 512, the last
+ * one for 1.125, as unsigned fractions of 2^24 - 1. Generated with
+ * min(round(eotf(x) * 0xffffff), 0x7fffffff), where eotf(x) is x / 12.92 up
+ * to 0.04045 and ((x + 0.055) / 1.055)^2.4 above.
+ */
+static const u32 h10p_srgb_lut[GP_LUT_ENTRIES] = {
+	0x0000000, 0x00009e8, 0x00013d0, 0x0001db9, 0x00027a1, 0x0003189,
+	0x0003b71, 0x000455a, 0x0004f42, 0x000592a, 0x0006312, 0x0006cfa,
+	0x00076e3, 0x00080cb, 0x0008ab3, 0x000949b, 0x0009e84, 0x000a86c,
+	0x000b254, 0x000bc3c, 0x000c624, 0x000d01c, 0x000da6a, 0x000e503,
+	0x000efe7, 0x000fb17, 0x0010693, 0x001125d, 0x0011e74, 0x0012ad9,
+	0x001378c, 0x001448f, 0x00151e2, 0x0015f85, 0x0016d78, 0x0017bbe,
+	0x0018a55, 0x001993e, 0x001a87a, 0x001b80a, 0x001c7ee, 0x001d826,
+	0x001e8b3, 0x001f995, 0x0020acd, 0x0021c5c, 0x0022e42, 0x002407e,
+	0x0025313, 0x0026600, 0x0027945, 0x0028ce4, 0x002a0dc, 0x002b52e,
+	0x002c9db, 0x002dee3, 0x002f446, 0x0030a06, 0x0032021, 0x0033699,
+	0x0034d6e, 0x00364a1, 0x0037c32, 0x0039421, 0x003ac6f, 0x003c51c,
+	0x003de29, 0x003f796, 0x0041163, 0x0042b92, 0x0044621, 0x0046113,
+	0x0047c66, 0x004981c, 0x004b434, 0x004d0b0, 0x004ed90, 0x0050ad3,
+	0x005287b, 0x0054688, 0x00564fa, 0x00583d1, 0x005a30f, 0x005c2b2,
+	0x005e2bd, 0x006032e, 0x0062407, 0x0064547, 0x00666f0, 0x0068901,
+	0x006ab7b, 0x006ce5e, 0x006f1aa, 0x0071561, 0x0073982, 0x0075e0d,
+	0x0078303, 0x007a865, 0x007ce32, 0x007f46c, 0x0081b11, 0x0084223,
+	0x00869a3, 0x008918f, 0x008b9ea, 0x008e2b2, 0x0090be9, 0x009358e,
+	0x0095fa2, 0x0098a26, 0x009b519, 0x009e07d, 0x00a0c50, 0x00a3895,
+	0x00a654a, 0x00a9270, 0x00ac008, 0x00aee12, 0x00b1c8e, 0x00b4b7d,
+	0x00b7adf, 0x00baab4, 0x00bdafc, 0x00c0bb8, 0x00c3ce8, 0x00c6e8c,
+	0x00ca0a5, 0x00cd334, 0x00d0637, 0x00d39b0, 0x00d6d9f, 0x00da204,
+	0x00dd6e0, 0x00e0c33, 0x00e41fc, 0x00e783d, 0x00eaef6, 0x00ee626,
+	0x00f1dcf, 0x00f55f1, 0x00f8e8b, 0x00fc79f, 0x010012c, 0x0103b32,
+	0x01075b3, 0x010b0ae, 0x010ec23, 0x0112814, 0x011647f, 0x011a166,
+	0x011dec9, 0x0121ca7, 0x0125b02, 0x01299d9, 0x012d92e, 0x01318ff,
+	0x013594d, 0x0139a1a, 0x013db64, 0x0141d2c, 0x0145f73, 0x014a238,
+	0x014e57d, 0x0152940, 0x0156d83, 0x015b246, 0x015f789, 0x0163d4d,
+	0x0168391, 0x016ca55, 0x017119b, 0x0175962, 0x017a1ab, 0x017ea76,
+	0x01833c3, 0x0187d92, 0x018c7e4, 0x01912b9, 0x0195e11, 0x019a9ec,
+	0x019f64b, 0x01a432e, 0x01a9096, 0x01ade81, 0x01b2cf2, 0x01b7be7,
+	0x01bcb62, 0x01c1b61, 0x01c6be7, 0x01cbcf3, 0x01d0e85, 0x01d609d,
+	0x01db33c, 0x01e0661, 0x01e5a0e, 0x01eae43, 0x01f02ff, 0x01f5843,
+	0x01fae0f, 0x0200464, 0x0205b41, 0x020b2a7, 0x0210a96, 0x021630e,
+	0x021bc10, 0x022159c, 0x0226fb2, 0x022ca52, 0x023257d, 0x0238133,
+	0x023dd73, 0x0243a3f, 0x0249796, 0x024f579, 0x02553e8, 0x025b2e3,
+	0x026126a, 0x026727f, 0x026d31f, 0x027344d, 0x0279609, 0x027f852,
+	0x0285b28, 0x028be8d, 0x0292280, 0x0298701, 0x029ec11, 0x02a51b0,
+	0x02ab7de, 0x02b1e9c, 0x02b85e9, 0x02bedc5, 0x02c5632, 0x02cbf2f,
+	0x02d28bd, 0x02d92db, 0x02dfd8a, 0x02e68ca, 0x02ed49c, 0x02f40ff,
+	0x02fadf4, 0x0301b7b, 0x0308994, 0x030f840, 0x031677e, 0x031d74f,
+	0x03247b3, 0x032b8ab, 0x0332a36, 0x0339c55, 0x0340f07, 0x034824e,
+	0x034f629, 0x0356a99, 0x035df9e, 0x0365537, 0x036cb66, 0x037422a,
+	0x037b984, 0x0383174, 0x038a9fa, 0x0392316, 0x0399cc9, 0x03a1712,
+	0x03a91f2, 0x03b0d69, 0x03b8978, 0x03c061e, 0x03c835b, 0x03d0131,
+	0x03d7f9f, 0x03dfea5, 0x03e7e44, 0x03efe7b, 0x03f7f4b, 0x04000b5,
+	0x04082b8, 0x0410554, 0x041888a, 0x0420c5a, 0x04290c4, 0x04315c9,
+	0x0439b68, 0x04421a2, 0x044a877, 0x0452fe7, 0x045b7f2, 0x0464099,
+	0x046c9dc, 0x04753ba, 0x047de35, 0x048694c, 0x048f4ff, 0x0498150,
+	0x04a0e3d, 0x04a9bc7, 0x04b29ef, 0x04bb8b4, 0x04c4817, 0x04cd818,
+	0x04d68b7, 0x04df9f4, 0x04e8bd0, 0x04f1e4a, 0x04fb163, 0x050451b,
+	0x050d973, 0x0516e6a, 0x0520400, 0x0529a37, 0x053310d, 0x053c883,
+	0x054609a, 0x054f952, 0x05592aa, 0x0562ca3, 0x056c73e, 0x057627a,
+	0x057fe57, 0x0589ad6, 0x05937f6, 0x059d5b9, 0x05a741f, 0x05b1326,
+	0x05bb2d0, 0x05c531d, 0x05cf40d, 0x05d95a1, 0x05e37d7, 0x05edab1,
+	0x05f7e2f, 0x0602251, 0x060c717, 0x0616c81, 0x0621290, 0x062b943,
+	0x063609b, 0x0640899, 0x064b13b, 0x0655a83, 0x0660470, 0x066af03,
+	0x0675a3c, 0x068061b, 0x068b2a0, 0x0695fcc, 0x06a0d9f, 0x06abc18,
+	0x06b6b38, 0x06c1b00, 0x06ccb6e, 0x06d7c85, 0x06e2e42, 0x06ee0a8,
+	0x06f93b6, 0x070476c, 0x070fbcb, 0x071b0d2, 0x0726682, 0x0731cdb,
+	0x073d3dd, 0x0748b88, 0x07543dc, 0x075fcdb, 0x076b683, 0x07770d5,
+	0x0782bd1, 0x078e778, 0x079a3c9, 0x07a60c4, 0x07b1e6b, 0x07bdcbc,
+	0x07c9bb9, 0x07d5b61, 0x07e1bb5, 0x07edcb4, 0x07f9e5f, 0x08060b7,
+	0x08123ba, 0x081e76a, 0x082abc6, 0x08370cf, 0x0843685, 0x084fce8,
+	0x085c3f8, 0x0868bb6, 0x0875421, 0x0881d3a, 0x088e701, 0x089b176,
+	0x08a7c99, 0x08b486b, 0x08c14eb, 0x08ce219, 0x08daff7, 0x08e7e84,
+	0x08f4dc0, 0x0901dab, 0x090ee46, 0x091bf91, 0x092918c, 0x0936436,
+	0x0943791, 0x0950b9c, 0x095e058, 0x096b5c5, 0x0978be2, 0x09862b0,
+	0x0993a30, 0x09a1261, 0x09aeb43, 0x09bc4d8, 0x09c9f1e, 0x09d7a16,
+	0x09e55c0, 0x09f321c, 0x0a00f2b, 0x0a0eced, 0x0a1cb62, 0x0a2aa89,
+	0x0a38a64, 0x0a46af2, 0x0a54c33, 0x0a62e28, 0x0a710d1, 0x0a7f42e,
+	0x0a8d83f, 0x0a9bd04, 0x0aaa27d, 0x0ab88ab, 0x0ac6f8e, 0x0ad5726,
+	0x0ae3f72, 0x0af2874, 0x0b0122c, 0x0b0fc99, 0x0b1e7bb, 0x0b2d393,
+	0x0b3c022, 0x0b4ad66, 0x0b59b61, 0x0b68a12, 0x0b7797a, 0x0b86999,
+	0x0b95a6e, 0x0ba4bfb, 0x0bb3e3f, 0x0bc313a, 0x0bd24ed, 0x0be1957,
+	0x0bf0e7a, 0x0c00454, 0x0c0fae6, 0x0c1f231, 0x0c2ea34, 0x0c3e2f0,
+	0x0c4dc65, 0x0c5d693, 0x0c6d179, 0x0c7cd19, 0x0c8c973, 0x0c9c685,
+	0x0cac452, 0x0cbc2d8, 0x0ccc219, 0x0cdc213, 0x0cec2c8, 0x0cfc437,
+	0x0d0c661, 0x0d1c946, 0x0d2cce5, 0x0d3d140, 0x0d4d656, 0x0d5dc27,
+	0x0d6e2b3, 0x0d7e9fb, 0x0d8f200, 0x0d9fabf, 0x0db043c, 0x0dc0e74,
+	0x0dd1969, 0x0de251a, 0x0df3188, 0x0e03eb3, 0x0e14c9a, 0x0e25b3f,
+	0x0e36aa1, 0x0e47ac1, 0x0e58b9e, 0x0e69d39, 0x0e7af92, 0x0e8c2a9,
+	0x0e9d67e, 0x0eaeb11, 0x0ec0063, 0x0ed1673, 0x0ee2d42, 0x0ef44d0,
+	0x0f05d1d, 0x0f17629, 0x0f28ff5, 0x0f3aa80, 0x0f4c5ca, 0x0f5e1d4,
+	0x0f6fe9f, 0x0f81c29, 0x0f93a74, 0x0fa597e, 0x0fb794a, 0x0fc99d6,
+	0x0fdbb23, 0x0fedd30, 0x0ffffff, 0x14eed73,
+};
+
+/* Into both banks while the stage is bypassed, so nothing shows it yet. */
+static void h10p_load_lut(struct h10p *h10p)
+{
+	unsigned int bank, ch, i;
+
+	for (bank = 0; bank < H10P_BANKS; bank++)
+		for (ch = 0; ch < GP_LUT_CHANNELS; ch++)
+			for (i = 0; i < GP_LUT_ENTRIES; i++)
+				writel(h10p_srgb_lut[i],
+				       h10p_gp0(h10p, bank, GP_LUT(ch) + 4 * i));
+}
+
+/* Ahead of the plane's first frame: the format and the sRGB table. */
+static void h10p_write_srgb(struct h10p *h10p, unsigned int bank)
+{
+	writel(GP_COLOR_SRGB, h10p_gp0(h10p, bank, GP_COLOR));
+	writel(h10p->srgb_format, h10p_gp0(h10p, bank, GP_FORMAT));
 }
 
 static bool h10p_flip_shown(struct h10p *h10p, u32 base)
@@ -412,6 +567,10 @@ static void h10p_crtc_atomic_flush(struct drm_crtc *crtc,
 		spin_lock_irqsave(&crtc->dev->event_lock, flags);
 		/* A boundary from before the write must not complete it. */
 		writel(INT_VBI, h10p->regs + H10P_INT_STATUS);
+		if (h10p->srgb && !h10p->layer_srgb) {
+			h10p_write_srgb(h10p, h10p->bank);
+			h10p->layer_srgb = true;
+		}
 		h10p_write_layer(h10p, h10p->bank, h10p->next_base,
 				 h10p->next_stride);
 		if (armed) {
@@ -453,9 +612,17 @@ static void h10p_park(struct h10p *h10p)
 	unsigned int bank;
 
 	spin_lock_irqsave(&h10p->drm.event_lock, flags);
-	for (bank = 0; bank < H10P_BANKS; bank++)
+	for (bank = 0; bank < H10P_BANKS; bank++) {
+		if (h10p->srgb) {
+			writel(h10p->boot_color[bank],
+			       h10p_gp0(h10p, bank, GP_COLOR));
+			writel(h10p->boot_format[bank],
+			       h10p_gp0(h10p, bank, GP_FORMAT));
+		}
 		h10p_write_layer(h10p, bank, h10p->boot_base[bank],
 				 h10p->boot_stride[bank]);
+	}
+	h10p->layer_srgb = false;
 	spin_unlock_irqrestore(&h10p->drm.event_lock, flags);
 	h10p->cur_base = h10p->boot_base[0] & ~H10P_ADDR_TAG;
 }
@@ -687,7 +854,7 @@ static int h10p_take_boot_fb(struct h10p *h10p, struct device_node *fb_np)
 static int h10p_adopt(struct h10p *h10p)
 {
 	struct device *dev = h10p->drm.dev;
-	u32 version, live, size, expect, enable, format[H10P_BANKS];
+	u32 version, live, size, expect, enable;
 	unsigned int bank;
 
 	version = FIELD_GET(H10P_VERSION_ID,
@@ -700,16 +867,19 @@ static int h10p_adopt(struct h10p *h10p)
 		h10p->boot_base[bank] = readl(h10p_gp0(h10p, bank, GP_BASE));
 		h10p->boot_stride[bank] = readl(h10p_gp0(h10p, bank,
 							 GP_STRIDE));
-		format[bank] = readl(h10p_gp0(h10p, bank, GP_FORMAT));
+		h10p->boot_format[bank] = readl(h10p_gp0(h10p, bank,
+							 GP_FORMAT));
+		h10p->boot_color[bank] = readl(h10p_gp0(h10p, bank, GP_COLOR));
 	}
 	enable = readl(h10p_gp0(h10p, 0, GP_ENABLE));
 	size = readl(h10p_gp0(h10p, 0, GP_SRC_SIZE));
 	expect = h10p->mode.hdisplay << 16 | h10p->mode.vdisplay;
 	dev_info(dev,
-		 "pipe version %#x; layer enable %#x, base %#x %#x, stride %u %u, format %#x %#x, size %#x\n",
+		 "pipe version %#x; layer enable %#x, base %#x %#x, stride %u %u, format %#x %#x, colour %#x %#x, size %#x\n",
 		 version, enable, h10p->boot_base[0], h10p->boot_base[1],
 		 h10p->boot_stride[0], h10p->boot_stride[1],
-		 format[0], format[1], size);
+		 h10p->boot_format[0], h10p->boot_format[1],
+		 h10p->boot_color[0], h10p->boot_color[1], size);
 
 	if (!(enable & GP_ENABLE_ON))
 		return dev_err_probe(dev, -ENODEV, "first layer is off\n");
@@ -729,6 +899,21 @@ static int h10p_adopt(struct h10p *h10p)
 
 	h10p->bus_offset = h10p->boot.start - live;
 	h10p->cur_base = live;
+
+	/*
+	 * Only iBoot's 30-bit layer is known to hold linear light; any other
+	 * boot format is offered as it is.
+	 */
+	h10p->plane_format = h10p->format;
+	if (srgb && h10p->format == DRM_FORMAT_XRGB2101010) {
+		h10p->srgb = true;
+		h10p->plane_format = DRM_FORMAT_XRGB8888;
+		h10p->srgb_format = (h10p->boot_format[0] & ~GP_FORMAT_PIXEL) |
+				    GP_FORMAT_RGB |
+				    FIELD_PREP(GP_FORMAT_SIZE, GP_FORMAT_SIZE_32) |
+				    FIELD_PREP(GP_FORMAT_LAYOUT,
+					       GP_FORMAT_LAYOUT_8888);
+	}
 	h10p->saved_inten = readl(h10p->regs + H10P_INT_ENABLE);
 
 	return 0;
@@ -883,12 +1068,12 @@ static int h10p_modeset_init(struct h10p *h10p)
 	drm->mode_config.max_width = H10P_MAX_SIZE;
 	drm->mode_config.max_height = H10P_MAX_SIZE;
 	drm->mode_config.preferred_depth =
-		h10p->format == DRM_FORMAT_XRGB2101010 ? 30 : 24;
+		h10p->plane_format == DRM_FORMAT_XRGB2101010 ? 30 : 24;
 	drm->mode_config.funcs = &h10p_mode_config_funcs;
 	drm->mode_config.helper_private = &h10p_mode_config_helpers;
 
 	ret = drm_universal_plane_init(drm, &h10p->plane, BIT(0),
-				       &h10p_plane_funcs, &h10p->format, 1,
+				       &h10p_plane_funcs, &h10p->plane_format, 1,
 				       h10p_modifiers, DRM_PLANE_TYPE_PRIMARY,
 				       NULL);
 	if (ret)
@@ -966,9 +1151,10 @@ static int h10p_kms_init(struct h10p *h10p, struct platform_device *pdev)
 	if (ret)
 		goto put_fb;
 	if (!takeover) {
-		dev_info(dev, "%ux%u %p4cc adoptable; left to simpledrm (takeover=0)\n",
+		dev_info(dev, "%ux%u %p4cc adoptable as %p4cc, layer format %#x; left to simpledrm (takeover=0)\n",
 			 h10p->mode.hdisplay, h10p->mode.vdisplay,
-			 &h10p->format);
+			 &h10p->format, &h10p->plane_format,
+			 h10p->srgb ? h10p->srgb_format : h10p->boot_format[0]);
 		ret = -ECANCELED;
 		goto put_fb;
 	}
@@ -987,6 +1173,8 @@ static int h10p_kms_init(struct h10p *h10p, struct platform_device *pdev)
 	ret = h10p_calibrate(h10p);
 	if (ret)
 		goto put_fb;
+	if (h10p->srgb)
+		h10p_load_lut(h10p);
 
 	ret = h10p_modeset_init(h10p);
 	if (ret)
