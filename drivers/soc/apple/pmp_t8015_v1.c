@@ -110,8 +110,8 @@ static int apple_pmp_probe(struct platform_device *pdev)
 		return PTR_ERR(pmp->ctl_base);
 
 	res = platform_get_resource_byname(pdev, IORESOURCE_MEM, "sram");
-	if (IS_ERR(res))
-		return PTR_ERR(res);
+	if (!res)
+		return -EINVAL;
 
 	pmp->sram = res;
 	pmp->sram_base = devm_ioremap_resource(&pdev->dev, res);
