@@ -2015,8 +2015,8 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 	 * calibration.
 	 */
 	complete(&z2->boot_irq);
-	dev_info_ratelimited(&z2->spidev->dev, "D21: touch IRQ edge, booted=%d\n",
-			     z2->booted);
+	dev_dbg_ratelimited(&z2->spidev->dev, "D21: touch IRQ edge, booted=%d\n",
+			    z2->booted);
 
 	/*
 	 * Liveness for the no-frames watchdog: an interrupt edge means the
