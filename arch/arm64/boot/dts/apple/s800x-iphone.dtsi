@@ -174,7 +174,7 @@
 
 /*
  * Apple's A9 iPhone AOP firmware (aopfw-s8000aop) serves the accelerometer,
- * gyroscope and pressure sensor.
+ * gyroscope, compass and pressure sensor.
  */
 &aop {
 	firmware-name = "apple/aop-s8000.bin", "apple/aop-s8000-ext.bin";
@@ -197,6 +197,19 @@
 };
 
 &aop_gyro {
+	mount-matrix = "1", "0", "0",
+		       "0", "1", "0",
+		       "0", "0", "1";
+};
+
+/*
+ * The firmware turns the field onto the device's axes by the unit's own
+ * compass-orientation, which the boot loader copies from the ADT, so the
+ * matrix holds for every A9 iPhone. Without that property the field stays
+ * on the sensor's axes; on an iPhone 6s Plus (compass-orientation
+ * diag(-1, 1, -1)) those were measured to need diag(-1, 1, -1) here.
+ */
+&aop_compass {
 	mount-matrix = "1", "0", "0",
 		       "0", "1", "0",
 		       "0", "0", "1";
