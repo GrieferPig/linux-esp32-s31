@@ -44,3 +44,22 @@ config DRM_APPLE_ADBE_H4
 	  boards rely on it to bring the picture back on wake.
 
 	  If M is selected, the module is called apple_adbe_h4_drm.
+
+config DRM_APPLE_ADBE_H10P
+	tristate "DRM support for the Apple A11 display pipe"
+	depends on DRM && OF && ARM64 && MMU
+	depends on ARCH_APPLE || COMPILE_TEST
+	select APERTURE_HELPERS
+	select DRM_CLIENT_SELECTION
+	select DRM_GEM_DMA_HELPER
+	select DRM_KMS_HELPER
+	help
+	  KMS driver for the display pipe (disp0) of the Apple A11 SoC
+	  (T8015), as used in the iPhone 8, 8 Plus and X. It adopts the
+	  mode the bootloader leaves running, takes the display over from
+	  simpledrm once it has checked that the pipe scans out the boot
+	  framebuffer through a bypassed DART, and adds page flips and
+	  vblank interrupts. It never programs timings, clocks or the MIPI
+	  DSI link, and leaves the display to simpledrm if a check fails.
+
+	  If M is selected, the module is called apple_adbe_h10p_drm.

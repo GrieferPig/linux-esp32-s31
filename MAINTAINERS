@@ -2164,6 +2164,7 @@ M:	Dugs <dugahol@protonmail.com>
 L:	dri-devel@lists.freedesktop.org
 S:	Maintained
 F:	Documentation/devicetree/bindings/display/apple,t8015-display-pipe.yaml
+F:	drivers/gpu/drm/adbe/adbe_h10p.c
 
 APPLETALK NETWORK LAYER
 L:	netdev@vger.kernel.org
