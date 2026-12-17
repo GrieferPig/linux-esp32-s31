@@ -2159,6 +2159,12 @@ F:	drivers/iio/pressure/apple_aop_pressure.c
 F:	drivers/soc/apple/aop.c
 F:	include/linux/soc/apple/aop.h
 
+APPLE T8015 DISPLAY PIPE DRIVER
+M:	Dugs <dugahol@protonmail.com>
+L:	dri-devel@lists.freedesktop.org
+S:	Maintained
+F:	Documentation/devicetree/bindings/display/apple,t8015-display-pipe.yaml
+
 APPLETALK NETWORK LAYER
 L:	netdev@vger.kernel.org
 S:	Obsolete

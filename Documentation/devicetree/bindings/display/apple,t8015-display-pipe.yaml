@@ -1,0 +1,90 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/display/apple,t8015-display-pipe.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A11 display pipe (disp0)
+
+maintainers:
+  - Dugs <dugahol@protonmail.com>
+
+description: |
+  The display subsystem of the Apple A11 SoC (T8015), called "disp0" with
+  the compatible "disp0,t8015" in the Apple device tree. Unlike the A8 to
+  A10 pipe it has no parameter FIFO: its blocks, two layer pipes (GenPipe)
+  among them, are plain registers in one window, which holds a second bank
+  of the same registers 2 MiB above the first. The bootloader leaves the
+  pipe, the MIPI DSI link and the panel running, with the layer reading
+  memory through the display DART (dart-disp0) in bypass. The DART and the
+  SMMU in front of it are listed here and only read, to check that the
+  scanout bypasses translation.
+
+properties:
+  compatible:
+    const: apple,t8015-display-pipe
+
+  reg:
+    items:
+      - description:
+          The pipe's window, with both register banks, the interrupt
+          registers and the layer pipes
+      - description: The display DART (dart-disp0)
+      - description: The SMMU in front of the display DART
+
+  reg-names:
+    items:
+      - const: disp
+      - const: dart
+      - const: smmu
+
+  interrupts:
+    minItems: 1
+    items:
+      - description:
+          Pipe interrupt; carries vblank, swap completion and pipe errors
+      - description: Second pipe interrupt, with the same status
+      - description: Third pipe interrupt, with the same status
+      - description: Fourth pipe interrupt, with the same status
+      - description: Fifth pipe interrupt, with the same status
+
+  power-domains:
+    items:
+      - description: Display pipe back end (disp0_be)
+      - description: MIPI DSI transmitter (mipi_dsi)
+      - description: Display pixel processing (disp0_ppp)
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - power-domains
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        display-controller@218000000 {
+            compatible = "apple,t8015-display-pipe";
+            reg = <0x2 0x18000000 0x0 0x2a6000>,
+                  <0x2 0x18704000 0x0 0x4000>,
+                  <0x2 0x18700000 0x0 0x4000>;
+            reg-names = "disp", "dart", "smmu";
+            interrupt-parent = <&aic>;
+            interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 218 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 219 IRQ_TYPE_LEVEL_HIGH>,
+                         <AIC_IRQ 216 IRQ_TYPE_LEVEL_HIGH>;
+            power-domains = <&ps_disp0_be>, <&ps_mipi_dsi>, <&ps_disp0_ppp>;
+        };
+    };
+...
