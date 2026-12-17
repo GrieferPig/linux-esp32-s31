@@ -11,18 +11,20 @@
  * at an offset that depends on the sensor:
  *
  *   Redbird	(VD6286)	0x28
+ *   FireFish	(CT709)		0x1d
  *   FireFish2	(CT720)		0x1d
  *   IceFish	(CT721)		0x25
  *   IceFish2	(CT723)		0x25 (assumed to match IceFish)
  *
- * The CT720 and CT721 report without a calibration only in test mode
+ * The CT709, CT720 and CT721 report without a calibration only in test mode
  * (property 0xd), with the raw counts of their colour channels in the
- * report and no lux. In test mode the CT720 takes its gain from property 7
- * (bit n for gain 2^n, at most 2^9); the driver keeps the clear count
- * between 400 and 40000 with it and offers the clear count normalised to
- * gain 2^11 and 256 integration cycles of 2.78 ms as illuminance, with a
- * scale that defaults to 0.002 lux and can be set to a measured one. The
- * report interval sets the CT720's integration time: 256 cycles at most.
+ * report and no lux. In test mode the CT709 and CT720 take their gain from
+ * property 7 (bit n for gain 2^n, at most 2^8 on CT709 and 2^9 on CT720);
+ * the driver keeps the clear count between 400 and 40000 with it and offers
+ * the clear count normalised to gain 2^11 and 256 integration cycles of
+ * 2.78 ms as illuminance, with a scale that defaults to 0.002 lux and can
+ * be set to a measured one. The report interval sets their integration
+ * time: 256 cycles at most.
  */
 
 #include <linux/completion.h>
@@ -75,6 +77,7 @@
 #define AOP_ALS_CT720_INTEGRATION	0x2f	/* le32, microseconds */
 #define AOP_ALS_CT720_CYCLE_NS		2780000
 #define AOP_ALS_CT720_MAX_US		(256 * AOP_ALS_CT720_CYCLE_NS / 1000)
+#define AOP_ALS_CT709_GAIN_MAX		8
 #define AOP_ALS_CT720_GAIN_MAX		9
 #define AOP_ALS_CT720_GAIN_DEFAULT	6
 #define AOP_ALS_CT720_GAIN_REF		11
@@ -92,14 +95,16 @@ struct apple_aop_als_sensor {
 	unsigned int report_len;
 	unsigned int cal_len;
 	unsigned int max_us;
-	/* CT720: the gain in test mode is the driver's to set */
-	bool gain_control;
+	/* CT709/CT720: max gain exponent (2^n) in test mode, 0 if none */
+	unsigned int gain_max;
 };
 
 static const struct apple_aop_als_sensor apple_aop_als_sensors[] = {
 	{ "Redbird", 0x28, .max_us = AOP_ALS_MAX_US },
+	{ "FireFish", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
+	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT709_GAIN_MAX },
 	{ "FireFish2", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
-	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, true },
+	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX },
 	{ "IceFish", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
 	  AOP_ALS_CT721_CAL_LEN, AOP_ALS_MAX_US },
 	{ "IceFish2", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
@@ -172,7 +177,7 @@ static void apple_aop_als_report(void *cookie, u16 subtype, const void *data, si
 	/* A calibrated CT720 reports lux as it always has; test mode, raw counts */
 	if (len < als->sensor->lux_offset + sizeof(u32) ||
 	    (als->sensor->num_raw &&
-	     (!als->sensor->gain_control || !als->calibrated) &&
+	     (!als->sensor->gain_max || !als->calibrated) &&
 	     (len < als->sensor->report_len || report[0] != AOP_ALS_CT72X_REPORT_ID))) {
 		dev_dbg_ratelimited(als->dev, "invalid ALS report (%zu bytes)\n", len);
 		return;
@@ -182,7 +187,7 @@ static void apple_aop_als_report(void *cookie, u16 subtype, const void *data, si
 	for (i = 0; len >= als->sensor->report_len && i < als->sensor->num_raw; i++)
 		als->raw[i] = get_unaligned_le32(report + AOP_ALS_CT72X_RAW_OFFSET +
 						 i * sizeof(u32));
-	if (als->sensor->gain_control && !als->calibrated) {
+	if (als->sensor->gain_max && !als->calibrated) {
 		als->gain = get_unaligned_le16(report + AOP_ALS_CT720_GAIN);
 		als->integration_us = get_unaligned_le32(report + AOP_ALS_CT720_INTEGRATION);
 	}
@@ -191,7 +196,7 @@ static void apple_aop_als_report(void *cookie, u16 subtype, const void *data, si
 	complete_all(&als->sample_ready);
 	spin_unlock_irqrestore(&als->sample_lock, flags);
 
-	if (als->sensor->gain_control && !als->calibrated)
+	if (als->sensor->gain_max && !als->calibrated)
 		schedule_work(&als->gain_work);
 }
 
@@ -214,8 +219,8 @@ static void apple_aop_als_gain_work(struct work_struct *work)
 		return;
 	if (clear > 40000 && index > 0)
 		index = index > 2 ? index - 2 : 0;
-	else if (clear < 400 && index < AOP_ALS_CT720_GAIN_MAX)
-		index = min_t(unsigned int, index + 2, AOP_ALS_CT720_GAIN_MAX);
+	else if (clear < 400 && index < als->sensor->gain_max)
+		index = min_t(unsigned int, index + 2, als->sensor->gain_max);
 	if (index == als->gain_index)
 		return;
 
@@ -482,7 +487,7 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 	if (!len || len > AOP_ALS_CAL_MAX)
 		return -EINVAL;
 	/* The CT720's calibration goes in as it always has */
-	if (!als->sensor->gain_control && als->sensor->cal_len && len != als->sensor->cal_len)
+	if (!als->sensor->gain_max && als->sensor->cal_len && len != als->sensor->cal_len)
 		return -EINVAL;
 	if (als->sensor->num_raw == AOP_ALS_CT721_NUM_CHANNELS &&
 	    blob[AOP_ALS_CT721_CAL_CHANNELS] != AOP_ALS_CT721_NUM_CHANNELS)
@@ -608,7 +613,7 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, ret, "failed to set test mode\n");
 
 		/* Test mode has just set the reference gain; ask for ours */
-		if (als->sensor->gain_control && !als->calibrated) {
+		if (als->sensor->gain_max && !als->calibrated) {
 			ret = apple_aop_als_set_u32(als, AOP_ALS_PROP_GAIN,
 						    BIT(als->gain_index));
 			if (ret)
@@ -629,7 +634,7 @@ static int apple_aop_als_probe(struct platform_device *pdev)
 	indio_dev->info = &apple_aop_als_info;
 	indio_dev->channels = apple_aop_als_channels;
 	indio_dev->num_channels = 1;
-	if (als->sensor->gain_control && !als->calibrated) {
+	if (als->sensor->gain_max && !als->calibrated) {
 		indio_dev->channels = apple_aop_als_ct720_channels;
 		indio_dev->num_channels = ARRAY_SIZE(apple_aop_als_ct720_channels);
 	} else if (als->sensor->num_raw) {
@@ -673,6 +678,7 @@ static int apple_aop_als_suspend(struct device *dev)
 static DEFINE_SIMPLE_DEV_PM_OPS(apple_aop_als_pm_ops, apple_aop_als_suspend, NULL);
 
 static const struct of_device_id apple_aop_als_of_match[] = {
+	{ .compatible = "apple,t8015-aop-als" },
 	{ .compatible = "apple,t8020-aop-als" },
 	{ }
 };
