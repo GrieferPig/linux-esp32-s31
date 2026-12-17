@@ -161,3 +161,4 @@ module_platform_driver(apple_pmp_driver);
 MODULE_AUTHOR("Nick Chan <towinchenmi@gmail.com>");
 MODULE_LICENSE("Dual MIT/GPL");
 MODULE_DESCRIPTION("Apple T8015 PMP driver");
+MODULE_FIRMWARE("apple/pmp-t8015.bin");
