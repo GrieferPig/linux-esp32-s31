@@ -1345,6 +1345,24 @@ static void apple_asp_rtkit_recv(void *cookie, u8 endpoint, u64 message)
 	apple_asp_handle_cq(asp, tag, status);
 }
 
+/*
+ * Complete commands here: a message passed to the worker thread is lost if
+ * its allocation fails, and the command would never end.
+ */
+static bool apple_asp_rtkit_recv_early(void *cookie, u8 endpoint, u64 message)
+{
+	struct apple_asp *asp = cookie;
+	u8 tag = FIELD_GET(ASP_COMPLETION_TAG, message);
+
+	if (endpoint != asp->ep || asp->init_ret < 0 ||
+	    FIELD_GET(ASP_MSG_TYPE, message) != ASP_MSG_TYPE_COMPLETE ||
+	    tag >= ASP_NUM_TAGS)
+		return false;
+
+	apple_asp_handle_cq(asp, tag, FIELD_GET(ASP_COMPLETION_STATUS, message));
+	return true;
+}
+
 static void apple_asp_rtkit_epmap_done(void *cookie)
 {
 	struct apple_asp *asp = cookie;
@@ -1373,6 +1391,7 @@ static void apple_asp_rtkit_epmap_done(void *cookie)
 static const struct apple_rtkit_ops apple_asp_rtkit_ops = {
 	.crashed = apple_asp_rtkit_crashed,
 	.recv_message = apple_asp_rtkit_recv,
+	.recv_message_early = apple_asp_rtkit_recv_early,
 	.epmap_done = apple_asp_rtkit_epmap_done,
 };
 
