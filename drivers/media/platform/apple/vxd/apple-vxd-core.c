@@ -5,7 +5,7 @@
  * Copyright (c) 2026 Berkay Kösebay <brkosebay@users.noreply.github.com>
  *
  * Probe powers the vdec domain, maps the 1 MiB register window, reads the
- * core identity and asks for the firmware file (DEVA, or FSA on the A8).
+ * core identity and asks for the firmware file (FSA on A7/A8, DEVA later).
  * The V4L2 decoder is registered once that file is loaded; the firmware
  * boots on demand when a decode job runs and is torn down on runtime
  * suspend (apple-vxd-fw.c).
@@ -514,6 +514,16 @@ static const struct apple_vxd_comms msvdx_comms = {
 	.irq_msg	= VXD_MSVDX_IRQ_MTX,
 };
 
+static const struct apple_vxd_variant s5l8960x_vxd_variant = {
+	.comms		= &msvdx_comms,
+	.fw_name	= APPLE_VXD_FSA_FW_NAME,
+	.vxd_version	= 4,
+	.sg_frames	= true,
+	.msvdx		= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 1,
+};
+
 /*
  * The A8 core: one pipe, H.264 only (AppleVXD393 has no other codec unit),
  * the FSA image written into MTX RAM.
@@ -585,6 +595,7 @@ static const struct apple_vxd_variant t8010_vxd_variant = {
 };
 
 static const struct of_device_id apple_vxd_of_match[] = {
+	{ .compatible = "apple,s5l8960x-vxd", .data = &s5l8960x_vxd_variant },
 	{ .compatible = "apple,t7000-vxd", .data = &t7000_vxd_variant },
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
 	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },
