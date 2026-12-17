@@ -43,6 +43,16 @@
 	 * found no misc/system partition and did not hand over (test 199).
 	 */
 	aliases {
+		/*
+		 * Fixed I2C bus numbers, as on the stock 4.14 kernel: without
+		 * them the buses were numbered in probe order, which changed
+		 * between boots (the MT6370 on i2c-3 instead of i2c-0, test 480),
+		 * and sysfs paths that name a bus number lost their labels.
+		 */
+		i2c0 = &i2c0;
+		i2c1 = &i2c1;
+		i2c2 = &i2c2;
+		i2c3 = &i2c3;
 		mmc0 = &mmc0;
 		mmc1 = &mmc1;
 		serial0 = &uart0;
