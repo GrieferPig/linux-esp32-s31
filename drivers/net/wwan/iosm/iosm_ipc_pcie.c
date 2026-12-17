@@ -275,6 +275,8 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 	ipc_pcie->dev = &pci->dev;
 	ipc_pcie->is_apple_ice18 = of_device_is_compatible(ipc_pcie->dev->of_node,
 							   "apple,ice18");
+	ipc_pcie->is_apple_ice16 = of_device_is_compatible(ipc_pcie->dev->of_node,
+							   "apple,ice16");
 
 	/* Set the driver specific data. */
 	pci_set_drvdata(pci, ipc_pcie);
@@ -332,7 +334,7 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 		goto imem_init_fail;
 	}
 
-	if (ipc_pcie_is_xmm7480(ipc_pcie) &&
+	if (ipc_pcie_uses_xmmboot(ipc_pcie) &&
 	    test_bit(IOSM_DEVLINK_INIT, &ipc_pcie->imem->flag)) {
 		ret = ipc_xmmboot_register(ipc_pcie->imem);
 		if (ret) {

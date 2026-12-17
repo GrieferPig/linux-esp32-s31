@@ -443,7 +443,7 @@ struct iosm_devlink *ipc_devlink_init(struct iosm_imem *ipc_imem)
 	if (ipc_chnl_cfg_get(&chnl_cfg_flash, IPC_MEM_CTRL_CHL_ID_7) < 0)
 		return NULL;
 
-	if (ipc_pcie_is_xmm7480(ipc_imem->pcie)) {
+	if (ipc_pcie_uses_xmmboot(ipc_imem->pcie)) {
 		ipc_devlink = kzalloc_obj(*ipc_devlink);
 		if (!ipc_devlink)
 			return NULL;
