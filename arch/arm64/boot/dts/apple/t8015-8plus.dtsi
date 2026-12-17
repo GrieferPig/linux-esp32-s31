@@ -217,3 +217,11 @@
 	firmware-name = "apple/isp-t8015-d21.bin";
 	status = "okay";
 };
+
+/*
+ * The display pipe as iBoot leaves it: a 1080x1920 x2r10g10b10 layer in
+ * bypass. Its driver checks that before it takes over from simpledrm.
+ */
+&disp0 {
+	status = "okay";
+};

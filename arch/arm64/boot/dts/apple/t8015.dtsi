@@ -555,6 +555,27 @@
 			reg = <0x2 0x32000000 0 0x8c000>;
 		};
 
+		/*
+		 * The display pipe, with the display DART and its SMMU after
+		 * it, which the driver only reads to check for bypass.
+		 */
+		disp0: display-controller@218000000 {
+			compatible = "apple,t8015-display-pipe";
+			reg = <0x2 0x18000000 0x0 0x2a6000>,
+			      <0x2 0x18704000 0x0 0x4000>,
+			      <0x2 0x18700000 0x0 0x4000>;
+			reg-names = "disp", "dart", "smmu";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 220 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 217 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 218 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 219 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 216 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_disp0_be>, <&ps_mipi_dsi>,
+					<&ps_disp0_ppp>;
+			status = "disabled";
+		};
+
 		dsi_bl: backlight@218400000 {
 			compatible = "apple,t8015-dsi-bl", "apple,dsi-bl";
 			reg = <0x2 0x18400000 0x0 0x100>;
