@@ -2916,6 +2916,13 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 			dev_warn(isp->dev, "channel %u: AE rate %u..%u fps not taken\n", ch,
 				 m->max_fps / 2, m->max_fps);
 	}
+	if (!ret && v->cam->af) {
+		u32 af_en[2] = { ch, 1 };
+
+		if (isp_cmd_simple(isp, CMD_CH_AF_CONTINUOUS, 0x10, af_en, 2, NULL) ||
+		    isp_cmd_simple(isp, CMD_CH_AF_ONE_SHOT, 0xc, &ch, 1, NULL))
+			dev_warn(isp->dev, "channel %u: continuous AF not taken\n", ch);
+	}
 	return ret;
 }
 
@@ -5267,11 +5274,67 @@ static const struct isp_soc isp_t7001 = {
  * driver (linux#231) booted it the A8X's way: the A7's CPU window, the A8's
  * PMU gates, no pre-boot writes and a 3 MB firmware buffer. The reference
  * clock registers are the kext's version 4 ones, as on the A8X; their
- * setting is ADT ISPC byte 0x28, the A7's. The iPhones'
- * sensors have a supply of their own (ADT cam_avdd_ldo). Untested here: the
- * modes are the A7's, so a larger preset is cropped at its top left.
+ * setting is ADT ISPC byte 0x28, the A7's. The iPhones' sensors have supplies
+ * of their own (ADT cam_avdd_ldo and focus_ldo); the 6 Plus (0x1a) uses its
+ * IMX237 / IMX190 mode tables, while the other A8 boards fall back to the
+ * A7's.
  */
 static const char * const isp_t7000_rails[] = { "cam-avdd", "cam-focus" };
+
+#define T7000_MODE(w, h, preset, fps, pw, ph, win, raw, ...)	\
+	{ w, h, preset, fps, win, raw, ##__VA_ARGS__, .crop_w = pw, .crop_h = ph }
+
+/*
+ * iPhone 6 Plus (N56, platform 0x1a):
+ * Rear IMX237 (0x237, 8 MP) presets from Athena firmware:
+ *   0: 3264x2448 @ 30 fps (full 8 MP 4:3)
+ *   4: 1632x916  @ 120 fps (2x2 binned 16:9)
+ *  10: 3264x1836 @ 30 fps (full 16:9)
+ *  11: 1632x1224 @ 60 fps (2x2 binned 4:3)
+ * Front IMX190 (0x190) presets from Athena firmware:
+ *   0: 1376x968  @ 60 fps (4:3)
+ *   4: 1376x776  @ 30 fps (16:9)
+ */
+static const struct isp_mode isp_t7000_n56_rear_modes[] = {
+	T7000_MODE(1920, 1080, 10, 30, 3264, 1836, 192, 80),
+	T7000_MODE(1280, 720, 4, 30, 1632, 916, 192, 32),
+	T7000_MODE(640, 360, 4, 30, 1632, 916, 192, 32),
+	T7000_MODE(1632, 916, 4, 30, 1632, 916, 192, 32, .unlisted = true),
+	T7000_MODE(1600, 1200, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(1296, 972, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(1024, 768, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(640, 480, 11, 30, 1632, 1224, 192, 32),
+	T7000_MODE(1632, 1224, 11, 30, 1632, 1224, 192, 32, .unlisted = true),
+	T7000_MODE(3264, 2448, 0, 30, 3264, 2448, 224, 112),
+};
+
+static const struct isp_mode isp_t7000_n56_front_modes[] = {
+	T7000_MODE(1280, 720, 4, 30, 1376, 776, 192, 32),
+	T7000_MODE(640, 360, 4, 30, 1376, 776, 192, 32),
+	T7000_MODE(1376, 776, 4, 30, 1376, 776, 192, 32, .unlisted = true),
+	T7000_MODE(1280, 960, 0, 30, 1376, 968, 192, 32),
+	T7000_MODE(1024, 768, 0, 30, 1376, 968, 192, 32),
+	T7000_MODE(640, 480, 0, 30, 1376, 968, 192, 32),
+};
+
+static const struct isp_cam isp_t7000_n56_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_t7000_n56_rear_modes,
+	  .n_modes = ARRAY_SIZE(isp_t7000_n56_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
+	  .modes = isp_t7000_n56_front_modes,
+	  .n_modes = ARRAY_SIZE(isp_t7000_n56_front_modes) },
+};
+
+/*
+ * The tables are chosen by the ADT isp sensor-type. The iPhone 6 (N61)
+ * reports 0x2a, not the 6 Plus's 0x1a (t7000-n61.dts, t7000-n56.dts), and
+ * which sensor that is, with which presets, is not known: it keeps the A7's
+ * table, which streams on it, until its sensor's presets are read.
+ */
+static const struct isp_board isp_t7000_boards[] = {
+	{ 0x1a, isp_t7000_n56_cams, ARRAY_SIZE(isp_t7000_n56_cams) },
+};
 
 static const struct isp_soc isp_t7000 = {
 	.name = "t7000-isp",
@@ -5297,6 +5360,8 @@ static const struct isp_soc isp_t7000 = {
 	.model = "T7000",
 	.cams = isp_s5l8960x_cams,
 	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
+	.boards = isp_t7000_boards,
+	.n_boards = ARRAY_SIZE(isp_t7000_boards),
 	.a8_stream = true,
 	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
 	.chan_pools = 15,
