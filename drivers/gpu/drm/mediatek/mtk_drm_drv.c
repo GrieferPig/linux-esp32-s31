@@ -346,6 +346,7 @@ static const struct mtk_mmsys_driver_data mt8195_vdosys1_driver_data = {
 };
 
 static const struct mtk_mmsys_driver_data mt8365_mmsys_driver_data = {
+	.stop_dsi_before_input = true,
 	.mmsys_dev_num = 1,
 };
 

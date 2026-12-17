@@ -446,10 +446,24 @@ static void mtk_crtc_ddp_hw_fini(struct mtk_crtc *mtk_crtc)
 {
 	struct drm_device *drm = mtk_crtc->base.dev;
 	struct drm_crtc *crtc = &mtk_crtc->base;
+	unsigned int count = mtk_crtc->ddp_comp_nr;
 	unsigned long flags;
 	int i;
 
-	for (i = 0; i < mtk_crtc->ddp_comp_nr; i++) {
+	/*
+	 * MT8365: cutting off the pixel stream while DSI is still running
+	 * leaves the right edge of each line at the start of the next one
+	 * after unblank. The final vblank has already been handled here.
+	 * Stop DSI first so it can finish its last frame while its input is
+	 * still active.
+	 */
+	if (mtk_crtc->mmsys_priv->data->stop_dsi_before_input &&
+	    count > 2 && mtk_crtc->ddp_comp[count - 1]->id == DDP_COMPONENT_DSI0) {
+		count--;
+		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[count]);
+	}
+
+	for (i = 0; i < count; i++) {
 		mtk_ddp_comp_stop(mtk_crtc->ddp_comp[i]);
 		if (i == 1)
 			mtk_ddp_comp_bgclr_in_off(mtk_crtc->ddp_comp[i]);

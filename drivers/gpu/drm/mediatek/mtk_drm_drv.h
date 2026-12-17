@@ -44,6 +44,7 @@ struct mtk_mmsys_driver_data {
 	unsigned int num_conn_routes;
 
 	bool shadow_register;
+	bool stop_dsi_before_input;
 	unsigned int mmsys_id;
 	unsigned int mmsys_dev_num;
 
