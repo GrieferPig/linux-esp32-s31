@@ -768,6 +768,10 @@
 				compatible = "apple,s8000-aop-gyro";
 			};
 
+			aop_compass: compass {
+				compatible = "apple,s8000-aop-compass";
+			};
+
 			aop_pressure: pressure {
 				compatible = "apple,s8000-aop-pressure";
 			};
