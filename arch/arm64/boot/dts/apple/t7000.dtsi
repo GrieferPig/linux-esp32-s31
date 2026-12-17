@@ -147,6 +147,12 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200000000 {
+			compatible = "apple,t7000-mcc";
+			reg = <0x2 0x00000000 0x0 0x200000>;
+			apple,power-config = <0x11>;
+		};
+
 		gpu: gpu@201000000 {
 			compatible = "apple,t7000-gpu";
 			reg = <0x2 0x01000000 0x0 0x100000>,

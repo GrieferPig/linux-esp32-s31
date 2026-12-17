@@ -399,3 +399,7 @@
 &dart_isp {
 	status = "okay";
 };
+
+&mcc {
+	apple,power-config = <0x15>;
+};

@@ -129,6 +129,11 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200000000 {
+			compatible = "apple,s5l8960x-mcc";
+			reg = <0x2 0x00000000 0x0 0x10000>;
+		};
+
 		/*
 		 * The G6430 (Apple's G3). Registers, interrupts and power
 		 * gate as Apple's device trees give them (sgx, gpu,s5l8960x):

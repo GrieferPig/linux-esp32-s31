@@ -162,6 +162,12 @@
 		nonposted-mmio;
 		ranges;
 
+		mcc: memory-controller@200000000 {
+			compatible = "apple,t7001-mcc", "apple,t7000-mcc";
+			reg = <0x2 0x00000000 0x0 0x200000>;
+			apple,power-config = <0x11>;
+		};
+
 		/*
 		 * No power-domains, as the A8's GPU: the driver switches ps_gfx
 		 * itself after its PMGR stores (genpd would power it on at attach,
