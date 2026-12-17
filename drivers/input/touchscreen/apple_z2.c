@@ -145,7 +145,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 /*
  * Some iPhone 7 Plus replacement panels never raise the boot interrupt and
  * answer the HBPP readiness poll only on the third try, about 130 ms after
- * the first: poll for up to half a second.
+ * the first: poll for up to half a second. The iPhone 7 (D10, D101) runs on
+ * the same backend (apple_z2_is_iphone7_plus()), so its panels get it too.
  */
 #define APPLE_Z2_IPHONE7_READY_POLLS     10
 #define APPLE_Z2_IPHONE7_READY_POLL_MS   50
@@ -5578,7 +5579,7 @@ static int apple_z2_boot(struct apple_z2 *z2)
 
 	/*
 	 * The iPad 8's bootloader may not interrupt, nor may the controller of
-	 * some iPhone 7 Plus replacement panels; HBPP readiness decides.
+	 * some iPhone 7 and 7 Plus replacement panels; HBPP readiness decides.
 	 */
 	if (!wait_for_completion_timeout(&z2->boot_irq,
 					 msecs_to_jiffies(z2->boot_timeout_ms)) &&
