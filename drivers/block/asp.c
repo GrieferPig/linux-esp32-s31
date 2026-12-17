@@ -1029,6 +1029,8 @@ static int apple_asp_start_disk(struct apple_asp *asp)
 		/* only constrianted by max_hw_sectors */
 		.max_segments = USHRT_MAX,
 		.max_segment_size = UINT_MAX,
+		/* the command lists whole blocks */
+		.dma_alignment = ASP_LBA_SIZE - 1,
 		.features = BLK_FEAT_WRITE_CACHE,
 	};
 
