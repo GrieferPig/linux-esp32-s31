@@ -365,3 +365,77 @@
 &wifi {
 	compatible = "pci14e4,43a3";
 };
+
+/*
+ * The built-in microphones: two digital mics (ADT spi1/audio-codec
+ * dmic1a-intmic, dmic1b-intmic) on a CS42L81, whose control port is on
+ * spi1 and whose ASP carries their samples to MCA1 (ADT mca1/audio-codec,
+ * "audio-data,cs42l81").
+ *
+ * MCA1's iisConfig (the audio-data node's reg) begins 10 00 00 00 02 00 01
+ * 00: the codec drives BCLK and LRCK, I2S, two 16-bit slots, the same
+ * setup as the A9 iPad 5's MCA0, so MCA1 is "apple,s8000-mca". Its route
+ * (function-i2s_route) is aud1 -> pin1, and its SmartIO shim, from its
+ * dma-channels, is FIFO 0xc0 with trigger 0x60.
+ *
+ * The codec's MCLK pin is fed by MCA0, not MCA1: its ADT
+ * function-mclk_control and function-xsp_master name mca0's
+ * audio-codec-voice. With only MCA1's MCLK running, the codec clocks
+ * nothing and capture times out; with MCA0's, both mics record. On these
+ * boards MCA0 carries no stream Linux uses, so it is only that MCLK
+ * source, "apple,s8001-mca-mclk" (12 MHz): no link, no DMA, no DAI.
+ */
+&mca0 {
+	compatible = "apple,s8001-mca-mclk";
+	/delete-property/ clocks;
+	/delete-property/ clock-names;
+	/delete-property/ dmas;
+	/delete-property/ dma-names;
+	/delete-property/ #sound-dai-cells;
+};
+
+&mca1 {
+	apple,i2s-switch = <&i2s_switch 1 1>;
+	apple,sio-fifo = <0xc0 0x60>;
+	status = "okay";
+};
+
+&spi1 {
+	/* ADT spi1 function-spi_cs0: AP GPIO 3 */
+	cs-gpios = <&pinctrl_ap 3 GPIO_ACTIVE_LOW>;
+	status = "okay";
+
+	cs42l81: audio-codec@0 {
+		compatible = "cirrus,cs42l81";
+		reg = <0>;
+		spi-max-frequency = <1000000>;
+		clocks = <&mca0>;
+		clock-names = "mclk";
+		/* ADT spi1/audio-codec interrupts: AP GPIO 74 */
+		interrupts-extended = <&pinctrl_ap 74 IRQ_TYPE_LEVEL_LOW>;
+		#sound-dai-cells = <0>;
+	};
+};
+
+/ {
+	sound-microphones {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "S8001 Microphones";
+		simple-audio-card,format = "i2s";
+		simple-audio-card,bitclock-master = <&mic_codec>;
+		simple-audio-card,frame-master = <&mic_codec>;
+		simple-audio-card,widgets = "Microphone", "Internal Mic",
+					    "Headphone", "Headphones";
+		simple-audio-card,routing = "DMIC1A", "Internal Mic",
+					    "DMIC1B", "Internal Mic",
+					    "Headphones", "HPOUT";
+
+		simple-audio-card,cpu {
+			sound-dai = <&mca1>;
+		};
+
+		mic_codec: simple-audio-card,codec {
+			sound-dai = <&cs42l81>;
+		};
+	};
+};
