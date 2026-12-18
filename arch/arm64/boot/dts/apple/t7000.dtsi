@@ -54,6 +54,14 @@
 		clock-output-names = "spi2";
 	};
 
+	spi3_clk: clock-spi3 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		/* ADT clock ID 0x12f: clock-frequencies[47]. */
+		clock-frequency = <60000000>;
+		clock-output-names = "spi3";
+	};
+
 	cpus {
 		/*
 		 * PMGR CPU start block (m1n1 smp.c CPU_START_OFF_S5L8960X):
@@ -599,6 +607,18 @@
 			status = "disabled";
 		};
 
+		spi3: spi@20a08c000 {
+			compatible = "apple,t7000-spi", "apple,spi";
+			reg = <0x2 0x0a08c000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 155 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi3_clk>;
+			power-domains = <&ps_spi3>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		sio: dma-controller@20ae00000 {
 			compatible = "apple,t7000-sio";
 			reg = <0x2 0x0ae00000 0x0 0x2000>;
@@ -698,6 +718,25 @@
 				power-domains = <&ps_usb2host2>;
 			};
 #endif
+		};
+
+		/*
+		 * Secure Enclave (ADT /arm-io/sep: iop,s5l8960x, AppleA7IOPV1
+		 * mailbox at +0x1000). TZ0 range registers sit at arm-io+0x480
+		 * and AP fuse word 1 at 0x20e02a004. The driver stays inert
+		 * unless sep_a9.enable=1 is passed.
+		 */
+		sep: sep@20da00000 {
+			compatible = "apple,t7000-sep";
+			reg = <0x2 0x0da00000 0x0 0x2000>,
+			      <0x2 0x00000480 0x0 0x18>,
+			      <0x2 0x0e02a004 0x0 0x4>;
+			reg-names = "sep", "tz", "fuse-lock";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 98 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 97 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 100 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 99 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
 		pmgr: power-management@20e000000 {

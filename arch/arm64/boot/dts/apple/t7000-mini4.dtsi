@@ -336,11 +336,12 @@
 		};
 
 		/*
-		 * The Touch ID sensor's supply (ADT spi3/mesa function-mesa_pwr).
-		 * Linux cannot use the sensor, so nothing claims this and the
-		 * regulator core switches it off after boot.
+		 * The Touch ID sensor's supply (ADT spi3/mesa function-mesa_pwr,
+		 * D2207 LDO5). With mesa_a9 disabled by default, the regulator
+		 * core switches this rail off after boot; with mesa_a9.enable=1
+		 * the Touch ID driver controls it directly.
 		 */
-		regulator-touch-id {
+		mesa_3v0: regulator-touch-id {
 			compatible = "apple,d2207-ldo5-regulator";
 			regulator-name = "touch-id";
 		};
@@ -657,4 +658,22 @@
 
 &dart_isp {
 	status = "okay";
+};
+
+/* ADT /arm-io/spi3/mesa: Navajo 0x3350 Touch ID sensor, inert without mesa_a9.enable=1. */
+&spi3 {
+	/* ADT function-spi_cs0 is null: the controller drives CS0 natively. */
+	status = "okay";
+
+	mesa: biosensor@0 {
+		compatible = "apple,t7000-mesa";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpha;
+		apple,s8000-spi-clock-phase = <3>;
+		spi-cs-setup-delay-ns = <1000>;
+		spi-cs-hold-delay-ns = <1000>;
+		vdd-3v0-supply = <&mesa_3v0>;
+		interrupts-extended = <&pinctrl 125 IRQ_TYPE_EDGE_BOTH>;
+	};
 };
