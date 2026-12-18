@@ -13,19 +13,21 @@
  * unplugged, the port returns to the USB device controller.
  *
  * The powered camera adapter supplies input power while the iPad hosts
- * its hub. After its power handshake, use the 2.1 A profile validated on
- * this adapter with iOS and Linux. Before a successful handshake, keep
+ * its hub. After its power handshake, use the input limit validated on
+ * the adapter with iOS and Linux (2.1 A, or 1.5 A behind the USB 3
+ * adapter). Before a successful handshake, keep
  * the unidentified-source fallback. The charger still applies its board
  * maximum and battery guards; no USB data-line sampling is needed here.
  *
  * Every 250 ms the policy reads the Tristar status (0x0c: bits 0-1 VBUS,
  * bit 6 orientation, bit 7 an attached plug). With a plug attached it asks
  * for the digital ID 300 ms after the plug edge, then every 2 s, or every
- * 10 s while a USB host uses the gadget; with the adapter in host mode it
- * checks the ID every 5 s. An unplug is three empty reads in a row; while
- * the adapter is ours, bit 7 alone counts (an unplug in host mode can leave
- * the VBUS bits set) and the wait is 2 s; bit 7 back after 0.5 s or more is
- * a replug and starts over, as iOS identifies on every attach.
+ * 10 s while a USB host uses the gadget; with the older adapter in host
+ * mode it checks the ID every 5 s. An unplug is three empty reads in a
+ * row; while the adapter is ours, bit 7 alone counts (an unplug in host mode
+ * can leave the VBUS bits set) and the wait is 2 s; bit 7 back after 0.5 s
+ * or more is a replug and starts over, as iOS identifies on every attach.
+ * So is a turned plug under the USB 3 adapter, which is not asked for its ID.
  *
  * Sharing the Tristar with the charger: every Tristar access of either side
  * holds the charger's lock, so ID-bus transfers and mux samples never
@@ -39,6 +41,18 @@
  * the role switch calls back into the charger (the status sample below, the
  * gadget's vbus_draw) with its own lock held.
  *
+ * The USB 3 camera adapter (digital ID 18 fe) on the A10X's xHCI ports
+ * needs more: after host entry (controller and accessory power, data lanes
+ * still apart) the policy runs the ID-bus session of apple_tristar_iap2.c
+ * until the adapter asks for a USB host, then has the role switch route the
+ * data lanes, and keeps answering the adapter's iAP2 link while it is
+ * attached. Its accessory power must have been off for two seconds before
+ * the session starts, so host entry waits that long after a power-off. A
+ * failed session gives the port back; the adapter waits for its unplug.
+ * The session is a module of its own: when the policy first meets the
+ * adapter it adds an auxiliary device, which loads the module during host
+ * entry, and the session waits for the module to bind.
+ *
  * The digital ID comes first. iOS measures the USB data lines only through
  * the route that the decoded ID selects (its pin-voltage operation refuses
  * any other route), so it never drives or samples them before the ID is
@@ -50,20 +64,25 @@
  */
 
 #include <linux/array_size.h>
+#include <linux/auxiliary_bus.h>
 #include <linux/device.h>
+#include <linux/idr.h>
 #include <linux/i2c.h>
 #include <linux/jiffies.h>
 #include <linux/ktime.h>
+#include <linux/limits.h>
 #include <linux/minmax.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/property.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/usb/apple-s8000-role.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 
 #include "apple_tristar_accessory.h"
+#include "apple_tristar_iap2.h"
 #include "apple_tristar_idbus.h"
 
 /* Tristar status 0x0c: both low bits are strict VBUS, bit 7 an attached plug. */
@@ -72,6 +91,12 @@
 #define TRISTAR_AUTO_ORIENTATION	0x40
 
 #define TRISTAR_ACCESSORY_POLL_MS	250
+/* How long one poll reads the USB 3 adapter's iAP2 link while data comes */
+#define TRISTAR_ACCESSORY_SESSION_MS	2000
+#define TRISTAR_ACCESSORY_SERVICE_MS	500
+#define TRISTAR_ACCESSORY_USB3_OFF_MS	2000
+/* How long the USB 3 adapter's session waits for its module to bind */
+#define TRISTAR_ACCESSORY_IAP2_BIND_MS	10000
 /* A power handshake needs a digital ID read this recently. */
 #define TRISTAR_ACCESSORY_ID_WINDOW_MS	30000
 /* The gadget's draw before configuration; more means a configured session. */
@@ -91,6 +116,7 @@ enum tristar_auto_phase {
 	TRISTAR_AUTO_OTHER,	/* identified, not a host-mode accessory */
 	TRISTAR_AUTO_ENTER,	/* switch to host requested */
 	TRISTAR_AUTO_HANDSHAKE,	/* host is on; wait for VBUS, then 0x72/0x70 */
+	TRISTAR_AUTO_SESSION,	/* host is on; USB 3 adapter's ID-bus session */
 	TRISTAR_AUTO_HOST,	/* host role, owned by this policy */
 	TRISTAR_AUTO_INHIBIT,	/* role taken over or entry failed; wait for unplug */
 };
@@ -101,6 +127,8 @@ enum tristar_auto_action {
 	TRISTAR_AUTO_POWER_HANDSHAKE,
 	TRISTAR_AUTO_TO_HOST,
 	TRISTAR_AUTO_TO_DEVICE,
+	TRISTAR_AUTO_SESSION_RUN,	/* the USB 3 adapter's session, until it asks for a host */
+	TRISTAR_AUTO_SERVICE,		/* answer the USB 3 adapter's iAP2 link */
 };
 
 struct tristar_auto_cfg {
@@ -114,6 +142,7 @@ struct tristar_auto_cfg {
 	unsigned int handshake_tries;
 	unsigned int handshake_wait_ms;	/* host-on deadline for strict VBUS */
 	int input_ua;			/* host role, after a good power handshake */
+	int usb3_input_ua;		/* ... of the USB 3 adapter */
 	int floor_ua;			/* host role, no power handshake */
 };
 
@@ -128,6 +157,7 @@ static const struct tristar_auto_cfg tristar_auto_cfg = {
 	.handshake_tries = 2,
 	.handshake_wait_ms = 15000,
 	.input_ua = 2100000,
+	.usb3_input_ua = 1500000,
 	.floor_ua = 500000,
 };
 
@@ -140,6 +170,7 @@ struct tristar_auto {
 	u8 id[TRISTAR_IDBUS_ID_LEN];
 	bool id_valid;
 	bool adapter;			/* id selects host mode */
+	bool usb3;			/* ... the USB 3 adapter's */
 	unsigned int ph_tries;
 	unsigned long ph_deadline;
 	bool ph_ok;
@@ -177,6 +208,14 @@ struct tristar_auto_in {
  * @info_valid: the post-ID exchange ran for this attachment
  * @model: SystemInfo model number
  * @model_len: its length
+ * @iap2_dev: the auxiliary device for the session module, once added
+ * @iap2_ops: the session module's operations, while it is bound
+ * @iap2: the USB 3 adapter's ID-bus session, or NULL
+ * @iap2_wait: the session waits for its module until this (jiffies)
+ * @iap2_waiting: @iap2_wait is set for this attachment
+ * @session_started: @iap2 was started for this attachment
+ * @service_err: the last iAP2 service error, reported once
+ * @power_on_after: no host entry for the USB 3 adapter before this (jiffies)
  */
 struct tristar_accessory {
 	struct device *dev;
@@ -201,7 +240,23 @@ struct tristar_accessory {
 	bool info_valid;
 	u8 model[TRISTAR_IDBUS_INFO_MAX];
 	unsigned int model_len;
+	struct tristar_iap2_dev *iap2_dev;
+	const struct tristar_iap2_ops *iap2_ops;
+	struct tristar_iap2 *iap2;
+	unsigned long iap2_wait;
+	bool iap2_waiting;
+	bool session_started;
+	int service_err;
+	unsigned long power_on_after;
 };
+
+/* The auxiliary device that loads the session module */
+struct tristar_iap2_dev {
+	struct auxiliary_device adev;
+	struct tristar_accessory *acc;
+};
+
+static DEFINE_IDA(tristar_iap2_ida);
 
 /* ---- Decisions: no I/O here; the caller runs the action and reports back ---- */
 
@@ -210,10 +265,16 @@ static bool tristar_auto_due(unsigned long now, unsigned long when)
 	return (long)(now - when) >= 0;
 }
 
-/* The camera adapter, digital ID 11 f0 ..: USB=2 UART=1 PWR=0xf. */
+/* The USB 3 camera adapter, digital ID 18 fe ..: USB=3 CC=1 PWR=0xf. */
+static bool tristar_auto_is_usb3_adapter(const u8 *id)
+{
+	return id[0] == 0x18 && id[1] == 0xfe;
+}
+
+/* The camera adapter, digital ID 11 f0 ..: USB=2 UART=1 PWR=0xf; or the above. */
 static bool tristar_auto_is_host_adapter(const u8 *id)
 {
-	return id[0] == 0x11 && id[1] == 0xf0;
+	return (id[0] == 0x11 && id[1] == 0xf0) || tristar_auto_is_usb3_adapter(id);
 }
 
 static bool tristar_auto_attached(int status)
@@ -222,15 +283,17 @@ static bool tristar_auto_attached(int status)
 }
 
 /*
- * The camera adapter belongs to us from the host request until it is gone.
- * An unplug in host mode can read 0x0c = 0x25: bit 7 (plug present) clear,
- * VBUS bit 0 still set. Only bit 7 says the plug is there.
+ * The camera adapter belongs to us from the host request until it is gone,
+ * also after a failed host entry or session. An unplug in host mode can
+ * read 0x0c = 0x25: bit 7 (plug present) clear, VBUS bit 0 still set.
+ * Only bit 7 says the plug is there.
  */
 static bool tristar_auto_owned(const struct tristar_auto *ta)
 {
 	return ta->id_valid && ta->adapter &&
 		(ta->phase == TRISTAR_AUTO_ENTER || ta->phase == TRISTAR_AUTO_HANDSHAKE ||
-		 ta->phase == TRISTAR_AUTO_HOST);
+		 ta->phase == TRISTAR_AUTO_SESSION || ta->phase == TRISTAR_AUTO_HOST ||
+		 ta->phase == TRISTAR_AUTO_INHIBIT);
 }
 
 /*
@@ -251,7 +314,7 @@ static bool tristar_auto_hold_source(const struct tristar_auto *ta, int status)
 {
 	return status >= 0 && (status & TRISTAR_AUTO_PRESENT) && ta->id_valid && ta->adapter &&
 		(ta->phase == TRISTAR_AUTO_ENTER || ta->phase == TRISTAR_AUTO_HANDSHAKE ||
-		 ta->phase == TRISTAR_AUTO_HOST);
+		 ta->phase == TRISTAR_AUTO_SESSION || ta->phase == TRISTAR_AUTO_HOST);
 }
 
 static const char *tristar_auto_phase_name(enum tristar_auto_phase phase)
@@ -262,6 +325,7 @@ static const char *tristar_auto_phase_name(enum tristar_auto_phase phase)
 		[TRISTAR_AUTO_OTHER] = "other",
 		[TRISTAR_AUTO_ENTER] = "enter-host",
 		[TRISTAR_AUTO_HANDSHAKE] = "handshake",
+		[TRISTAR_AUTO_SESSION] = "usb3-session",
 		[TRISTAR_AUTO_HOST] = "host",
 		[TRISTAR_AUTO_INHIBIT] = "inhibit",
 	};
@@ -273,6 +337,7 @@ static void tristar_auto_forget(struct tristar_auto *ta)
 {
 	ta->id_valid = false;
 	ta->adapter = false;
+	ta->usb3 = false;
 	ta->ph_ok = false;
 	ta->ph_tries = 0;
 }
@@ -288,7 +353,7 @@ tristar_auto_step(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 		  const struct tristar_auto_in *in)
 {
 	const int plug_bits = TRISTAR_AUTO_PRESENT | TRISTAR_AUTO_ORIENTATION;
-	bool attached, edge, replug, owned;
+	bool attached, edge, replug, owned, turned;
 	unsigned int limit, was_empty;
 	int prev;
 
@@ -306,6 +371,8 @@ tristar_auto_step(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 	ta->was_empty = !attached;
 	ta->empty = attached ? 0 : ta->empty + 1;
 	edge = replug || (prev >= 0 && attached && ((prev ^ in->status) & plug_bits));
+	turned = prev >= 0 && (prev & TRISTAR_AUTO_PRESENT) && attached &&
+		 ((prev ^ in->status) & TRISTAR_AUTO_ORIENTATION);
 
 	/* A fully empty 0x0c is an unplug at once; bit 7 clear with VBUS lingering waits longer. */
 	limit = tristar_auto_owned(ta) && tristar_auto_attached(in->status) ?
@@ -319,12 +386,12 @@ tristar_auto_step(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 	}
 
 	/*
-	 * A replug in host mode (bit 7 clear for a second or more, then back)
-	 * leaves the adapter unidentified. Release the role and attach it
-	 * again, as iOS does on every attach.
+	 * A replug in host mode (bit 7 clear for owned_replug_polls, then back,
+	 * or the USB 3 adapter's plug turned) leaves the adapter unidentified.
+	 * Release the role and attach it again, as iOS does on every attach.
 	 */
-	if (owned && attached && was_empty >= cfg->owned_replug_polls &&
-	    ta->phase != TRISTAR_AUTO_EMPTY) {
+	if (owned && attached && ta->phase != TRISTAR_AUTO_EMPTY &&
+	    (was_empty >= cfg->owned_replug_polls || (ta->usb3 && turned))) {
 		bool release = in->host;
 
 		ta->phase = TRISTAR_AUTO_EMPTY;
@@ -365,6 +432,12 @@ tristar_auto_step(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 		if (tristar_auto_due(in->now, ta->ph_deadline))
 			ta->phase = TRISTAR_AUTO_HOST;
 		return TRISTAR_AUTO_NONE;
+	case TRISTAR_AUTO_SESSION:
+		if (!in->host) {
+			ta->phase = TRISTAR_AUTO_INHIBIT;
+			return TRISTAR_AUTO_NONE;
+		}
+		return attached ? TRISTAR_AUTO_SESSION_RUN : TRISTAR_AUTO_NONE;
 	case TRISTAR_AUTO_ENTER:
 		if (in->host) {
 			ta->phase = TRISTAR_AUTO_HANDSHAKE;
@@ -379,6 +452,9 @@ tristar_auto_step(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 		}
 		if (!attached)
 			return TRISTAR_AUTO_NONE;
+		/* No GetID in the middle of the USB 3 adapter's iAP2 link. */
+		if (ta->usb3)
+			return TRISTAR_AUTO_SERVICE;
 		if (edge || tristar_auto_due(in->now, ta->next_probe)) {
 			ta->next_probe = in->now + cfg->verify_ms;
 			return TRISTAR_AUTO_PROBE;
@@ -417,6 +493,7 @@ tristar_auto_probed(struct tristar_auto *ta, const struct tristar_auto_cfg *cfg,
 		return TRISTAR_AUTO_TO_DEVICE;
 	}
 	ta->adapter = adapter;
+	ta->usb3 = adapter && tristar_auto_is_usb3_adapter(id);
 	if (!adapter) {
 		ta->phase = TRISTAR_AUTO_OTHER;
 		return TRISTAR_AUTO_NONE;
@@ -455,14 +532,38 @@ static void tristar_auto_host_done(struct tristar_auto *ta,
 		ta->phase = TRISTAR_AUTO_INHIBIT;
 		return;
 	}
+	if (ta->usb3) {
+		ta->phase = TRISTAR_AUTO_SESSION;
+		return;
+	}
 	ta->phase = TRISTAR_AUTO_HANDSHAKE;
 	ta->next_probe = now + cfg->verify_ms;
 	ta->ph_deadline = now + cfg->handshake_wait_ms;
 }
 
 /*
- * Input power while the adapter is ours: use its validated 2.1 A profile
- * only after a successful power handshake and with strict VBUS present.
+ * The USB 3 adapter's session: ret 0 with @host once it asked for a host and
+ * its data lanes are routed. Its power request (0x70) is part of the
+ * session. A failed session gives the role back until the unplug.
+ */
+static enum tristar_auto_action
+tristar_auto_session_done(struct tristar_auto *ta, int ret, bool host)
+{
+	if (ta->phase != TRISTAR_AUTO_SESSION)
+		return TRISTAR_AUTO_NONE;
+	if (ret) {
+		ta->phase = TRISTAR_AUTO_INHIBIT;
+		return TRISTAR_AUTO_TO_DEVICE;
+	}
+	ta->ph_ok = true;
+	if (host)
+		ta->phase = TRISTAR_AUTO_HOST;
+	return TRISTAR_AUTO_NONE;
+}
+
+/*
+ * Input power while the adapter is ours: use its validated limit only
+ * after a successful power handshake and with strict VBUS present.
  * Returns false when the ordinary device-mode rules apply.
  */
 static bool tristar_auto_supply(const struct tristar_auto *ta,
@@ -474,10 +575,11 @@ static bool tristar_auto_supply(const struct tristar_auto *ta,
 	if (!ta->id_valid || !ta->adapter)
 		return false;
 	if (ta->phase != TRISTAR_AUTO_HANDSHAKE && ta->phase != TRISTAR_AUTO_ENTER &&
-	    ta->phase != TRISTAR_AUTO_HOST)
+	    ta->phase != TRISTAR_AUTO_SESSION && ta->phase != TRISTAR_AUTO_HOST)
 		return false;
 	online = status >= 0 && (status & TRISTAR_AUTO_VBUS) == TRISTAR_AUTO_VBUS;
-	*current_ua = !online ? 0 : ta->ph_ok ? cfg->input_ua : cfg->floor_ua;
+	*current_ua = !online ? 0 : !ta->ph_ok ? cfg->floor_ua :
+		      ta->usb3 ? cfg->usb3_input_ua : cfg->input_ua;
 	return true;
 }
 
@@ -488,11 +590,23 @@ static unsigned long tristar_accessory_now(void)
 	return ktime_to_ms(ktime_get_boottime());
 }
 
+/* Forget the USB 3 adapter's session. Caller holds lock. */
+static void tristar_accessory_end_session(struct tristar_accessory *acc)
+{
+	if (acc->iap2)
+		acc->iap2_ops->destroy(acc->iap2);
+	acc->iap2 = NULL;
+}
+
 /* A new attachment, or a changed accessory: run the post-ID exchange again. Caller holds lock. */
 static void tristar_accessory_new_source(struct tristar_accessory *acc)
 {
 	acc->source_id_valid = false;
 	acc->info_valid = false;
+	acc->session_started = false;
+	acc->iap2_waiting = false;
+	acc->service_err = 0;
+	tristar_accessory_end_session(acc);
 }
 
 /* Caller holds lock. */
@@ -562,7 +676,9 @@ static enum tristar_auto_action tristar_accessory_probe_id(struct tristar_access
 		acc->id_at = jiffies;
 		same = ta->id_valid && !memcmp(ta->id, id, sizeof(id));
 		tristar_accessory_source_id(acc, id);
-		need_info = tristar_auto_is_host_adapter(id) && !acc->info_valid;
+		/* The USB 3 adapter's exchange follows host entry, in its session. */
+		need_info = tristar_auto_is_host_adapter(id) && !tristar_auto_is_usb3_adapter(id) &&
+			    !acc->info_valid;
 		acc->busy = need_info;
 	}
 	mutex_unlock(acc->lock);
@@ -590,9 +706,171 @@ static enum tristar_auto_action tristar_accessory_probe_id(struct tristar_access
 	action = tristar_auto_probed(ta, &tristar_auto_cfg, tristar_accessory_now(), ret, id);
 	if (!ret && !same)
 		dev_dbg(acc->dev, "accessory: digital ID %*ph%s\n", (int)sizeof(id), id,
+			ta->usb3 ? " (USB 3 camera adapter)" :
 			ta->adapter ? " (camera adapter)" : "");
 	else if (ret)
 		dev_dbg(acc->dev, "accessory: identification failed (%d)\n", ret);
+	tristar_accessory_phase(acc, old);
+	mutex_unlock(acc->lock);
+	return action;
+}
+
+/*
+ * The charger on the USB 3 adapter's power port, for the adapter: VBUS
+ * comes through the adapter only from it. Its current is iPadOS's figure for
+ * an Apple 12 W charger; the Tristar cannot measure it behind the adapter.
+ * Caller holds the lock.
+ */
+#define TRISTAR_ACCESSORY_USB3_SOURCE_MA	2400
+
+static u16 tristar_accessory_source(struct tristar_accessory *acc)
+{
+	bool vbus = acc->status >= 0 &&
+		    (acc->status & TRISTAR_AUTO_VBUS) == TRISTAR_AUTO_VBUS;
+
+	return vbus ? TRISTAR_ACCESSORY_USB3_SOURCE_MA : 0;
+}
+
+static void tristar_iap2_dev_release(struct device *dev)
+{
+	struct auxiliary_device *adev = to_auxiliary_dev(dev);
+
+	ida_free(&tristar_iap2_ida, adev->id);
+	kfree(container_of(adev, struct tristar_iap2_dev, adev));
+}
+
+/*
+ * Add the auxiliary device that loads the session module, once. Not with the
+ * lock held: the module may bind at once, and binding takes the lock.
+ */
+static void tristar_accessory_add_iap2_dev(struct tristar_accessory *acc)
+{
+	struct tristar_iap2_dev *idev;
+	int id, ret;
+
+	if (acc->iap2_dev || !IS_ENABLED(CONFIG_APPLE_TRISTAR_IAP2))
+		return;
+	idev = kzalloc_obj(*idev);
+	if (!idev)
+		return;
+	id = ida_alloc(&tristar_iap2_ida, GFP_KERNEL);
+	if (id < 0) {
+		kfree(idev);
+		return;
+	}
+	idev->acc = acc;
+	idev->adev.name = TRISTAR_IAP2_DEV_NAME;
+	idev->adev.id = id;
+	idev->adev.dev.parent = acc->dev;
+	idev->adev.dev.release = tristar_iap2_dev_release;
+	ret = auxiliary_device_init(&idev->adev);
+	if (ret) {
+		ida_free(&tristar_iap2_ida, id);
+		kfree(idev);
+		return;
+	}
+	ret = auxiliary_device_add(&idev->adev);
+	if (ret) {
+		auxiliary_device_uninit(&idev->adev);
+		return;
+	}
+	acc->iap2_dev = idev;
+}
+
+/**
+ * tristar_accessory_set_iap2 - the session module binds or unbinds
+ * @adev: the auxiliary device the policy added
+ * @ops: the module's operations, or NULL on unbind
+ *
+ * On unbind a session in progress ends; the adapter's iAP2 link then goes
+ * unanswered until the module binds again and the adapter is attached anew.
+ */
+void tristar_accessory_set_iap2(struct auxiliary_device *adev,
+				const struct tristar_iap2_ops *ops)
+{
+	struct tristar_accessory *acc = container_of(adev, struct tristar_iap2_dev, adev)->acc;
+
+	mutex_lock(acc->lock);
+	if (!ops)
+		tristar_accessory_end_session(acc);
+	acc->iap2_ops = ops;
+	mutex_unlock(acc->lock);
+}
+EXPORT_SYMBOL_GPL(tristar_accessory_set_iap2);
+
+/*
+ * The session module, once it is bound. Until it is, the session waits;
+ * without it in time, or without it in the kernel, the session fails.
+ * Caller holds lock.
+ */
+static int tristar_accessory_iap2_ready(struct tristar_accessory *acc)
+{
+	if (acc->iap2_ops)
+		return 0;
+	if (!IS_ENABLED(CONFIG_APPLE_TRISTAR_IAP2) || !acc->iap2_dev) {
+		dev_warn(acc->dev, "USB 3 camera adapter: no session module\n");
+		return -EOPNOTSUPP;
+	}
+	if (!acc->iap2_waiting) {
+		acc->iap2_waiting = true;
+		acc->iap2_wait = jiffies + msecs_to_jiffies(TRISTAR_ACCESSORY_IAP2_BIND_MS);
+	}
+	if (time_before(jiffies, acc->iap2_wait))
+		return -EAGAIN;
+	dev_warn(acc->dev, "USB 3 camera adapter: apple_tristar_iap2 did not bind\n");
+	return -ENODEV;
+}
+
+/*
+ * One poll's share of the USB 3 adapter's session: start it once, then read
+ * and answer its iAP2 link; once it asks for a host, route the data lanes.
+ */
+static enum tristar_auto_action tristar_accessory_session(struct tristar_accessory *acc)
+{
+	struct tristar_auto *ta = &acc->autop;
+	enum tristar_auto_action action;
+	enum tristar_auto_phase old;
+	bool host = false;
+	int ret = 0;
+
+	tristar_accessory_add_iap2_dev(acc);
+	mutex_lock(acc->lock);
+	if (!acc->session_started) {
+		ret = tristar_accessory_iap2_ready(acc);
+		if (ret == -EAGAIN) {
+			mutex_unlock(acc->lock);
+			return TRISTAR_AUTO_NONE;
+		}
+	}
+	if (!ret && !acc->session_started) {
+		acc->session_started = true;
+		acc->iap2 = acc->iap2_ops->create(acc->dev, &acc->ib);
+		ret = acc->iap2 ? acc->iap2_ops->start(acc->iap2, acc->model, acc->model_len,
+					(const u8 *)TRISTAR_ACCESSORY_OSVERSION,
+					strlen(TRISTAR_ACCESSORY_OSVERSION)) : -ENOMEM;
+		if (ret)
+			dev_warn(acc->dev, "USB 3 camera adapter: session failed: %d\n", ret);
+	}
+	/* The module unbound in the middle of the session */
+	if (!ret && !acc->iap2)
+		ret = -ENODEV;
+	if (!ret)
+		ret = acc->iap2_ops->poll(acc->iap2, TRISTAR_ACCESSORY_SESSION_MS,
+					  tristar_accessory_source(acc), &host);
+	host = !ret && host;
+	mutex_unlock(acc->lock);
+
+	if (host) {
+		ret = apple_s8000_usb_role_connect_usb(acc->role_sw);
+		if (ret)
+			dev_warn(acc->dev, "USB 3 camera adapter: USB route: %d\n", ret);
+		else
+			dev_dbg(acc->dev, "USB 3 camera adapter: USB host mode\n");
+	}
+
+	mutex_lock(acc->lock);
+	old = ta->phase;
+	action = tristar_auto_session_done(ta, ret, host);
 	tristar_accessory_phase(acc, old);
 	mutex_unlock(acc->lock);
 	return action;
@@ -603,6 +881,7 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 {
 	struct tristar_auto *ta = &acc->autop;
 	enum tristar_auto_phase old;
+	bool usb3, wait, asked;
 	int ret = 0;
 
 	switch (action) {
@@ -614,7 +893,7 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 					      msecs_to_jiffies(TRISTAR_ACCESSORY_ID_WINDOW_MS)))
 			ret = -ENOLINK;
 		else
-			ret = tristar_idbus_power_handshake(&acc->ib);
+			ret = tristar_idbus_power_handshake(&acc->ib, false, true);
 		old = ta->phase;
 		tristar_auto_handshake_done(ta, &tristar_auto_cfg, ret);
 		dev_dbg(acc->dev, "accessory: power handshake %s (%d), try %u\n",
@@ -623,8 +902,21 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 		mutex_unlock(acc->lock);
 		break;
 	case TRISTAR_AUTO_TO_HOST:
+		mutex_lock(acc->lock);
+		usb3 = ta->usb3;
+		wait = usb3 && time_before(jiffies, acc->power_on_after);
+		mutex_unlock(acc->lock);
+		/* Load the session module while the adapter's power is off. */
+		if (usb3)
+			tristar_accessory_add_iap2_dev(acc);
+		/* Still in enter-host: the next poll asks again. */
+		if (wait)
+			break;
 		/* The policy is in enter-host: the charger leaves the port alone. */
 		ret = usb_role_switch_set_role(acc->role_sw, USB_ROLE_HOST);
+		/* The USB 3 adapter's lanes wait for its request; route the others now. */
+		if (!ret && !usb3)
+			ret = apple_s8000_usb_role_connect_usb(acc->role_sw);
 		mutex_lock(acc->lock);
 		old = ta->phase;
 		tristar_auto_host_done(ta, &tristar_auto_cfg, tristar_accessory_now(), ret);
@@ -639,11 +931,26 @@ tristar_accessory_act(struct tristar_accessory *acc, enum tristar_auto_action ac
 		tristar_accessory_busy(acc, true);
 		if (usb_role_switch_get_role(acc->role_sw) == USB_ROLE_HOST)
 			ret = usb_role_switch_set_role(acc->role_sw, USB_ROLE_DEVICE);
-		tristar_accessory_busy(acc, false);
+		mutex_lock(acc->lock);
+		acc->busy = false;
+		acc->power_on_after = jiffies + msecs_to_jiffies(TRISTAR_ACCESSORY_USB3_OFF_MS);
+		mutex_unlock(acc->lock);
 		if (ret)
 			dev_warn(acc->dev, "accessory: USB device mode failed: %d\n", ret);
 		else
 			dev_dbg(acc->dev, "accessory: USB device mode\n");
+		break;
+	case TRISTAR_AUTO_SESSION_RUN:
+		return tristar_accessory_session(acc);
+	case TRISTAR_AUTO_SERVICE:
+		mutex_lock(acc->lock);
+		ret = acc->iap2 ? acc->iap2_ops->poll(acc->iap2, TRISTAR_ACCESSORY_SERVICE_MS,
+						      tristar_accessory_source(acc), &asked) :
+				  -ENODEV;
+		if (ret && ret != acc->service_err)
+			dev_dbg(acc->dev, "USB 3 camera adapter: iAP2: %d\n", ret);
+		acc->service_err = ret;
+		mutex_unlock(acc->lock);
 		break;
 	case TRISTAR_AUTO_NONE:
 		break;
@@ -827,6 +1134,11 @@ static void tristar_accessory_release(void *data)
 	struct tristar_accessory *acc = data;
 
 	tristar_accessory_stop(acc);
+	/* Unbinds the session module, which ends a session in progress. */
+	if (acc->iap2_dev) {
+		auxiliary_device_delete(&acc->iap2_dev->adev);
+		auxiliary_device_uninit(&acc->iap2_dev->adev);
+	}
 	if (acc->role_sw) {
 		if (usb_role_switch_get_role(acc->role_sw) == USB_ROLE_HOST)
 			usb_role_switch_set_role(acc->role_sw, USB_ROLE_DEVICE);
@@ -874,6 +1186,7 @@ int tristar_accessory_probe(struct device *dev, struct i2c_client *tristar,
 {
 	struct tristar_accessory *acc;
 	struct device_node *np;
+	u32 system_id;
 	bool available;
 	int ret;
 
@@ -897,8 +1210,15 @@ int tristar_accessory_probe(struct device *dev, struct i2c_client *tristar,
 	acc->lock = lock;
 	acc->role_np = np;
 	acc->ib.client = tristar;
+	if (!of_property_read_u32(dev->of_node, "apple,idbus-system-id", &system_id)) {
+		if (system_id && system_id <= U16_MAX)
+			acc->ib.system_id = system_id;
+		else
+			dev_warn(dev, "apple,idbus-system-id %u out of range\n", system_id);
+	}
 	acc->status = -ENODATA;
 	acc->stopped = true;
+	acc->power_on_after = jiffies;
 	tristar_auto_init(&acc->autop);
 	tristar_accessory_model(acc);
 	INIT_DELAYED_WORK(&acc->work, tristar_accessory_work);

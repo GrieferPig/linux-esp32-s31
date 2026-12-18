@@ -63,7 +63,8 @@
 /* Commands and their responses */
 #define TRISTAR_IDBUS_GET_ID		0x74
 #define TRISTAR_IDBUS_ID		0x75
-#define TRISTAR_IDBUS_HOSTID		0x0002	/* the host's system ID, as iOS sends it */
+/* The host's system ID, as iOS sends it on most boards; see struct tristar_idbus. */
+#define TRISTAR_IDBUS_HOSTID		0x0002
 #define TRISTAR_IDBUS_POWER		0x70
 #define TRISTAR_IDBUS_POWER_ACK		0x71
 #define TRISTAR_IDBUS_GET_STATE		0x72
@@ -79,9 +80,12 @@
 #define TRISTAR_IDBUS_INFO_OSVERSION	1
 /* 0x70 flag that iOS sets only when it retries */
 #define TRISTAR_IDBUS_POWER_RETRY	0x08
+/*
+ * 0x70 flag iOS sets while the accessory is powered. The USB 3 camera
+ * adapter answers no command from 0x80 on until it has seen it.
+ */
+#define TRISTAR_IDBUS_POWER_ACC_ON	0x40
 
-#define TRISTAR_IDBUS_MAX_TX		(TRISTAR_IDBUS_INFO_MAX + 4)
-#define TRISTAR_IDBUS_MAX_FRAME		22	/* a serial: opcode, 20 bytes, CRC */
 #define TRISTAR_IDBUS_ID_FRAME_LEN	8
 
 #define TRISTAR_IDBUS_POLL_MS		10
@@ -96,7 +100,7 @@ static const u8 tristar_idbus_baseline[] = {
 };
 
 /* CRC-8, polynomial 0x31 reflected (0x8c), LSB first, seed 0xff. */
-static u8 tristar_idbus_crc8(const u8 *buf, unsigned int len)
+u8 tristar_idbus_crc8(const u8 *buf, unsigned int len)
 {
 	unsigned int i;
 	u8 crc = 0xff;
@@ -108,6 +112,7 @@ static u8 tristar_idbus_crc8(const u8 *buf, unsigned int len)
 	}
 	return crc;
 }
+EXPORT_SYMBOL_GPL(tristar_idbus_crc8);
 
 /*
  * A response is its opcode, rx_len - 1 data bytes and a CRC over the first
@@ -297,9 +302,10 @@ static int tristar_idbus_send_break(struct tristar_idbus *ib)
  * transfer-done code or, for GetID, the digital-ID event. Returns 0, the
  * response's header or CRC verdict, or -errno.
  */
-static int tristar_idbus_transfer(struct tristar_idbus *ib, const u8 *tx,
-				  unsigned int tx_len, unsigned int rx_len, u8 rx_type,
-				  bool digital_id, u8 *frame)
+static int __tristar_idbus_transfer(struct tristar_idbus *ib, const u8 *tx,
+				    unsigned int tx_len, unsigned int rx_len, u8 rx_type,
+				    bool digital_id, unsigned int poll_steps, bool check,
+				    u8 *frame)
 {
 	u8 win[TRISTAR_IDBUS_MAX_TX + 1], back[TRISTAR_IDBUS_MAX_TX + 1];
 	u8 base = TRISTAR_IDBUS_REG_TX_END - tx_len, go = ((tx_len - 1) << 1) | 1;
@@ -307,7 +313,7 @@ static int tristar_idbus_transfer(struct tristar_idbus *ib, const u8 *tx,
 	int ev, ret;
 
 	if (!tx_len || tx_len > TRISTAR_IDBUS_MAX_TX || !rx_len ||
-	    rx_len >= TRISTAR_IDBUS_MAX_FRAME)
+	    rx_len >= TRISTAR_IDBUS_MAX_FRAME || !poll_steps)
 		return -EINVAL;
 	for (i = 0; i < tx_len; i++)
 		win[i] = tx[tx_len - 1 - i];
@@ -348,7 +354,7 @@ static int tristar_idbus_transfer(struct tristar_idbus *ib, const u8 *tx,
 			return -EIO;
 		if (ev & TRISTAR_IDBUS_EV_RESET)
 			return -ECONNRESET;
-		if ((ev & TRISTAR_IDBUS_EV_TIMEOUT) || step == TRISTAR_IDBUS_POLL_STEPS)
+		if ((ev & TRISTAR_IDBUS_EV_TIMEOUT) || step == poll_steps)
 			return -ETIMEDOUT;
 		fsleep(TRISTAR_IDBUS_POLL_MS * USEC_PER_MSEC);
 	}
@@ -362,8 +368,68 @@ static int tristar_idbus_transfer(struct tristar_idbus *ib, const u8 *tx,
 		if (ret < 0)
 			return ret;
 	}
-	return tristar_idbus_check_frame(frame, rx_len, rx_type);
+	return check ? tristar_idbus_check_frame(frame, rx_len, rx_type) : 0;
 }
+
+static int tristar_idbus_transfer(struct tristar_idbus *ib, const u8 *tx,
+				  unsigned int tx_len, unsigned int rx_len, u8 rx_type,
+				  bool digital_id, u8 *frame)
+{
+	return __tristar_idbus_transfer(ib, tx, tx_len, rx_len, rx_type, digital_id,
+					TRISTAR_IDBUS_POLL_STEPS, true, frame);
+}
+
+/*
+ * A transfer the accessory did not answer: iOS's recovery aborts the engine
+ * (0x60 = 0x01) and starts the next transfer with a BREAK.
+ */
+static int tristar_idbus_abort(struct tristar_idbus *ib)
+{
+	int ret = tristar_idbus_write(ib, TRISTAR_IDBUS_REG_TX_END, TRISTAR_IDBUS_TX_PREPARE);
+
+	if (!ret)
+		ib->break_pending = true;
+	return ret;
+}
+
+/**
+ * tristar_idbus_command - one ID-bus command and its response
+ * @ib: ID-bus master
+ * @tx: the command, opcode first
+ * @tx_len: its length, at most TRISTAR_IDBUS_MAX_TX
+ * @rx_len: the longest response expected, without its CRC; at most
+ *	    TRISTAR_IDBUS_MAX_FRAME - 1
+ * @wait_ms: how long the accessory may take, in steps of 10 ms
+ * @frame: @rx_len + 1 bytes for the response
+ *
+ * The response is returned unchecked: bulk-data frames carry their own
+ * length. An unanswered command is aborted as iOS does, and the next one
+ * starts with a BREAK; the USB 3 camera adapter answers bulk-data reads
+ * only when it has data.
+ *
+ * Return: 0, -ETIMEDOUT without an answer, or -errno.
+ */
+int tristar_idbus_command(struct tristar_idbus *ib, const u8 *tx, unsigned int tx_len,
+			  unsigned int rx_len, unsigned int wait_ms, u8 *frame)
+{
+	int ret;
+
+	ib->io_error = 0;
+	ret = tristar_idbus_check_revision(ib);
+	if (ret)
+		return ret;
+	ret = __tristar_idbus_transfer(ib, tx, tx_len, rx_len, 0, false,
+				       max(1U, DIV_ROUND_UP(wait_ms, TRISTAR_IDBUS_POLL_MS)),
+				       false, frame);
+	if (ret == -ETIMEDOUT && !ib->io_error) {
+		int err = tristar_idbus_abort(ib);
+
+		if (err)
+			return err;
+	}
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tristar_idbus_command);
 
 /**
  * tristar_idbus_status - read the Tristar status register
@@ -398,9 +464,8 @@ int tristar_idbus_status(struct tristar_idbus *ib)
  */
 int tristar_idbus_identify(struct tristar_idbus *ib, u8 *id)
 {
-	static const u8 tx[] = {
-		TRISTAR_IDBUS_GET_ID, TRISTAR_IDBUS_HOSTID >> 8, TRISTAR_IDBUS_HOSTID & 0xff,
-	};
+	u16 host_id = ib->system_id ?: TRISTAR_IDBUS_HOSTID;
+	const u8 tx[] = { TRISTAR_IDBUS_GET_ID, host_id >> 8, host_id & 0xff };
 	u8 frame[TRISTAR_IDBUS_ID_FRAME_LEN];
 	unsigned int i;
 	int ret, val;
@@ -466,10 +531,7 @@ static int tristar_idbus_system_info(struct tristar_idbus *ib, u8 type,
 	ret = tristar_idbus_transfer(ib, tx, len + 4, 1, 0, false, reply);
 	if (ret != -ETIMEDOUT || ib->io_error)
 		return ret;
-	ret = tristar_idbus_write(ib, TRISTAR_IDBUS_REG_TX_END, TRISTAR_IDBUS_TX_PREPARE);
-	if (!ret)
-		ib->break_pending = true;
-	return ret;
+	return tristar_idbus_abort(ib);
 }
 
 /**
@@ -510,29 +572,58 @@ int tristar_idbus_accessory_info(struct tristar_idbus *ib,
 					     reads[i].rx_type, false, frame);
 	memzero_explicit(frame, sizeof(frame));
 	if (!ret)
-		ret = tristar_idbus_system_info(ib, TRISTAR_IDBUS_INFO_MODEL,
-						model, model_len);
-	if (!ret)
-		ret = tristar_idbus_system_info(ib, TRISTAR_IDBUS_INFO_OSVERSION,
-						osversion, osversion_len);
-	/* A pending BREAK is kept for the power handshake that follows. */
-	if (ret)
-		ib->break_pending = false;
+		ret = tristar_idbus_host_info(ib, model, model_len, osversion, osversion_len);
 	return ret;
 }
 
 /**
+ * tristar_idbus_host_info - tell the accessory about the host
+ * @ib: ID-bus master
+ * @model: the host's model number, sent as SystemInfo type 0
+ * @model_len: its length; at most TRISTAR_IDBUS_INFO_MAX bytes are sent
+ * @osversion: the host's OS version, sent as SystemInfo type 1
+ * @osversion_len: its length; at most TRISTAR_IDBUS_INFO_MAX bytes are sent
+ *
+ * The two SystemInfo packets (0x84) that end iOS's post-ID exchange. The
+ * accessories seen so far do not answer them.
+ *
+ * Return: 0, or -errno.
+ */
+int tristar_idbus_host_info(struct tristar_idbus *ib,
+			    const u8 *model, unsigned int model_len,
+			    const u8 *osversion, unsigned int osversion_len)
+{
+	int ret;
+
+	ib->io_error = 0;
+	ret = tristar_idbus_check_revision(ib);
+	if (!ret)
+		ret = tristar_idbus_system_info(ib, TRISTAR_IDBUS_INFO_MODEL, model, model_len);
+	if (!ret)
+		ret = tristar_idbus_system_info(ib, TRISTAR_IDBUS_INFO_OSVERSION,
+						osversion, osversion_len);
+	/* A pending BREAK is kept for the command that follows. */
+	if (ret)
+		ib->break_pending = false;
+	return ret;
+}
+EXPORT_SYMBOL_GPL(tristar_idbus_host_info);
+
+/**
  * tristar_idbus_power_handshake - agree on accessory power
  * @ib: ID-bus master
+ * @acc_on: the accessory is powered through its ACC pin
+ * @need_vbus: refuse without VBUS
  *
- * With VBUS present: GetState (0x72), answered by 0x73 and four state
- * bytes, then the power request (0x70) echoing the first two state bytes
- * without the retry flag, answered by 0x71. No retries here.
+ * GetState (0x72), answered by 0x73 and four state bytes, then the power
+ * request (0x70) echoing the first two state bytes without the retry flag,
+ * and with the accessory-powered flag while @acc_on, answered by 0x71. No
+ * retries here.
  *
  * Return: 0, -ENODEV without VBUS, -EBUSY with the ID bus held in reset,
  * or -errno.
  */
-int tristar_idbus_power_handshake(struct tristar_idbus *ib)
+int tristar_idbus_power_handshake(struct tristar_idbus *ib, bool acc_on, bool need_vbus)
 {
 	static const u8 get_state = TRISTAR_IDBUS_GET_STATE;
 	u8 state[6], request[3], ack[2];
@@ -545,7 +636,7 @@ int tristar_idbus_power_handshake(struct tristar_idbus *ib)
 	val = tristar_idbus_read(ib, TRISTAR_IDBUS_REG_STATUS);
 	if (val < 0)
 		return val;
-	if ((val & TRISTAR_IDBUS_STATUS_VBUS) != TRISTAR_IDBUS_STATUS_VBUS)
+	if (need_vbus && (val & TRISTAR_IDBUS_STATUS_VBUS) != TRISTAR_IDBUS_STATUS_VBUS)
 		return -ENODEV;
 	val = tristar_idbus_read(ib, TRISTAR_IDBUS_REG_CTRL);
 	if (val < 0)
@@ -556,8 +647,11 @@ int tristar_idbus_power_handshake(struct tristar_idbus *ib)
 	if (ret)
 		return ret;
 	request[0] = TRISTAR_IDBUS_POWER;
-	request[1] = state[1] & ~TRISTAR_IDBUS_POWER_RETRY;
+	request[1] = state[1] & ~(TRISTAR_IDBUS_POWER_RETRY | TRISTAR_IDBUS_POWER_ACC_ON);
+	if (acc_on)
+		request[1] |= TRISTAR_IDBUS_POWER_ACC_ON;
 	request[2] = state[2];
 	return tristar_idbus_transfer(ib, request, sizeof(request), 1,
 				      TRISTAR_IDBUS_POWER_ACK, false, ack);
 }
+EXPORT_SYMBOL_GPL(tristar_idbus_power_handshake);

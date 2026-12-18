@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/usb/apple,s8000-usb-role-switch.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple T7000, S8000 and T8010 USB role switch
+title: Apple T7000, S8000, T8010 and T8011 USB role switch
 
 maintainers:
   - Berkay Kösebay <brkosebay@users.noreply.github.com>
@@ -22,10 +22,16 @@ description: |
   adapter also needs accessory power from the PMIC and the ACC pin routing
   of the Tristar port controller.
 
+  The A10X (T8011) has no EHCI/OHCI pair. Its only host controller is an
+  xHCI, a child node of the switch, whose PHYs program USB_CTL themselves;
+  the switch has no registers of its own there. It sits outside the USB
+  complex node, since the xHCI does 64-bit DMA with physical addresses.
+
 properties:
   compatible:
     oneOf:
       - const: apple,s8000-usb-role-switch
+      - const: apple,t8011-usb-role-switch
       - items:
           - enum:
               - apple,t7000-usb-role-switch
@@ -75,20 +81,42 @@ properties:
       set up before accessory power is turned on. Required for accessory
       power.
 
+  apple,usb-hs-enable-gpios:
+    maxItems: 1
+    description:
+      The dock's usb_hs_enable line (T8011), pulsed for 1 ms before the
+      Tristar routes the USB data lanes to the host.
+
 patternProperties:
   "^usb@[0-9a-f]+$":
     type: object
-    description: The EHCI and its OHCI companion.
+    description: The EHCI and its OHCI companion, or the T8011 xHCI.
 
 required:
   - compatible
-  - reg
   - "#address-cells"
   - "#size-cells"
   - ranges
-  - phys
-  - phy-names
   - apple,usb-device
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,s8000-usb-role-switch
+    then:
+      required:
+        - reg
+        - phys
+        - phy-names
+      properties:
+        apple,usb-hs-enable-gpios: false
+    else:
+      properties:
+        reg: false
+        phys: false
+        phy-names: false
 
 dependentRequired:
   apple,pmic: [ "apple,tristar" ]

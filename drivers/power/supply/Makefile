@@ -59,6 +59,7 @@ obj-$(CONFIG_BATTERY_APPLE_D2186) += apple_d2186_battery.o
 obj-$(CONFIG_APPLE_TRISTAR_CHARGER) += apple-tristar-charger.o
 apple-tristar-charger-y		:= apple_tristar_charger.o apple_tristar_idbus.o
 apple-tristar-charger-$(CONFIG_APPLE_TRISTAR_ACCESSORY) += apple_tristar_accessory.o
+obj-$(CONFIG_APPLE_TRISTAR_IAP2)	+= apple_tristar_iap2.o
 obj-$(CONFIG_BATTERY_DA9030)	+= da9030_battery.o
 obj-$(CONFIG_BATTERY_DA9052)	+= da9052-battery.o
 obj-$(CONFIG_CHARGER_DA9150)	+= da9150-charger.o

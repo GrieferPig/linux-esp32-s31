@@ -15,13 +15,20 @@
  * <linux/usb/apple-s8000-role.h>). Host entry also powers the accessory
  * through the PMIC's accessory LDO (LDO5) and its switch, after routing the
  * Tristar ACC pin to the power rail, as iOS does.
+ *
+ * The A10X (T8011) has only an xHCI, whose PHYs program USB_CTL themselves.
+ * There the data lanes are routed only when the accessory asks for a host
+ * (apple_s8000_usb_role_connect_usb()): the USB 3 camera adapter talks over
+ * the ID bus first.
  */
 
 #include <linux/bitfield.h>
 #include <linux/delay.h>
 #include <linux/device.h>
+#include <linux/gpio/consumer.h>
 #include <linux/i2c.h>
 #include <linux/io.h>
+#include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
@@ -69,6 +76,13 @@ struct apple_usb_role_pmic {
 	u8 ldo5_switch_mask;
 	/* Keeps the rail up while the system sleeps; 0 if not used. */
 	u8 ldo5_sleep;
+};
+
+/* D2400 (iPad Pro 2), from AppleD2400PMU::_setLDO. iBoot sets the rail to 3.3 V. */
+static const struct apple_usb_role_pmic apple_usb_role_d2400 = {
+	.ldo5 = 0x030e,
+	.ldo5_en = BIT(0),
+	.ldo5_switch = 0x2503,
 };
 
 /* D2365 (iPad 5, iPad 6) */
@@ -120,6 +134,7 @@ static const struct apple_usb_role_pmic apple_usb_role_d2186 = {
 
 static const struct of_device_id apple_usb_role_pmic_match[] = {
 	{ .compatible = "apple,angel-pmic", .data = &apple_usb_role_d2365 },
+	{ .compatible = "apple,august-pmic", .data = &apple_usb_role_d2400 },
 	{ .compatible = "apple,adelyn-pmic", .data = &apple_usb_role_d2333 },
 	{ .compatible = "apple,antigua-pmic", .data = &apple_usb_role_d2255 },
 	{ .compatible = "apple,adi-pmic", .data = &apple_usb_role_d2186 },
@@ -134,6 +149,28 @@ static const struct of_device_id apple_usb_role_pmic_match[] = {
 /* The revision whose ACC and route encoding is implemented here. */
 #define TRISTAR_CBTL1610_REVISION	0x8a
 #define TRISTAR_ROUTE_SETTLE_MS		5
+/* How long host entry waits for a controller whose PHY driver is still loading */
+#define APPLE_USB_ROLE_BIND_MS		5000
+
+/**
+ * struct apple_usb_role_soc - how a USB complex hosts the Lightning port
+ * @xhci: one xHCI, whose PHYs own USB_CTL; else an EHCI/OHCI pair behind
+ *	  the switch's USB_CTL and the complex's DMA remap words
+ * @route: the Tristar data route of the host-role accessory
+ */
+struct apple_usb_role_soc {
+	bool xhci;
+	const struct tristar_route_targets *route;
+};
+
+static const struct apple_usb_role_soc apple_usb_role_s8000 = {
+	.route = &tristar_route_camera,
+};
+
+static const struct apple_usb_role_soc apple_usb_role_t8011 = {
+	.xhci = true,
+	.route = &tristar_route_usb_only,
+};
 
 /*
  * The port has one switch. The accessory API checks a switch handed to it
@@ -145,6 +182,7 @@ static struct apple_usb_role *apple_usb_role_instance;
 
 struct apple_usb_role {
 	struct device *dev;
+	const struct apple_usb_role_soc *soc;
 	void __iomem *usb_ctl;
 	/* Shared, not claimed: the usb-complex driver owns the remap words. */
 	void __iomem *remap;
@@ -153,6 +191,8 @@ struct apple_usb_role {
 	struct platform_device *udc;
 	struct device_node *ehci_np;
 	struct device_node *ohci_np;
+	struct device_node *xhci_np;
+	struct gpio_desc *hs_enable;
 	struct regmap *pmic;
 	const struct apple_usb_role_pmic *pmic_regs;
 	struct i2c_client *tristar;
@@ -165,6 +205,8 @@ struct apple_usb_role {
 	struct device *gadget;
 	struct platform_device *ehci;
 	struct platform_device *ohci;
+	struct platform_device *xhci;
+	bool usb_connected;
 	bool phy_held;
 	bool ctl_host;
 	bool ctl_phy_on;
@@ -292,14 +334,15 @@ static int apple_usb_role_acc_config(struct apple_usb_role *ur)
 	if (ret < 0)
 		return ret;
 	ur->acc_saved = ret;
-	if (!tristar_route_plan_for(status, ur->dx_saved, &plan)) {
+	if (!tristar_route_plan_for(status, ur->dx_saved, ur->soc->route, &plan)) {
 		dev_warn(ur->dev, "Tristar reports no plug (status %#04x)\n", status);
 		return -ENOLINK;
 	}
 	/* From the first write on, teardown restores both registers. */
 	ur->acc_applied = true;
 	ret = 0;
-	if (plan.dx_write) {
+	/* On the xHCI ports the data lanes wait for the accessory's request. */
+	if (plan.dx_write && !ur->soc->xhci) {
 		if (plan.dx_two_steps)
 			ret = apple_usb_role_tristar_write(ur, TRISTAR_DX_CONTROL, plan.dx_first);
 		if (!ret)
@@ -332,7 +375,7 @@ static void apple_usb_role_acc_restore(struct apple_usb_role *ur)
 	if (!ur->acc_applied)
 		return;
 	ur->acc_applied = false;
-	/* Reverse of the apply order: ACC_CTRL, then dxctrl. */
+	/* ACC_CTRL, then dxctrl */
 	apple_usb_role_acc_restore_reg(ur, TRISTAR_ACC_CTRL, ur->acc_saved);
 	apple_usb_role_acc_restore_reg(ur, TRISTAR_DX_CONTROL, ur->dx_saved);
 }
@@ -386,6 +429,44 @@ static int apple_usb_role_acc_power_on(struct apple_usb_role *ur)
 	}
 	if (ret)
 		dev_err(ur->dev, "accessory power (LDO5): %d\n", ret);
+	return ret;
+}
+
+/* As iOS does on the adapter's request. Teardown restores the saved dxctrl. */
+static int apple_usb_role_route_usb(struct apple_usb_role *ur)
+{
+	struct tristar_route_plan plan;
+	int ret, status, dx;
+
+	if (ur->usb_connected)
+		return 0;
+	ret = apple_usb_role_acc_config(ur);
+	if (ret)
+		return ret;
+	status = apple_usb_role_tristar_read(ur, TRISTAR_STATUS);
+	if (status < 0)
+		return status;
+	dx = apple_usb_role_tristar_read(ur, TRISTAR_DX_CONTROL);
+	if (dx < 0)
+		return dx;
+	if (!tristar_route_plan_for(status, dx, ur->soc->route, &plan))
+		return -ENOLINK;
+	if (ur->hs_enable) {
+		gpiod_set_value_cansleep(ur->hs_enable, 1);
+		usleep_range(1000, 1500);
+		gpiod_set_value_cansleep(ur->hs_enable, 0);
+	}
+	ret = 0;
+	if (plan.dx_write) {
+		if (plan.dx_two_steps)
+			ret = apple_usb_role_tristar_write(ur, TRISTAR_DX_CONTROL, plan.dx_first);
+		if (!ret)
+			ret = apple_usb_role_tristar_write(ur, TRISTAR_DX_CONTROL, plan.dx_target);
+	}
+	if (!ret)
+		ur->usb_connected = true;
+	dev_dbg(ur->dev, "USB route, orientation %u: dxctrl %#04x -> %#04x (%d)\n",
+		plan.orientation, dx, plan.dx_target, ret);
 	return ret;
 }
 
@@ -448,6 +529,7 @@ static struct platform_device *apple_usb_role_add_hc(struct apple_usb_role *ur,
 						     struct device_node *np)
 {
 	struct platform_device *pdev = of_platform_device_create(np, NULL, ur->dev);
+	unsigned long end = jiffies + msecs_to_jiffies(APPLE_USB_ROLE_BIND_MS);
 
 	if (!pdev) {
 		dev_err(ur->dev, "%pOFn: could not create the controller\n", np);
@@ -455,6 +537,14 @@ static struct platform_device *apple_usb_role_add_hc(struct apple_usb_role *ur,
 	}
 	/* ehci/ohci-platform prefer asynchronous probing. */
 	wait_for_device_probe();
+	/*
+	 * A PHY built as a module may still be loading, e.g. with the adapter
+	 * attached at boot; the controller's probe defers until it binds.
+	 */
+	while (!pdev->dev.driver && time_before(jiffies, end)) {
+		msleep(100);
+		wait_for_device_probe();
+	}
 	if (!pdev->dev.driver) {
 		dev_err(ur->dev, "%s: no driver bound\n", dev_name(&pdev->dev));
 		of_platform_device_destroy(&pdev->dev, NULL);
@@ -477,6 +567,8 @@ static int apple_usb_role_add_hcs(struct apple_usb_role *ur)
 
 static void apple_usb_role_ctl_clear(struct apple_usb_role *ur)
 {
+	if (!ur->usb_ctl)
+		return;
 	/* As iOS leaves host mode: host select first, then bit 1. */
 	if (ur->ctl_host) {
 		writel(readl(ur->usb_ctl + USB_CTL_HOST) & ~USB_CTL_HOST_EN,
@@ -495,6 +587,11 @@ static void apple_usb_role_host_off(struct apple_usb_role *ur)
 {
 	int ret;
 
+	if (ur->xhci) {
+		of_platform_device_destroy(&ur->xhci->dev, NULL);
+		ur->xhci = NULL;
+	}
+	ur->usb_connected = false;
 	if (ur->ohci) {
 		of_platform_device_destroy(&ur->ohci->dev, NULL);
 		ur->ohci = NULL;
@@ -516,10 +613,38 @@ static void apple_usb_role_host_off(struct apple_usb_role *ur)
 	ur->accessory_power_prepared = false;
 }
 
+/* The ID-bus exchange works only with the xHCI already running. */
+static int apple_usb_role_enter_host_xhci(struct apple_usb_role *ur)
+{
+	int ret;
+
+	ret = apple_usb_role_release_gadget(ur);
+	if (ret)
+		goto fail;
+	ur->xhci = apple_usb_role_add_hc(ur, ur->xhci_np);
+	if (!ur->xhci) {
+		ret = -ENODEV;
+		goto fail;
+	}
+	ret = apple_usb_role_acc_power_on(ur);
+	if (ret)
+		goto fail;
+	dev_dbg(ur->dev, "host mode (xHCI)\n");
+	return 0;
+
+fail:
+	apple_usb_role_host_off(ur);
+	apple_usb_role_restore_gadget(ur);
+	return ret;
+}
+
 static int apple_usb_role_enter_host(struct apple_usb_role *ur)
 {
 	u32 ctl;
 	int ret;
+
+	if (ur->soc->xhci)
+		return apple_usb_role_enter_host_xhci(ur);
 
 	ret = apple_usb_role_release_gadget(ur);
 	if (ret)
@@ -680,6 +805,41 @@ int apple_s8000_usb_role_accessory_power(struct usb_role_switch *sw, bool on)
 EXPORT_SYMBOL_GPL(apple_s8000_usb_role_accessory_power);
 
 /**
+ * apple_s8000_usb_role_connect_usb - route the USB data lanes to the host
+ * @sw: the Lightning role switch, in the host role
+ *
+ * On the xHCI ports the host role starts without the data lanes; the
+ * policy calls this when the accessory asks for a USB host. Elsewhere host
+ * entry has routed them already, and this does nothing.
+ *
+ * Return: 0, -EBUSY outside the host role, -ENODEV if @sw is not this
+ * driver's switch, or the error of a failed Tristar access.
+ */
+int apple_s8000_usb_role_connect_usb(struct usb_role_switch *sw)
+{
+	struct apple_usb_role *ur;
+	int ret = -ENODEV;
+
+	mutex_lock(&apple_usb_role_instance_lock);
+	ur = apple_usb_role_from_switch(sw);
+	if (ur) {
+		mutex_lock(&ur->lock);
+		if (ur->dying)
+			ret = -ESHUTDOWN;
+		else if (ur->role != USB_ROLE_HOST)
+			ret = -EBUSY;
+		else if (!ur->soc->xhci)
+			ret = 0;
+		else
+			ret = apple_usb_role_route_usb(ur);
+		mutex_unlock(&ur->lock);
+	}
+	mutex_unlock(&apple_usb_role_instance_lock);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_s8000_usb_role_connect_usb);
+
+/**
  * apple_s8000_usb_role_monitor - serialize a Tristar sample with role changes
  * @sw: the Lightning role switch
  * @sample: sleepable callback; must not query or change the USB role
@@ -811,6 +971,13 @@ static int apple_usb_role_get_hcs(struct apple_usb_role *ur)
 	struct device_node *np = ur->dev->of_node;
 	int ret;
 
+	if (ur->soc->xhci) {
+		ur->xhci_np = of_get_compatible_child(np, "generic-xhci");
+		if (!ur->xhci_np)
+			return -ENODEV;
+		return devm_add_action_or_reset(ur->dev, apple_usb_role_put_node, ur->xhci_np);
+	}
+
 	ur->ehci_np = of_get_compatible_child(np, "generic-ehci");
 	if (!ur->ehci_np)
 		return -ENODEV;
@@ -852,22 +1019,30 @@ static int apple_usb_role_probe(struct platform_device *pdev)
 	if (!ur)
 		return -ENOMEM;
 	ur->dev = dev;
+	ur->soc = of_device_get_match_data(dev);
 	ur->role = USB_ROLE_DEVICE;
 	platform_set_drvdata(pdev, ur);
 	ret = devm_mutex_init(dev, &ur->lock);
 	if (ret)
 		return ret;
 
-	ur->usb_ctl = devm_platform_ioremap_resource(pdev, 0);
-	if (IS_ERR(ur->usb_ctl))
-		return PTR_ERR(ur->usb_ctl);
-	ret = apple_usb_role_get_complex(ur);
-	if (ret)
-		return dev_err_probe(dev, ret, "usb-complex registers\n");
+	if (!ur->soc->xhci) {
+		ur->usb_ctl = devm_platform_ioremap_resource(pdev, 0);
+		if (IS_ERR(ur->usb_ctl))
+			return PTR_ERR(ur->usb_ctl);
+		ret = apple_usb_role_get_complex(ur);
+		if (ret)
+			return dev_err_probe(dev, ret, "usb-complex registers\n");
 
-	ur->phy = devm_phy_get(dev, "usb2-phy");
-	if (IS_ERR(ur->phy))
-		return dev_err_probe(dev, PTR_ERR(ur->phy), "PHY\n");
+		ur->phy = devm_phy_get(dev, "usb2-phy");
+		if (IS_ERR(ur->phy))
+			return dev_err_probe(dev, PTR_ERR(ur->phy), "PHY\n");
+	} else {
+		ur->hs_enable = devm_gpiod_get_optional(dev, "apple,usb-hs-enable",
+							GPIOD_OUT_LOW);
+		if (IS_ERR(ur->hs_enable))
+			return dev_err_probe(dev, PTR_ERR(ur->hs_enable), "usb_hs_enable\n");
+	}
 
 	ret = apple_usb_role_get_udc(ur);
 	if (ret)
@@ -943,7 +1118,8 @@ static const struct dev_pm_ops apple_usb_role_pm_ops = {
 };
 
 static const struct of_device_id apple_usb_role_of_match[] = {
-	{ .compatible = "apple,s8000-usb-role-switch" },
+	{ .compatible = "apple,s8000-usb-role-switch", .data = &apple_usb_role_s8000 },
+	{ .compatible = "apple,t8011-usb-role-switch", .data = &apple_usb_role_t8011 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_usb_role_of_match);
