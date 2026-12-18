@@ -28,3 +28,8 @@
 &touchscreen {
 	firmware-name = "apple/j72b-fwstart.z2fw";
 };
+
+/* ADT isp sensor-type: the cellular model's own */
+&isp {
+	apple,platform-id = <0x27>;
+};
