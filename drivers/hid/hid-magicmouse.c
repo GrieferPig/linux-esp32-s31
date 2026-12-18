@@ -80,12 +80,14 @@ MODULE_PARM_DESC(report_undeciphered, "Report undeciphered multi-touch state fie
 #define SCROLL_ACCEL_DEFAULT 7
 
 /* Touch surface information. Dimension is in hundredths of a mm, min and max
- * are in units. */
-#define MOUSE_DIMENSION_X (float)9056
+ * are in units. The Magic Mouse's X axis runs across the mouse, which is
+ * 57 mm wide, and its Y axis along it: the surface is 51.52 mm by 90.56 mm,
+ * which gives both axes about the same resolution. */
+#define MOUSE_DIMENSION_X (float)5152
 #define MOUSE_MIN_X -1100
 #define MOUSE_MAX_X 1258
 #define MOUSE_RES_X ((MOUSE_MAX_X - MOUSE_MIN_X) / (MOUSE_DIMENSION_X / 100))
-#define MOUSE_DIMENSION_Y (float)5152
+#define MOUSE_DIMENSION_Y (float)9056
 #define MOUSE_MIN_Y -1589
 #define MOUSE_MAX_Y 2047
 #define MOUSE_RES_Y ((MOUSE_MAX_Y - MOUSE_MIN_Y) / (MOUSE_DIMENSION_Y / 100))
