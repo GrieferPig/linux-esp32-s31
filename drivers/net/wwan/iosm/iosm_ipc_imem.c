@@ -4,6 +4,7 @@
  */
 
 #include <linux/delay.h>
+#include <linux/interrupt.h>
 
 #include "iosm_ipc_chnl_cfg.h"
 #include "iosm_ipc_devlink.h"
@@ -520,6 +521,9 @@ static void ipc_imem_slp_control_exec(struct iosm_imem *ipc_imem)
 static int ipc_imem_tq_startup_timer_cb(struct iosm_imem *ipc_imem, int arg,
 					void *msg, size_t size)
 {
+	if (test_bit(0, &ipc_imem->pcie->suspend))
+		return 0;
+
 	/* Update & check the current operation phase. */
 	if (ipc_imem_phase_update(ipc_imem) != IPC_P_RUN)
 		return -EIO;
@@ -557,6 +561,9 @@ static enum hrtimer_restart ipc_imem_startup_timer_cb(struct hrtimer *hr_timer)
 	enum hrtimer_restart result = HRTIMER_NORESTART;
 	struct iosm_imem *ipc_imem =
 		container_of(hr_timer, struct iosm_imem, startup_timer);
+
+	if (test_bit(0, &ipc_imem->pcie->suspend))
+		return HRTIMER_NORESTART;
 
 	if (ktime_to_ns(ipc_imem->hrtimer_period)) {
 		hrtimer_forward_now(&ipc_imem->startup_timer,
@@ -1128,6 +1135,43 @@ void ipc_imem_pm_resume(struct iosm_imem *ipc_imem)
 	if (ipc_protocol_resume(ipc_imem->ipc_protocol)) {
 		stage = ipc_mmio_get_exec_stage(ipc_imem->mmio);
 		ipc_imem_phase_update_check(ipc_imem, stage);
+	}
+}
+
+void ipc_imem_pm_quiesce(struct iosm_imem *ipc_imem)
+{
+	struct pci_dev *pdev = ipc_imem->pcie->pci;
+	int i;
+
+	flush_work(&ipc_imem->run_state_worker);
+
+	if (pdev->msi_enabled) {
+		for (i = 0; i < ipc_imem->pcie->nvec; i++)
+			synchronize_irq(pdev->irq + i);
+	}
+
+	tasklet_disable(ipc_imem->ipc_task->ipc_tasklet);
+
+	ipc_imem->startup_timer_suspended =
+		hrtimer_cancel(&ipc_imem->startup_timer) != 0 ||
+		ipc_imem->phase == IPC_P_ROM;
+	hrtimer_cancel(&ipc_imem->tdupdate_timer);
+	hrtimer_cancel(&ipc_imem->fast_update_timer);
+	hrtimer_cancel(&ipc_imem->td_alloc_timer);
+	hrtimer_cancel(&ipc_imem->adb_timer);
+}
+
+void ipc_imem_pm_unquiesce(struct iosm_imem *ipc_imem, bool present)
+{
+	tasklet_enable(ipc_imem->ipc_task->ipc_tasklet);
+
+	if (present && ipc_imem->startup_timer_suspended) {
+		ipc_imem->startup_timer_suspended = false;
+		if (ipc_imem->phase == IPC_P_ROM &&
+		    !hrtimer_active(&ipc_imem->startup_timer))
+			hrtimer_start(&ipc_imem->startup_timer,
+				      ipc_imem->hrtimer_period,
+				      HRTIMER_MODE_REL);
 	}
 }
 
