@@ -33,6 +33,14 @@
 		clock-output-names = "nco-ref";
 	};
 
+	/* ADT arm-io clock-frequencies[0x2e] for spi1 clock-id 0x12e. */
+	spi1_nclk: clock-spi1-nclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <61538461>;
+		clock-output-names = "spi1-nclk";
+	};
+
 	/* ADT arm-io clock-frequencies[0x30] for spi3 clock-id 0x130. */
 	spi3_nclk: clock-spi3-nclk {
 		compatible = "fixed-clock";
@@ -330,6 +338,18 @@
 			reg = <0x2 0x0a003000 0x0 0x1000>;
 		};
 
+		spi1: spi@20a084000 {
+			compatible = "apple,s8000-spi", "apple,spi";
+			reg = <0x2 0x0a084000 0x0 0x4000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 215 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&spi1_nclk>;
+			power-domains = <&ps_spi1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
 		spi3: spi@20a08c000 {
 			compatible = "apple,s8000-spi", "apple,spi";
 			reg = <0x2 0x0a08c000 0x0 0x4000>;
@@ -358,6 +378,28 @@
 			#clock-cells = <0>;
 			clock-output-names = "mca0-mclk";
 			#sound-dai-cells = <0>;
+		};
+
+		/*
+		 * ADT /arm-io/mca1, SmartIO endpoints 0x2a (tx) and 0x2b (rx). Its
+		 * link setup is the board's (the audio-data node below it), so the
+		 * board that wires it sets the compatible's link, its i2s-switch
+		 * route and its SmartIO shim, and enables it.
+		 */
+		mca1: mca@20a0a4000 {
+			compatible = "apple,s8000-mca";
+			reg = <0x2 0x0a0a4000 0x0 0x4000>,
+			      <0x2 0x0a002004 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 228 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca1>;
+			dmas = <&sio 0x2a>, <&sio 0x2b>;
+			dma-names = "tx", "rx";
+			#clock-cells = <0>;
+			clock-output-names = "mca1-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
 		};
 
 		/* ADT /arm-io/mca2: quad-speaker TDM link, SmartIO endpoint 0x2c. */
