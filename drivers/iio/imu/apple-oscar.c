@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple M7 and M8 motion coprocessors ("Oscar") on the A7, A8 and A8X iPads
+ * Apple M7 and M8 motion coprocessors ("Oscar") on A7, A8 and A8X devices
  *
  * The accelerometer, gyroscope and compass of the A7 iPads sit behind the
  * M7, an NXP LPC18xx-class microcontroller on UART4 (Apple's
@@ -11,7 +11,9 @@
  * oscar-version 2, firmware coremotion-oscar2-ipad5b.image), with the same
  * sensor chips; the iPad mini 4 has it on UART7 (/arm-io/uart7/oscar,
  * firmware coremotion-oscar2-ipad5.image, the same build for another
- * board). iOS 15.8.8's AppleOscar boots and talks to both the same
+ * board), and the iPhone 6 and 6 Plus have it on UART8 (/arm-io/uart8/oscar,
+ * firmware coremotion-oscar2-iphone7.image). iOS 15.8.8's AppleOscar boots
+ * and talks to both the same
  * way: the same power-up order and delays, '?', the whole image in 512-byte
  * writes, "OK\r\n", the same ICPA packets and commands. For version 2 it
  * waits up to 10 s, not 1 s, for the boot ROM's '?', and it tries only the
@@ -1023,6 +1025,22 @@ static const struct oscar_fw_patch oscar_ipad5_patches[] = {
 	{ 0x1ffc48b6,  2, { 0x00, 0xbf } },
 };
 
+static const struct oscar_fw_patch oscar_iphone7_patches[] = {
+	{ 0x1ffc4ae8,  6, { 0x01, 0xf0, 0xd7, 0xb8, 0x00, 0xbf } },
+	{ 0x1ffc5c96, 18, { 0x00, 0x20, 0x70, 0x47, 0x02, 0x48, 0x00, 0x68, 0xc0, 0x43,
+			    0x70, 0x47, 0x00, 0xbf, 0x08, 0x00, 0x0e, 0x40 } },
+	{ 0x1ffc5cf6,  2, { 0x70, 0x47 } },
+	{ 0x1ffc5cf8, 44, { 0x42, 0x1a, 0xb2, 0xf1, 0x00, 0x4f, 0x0e, 0xd9, 0xef, 0xf3,
+			    0x10, 0x83, 0x72, 0xb6, 0xa2, 0x68, 0x01, 0x32, 0xa2, 0x60,
+			    0x01, 0x36, 0x66, 0x60, 0xe0, 0x60, 0x01, 0x32, 0xa2, 0x60,
+			    0x22, 0x61, 0x83, 0xf3, 0x10, 0x88, 0x00, 0xe0, 0x08, 0x46,
+			    0x02, 0xf0, 0xba, 0xbd } },
+	{ 0x1ffc49e2,  2, { 0x28, 0xe0 } },
+	{ 0x1ffc88a0,  4, { 0x40, 0xf2, 0x00, 0x23 } },
+	{ 0x1ffc8872,  4, { 0xfd, 0xf7, 0x41, 0xba } },
+	{ 0x1ffc4896,  2, { 0x00, 0xbf } },
+};
+
 static const struct oscar_fw_image oscar_fw_images[] = {
 	{	/* AOFB-27~91224 */
 		.name = "s5l8960x", .crc = 0x27c457ec,
@@ -1035,6 +1053,9 @@ static const struct oscar_fw_image oscar_fw_images[] = {
 	/* Both AOFB-27~139418 */
 	{ "ipad5b", 0xbfa66965, oscar_ipad5b_patches, ARRAY_SIZE(oscar_ipad5b_patches) },
 	{ "ipad5", 0xf2c42763, oscar_ipad5_patches, ARRAY_SIZE(oscar_ipad5_patches) },
+	/* AOFB-27~139417 (N56 iOS 12.5.8) and AOFB-27~100133 (N61 iOS 12.5.1) */
+	{ "iphone7", 0xd0157e70, oscar_iphone7_patches, ARRAY_SIZE(oscar_iphone7_patches) },
+	{ "iphone7", 0x2fcef055, oscar_iphone7_patches, ARRAY_SIZE(oscar_iphone7_patches) },
 };
 
 #define OSCAR_FW_HDR		16
@@ -1501,3 +1522,5 @@ MODULE_LICENSE("Dual MIT/GPL");
 MODULE_FIRMWARE("apple/s5l8960x-oscar.bin");
 MODULE_FIRMWARE("apple/t7001-oscar.bin");
 MODULE_FIRMWARE("apple/j96-oscar.bin");
+MODULE_FIRMWARE("apple/n56-oscar.bin");
+MODULE_FIRMWARE("apple/n61-oscar.bin");
