@@ -281,8 +281,8 @@
 			power-domains = <&ps_mca4>;
 			clocks = <&nco 4>;
 			clock-names = "bitclk";
-			dmas = <&sio 0x30>;
-			dma-names = "tx";
+			dmas = <&sio 0x30>, <&sio 0x31>;
+			dma-names = "tx", "rx";
 			#clock-cells = <0>;
 			clock-output-names = "mca4-mclk";
 			#sound-dai-cells = <0>;

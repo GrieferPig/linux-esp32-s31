@@ -1237,7 +1237,8 @@ static const struct s8000_mca_hw t8010_i2s_mca_hw = {
 	.slots = 2,
 	.tx_slots = 0x3,
 	.tx_cfg = 0x133,
-	.rx_cfg = 0x137,
+	/* 0x137 shifts the samples right by one bit and loses the sign bit */
+	.rx_cfg = MCA_RX_CFG_I2S,
 	.rx_slots = 0x3,
 	.formats = SNDRV_PCM_FMTBIT_S32_LE,
 	.frame_flags = MCA_FRAME_DUTY | MCA_FRAME_FMT,
@@ -1366,6 +1367,9 @@ static int s8000_mca_probe(struct platform_device *pdev)
 		mca->dai_drv.capture.formats = mca->hw->formats;
 		mca->dai_drv.capture.rates = SNDRV_PCM_RATE_48000;
 	}
+	/* mca_hw_params refuses every other rate on a provider link */
+	if (mca->capture && mca->hw->clock_provider)
+		mca->dai_drv.capture.rates = SNDRV_PCM_RATE_48000;
 
 	ret = devm_snd_soc_register_component(dev, &mca_component,
 					      &mca->dai_drv, 1);
