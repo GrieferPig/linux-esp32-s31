@@ -390,13 +390,6 @@
 };
 
 &mca4 {
-	/*
-	 * The CS42L83's headset microphone records on the cluster's receive
-	 * channel, 0x31 next to the transmit 0x30 in the ADT's mca4 dma-channels,
-	 * identical on J71b, J72b, J171 and J172.
-	 */
-	dmas = <&sio 0x30>, <&sio 0x31>;
-	dma-names = "tx", "rx";
 	apple,i2s-switch = <&i2s_switch 4 4>;
 	/*
 	 * The CS42L83 sits on AOP pads 32-35 behind the AOP's i2s-switch: ADT
