@@ -19,7 +19,10 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
  * One unsolicited SBIO service word.  The SEP transport owns the queue; Mesa
  * may pop it only from process context, after SBIO has been selected.  There
  * is no payload pointer: the service word itself carries the complete event.
+ * Only consume a tag whose bit is set in accepted_tags.
  */
+#define APPLE_SEP_A9_NOTIFY_DEVICE_LIST 4
+
 struct apple_sep_a9_notification {
 	u64 sequence;
 	u32 data;
@@ -27,8 +30,9 @@ struct apple_sep_a9_notification {
 	u8 tag;
 };
 
+int apple_sep_a9_sbio_check_notifications(u32 accepted_tags);
 int apple_sep_a9_sbio_next_notification(
-	struct apple_sep_a9_notification *notification);
+	struct apple_sep_a9_notification *notification, u32 accepted_tags);
 
 /* File operations serialize callers. The engine separately protects worker
  * snapshots. Acknowledge their generation only after a successful user copy.

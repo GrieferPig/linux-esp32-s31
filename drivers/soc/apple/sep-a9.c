@@ -2758,16 +2758,16 @@ out:
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_transfer);
 
-int apple_sep_a9_sbio_next_notification(
-	struct apple_sep_a9_notification *notification)
+static int sep_sbio_notifications(struct apple_sep_a9_notification *notification,
+				  u32 accepted_tags)
 {
 	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
 	struct sep_notify *queued;
+	unsigned int i, count;
 	int ret = 0;
 
-	if (!notification)
-		return -EINVAL;
-	memset(notification, 0, sizeof(*notification));
+	if (notification)
+		memset(notification, 0, sizeof(*notification));
 	if (!sep)
 		return -ENODEV;
 	if (READ_ONCE(sep->xart_exclusive))
@@ -2782,6 +2782,23 @@ int apple_sep_a9_sbio_next_notification(
 		ret = -EHOSTDOWN;
 		goto out;
 	}
+	count = notification && sep->notify_count ? 1 : sep->notify_count;
+	for (i = 0; i < count; i++) {
+		unsigned int slot = (sep->notify_head + i) % SEP_NOTIFY_ENTRIES;
+		u8 tag = sep->notify[slot].tag;
+
+		if (tag >= 32 || !(accepted_tags & BIT(tag))) {
+			if (notification) {
+				memset(&sep->notify[slot], 0, sizeof(sep->notify[slot]));
+				sep->notify_head = (sep->notify_head + 1) % SEP_NOTIFY_ENTRIES;
+				sep->notify_count--;
+			}
+			ret = -EPROTO;
+			goto out;
+		}
+	}
+	if (!notification)
+		goto out;
 	if (!sep->notify_count) {
 		ret = -EAGAIN;
 		goto out;
@@ -2798,6 +2815,20 @@ int apple_sep_a9_sbio_next_notification(
 out:
 	mutex_unlock(&sep->lock);
 	return ret;
+}
+
+int apple_sep_a9_sbio_check_notifications(u32 accepted_tags)
+{
+	return sep_sbio_notifications(NULL, accepted_tags);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_check_notifications);
+
+int apple_sep_a9_sbio_next_notification(
+	struct apple_sep_a9_notification *notification, u32 accepted_tags)
+{
+	if (!notification)
+		return -EINVAL;
+	return sep_sbio_notifications(notification, accepted_tags);
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_next_notification);
 

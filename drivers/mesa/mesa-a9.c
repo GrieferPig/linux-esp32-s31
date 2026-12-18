@@ -2397,7 +2397,7 @@ static int mesa_a9_drain_notifications_locked(struct mesa_a9 *mesa,
 	int ret;
 
 	while (drained++ < 64) {
-		ret = apple_sep_a9_sbio_next_notification(&notification);
+		ret = apple_sep_a9_sbio_next_notification(&notification, BIT(1) | BIT(2) | BIT(3) | BIT(APPLE_SEP_A9_NOTIFY_DEVICE_LIST));
 		if (ret == -EAGAIN) {
 			ret = 0;
 			break;
