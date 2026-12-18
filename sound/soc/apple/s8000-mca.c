@@ -1367,6 +1367,9 @@ static int s8000_mca_probe(struct platform_device *pdev)
 		mca->dai_drv.capture.formats = mca->hw->formats;
 		mca->dai_drv.capture.rates = SNDRV_PCM_RATE_48000;
 	}
+	/* mca_hw_params refuses every other rate on a provider link */
+	if (mca->capture && mca->hw->clock_provider)
+		mca->dai_drv.capture.rates = SNDRV_PCM_RATE_48000;
 
 	ret = devm_snd_soc_register_component(dev, &mca_component,
 					      &mca->dai_drv, 1);
