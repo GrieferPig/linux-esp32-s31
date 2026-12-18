@@ -15,11 +15,12 @@ description:
   D2257, Adelyn, Angel, August, Autumn, Chestnut and Acorn PMICs. The compatible
   identifies both the PMIC and the physical supply; register layout is an
   implementation detail of the regulator driver. The D2089 also switches the
-  supplies of the A7 iPads' M7 motion coprocessor, and the D2207 those of
-  the iPad Air 2's and iPad mini 4's M8 (on the mini 4 the M8's core runs
-  from the D2207's LDO14, apple,d2207-ldo14-regulator). The D2207's LDO5
-  powers the Touch ID sensor of the iPad Air 2 and iPad mini 4, and the
-  D2257's LDO8 and LDO16 power the Touch ID sensor of the 9.7-inch iPad Pro.
+  supplies of the A7 iPads' M7 motion coprocessor, the D2186 those of the
+  iPhone 6 and 6 Plus's M8, and the D2207 those of the iPad Air 2's and iPad
+  mini 4's M8 (on the mini 4 the M8's core runs from the D2207's LDO14,
+  apple,d2207-ldo14-regulator). The D2207's LDO5 powers the Touch ID sensor
+  of the iPad Air 2 and iPad mini 4, and the D2257's LDO8 and LDO16 power the
+  Touch ID sensor of the 9.7-inch iPad Pro.
 
 allOf:
   - $ref: regulator.yaml#
@@ -60,6 +61,9 @@ properties:
       - apple,d2089-oscar-sensors-regulator
       - apple,d2089-touch-analog-regulator
       - apple,d2089-touch-core-regulator
+      - apple,d2186-oscar-core-regulator
+      - apple,d2186-oscar-io-regulator
+      - apple,d2186-oscar-sensors-regulator
       - apple,d2186-touch-core-regulator
       - apple,d2207-ldo14-regulator
       - apple,d2207-ldo5-regulator
