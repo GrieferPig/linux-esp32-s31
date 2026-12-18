@@ -1,0 +1,96 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/net/wwan/intel,xmm7360-pci.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Intel XMM7360 PCIe modem on Apple platforms
+
+maintainers:
+  - Yohan <102145966+Yojx21@users.noreply.github.com>
+
+description:
+  The Intel XMM7360 on the GSM versions of the iPhone 7 and 7 Plus needs
+  PMU enable and reset sequencing before PCIe link training.
+
+properties:
+  compatible:
+    items:
+      - const: apple,ice16
+      - const: pci8086,7360
+
+  reg:
+    maxItems: 1
+
+  vbat-supply:
+    description: Battery rail feeding the modem.
+
+  exton-gpios:
+    maxItems: 1
+    description: PMU external turn-on signal for the baseband PMIC.
+
+  bb-on-gpios:
+    maxItems: 1
+    description: Main power enable on the power management IC.
+
+  bb-ldo-gpios:
+    maxItems: 1
+    description: Baseband LDO enable on the power management IC.
+
+  shutdown-gpios:
+    maxItems: 1
+    description: Active-low software shutdown request.
+
+  reset-gpios:
+    maxItems: 1
+    description: Active-low baseband reset, separate from PCIe PERST#.
+
+  reset-detect-gpios:
+    maxItems: 1
+    description: Input reporting a modem-initiated reset.
+
+  coredump-gpios:
+    maxItems: 1
+    description: Crash dump request held inactive during operation.
+
+required:
+  - compatible
+  - reg
+  - vbat-supply
+  - bb-on-gpios
+  - bb-ldo-gpios
+  - shutdown-gpios
+  - reset-gpios
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    pcie {
+        #address-cells = <3>;
+        #size-cells = <2>;
+
+        pcie@3,0 {
+            device_type = "pci";
+            reg = <0x1800 0x0 0x0 0x0 0x0>;
+            bus-range = <3 3>;
+            #address-cells = <3>;
+            #size-cells = <2>;
+            ranges;
+
+            modem@0,0 {
+                compatible = "apple,ice16", "pci8086,7360";
+                reg = <0x30000 0x0 0x0 0x0 0x0>;
+                vbat-supply = <&vbat>;
+                exton-gpios = <&pmu_gpio 1 GPIO_ACTIVE_HIGH>;
+                bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+                bb-ldo-gpios = <&pmu_gpio 14 GPIO_ACTIVE_HIGH>;
+                shutdown-gpios = <&pinctrl_ap 170 GPIO_ACTIVE_LOW>;
+                reset-gpios = <&pinctrl_ap 25 GPIO_ACTIVE_LOW>;
+                reset-detect-gpios = <&pinctrl_ap 38 GPIO_ACTIVE_HIGH>;
+                coredump-gpios = <&pinctrl_ap 163 GPIO_ACTIVE_HIGH>;
+            };
+        };
+    };
