@@ -767,5 +767,6 @@ module_platform_driver(apple_vxd_driver);
 MODULE_DESCRIPTION("Apple VXD (PowerVR MSVDX) video decoder driver");
 MODULE_FIRMWARE(APPLE_VXD_FW_NAME);
 MODULE_FIRMWARE(APPLE_VXD_FSA_FW_NAME);
+MODULE_IMPORT_NS("DMA_BUF");
 MODULE_AUTHOR("Berkay Kösebay <brkosebay@users.noreply.github.com>");
 MODULE_LICENSE("GPL");
