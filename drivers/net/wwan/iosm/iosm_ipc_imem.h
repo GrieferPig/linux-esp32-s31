@@ -373,6 +373,7 @@ struct iosm_imem {
 	u8 ev_irq_pending[IPC_IRQ_VECTORS];
 	unsigned long flag;
 	u8 td_update_timer_suspended:1,
+	   startup_timer_suspended:1,
 	   ev_mux_net_transmit_pending:1,
 	   reset_det_n:1,
 	   pcie_wake_n:1;
@@ -415,6 +416,19 @@ void ipc_imem_pm_suspend(struct iosm_imem *ipc_imem);
  * @ipc_imem:	Pointer to imem data-struct
  */
 void ipc_imem_pm_resume(struct iosm_imem *ipc_imem);
+
+/**
+ * ipc_imem_pm_quiesce - Quiesce workers, IRQs, tasklet, and timers before sleep
+ * @ipc_imem:	Pointer to imem data-struct
+ */
+void ipc_imem_pm_quiesce(struct iosm_imem *ipc_imem);
+
+/**
+ * ipc_imem_pm_unquiesce - Re-enable tasklet and timers after resume
+ * @ipc_imem:	Pointer to imem data-struct
+ * @present:	True when PCIe device is accessible after resume
+ */
+void ipc_imem_pm_unquiesce(struct iosm_imem *ipc_imem, bool present);
 
 /**
  * ipc_imem_cleanup -	Inform CP and free the shared memory resources.
