@@ -1237,7 +1237,8 @@ static const struct s8000_mca_hw t8010_i2s_mca_hw = {
 	.slots = 2,
 	.tx_slots = 0x3,
 	.tx_cfg = 0x133,
-	.rx_cfg = 0x137,
+	/* 0x137 shifts the samples right by one bit and loses the sign bit */
+	.rx_cfg = MCA_RX_CFG_I2S,
 	.rx_slots = 0x3,
 	.formats = SNDRV_PCM_FMTBIT_S32_LE,
 	.frame_flags = MCA_FRAME_DUTY | MCA_FRAME_FMT,
