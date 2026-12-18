@@ -18,3 +18,8 @@
 &wifi {
 	brcm,board-type = "apple,whitezina";
 };
+
+/* ADT isp sensor-type, iPadOS 16.7.16 (20H392) */
+&isp {
+	apple,platform-id = <0x85>;
+};
