@@ -95,3 +95,7 @@
 &isp {
 	apple,platform-id = <0x2a>;
 };
+
+&oscar {
+	firmware-name = "apple/n61-oscar.bin";
+};

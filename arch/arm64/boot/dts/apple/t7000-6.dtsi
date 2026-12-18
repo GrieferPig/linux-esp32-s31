@@ -17,6 +17,7 @@
 	aliases {
 		als0 = &als;	/* the loader copies the ADT's alsCalibration here */
 		serial5 = &serial5;
+		serial8 = &serial8;
 		sound0 = &sound_speakers;	/* card 0, the default sound card */
 	};
 
@@ -211,8 +212,28 @@
 			compatible = "apple,d2186-pmic-gpio";
 			gpio-controller;
 			#gpio-cells = <2>;
-			/* Only Bluetooth (8) and Wi-Fi (10) REG_ON are used; the others stay as iBoot left them. */
-			gpio-reserved-ranges = <0 8>, <9 1>, <11 10>;
+			/*
+			 * Lines 5, 8 and 10 are the M8 reset and the Bluetooth
+			 * and Wi-Fi REG_ON; the reserved ones stay as iBoot
+			 * left them.
+			 */
+			gpio-reserved-ranges = <0 5>, <6 2>, <9 1>, <11 10>;
+		};
+
+		/* The M8 motion coprocessor's supplies, see &serial8. */
+		oscar_core: regulator-oscar-core {
+			compatible = "apple,d2186-oscar-core-regulator";
+			regulator-name = "oscar-core";
+		};
+
+		oscar_io: regulator-oscar-io {
+			compatible = "apple,d2186-oscar-io-regulator";
+			regulator-name = "oscar-io";
+		};
+
+		oscar_sensors: regulator-oscar-sensors {
+			compatible = "apple,d2186-oscar-sensors-regulator";
+			regulator-name = "oscar-sensors";
 		};
 
 		/* Rear camera autofocus VCM LDO (ADT isp function-focus_ldo, pmuL(0x413)). */
@@ -402,4 +423,27 @@
 
 &mcc {
 	apple,power-config = <0x15>;
+};
+
+/*
+ * The M8 motion coprocessor on UART8 (Apple's /arm-io/uart8/oscar,
+ * oscar-version 2, identical wiring on N56 and N61), with the
+ * accelerometer, gyroscope and compass behind it. Its supplies are D2186
+ * switches and LDO4 (ADT oscar_power1 pmuL(0x20f), oscar_power2
+ * pmuL(0x211) and sensor_power pmuL(0x203)), and its reset is D2186
+ * GPIO 5, active low (ADT flags 0x2000001). The firmware is
+ * coremotion-oscar2-iphone7.image, named per board in each .dts.
+ */
+&serial8 {
+	pinctrl-0 = <&uart8_pins>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	oscar: motion-coprocessor {
+		compatible = "apple,t7000-oscar";
+		core-supply = <&oscar_core>;
+		io-supply = <&oscar_io>;
+		sensors-supply = <&oscar_sensors>;
+		reset-gpios = <&pmu_gpio 5 GPIO_ACTIVE_LOW>;
+	};
 };
