@@ -120,6 +120,18 @@
 	apple,platform-id = <0x1a>;
 };
 
+/*
+ * Measured on an N56: flat screen up reads +z (+9.66 m/s^2), upright with
+ * Home down +y (+9.35 m/s^2), landscape with Home on the right +x
+ * (+9.88 m/s^2). The gyroscope was fitted from 218 simultaneous samples
+ * over 6 s against df/dt = -omega x f (correlation +0.66).
+ */
 &oscar {
 	firmware-name = "apple/n56-oscar.bin";
+	mount-matrix = "-1", "0", "0",
+		       "0", "-1", "0",
+		       "0", "0", "1";
+	gyro-mount-matrix = "0", "-1", "0",
+			    "1", "0", "0",
+			    "0", "0", "1";
 };
