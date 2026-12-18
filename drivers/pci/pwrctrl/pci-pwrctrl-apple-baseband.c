@@ -36,20 +36,25 @@
 
 struct apple_bb_pwrctrl_data {
 	bool has_radio_on;
+	bool has_ldo;
+	bool exton_output;
 	bool power_cycle;
 	unsigned int reset_timeout_us;
+	int (*power_on)(struct pci_pwrctrl *pwrctrl);
+	int (*power_off)(struct pci_pwrctrl *pwrctrl);
 };
 
 struct apple_bb_pwrctrl {
 	struct pci_pwrctrl pwrctrl;
 	const struct apple_bb_pwrctrl_data *data;
 	struct gpio_desc *bb_on;	/* PMU GPIO, output */
+	struct gpio_desc *bb_ldo;	/* optional PMU GPIO, output (XMM7360) */
 	struct gpio_desc *sw_sdn;	/* optional, output: asserted = modem shut down */
 	struct gpio_desc *radio_on;	/* power key: asserted = driven, released = input */
 	struct gpio_desc *bb_rst;	/* reset: released = input, read back */
 	struct gpio_desc *coredump;	/* optional, output */
 	struct gpio_desc *reset_det;	/* optional, input: asserted = modem in reset */
-	struct gpio_desc *exton;	/* optional, input: BB_HOST_WAKE status */
+	struct gpio_desc *exton;	/* optional, input (wake) or output (XMM7360) */
 };
 
 /* An Apple "release" leaves the pin to the modem: input, never driven inactive. */
@@ -195,6 +200,95 @@ power_off:
 	return ret;
 }
 
+static int apple_xmm7360_power_off(struct pci_pwrctrl *pwrctrl)
+{
+	struct apple_bb_pwrctrl *bb =
+		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
+	int ret = 0, err;
+
+	err = gpiod_set_value_cansleep(bb->sw_sdn, 1);
+	ret = ret ?: err;
+	usleep_range(2000, 3000);
+
+	err = gpiod_set_value_cansleep(bb->bb_rst, 1);
+	ret = ret ?: err;
+	err = gpiod_set_value_cansleep(bb->bb_on, 0);
+	ret = ret ?: err;
+	if (bb->bb_ldo) {
+		err = gpiod_set_value_cansleep(bb->bb_ldo, 0);
+		ret = ret ?: err;
+	}
+	if (bb->exton) {
+		err = gpiod_set_value_cansleep(bb->exton, 0);
+		ret = ret ?: err;
+	}
+	if (bb->coredump) {
+		err = gpiod_set_value_cansleep(bb->coredump, 0);
+		ret = ret ?: err;
+	}
+
+	msleep(APPLE_BB_OFF_MS);
+	return ret;
+}
+
+static int apple_xmm7360_power_on(struct pci_pwrctrl *pwrctrl)
+{
+	struct apple_bb_pwrctrl *bb =
+		container_of(pwrctrl, struct apple_bb_pwrctrl, pwrctrl);
+	struct device *dev = pwrctrl->dev;
+	int ret;
+
+	if (bb->coredump) {
+		ret = gpiod_set_value_cansleep(bb->coredump, 0);
+		if (ret)
+			goto power_off;
+	}
+
+	if (bb->exton) {
+		ret = gpiod_set_value_cansleep(bb->exton, 1);
+		if (ret)
+			goto power_off;
+		usleep_range(2000, 3000);
+	}
+
+	if (bb->bb_ldo) {
+		ret = gpiod_set_value_cansleep(bb->bb_ldo, 1);
+		if (ret)
+			goto power_off;
+		usleep_range(1000, 2000);
+	}
+
+	ret = gpiod_set_value_cansleep(bb->bb_on, 1);
+	if (ret)
+		goto power_off;
+	usleep_range(10000, 12000);
+
+	ret = gpiod_set_value_cansleep(bb->sw_sdn, 0);
+	if (ret)
+		goto power_off;
+	usleep_range(2000, 3000);
+
+	ret = gpiod_set_value_cansleep(bb->bb_rst, 1);
+	if (ret)
+		goto power_off;
+	usleep_range(10000, 12000);
+	ret = gpiod_set_value_cansleep(bb->bb_rst, 0);
+	if (ret)
+		goto power_off;
+
+	msleep(APPLE_BB_SETTLE_MS);
+
+	if (bb->reset_det)
+		dev_info(dev, "powered on, reset_det %s\n",
+			 gpiod_get_value_cansleep(bb->reset_det) ?
+				"in reset" : "alive");
+	return 0;
+
+power_off:
+	apple_xmm7360_power_off(pwrctrl);
+	return ret;
+}
+
 static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -210,13 +304,22 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 	if (!bb->data)
 		return -ENODEV;
 
-	/* Only the XMM7480 starts with the power rail disabled. */
-	flags = bb->data->power_cycle ? GPIOD_OUT_LOW : GPIOD_OUT_HIGH;
+	/* XMM7480 and XMM7360 start with the power rail disabled. */
+	flags = (bb->data->power_cycle || bb->data->has_ldo) ?
+		GPIOD_OUT_LOW : GPIOD_OUT_HIGH;
 	bb->bb_on = devm_gpiod_get(dev, "bb-on", flags);
 	if (IS_ERR(bb->bb_on))
 		return dev_err_probe(dev, PTR_ERR(bb->bb_on), "bb-on GPIO\n");
+	if (bb->data->has_ldo) {
+		bb->bb_ldo = devm_gpiod_get(dev, "bb-ldo", GPIOD_OUT_LOW);
+		if (IS_ERR(bb->bb_ldo))
+			return dev_err_probe(dev, PTR_ERR(bb->bb_ldo),
+					     "bb-ldo GPIO\n");
+	}
 	if (bb->data->power_cycle)
 		bb->sw_sdn = devm_gpiod_get(dev, "shutdown", GPIOD_IN);
+	else if (bb->data->has_ldo)
+		bb->sw_sdn = devm_gpiod_get(dev, "shutdown", GPIOD_OUT_HIGH);
 	else
 		bb->sw_sdn = devm_gpiod_get_optional(dev, "shutdown", GPIOD_OUT_HIGH);
 	if (IS_ERR(bb->sw_sdn))
@@ -227,7 +330,8 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 			return dev_err_probe(dev, PTR_ERR(bb->radio_on),
 					     "radio-on GPIO\n");
 	}
-	bb->bb_rst = devm_gpiod_get(dev, "reset", GPIOD_IN);
+	flags = bb->data->has_ldo ? GPIOD_OUT_HIGH : GPIOD_IN;
+	bb->bb_rst = devm_gpiod_get(dev, "reset", flags);
 	if (IS_ERR(bb->bb_rst))
 		return dev_err_probe(dev, PTR_ERR(bb->bb_rst), "reset GPIO\n");
 	flags = bb->data->power_cycle ? GPIOD_OUT_HIGH : GPIOD_OUT_LOW;
@@ -237,17 +341,13 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 	bb->reset_det = devm_gpiod_get_optional(dev, "reset-detect", GPIOD_IN);
 	if (IS_ERR(bb->reset_det))
 		return dev_err_probe(dev, PTR_ERR(bb->reset_det), "reset-detect GPIO\n");
-	bb->exton = devm_gpiod_get_optional(dev, "exton", GPIOD_IN);
+	flags = bb->data->exton_output ? GPIOD_OUT_LOW : GPIOD_IN;
+	bb->exton = devm_gpiod_get_optional(dev, "exton", flags);
 	if (IS_ERR(bb->exton))
 		return dev_err_probe(dev, PTR_ERR(bb->exton), "exton GPIO\n");
 
-	if (bb->data->power_cycle) {
-		bb->pwrctrl.power_on = apple_xmm7480_power_on;
-		bb->pwrctrl.power_off = apple_xmm7480_power_off;
-	} else {
-		bb->pwrctrl.power_on = apple_bb_power_on;
-		bb->pwrctrl.power_off = apple_bb_power_off;
-	}
+	bb->pwrctrl.power_on = bb->data->power_on;
+	bb->pwrctrl.power_off = bb->data->power_off;
 	pci_pwrctrl_init(&bb->pwrctrl, dev);
 
 	ret = devm_pci_pwrctrl_device_set_ready(dev, &bb->pwrctrl);
@@ -260,20 +360,34 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 static const struct apple_bb_pwrctrl_data apple_bb_mav13_data = {
 	.has_radio_on = true,
 	.reset_timeout_us = APPLE_BB_MAV13_RESET_US,
+	.power_on = apple_bb_power_on,
+	.power_off = apple_bb_power_off,
 };
 
 static const struct apple_bb_pwrctrl_data apple_bb_ice18_data = {
 	.has_radio_on = false,
 	.reset_timeout_us = APPLE_BB_ICE18_RESET_US,
+	.power_on = apple_bb_power_on,
+	.power_off = apple_bb_power_off,
 };
 
 static const struct apple_bb_pwrctrl_data apple_bb_xmm7480_data = {
 	.power_cycle = true,
+	.power_on = apple_xmm7480_power_on,
+	.power_off = apple_xmm7480_power_off,
+};
+
+static const struct apple_bb_pwrctrl_data apple_bb_xmm7360_data = {
+	.has_ldo = true,
+	.exton_output = true,
+	.power_on = apple_xmm7360_power_on,
+	.power_off = apple_xmm7360_power_off,
 };
 
 static const struct of_device_id apple_bb_pwrctrl_of_match[] = {
 	/* Qualcomm MDM9x35, iPhone 6s and 6s Plus */
 	{ .compatible = "pci17cb,300", .data = &apple_bb_mav13_data },
+	{ .compatible = "pci8086,7360", .data = &apple_bb_xmm7360_data },
 	{ .compatible = "pci8086,7480", .data = &apple_bb_xmm7480_data },
 	/* Intel XMM7560 ("ice18"), Apple A12 iPhones */
 	{ .compatible = "apple,ice18", .data = &apple_bb_ice18_data },
