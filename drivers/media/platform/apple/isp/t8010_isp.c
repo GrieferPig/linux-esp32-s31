@@ -2434,8 +2434,8 @@ static const struct isp_mode isp_s8000_se_front_modes[] = {
 };
 
 /*
- * The iPad 7 (J171, platform 0x28; J172, 0x29): an 8 MP rear and a 1.2 MP
- * front camera.
+ * The iPad 6 (J71b, platform 0x26; J72b, 0x27) and iPad 7 (J171, 0x28;
+ * J172, 0x29): an 8 MP rear and a 1.2 MP front camera.
  * The presets are the firmware's sensor mode tables for the sensors the
  * iPad's capabilities fit (1080p at 30 fps, 720p slow motion at 120 fps):
  * rear (sensor 0x229) 0 3272x2456 and 1 3272x1844 at 30 fps, 2 1636x924
@@ -4946,8 +4946,9 @@ static const struct isp_cam isp_t8010_cams[] = {
 };
 
 /*
- * The iPad 7: its front camera is wired where the 7 Plus has its telephoto
- * (the ADT's second shutdown line and clock pad), so it is channel 1.
+ * The iPad 6 and iPad 7: the front camera is wired where the 7 Plus has its
+ * telephoto (the ADT's second shutdown line and clock pad), so it is
+ * channel 1.
  */
 static const struct isp_cam isp_j171_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
@@ -4960,6 +4961,8 @@ static const struct isp_cam isp_j171_cams[] = {
 
 /* the boards whose cameras differ from their SoC's phones */
 static const struct isp_board isp_t8010_boards[] = {
+	{ 0x26, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },	/* J71b, iPad 6 */
+	{ 0x27, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },	/* J72b, iPad 6 cellular */
 	{ 0x28, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },
 	{ 0x29, isp_j171_cams, ARRAY_SIZE(isp_j171_cams) },	/* J172, cellular */
 };
