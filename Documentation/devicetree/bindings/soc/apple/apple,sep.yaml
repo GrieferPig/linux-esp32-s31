@@ -4,16 +4,16 @@
 $id: http://devicetree.org/schemas/soc/apple/apple,sep.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Apple A9 Secure Enclave Processor
+title: Apple A8, A9, and A10 Secure Enclave Processor
 
 maintainers:
   - Berkay Kösebay <berkaykosebay@gmail.com>
 
 description: |
-  The Secure Enclave Processor (SEP) in Apple S8000 and S8003 SoCs. The AP
-  talks to it through a mailbox in the SEP's register window. To cold boot
-  sepOS, the AP also reads the SoC's TZ0 range registers and sets the AP
-  fuse lock, and hands sepOS a root shared-memory page.
+  The Secure Enclave Processor (SEP) in Apple T7000, S8000, S8003, and T8010
+  SoCs. The AP talks to it through a mailbox in the SEP's register window. To
+  cold boot sepOS, the AP also reads the SoC's TZ0 range registers and sets
+  the AP fuse lock, and hands sepOS a root shared-memory page.
 
 properties:
   compatible:
@@ -22,6 +22,8 @@ properties:
           - const: apple,s8003-sep
           - const: apple,s8000-sep
       - const: apple,s8000-sep
+      - const: apple,t7000-sep
+      - const: apple,t8010-sep
 
   reg:
     minItems: 1
