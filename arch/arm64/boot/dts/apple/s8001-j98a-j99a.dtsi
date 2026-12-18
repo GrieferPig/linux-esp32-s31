@@ -272,6 +272,10 @@
 	status = "okay";
 };
 
+&dart_isp {
+	status = "okay";
+};
+
 /*
  * The two CT821 ambient light sensors (ADT i2c3/als1 at 0x29, interrupt
  * GPIO 79, orientation 6; i2c3/als2 at 0x5c, interrupt GPIO 81,
@@ -298,6 +302,11 @@
 		apple,als-placement = <1>;
 		apple,als-orientation = <5>;
 	};
+};
+
+/* apple,platform-id (the ADT isp sensor-type) differs per board: see the .dts */
+&isp {
+	status = "okay";
 };
 
 &ps_dcs4 {
