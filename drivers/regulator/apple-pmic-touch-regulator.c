@@ -230,6 +230,48 @@ static const struct regulator_desc apple_d2186_cam_focus = {
 };
 
 /*
+ * D2186 supplies of the iPhone 6 and 6 Plus's M8 (Apple's /arm-io/uart8/oscar),
+ * from the iOS 12.5.8 (16H88) AppleD2186PMU LDO table (12-byte entries at
+ * 0xfffffff007055b08): oscar_power1 pmuL(0x20f), entry 15, is register 0x85
+ * bit 2 and oscar_power2 pmuL(0x211), entry 17, register 0x85 bit 5, enable-only
+ * switches as on the D2089 and D2045; sensor_power pmuL(0x203), entry 3 (LDO4),
+ * is register 0x82 bit 4 (voltage at 0x320, left as iBoot set it; no other user
+ * in the N56 or N61 device trees).
+ */
+static const struct regulator_desc apple_d2186_oscar_core = {
+	.name = "d2186-oscar-core",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x04,
+	.enable_val = 0x04,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2186_oscar_io = {
+	.name = "d2186-oscar-io",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x85,
+	.enable_mask = 0x20,
+	.enable_val = 0x20,
+	.disable_val = 0,
+};
+
+static const struct regulator_desc apple_d2186_oscar_sensors = {
+	.name = "d2186-oscar-sensors",
+	.ops = &apple_pmic_touch_regulator_ops,
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.enable_reg = 0x82,
+	.enable_mask = 0x10,
+	.enable_val = 0x10,
+	.disable_val = 0,
+};
+
+/*
  * Adelyn (iPhone 7): the cameras' rails, enable-only, bit 0 of their LDO or
  * buck registers. LDO19 the sensors' analog supply, buck9 "2V8_UT_AF",
  * LDO8 "2V9_NH_AVDD" and LDO18.
@@ -721,6 +763,18 @@ static const struct of_device_id apple_pmic_touch_regulator_of_match[] = {
 	{
 		.compatible = "apple,d2186-cam-focus-regulator",
 		.data = &apple_d2186_cam_focus,
+	},
+	{
+		.compatible = "apple,d2186-oscar-core-regulator",
+		.data = &apple_d2186_oscar_core,
+	},
+	{
+		.compatible = "apple,d2186-oscar-io-regulator",
+		.data = &apple_d2186_oscar_io,
+	},
+	{
+		.compatible = "apple,d2186-oscar-sensors-regulator",
+		.data = &apple_d2186_oscar_sensors,
 	},
 	{
 		.compatible = "apple,adelyn-cam-avdd-regulator",
