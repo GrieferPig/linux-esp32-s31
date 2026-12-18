@@ -112,6 +112,7 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_PEN_SHADOW_Y_OFFSET      56
 #define APPLE_Z2_PEN_TILT_CONTACT_SIZE    60
 #define APPLE_Z2_IDENTITY_PALM_FIRST      6
+#define APPLE_Z2_IDENTITY_EDGE_FIRST      12
 #define APPLE_Z2_IDENTITY_EDGE_LAST       14
 #define APPLE_Z2_STATE_HOVER_FIRST        1
 #define APPLE_Z2_STATE_OUT_OF_RANGE       7
@@ -745,12 +746,28 @@ static bool apple_z2_scale_iphone7_coord(s16 coordinate, s16 maximum,
 	return true;
 }
 
-/* A resting palm or a grip on the edge: libinput ignores MT_TOOL_PALM. */
+/* A resting palm: libinput ignores MT_TOOL_PALM. */
 static int apple_z2_contact_tool(u8 identity)
 {
 	return identity >= APPLE_Z2_IDENTITY_PALM_FIRST &&
-	       identity <= APPLE_Z2_IDENTITY_EDGE_LAST ?
+	       identity < APPLE_Z2_IDENTITY_EDGE_FIRST ?
 	       MT_TOOL_PALM : MT_TOOL_FINGER;
+}
+
+/*
+ * A finger that lands on the edge of the surface is an edge contact for its
+ * first few frames (a grip stays one), then a finger. Like iOS, report no
+ * touch while it is an edge contact, and begin it once it is a finger. A palm
+ * tool would end the whole touch for libinput, which never takes back a touch
+ * that began as a palm: a swipe in from the edge would be lost. A touch that
+ * has begun stays a finger when it reaches the edge.
+ */
+static bool apple_z2_contact_held(struct input_dev *input, int slot,
+				  u8 identity)
+{
+	return identity >= APPLE_Z2_IDENTITY_EDGE_FIRST &&
+	       identity <= APPLE_Z2_IDENTITY_EDGE_LAST &&
+	       !input_mt_is_active(&input->mt->slots[slot]);
 }
 
 static void apple_z2_pen_out_of_range(struct apple_z2 *z2)
@@ -992,8 +1009,9 @@ static void apple_z2_parse_j172_touches(struct apple_z2 *z2,
 			continue;
 		}
 
-		active = contact[1] == APPLE_Z2_TOUCH_STARTED ||
-			 contact[1] == APPLE_Z2_TOUCH_MOVED;
+		active = (contact[1] == APPLE_Z2_TOUCH_STARTED ||
+			  contact[1] == APPLE_Z2_TOUCH_MOVED) &&
+			 !apple_z2_contact_held(z2->input_dev, slot, contact[2]);
 		input_mt_slot(z2->input_dev, slot);
 		if (!input_mt_report_slot_state(z2->input_dev,
 						apple_z2_contact_tool(contact[2]),
@@ -7034,7 +7052,7 @@ static int apple_z2_probe(struct spi_device *spi)
  * Every board with the float contact format takes an Apple Pencil. Its tip
  * is a pen device beside the touchscreen, on the same parent and phys, so
  * libinput pairs them and ignores the hand while the pen is in range. Palm
- * contacts carry MT_TOOL_PALM.
+ * contacts carry MT_TOOL_PALM; edge contacts wait to be fingers.
  */
 static int apple_z2_alloc_pen(struct apple_z2 *z2, struct device *dev)
 {
