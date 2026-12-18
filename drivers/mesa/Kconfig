@@ -2,19 +2,21 @@
 config APPLE_MESA_A9
 	# Built in only, like the SEP driver it depends on; module builds of
 	# the pair are not supported yet.
-	bool "Apple A9 Mesa sensor AP-side power and status transport"
+	bool "Apple A8/A9/A10 Mesa sensor AP-side power and status transport"
 	depends on SPI
 	depends on REGULATOR
 	depends on APPLE_SEP_A9
+	select FW_LOADER
 	depends on ARCH_APPLE || COMPILE_TEST
 	help
 	  Power sequencing, volatile patch upload, frame capture and an in-kernel
-	  SBIO relay for the Mesa fingerprint sensor on Apple A9 (s8000/s8003)
-	  iPads.
+	  SBIO relay for the Mesa fingerprint sensor on Apple A8 (T7000),
+	  A9 (S8000/S8003), and A10 (T8010) devices.
 
-	  Probe is deliberately inert. The driver cannot provision the sensor,
-	  write sensor NVM or store keys. It is enabled only by the
-	  mesa_a9.enable=1 kernel parameter, and every sensor operation is an
-	  explicit debugfs write gated by CAP_SYS_RAWIO.
+	  Probe is deliberately inert so dual-boot iOS devices never touch
+	  the sensor or Secure Enclave unless explicitly opted in with the
+	  mesa_a9.enable=1 kernel parameter. Calibrated startup on Navajo
+	  sensors uses prepare_sensor on the SPI device. Both startup and
+	  individual debugfs controls require CAP_SYS_RAWIO.
 
-	  Say Y here for Apple A9 iPads.
+	  Say Y here for Apple A8/A9/A10 devices with Touch ID.

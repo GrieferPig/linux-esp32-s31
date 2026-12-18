@@ -1,0 +1,23 @@
+What:		/sys/bus/spi/devices/spiB.C/prepare_sensor
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Write-only, restricted to root with CAP_SYS_RAWIO. Writing 1
+		requests a single calibrated start on a Navajo sensor. Probe
+		remains inert. The biometric service must already be online.
+		This does not start a scan, load identities or enrol a finger.
+
+		The firmware loader expects apple/mesa/FSCl.bin, the signed
+		factory calibration of this unit. Keep it root-only and out of
+		distributable images. The driver checks the sensor serial before
+		submitting calibration. It erases its temporary copy after use.
+
+		An offline service or missing file prevents power-on without
+		consuming the attempt. After power-on begins, the one-attempt
+		limit also covers the manual controls. A subsequent start returns
+		EALREADY. A failed start after power-on requests power-off.
+		Sanddollar uses another record format and returns EOPNOTSUPP.
+
+		Successful sensor preparation does not establish that the
+		service has a Linux fingerprint store. Check sensor_present
+		and enroll_capacity separately on the sep-bio misc device.
