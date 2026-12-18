@@ -119,3 +119,7 @@
 &isp {
 	apple,platform-id = <0x1a>;
 };
+
+&oscar {
+	firmware-name = "apple/n56-oscar.bin";
+};
