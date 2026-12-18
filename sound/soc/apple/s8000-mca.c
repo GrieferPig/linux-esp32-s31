@@ -1046,7 +1046,12 @@ static int mca_prepare(struct snd_pcm_substream *substream,
 		mca->irq_mask &= ~(tx ? MCA_IRQ_TX_CAUSES | mca->hw->stream_irqs :
 				   MCA_IRQ_RX_CAUSES);
 	mca_irq_set_mask(mca, mca->irq_mask);
-	if (first && tx && mca->hw->clocks_at_prepare)
+	/*
+	 * The MCA only drives SCLK while TX is enabled, so a capture-only
+	 * stream must enable TX too; otherwise the codec has no SCLK and its
+	 * PLL never locks.
+	 */
+	if (first && mca->hw->clocks_at_prepare)
 		mca_write(mca, mca->regs->tx_cfg, mca->tx_cfg | MCA_XX_CFG_EN);
 	if (first)
 		mca_write(mca, mca->regs->frame, mca->frame |
