@@ -5271,7 +5271,13 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		    (!z2->runtime_frame_valid ||
 		     z2->rx_buf[5] != APPLE_Z2_D11_STATUS_REPORT))
 			error = -EPROTO;
-		if (!error && apple_z2_is_d11(z2))
+		/*
+		 * Some iPhone 7 (D101) panels emit the same 0x50 startup status
+		 * report as D11 and stay silent until report E2 is enabled.
+		 */
+		if (!error && (apple_z2_is_d11(z2) ||
+			       (z2->runtime_frame_valid &&
+				z2->rx_buf[5] == APPLE_Z2_D11_STATUS_REPORT)))
 			error = apple_z2_enable_d11_reports_locked(z2);
 		mutex_unlock(&z2->io_lock);
 		return error;
