@@ -2745,16 +2745,27 @@ static int apple_h9p_recover_port(struct apple_h9p_pcie *pcie,
 	if (ret)
 		return ret;
 
-	if (pcie->pwrctrl_powered) {
-		pci_pwrctrl_power_off_devices(pcie->dev);
-		pcie->pwrctrl_powered = false;
-		msleep(100);
-	}
+	if (pcie->port_nodes[port]) {
+		if (pcie->pwrctrl_powered) {
+			pci_pwrctrl_power_off_port(pcie->port_nodes[port]);
+			msleep(100);
+		}
 
-	ret = pci_pwrctrl_power_on_devices(pcie->dev);
-	if (ret)
-		return ret;
-	pcie->pwrctrl_powered = true;
+		ret = pci_pwrctrl_power_on_port(pcie->port_nodes[port]);
+		if (ret)
+			return ret;
+	} else {
+		if (pcie->pwrctrl_powered) {
+			pci_pwrctrl_power_off_devices(pcie->dev);
+			pcie->pwrctrl_powered = false;
+			msleep(100);
+		}
+
+		ret = pci_pwrctrl_power_on_devices(pcie->dev);
+		if (ret)
+			return ret;
+		pcie->pwrctrl_powered = true;
+	}
 
 	return apple_h9p_resume_port(pcie, port);
 }
