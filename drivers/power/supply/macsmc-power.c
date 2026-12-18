@@ -1061,12 +1061,6 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		else if (apple_smc_read_u16(power->smc, SMC_KEY(CHLS), &vu16) >= 0)
 			power->has_chls = true;
 
-		if (nprops > MACSMC_MAX_BATT_PROPS)
-			return -ENOMEM;
-
-		power->batt_desc.properties = props;
-		power->batt_desc.num_properties = nprops;
-
 		/* Fetch identity strings */
 		if (power->has_bmdn) {
 			apple_smc_read(smc, SMC_KEY(BMDN), power->model_name,
@@ -1094,6 +1088,12 @@ static int macsmc_power_probe(struct platform_device *pdev)
 			apple_smc_read(smc, SMC_KEY(BMSN), power->serial_number,
 				       min(info.size, sizeof(power->serial_number) - 1));
 		}
+
+		if (nprops > MACSMC_MAX_BATT_PROPS)
+			return -ENOMEM;
+
+		power->batt_desc.properties = props;
+		power->batt_desc.num_properties = nprops;
 
 		apple_smc_read_u8(power->smc, SMC_KEY(BNCB), &power->num_cells);
 		power->nominal_voltage_mv = MACSMC_NOMINAL_CELL_VOLTAGE_MV * power->num_cells;
