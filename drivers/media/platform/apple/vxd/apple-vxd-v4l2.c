@@ -11,6 +11,7 @@
 #include <media/v4l2-event.h>
 #include <media/v4l2-ioctl.h>
 #include <media/videobuf2-dma-contig.h>
+#include <media/videobuf2-dma-sg.h>
 
 #include "apple-vxd.h"
 
@@ -612,42 +613,107 @@ static struct apple_vxd_buffer *vxd_buf(struct vb2_v4l2_buffer *vbuf)
 }
 
 /*
+ * A7 H.264 colocated macroblock data is only used by the decoder.
+ * A 1080p buffer takes about 1 MiB. Allocating one coherent block
+ * per picture fragments the 16 MiB CMA area before the command rings
+ * can be allocated. Map zeroed pages for the full vb2 buffer lifetime
+ * instead. Both reference reads and reconstruction writes use this VA.
+ */
+static int apple_vxd_alloc_colocated_sg(struct apple_vxd_dev *vxd,
+					struct apple_vxd_buffer *buf, size_t size)
+{
+	struct sg_table *sgt = &buf->colocated_sgt;
+	int ret;
+
+	if (!size || !IS_ALIGNED(size, VXD_GART_PAGE_SIZE))
+		return -EINVAL;
+
+	sgt->sgl = sgl_alloc(size, GFP_KERNEL | __GFP_ZERO, &sgt->orig_nents);
+	if (!sgt->sgl)
+		return -ENOMEM;
+	sgt->nents = sgt->orig_nents;
+	ret = dma_map_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
+	if (ret)
+		goto free_sgl;
+	ret = apple_vxd_gart_map_sg(vxd, sgt, size, &buf->aux.map);
+	if (ret)
+		goto unmap;
+
+	buf->aux.va = buf->aux.map.va;
+	buf->aux.mem.size = size;
+	return 0;
+
+unmap:
+	dma_unmap_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
+free_sgl:
+	sgl_free(sgt->sgl);
+	memset(sgt, 0, sizeof(*sgt));
+	return ret;
+}
+
+static void apple_vxd_free_aux(struct apple_vxd_dev *vxd,
+			       struct apple_vxd_buffer *buf)
+{
+	struct sg_table *sgt = &buf->colocated_sgt;
+
+	if (!sgt->sgl) {
+		apple_vxd_dev_buf_free(vxd, &buf->aux);
+		return;
+	}
+
+	apple_vxd_gart_unmap(vxd, &buf->aux.map);
+	dma_unmap_sgtable(vxd->dev, sgt, DMA_BIDIRECTIONAL, 0);
+	sgl_free(sgt->sgl);
+	memset(sgt, 0, sizeof(*sgt));
+	memset(&buf->aux, 0, sizeof(buf->aux));
+}
+
+/*
  * Every buffer gets a GART mapping for its whole life.  The command
  * stream names the bitstream by device address (the 0xa load command,
  * ds-vxd-cmdstream.md section 3.3) and the render target / DPB surfaces
- * the same way (section 6).  The mapping is the identity window
- * (low 32 bits of the DMA address), 4 KiB granular; vb2
- * dma-contig buffers are physically contiguous here (no IOMMU on this
- * node) and start page aligned.  Only page-table memory is written: no
- * register access, so this is safe with the firmware down.
+ * the same way (section 6). A7 uses vb2-dma-sg and its own VA pool.
+ * dma-contig buffers retain the identity window (low 32 bits of DMA).
+ * This only writes page tables, so it is safe with the firmware down.
  */
 static int apple_vxd_buf_init(struct vb2_buffer *vb)
 {
 	struct apple_vxd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct apple_vxd_buffer *buf = vxd_buf(to_vb2_v4l2_buffer(vb));
-	dma_addr_t dma = vb2_dma_contig_plane_dma_addr(vb, 0);
-	dma_addr_t start = ALIGN_DOWN(dma, VXD_GART_PAGE_SIZE);
 	size_t len = vb2_plane_size(vb, 0);
+	u32 offset = 0;
 	int ret;
 
-	ret = apple_vxd_gart_map(ctx->vxd, start,
-				 ALIGN(dma + len, VXD_GART_PAGE_SIZE) - start,
-				 &buf->map);
+	if (ctx->vxd->variant->sg_frames) {
+		struct sg_table *sgt = vb2_dma_sg_plane_desc(vb, 0);
+
+		ret = apple_vxd_gart_map_sg(ctx->vxd, sgt, len, &buf->map);
+	} else {
+		dma_addr_t dma = vb2_dma_contig_plane_dma_addr(vb, 0);
+		dma_addr_t start = ALIGN_DOWN(dma, VXD_GART_PAGE_SIZE);
+
+		offset = dma - start;
+		ret = apple_vxd_gart_map(ctx->vxd, start,
+					 ALIGN(offset + len, VXD_GART_PAGE_SIZE),
+					 &buf->map);
+	}
 	if (ret) {
-		dev_err(ctx->vxd->dev,
-			"%s buffer %u: GART map of %pad (+%zu) failed: %d\n",
-			V4L2_TYPE_IS_OUTPUT(vb->type) ? "output" : "capture",
-			vb->index, &dma, len, ret);
+		dev_err(ctx->vxd->dev, "%s buffer %u: GART map failed: %d\n",
+			V4L2_TYPE_IS_OUTPUT(vb->type) ? "output" : "capture", vb->index, ret);
 		return ret;
 	}
-	buf->va = buf->map.va + (u32)(dma - start);
+	buf->va = buf->map.va + offset;
 
 	if (V4L2_TYPE_IS_CAPTURE(vb->type) &&
 	    ctx->coded_fmt_desc->ops->capture_aux_size) {
 		size_t aux = ctx->coded_fmt_desc->ops->capture_aux_size(ctx);
 
 		if (aux) {
-			ret = apple_vxd_dev_buf_alloc(ctx->vxd, aux, &buf->aux);
+			if (ctx->vxd->variant->sg_frames &&
+			    ctx->coded_fmt_desc->fourcc == V4L2_PIX_FMT_H264_SLICE)
+				ret = apple_vxd_alloc_colocated_sg(ctx->vxd, buf, aux);
+			else
+				ret = apple_vxd_dev_buf_alloc(ctx->vxd, aux, &buf->aux);
 			if (ret) {
 				dev_err(ctx->vxd->dev,
 					"capture buffer %u: %zu-byte side buffer: %d\n",
@@ -666,7 +732,7 @@ static void apple_vxd_buf_cleanup(struct vb2_buffer *vb)
 	struct apple_vxd_ctx *ctx = vb2_get_drv_priv(vb->vb2_queue);
 	struct apple_vxd_buffer *buf = vxd_buf(to_vb2_v4l2_buffer(vb));
 
-	apple_vxd_dev_buf_free(ctx->vxd, &buf->aux);
+	apple_vxd_free_aux(ctx->vxd, buf);
 	apple_vxd_gart_unmap(ctx->vxd, &buf->map);
 	buf->va = 0;
 }
@@ -899,7 +965,8 @@ static int apple_vxd_queue_init(void *priv, struct vb2_queue *src_vq,
 	src_vq->io_modes = VB2_MMAP | VB2_DMABUF;
 	src_vq->drv_priv = ctx;
 	src_vq->ops = &apple_vxd_queue_ops;
-	src_vq->mem_ops = &vb2_dma_contig_memops;
+	src_vq->mem_ops = vxd->variant->sg_frames ? &vb2_dma_sg_memops :
+						     &vb2_dma_contig_memops;
 	/*
 	 * Frame-based decode: the driver walks the access unit and parses
 	 * the slice headers itself, so the bitstream needs a kernel mapping.
@@ -917,7 +984,7 @@ static int apple_vxd_queue_init(void *priv, struct vb2_queue *src_vq,
 		return ret;
 
 	dst_vq->bidirectional = true;
-	dst_vq->mem_ops = &vb2_dma_contig_memops;
+	dst_vq->mem_ops = src_vq->mem_ops;
 	/*
 	 * The VXD is not DMA-coherent, so coherent buffers are uncached for
 	 * the CPU. Applications that read decoded pictures on the CPU can
@@ -927,7 +994,8 @@ static int apple_vxd_queue_init(void *priv, struct vb2_queue *src_vq,
 	 * coherent path keeps a kernel mapping as well.
 	 */
 	dst_vq->dma_attrs = DMA_ATTR_ALLOC_SINGLE_PAGES;
-	dst_vq->allow_cache_hints = 1;
+	/* SG allocations are cached and vb2 handles both DMA syncs. */
+	dst_vq->allow_cache_hints = !vxd->variant->sg_frames;
 	dst_vq->type = V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE;
 	dst_vq->io_modes = VB2_MMAP | VB2_DMABUF;
 	dst_vq->drv_priv = ctx;
