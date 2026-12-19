@@ -122,6 +122,8 @@ struct pvr_apple {
 	 * its start): only then does the next Start3D find a free list
 	 */
 	unsigned int geom_pending;
+	dma_addr_t geom_vm_root;	/* VM root of the pending geometry job */
+	wait_queue_head_t geom_done_wq;	/* woken when geom_pending drops to 0 */
 	spinlock_t event_lock;		/* event ring consumer, frag_events */
 	dma_addr_t vm_root;		/* page-table root GPU context 0 runs on */
 
@@ -154,6 +156,8 @@ struct pvr_apple {
 	struct dma_fence *last_frag;
 	/* The last geometry job pushed: the next fragment job consumes its scene */
 	struct dma_fence *last_geom;
+	/* The last compute job pushed: render jobs serialize against compute */
+	struct dma_fence *last_compute;
 	/*
 	 * Chips with &pvr_apple_chip.scenes of 2: the fragment job before
 	 * @last_frag, and the VM @last_frag runs in.
