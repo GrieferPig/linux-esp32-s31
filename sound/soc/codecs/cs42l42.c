@@ -496,6 +496,11 @@ static bool cs42l42_has_dmic_clocks(struct cs42l42_private *cs42l42)
 	return cs42l42->dmic_bclk || cs42l42->dmic_aop || cs42l42->aop_mclk;
 }
 
+static bool cs42l42_has_dmic(struct cs42l42_private *cs42l42)
+{
+	return cs42l42->devid == CS42L83_CHIP_ID && cs42l42_has_dmic_clocks(cs42l42);
+}
+
 static int cs42l42_dmic_clocks_enable(struct cs42l42_private *cs42l42)
 {
 	struct regulator *supplies[] = {
@@ -549,12 +554,29 @@ static int cs42l42_hp_adc_ev(struct snd_soc_dapm_widget *w,
 				return ret;
 			if (cs42l42_has_dmic_clocks(cs42l42))
 				usleep_range(1000, 2000);
+			/*
+			 * On the CS42L83 the PWR_CTL1 bit0 (PDN_ALL) must be
+			 * set for the built-in DMICs to reach the ADC; iOS sets
+			 * it in enableAudioInput before clearing the ADC/ASP
+			 * power-down bits. Only do this for the CS42L83 DMIC
+			 * case so other cs42l42 users are not touched.
+			 */
+			if (cs42l42_has_dmic(cs42l42))
+				snd_soc_component_update_bits(component,
+							      CS42L42_PWR_CTL1,
+							      CS42L42_PDN_ALL_MASK,
+							      CS42L42_PDN_ALL_MASK);
 		}
 		cs42l42->hp_adc_up_pending = true;
 		break;
 	case SND_SOC_DAPM_POST_PMD:
-		if (w->shift == CS42L42_ADC_PDN_SHIFT)
+		if (w->shift == CS42L42_ADC_PDN_SHIFT) {
+			if (cs42l42_has_dmic(cs42l42))
+				snd_soc_component_update_bits(component,
+							      CS42L42_PWR_CTL1,
+							      CS42L42_PDN_ALL_MASK, 0);
 			cs42l42_dmic_clocks_disable(cs42l42);
+		}
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		/* Only need one delay if HP and ADC are both powering-up */
