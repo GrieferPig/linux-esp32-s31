@@ -833,6 +833,8 @@ static void apple_vxd_stop_streaming(struct vb2_queue *q)
 	/* Its pictures in flight come back first; the watchdog bounds the wait. */
 	wait_event_timeout(ctx->vxd->job_wq, !apple_vxd_ctx_busy(ctx),
 			   msecs_to_jiffies(2 * APPLE_VXD_JOB_TIMEOUT_MS));
+	/* job_end() clears ->active before it returns the buffers */
+	flush_work(&ctx->vxd->job_done_work);
 	if (V4L2_TYPE_IS_OUTPUT(q->type) && ctx->coded_fmt_desc->ops->stop)
 		ctx->coded_fmt_desc->ops->stop(ctx);
 
