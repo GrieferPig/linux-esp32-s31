@@ -474,15 +474,87 @@ static const struct snd_kcontrol_new cs42l42_snd_controls[] = {
 			snd_soc_get_volsw, cs42l42_slow_start_put),
 };
 
+static int cs42l42_get_dmic_supply(struct cs42l42_private *cs42l42,
+				   const char *name, struct regulator **supply)
+{
+	struct regulator *regulator = devm_regulator_get_optional(cs42l42->dev, name);
+
+	if (IS_ERR(regulator)) {
+		if (PTR_ERR(regulator) == -ENODEV) {
+			*supply = NULL;
+			return 0;
+		}
+		return PTR_ERR(regulator);
+	}
+
+	*supply = regulator;
+	return 0;
+}
+
+static bool cs42l42_has_dmic_clocks(struct cs42l42_private *cs42l42)
+{
+	return cs42l42->dmic_bclk || cs42l42->dmic_aop || cs42l42->aop_mclk;
+}
+
+static int cs42l42_dmic_clocks_enable(struct cs42l42_private *cs42l42)
+{
+	struct regulator *supplies[] = {
+		cs42l42->dmic_bclk,
+		cs42l42->dmic_aop,
+		cs42l42->aop_mclk,
+	};
+	int i, ret;
+
+	for (i = 0; i < ARRAY_SIZE(supplies); i++) {
+		if (!supplies[i])
+			continue;
+		ret = regulator_enable(supplies[i]);
+		if (ret) {
+			for (i--; i >= 0; i--)
+				if (supplies[i])
+					regulator_disable(supplies[i]);
+			return ret;
+		}
+	}
+
+	return 0;
+}
+
+static void cs42l42_dmic_clocks_disable(struct cs42l42_private *cs42l42)
+{
+	if (cs42l42->aop_mclk)
+		regulator_disable(cs42l42->aop_mclk);
+	if (cs42l42->dmic_aop)
+		regulator_disable(cs42l42->dmic_aop);
+	if (cs42l42->dmic_bclk)
+		regulator_disable(cs42l42->dmic_bclk);
+}
+
 static int cs42l42_hp_adc_ev(struct snd_soc_dapm_widget *w,
 			     struct snd_kcontrol *kcontrol, int event)
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
+		if (w->shift == CS42L42_ADC_PDN_SHIFT) {
+			/*
+			 * The built-in DMICs need their board-level clock enables
+			 * asserted before the ADC powers up.
+			 */
+			ret = cs42l42_dmic_clocks_enable(cs42l42);
+			if (ret)
+				return ret;
+			if (cs42l42_has_dmic_clocks(cs42l42))
+				usleep_range(1000, 2000);
+		}
 		cs42l42->hp_adc_up_pending = true;
+		break;
+	case SND_SOC_DAPM_POST_PMD:
+		if (w->shift == CS42L42_ADC_PDN_SHIFT)
+			cs42l42_dmic_clocks_disable(cs42l42);
 		break;
 	case SND_SOC_DAPM_POST_PMU:
 		/* Only need one delay if HP and ADC are both powering-up */
@@ -514,7 +586,8 @@ static const struct snd_soc_dapm_widget cs42l42_dapm_widgets[] = {
 	/* Capture Path */
 	SND_SOC_DAPM_INPUT("HS"),
 	SND_SOC_DAPM_ADC_E("ADC", NULL, CS42L42_PWR_CTL1, CS42L42_ADC_PDN_SHIFT, 1,
-			   cs42l42_hp_adc_ev, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU),
+			   cs42l42_hp_adc_ev, SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMU |
+					      SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_AIF_OUT("SDOUT1", NULL, 0, CS42L42_ASP_TX_CH_EN, CS42L42_ASP_TX0_CH1_SHIFT, 0),
 	SND_SOC_DAPM_AIF_OUT("SDOUT2", NULL, 1, CS42L42_ASP_TX_CH_EN, CS42L42_ASP_TX0_CH2_SHIFT, 0),
 
@@ -2380,6 +2453,16 @@ int cs42l42_common_probe(struct cs42l42_private *cs42l42,
 		ret = PTR_ERR(cs42l42->reset_gpio);
 		goto err_disable_noreset;
 	}
+
+	ret = cs42l42_get_dmic_supply(cs42l42, "dmic-bclk", &cs42l42->dmic_bclk);
+	if (ret)
+		goto err_disable_noreset;
+	ret = cs42l42_get_dmic_supply(cs42l42, "dmic-aop", &cs42l42->dmic_aop);
+	if (ret)
+		goto err_disable_noreset;
+	ret = cs42l42_get_dmic_supply(cs42l42, "aop-mclk", &cs42l42->aop_mclk);
+	if (ret)
+		goto err_disable_noreset;
 
 	if (cs42l42->reset_gpio) {
 		dev_dbg(cs42l42->dev, "Found reset GPIO\n");
