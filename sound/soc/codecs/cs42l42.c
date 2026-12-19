@@ -1170,11 +1170,86 @@ static int cs42l42_set_bclk_ratio(struct snd_soc_dai *dai,
 	return 0;
 }
 
+/*
+ * Start the PLL and switch the codec to SCLK. SCLK must already be running.
+ * On failure the codec stays on the internal oscillator so its control port
+ * keeps working (switching to SCLK or the PLL without a clock would hang the
+ * I2C bus it shares).
+ */
+static int cs42l42_start_sclk(struct cs42l42_private *cs42l42)
+{
+	unsigned int regval;
+	int ret;
+
+	if (pll_ratio_table[cs42l42->pll_config].mclk_src_sel) {
+		regmap_update_bits(cs42l42->regmap, CS42L42_PLL_CTL1,
+				   CS42L42_PLL_START_MASK,
+				   CS42L42_PLL_START_MASK);
+
+		if (pll_ratio_table[cs42l42->pll_config].n > 1) {
+			usleep_range(CS42L42_PLL_DIVOUT_TIME_US,
+				     CS42L42_PLL_DIVOUT_TIME_US * 2);
+			regval = pll_ratio_table[cs42l42->pll_config].pll_divout;
+			regmap_update_bits(cs42l42->regmap, CS42L42_PLL_CTL3,
+					   CS42L42_PLL_DIVOUT_MASK,
+					   regval << CS42L42_PLL_DIVOUT_SHIFT);
+		}
+
+		ret = regmap_read_poll_timeout(cs42l42->regmap,
+					       CS42L42_PLL_LOCK_STATUS,
+					       regval, (regval & 1),
+					       CS42L42_PLL_LOCK_POLL_US,
+					       CS42L42_PLL_LOCK_TIMEOUT_US);
+		if (ret < 0) {
+			/*
+			 * Without SCLK the PLL never locks. Keep the internal
+			 * oscillator: switching to the PLL or marking SCLK
+			 * present would leave the codec without a clock, and
+			 * its control port would then hold up the I2C bus it
+			 * shares.
+			 */
+			dev_err(cs42l42->dev, "PLL failed to lock: %d\n", ret);
+			regmap_update_bits(cs42l42->regmap, CS42L42_PLL_CTL1,
+					   CS42L42_PLL_START_MASK, 0);
+			return ret;
+		}
+
+		/* PLL must be running to drive glitchless switch logic */
+		regmap_update_bits(cs42l42->regmap, CS42L42_MCLK_SRC_SEL,
+				   CS42L42_MCLK_SRC_SEL_MASK,
+				   CS42L42_MCLK_SRC_SEL_MASK);
+	}
+
+	/* Mark SCLK as present, turn off internal oscillator */
+	regmap_multi_reg_write(cs42l42->regmap, cs42l42_to_sclk_seq,
+			       ARRAY_SIZE(cs42l42_to_sclk_seq));
+	cs42l42->sclk_on = true;
+	return 0;
+}
+
+/*
+ * Put the codec back on its internal oscillator and stop the PLL. SCLK must
+ * remain running until after the switch.
+ */
+static void cs42l42_stop_sclk(struct cs42l42_private *cs42l42)
+{
+	regmap_multi_reg_write(cs42l42->regmap, cs42l42_to_osc_seq,
+			       ARRAY_SIZE(cs42l42_to_osc_seq));
+
+	/* Must disconnect PLL before stopping it */
+	regmap_update_bits(cs42l42->regmap, CS42L42_MCLK_SRC_SEL,
+			   CS42L42_MCLK_SRC_SEL_MASK, 0);
+	usleep_range(100, 200);
+
+	regmap_update_bits(cs42l42->regmap, CS42L42_PLL_CTL1,
+			   CS42L42_PLL_START_MASK, 0);
+	cs42l42->sclk_on = false;
+}
+
 int cs42l42_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 {
 	struct snd_soc_component *component = dai->component;
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
-	unsigned int regval;
 	int ret;
 
 	if (mute) {
@@ -1187,25 +1262,8 @@ int cs42l42_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 						      CS42L42_HP_ANA_BMUTE_MASK);
 
 		cs42l42->stream_use &= ~(1 << stream);
-		if (!cs42l42->stream_use) {
-			/*
-			 * Switch to the internal oscillator.
-			 * SCLK must remain running until after this clock switch.
-			 * Without a source of clock the I2C bus doesn't work.
-			 */
-			regmap_multi_reg_write(cs42l42->regmap, cs42l42_to_osc_seq,
-					       ARRAY_SIZE(cs42l42_to_osc_seq));
-
-			/* Must disconnect PLL before stopping it */
-			snd_soc_component_update_bits(component,
-						      CS42L42_MCLK_SRC_SEL,
-						      CS42L42_MCLK_SRC_SEL_MASK,
-						      0);
-			usleep_range(100, 200);
-
-			snd_soc_component_update_bits(component, CS42L42_PLL_CTL1,
-						      CS42L42_PLL_START_MASK, 0);
-		}
+		if (!cs42l42->stream_use)
+			cs42l42_stop_sclk(cs42l42);
 	} else {
 		if (!cs42l42->stream_use) {
 			/* SCLK must be running before codec unmute.
@@ -1216,50 +1274,9 @@ int cs42l42_mute_stream(struct snd_soc_dai *dai, int mute, int stream)
 			 * one of the "DAC" or "ADC" widgets will already have
 			 * powered-up.
 			 */
-			if (pll_ratio_table[cs42l42->pll_config].mclk_src_sel) {
-				snd_soc_component_update_bits(component, CS42L42_PLL_CTL1,
-							      CS42L42_PLL_START_MASK, 1);
-
-				if (pll_ratio_table[cs42l42->pll_config].n > 1) {
-					usleep_range(CS42L42_PLL_DIVOUT_TIME_US,
-						     CS42L42_PLL_DIVOUT_TIME_US * 2);
-					regval = pll_ratio_table[cs42l42->pll_config].pll_divout;
-					snd_soc_component_update_bits(component, CS42L42_PLL_CTL3,
-								      CS42L42_PLL_DIVOUT_MASK,
-								      regval <<
-								      CS42L42_PLL_DIVOUT_SHIFT);
-				}
-
-				ret = regmap_read_poll_timeout(cs42l42->regmap,
-							       CS42L42_PLL_LOCK_STATUS,
-							       regval,
-							       (regval & 1),
-							       CS42L42_PLL_LOCK_POLL_US,
-							       CS42L42_PLL_LOCK_TIMEOUT_US);
-				if (ret < 0) {
-					/*
-					 * Without SCLK the PLL never locks. Keep the
-					 * internal oscillator: switching to the PLL
-					 * or marking SCLK present would leave the
-					 * codec without a clock, and its control port
-					 * would then hold up the I2C bus it shares.
-					 */
-					dev_err(component->dev, "PLL failed to lock: %d\n", ret);
-					snd_soc_component_update_bits(component, CS42L42_PLL_CTL1,
-								      CS42L42_PLL_START_MASK, 0);
-					return ret;
-				}
-
-				/* PLL must be running to drive glitchless switch logic */
-				snd_soc_component_update_bits(component,
-							      CS42L42_MCLK_SRC_SEL,
-							      CS42L42_MCLK_SRC_SEL_MASK,
-							      CS42L42_MCLK_SRC_SEL_MASK);
-			}
-
-			/* Mark SCLK as present, turn off internal oscillator */
-			regmap_multi_reg_write(cs42l42->regmap, cs42l42_to_sclk_seq,
-					       ARRAY_SIZE(cs42l42_to_sclk_seq));
+			ret = cs42l42_start_sclk(cs42l42);
+			if (ret)
+				return ret;
 		}
 		cs42l42->stream_use |= 1 << stream;
 
@@ -1287,6 +1304,25 @@ static const u64 cs42l42_selectable_formats =
 	SND_SOC_POSSIBLE_DAIFMT_IB_NF	|
 	SND_SOC_POSSIBLE_DAIFMT_IB_IF;
 
+static int cs42l42_trigger(struct snd_pcm_substream *substream, int cmd,
+			   struct snd_soc_dai *dai)
+{
+	struct snd_soc_component *component = dai->component;
+	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
+
+	/*
+	 * A stream that was running across suspend is re-armed on SCLK here,
+	 * after the DAPM widgets have powered up again. If SCLK is not
+	 * running the PLL does not lock and the codec stays on its internal
+	 * oscillator, so the control port keeps working.
+	 */
+	if (cmd == SNDRV_PCM_TRIGGER_RESUME && cs42l42->stream_use &&
+	    !cs42l42->sclk_on)
+		cs42l42_start_sclk(cs42l42);
+
+	return 0;
+}
+
 static const struct snd_soc_dai_ops cs42l42_ops = {
 	.startup	= cs42l42_dai_startup,
 	.hw_params	= cs42l42_pcm_hw_params,
@@ -1296,6 +1332,7 @@ static const struct snd_soc_dai_ops cs42l42_ops = {
 	.mute_stream	= cs42l42_mute_stream,
 	.auto_selectable_formats	= &cs42l42_selectable_formats,
 	.num_auto_selectable_formats	= 1,
+	.trigger	= cs42l42_trigger,
 };
 
 struct snd_soc_dai_driver cs42l42_dai = {
@@ -2327,6 +2364,17 @@ int cs42l42_suspend(struct device *dev)
 	 */
 	scoped_guard(mutex, &cs42l42->irq_lock) {
 		cs42l42->suspended = true;
+
+		/*
+		 * If a stream is running put the codec back on its internal
+		 * oscillator before shutting down. The shutdown sequence saves
+		 * the clock registers and restores them to the cache, and
+		 * resume syncs the cache in register order, which would select
+		 * SCLK before the PLL is started and leave the codec without a
+		 * clock. The stream is re-armed on SCLK by the resume trigger.
+		 */
+		if (cs42l42->sclk_on)
+			cs42l42_stop_sclk(cs42l42);
 
 		/* Save register values that will be overwritten by shutdown sequence */
 		for (i = 0; i < ARRAY_SIZE(cs42l42_shutdown_seq); ++i) {
