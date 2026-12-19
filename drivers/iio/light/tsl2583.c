@@ -1411,6 +1411,15 @@ static int tsl2583_probe(struct i2c_client *clientp)
 
 	ret = i2c_smbus_read_byte_data(clientp,
 				       TSL2583_CMD_REG | TSL2583_CHIPID);
+	if (ret == -ENXIO) {
+		/*
+		 * Nothing answered at this address. A board that fits the
+		 * sensor in one of two places describes both (the A7 iPads, on
+		 * i2c0 or i2c3), and the one not fitted on this unit ends here.
+		 */
+		dev_dbg(&clientp->dev, "no light sensor fitted at this address\n");
+		return -ENODEV;
+	}
 	if (ret < 0) {
 		dev_err(&clientp->dev,
 			"%s: failed to read the chip ID register\n", __func__);

@@ -406,9 +406,9 @@
  * device trees of the J71, J72 and J73 carry both (i2c0/als-i2c0 and
  * i2c3/als-i2c3, each with a proximity sensor beside it, interrupt
  * GPIO 6) and iOS probes for the one fitted, so both are described: the
- * absent one fails its chip ID read. Their alsCalibration is zero-filled,
- * with no SysCfg reference, so the sensor reports uncalibrated lux and has
- * no als0 alias for the loader.
+ * absent one does not answer its address and is left unbound. Their
+ * alsCalibration is zero-filled, with no SysCfg reference, so the sensor
+ * reports uncalibrated lux and has no als0 alias for the loader.
  */
 &i2c0 {
 	light-sensor@39 {
