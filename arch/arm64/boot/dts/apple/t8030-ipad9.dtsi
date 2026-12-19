@@ -29,6 +29,12 @@
 			power-domains = <&ps_disp0_be>, <&ps_mipi_dsi>;
 
 			/* Format properties will be added by loader */
+			/*
+			 * The T8030 x2r10g10b10 boot framebuffer uses Apple's
+			 * linear extended range (verified on n104); simpledrm
+			 * ignores this on 8-bit framebuffers.
+			 */
+			apple,extended-range-linear;
 			status = "disabled";
 		};
 	};
@@ -48,3 +54,9 @@
 		reset-gpios = <&pinctrl_aop 22 GPIO_ACTIVE_LOW>;
 	};
 };
+
+/* LCD panel backlight driven via DWI (/arm-io/dwi), shared by J181 and J182. */
+&dwi_bl {
+	status = "okay";
+};
+

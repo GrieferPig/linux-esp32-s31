@@ -339,6 +339,18 @@
 			status = "disabled";
 		};
 
+		/*
+		 * DWI backlight controller (ADT /arm-io/dwi at 0x23b200000).
+		 * Used by LCD panels; OLED panels set brightness at the panel
+		 * via dsi_bl instead.
+		 */
+		dwi_bl: backlight@23b200080 {
+			compatible = "apple,t8030-dwi-bl", "apple,dwi-bl";
+			reg = <0x2 0x3b200080 0x0 0x8>;
+			power-domains = <&ps_dwi>;
+			status = "disabled";
+		};
+
 		i2c0: i2c@235010000 {
 			compatible = "apple,t8030-i2c", "apple,i2c";
 			reg = <0x2 0x35010000 0x0 0x1000>;
@@ -559,6 +571,7 @@
 			interrupts = <AIC_IRQ 435 IRQ_TYPE_LEVEL_HIGH>;
 			clocks = <&clkref>, <&clkref>;
 			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart0>;
 		};
 
 		usb2phy: phy@239000060 {

@@ -151,6 +151,39 @@
 		power-domains = <&ps_spi_p>;
 	};
 
+	/* ADT /arm-io/pmgr device 0x4a ("UART_P") */
+	ps_uart_p: power-controller@801d0 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x801d0 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "uart_p";
+		power-domains = <&ps_sio>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x4b ("UART_N") */
+	ps_uart_n: power-controller@80210 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80210 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "uart_n";
+		power-domains = <&ps_uart_p>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x4c ("UART0") */
+	ps_uart0: power-controller@80218 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80218 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "uart0";
+		power-domains = <&ps_uart_p>;
+	};
+
 	ps_rmx: power-controller@802d8 {
 		compatible = "apple,t8030-pmgr-pwrstate",
 			     "apple,t8103-pmgr-pwrstate";
@@ -188,5 +221,15 @@
 		#reset-cells = <0>;
 		label = "mipi_dsi";
 		power-domains = <&ps_disp0_be>;
+	};
+
+	/* ADT /arm-io/pmgr device 0x32 ("DWI") */
+	ps_dwi: power-controller@80110 {
+		compatible = "apple,t8030-pmgr-pwrstate",
+			     "apple,t8103-pmgr-pwrstate";
+		reg = <0x80110 4>;
+		#power-domain-cells = <0>;
+		#reset-cells = <0>;
+		label = "dwi";
 	};
 };

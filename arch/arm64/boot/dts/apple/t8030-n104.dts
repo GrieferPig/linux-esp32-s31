@@ -22,6 +22,12 @@
 			power-domains = <&ps_disp0_be>, <&ps_mipi_dsi>;
 
 			/* Format properties will be added by loader */
+			/*
+			 * The T8030 x2r10g10b10 boot framebuffer uses Apple's
+			 * linear extended range (verified on n104); simpledrm
+			 * ignores this on 8-bit framebuffers.
+			 */
+			apple,extended-range-linear;
 			status = "disabled";
 		};
 	};
@@ -62,4 +68,13 @@
 	firmware-name = "apple/n104-touch";
 	touchscreen-size-x = <828>;
 	touchscreen-size-y = <1792>;
+};
+
+/*
+ * Two LM3539 LED drivers light the LCD panel, one on each of i2c0 and i2c2
+ * (ADT /arm-io/i2c0/lm3539 and /arm-io/i2c2/lm3539-1); both take their level
+ * from DWI (/arm-io/dwi), and the boot loader leaves them enabled.
+ */
+&dwi_bl {
+	status = "okay";
 };
