@@ -40,3 +40,4 @@ subdir-y += vt8500
 subdir-y += xen
 subdir-y += xilinx
 subdir-y += zte
+dtb-$(CONFIG_ARCH_APPLE_S5L) += ipad-mini1.dtb
