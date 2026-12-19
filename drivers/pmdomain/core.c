@@ -944,15 +944,22 @@ static void genpd_queue_power_off_work(struct generic_pm_domain *genpd)
  * into RPM_SUSPENDED. This means genpd_power_off() must allow one device to not
  * be RPM_SUSPENDED, while it tries to power off the PM domain.
  * @depth: nesting count for lockdep.
+ * @wait_dev: Where to put a device to wait for, or NULL.
+ *
+ * If @genpd stays on only because devices are still in RPM_SUSPENDING, try
+ * again once they have suspended: set *@wait_dev to one of them for the caller
+ * to wait for, or with a NULL @wait_dev, queue the power-off work to do so.
  *
  * If all of the @genpd's devices have been suspended and all of its subdomains
  * have been powered down, remove power from @genpd.
  */
 static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
-			    unsigned int depth)
+			    unsigned int depth, struct device **wait_dev)
 {
 	struct pm_domain_data *pdd;
 	struct gpd_link *link;
+	struct device *suspending = NULL;
+	bool only_suspending = true;
 	unsigned int not_suspended = 0;
 
 	/*
@@ -981,21 +988,45 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 	}
 
 	list_for_each_entry(pdd, &genpd->dev_list, list_node) {
+		struct device *dev = pdd->dev;
+		/* Read the status once, so both uses below agree. */
+		enum rpm_status status = READ_ONCE(dev->power.runtime_status);
+
 		/*
 		 * Do not allow PM domain to be powered off, when an IRQ safe
 		 * device is part of a non-IRQ safe domain.
 		 */
-		if (!pm_runtime_suspended(pdd->dev) ||
-			irq_safe_dev_in_sleep_domain(pdd->dev, genpd))
+		if (irq_safe_dev_in_sleep_domain(dev, genpd)) {
 			not_suspended++;
+			only_suspending = false;
+		} else if (status != RPM_SUSPENDED || dev->power.disable_depth) {
+			not_suspended++;
+			if (status == RPM_SUSPENDING)
+				suspending = dev;
+			else
+				only_suspending = false;
+		}
 
 		/* The device may need its PM domain to stay powered on. */
 		if (to_gpd_data(pdd)->rpm_always_on)
 			return;
 	}
 
-	if (not_suspended > 1 || (not_suspended == 1 && !one_dev_on))
+	if (not_suspended > 1 || (not_suspended == 1 && !one_dev_on)) {
+		/*
+		 * A device becomes RPM_SUSPENDED only after its ->runtime_suspend()
+		 * callback, which tried to power off @genpd, has returned. When
+		 * devices suspend together, each can count the others as on and
+		 * none powers off @genpd. Try again once they have suspended.
+		 */
+		if (only_suspending) {
+			if (wait_dev)
+				*wait_dev = suspending;
+			else
+				genpd_queue_power_off_work(genpd);
+		}
 		return;
+	}
 
 	if (genpd->gov && genpd->gov->power_down_ok) {
 		if (!genpd->gov->power_down_ok(&genpd->domain))
@@ -1022,7 +1053,7 @@ static void genpd_power_off(struct generic_pm_domain *genpd, bool one_dev_on,
 	list_for_each_entry(link, &genpd->child_links, child_node) {
 		genpd_sd_counter_dec(link->parent);
 		genpd_lock_nested(link->parent, depth + 1);
-		genpd_power_off(link->parent, false, depth + 1);
+		genpd_power_off(link->parent, false, depth + 1, NULL);
 		genpd_unlock(link->parent);
 	}
 }
@@ -1081,7 +1112,7 @@ static int genpd_power_on(struct generic_pm_domain *genpd, unsigned int depth)
 					child_node) {
 		genpd_sd_counter_dec(link->parent);
 		genpd_lock_nested(link->parent, depth + 1);
-		genpd_power_off(link->parent, false, depth + 1);
+		genpd_power_off(link->parent, false, depth + 1, NULL);
 		genpd_unlock(link->parent);
 	}
 
@@ -1144,12 +1175,26 @@ static int genpd_dev_pm_qos_notifier(struct notifier_block *nb,
 static void genpd_power_off_work_fn(struct work_struct *work)
 {
 	struct generic_pm_domain *genpd;
+	struct device *dev;
 
 	genpd = container_of(work, struct generic_pm_domain, power_off_work);
 
-	genpd_lock(genpd);
-	genpd_power_off(genpd, false, 0);
-	genpd_unlock(genpd);
+	for (;;) {
+		dev = NULL;
+		genpd_lock(genpd);
+		genpd_power_off(genpd, false, 0, &dev);
+		if (dev)
+			get_device(dev);
+		genpd_unlock(genpd);
+
+		if (!dev)
+			return;
+
+		/* Try again once its suspend has succeeded or failed. */
+		wait_event(dev->power.wait_queue,
+			   READ_ONCE(dev->power.runtime_status) != RPM_SUSPENDING);
+		put_device(dev);
+	}
 }
 
 /**
@@ -1267,7 +1312,7 @@ static int genpd_runtime_suspend(struct device *dev)
 		return 0;
 
 	genpd_lock(genpd);
-	genpd_power_off(genpd, true, 0);
+	genpd_power_off(genpd, true, 0, NULL);
 	gpd_data->rpm_pstate = genpd_drop_performance_state(dev);
 	genpd_unlock(genpd);
 
@@ -1345,7 +1390,7 @@ err_stop:
 err_poweroff:
 	if (!pm_runtime_is_irq_safe(dev) || genpd_is_irq_safe(genpd)) {
 		genpd_lock(genpd);
-		genpd_power_off(genpd, true, 0);
+		genpd_power_off(genpd, true, 0, NULL);
 		gpd_data->rpm_pstate = genpd_drop_performance_state(dev);
 		genpd_unlock(genpd);
 	}
@@ -3693,7 +3738,7 @@ void of_genpd_sync_state(struct device_node *np)
 		if (genpd->provider == of_fwnode_handle(np)) {
 			genpd_lock(genpd);
 			genpd->stay_on = false;
-			genpd_power_off(genpd, false, 0);
+			genpd_power_off(genpd, false, 0, NULL);
 			genpd_unlock(genpd);
 		}
 	}
@@ -3721,7 +3766,7 @@ static void genpd_provider_sync_state(struct device *dev)
 	case GENPD_SYNC_STATE_SIMPLE:
 		genpd_lock(genpd);
 		genpd->stay_on = false;
-		genpd_power_off(genpd, false, 0);
+		genpd_power_off(genpd, false, 0, NULL);
 		genpd_unlock(genpd);
 		break;
 
