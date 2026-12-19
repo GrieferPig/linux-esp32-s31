@@ -27,6 +27,7 @@
 
 struct apple_sftl_gc {
 	struct apple_sftl_snapshot snapshot;
+	struct apple_sftl_layout layout;
 	struct apple_sftl_gc_copy *copies;
 	struct apple_sftl_checkpoint *checkpoint;
 	bool issued;
@@ -50,12 +51,15 @@ int apple_sftl_context_meta(u8 *meta, u8 subtype, u64 sequence,
 }
 EXPORT_SYMBOL_GPL(apple_sftl_context_meta);
 
-static int sftl_check_map(const struct apple_sftl_snapshot *snapshot)
+static int sftl_check_map(const struct apple_sftl_snapshot *snapshot,
+			  struct apple_sftl_layout *out)
 {
+	struct apple_sftl_layout layout;
 	u32 cursor = 0, i;
 
 	if (!snapshot || !snapshot->runs || !snapshot->nr_runs ||
-	    snapshot->nr_runs > APPLE_SFTL_LOGICAL_PAGES ||
+	    !apple_sftl_snapshot_layout(snapshot, &layout) ||
+	    snapshot->nr_runs > layout.logical_pages ||
 	    snapshot->checkpoint_sequence > snapshot->sequence ||
 	    snapshot->journal_sequence > snapshot->sequence ||
 	    snapshot->sequence > SFTL_SEQUENCE)
@@ -64,17 +68,39 @@ static int sftl_check_map(const struct apple_sftl_snapshot *snapshot)
 		const struct apple_sftl_extent *run = &snapshot->runs[i];
 
 		if (run->logical != cursor || !run->length ||
-		    run->length > APPLE_SFTL_LOGICAL_PAGES - cursor ||
+		    run->length > layout.logical_pages - cursor ||
 		    (run->provider != APPLE_SFTL_NO_ADDRESS &&
-		     (run->provider >= SFTL_PROVIDER ||
-		      run->length > SFTL_PROVIDER - run->provider)))
+		     (run->provider >= layout.provider_limit ||
+		      run->length > layout.provider_limit - run->provider)))
 			return -EBADMSG;
 		cursor += run->length;
 	}
-	return cursor == APPLE_SFTL_LOGICAL_PAGES ? 0 : -EBADMSG;
+	if (cursor != layout.logical_pages)
+		return -EBADMSG;
+	if (out)
+		*out = layout;
+	return 0;
 }
 
-static int sftl_check_context(const struct apple_sftl_snapshot *snapshot)
+static bool sftl_native_context(const struct apple_sftl_snapshot *snapshot,
+				struct apple_sftl_layout *out)
+{
+	struct apple_sftl_layout layout;
+	u32 i;
+
+	if (!snapshot || !snapshot->opaque ||
+	    !apple_sftl_records_layout(snapshot->opaque, snapshot->nr_opaque, &layout))
+		return false;
+	for (i = 0; i < layout.lpp; i++)
+		if (snapshot->opaque[i].meta[1] != 1)
+			return false;
+	if (out)
+		*out = layout;
+	return true;
+}
+
+static int sftl_check_context(const struct apple_sftl_snapshot *snapshot,
+			      const struct apple_sftl_layout *layout)
 {
 	u32 i, previous = 0, names;
 
@@ -88,13 +114,14 @@ static int sftl_check_context(const struct apple_sftl_snapshot *snapshot)
 			return -EBADMSG;
 		previous = order;
 	}
-	/* A four-chunk native base cannot be downgraded to the compact form
+	/* A multi-chunk native base cannot be downgraded to the compact form
 	 * when its geometry or accounting prefix is damaged.
 	 */
-	if (snapshot->nr_opaque >= 4 && snapshot->opaque[3].meta[1] == 1 &&
-	    (snapshot->nr_opaque != APPLE_SFTL_ACCOUNT_RECORDS ||
-	     get_unaligned_le32(snapshot->opaque[3].data + APPLE_SFTL_CHUNK - 4) !=
-		     APPLE_SFTL_SUBBLOCKS))
+	if (snapshot->nr_opaque >= layout->lpp &&
+	    snapshot->opaque[layout->lpp - 1].meta[1] == 1 &&
+	    (snapshot->nr_opaque != layout->opaque_records ||
+	     get_unaligned_le32(snapshot->opaque[layout->lpp - 1].data +
+				APPLE_SFTL_CHUNK - 4) != layout->subblocks))
 		return -EOPNOTSUPP;
 	names = get_unaligned_le32(snapshot->opaque[0].data);
 	if (!names || names > 16)
@@ -102,20 +129,13 @@ static int sftl_check_context(const struct apple_sftl_snapshot *snapshot)
 	return 0;
 }
 
-static bool sftl_native_context(const struct apple_sftl_snapshot *snapshot)
-{
-	const struct apple_sftl_context_record *base = snapshot->opaque;
-
-	return snapshot->nr_opaque >= 4 && base[0].meta[1] == 1 &&
-		base[1].meta[1] == 1 && base[2].meta[1] == 1 && base[3].meta[1] == 1 &&
-		get_unaligned_le32(base[3].data + APPLE_SFTL_CHUNK - 4) == APPLE_SFTL_SUBBLOCKS;
-}
-
 static int sftl_checkpoint_count(const struct apple_sftl_snapshot *snapshot,
-				 u32 max_records, u32 *count)
+				 u32 max_records, u32 *count,
+				 struct apple_sftl_layout *out)
 {
+	struct apple_sftl_layout layout;
 	u32 records;
-	int ret = sftl_check_map(snapshot);
+	int ret = sftl_check_map(snapshot, &layout);
 
 	if (ret)
 		return ret;
@@ -123,21 +143,24 @@ static int sftl_checkpoint_count(const struct apple_sftl_snapshot *snapshot,
 	    snapshot->nr_opaque > SFTL_MAX_RECORDS ||
 	    !max_records || max_records > SFTL_MAX_RECORDS)
 		return -EINVAL;
-	ret = sftl_check_context(snapshot);
+	ret = sftl_check_context(snapshot, &layout);
 	if (ret)
 		return ret;
 	records = (snapshot->nr_runs + SFTL_PAIRS - 1) / SFTL_PAIRS;
-	/* cxtNextBatch pads the measured 64 GB range stream to whole batches. */
-	if (sftl_native_context(snapshot))
-		records = (records + APPLE_SFTL_NATIVE_MAP_BATCH - 1) &
-			~(APPLE_SFTL_NATIVE_MAP_BATCH - 1);
+	/* cxtNextBatch pads native range streams to whole batches (with floor map_min). */
+	if (sftl_native_context(snapshot, NULL)) {
+		records = max(records, layout.map_min);
+		records = round_up(records, layout.map_batch);
+	}
 	records += snapshot->nr_opaque;
-	records = (records + 3) & ~3U;
+	records = round_up(records, layout.lpp);
 	if (records > max_records)
 		return -ENOSPC;
 	if (records > SFTL_SEQUENCE - snapshot->sequence)
 		return -EOVERFLOW;
 	*count = records;
+	if (out)
+		*out = layout;
 	return 0;
 }
 
@@ -165,19 +188,20 @@ static int sftl_checkpoint_build(const struct apple_sftl_snapshot *snapshot,
 				 bool preserve_cached_stats, struct apple_sftl_checkpoint **out)
 {
 	struct apple_sftl_checkpoint *checkpoint;
+	struct apple_sftl_layout layout;
 	u32 count, i, j, cursor = 0, run = 0, old_names;
 	int ret;
 
 	if (!out)
 		return -EINVAL;
 	*out = NULL;
-	ret = sftl_checkpoint_count(snapshot, max_records, &count);
+	ret = sftl_checkpoint_count(snapshot, max_records, &count, &layout);
 	if (ret)
 		return ret;
 	if (!blocks || !nr_blocks || nr_blocks > 16)
 		return -EINVAL;
 	for (i = 0; i < nr_blocks; i++) {
-		if (!blocks[i] || blocks[i] >= APPLE_SFTL_SUBBLOCKS)
+		if (!blocks[i] || blocks[i] >= layout.subblocks)
 			return -EINVAL;
 		for (j = 0; j < i; j++)
 			if (blocks[j] == blocks[i])
@@ -224,13 +248,13 @@ static int sftl_checkpoint_build(const struct apple_sftl_snapshot *snapshot,
 			u32 address = extent->provider;
 
 			if (address == APPLE_SFTL_NO_ADDRESS)
-				address = SFTL_UNMAPPED;
+				address = layout.unmapped_sentinel;
 			put_unaligned_le32(address, record->data + 8 + j * 8);
 			put_unaligned_le32(extent->length, record->data + 12 + j * 8);
 			cursor += extent->length;
 		}
 	}
-	if (sftl_native_context(snapshot)) {
+	if (sftl_native_context(snapshot, NULL)) {
 		ret = preserve_cached_stats ? apple_sftl_account_saved_map(checkpoint, snapshot) :
 					      apple_sftl_account_map(checkpoint, snapshot);
 		if (ret) {
@@ -265,9 +289,10 @@ static void sftl_gc_run(struct apple_sftl_snapshot *map, u32 logical,
 	};
 }
 
-static bool sftl_gc_block_valid(const struct apple_sftl_gc_block *block)
+static bool sftl_gc_block_valid(const struct apple_sftl_gc_block *block,
+				const struct apple_sftl_layout *layout)
 {
-	return block && block->block && block->block < APPLE_SFTL_SUBBLOCKS &&
+	return block && block->block && block->block < layout->subblocks &&
 		block->lanes && !block->reserved && block->last_sequence <= SFTL_SEQUENCE;
 }
 
@@ -277,6 +302,7 @@ int apple_sftl_gc_plan(const struct apple_sftl_snapshot *snapshot,
 			u32 max_records, size_t max_bytes, struct apple_sftl_gc **out)
 {
 	struct apple_sftl_gc *gc;
+	struct apple_sftl_layout layout;
 	u32 start, end, dest, capacity, copied = 0, i, count, footer;
 	size_t map_bytes, copy_bytes, opaque_bytes;
 	int ret;
@@ -284,29 +310,29 @@ int apple_sftl_gc_plan(const struct apple_sftl_snapshot *snapshot,
 	if (!out)
 		return -EINVAL;
 	*out = NULL;
-	ret = sftl_checkpoint_count(snapshot, max_records, &count);
+	ret = sftl_checkpoint_count(snapshot, max_records, &count, &layout);
 	if (ret)
 		return ret;
 	if (snapshot->sequence != snapshot->journal_sequence)
 		return -EOPNOTSUPP;
-	if (!sftl_gc_block_valid(victim) || !sftl_gc_block_valid(destination) ||
+	if (!sftl_gc_block_valid(victim, &layout) || !sftl_gc_block_valid(destination, &layout) ||
 	    victim->blank || !victim->closed || !destination->blank ||
 	    destination->last_sequence || victim->block == destination->block ||
 	    victim->last_sequence > snapshot->sequence)
 		return -EINVAL;
-	footer = victim->footer_chunks ? victim->footer_chunks : 32;
-	if (footer < 4 || footer > 32 || footer % 4)
+	footer = victim->footer_chunks ? victim->footer_chunks : layout.footer_max;
+	if (footer < layout.lpp || footer > layout.footer_max || footer % layout.lpp)
 		return -EINVAL;
-	start = victim->block * APPLE_SFTL_STRIDE;
-	end = start + hweight16(victim->lanes) * 512;
-	dest = destination->block * APPLE_SFTL_STRIDE;
-	/* Eight native footer pages remain available when the destination closes. */
-	capacity = hweight16(destination->lanes) * 512 - 32;
+	start = victim->block * layout.stride;
+	end = start + hweight16(victim->lanes) * layout.lane_slots;
+	dest = destination->block * layout.stride;
+	/* Reserve native footer pages when the destination closes. */
+	capacity = hweight16(destination->lanes) * layout.lane_slots - layout.footer_max;
 	for (i = 0; i < snapshot->nr_runs; i++) {
 		const struct apple_sftl_extent *run = &snapshot->runs[i];
 
 		if (run->provider != APPLE_SFTL_NO_ADDRESS &&
-		    sftl_overlap(run->provider, run->length, dest, dest + APPLE_SFTL_STRIDE))
+		    sftl_overlap(run->provider, run->length, dest, dest + layout.stride))
 			return -EBADMSG;
 	}
 	map_bytes = array_size(snapshot->nr_runs * 3, sizeof(*gc->snapshot.runs));
@@ -318,6 +344,9 @@ int apple_sftl_gc_plan(const struct apple_sftl_snapshot *snapshot,
 	gc = kzalloc(sizeof(*gc), GFP_KERNEL);
 	if (!gc)
 		return -ENOMEM;
+	gc->layout = layout;
+	gc->snapshot.subblocks = layout.subblocks;
+	gc->snapshot.lpp = layout.lpp;
 	gc->snapshot.sequence = snapshot->sequence;
 	gc->snapshot.checkpoint_sequence = snapshot->checkpoint_sequence;
 	gc->snapshot.journal_sequence = snapshot->journal_sequence;
@@ -343,8 +372,8 @@ int apple_sftl_gc_plan(const struct apple_sftl_snapshot *snapshot,
 		u32 before, live, offset, address = run->provider;
 
 		if (address != APPLE_SFTL_NO_ADDRESS &&
-		    sftl_overlap(address, run->length, start, start + APPLE_SFTL_STRIDE) &&
-		    min(address + run->length, start + APPLE_SFTL_STRIDE) > end - footer) {
+		    sftl_overlap(address, run->length, start, start + layout.stride) &&
+		    min(address + run->length, start + layout.stride) > end - footer) {
 			ret = -EBADMSG;
 			goto failed;
 		}
@@ -375,7 +404,7 @@ int apple_sftl_gc_plan(const struct apple_sftl_snapshot *snapshot,
 	/* Program complete pages. Repeat the first key in the leading slots:
 	 * its last copy then begins an uninterrupted run of live mappings.
 	 */
-	gc->padding = (4 - copied % 4) % 4;
+	gc->padding = (layout.lpp - copied % layout.lpp) % layout.lpp;
 	if (gc->padding) {
 		for (i = 0; i < gc->nr_copies; i++)
 			gc->copies[i].destination += gc->padding;
@@ -394,7 +423,7 @@ int apple_sftl_gc_plan(const struct apple_sftl_snapshot *snapshot,
 	}
 	gc->snapshot.sequence += copied;
 	gc->snapshot.journal_sequence += copied;
-	ret = sftl_checkpoint_count(&gc->snapshot, max_records, &count);
+	ret = sftl_checkpoint_count(&gc->snapshot, max_records, &count, NULL);
 	if (ret)
 		goto failed;
 	gc->stage = gc->nr_copies ? APPLE_SFTL_GC_COPY : APPLE_SFTL_GC_CHECKPOINT;
@@ -435,7 +464,7 @@ bool apple_sftl_gc_has_sequence_room(const struct apple_sftl_gc *gc, u32 pending
 {
 	u32 count;
 
-	if (!gc || sftl_checkpoint_count(&gc->snapshot, gc->max_records, &count))
+	if (!gc || sftl_checkpoint_count(&gc->snapshot, gc->max_records, &count, NULL))
 		return false;
 	return pending <= SFTL_SEQUENCE - gc->snapshot.sequence - count;
 }
@@ -470,22 +499,29 @@ EXPORT_SYMBOL_GPL(apple_sftl_gc_copy_done);
 
 static int sftl_gc_program(struct apple_sftl_gc_page *buffer,
 			   const struct apple_sftl_gc_page *page,
-			   const struct apple_sftl_gc_io *io, void *priv, u32 address)
+			   const struct apple_sftl_gc_io *io, void *priv,
+			   u32 address, u8 lpp, bool blank)
 {
+	size_t data_bytes = lpp * APPLE_SFTL_CHUNK;
+	size_t oob_bytes = lpp * APPLE_SFTL_META;
 	int ret;
 
-	ret = io->read(priv, address, buffer);
-	if (ret)
-		return ret;
-	if (memchr_inv(buffer, 0xff, sizeof(*buffer)))
-		return -EBADMSG;
+	if (!blank) {
+		ret = io->read(priv, address, buffer);
+		if (ret)
+			return ret;
+		if (memchr_inv(buffer->data, 0xff, data_bytes) ||
+		    memchr_inv(buffer->oob, 0xff, oob_bytes))
+			return -EBADMSG;
+	}
 	ret = io->program(priv, address, page);
 	if (ret)
 		return ret;
 	ret = io->read(priv, address, buffer);
 	if (ret)
 		return ret;
-	return memcmp(page, buffer, sizeof(*page)) ? -EBADMSG : 0;
+	return (memcmp(page->data, buffer->data, data_bytes) ||
+		memcmp(page->oob, buffer->oob, oob_bytes)) ? -EBADMSG : 0;
 }
 
 static int sftl_checkpoint_stage(const struct apple_sftl_checkpoint *image,
@@ -495,20 +531,30 @@ static int sftl_checkpoint_stage(const struct apple_sftl_checkpoint *image,
 {
 	struct apple_sftl_checkpoint *copy;
 	struct apple_sftl_gc_page *pages;
-	u32 capacity = hweight16(lanes) * 512, start = block * APPLE_SFTL_STRIDE;
-	u32 i, j, order = 0;
+	struct apple_sftl_layout layout;
+	u32 capacity, start, i, j, order = 0;
 	bool native;
 	int ret;
 
 	if (!readback)
 		return -EINVAL;
 	*readback = NULL;
-	if (!image || !image->records || !image->count || image->count % 4 ||
-	    !block || block >= APPLE_SFTL_SUBBLOCKS || image->count > capacity ||
+	if (!image || !image->records || !image->count || !io || !io->read || !io->program)
+		return -EINVAL;
+	native = apple_sftl_records_layout(image->records, image->count, &layout);
+	if (!native) {
+		if (gc)
+			layout = gc->layout;
+		else
+			apple_sftl_layout_for(APPLE_SFTL_SUBBLOCKS, 4, &layout);
+	}
+	capacity = hweight16(lanes) * layout.lane_slots;
+	start = block * layout.stride;
+	if (image->count % layout.lpp ||
+	    !block || block >= layout.subblocks || image->count > capacity ||
 	    !image->first_sequence || image->sequence > SFTL_SEQUENCE ||
 	    image->first_sequence > image->sequence ||
-	    image->sequence - image->first_sequence != image->count - 1 ||
-	    !io || !io->read || !io->program)
+	    image->sequence - image->first_sequence != image->count - 1)
 		return -EINVAL;
 	if (image->records[0].meta[1] != 1 ||
 	    image->records[image->count - 1].meta[1] != 4 ||
@@ -516,17 +562,18 @@ static int sftl_checkpoint_stage(const struct apple_sftl_checkpoint *image,
 	    get_unaligned_le32(image->records[0].data) > 16 ||
 	    get_unaligned_le32(image->records[0].data + 4) != block)
 		return -EBADMSG;
-	native = image->records[3].meta[1] == 1;
-	if (native && (image->count <= APPLE_SFTL_ACCOUNT_RECORDS ||
-		       (image->count - APPLE_SFTL_ACCOUNT_RECORDS) % APPLE_SFTL_NATIVE_MAP_BATCH ||
-		       get_unaligned_le32(image->records[3].data + APPLE_SFTL_CHUNK - 4) !=
-			       APPLE_SFTL_SUBBLOCKS))
+	if (native && (image->count <= layout.opaque_records ||
+		       (image->count - layout.opaque_records) % layout.map_batch ||
+		       get_unaligned_le32(image->records[layout.lpp - 1].data +
+					  APPLE_SFTL_CHUNK - 4) != layout.subblocks))
 		return -EBADMSG;
 	for (i = 0; i < image->count; i++) {
 		const u8 *meta = image->records[i].meta;
 		u32 group = meta[1] == 4 ? 7 : meta[1];
 
-		if (group < order || (native && !apple_sftl_native_context_tag(i, meta)))
+		if (group < order ||
+		    (native && !apple_sftl_native_context_tag_lpp(layout.subblocks, layout.lpp,
+								  i, meta)))
 			return -EBADMSG;
 		order = group;
 		if (meta[0] != 0x1f || !meta[1] || meta[1] > 6 ||
@@ -546,35 +593,38 @@ static int sftl_checkpoint_stage(const struct apple_sftl_checkpoint *image,
 	/* Check the whole block before the first program, including the space
 	 * past the new generation where a loader might find older records.
 	 */
-	for (i = 0; i < capacity; i += 4) {
+	for (i = 0; i < capacity; i += layout.lpp) {
 		ret = io->read(priv, start + i, &pages[0]);
 		if (ret)
 			goto out;
-		if (memchr_inv(&pages[0], 0xff, sizeof(*pages))) {
+		if (memchr_inv(pages[0].data, 0xff, layout.lpp * APPLE_SFTL_CHUNK) ||
+		    memchr_inv(pages[0].oob, 0xff, layout.lpp * APPLE_SFTL_META)) {
 			ret = -EBADMSG;
 			goto out;
 		}
 	}
-	for (i = 0; i < image->count; i += 4) {
-		/* 13G36 samples both providers after the one-page base, before
-		 * formatting the statistics page. Keep these samples in the GC's
-		 * expected image for the independent readback comparison.
+	for (i = 0; i < image->count; i += layout.lpp) {
+		/* Native cxtSave samples both providers after the one-page base,
+		 * before formatting the statistics page. Keep these samples in the
+		 * GC's expected image for the independent readback comparison.
 		 */
-		if (gc && i == 4) {
+		if (gc && i == layout.lpp) {
 			ret = apple_sftl_account_read_stats(gc->checkpoint, io, priv);
 			if (ret)
 				goto out;
 		}
-		for (j = 0; j < 4; j++) {
+		memset(&pages[1], 0xff, sizeof(pages[1]));
+		for (j = 0; j < layout.lpp; j++) {
 			memcpy(pages[1].data + j * APPLE_SFTL_CHUNK,
 			       image->records[i + j].data, APPLE_SFTL_CHUNK);
 			memcpy(pages[1].oob + j * APPLE_SFTL_META,
 			       image->records[i + j].meta, APPLE_SFTL_META);
 		}
-		ret = sftl_gc_program(&pages[0], &pages[1], io, priv, start + i);
+		/* The scan above proved this page blank, and the stage owns the block. */
+		ret = sftl_gc_program(&pages[0], &pages[1], io, priv, start + i, layout.lpp, true);
 		if (ret)
 			goto out;
-		for (j = 0; j < 4; j++) {
+		for (j = 0; j < layout.lpp; j++) {
 			memcpy(copy->records[i + j].data,
 			       pages[0].data + j * APPLE_SFTL_CHUNK, APPLE_SFTL_CHUNK);
 			memcpy(copy->records[i + j].meta,
@@ -627,18 +677,22 @@ int apple_sftl_gc_relocate(struct apple_sftl_gc *gc,
 {
 	struct apple_sftl_gc_page *pages, *src, *dst;
 	u32 i, offset, slot = 0, cached = U32_MAX, repeat, address;
+	u32 lpp, mask;
 	u64 sequence;
 	int ret = 0;
 
 	if (!gc || gc->stage != APPLE_SFTL_GC_COPY || gc->copied ||
 	    !io || !io->read || !io->program)
 		return -EINVAL;
+	lpp = gc->layout.lpp;
+	mask = lpp - 1;
 	pages = kvmalloc(2 * sizeof(*pages), GFP_NOIO);
 	if (!pages)
 		return -ENOMEM;
 	src = &pages[0];
 	dst = &pages[1];
-	address = gc->destination * APPLE_SFTL_STRIDE;
+	memset(dst, 0xff, sizeof(*dst));
+	address = gc->destination * gc->layout.stride;
 	sequence = gc->copied_sequence;
 	repeat = 1 + gc->padding;
 	for (i = 0; i < gc->nr_copies; i++) {
@@ -650,13 +704,13 @@ int apple_sftl_gc_relocate(struct apple_sftl_gc *gc,
 			u64 stamp;
 			u32 user_epoch;
 
-			if (cached != (from & ~3U)) {
-				cached = from & ~3U;
+			if (cached != (from & ~mask)) {
+				cached = from & ~mask;
 				ret = io->read(priv, cached, src);
 				if (ret)
 					goto failed;
 			}
-			meta = src->oob + (from & 3) * APPLE_SFTL_META;
+			meta = src->oob + (from & mask) * APPLE_SFTL_META;
 			stamp = get_unaligned_le64(meta) >> 16;
 			user_epoch = get_unaligned_le32(meta + 12);
 			/* Only rewrite ordinary unflagged data in its native class. */
@@ -671,19 +725,19 @@ int apple_sftl_gc_relocate(struct apple_sftl_gc *gc,
 				u8 *out = dst->oob + slot * APPLE_SFTL_META;
 
 				memcpy(dst->data + slot * APPLE_SFTL_CHUNK,
-				       src->data + (from & 3) * APPLE_SFTL_CHUNK,
+				       src->data + (from & mask) * APPLE_SFTL_CHUNK,
 				       APPLE_SFTL_CHUNK);
 				sequence++;
 				put_unaligned_le64(sequence << 16 | 1, out);
 				put_unaligned_le32(key, out + 8);
 				put_unaligned_le32(user_epoch, out + 12);
-				if (++slot == 4) {
-					ret = sftl_gc_program(src, dst, io, priv, address);
+				if (++slot == lpp) {
+					ret = sftl_gc_program(src, dst, io, priv, address, lpp, false);
 					if (ret)
 						goto failed;
 					cached = U32_MAX;
 					slot = 0;
-					address += 4;
+					address += lpp;
 				}
 			} while (--repeat);
 			repeat = 1;
@@ -810,7 +864,8 @@ int apple_sftl_gc_checkpoint_done(struct apple_sftl_gc *gc,
 EXPORT_SYMBOL_GPL(apple_sftl_gc_checkpoint_done);
 
 static bool sftl_maps_equal(const struct apple_sftl_snapshot *expected,
-			    const struct apple_sftl_snapshot *recovered)
+			    const struct apple_sftl_snapshot *recovered,
+			    u32 logical_pages)
 {
 	u32 wanted = 0, found = 0, offset = 0, length;
 
@@ -834,8 +889,20 @@ static bool sftl_maps_equal(const struct apple_sftl_snapshot *expected,
 		if (offset == b->logical + b->length)
 			found++;
 	}
-	return offset == APPLE_SFTL_LOGICAL_PAGES;
+	return offset == logical_pages;
 }
+
+/* Two complete maps of the same layout place every logical page alike. */
+bool apple_sftl_maps_equal(const struct apple_sftl_snapshot *a,
+			   const struct apple_sftl_snapshot *b)
+{
+	struct apple_sftl_layout layout_a, layout_b;
+
+	return !sftl_check_map(a, &layout_a) && !sftl_check_map(b, &layout_b) &&
+	       layout_a.subblocks == layout_b.subblocks && layout_a.lpp == layout_b.lpp &&
+	       sftl_maps_equal(a, b, layout_a.logical_pages);
+}
+EXPORT_SYMBOL_GPL(apple_sftl_maps_equal);
 
 /*
  * The durable checkpoint already supersedes every record in this closed
@@ -847,16 +914,20 @@ int apple_sftl_gc_plan_retired(const struct apple_sftl_snapshot *active,
 			       const struct apple_sftl_gc_block *victim,
 			       u64 checkpoint_start)
 {
+	struct apple_sftl_layout active_layout, cold_layout;
 	u32 i, first;
 	int ret;
 
-	ret = sftl_check_map(active);
+	ret = sftl_check_map(active, &active_layout);
 	if (ret)
 		return ret;
-	ret = sftl_check_map(cold);
+	ret = sftl_check_map(cold, &cold_layout);
 	if (ret)
 		return ret;
-	if (!sftl_gc_block_valid(victim) || !victim->closed || victim->blank ||
+	if (active_layout.subblocks != cold_layout.subblocks ||
+	    active_layout.lpp != cold_layout.lpp)
+		return -EBADMSG;
+	if (!sftl_gc_block_valid(victim, &cold_layout) || !victim->closed || victim->blank ||
 	    !checkpoint_start || checkpoint_start > cold->checkpoint_sequence ||
 	    victim->last_sequence >= checkpoint_start)
 		return -EOPNOTSUPP;
@@ -864,14 +935,14 @@ int apple_sftl_gc_plan_retired(const struct apple_sftl_snapshot *active,
 	    active->checkpoint_sequence != cold->checkpoint_sequence ||
 	    active->journal_sequence != active->sequence ||
 	    cold->journal_sequence != cold->sequence ||
-	    !sftl_maps_equal(active, cold))
+	    !sftl_maps_equal(active, cold, cold_layout.logical_pages))
 		return -EBADMSG;
-	first = victim->block * APPLE_SFTL_STRIDE;
+	first = victim->block * cold_layout.stride;
 	for (i = 0; i < cold->nr_runs; i++) {
 		const struct apple_sftl_extent *run = &cold->runs[i];
 
 		if (run->provider != APPLE_SFTL_NO_ADDRESS &&
-		    sftl_overlap(run->provider, run->length, first, first + APPLE_SFTL_STRIDE))
+		    sftl_overlap(run->provider, run->length, first, first + cold_layout.stride))
 			return -EOPNOTSUPP;
 	}
 	return 0;
@@ -880,13 +951,18 @@ int apple_sftl_gc_plan_retired(const struct apple_sftl_snapshot *active,
 int apple_sftl_gc_recovered(struct apple_sftl_gc *gc,
 			    const struct apple_sftl_snapshot *recovered)
 {
+	struct apple_sftl_layout layout;
 	int ret;
 
 	if (!gc || (gc->stage != APPLE_SFTL_GC_RECOVERY && gc->stage != APPLE_SFTL_GC_VERIFIED))
 		return -EINVAL;
-	ret = sftl_check_map(recovered);
+	ret = sftl_check_map(recovered, &layout);
 	if (ret)
 		goto failed;
+	if (layout.subblocks != gc->layout.subblocks || layout.lpp != gc->layout.lpp) {
+		ret = -EBADMSG;
+		goto failed;
+	}
 	if (recovered->checkpoint_sequence != gc->checkpoint->sequence ||
 	    recovered->sequence != gc->checkpoint->sequence ||
 	    recovered->journal_sequence != recovered->sequence ||
@@ -894,7 +970,7 @@ int apple_sftl_gc_recovered(struct apple_sftl_gc *gc,
 		ret = -EBADMSG;
 		goto failed;
 	}
-	if (!sftl_maps_equal(&gc->snapshot, recovered)) {
+	if (!sftl_maps_equal(&gc->snapshot, recovered, gc->layout.logical_pages)) {
 		ret = -EBADMSG;
 		goto failed;
 	}

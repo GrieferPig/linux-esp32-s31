@@ -7,10 +7,24 @@
 #define APPLE_SFTL_CHUNK 4096U
 #define APPLE_SFTL_META 16U
 #define APPLE_SFTL_NATIVE_MAP_BATCH 64U
+#define APPLE_SFTL_64GB_8K_MAP_BATCH 16U
+#define APPLE_SFTL_64GB_8K_MAP_MIN 32U
 #define APPLE_SFTL_STRIDE 8192U
 #define APPLE_SFTL_SUBBLOCKS 2086U
 #define APPLE_SFTL_64GB_8K_SUBBLOCKS 2057U
 #define APPLE_SFTL_LOGICAL_PAGES 15625016U
+/* The iPhone 5's 16 GB 12H321 layout: 4096-slot superblocks, a one-site
+ * context with batches of 16 range records and at least 32 of them.
+ */
+#define APPLE_SFTL_N42_SUBBLOCKS 1046U
+/* Its first VFL block. Units of the 1056-block package carry 1046 or 1047
+ * superblocks, as their VFL header says; the count stays below this block.
+ */
+#define APPLE_SFTL_N42_VFL_FIRST 1054U
+#define APPLE_SFTL_16GB_STRIDE 4096U
+#define APPLE_SFTL_16GB_LOGICAL_PAGES 3906266U
+#define APPLE_SFTL_16GB_MAP_BATCH 16U
+#define APPLE_SFTL_16GB_MAP_MIN 32U
 #define APPLE_SFTL_NO_ADDRESS ((u32)~0U)
 
 struct apple_sftl;
@@ -29,6 +43,8 @@ struct apple_sftl_snapshot {
 	struct apple_sftl_extent *runs;
 	struct apple_sftl_context_record *opaque;
 	u32 nr_runs, nr_opaque;
+	u32 subblocks;	/* 0 defaults to auto-detect / APPLE_SFTL_SUBBLOCKS */
+	u8 lpp;		/* 0 defaults to auto-detect / 4 */
 	u64 sequence, checkpoint_sequence, journal_sequence;
 };
 
@@ -131,6 +147,8 @@ int apple_sftl_gc_checkpoint(struct apple_sftl_gc *gc, const u32 *blocks,
 			     u32 nr_blocks, struct apple_sftl_checkpoint **out);
 int apple_sftl_gc_checkpoint_done(struct apple_sftl_gc *gc,
 				  const struct apple_sftl_checkpoint *readback);
+bool apple_sftl_maps_equal(const struct apple_sftl_snapshot *a,
+			   const struct apple_sftl_snapshot *b);
 int apple_sftl_gc_plan_retired(const struct apple_sftl_snapshot *active,
 			       const struct apple_sftl_snapshot *cold,
 			       const struct apple_sftl_gc_block *victim,

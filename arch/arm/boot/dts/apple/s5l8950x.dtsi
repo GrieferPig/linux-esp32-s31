@@ -792,10 +792,18 @@
 		 * ADT's seventh window, the FMI DLL at 0x1000000 (0x10 bytes),
 		 * is not used by the driver and not mapped.
 		 *
-		 * Read-only: "apple,s5l8950x-fmi" has no program or erase path
-		 * and never resets the packages to SDR. Never add apple,s5l8940x-fmi as
-		 * a fallback; a driver without the S5L8950X entry would bind it
-		 * writable.
+		 * Page data moves by CDMA, as iBEC moves it: FMI0's data FIFO on
+		 * channel 5 (request 0), FMI1's on channel 7 (request 2), their
+		 * metadata on 6 and 8 (iBEC 12H321's table at 0xbff42c3c).
+		 * AppleCDMA takes interrupt index channel - 1 (12H321
+		 * 0x80b30a64..0x80b30a7a), and the ADT's cdma index 0 is AIC 51,
+		 * so channels 5..8 interrupt on 55..58. The CDMA window is the
+		 * one the audio controller also maps; each drives only its own
+		 * channels.
+		 *
+		 * Never add apple,s5l8940x-fmi as a fallback: a driver without
+		 * the S5L8950X entry would bind it writable and reset the
+		 * packages to SDR.
 		 */
 		nand: flash-controller@1200000 {
 			compatible = "apple,s5l8950x-fmi";
@@ -804,10 +812,12 @@
 			      <0x1280000 0x1000>,	/* ECC0 */
 			      <0x1300000 0x1000>,	/* FMI1 */
 			      <0x1340000 0x1000>,	/* FMC1 */
-			      <0x1380000 0x1000>;	/* ECC1 */
-			interrupts = <33>, <34>;
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0x7000000 0x2d000>;	/* CDMA */
+			interrupts = <33>, <34>, <55>, <56>, <57>, <58>;
 			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
-				 <&fmi1_bch_ps>, <&fmi_dll_ps>;
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>, <&cdma_ps>;
+			apple,dma-channels = <5 0>, <7 2>;
 			status = "disabled";
 		};
 

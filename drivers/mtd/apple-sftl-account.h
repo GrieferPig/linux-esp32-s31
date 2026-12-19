@@ -5,15 +5,45 @@
 #include <linux/types.h>
 
 #define APPLE_SFTL_ACCOUNT_RECORDS 32U
+#define APPLE_SFTL_64GB_8K_ACCOUNT_RECORDS 24U
+
+struct apple_sftl_checkpoint;
+struct apple_sftl_context_record;
+struct apple_sftl_gc_io;
+struct apple_sftl_snapshot;
+
+struct apple_sftl_layout {
+	u32 subblocks;
+	u32 stride;
+	u32 lane_slots;
+	u32 logical_pages;
+	u32 provider_limit;
+	u32 unmapped_sentinel;
+	u32 map_batch;
+	u32 map_min;
+	u32 footer_max;
+	u32 stats_start;
+	u32 sb_start;
+	u32 user_seq_start;
+	u32 read_count_start;
+	u32 opaque_records;
+	u8 lpp;
+	/* The statistics are a cache the FTL refreshes after host writes and
+	 * trims, not at its save: stat 9 need not match the table's sum.
+	 */
+	bool cached_stats;
+};
+
+bool apple_sftl_layout_for(u32 subblocks, u8 lpp, struct apple_sftl_layout *out);
+bool apple_sftl_snapshot_layout(const struct apple_sftl_snapshot *snapshot,
+				struct apple_sftl_layout *out);
+bool apple_sftl_records_layout(const struct apple_sftl_context_record *records,
+			       u32 count, struct apple_sftl_layout *out);
 
 /* Native subtype 5 keeps one little-endian tuple per closed block. */
 struct apple_sftl_user_seq {
 	u8 data[16];
 };
-
-struct apple_sftl_checkpoint;
-struct apple_sftl_gc_io;
-struct apple_sftl_snapshot;
 
 #define APPLE_SFTL_CLEAN_POOL 6
 
@@ -56,6 +86,7 @@ struct apple_sftl_runtime_stats {
 };
 int apple_sftl_account_refresh(struct apple_sftl_checkpoint *image,
 			       const struct apple_sftl_runtime_stats *runtime);
+int apple_sftl_account_stat(struct apple_sftl_checkpoint *image, u32 id, u64 *value);
 bool apple_sftl_native_context_tag(u32 index, const u8 *meta);
 bool apple_sftl_native_context_tag_lpp(u32 subblocks, u32 lpp, u32 index, const u8 *meta);
 bool apple_sftl_native_context_tag_for(u32 subblocks, u32 index, const u8 *meta);
