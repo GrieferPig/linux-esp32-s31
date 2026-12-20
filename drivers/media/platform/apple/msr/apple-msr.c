@@ -886,7 +886,12 @@ static void msr_fill(struct v4l2_pix_format_mplane *pix, const struct msr_fmt *f
 {
 	u32 w = ALIGN(clamp_t(u32, pix->width, MSR_MIN_SIZE, MSR_MAX_SIZE), 2);
 	u32 h = ALIGN(clamp_t(u32, pix->height, MSR_MIN_SIZE, MSR_MAX_SIZE), 2);
-	u32 bpl = ALIGN(w * f->cpp, MSR_PITCH_ALIGN);
+	u32 min_bpl = ALIGN(w * f->cpp, MSR_PITCH_ALIGN);
+	u32 max_bpl = MSR_MAX_SIZE * f->cpp;
+	u32 bpl = pix->plane_fmt[0].bytesperline;
+
+	if (bpl < min_bpl || bpl > max_bpl || !IS_ALIGNED(bpl, MSR_PITCH_ALIGN))
+		bpl = min_bpl;
 
 	memset(pix->reserved, 0, sizeof(pix->reserved));
 	memset(pix->plane_fmt[0].reserved, 0, sizeof(pix->plane_fmt[0].reserved));
