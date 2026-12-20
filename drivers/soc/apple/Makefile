@@ -35,3 +35,4 @@ obj-$(CONFIG_APPLE_MCC_S5L8960X) += mcc-s5l8960x.o
 obj-$(CONFIG_APPLE_MCC_T8020) += mcc-t8020.o
 
 obj-$(CONFIG_APPLE_SEP_A9) += sep-a9.o
+obj-$(CONFIG_APPLE_MESA_A9) += mesa-a9.o
