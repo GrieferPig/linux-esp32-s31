@@ -1953,16 +1953,38 @@ static int pvr_vm_prepare_evicted(struct pvr_vm_context *vm,
 	return err;
 }
 
+static int pvr_vm_prepare_shared(struct pvr_vm_context *vm, struct drm_exec *exec)
+{
+	struct drm_gpuva *va;
+
+	lockdep_assert_held(&vm->lock);
+	drm_gpuvm_for_each_va(va, &vm->gpuvm_mgr) {
+		struct drm_gem_object *obj = va->gem.obj;
+		int err;
+
+		if (!obj || (!obj->dma_buf && !drm_gem_is_imported(obj)))
+			continue;
+		err = drm_exec_lock_obj(exec, obj);
+		if (err)
+			return err;
+	}
+	return 0;
+}
+
 int pvr_vm_prepare_objects(struct pvr_vm_context *vm, struct drm_exec *exec)
 {
+	int err = 0;
+
 	lockdep_assert_held(&vm->lock);
 	if (vm->submit_lru_refresh)
 		/* LRU refresh needs every mapped BO locked (no extobjs). */
 		return drm_gpuvm_prepare_range(&vm->gpuvm_mgr, exec, 0,
 					       vm->gpuvm_mgr.mm_range, 0);
 	if (vm->submit_restore)
-		return pvr_vm_prepare_evicted(vm, exec);
-	return 0;
+		err = pvr_vm_prepare_evicted(vm, exec);
+	if (!err && pvr_device_is_apple(vm->pvr_dev))
+		err = pvr_vm_prepare_shared(vm, exec);
+	return err;
 }
 
 /*
