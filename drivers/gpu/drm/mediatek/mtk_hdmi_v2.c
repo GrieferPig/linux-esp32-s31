@@ -1484,6 +1484,9 @@ static int mtk_hdmi_v2_probe(struct platform_device *pdev)
 	 * being set up in the .bridge_attach() callback which will
 	 * enable both the right HW IRQs and the ISR.
 	 */
+	if (hdmi->irq < 0)
+		return dev_err_probe(&pdev->dev, hdmi->irq, "No IRQ\n");
+
 	irq_set_status_flags(hdmi->irq, IRQ_NOAUTOEN);
 	ret = devm_request_threaded_irq(&pdev->dev, hdmi->irq, mtk_hdmi_v2_isr,
 					mtk_hdmi_v2_isr_thread,
