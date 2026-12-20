@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-2.0+
+
+/dts-v1/;
+#include "esp32s31-generic.dtsi"
+
+/ {
+	model = "Waveshare ESP32-S31-Zero";
+	compatible = "waveshare,esp32s31-zero", "espressif,esp32s31";
+
+	/* Waveshare ESP32-S31-Zero (N32R32) populates 32 MiB Octal PSRAM. */
+	memory@50000000 {
+		device_type = "memory";
+		reg = <0x50000000 0x02000000>;
+	};
+
+	chosen {
+		/* The board's USB Type-C port connects directly to USB Serial/JTAG. */
+		stdout-path = "usbserial0:115200n8";
+	};
+};
+
+/*
+ * 32 MiB SPI NOR (GD25Q256, JEDEC c84019): keep the lower 16 MiB XIP window
+ * and boot/rootfs partitions identical to genimage.cfg, and expose the upper
+ * 16 MiB (4-byte addressed via OpenSBI) as a writable storage partition.
+ */
+&flash {
+	partitions {
+		partition@1000000 {
+			label = "storage";
+			reg = <0x1000000 0x1000000>;
+		};
+	};
+};
+
+&ana_i2c {
+	status = "okay";
+};
+
+&cordic {
+	status = "okay";
+};
+
+&efuse {
+	status = "okay";
+};
+
+&jpeg {
+	status = "okay";
+};
+
+&ppa {
+	status = "okay";
+};
+
+&dma2d {
+	status = "okay";
+};
+
+&radio {
+	status = "okay";
+};
+
+&wifi {
+	status = "okay";
+};
+
+&bluetooth {
+	status = "okay";
+};
+
+&wpan {
+	status = "okay";
+};
