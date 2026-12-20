@@ -40,6 +40,9 @@
 #define APPLE_VXD_H264_CAVLC_BUF	SZ_4K
 #define APPLE_VXD_H264_INTRA_BUF	(2 << 16)
 #define APPLE_VXD_H264_STREAM_STATE_BUF	(2 << 12)
+/* Level 4.2 MaxFS = 8704 MBs: covers 1920x1088 landscape and 1088x1920 portrait. */
+#define APPLE_VXD_H264_MAX_DIM		1920
+#define APPLE_VXD_H264_MAX_MBS		8704
 
 struct apple_vxd_h264_ctx {
 	struct apple_vxd_dev_buf cavlc;
@@ -111,15 +114,21 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 	}
 
 	/*
-	 * DT advertises h264-playback-level = 42: 1920x1088 [E].  Tile
-	 * decode could lift this, but is not explored yet.
+	 * DT advertises h264-playback-level = 42: level 4.2 (MaxFS 8704 MBs),
+	 * covering both 1920x1088 landscape and 1088x1920 portrait [E].
+	 * Tile decode could lift this, but is not explored yet.
 	 */
-	if (sps->pic_width_in_mbs_minus1 > (APPLE_VXD_MAX_PIC_W / 16 - 1) ||
-	    sps->pic_height_in_map_units_minus1 > (APPLE_VXD_MAX_PIC_H / 16 - 1)) {
-		dev_dbg(vxd->dev, "sps: %ux%u exceeds level 4.2\n",
-			(sps->pic_width_in_mbs_minus1 + 1) * 16,
-			(sps->pic_height_in_map_units_minus1 + 1) * 16);
-		return -EINVAL;
+	{
+		u32 w_mbs = sps->pic_width_in_mbs_minus1 + 1;
+		u32 h_mbs = sps->pic_height_in_map_units_minus1 + 1;
+
+		if (w_mbs > APPLE_VXD_H264_MAX_DIM / 16 ||
+		    h_mbs > APPLE_VXD_H264_MAX_DIM / 16 ||
+		    w_mbs * h_mbs > APPLE_VXD_H264_MAX_MBS) {
+			dev_dbg(vxd->dev, "sps: %ux%u (%u MBs) exceeds level 4.2\n",
+				w_mbs * 16, h_mbs * 16, w_mbs * h_mbs);
+			return -EINVAL;
+		}
 	}
 
 	if (sps->max_num_ref_frames > V4L2_H264_NUM_DPB_ENTRIES) {
@@ -627,10 +636,10 @@ static const struct apple_vxd_coded_fmt_desc apple_vxd_h264_fmt = {
 	.fourcc = V4L2_PIX_FMT_H264_SLICE,
 	.frmsize = {
 		.min_width = APPLE_VXD_MIN_PIC_W,
-		.max_width = APPLE_VXD_MAX_PIC_W,
+		.max_width = APPLE_VXD_H264_MAX_DIM,
 		.step_width = 16,
 		.min_height = APPLE_VXD_MIN_PIC_H,
-		.max_height = APPLE_VXD_MAX_PIC_H,
+		.max_height = APPLE_VXD_H264_MAX_DIM,
 		.step_height = 16,
 	},
 	.ctrls = &apple_vxd_h264_ctrls,
