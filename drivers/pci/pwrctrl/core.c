@@ -283,11 +283,11 @@ int pci_pwrctrl_devices_ready(struct device *parent)
 }
 EXPORT_SYMBOL_GPL(pci_pwrctrl_devices_ready);
 
-static int __pci_pwrctrl_power_on_device(struct device *dev)
+static int __pci_pwrctrl_power_on_device(struct device *dev, bool on_demand)
 {
 	struct pci_pwrctrl *pwrctrl = dev_get_drvdata(dev);
 
-	if (!pwrctrl)
+	if (!pwrctrl || (pwrctrl->on_demand && !on_demand))
 		return 0;
 
 	return pwrctrl->power_on(pwrctrl);
@@ -295,15 +295,15 @@ static int __pci_pwrctrl_power_on_device(struct device *dev)
 
 /*
  * Power on the devices in a depth first manner. Before powering on the device,
- * make sure its driver is bound.
+ * make sure its driver is bound. Devices powered on demand only if @on_demand.
  */
-static int pci_pwrctrl_power_on_device(struct device_node *np)
+static int pci_pwrctrl_power_on_device(struct device_node *np, bool on_demand)
 {
 	struct platform_device *pdev;
 	int ret = 0;
 
 	for_each_available_child_of_node_scoped(np, child) {
-		ret = pci_pwrctrl_power_on_device(child);
+		ret = pci_pwrctrl_power_on_device(child, on_demand);
 		if (ret)
 			return ret;
 	}
@@ -317,7 +317,8 @@ static int pci_pwrctrl_power_on_device(struct device_node *np)
 
 	scoped_guard(device, &pdev->dev) {
 		if (device_is_bound(&pdev->dev)) {
-			ret = __pci_pwrctrl_power_on_device(&pdev->dev);
+			ret = __pci_pwrctrl_power_on_device(&pdev->dev,
+							    on_demand);
 		} else {
 			/* FIXME: Use blocking wait instead of probe deferral */
 			dev_dbg(&pdev->dev, "driver is not bound\n");
@@ -337,7 +338,8 @@ static int pci_pwrctrl_power_on_device(struct device_node *np)
  *
  * Recursively traverse all pwrctrl devices for the devicetree hierarchy
  * below the specified PCI host controller and power them on in a depth
- * first manner. On error, all powered on devices will be powered off.
+ * first manner, except the devices powered on demand: they are left off. On
+ * error, all powered on devices will be powered off.
  *
  * Return: 0 on success, -EPROBE_DEFER if any pwrctrl driver is not bound, an
  * appropriate error code otherwise.
@@ -349,7 +351,7 @@ int pci_pwrctrl_power_on_devices(struct device *parent)
 	int ret;
 
 	for_each_available_child_of_node(np, child) {
-		ret = pci_pwrctrl_power_on_device(child);
+		ret = pci_pwrctrl_power_on_device(child, false);
 		if (ret)
 			goto err_power_off;
 	}
@@ -375,8 +377,9 @@ EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_devices);
  *
  * Like pci_pwrctrl_power_on_devices(), but only for @np and the devicetree
  * hierarchy below it, so that a host controller bringing up its ports one
- * at a time leaves the endpoints of its other ports alone. On error, the
- * devices below @np are powered off again.
+ * at a time leaves the endpoints of its other ports alone. Devices powered on
+ * demand are powered too: switching their port on is the demand. On error,
+ * the devices below @np are powered off again.
  *
  * Return: 0 on success, -EPROBE_DEFER if any pwrctrl driver below @np is not
  * bound, an appropriate error code otherwise.
@@ -385,7 +388,7 @@ int pci_pwrctrl_power_on_port(struct device_node *np)
 {
 	int ret;
 
-	ret = pci_pwrctrl_power_on_device(np);
+	ret = pci_pwrctrl_power_on_device(np, true);
 	if (ret)
 		pci_pwrctrl_power_off_device(np);
 
@@ -406,6 +409,44 @@ void pci_pwrctrl_power_off_port(struct device_node *np)
 	pci_pwrctrl_power_off_device(np);
 }
 EXPORT_SYMBOL_GPL(pci_pwrctrl_power_off_port);
+
+/**
+ * pci_pwrctrl_port_on_demand - Check whether a port is powered on demand
+ *
+ * @np: devicetree node of a PCI bridge, such as a root port
+ *
+ * Return: true if a bound pwrctrl device in the devicetree hierarchy below
+ * @np is powered on demand (&struct pci_pwrctrl.on_demand), so that
+ * pci_pwrctrl_power_on_devices() leaves it off.
+ */
+bool pci_pwrctrl_port_on_demand(struct device_node *np)
+{
+	struct platform_device *pdev;
+	bool on_demand = false;
+
+	for_each_available_child_of_node_scoped(np, child)
+		if (pci_pwrctrl_port_on_demand(child))
+			return true;
+
+	if (!pci_pwrctrl_is_required(np))
+		return false;
+
+	pdev = of_find_device_by_node(np);
+	if (!pdev)
+		return false;
+
+	scoped_guard(device, &pdev->dev) {
+		struct pci_pwrctrl *pwrctrl = dev_get_drvdata(&pdev->dev);
+
+		if (device_is_bound(&pdev->dev) && pwrctrl)
+			on_demand = pwrctrl->on_demand;
+	}
+
+	platform_device_put(pdev);
+
+	return on_demand;
+}
+EXPORT_SYMBOL_GPL(pci_pwrctrl_port_on_demand);
 
 static int pci_pwrctrl_create_device(struct device_node *np,
 				     struct device *parent)
