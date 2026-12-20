@@ -844,6 +844,33 @@ struct s31_hci_frame {
 static struct s31_hci_frame *s31_hci_rx;
 static struct s31_hci_frame *s31_hci_tx;
 static u8 *s31_hci_tx_bounce;
+static struct gen_pool *s31_hci_sram_pool;
+static size_t s31_hci_rx_sram_size;
+static size_t s31_hci_tx_sram_size;
+
+static void s31_radio_free_hci_rings(void)
+{
+	if (s31_hci_tx) {
+		if (s31_hci_tx_sram_size && s31_hci_sram_pool)
+			gen_pool_free(s31_hci_sram_pool,
+				      (unsigned long)s31_hci_tx,
+				      s31_hci_tx_sram_size);
+		else
+			kvfree(s31_hci_tx);
+	}
+	if (s31_hci_rx) {
+		if (s31_hci_rx_sram_size && s31_hci_sram_pool)
+			gen_pool_free(s31_hci_sram_pool,
+				      (unsigned long)s31_hci_rx,
+				      s31_hci_rx_sram_size);
+		else
+			kvfree(s31_hci_rx);
+	}
+	s31_hci_tx_sram_size = 0;
+	s31_hci_rx_sram_size = 0;
+	s31_hci_tx = NULL;
+	s31_hci_rx = NULL;
+}
 static unsigned int s31_hci_rx_head;
 static unsigned int s31_hci_rx_tail;
 static unsigned int s31_hci_tx_head;
@@ -4684,17 +4711,42 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 		goto unmap_heaps;
 	}
 
-	/* Keep HCI RX/TX rings in Linux PSRAM (accessible from init_mm inside the
-	 * blob gate and from user contexts) and reserve only a single 1-slot TX
-	 * bounce buffer in internal SRAM for the BT controller blob. */
+	/* Prefer the shared HP SRAM tail (mmio-sram) for HCI RX/TX rings to save
+	 * PSRAM, with automatic fallback to kvcalloc() if the pool is full or
+	 * unavailable.  Keep the 1-slot TX bounce buffer in 1:1 radio SRAM. */
 	if (enable_bt) {
-		while (s31_hci_rx_slots >= 8) {
+		if (!s31_hci_sram_pool) {
+			struct device_node *np;
+
+			np = of_find_compatible_node(NULL, NULL,
+						     "espressif,esp32s31-radio");
+			if (np) {
+				s31_hci_sram_pool = of_gen_pool_get(np, "sram", 0);
+				of_node_put(np);
+			}
+		}
+		if (s31_hci_sram_pool) {
+			size_t rx_bytes = s31_hci_rx_slots * sizeof(*s31_hci_rx);
+			size_t tx_bytes = s31_hci_tx_slots * sizeof(*s31_hci_tx);
+
+			s31_hci_rx = (void *)gen_pool_alloc(s31_hci_sram_pool, rx_bytes);
+			if (s31_hci_rx) {
+				memset(s31_hci_rx, 0, rx_bytes);
+				s31_hci_rx_sram_size = rx_bytes;
+			}
+			s31_hci_tx = (void *)gen_pool_alloc(s31_hci_sram_pool, tx_bytes);
+			if (s31_hci_tx) {
+				memset(s31_hci_tx, 0, tx_bytes);
+				s31_hci_tx_sram_size = tx_bytes;
+			}
+		}
+		while (!s31_hci_rx && s31_hci_rx_slots >= 8) {
 			s31_hci_rx = kvcalloc(s31_hci_rx_slots, sizeof(*s31_hci_rx), GFP_KERNEL);
 			if (s31_hci_rx)
 				break;
 			s31_hci_rx_slots >>= 1;
 		}
-		while (s31_hci_tx_slots >= 4) {
+		while (!s31_hci_tx && s31_hci_tx_slots >= 4) {
 			s31_hci_tx = kvcalloc(s31_hci_tx_slots, sizeof(*s31_hci_tx), GFP_KERNEL);
 			if (s31_hci_tx)
 				break;
@@ -4758,14 +4810,15 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 		if (ret)
 			pr_warn("esp32s31-radio: cannot add SRAM heap-low: %d\n", ret);
 	}
-	pr_info("esp32s31-radio: SRAM pool total=%zu B avail=%zu B (main=%#lx..%#lx wifi_iram=%zu B tail=%#lx..%#lx dma=%#lx+%zu heap2=%#lx..%#lx, HCI rx=%u tx=%u in PSRAM)\n",
+	pr_info("esp32s31-radio: SRAM pool total=%zu B avail=%zu B (main=%#lx..%#lx wifi_iram=%zu B tail=%#lx..%#lx dma=%#lx+%zu heap2=%#lx..%#lx, HCI rx=%u(%s) tx=%u(%s))\n",
 		gen_pool_size(s31_radio_heap_pool), gen_pool_avail(s31_radio_heap_pool),
 		s31_radio_heap_base, s31_radio_heap_end,
 		s31_radio_fw_wifi_iram_size(),
 		s31_radio_heap_tail_base, S31_RADIO_HEAP_END,
 		s31_radio_heap_dma_base, s31_radio_heap_dma_size,
 		s31_radio_heap2_base, S31_RADIO_HEAP2_END,
-		s31_hci_rx_slots, s31_hci_tx_slots);
+		s31_hci_rx_slots, s31_hci_rx_sram_size ? "sram" : "psram",
+		s31_hci_tx_slots, s31_hci_tx_sram_size ? "sram" : "psram");
 #endif
 
 #ifdef CONFIG_ESP32S31_RADIO_BLOBS
@@ -4856,14 +4909,11 @@ free_rings:
 	s31_radio_sram_free(s31_wifi_tx);
 	s31_radio_sram_free(s31_wifi_rx);
 	s31_radio_sram_free(s31_hci_tx_bounce);
-	kvfree(s31_hci_tx);
-	kvfree(s31_hci_rx);
+	s31_radio_free_hci_rings();
 	s31_wifi_tx = NULL;
 	s31_wifi_rx = NULL;
 	s31_wifi_rx_data = NULL;
 	s31_hci_tx_bounce = NULL;
-	s31_hci_tx = NULL;
-	s31_hci_rx = NULL;
  s31_idf_rx_cache_flush();
 	gen_pool_destroy(s31_radio_heap_pool);
 	s31_radio_heap_pool = NULL;
@@ -5075,16 +5125,13 @@ int s31_radio_runtime_shutdown(void)
 	s31_radio_sram_free(s31_wifi_tx);
 	s31_radio_sram_free(s31_wifi_rx);
 	s31_radio_sram_free(s31_hci_tx_bounce);
-	kvfree(s31_hci_tx);
-	kvfree(s31_hci_rx);
+	s31_radio_free_hci_rings();
 	s31_wifi_disconnect_reason = NULL;
 	s31_wifi_connect_params = NULL;
 	s31_wifi_rx_data = NULL;
 	s31_wifi_tx = NULL;
 	s31_wifi_rx = NULL;
 	s31_hci_tx_bounce = NULL;
-	s31_hci_tx = NULL;
-	s31_hci_rx = NULL;
 	s31_radio_heap_destroy();
 	if (s31_radio_heap_dma_linux) {
 		memunmap(s31_radio_heap_dma_linux);

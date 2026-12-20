@@ -6,6 +6,7 @@
 #include <linux/completion.h>
 #include <linux/dmaengine.h>
 #include <linux/dma-mapping.h>
+#include <linux/genalloc.h>
 #include <linux/iopoll.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
@@ -96,6 +97,7 @@ struct esp32s31_spi {
 	struct completion dma_rx_done;
 	struct dma_chan *tx_dma;
 	struct dma_chan *rx_dma;
+	struct gen_pool *sram_pool;
 	void *tx_dma_buf;
 	void *rx_dma_buf;
 	dma_addr_t tx_dma_addr;
@@ -193,6 +195,22 @@ static void esp32s31_spi_target_copy(void *dst, const void *src, size_t len,
 
 static void esp32s31_spi_dma_complete(void *arg);
 
+static void esp32s31_spi_sync_for_device(struct esp32s31_spi *s,
+					 dma_addr_t addr, size_t len,
+					 enum dma_data_direction dir)
+{
+	if (!s->sram_pool)
+		dma_sync_single_for_device(s->dev, addr, len, dir);
+}
+
+static void esp32s31_spi_sync_for_cpu(struct esp32s31_spi *s,
+				      dma_addr_t addr, size_t len,
+				      enum dma_data_direction dir)
+{
+	if (!s->sram_pool)
+		dma_sync_single_for_cpu(s->dev, addr, len, dir);
+}
+
 static int esp32s31_spi_target_dma_prepare(struct esp32s31_spi *s,
 					 struct spi_device *spi,
 					 struct spi_transfer *xfer)
@@ -218,8 +236,8 @@ static int esp32s31_spi_target_dma_prepare(struct esp32s31_spi *s,
 		ret = dmaengine_slave_config(s->rx_dma, &config);
 		if (ret)
 			return ret;
-		dma_sync_single_for_device(s->dev, s->rx_dma_addr,
-					 ALIGN(xfer->len, 4), DMA_FROM_DEVICE);
+		esp32s31_spi_sync_for_device(s, s->rx_dma_addr,
+					     ALIGN(xfer->len, 4), DMA_FROM_DEVICE);
 		desc = dmaengine_prep_slave_single(s->rx_dma, s->rx_dma_addr,
 				ALIGN(xfer->len, 4), DMA_DEV_TO_MEM,
 				DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
@@ -241,8 +259,8 @@ static int esp32s31_spi_target_dma_prepare(struct esp32s31_spi *s,
 			return ret;
 		esp32s31_spi_target_copy(s->tx_dma_buf, xfer->tx_buf, xfer->len,
 				xfer->bits_per_word, spi->mode & SPI_LSB_FIRST);
-		dma_sync_single_for_device(s->dev, s->tx_dma_addr,
-					 xfer->len, DMA_TO_DEVICE);
+		esp32s31_spi_sync_for_device(s, s->tx_dma_addr,
+					     xfer->len, DMA_TO_DEVICE);
 		desc = dmaengine_prep_slave_single(s->tx_dma, s->tx_dma_addr,
 				xfer->len, DMA_MEM_TO_DEV,
 				DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
@@ -360,8 +378,8 @@ static int esp32s31_spi_target_transfer(struct spi_controller *ctlr,
 			goto stop;
 		}
 		if (xfer->rx_buf) {
-			dma_sync_single_for_cpu(s->dev, s->rx_dma_addr,
-					       ALIGN(xfer->len, 4), DMA_FROM_DEVICE);
+			esp32s31_spi_sync_for_cpu(s, s->rx_dma_addr,
+						  ALIGN(xfer->len, 4), DMA_FROM_DEVICE);
 			esp32s31_spi_target_copy(xfer->rx_buf, s->rx_dma_buf, bytes,
 					xfer->bits_per_word, spi->mode & SPI_LSB_FIRST);
 		}
@@ -387,11 +405,11 @@ stop:
 		dmaengine_terminate_sync(s->rx_dma);
 		dmaengine_terminate_sync(s->tx_dma);
 		if (ret && xfer->rx_buf)
-			dma_sync_single_for_cpu(s->dev, s->rx_dma_addr,
-					       ALIGN(xfer->len, 4), DMA_FROM_DEVICE);
+			esp32s31_spi_sync_for_cpu(s, s->rx_dma_addr,
+						  ALIGN(xfer->len, 4), DMA_FROM_DEVICE);
 		if (xfer->tx_buf)
-			dma_sync_single_for_cpu(s->dev, s->tx_dma_addr,
-					       xfer->len, DMA_TO_DEVICE);
+			esp32s31_spi_sync_for_cpu(s, s->tx_dma_addr,
+						  xfer->len, DMA_TO_DEVICE);
 	}
 	return ret;
 }
@@ -457,15 +475,15 @@ static int esp32s31_spi_dma_transfer(struct esp32s31_spi *s,
 		dma_addr = s->tx_dma_addr;
 		dma_buf = s->tx_dma_buf;
 		memcpy(dma_buf, xfer->tx_buf, xfer->len);
-		dma_sync_single_for_device(s->dev, dma_addr, xfer->len,
-					   DMA_TO_DEVICE);
+		esp32s31_spi_sync_for_device(s, dma_addr, xfer->len,
+					     DMA_TO_DEVICE);
 	} else {
 		chan = s->rx_dma;
 		done = &s->dma_rx_done;
 		dma_addr = s->rx_dma_addr;
 		dma_buf = s->rx_dma_buf;
-		dma_sync_single_for_device(s->dev, dma_addr, xfer->len,
-					   DMA_FROM_DEVICE);
+		esp32s31_spi_sync_for_device(s, dma_addr, xfer->len,
+					     DMA_FROM_DEVICE);
 	}
 	if (!chan)
 		return -ENODEV;
@@ -516,8 +534,8 @@ static int esp32s31_spi_dma_transfer(struct esp32s31_spi *s,
 		goto terminate;
 	}
 	if (xfer->rx_buf)
-		dma_sync_single_for_cpu(s->dev, dma_addr, xfer->len,
-					DMA_FROM_DEVICE);
+		esp32s31_spi_sync_for_cpu(s, dma_addr, xfer->len,
+					  DMA_FROM_DEVICE);
 	if (xfer->rx_buf)
 		memcpy(xfer->rx_buf, dma_buf, xfer->len);
 	writel(dma_conf & ~(S31_SPI_DMA_RX_EN | S31_SPI_DMA_TX_EN),
@@ -545,10 +563,10 @@ static int esp32s31_spi_dma_duplex_transfer(struct esp32s31_spi *s,
 	int ret;
 
 	memcpy(s->tx_dma_buf, xfer->tx_buf, xfer->len);
-	dma_sync_single_for_device(s->dev, s->tx_dma_addr, xfer->len,
-				   DMA_TO_DEVICE);
-	dma_sync_single_for_device(s->dev, s->rx_dma_addr, xfer->len,
-				   DMA_FROM_DEVICE);
+	esp32s31_spi_sync_for_device(s, s->tx_dma_addr, xfer->len,
+				     DMA_TO_DEVICE);
+	esp32s31_spi_sync_for_device(s, s->rx_dma_addr, xfer->len,
+				     DMA_FROM_DEVICE);
 	config.src_addr = s->fifo_addr;
 	config.dst_addr = s->fifo_addr;
 	config.src_addr_width = DMA_SLAVE_BUSWIDTH_4_BYTES;
@@ -613,8 +631,8 @@ static int esp32s31_spi_dma_duplex_transfer(struct esp32s31_spi *s,
 		ret = -ETIMEDOUT;
 		goto terminate;
 	}
-	dma_sync_single_for_cpu(s->dev, s->rx_dma_addr, xfer->len,
-				DMA_FROM_DEVICE);
+	esp32s31_spi_sync_for_cpu(s, s->rx_dma_addr, xfer->len,
+				  DMA_FROM_DEVICE);
 	memcpy(xfer->rx_buf, s->rx_dma_buf, xfer->len);
 	writel(dma_conf & ~(S31_SPI_DMA_RX_EN | S31_SPI_DMA_TX_EN),
 	       s->base + S31_SPI_DMA_CONF);
@@ -784,6 +802,13 @@ static void esp32s31_spi_free_dma_buffer(void *data)
 {
 	struct esp32s31_spi *s = data;
 
+	if (s->sram_pool) {
+		if (s->tx_dma_buf)
+			gen_pool_free(s->sram_pool, (unsigned long)s->tx_dma_buf, SZ_4K);
+		if (s->rx_dma_buf)
+			gen_pool_free(s->sram_pool, (unsigned long)s->rx_dma_buf, SZ_4K);
+		return;
+	}
 	if (s->tx_dma_buf)
 		dma_free_noncoherent(s->dev, SZ_4K, s->tx_dma_buf,
 				     s->tx_dma_addr, DMA_TO_DEVICE);
@@ -897,22 +922,47 @@ static int esp32s31_spi_probe(struct platform_device *pdev)
 		return dev_err_probe(&pdev->dev, -EINVAL,
 				     "both TX and RX DMA channels are required\n");
 	if (s->tx_dma) {
-		s->tx_dma_buf = dma_alloc_noncoherent(&pdev->dev, SZ_4K,
-						     &s->tx_dma_addr,
-						     DMA_TO_DEVICE,
-						     GFP_KERNEL);
-		if (!s->tx_dma_buf)
-			return -ENOMEM;
-		ret = devm_add_action_or_reset(&pdev->dev,
-					       esp32s31_spi_free_dma_buffer, s);
-		if (ret)
-			return ret;
-		s->rx_dma_buf = dma_alloc_noncoherent(&pdev->dev, SZ_4K,
-						     &s->rx_dma_addr,
-						     DMA_FROM_DEVICE,
-						     GFP_KERNEL);
-		if (!s->rx_dma_buf)
-			return -ENOMEM;
+		struct gen_pool *pool = of_gen_pool_get(pdev->dev.of_node, "sram", 0);
+
+		if (pool) {
+			s->tx_dma_buf = gen_pool_dma_alloc_align(pool, SZ_4K,
+								 &s->tx_dma_addr, 64);
+			s->rx_dma_buf = gen_pool_dma_alloc_align(pool, SZ_4K,
+								 &s->rx_dma_addr, 64);
+			if (s->tx_dma_buf && s->rx_dma_buf) {
+				s->sram_pool = pool;
+			} else {
+				if (s->tx_dma_buf)
+					gen_pool_free(pool, (unsigned long)s->tx_dma_buf, SZ_4K);
+				if (s->rx_dma_buf)
+					gen_pool_free(pool, (unsigned long)s->rx_dma_buf, SZ_4K);
+				s->tx_dma_buf = NULL;
+				s->rx_dma_buf = NULL;
+			}
+		}
+		if (s->sram_pool) {
+			ret = devm_add_action_or_reset(&pdev->dev,
+						       esp32s31_spi_free_dma_buffer, s);
+			if (ret)
+				return ret;
+		} else {
+			s->tx_dma_buf = dma_alloc_noncoherent(&pdev->dev, SZ_4K,
+							     &s->tx_dma_addr,
+							     DMA_TO_DEVICE,
+							     GFP_KERNEL);
+			if (!s->tx_dma_buf)
+				return -ENOMEM;
+			ret = devm_add_action_or_reset(&pdev->dev,
+						       esp32s31_spi_free_dma_buffer, s);
+			if (ret)
+				return ret;
+			s->rx_dma_buf = dma_alloc_noncoherent(&pdev->dev, SZ_4K,
+							     &s->rx_dma_addr,
+							     DMA_FROM_DEVICE,
+							     GFP_KERNEL);
+			if (!s->rx_dma_buf)
+				return -ENOMEM;
+		}
 	}
 
 init_fifo:

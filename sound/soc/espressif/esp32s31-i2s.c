@@ -10,6 +10,7 @@
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 
+#include <linux/genalloc.h>
 #include <sound/dmaengine_pcm.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -129,6 +130,14 @@ static const struct snd_dmaengine_pcm_config esp32s31_i2s_pcm_config = {
 	/* Sv32 has no uncached PTE attribute. Use ALSA's streaming DMA
 	 * synchronization instead of treating remapped PSRAM as coherent. */
 	.buffer_type = SNDRV_DMA_TYPE_NONCOHERENT,
+};
+
+static const struct snd_dmaengine_pcm_config esp32s31_i2s_iram_pcm_config = {
+	.pcm_hardware = &esp32s31_i2s_pcm_hardware,
+	.prepare_slave_config = snd_dmaengine_pcm_prepare_slave_config,
+	.prealloc_buffer_size = 4032 * 8,
+	/* Internal HP SRAM is natively DMA-coherent (bypasses external cache). */
+	.buffer_type = SNDRV_DMA_TYPE_DEV_IRAM,
 };
 
 static struct esp32s31_i2s *esp32s31_i2s_from_dai(struct snd_soc_dai *dai)
@@ -562,7 +571,15 @@ static int esp32s31_i2s_probe(struct platform_device *pdev)
 					      &esp32s31_i2s_dai, 1);
 	if (ret)
 		return ret;
-	ret = devm_snd_dmaengine_pcm_register(dev, &esp32s31_i2s_pcm_config, 0);
+	{
+		const struct snd_dmaengine_pcm_config *pcm_cfg = &esp32s31_i2s_pcm_config;
+		struct gen_pool *iram = of_gen_pool_get(dev->of_node, "iram", 0);
+
+		if (iram && gen_pool_avail(iram) >=
+		    2 * PAGE_ALIGN(esp32s31_i2s_iram_pcm_config.prealloc_buffer_size))
+			pcm_cfg = &esp32s31_i2s_iram_pcm_config;
+		ret = devm_snd_dmaengine_pcm_register(dev, pcm_cfg, 0);
+	}
 	if (ret)
 		return ret;
 

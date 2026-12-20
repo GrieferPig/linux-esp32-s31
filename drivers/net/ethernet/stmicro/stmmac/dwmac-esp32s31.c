@@ -5,6 +5,7 @@
 
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
+#include <linux/genalloc.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -34,9 +35,21 @@ struct esp32s31_dwmac {
 static void *esp32s31_dwmac_alloc_desc(struct device *dev, size_t size,
 				       dma_addr_t *dma_addr, void **alloc)
 {
+	struct gen_pool *pool;
 	phys_addr_t phys, direct;
 	void __iomem *uncached;
 	void *cached;
+
+	pool = of_gen_pool_get(dev->of_node, "sram", 0);
+	if (pool) {
+		void *sram = gen_pool_dma_alloc_align(pool, size, dma_addr, 64);
+
+		if (sram) {
+			memset(sram, 0, size);
+			*alloc = pool;
+			return sram;
+		}
+	}
 
 	cached = kzalloc(size, GFP_KERNEL);
 	if (!cached)
@@ -71,8 +84,17 @@ static void esp32s31_dwmac_free_desc(struct device *dev, size_t size,
 				     void *addr, dma_addr_t dma_addr,
 				     void *alloc)
 {
+	struct gen_pool *pool;
+
 	if (!alloc) {
 		dma_free_coherent(dev, size, addr, dma_addr);
+		return;
+	}
+
+	pool = of_gen_pool_get(dev->of_node, "sram", 0);
+	if (pool && alloc == pool &&
+	    gen_pool_has_addr(pool, (unsigned long)addr, size)) {
+		gen_pool_free(pool, (unsigned long)addr, size);
 		return;
 	}
 

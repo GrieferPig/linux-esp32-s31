@@ -140,6 +140,19 @@
 			espressif,icache-id = <1>;
 		};
 
+		/*
+		 * 100 KiB contiguous free HP SRAM tail (0x2f063000..0x2f07c000),
+		 * strictly below ROM stack and legacy data (0x2f07cfb0..0x2f07ffff).
+		 * Shared gen_pool for radio HCI rings and peripheral DMA buffers.
+		 */
+		hp_sram: sram@2f063000 {
+			compatible = "mmio-sram";
+			reg = <0x2f063000 0x19000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges = <0 0x2f063000 0x19000>;
+		};
+
 		axi_gdma: dma-controller@20348000 {
 			compatible = "espressif,esp32s31-axi-gdma";
 			/* 12 KiB descriptor pool in loader-reserved HP SRAM. */
@@ -333,6 +346,7 @@
 			#size-cells = <1>;
 			ranges;
 			compatible = "espressif,esp32s31-radio";
+			sram = <&hp_sram>;
 			status = "disabled";
 
 			wifi: wifi {
@@ -965,6 +979,7 @@
 			/* Match IDF esp_read_mac(ESP_MAC_ETH): factory base + 3. */
 			nvmem-cells = <&factory_mac 3>;
 			nvmem-cell-names = "mac-address";
+			sram = <&hp_sram>;
 			status = "disabled";
 		};
 
@@ -1172,6 +1187,7 @@
 			resets = <&clkc ESP32S31_RST_GPSPI2>;
 			dmas = <&axi_gdma 1 1>, <&axi_gdma 0 1>;
 			dma-names = "tx", "rx";
+			sram = <&hp_sram>;
 			num-cs = <6>;
 			espressif,max-data-lines = <8>;
 			pinctrl-names = "default";
@@ -1190,6 +1206,7 @@
 			resets = <&clkc ESP32S31_RST_GPSPI3>;
 			dmas = <&axi_gdma 2 2>, <&axi_gdma 0 2>;
 			dma-names = "tx", "rx";
+			sram = <&hp_sram>;
 			num-cs = <3>;
 			espressif,max-data-lines = <4>;
 			pinctrl-names = "default";
@@ -1215,6 +1232,7 @@
 			resets = <&clkc ESP32S31_RST_I2S0>;
 			dmas = <&ahb_gdma 3 1>, <&ahb_gdma 2 1>;
 			dma-names = "tx", "rx";
+			iram = <&hp_sram>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&i2s0_default>;
 			status = "disabled";
@@ -1227,6 +1245,7 @@
 			resets = <&clkc ESP32S31_RST_I2S1>;
 			dmas = <&ahb_gdma 4 5>, <&ahb_gdma 1 5>;
 			dma-names = "tx", "rx";
+			iram = <&hp_sram>;
 			pinctrl-names = "default";
 			pinctrl-0 = <&i2s1_default>;
 			status = "disabled";
