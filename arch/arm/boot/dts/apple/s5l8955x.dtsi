@@ -109,6 +109,8 @@
 			compatible = "apple,swift";
 			reg = <0x0>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@1 {
@@ -116,6 +118,38 @@
 			compatible = "apple,swift";
 			reg = <0x1>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
+		};
+	};
+
+	/*
+	 * The Swift CPUs share one performance domain.  opp-level is the
+	 * PMGR slot; the driver checks each frequency against the PLL
+	 * table the firmware left in that slot before it uses it.  Slot 5
+	 * (1,392 MHz) is enabled with die0/die1 thermal throttling.
+	 */
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-level = <2>;
+		};
+
+		opp-1008000000 {
+			opp-hz = /bits/ 64 <1008000000>;
+			opp-level = <3>;
+		};
+
+		opp-1200000000 {
+			opp-hz = /bits/ 64 <1200000000>;
+			opp-level = <4>;
+		};
+
+		opp-1392000000 {
+			opp-hz = /bits/ 64 <1392000000>;
+			opp-level = <5>;
 		};
 	};
 
@@ -166,6 +200,35 @@
 				     "syscon";
 			reg = <0xf100000 0x7000>;
 			status = "disabled";
+		};
+
+		/*
+		 * The die temperature banks and the SCC thermometers; the
+		 * SCC's calibration and results are read through PMGR.
+		 * Verified against P101 ADT (tempsensor0/1 at 0xf10c000, IRQs
+		 * 170/171; scctemp0/1 at 0xf101600, slope 0x2e19, offset 0x6bcec).
+		 */
+		die_temp: thermal-sensor@f10c000 {
+			compatible = "apple,s5l8950x-thermal";
+			reg = <0xf10c000 0x1000>;
+			interrupts = <170>, <171>;
+			apple,pmgr = <&pmgr>;
+			#thermal-sensor-cells = <1>;
+		};
+
+		/*
+		 * The CPU performance controller: PMGR switches the shared
+		 * Swift domain; reg is the memory controller (AMC) window
+		 * whose timings change above the boot slot.  High values match
+		 * P101 ADT /arm-io/pmgr amc-optmradjen and amc-pwrmntparam.
+		 */
+		cpufreq: cpufreq@f800000 {
+			compatible = "apple,s5l8950x-cpufreq";
+			reg = <0x0f800000 0x1000>;
+			apple,pmgr = <&pmgr>;
+			apple,amc-high-values = <0x20400100 0x100010ff>;
+			clocks = <&refclk24mhz>;
+			status = "okay";
 		};
 
 		/*

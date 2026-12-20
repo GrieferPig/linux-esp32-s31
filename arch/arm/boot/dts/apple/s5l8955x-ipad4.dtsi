@@ -10,6 +10,65 @@
 #include <dt-bindings/interrupt-controller/irq.h>
 
 #include "s5l8955x.dtsi"
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	thermal-zones {
+		die0-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				die0_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die0_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		die1-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 3>;
+
+			trips {
+				die1_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die1_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
 
 / {
 	/* m1n1 fills the Bluetooth and Wi-Fi addresses in through these. */
