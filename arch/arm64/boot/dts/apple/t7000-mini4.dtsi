@@ -248,12 +248,30 @@
 };
 
 /*
+ * The display pipe's scanout buffers and the fbdev console buffer come
+ * from CMA (12 MiB each at 1536x2048 XRGB8888), and the VXD video
+ * decoder also allocates contiguous buffers from CMA. The 16 MiB default
+ * holds only the console buffer, leaving labwc with no scanout buffer
+ * ("no wl_output"). 64 MiB holds the console buffer, scanout buffers in
+ * bypass mode, and VXD/camera headroom; with the default display DART
+ * scanout most of it stays free and reusable. A cma= on the command line
+ * overrides this node.
+ */
+&{/reserved-memory} {
+	cma: linux,cma {
+		compatible = "shared-dma-pool";
+		reusable;
+		size = <0x0 0x4000000>;
+		alignment = <0x0 0x2000000>;
+		linux,cma-default;
+	};
+};
+
+/*
  * ADT displayport ("displayport,t7000", embedded, four lanes): the panel
  * link is eDP, so the pipe holds the dp domain instead of mipi_dsi and
- * gets the transmitter's window. Kept disabled for now: when apple_adbe_drm
- * binds on J96, wlroots cannot modeset its eDP connector ("no wl_output")
- * and the desktop never starts. Leaving disp0 disabled keeps simpledrm
- * active (with PowerVR rendering) until adbe modesetting works here.
+ * gets the transmitter's window. No panel supply is given: the panel
+ * stays on in system sleep.
  */
 &disp0 {
 	reg = <0x2 0x06200000 0x0 0x100000>,
@@ -262,7 +280,7 @@
 	      <0x2 0x06700000 0x0 0x1000>;
 	reg-names = "adp", "dart0", "dart1", "dp";
 	power-domains = <&ps_disp0>, <&ps_dp>;
-	status = "disabled";
+	status = "okay";
 };
 
 &gpu {
