@@ -72,6 +72,7 @@
 		rtc_clk: dummy32k {
 			compatible = "fixed-clock";
 			clock-frequency = <32000>;
+			clock-output-names = "clk32k";
 			#clock-cells = <0>;
 		};
 
@@ -84,6 +85,9 @@
 		clk26m: dummy26m2 {
 			compatible = "fixed-clock";
 			clock-frequency = <26000000>;
+			/* the MT8127 clock driver's PLLs and dividers name this
+			 * parent "clk26m"; without it they are orphans at 0 Hz */
+			clock-output-names = "clk26m";
 			#clock-cells = <0>;
 		};
 	};
