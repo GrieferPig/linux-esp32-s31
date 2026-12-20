@@ -33,7 +33,13 @@
 
 #include "apple-vxd.h"
 
-#define VXD_SG_BASE	0x60000000UL
+/*
+ * Disjoint 256 MiB device-VA window for scattered video buffers (A7/A8):
+ * sits above 2 GiB (and 3 GiB) identity-mapped coherent RAM so 2 GiB A8
+ * boards do not collide with it, and below APPLE_VXD_H264_UNUSED_VA
+ * (0xdeadbeef).
+ */
+#define VXD_SG_BASE	0xc0000000UL
 #define VXD_SG_BYTES	SZ_256M
 
 /*
@@ -102,7 +108,7 @@ int apple_vxd_gart_init(struct apple_vxd_dev *vxd)
 	INIT_LIST_HEAD(&gart->mappings);
 
 	if (vxd->variant->sg_frames) {
-		if (VXD_SG_BASE + VXD_SG_BYTES > (u64)num_pts << 22)
+		if ((u64)VXD_SG_BASE + VXD_SG_BYTES > (u64)num_pts << 22)
 			return -ERANGE;
 		gart->sg_pool = devm_gen_pool_create(dev, VXD_GART_PAGE_SHIFT,
 						     NUMA_NO_NODE, "vxd-frames");

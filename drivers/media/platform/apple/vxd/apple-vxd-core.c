@@ -532,6 +532,7 @@ static const struct apple_vxd_variant t7000_vxd_variant = {
 	.comms		= &msvdx_comms,
 	.fw_name	= APPLE_VXD_FSA_FW_NAME,
 	.vxd_version	= 5,
+	.sg_frames	= true,
 	.msvdx		= true,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
 	.pipes		= 1,
