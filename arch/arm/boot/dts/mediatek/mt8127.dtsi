@@ -10,6 +10,7 @@
 #include <dt-bindings/clock/mt8127-clk.h>
 #include <dt-bindings/power/mt2701-power.h>
 #include <dt-bindings/reset/mt2701-resets.h>
+#include <dt-bindings/phy/phy.h>
 
 / {
 	#address-cells = <2>;
@@ -268,6 +269,35 @@
 			interrupt-controller;
 			#interrupt-cells = <2>;
 			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		usb0: usb@11200000 {
+			compatible = "mediatek,mt8127-musb", "mediatek,mtk-musb";
+			reg = <0 0x11200000 0 0x1000>;
+			interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
+			interrupt-names = "mc";
+			phys = <&u2port0 PHY_TYPE_USB2>;
+			clocks = <&pericfg CLK_PERI_USB0>,
+				 <&pericfg CLK_PERI_USB0_MCU>,
+				 <&apmixedsys CLK_APMIXED_UNIVPLL>;
+			clock-names = "main", "mcu", "univpll";
+			dr_mode = "otg";
+		};
+
+		u2phy0: t-phy@11210000 {
+			compatible = "mediatek,mt8127-tphy",
+				     "mediatek,generic-tphy-v1";
+			reg = <0 0x11210000 0 0x0800>;
+			#address-cells = <2>;
+			#size-cells = <2>;
+			ranges;
+
+			u2port0: usb-phy@11210800 {
+				reg = <0 0x11210800 0 0x0100>;
+				clocks = <&apmixedsys CLK_APMIXED_UNIVPLL>;
+				clock-names = "ref";
+				#phy-cells = <1>;
+			};
 		};
 	};
 };

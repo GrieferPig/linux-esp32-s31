@@ -265,41 +265,6 @@
 		resets = <&g3dsys MT2701_G3DSYS_CORE_RST>;
 	};
 
-	usb@11200000 {
-		compatible = "mediatek,mt8127-musb", "mediatek,mtk-musb";
-		reg = <0 0x11200000 0 0x1000>;
-		interrupts = <GIC_SPI 32 IRQ_TYPE_LEVEL_LOW>;
-		interrupt-names = "mc";
-		phys = <&uport PHY_TYPE_USB2>;
-		clocks = <&pericfg CLK_PERI_USB0>,
-			 <&pericfg CLK_PERI_USB0_MCU>,
-			 <&apmixedsys CLK_APMIXED_UNIVPLL>;
-		clock-names = "main","mcu","univpll";
-		dr_mode = "otg";
-		usb-role-switch;
-
-		connector {
-			compatible = "usb-b-connector";
-			type = "micro";
-		};
-	};
-
-	uphy: t-phy@11210000 {
-		compatible = "mediatek,mt8127-tphy",
-		"mediatek,generic-tphy-v1";
-		reg = <0 0x11210000 0 0x0800>;
-		#address-cells = <2>;
-		#size-cells = <2>;
-		ranges;
-
-		uport: usb-phy@11210800 {
-			reg = <0 0x11210800 0 0x0100>;
-			clocks = <&apmixedsys CLK_APMIXED_UNIVPLL>;
-			clock-names = "ref";
-			#phy-cells = <1>;
-		};
-	};
-
 	i2c0: i2c@11007000 {
 		status = "disabled";
 		compatible = "mediatek,mt8127-i2c";
@@ -564,5 +529,14 @@
 			pinmux = <MT8127_PIN_131_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
 			bias-pull-up;
 		};
+	};
+};
+
+&usb0 {
+	usb-role-switch;
+
+	connector {
+		compatible = "usb-b-connector";
+		type = "micro";
 	};
 };
