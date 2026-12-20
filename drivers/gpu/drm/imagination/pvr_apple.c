@@ -3132,7 +3132,11 @@ void pvr_apple_device_info_init(struct pvr_device *pvr_dev)
 	 */
 	switch (pvr_gpu_id_to_packed_bvnc(&pvr_dev->gpu_id)) {
 	case PVR_PACKED_BVNC(1, 70, 4, 3):	/* A7 */
+	case PVR_PACKED_BVNC(3, 10, 4, 5):	/* A8 */
 		pvr_dev->features.num_clusters = 4;
+		break;
+	case PVR_PACKED_BVNC(7, 5, 8, 3):	/* A8X */
+		pvr_dev->features.num_clusters = 8;
 		break;
 	case PVR_PACKED_BVNC(9, 13, 12, 1):	/* A9X */
 	case PVR_PACKED_BVNC(13, 7, 12, 2):	/* A10X */
