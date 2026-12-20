@@ -57,8 +57,6 @@
 
 #include <linux/atomic.h>
 #include <linux/capability.h>
-#include <linux/ctype.h>
-#include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/device.h>
 #include <linux/errno.h>
@@ -798,10 +796,6 @@ struct mesa_a9 {
 	 * deadlock against the handler.
 	 */
 	struct mutex lock;
-	u8 *sbio_raw_reply;
-	size_t sbio_raw_len;
-
-	struct dentry *dbg;
 
 	bool armed;
 	bool arm_used;			/* arm is one-way per boot */
@@ -962,24 +956,6 @@ static int mesa_a9_guard(struct mesa_a9 *mesa, bool require_power)
 		return -ENODEV;
 
 	return 0;
-}
-
-static void mesa_a9_hex(char *out, size_t out_size, const u8 *data, size_t len)
-{
-	size_t i, used = 0;
-
-	if (!out_size)
-		return;
-
-	out[0] = '\0';
-	for (i = 0; i < len; i++) {
-		int n = scnprintf(out + used, out_size - used, "%s%02x",
-				  i ? " " : "", data[i]);
-
-		if (!n)
-			break;
-		used += n;
-	}
 }
 
 static void mesa_a9_irq_enable_locked(struct mesa_a9 *mesa);
@@ -1233,44 +1209,6 @@ static int mesa_a9_status_once_locked(struct mesa_a9 *mesa,
 	return ret;
 }
 
-/*
- * Exactly one bounded full-duplex transfer, exactly once per call. Nothing
- * retries: a caller either gets a validated status or the raw bytes and an
- * error. The transfer is 23 bytes at no more than 8 MHz.
- */
-static int mesa_a9_status_locked(struct mesa_a9 *mesa)
-{
-	int ret;
-
-	if (mesa->status_attempts >= MESA_A9_STATUS_MAX_ATTEMPTS)
-		return -EALREADY;
-
-	/* Never expose a previous reply as if it were the current one. */
-	memset(mesa->last_rx, 0, sizeof(mesa->last_rx));
-	memset(&mesa->last_status, 0, sizeof(mesa->last_status));
-	mesa->last_status_valid = false;
-	mesa->last_status_err = 0;
-
-	mesa->status_attempts++;
-	ret = mesa_a9_spi_locked(mesa, mesa_a9_status_tx, mesa->last_rx,
-				 sizeof(mesa->last_rx));
-	if (ret) {
-		mesa->last_status_err = ret;
-		mesa->last_status_valid = false;
-		dev_err(mesa->dev, "status transfer failed: %d\n", ret);
-		return ret;
-	}
-
-	ret = mesa_status_parse(mesa->last_rx, sizeof(mesa->last_rx),
-				   &mesa->last_status, mesa->variant->status_mask);
-	mesa->last_status_err = ret;
-	mesa->last_status_valid = !ret;
-	if (ret)
-		dev_warn(mesa->dev, "status reply failed validation: %d\n", ret);
-
-	return ret;
-}
-
 static void mesa_a9_patch_clear_locked(struct mesa_a9 *mesa)
 {
 	if (mesa->patch_buf) {
@@ -1290,94 +1228,6 @@ static void mesa_a9_calibration_clear_locked(struct mesa_a9 *mesa)
 	}
 	mesa->calibration_buf = NULL;
 	mesa->calibration_len = 0;
-}
-
-static int mesa_a9_hex_nibble(char c)
-{
-	if (c >= '0' && c <= '9')
-		return c - '0';
-	if (c >= 'a' && c <= 'f')
-		return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F')
-		return c - 'A' + 10;
-	return -EINVAL;
-}
-
-/*
- * Stage a SEP 0x5f reply as hexadecimal text. A new open starts at ppos zero
- * and replaces any previous staging. Arbitrary VFS write chunking is accepted;
- * whitespace is ignored and a half-byte is carried across writes.
- */
-static ssize_t mesa_a9_patch_hex_write(struct file *file,
-				       const char __user *ubuf,
-				       size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char tmp[512];
-	size_t done = 0;
-	int ret;
-
-	mutex_lock(&mesa->lock);
-	ret = mesa_a9_guard(mesa, false);
-	if (ret)
-		goto out;
-	if (mesa->patch_attempted) {
-		ret = -EALREADY;
-		goto out;
-	}
-	if (!*ppos) {
-		mesa_a9_patch_clear_locked(mesa);
-		mesa->patch_buf = kvzalloc(MESA_A9_PATCH_MAX, GFP_KERNEL);
-		if (!mesa->patch_buf) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-	if (!mesa->patch_buf) {
-		ret = -EINVAL;
-		goto out;
-	}
-
-	while (done < count) {
-		size_t i, n = min(sizeof(tmp), count - done);
-
-		if (copy_from_user(tmp, ubuf + done, n)) {
-			ret = -EFAULT;
-			goto bad;
-		}
-		for (i = 0; i < n; i++) {
-			int nibble;
-
-			if (isspace(tmp[i]))
-				continue;
-			nibble = mesa_a9_hex_nibble(tmp[i]);
-			if (nibble < 0) {
-				ret = -EINVAL;
-				goto bad;
-			}
-			if (mesa->patch_half < 0) {
-				mesa->patch_half = nibble;
-				continue;
-			}
-			if (mesa->patch_len >= MESA_A9_PATCH_MAX) {
-				ret = -EFBIG;
-				goto bad;
-			}
-			mesa->patch_buf[mesa->patch_len++] =
-				(mesa->patch_half << 4) | nibble;
-			mesa->patch_half = -1;
-		}
-		done += n;
-	}
-
-	*ppos += count;
-	ret = count;
-	goto out;
-bad:
-	mesa_a9_patch_clear_locked(mesa);
-out:
-	mutex_unlock(&mesa->lock);
-	return ret;
 }
 
 static bool mesa_id_matches(struct mesa_a9 *mesa, const struct mesa_a9_status *st)
@@ -2433,54 +2283,10 @@ static int mesa_a9_prepare_session_locked(struct mesa_a9 *mesa, bool session_onl
 }
 
 /*
- * One observed normal-unlock operation.  libBKDM1 builds MatchMode as a
- * zeroed 68-byte record with processedFlags at +0 and userID at +4.  The
- * first-unlock trace uses flags 9 and user 501.  There is no credential-set,
- * extend-enrolment, no-bio-lockout or selected-identity attachment here.
- *
  * The per-image record is the 151-byte base form recovered from
- * AppleMesaSEPDriver.  This single-frame attempt marks only firstImage; the
- * optional identity/template tails are absent.  The frame and the 192-byte
- * result remain in kernel memory and are explicitly erased.
+ * AppleMesaSEPDriver.  The frame and the 192-byte result remain in kernel
+ * memory and are explicitly erased.
  */
-static __maybe_unused int mesa_a9_match_begin_locked(struct mesa_a9 *mesa)
-{
-	u8 match[MESA_A9_MATCH_MODE_LEN] = { };
-	size_t out_len = 0;
-	u32 status = 0;
-	int ret;
-
-	mesa->relay_attempted = true;
-	mesa->relay_complete = false;
-	mesa->relay_result = -EINPROGRESS;
-	mesa->relay_failed_cmd = 0;
-	mesa->relay_sep_status = 0;
-	mesa->relay_reply_len = 0;
-	mesa->match_result_fetched = false;
-	mesa->match_identity_found = false;
-	mesa->match_operation_state = 0;
-	mesa->match_processing_error = 0;
-	mesa->match_assessment = 0;
-	mesa->match_feedback = 0;
-	mesa->match_purpose = 0;
-	mesa->match_image_eligible = 0;
-	mesa->match_dirt_on_sensor = 0;
-	mesa->match_notifications = 0;
-	mesa->match_background_fetches = 0;
-
-	put_unaligned_le32(MESA_A9_MATCH_FLAGS, match + 0);
-	put_unaligned_le32(MESA_A9_USER_ID, match + 4);
-	ret = mesa_a9_sbio_xfer(0x25, match, sizeof(match), NULL, 0,
-				&out_len, &status);
-	memzero_explicit(match, sizeof(match));
-	if (ret) {
-		mesa->relay_failed_cmd = 0x25;
-		mesa->relay_sep_status = status;
-		mesa->relay_result = ret;
-	}
-	return ret;
-}
-
 static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 				      struct mesa_a9_image_result *decoded,
 				      bool enroll, bool first)
@@ -2772,7 +2578,7 @@ static int mesa_a9_enroll_result_locked(struct mesa_a9 *mesa,
 	return ret;
 }
 
-static __maybe_unused int mesa_a9_match_cancel_locked(struct mesa_a9 *mesa)
+static int mesa_a9_match_cancel_locked(struct mesa_a9 *mesa)
 {
 	size_t out_len = 0;
 	u32 status = 0;
@@ -3061,124 +2867,6 @@ done:
 	mesa->capture_result = ret;
 	memzero_explicit(&image_result, sizeof(image_result));
 	return ret;
-}
-
-static int mesa_a9_copy_command(const char __user *ubuf, size_t count,
-				char *buf, size_t size)
-{
-	if (!count || count >= size || copy_from_user(buf, ubuf, count))
-		return -EINVAL;
-	buf[count] = '\0';
-	return 0;
-}
-
-static ssize_t mesa_a9_patch_apply_write(struct file *file,
-					 const char __user *ubuf,
-					 size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char cmd[16];
-	int ret;
-
-	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
-	if (ret)
-		return ret;
-	if (strcmp(strim(cmd), "apply") && strcmp(strim(cmd), "1"))
-		return -EINVAL;
-
-	mutex_lock(&mesa->lock);
-	ret = mesa_a9_apply_patch_locked(mesa);
-	mutex_unlock(&mesa->lock);
-	return ret ? ret : count;
-}
-
-static ssize_t mesa_a9_calibration_write(struct file *file,
-					 const char __user *ubuf,
-					 size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	size_t end;
-	int ret;
-
-	if (!count)
-		return 0;
-	if (*ppos < 0 || check_add_overflow((size_t)*ppos, count, &end) ||
-	    end > MESA_A9_CALIBRATION_MAX)
-		return -EMSGSIZE;
-
-	mutex_lock(&mesa->lock);
-	ret = mesa_a9_guard(mesa, false);
-	if (ret)
-		goto out;
-	if (mesa->powered || mesa->session_attempted ||
-	    mesa->calibration_attempted) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (!*ppos) {
-		mesa_a9_calibration_clear_locked(mesa);
-		mesa->calibration_buf = kvzalloc(MESA_A9_CALIBRATION_MAX,
-						       GFP_KERNEL);
-		if (!mesa->calibration_buf) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-	if (!mesa->calibration_buf) {
-		ret = -EINVAL;
-		goto out;
-	}
-	if (copy_from_user(mesa->calibration_buf + *ppos, ubuf, count)) {
-		ret = -EFAULT;
-		goto out;
-	}
-	*ppos = end;
-	mesa->calibration_len = max(mesa->calibration_len, end);
-	ret = count;
-out:
-	mutex_unlock(&mesa->lock);
-	return ret;
-}
-
-static ssize_t mesa_a9_prepare_write(struct file *file,
-				     const char __user *ubuf,
-				     size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char cmd[16];
-	int ret;
-
-	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
-	if (ret)
-		return ret;
-	if (strcmp(strim(cmd), "run") && strcmp(strim(cmd), "1") &&
-	    strcmp(strim(cmd), "session"))
-		return -EINVAL;
-
-	mutex_lock(&mesa->lock);
-	ret = mesa_a9_prepare_session_locked(mesa, !strcmp(strim(cmd), "session"));
-	mutex_unlock(&mesa->lock);
-	return ret ? ret : count;
-}
-
-static ssize_t mesa_a9_capture_write(struct file *file,
-				     const char __user *ubuf,
-				     size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char cmd[16];
-	int ret;
-
-	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
-	if (ret)
-		return ret;
-	if (strcmp(strim(cmd), "once") && strcmp(strim(cmd), "1"))
-		return -EINVAL;
-
-	mutex_lock(&mesa->lock);
-	ret = mesa_a9_capture_once_locked(mesa, 0, true);
-	mutex_unlock(&mesa->lock);
-	return ret ? ret : count;
 }
 
 /*
@@ -4032,463 +3720,24 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 	.identities = mesa_bio_identities,
 };
 
-/* Exclude a new userspace operation without holding bio->lock during a touch. */
-static int mesa_a9_test_begin(struct mesa_a9 *mesa)
-{
-	struct mesa_a9_bio *bio = &mesa->bio;
-	int ret;
-
-	ret = mesa_bio_lock_idle(mesa);
-	if (ret)
-		return ret;
-	mutex_lock(&bio->lock);
-	if (bio->active || bio->restoring || READ_ONCE(bio->needs_recovery))
-		ret = -EBUSY;
-	else
-		bio->testing = true;
-	mutex_unlock(&bio->lock);
-	if (ret)
-		mutex_unlock(&mesa->lock);
-	return ret;
-}
-
-static void mesa_a9_test_end(struct mesa_a9 *mesa)
-{
-	mutex_lock(&mesa->bio.lock);
-	mesa->bio.testing = false;
-	mutex_unlock(&mesa->bio.lock);
-	mutex_unlock(&mesa->lock);
-}
-
-static ssize_t mesa_a9_match_write(struct file *file,
-				  const char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char cmd[16];
-	int ret;
-
-	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
-	if (ret)
-		return ret;
-	if (strcmp(strim(cmd), "once"))
-		return -EINVAL;
-
-	ret = mesa_a9_test_begin(mesa);
-	if (ret)
-		return ret;
-	if (!mesa->bio.ids.count)
-		ret = -ENODATA;
-	else
-		ret = mesa_a9_capture_once_locked(mesa, 1, true);
-	if (!ret)
-		ret = mesa_bio_check_match(mesa);
-	if (ret) {
-		/* A failed attempt must not expose an earlier successful match. */
-		mesa->match_result_fetched = false;
-		mesa->match_identity_found = false;
-	}
-	memzero_explicit(mesa->match_identity, sizeof(mesa->match_identity));
-	mesa_a9_test_end(mesa);
-	return ret ? ret : count;
-}
-
-static ssize_t mesa_a9_enroll_write(struct file *file,
-				    const char __user *ubuf,
-				    size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	unsigned int touches;
-	char cmd[16];
-	int ret;
-
-	ret = mesa_a9_copy_command(ubuf, count, cmd, sizeof(cmd));
-	if (ret)
-		return ret;
-	if (kstrtouint(strim(cmd), 10, &touches) || !touches || touches > 60)
-		return -EINVAL;
-
-	ret = mesa_a9_test_begin(mesa);
-	if (ret)
-		return ret;
-	/* The debugfs test is only for a first enrolment in an empty session. */
-	if (mesa->bio.ids.count || mesa->bio.global_loaded || mesa->bio.user_loaded) {
-		mesa_a9_test_end(mesa);
-		return -EEXIST;
-	}
-	mesa_a9_reset_enroll_report(mesa);
-	ret = mesa_a9_enroll_locked(mesa, touches);
-	if (!ret) {
-		mutex_lock(&mesa->bio.lock);
-		ret = mesa_bio_record(mesa, NULL);
-		mutex_unlock(&mesa->bio.lock);
-	}
-	/* A stored template cannot safely be retried after a local error. */
-	if (ret && mesa->enroll_complete)
-		WRITE_ONCE(mesa->bio.needs_recovery, true);
-	mesa->enroll_result = ret;
-	memzero_explicit(mesa->enroll_identity, sizeof(mesa->enroll_identity));
-	mesa_a9_test_end(mesa);
-	return ret ? ret : count;
-}
-
-static ssize_t mesa_a9_enroll_read(struct file *file, char __user *ubuf,
-				   size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char buf[320];
-	int len;
-
-	mutex_lock(&mesa->lock);
-	len = scnprintf(buf, sizeof(buf),
-			"enroll_attempted=%u enroll_result=%d enroll_touches=%u enroll_complete=%u enroll_stored=%u enroll_step_status=%#x enroll_progress=%u enroll_failed_cmd=%#x enroll_sep_status=%#x relay_failed_cmd=%#x relay_sep_status=%#x match_result_fetched=%u match_identity_found=%u\n",
-			mesa->enroll_attempted, mesa->enroll_result,
-			mesa->enroll_touches, mesa->enroll_complete,
-			mesa->enroll_stored, mesa->enroll_step_status,
-			mesa->enroll_progress, mesa->enroll_failed_cmd,
-			mesa->enroll_sep_status, mesa->relay_failed_cmd,
-			mesa->relay_sep_status, mesa->match_result_fetched,
-			mesa->match_identity_found);
-	mutex_unlock(&mesa->lock);
-	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
-}
-
-static const struct file_operations mesa_a9_enroll_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = mesa_a9_enroll_read,
-	.write = mesa_a9_enroll_write,
-};
-
-/*
- * debugfs "sbio": one raw SBIO command, for the save/load bring-up from user space.
- * write: u8 command, then the request bytes.  read: s32 ret, u32 sep status, u32 reply length, reply bytes.
- */
-#define MESA_A9_SBIO_RAW_MAX	0x10000
-
-static bool mesa_t7000_sbio_cmd_mutates(u8 cmd)
-{
-	switch (cmd) {
-	case 0x03: /* EnrollMode */
-	case 0x0d: /* ConfirmSaveCatacombSU */
-	case 0x2c: /* SetProtectedConfig */
-	case 0x2d: /* NoCatacomb */
-	case 0x37: /* ConfirmSaveCatacomb */
-	case 0x3a: /* SetSystemProtectedConfig */
-	case 0x3c:
-	case 0x3d:
-	case 0x55: /* RestoreTemplateListSU */
-	case 0x56: /* SaveCatacombSU */
-	case 0x57: /* RemoveIdentity */
-	case 0x6c: /* SaveCatacomb */
-	case 0x6d: /* LoadCatacomb */
-		return true;
-	default:
-		return false;
-	}
-}
-
-static ssize_t mesa_a9_sbio_raw_write(struct file *file, const char __user *ubuf,
-				      size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	size_t out_len = 0;
-	u32 status = 0;
-	u8 *req, *reply;
-	int ret;
-
-	ret = mesa_a9_may_mutate();
-	if (ret)
-		return ret;
-	if (!count || count > MESA_A9_SBIO_RAW_MAX)
-		return -EINVAL;
-	req = memdup_user(ubuf, count);
-	if (IS_ERR(req))
-		return PTR_ERR(req);
-	if (req[0] == 0x2d || req[0] == 0x3c) {
-		kfree_sensitive(req);
-		return -EOPNOTSUPP;
-	}
-	if (mesa_t7000_needs_consent(mesa) &&
-	    mesa_t7000_sbio_cmd_mutates(req[0])) {
-		kfree_sensitive(req);
-		return -EPERM;
-	}
-	reply = kvzalloc(12 + MESA_A9_SBIO_RAW_MAX, GFP_KERNEL);
-	if (!reply) {
-		kfree_sensitive(req);
-		return -ENOMEM;
-	}
-	mutex_lock(&mesa->lock);
-	ret = mesa_a9_sbio_xfer(req[0], count > 1 ? req + 1 : NULL, count - 1,
-				reply + 12, MESA_A9_SBIO_RAW_MAX, &out_len, &status);
-	if (!ret && req[0] == 0x6d && count >= 1 + 0x40) {
-		u32 uid = get_unaligned_le32(req + 9);
-
-		if (uid == U32_MAX || (uid == MESA_A9_USER_ID && !memchr_inv(req + 13, 0, 20)))
-			mesa_bio_loaded(mesa, uid == U32_MAX);
-	}
-	put_unaligned_le32(ret, reply);
-	put_unaligned_le32(status, reply + 4);
-	put_unaligned_le32(out_len, reply + 8);
-	if (mesa->sbio_raw_reply)
-		kvfree_sensitive(mesa->sbio_raw_reply,
-				 12 + MESA_A9_SBIO_RAW_MAX);
-	mesa->sbio_raw_reply = reply;
-	mesa->sbio_raw_len = 12 + min_t(size_t, out_len, MESA_A9_SBIO_RAW_MAX);
-	mutex_unlock(&mesa->lock);
-	dev_dbg(&mesa->spi->dev, "sbio raw: cmd %#x in %zu ret=%d status=%#x out %zu\n",
-		req[0], count - 1, ret, status, out_len);
-	kfree_sensitive(req);
-	return count;
-}
-
-static ssize_t mesa_a9_sbio_raw_read(struct file *file, char __user *ubuf,
-				     size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	ssize_t ret;
-
-	ret = mesa_a9_may_mutate();
-	if (ret)
-		return ret;
-	mutex_lock(&mesa->lock);
-	ret = simple_read_from_buffer(ubuf, count, ppos, mesa->sbio_raw_reply,
-				      mesa->sbio_raw_reply ? mesa->sbio_raw_len : 0);
-	mutex_unlock(&mesa->lock);
-	return ret;
-}
-
-static const struct file_operations mesa_a9_sbio_raw_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = mesa_a9_sbio_raw_read,
-	.write = mesa_a9_sbio_raw_write,
-};
-
-static ssize_t mesa_a9_state_read(struct file *file, char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	ssize_t ret;
-	char *buf;
-	int len;
-
-	buf = kvzalloc(4096, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	mutex_lock(&mesa->lock);
-	len = scnprintf(buf, 4096,
-			"mesa-a9: AP-side volatile patch and capture transport\n"
-			"armed=%u arm_used=%u enroll_fresh_allowed=%u enroll_fresh_used=%u powered=%u rail_1v8=%u rail_3v0=%u\n"
-			"spi_mode=%u mode_supported=%u configured=%u bus_hz=%u xfer_hz=%u\n"
-			"power_off_ms=%u\n"
-			"status_max_attempts=1 experiment=mesa-full4\n"
-			"irq=%d irq_requested=%u irq_enabled=%u irq_count=%d last_irq_jiffies=%lu\n"
-			"status_attempts=%u last_status_err=%d last_status_valid=%u\n"
-			"calibration_staged=%zu calibration_attempted=%u calibration_applied=%u calibration_source=3 calibration_result=%d calibration_sep_status=%#x calibration_info_len=%zu calibration_device_serial_sent=%u calibration_material_retained=0\n"
-			"calibration_order=after-reset calibration_gate_met=%u calibration_params_complete=%u calibration_device_serial_skipped=%u\n"
-			"patch_staged=%zu patch_half=%d patch_attempted=%u patch_loaded=%u patch_version=%u patch_result=%d\n"
-			"session_attempted=%u session_ready=%u session_result=%d session_failed_cmd=%#x session_sep_status=%#x session_patch_len=%zu\n"
-			"session_exchange_complete=%u session_counter_complete=%u session_pairing_skipped=%u session_prepare_failcode=%u session_material_retained=0\n"
-			"session_fallback_attempted=%u session_fallback_complete=%u session_initial_sep_status=%#x session_exchange_type=%u session_sensor_crc_ok=%u session_status_reports=%u session_status_samples=%u session_sensor_power_cycles=%u\n"
-			"session_teardown_attempted=%u session_teardown_complete=%u session_teardown_cmd=0x19 session_teardown_sep_status=%#x\n"
-			"session_command_mode=%u session_sensor_type=%#x session_params_complete=%u session_commit_complete=%u session_commit_value=%#x\n"
-			"flow=apple-mode1-cold flow_step=%s flow_steps=%u flow_stop_step=%s flow_stop_reason=%s flow_stop_ret=%d flow_stop_cmd=%#x flow_stop_sep_status=%#x\n"
-			"flow_status_parsed=%u flow_status_reported=%u flow_session_complete=%u flow_session_failed=%u flow_type3_retry_run=0 flow_extra_resets_run=0 flow_calibration_loaded=%u flow_calibration_complete=%u flow_serial_rejected=%u\n"
-			"capture_attempted=%u capture_complete=%u capture_len=%zu capture_result=%d capture_polls=%u frame_retained=0\n"
-			"relay_attempted=%u relay_complete=%u relay_result=%d relay_failed_cmd=%#x relay_sep_status=%#x relay_reply_len=%zu\n"
-			"match_result_fetched=%u match_identity_found=%u match_operation_state=%#x match_processing_error=%#x match_assessment=%#x match_feedback=%#x match_purpose=%#x match_image_eligible=%u match_dirt_on_sensor=%u match_notifications=%u match_background_fetches=%u lockstate_pushes=%u lockstate_last_user=%u lockstate_last_value=%#06x opaque_results_retained=0\n",
-			(unsigned int)mesa->armed,
-			(unsigned int)mesa->arm_used,
-			(unsigned int)mesa->enroll_fresh_allowed,
-			(unsigned int)mesa->enroll_fresh_used,
-			(unsigned int)mesa->powered,
-			(unsigned int)mesa->vdd_1v8_on,
-			(unsigned int)mesa->vdd_3v0_on,
-			(unsigned int)mesa->spi->mode,
-			(unsigned int)mesa->mode_supported,
-			(unsigned int)mesa->configured,
-			mesa->bus_hz, mesa->xfer_hz, mesa->power_off_ms,
-			mesa->spi->irq,
-			(unsigned int)mesa->irq_requested,
-			(unsigned int)mesa->irq_enabled,
-			atomic_read(&mesa->irq_count),
-			READ_ONCE(mesa->last_irq),
-			mesa->status_attempts, mesa->last_status_err,
-			(unsigned int)mesa->last_status_valid,
-			mesa->calibration_len,
-			(unsigned int)mesa->calibration_attempted,
-			(unsigned int)mesa->calibration_applied,
-			mesa->calibration_result,
-			mesa->calibration_sep_status,
-			mesa->calibration_info_len,
-			(unsigned int)mesa->calibration_device_serial_sent,
-			(unsigned int)mesa->calibration_gate_met,
-			(unsigned int)mesa->calibration_params_complete,
-			(unsigned int)mesa->calibration_device_serial_skipped,
-			mesa->patch_len, mesa->patch_half,
-			(unsigned int)mesa->patch_attempted,
-			(unsigned int)mesa->patch_loaded,
-			mesa->patch_version, mesa->patch_result,
-			(unsigned int)mesa->session_attempted,
-			(unsigned int)mesa->session_ready,
-			mesa->session_result, mesa->session_failed_cmd,
-			mesa->session_sep_status, mesa->session_patch_len,
-			(unsigned int)mesa->session_exchange_complete,
-			(unsigned int)mesa->session_counter_complete,
-			(unsigned int)mesa->session_pairing_skipped,
-			mesa->session_prepare_failcode,
-			(unsigned int)mesa->session_fallback_attempted,
-			(unsigned int)mesa->session_fallback_complete,
-			mesa->session_initial_sep_status,
-			mesa->session_exchange_type,
-			mesa->session_sensor_crc_ok,
-			mesa->session_status_reports,
-			mesa->session_status_samples,
-			mesa->session_sensor_power_cycles,
-			(unsigned int)mesa->session_teardown_attempted,
-			(unsigned int)mesa->session_teardown_complete,
-			mesa->session_teardown_sep_status,
-			(unsigned int)mesa->session_command_mode,
-			(unsigned int)mesa->session_sensor_type,
-			(unsigned int)mesa->session_params_complete,
-			(unsigned int)mesa->session_commit_complete,
-			(unsigned int)mesa->session_commit_value,
-			mesa_a9_step_name(mesa->flow.step),
-			mesa->flow.steps,
-			mesa_a9_step_name(mesa->flow.stop_step),
-			mesa_a9_stop_name(mesa->flow.stop_reason),
-			mesa->flow.stop_ret,
-			(unsigned int)mesa->flow.stop_cmd,
-			mesa->flow.stop_sep_status,
-			(unsigned int)mesa->flow.status_parsed,
-			(unsigned int)mesa->flow.status_reported,
-			(unsigned int)mesa->flow.session_complete,
-			(unsigned int)mesa->flow.session_failed,
-			(unsigned int)mesa->flow.calibration_loaded,
-			(unsigned int)mesa->flow.calibration_complete,
-			(unsigned int)mesa->flow.serial_rejected,
-			(unsigned int)mesa->capture_attempted,
-			(unsigned int)mesa->capture_complete,
-			mesa->capture_len, mesa->capture_result,
-			mesa->capture_polls,
-			(unsigned int)mesa->relay_attempted,
-			(unsigned int)mesa->relay_complete,
-			mesa->relay_result, mesa->relay_failed_cmd,
-			mesa->relay_sep_status, mesa->relay_reply_len,
-			(unsigned int)mesa->match_result_fetched,
-			(unsigned int)mesa->match_identity_found,
-			mesa->match_operation_state,
-			mesa->match_processing_error,
-			mesa->match_assessment, mesa->match_feedback,
-			mesa->match_purpose,
-			(unsigned int)mesa->match_image_eligible,
-			(unsigned int)mesa->match_dirt_on_sensor,
-			mesa->match_notifications,
-			mesa->match_background_fetches,
-			mesa->lockstate_pushes,
-			mesa->lockstate_last_user,
-			mesa->lockstate_last_value);
-	mutex_unlock(&mesa->lock);
-
-	ret = simple_read_from_buffer(ubuf, count, ppos, buf, len);
-	kvfree(buf);
-	return ret;
-}
-
-static ssize_t mesa_a9_irq_count_read(struct file *file, char __user *ubuf,
-				      size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char buf[32];
-	int len;
-
-	len = scnprintf(buf, sizeof(buf), "%d\n",
-			atomic_read(&mesa->irq_count));
-
-	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
-}
-
-/*
- * One read sequence is one poll. The first read (offset 0) performs exactly
- * one transfer and formats the result; later chunks of the same sequence are
- * served from that text, so a short buffer cannot cause more transfers. The
- * output always includes the raw bytes, including when validation or the
- * transfer failed; only guard failures return errno. This is a transport
- * check, not a Touch ID readiness claim.
- */
-static ssize_t mesa_a9_status_read(struct file *file, char __user *ubuf,
-				   size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	char tx[MESA_A9_STATUS_XFER_LEN * 3];
-	char rx[MESA_A9_STATUS_XFER_LEN * 3];
-	char raw[MESA_A9_STATUS_DATA_LEN * 3];
-	ssize_t len;
-	int ret;
-
-	/* A zero-length read must not trigger a transfer. */
-	if (!count)
-		return 0;
-
-	mutex_lock(&mesa->lock);
-	if (!*ppos) {
-		ret = mesa_a9_guard(mesa, true);
-		if (ret) {
-			mutex_unlock(&mesa->lock);
-			return ret;
-		}
-
-		ret = mesa_a9_status_locked(mesa);
-		mesa->last_status_err = ret;
-		mesa_a9_hex(tx, sizeof(tx), mesa_a9_status_tx,
-			    MESA_A9_STATUS_XFER_LEN);
-		mesa_a9_hex(rx, sizeof(rx), mesa->last_rx,
-			    MESA_A9_STATUS_XFER_LEN);
-		mesa_a9_hex(raw, sizeof(raw),
-			    mesa->last_rx + MESA_A9_STATUS_ECHO_LEN,
-			    MESA_A9_STATUS_DATA_LEN);
-		mesa->status_text_len =
-			scnprintf(mesa->status_text, sizeof(mesa->status_text),
-				  "mesa-a9 status: one full-duplex poll, transport only\n"
-				  "spi_error=%d valid=%u attempts=%u\n"
-				  "tx=%s\nrx=%s\nraw=%s\n"
-				  "state[7]=0x%02x status[8]=0x%02x flags[9]=0x%02x flags[11]=0x%02x context[12..15]=0x%08x\n",
-				  ret, (unsigned int)mesa->last_status_valid,
-				  mesa->status_attempts, tx, rx, raw,
-				  mesa->last_status.state,
-				  mesa->last_status.status,
-				  mesa->last_status.flags9,
-				  mesa->last_status.flags11,
-				  mesa->last_status.context);
-		/* Every completed status read tears down even on SPI/setup/header
-		 * failure or a later copy_to_user fault. The saved text stays raw.
-		 */
-		mesa_a9_power_off_locked(mesa);
-		mesa->armed = false;
-	}
-
-	len = simple_read_from_buffer(ubuf, count, ppos, mesa->status_text,
-				      mesa->status_text_len);
-	mutex_unlock(&mesa->lock);
-
-	return len;
-}
-
 /*
  * One explicit start, after the biometric service is online. Keep factory
  * data out of the firmware cache and use the same one-shot arm and hardware
- * lock as the manual controls. Never open, reset or restore an identity store.
+ * lock. Never open, reset or restore an identity store.
+ *
+ * When session_only is true, stop after patch commit and operating state
+ * without loading calibration (used by uncalibrated T8010/sanddollar Home
+ * button bring-up).
  */
-static int mesa_a9_start_sensor_locked(struct mesa_a9 *mesa)
+static int mesa_a9_start_sensor_locked(struct mesa_a9 *mesa, bool session_only)
 {
 	const struct firmware *fw;
 	int ret;
 
 	lockdep_assert_held(&mesa->lock);
-	if (mesa->variant->sanddollar)
+	if (!session_only && mesa->variant->sanddollar)
+		return -EOPNOTSUPP;
+	if (session_only && !mesa->variant->sanddollar)
 		return -EOPNOTSUPP;
 	if (!mesa->mode_supported || !mesa->irq_requested)
 		return -ENODEV;
@@ -4498,31 +3747,35 @@ static int mesa_a9_start_sensor_locked(struct mesa_a9 *mesa)
 	if (ret)
 		return ret;
 
-	mesa->calibration_buf = kvzalloc(MESA_A9_CALIBRATION_MAX, GFP_KERNEL);
-	if (!mesa->calibration_buf)
-		return -ENOMEM;
-	ret = request_firmware_into_buf(&fw, "apple/mesa/FSCl.bin", mesa->dev,
-					mesa->calibration_buf, MESA_A9_CALIBRATION_MAX);
-	if (ret)
-		goto clear;
-	if (fw->data == mesa->calibration_buf && fw->size <= MESA_A9_CALIBRATION_MAX)
-		mesa->calibration_len = fw->size;
-	release_firmware(fw);
-	if (!mesa_a9_calibration_serial(mesa)) {
-		ret = -EINVAL;
-		goto clear;
+	if (!session_only) {
+		mesa->calibration_buf = kvzalloc(MESA_A9_CALIBRATION_MAX, GFP_KERNEL);
+		if (!mesa->calibration_buf)
+			return -ENOMEM;
+		ret = request_firmware_into_buf(&fw, "apple/mesa/FSCl.bin", mesa->dev,
+						mesa->calibration_buf,
+						MESA_A9_CALIBRATION_MAX);
+		if (ret)
+			goto clear;
+		if (fw->data == mesa->calibration_buf &&
+		    fw->size <= MESA_A9_CALIBRATION_MAX)
+			mesa->calibration_len = fw->size;
+		release_firmware(fw);
+		if (!mesa_a9_calibration_serial(mesa)) {
+			ret = -EINVAL;
+			goto clear;
+		}
+		/* Firmware lookup can sleep. Do not consume the attempt if offline. */
+		ret = apple_sep_a9_sbio_check_notifications(MESA_A9_NOTIFY_TAGS);
+		if (ret)
+			goto clear;
 	}
-	/* Firmware lookup can sleep. Do not consume the attempt if offline. */
-	ret = apple_sep_a9_sbio_check_notifications(MESA_A9_NOTIFY_TAGS);
-	if (ret)
-		goto clear;
 
 	mesa->arm_used = true;
 	mesa->armed = true;
 	ret = mesa_a9_power_on_locked(mesa);
 	if (!ret)
-		ret = mesa_a9_prepare_session_locked(mesa, false);
-	if (!ret) {
+		ret = mesa_a9_prepare_session_locked(mesa, session_only);
+	if (!ret && !session_only) {
 		ret = mesa_bio_check_ready(mesa);
 		/* A transient pending SAVE does not invalidate a prepared session. */
 		if (ret == -EBUSY) {
@@ -4544,94 +3797,54 @@ static ssize_t prepare_sensor_store(struct device *dev, struct device_attribute 
 				    const char *buf, size_t count)
 {
 	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	bool session_only = false;
 	int ret;
 
 	ret = mesa_a9_may_mutate();
 	if (ret)
 		return ret;
-	if (!sysfs_streq(buf, "1"))
+	if (sysfs_streq(buf, "1"))
+		session_only = false;
+	else if (sysfs_streq(buf, "session"))
+		session_only = true;
+	else
 		return -EINVAL;
 	ret = mesa_bio_lock_idle(mesa);
 	if (ret)
 		return ret;
-	ret = mesa_a9_start_sensor_locked(mesa);
+	ret = mesa_a9_start_sensor_locked(mesa, session_only);
 	mutex_unlock(&mesa->lock);
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(prepare_sensor);
 
-static struct attribute *mesa_a9_attrs[] = {
-	&dev_attr_prepare_sensor.attr,
-	NULL,
-};
-ATTRIBUTE_GROUPS(mesa_a9);
-
-/*
- * arm=1 is one-way per boot. arm=0 is a safe disarm: interrupts off, both
- * rails off in reverse order, then the arming bit cleared. A disarmed device
- * cannot be re-armed until the driver is reloaded or the machine reboots.
- * Volatile sensor arming matches prepare_sensor and does not mutate SEP state;
- * persistent SEP/SBIO mutations remain gated behind xart-no-ios consent.
- */
-static ssize_t mesa_a9_arm_write(struct file *file, const char __user *ubuf,
-				 size_t count, loff_t *ppos)
+static ssize_t session_ready_show(struct device *dev, struct device_attribute *attr,
+				  char *buf)
 {
-	struct mesa_a9 *mesa = file->private_data;
-	bool on;
-	int ret;
-
-	ret = kstrtobool_from_user(ubuf, count, &on);
-	if (ret)
-		return ret;
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
+	bool ready;
 
 	mutex_lock(&mesa->lock);
-	ret = mesa_a9_may_mutate();
-	if (ret)
-		goto out;
-
-	if (on) {
-		if (mesa->armed) {
-			ret = 0;
-		} else if (mesa->arm_used) {
-			dev_warn(mesa->dev,
-				 "arm is one-way per boot; reboot or reload\n");
-			ret = -EPERM;
-		} else {
-			mesa->arm_used = true;
-			mesa->armed = true;
-			dev_info(mesa->dev,
-				 "armed; IRQ remains disabled until power is settled\n");
-		}
-	} else {
-		mesa_a9_irq_disable_locked(mesa);
-		mesa_a9_power_off_locked(mesa);
-		mesa_a9_patch_clear_locked(mesa);
-		mesa_a9_calibration_clear_locked(mesa);
-		mesa->armed = false;
-		dev_info(mesa->dev,
-			 "disarmed; rails off, no further arm this boot\n");
-	}
-out:
+	ready = mesa->session_ready && mesa->patch_loaded;
 	mutex_unlock(&mesa->lock);
-
-	return ret ? ret : count;
+	return sysfs_emit(buf, "%u\n", ready ? 1U : 0U);
 }
+static DEVICE_ATTR_RO(session_ready);
 
 /*
  * Opt-in for first-use provisioning on T7000: the enrolment paths refuse a
  * missing or unrestored store (-ENODATA) until this flag releases them.
- * Root only (CAP_SYS_RAWIO); like arm, one window per boot. The state node
- * reports both flags.
+ * Root only (CAP_SYS_RAWIO); one window per boot.
  */
-static ssize_t mesa_a9_enroll_fresh_write(struct file *file,
-					  const char __user *ubuf,
-					  size_t count, loff_t *ppos)
+static ssize_t enroll_fresh_allow_store(struct device *dev,
+					struct device_attribute *attr,
+					const char *buf, size_t count)
 {
-	struct mesa_a9 *mesa = file->private_data;
+	struct mesa_a9 *mesa = dev_get_drvdata(dev);
 	bool on, was_allowed, allowed, used;
 	int ret;
 
-	ret = kstrtobool_from_user(ubuf, count, &on);
+	ret = kstrtobool(buf, &on);
 	if (ret)
 		return ret;
 
@@ -4662,145 +3875,17 @@ static ssize_t mesa_a9_enroll_fresh_write(struct file *file,
 			 "enroll fresh-provisioning opt-in cleared\n");
 out:
 	mutex_unlock(&mesa->lock);
-
 	return ret ? ret : count;
 }
+static DEVICE_ATTR_WO(enroll_fresh_allow);
 
-static ssize_t mesa_a9_power_write(struct file *file, const char __user *ubuf,
-				   size_t count, loff_t *ppos)
-{
-	struct mesa_a9 *mesa = file->private_data;
-	bool on;
-	int ret;
-
-	ret = kstrtobool_from_user(ubuf, count, &on);
-	if (ret)
-		return ret;
-
-	mutex_lock(&mesa->lock);
-	ret = mesa_a9_guard(mesa, false);
-	if (ret)
-		goto out;
-
-	if (on) {
-		ret = mesa_a9_power_on_locked(mesa);
-	} else {
-		mesa_a9_power_off_locked(mesa);
-		ret = 0;
-	}
-out:
-	mutex_unlock(&mesa->lock);
-
-	return ret ? ret : count;
-}
-
-static const struct file_operations mesa_a9_state_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = mesa_a9_state_read,
+static struct attribute *mesa_a9_attrs[] = {
+	&dev_attr_prepare_sensor.attr,
+	&dev_attr_session_ready.attr,
+	&dev_attr_enroll_fresh_allow.attr,
+	NULL,
 };
-
-static const struct file_operations mesa_a9_irq_count_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = mesa_a9_irq_count_read,
-};
-
-static const struct file_operations mesa_a9_status_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = mesa_a9_status_read,
-};
-
-static const struct file_operations mesa_a9_arm_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_arm_write,
-};
-
-static const struct file_operations mesa_a9_enroll_fresh_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_enroll_fresh_write,
-};
-
-static const struct file_operations mesa_a9_power_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_power_write,
-};
-
-static const struct file_operations mesa_a9_patch_hex_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_patch_hex_write,
-};
-
-static const struct file_operations mesa_a9_calibration_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_calibration_write,
-};
-
-static const struct file_operations mesa_a9_prepare_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_prepare_write,
-};
-
-static const struct file_operations mesa_a9_patch_apply_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_patch_apply_write,
-};
-
-static const struct file_operations mesa_a9_capture_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_capture_write,
-};
-
-static const struct file_operations mesa_a9_match_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = mesa_a9_match_write,
-};
-
-static void mesa_a9_debugfs_init(struct mesa_a9 *mesa)
-{
-	mesa->dbg = debugfs_create_dir("mesa-a9", NULL);
-	if (IS_ERR_OR_NULL(mesa->dbg)) {
-		mesa->dbg = NULL;
-		return;
-	}
-
-	debugfs_create_file("state", 0444, mesa->dbg, mesa,
-			    &mesa_a9_state_fops);
-	debugfs_create_file("arm", 0200, mesa->dbg, mesa, &mesa_a9_arm_fops);
-	debugfs_create_file("power", 0200, mesa->dbg, mesa,
-			    &mesa_a9_power_fops);
-	debugfs_create_file("status", 0400, mesa->dbg, mesa,
-			    &mesa_a9_status_fops);
-	debugfs_create_file("irq-count", 0444, mesa->dbg, mesa,
-			    &mesa_a9_irq_count_fops);
-	debugfs_create_file("patch-hex", 0200, mesa->dbg, mesa,
-			    &mesa_a9_patch_hex_fops);
-	debugfs_create_file("calibration", 0200, mesa->dbg, mesa,
-			    &mesa_a9_calibration_fops);
-	debugfs_create_file("prepare", 0200, mesa->dbg, mesa,
-			    &mesa_a9_prepare_fops);
-	debugfs_create_file("patch", 0200, mesa->dbg, mesa,
-			    &mesa_a9_patch_apply_fops);
-	debugfs_create_file("capture", 0200, mesa->dbg, mesa,
-			    &mesa_a9_capture_fops);
-	debugfs_create_file("sbio", 0600, mesa->dbg, mesa, &mesa_a9_sbio_raw_fops);
-	debugfs_create_file("enroll", 0600, mesa->dbg, mesa,
-			    &mesa_a9_enroll_fops);
-	debugfs_create_file("enroll-fresh-allow", 0200, mesa->dbg, mesa,
-			    &mesa_a9_enroll_fresh_fops);
-	debugfs_create_file("match", 0200, mesa->dbg, mesa,
-			    &mesa_a9_match_fops);
-}
+ATTRIBUTE_GROUPS(mesa_a9);
 
 /*
  * Probe is a resource acquisition, not a bring-up. No rail is enabled, no
@@ -4928,7 +4013,6 @@ static int mesa_a9_probe(struct spi_device *spi)
 		destroy_workqueue(mesa->bio.queue);
 		return ret;
 	}
-	mesa_a9_debugfs_init(mesa);
 
 	dev_info(dev,
 		 "probe: inert (no rail, no transfer); mode=%u supported=%u bus_hz=%u xfer_hz=%u power_off_ms=%u irq=%d\n",
@@ -4948,14 +4032,7 @@ static void mesa_a9_remove(struct spi_device *spi)
 
 	apple_sep_a9_bio_unregister(mesa);
 	destroy_workqueue(mesa->bio.queue);
-	debugfs_remove_recursive(mesa->dbg);
 	mutex_lock(&mesa->lock);
-	if (mesa->sbio_raw_reply) {
-		kvfree_sensitive(mesa->sbio_raw_reply,
-				 12 + MESA_A9_SBIO_RAW_MAX);
-		mesa->sbio_raw_reply = NULL;
-		mesa->sbio_raw_len = 0;
-	}
 	mesa_a9_patch_clear_locked(mesa);
 	mesa_a9_calibration_clear_locked(mesa);
 	mesa_a9_irq_disable_locked(mesa);
@@ -4972,12 +4049,6 @@ static void mesa_a9_shutdown(struct spi_device *spi)
 
 	apple_sep_a9_bio_unregister(mesa);
 	mutex_lock(&mesa->lock);
-	if (mesa->sbio_raw_reply) {
-		kvfree_sensitive(mesa->sbio_raw_reply,
-				 12 + MESA_A9_SBIO_RAW_MAX);
-		mesa->sbio_raw_reply = NULL;
-		mesa->sbio_raw_len = 0;
-	}
 	mesa_a9_patch_clear_locked(mesa);
 	mesa_a9_calibration_clear_locked(mesa);
 	mesa_a9_irq_disable_locked(mesa);

@@ -154,4 +154,134 @@ struct sep_bio_a9_identities {
 #define SEP_BIO_A9_IDENTITIES_GET   _IOR(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
 #define SEP_BIO_A9_IDENTITIES_SET   _IOW(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
 
+/*
+ * Userspace control interface for the Apple A8/A9/A10 Secure Enclave
+ * (/dev/sep-a9). All operations require CAP_SYS_RAWIO.
+ *
+ * The sepOS image is loaded by the kernel via the standard firmware loader
+ * ("apple/sep/sepos.img4") during SEP_A9_BOOT.
+ */
+
+#define SEP_A9_IFACE_VERSION   1U
+#define SEP_A9_IOC_MAGIC       0xB2
+
+#define SEP_A9_MAX_ENDPOINTS   32U
+#define SEP_A9_ART_MAX         4096U
+#define SEP_A9_IM4M_MAX        16384U
+#define SEP_A9_SKS_MAX         65536U
+#define SEP_A9_XART_STORE_MAX  (1024U * 1024U)
+#define SEP_A9_NO_IOS_CONFIRM  "this-device-has-no-ios"
+#define SEP_A9_NO_IOS_LEN      22U
+
+/* struct sep_a9_status.flags */
+#define SEP_A9_ST_RUNNING           (1U << 0)
+#define SEP_A9_ST_BOOT_ATTEMPTED    (1U << 1)
+#define SEP_A9_ST_BOOT_OK           (1U << 2)
+#define SEP_A9_ST_SBIO_READY        (1U << 3)
+#define SEP_A9_ST_XART_NO_IOS       (1U << 4)
+#define SEP_A9_ST_ARTS_MANIFEST_OK  (1U << 5)
+#define SEP_A9_ST_ARTS_LOADED       (1U << 6)
+#define SEP_A9_ST_SAVE_PENDING      (1U << 7)
+#define SEP_A9_ST_SAVE_ABORTED      (1U << 8)
+#define SEP_A9_ST_SAVE_OVERFLOW     (1U << 9)
+#define SEP_A9_ST_SAVE_VALID        (1U << 10)
+#define SEP_A9_ST_SAVE_EXPORTED     (1U << 11)
+#define SEP_A9_ST_SAVE_REPLY_SENT   (1U << 12)
+#define SEP_A9_ST_SAVE_REPLY_TRIED  (1U << 13)
+
+struct sep_a9_status {
+	__u32 version;
+	__u32 flags;
+	__s32 boot_result;
+	__u32 endpoint_count;
+	__u32 save_count;
+	__u32 save_stored;
+	__u32 save_faults;
+	__u32 save_der_len;
+	__u32 save_raw_len;
+	__s32 save_reply_ret;
+	__u32 reserved[6];
+};
+
+struct sep_a9_endpoint_info {
+	__u32 ep;
+	__u8  name[4];
+	__u32 published;
+	__u32 reserved;
+};
+
+struct sep_a9_endpoints {
+	__u32 count;
+	__u32 reserved;
+	struct sep_a9_endpoint_info ep[SEP_A9_MAX_ENDPOINTS];
+};
+
+struct sep_a9_boot {
+	__u32 art_len;
+	__u32 flags;
+	__aligned_u64 art_data;
+};
+
+struct sep_a9_blob {
+	__u32 length;
+	__u32 flags;
+	__aligned_u64 data;
+};
+
+struct sep_a9_no_ios {
+	__u8 confirm[SEP_A9_NO_IOS_LEN];
+	__u8 reserved[2];
+};
+
+struct sep_a9_sks_xfer {
+	__u32 tag;
+	__u32 in_len;
+	__u32 out_len;		/* in: out_data capacity; out: actual reply len */
+	__s32 result;		/* out: 0 on success (errors returned via errno) */
+	__u64 reply_msg;	/* out: 64-bit SEP mailbox reply word */
+	__aligned_u64 in_data;
+	__aligned_u64 out_data;
+};
+
+struct sep_a9_art_save {
+	__u32 generation;	/* out: SAVE request counter */
+	__u32 stored;		/* out: number of 16384-byte SAVE slots */
+	__u32 der_len;		/* out: validated DER length of newest slot */
+	__u32 raw_len;		/* out: raw length of newest slot */
+	__u32 valid;		/* out: 1 if newest slot has valid DER */
+	__u32 data_len;		/* in: buffer capacity; out: bytes written */
+	__aligned_u64 data;
+};
+
+enum {
+	SEP_A9_ART_REPLY_SAVED  = 1,
+	SEP_A9_ART_REPLY_REJECT = 2,
+	SEP_A9_ART_REPLY_ABORT  = 3,
+};
+
+struct sep_a9_art_reply {
+	__u32 action;
+	__u32 generation;	/* > 0 for SAVED; optional expected gen for ABORT */
+};
+
+struct sep_a9_xart_start {
+	__u32 tag;
+	__u32 flags;
+	__u64 cap_query;	/* optional pre-captured capability query (0 = kernel-captured) */
+};
+
+#define SEP_A9_GET_STATUS       _IOR(SEP_A9_IOC_MAGIC, 0x01, struct sep_a9_status)
+#define SEP_A9_GET_ENDPOINTS    _IOR(SEP_A9_IOC_MAGIC, 0x02, struct sep_a9_endpoints)
+#define SEP_A9_BOOT             _IOW(SEP_A9_IOC_MAGIC, 0x03, struct sep_a9_boot)
+#define SEP_A9_START            _IO(SEP_A9_IOC_MAGIC,  0x04)
+#define SEP_A9_ARTS_INIT        _IOW(SEP_A9_IOC_MAGIC, 0x05, struct sep_a9_blob)
+#define SEP_A9_SBIO_INIT        _IO(SEP_A9_IOC_MAGIC,  0x06)
+#define SEP_A9_SET_NO_IOS       _IOW(SEP_A9_IOC_MAGIC, 0x07, struct sep_a9_no_ios)
+#define SEP_A9_SKS_XFER         _IOWR(SEP_A9_IOC_MAGIC, 0x08, struct sep_a9_sks_xfer)
+#define SEP_A9_ART_SAVE_READ    _IOWR(SEP_A9_IOC_MAGIC, 0x09, struct sep_a9_art_save)
+#define SEP_A9_ART_SAVE_REPLY   _IOW(SEP_A9_IOC_MAGIC, 0x0a, struct sep_a9_art_reply)
+#define SEP_A9_XART_START       _IOW(SEP_A9_IOC_MAGIC, 0x0b, struct sep_a9_xart_start)
+#define SEP_A9_XART_STORE_LOAD  _IOW(SEP_A9_IOC_MAGIC, 0x0c, struct sep_a9_blob)
+#define SEP_A9_XART_STORE_SAVE  _IOWR(SEP_A9_IOC_MAGIC, 0x0d, struct sep_a9_blob)
+
 #endif /* _UAPI_LINUX_APPLE_SEP_H */

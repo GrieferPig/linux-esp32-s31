@@ -1,0 +1,27 @@
+What:		/sys/class/misc/sep-a9/running
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only. Prints "1" when the Apple A8/A9/A10 SEP mailbox
+		driver has been armed via SEP_A9_START, or "0" while unarmed.
+
+What:		/sys/class/misc/sep-a9/xart_no_ios
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only. Prints "1" once explicit no-iOS consent has been
+		granted via SEP_A9_SET_NO_IOS, or "0" otherwise.
+
+What:		/sys/class/misc/sep-a9/save_count
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only. Total count of unsolicited legacy T7000 ART SAVE
+		requests received since boot.
+
+What:		/sys/class/misc/sep-a9/save_faults
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only. Total count of legacy T7000 ART SAVE capture or
+		reply faults since boot.

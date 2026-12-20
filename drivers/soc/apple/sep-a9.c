@@ -28,12 +28,13 @@
  * has one absolute deadline.
  *
  * Words that arrive with a tag outside 0xfc..0xff on the selected SBIO async
- * endpoint ('echo EP > sbio') are recorded read-only in a fixed-size ring and
- * never answered. xarm has a separate, explicitly enabled worker below.
+ * endpoint are recorded read-only in a fixed-size ring and never answered.
+ * xarm has a separate, explicitly enabled worker below.
  *
- * Nothing is sent automatically until a debugfs action opts in. Arming,
- * publishing buffers and the first command are explicit writes; xart-ram is a
- * debug-only exception that services later SEP-driven GET/SAVE words from RAM.
+ * Nothing is sent automatically until a privileged /dev/sep-a9 ioctl opts in.
+ * Arming, publishing buffers and transactions are explicit ioctls; xART
+ * responder mode (SEP_A9_XART_START) is consent-gated and services later
+ * SEP-driven GET/SAVE words from RAM.
  *
  * Arming activates the AppleA7IOPV2 wrapper the way AppleA7IOP::start does
  * after setActive(true), but only while the SEP PMGR word is
@@ -41,7 +42,7 @@
  * the driver never writes PMGR, CPU RUN, NMI or reset. Every AP->SEP message
  * is one 64-bit store to +0x4010, as in AppleA7IOPV2::postMailbox. Probe and
  * arm log the PMGR word and SEP +0x28/+0x44/+0xb88 read-only, for comparison
- * with pongoOS peeks. debugfs wake-test runs XNU's endpoint-0 nap wake once.
+ * with pongoOS peeks.
  *
  * SEP->AP messages are popped with the matching single 64-bit load from
  * +0x4038, but only after recv_sts bit 17 says that the FIFO is nonempty.
@@ -57,7 +58,9 @@
 #include <linux/seq_buf.h>
 #include <linux/seq_file.h>
 #include <linux/vmalloc.h>
+#include <linux/firmware.h>
 #include <linux/fs.h>
+#include <linux/rwsem.h>
 #include <linux/iopoll.h>
 #include <linux/jiffies.h>
 #include <linux/mm.h>
@@ -959,98 +962,6 @@ static bool sep_gt_is_protocol_error(int err)
 	}
 }
 
-/*
- * Strict parser for the debugfs 'xfer' line, "EP CMD [HEXBYTES]".
- *
- * EP and CMD are hex without a 0x prefix or sign; the payload is an even number
- * of hex digits, byte by byte, with optional spaces/tabs between bytes and
- * optional trailing whitespace. An odd nibble, a non-hex character, junk after
- * the payload or a field above its limit is -EINVAL, and a payload longer than
- * `max` is -E2BIG; nothing is ever truncated into a "valid" shorter request,
- * which is what the old sscanf/kstrtouint version did.
- *
- * An empty payload (no third field at all) is the legal zero-length request:
- * *len = 0.
- */
-static int sep_hexval(char c)
-{
-	if (c >= '0' && c <= '9')
-		return c - '0';
-	if (c >= 'a' && c <= 'f')
-		return c - 'a' + 10;
-	if (c >= 'A' && c <= 'F')
-		return c - 'A' + 10;
-	return -1;
-}
-
-static bool sep_is_space(char c)
-{
-	return c == ' ' || c == '\t' || c == '\r' || c == '\n';
-}
-
-/* One hex field: at least one digit, <= max, and no junk. */
-static int sep_hex_field(const char **pp, u32 max, u32 *out)
-{
-	const char *p = *pp;
-	u32 v = 0;
-	int d;
-
-	while (sep_is_space(*p))
-		p++;
-	if (sep_hexval(*p) < 0)
-		return -EINVAL;
-	while ((d = sep_hexval(*p)) >= 0) {
-		if (v > 0x0fffffff)
-			return -E2BIG;	/* would not fit in a u32 */
-		v = (v << 4) | (u32)d;
-		p++;
-	}
-	if (v > max)
-		return -EINVAL;
-	*pp = p;
-	*out = v;
-	return 0;
-}
-
-static int sep_xfer_parse(const char *src, u32 max_ep, unsigned int *ep,
-			  unsigned int *cmd, u8 *payload, size_t max,
-			  size_t *len)
-{
-	const char *p = src;
-	size_t n = 0;
-	u32 v;
-	int ret, hi, lo;
-
-	*len = 0;
-	ret = sep_hex_field(&p, max_ep, &v);
-	if (ret)
-		return ret;
-	*ep = v;
-	ret = sep_hex_field(&p, 0xff, &v);
-	if (ret)
-		return ret;
-	*cmd = v;
-
-	for (;;) {
-		while (sep_is_space(*p))
-			p++;
-		if (!*p)
-			break;
-		hi = sep_hexval(*p++);
-		if (hi < 0)
-			return -EINVAL;
-		lo = sep_hexval(*p);
-		if (lo < 0)
-			return -EINVAL;	/* odd nibble, or junk in the payload */
-		p++;
-		if (n >= max)
-			return -E2BIG;
-		payload[n++] = (u8)((hi << 4) | lo);
-	}
-	*len = n;
-	return 0;
-}
-
 /* <<< SEP_GT_CORE_END */
 
 #define SEP_CMD_SBIO_INIT	0x73
@@ -1273,22 +1184,6 @@ static bool sep_arts_save_mark_exported(struct sep_arts_save_state *state,
 	return true;
 }
 
-static int sep_arts_save_export_advance(struct sep_arts_save_state *state,
-					 u32 export_gen, size_t *copied,
-					 size_t before, ssize_t result,
-					 size_t after)
-{
-	if (before != *copied)
-		return -ESPIPE;
-	if (result < 0)
-		return result;
-	if (after != before + (size_t)result)
-		return -EPROTO;
-	*copied = after;
-	sep_arts_save_mark_exported(state, export_gen, after);
-	return 0;
-}
-
 /* saved: the request generation durably persisted by userspace, 0 to reject. */
 static int sep_arts_save_prepare_reply(struct sep_arts_save_state *state,
 				       u32 saved, u64 *reply)
@@ -1437,15 +1332,16 @@ struct sep_boot {
 	u32 count, pings;
 	DECLARE_BITMAP(seen, 256);	/* sep_handle_msg_from_seprom */
 	u32 data[256];
-	bool booted, discovered, wake_attempted;
+	bool booted, discovered;
 };
 
 struct sep_a9 {
 	const struct sep_soc_data *soc;
 	struct sep_boot *boot;		/* synchronous cold path, under cfg_lock */
-	void *upload;
-	size_t upload_size;
-	bool uploading, upload_failed;
+	int boot_result;		/* under lock */
+	bool boot_ok;			/* under lock */
+	bool arts_manifest_ok;		/* under lock */
+	bool arts_loaded;		/* under lock */
 	/* Optional anti-replay token (NVRAM com.apple.System.sep.art), sent before the image. */
 	u8 art[SEP_BOOT_PAGE];
 	size_t art_size;
@@ -1560,17 +1456,14 @@ struct sep_a9 {
 	size_t last_out_len;
 	u8 *last_out;			/* SEP_GT_MAX_TOTAL bytes, devm */
 
-	/* Raw OOL exchange (debugfs rawx), one request at a time, under cfg_lock. */
+	/* Raw OOL exchange (SEP_A9_SKS_XFER), one request at a time, under cfg_lock. */
 	struct completion raw_done;
 	bool raw_waiting;
-	bool raw_busy;			/* one rawx request at a time, under cfg_lock */
+	bool raw_busy;			/* one SKS request at a time, under cfg_lock */
 	int raw_ep;
 	u8 raw_tag;
 	u8 raw_seq;
 	u64 raw_reply;
-	int raw_ret;
-	u8 *raw_buf;
-	size_t raw_len;
 
 	/* One-shot AppleSEPARTStorage MANIFEST request, under cfg_lock. */
 	struct completion arts_done;
@@ -1613,28 +1506,7 @@ struct sep_a9 {
 	struct sep_core_snap arm_snap;
 	struct sep_core_snap arm_after_snap;
 
-	/* nap-wake diagnostic, once per boot */
-	bool wake_waiting;		/* under lock: sep_wake_rx records */
-	bool wake_seen;			/* under lock */
-	u64 wake_msg;			/* first ep 0 op 0x0f/0x15 */
-	ktime_t wake_at;
-	unsigned int wake_ind;		/* indications seen */
-	unsigned int wake_other;	/* any other message in the window */
-	u64 wake_other_first;
-	bool wake_ran;			/* the rest under cfg_lock */
-	int wake_ret;
-	ktime_t wake_t0;		/* first word posted */
-	u32 wake_pmgr;
-	u32 wake_pmgr_after;		/* re-read at the end */
-	int wake_pmgr_after_ret;
-	u32 wake_sts[3];		/* snd_sts: before, after word 1, at the end */
-	bool wake_w1_drained;
-	bool wake_w2_posted;
-	bool wake_w2_drained;
-	s64 wake_w1_us;
-	s64 wake_w2_us;
-
-	/* last AP->SEP drain check (ool, send), under cfg_lock */
+	/* last AP->SEP drain check, under cfg_lock */
 	char drain_what[32];
 	int drain_ret;
 	u32 drain_sts_before;
@@ -1649,7 +1521,12 @@ struct sep_a9 {
 };
 
 /* There is exactly one SEP on these A9 boards. */
+static DECLARE_RWSEM(sep_ctrl_rwsem);
+static DECLARE_WAIT_QUEUE_HEAD(sep_ctrl_wq);
+static struct sep_a9 *sep_ctrl_sep;
 static struct sep_a9 *sep_a9_instance;
+static bool sep_a9_no_ios_flag;
+static bool sep_a9_single_user_store;
 
 static void sep_wrap_snapshot(struct sep_a9 *sep, u32 *v)
 {
@@ -2007,6 +1884,7 @@ static void sep_arts_save_rx(struct sep_a9 *sep, u8 ep, u64 msg)
 				 sep->arts_save.record[0].valid ? "valid" : "invalid",
 				 sep->arts_save.record[0].der_len);
 		}
+		wake_up_all(&sep_ctrl_wq);
 	}
 }
 
@@ -2047,45 +1925,6 @@ static void sep_arts_rx(struct sep_a9 *sep, u64 msg)
 	sep->arts_result = SEP_ARTS_REPLY;
 	sep->arts_waiting = false;
 	complete(&sep->arts_done);
-}
-
-/*
- * During a wake test: ep 0 op 0x0f or 0x15 is the indication the XNU mailbox
- * drain callback wakes its waiter for. Anything else is counted, first one
- * kept. Called with sep->lock held.
- */
-static void sep_wake_rx(struct sep_a9 *sep, u64 msg)
-{
-	u8 op = SEP_MSG_GET_OP(msg);
-
-	if (!sep->wake_waiting)
-		return;
-
-	if (SEP_MSG_GET_EP(msg) == 0 &&
-	    (op == SEP_OP_NAP_AWAKE || op == SEP_OP_OS_ACTIVE)) {
-		if (!sep->wake_ind++) {
-			sep->wake_msg = msg;
-			sep->wake_at = ktime_get();
-			sep->wake_seen = true;
-		}
-		return;
-	}
-	if (!sep->wake_other++)
-		sep->wake_other_first = msg;
-}
-
-/* Verdict of the last wake test. Called with cfg_lock held. */
-static const char *sep_wake_result(const struct sep_a9 *sep)
-{
-	if (!sep->wake_ran)
-		return "never";
-	if (sep->wake_ret == -ETIMEDOUT)
-		return "word1-stuck";
-	if (sep->wake_seen)
-		return "wake";
-	if (sep->wake_ret == -ENODATA)
-		return "no-wake";
-	return "error";
 }
 
 static void sep_xart_wipe_private_locked(struct sep_a9 *sep)
@@ -2355,7 +2194,6 @@ static int sep_drain_capture(struct sep_a9 *sep, struct sep_boot *boot)
 		msg = sep_read_msg(sep);
 		if (boot)
 			sep_boot_rx(boot, msg);
-		sep_wake_rx(sep, msg);
 		if (SEP_MSG_GET_EP(msg) == SEP_EP_DISCOVERY) {
 			sep_discovery_rx(sep, msg);
 		} else {
@@ -2421,10 +2259,8 @@ static void sep_poll_work(struct work_struct *work)
 	schedule_delayed_work(&sep->poll, usecs_to_jiffies(sep->poll_us));
 }
 
-/* Runtime traffic and the post-discovery wake use a single 64-bit store.
- * Only the ROM handshake opts into the Pongo split32 transport.
- */
-enum sep_tx_mode { SEP_TX_NORMAL, SEP_TX_BOOT_SPLIT, SEP_TX_BOOT_WAKE };
+/* Runtime traffic uses a single 64-bit store; ROM handshake uses split32. */
+enum sep_tx_mode { SEP_TX_NORMAL, SEP_TX_BOOT_SPLIT };
 
 static noinline int sep_post_word(struct sep_a9 *sep, u64 msg,
 				  enum sep_tx_mode mode)
@@ -2439,12 +2275,9 @@ static noinline int sep_post_word(struct sep_a9 *sep, u64 msg,
 
 	mutex_lock(&sep->tx_lock);
 	if (mode != SEP_TX_NORMAL) {
-		/* Pongo sep_msg64_cmd rechecks EMPTY at the store. Boot
-		 * handshake words only require room (mailbox_write_split32).
-		 */
+		/* Boot handshake words require FIFO room (mailbox_write_split32). */
 		sts = readl(sep->mbox + SEP_MBOX_SND_STS);
-		ret = (sts & SEP_MBOX_STS_FULL) ||
-		      (mode == SEP_TX_BOOT_WAKE && !(sts & SEP_MBOX_STS_EMPTY));
+		ret = !!(sts & SEP_MBOX_STS_FULL);
 	} else {
 		/* Poll FIFO readiness outside sep->lock so RX is never stalled. */
 		ret = readl_poll_timeout(sep->mbox + SEP_MBOX_SND_STS, sts,
@@ -2697,6 +2530,16 @@ static void sep_xart_work(struct work_struct *work)
 			ret = -EBADMSG;
 	}
 
+	/*
+	 * Wipe the shared receive buffer before sending the response so the
+	 * SEP cannot race by writing its next request into e->recv.
+	 */
+	if (e && (save || locker) && e->recv) {
+		memzero_explicit(e->recv, e->recv_len);
+		dcache_clean_poc((unsigned long)e->recv,
+				 (unsigned long)e->recv + e->recv_len);
+	}
+
 	if (!ret) {
 		before = readl(sep->mbox + SEP_MBOX_SND_STS);
 		ret = sep_xart_commit_response(sep,
@@ -2760,11 +2603,6 @@ out_locked:
 	if (store_changed)
 		sep_bio_event("SEP_XART_DIRTY=1");
 
-	if (e && save && e->recv) {
-		memzero_explicit(e->recv, e->recv_len);
-		dcache_clean_poc((unsigned long)e->recv,
-				 (unsigned long)e->recv + e->recv_len);
-	}
 	if (e && get && ret && !committed && e->send) {
 		memzero_explicit(e->send, e->send_len);
 		dcache_clean_poc((unsigned long)e->send,
@@ -3477,9 +3315,7 @@ out:
 
 bool apple_sep_a9_no_ios_consented(void)
 {
-	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
-
-	return sep && READ_ONCE(sep->xart_no_ios);
+	return READ_ONCE(sep_a9_no_ios_flag);
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_no_ios_consented);
 
@@ -3487,22 +3323,29 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 			       void *output, size_t output_capacity,
 			       size_t *output_len, u32 *sep_status)
 {
-	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
+	struct sep_a9 *sep;
 	int ep, ret;
 
 	if (!output_len || !sep_status)
 		return -EINVAL;
 	*output_len = 0;
 	*sep_status = 0;
-	if (!sep)
-		return -ENODEV;
-	if (READ_ONCE(sep->xart_exclusive))
-		return -EBUSY;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_a9_instance;
+	if (!sep) {
+		ret = -ENODEV;
+		goto out_rwsem;
+	}
+	if (READ_ONCE(sep->xart_exclusive)) {
+		ret = -EBUSY;
+		goto out_rwsem;
+	}
 
 	/*
 	 * cfg_lock is the mailbox-wide transaction lock.  Read the selected
 	 * endpoint and readiness under the RX lock, then keep cfg_lock across the
-	 * complete multi-chunk transaction exactly like debugfs xfer does.
+	 * complete multi-chunk transaction.
 	 */
 	mutex_lock(&sep->cfg_lock);
 	if (sep->xart_exclusive) {
@@ -3521,6 +3364,8 @@ int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 			      output_capacity, output_len, sep_status, false);
 out:
 	mutex_unlock(&sep->cfg_lock);
+out_rwsem:
+	up_read(&sep_ctrl_rwsem);
 	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_transfer);
@@ -3528,28 +3373,41 @@ EXPORT_SYMBOL_GPL(apple_sep_a9_sbio_transfer);
 static int sep_sbio_notifications(struct apple_sep_a9_notification *notification,
 				  u32 accepted_tags)
 {
-	struct sep_a9 *sep = READ_ONCE(sep_a9_instance);
+	struct sep_a9 *sep;
 	struct sep_notify *queued;
 	int ret = 0;
 
 	if (notification)
 		memset(notification, 0, sizeof(*notification));
-	if (!sep)
-		return -ENODEV;
-	if (READ_ONCE(sep->xart_exclusive))
-		return -EBUSY;
 	/*
 	 * Readiness queries (notification == NULL, including 0444 sysfs reads)
 	 * must never sleep or abort a pending ART SAVE; active consumers wait.
 	 */
 	if (notification) {
+		down_read(&sep_ctrl_rwsem);
+	} else {
+		if (!down_read_trylock(&sep_ctrl_rwsem))
+			return -EBUSY;
+	}
+	sep = sep_a9_instance;
+	if (!sep) {
+		ret = -ENODEV;
+		goto out_rwsem;
+	}
+	if (READ_ONCE(sep->xart_exclusive)) {
+		ret = -EBUSY;
+		goto out_rwsem;
+	}
+	if (notification) {
 		ret = sep_arts_wait_pending(sep);
 		if (ret)
-			return ret;
+			goto out_rwsem;
 		mutex_lock(&sep->lock);
 	} else {
-		if (!mutex_trylock(&sep->lock))
-			return -EBUSY;
+		if (!mutex_trylock(&sep->lock)) {
+			ret = -EBUSY;
+			goto out_rwsem;
+		}
 	}
 	if (sep->xart_exclusive) {
 		ret = -EBUSY;
@@ -3615,6 +3473,8 @@ static int sep_sbio_notifications(struct apple_sep_a9_notification *notification
 	sep->notify_count--;
 out:
 	mutex_unlock(&sep->lock);
+out_rwsem:
+	up_read(&sep_ctrl_rwsem);
 	return ret;
 }
 
@@ -3864,206 +3724,6 @@ static const struct file_operations sep_dbg_endpoints_fops = {
 	.read = sep_dbg_endpoints_read,
 };
 
-/*
- * Declare an advertisement by hand, from a pongoOS log of the 0xfd messages
- * (all numbers hex):
- *
- *	echo "ID NAME IN_MIN IN_MAX OUT_MIN OUT_MAX" > advertise
- *	echo "raw ID NAME_WORD OOL_WORD" > advertise
- *
- * e.g. "10 xars 8 8 8 8" or, copying the two data words of
- * "ep=fd op=0 param=10 data=78617273" / "ep=fd op=1 param=10 data=8080808",
- * "raw 10 78617273 8080808". This only fills the table; nothing is sent.
- * A value the mailbox already delivered can't be overridden.
- */
-static ssize_t sep_dbg_advertise_write(struct file *file,
-				       const char __user *ubuf, size_t count,
-				       loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int id, word, ool, v[4];
-	u8 a, b, c, d;
-	char buf[96], str[8];
-	struct sep_ep *e;
-	int ret = 0, i;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-
-	if (sscanf(buf, "raw %x %x %x", &id, &word, &ool) == 3) {
-		if (!sep_fourcc(word, str))
-			return -EINVAL;
-	} else if (sscanf(buf, "%x %7s %x %x %x %x", &id, str, &v[0], &v[1],
-			  &v[2], &v[3]) == 6) {
-		if (strlen(str) != 4)
-			return -EINVAL;
-		word = 0;
-		for (i = 0; i < 4; i++) {
-			if (str[i] < 0x20 || str[i] > 0x7e || v[i] > 0xff)
-				return -EINVAL;
-			word = word << 8 | (u8)str[i];
-		}
-		ool = v[0] | v[1] << 8 | v[2] << 16 | v[3] << 24;
-	} else {
-		return -EINVAL;
-	}
-	if (id > SEP_EP_CLIENT_MAX)
-		return -EINVAL;
-	sep_ool_word(ool, &a, &b, &c, &d);
-
-	mutex_lock(&sep->lock);
-	if (sep->xart_exclusive) {
-		mutex_unlock(&sep->lock);
-		return -EBUSY;
-	}
-	e = &sep->eps[id];
-	if (e->published) {
-		ret = -EBUSY;
-	} else if ((e->has_name && !e->name_manual && e->name != word) ||
-		   (e->has_ool && !e->ool_manual &&
-		    (e->in_min != a || e->in_max != b ||
-		     e->out_min != c || e->out_max != d))) {
-		ret = -EEXIST;	/* disagrees with what the mailbox delivered */
-	} else {
-		if (!e->has_name || e->name_manual) {
-			e->name = word;
-			e->has_name = true;
-			e->name_manual = true;
-		}
-		if (!e->has_ool || e->ool_manual) {
-			e->in_min = a;
-			e->in_max = b;
-			e->out_min = c;
-			e->out_max = d;
-			e->has_ool = true;
-			e->ool_manual = true;
-		}
-		if (word == SEP_NAME_XARM)
-			sep_xart_scrub_log_ep_locked(sep, id, true);
-	}
-	mutex_unlock(&sep->lock);
-
-	if (ret)
-		return ret;
-	dev_info(sep->dev, "ep %#04x: declared '%s' OOL in [%u,%u] out [%u,%u] pages\n",
-		 id, str, a, b, c, d);
-	return count;
-}
-
-static const struct file_operations sep_dbg_advertise_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_advertise_write,
-};
-
-/*
- * Raw bring-up interface:
- *	echo "ep tag op param data" > send	(all hex, one message)
- *	send a message to an endpoint without any framing assumptions
- * After a successful write the AP->SEP FIFO is watched for up to 1 s and the
- * result logged (dmesg, debugfs fifo); the write itself still succeeds, since
- * the word is queued either way.
- */
-static ssize_t sep_dbg_send_write(struct file *file, const char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int ep, tag, op, param, data;
-	char buf[64];
-	u32 before;
-	int ret;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-
-	if (sscanf(buf, "%x %x %x %x %x", &ep, &tag, &op, &param, &data) != 5)
-		return -EINVAL;
-	if (ep > 0xff || tag > 0xff || op > 0xff || param > 0xff)
-		return -EINVAL;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_exclusive) {
-		ret = -EBUSY;
-	} else if (!sep->running) {
-		ret = -ENXIO;
-	} else {
-		ret = sep_ep_policy_check(sep, ep, true, op, true, true);
-		if (!ret) {
-			before = readl(sep->mbox + SEP_MBOX_SND_STS);
-			ret = sep_send_raw(sep, ep, tag, op, param, data);
-			if (!ret)
-				sep_tx_drain(sep, before,
-					     "send ep %#04x tag %#04x",
-					     ep, tag);
-		}
-	}
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static const struct file_operations sep_dbg_send_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_send_write,
-};
-
-/*
- * OOL buffer bring-up:
- *	echo "EP SEND_SIZE RECV_SIZE" > ool	(all hex, e.g. "10 8000 8000")
- * The endpoint needs a complete advertisement and each size must be a 4 KiB
- * multiple inside its advertised range ("in" = send, "out" = receive). The
- * buffers are published through 'cntl' and kept for the lifetime of the
- * driver; sepOS accepts one binding per endpoint. The write fails with
- * -ETIMEDOUT if the four control words are not consumed within 1 s.
- */
-static ssize_t sep_dbg_ool_write(struct file *file, const char __user *ubuf,
-				 size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int ep, send_len, recv_len;
-	char buf[64];
-	int ret;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-
-	if (sscanf(buf, "%x %x %x", &ep, &send_len, &recv_len) != 3 ||
-	    ep > SEP_EP_CLIENT_MAX)
-		return -EINVAL;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_exclusive)
-		ret = -EBUSY;
-	else
-		ret = sep->running ? sep_ep_alloc(sep, ep, send_len, recv_len) : -ENXIO;
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static const struct file_operations sep_dbg_ool_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_ool_write,
-};
-
 static int sep_find_named_ep(struct sep_a9 *sep, u32 name)
 {
 	unsigned int i;
@@ -4082,267 +3742,6 @@ static int sep_find_named_ep(struct sep_a9 *sep, u32 name)
 	mutex_unlock(&sep->lock);
 	return found;
 }
-
-/*
- * The RAM responder serves a store that Linux owns.  sepOS rolls its EEPROM
- * nonce when it saves into that store, and the record iOS keeps in its own
- * store can then never be opened again: an installed iOS boot-loops until an
- * erase restore.  So the responder is locked until userspace states that
- * there is no iOS to lose:
- *	printf this-device-has-no-ios > xart-no-ios
- * Only that exact string is accepted and the override lasts until reboot.
- */
-static ssize_t sep_dbg_xart_no_ios_write(struct file *file,
-					 const char __user *ubuf, size_t count,
-					 loff_t *ppos)
-{
-	static const char consent[] = "this-device-has-no-ios";
-	struct sep_a9 *sep = file->private_data;
-	char buf[sizeof(consent)];
-	int ret = 0;
-
-	if (*ppos || count != sizeof(consent) - 1)
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	if (memcmp(buf, consent, count))
-		return -EINVAL;
-
-	mutex_lock(&sep->cfg_lock);
-	mutex_lock(&sep->lock);
-	if (sep->xart_ran && !sep->xart_no_ios) {
-		ret = -EBUSY;
-	} else if (!sep->xart_no_ios) {
-		WRITE_ONCE(sep->xart_no_ios, true);
-		dev_warn(sep->dev,
-			 "xart-no-ios: override set; a Linux-owned xART store makes an installed iOS unbootable\n");
-	}
-	mutex_unlock(&sep->lock);
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static const struct file_operations sep_dbg_xart_no_ios_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_xart_no_ios_write,
-};
-
-/* cfg_lock serialises this one-shot responder against every active sender. */
-/*
- * Explicit debug-only capability-1 opt-in:
- *	echo "EP TAG" > xart-ram
- * EP/TAG must identify the exact zeroed opcode-0x0e query already observed in
- * this boot.  OOL publication remains a separate deliberate debugfs action.
- * Fails with -EPERM unless xart-no-ios was written first.
- */
-static ssize_t sep_dbg_xart_ram_write(struct file *file,
-				      const char __user *ubuf, size_t count,
-				      loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	struct sep_xart_word request;
-	unsigned int ep, tag;
-	unsigned long long seen = 0;
-	char buf[48];
-	u64 raw = 0;
-	u32 before;
-	int named;
-	int ret = 0;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (!count || count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-	/*
-	 * Optional third field: the capability query word as captured before
-	 * Linux started.  pongoOS drains it, so Linux never receives it itself.
-	 */
-	if (sscanf(buf, "%x %x %llx", &ep, &tag, &seen) < 2 ||
-	    ep > SEP_EP_CLIENT_MAX || tag > 0xff)
-		return -EINVAL;
-
-	mutex_lock(&sep->cfg_lock);
-	if (!sep->xart_no_ios) {
-		ret = -EPERM;
-		goto out;
-	}
-	if (!sep->running || sep->xart_ran) {
-		ret = sep->running ? -EALREADY : -ENXIO;
-		goto out;
-	}
-	named = sep_find_named_ep(sep, SEP_NAME_XARM);
-	if (named != ep) {
-		ret = named < 0 ? named : -EINVAL;
-		goto out;
-	}
-
-	mutex_lock(&sep->lock);
-	if (!sep->eps[ep].published || !sep->eps[ep].send ||
-	    !sep->eps[ep].recv ||
-	    sep->eps[ep].send_len < SEP_XART_OOL_SIZE ||
-	    sep->eps[ep].recv_len < SEP_XART_OOL_SIZE) {
-		ret = -ENODEV;
-		goto out_lock;
-	}
-	if (!sep->xart_cap_matches && seen &&
-	    sep_xart_is_capability_query(seen, ep)) {
-		sep->xart_cap_query = seen;
-		sep->xart_cap_matches = 1;
-	}
-	if (sep->xart_cap_matches != 1) {
-		ret = sep->xart_cap_matches ? -EEXIST : -ENOENT;
-		goto out_lock;
-	}
-	raw = sep->xart_cap_query;
-	sep_xart_unpack(raw, &request);
-	if (request.ep != ep || request.tag != tag) {
-		ret = -ENOENT;
-		goto out_lock;
-	}
-	sep->xart_ep = ep;
-	sep->xart_generation++;
-	sep->xart_enabled = true;
-	sep->xart_ran = true;
-	sep->xart_stopped = false;
-	sep->xart_phase = SEP_XART_EXPECT_MISS;
-	sep->xart_saved_len = 0;
-	sep->xart_final_len = 0;
-	sep->xart_final_verified = false;
-	sep->xart_cleanup_confirmed = false;
-	/* The validated capability query must not survive opt-in in the raw ring. */
-	sep_xart_scrub_log_locked(sep);
-	sep->xart_cap_query = 0;
-	sep->xart_cap_matches = 0;
-out_lock:
-	mutex_unlock(&sep->lock);
-	if (ret)
-		goto out;
-
-	sep_xart_unpack(raw, &request);
-	request.flags = 1;
-	before = readl(sep->mbox + SEP_MBOX_SND_STS);
-	ret = sep_send_word(sep, sep_xart_response(&request,
-						   SEP_XART_RESULT_OK, 0));
-	if (!ret)
-		ret = sep_tx_drain(sep, before, "xart-ram capability-1");
-	if (ret) {
-		mutex_lock(&sep->lock);
-		sep_xart_stop_locked(sep);
-		mutex_unlock(&sep->lock);
-	} else {
-		dev_info(sep->dev,
-			 "xart-ram: HAZARDOUS one-shot capability-1 responder enabled; locker operations safe-stop\n");
-	}
-out:
-	memzero_explicit(&request, sizeof(request));
-	memzero_explicit(&raw, sizeof(raw));
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static ssize_t sep_dbg_xart_ram_read(struct file *file, char __user *ubuf,
-				     size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	char buf[320];
-	int len;
-
-	if (!mutex_trylock(&sep->lock))
-		return -EBUSY;
-	len = scnprintf(buf, sizeof(buf),
-			"opted_in=%u enabled=%u stopped=%u pending=%u cleanup=%u ep=%02x ok=%u faults=%u store=user:%u,sep:%u\n"
-			"transcript=get-miss:%u,save-user:%u,save-sep:%u,get-hit:%u phase=%u saved_len=%u final_len=%u final_verified=%u\n",
-			sep->xart_ran, sep->xart_enabled, sep->xart_stopped,
-			sep->xart_pending, sep->xart_cleanup_confirmed,
-			sep->xart_ep, sep->xart_ok,
-			sep->xart_faults, sep->xart_record_valid[0],
-			sep->xart_record_valid[1], sep->xart_get_miss,
-			sep->xart_save_user, sep->xart_save_sep,
-			sep->xart_get_hit, sep->xart_phase, sep->xart_saved_len,
-			sep->xart_final_len, sep->xart_final_verified);
-	mutex_unlock(&sep->lock);
-	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
-}
-
-static const struct file_operations sep_dbg_xart_ram_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_xart_ram_read,
-	.write = sep_dbg_xart_ram_write,
-};
-
-/*
- * Binary write of the IM4M DER into the already-published arts AP->SEP OOL
- * buffer.  It only stages bytes; arts-start is the separate commit point.
- */
-static ssize_t sep_dbg_arts_manifest_write(struct file *file,
-					   const char __user *ubuf, size_t count,
-					   loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	struct sep_ep *e;
-	loff_t off = *ppos;
-	int ep, ret = 0;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (!count)
-		return 0;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_exclusive) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (!sep->running) {
-		ret = -ENXIO;
-		goto out;
-	}
-	if (sep->arts_ran) {
-		ret = -EALREADY;
-		goto out;
-	}
-	ep = sep_find_named_ep(sep, SEP_NAME_ARTS);
-	if (ep < 0) {
-		ret = ep == -1 ? -ENOENT : ep;
-		goto out;
-	}
-	e = &sep->eps[ep];
-	if (!e->published || !e->send || e->send_len != SEP_ARTS_OOL_SIZE) {
-		ret = -ENODEV;
-		goto out;
-	}
-	if (off < 0 || off != sep->arts_manifest_len ||
-	    count > e->send_len - off) {
-		ret = -EINVAL;
-		goto out;
-	}
-	if (copy_from_user(e->send + off, ubuf, count)) {
-		ret = -EFAULT;
-		goto out;
-	}
-	dcache_clean_poc((unsigned long)e->send + off,
-			 (unsigned long)e->send + off + count);
-	sep->arts_manifest_len += count;
-	*ppos += count;
-	dev_info(sep->dev, "arts ep %#04x: staged IM4M bytes %#zx/%#zx\n",
-		 ep, sep->arts_manifest_len, e->send_len);
-out:
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static const struct file_operations sep_dbg_arts_manifest_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_arts_manifest_write,
-};
 
 static int sep_arts_manifest_start(struct sep_a9 *sep)
 {
@@ -4428,63 +3827,6 @@ cancel:
 		 ep, ret);
 	return ret;
 }
-
-static ssize_t sep_dbg_arts_start_write(struct file *file,
-					const char __user *ubuf, size_t count,
-					loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	char buf[8];
-	unsigned int on;
-	int ret;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (count >= sizeof(buf) || copy_from_user(buf, ubuf, count))
-		return -EINVAL;
-	buf[count] = '\0';
-	if (kstrtouint(strim(buf), 0, &on) || on != 1)
-		return -EINVAL;
-	mutex_lock(&sep->cfg_lock);
-	ret = sep->xart_exclusive ? -EBUSY : sep_arts_manifest_start(sep);
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static ssize_t sep_dbg_arts_start_read(struct file *file, char __user *ubuf,
-				       size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	char buf[320];
-	ssize_t len;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_exclusive) {
-		mutex_unlock(&sep->cfg_lock);
-		return -EBUSY;
-	}
-	len = scnprintf(buf, sizeof(buf),
-			"ran=%d result=%u ret=%d ep=%d manifest_len=%zu\n"
-			"reply tag=%02x op=%02x param=%02x data=%08x raw=%016llx after_us=%lld\n",
-			sep->arts_ran, sep->arts_result, sep->arts_ret,
-			sep->arts_ep, sep->arts_manifest_len,
-			sep->arts_reply_tag, sep->arts_reply_op,
-			sep->arts_reply_param, sep->arts_reply_data,
-			sep->arts_reply_raw, sep->arts_reply_us);
-	mutex_unlock(&sep->cfg_lock);
-	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
-}
-
-static const struct file_operations sep_dbg_arts_start_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_arts_start_read,
-	.write = sep_dbg_arts_start_write,
-};
 
 /*
  * One-shot ART_LOAD (tag 2, op 2) staging the same ART DER the ROM already
@@ -4573,180 +3915,6 @@ cancel:
 	return ret;
 }
 
-/* echo 1 > arts-load: run the one ART_LOAD. Fails with ENXIO (unarmed),
- * EALREADY (already run), ENODATA (no MANIFEST, or no boot-art ART staged),
- * EPROTO (the MANIFEST failed), ENOENT/ENODEV (arts endpoint missing or its
- * OOL not published at 0x4000), EBUSY (AP->SEP FIFO not empty), ETIMEDOUT or
- * EIO (no reply / SEP rejected), in that order of preference.
- */
-static ssize_t sep_dbg_arts_load_write(struct file *file, const char __user *ubuf,
-				   size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	char buf[8];
-	unsigned int on;
-	int ret;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (count >= sizeof(buf) || copy_from_user(buf, ubuf, count))
-		return -EINVAL;
-	buf[count] = '\0';
-	if (kstrtouint(strim(buf), 0, &on) || on != 1)
-		return -EINVAL;
-	mutex_lock(&sep->cfg_lock);
-	ret = sep->xart_exclusive ? -EBUSY : sep_arts_load_start(sep);
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static ssize_t sep_dbg_arts_load_read(struct file *file, char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	char buf[256];
-	int ep, len;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	mutex_lock(&sep->cfg_lock);
-	ep = sep->arts_ran ? sep->arts_ep : -1;
-	len = scnprintf(buf, sizeof(buf),
-			"ran=%d result=%u ret=%d ep=%d art_len=%zu\n"
-			"reply param=%02x raw=%016llx after_us=%lld\n",
-			sep->arts_load_ran, sep->arts_load_result,
-			sep->arts_load_ret, ep, sep->art_size,
-			sep->arts_load_reply_param, sep->arts_load_reply_raw,
-			sep->arts_load_reply_us);
-	mutex_unlock(&sep->cfg_lock);
-	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
-}
-
-static const struct file_operations sep_dbg_arts_load_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_arts_load_read,
-	.write = sep_dbg_arts_load_write,
-};
-
-static ssize_t sep_dbg_arts_save_status_read(struct file *file,
-					     char __user *ubuf, size_t count,
-					     loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	struct sep_arts_save_record *record;
-	char buf[384];
-	int len;
-
-	mutex_lock(&sep->lock);
-	record = sep->arts_save.stored ?
-		 &sep->arts_save.record[sep->arts_save.stored - 1] : NULL;
-	len = scnprintf(buf, sizeof(buf),
-			"pending=%u stored=%u overflow=%u last_valid=%u last_exported=%u last_raw_len=%zu last_der_len=%zu requests=%u faults=%u last_tag=%#x last_data=%#x reply_attempted=%u reply_sent=%u aborted=%u reply_ret=%d\n",
-			sep->arts_save.pending, sep->arts_save.stored,
-			sep->arts_save.overflow, record ? record->valid : 0,
-			record ? record->exported : 0,
-			record ? record->raw_len : 0,
-			record ? record->der_len : 0, sep->arts_save.count,
-			sep->arts_save.faults,
-			record ? SEP_MSG_GET_TAG(record->request) : 0,
-			record ? SEP_MSG_GET_DATA(record->request) : 0,
-			sep->arts_save.reply_attempted,
-			sep->arts_save.replied, sep->arts_save.aborted,
-			sep->arts_save.reply_ret);
-	mutex_unlock(&sep->lock);
-	return simple_read_from_buffer(ubuf, count, ppos, buf, len);
-}
-
-static const struct file_operations sep_dbg_arts_save_status_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_arts_save_status_read,
-};
-
-struct sep_arts_save_file {
-	struct sep_a9 *sep;
-	size_t copied;
-	u32 generation;
-};
-
-static int sep_dbg_arts_save_open(struct inode *inode, struct file *file)
-{
-	struct sep_arts_save_file *export;
-
-	export = kzalloc(sizeof(*export), GFP_KERNEL);
-	if (!export)
-		return -ENOMEM;
-	export->sep = inode->i_private;
-	file->private_data = export;
-	return nonseekable_open(inode, file);
-}
-
-static int sep_dbg_arts_save_release(struct inode *inode, struct file *file)
-{
-	kfree_sensitive(file->private_data);
-	return 0;
-}
-
-/* Root-only binary export of all captured raw ART pages. Reading never replies. */
-static ssize_t sep_dbg_arts_save_read(struct file *file, char __user *ubuf,
-				      size_t count, loff_t *ppos)
-{
-	struct sep_arts_save_file *export = file->private_data;
-	struct sep_a9 *sep = export->sep;
-	size_t before;
-	ssize_t ret;
-	u8 *copy;
-	size_t length;
-
-	mutex_lock(&sep->lock);
-	if (!sep->arts_save.pending) {
-		ret = -ENODATA;
-		goto out_unlock;
-	}
-	if (!sep->arts_save.stored) {
-		ret = -ENODATA;
-		goto out_unlock;
-	}
-	if (!export->generation)
-		export->generation = sep->arts_save.count;
-	else if (export->generation != sep->arts_save.count) {
-		ret = -ESTALE;
-		goto out_unlock;
-	}
-	if (*ppos != export->copied) {
-		ret = -ESPIPE;
-		goto out_unlock;
-	}
-	length = sep->arts_save.stored * SEP_ARTS_OOL_SIZE;
-	copy = kmemdup(sep->arts_save.art, length, GFP_KERNEL);
-	mutex_unlock(&sep->lock);
-	if (!copy)
-		return -ENOMEM;
-	before = *ppos;
-	ret = simple_read_from_buffer(ubuf, count, ppos, copy, length);
-	kfree_sensitive(copy);
-	mutex_lock(&sep->lock);
-	sep_arts_save_export_advance(&sep->arts_save, export->generation,
-				     &export->copied, before, ret, *ppos);
-	mutex_unlock(&sep->lock);
-	return ret;
-
-out_unlock:
-	mutex_unlock(&sep->lock);
-	return ret;
-}
-
-static const struct file_operations sep_dbg_arts_save_fops = {
-	.owner = THIS_MODULE,
-	.open = sep_dbg_arts_save_open,
-	.release = sep_dbg_arts_save_release,
-	.read = sep_dbg_arts_save_read,
-	.llseek = noop_llseek,
-};
-
 /*
  * Answer the newest SAVE: "saved N" once userspace has durably stored the ART
  * of request N and read it back, "reject" when it was not persisted. Positive
@@ -4826,46 +3994,10 @@ static int sep_arts_save_abort_locked(struct sep_a9 *sep, u32 expected_gen)
 
 	mutex_lock(&sep->lock);
 	ret = sep_arts_save_abort(&sep->arts_save, expected_gen);
+	wake_up_all(&sep_ctrl_wq);
 	mutex_unlock(&sep->lock);
 	return ret;
 }
-
-static ssize_t sep_dbg_arts_save_reject_write(struct file *file,
-					       const char __user *ubuf,
-					       size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	char buf[16];
-	u32 saved;
-	int ret;
-
-	if (!count || count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-	if (!strcmp(strim(buf), "reject")) {
-		ret = sep_arts_save_answer(sep, 0);
-		return ret ? ret : count;
-	}
-	if (str_has_prefix(buf, "saved ")) {
-		if (kstrtouint(buf + 6, 10, &saved) || !saved)
-			return -EINVAL;
-		ret = sep_arts_save_answer(sep, saved);
-		return ret ? ret : count;
-	}
-	if (!strcmp(strim(buf), "abort")) {
-		ret = sep_arts_save_abort_locked(sep, 0);
-		return ret ? ret : count;
-	}
-	return -EINVAL;
-}
-
-static const struct file_operations sep_dbg_arts_save_reject_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_arts_save_reject_write,
-};
 
 /*
  * Raw OOL exchange for endpoints that do not use the GenericTransfer header
@@ -4934,337 +4066,10 @@ static int sep_raw_wait(struct sep_a9 *sep)
 				return -ETIMEDOUT;
 			slice = msecs_to_jiffies(min_t(s64, left_ms, 50));
 		}
-		{
-			long w = wait_for_completion_interruptible_timeout(
-					&sep->raw_done, max(1UL, slice));
-
-			if (w < 0)
-				return -EINTR;
-			if (w > 0)
-				return 0;
-		}
+		if (wait_for_completion_timeout(&sep->raw_done, max(1UL, slice)))
+			return 0;
 	}
 }
-
-static ssize_t sep_dbg_rawx_write(struct file *file, const char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	struct sep_ep *e;
-	u8 hdr[4];
-	size_t len, rlen;
-	u32 before;
-	int ret;
-
-	if (count < sizeof(hdr) || *ppos)
-		return -EINVAL;
-	if (copy_from_user(hdr, ubuf, sizeof(hdr)))
-		return -EFAULT;
-	len = count - sizeof(hdr);
-	if (hdr[0] > SEP_EP_CLIENT_MAX || (hdr[1] & 0x80) || len > 0xffff)
-		return -EINVAL;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->raw_busy) {
-		mutex_unlock(&sep->cfg_lock);
-		return -EBUSY;
-	}
-	sep->raw_busy = true;
-	sep->raw_len = 0;
-	sep->raw_reply = 0;
-	if (!sep->running) {
-		ret = -ENXIO;
-		goto out;
-	}
-	e = &sep->eps[hdr[0]];
-	if (!e->published || !e->send || !e->recv || len > e->send_len) {
-		ret = -ENODEV;
-		goto out;
-	}
-	ret = sep_arts_wait_pending(sep);
-	if (ret)
-		goto out;
-	if (!sep->raw_buf) {
-		sep->raw_buf = devm_kzalloc(sep->dev, 0x10000, GFP_KERNEL);
-		if (!sep->raw_buf) {
-			ret = -ENOMEM;
-			goto out;
-		}
-	}
-	if (copy_from_user(e->send, ubuf + sizeof(hdr), len)) {
-		ret = -EFAULT;
-		goto out;
-	}
-	/*
-	 * Validate policy against the single immutable kernel copy in e->send.
-	 * Pass allow_readonly_sbio=false because rawx payload byte 0 is not an
-	 * SBIO command opcode; on T7000 rawx to sbio requires xart-no-ios.
-	 */
-	ret = sep_ep_policy_check(sep, hdr[0], len > 0,
-				  len ? ((const u8 *)e->send)[0] : 0,
-				  true, false);
-	if (ret) {
-		if (len)
-			memzero_explicit(e->send, len);
-		goto out;
-	}
-	dcache_clean_poc((unsigned long)e->send, (unsigned long)e->send + len);
-	before = readl(sep->mbox + SEP_MBOX_SND_STS);
-	if (!(before & SEP_MBOX_STS_EMPTY)) {
-		ret = -EBUSY;
-		goto out;
-	}
-	reinit_completion(&sep->raw_done);
-	mutex_lock(&sep->lock);
-	sep->raw_ep = hdr[0];
-	sep->raw_tag = hdr[1];
-	sep->raw_seq++;
-	sep->raw_waiting = true;
-	mutex_unlock(&sep->lock);
-	ret = sep_send_raw(sep, hdr[0], hdr[1], sep->raw_seq, 0, (u32)len << 16);
-	if (!ret)
-		ret = sep_tx_drain(sep, before, "rawx ep %#04x tag %#04x",
-				   hdr[0], hdr[1]);
-	if (!ret) {
-		/*
-		 * Keep cfg_lock held so GT cannot reuse or wipe OOL buffers;
-		 * sep_xart_work does not take cfg_lock.
-		 */
-		ret = sep_raw_wait(sep);
-	}
-	mutex_lock(&sep->lock);
-	sep->raw_waiting = false;
-	mutex_unlock(&sep->lock);
-	if (!ret) {
-		rlen = min_t(size_t, SEP_MSG_GET_DATA(sep->raw_reply) >> 16,
-			     min_t(size_t, e->recv_len, 0x10000));
-		dcache_inval_poc((unsigned long)e->recv,
-				 (unsigned long)e->recv + rlen);
-		memcpy(sep->raw_buf, e->recv, rlen);
-		sep->raw_len = rlen;
-	}
-	dev_dbg(sep->dev, "rawx ep %#04x tag %#04x seq %u len %zu: ret %d reply %016llx\n",
-		hdr[0], hdr[1], sep->raw_seq, len, ret, sep->raw_reply);
-out:
-	sep->raw_ret = ret;
-	sep->raw_busy = false;
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static ssize_t sep_dbg_rawx_read(struct file *file, char __user *ubuf,
-				 size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	u8 *out;
-	size_t n;
-	ssize_t ret;
-
-	mutex_lock(&sep->cfg_lock);
-	n = 16 + sep->raw_len;
-	out = kzalloc(n, GFP_KERNEL);
-	if (!out) {
-		ret = -ENOMEM;
-		goto unlock;
-	}
-	put_unaligned_le64(sep->raw_reply, out);
-	put_unaligned_le32((u32)sep->raw_ret, out + 8);
-	put_unaligned_le32((u32)sep->raw_len, out + 12);
-	if (sep->raw_len)
-		memcpy(out + 16, sep->raw_buf, sep->raw_len);
-	ret = simple_read_from_buffer(ubuf, count, ppos, out, n);
-	kfree(out);
-unlock:
-	mutex_unlock(&sep->cfg_lock);
-	return ret;
-}
-
-static const struct file_operations sep_dbg_rawx_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_rawx_read,
-	.write = sep_dbg_rawx_write,
-};
-
-/*
- * xart-store: the responder's whole volatile store as one binary image, so
- * userspace can keep it on disk and put it back on the next boot.
- *	read:  the current image
- *	write: load an image; only before the xart-ram opt-in of this boot
- * Layout, little-endian: "XAS1"; for USER then SEP: u32 valid, u32 len, data;
- * u32 locker count; per locker: u32 namespace, 16-byte UUID, u32 len, data.
- * The image holds sepOS anti-replay state: root only, never logged.
- */
-static ssize_t sep_dbg_xart_store_read(struct file *file, char __user *ubuf,
-				       size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	size_t cap = 16 + 2 * (8 + SEP_XART_MAX_PAYLOAD) +
-		     ARRAY_SIZE(sep->xart_locker) * (24 + SEP_XART_MAX_PAYLOAD);
-	unsigned int i, lockers = 0;
-	size_t n = 0;
-	ssize_t ret;
-	u8 *out;
-
-	out = kvzalloc(cap, GFP_KERNEL);
-	if (!out)
-		return -ENOMEM;
-	mutex_lock(&sep->lock);
-	memcpy(out, "XAS1", 4);
-	n = 4;
-	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
-		size_t len = sep->xart_record_valid[i] ? sep->xart_record_len[i] : 0;
-
-		put_unaligned_le32(sep->xart_record_valid[i], out + n);
-		put_unaligned_le32(len, out + n + 4);
-		memcpy(out + n + 8, sep->xart_record[i], len);
-		n += 8 + len;
-	}
-	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++)
-		lockers += sep->xart_locker[i].used;
-	put_unaligned_le32(lockers, out + n);
-	n += 4;
-	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
-		if (!sep->xart_locker[i].used)
-			continue;
-		put_unaligned_le32(sep->xart_locker[i].ns, out + n);
-		memcpy(out + n + 4, sep->xart_locker[i].uuid, 16);
-		put_unaligned_le32(sep->xart_locker[i].len, out + n + 20);
-		memcpy(out + n + 24, sep->xart_locker[i].data,
-		       sep->xart_locker[i].len);
-		n += 24 + sep->xart_locker[i].len;
-	}
-	mutex_unlock(&sep->lock);
-	ret = simple_read_from_buffer(ubuf, count, ppos, out, n);
-	memzero_explicit(out, cap);
-	kvfree(out);
-	return ret;
-}
-
-static ssize_t sep_dbg_xart_store_write(struct file *file,
-					const char __user *ubuf, size_t count,
-					loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int i, lockers;
-	size_t n = 4;
-	int ret = -EINVAL;
-	u8 *in;
-
-	if (*ppos || count < 24 || count > SZ_1M)
-		return -EINVAL;
-	in = vmemdup_user(ubuf, count);
-	if (IS_ERR(in))
-		return PTR_ERR(in);
-	mutex_lock(&sep->cfg_lock);
-	mutex_lock(&sep->lock);
-	if (sep->xart_ran) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (memcmp(in, "XAS1", 4))
-		goto out;
-	/* Validate the whole image before changing anything. */
-	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
-		u32 len;
-
-		if (n + 8 > count)
-			goto out;
-		len = get_unaligned_le32(in + n + 4);
-		if (len > SEP_XART_MAX_PAYLOAD || n + 8 + len > count)
-			goto out;
-		n += 8 + len;
-	}
-	if (n + 4 > count)
-		goto out;
-	lockers = get_unaligned_le32(in + n);
-	n += 4;
-	if (lockers > ARRAY_SIZE(sep->xart_locker))
-		goto out;
-	{
-		size_t lockers_start = n;
-		u8 *new_lockers[ARRAY_SIZE(sep->xart_locker)] = { };
-		size_t locker_off;
-
-		for (i = 0; i < lockers; i++) {
-			u32 len;
-
-			if (n + 24 > count)
-				goto out;
-			len = get_unaligned_le32(in + n + 20);
-			if (get_unaligned_le32(in + n) > 1 ||
-			    len > SEP_XART_MAX_PAYLOAD || n + 24 + len > count)
-				goto out;
-			n += 24 + len;
-		}
-		if (n != count)
-			goto out;
-
-		/* Pre-allocate replacement locker buffers before mutating live state. */
-		locker_off = lockers_start;
-		for (i = 0; i < lockers; i++) {
-			u32 len = get_unaligned_le32(in + locker_off + 20);
-
-			if (len) {
-				new_lockers[i] = kmemdup(in + locker_off + 24,
-							 len, GFP_KERNEL);
-				if (!new_lockers[i]) {
-					while (i--)
-						kfree_sensitive(new_lockers[i]);
-					ret = -ENOMEM;
-					goto out;
-				}
-			}
-			locker_off += 24 + len;
-		}
-
-		n = 4;
-		for (i = 0; i < SEP_XART_NS_COUNT; i++) {
-			u32 valid = get_unaligned_le32(in + n);
-			u32 len = get_unaligned_le32(in + n + 4);
-
-			memzero_explicit(sep->xart_record[i],
-					 SEP_XART_MAX_PAYLOAD);
-			memcpy(sep->xart_record[i], in + n + 8, len);
-			sep->xart_record_len[i] = len;
-			sep->xart_record_valid[i] = valid && len;
-			n += 8 + len;
-		}
-		n += 4;
-		for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
-			kfree_sensitive(sep->xart_locker[i].data);
-			memset(&sep->xart_locker[i], 0,
-			       sizeof(sep->xart_locker[i]));
-		}
-		for (i = 0; i < lockers; i++) {
-			u32 len = get_unaligned_le32(in + n + 20);
-
-			sep->xart_locker[i].data = new_lockers[i];
-			sep->xart_locker[i].len = len;
-			sep->xart_locker[i].ns = get_unaligned_le32(in + n);
-			memcpy(sep->xart_locker[i].uuid, in + n + 4, 16);
-			sep->xart_locker[i].used = true;
-			n += 24 + len;
-		}
-		ret = 0;
-	}
-	dev_info(sep->dev, "xart-store: loaded user=%u sep=%u lockers=%u (%d)\n",
-		 sep->xart_record_valid[0], sep->xart_record_valid[1], lockers,
-		 ret);
-out:
-	mutex_unlock(&sep->lock);
-	mutex_unlock(&sep->cfg_lock);
-	memzero_explicit(in, count);
-	kvfree(in);
-	return ret ? ret : count;
-}
-
-static const struct file_operations sep_dbg_xart_store_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_xart_store_read,
-	.write = sep_dbg_xart_store_write,
-};
 
 static int sep_pwrstate_read(u32 *val);
 
@@ -5357,8 +4162,7 @@ static ssize_t sep_dbg_fifo_read(struct file *file, char __user *ubuf,
 	len += sep_core_print(sep, buf + len, size - len, &sep->arm_snap);
 	len += scnprintf(buf + len, size - len, "\narm after  ");
 	len += sep_core_print(sep, buf + len, size - len, &sep->arm_after_snap);
-	len += scnprintf(buf + len, size - len, "\nwake-test: %s\n",
-			 sep_wake_result(sep));
+	len += scnprintf(buf + len, size - len, "\n");
 	mutex_unlock(&sep->cfg_lock);
 
 	len = simple_read_from_buffer(ubuf, count, ppos, buf, len);
@@ -5491,9 +4295,8 @@ static int sep_bio_blob(unsigned int cmd, struct sep_bio_a9_blob *req)
 	 * empty global blob is represented solely by its length, with no
 	 * userspace pointer.
 	 */
-	if (load && !req->length && !req->kind && sep_a9_instance &&
-	    (sep_a9_instance->soc == &sep_t8010 ||
-	     sep_a9_instance->soc == &sep_t7000))
+	if (load && !req->length && !req->kind &&
+	    READ_ONCE(sep_a9_single_user_store))
 		return bio_ops->blob(bio_priv, cmd, req->kind, NULL, &req->length);
 	if (load && (req->kind || req->length < 0x40 ||
 		     req->length > SEP_BIO_A9_BLOB_MAX))
@@ -5884,564 +4687,6 @@ static int sep_arm(struct sep_a9 *sep)
 }
 
 /*
- * Arming control. Nothing writes the SEP registers until the user writes 1
- * here, and before that they are only read once at probe, and only while the
- * PMGR word says the domain is on: the first read of a powered-down SEP block
- * can stall the AP, and on a checkm8 boot sepOS is usually not running. Arm
- * only after the pongoOS/m1n1 side has confirmed the SEP is up. Arming
- * activates the wrapper (sep_arm), then only drains and records; it sends
- * nothing.
- */
-static ssize_t sep_dbg_start_write(struct file *file, const char __user *ubuf,
-				   size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int on;
-	char buf[8];
-	int ret = 0;
-
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-	if (kstrtouint(buf, 0, &on))
-		return -EINVAL;
-	if (on && sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	mutex_lock(&sep->cfg_lock);
-	if (on && sep->xart_exclusive) {
-		ret = -EBUSY;
-		goto out;
-	}
-	if (on && !sep->running) {
-		ret = sep_arm(sep);
-		if (!ret) {
-			sep->running = true;
-			schedule_delayed_work(&sep->poll, 0);
-		}
-	} else if (!on && sep->running) {
-		mutex_lock(&sep->lock);
-		if (sep_arts_save_gates_traffic(&sep->arts_save)) {
-			mutex_unlock(&sep->lock);
-			ret = -EBUSY;
-			goto out;
-		}
-		if (sep->xart_enabled)
-			sep_xart_stop_locked(sep);
-		else if (sep->xart_exclusive) {
-			sep_xart_wipe_private_locked(sep);
-			sep_xart_scrub_log_locked(sep);
-			if (!sep->xart_cleanup_confirmed &&
-			    (readl(sep->mbox + SEP_MBOX_SND_STS) &
-			     SEP_MBOX_STS_EMPTY)) {
-				sep_xart_wipe_all_locked(sep);
-				sep->xart_cleanup_confirmed = true;
-			}
-		}
-		mutex_unlock(&sep->lock);
-		sep->running = false;
-		cancel_delayed_work_sync(&sep->poll);
-		writel(SEP_MBOX_INT_ENABLE, sep->mbox + SEP_MBOX_DIS_INT);
-	}
-out:
-	mutex_unlock(&sep->cfg_lock);
-
-	return ret ? ret : count;
-}
-
-static const struct file_operations sep_dbg_start_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_start_write,
-};
-
-static void sep_wake_report(struct sep_a9 *sep)
-{
-	const char *res = sep_wake_result(sep);
-	u64 m = sep->wake_msg;
-
-	if (sep->wake_pmgr_after_ret)
-		dev_warn(sep->dev, "wake-test: PMGR sep re-read failed (%d)\n",
-			 sep->wake_pmgr_after_ret);
-	else
-		dev_info(sep->dev, "wake-test: pwrstate before=%08x after=%08x%s\n",
-			 sep->wake_pmgr, sep->wake_pmgr_after,
-			 sep->wake_pmgr_after == sep->wake_pmgr ? "" : " CHANGED");
-
-	if (sep->wake_seen)
-		dev_info(sep->dev, "wake-test: result=%s: ep=%02x tag=%02x op=%02x param=%02x data=%08x (raw %016llx) %lld us after word 1, indications=%u, word 2 %s, other=%u\n",
-			 res, SEP_MSG_GET_EP(m), SEP_MSG_GET_TAG(m),
-			 SEP_MSG_GET_OP(m), SEP_MSG_GET_PARAM(m),
-			 SEP_MSG_GET_DATA(m), m,
-			 ktime_us_delta(sep->wake_at, sep->wake_t0), sep->wake_ind,
-			 sep->wake_w2_drained ? "drained" :
-			 sep->wake_w2_posted ? "NOT drained" : "not posted",
-			 sep->wake_other);
-	else
-		dev_warn(sep->dev, "wake-test: result=%s (ret %d): word 1 %s, word 2 %s, no ep 0 op 0x0f/0x15, other=%u first=%016llx, snd_sts %#x -> %#x -> %#x\n",
-			 res, sep->wake_ret,
-			 sep->wake_w1_drained ? "drained" : "NOT drained",
-			 sep->wake_w2_drained ? "drained" :
-			 sep->wake_w2_posted ? "NOT drained" : "not posted",
-			 sep->wake_other, sep->wake_other_first,
-			 sep->wake_sts[0], sep->wake_sts[1], sep->wake_sts[2]);
-}
-
-/*
- * XNU's endpoint-0 nap wake (AppleSEPManager_waitUntilCanSendMessage),
- * bounded and once per boot. Preconds:
- * armed, PMGR word still 0x4f0000ff (AUTO_ENABLE only warned about, see
- * sep_pwrstate_gate), no published OOL buffer, AP->SEP FIFO empty; otherwise
- * nothing is sent. Then: post raw 0x00000000000e0000 (ep 0 tag 0 op 0x0e
- * param 0 data 0) through sep_send_raw, one 64-bit store to +0x4010, wait
- * up to 1 s for the FIFO to drain, and post the same word a second time only
- * if it did; then wait up to 1 s for ep 0 op 0x0f or 0x15. Nothing is retried
- * and there is no 200-pair loop. Called with cfg_lock held.
- */
-static int sep_wake_test(struct sep_a9 *sep)
-{
-	unsigned int i, published = 0;
-	ktime_t t2, deadline;
-	u32 ps, sts;
-	int ret;
-
-	if (!sep->running)
-		return -ENXIO;
-	if (sep->wake_ran)
-		return -EALREADY;
-
-	mutex_lock(&sep->lock);
-	for (i = 0; i < SEP_EP_COUNT; i++)
-		published += sep->eps[i].published;
-	mutex_unlock(&sep->lock);
-	if (published) {
-		dev_warn(sep->dev, "wake-test refused: %u endpoint(s) already have OOL published, nothing sent\n",
-			 published);
-		return -EBUSY;
-	}
-
-	ret = sep_pwrstate_read(&ps);
-	if (ret) {
-		dev_err(sep->dev, "wake-test refused: no PMGR sep power state (%d), nothing sent\n",
-			ret);
-		return ret;
-	}
-	ret = sep_pwrstate_gate(sep, ps, "wake-test");
-	if (ret)
-		return ret;
-
-	sts = readl(sep->mbox + SEP_MBOX_SND_STS);
-	if (!(sts & SEP_MBOX_STS_EMPTY)) {
-		dev_warn(sep->dev, "wake-test refused: AP->SEP FIFO not empty (snd_sts=%#x), nothing sent\n",
-			 sts);
-		return -EBUSY;
-	}
-
-	/* From here on, this boot has used its one wake test. */
-	sep->wake_ran = true;
-	sep->wake_pmgr = ps;
-	sep->wake_sts[0] = sts;
-	sep->wake_sts[1] = sep->wake_sts[2] = 0;
-	sep->wake_w1_drained = sep->wake_w2_posted = sep->wake_w2_drained = false;
-	sep->wake_w1_us = sep->wake_w2_us = 0;
-
-	mutex_lock(&sep->lock);
-	sep->wake_seen = false;
-	sep->wake_msg = 0;
-	sep->wake_ind = 0;
-	sep->wake_other = 0;
-	sep->wake_other_first = 0;
-	sep->wake_waiting = true;
-	mutex_unlock(&sep->lock);
-
-	dev_info(sep->dev, "wake-test: pwrstate=%08x snd_sts=%#x, posting %016llx (64-bit store to +0x4010)\n",
-		 ps, sts, SEP_MSG(0, 0, SEP_OP_NAP_WAKE, 0, 0));
-	sep->wake_t0 = ktime_get();
-	ret = sep_send_raw(sep, 0, 0, SEP_OP_NAP_WAKE, 0, 0);
-	if (ret)
-		goto out;
-	ret = sep_tx_drain(sep, sts, "wake-test word 1");
-	sep->wake_sts[1] = sep->drain_sts_after;
-	sep->wake_w1_us = sep->drain_us;
-	if (ret) {
-		dev_warn(sep->dev, "wake-test: word 1 not consumed, word 2 not posted\n");
-		ret = -ETIMEDOUT;
-		goto out;
-	}
-	sep->wake_w1_drained = true;
-
-	ret = sep_send_raw(sep, 0, 0, SEP_OP_NAP_WAKE, 0, 0);
-	if (ret)
-		goto out;
-	sep->wake_w2_posted = true;
-	t2 = ktime_get();
-	deadline = ktime_add_us(t2, SEP_WAKE_WAIT_US);
-	for (;;) {
-		bool seen;
-
-		sep_drain(sep);
-		mutex_lock(&sep->lock);
-		seen = sep->wake_seen;
-		mutex_unlock(&sep->lock);
-
-		sts = readl(sep->mbox + SEP_MBOX_SND_STS);
-		if (!sep->wake_w2_drained && (sts & SEP_MBOX_STS_EMPTY)) {
-			sep->wake_w2_drained = true;
-			sep->wake_w2_us = ktime_us_delta(ktime_get(), t2);
-		}
-		if ((seen && sep->wake_w2_drained) ||
-		    ktime_after(ktime_get(), deadline))
-			break;
-		usleep_range(500, 1000);
-	}
-	sep->wake_sts[2] = sts;
-
-out:
-	if (!sep->wake_w2_posted)
-		sep->wake_sts[2] = readl(sep->mbox + SEP_MBOX_SND_STS);
-	sep->wake_pmgr_after_ret = sep_pwrstate_read(&sep->wake_pmgr_after);
-	mutex_lock(&sep->lock);
-	sep->wake_waiting = false;
-	if (!ret)
-		ret = sep->wake_seen ? 0 : -ENODATA;
-	mutex_unlock(&sep->lock);
-	sep->wake_ret = ret;
-	sep_wake_report(sep);
-	return ret;
-}
-
-/*
- * echo 1 > wake-test: run sep_wake_test once. The write fails with
- * ENXIO (unarmed), EALREADY (already run this boot), EBUSY (OOL published or
- * FIFO not empty: nothing sent), EIO (PMGR word not 0x4f0000ff apart from
- * AUTO_ENABLE, or off: nothing sent),
- * ETIMEDOUT (word 1 not consumed: word 2 not sent) or ENODATA (no wake
- * indication). cat wake-test reads the recorded result; it reads no register.
- */
-static ssize_t sep_dbg_wake_write(struct file *file, const char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int on;
-	char buf[8];
-	int ret;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-	if (kstrtouint(buf, 0, &on) || on != 1)
-		return -EINVAL;
-
-	mutex_lock(&sep->cfg_lock);
-	ret = sep->xart_exclusive ? -EBUSY : sep_wake_test(sep);
-	mutex_unlock(&sep->cfg_lock);
-	return ret ? ret : count;
-}
-
-static ssize_t sep_dbg_wake_read(struct file *file, char __user *ubuf,
-				 size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	const size_t size = 1024;
-	ssize_t len = 0;
-	char *buf;
-	u64 m;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	buf = kzalloc(size, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_exclusive) {
-		mutex_unlock(&sep->cfg_lock);
-		kfree(buf);
-		return -EBUSY;
-	}
-	len += scnprintf(buf + len, size - len, "result=%s", sep_wake_result(sep));
-	if (!sep->wake_ran) {
-		len += scnprintf(buf + len, size - len, "\n");
-		goto out;
-	}
-	m = sep->wake_msg;
-	len += scnprintf(buf + len, size - len,
-			 " ret=%d\npwrstate before=%08x after=%08x (read %d) word=%016llx tx=writeq+0x4010\n"
-			 "word1 drained=%d after %lld us, snd_sts %#x -> %#x\n"
-			 "word2 posted=%d drained=%d after %lld us, snd_sts at end %#x\n",
-			 sep->wake_ret, sep->wake_pmgr, sep->wake_pmgr_after,
-			 sep->wake_pmgr_after_ret,
-			 SEP_MSG(0, 0, SEP_OP_NAP_WAKE, 0, 0),
-			 sep->wake_w1_drained, sep->wake_w1_us,
-			 sep->wake_sts[0], sep->wake_sts[1],
-			 sep->wake_w2_posted, sep->wake_w2_drained,
-			 sep->wake_w2_us, sep->wake_sts[2]);
-	if (sep->wake_seen)
-		len += scnprintf(buf + len, size - len,
-				 "indication ep=%02x tag=%02x op=%02x param=%02x data=%08x raw=%016llx after %lld us (count %u)\n",
-				 SEP_MSG_GET_EP(m), SEP_MSG_GET_TAG(m),
-				 SEP_MSG_GET_OP(m), SEP_MSG_GET_PARAM(m),
-				 SEP_MSG_GET_DATA(m), m,
-				 ktime_us_delta(sep->wake_at, sep->wake_t0),
-				 sep->wake_ind);
-	else
-		len += scnprintf(buf + len, size - len,
-				 "indication none (ep 0 op 0x0f/0x15)\n");
-	len += scnprintf(buf + len, size - len, "other=%u first=%016llx\n",
-			 sep->wake_other, sep->wake_other_first);
-out:
-	mutex_unlock(&sep->cfg_lock);
-
-	len = simple_read_from_buffer(ubuf, count, ppos, buf, len);
-	kfree(buf);
-	return len;
-}
-
-static const struct file_operations sep_dbg_wake_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_wake_read,
-	.write = sep_dbg_wake_write,
-};
-
-/*
- * echo "EP CMD [HEXPAYLOAD]" > xfer
- *
- * Hex, payload as byte pairs ("01000000" or "01 00 00 00"). The line is parsed
- * by sep_xfer_parse() in the host-tested core, which rejects an odd nibble, a
- * non-hex character, junk after the payload and an oversized field instead of
- * quietly sending a shorter request than the caller wrote.
- *
- * One GenericTransfer transaction through the engine, result kept for read().
- * The syntax and the readback shape of the single-chunk callers are unchanged;
- * a payload larger than one OOL chunk is chunked instead of rejected.
- */
-static ssize_t sep_dbg_xfer_write(struct file *file, const char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int ep = 0, cmd = 0;
-	size_t n = 0, replylen;
-	u32 status;
-	u8 *payload;
-	char *buf;
-	int ret;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	/* worst case "8 73 " + 65,536 space-separated bytes + newline */
-	if (count > SEP_GT_MAX_TOTAL * 3 + 64)
-		return -E2BIG;
-
-	buf = memdup_user_nul(ubuf, count);
-	if (IS_ERR(buf))
-		return PTR_ERR(buf);
-
-	payload = kvmalloc(SEP_GT_MAX_TOTAL, GFP_KERNEL);
-	if (!payload) {
-		kfree(buf);
-		return -ENOMEM;
-	}
-
-	ret = sep_xfer_parse(buf, SEP_EP_CLIENT_MAX, &ep, &cmd, payload,
-			     SEP_GT_MAX_TOTAL, &n);
-	if (ret) {
-		kvfree(payload);
-		kfree(buf);
-		return ret;
-	}
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_exclusive) {
-		ret = -EBUSY;
-		goto out;
-	}
-	ret = sep_gt_transfer(sep, ep, cmd, payload, n, sep->last_out,
-			      SEP_GT_MAX_TOTAL, &replylen, &status, true);
-	sep->last_ep = ep;
-	sep->last_cmd = cmd;
-	sep->last_ret = ret < 0 ? ret : 0;
-	sep->last_status = status;
-	sep->last_out_len = ret < 0 ? 0 : replylen;
-	if (!ret && cmd == SEP_CMD_SBIO_INIT && (int)ep == sep->sbio_ep) {
-		mutex_lock(&sep->lock);
-		sep->sbio_ready = true;
-		mutex_unlock(&sep->lock);
-		dev_info(sep->dev, "sbio ep %#04x: init (0x73) acknowledged\n",
-			 ep);
-	}
-out:
-	mutex_unlock(&sep->cfg_lock);
-
-	kvfree(payload);
-	kfree(buf);
-
-	return ret < 0 ? ret : count;
-}
-
-/* Wire tag of one recorded chunk, for the readback below. */
-static const char *sep_gt_tag_name(u8 tag)
-{
-	switch (tag) {
-	case SEP_GT_TAG_FIRST:
-		return "fc";
-	case SEP_GT_TAG_CONT:
-		return "fd";
-	case SEP_GT_TAG_CREDIT:
-		return "fe";
-	case SEP_GT_TAG_ERR:
-		return "ff";
-	default:
-		return "??";
-	}
-}
-
-static int sep_gt_chunks_print(char *buf, size_t size, const char *what,
-			       const struct sep_gt_word *w, u32 n)
-{
-	size_t len;
-	u32 i;
-
-	len = scnprintf(buf, size, "%s n=%u", what, n);
-	for (i = 0; i < n && i < SEP_GT_MAX_CHUNKS && len + 1 < size; i++)
-		len += scnprintf(buf + len, size - len, " %s:%u:%u:%u",
-				 sep_gt_tag_name(w[i].tag), w[i].seq,
-				 w[i].offset, w[i].len);
-	if (len + 1 < size)
-		len += scnprintf(buf + len, size - len, "\n");
-	return min(len, size - 1);
-}
-
-static ssize_t sep_dbg_xfer_read(struct file *file, char __user *ubuf,
-				 size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	struct sep_gt_xact *x = &sep->gt;
-	size_t size = SEP_GT_MAX_TOTAL * 2 + 1024;
-	char *buf;
-	ssize_t len = 0;
-	size_t i;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	buf = kvzalloc(size, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->xart_exclusive) {
-		mutex_unlock(&sep->cfg_lock);
-		kvfree(buf);
-		return -EBUSY;
-	}
-	len += scnprintf(buf + len, size - len,
-			 "out_len=%zu\n", sep->last_out_len);
-	for (i = 0; i < sep->last_out_len; i++)
-		len += scnprintf(buf + len, size - len, "%02x",
-				 sep->last_out[i]);
-	len += scnprintf(buf + len, size - len,
-			 "\nep=%#04x cmd=%#04x ret=%d sep_status=%#x\n",
-			 sep->last_ep, sep->last_cmd, sep->last_ret,
-			 sep->last_status);
-	len += scnprintf(buf + len, size - len,
-			 "gt_reply version=%u total=%u offset=%u flags=%#x reserved=%#x command=%#x chunk=%u mailbox_data=%#x\n",
-			 x->last.version, x->last.total, x->last.offset,
-			 x->last.flags, x->last.reserved, x->last.command,
-			 x->last.chunk, x->last_msg_data);
-	len += scnprintf(buf + len, size - len,
-			 "gt_xact state=%u sent=%u recv=%u credits=%u ignored=%u violations=%u in=%u/%u out=%u/%u\n",
-			 x->state, x->n_sent, x->n_recv, x->credits, x->ignored,
-			 x->violations, x->in_done, x->in_total, x->out_done,
-			 x->out_total);
-	len += sep_gt_chunks_print(buf + len, size - len, "gt_sent", x->sent,
-				   x->n_sent);
-	len += sep_gt_chunks_print(buf + len, size - len, "gt_recv", x->recv,
-				   x->n_recv);
-	/* the counters and the deadline are RX-writable: same lock as RX */
-	mutex_lock(&sep->lock);
-	len += scnprintf(buf + len, size - len,
-			 "gt_counters ok=%u stale=%u timeouts=%u proto=%u dead=%d quarantine_left_ms=%lld\n",
-			 sep->gt_ok, sep->gt_stale, sep->gt_tmo, sep->gt_proto,
-			 sep->gt_dead,
-			 time_before(jiffies, sep->gt_quiet_until) ?
-			 (s64)jiffies_to_msecs(sep->gt_quiet_until - jiffies) : 0);
-	mutex_unlock(&sep->lock);
-	mutex_unlock(&sep->cfg_lock);
-
-	len = simple_read_from_buffer(ubuf, count, ppos, buf, len);
-	kvfree(buf);
-	return len;
-}
-
-static const struct file_operations sep_dbg_xfer_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_dbg_xfer_read,
-	.write = sep_dbg_xfer_write,
-};
-
-
-/*
- * echo EP > sbio : select the sbio endpoint (hex). Accepted only for an
- * endpoint whose complete advertisement names it 'sbio'.
- */
-static ssize_t sep_dbg_sbio_write(struct file *file, const char __user *ubuf,
-				  size_t count, loff_t *ppos)
-{
-	struct sep_a9 *sep = file->private_data;
-	unsigned int ep;
-	char buf[8];
-	bool ok;
-
-	if (sep_xart_blocks_unrelated_io(sep))
-		return -EBUSY;
-
-	if (count >= sizeof(buf))
-		return -EINVAL;
-	if (copy_from_user(buf, ubuf, count))
-		return -EFAULT;
-	buf[count] = '\0';
-	if (kstrtouint(strim(buf), 16, &ep) || ep > SEP_EP_CLIENT_MAX)
-		return -EINVAL;
-
-	mutex_lock(&sep->cfg_lock);		/* with sep->lock: see lock order */
-	if (sep->xart_exclusive) {
-		mutex_unlock(&sep->cfg_lock);
-		return -EBUSY;
-	}
-	mutex_lock(&sep->lock);
-	ok = sep_ep_complete(&sep->eps[ep]) &&
-	     sep->eps[ep].name == 0x7362696f;	/* 'sbio' */
-	if (ok) {
-		sep->sbio_first_select = sep->sbio_ep < 0;
-		sep->sbio_ep = ep;
-		sep->sbio_ready = false;
-	}
-	mutex_unlock(&sep->lock);
-	mutex_unlock(&sep->cfg_lock);
-	if (!ok)
-		return -ENOENT;
-
-	return count;
-}
-
-static const struct file_operations sep_dbg_sbio_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_dbg_sbio_write,
-};
-
-/*
  * Observe the queue before a biometric client consumes it. Report only
  * host-side ordering, never the event payload or an inferred service state.
  */
@@ -6766,7 +5011,8 @@ static int sep_boot_tz(struct sep_a9 *sep, u64 *tz_base, u64 *tz_size)
 }
 
 /* sep_info_cmd is diagnostic only. The original IMG4 is sent byte-for-byte. */
-static void sep_boot_image_info(struct sep_a9 *sep)
+static void sep_boot_image_info(struct sep_a9 *sep, const u8 *fw_data,
+				size_t fw_size)
 {
 	static const u32 offsets[] = { 0, 0x34010c, 0x341900 };
 	unsigned int i;
@@ -6777,16 +5023,17 @@ static void sep_boot_image_info(struct sep_a9 *sep)
 		/* Only the initial image header is common to both images. */
 		if (i && sep->soc != &sep_s800x)
 			break;
-		if (offsets[i] >= sep->upload_size)
+		if (offsets[i] >= fw_size)
 			continue;
-		n = min_t(size_t, sep->upload_size - offsets[i], 64);
+		n = min_t(size_t, fw_size - offsets[i], 64);
 		if (!i || n == 64)
 			seq_buf_printf(&sep->boot->log, "staged SEPFW +%x: %*phN\n",
-				       offsets[i], (int)n, sep->upload + offsets[i]);
+				       offsets[i], (int)n, fw_data + offsets[i]);
 	}
 }
 
-static int sep_a9_cold_boot(struct sep_a9 *sep)
+static int sep_a9_cold_boot(struct sep_a9 *sep, const u8 *fw_data,
+			    size_t fw_size)
 {
 	struct sep_boot *b = sep->boot;
 	struct resource r;
@@ -6795,7 +5042,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	struct page *fw, *root_page = NULL, *art_page = NULL;
 	void *root;
 	phys_addr_t pa;
-	size_t size = PAGE_ALIGN(sep->upload_size);
+	size_t size = PAGE_ALIGN(fw_size);
 	u32 rx, snd, marker;
 	bool submitted = false;
 	int ret;
@@ -6844,8 +5091,8 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 			return -EBUSY;
 		}
 	}
-	if (!size || sep->upload_failed) {
-		seq_buf_puts(&b->log, "stop: complete firmware upload required\n");
+	if (!size || !fw_data) {
+		seq_buf_puts(&b->log, "stop: complete firmware image required\n");
 		return -ENODATA;
 	}
 
@@ -6870,10 +5117,10 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 		goto out;
 	}
 	memset(page_address(fw), 0, size);
-	memcpy(page_address(fw), sep->upload, sep->upload_size);
+	memcpy(page_address(fw), fw_data, fw_size);
 	dma_sync_single_for_device(sep->dev, dma, size, DMA_TO_DEVICE);
-	seq_buf_printf(&b->log, "sep fw adopted: pa=%pa len=%zx\n", &pa, sep->upload_size);
-	sep_boot_image_info(sep);
+	seq_buf_printf(&b->log, "sep fw adopted: pa=%pa len=%zx\n", &pa, fw_size);
+	sep_boot_image_info(sep, fw_data, fw_size);
 	ret = sep_boot_tz(sep, &tz_base, &tz_size);
 	if (ret)
 		goto out;
@@ -6963,6 +5210,7 @@ static int sep_a9_cold_boot(struct sep_a9 *sep)
 	ret = sep_boot_wait(sep, -1, 60000);
 	if (ret)
 		goto out;
+	b->booted = true;
 	seq_buf_puts(&b->log, "sep xnu: SEPOS BOOTED\n");
 	ret = sep_boot_capture(sep);
 	if (!ret)
@@ -6979,253 +5227,1191 @@ out:
 }
 
 /*
- * An optional passive hold before the wake message.  The bring-up this driver was developed with
- * waited 65 s here; on an iPad 5 (j71t) the wake works with no hold at all, so the default is none.
- * The parameter stays for boards where that has not been measured.
+ * /dev/sep-a9: standard control character device for SEP bring-up, SKS
+ * keybag exchange, ART SAVE persistence, and consent-gated A9/A10 xART
+ * responder control. All operations require CAP_SYS_RAWIO. The sepOS firmware
+ * image itself is loaded via request_firmware("apple/sep/sepos.img4") during
+ * SEP_A9_BOOT.
  */
-static unsigned int boot_wake_hold_ms;
-module_param(boot_wake_hold_ms, uint, 0644);
 
-static int sep_boot_wake(struct sep_a9 *sep)
+static size_t sep_ctrl_choose_ool_size(size_t preferred, u8 min_pg, u8 max_pg)
 {
-	struct sep_boot *b = sep->boot;
-	ktime_t until, deadline = ktime_add_ms(ktime_get(), 120000);
-	u32 snd, rx;
-	int ret;
+	size_t lo = (size_t)min_pg * SEP_BOOT_PAGE;
+	size_t hi = (size_t)max_pg * SEP_BOOT_PAGE;
 
-	if (sep->armed_once || sep->running || !b->discovered) {
-		seq_buf_puts(&b->log, "wake refused: need completed discovery and unclaimed mailbox\n");
-		return -EBUSY;
-	}
-	if (b->wake_attempted)
-		return -EALREADY;
-	b->wake_attempted = true;
-	ret = sep_boot_power(sep);
-	if (ret)
-		return ret;
-	ret = sep_boot_stat(sep, "wake preflight 1", &snd, &rx);
-	if (ret)
-		return ret;
-
-	/* Optional fault-free observation before the wake message (boot_wake_hold_ms). */
-	until = ktime_add_ms(ktime_get(), min(boot_wake_hold_ms, 65000U));
-	while (ktime_before(ktime_get(), until)) {
-		if (msleep_interruptible(10))
-			return -EINTR;
-		ret = sep_boot_poll(sep);
-		if (ret)
-			return ret;
-	}
-	if (ktime_compare(ktime_add_us(ktime_get(), SEP_DRAIN_TIMEOUT_US), deadline) >= 0) {
-		seq_buf_puts(&b->log, "wake deadline expired before send\n");
-		return -ETIMEDOUT;
-	}
-	ret = sep_boot_stat(sep, "wake preflight 2", &snd, &rx);
-	if (ret || !(snd & SEP_MBOX_STS_EMPTY))
-		return ret ?: -EBUSY;
-	/* sep_msg64_cmd, arguments from pongo-msg64-wake.sh: one e0000. */
-	ret = sep_boot_tx(sep, SEP_MSG(0, 0, SEP_OP_NAP_WAKE, 0, 0), SEP_TX_BOOT_WAKE);
-	if (ret)
-		return ret;
-	/* Final stat in the script follows the word by one second. */
-	ret = sep_tx_drain(sep, snd, "cold boot wake");
-	if (sep_boot_stat(sep, "wake final", &snd, &rx)) {
-		seq_buf_puts(&b->log, "RESULT pongo-msg64=rx-fault-after\n");
-		return -EIO;
-	}
-	seq_buf_printf(&b->log, "RESULT pongo-msg64=%s\n", ret ? "stuck" : "drained");
-	return ret;
+	if (preferred < lo)
+		preferred = lo;
+	if (preferred > hi)
+		preferred = hi;
+	return preferred;
 }
 
-static int sep_upload_open(struct inode *inode, struct file *file)
+static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 {
-	struct sep_a9 *sep = inode->i_private;
-	int ret = 0;
+	struct sep_arts_save_record *rec;
+	unsigned int i, eps = 0;
+	u32 flags = 0;
 
-	mutex_lock(&sep->cfg_lock);
-	if (sep_boot_attempted)
-		ret = -EALREADY;
-	else if (sep->uploading)
-		ret = -EBUSY;
-	else {
-		if (!sep->upload)
-			sep->upload = vmalloc(SEP_BOOT_MAX_FW);
-		if (!sep->upload)
-			ret = -ENOMEM;
-		else {
-			sep->upload_size = 0;
-			sep->upload_failed = false;
-			sep->uploading = true;
-			file->private_data = sep;
-		}
+	memset(st, 0, sizeof(*st));
+	st->version = SEP_A9_IFACE_VERSION;
+
+	mutex_lock(&sep->lock);
+	for (i = 0; i <= SEP_EP_CLIENT_MAX; i++) {
+		if (sep_ep_complete(&sep->eps[i]))
+			eps++;
 	}
-	mutex_unlock(&sep->cfg_lock);
-	return ret;
-}
+	if (READ_ONCE(sep->running))
+		flags |= SEP_A9_ST_RUNNING;
+	if (READ_ONCE(sep_boot_attempted))
+		flags |= SEP_A9_ST_BOOT_ATTEMPTED;
+	if (sep->boot_ok)
+		flags |= SEP_A9_ST_BOOT_OK;
+	if (sep->sbio_ready)
+		flags |= SEP_A9_ST_SBIO_READY;
+	if (READ_ONCE(sep->xart_no_ios))
+		flags |= SEP_A9_ST_XART_NO_IOS;
+	if (sep->arts_manifest_ok)
+		flags |= SEP_A9_ST_ARTS_MANIFEST_OK;
+	if (sep->arts_loaded)
+		flags |= SEP_A9_ST_ARTS_LOADED;
+	if (sep->arts_save.pending)
+		flags |= SEP_A9_ST_SAVE_PENDING;
+	if (sep->arts_save.aborted)
+		flags |= SEP_A9_ST_SAVE_ABORTED;
+	if (sep->arts_save.overflow)
+		flags |= SEP_A9_ST_SAVE_OVERFLOW;
+	rec = sep->arts_save.stored ?
+	      &sep->arts_save.record[sep->arts_save.stored - 1] : NULL;
+	if (rec && rec->valid)
+		flags |= SEP_A9_ST_SAVE_VALID;
+	if (rec && rec->exported)
+		flags |= SEP_A9_ST_SAVE_EXPORTED;
+	if (sep->arts_save.replied)
+		flags |= SEP_A9_ST_SAVE_REPLY_SENT;
+	if (sep->arts_save.reply_attempted)
+		flags |= SEP_A9_ST_SAVE_REPLY_TRIED;
 
-static ssize_t sep_upload_write(struct file *file, const char __user *buf,
-				size_t count, loff_t *pos)
-{
-	struct sep_a9 *sep = file->private_data;
-	ssize_t ret;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->upload_failed || *pos != sep->upload_size)
-		ret = -EINVAL;
-	else if (count > SEP_BOOT_MAX_FW - sep->upload_size)
-		ret = -EFBIG;
-	else if (copy_from_user(sep->upload + sep->upload_size, buf, count))
-		ret = -EFAULT;
-	else {
-		sep->upload_size += count;
-		*pos += count;
-		ret = count;
-	}
-	if (ret < 0)
-		sep->upload_failed = true;
-	mutex_unlock(&sep->cfg_lock);
-	return ret;
-}
-
-static int sep_upload_release(struct inode *inode, struct file *file)
-{
-	struct sep_a9 *sep = file->private_data;
-
-	/* An open fd may outlive platform unbind. */
-	if (!debugfs_file_get(file->f_path.dentry)) {
-		mutex_lock(&sep->cfg_lock);
-		sep->uploading = false;
-		mutex_unlock(&sep->cfg_lock);
-		debugfs_file_put(file->f_path.dentry);
-	}
+	st->flags = flags;
+	st->boot_result = sep->boot_result;
+	st->endpoint_count = eps;
+	st->save_count = sep->arts_save.count;
+	st->save_stored = sep->arts_save.stored;
+	st->save_faults = sep->arts_save.faults;
+	st->save_der_len = rec ? (u32)rec->der_len : 0;
+	st->save_raw_len = rec ? (u32)rec->raw_len : 0;
+	st->save_reply_ret = sep->arts_save.reply_ret;
+	mutex_unlock(&sep->lock);
 	return 0;
 }
 
-static const struct file_operations sep_upload_fops = {
-	.owner = THIS_MODULE,
-	.open = sep_upload_open,
-	.write = sep_upload_write,
-	.release = sep_upload_release,
-};
-
-/* One write of the raw DER ART, before "go"; the page is never freed. */
-static ssize_t sep_art_write(struct file *file, const char __user *buf,
-			     size_t count, loff_t *pos)
+static int sep_ctrl_get_endpoints(struct sep_a9 *sep,
+				  struct sep_a9_endpoints *out)
 {
-	struct sep_a9 *sep = file->private_data;
+	unsigned int i, n = 0;
+
+	memset(out, 0, sizeof(*out));
+	mutex_lock(&sep->lock);
+	for (i = 0; i <= SEP_EP_CLIENT_MAX && n < SEP_A9_MAX_ENDPOINTS; i++) {
+		const struct sep_ep *e = &sep->eps[i];
+
+		if (!sep_ep_complete(e))
+			continue;
+		out->ep[n].ep = i;
+		put_unaligned_be32(e->name, out->ep[n].name);
+		out->ep[n].published = e->published ? 1U : 0U;
+		n++;
+	}
+	out->count = n;
+	mutex_unlock(&sep->lock);
+	return 0;
+}
+
+static int sep_ctrl_boot(struct sep_a9 *sep, const struct sep_a9_boot *arg)
+{
+	const struct firmware *fw = NULL;
+	u8 *art_tmp = NULL;
 	size_t der_len = 0;
-	u8 *tmp;
-	ssize_t ret = count;
-
-	if (*pos || count < SEP_ARTS_DER_MIN || count > sizeof(sep->art))
-		return -EINVAL;
-	tmp = memdup_user(buf, count);
-	if (IS_ERR(tmp))
-		return PTR_ERR(tmp);
-	if (sep_arts_der_length(tmp, count, &der_len) ||
-	    der_len < SEP_ARTS_DER_MIN || der_len > SEP_ARTS_DER_MAX) {
-		kfree_sensitive(tmp);
-		return -EBADMSG;
-	}
-	mutex_lock(&sep->cfg_lock);
-	if (sep_boot_attempted) {
-		ret = -EALREADY;
-	} else {
-		memzero_explicit(sep->art, sizeof(sep->art));
-		memcpy(sep->art, tmp, der_len);
-		sep->art_size = der_len;
-	}
-	mutex_unlock(&sep->cfg_lock);
-	kfree_sensitive(tmp);
-	return ret;
-}
-
-static const struct file_operations sep_art_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_art_write,
-};
-
-static ssize_t sep_boot_read(struct file *file, char __user *buf, size_t count, loff_t *pos)
-{
-	struct sep_a9 *sep = file->private_data;
-	ssize_t ret;
-
-	mutex_lock(&sep->cfg_lock);
-	if (sep->boot)
-		ret = simple_read_from_buffer(buf, count, pos, sep->boot->log.buffer,
-					      seq_buf_used(&sep->boot->log));
-	else
-		ret = simple_read_from_buffer(buf, count, pos, "idle\n", 5);
-	mutex_unlock(&sep->cfg_lock);
-	return ret;
-}
-
-static bool sep_boot_go(const char __user *buf, size_t count)
-{
-	char cmd[3];
-
-	return (count == 2 || count == 3) && !copy_from_user(cmd, buf, count) &&
-	       !memcmp(cmd, "go", 2) && (count == 2 || cmd[2] == '\n');
-}
-
-static ssize_t sep_boot_write(struct file *file, const char __user *buf,
-			      size_t count, loff_t *pos)
-{
-	struct sep_a9 *sep = file->private_data;
 	char *log;
 	int ret;
 
-	if (!sep_boot_go(buf, count))
+	if (arg->flags)
 		return -EINVAL;
+	if (arg->art_len) {
+		if (arg->art_len < SEP_ARTS_DER_MIN ||
+		    arg->art_len > SEP_A9_ART_MAX || !arg->art_data)
+			return -EINVAL;
+		art_tmp = memdup_user(u64_to_user_ptr(arg->art_data),
+				      arg->art_len);
+		if (IS_ERR(art_tmp))
+			return PTR_ERR(art_tmp);
+		if (sep_arts_der_length(art_tmp, arg->art_len, &der_len) ||
+		    der_len != arg->art_len ||
+		    der_len < SEP_ARTS_DER_MIN || der_len > SEP_ARTS_DER_MAX) {
+			kfree_sensitive(art_tmp);
+			return -EBADMSG;
+		}
+	} else if (arg->art_data) {
+		return -EINVAL;
+	}
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep_boot_attempted) {
+		mutex_unlock(&sep->cfg_lock);
+		kfree_sensitive(art_tmp);
+		return -EALREADY;
+	}
+	mutex_unlock(&sep->cfg_lock);
+
+	ret = request_firmware(&fw, "apple/sep/sepos.img4", sep->dev);
+	if (ret) {
+		kfree_sensitive(art_tmp);
+		return ret;
+	}
+	if (!fw->size || fw->size > SEP_BOOT_MAX_FW) {
+		release_firmware(fw);
+		kfree_sensitive(art_tmp);
+		return -EFBIG;
+	}
+
 	mutex_lock(&sep->cfg_lock);
 	if (sep_boot_attempted) {
 		ret = -EALREADY;
-		goto out;
+		goto out_unlock;
 	}
-	if (sep->uploading) {
-		ret = -EBUSY;
-		goto out;
-	}
-	/* 4096 raw rows, 256 decoded rows and 256 endpoint rows fit. */
 	log = vzalloc(SZ_256K);
 	if (!log) {
 		ret = -ENOMEM;
-		goto out;
+		goto out_unlock;
 	}
 	sep->boot = devm_kzalloc(sep->dev, sizeof(*sep->boot), GFP_KERNEL);
 	if (!sep->boot) {
 		vfree(log);
 		ret = -ENOMEM;
-		goto out;
+		goto out_unlock;
 	}
 	seq_buf_init(&sep->boot->log, log, SZ_256K);
+	memzero_explicit(sep->art, sizeof(sep->art));
+	if (art_tmp) {
+		memcpy(sep->art, art_tmp, der_len);
+		sep->art_size = der_len;
+	} else {
+		sep->art_size = 0;
+	}
+
 	sep_boot_attempted = true;
-	__module_get(THIS_MODULE); /* preserve one-shot state in modular builds */
-	ret = sep_a9_cold_boot(sep);
+	__module_get(THIS_MODULE);
+	ret = sep_a9_cold_boot(sep, fw->data, fw->size);
 	seq_buf_printf(&sep->boot->log, "boot result=%d\n", ret);
-	vfree(sep->upload);
-	sep->upload = NULL;
+	mutex_lock(&sep->lock);
+	sep->boot_result = ret;
+	sep->boot_ok = (!ret && sep->boot->booted && sep->boot->discovered);
+	mutex_unlock(&sep->lock);
+	if (ret)
+		dev_err(sep->dev, "cold boot failed: %d\n", ret);
+	else
+		dev_info(sep->dev, "cold boot succeeded (SEPOS BOOTED)\n");
+out_unlock:
+	mutex_unlock(&sep->cfg_lock);
+	release_firmware(fw);
+	kfree_sensitive(art_tmp);
+	return ret;
+}
+
+static int sep_ctrl_start(struct sep_a9 *sep)
+{
+	int ret = 0;
+
+	if (sep_xart_blocks_unrelated_io(sep))
+		return -EBUSY;
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep->xart_exclusive) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!sep->running) {
+		ret = sep_arm(sep);
+		if (!ret) {
+			WRITE_ONCE(sep->running, true);
+			schedule_delayed_work(&sep->poll, 0);
+		}
+	}
 out:
 	mutex_unlock(&sep->cfg_lock);
-	return ret ?: count;
+	return ret;
 }
 
-static ssize_t sep_boot_wake_write(struct file *file, const char __user *buf,
-				   size_t count, loff_t *pos)
+static int sep_ctrl_arts_init(struct sep_a9 *sep, const struct sep_a9_blob *arg)
 {
-	struct sep_a9 *sep = file->private_data;
+	struct sep_ep *e;
+	u8 *im4m;
+	int arts_ep, artr_ep, ret;
+
+	if (arg->flags || arg->length < SEP_ARTS_DER_MIN ||
+	    arg->length > SEP_A9_IM4M_MAX || !arg->data)
+		return -EINVAL;
+	if (sep_xart_blocks_unrelated_io(sep))
+		return -EBUSY;
+
+	im4m = memdup_user(u64_to_user_ptr(arg->data), arg->length);
+	if (IS_ERR(im4m))
+		return PTR_ERR(im4m);
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep->xart_exclusive) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!sep->running) {
+		ret = -ENXIO;
+		goto out;
+	}
+	if (sep->arts_ran) {
+		if (!sep->arts_manifest_ok || sep->arts_load_ran) {
+			ret = -EALREADY;
+			goto out;
+		}
+		ret = sep_arts_load_start(sep);
+		mutex_lock(&sep->lock);
+		sep->arts_loaded = !ret;
+		mutex_unlock(&sep->lock);
+		goto out;
+	}
+	arts_ep = sep_find_named_ep(sep, SEP_NAME_ARTS);
+	if (arts_ep < 0) {
+		ret = arts_ep == -1 ? -ENOENT : arts_ep;
+		goto out;
+	}
+	if (!sep->eps[arts_ep].published) {
+		ret = sep_ep_alloc(sep, arts_ep, SEP_ARTS_OOL_SIZE,
+				   SEP_ARTS_OOL_SIZE);
+		if (ret)
+			goto out;
+	}
+	artr_ep = sep_find_named_ep(sep, SEP_NAME_ARTR);
+	if (artr_ep >= 0 && !sep->eps[artr_ep].published) {
+		ret = sep_ep_alloc(sep, artr_ep, SEP_ARTS_OOL_SIZE,
+				   SEP_ARTS_OOL_SIZE);
+		if (ret)
+			goto out;
+	}
+	e = &sep->eps[arts_ep];
+	if (!e->published || !e->send || e->send_len != SEP_ARTS_OOL_SIZE ||
+	    arg->length > e->send_len) {
+		ret = -ENODEV;
+		goto out;
+	}
+	memset(e->send, 0, e->send_len);
+	memcpy(e->send, im4m, arg->length);
+	dcache_clean_poc((unsigned long)e->send,
+			 (unsigned long)e->send + arg->length);
+	sep->arts_manifest_len = arg->length;
+
+	ret = sep_arts_manifest_start(sep);
+	mutex_lock(&sep->lock);
+	sep->arts_manifest_ok = !ret;
+	mutex_unlock(&sep->lock);
+	if (ret)
+		goto out;
+
+	ret = sep_arts_load_start(sep);
+	mutex_lock(&sep->lock);
+	sep->arts_loaded = !ret;
+	mutex_unlock(&sep->lock);
+out:
+	mutex_unlock(&sep->cfg_lock);
+	kfree_sensitive(im4m);
+	return ret;
+}
+
+static int sep_ctrl_sbio_init(struct sep_a9 *sep)
+{
+	static const u8 init_payload[4] = { 0x01, 0x00, 0x00, 0x00 };
+	size_t replylen = 0, send_sz, recv_sz;
+	struct sep_ep adv;
+	u32 status = 0;
+	int ep, ret;
+
+	if (sep_xart_blocks_unrelated_io(sep))
+		return -EBUSY;
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep->xart_exclusive) {
+		ret = -EBUSY;
+		goto out;
+	}
+	if (!sep->running) {
+		ret = -ENXIO;
+		goto out;
+	}
+	ep = sep_find_named_ep(sep, SEP_NAME_SBIO);
+	if (ep < 0) {
+		ret = ep == -1 ? -ENOENT : ep;
+		goto out;
+	}
+	mutex_lock(&sep->lock);
+	if (sep->sbio_ready && sep->sbio_ep == ep) {
+		mutex_unlock(&sep->lock);
+		ret = 0;
+		goto out;
+	}
+	sep->sbio_first_select = sep->sbio_ep < 0;
+	sep->sbio_ep = ep;
+	sep->sbio_ready = false;
+	adv = sep->eps[ep];
+	mutex_unlock(&sep->lock);
+
+	if (!adv.published) {
+		send_sz = sep_ctrl_choose_ool_size(0x4000, adv.in_min,
+						   adv.in_max);
+		recv_sz = sep_ctrl_choose_ool_size(0x4000, adv.out_min,
+						   adv.out_max);
+		ret = sep_ep_alloc(sep, ep, send_sz, recv_sz);
+		if (ret)
+			goto out;
+	}
+
+	ret = sep_gt_transfer(sep, ep, SEP_CMD_SBIO_INIT, init_payload,
+			      sizeof(init_payload), sep->last_out,
+			      SEP_GT_MAX_TOTAL, &replylen, &status, false);
+	if (!ret) {
+		mutex_lock(&sep->lock);
+		sep->sbio_ready = true;
+		mutex_unlock(&sep->lock);
+		dev_info(sep->dev, "sbio ep %#04x: init (0x73) acknowledged\n",
+			 ep);
+	}
+out:
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static int sep_ctrl_set_no_ios(struct sep_a9 *sep,
+			       const struct sep_a9_no_ios *arg)
+{
+	int ret = 0;
+
+	if (arg->reserved[0] || arg->reserved[1])
+		return -EINVAL;
+	if (memcmp(arg->confirm, SEP_A9_NO_IOS_CONFIRM, SEP_A9_NO_IOS_LEN))
+		return -EINVAL;
+
+	mutex_lock(&sep->cfg_lock);
+	mutex_lock(&sep->lock);
+	if (sep->xart_ran && !sep->xart_no_ios) {
+		ret = -EBUSY;
+	} else if (!sep->xart_no_ios) {
+		WRITE_ONCE(sep->xart_no_ios, true);
+		WRITE_ONCE(sep_a9_no_ios_flag, true);
+		dev_warn(sep->dev,
+			 "xart-no-ios: override set; a Linux-owned xART store makes an installed iOS unbootable\n");
+	}
+	mutex_unlock(&sep->lock);
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static int sep_ctrl_sks_xfer(struct sep_a9 *sep, struct sep_a9_sks_xfer *arg)
+{
+	struct sep_ep *e, adv;
+	u8 *in_buf = NULL, *out_buf = NULL;
+	size_t rlen = 0, send_sz, recv_sz;
+	u64 reply_msg = 0;
+	u32 before;
+	int sks_ep, ret;
+
+	if (arg->tag > 0x7f || arg->in_len > SEP_A9_SKS_MAX ||
+	    arg->out_len > SEP_A9_SKS_MAX)
+		return -EINVAL;
+	if ((arg->in_len && !arg->in_data) || (arg->out_len && !arg->out_data))
+		return -EINVAL;
+
+	if (arg->in_len) {
+		in_buf = memdup_user(u64_to_user_ptr(arg->in_data),
+				     arg->in_len);
+		if (IS_ERR(in_buf))
+			return PTR_ERR(in_buf);
+	}
+	out_buf = kvzalloc(SEP_A9_SKS_MAX, GFP_KERNEL);
+	if (!out_buf) {
+		kfree_sensitive(in_buf);
+		return -ENOMEM;
+	}
+
+	mutex_lock(&sep->cfg_lock);
+	if (sep->xart_exclusive || sep->raw_busy) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	if (!sep->running) {
+		ret = -ENXIO;
+		goto out_unlock;
+	}
+	sep->raw_busy = true;
+	sep->raw_reply = 0;
+
+	sks_ep = sep_find_named_ep(sep, SEP_NAME_SKS);
+	if (sks_ep < 0) {
+		ret = sks_ep == -1 ? -ENOENT : sks_ep;
+		goto out_busy;
+	}
+	ret = sep_ep_policy_check(sep, sks_ep, arg->in_len > 0,
+				  arg->in_len ? in_buf[0] : 0, true, false);
+	if (ret)
+		goto out_busy;
+
+	mutex_lock(&sep->lock);
+	adv = sep->eps[sks_ep];
+	mutex_unlock(&sep->lock);
+	if (!adv.published) {
+		send_sz = sep_ctrl_choose_ool_size(0x8000, adv.in_min,
+						   adv.in_max);
+		recv_sz = sep_ctrl_choose_ool_size(0x8000, adv.out_min,
+						   adv.out_max);
+		ret = sep_ep_alloc(sep, sks_ep, send_sz, recv_sz);
+		if (ret)
+			goto out_busy;
+	}
+	e = &sep->eps[sks_ep];
+	if (!e->published || !e->send || !e->recv || arg->in_len > e->send_len) {
+		ret = -ENODEV;
+		goto out_busy;
+	}
+	ret = sep_arts_wait_pending(sep);
+	if (ret)
+		goto out_busy;
+
+	if (arg->in_len) {
+		memcpy(e->send, in_buf, arg->in_len);
+		dcache_clean_poc((unsigned long)e->send,
+				 (unsigned long)e->send + arg->in_len);
+	}
+	before = readl(sep->mbox + SEP_MBOX_SND_STS);
+	if (!(before & SEP_MBOX_STS_EMPTY)) {
+		ret = -EBUSY;
+		goto out_wipe;
+	}
+	reinit_completion(&sep->raw_done);
+	mutex_lock(&sep->lock);
+	sep->raw_ep = sks_ep;
+	sep->raw_tag = (u8)arg->tag;
+	sep->raw_seq++;
+	sep->raw_waiting = true;
+	mutex_unlock(&sep->lock);
+
+	ret = sep_send_raw(sep, sks_ep, (u8)arg->tag, sep->raw_seq, 0,
+			   (u32)arg->in_len << 16);
+	if (!ret)
+		ret = sep_tx_drain(sep, before, "sks ep %#04x tag %#04x",
+				   sks_ep, arg->tag);
+	if (!ret)
+		ret = sep_raw_wait(sep);
+
+	mutex_lock(&sep->lock);
+	sep->raw_waiting = false;
+	reply_msg = sep->raw_reply;
+	mutex_unlock(&sep->lock);
+
+	if (!ret) {
+		rlen = min_t(size_t, SEP_MSG_GET_DATA(reply_msg) >> 16,
+			     min_t(size_t, e->recv_len, SEP_A9_SKS_MAX));
+		if (rlen) {
+			dcache_inval_poc((unsigned long)e->recv,
+					 (unsigned long)e->recv + rlen);
+			memcpy(out_buf, e->recv, rlen);
+		}
+	}
+out_wipe:
+	if (arg->in_len) {
+		memzero_explicit(e->send, arg->in_len);
+		dcache_clean_poc((unsigned long)e->send,
+				 (unsigned long)e->send + arg->in_len);
+	}
+out_busy:
+	sep->raw_busy = false;
+out_unlock:
+	mutex_unlock(&sep->cfg_lock);
+
+	if (!ret) {
+		if (rlen > arg->out_len) {
+			ret = -ENOSPC;
+		} else if (rlen &&
+			   copy_to_user(u64_to_user_ptr(arg->out_data),
+					out_buf, rlen)) {
+			ret = -EFAULT;
+		} else {
+			arg->reply_msg = reply_msg;
+			arg->result = 0;
+			arg->out_len = (u32)rlen;
+		}
+	}
+	kfree_sensitive(in_buf);
+	kvfree_sensitive(out_buf, SEP_A9_SKS_MAX);
+	return ret;
+}
+
+static int sep_ctrl_art_save_read(struct sep_a9 *sep,
+				  struct sep_a9_art_save *arg,
+				  struct sep_a9_art_save __user *uarg)
+{
+	struct sep_arts_save_record *rec;
+	u32 gen, stored, der_len, raw_len, valid;
+	size_t length;
+	u8 *copy;
+	int ret = 0;
+
+	copy = kvzalloc(SEP_ARTS_SAVE_SLOTS * SEP_ARTS_OOL_SIZE, GFP_KERNEL);
+	if (!copy)
+		return -ENOMEM;
+
+	mutex_lock(&sep->lock);
+	if (sep->arts_save.aborted) {
+		ret = -ECANCELED;
+		mutex_unlock(&sep->lock);
+		goto out;
+	}
+	if (sep->arts_save.overflow) {
+		ret = -EOVERFLOW;
+		mutex_unlock(&sep->lock);
+		goto out;
+	}
+	if (!sep->arts_save.pending || !sep->arts_save.stored) {
+		ret = -ENODATA;
+		mutex_unlock(&sep->lock);
+		goto out;
+	}
+	gen = sep->arts_save.count;
+	stored = sep->arts_save.stored;
+	length = (size_t)stored * SEP_ARTS_OOL_SIZE;
+	rec = &sep->arts_save.record[stored - 1];
+	der_len = (u32)rec->der_len;
+	raw_len = (u32)rec->raw_len;
+	valid = rec->valid ? 1U : 0U;
+	memcpy(copy, sep->arts_save.art, length);
+	mutex_unlock(&sep->lock);
+
+	if (arg->data_len < length) {
+		ret = -ENOSPC;
+		goto out;
+	}
+	if (!arg->data ||
+	    copy_to_user(u64_to_user_ptr(arg->data), copy, length)) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	arg->generation = gen;
+	arg->stored = stored;
+	arg->der_len = der_len;
+	arg->raw_len = raw_len;
+	arg->valid = valid;
+	arg->data_len = (u32)length;
+
+	/*
+	 * Copy both the payload and metadata struct to userspace before
+	 * marking the generation exported so an EFAULT on either buffer can
+	 * never make a subsequent SAVED reply eligible.
+	 */
+	if (copy_to_user(uarg, arg, sizeof(*arg))) {
+		ret = -EFAULT;
+		goto out;
+	}
+
+	mutex_lock(&sep->lock);
+	if (sep->arts_save.aborted) {
+		ret = -ECANCELED;
+	} else if (sep->arts_save.overflow) {
+		ret = -EOVERFLOW;
+	} else if (!sep->arts_save.pending || sep->arts_save.count != gen ||
+		   !sep_arts_save_mark_exported(&sep->arts_save, gen, length)) {
+		ret = -ESTALE;
+	}
+	mutex_unlock(&sep->lock);
+out:
+	kvfree_sensitive(copy, SEP_ARTS_SAVE_SLOTS * SEP_ARTS_OOL_SIZE);
+	return ret;
+}
+
+static int sep_ctrl_xart_start(struct sep_a9 *sep,
+			       const struct sep_a9_xart_start *arg)
+{
+	struct sep_xart_word request;
+	u64 raw = 0;
+	u32 before;
+	int ep, ret = 0;
+
+	if (arg->flags || arg->tag > 0xff)
+		return -EINVAL;
+	if (sep_xart_blocks_unrelated_io(sep))
+		return -EBUSY;
+
+	mutex_lock(&sep->cfg_lock);
+	if (!sep->xart_no_ios) {
+		ret = -EPERM;
+		goto out;
+	}
+	if (!sep->running || sep->xart_ran) {
+		ret = sep->running ? -EALREADY : -ENXIO;
+		goto out;
+	}
+	ep = sep_find_named_ep(sep, SEP_NAME_XARM);
+	if (ep < 0) {
+		ret = ep == -1 ? -ENOENT : ep;
+		goto out;
+	}
+	if (!sep->eps[ep].published) {
+		size_t send_sz, recv_sz;
+		struct sep_ep adv;
+
+		mutex_lock(&sep->lock);
+		adv = sep->eps[ep];
+		mutex_unlock(&sep->lock);
+		send_sz = sep_ctrl_choose_ool_size(SEP_XART_OOL_SIZE,
+						   adv.in_min, adv.in_max);
+		recv_sz = sep_ctrl_choose_ool_size(SEP_XART_OOL_SIZE,
+						   adv.out_min, adv.out_max);
+		ret = sep_ep_alloc(sep, ep, send_sz, recv_sz);
+		if (ret)
+			goto out;
+	}
+
+	mutex_lock(&sep->lock);
+	if (!sep->eps[ep].published || !sep->eps[ep].send ||
+	    !sep->eps[ep].recv ||
+	    sep->eps[ep].send_len < SEP_XART_OOL_SIZE ||
+	    sep->eps[ep].recv_len < SEP_XART_OOL_SIZE) {
+		ret = -ENODEV;
+		goto out_lock;
+	}
+	if (!sep->xart_cap_matches && arg->cap_query &&
+	    sep_xart_is_capability_query(arg->cap_query, ep)) {
+		sep->xart_cap_query = arg->cap_query;
+		sep->xart_cap_matches = 1;
+	}
+	if (sep->xart_cap_matches != 1) {
+		ret = sep->xart_cap_matches ? -EEXIST : -ENOENT;
+		goto out_lock;
+	}
+	raw = sep->xart_cap_query;
+	sep_xart_unpack(raw, &request);
+	if (request.ep != ep || request.tag != arg->tag) {
+		ret = -ENOENT;
+		goto out_lock;
+	}
+	sep->xart_ep = ep;
+	sep->xart_generation++;
+	sep->xart_enabled = true;
+	sep->xart_ran = true;
+	sep->xart_stopped = false;
+	sep->xart_phase = SEP_XART_EXPECT_MISS;
+	sep->xart_saved_len = 0;
+	sep->xart_final_len = 0;
+	sep->xart_final_verified = false;
+	sep->xart_cleanup_confirmed = false;
+	sep_xart_scrub_log_locked(sep);
+	sep->xart_cap_query = 0;
+	sep->xart_cap_matches = 0;
+out_lock:
+	mutex_unlock(&sep->lock);
+	if (ret)
+		goto out;
+
+	sep_xart_unpack(raw, &request);
+	request.flags = 1;
+	before = readl(sep->mbox + SEP_MBOX_SND_STS);
+	ret = sep_send_word(sep, sep_xart_response(&request,
+						   SEP_XART_RESULT_OK, 0));
+	if (!ret)
+		ret = sep_tx_drain(sep, before, "xart-ram capability-1");
+	if (ret) {
+		mutex_lock(&sep->lock);
+		sep_xart_stop_locked(sep);
+		mutex_unlock(&sep->lock);
+	} else {
+		dev_info(sep->dev,
+			 "xart: one-shot capability-1 responder enabled\n");
+	}
+out:
+	memzero_explicit(&request, sizeof(request));
+	memzero_explicit(&raw, sizeof(raw));
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static int sep_ctrl_xart_store_load(struct sep_a9 *sep,
+				    const struct sep_a9_blob *arg)
+{
+	u8 *new_lockers[ARRAY_SIZE(sep->xart_locker)] = { };
+	unsigned int i, lockers = 0;
+	size_t n = 4, lockers_start;
+	int ret = -EINVAL;
+	u8 *in;
+
+	if (arg->flags || arg->length < 24 ||
+	    arg->length > SEP_A9_XART_STORE_MAX || !arg->data)
+		return -EINVAL;
+	in = vmemdup_user(u64_to_user_ptr(arg->data), arg->length);
+	if (IS_ERR(in))
+		return PTR_ERR(in);
+
+	/* Validate the whole XAS1 image and pre-allocate lockers outside locks. */
+	if (memcmp(in, "XAS1", 4))
+		goto out_free;
+	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
+		u32 len;
+
+		if (n + 8 > arg->length)
+			goto out_free;
+		len = get_unaligned_le32(in + n + 4);
+		if (len > SEP_XART_MAX_PAYLOAD || n + 8 + len > arg->length)
+			goto out_free;
+		n += 8 + len;
+	}
+	if (n + 4 > arg->length)
+		goto out_free;
+	lockers = get_unaligned_le32(in + n);
+	n += 4;
+	if (lockers > ARRAY_SIZE(sep->xart_locker))
+		goto out_free;
+	lockers_start = n;
+	for (i = 0; i < lockers; i++) {
+		u32 len;
+
+		if (n + 24 > arg->length)
+			goto out_free;
+		len = get_unaligned_le32(in + n + 20);
+		if (get_unaligned_le32(in + n) > 1 ||
+		    len > SEP_XART_MAX_PAYLOAD || n + 24 + len > arg->length)
+			goto out_free;
+		n += 24 + len;
+	}
+	if (n != arg->length)
+		goto out_free;
+
+	n = lockers_start;
+	for (i = 0; i < lockers; i++) {
+		u32 len = get_unaligned_le32(in + n + 20);
+
+		if (len) {
+			new_lockers[i] = kmemdup(in + n + 24, len, GFP_KERNEL);
+			if (!new_lockers[i]) {
+				ret = -ENOMEM;
+				goto out_lockers;
+			}
+		}
+		n += 24 + len;
+	}
+
+	mutex_lock(&sep->cfg_lock);
+	mutex_lock(&sep->lock);
+	if (!sep->xart_no_ios) {
+		ret = -EPERM;
+		goto out_unlock;
+	}
+	if (sep->xart_ran) {
+		ret = -EBUSY;
+		goto out_unlock;
+	}
+	n = 4;
+	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
+		u32 valid = get_unaligned_le32(in + n);
+		u32 len = get_unaligned_le32(in + n + 4);
+
+		memzero_explicit(sep->xart_record[i], SEP_XART_MAX_PAYLOAD);
+		memcpy(sep->xart_record[i], in + n + 8, len);
+		sep->xart_record_len[i] = len;
+		sep->xart_record_valid[i] = valid && len;
+		n += 8 + len;
+	}
+	n += 4;
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
+		kfree_sensitive(sep->xart_locker[i].data);
+		memset(&sep->xart_locker[i], 0, sizeof(sep->xart_locker[i]));
+	}
+	for (i = 0; i < lockers; i++) {
+		u32 len = get_unaligned_le32(in + n + 20);
+
+		sep->xart_locker[i].data = new_lockers[i];
+		new_lockers[i] = NULL;
+		sep->xart_locker[i].len = len;
+		sep->xart_locker[i].ns = get_unaligned_le32(in + n);
+		memcpy(sep->xart_locker[i].uuid, in + n + 4, 16);
+		sep->xart_locker[i].used = true;
+		n += 24 + len;
+	}
+	ret = 0;
+	dev_info(sep->dev, "xart-store: loaded user=%u sep=%u lockers=%u\n",
+		 sep->xart_record_valid[0], sep->xart_record_valid[1], lockers);
+out_unlock:
+	mutex_unlock(&sep->lock);
+	mutex_unlock(&sep->cfg_lock);
+out_lockers:
+	for (i = 0; i < lockers; i++)
+		kfree_sensitive(new_lockers[i]);
+out_free:
+	kvfree_sensitive(in, arg->length);
+	return ret;
+}
+
+static int sep_ctrl_xart_store_save(struct sep_a9 *sep,
+				    struct sep_a9_blob *arg)
+{
+	size_t cap = 16 + 2 * (8 + SEP_XART_MAX_PAYLOAD) +
+		     ARRAY_SIZE(sep->xart_locker) * (24 + SEP_XART_MAX_PAYLOAD);
+	unsigned int i, lockers = 0;
+	size_t n = 0;
+	u8 *out;
+	int ret = 0;
+
+	if (arg->flags || (arg->length && !arg->data))
+		return -EINVAL;
+	out = kvzalloc(cap, GFP_KERNEL);
+	if (!out)
+		return -ENOMEM;
+
+	mutex_lock(&sep->lock);
+	if (!sep->xart_no_ios) {
+		ret = -EPERM;
+		mutex_unlock(&sep->lock);
+		goto out_free;
+	}
+	memcpy(out, "XAS1", 4);
+	n = 4;
+	for (i = 0; i < SEP_XART_NS_COUNT; i++) {
+		size_t len = sep->xart_record_valid[i] ? sep->xart_record_len[i] : 0;
+
+		put_unaligned_le32(sep->xart_record_valid[i], out + n);
+		put_unaligned_le32(len, out + n + 4);
+		memcpy(out + n + 8, sep->xart_record[i], len);
+		n += 8 + len;
+	}
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++)
+		lockers += sep->xart_locker[i].used;
+	put_unaligned_le32(lockers, out + n);
+	n += 4;
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
+		if (!sep->xart_locker[i].used)
+			continue;
+		put_unaligned_le32(sep->xart_locker[i].ns, out + n);
+		memcpy(out + n + 4, sep->xart_locker[i].uuid, 16);
+		put_unaligned_le32(sep->xart_locker[i].len, out + n + 20);
+		memcpy(out + n + 24, sep->xart_locker[i].data,
+		       sep->xart_locker[i].len);
+		n += 24 + sep->xart_locker[i].len;
+	}
+	mutex_unlock(&sep->lock);
+
+	if (arg->length < n) {
+		ret = -ENOSPC;
+	} else if (copy_to_user(u64_to_user_ptr(arg->data), out, n)) {
+		ret = -EFAULT;
+	} else {
+		arg->length = (u32)n;
+	}
+out_free:
+	kvfree_sensitive(out, cap);
+	return ret;
+}
+
+static int sep_ctrl_art_save_reply(struct sep_a9 *sep,
+				   const struct sep_a9_art_reply *arg)
+{
+	switch (arg->action) {
+	case SEP_A9_ART_REPLY_SAVED:
+		if (!arg->generation)
+			return -EINVAL;
+		return sep_arts_save_answer(sep, arg->generation);
+	case SEP_A9_ART_REPLY_REJECT:
+		if (arg->generation)
+			return -EINVAL;
+		return sep_arts_save_answer(sep, 0);
+	case SEP_A9_ART_REPLY_ABORT:
+		return sep_arts_save_abort_locked(sep, arg->generation);
+	default:
+		return -EINVAL;
+	}
+}
+
+static int sep_ctrl_open(struct inode *inode, struct file *file)
+{
+	int ret = 0;
+
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+	down_read(&sep_ctrl_rwsem);
+	if (!sep_ctrl_sep)
+		ret = -ENODEV;
+	up_read(&sep_ctrl_rwsem);
+	if (ret)
+		return ret;
+	return nonseekable_open(inode, file);
+}
+
+static __poll_t sep_ctrl_poll(struct file *file, poll_table *wait)
+{
+	__poll_t mask = 0;
+	struct sep_a9 *sep;
+
+	poll_wait(file, &sep_ctrl_wq, wait);
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (!sep) {
+		mask = EPOLLHUP | EPOLLERR;
+		goto out;
+	}
+	mutex_lock(&sep->lock);
+	if (sep_arts_save_blocks_timeout(&sep->arts_save) ||
+	    sep->arts_save.aborted || sep->arts_save.overflow)
+		mask |= EPOLLIN | EPOLLRDNORM;
+	mutex_unlock(&sep->lock);
+out:
+	up_read(&sep_ctrl_rwsem);
+	return mask;
+}
+
+static long sep_ctrl_ioctl(struct file *file, unsigned int cmd,
+			   unsigned long uarg)
+{
+	void __user *user = (void __user *)uarg;
+	struct sep_a9 *sep;
 	int ret;
 
-	if (!sep_boot_go(buf, count))
-		return -EINVAL;
-	mutex_lock(&sep->cfg_lock);
-	ret = sep->boot ? sep_boot_wake(sep) : -ENODATA;
-	if (sep->boot && ret != -EALREADY && ret != -EBUSY)
-		seq_buf_printf(&sep->boot->log, "wake result=%d\n", ret);
-	mutex_unlock(&sep->cfg_lock);
-	return ret ?: count;
+	if (!capable(CAP_SYS_RAWIO))
+		return -EPERM;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (!sep) {
+		ret = -ENODEV;
+		goto out;
+	}
+
+	switch (cmd) {
+	case SEP_A9_GET_STATUS: {
+		struct sep_a9_status st;
+
+		ret = sep_ctrl_get_status(sep, &st);
+		if (!ret && copy_to_user(user, &st, sizeof(st)))
+			ret = -EFAULT;
+		break;
+	}
+	case SEP_A9_GET_ENDPOINTS: {
+		struct sep_a9_endpoints *eps;
+
+		eps = kzalloc(sizeof(*eps), GFP_KERNEL);
+		if (!eps) {
+			ret = -ENOMEM;
+			break;
+		}
+		ret = sep_ctrl_get_endpoints(sep, eps);
+		if (!ret && copy_to_user(user, eps, sizeof(*eps)))
+			ret = -EFAULT;
+		kfree(eps);
+		break;
+	}
+	case SEP_A9_BOOT: {
+		struct sep_a9_boot arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_boot(sep, &arg);
+		break;
+	}
+	case SEP_A9_START:
+		ret = sep_ctrl_start(sep);
+		break;
+	case SEP_A9_ARTS_INIT: {
+		struct sep_a9_blob arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_arts_init(sep, &arg);
+		break;
+	}
+	case SEP_A9_SBIO_INIT:
+		ret = sep_ctrl_sbio_init(sep);
+		break;
+	case SEP_A9_SET_NO_IOS: {
+		struct sep_a9_no_ios arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_set_no_ios(sep, &arg);
+		memzero_explicit(&arg, sizeof(arg));
+		break;
+	}
+	case SEP_A9_SKS_XFER: {
+		struct sep_a9_sks_xfer arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_sks_xfer(sep, &arg);
+		if (!ret && copy_to_user(user, &arg, sizeof(arg)))
+			ret = -EFAULT;
+		break;
+	}
+	case SEP_A9_ART_SAVE_READ: {
+		struct sep_a9_art_save arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_art_save_read(sep, &arg, user);
+		break;
+	}
+	case SEP_A9_ART_SAVE_REPLY: {
+		struct sep_a9_art_reply arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_art_save_reply(sep, &arg);
+		break;
+	}
+	case SEP_A9_XART_START: {
+		struct sep_a9_xart_start arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_xart_start(sep, &arg);
+		memzero_explicit(&arg, sizeof(arg));
+		break;
+	}
+	case SEP_A9_XART_STORE_LOAD: {
+		struct sep_a9_blob arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_xart_store_load(sep, &arg);
+		break;
+	}
+	case SEP_A9_XART_STORE_SAVE: {
+		struct sep_a9_blob arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_xart_store_save(sep, &arg);
+		if (!ret && copy_to_user(user, &arg, sizeof(arg)))
+			ret = -EFAULT;
+		break;
+	}
+	default:
+		ret = -ENOTTY;
+		break;
+	}
+out:
+	up_read(&sep_ctrl_rwsem);
+	return ret;
 }
+
+static const struct file_operations sep_ctrl_fops = {
+	.owner = THIS_MODULE,
+	.open = sep_ctrl_open,
+	.poll = sep_ctrl_poll,
+	.unlocked_ioctl = sep_ctrl_ioctl,
+	.compat_ioctl = compat_ptr_ioctl,
+	.llseek = noop_llseek,
+};
+
+static ssize_t running_show(struct device *dev, struct device_attribute *attr,
+			    char *buf)
+{
+	struct sep_a9 *sep;
+	unsigned int val = 0;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (sep)
+		val = READ_ONCE(sep->running) ? 1U : 0U;
+	up_read(&sep_ctrl_rwsem);
+	return sysfs_emit(buf, "%u\n", val);
+}
+static DEVICE_ATTR_RO(running);
+
+static ssize_t xart_no_ios_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct sep_a9 *sep;
+	unsigned int val = 0;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (sep)
+		val = READ_ONCE(sep->xart_no_ios) ? 1U : 0U;
+	up_read(&sep_ctrl_rwsem);
+	return sysfs_emit(buf, "%u\n", val);
+}
+static DEVICE_ATTR_RO(xart_no_ios);
+
+static ssize_t save_count_show(struct device *dev,
+			       struct device_attribute *attr, char *buf)
+{
+	struct sep_a9 *sep;
+	unsigned int val = 0;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (sep) {
+		mutex_lock(&sep->lock);
+		val = sep->arts_save.count;
+		mutex_unlock(&sep->lock);
+	}
+	up_read(&sep_ctrl_rwsem);
+	return sysfs_emit(buf, "%u\n", val);
+}
+static DEVICE_ATTR_RO(save_count);
+
+static ssize_t save_faults_show(struct device *dev,
+				struct device_attribute *attr, char *buf)
+{
+	struct sep_a9 *sep;
+	unsigned int val = 0;
+
+	down_read(&sep_ctrl_rwsem);
+	sep = sep_ctrl_sep;
+	if (sep) {
+		mutex_lock(&sep->lock);
+		val = sep->arts_save.faults;
+		mutex_unlock(&sep->lock);
+	}
+	up_read(&sep_ctrl_rwsem);
+	return sysfs_emit(buf, "%u\n", val);
+}
+static DEVICE_ATTR_RO(save_faults);
+
+static struct attribute *sep_ctrl_attrs[] = {
+	&dev_attr_running.attr,
+	&dev_attr_xart_no_ios.attr,
+	&dev_attr_save_count.attr,
+	&dev_attr_save_faults.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(sep_ctrl);
+
+static struct miscdevice sep_ctrl_dev = {
+	.minor = MISC_DYNAMIC_MINOR,
+	.name = "sep-a9",
+	.mode = 0600,
+	.fops = &sep_ctrl_fops,
+	.groups = sep_ctrl_groups,
+};
 
 static ssize_t sep_dbg_tz_status_read(struct file *file, char __user *ubuf,
 				      size_t count, loff_t *ppos)
@@ -7284,19 +6470,7 @@ static const struct file_operations sep_dbg_tz_status_fops = {
 	.read = sep_dbg_tz_status_read,
 };
 
-static const struct file_operations sep_boot_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.read = sep_boot_read,
-	.write = sep_boot_write,
-};
-
-static const struct file_operations sep_boot_wake_fops = {
-	.owner = THIS_MODULE,
-	.open = simple_open,
-	.write = sep_boot_wake_write,
-};
-
+/* Read-only diagnostic snapshots; operational control uses /dev/sep-a9 and sysfs. */
 static void sep_debugfs_init(struct sep_a9 *sep)
 {
 	sep->dbg = debugfs_create_dir("sep-a9", NULL);
@@ -7305,49 +6479,18 @@ static void sep_debugfs_init(struct sep_a9 *sep)
 		return;
 	}
 
-	debugfs_create_file("boot-firmware", 0200, sep->dbg, sep, &sep_upload_fops);
-	debugfs_create_file("boot-art", 0200, sep->dbg, sep, &sep_art_fops);
-	debugfs_create_file("boot", 0600, sep->dbg, sep, &sep_boot_fops);
-	debugfs_create_file("boot-wake", 0200, sep->dbg, sep, &sep_boot_wake_fops);
 	debugfs_create_file("tz-status", 0444, sep->dbg, sep,
 			    &sep_dbg_tz_status_fops);
 	debugfs_create_file("status", 0444, sep->dbg, sep, &sep_dbg_status_fops);
 	debugfs_create_file("log", 0444, sep->dbg, sep, &sep_dbg_log_fops);
 	debugfs_create_file("endpoints", 0444, sep->dbg, sep,
 			    &sep_dbg_endpoints_fops);
-	debugfs_create_file("advertise", 0200, sep->dbg, sep,
-			    &sep_dbg_advertise_fops);
-	debugfs_create_file("send", 0200, sep->dbg, sep, &sep_dbg_send_fops);
-	debugfs_create_file("ool", 0200, sep->dbg, sep, &sep_dbg_ool_fops);
-	debugfs_create_file("xart-no-ios", 0200, sep->dbg, sep,
-			    &sep_dbg_xart_no_ios_fops);
-	debugfs_create_file("xart-ram", 0600, sep->dbg, sep,
-			    &sep_dbg_xart_ram_fops);
-	debugfs_create_file("arts-manifest", 0200, sep->dbg, sep,
-			    &sep_dbg_arts_manifest_fops);
-	debugfs_create_file("rawx", 0600, sep->dbg, sep, &sep_dbg_rawx_fops);
-	debugfs_create_file("xart-store", 0600, sep->dbg, sep,
-			    &sep_dbg_xart_store_fops);
-	debugfs_create_file("arts-start", 0600, sep->dbg, sep,
-			    &sep_dbg_arts_start_fops);
-	debugfs_create_file("arts-load", 0600, sep->dbg, sep,
-			    &sep_dbg_arts_load_fops);
-	debugfs_create_file("arts-save-status", 0400, sep->dbg, sep,
-			    &sep_dbg_arts_save_status_fops);
-	debugfs_create_file("arts-save", 0400, sep->dbg, sep,
-			    &sep_dbg_arts_save_fops);
-	debugfs_create_file("arts-save-reject", 0200, sep->dbg, sep,
-			    &sep_dbg_arts_save_reject_fops);
-	debugfs_create_file("start", 0200, sep->dbg, sep, &sep_dbg_start_fops);
 	debugfs_create_file("fifo", 0444, sep->dbg, sep, &sep_dbg_fifo_fops);
-	debugfs_create_file("xfer", 0600, sep->dbg, sep, &sep_dbg_xfer_fops);
-	debugfs_create_file("sbio", 0200, sep->dbg, sep, &sep_dbg_sbio_fops);
 	debugfs_create_file("notify_summary", 0400, sep->dbg, sep,
 			    &sep_notify_summary_fops);
 	debugfs_create_file("notify_counts", 0400, sep->dbg, sep,
 			    &sep_notify_counts_fops);
 	debugfs_create_file("notify", 0444, sep->dbg, sep, &sep_dbg_notify_fops);
-	debugfs_create_file("wake-test", 0600, sep->dbg, sep, &sep_dbg_wake_fops);
 }
 
 static int sep_probe(struct platform_device *pdev)
@@ -7396,8 +6539,8 @@ static int sep_probe(struct platform_device *pdev)
 	sep->gt_ep = 0xff;
 
 	/*
-	 * The debugfs xfer readback buffer: one whole transfer's worth of reply,
-	 * so the engine's own limit is what bounds a reply and not this buffer.
+	 * Scratch buffer for one whole GenericTransfer reply, so the engine's
+	 * own limit is what bounds a reply and not this buffer.
 	 */
 	sep->last_out = devm_kzalloc(&pdev->dev, SEP_GT_MAX_TOTAL, GFP_KERNEL);
 	if (!sep->last_out)
@@ -7431,7 +6574,7 @@ static int sep_probe(struct platform_device *pdev)
 	}
 
 	/*
-	 * No SEP write here; the mailbox is armed through debugfs start. The
+	 * No SEP write here; the mailbox is armed through SEP_A9_START. The
 	 * only access is this read-only snapshot, and its SEP reads happen only
 	 * if the PMGR word says on. sep-a9 probes before pmgr-pwrstate, so this
 	 * PMGR word is the one the bootloader chain left.
@@ -7441,7 +6584,15 @@ static int sep_probe(struct platform_device *pdev)
 	dev_info(&pdev->dev, "probe: %s\n", line);
 
 	platform_set_drvdata(pdev, sep);
+
+	BUILD_BUG_ON(SEP_ARTS_DER_MAX != SEP_BOOT_PAGE);
+	down_write(&sep_ctrl_rwsem);
 	sep_a9_instance = sep;
+	sep_ctrl_sep = sep;
+	WRITE_ONCE(sep_a9_no_ios_flag, false);
+	WRITE_ONCE(sep_a9_single_user_store,
+		   sep->soc == &sep_t8010 || sep->soc == &sep_t7000);
+	up_write(&sep_ctrl_rwsem);
 
 	if (misc_register(&sep_bio_dev)) {
 		dev_warn(&pdev->dev, "could not register /dev/sep-bio\n");
@@ -7454,7 +6605,12 @@ static int sep_probe(struct platform_device *pdev)
 		mutex_unlock(&sep_bio_lock);
 	}
 
-	BUILD_BUG_ON(SEP_ARTS_DER_MAX != SEP_BOOT_PAGE);
+	if (misc_register(&sep_ctrl_dev)) {
+		dev_warn(&pdev->dev, "could not register /dev/sep-a9\n");
+		down_write(&sep_ctrl_rwsem);
+		sep_ctrl_sep = NULL;
+		up_write(&sep_ctrl_rwsem);
+	}
 	sep_debugfs_init(sep);
 
 	dev_info(&pdev->dev, "SEP mailbox probed (tx +0x%x, rx +0x%x), unarmed\n",
@@ -7466,9 +6622,24 @@ static int sep_probe(struct platform_device *pdev)
 static void sep_remove(struct platform_device *pdev)
 {
 	struct sep_a9 *sep = platform_get_drvdata(pdev);
+	bool dereg_ctrl = false;
+	unsigned int i;
 
 	debugfs_remove_recursive(sep->dbg);
-	vfree(sep->upload);
+	down_write(&sep_ctrl_rwsem);
+	if (sep_ctrl_sep == sep) {
+		sep_ctrl_sep = NULL;
+		dereg_ctrl = true;
+	}
+	if (sep_a9_instance == sep) {
+		sep_a9_instance = NULL;
+		WRITE_ONCE(sep_a9_no_ios_flag, false);
+		WRITE_ONCE(sep_a9_single_user_store, false);
+	}
+	wake_up_all(&sep_ctrl_wq);
+	up_write(&sep_ctrl_rwsem);
+	if (dereg_ctrl)
+		misc_deregister(&sep_ctrl_dev);
 	if (sep->boot)
 		vfree(sep->boot->log.buffer);
 
@@ -7505,10 +6676,13 @@ static void sep_remove(struct platform_device *pdev)
 	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
 	memzero_explicit(sep->xart_record[0], SEP_XART_MAX_PAYLOAD);
 	memzero_explicit(sep->xart_record[1], SEP_XART_MAX_PAYLOAD);
+	for (i = 0; i < ARRAY_SIZE(sep->xart_locker); i++) {
+		kfree_sensitive(sep->xart_locker[i].data);
+		memset(&sep->xart_locker[i], 0, sizeof(sep->xart_locker[i]));
+	}
 	memzero_explicit(sep->arts_save.art,
 			 SEP_ARTS_SAVE_SLOTS * SEP_ARTS_OOL_SIZE);
 	memzero_explicit(sep->art, sizeof(sep->art));
-	sep_a9_instance = NULL;
 	writel(SEP_MBOX_INT_ENABLE, sep->mbox + SEP_MBOX_DIS_INT);
 	/* Published OOL buffers stay allocated: the SEP may still use them. */
 }
