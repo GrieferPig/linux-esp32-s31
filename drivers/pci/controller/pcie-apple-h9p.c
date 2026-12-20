@@ -1035,6 +1035,8 @@ struct apple_h9p_pcie {
 	struct work_struct recover_work;
 	/* Endpoint ports userspace can power off and on (PCI hotplug slots) */
 	struct apple_h9p_slot *slots[H9P_MAX_PORTS];
+	/* Endpoint ports left off at probe until userspace switches them on */
+	u32 on_demand_ports;
 	/* Serialises the slots' power changes and the recovery of lost ports */
 	struct mutex slot_lock;
 
@@ -4198,6 +4200,44 @@ static int apple_h9p_prepare_phy_ports(struct apple_h9p_pcie *pcie)
 	return 0;
 }
 
+static bool apple_h9p_has_slots(struct apple_h9p_pcie *pcie)
+{
+	return IS_ENABLED(CONFIG_HOTPLUG_PCI) && pcie->hw->recover_port &&
+	       pcie->hw->port_down;
+}
+
+static bool apple_h9p_storage_port(struct apple_h9p_pcie *pcie,
+				   unsigned int port)
+{
+	return (pcie->hw->nvme_mode_ports & BIT(port)) ||
+	       (pcie->hw->has_nvmmu && port == 0);
+}
+
+/*
+ * An endpoint powered on demand (pci-pwrctrl's on_demand, a modem) is left
+ * off with its port, and its port becomes a hotplug slot that is off: the
+ * endpoint is powered and enumerated when userspace switches the slot on.
+ * Without hotplug slots it is powered like any other endpoint.
+ */
+static int apple_h9p_on_demand_port(struct apple_h9p_pcie *pcie,
+				    unsigned int port)
+{
+	struct device_node *np = pcie->port_nodes[port];
+
+	if (!np || apple_h9p_storage_port(pcie, port) ||
+	    !pci_pwrctrl_port_on_demand(np))
+		return 0;
+
+	if (!apple_h9p_has_slots(pcie))
+		return pci_pwrctrl_power_on_port(np);
+
+	pcie->enabled_ports &= ~BIT(port);
+	pcie->on_demand_ports |= BIT(port);
+	dev_info(pcie->dev, "port %u: endpoint left off until its slot is powered\n",
+		 port);
+	return 0;
+}
+
 static int apple_h9p_setup_ports(struct apple_h9p_pcie *pcie)
 {
 	unsigned int port;
@@ -4206,6 +4246,14 @@ static int apple_h9p_setup_ports(struct apple_h9p_pcie *pcie)
 	for (port = 0; port < pcie->num_ports; port++) {
 		enum apple_h9p_port_result result;
 
+		if (!(pcie->enabled_ports & BIT(port)))
+			continue;
+
+		ret = apple_h9p_on_demand_port(pcie, port);
+		if (ret)
+			return dev_err_probe(pcie->dev, ret,
+					     "failed to power port %u endpoint\n",
+					     port);
 		if (!(pcie->enabled_ports & BIT(port)))
 			continue;
 
@@ -4418,8 +4466,9 @@ static void apple_h9p_recover_ports_work(struct work_struct *work)
  * (measured on the iPhone 7, OrchardLinux/linux#510), and whether
  * it is of any use, that is whether a SIM is in the tray, only its own
  * firmware can tell: the Apple Device Tree gives the AP no SIM signal. So
- * the endpoint is powered at boot as before, and the userspace that talks to
- * the modem turns it off when it finds no SIM.
+ * the modem's port is left off at probe (apple_h9p_on_demand_port()), and
+ * the userspace that talks to the modem switches it on when it wants it, and
+ * off again when it finds no SIM.
  *
  * Off is the sleep take-down of one port: its devices are removed, the port
  * is taken down and the endpoint's power is cut. On is the recovery of a
@@ -4540,25 +4589,24 @@ static void apple_h9p_remove_slots(void *data)
 
 /*
  * A slot for every port that is up with an endpoint described in the device
- * tree, storage excepted: the system runs from it.
+ * tree, storage excepted: the system runs from it. And for every port left
+ * off until its endpoint is wanted.
  */
 static int apple_h9p_add_slots(struct apple_h9p_pcie *pcie)
 {
-	u32 storage = pcie->hw->nvme_mode_ports |
-		      (pcie->hw->has_nvmmu ? BIT(0) : 0);
+	u32 ports = pcie->enabled_ports | pcie->on_demand_ports;
 	unsigned int port;
 	int ret;
 
-	if (!IS_ENABLED(CONFIG_HOTPLUG_PCI) || !pcie->hw->recover_port ||
-	    !pcie->hw->port_down)
+	if (!apple_h9p_has_slots(pcie))
 		return 0;
 
 	for (port = 0; port < pcie->num_ports; port++) {
 		struct apple_h9p_slot *slot;
 		char name[4];
 
-		if (!(pcie->enabled_ports & BIT(port)) ||
-		    (storage & BIT(port)) || !pcie->port_nodes[port])
+		if (!(ports & BIT(port)) || apple_h9p_storage_port(pcie, port) ||
+		    !pcie->port_nodes[port])
 			continue;
 
 		slot = devm_kzalloc(pcie->dev, sizeof(*slot), GFP_KERNEL);
