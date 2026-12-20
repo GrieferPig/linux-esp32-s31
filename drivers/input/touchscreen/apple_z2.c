@@ -317,6 +317,7 @@ struct apple_z2_n1_info {
  * @cs_setup_us:	generation-1 chip-select setup delay
  * @cs_hold_us:		generation-1 chip-select hold delay
  * @cs_inactive_us:	generation-1 chip-select inactive delay
+ * @data_hz:		generation-1 report data phase clock (0: 500 kHz)
  * @n1:			N1 bootloader and runtime parameters
  * @recover_control_stall: restart after a sustained control-only runtime loop
  * @shifted_reply_header: accept an interrupt reply whose header arrives one
@@ -335,6 +336,7 @@ struct apple_z2_chip_info {
 	unsigned int cs_setup_us;
 	unsigned int cs_hold_us;
 	unsigned int cs_inactive_us;
+	unsigned int data_hz;
 	const struct apple_z2_n1_info *n1;
 	bool recover_control_stall;
 	bool shifted_reply_header;
@@ -1466,7 +1468,7 @@ static int apple_z2_gen1_exchange(struct apple_z2 *z2, u8 *buf, size_t len)
 	if (!len || len > APPLE_Z2_RX_BUF_SIZE)
 		return -EMSGSIZE;
 	if (apple_z2_uses_gen1_data(z2))
-		xfer.speed_hz = 500000;
+		xfer.speed_hz = z2->info->data_hz ?: 500000;
 	tx = kmemdup(buf, len, GFP_KERNEL);
 	if (!tx)
 		return -ENOMEM;
@@ -5667,8 +5669,18 @@ static const struct apple_z2_chip_info apple_z2_j493_info = {
 static const struct apple_z2_chip_info apple_z2_j71b_info = {
 	.name = "iPad7,5 Touchscreen",
 	.variant = APPLE_Z2_VARIANT_J71B,
-	.cs_setup_us = 1000,
-	.cs_inactive_us = 1000,
+	/*
+	 * The iPad7,6 ADT gives spi3/multi-touch a chip-select preamble of
+	 * 5000 ns and a postamble of 10000 ns (reg = <0 0x7c 0x08010301
+	 * 0x1388 0x2710 ...>). At 1000 us each, one report read took longer
+	 * than the 4 ms frame period, the controller's queue overflowed and
+	 * it wedged until the stall recovery restarted it.
+	 */
+	.cs_setup_us = 5,
+	.cs_hold_us = 10,
+	.cs_inactive_us = 10,
+	/* spi-max-frequency; 500 kHz also kept reads behind the frame rate */
+	.data_hz = 4000000,
 	.recover_control_stall = true,
 	.upload_hz = 24000000,
 };
