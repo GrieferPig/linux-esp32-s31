@@ -34,6 +34,12 @@ struct device_node;
  * @dev: Address of the power controlling device.
  * @power_on: Callback to power on the power controlling device.
  * @power_off: Callback to power off the power controlling device.
+ * @on_demand: Power the device only when its port is switched on with
+ *	pci_pwrctrl_power_on_port(), not with all the devices below the host
+ *	(pci_pwrctrl_power_on_devices()). For a device that costs power while
+ *	nothing uses it, and that only its user can tell is needed, such as a
+ *	modem. A host controller that leaves such a port off offers it as a
+ *	switch to userspace, for example a PCI hotplug slot.
  *
  * An object of this type must be allocated by the PCI power control device and
  * passed to the pwrctrl subsystem to trigger a bus rescan and setup a device
@@ -43,6 +49,7 @@ struct pci_pwrctrl {
 	struct device *dev;
 	int (*power_on)(struct pci_pwrctrl *pwrctrl);
 	int (*power_off)(struct pci_pwrctrl *pwrctrl);
+	bool on_demand;
 
 	/* private: internal use only */
 	struct notifier_block nb;
@@ -63,6 +70,7 @@ int pci_pwrctrl_power_on_devices(struct device *parent);
 void pci_pwrctrl_power_off_devices(struct device *parent);
 int pci_pwrctrl_power_on_port(struct device_node *np);
 void pci_pwrctrl_power_off_port(struct device_node *np);
+bool pci_pwrctrl_port_on_demand(struct device_node *np);
 #else
 static inline int pci_pwrctrl_create_devices(struct device *parent) { return 0; }
 static void pci_pwrctrl_destroy_devices(struct device *parent) { }
@@ -71,5 +79,6 @@ static inline int pci_pwrctrl_power_on_devices(struct device *parent) { return 0
 static void pci_pwrctrl_power_off_devices(struct device *parent) { }
 static inline int pci_pwrctrl_power_on_port(struct device_node *np) { return 0; }
 static inline void pci_pwrctrl_power_off_port(struct device_node *np) { }
+static inline bool pci_pwrctrl_port_on_demand(struct device_node *np) { return false; }
 #endif
 #endif /* __PCI_PWRCTRL_H__ */
