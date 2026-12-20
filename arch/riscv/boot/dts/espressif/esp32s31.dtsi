@@ -144,7 +144,7 @@
 			compatible = "espressif,esp32s31-axi-gdma";
 			/* 12 KiB descriptor pool in loader-reserved HP SRAM. */
 			reg = <0x20348000 0x1000>, <0x20587078 0x4>,
-			      <0x2f072380 0x3000>;
+			      <0x2f00d000 0x3000>;
 			reg-names = "dma", "clkrst", "descriptors";
 			interrupt-parent = <&intmtx>;
 			interrupts = <48 IRQ_TYPE_LEVEL_HIGH>,
@@ -163,7 +163,7 @@
 
 		ahb_gdma: dma-controller@20343000 {
 			compatible = "espressif,esp32s31-ahb-gdma";
-			reg = <0x20343000 0x628>, <0x2f075380 0x1000>;
+			reg = <0x20343000 0x628>, <0x2f010000 0x1000>;
 			reg-names = "dma", "descriptors";
 			clocks = <&clkc ESP32S31_CLK_AHB_GDMA>;
 			resets = <&clkc ESP32S31_RST_AHB_GDMA>;
@@ -264,7 +264,7 @@
 		/* S31 TRM ch.25 UART Controller: one UHCI shared by the HP UARTs. */
 		uart_dma: uart-dma@20398000 {
 			compatible = "espressif,esp32s31-uhci";
-			reg = <0x20398000 0x1000>, <0x2f076400 0x2800>;
+			reg = <0x20398000 0x1000>, <0x2f011080 0x2800>;
 			reg-names = "uhci", "dma-buf";
 			clocks = <&clkc ESP32S31_CLK_UHCI>;
 			resets = <&clkc ESP32S31_RST_UHCI>;
@@ -983,7 +983,7 @@
 		usb_otghs: usb@20300000 {
 			compatible = "espressif,esp32s31-dwc2", "snps,dwc2";
 			/* 64-byte local-memory window after the GDMA descriptor pools. */
-			reg = <0x20300000 0x1000>, <0x2f076380 0x40>;
+			reg = <0x20300000 0x1000>, <0x2f011000 0x40>;
 			reg-names = "core", "local-mem";
 			interrupt-parent = <&intmtx>;
 			interrupts = <99 IRQ_TYPE_LEVEL_HIGH>;
