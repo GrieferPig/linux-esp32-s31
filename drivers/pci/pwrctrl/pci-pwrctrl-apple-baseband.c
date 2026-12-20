@@ -39,6 +39,7 @@ struct apple_bb_pwrctrl_data {
 	bool has_ldo;
 	bool exton_output;
 	bool power_cycle;
+	bool on_demand;
 	unsigned int reset_timeout_us;
 	int (*power_on)(struct pci_pwrctrl *pwrctrl);
 	int (*power_off)(struct pci_pwrctrl *pwrctrl);
@@ -348,6 +349,7 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 
 	bb->pwrctrl.power_on = bb->data->power_on;
 	bb->pwrctrl.power_off = bb->data->power_off;
+	bb->pwrctrl.on_demand = bb->data->on_demand;
 	pci_pwrctrl_init(&bb->pwrctrl, dev);
 
 	ret = devm_pci_pwrctrl_device_set_ready(dev, &bb->pwrctrl);
@@ -377,9 +379,19 @@ static const struct apple_bb_pwrctrl_data apple_bb_xmm7480_data = {
 	.power_off = apple_xmm7480_power_off,
 };
 
+/*
+ * The XMM7360 draws about 42 mA as soon as it is powered, before any firmware
+ * is loaded (iPhone 7, screen off: 237.8 mA idle powered, 193.5 mA off), and
+ * only its user can tell whether it is needed: the AP sees no SIM. So it is
+ * powered on demand, when userspace switches its port on (T8010's host
+ * controller offers the port as a PCI hotplug slot). The other modems are
+ * still powered at boot: their host controllers power each port they bring
+ * up, and offer no switch for a port left off.
+ */
 static const struct apple_bb_pwrctrl_data apple_bb_xmm7360_data = {
 	.has_ldo = true,
 	.exton_output = true,
+	.on_demand = true,
 	.power_on = apple_xmm7360_power_on,
 	.power_off = apple_xmm7360_power_off,
 };
