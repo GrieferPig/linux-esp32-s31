@@ -28,7 +28,7 @@
 #define AMC_SECOND		0x438
 
 #define BOOT_SLOT		2
-#define NOMINAL_SLOT		4
+#define MAX_SLOT		5
 /* Software polling bound. The transition latency has not been measured. */
 #define IDLE_RETRIES		1000
 
@@ -76,7 +76,7 @@ struct s5l_cpufreq {
 	struct delayed_work readback;
 	struct mutex lock;
 	cpumask_t cpus;
-	unsigned int khz[NOMINAL_SLOT + 1];
+	unsigned int khz[MAX_SLOT + 1];
 	struct cpufreq_frequency_table *table;
 };
 
@@ -125,7 +125,7 @@ static int s5l_read_slot(struct s5l_cpufreq *s, unsigned int *slot)
 		return ret;
 
 	*slot = FIELD_GET(PERF_CPU_C, ctl);
-	if (*slot > NOMINAL_SLOT || !s->khz[*slot])
+	if (*slot > MAX_SLOT || !s->khz[*slot])
 		return -EIO;
 	if (s->uncertain) {
 		fields = ctl & PERF_CPU_FIELDS;
@@ -345,7 +345,7 @@ static int s5l_validate_table(struct s5l_cpufreq *s, struct device *cpu,
 			return PTR_ERR(opp);
 		slot = dev_pm_opp_get_level(opp);
 		dev_pm_opp_put(opp);
-		if (slot < BOOT_SLOT || slot > NOMINAL_SLOT || s->khz[slot])
+		if (slot < BOOT_SLOT || slot > MAX_SLOT || s->khz[slot])
 			return -EINVAL;
 
 		ret = regmap_read(s->pmgr, PMGR_PLL(slot), &pll);
