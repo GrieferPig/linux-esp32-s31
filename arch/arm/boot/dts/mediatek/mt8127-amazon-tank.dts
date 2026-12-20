@@ -5,6 +5,7 @@
 
 /dts-v1/;
 #include "mt8127.dtsi"
+#include <dt-bindings/memory/mt2701-larb-port.h>
 
 / {
 	model = "Amazon Fire TV Stick (2nd generation)";
@@ -12,6 +13,8 @@
 
 	aliases {
 		serial0 = &uart0;
+		rdma0 = &rdma0;
+		rdma1 = &rdma1;
 	};
 
 	chosen {
@@ -35,4 +38,266 @@
 
 &uart0 {
 	status = "okay";
+};
+
+/*
+ * HDMI display, bring-up. The MT8127's display and HDMI blocks sit where the
+ * MT7623N's do (Amazon's tank kernel 3.10: HDMI 0x14015000, DPI1 0x14014000,
+ * HDMI PLL 0x10209000, DDC 0x11013000, CEC 0x10012000; display interrupts as
+ * in the fork's MT8127 nodes), and the MT2701/MT8127 display clock IDs are the
+ * same, so mainline's MT2701 drivers are used. Scanout follows the vendor
+ * firmware: RDMA1 reads the frame buffer into DPI0 -> HDMI (the
+ * "mediatek,mt8127-mmsys" DRM path). Every block in the display area is in
+ * the DISP power domain; without it the domain stays off and the blocks
+ * read as zeros.
+ * TODO before upstream: move the SoC nodes to mt8127.dtsi; the DPI1
+ * interrupt (194) is the MT7623N's, not yet confirmed for the MT8127.
+ */
+#define MT8127_PIN_138_CEC__FUNC_CEC		((138 << 8) | 1)
+#define MT8127_PIN_139_HTPLG__FUNC_HTPLG	((139 << 8) | 1)
+#define MT8127_PIN_140_HDMISCK__FUNC_HDMISCK	((140 << 8) | 1)
+#define MT8127_PIN_141_HDMISD__FUNC_HDMISD	((141 << 8) | 1)
+
+&mmsys {
+	compatible = "mediatek,mt8127-mmsys", "mediatek,mt2701-mmsys", "syscon";
+};
+
+&pio {
+	hdmi_pins: hdmi-default {
+		pins-hdmi {
+			pinmux = <MT8127_PIN_139_HTPLG__FUNC_HTPLG>;
+			input-enable;
+			bias-pull-down;
+		};
+	};
+
+	hdmi_ddc_pins: hdmi-ddc-default {
+		pins-ddc {
+			pinmux = <MT8127_PIN_140_HDMISCK__FUNC_HDMISCK>,
+				 <MT8127_PIN_141_HDMISD__FUNC_HDMISD>;
+		};
+	};
+
+	cec_pins: cec-default {
+		pins-cec {
+			pinmux = <MT8127_PIN_138_CEC__FUNC_CEC>;
+		};
+	};
+};
+
+/ {
+	smi_common: smi@1000c000 {
+		compatible = "mediatek,mt2701-smi-common";
+		reg = <0 0x1000c000 0 0x1000>;
+		clocks = <&infracfg CLK_INFRA_SMI>,
+			 <&mmsys CLK_MM_SMI_COMMON>,
+			 <&infracfg CLK_INFRA_SMI>;
+		clock-names = "apb", "smi", "async";
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+	};
+
+	larb0: larb@14010000 {
+		compatible = "mediatek,mt2701-smi-larb";
+		reg = <0 0x14010000 0 0x1000>;
+		mediatek,smi = <&smi_common>;
+		mediatek,larb-id = <0>;
+		clocks = <&mmsys CLK_MM_SMI_LARB0>,
+			 <&mmsys CLK_MM_SMI_LARB0>;
+		clock-names = "apb", "smi";
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+	};
+
+	iommu: iommu@10205000 {
+		compatible = "mediatek,mt2701-m4u";
+		reg = <0 0x10205000 0 0x1000>;
+		interrupts = <GIC_SPI 106 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_INFRA_M4U>;
+		clock-names = "bclk";
+		mediatek,larbs = <&larb0>;
+		#iommu-cells = <1>;
+	};
+
+	ovl: ovl@14007000 {
+		/* not in the MT8127 HDMI path (RDMA1 -> DPI0) */
+		status = "disabled";
+		compatible = "mediatek,mt2701-disp-ovl";
+		reg = <0 0x14007000 0 0x1000>;
+		interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_DISP_OVL>;
+		/* bring-up test: no IOMMU (display underflows through it) */
+	};
+
+	rdma0: rdma@14008000 {
+		/* not in the MT8127 HDMI path (RDMA1 -> DPI0) */
+		status = "disabled";
+		compatible = "mediatek,mt2701-disp-rdma";
+		reg = <0 0x14008000 0 0x1000>;
+		interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_DISP_RDMA>;
+		/* bring-up test: no IOMMU (display underflows through it) */
+	};
+
+	/*
+	 * HDMI scanout: RDMA1 reads the frame buffer straight into DPI0, the
+	 * path the vendor firmware uses. Interrupt from the vendor IRQ table
+	 * (MT6582_DISP_RDMA1_IRQ_ID 196 = SPI 164).
+	 */
+	rdma1: rdma@14012000 {
+		compatible = "mediatek,mt8127-disp-rdma", "mediatek,mt2701-disp-rdma";
+		reg = <0 0x14012000 0 0x1000>;
+		interrupts = <GIC_SPI 164 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_DISP_RDMA1>;
+	};
+
+	bls: pwm@1400a000 {
+		/* not in the MT8127 HDMI path (RDMA1 -> DPI0) */
+		status = "disabled";
+		compatible = "mediatek,mt2701-disp-pwm";
+		reg = <0 0x1400a000 0 0x1000>;
+		#pwm-cells = <2>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_MDP_BLS_26M>,
+			 <&mmsys CLK_MM_DISP_BLS>;
+		clock-names = "main", "mm";
+		/* part of the display path to HDMI (OVL RDMA0 COLOR BLS DPI0):
+		 * the DRM driver only uses a path whose members are all enabled */
+	};
+
+	color: color@1400b000 {
+		/* not in the MT8127 HDMI path (RDMA1 -> DPI0) */
+		status = "disabled";
+		compatible = "mediatek,mt2701-disp-color";
+		reg = <0 0x1400b000 0 0x1000>;
+		interrupts = <GIC_SPI 156 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_DISP_COLOR>;
+	};
+
+	mutex: mutex@1400e000 {
+		compatible = "mediatek,mt2701-disp-mutex";
+		reg = <0 0x1400e000 0 0x1000>;
+		interrupts = <GIC_SPI 161 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_MUTEX_32K>;
+	};
+
+	dpi0: dpi@14014000 {
+		compatible = "mediatek,mt2701-dpi";
+		reg = <0 0x14014000 0 0x1000>;
+		interrupts = <GIC_SPI 194 IRQ_TYPE_LEVEL_LOW>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_DPI1_DIGL>,
+			 <&mmsys CLK_MM_DPI1_ENGINE>,
+			 <&apmixedsys CLK_APMIXED_TVDPLL>;
+		clock-names = "pixel", "engine", "pll";
+
+		port {
+			dpi0_out: endpoint {
+				remote-endpoint = <&hdmi0_in>;
+			};
+		};
+	};
+
+	hdmi_phy: hdmi-phy@10209100 {
+		compatible = "mediatek,mt2701-hdmi-phy";
+		reg = <0 0x10209100 0 0x24>;
+		clocks = <&apmixedsys CLK_APMIXED_HDMI_REF>;
+		clock-names = "pll_ref";
+		clock-output-names = "hdmitx_dig_cts";
+		#clock-cells = <0>;
+		#phy-cells = <0>;
+		/* HDMI driver current, from Amazon's tank driver (hdmictrl.c:
+		 * RG_HDMITX_DRV_IBIAS 0xa at the low rate, 0x1b above) */
+		mediatek,ibias = <0xa>;
+		mediatek,ibias_up = <0x1b>;
+	};
+
+	cec: cec@10012000 {
+		compatible = "mediatek,mt8173-cec";
+		reg = <0 0x10012000 0 0xbc>;
+		interrupts = <GIC_SPI 182 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_INFRA_CEC>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&cec_pins>;
+	};
+
+	hdmiddc0: i2c@11013000 {
+		compatible = "mediatek,mt8173-hdmi-ddc";
+		reg = <0 0x11013000 0 0x1c>;
+		interrupts = <GIC_SPI 81 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&pericfg CLK_PERI_I2C3>;
+		clock-names = "ddc-i2c";
+		pinctrl-names = "default";
+		pinctrl-0 = <&hdmi_ddc_pins>;
+	};
+
+	hdmi0: hdmi@14015000 {
+		compatible = "mediatek,mt2701-hdmi";
+		reg = <0 0x14015000 0 0x400>;
+		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
+		clocks = <&mmsys CLK_MM_HDMI_PIXEL>,
+			 <&mmsys CLK_MM_HDMI_PLL>,
+			 <&mmsys CLK_MM_HDMI_AUDIO>,
+			 <&mmsys CLK_MM_HDMI_SPDIF>;
+		clock-names = "pixel", "pll", "bclk", "spdif";
+		phys = <&hdmi_phy>;
+		phy-names = "hdmi";
+		mediatek,syscon-hdmi = <&mmsys 0x900>;
+		cec = <&cec>;
+		ddc-i2c-bus = <&hdmiddc0>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&hdmi_pins>;
+
+		ports {
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			port@0 {
+				reg = <0>;
+				hdmi0_in: endpoint {
+					remote-endpoint = <&dpi0_out>;
+				};
+			};
+
+			port@1 {
+				reg = <1>;
+				hdmi0_out: endpoint {
+					remote-endpoint = <&hdmi_connector_in>;
+				};
+			};
+		};
+	};
+
+	connector {
+		compatible = "hdmi-connector";
+		label = "hdmi";
+		type = "a";
+		ddc-i2c-bus = <&hdmiddc0>;
+
+		port {
+			hdmi_connector_in: endpoint {
+				remote-endpoint = <&hdmi0_out>;
+			};
+		};
+	};
+};
+
+/*
+ * Kernel log kept across a watchdog reset: the stick has no serial console
+ * reachable without opening it, so a hang or panic is read back from
+ * /sys/fs/pstore after the next boot.
+ */
+/ {
+	reserved-memory {
+		ramoops@9ff00000 {
+			compatible = "ramoops";
+			reg = <0 0x9ff00000 0 0x100000>;
+			record-size = <0x20000>;
+			console-size = <0x40000>;
+			ecc-size = <16>;
+		};
+	};
 };
