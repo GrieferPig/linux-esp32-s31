@@ -6408,16 +6408,17 @@ static int t7001_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
  * Render jobs. The A8's parameter manager keeps one set per VM: a control
  * block with 36 state records "S" of 0xc0 bytes behind its first 0x80 (root
  * memory), a list of the pool's pages in slices of 32 with a link to the
- * previous slice (shared memory), and in the VM the PM's own tables (36
- * macrotile arrays, 36 MLists, the vheap) and the free-list page stack: a
- * u32 page number array the host fills on the CPU, which the firmware loads
+ * previous slice (shared memory), and in the VM the PM's own tables (a
+ * macrotile array, an MList and the vheap for the one record every job
+ * names, T7000_PM_SCENE_S; Apple's set has them for all 36) and the
+ * free-list page stack: a u32 page number array the host fills on the CPU,
+ * which the firmware loads
  * into the PM at every TA start (0x1001a418 -> 0x10025a28). Without the
  * stack the TA faulted at VA 0x180 in the PM's context. P5b shows Apple's
  * fresh queue built this way (kext 0x847f58c, 0x8480a28, 0x847fef0); its
  * first frame uses S[1] for the TA and the 3D job. The pool's pages are
  * never mapped: the PM writes their numbers to the hardware.
  */
-#define T7000_PM_S_COUNT		36
 #define T7000_PM_S_SIZE			0xc0
 #define T7000_PM_SLICE			0x84
 #define T7000_PM_SLICE_PAGES		32
@@ -6461,21 +6462,15 @@ static u32 t7000_new_pool_blocks(const struct pvr_apple_s8003 *s)
 static bool a8_pm_grow;
 module_param(a8_pm_grow, bool, 0644);
 MODULE_PARM_DESC(a8_pm_grow, "A8: grow a live VM's PM pool from the firmware's feedback (default 0: log the feedback only)");
+/* The PM's tables: macrotile array, MList, vheap, in the A9's 80 KiB (S8003_PM_AUX_SIZE) */
 #define T7000_PM_MACROTILE		0x80
 #define T7000_PM_MLIST			0x10000
-#define T7000_PM_VHEAP			0x600
-#define T7000_PM_AUX_SIZE		ALIGN(T7000_PM_S_COUNT * T7000_PM_MACROTILE + \
-					      T7000_PM_S_COUNT * T7000_PM_MLIST + T7000_PM_VHEAP, SZ_4K)
+#define T7000_PM_AUX_SIZE		(T7000_PM_MLIST + SZ_16K)
 #define T7000_PM_STACK_SIZE		0x18000	/* 0x300 blocks x 32 pages (PM object +0x28) */
 #define T7000_PM_SCENE_S		1
 /* In every VM, behind the general heap (t7000_heaps) */
 #define T7000_PM_AUX_VA			0x1f0000000ull
 #define T7000_PM_STACK_VA		0x1f0400000ull
-
-static u64 t7000_pm_mlist(unsigned int i)
-{
-	return T7000_PM_AUX_VA + T7000_PM_S_COUNT * T7000_PM_MACROTILE + (u64)i * T7000_PM_MLIST;
-}
 
 /* The VM's set at its slot's place in the root and shared memory */
 static u32 t7000_pm_control_va(const struct s8003_vm *vm)
@@ -6520,7 +6515,7 @@ static int t7000_pm_build(struct pvr_apple *apple, struct s8003_vm *vm)
 	u32 list_meta = s8003_meta_addr(S8003_SHARED_VA + t7000_pm_list_va(vm));
 	u32 blocks = vm->t7000.blocks, pages = blocks * T7000_PM_SLICE_PAGES;
 	struct t7000_pool *pool = vm->t7000.pool;
-	u8 *stack = vm->t7000.stack_map;
+	u8 *stack = vm->t7000.stack_map, *rec;
 	struct drm_gem_shmem_object *pool_shmem;
 	struct scatterlist *sgl;
 	unsigned int i, j, k, sgt_idx;
@@ -6576,14 +6571,11 @@ static int t7000_pm_build(struct pvr_apple *apple, struct s8003_vm *vm)
 	put32(control + 0x58, 1);
 	put32(control + 0x5c, 0x6000);
 	put32(control + 0x60, 0x2000);
-	for (i = 0; i < T7000_PM_S_COUNT; i++) {
-		u8 *rec = control + 0x80 + i * T7000_PM_S_SIZE;
-
-		put64(rec + 0xa0, t7000_pm_mlist(i));
-		put64(rec + 0xa8, T7000_PM_AUX_VA + i * T7000_PM_MACROTILE);
-		put64(rec + 0xb0, t7000_pm_mlist(T7000_PM_S_COUNT));
-		put32(rec + 0xb8, list_meta + 0x40);
-	}
+	rec = control + 0x80 + T7000_PM_SCENE_S * T7000_PM_S_SIZE;
+	put64(rec + 0xa8, T7000_PM_AUX_VA);
+	put64(rec + 0xa0, T7000_PM_AUX_VA + T7000_PM_MACROTILE);
+	put64(rec + 0xb0, T7000_PM_AUX_VA + T7000_PM_MACROTILE + T7000_PM_MLIST);
+	put32(rec + 0xb8, list_meta + 0x40);
 	wmb();
 	vm->t7000.built = s->gen;
 	return 0;
@@ -7007,8 +6999,8 @@ static int t7001_pm_build(struct pvr_apple *apple, struct s8003_vm *vm)
 	put32(control + 0x54, pages);
 	put32(control + 0x58, pages);
 	put64(record + 0xa8, T7000_PM_AUX_VA);
-	put64(record + 0xa0, T7000_PM_AUX_VA + 0x80);
-	put64(record + 0xb0, T7000_PM_AUX_VA + 0x80 + 0x10000);
+	put64(record + 0xa0, T7000_PM_AUX_VA + T7000_PM_MACROTILE);
+	put64(record + 0xb0, T7000_PM_AUX_VA + T7000_PM_MACROTILE + T7000_PM_MLIST);
 	put32(record + 0xb8, list_meta + 0x40);
 	wmb();
 	vm->t7000.built = s->gen;
