@@ -6456,23 +6456,35 @@ static int t7000_pm_build(struct pvr_apple *apple, struct s8003_vm *vm)
 	u32 list_meta = s8003_meta_addr(S8003_SHARED_VA + t7000_pm_list_va(vm));
 	u32 blocks = vm->t7000.blocks, pages = blocks * T7000_PM_SLICE_PAGES;
 	u8 *stack = vm->t7000.stack_map;
-	unsigned int i, j, k;
-	int err;
+	struct drm_gem_shmem_object *pool_shmem;
+	struct scatterlist *sgl;
+	unsigned int i, j, k, sgt_idx;
 
 	if (!blocks || blocks > T7000_PM_BLOCKS_MAX)
+		return -EINVAL;
+	pool_shmem = shmem_gem_from_pvr_gem(vm->t7000.pool);
+	if (!pool_shmem->sgt ||
+	    (size_t)pages * SZ_4K > pvr_gem_object_size(vm->t7000.pool))
 		return -EINVAL;
 	vm->t7000.built = 0;
 	s->t7000_pm_builds++;
 	memset(stack, 0, T7000_PM_STACK_SIZE);
-	/* The stack first: the pool's page numbers from index 0 (0x847fef0) */
-	for (i = 0; i < pages; i++) {
-		dma_addr_t page;
+	/* The stack first: the pool's 4 KiB page numbers from index 0 (0x847fef0) */
+	i = 0;
+	for_each_sgtable_dma_sg(pool_shmem->sgt, sgl, sgt_idx) {
+		dma_addr_t addr = sg_dma_address(sgl);
+		u32 len = sg_dma_len(sgl);
+		u32 off;
 
-		err = pvr_gem_get_dma_addr(vm->t7000.pool, i * SZ_4K, &page);
-		if (err)
-			return err;
-		put32(stack + 4 * i, page >> 12);
+		for (off = 0; off < len && i < pages; off += SZ_4K) {
+			put32(stack + 4 * i, (addr + off) >> 12);
+			i++;
+		}
+		if (i >= pages)
+			break;
 	}
+	if (i < pages)
+		return -EINVAL;
 	memset(vm->t7000.pool_map, 0, (size_t)pages * SZ_4K);
 	memset(vm->t7000.aux_map, 0, T7000_PM_AUX_SIZE);
 	memset(control, 0, T7000_PM_SET_SIZE);
