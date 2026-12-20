@@ -72,6 +72,17 @@ static const unsigned int mt2701_mtk_ddp_ext[] = {
 	DDP_COMPONENT_DPI0,
 };
 
+/*
+ * MT8127 drives HDMI the way its vendor firmware does: RDMA1 reads the
+ * frame buffer and feeds DPI (the HDMI transmitter's DPI at 0x14014000).
+ * The OVL -> RDMA0 -> COLOR -> BLS path stops fetching its layer after
+ * about 786k pixels per frame on this SoC, so it never completes a frame.
+ */
+static const unsigned int mt8127_mtk_ddp_main[] = {
+	DDP_COMPONENT_RDMA1,
+	DDP_COMPONENT_DPI0,
+};
+
 static const unsigned int mt7623_mtk_ddp_main[] = {
 	DDP_COMPONENT_OVL0,
 	DDP_COMPONENT_RDMA0,
@@ -240,6 +251,13 @@ static const struct mtk_mmsys_driver_data mt2701_mmsys_driver_data = {
 	.mmsys_dev_num = 1,
 };
 
+static const struct mtk_mmsys_driver_data mt8127_mmsys_driver_data = {
+	.main_path = mt8127_mtk_ddp_main,
+	.main_len = ARRAY_SIZE(mt8127_mtk_ddp_main),
+	.shadow_register = true,
+	.mmsys_dev_num = 1,
+};
+
 static const struct mtk_mmsys_driver_data mt7623_mmsys_driver_data = {
 	.main_path = mt7623_mtk_ddp_main,
 	.main_len = ARRAY_SIZE(mt7623_mtk_ddp_main),
@@ -336,6 +354,8 @@ static const struct of_device_id mtk_drm_of_ids[] = {
 	  .data = &mt2701_mmsys_driver_data},
 	{ .compatible = "mediatek,mt7623-mmsys",
 	  .data = &mt7623_mmsys_driver_data},
+	{ .compatible = "mediatek,mt8127-mmsys",
+	  .data = &mt8127_mmsys_driver_data},
 	{ .compatible = "mediatek,mt2712-mmsys",
 	  .data = &mt2712_mmsys_driver_data},
 	{ .compatible = "mediatek,mt8167-mmsys",
