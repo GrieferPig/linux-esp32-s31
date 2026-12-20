@@ -309,8 +309,13 @@ static int mtk_hdmi_dt_parse_pdata(struct mtk_hdmi *hdmi, struct platform_device
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to get clocks\n");
 
-	hdmi->irq = platform_get_irq(pdev, 0);
-	if (hdmi->irq < 0)
+	/*
+	 * Only the v2 controller handles an interrupt; v1 (MT2701, MT7623,
+	 * MT8173) does hot plug through its CEC block and its bindings have
+	 * no interrupt. v2 checks for it itself.
+	 */
+	hdmi->irq = platform_get_irq_optional(pdev, 0);
+	if (hdmi->irq < 0 && hdmi->irq != -ENXIO)
 		return hdmi->irq;
 
 	hdmi->regs = device_node_to_regmap(dev->of_node);
