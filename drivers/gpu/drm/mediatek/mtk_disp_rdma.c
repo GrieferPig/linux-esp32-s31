@@ -51,8 +51,24 @@
 #define RDMA_OUTPUT_VALID_FIFO_THRESHOLD(bytes)		((bytes) / 16)
 #define RDMA_FIFO_SIZE(rdma)			((rdma)->data->fifo_size)
 #define DISP_RDMA_MEM_START_ADDR		0x0f00
+#define DISP_RDMA_MEM_START_ADDR_MT8127		0x0028
+/*
+ * MT8127 memory mode: a five-bit input format field whose codes differ
+ * from the later RDMA, and no separate swap bit (bit 8 is part of the
+ * format field there).
+ */
+#define MT8127_MEM_MODE_INPUT_FORMAT_RGB565		(4 << 4)
+#define MT8127_MEM_MODE_INPUT_FORMAT_RGB888		(8 << 4)
+#define MT8127_MEM_MODE_INPUT_FORMAT_ARGB8888		(16 << 4)
 
 #define RDMA_MEM_GMC				0x40402020
+
+static const u32 mt8127_formats[] = {
+	DRM_FORMAT_XRGB8888,
+	DRM_FORMAT_ARGB8888,
+	DRM_FORMAT_RGB888,
+	DRM_FORMAT_RGB565,
+};
 
 static const u32 mt8173_formats[] = {
 	DRM_FORMAT_XRGB8888,
@@ -72,6 +88,7 @@ struct mtk_disp_rdma_data {
 	unsigned int fifo_size;
 	const u32 *formats;
 	size_t num_formats;
+	bool mt8127_mem_mode;
 };
 
 /*
@@ -221,6 +238,17 @@ static unsigned int rdma_fmt_convert(struct mtk_disp_rdma *rdma,
 	 * The alphabet order in XXX is no relation to data
 	 * arrangement in memory.
 	 */
+	if (rdma->data->mt8127_mem_mode) {
+		switch (fmt) {
+		case DRM_FORMAT_RGB565:
+			return MT8127_MEM_MODE_INPUT_FORMAT_RGB565;
+		case DRM_FORMAT_RGB888:
+			return MT8127_MEM_MODE_INPUT_FORMAT_RGB888;
+		default:
+			return MT8127_MEM_MODE_INPUT_FORMAT_ARGB8888;
+		}
+	}
+
 	switch (fmt) {
 	default:
 	case DRM_FORMAT_RGB565:
@@ -282,6 +310,8 @@ void mtk_rdma_layer_config(struct device *dev, unsigned int idx,
 				   RDMA_MATRIX_ENABLE);
 	}
 	mtk_ddp_write_relaxed(cmdq_pkt, addr, &rdma->cmdq_reg, rdma->regs,
+			      rdma->data->mt8127_mem_mode ?
+			      DISP_RDMA_MEM_START_ADDR_MT8127 :
 			      DISP_RDMA_MEM_START_ADDR);
 	mtk_ddp_write_relaxed(cmdq_pkt, pitch, &rdma->cmdq_reg, rdma->regs,
 			      DISP_RDMA_MEM_SRC_PITCH);
@@ -376,6 +406,13 @@ static void mtk_disp_rdma_remove(struct platform_device *pdev)
 	pm_runtime_disable(&pdev->dev);
 }
 
+static const struct mtk_disp_rdma_data mt8127_rdma_driver_data = {
+	.fifo_size = SZ_4K,
+	.formats = mt8127_formats,
+	.num_formats = ARRAY_SIZE(mt8127_formats),
+	.mt8127_mem_mode = true,
+};
+
 static const struct mtk_disp_rdma_data mt2701_rdma_driver_data = {
 	.fifo_size = SZ_4K,
 	.formats = mt8173_formats,
@@ -403,6 +440,8 @@ static const struct mtk_disp_rdma_data mt8195_rdma_driver_data = {
 static const struct of_device_id mtk_disp_rdma_driver_dt_match[] = {
 	{ .compatible = "mediatek,mt2701-disp-rdma",
 	  .data = &mt2701_rdma_driver_data},
+	{ .compatible = "mediatek,mt8127-disp-rdma",
+	  .data = &mt8127_rdma_driver_data},
 	{ .compatible = "mediatek,mt8173-disp-rdma",
 	  .data = &mt8173_rdma_driver_data},
 	{ .compatible = "mediatek,mt8183-disp-rdma",
