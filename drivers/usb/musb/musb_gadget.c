@@ -1114,6 +1114,7 @@ static int musb_gadget_disable(struct usb_ep *ep)
 
 	musb_ep->desc = NULL;
 	musb_ep->end_point.desc = NULL;
+	cancel_work(&musb_ep->rx_work);
 
 	schedule_delayed_work(&musb->irq_work, 0);
 
@@ -1170,11 +1171,29 @@ void musb_ep_restart(struct musb *musb, struct musb_request *req)
 	if (req->tx) {
 		txstate(musb, req);
 	} else {
+		/*
+		 * A packet the host sent while no request was queued waits in
+		 * the FIFO. It is the request's data: take it from a work
+		 * item, as the RX interrupt would, since the request must not
+		 * complete from within usb_ep_queue().
+		 */
 		csr = musb_readw(epio, MUSB_RXCSR);
-		csr |= MUSB_RXCSR_FLUSHFIFO | MUSB_RXCSR_P_WZC_BITS;
-		musb_writew(epio, MUSB_RXCSR, csr);
-		musb_writew(epio, MUSB_RXCSR, csr);
+		if (csr & MUSB_RXCSR_RXPKTRDY)
+			schedule_work(&req->ep->rx_work);
 	}
+}
+
+static void musb_g_rx_work(struct work_struct *work)
+{
+	struct musb_ep *musb_ep = container_of(work, struct musb_ep, rx_work);
+	struct musb *musb = musb_ep->musb;
+	unsigned long flags;
+
+	spin_lock_irqsave(&musb->lock, flags);
+	if (!musb->is_runtime_suspended && musb_ep->desc && !musb_ep->busy &&
+	    next_request(musb_ep))
+		musb_g_rx(musb, musb_ep->current_epnum);
+	spin_unlock_irqrestore(&musb->lock, flags);
 }
 
 static int musb_ep_restart_resume_work(struct musb *musb, void *data)
@@ -1701,6 +1720,7 @@ init_peripheral_ep(struct musb *musb, struct musb_ep *ep, u8 epnum, int is_in)
 	ep->is_in = is_in;
 
 	INIT_LIST_HEAD(&ep->req_list);
+	INIT_WORK(&ep->rx_work, musb_g_rx_work);
 
 	sprintf(ep->name, "ep%d%s", epnum,
 			(!epnum || hw_ep->is_shared_fifo) ? "" : (
