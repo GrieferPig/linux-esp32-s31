@@ -193,7 +193,6 @@ allOf:
             - description:
                 Panel link the bootloader left running, MIPI DSI (mipi_dsi)
                 or DisplayPort (dp)
-        apple,lcd-ldo-gpios: false
   - if:
       properties:
         compatible:
