@@ -25,3 +25,25 @@
 &aop {
 	apple,has-baseband;
 };
+
+/*
+ * The cameras need the board's camera platform (ADT isp sensor-type) for
+ * their clocks and sensor pad; without one the ISP driver would take the
+ * XR's. No J172a ADT has been read yet (iOS's table suggests 0x2d), so the
+ * ISP and its DARTs stay off here until it has.
+ */
+&isp {
+	status = "disabled";
+};
+
+&dart_isp0 {
+	status = "disabled";
+};
+
+&dart_isp1 {
+	status = "disabled";
+};
+
+&dart_isp2 {
+	status = "disabled";
+};

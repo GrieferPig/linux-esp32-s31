@@ -20,3 +20,8 @@
 &wifi0 {
 	brcm,board-type = "apple,magnoliaa";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0x2c>;
+};

@@ -207,6 +207,22 @@
 		touch_ldo: touch-ldo {
 			regulator-name = "touch-ldo";
 		};
+
+		cam_avdd: cam-avdd {
+			regulator-name = "cam-avdd";
+		};
+
+		cam_avdd2: cam-avdd2 {
+			regulator-name = "cam-avdd2";
+		};
+
+		cam0: cam0 {
+			regulator-name = "cam0";
+		};
+
+		cam1: cam1 {
+			regulator-name = "cam1";
+		};
 	};
 };
 
@@ -316,4 +332,53 @@
  */
 &gfx_asc {
 	apple,firmware-build = "21b91";
+};
+
+/*
+ * The cameras: rear 8 MP and front FaceTime HD (ADT isp, sensor-type is
+ * the board's). Unlike the iPhone XR they have no camera PMU: the SMC
+ * switches their rails (function-cam_avdd_ldo, _ldo2, cam0_ldo, cam1_ldo),
+ * the AP drives their shutdown lines (function-sensor_shutdown, GPIO 161,
+ * and _shutdown3, GPIO 173) and the reset of the camera module's
+ * controller (function-minion_reset, GPIO 193). The reference clock pads
+ * are function-sensor_extclk and _extclk2. The firmware is iPadOS's
+ * adc-petra-j17x.
+ */
+&pinctrl_ap {
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(174, 0)>,
+			 <APPLE_PINMUX(195, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(174, 1)>,
+			 <APPLE_PINMUX(195, 1)>;
+	};
+};
+
+&dart_isp0 {
+	status = "okay";
+};
+
+&dart_isp1 {
+	status = "okay";
+};
+
+&dart_isp2 {
+	status = "okay";
+};
+
+&isp {
+	pinctrl-names = "default", "func1";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	cam-avdd-supply = <&cam_avdd>;
+	cam-avdd2-supply = <&cam_avdd2>;
+	cam0-supply = <&cam0>;
+	cam1-supply = <&cam1>;
+	rear-shutdown-gpios = <&pinctrl_ap 161 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 173 GPIO_ACTIVE_HIGH>;
+	pmu-reset-gpios = <&pinctrl_ap 193 GPIO_ACTIVE_HIGH>;
+	firmware-name = "apple/isp-t8020-j17x.bin";
+	status = "okay";
 };
