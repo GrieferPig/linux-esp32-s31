@@ -340,6 +340,14 @@ static int esp32s3_acm_startup(struct uart_port *port)
 			  USB_SERIAL_JTAG_SERIAL_IN_EMPTY_INT_CLR);
 	esp32s3_acm_write(port, USB_SERIAL_JTAG_INT_ENA_REG,
 			  USB_SERIAL_JTAG_SERIAL_OUT_RECV_PKT_INT_ENA);
+	/*
+	 * Clearing OUT_RECV_PKT_INT_CLR drops the latched interrupt for any
+	 * packet received while the port was closed (e.g. before getty opens
+	 * ttyGS0). Service already-buffered bytes immediately so OUT EP1 is
+	 * freed and the host does not stall waiting for FIFO space.
+	 */
+	if (esp32s3_acm_rx_fifo_ready(port))
+		esp32s3_acm_rxint(port);
 
 	return 0;
 }

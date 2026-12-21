@@ -4667,8 +4667,6 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 							  S31_RADIO_DMA_AXI_END);
 		bool ahb_free = !s31_radio_dt_sram_in_use(S31_RADIO_DMA_AHB_BASE,
 							  S31_RADIO_DMA_AHB_END);
-		bool uhci_free = !s31_radio_dt_sram_in_use(S31_RADIO_DMA_UHCI_BASE,
-							   S31_RADIO_DMA_UHCI_END);
 
 		s31_radio_heap_dma_base = 0;
 		s31_radio_heap_dma_size = 0;
