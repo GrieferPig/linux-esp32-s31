@@ -126,6 +126,12 @@
 	};
 };
 
+/ {
+	aliases {
+		sound0 = &sound_speakers;	/* card 0, the default sound card */
+	};
+};
+
 /*
  * The iPad 8's AOP runs its own firmware: the ADT's iop-aop-nub names
  * ipad11baop (Firmware/AOP/aopfw-ipad11baop) where the iPad Air 3 and the
@@ -133,6 +139,46 @@
  */
 &aop {
 	firmware-name = "apple/aop-ipad11b.bin";
+
+	/*
+	 * The audio service. There is no codec, so it has no clock to give;
+	 * its child is the two PDM microphones the firmware captures (ADT
+	 * aop-audio/audio-pdm2, alc0/audio-leap-mic), whose samples SmartIO
+	 * carries on endpoint 0x8d. Their LEAP block's clock and power words
+	 * are in the mini PMGR.
+	 */
+	aop-audio {
+		compatible = "apple,t8020-aop-audio";
+
+		microphones {
+			compatible = "apple,t8020-aop-mic";
+			apple,pmgr = <&pmgr_mini>;
+			dmas = <&sio 0x8d>;
+			dma-names = "rx";
+		};
+	};
+};
+
+/ {
+	reserved-memory {
+		/*
+		 * SmartIO reaches the AOP's audio DMA shim and the mini PMGR
+		 * with its own bus accesses, through its DART, at the low 32
+		 * bits of their addresses (ADT mapper-sio pio-range). Without
+		 * these mappings the microphones' channel cannot run.
+		 */
+		sio_pio_aaud: sio-pio@24ab00000 {
+			reg = <0x2 0x4ab00000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x4ab00000 0x0 0x100000>;
+			no-map;
+		};
+
+		sio_pio_mini: sio-pio@23d200000 {
+			reg = <0x2 0x3d200000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x3d200000 0x0 0x100000>;
+			no-map;
+		};
+	};
 };
 
 /*
@@ -225,7 +271,7 @@
 		#sound-dai-cells = <0>;
 	};
 
-	sound {
+	sound_speakers: sound {
 		compatible = "apple,t8020-speakers";
 		model = "iPad 8 Speakers";
 		apple,bclk-ratio = <128>;
@@ -243,9 +289,19 @@
 	};
 };
 
-/* mca1a's transmit endpoint and its shim record (ADT mca1/mca1a dma-channels) */
+/*
+ * The shim records of mca1a's transmit endpoint and of alc0's receive
+ * endpoint, the AOP microphones' (ADT mca1/mca1a and alc0 dma-channels;
+ * alc0 lists the same record with data shapes 0x21 and 0x22, and its
+ * samples are 32-bit). Endpoint 0x8d needs more than 128 channels.
+ */
 &sio {
-	apple,dma-configs = <0x2c 0x21 0x0 0x180 0xcc 0x0 0x0 0x0>;
+	/* The loader appends the firmware's regions */
+	memory-region = <&sio_pio_aaud>, <&sio_pio_mini>;
+	memory-region-names = "pio-aaud", "pio-mini";
+	dma-channels = <256>;
+	apple,dma-configs = <0x2c 0x21 0x0 0x180 0xcc 0x0 0x0 0x0>,
+			    <0x8d 0x22 0x0 0x3c0 0x180 0x0 0x0 0x0>;
 };
 
 &mca {
