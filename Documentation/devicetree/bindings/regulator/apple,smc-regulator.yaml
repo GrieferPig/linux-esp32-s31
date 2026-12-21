@@ -50,6 +50,12 @@ patternProperties:
       Touch controller core, analog and LDO supplies, and the switch of the
       touch controller's clock
 
+  "^cam(-avdd|-avdd2|0|1)$":
+    type: object
+    $ref: regulator.yaml#
+    unevaluatedProperties: false
+    description: Camera sensor analog and core supplies (iPad 8)
+
 required:
   - compatible
 
@@ -61,6 +67,7 @@ allOf:
     then:
       patternProperties:
         "^touch-(core|clock|ana|ldo)$": false
+        "^cam(-avdd|-avdd2|0|1)$": false
       properties:
         wlan-reg-on: false
         bt-power: false
