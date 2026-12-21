@@ -2843,25 +2843,31 @@ wait:
 			ktime_t close_deadline = ktime_add_ms(ktime_get(), 500);
 			size_t close_len = 0;
 			u32 close_status = 0;
+			bool close_submitted = false;
 			int close_ret;
 
 			/*
 			 * 0x22 closes a per-frame bracket opened (or
-			 * ambiguously submitted) by 0x23. Wait out GT
-			 * quarantine (-EAGAIN) within a bounded cleanup window
-			 * before marking recovery required.
+			 * ambiguously submitted) by 0x23. Wait out pre-submission
+			 * GT quarantine (-EAGAIN) or TX FIFO occupancy (-EBUSY)
+			 * within a bounded cleanup window before marking
+			 * recovery required.
 			 */
 			for (;;) {
 				close_len = 0;
 				close_status = 0;
-				close_ret = mesa_a9_sbio_xfer(0x22, NULL, 0,
-							      NULL, 0,
-							      &close_len,
-							      &close_status);
-				if (close_ret != -EAGAIN ||
-				    !ktime_before(ktime_get(), close_deadline))
+				close_submitted = false;
+				close_ret = apple_sep_a9_sbio_transfer_ex(
+					0x22, NULL, 0, NULL, 0, &close_len,
+					&close_status, &close_submitted);
+				if (close_submitted ||
+				    (close_ret != -EAGAIN && close_ret != -EBUSY))
+					break;
+				if (!ktime_before(ktime_get(), close_deadline))
 					break;
 				msleep(20);
+				if (!ktime_before(ktime_get(), close_deadline))
+					break;
 			}
 			if (close_ret) {
 				WRITE_ONCE(mesa->bio.needs_recovery, true);
