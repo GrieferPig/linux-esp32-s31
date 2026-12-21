@@ -561,6 +561,34 @@ static const struct snd_soc_dapm_route cs42l42_audio_map[] = {
 	{ "SDOUT2", NULL, "ASP TX EN" },
 };
 
+/*
+ * The jack simple-audio-card creates for an auxiliary codec has one control,
+ * "<component>-jack Jack", which is on for plain headphones and for a headset
+ * alike. The codec tells the two apart (hs_type), so give the jack a second
+ * control, "Headset Mic Jack", that is only on while a headset with a
+ * microphone is plugged in. UCM can key the headset microphone source on it.
+ * Machine drivers that add their own "Headset Mic" jack pin already have that
+ * control; leave those alone.
+ */
+static void cs42l42_add_mic_jack_control(struct snd_soc_component *component,
+					struct snd_soc_jack *jk)
+{
+	static const char name[] = "Headset Mic";
+	struct snd_ctl_elem_id id = { .iface = SNDRV_CTL_ELEM_IFACE_CARD };
+	int ret;
+
+	if (!jk->jack)
+		return;
+
+	snprintf(id.name, sizeof(id.name), "%s Jack", name);
+	if (snd_ctl_find_id(jk->jack->card, &id))
+		return;
+
+	ret = snd_jack_add_new_kctl(jk->jack, name, SND_JACK_MICROPHONE);
+	if (ret)
+		dev_warn(component->dev, "no headset mic jack control: %d\n", ret);
+}
+
 static int cs42l42_set_jack(struct snd_soc_component *component, struct snd_soc_jack *jk, void *d)
 {
 	struct cs42l42_private *cs42l42 = snd_soc_component_get_drvdata(component);
@@ -568,6 +596,9 @@ static int cs42l42_set_jack(struct snd_soc_component *component, struct snd_soc_
 	/* Prevent race with interrupt handler */
 	guard(mutex)(&cs42l42->irq_lock);
 	cs42l42->jack = jk;
+
+	if (jk)
+		cs42l42_add_mic_jack_control(component, jk);
 
 	if (jk) {
 		switch (cs42l42->hs_type) {
