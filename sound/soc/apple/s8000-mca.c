@@ -285,6 +285,12 @@ struct s8000_mca_hw {
 	 * client can bypass it; the PCM then has no mmap access.
 	 */
 	unsigned int attenuation;
+	/*
+	 * Only the MCLK output: no link, so no DAI, PCM, DMA or interrupt.
+	 * For an MCA whose MCLK pin feeds a codec whose samples another MCA
+	 * carries.
+	 */
+	bool mclk_only;
 	/* AppleAE2MCA _getMCLKClkCon: nclk / 2 (0x18) | output enable (0x40) */
 	u32 mclk_ctl;
 	unsigned long mclk_rate;
@@ -1098,6 +1104,11 @@ static irqreturn_t mca_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
+static bool mca_has_irq(const struct s8000_mca *mca)
+{
+	return !mca->hw->no_irq && !mca->hw->mclk_only;
+}
+
 /*
  * The IRQ is only enabled while the block is powered: the handler reads
  * MCA registers, and an MMIO access to a power-gated Apple block can hang
@@ -1107,7 +1118,7 @@ static int mca_runtime_suspend(struct device *dev)
 {
 	struct s8000_mca *mca = dev_get_drvdata(dev);
 
-	if (!mca->hw->no_irq)
+	if (mca_has_irq(mca))
 		disable_irq(mca->irq);
 	mca_irq_set_mask(mca, MCA_IRQ_ALL);
 	return 0;
@@ -1126,7 +1137,7 @@ static int mca_runtime_resume(struct device *dev)
 	mca->irq_mask = MCA_IRQ_ALL;
 	mca_irq_set_mask(mca, MCA_IRQ_ALL);
 	mca_irq_ack(mca, MCA_IRQ_ALL);
-	if (!mca->hw->no_irq)
+	if (mca_has_irq(mca))
 		enable_irq(mca->irq);
 	return 0;
 }
@@ -1303,7 +1314,7 @@ static int s8000_mca_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (!mca->hw->no_irq) {
+	if (mca_has_irq(mca)) {
 		mca->irq = platform_get_irq(pdev, 0);
 		if (mca->irq < 0)
 			return mca->irq;
@@ -1352,6 +1363,9 @@ static int s8000_mca_probe(struct platform_device *pdev)
 					  &mca->mclk_hw);
 	if (ret)
 		return dev_err_probe(dev, ret, "failed to add MCLK provider\n");
+
+	if (mca->hw->mclk_only)
+		return 0;
 
 	mca->dai_drv = mca_dai;
 	mca->dai_drv.playback.channels_min = mca->hw->channels;
@@ -1850,6 +1864,20 @@ static const struct s8000_mca_hw s8001_i2s_mca_hw = {
 };
 
 /*
+ * S8001 (A9X) MCA0 on the 12.9-inch iPad Pro (J98a/J99a): only its MCLK
+ * output, which feeds the CS42L81's MCLK pin (the ADT's spi1/audio-codec
+ * function-mclk_control names mca0) while MCA1 carries the codec's samples.
+ * MCLK word 0x58: nclk / 2, output on, 12 MHz, as on the A9's MCA0.
+ */
+static const struct s8000_mca_hw s8001_mclk_mca_hw = {
+	.version = 4,
+	.regs = &mca_v4_regs,
+	.mclk_only = true,
+	.mclk_ctl = 0x58,
+	.mclk_rate = 12000000,
+};
+
+/*
  * S8001 (A9X) quad-speaker TDM link (MCA2 -> 4x MAX98721): MCA version 4,
  * clock provider from AP NCO 2, 8 x 16-bit slots padded to a 256-BCLK frame
  * (MAX98721 M98925_DAI_BSEL_256), slots 0..3 active (ADT rx mask 0xf).
@@ -1887,6 +1915,7 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s8000-mca-codec", .data = &s8000_codec_mca_hw },
 	{ .compatible = "apple,s8000-mca-tdm", .data = &s8000_tdm_mca_hw },
 	{ .compatible = "apple,s8001-mca-i2s", .data = &s8001_i2s_mca_hw },
+	{ .compatible = "apple,s8001-mca-mclk", .data = &s8001_mclk_mca_hw },
 	{ .compatible = "apple,s8001-mca-tdm", .data = &s8001_tdm_mca_hw },
 	{ .compatible = "apple,t7000-mca-tdm", .data = &t7000_tdm_mca_hw },
 	{ .compatible = "apple,t7001-mca", .data = &t7001_mca_hw },
