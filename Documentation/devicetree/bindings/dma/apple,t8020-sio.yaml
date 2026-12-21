@@ -72,9 +72,9 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32-matrix
     description:
       The board's DMA channel records as the ADT's dma-channels lists them,
-      for clients that pass no configuration of their own (the MCA): the
-      endpoint, then the firmware's seven configuration words (transfer
-      type, timeout, FIFO size, trigger level and three more).
+      for clients that pass no configuration of their own (the MCA). Each
+      record is the endpoint, then the firmware's seven configuration words
+      (transfer type, timeout, FIFO size, trigger level and three more).
     items:
       minItems: 8
       maxItems: 8
