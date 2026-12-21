@@ -26,6 +26,10 @@ description: |
   apple,t8010-mca-maggie is the iPhone 7's playback-only loudspeaker link
   (TDM), a consumer of the clocks of its Maggie FPGA, with fifteen 16-bit
   slots and ten idle bit clocks per frame.
+  apple,s8001-mca-mclk is an A9X MCA that carries no link of its own and only
+  supplies MCLK: the 12.9-inch iPad Pro's MCA0 clocks the CS42L81's MCLK pin
+  while MCA1 carries that codec's samples. It has no DMA channels and is no
+  DAI.
   The MCAs are the same block; the compatible names
   the link setup iOS programs into it. The T7001 (A8X) MCA is the older
   "mca-version 1" register layout with the same fields: apple,t7001-mca is
@@ -80,6 +84,24 @@ allOf:
       properties:
         clocks: false
         clock-names: false
+  - if:
+      properties:
+        compatible:
+          const: apple,s8001-mca-mclk
+    then:
+      properties:
+        dmas: false
+        dma-names: false
+        '#sound-dai-cells': false
+        port: false
+        apple,i2s-switch: false
+        apple,aop-i2s-route: false
+        apple,sio-fifo: false
+    else:
+      required:
+        - dmas
+        - dma-names
+        - '#sound-dai-cells'
 
 properties:
   compatible:
@@ -91,6 +113,7 @@ properties:
       - apple,s8000-mca-codec
       - apple,s8000-mca-tdm
       - apple,s8001-mca-i2s
+      - apple,s8001-mca-mclk
       - apple,s8001-mca-tdm
       - apple,t7000-mca-tdm
       - apple,t7001-mca
@@ -198,9 +221,6 @@ required:
   - reg-names
   - interrupts
   - power-domains
-  - dmas
-  - dma-names
-  - '#sound-dai-cells'
   - '#clock-cells'
 
 unevaluatedProperties: false
@@ -233,5 +253,26 @@ examples:
         #clock-cells = <0>;
         clock-output-names = "mca0-mclk";
         #sound-dai-cells = <0>;
+      };
+    };
+
+  - |
+    #include <dt-bindings/interrupt-controller/apple-aic.h>
+    #include <dt-bindings/interrupt-controller/irq.h>
+
+    soc {
+      #address-cells = <2>;
+      #size-cells = <2>;
+
+      mca@20a0a0000 {
+        compatible = "apple,s8001-mca-mclk";
+        reg = <0x2 0x0a0a0000 0x0 0x4000>,
+              <0x2 0x0a002000 0x0 0x4>;
+        reg-names = "mca", "mclk";
+        interrupt-parent = <&aic>;
+        interrupts = <AIC_IRQ 227 IRQ_TYPE_LEVEL_HIGH>;
+        power-domains = <&ps_mca0>;
+        #clock-cells = <0>;
+        clock-output-names = "mca0-mclk";
       };
     };
