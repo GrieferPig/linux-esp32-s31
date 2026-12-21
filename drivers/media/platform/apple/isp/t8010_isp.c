@@ -263,6 +263,8 @@ struct isp_board {
 	u32 pad_off;			/* written 0 before power-off; 0: none */
 	const char * const *rails;	/* the sensors' supplies, instead of the SoC's */
 	unsigned int n_rails;
+	/* the A12's power-down: drain the fabric ports before ISP_SYS goes off */
+	bool fabric_drain;
 };
 
 struct isp_reg_val {
@@ -1550,8 +1552,34 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 		return false;
 	}
 	usleep_range(10000, 11000);
-	if (!isp->soc->pmu_stop)
+	if (!isp->soc->pmu_stop) {
 		isp_drain_pmu(isp);
+	} else if (isp->board && isp->board->fabric_drain) {
+		/*
+		 * iOS's power-down on the A12 (AppleH10CamIn, ISP version 9,
+		 * 08bec000..08bec42c): 100 ms after the firmware's answer, bit
+		 * 12 set at misc + 0x300 and, 100 us later, what it then reads
+		 * written back (iOS clears nothing there), then the gates of the
+		 * three fabric ports to 0 with bits 19-20 at 0x600 cleared, and
+		 * a wait for each port's outstanding count (gate + 4) to drain.
+		 */
+		unsigned int i;
+
+		msleep(100);
+		isp_wr(isp, 0x1aa4300, isp_rd(isp, 0x1aa4300) | 0x1000);
+		udelay(100);
+		isp_wr(isp, 0x1aa4300, isp_rd(isp, 0x1aa4300));
+		isp_wr(isp, 0x600, isp_rd(isp, 0x600) & ~0x180000);
+		for (i = 0; i < isp->soc->n_pmu_gates; i++)
+			isp_wr(isp, isp->soc->pmu_gates[i], 0);
+		for (i = 0; i < isp->soc->n_pmu_gates; i++) {
+			u32 port = isp->soc->pmu_gates[i] + 4;
+
+			if (readl_poll_timeout(isp_reg(isp, port), v, !v, 1000, 100000))
+				dev_warn(isp->dev, "%#x transactions still outstanding at %#x\n",
+					 v, port);
+		}
+	}
 	isp_wr(isp, ISP_IRQ_ENABLE(isp), 0);
 	isp_wr(isp, ISP_GPIO(isp, 1), MAGIC_WARM);	/* the next boot halts the CPU first */
 	dev_dbg(isp->dev, "firmware powered down\n");
@@ -5553,9 +5581,9 @@ static const struct isp_soc isp_t8015 = {
  * The A12 (XR, XS; iOS's AppleH10CamIn, ISP version 9): the A11's ISP and
  * handshake, the A11's register blocks lower in a 0x1e8d000 window, and the
  * M1's CPU block at 0x1400000 (RVBAR at 0x1050000). Offsets from iOS 17.7's
- * per-version tables (AppleH10CameraInterface). Stopping writes 0xff00ff to
- * three fabric registers instead of the A11's gates, and they are never
- * written 0.
+ * per-version tables (AppleH10CameraInterface). Stopping the CPU by force
+ * writes 0xff00ff to three fabric registers instead of the A11's gates; a
+ * firmware that powered down has them written 0 and drained instead.
  */
 static const struct isp_cpu isp_cpu_a12 = {
 	.base = 0x1400000, .ctrl = 0x1400044, .run = 0x10, .rvbar = 0x1050000,
@@ -5698,7 +5726,8 @@ static const struct isp_board isp_t8020_boards[] = {
 	  .refclk = { 0x8200001e, 0x8200001e, 0x83000001 },
 	  .power_on = isp_j171a_power_on, .n_power_on = ARRAY_SIZE(isp_j171a_power_on),
 	  .pad_off = 0x1aa8004,
-	  .rails = isp_j171a_rails, .n_rails = ARRAY_SIZE(isp_j171a_rails) },
+	  .rails = isp_j171a_rails, .n_rails = ARRAY_SIZE(isp_j171a_rails),
+	  .fabric_drain = true },
 };
 
 static const struct isp_soc isp_t8020 = {
