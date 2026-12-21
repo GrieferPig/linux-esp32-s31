@@ -477,6 +477,20 @@ static void aop_mic_release_chan(void *chan)
 	dma_release_channel(chan);
 }
 
+/*
+ * The card's index: like an ASoC card without a "sound" alias, one after the
+ * highest alias, so that the board's speaker card (sound0) stays card 0, the
+ * default device of ALSA, when it binds after the microphones.
+ */
+static int aop_mic_card_index(void)
+{
+	int highest = of_alias_get_highest_id("sound");
+
+	if (highest < 0 || highest >= 31)
+		return SNDRV_DEFAULT_IDX1;
+	return (int)(~0U << (highest + 1));
+}
+
 static int aop_mic_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -509,7 +523,7 @@ static int aop_mic_probe(struct platform_device *pdev)
 	ret = aop_mic_setup(mic);
 	if (ret)
 		return dev_err_probe(dev, ret, "AOP audio setup failed\n");
-	ret = snd_devm_card_new(dev, SNDRV_DEFAULT_IDX1, "AOPMic", THIS_MODULE, 0,
+	ret = snd_devm_card_new(dev, aop_mic_card_index(), "AOPMic", THIS_MODULE, 0,
 				&mic->card);
 	if (ret)
 		return ret;
