@@ -221,11 +221,13 @@ properties:
       microphones:
         type: object
         description:
-          A12X/Z only. The PDM microphones the firmware captures (the Apple
-          device tree's alc0), whose samples SmartIO carries.
+          A12X/Z and the iPad 8. The PDM microphones the firmware captures
+          (the Apple device tree's alc0), whose samples SmartIO carries.
         properties:
           compatible:
-            const: apple,t8027-aop-mic
+            enum:
+              - apple,t8020-aop-mic
+              - apple,t8027-aop-mic
           apple,pmgr:
             $ref: /schemas/types.yaml#/definitions/phandle
             description: The mini PMGR with the LEAP block's clock and power words.
@@ -248,12 +250,31 @@ properties:
             compatible:
               not:
                 contains:
+                  enum:
+                    - apple,t8020-aop-audio
+                    - apple,t8027-aop-audio
+        then:
+          properties:
+            microphones: false
+      - if:
+          properties:
+            compatible:
+              not:
+                contains:
                   const: apple,t8027-aop-audio
+          not:
+            required:
+              - microphones
         then:
           required:
             - "#clock-cells"
+      - if:
+          required:
+            - microphones
+        then:
           properties:
-            microphones: false
+            "#clock-cells": false
+            "#sound-dai-cells": false
     additionalProperties: false
 
   spuapp:
