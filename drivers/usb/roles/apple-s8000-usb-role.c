@@ -146,8 +146,12 @@ static const struct of_device_id apple_usb_role_pmic_match[] = {
 #define TRISTAR_ACC_CTRL		0x02
 #define TRISTAR_STATUS			0x0c
 #define TRISTAR_REVISION		0x0f
-/* The revision whose ACC and route encoding is implemented here. */
+/*
+ * The revisions whose ACC and route encoding is implemented here: 0x8a, and
+ * 0x89 on the A7 and A8 boards, which uses the same registers.
+ */
 #define TRISTAR_CBTL1610_REVISION	0x8a
+#define TRISTAR_CBTL1610_REVISION_A8	0x89
 #define TRISTAR_ROUTE_SETTLE_MS		5
 /* How long host entry waits for a controller whose PHY driver is still loading */
 #define APPLE_USB_ROLE_BIND_MS		5000
@@ -321,7 +325,8 @@ static int apple_usb_role_acc_config(struct apple_usb_role *ur)
 	ret = apple_usb_role_tristar_read(ur, TRISTAR_REVISION);
 	if (ret < 0)
 		return ret;
-	if (ret != TRISTAR_CBTL1610_REVISION)
+	if (ret != TRISTAR_CBTL1610_REVISION &&
+	    ret != TRISTAR_CBTL1610_REVISION_A8)
 		return -ENODEV;
 	status = apple_usb_role_tristar_read(ur, TRISTAR_STATUS);
 	if (status < 0)

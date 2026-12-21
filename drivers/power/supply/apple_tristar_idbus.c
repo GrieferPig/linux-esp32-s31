@@ -49,8 +49,18 @@
 #define TRISTAR_IDBUS_REG_TX_END	0x60
 #define TRISTAR_IDBUS_REG_GO		0x61
 #define TRISTAR_IDBUS_TX_PREPARE	0x01
-/* The revision whose ID-bus engine this file drives */
+/*
+ * The revisions whose ID-bus engine this file drives: 0x8a (iPhone 6s, iPhone
+ * SE, iPhone 7) and 0x89 (iPhone 6 Plus, iPad mini 2).
+ */
 #define TRISTAR_IDBUS_CBTL1610_REV	0x8a
+#define TRISTAR_IDBUS_CBTL1610_REV_A8	0x89
+
+static bool tristar_idbus_known_revision(int rev)
+{
+	return rev == TRISTAR_IDBUS_CBTL1610_REV ||
+	       rev == TRISTAR_IDBUS_CBTL1610_REV_A8;
+}
 
 #define TRISTAR_IDBUS_EV_RESET		0x04
 #define TRISTAR_IDBUS_EV_DIGITAL_ID	0x08
@@ -275,7 +285,7 @@ static int tristar_idbus_check_revision(struct tristar_idbus *ib)
 
 	if (ret < 0)
 		return ret;
-	return ret == TRISTAR_IDBUS_CBTL1610_REV ? 0 : -ENODEV;
+	return tristar_idbus_known_revision(ret) ? 0 : -ENODEV;
 }
 
 /* ---- Transfers ---- */
@@ -446,7 +456,7 @@ int tristar_idbus_status(struct tristar_idbus *ib)
 
 	if (ret < 0)
 		return ret;
-	if (ret != TRISTAR_IDBUS_CBTL1610_REV)
+	if (!tristar_idbus_known_revision(ret))
 		return -ENODEV;
 	return tristar_idbus_reg_read(ib->client, TRISTAR_IDBUS_REG_STATUS);
 }
