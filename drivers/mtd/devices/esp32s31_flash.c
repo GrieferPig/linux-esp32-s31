@@ -341,9 +341,10 @@ static int esp32s31_flash_probe(struct platform_device *pdev)
 		dev_info(&pdev->dev, "JEDEC %06lx: %u KiB physical, %u KiB XIP-accessible\n",
 			 id.value, physical_size / SZ_1K, mapped_size / SZ_1K);
 	}
-	flash->base = devm_ioremap_resource(&pdev->dev, res);
-	if (IS_ERR(flash->base))
-		return PTR_ERR(flash->base);
+	/* Flash XIP DTB may be reserved inside 0x40000000..0x41000000. */
+	flash->base = devm_ioremap(&pdev->dev, res->start, mapped_size);
+	if (!flash->base)
+		return -ENOMEM;
 	flash->phys_base = res->start;
 	flash->raw_offset = ESP32S31_FLASH_RAW_OFFSET;
 

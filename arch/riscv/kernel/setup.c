@@ -114,7 +114,8 @@ static int __init add_kernel_resources(void)
 	bss_res.end = __pa_symbol(__bss_stop) - 1;
 	bss_res.flags = IORESOURCE_SYSTEM_RAM | IORESOURCE_BUSY;
 
-#ifdef CONFIG_ESP32P4_XIP
+#if defined(CONFIG_ESP32P4_XIP) || \
+    (defined(CONFIG_SOC_ESP32S31) && defined(CONFIG_XIP_KERNEL))
 	/* NOR and PSRAM are disjoint physical resources. */
 	code_res.flags = IORESOURCE_MEM | IORESOURCE_BUSY;
 	rodata_res.flags = IORESOURCE_MEM | IORESOURCE_BUSY;
@@ -123,7 +124,8 @@ static int __init add_kernel_resources(void)
 		ret = add_resource(&iomem_resource, &rodata_res);
 	if (ret < 0)
 		return ret;
-	kimage_res.start = __pa_symbol(__init_begin);
+	kimage_res.start = IS_ENABLED(CONFIG_ESP32P4_XIP) ?
+		__pa_symbol(__init_begin) : data_res.start;
 #else
 	kimage_res.start = code_res.start;
 #endif
@@ -134,7 +136,8 @@ static int __init add_kernel_resources(void)
 	if (ret < 0)
 		return ret;
 
-#ifndef CONFIG_ESP32P4_XIP
+#if !defined(CONFIG_ESP32P4_XIP) && \
+    !(defined(CONFIG_SOC_ESP32S31) && defined(CONFIG_XIP_KERNEL))
 	ret = add_resource(&kimage_res, &code_res);
 	if (ret < 0)
 		return ret;

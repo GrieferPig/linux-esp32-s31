@@ -102,10 +102,7 @@ EXPORT_SYMBOL_GPL(esp32s31_radio_is_disabled);
 /* Wi-Fi IRAM is placed contiguously ahead of the main heap at 0x2f015000..0x2f027000. */
 #define S31_RADIO_HEAP_WIFI_END	0x2f063000UL
 #define S31_RADIO_EXC_STACK_TOP	0x2f0143e0UL
-/* Trailing HP SRAM (0x2f063000..0x2f07cfb0, ~104 KiB) is left free and contiguous. */
-#define S31_RADIO_HEAP2_BASE	0x2f063000UL
-#define S31_RADIO_HEAP2_END	0x2f063000UL
-#define S31_RADIO_HEAP2_SIZE	(S31_RADIO_HEAP2_END - S31_RADIO_HEAP2_BASE)
+/* Trailing HP SRAM (0x2f063000..0x2f07c000) is managed by mmio-sram (hp_sram). */
 /* OpenSBI RW (0x2f000000..0x2f00d000) and Linux DMA sit below the radio arena. */
 #define S31_RADIO_HEAP_LOW_BASE	0x2f027000UL
 #define S31_RADIO_HEAP_LOW_END	0x2f027000UL
@@ -167,15 +164,11 @@ static void *s31_radio_heap_linux;
 static void *s31_radio_heap_low_linux;
 static unsigned long s31_radio_heap_low_base;
 static size_t s31_radio_heap_low_size;
-static void *s31_radio_heap2_linux;
-static unsigned long s31_radio_heap2_base = S31_RADIO_HEAP2_BASE;
-static size_t s31_radio_heap2_size = S31_RADIO_HEAP2_SIZE;
 static void *s31_radio_heap_dma_linux;
 static unsigned long s31_radio_heap_dma_base;
 static size_t s31_radio_heap_dma_size;
 static unsigned long s31_radio_heap_base;
 static unsigned long s31_radio_heap_end;
-static unsigned long s31_radio_heap_tail_base;
 static size_t s31_radio_heap_size;
 
 static void s31_radio_heap_credit_return(void)
@@ -255,9 +248,6 @@ static void *s31_radio_sram_linux_alias(const void *ptr)
 	    p >= s31_radio_heap_dma_base &&
 	    p < s31_radio_heap_dma_base + s31_radio_heap_dma_size)
 		return s31_radio_heap_dma_linux + (p - s31_radio_heap_dma_base);
-	if (s31_radio_heap2_linux &&
-	    p >= s31_radio_heap2_base && p < S31_RADIO_HEAP2_END)
-		return s31_radio_heap2_linux + (p - s31_radio_heap2_base);
 	return s31_radio_heap_linux + (p - s31_radio_heap_base);
 }
 
@@ -4636,7 +4626,6 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 	if (!s31_radio_fw_wifi_iram_size())
 		return -ENOEXEC;
 	s31_radio_heap_end = S31_RADIO_HEAP_WIFI_END;
-	s31_radio_heap_tail_base = S31_RADIO_HEAP_END;
 	if (s31_radio_heap_base >= s31_radio_heap_end)
 		return -ENOMEM;
 	s31_radio_heap_low_base = s31_radio_low_heap_start();
@@ -4684,15 +4673,7 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 			memremap(s31_radio_heap_dma_base, s31_radio_heap_dma_size, MEMREMAP_WB) : NULL;
 		if (s31_radio_heap_dma_size && !s31_radio_heap_dma_linux)
 			pr_warn("esp32s31-radio: cannot map reclaimed DMA SRAM chunk\n");
-
-		/* Keep trailing HP SRAM (0x2f063000..0x2f07cfb0) free and contiguous. */
-		s31_radio_heap2_base = S31_RADIO_HEAP2_BASE;
-		s31_radio_heap2_size = S31_RADIO_HEAP2_END - S31_RADIO_HEAP2_BASE;
 	}
-	s31_radio_heap2_linux = s31_radio_heap2_size ?
-		memremap(s31_radio_heap2_base, s31_radio_heap2_size, MEMREMAP_WB) : NULL;
-	if (s31_radio_heap2_size && !s31_radio_heap2_linux)
-		pr_warn("esp32s31-radio: cannot map heap2 chunk\n");
 
 	s31_radio_heap_pool = gen_pool_create(S31_RADIO_HEAP_ALLOC_ORDER, -1);
 	if (!s31_radio_heap_pool) {
@@ -4778,13 +4759,6 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 	/* No controller producer exists until runtime initialization below. */
 	s31_hci_rx_accepting = enable_bt;
 
-	if (s31_radio_heap2_linux) {
-		ret = gen_pool_add(s31_radio_heap_pool, s31_radio_heap2_base,
-				   s31_radio_heap2_size, -1);
-		if (ret)
-			pr_warn("esp32s31-radio: cannot add SRAM heap2 %#lx..%#lx: %d\n",
-				s31_radio_heap2_base, S31_RADIO_HEAP2_END, ret);
-	}
 	if (s31_radio_heap_dma_linux) {
 		ret = gen_pool_add(s31_radio_heap_pool, s31_radio_heap_dma_base,
 				   s31_radio_heap_dma_size, -1);
@@ -4792,13 +4766,6 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 			pr_warn("esp32s31-radio: cannot add reclaimed DMA SRAM %#lx..%#lx: %d\n",
 				s31_radio_heap_dma_base,
 				s31_radio_heap_dma_base + s31_radio_heap_dma_size, ret);
-	}
-	/* Reuse only bytes after the executable image, never the code itself. */
-	if (s31_radio_heap_tail_base < S31_RADIO_HEAP_END) {
-		ret = gen_pool_add(s31_radio_heap_pool, s31_radio_heap_tail_base,
-				   S31_RADIO_HEAP_END - s31_radio_heap_tail_base, -1);
-		if (ret)
-			goto free_rings;
 	}
 	/* Preserve the running OpenSBI heap, including dynamically allocated
 	 * SSE state. The tail is added after allocating the Linux rings. */
@@ -4808,15 +4775,21 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 		if (ret)
 			pr_warn("esp32s31-radio: cannot add SRAM heap-low: %d\n", ret);
 	}
-	pr_info("esp32s31-radio: SRAM pool total=%zu B avail=%zu B (main=%#lx..%#lx wifi_iram=%zu B tail=%#lx..%#lx dma=%#lx+%zu heap2=%#lx..%#lx, HCI rx=%u(%s) tx=%u(%s))\n",
-		gen_pool_size(s31_radio_heap_pool), gen_pool_avail(s31_radio_heap_pool),
-		s31_radio_heap_base, s31_radio_heap_end,
-		s31_radio_fw_wifi_iram_size(),
-		s31_radio_heap_tail_base, S31_RADIO_HEAP_END,
-		s31_radio_heap_dma_base, s31_radio_heap_dma_size,
-		s31_radio_heap2_base, S31_RADIO_HEAP2_END,
-		s31_hci_rx_slots, s31_hci_rx_sram_size ? "sram" : "psram",
-		s31_hci_tx_slots, s31_hci_tx_sram_size ? "sram" : "psram");
+	if (s31_radio_heap_dma_size)
+		pr_info("esp32s31-radio: SRAM pool total=%zu B avail=%zu B (main=%#lx..%#lx wifi_iram=%zu B dma=%#lx+%zu, HCI rx=%u(%s) tx=%u(%s))\n",
+			gen_pool_size(s31_radio_heap_pool), gen_pool_avail(s31_radio_heap_pool),
+			s31_radio_heap_base, s31_radio_heap_end,
+			s31_radio_fw_wifi_iram_size(),
+			s31_radio_heap_dma_base, s31_radio_heap_dma_size,
+			s31_hci_rx_slots, s31_hci_rx_sram_size ? "sram" : "psram",
+			s31_hci_tx_slots, s31_hci_tx_sram_size ? "sram" : "psram");
+	else
+		pr_info("esp32s31-radio: SRAM pool total=%zu B avail=%zu B (main=%#lx..%#lx wifi_iram=%zu B, HCI rx=%u(%s) tx=%u(%s))\n",
+			gen_pool_size(s31_radio_heap_pool), gen_pool_avail(s31_radio_heap_pool),
+			s31_radio_heap_base, s31_radio_heap_end,
+			s31_radio_fw_wifi_iram_size(),
+			s31_hci_rx_slots, s31_hci_rx_sram_size ? "sram" : "psram",
+			s31_hci_tx_slots, s31_hci_tx_sram_size ? "sram" : "psram");
 #endif
 
 #ifdef CONFIG_ESP32S31_RADIO_BLOBS
@@ -4920,10 +4893,6 @@ unmap_heaps:
 	if (s31_radio_heap_dma_linux) {
 		memunmap(s31_radio_heap_dma_linux);
 		s31_radio_heap_dma_linux = NULL;
-	}
-	if (s31_radio_heap2_linux) {
-		memunmap(s31_radio_heap2_linux);
-		s31_radio_heap2_linux = NULL;
 	}
 	if (s31_radio_heap_low_linux) {
 		memunmap(s31_radio_heap_low_linux);
@@ -5134,10 +5103,6 @@ int s31_radio_runtime_shutdown(void)
 	if (s31_radio_heap_dma_linux) {
 		memunmap(s31_radio_heap_dma_linux);
 		s31_radio_heap_dma_linux = NULL;
-	}
-	if (s31_radio_heap2_linux) {
-		memunmap(s31_radio_heap2_linux);
-		s31_radio_heap2_linux = NULL;
 	}
 	if (s31_radio_heap_low_linux) {
 		memunmap(s31_radio_heap_low_linux);
