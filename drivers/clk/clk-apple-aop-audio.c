@@ -30,9 +30,11 @@
  * output behind a "Haptics" switch: while that is on, a playing stream turns
  * the actuator's amplifier on too.
  *
- * Other parts of the service, such as the A12Z's microphones, are child
- * nodes of the service's node, with drivers of their own; this driver
- * creates their devices. The A12Z's service has no clock to offer here.
+ * Other parts of the service, such as the A12Z's and the iPad 8's
+ * microphones, are child nodes of the service's node, with drivers of their
+ * own; this driver creates their devices. The A12Z's service has no clock to
+ * offer here, nor has the iPad 8's, which has no codec: its node has no
+ * #clock-cells.
  */
 
 #include <linux/clk-provider.h>
@@ -378,8 +380,8 @@ static int aop_audio_probe(struct platform_device *pdev)
 	if (!service)
 		return -ENODEV;
 
-	/* The A12Z: only the children */
-	if (of_device_is_compatible(dev->of_node, "apple,t8027-aop-audio"))
+	/* No clock (the A12Z, the iPad 8): only the children */
+	if (!of_property_present(dev->of_node, "#clock-cells"))
 		return devm_of_platform_populate(dev);
 
 	audio = devm_kzalloc(dev, sizeof(*audio), GFP_KERNEL);
