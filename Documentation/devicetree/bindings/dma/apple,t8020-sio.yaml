@@ -80,7 +80,10 @@ properties:
       maxItems: 8
 
   dma-channels:
-    maximum: 128
+    description:
+      One more than the highest endpoint the board uses. The A12Z's and the
+      iPad 8's AOP microphones are on endpoint 0x8d.
+    maximum: 256
 
   '#dma-cells':
     const: 1
