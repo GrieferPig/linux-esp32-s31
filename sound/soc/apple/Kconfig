@@ -54,8 +54,9 @@ config SND_SOC_APPLE_AOP_MIC
 	select SND_DMAENGINE_PCM
 	help
 	  Capture driver for the PDM microphones of the 2020 iPad Pro
-	  (A12Z) behind the Always-On Processor (AOP), through the AOP
-	  audio firmware and SmartIO DMA: five channels of float at 48 kHz.
+	  (A12Z) and the iPad 8 (A12) behind the Always-On Processor (AOP),
+	  through the AOP audio firmware and SmartIO DMA: five (iPad Pro) or
+	  two (iPad 8) channels of float at 48 kHz.
 
 config SND_SOC_APPLE_T8020_SPEAKERS
 	tristate "Apple A12 speaker card"

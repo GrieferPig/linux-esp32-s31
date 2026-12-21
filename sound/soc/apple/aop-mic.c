@@ -25,6 +25,14 @@
  *
  * Which channel is which microphone is not known, and the firmware does
  * no beamforming.
+ *
+ * The iPad 8 (A12) records the same way with its two PDM microphones and
+ * firmware iPad11bAudio (aop-audio v346.16): the J171a ADT's audio-pdm2 and
+ * dc-800000 have the same clocks and decimator, with channel polarity 0x100,
+ * and its audio-lp-mic-in enables, supports and keeps history for channels
+ * 0 and 1, voice trigger on channel 1 (mask 2). Its alc0 stream is two
+ * channels at 48 kHz on the same SIO channel; the mini-PMGR words of the
+ * LEAP block sit where the A12Z has them.
  */
 #include <linux/bitfield.h>
 #include <linux/delay.h>
@@ -63,8 +71,6 @@
 
 #define DECIM_NUM_COEFFS	120
 
-/* The stream the AP reads (ADT "leap-mic"): five channels of float at 48 kHz. */
-#define AOP_MIC_CHANNELS	5
 
 /*
  * Stages 2 and 3 of the decimator (22 and 42 coefficients, halves of
@@ -82,10 +88,18 @@ static const s32 aop_mic_stage23[64] = {
 	-9962241, -4805405, 13376338, 9144892, -20116321, -20158372, 43566413, 117165954,
 };
 
-/* Registers of the mini-PMGR the LEAP reset touches */
+/* What differs between the SoCs' microphones */
 struct aop_mic_hw {
+	/* Registers of the mini-PMGR the LEAP reset touches */
 	unsigned int leap_clkcfg;	/* the LEAP clock mux */
 	unsigned int leap_block;	/* the block of the power states below */
+	/* The stream the AP reads (ADT "leap-mic"): channels of float at 48 kHz */
+	unsigned int channels;
+	/* ADT audio-pdm2 channelPolaritySelect */
+	u32 polarity;
+	/* ADT audio-lp-mic-in: the channel masks */
+	u32 lpai_enabled;
+	u32 lpai_voice_trigger;
 };
 
 struct aop_mic {
@@ -261,10 +275,10 @@ static void aop_mic_decimator(struct aop_decimator *d)
 static int aop_mic_setup(struct aop_mic *mic)
 {
 	struct aop_lpai_channels lpai = {
-		.enabled = cpu_to_le32(0xf),	/* ADT audio-lp-mic-in */
-		.supported = cpu_to_le32(0xf),
-		.voice_trigger = cpu_to_le32(1),
-		.history = cpu_to_le32(0xf),
+		.enabled = cpu_to_le32(mic->hw->lpai_enabled),
+		.supported = cpu_to_le32(mic->hw->lpai_enabled),
+		.voice_trigger = cpu_to_le32(mic->hw->lpai_voice_trigger),
+		.history = cpu_to_le32(mic->hw->lpai_enabled),
 	};
 	struct aop_pdm_config *cfg;
 	int ret;
@@ -287,7 +301,7 @@ static int aop_mic_setup(struct aop_mic *mic)
 	cfg->pdmc_frequency = cpu_to_le32(24000000);
 	cfg->slow_clock_speed = cpu_to_le32(24000000);
 	cfg->fast_clock_speed = cpu_to_le32(24000000);
-	cfg->channel_polarity_select = cpu_to_le32(0x00010001);
+	cfg->channel_polarity_select = cpu_to_le32(mic->hw->polarity);
 	aop_mic_decimator(&cfg->decim);
 	cfg->mic_turn_on_time_valid = cpu_to_le32(1);
 	cfg->mic_turn_on_time_ms = cpu_to_le32(20);
@@ -397,8 +411,8 @@ static int aop_mic_open(struct snd_pcm_substream *substream)
 		.rates = SNDRV_PCM_RATE_48000,
 		.rate_min = 48000,
 		.rate_max = 48000,
-		.channels_min = AOP_MIC_CHANNELS,
-		.channels_max = AOP_MIC_CHANNELS,
+		.channels_min = mic->hw->channels,
+		.channels_max = mic->hw->channels,
 		.periods_min = 2,
 		/* the SIO driver has 32 descriptors per channel */
 		.periods_max = 16,
@@ -520,12 +534,26 @@ static int aop_mic_probe(struct platform_device *pdev)
 	return 0;
 }
 
+static const struct aop_mic_hw aop_mic_t8020 = {
+	.leap_clkcfg = 0x40004,
+	.leap_block = 0x84000,
+	.channels = 2,
+	.polarity = 0x00000100,
+	.lpai_enabled = 0x3,
+	.lpai_voice_trigger = 0x2,
+};
+
 static const struct aop_mic_hw aop_mic_t8027 = {
 	.leap_clkcfg = 0x40004,
 	.leap_block = 0x84000,
+	.channels = 5,
+	.polarity = 0x00010001,
+	.lpai_enabled = 0xf,
+	.lpai_voice_trigger = 0x1,
 };
 
 static const struct of_device_id aop_mic_of_match[] = {
+	{ .compatible = "apple,t8020-aop-mic", .data = &aop_mic_t8020 },
 	{ .compatible = "apple,t8027-aop-mic", .data = &aop_mic_t8027 },
 	{ }
 };
