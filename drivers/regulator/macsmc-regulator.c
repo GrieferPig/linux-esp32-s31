@@ -26,6 +26,7 @@ struct macsmc_rail {
 	smc_key key;
 	u32 on;
 	u32 off;
+	bool described;		/* only if the device tree has its node */
 };
 
 struct macsmc_regulator {
@@ -95,6 +96,16 @@ static const struct macsmc_rail macsmc_t8020_rails[] = {
 	  .on = 0x08000001, .off = 0x08000000 },
 	{ .name = "touch-ana", .key = SMC_KEY(rLD5), .on = 1 },
 	{ .name = "touch-ldo", .key = SMC_KEY(rLDn), .on = 1 },
+	/*
+	 * iPad 8: the cameras' supplies, the ADT isp node's
+	 * function-cam_avdd_ldo = pKW4('rLDb', 0), -cam_avdd_ldo2 = 'rLDd',
+	 * -cam0_ldo = 'rLDi' and -cam1_ldo = 'rLDh'. Other A12 boards
+	 * (the XR's camera PMU supplies its sensors) leave them out.
+	 */
+	{ .name = "cam-avdd", .key = SMC_KEY(rLDb), .on = 1, .described = true },
+	{ .name = "cam-avdd2", .key = SMC_KEY(rLDd), .on = 1, .described = true },
+	{ .name = "cam0", .key = SMC_KEY(rLDi), .on = 1, .described = true },
+	{ .name = "cam1", .key = SMC_KEY(rLDh), .on = 1, .described = true },
 	{ }
 };
 
@@ -149,6 +160,13 @@ static int macsmc_regulator_probe(struct platform_device *pdev)
 		struct macsmc_regulator *reg;
 		struct regulator_dev *rdev;
 
+		if (rail->described) {
+			struct device_node *np = of_get_child_by_name(dev->of_node, rail->name);
+
+			of_node_put(np);
+			if (!np)
+				continue;
+		}
 		if (!apple_smc_key_exists(smc, rail->key)) {
 			dev_warn(dev, "%s: SMC key %p4ch missing, skipped\n",
 				 rail->name, &rail->key);
