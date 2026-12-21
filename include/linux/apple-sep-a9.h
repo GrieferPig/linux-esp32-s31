@@ -17,6 +17,10 @@ bool apple_sep_a9_no_ios_consented(void);
 int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 			       void *output, size_t output_capacity,
 			       size_t *output_len, u32 *sep_status);
+int apple_sep_a9_sbio_transfer_ex(u8 command, const void *input,
+				  size_t input_len, void *output,
+				  size_t output_capacity, size_t *output_len,
+				  u32 *sep_status, bool *submitted);
 
 /*
  * One unsolicited SBIO service word.  The SEP transport owns the queue; Mesa

@@ -554,9 +554,6 @@ static int apple_spi_transfer_one_t8010_dma(struct spi_controller *ctlr,
 
 	cfg = apple_spi_t8010_dma_config(spi, device, bits_per_word);
 	word_delay = apple_spi_t8010_word_delay(spi, device, true);
-	ret = apple_spi_apply_child_phase(device, &cfg, &word_delay);
-	if (ret)
-		return ret;
 	reg_write(spi, APPLE_SPI_CLKDIV, div);
 	reg_write(spi, APPLE_SPI_WORD_DELAY, word_delay);
 	reg_write(spi, APPLE_SPI_STATUS, APPLE_SPI_T8010_DESC_STATUS_CFG);
@@ -778,9 +775,12 @@ static int apple_spi_transfer_one_t8010_pio(struct spi_controller *ctlr,
 		return ret;
 	speed_hz = clk_get_rate(spi->clk) / div;
 
-	ret = apple_spi_apply_child_phase(device, &phase_cfg, &word_delay);
-	if (ret)
-		return ret;
+	if (spi->hw->spi_v1) {
+		ret = apple_spi_apply_child_phase(device, &phase_cfg,
+						  &word_delay);
+		if (ret)
+			return ret;
+	}
 
 	use_descriptor = spi->hw->has_descriptor_dma &&
 			 apple_spi_t8010_uses_descriptor(device, t, words);
