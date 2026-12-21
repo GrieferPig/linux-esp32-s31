@@ -90,6 +90,12 @@ static const s32 aop_mic_stage23[64] = {
 
 /* What differs between the SoCs' microphones */
 struct aop_mic_hw {
+	/*
+	 * The card's id and name: userspace sets up the stream by them, and
+	 * the boards' microphones differ in number
+	 */
+	const char *id;
+	const char *name;
 	/* Registers of the mini-PMGR the LEAP reset touches */
 	unsigned int leap_clkcfg;	/* the LEAP clock mux */
 	unsigned int leap_block;	/* the block of the power states below */
@@ -523,20 +529,20 @@ static int aop_mic_probe(struct platform_device *pdev)
 	ret = aop_mic_setup(mic);
 	if (ret)
 		return dev_err_probe(dev, ret, "AOP audio setup failed\n");
-	ret = snd_devm_card_new(dev, aop_mic_card_index(), "AOPMic", THIS_MODULE, 0,
-				&mic->card);
+	ret = snd_devm_card_new(dev, aop_mic_card_index(), mic->hw->id, THIS_MODULE,
+				0, &mic->card);
 	if (ret)
 		return ret;
 	strscpy(mic->card->driver, "apple-aop-mic", sizeof(mic->card->driver));
-	strscpy(mic->card->shortname, "AOP microphones", sizeof(mic->card->shortname));
-	strscpy(mic->card->longname, "Apple AOP microphones",
-		sizeof(mic->card->longname));
+	strscpy(mic->card->shortname, mic->hw->name, sizeof(mic->card->shortname));
+	snprintf(mic->card->longname, sizeof(mic->card->longname), "Apple %s",
+		 mic->hw->name);
 
 	ret = snd_pcm_new(mic->card, "AOP mic", 0, 0, 1, &pcm);
 	if (ret)
 		return ret;
 	pcm->private_data = mic;
-	strscpy(pcm->name, "AOP microphones", sizeof(pcm->name));
+	strscpy(pcm->name, mic->hw->name, sizeof(pcm->name));
 	snd_pcm_set_ops(pcm, SNDRV_PCM_STREAM_CAPTURE, &aop_mic_ops);
 	snd_pcm_set_managed_buffer_all(pcm, SNDRV_DMA_TYPE_DEV, mic->chan->device->dev,
 				       0, 512 * 1024);
@@ -549,6 +555,8 @@ static int aop_mic_probe(struct platform_device *pdev)
 }
 
 static const struct aop_mic_hw aop_mic_t8020 = {
+	.id = "iPad8Mic",
+	.name = "iPad 8 microphones",
 	.leap_clkcfg = 0x40004,
 	.leap_block = 0x84000,
 	.channels = 2,
@@ -558,6 +566,8 @@ static const struct aop_mic_hw aop_mic_t8020 = {
 };
 
 static const struct aop_mic_hw aop_mic_t8027 = {
+	.id = "AOPMic",
+	.name = "AOP microphones",
 	.leap_clkcfg = 0x40004,
 	.leap_block = 0x84000,
 	.channels = 5,
