@@ -1258,6 +1258,7 @@ struct sep_ep {
 
 	/* OOL buffers, kept until the driver goes away once published */
 	bool published;
+	bool recv_posted;	/* receive OOL address posted to SEP; RX may read recv */
 	bool publish_broken;	/* partial or unconfirmed publish; never reused */
 	void *send;
 	void *recv;
@@ -1821,7 +1822,8 @@ static void sep_arts_save_rx(struct sep_a9 *sep, u8 ep, u64 msg)
 	size_t recv_len = 0;
 
 	lockdep_assert_held(&sep->lock);
-	if (e->published && e->recv && e->recv_len == SEP_ARTS_OOL_SIZE) {
+	if ((e->published || e->recv_posted) && e->recv &&
+	    e->recv_len == SEP_ARTS_OOL_SIZE) {
 		dcache_inval_poc((unsigned long)e->recv,
 				 (unsigned long)e->recv + e->recv_len);
 		recv = e->recv;
@@ -2589,6 +2591,43 @@ out_locked:
  */
 static int sep_arts_wait_pending(struct sep_a9 *sep);
 
+static int sep_ool_post_recv_addr(struct sep_a9 *sep, u8 ep, struct sep_ep *e)
+{
+	u64 msg = SEP_MSG(0, 0, SEP_OP_SET_RECV_ADDR, ep, e->recv_pa >> 12);
+	u32 sts;
+	int ret;
+
+	if (!sep->running)
+		return -ENXIO;
+	if (sep_arts_save_gates_traffic(&sep->arts_save))
+		return -ESHUTDOWN;
+
+	mutex_lock(&sep->tx_lock);
+	ret = readl_poll_timeout(sep->mbox + SEP_MBOX_SND_STS, sts,
+				 !(sts & SEP_MBOX_STS_FULL), 100,
+				 SEP_TX_TIMEOUT_US);
+	if (ret) {
+		sep->tx_busy++;
+		dev_warn(sep->dev,
+			 "tx FIFO full (snd_sts=%#x), message not sent\n", sts);
+		mutex_unlock(&sep->tx_lock);
+		return -EBUSY;
+	}
+	mutex_lock(&sep->lock);
+	if (sep_arts_save_gates_traffic(&sep->arts_save)) {
+		mutex_unlock(&sep->lock);
+		mutex_unlock(&sep->tx_lock);
+		return -ESHUTDOWN;
+	}
+	e->recv_posted = true;
+	writeq(msg, sep->mbox + SEP_MBOX_SND);
+	mb();
+	sep->tx_count++;
+	mutex_unlock(&sep->lock);
+	mutex_unlock(&sep->tx_lock);
+	return 0;
+}
+
 static int sep_ool_publish(struct sep_a9 *sep, u8 ep, struct sep_ep *e,
 			   bool *sent_any)
 {
@@ -2605,8 +2644,7 @@ static int sep_ool_publish(struct sep_a9 *sep, u8 ep, struct sep_ep *e,
 		ret = sep_send_raw(sep, 0, 0, SEP_OP_SET_RECV_SIZE, ep,
 				   e->recv_len);
 	if (!ret)
-		ret = sep_send_raw(sep, 0, 0, SEP_OP_SET_RECV_ADDR, ep,
-				   e->recv_pa >> 12);
+		ret = sep_ool_post_recv_addr(sep, ep, e);
 	return ret;
 }
 
@@ -2784,7 +2822,8 @@ static void sep_gt_wipe(struct sep_ep *e)
  * final RX-state verification and the MMIO doorbell share one sep->lock
  * critical section so RX errors or ART SAVEs cannot race chunk staging.
  */
-static int sep_gt_send_chunk(struct sep_a9 *sep, struct sep_ep *e)
+static int sep_gt_send_chunk(struct sep_a9 *sep, struct sep_ep *e,
+			     bool consume_credit)
 {
 	struct sep_gt_xact *x = &sep->gt;
 	u8 tag = 0;
@@ -2822,6 +2861,8 @@ static int sep_gt_send_chunk(struct sep_a9 *sep, struct sep_ep *e)
 		ret = x->n_sent ? 0 : -EPROTO;
 	} else if (sep_arts_save_gates_traffic(&sep->arts_save)) {
 		ret = -EAGAIN;
+	} else if (consume_credit && !x->credit) {
+		ret = 0;
 	} else {
 		staged = sep_gt_xact_stage(x, e->send, e->send_len, &tag, &seq);
 		if (!staged) {
@@ -2832,6 +2873,8 @@ static int sep_gt_send_chunk(struct sep_a9 *sep, struct sep_ep *e)
 			/* header and payload complete before the doorbell (I2) */
 			dcache_clean_poc((unsigned long)e->send,
 					 (unsigned long)e->send + staged);
+			if (consume_credit)
+				x->credit = false;
 			writeq(sep_gt_word(sep->gt_ep, tag, x->cmd, seq),
 			       sep->mbox + SEP_MBOX_SND);
 			mb();
@@ -2885,7 +2928,10 @@ static int sep_gt_send_credit(struct sep_a9 *sep)
 		ret = 0;
 	} else if (sep_arts_save_gates_traffic(&sep->arts_save)) {
 		ret = -EAGAIN;
+	} else if (!x->want_more) {
+		ret = 0;
 	} else {
+		x->want_more = false;
 		writeq(sep_gt_credit_word(sep->gt_ep, x->cmd),
 		       sep->mbox + SEP_MBOX_SND);
 		mb();
@@ -3246,7 +3292,7 @@ static int sep_gt_transfer(struct sep_a9 *sep, u8 ep, u8 cmd,
 		ep, cmd, in_len, e->send_len, e->recv_len, SEP_GT_TIMEOUT_MS);
 
 	for (;;) {
-		ret = sep_gt_send_chunk(sep, e);
+		ret = sep_gt_send_chunk(sep, e, false);
 		if (ret != -EAGAIN)
 			break;
 		ret = sep_arts_wait_pending(sep);
@@ -3266,12 +3312,12 @@ static int sep_gt_transfer(struct sep_a9 *sep, u8 ep, u8 cmd,
 			break;
 
 		/*
-		 * Read and clear the event under sep->lock and re-arm the
-		 * completion before dropping it: RX runs under the same lock, so
-		 * no word that arrives between these two steps can be lost.
-		 * If an ART SAVE arrived between sep_gt_wait() and taking
-		 * sep->lock, keep credit/want_more pending until SAVE finishes
-		 * so we never advance chunk state into -ESHUTDOWN.
+		 * Inspect the event under sep->lock and re-arm the completion
+		 * before dropping it: RX runs under the same lock, so no word
+		 * that arrives between these two steps can be lost. Keep
+		 * credit and want_more pending until the doorbell critical
+		 * section consumes them so duplicate RX credits during FIFO
+		 * polling or an ART SAVE pause still trip -EPROTO.
 		 */
 		mutex_lock(&sep->lock);
 		stop = x->err || x->status || x->done;
@@ -3288,29 +3334,19 @@ static int sep_gt_transfer(struct sep_a9 *sep, u8 ep, u8 cmd,
 			ret = 0;
 		credit = !stop && x->credit;
 		more = !stop && !credit && x->want_more;
-		x->credit = false;
-		x->want_more = false;
 		reinit_completion(&sep->gt_ev);
 		mutex_unlock(&sep->lock);
 
 		if (stop)
 			break;
 		if (credit) {
-			ret = sep_gt_send_chunk(sep, e);	/* next 0xfd */
-			if (ret == -EAGAIN) {
-				mutex_lock(&sep->lock);
-				x->credit = true;
-				mutex_unlock(&sep->lock);
+			ret = sep_gt_send_chunk(sep, e, true);	/* next 0xfd */
+			if (ret == -EAGAIN)
 				continue;
-			}
 		} else if (more) {
 			ret = sep_gt_send_credit(sep);		/* 0xfe */
-			if (ret == -EAGAIN) {
-				mutex_lock(&sep->lock);
-				x->want_more = true;
-				mutex_unlock(&sep->lock);
+			if (ret == -EAGAIN)
 				continue;
-			}
 		} else {
 			continue;				/* spurious wake */
 		}

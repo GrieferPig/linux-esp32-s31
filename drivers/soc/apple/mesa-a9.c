@@ -2297,11 +2297,19 @@ static int mesa_a9_relay_frame_locked(struct mesa_a9 *mesa, const u8 *frame,
 	u8 result[MESA_A9_IMAGE_RESULT_LEN] = { };
 	size_t out_len = 0;
 	u32 status = 0;
+	bool submitted = false;
 	int ret;
 
 	*bracket_open = false;
-	ret = mesa_a9_sbio_xfer(0x23, NULL, 0, NULL, 0, &out_len, &status);
+	ret = apple_sep_a9_sbio_transfer_ex(0x23, NULL, 0, NULL, 0, &out_len,
+					    &status, &submitted);
 	if (ret) {
+		/*
+		 * An ambiguous transport failure after 0x23 was posted on the
+		 * wire may still have opened the SEP frame bracket.
+		 */
+		if (submitted && !status)
+			*bracket_open = true;
 		mesa->relay_failed_cmd = 0x23;
 		goto done;
 	}
@@ -2832,13 +2840,29 @@ wait:
 				mesa_a9_match_result_locked(mesa,
 							    &image_result);
 		if (bracket_open) {
+			ktime_t close_deadline = ktime_add_ms(ktime_get(), 500);
 			size_t close_len = 0;
 			u32 close_status = 0;
 			int close_ret;
 
-			/* 0x22 always closes a per-frame bracket opened by 0x23. */
-			close_ret = mesa_a9_sbio_xfer(0x22, NULL, 0, NULL, 0,
-						      &close_len, &close_status);
+			/*
+			 * 0x22 closes a per-frame bracket opened (or
+			 * ambiguously submitted) by 0x23. Wait out GT
+			 * quarantine (-EAGAIN) within a bounded cleanup window
+			 * before marking recovery required.
+			 */
+			for (;;) {
+				close_len = 0;
+				close_status = 0;
+				close_ret = mesa_a9_sbio_xfer(0x22, NULL, 0,
+							      NULL, 0,
+							      &close_len,
+							      &close_status);
+				if (close_ret != -EAGAIN ||
+				    !ktime_before(ktime_get(), close_deadline))
+					break;
+				msleep(20);
+			}
 			if (close_ret) {
 				WRITE_ONCE(mesa->bio.needs_recovery, true);
 				if (!relay_ret) {
@@ -3503,12 +3527,10 @@ static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
 static void mesa_bio_loaded(struct mesa_a9 *mesa, bool global)
 {
 	mutex_lock(&mesa->bio.lock);
-	if (global) {
+	if (global)
 		mesa->bio.global_loaded = true;
-	} else {
+	else
 		mesa->bio.user_loaded = true;
-		WRITE_ONCE(mesa->bio.restore_failed, false);
-	}
 	mesa->bio.restoring = true;
 	mutex_unlock(&mesa->bio.lock);
 }
@@ -3713,7 +3735,8 @@ static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bo
 		ret = -EINVAL;
 		goto out;
 	}
-	if (bio->restoring && !(bio->global_loaded && bio->user_loaded)) {
+	if ((bio->restoring || bio->restore_failed) &&
+	    !(bio->global_loaded && bio->user_loaded)) {
 		ret = -EINVAL;
 		goto out;
 	}
@@ -3733,6 +3756,7 @@ static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bo
 	bio->ids.count = ids->count;
 	memcpy(bio->ids.id, ids->id, ids->count * sizeof(ids->id[0]));
 	bio->restoring = false;
+	WRITE_ONCE(bio->restore_failed, false);
 out:
 	mutex_unlock(&bio->lock);
 	mutex_unlock(&mesa->lock);
