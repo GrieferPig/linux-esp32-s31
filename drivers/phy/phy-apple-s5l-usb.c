@@ -209,6 +209,7 @@ struct s5l_usbphy {
 	void __iomem *usbcplx;		/* NULL without a second reg */
 	struct regulator *hsic_supply;
 	bool hsic_supply_on;
+	bool hsic_supply_cycled;	/* the chip was reset once */
 	struct regulator *lpo_supply;	/* the chip's 32 kHz sleep clock */
 	bool lpo_supply_on;
 	struct device *dev;
@@ -598,6 +599,24 @@ static int s5l_hostphy_power_on(struct phy *phy)
 		ret = regulator_enable(p->hsic_supply);
 		if (ret)
 			goto err_disable_lpo;
+		/*
+		 * iOS can hand the chip over powered, and then the enable
+		 * changes nothing and the chip never enumerates.  The PMU
+		 * switch does not say what firmware left, so take the supply
+		 * down once whatever it was.
+		 */
+		if (!p->hsic_supply_cycled) {
+			ret = regulator_disable(p->hsic_supply);
+			if (ret) {
+				dev_warn(p->dev, "hsic-supply not cycled: %d\n", ret);
+			} else {
+				msleep(100);
+				ret = regulator_enable(p->hsic_supply);
+				if (ret)
+					goto err_disable_lpo;
+			}
+			p->hsic_supply_cycled = true;
+		}
 		p->hsic_supply_on = true;
 		hsic_enabled = true;
 		msleep(10);
