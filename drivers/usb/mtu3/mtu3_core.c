@@ -1011,7 +1011,7 @@ void ssusb_gadget_exit(struct ssusb_mtk *ssusb)
 	mtu3_hw_exit(mtu);
 }
 
-bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
+bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	struct mtu3 *mtu = ssusb->u3d;
 
@@ -1019,8 +1019,11 @@ bool ssusb_gadget_ip_sleep_check(struct ssusb_mtk *ssusb)
 	if (!mtu)
 		return true;
 
-	/* device is started and pullup D+, ip can sleep */
-	if (mtu->is_active && mtu->softconnect)
+	/*
+	 * device is started and pullup D+, ip can sleep;
+	 * ssusb_gadget_suspend() pulls D+ down for system suspend
+	 */
+	if (mtu->is_active && mtu->softconnect && PMSG_IS_AUTO(msg))
 		return true;
 
 	/* ip can't sleep if not pullup D+ when support device mode */

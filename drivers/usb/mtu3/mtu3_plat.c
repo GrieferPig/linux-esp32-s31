@@ -46,14 +46,14 @@ int ssusb_check_clocks(struct ssusb_mtk *ssusb, u32 ex_clks)
 	return 0;
 }
 
-static int wait_for_ip_sleep(struct ssusb_mtk *ssusb)
+static int wait_for_ip_sleep(struct ssusb_mtk *ssusb, pm_message_t msg)
 {
 	bool sleep_check = true;
 	u32 value;
 	int ret;
 
 	if (!ssusb->is_host)
-		sleep_check = ssusb_gadget_ip_sleep_check(ssusb);
+		sleep_check = ssusb_gadget_ip_sleep_check(ssusb, msg);
 
 	if (!sleep_check)
 		return 0;
@@ -538,7 +538,7 @@ static int mtu3_suspend_common(struct device *dev, pm_message_t msg)
 		return -EINVAL;
 	}
 
-	ret = wait_for_ip_sleep(ssusb);
+	ret = wait_for_ip_sleep(ssusb, msg);
 	if (ret)
 		goto sleep_err;
 
