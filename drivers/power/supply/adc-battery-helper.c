@@ -91,6 +91,13 @@ static int adc_battery_helper_get_status(struct adc_battery_helper *help)
 		else
 			full = help->ocv_avg_uv > full_uv;
 
+		/*
+		 * The average alone can be off: 4.0 V was seen as full. Drivers
+		 * that set strict_full also need the latest reading to agree.
+		 */
+		if (!help->charge_finished && help->strict_full)
+			full = full && help->volt_uv > full_uv;
+
 		if (full)
 			return POWER_SUPPLY_STATUS_FULL;
 	}

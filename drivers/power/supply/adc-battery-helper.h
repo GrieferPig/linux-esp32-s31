@@ -39,6 +39,8 @@ struct adc_battery_helper {
 	int capacity;						/* percent */
 	int status;
 	bool supplied;
+	/* Set before init: FULL also needs the latest voltage above the limit */
+	bool strict_full;
 };
 
 extern const enum power_supply_property adc_battery_helper_properties[];

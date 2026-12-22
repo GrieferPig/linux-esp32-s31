@@ -489,6 +489,8 @@ static int mt6357_battery_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	bat->helper.strict_full = true;
+
 	ret = adc_battery_helper_init(&bat->helper, bat->psy,
 				      mt6357_battery_get_voltage_and_current_now,
 				      NULL);
