@@ -1192,7 +1192,6 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 					       notifier);
 	struct mtk_seninf_async_subdev *asd =
 		container_of(asc, struct mtk_seninf_async_subdev, asc);
-	struct device_link *link;
 	int ret;
 
 	dev_dbg(priv->dev, "%s bound to SENINF port %u\n", sd->entity.name,
@@ -1202,15 +1201,11 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 		struct mtk_seninf_input *input = asd->input;
 		struct media_pad *source_pad;
 
-		link = device_link_add(priv->dev, sd->dev,
-				       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
-		if (!link) {
-			dev_err(priv->dev,
-				"Failed to create device link from source %s\n",
-				sd->name);
-			return -EINVAL;
-		}
-
+		/*
+		 * No device link to the source: it would power all the sensors
+		 * whenever one is used. The source takes care of its own power
+		 * when its stream is enabled.
+		 */
 		ret = v4l2_create_fwnode_links_to_pad(sd,
 						      &priv->pads[input->pad],
 						      MEDIA_LNK_FL_IMMUTABLE |
@@ -1225,6 +1220,8 @@ static int mtk_seninf_notifier_bound(struct v4l2_async_notifier *notifier,
 		input->source_pad = source_pad;
 		input->source_sd = sd;
 	} else {
+		struct device_link *link;
+
 		link = device_link_add(sd->dev, priv->dev,
 				       DL_FLAG_PM_RUNTIME | DL_FLAG_STATELESS);
 		if (!link) {
