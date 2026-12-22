@@ -17,6 +17,7 @@
 #include <linux/elf.h>
 #include <linux/init.h>
 #include <linux/kernel.h>
+#include <linux/of.h>
 #include <linux/personality.h>
 #include <linux/preempt.h>
 #include <linux/printk.h>
@@ -205,6 +206,18 @@ static const char *const compat_hwcap2_str[] = {
 };
 #endif /* CONFIG_COMPAT */
 
+/* The name of the SoC, if the device tree has one: "model" of the CPU node */
+static const char *cpu_dt_model(int cpu)
+{
+	struct device_node *np = of_cpu_device_node_get(cpu);
+	const char *name = NULL;
+
+	of_property_read_string(np, "model", &name);
+	of_node_put(np);
+
+	return name;
+}
+
 static int c_show(struct seq_file *m, void *v)
 {
 	int j;
@@ -212,6 +225,7 @@ static int c_show(struct seq_file *m, void *v)
 	bool compat = personality(current->personality) == PER_LINUX32;
 	struct cpuinfo_arm64 *cpuinfo = v;
 	u32 midr = cpuinfo->reg_midr;
+	const char *model = cpu_dt_model(cpu);
 
 	/*
 	 * glibc reads /proc/cpuinfo to determine the number of
@@ -222,6 +236,8 @@ static int c_show(struct seq_file *m, void *v)
 	if (compat)
 		seq_printf(m, "model name\t: ARMv8 Processor rev %d (%s)\n",
 			   MIDR_REVISION(midr), COMPAT_ELF_PLATFORM);
+	else if (model)
+		seq_printf(m, "model name\t: %s\n", model);
 
 	seq_printf(m, "BogoMIPS\t: %lu.%02lu\n",
 		   loops_per_jiffy / (500000UL/HZ),
