@@ -558,3 +558,4 @@ module_platform_driver(mt6357_battery_driver);
 
 MODULE_DESCRIPTION("MediaTek MT6357 fuel gauge");
 MODULE_LICENSE("GPL");
+MODULE_IMPORT_NS("IIO_CONSUMER");
