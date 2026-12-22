@@ -14,7 +14,6 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/usb/role.h>
-#include <linux/usb/usb_phy_generic.h>
 #include "musb_core.h"
 #include "musb_dma.h"
 
@@ -43,9 +42,7 @@ struct mtk_glue {
 	struct device *dev;
 	struct musb *musb;
 	struct platform_device *musb_pdev;
-	struct platform_device *usb_phy;
 	struct phy *phy;
-	struct usb_phy *xceiv;
 	enum phy_mode phy_mode;
 	struct clk_bulk_data clks[MTK_MUSB_CLKS_NUM];
 	enum usb_role role;
@@ -74,7 +71,7 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 
 	switch (role) {
 	case USB_ROLE_HOST:
-		musb->xceiv->otg->state = OTG_STATE_A_WAIT_VRISE;
+		musb_set_state(musb, OTG_STATE_A_WAIT_VRISE);
 		glue->phy_mode = PHY_MODE_USB_HOST;
 		new_role = USB_ROLE_HOST;
 		if (glue->role == USB_ROLE_NONE)
@@ -85,7 +82,7 @@ static int mtk_otg_switch_set(struct mtk_glue *glue, enum usb_role role)
 		MUSB_HST_MODE(musb);
 		break;
 	case USB_ROLE_DEVICE:
-		musb->xceiv->otg->state = OTG_STATE_B_IDLE;
+		musb_set_state(musb, OTG_STATE_B_IDLE);
 		glue->phy_mode = PHY_MODE_USB_DEVICE;
 		new_role = USB_ROLE_DEVICE;
 		devctl &= ~MUSB_DEVCTL_SESSION;
@@ -240,8 +237,15 @@ static int mtk_musb_set_mode(struct musb *musb, u8 mode)
 		return -EINVAL;
 	}
 
-	if (glue->phy_mode == new_mode)
+	if (glue->phy_mode == new_mode) {
+		/*
+		 * A host-only port has its PHY in host mode from probe on;
+		 * the controller still has to become the A-device.
+		 */
+		if (musb->port_mode == MUSB_HOST)
+			return musb_set_host(musb);
 		return 0;
+	}
 
 	if (musb->port_mode != MUSB_OTG) {
 		dev_err(glue->dev, "Does not support changing modes\n");
@@ -260,7 +264,6 @@ static int mtk_musb_init(struct musb *musb)
 
 	glue->musb = musb;
 	musb->phy = glue->phy;
-	musb->xceiv = glue->xceiv;
 	musb->is_host = false;
 	musb->isr = mtk_musb_interrupt;
 
@@ -456,18 +459,6 @@ static int mtk_musb_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(glue->phy),
 				"fail to getting phy\n");
 
-	glue->usb_phy = usb_phy_generic_register();
-	if (IS_ERR(glue->usb_phy))
-		return dev_err_probe(dev, PTR_ERR(glue->usb_phy),
-				"fail to registering usb-phy\n");
-
-	glue->xceiv = devm_usb_get_phy(dev, USB_PHY_TYPE_USB2);
-	if (IS_ERR(glue->xceiv)) {
-		ret = PTR_ERR(glue->xceiv);
-		dev_err(dev, "fail to getting usb-phy %d\n", ret);
-		goto err_unregister_usb_phy;
-	}
-
 	platform_set_drvdata(pdev, glue);
 	pm_runtime_enable(dev);
 	pm_runtime_get_sync(dev);
@@ -499,18 +490,14 @@ err_device_register:
 err_enable_clk:
 	pm_runtime_put_sync(dev);
 	pm_runtime_disable(dev);
-err_unregister_usb_phy:
-	usb_phy_generic_unregister(glue->usb_phy);
 	return ret;
 }
 
 static void mtk_musb_remove(struct platform_device *pdev)
 {
 	struct mtk_glue *glue = platform_get_drvdata(pdev);
-	struct platform_device *usb_phy = glue->usb_phy;
 
 	platform_device_unregister(glue->musb_pdev);
-	usb_phy_generic_unregister(usb_phy);
 }
 
 #ifdef CONFIG_OF
