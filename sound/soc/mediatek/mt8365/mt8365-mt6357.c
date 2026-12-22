@@ -71,7 +71,7 @@ static struct mt8365_mt6357_priv *mt8365_mt6357_get_priv(struct snd_soc_card *ca
 static int mt8365_mt6357_spk_event(struct snd_soc_dapm_widget *w,
 				   struct snd_kcontrol *kcontrol, int event)
 {
-	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(w->dapm->card);
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(snd_soc_dapm_to_card(w->dapm));
 
 	if (SND_SOC_DAPM_EVENT_ON(event)) {
 		gpiod_set_value_cansleep(priv->spk_pa_5v_en, 1);
@@ -90,7 +90,7 @@ static int mt8365_mt6357_spk_event(struct snd_soc_dapm_widget *w,
 static int mt8365_mt6357_hp_event(struct snd_soc_dapm_widget *w,
 				  struct snd_kcontrol *kcontrol, int event)
 {
-	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(w->dapm->card);
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(snd_soc_dapm_to_card(w->dapm));
 
 	gpiod_set_value_cansleep(priv->apa_sdn, SND_SOC_DAPM_EVENT_ON(event));
 	return 0;
