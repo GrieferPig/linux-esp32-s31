@@ -33,8 +33,9 @@
  *    the 500 mA fallback for unidentified sources.
  *
  * Register write rules:
- *  - Only the chip's input-limit register (ilim_reg) and, during ADC
- *    sampling, its ADC control register (adc.ctl_reg) are ever written.
+ *  - Only the chip's input-limit register (ilim_reg), during ADC
+ *    sampling its ADC control register (adc.ctl_reg), and on the D1946 the
+ *    input suspend bit (insusp_reg, only ever cleared) are written.
  *  - Clear-on-read PMU event registers (0x01..0x09 on D1946 and D1972,
  *    0x01..0x0a on D1974) are never read.
  */
@@ -58,6 +59,7 @@
 #define D1946_STATUS0		0x0a	/* bit 6: VBUS present */
 #define D1946_STATUS0_VBUS	BIT(6)
 #define D1946_INSUSP0		0x1b	/* bit 2: input suspend */
+#define D1946_INSUSP0_SUSPEND	BIT(2)
 #define D1946_INSUSP1		0x1c	/* bit 7: input suspend */
 #define D1946_ILIM		0x3d
 #define D1946_ICHG		0x3f
@@ -162,6 +164,8 @@ struct pmu_chg_chip {
 	u8 ramp_step;		/* codes per ramp step (~100 mA) */
 	u8 log_regs[3];
 	u8 n_log_regs;
+	u8 insusp_reg;		/* with insusp_mask: input suspend, cleared at VBUS on */
+	u8 insusp_mask;
 	bool has_chip_rev;
 	unsigned int hard_max_ma;
 	u8 (*ma_to_code)(const struct pmu_chg *c, unsigned int ma);
@@ -286,6 +290,8 @@ static const struct pmu_chg_chip pmu_d1946_chip = {
 	.ramp_step = ILIM_STEP,
 	.log_regs = { D1946_INSUSP0, D1946_INSUSP1, D1946_ICHG },
 	.n_log_regs = 3,
+	.insusp_reg = D1946_INSUSP0,
+	.insusp_mask = D1946_INSUSP0_SUSPEND,
 	.hard_max_ma = D1946_HARD_MAX_MA,
 	.ma_to_code = d1946_ma_to_code,
 	.code_to_ma = d1946_code_to_ma,
@@ -553,6 +559,31 @@ static void pmu_chg_log_vbus(struct pmu_chg *c, u8 ilim, bool is_armed)
 }
 
 /*
+ * iOS leaves the USB input suspended when it goes to sleep on the battery,
+ * and a boot it starts in that state (kloader with no cable) hands the bit
+ * over set: a source plugged in later then feeds neither the system nor the
+ * battery, whatever the input limit says.  Nothing else here would clear it.
+ * Caller holds c->lock.
+ */
+static void pmu_chg_resume_input(struct pmu_chg *c)
+{
+	u8 val;
+	int ret;
+
+	if (!c->chip->insusp_mask || pmu_chg_read(c, c->chip->insusp_reg, &val) ||
+	    !(val & c->chip->insusp_mask))
+		return;
+	/* Not pmu_chg_write(): that one is for the input limit and tracks it. */
+	ret = regmap_update_bits(c->map, c->chip->insusp_reg, c->chip->insusp_mask, 0);
+	if (ret)
+		dev_warn(c->dev, "VBUS on: input left suspended (0x%02x = 0x%02x): %d\n",
+			 c->chip->insusp_reg, val, ret);
+	else
+		dev_info(c->dev, "VBUS on: input was suspended (0x%02x = 0x%02x): resumed\n",
+			 c->chip->insusp_reg, val);
+}
+
+/*
  * Identify the newly attached power source with the input limit parked at
  * 100 mA and the USB gadget pull-up held off.  Caller holds c->lock.
  */
@@ -567,6 +598,8 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 	/* Start every attachment conservative at 100 mA. */
 	if (is_armed && c->cur_code > c->chip->min_code)
 		pmu_chg_write(c, c->chip->ilim_reg, c->chip->min_code);
+	if (is_armed)
+		pmu_chg_resume_input(c);
 
 	/*
 	 * Hold USB pull-up off while measuring D+/D- so the 1.5 kOhm D+
