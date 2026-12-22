@@ -18,6 +18,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/regulator/driver.h>
 #include <linux/workqueue.h>
@@ -100,7 +101,20 @@ struct mt6370_priv {
 	int attach;
 	int psy_usb_type;
 	bool pwr_rdy;
+	/* Input current from the sibling Type-C port (TCPC) */
+	struct fwnode_handle *tcpc_node;
+	struct notifier_block psy_nb;
+	struct work_struct aicr_work;
+	int typec_ua;
 };
+
+/*
+ * Input current limits: USB 2.0 for an SDP or no detection, and the vendor
+ * kernel's 1.5 A for a BC1.2 charging port or a Type-C source that offers
+ * 1.5 A or more.
+ */
+#define MT6370_AICR_DEFAULT_UA	500000
+#define MT6370_AICR_MAX_UA	1500000
 
 enum mt6370_usb_status {
 	MT6370_USB_STAT_NO_VBUS = 0,
@@ -306,8 +320,10 @@ static void mt6370_chg_bc12_work_func(struct work_struct *work)
 bc12_work_func_out:
 	mutex_unlock(&priv->attach_lock);
 
-	if (rpt_psy)
+	if (rpt_psy) {
+		queue_work(priv->wq, &priv->aicr_work);
 		power_supply_changed(priv->psy);
+	}
 }
 
 static int mt6370_chg_toggle_cfo(struct mt6370_priv *priv)
@@ -804,6 +820,78 @@ static int mt6370_chg_init_psy(struct mt6370_priv *priv)
 	return PTR_ERR_OR_ZERO(priv->psy);
 }
 
+static int mt6370_chg_select_aicr(int attach, int usb_type, int typec_ua)
+{
+	int aicr = MT6370_AICR_DEFAULT_UA;
+
+	if (attach == MT6370_ATTACH_STAT_DETACH)
+		return aicr;
+
+	if (usb_type == POWER_SUPPLY_USB_TYPE_DCP ||
+	    usb_type == POWER_SUPPLY_USB_TYPE_CDP)
+		aicr = MT6370_AICR_MAX_UA;
+
+	return min(max(aicr, typec_ua), MT6370_AICR_MAX_UA);
+}
+
+static void mt6370_chg_aicr_work_func(struct work_struct *work)
+{
+	struct mt6370_priv *priv = container_of(work, struct mt6370_priv,
+						aicr_work);
+	int aicr, ret;
+
+	mutex_lock(&priv->attach_lock);
+	aicr = mt6370_chg_select_aicr(priv->attach, priv->psy_usb_type,
+				      READ_ONCE(priv->typec_ua));
+	mutex_unlock(&priv->attach_lock);
+
+	ret = mt6370_chg_field_set(priv, F_IAICR, aicr);
+	if (ret)
+		dev_err(priv->dev, "Failed to set the input current limit\n");
+	else
+		dev_dbg(priv->dev, "Input current limit %d uA\n", aicr);
+}
+
+/*
+ * The TCPC of the same MT6370 registers a power supply (tcpm) with the current
+ * that the Type-C source offers (Rp) or the PD contract. It is looked up here
+ * instead of through "power-supplies", which would defer the charger until the
+ * Type-C driver loads, and recovery has no Type-C driver.
+ */
+static int mt6370_chg_psy_notifier(struct notifier_block *nb,
+				   unsigned long event, void *data)
+{
+	struct mt6370_priv *priv = container_of(nb, struct mt6370_priv, psy_nb);
+	struct power_supply *psy = data;
+	union power_supply_propval online, current_max;
+
+	if (event != PSY_EVENT_PROP_CHANGED || !priv->tcpc_node ||
+	    dev_fwnode(&psy->dev) != priv->tcpc_node)
+		return NOTIFY_DONE;
+
+	if (power_supply_get_property(psy, POWER_SUPPLY_PROP_ONLINE, &online) ||
+	    power_supply_get_property(psy, POWER_SUPPLY_PROP_CURRENT_MAX,
+				      &current_max))
+		return NOTIFY_DONE;
+
+	WRITE_ONCE(priv->typec_ua, online.intval ? current_max.intval : 0);
+	queue_work(priv->wq, &priv->aicr_work);
+
+	return NOTIFY_OK;
+}
+
+static void mt6370_chg_unregister_psy_notifier(void *data)
+{
+	struct mt6370_priv *priv = data;
+
+	power_supply_unreg_notifier(&priv->psy_nb);
+}
+
+static void mt6370_chg_put_tcpc_node(void *data)
+{
+	fwnode_handle_put(data);
+}
+
 static irqreturn_t mt6370_attach_i_handler(int irq, void *data)
 {
 	struct mt6370_priv *priv = data;
@@ -938,6 +1026,28 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	ret = devm_delayed_work_autocancel(dev, &priv->mivr_dwork, mt6370_chg_mivr_dwork_func);
 	if (ret)
 		return dev_err_probe(dev, ret, "Failed to init mivr delayed work\n");
+
+	ret = devm_work_autocancel(dev, &priv->aicr_work, mt6370_chg_aicr_work_func);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to init aicr work\n");
+
+	priv->tcpc_node = device_get_named_child_node(dev->parent, "tcpc");
+	if (priv->tcpc_node) {
+		ret = devm_add_action_or_reset(dev, mt6370_chg_put_tcpc_node,
+					       priv->tcpc_node);
+		if (ret)
+			return ret;
+
+		priv->psy_nb.notifier_call = mt6370_chg_psy_notifier;
+		ret = power_supply_reg_notifier(&priv->psy_nb);
+		if (ret)
+			return dev_err_probe(dev, ret, "Failed to register psy notifier\n");
+
+		ret = devm_add_action_or_reset(dev, mt6370_chg_unregister_psy_notifier,
+					       priv);
+		if (ret)
+			return ret;
+	}
 
 	ret = mt6370_chg_init_setting(priv);
 	if (ret)
