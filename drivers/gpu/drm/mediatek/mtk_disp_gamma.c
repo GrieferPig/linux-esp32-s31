@@ -26,6 +26,7 @@
 #define DISP_GAMMA_SIZE				0x0030
 #define DISP_GAMMA_SIZE_HSIZE				GENMASK(28, 16)
 #define DISP_GAMMA_SIZE_VSIZE				GENMASK(12, 0)
+#define DISP_GAMMA_CORNER_MASK			0x0034
 #define DISP_GAMMA_BANK				0x0100
 #define DISP_GAMMA_BANK_BANK				GENMASK(1, 0)
 #define DISP_GAMMA_BANK_DATA_MODE			BIT(2)
@@ -43,6 +44,7 @@
 #define DISP_GAMMA_LUT_12BIT_B			GENMASK(11, 0)
 
 struct mtk_disp_gamma_data {
+	bool has_corner_mask;
 	bool has_dither;
 	bool lut_diff;
 	u16 lut_bank_size;
@@ -217,6 +219,17 @@ void mtk_gamma_config(struct device *dev, unsigned int w,
 	sz |= FIELD_PREP(DISP_GAMMA_SIZE_VSIZE, h);
 
 	mtk_ddp_write(cmdq_pkt, sz, &gamma->cmdq_reg, gamma->regs, DISP_GAMMA_SIZE);
+
+	/*
+	 * This block can black out the corners of the picture for panels with
+	 * round ones. The mask comes up enabled, with a random width for every
+	 * line, and shows as soon as a gamma table takes the block out of relay
+	 * mode.
+	 */
+	if (gamma->data && gamma->data->has_corner_mask)
+		mtk_ddp_write(cmdq_pkt, 0, &gamma->cmdq_reg, gamma->regs,
+			      DISP_GAMMA_CORNER_MASK);
+
 	if (gamma->data && gamma->data->has_dither)
 		mtk_dither_set_common(gamma->regs, &gamma->cmdq_reg, bpc,
 				      DISP_GAMMA_CFG, GAMMA_DITHERING, cmdq_pkt);
@@ -307,6 +320,14 @@ static const struct mtk_disp_gamma_data mt8183_gamma_driver_data = {
 	.lut_size = 512,
 };
 
+static const struct mtk_disp_gamma_data mt8365_gamma_driver_data = {
+	.has_corner_mask = true,
+	.lut_bank_size = 512,
+	.lut_bits = 10,
+	.lut_diff = true,
+	.lut_size = 512,
+};
+
 static const struct mtk_disp_gamma_data mt8195_gamma_driver_data = {
 	.lut_bank_size = 256,
 	.lut_bits = 12,
@@ -321,6 +342,8 @@ static const struct of_device_id mtk_disp_gamma_driver_dt_match[] = {
 	  .data = &mt8183_gamma_driver_data},
 	{ .compatible = "mediatek,mt8195-disp-gamma",
 	  .data = &mt8195_gamma_driver_data},
+	{ .compatible = "mediatek,mt8365-disp-gamma",
+	  .data = &mt8365_gamma_driver_data},
 	{},
 };
 MODULE_DEVICE_TABLE(of, mtk_disp_gamma_driver_dt_match);
