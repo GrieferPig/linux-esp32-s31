@@ -1839,9 +1839,20 @@ static const struct platform_device_id mt6357_platform_ids[] = {
 };
 MODULE_DEVICE_TABLE(platform, mt6357_platform_ids);
 
+/*
+ * The MFD core gives the device the node with this compatible, if there is
+ * one, and its uevent is then an OF one: the platform alias does not load us.
+ */
+static const struct of_device_id mt6357_of_match[] = {
+	{ .compatible = "mediatek,mt6357-sound" },
+	{ /* sentinel */ }
+};
+MODULE_DEVICE_TABLE(of, mt6357_of_match);
+
 static struct platform_driver mt6357_platform_driver = {
 	.driver = {
 		.name = "mt6357-sound",
+		.of_match_table = mt6357_of_match,
 		.probe_type = PROBE_PREFER_ASYNCHRONOUS,
 	},
 	.probe = mt6357_platform_driver_probe,
