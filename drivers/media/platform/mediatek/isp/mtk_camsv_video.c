@@ -476,8 +476,6 @@ static const struct vb2_ops mtk_cam_vb2_ops = {
 	.buf_queue = mtk_cam_vb2_buf_queue,
 	.start_streaming = mtk_cam_vb2_start_streaming,
 	.stop_streaming = mtk_cam_vb2_stop_streaming,
-	.wait_prepare = vb2_ops_wait_prepare,
-	.wait_finish = vb2_ops_wait_finish,
 };
 
 /* -----------------------------------------------------------------------------
@@ -527,6 +525,7 @@ static int mtk_cam_enum_mbus_code(struct v4l2_subdev *sd,
 }
 
 static int mtk_cam_set_fmt(struct v4l2_subdev *sd,
+			   const struct v4l2_subdev_client_info *ci,
 			   struct v4l2_subdev_state *sd_state,
 			   struct v4l2_subdev_format *fmt)
 {
