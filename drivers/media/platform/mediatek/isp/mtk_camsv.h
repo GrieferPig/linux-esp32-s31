@@ -30,8 +30,14 @@
 #define MTK_CAM_CIO_PAD_VIDEO		1U
 #define MTK_CAM_CIO_NUM_PADS		2U
 
+/*
+ * @code: the bus format
+ * @code_10: for 8-bit Bayer, the 10-bit bus format the packer can also reduce
+ *	     to it by dropping the two low bits
+ */
 struct mtk_cam_format_info {
 	u32 code;
+	u32 code_10;
 	u32 fourcc;
 	u8 bpp;
 	u32 w_factor;
@@ -40,8 +46,6 @@ struct mtk_cam_format_info {
 	u32 pak;
 	u32 imgo_stride;
 };
-
-const struct mtk_cam_format_info *mtk_cam_format_info_by_code(u32 code);
 
 
 struct mtk_cam_dev_buffer {
@@ -148,5 +152,7 @@ void mtk_cam_video_unregister(struct mtk_cam_video_device *vdev);
 void mtk_cam_vb2_return_all_buffers(struct mtk_cam_dev *cam,
 				    enum vb2_buffer_state state);
 
+
+u32 mtk_cam_sink_code(struct mtk_cam_dev *cam);
 
 #endif /* __MTK_CAMSV_H__ */

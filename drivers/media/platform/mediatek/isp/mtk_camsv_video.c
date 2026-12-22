@@ -45,11 +45,15 @@ to_mtk_cam_dev_buffer(struct vb2_buffer *buf)
  * shifted left by 4 (measured on MT8168, where it matches the packed output
  * bit for bit). That is V4L2's 14-bit Bayer format. The packed RAW10 of the
  * packer (4 pixels in 5 bytes, LSB first) has no V4L2 format.
+ *
+ * The packer can also cut RAW10 down to 8 bits. Software ISPs take that as it
+ * is, and it halves the memory they read.
  */
 static const struct mtk_cam_format_info mtk_cam_format_info[] = {
 	{
 		.fourcc = V4L2_PIX_FMT_SBGGR8,
 		.code = MEDIA_BUS_FMT_SBGGR8_1X8,
+		.code_10 = MEDIA_BUS_FMT_SBGGR10_1X10,
 		.bpp = 8,
 		.w_factor = 1,
 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
@@ -61,6 +65,7 @@ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
 	}, {
 		.fourcc = V4L2_PIX_FMT_SGBRG8,
 		.code = MEDIA_BUS_FMT_SGBRG8_1X8,
+		.code_10 = MEDIA_BUS_FMT_SGBRG10_1X10,
 		.bpp = 8,
 		.w_factor = 1,
 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
@@ -72,6 +77,7 @@ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
 	}, {
 		.fourcc = V4L2_PIX_FMT_SGRBG8,
 		.code = MEDIA_BUS_FMT_SGRBG8_1X8,
+		.code_10 = MEDIA_BUS_FMT_SGRBG10_1X10,
 		.bpp = 8,
 		.w_factor = 1,
 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
@@ -83,6 +89,7 @@ static const struct mtk_cam_format_info mtk_cam_format_info[] = {
 	}, {
 		.fourcc = V4L2_PIX_FMT_SRGGB8,
 		.code = MEDIA_BUS_FMT_SRGGB8_1X8,
+		.code_10 = MEDIA_BUS_FMT_SRGGB10_1X10,
 		.bpp = 8,
 		.w_factor = 1,
 		.module_en_pak = CAMSV_MODULE_EN_PAK_EN,
@@ -238,22 +245,6 @@ mtk_cam_format_info_by_fourcc(u32 fourcc)
 	return NULL;
 }
 
-const struct mtk_cam_format_info *
-mtk_cam_format_info_by_code(u32 code)
-{
-	unsigned int i;
-
-	for (i = 0; i < ARRAY_SIZE(mtk_cam_format_info); ++i) {
-		const struct mtk_cam_format_info *info =
-			&mtk_cam_format_info[i];
-
-		if (info->code == code)
-			return info;
-	}
-
-	return NULL;
-}
-
 static bool mtk_cam_dev_find_fmt(const struct mtk_cam_vdev_desc *desc,
 				 u32 format)
 {
@@ -398,6 +389,19 @@ void mtk_cam_vb2_return_all_buffers(struct mtk_cam_dev *cam,
 	spin_unlock_irqrestore(&cam->buf_list_lock, flags);
 }
 
+/* The format on the bus from SENINF */
+u32 mtk_cam_sink_code(struct mtk_cam_dev *cam)
+{
+	struct v4l2_subdev_state *state;
+	u32 code;
+
+	state = v4l2_subdev_lock_and_get_active_state(&cam->subdev);
+	code = v4l2_subdev_state_get_format(state, MTK_CAM_CIO_PAD_SENINF)->code;
+	v4l2_subdev_unlock_state(state);
+
+	return code;
+}
+
 static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 				       unsigned int count)
 {
@@ -416,7 +420,7 @@ static int mtk_cam_vb2_start_streaming(struct vb2_queue *vq,
 
 	mtk_camsv_setup(cam, count, vb2_get_num_buffers(vq),
 			fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
-			vdev->fmtinfo->code);
+			vdev->fmtinfo, mtk_cam_sink_code(cam));
 
 	/* Enable CMOS and VF */
 	mtk_camsv_cmos_vf_hw_enable(cam);
@@ -734,7 +738,7 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 				   struct v4l2_fmtdesc *f)
 {
 	struct mtk_cam_video_device *vdev = file_to_mtk_cam_video_device(file);
-	const struct mtk_cam_format_info *fmtinfo;
+	unsigned int index = f->index;
 	unsigned int i;
 
 	/* If mbus_code is not set enumerate all supported formats. */
@@ -753,19 +757,18 @@ static int mtk_cam_vidioc_enum_fmt(struct file *file, void *fh,
 	 * Otherwise only enumerate supported pixel formats corresponding to
 	 * that bus code.
 	 */
-	if (f->index)
-		return -EINVAL;
+	for (i = 0; i < ARRAY_SIZE(mtk_cam_format_info); ++i) {
+		const struct mtk_cam_format_info *info =
+			&mtk_cam_format_info[i];
 
-	fmtinfo = mtk_cam_format_info_by_code(f->mbus_code);
-	if (!fmtinfo)
-		return -EINVAL;
+		if (info->code != f->mbus_code && info->code_10 != f->mbus_code)
+			continue;
+		if (!mtk_cam_dev_find_fmt(vdev->desc, info->fourcc) || index--)
+			continue;
 
-	for (i = 0; i < vdev->desc->num_fmts; ++i) {
-		if (vdev->desc->fmts[i] == fmtinfo->fourcc) {
-			f->pixelformat = fmtinfo->fourcc;
-			f->flags = 0;
-			return 0;
-		}
+		f->pixelformat = info->fourcc;
+		f->flags = 0;
+		return 0;
 	}
 
 	return -EINVAL;

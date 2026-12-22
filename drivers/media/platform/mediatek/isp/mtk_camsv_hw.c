@@ -147,16 +147,14 @@ void mtk_camsv_fbc_inc(struct mtk_cam_dev *cam_dev)
 
 void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
 		     unsigned int num_buffers,
-		     u32 w, u32 h, u32 bpl, u32 mbus_fmt)
+		     u32 w, u32 h, u32 bpl,
+		     const struct mtk_cam_format_info *fmtinfo, u32 code)
 {
 	const struct mtk_cam_conf *conf = cam_dev->conf;
-	const struct mtk_cam_format_info *fmtinfo;
 	struct mtk_cam_dev_buffer *buf;
 	unsigned long flags;
 	unsigned int i;
 	u32 tmp;
-
-	fmtinfo = mtk_cam_format_info_by_code(mbus_fmt);
 
 	mtk_camsv_tg_write(cam_dev, CAMSV_TG_SEN_MODE, conf->tg_sen_mode);
 
@@ -188,7 +186,9 @@ void mtk_camsv_setup(struct mtk_cam_dev *cam_dev, unsigned int count,
 
 	mtk_camsv_write(cam_dev, CAMSV_MODULE_EN,
 			  conf->module_en | fmtinfo->module_en_pak);
-	mtk_camsv_write(cam_dev, CAMSV_FMT_SEL, fmtinfo->fmt_sel);
+	mtk_camsv_write(cam_dev, CAMSV_FMT_SEL,
+			code == fmtinfo->code_10 ? CAMSV_FMT_SEL_TG1_FMT_RAW_10 :
+						   fmtinfo->fmt_sel);
 	mtk_camsv_write(cam_dev, CAMSV_PAK, fmtinfo->pak);
 
 	mtk_camsv_img0_write(cam_dev, CAMSV_IMGO_SV_XSIZE, bpl - 1U);
@@ -389,7 +389,7 @@ static int mtk_camsv_runtime_resume(struct device *dev)
 		/* The CAMSV register bank can lose its contents during system sleep. */
 		mtk_camsv_setup(cam_dev, count, vb2_get_num_buffers(&vdev->vbq),
 				fmt->width, fmt->height, fmt->plane_fmt[0].bytesperline,
-				vdev->fmtinfo->code);
+				vdev->fmtinfo, mtk_cam_sink_code(cam_dev));
 		if (count)
 			mtk_camsv_cmos_vf_hw_enable(cam_dev);
 
