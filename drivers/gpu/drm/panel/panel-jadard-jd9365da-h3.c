@@ -33,6 +33,9 @@ struct jadard_panel_desc {
 	int (*init)(struct jadard *jadard);
 	bool lp11_before_reset;
 	bool reset_before_power_off_vcioo;
+	bool has_avee;
+	unsigned int vccio_to_vdd_delay_ms;
+	unsigned int vdd_off_to_vccio_off_delay_ms;
 	unsigned int vcioo_to_lp11_delay_ms;
 	unsigned int lp11_to_reset_delay_ms;
 	unsigned int backlight_off_to_display_off_delay_ms;
@@ -48,6 +51,7 @@ struct jadard {
 	enum drm_panel_orientation orientation;
 	struct regulator *vdd;
 	struct regulator *vccio;
+	struct regulator *avee;
 	struct gpio_desc *reset;
 };
 
@@ -93,16 +97,52 @@ static int jadard_disable(struct drm_panel *panel)
 	return dsi_ctx.accum_err;
 }
 
-static int jadard_prepare(struct drm_panel *panel)
+static int jadard_power_on(struct jadard *jadard)
 {
-	struct jadard *jadard = panel_to_jadard(panel);
 	int ret;
 
 	ret = regulator_enable(jadard->vccio);
 	if (ret)
 		return ret;
 
+	if (jadard->desc->vccio_to_vdd_delay_ms)
+		msleep(jadard->desc->vccio_to_vdd_delay_ms);
+
 	ret = regulator_enable(jadard->vdd);
+	if (ret)
+		goto err_vccio;
+
+	if (jadard->avee) {
+		ret = regulator_enable(jadard->avee);
+		if (ret)
+			goto err_vdd;
+	}
+
+	return 0;
+
+err_vdd:
+	regulator_disable(jadard->vdd);
+err_vccio:
+	regulator_disable(jadard->vccio);
+	return ret;
+}
+
+static void jadard_power_off(struct jadard *jadard)
+{
+	if (jadard->avee)
+		regulator_disable(jadard->avee);
+	regulator_disable(jadard->vdd);
+	if (jadard->desc->vdd_off_to_vccio_off_delay_ms)
+		msleep(jadard->desc->vdd_off_to_vccio_off_delay_ms);
+	regulator_disable(jadard->vccio);
+}
+
+static int jadard_prepare(struct drm_panel *panel)
+{
+	struct jadard *jadard = panel_to_jadard(panel);
+	int ret;
+
+	ret = jadard_power_on(jadard);
 	if (ret)
 		return ret;
 
@@ -147,8 +187,7 @@ static int jadard_unprepare(struct drm_panel *panel)
 		usleep_range(1000, 2000);
 	}
 
-	regulator_disable(jadard->vdd);
-	regulator_disable(jadard->vccio);
+	jadard_power_off(jadard);
 
 	return 0;
 }
@@ -3173,6 +3212,248 @@ static const struct jadard_panel_desc dcltek_dt300250_desc = {
 	.init = dcltek_dt300250_init_cmds,
 };
 
+static int onyx_tah_tg_boe_init_cmds(struct jadard *jadard)
+{
+	struct mipi_dsi_multi_context dsi_ctx = { .dsi = jadard->dsi };
+
+	jd9365da_switch_page(&dsi_ctx, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xe1, 0x93);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xe2, 0x65);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xe3, 0xf8);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x80, 0x03);
+	jd9365da_switch_page(&dsi_ctx, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x01, 0x80);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x03, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x04, 0x80);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x17, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x18, 0xaf);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x19, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1a, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1b, 0xaf);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1c, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x24, 0xfe);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x37, 0x19);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x38, 0x05);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x39, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3a, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3b, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3c, 0x70);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3d, 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3e, 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x3f, 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x40, 0x06);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x41, 0xa0);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x43, 0x1e);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x44, 0x13);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x45, 0x28);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x4b, 0x04);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x55, 0x0f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x56, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x57, 0xa9);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x58, 0x0a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x59, 0x0a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5a, 0x37);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5b, 0x1a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5d, 0x7f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5e, 0x6a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5f, 0x5b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x50);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x61, 0x4d);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x62, 0x3f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x63, 0x44);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x64, 0x2e);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x65, 0x49);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x66, 0x48);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x67, 0x48);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x68, 0x66);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x69, 0x54);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6a, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6b, 0x4c);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6c, 0x44);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6d, 0x37);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6e, 0x23);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6f, 0x10);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x70, 0x7f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x71, 0x6a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x72, 0x5b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x73, 0x50);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x74, 0x4d);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x75, 0x3f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x76, 0x44);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x77, 0x2e);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x78, 0x49);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x79, 0x48);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7a, 0x48);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7b, 0x66);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7c, 0x54);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7d, 0x5a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7e, 0x4c);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7f, 0x44);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x80, 0x37);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x81, 0x23);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x82, 0x10);
+	jd9365da_switch_page(&dsi_ctx, 0x02);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x4b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x01, 0x4b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x02, 0x49);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x03, 0x49);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x04, 0x47);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x05, 0x47);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x06, 0x45);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x07, 0x45);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x08, 0x41);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x09, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0a, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0b, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0c, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0d, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0e, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0f, 0x5f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x10, 0x5f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x11, 0x57);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x12, 0x77);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x13, 0x35);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x14, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x15, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x16, 0x4a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x17, 0x4a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x18, 0x48);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x19, 0x48);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1a, 0x46);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1b, 0x46);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1c, 0x44);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1d, 0x44);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1e, 0x40);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x1f, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x20, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x21, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x22, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x23, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x24, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x25, 0x5f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x26, 0x5f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x27, 0x57);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x28, 0x77);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x29, 0x35);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x2a, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x2b, 0x1f);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x58, 0x40);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x59, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5a, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5b, 0x10);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5c, 0x06);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5d, 0x40);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5e, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x5f, 0x02);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x60, 0x30);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x61, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x62, 0x02);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x63, 0x03);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x64, 0x6b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x65, 0x05);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x66, 0x0c);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x67, 0x73);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x68, 0x09);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x69, 0x03);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6a, 0x56);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6b, 0x08);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6c, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6d, 0x04);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6e, 0x04);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x6f, 0x88);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x70, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x71, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x72, 0x06);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x73, 0x7b);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x74, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x75, 0xf8);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x76, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x77, 0xd5);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x78, 0x2e);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x79, 0x12);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7a, 0x03);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7b, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7c, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7d, 0x03);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x7e, 0x7b);
+	jd9365da_switch_page(&dsi_ctx, 0x03);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x9b, 0x0e);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa0, 0x66);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xaf, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xb0, 0x40);
+	jd9365da_switch_page(&dsi_ctx, 0x04);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x00, 0x0e);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x02, 0xb3);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x09, 0x60);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x0e, 0x2a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x36, 0x59);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xa9, 0x01);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0xaa, 0x68);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x35, 0x1a);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x29, 0x35);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x2a, 0x24);
+	jd9365da_switch_page(&dsi_ctx, 0x05);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x15, 0x18);
+	jd9365da_switch_page(&dsi_ctx, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x51, 0xff);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x53, 0x2c);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x55, 0x00);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x11, 0x00);
+	mipi_dsi_msleep(&dsi_ctx, 120);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x29, 0x00);
+	mipi_dsi_msleep(&dsi_ctx, 5);
+	mipi_dsi_dcs_write_seq_multi(&dsi_ctx, 0x35, 0x00);
+
+	return dsi_ctx.accum_err;
+}
+
+/*
+ * Amazon Fire HD 8 (10th generation, onyx), FITI JD9365D with the TAH/TG/BOE
+ * glass (jd9365d_wxga_dsi_vdo_fiti_tah_tg_boe_onyx, LCM_VENDOR_ID=0xd). The
+ * vendor drives the DSI at 468 Mbps per lane in sync event mode, with the
+ * clock lane in LP between lines; mtk_dsi derives the rate from the clock
+ * (78 MHz * 24 / 4).
+ */
+static const struct jadard_panel_desc onyx_tah_tg_boe_desc = {
+	.mode_4ln = &(const struct drm_display_mode) {
+		.clock		= 78000,
+
+		.hdisplay	= 800,
+		.hsync_start	= 800 + 40,
+		.hsync_end	= 800 + 40 + 20,
+		.htotal		= 800 + 40 + 20 + 23,
+
+		.vdisplay	= 1280,
+		.vsync_start	= 1280 + 30,
+		.vsync_end	= 1280 + 30 + 4,
+		.vtotal		= 1280 + 30 + 4 + 22,
+
+		.width_mm	= 108,
+		.height_mm	= 172,
+		.type		= DRM_MODE_TYPE_DRIVER | DRM_MODE_TYPE_PREFERRED,
+	},
+	.lanes = 4,
+	.format = MIPI_DSI_FMT_RGB888,
+	.mode_flags = MIPI_DSI_MODE_VIDEO | MIPI_DSI_CLOCK_NON_CONTINUOUS |
+		      MIPI_DSI_MODE_LPM,
+	.init = onyx_tah_tg_boe_init_cmds,
+	.lp11_before_reset = true,
+	.reset_before_power_off_vcioo = true,
+	/*
+	 * As the vendor (lcm_resume_power, lcm_suspend_power): vsim1, 6 ms,
+	 * +6 V, -6 V, 5 ms, reset; and back in the reverse order.
+	 */
+	.has_avee = true,
+	.vccio_to_vdd_delay_ms = 6,
+	.vdd_off_to_vccio_off_delay_ms = 5,
+	.vcioo_to_lp11_delay_ms = 5,
+	.lp11_to_reset_delay_ms = 5,
+	.backlight_off_to_display_off_delay_ms = 10,
+	.display_off_to_enter_sleep_delay_ms = 60,
+	.enter_sleep_to_reset_down_delay_ms = 120,
+};
+
 static int jadard_dsi_probe(struct mipi_dsi_device *dsi)
 {
 	struct device *dev = &dsi->dev;
@@ -3235,6 +3516,13 @@ static int jadard_dsi_probe(struct mipi_dsi_device *dsi)
 		return dev_err_probe(&dsi->dev, PTR_ERR(jadard->vccio),
 				"failed to get vccio regulator\n");
 
+	if (desc->has_avee) {
+		jadard->avee = devm_regulator_get(dev, "avee");
+		if (IS_ERR(jadard->avee))
+			return dev_err_probe(dev, PTR_ERR(jadard->avee),
+					     "failed to get avee regulator\n");
+	}
+
 	ret = drm_of_get_panel_orientation(dev->of_node, &jadard->orientation);
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to get orientation\n");
@@ -3267,6 +3555,10 @@ static void jadard_dsi_remove(struct mipi_dsi_device *dsi)
 }
 
 static const struct of_device_id jadard_of_match[] = {
+	{
+		.compatible = "amazon,onyx-jd9365d-tah-tg-boe",
+		.data = &onyx_tah_tg_boe_desc
+	},
 	{
 		.compatible = "anbernic,rg-ds-display-bottom",
 		.data = &anbernic_rgds_display_desc
