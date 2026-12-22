@@ -117,6 +117,17 @@ static const struct mtk_wdt_data mt7988_data = {
 	.has_swsysrst_en = true,
 };
 
+/*
+ * MT8365/MT8168 TOPRGU: 15 software reset lines (bits 0-14 of SWSYSRST; the
+ * 4.14 vendor kernel's dt-bindings/reset/mt8168-resets.h). Bit 12 resets
+ * the CONNSYS MCU (MediaTek's connectivity drivers).
+ */
+#define MT8365_TOPRGU_SW_RST_NUM	15
+
+static const struct mtk_wdt_data mt8365_data = {
+	.toprgu_sw_rst_num = MT8365_TOPRGU_SW_RST_NUM,
+};
+
 static const struct mtk_wdt_data mt8183_data = {
 	.toprgu_sw_rst_num = MT8183_TOPRGU_SW_RST_NUM,
 };
@@ -601,6 +612,7 @@ static const struct of_device_id mtk_wdt_dt_ids[] = {
 	{ .compatible = "mediatek,mt7988-wdt", .data = &mt7988_data },
 	{ .compatible = "mediatek,mt8167-wdt", .data = &mt8167_data },
 	{ .compatible = "mediatek,mt8183-wdt", .data = &mt8183_data },
+	{ .compatible = "mediatek,mt8365-wdt", .data = &mt8365_data },
 	{ .compatible = "mediatek,mt8186-wdt", .data = &mt8186_data },
 	{ .compatible = "mediatek,mt8188-wdt", .data = &mt8188_data },
 	{ .compatible = "mediatek,mt8192-wdt", .data = &mt8192_data },
