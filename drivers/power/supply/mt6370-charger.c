@@ -7,6 +7,7 @@
 
 #include <linux/bitfield.h>
 #include <linux/bits.h>
+#include <linux/delay.h>
 #include <linux/devm-helpers.h>
 #include <linux/gpio/consumer.h>
 #include <linux/iio/consumer.h>
@@ -33,6 +34,7 @@
 #define MT6370_REG_CHG_CTRL8		0x118
 #define MT6370_REG_CHG_CTRL9		0x119
 #define MT6370_REG_CHG_CTRL10		0x11A
+#define MT6370_REG_CHG_CTRL12		0x11C
 #define MT6370_REG_DEVICE_TYPE		0x122
 #define MT6370_REG_USB_STATUS1		0x127
 #define MT6370_REG_CHG_STAT		0x14A
@@ -45,13 +47,16 @@
 #define MT6370_OPA_MODE_MASK		BIT(0)
 #define MT6370_OTG_OC_MASK		GENMASK(2, 0)
 
+/* Longest fast charge timer; the reset value 0 is 4 hours */
+#define MT6370_WT_FC_MAX		7
+
 #define MT6370_MIVR_IBUS_TH_100_mA	100000
 #define MT6370_ADC_CHAN_IBUS		5
 #define MT6370_ADC_CHAN_MAX		9
 
 enum mt6370_chg_reg_field {
 	/* MT6370_REG_CHG_CTRL2 */
-	F_IINLMTSEL, F_CFO_EN, F_CHG_EN,
+	F_IINLMTSEL, F_CFO_EN, F_CHG_EN, F_TE_EN,
 	/* MT6370_REG_CHG_CTRL3 */
 	F_IAICR, F_AICR_EN, F_ILIM_EN,
 	/* MT6370_REG_CHG_CTRL4 */
@@ -64,6 +69,8 @@ enum mt6370_chg_reg_field {
 	F_IPREC,
 	/* MT6370_REG_CHG_CTRL9 */
 	F_IEOC,
+	/* MT6370_REG_CHG_CTRL12 */
+	F_WT_FC, F_TMR_EN,
 	/* MT6370_REG_DEVICE_TYPE */
 	F_USBCHGEN,
 	/* MT6370_REG_USB_STATUS1 */
@@ -169,6 +176,9 @@ static const struct mt6370_chg_field mt6370_chg_fields[F_MAX] = {
 	MT6370_CHG_FIELD(F_IINLMTSEL, MT6370_REG_CHG_CTRL2, 2, 3),
 	MT6370_CHG_FIELD(F_CFO_EN, MT6370_REG_CHG_CTRL2, 1, 1),
 	MT6370_CHG_FIELD(F_CHG_EN, MT6370_REG_CHG_CTRL2, 0, 0),
+	MT6370_CHG_FIELD(F_TE_EN, MT6370_REG_CHG_CTRL2, 4, 4),
+	MT6370_CHG_FIELD(F_WT_FC, MT6370_REG_CHG_CTRL12, 5, 7),
+	MT6370_CHG_FIELD(F_TMR_EN, MT6370_REG_CHG_CTRL12, 1, 1),
 	MT6370_CHG_FIELD_RANGE(F_IAICR, MT6370_REG_CHG_CTRL3, 2, 7),
 	MT6370_CHG_FIELD(F_AICR_EN, MT6370_REG_CHG_CTRL3, 1, 1),
 	MT6370_CHG_FIELD(F_ILIM_EN, MT6370_REG_CHG_CTRL3, 0, 0),
@@ -744,6 +754,46 @@ static int mt6370_chg_init_setting(struct mt6370_priv *priv)
 }
 
 /*
+ * As the vendor driver: stop at full (TE) and allow the longest charge. Then
+ * enable charging: on onyx it is disabled (CHG_EN 0) when the kernel starts,
+ * so a tablet booted with the cable in did not charge until it was replugged.
+ */
+static int mt6370_chg_restart(struct mt6370_priv *priv)
+{
+	static const struct {
+		enum mt6370_chg_reg_field fd;
+		unsigned int val;
+	} seq[] = {
+		{ F_CHG_EN, 0 },
+		{ F_TMR_EN, 0 },
+		{ F_WT_FC, MT6370_WT_FC_MAX },
+		{ F_TE_EN, 1 },
+		{ F_TMR_EN, 1 },
+		{ F_CHG_EN, 1 },
+	};
+	unsigned int stat, en;
+	int i, ret;
+
+	ret = mt6370_chg_field_get(priv, F_CHG_STAT, &stat);
+	if (!ret)
+		ret = mt6370_chg_field_get(priv, F_CHG_EN, &en);
+	if (ret)
+		return ret;
+	dev_info(priv->dev, "charging was %s, state %u\n",
+		 en ? "enabled" : "disabled", stat);
+
+	for (i = 0; i < ARRAY_SIZE(seq); i++) {
+		ret = mt6370_chg_field_set(priv, seq[i].fd, seq[i].val);
+		if (ret)
+			return ret;
+		if (seq[i].fd == F_CHG_EN && !seq[i].val)
+			msleep(20);
+	}
+
+	return 0;
+}
+
+/*
  * Charge with the limits of the battery the charger is connected to
  * (monitored-battery), if one is described.
  */
@@ -1058,6 +1108,10 @@ static int mt6370_chg_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret,
 				     "Failed to apply the battery limits\n");
+
+	ret = mt6370_chg_restart(priv);
+	if (ret)
+		return dev_err_probe(dev, ret, "Failed to start charging\n");
 
 	ret = mt6370_chg_init_irq(priv);
 	if (ret)
