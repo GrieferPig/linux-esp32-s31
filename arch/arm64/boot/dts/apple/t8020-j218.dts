@@ -16,3 +16,8 @@
 	model = "Apple iPad Air 3 (Cellular)";
 	chassis-type = "tablet";
 };
+
+/* ADT iop-aop-nub has-baseband */
+&aop {
+	apple,has-baseband;
+};
