@@ -413,12 +413,12 @@ static const struct iommu_ops mtk_iommu_v1_ops;
  * MTK generation one iommu HW only support one iommu domain, and all the client
  * sharing the same iova address space.
  */
+static int mtk_iommu_v1_of_xlate(struct device *dev,
+				 const struct of_phandle_args *args);
+
 static int mtk_iommu_v1_create_mapping(struct device *dev,
 				       const struct of_phandle_args *args)
 {
-	struct mtk_iommu_v1_data *data;
-	struct platform_device *m4updev;
-	struct dma_iommu_mapping *mtk_mapping;
 	int ret;
 
 	if (args->args_count != 1) {
@@ -431,6 +431,25 @@ static int mtk_iommu_v1_create_mapping(struct device *dev,
 	if (ret)
 		return ret;
 
+	return mtk_iommu_v1_of_xlate(dev, args);
+}
+
+/*
+ * The core's OF path initialises the fwspec and calls this for each
+ * "iommus" entry; a device the core reaches without it falls back to
+ * mtk_iommu_v1_create_mapping() from probe_device.
+ */
+static int mtk_iommu_v1_of_xlate(struct device *dev,
+				 const struct of_phandle_args *args)
+{
+	struct platform_device *m4updev;
+
+	if (args->args_count != 1) {
+		dev_err(dev, "invalid #iommu-cells(%d) property for IOMMU\n",
+			args->args_count);
+		return -EINVAL;
+	}
+
 	if (!dev_iommu_priv_get(dev)) {
 		/* Get the m4u device */
 		m4updev = of_find_device_by_node(args->np);
@@ -442,22 +461,11 @@ static int mtk_iommu_v1_create_mapping(struct device *dev,
 		put_device(&m4updev->dev);
 	}
 
-	ret = iommu_fwspec_add_ids(dev, args->args, 1);
-	if (ret)
-		return ret;
-
-	data = dev_iommu_priv_get(dev);
-	mtk_mapping = data->mapping;
-	if (!mtk_mapping) {
-		/* MTK iommu support 4GB iova address space. */
-		mtk_mapping = arm_iommu_create_mapping(dev, 0, 1ULL << 32);
-		if (IS_ERR(mtk_mapping))
-			return PTR_ERR(mtk_mapping);
-
-		data->mapping = mtk_mapping;
-	}
-
-	return 0;
+	/*
+	 * The mapping is made in probe_finalize: allocating its domain
+	 * needs the device attached to this IOMMU, which it isn't yet.
+	 */
+	return iommu_fwspec_add_ids(dev, args->args, 1);
 }
 
 static struct iommu_device *mtk_iommu_v1_probe_device(struct device *dev)
@@ -468,8 +476,13 @@ static struct iommu_device *mtk_iommu_v1_probe_device(struct device *dev)
 	int err, idx = 0, larbid, larbidx;
 	struct device_link *link;
 	struct device *larbdev;
+	bool translated;
 
-	while (!of_parse_phandle_with_args(dev->of_node, "iommus",
+	/* Already translated by the core's OF path (mtk_iommu_v1_of_xlate) */
+	fwspec = dev_iommu_fwspec_get(dev);
+	translated = fwspec && fwspec->num_ids;
+	while (!translated &&
+	       !of_parse_phandle_with_args(dev->of_node, "iommus",
 					   "#iommu-cells",
 					   idx, &iommu_spec)) {
 
@@ -516,8 +529,19 @@ static struct iommu_device *mtk_iommu_v1_probe_device(struct device *dev)
 
 static void mtk_iommu_v1_probe_finalize(struct device *dev)
 {
-	__maybe_unused struct mtk_iommu_v1_data *data = dev_iommu_priv_get(dev);
+	struct mtk_iommu_v1_data *data = dev_iommu_priv_get(dev);
+	struct dma_iommu_mapping *mtk_mapping;
 	int err;
+
+	if (!data->mapping) {
+		/* MTK iommu support 4GB iova address space. */
+		mtk_mapping = arm_iommu_create_mapping(dev, 0, 1ULL << 32);
+		if (IS_ERR(mtk_mapping)) {
+			dev_err(dev, "Can't create IOMMU mapping: %pe\n", mtk_mapping);
+			return;
+		}
+		data->mapping = mtk_mapping;
+	}
 
 	err = arm_iommu_attach_device(dev, data->mapping);
 	if (err)
@@ -581,6 +605,7 @@ static int mtk_iommu_v1_hw_init(const struct mtk_iommu_v1_data *data)
 static const struct iommu_ops mtk_iommu_v1_ops = {
 	.identity_domain = &mtk_iommu_v1_identity_domain,
 	.domain_alloc_paging = mtk_iommu_v1_domain_alloc_paging,
+	.of_xlate	= mtk_iommu_v1_of_xlate,
 	.probe_device	= mtk_iommu_v1_probe_device,
 	.probe_finalize = mtk_iommu_v1_probe_finalize,
 	.release_device	= mtk_iommu_v1_release_device,
