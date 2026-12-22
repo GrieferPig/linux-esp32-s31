@@ -20,6 +20,7 @@
 #include <linux/pm_runtime.h>
 #include <linux/property.h>
 #include <linux/regulator/consumer.h>
+#include <linux/semaphore.h>
 #include <linux/units.h>
 
 #include <media/v4l2-cci.h>
@@ -246,11 +247,22 @@ static inline struct gc2375h *to_gc2375h(struct v4l2_subdev *sd)
 	return container_of(sd, struct gc2375h, sd);
 }
 
+/*
+ * The address is fixed. Boards with this sensor on both sides have the two on
+ * one bus and keep one in reset, so power a single sensor at a time. Taken and
+ * released from different contexts, hence not a mutex.
+ */
+static DEFINE_SEMAPHORE(gc2375h_powered, 1);
+
 static int gc2375h_power_on(struct device *dev)
 {
 	struct v4l2_subdev *sd = dev_get_drvdata(dev);
 	struct gc2375h *gc2375h = to_gc2375h(sd);
 	int ret;
+
+	/* Long enough for the other sensor's probe or power down */
+	if (down_timeout(&gc2375h_powered, msecs_to_jiffies(500)))
+		return -EBUSY;
 
 	/*
 	 * The stock power sequence: power down and reset asserted, DOVDD,
@@ -293,6 +305,7 @@ err_dvdd:
 err_dovdd:
 	regulator_disable(gc2375h->supplies[0].consumer);
 err:
+	up(&gc2375h_powered);
 	dev_err(dev, "failed to power on: %d\n", ret);
 	return ret;
 }
@@ -308,6 +321,7 @@ static int gc2375h_power_off(struct device *dev)
 	regulator_disable(gc2375h->supplies[2].consumer);
 	regulator_disable(gc2375h->supplies[1].consumer);
 	regulator_disable(gc2375h->supplies[0].consumer);
+	up(&gc2375h_powered);
 
 	return 0;
 }
@@ -756,8 +770,6 @@ static int gc2375h_probe(struct i2c_client *client)
 
 	pm_runtime_set_active(dev);
 	pm_runtime_enable(dev);
-	pm_runtime_set_autosuspend_delay(dev, 1000);
-	pm_runtime_use_autosuspend(dev);
 	pm_runtime_idle(dev);
 
 	ret = v4l2_async_register_subdev_sensor(&gc2375h->sd);
