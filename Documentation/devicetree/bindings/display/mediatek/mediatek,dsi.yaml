@@ -71,6 +71,25 @@ properties:
     items:
       - const: dphy
 
+  mediatek,dsi-phy-timings:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    description:
+      Override the D-PHY timing values, in byte clocks, computed from the
+      lane data rate. The 13 values are lpx, da_hs_prepare, da_hs_zero,
+      da_hs_trail, ta_go, ta_sure, ta_get, da_hs_exit, clk_hs_zero,
+      clk_hs_trail, clk_hs_prepare, clk_hs_post and clk_hs_exit.
+    minItems: 13
+    maxItems: 13
+    items:
+      maximum: 255
+
+  mediatek,dsi-per-line-lp-clock:
+    type: boolean
+    description:
+      The panel expects the DSI clock lane to enter and leave low-power mode
+      within each line's horizontal front porch in sync-event video mode.
+      Program the horizontal timings with the per-line low-power porch layout.
+
   port:
     $ref: /schemas/graph.yaml#/properties/port
     description:

@@ -88,6 +88,9 @@
  * belongs to the panel driver, which leaves it and vsim1 on while blanked.
  */
 &dsi0 {
+	/* JD9365D KD/HSD panel PHY timings from the stock bootloader. */
+	mediatek,dsi-phy-timings = <4 4 5 5 8 6 10 10 16 6 3 8 6>;
+
 	panel@0 {
 		compatible = "amazon,onyx-jd9365d-kd-hsd";
 		/delete-property/ power-supply;

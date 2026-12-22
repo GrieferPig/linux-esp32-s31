@@ -584,6 +584,13 @@
 	#size-cells = <0>;
 	status = "okay";
 
+	/*
+	 * The ILI9881C KD/HSD panel needs the clock lane to enter LP every
+	 * line and the D-PHY timings from the stock bootloader.
+	 */
+	mediatek,dsi-phy-timings = <4 5 7 6 14 6 16 9 16 6 3 8 6>;
+	mediatek,dsi-per-line-lp-clock;
+
 	panel@0 {
 		compatible = "amazon,onyx-ili9881c-kd-hsd";
 		reg = <0>;
