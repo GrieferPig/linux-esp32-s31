@@ -17,6 +17,19 @@ config VIDEO_V4L2_SUBDEV_API
 
 	  This API is mostly used by camera interfaces in embedded platforms.
 
+config VIDEO_V4L2_SUBDEV_STREAMS_API
+	bool "Enable the experimental V4L2 sub-device Streams API"
+	depends on VIDEO_V4L2_SUBDEV_API
+	help
+	  Lets user space negotiate V4L2_SUBDEV_CLIENT_CAP_STREAMS on sub-device
+	  nodes, to read and set the routing of multiplexed streams. libcamera
+	  needs it for sensor interfaces that route several cameras, such as
+	  the MT8365 SENINF.
+
+	  The Streams API is experimental and off by default.
+
+	  When in doubt, say N.
+
 config VIDEO_ADV_DEBUG
 	bool "Enable advanced debug functionality on V4L2 drivers"
 	help

@@ -52,11 +52,13 @@ struct v4l2_subdev_stream_config {
 
 #if defined(CONFIG_VIDEO_V4L2_SUBDEV_API)
 /*
- * The Streams API is an experimental feature. To use the Streams API, set
- * 'v4l2_subdev_enable_streams_api' to 1 below.
+ * The Streams API is an experimental feature. To use the Streams API, enable
+ * CONFIG_VIDEO_V4L2_SUBDEV_STREAMS_API (or set
+ * 'v4l2_subdev_enable_streams_api' to 1 below).
  */
 
-static bool v4l2_subdev_enable_streams_api;
+static bool v4l2_subdev_enable_streams_api =
+	IS_ENABLED(CONFIG_VIDEO_V4L2_SUBDEV_STREAMS_API);
 #endif
 
 /*
