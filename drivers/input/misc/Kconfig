@@ -1046,7 +1046,7 @@ config INPUT_RT5120_PWRKEY
 
 config INPUT_MT6357_ACCDET
 	tristate "MediaTek MT6357 headset jack detection"
-	depends on MFD_MT6397
+	depends on MFD_MT6397 && SND_SOC
 	help
 	  Reports plugging a headset into the jack of an MT6357 PMIC (its
 	  ACCDET block) as input switch events.

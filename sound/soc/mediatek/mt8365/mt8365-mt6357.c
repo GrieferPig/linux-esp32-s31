@@ -18,6 +18,7 @@
 #include <linux/platform_device.h>
 #include <linux/types.h>
 
+#include <sound/jack.h>
 #include <sound/soc.h>
 #include <sound/pcm_params.h>
 
@@ -54,6 +55,7 @@ struct mt8365_mt6357_priv {
 	struct gpio_desc *spk_pa_5v_en;
 	struct gpio_desc *tab_spk_en;
 	struct gpio_desc *apa_sdn;
+	struct snd_soc_jack hp_jack;
 	u32 spk_vdd_on_us;
 	u32 spk_warmup_us;
 };
@@ -185,6 +187,24 @@ static void mt8365_mt6357_int_adda_shutdown(struct snd_pcm_substream *substream)
 	}
 }
 
+/* The headphone jack, if the DT has its detection (mediatek,accdet) */
+static int mt8365_mt6357_int_adda_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct mtk_soc_card_data *soc_card_data = snd_soc_card_get_drvdata(rtd->card);
+	struct mt8365_mt6357_priv *priv = mt8365_mt6357_get_priv(rtd->card);
+	int ret;
+
+	if (!soc_card_data->accdet)
+		return 0;
+
+	ret = snd_soc_card_jack_new(rtd->card, "Headphone Jack",
+				    SND_JACK_HEADPHONE, &priv->hp_jack);
+	if (ret)
+		return ret;
+
+	return snd_soc_component_set_jack(soc_card_data->accdet, &priv->hp_jack, NULL);
+}
+
 static const struct snd_soc_ops mt8365_mt6357_int_adda_ops = {
 	.startup = mt8365_mt6357_int_adda_startup,
 	.shutdown = mt8365_mt6357_int_adda_shutdown,
@@ -296,6 +316,7 @@ static struct snd_soc_dai_link mt8365_mt6357_dais[] = {
 		.name = "MTK_Codec",
 		.no_pcm = 1,
 		.id = DAI_LINK_INT_ADDA,
+		.init = mt8365_mt6357_int_adda_init,
 		.ops = &mt8365_mt6357_int_adda_ops,
 		SND_SOC_DAILINK_REG(primary_codec),
 	},
@@ -363,6 +384,11 @@ static int mt8365_mt6357_dev_probe(struct mtk_soc_card_data *soc_card_data, bool
 	struct device *dev = card->dev;
 	struct mt8365_mt6357_priv *mach_priv;
 	int ret;
+
+	/* The common probe goes on without it: wait for the driver to load. */
+	if (!soc_card_data->accdet &&
+	    of_property_present(dev->of_node, "mediatek,accdet"))
+		return -EPROBE_DEFER;
 
 	ret = parse_dai_link_info(card);
 	if (ret)

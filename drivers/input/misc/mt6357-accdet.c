@@ -9,6 +9,10 @@
  * triggered, and the driver flips the polarity after each event. Only plug
  * in and out are reported (SW_HEADPHONE_INSERT, SW_JACK_PHYSICAL_INSERT);
  * the ACCDET comparator (microphone, buttons) is left out.
+ *
+ * It is an ASoC component too, for the sound card's "mediatek,accdet": user
+ * space sound servers take the jack from the card's control, not from the
+ * input device.
  */
 #include <linux/bits.h>
 #include <linux/delay.h>
@@ -17,8 +21,11 @@
 #include <linux/iopoll.h>
 #include <linux/mfd/mt6397/core.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/regmap.h>
+#include <sound/jack.h>
+#include <sound/soc.h>
 
 /* The vendor kernel's reg_accdet.h */
 #define AUD_TOP_CKPDN_CON0		0x208c
@@ -52,6 +59,8 @@ struct mt6357_accdet {
 	struct device *dev;
 	struct regmap *regmap;
 	struct input_dev *input;
+	struct mutex lock;	/* plugged and jack */
+	struct snd_soc_jack *jack;
 	bool plugged;
 };
 
@@ -60,7 +69,36 @@ static void mt6357_accdet_report(struct mt6357_accdet *accdet)
 	input_report_switch(accdet->input, SW_HEADPHONE_INSERT, accdet->plugged);
 	input_report_switch(accdet->input, SW_JACK_PHYSICAL_INSERT, accdet->plugged);
 	input_sync(accdet->input);
+	if (accdet->jack)
+		snd_soc_jack_report(accdet->jack,
+				    accdet->plugged ? SND_JACK_HEADPHONE : 0,
+				    SND_JACK_HEADPHONE);
 }
+
+static int mt6357_accdet_set_jack(struct snd_soc_component *component,
+				  struct snd_soc_jack *jack, void *data)
+{
+	struct mt6357_accdet *accdet = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&accdet->lock);
+	accdet->jack = jack;
+	mt6357_accdet_report(accdet);
+	return 0;
+}
+
+static void mt6357_accdet_component_remove(struct snd_soc_component *component)
+{
+	struct mt6357_accdet *accdet = snd_soc_component_get_drvdata(component);
+
+	guard(mutex)(&accdet->lock);
+	accdet->jack = NULL;
+}
+
+static const struct snd_soc_component_driver mt6357_accdet_component = {
+	.name = "mt6357-accdet",
+	.set_jack = mt6357_accdet_set_jack,
+	.remove = mt6357_accdet_component_remove,
+};
 
 static irqreturn_t mt6357_accdet_eint0(int irq, void *data)
 {
@@ -72,6 +110,7 @@ static irqreturn_t mt6357_accdet_eint0(int irq, void *data)
 	if (regmap_read(map, ACCDET_IRQ_STS, &sts) || !(sts & ACCDET_EINT0_IRQ))
 		return IRQ_NONE;
 
+	guard(mutex)(&accdet->lock);
 	accdet->plugged = !accdet->plugged;
 	/*
 	 * The EINT is active low (stock headset-eint-level-pol 8): wait for
@@ -147,6 +186,8 @@ static int mt6357_accdet_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	accdet->dev = &pdev->dev;
 	accdet->regmap = chip->regmap;
+	mutex_init(&accdet->lock);
+	platform_set_drvdata(pdev, accdet);
 
 	irq = platform_get_irq_byname(pdev, "eint0");
 	if (irq < 0)
@@ -173,7 +214,9 @@ static int mt6357_accdet_probe(struct platform_device *pdev)
 					IRQF_ONESHOT, "mt6357-accdet", accdet);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret, "cannot request EINT0\n");
-	return 0;
+
+	return devm_snd_soc_register_component(&pdev->dev, &mt6357_accdet_component,
+					       NULL, 0);
 }
 
 static const struct of_device_id mt6357_accdet_of_match[] = {
