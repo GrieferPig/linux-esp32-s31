@@ -19,6 +19,7 @@
 #include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of_address.h>
+#include <linux/of_iommu.h>
 #include <linux/of_irq.h>
 #include <linux/of_platform.h>
 #include <linux/pci.h>
@@ -700,15 +701,52 @@ update_iova_region:
 	return 0;
 }
 
+/* Sets the domain up for the M4U of @dev, called with dom->mutex held. */
+static int mtk_iommu_domain_prepare(struct mtk_iommu_domain *dom,
+				    struct device *dev, int region_id)
+{
+	struct mtk_iommu_data *data = dev_iommu_priv_get(dev), *frstdata;
+	int ret;
+
+	if (dom->bank)
+		return 0;
+
+	/* Data is in the frstdata in sharing pgtable case. */
+	frstdata = mtk_iommu_get_frst_data(data->hw_list);
+
+	mutex_lock(&frstdata->mutex);
+	ret = mtk_iommu_domain_finalise(dom, frstdata, region_id);
+	mutex_unlock(&frstdata->mutex);
+	if (ret)
+		return ret;
+	dom->bank = &data->bank[mtk_iommu_get_bank_id(dev, data->plat_data)];
+	return 0;
+}
+
 static struct iommu_domain *mtk_iommu_domain_alloc_paging(struct device *dev)
 {
 	struct mtk_iommu_domain *dom;
+	int region_id;
 
 	dom = kzalloc_obj(*dom);
 	if (!dom)
 		return NULL;
 	mutex_init(&dom->mutex);
 	dom->domain.pgsize_bitmap = SZ_4K | SZ_64K | SZ_1M | SZ_16M;
+
+	/*
+	 * The regions a device uses before its driver takes over (the
+	 * bootloader's framebuffer) are mapped before the first attach.
+	 */
+	if (dev) {
+		struct mtk_iommu_data *data = dev_iommu_priv_get(dev);
+
+		region_id = mtk_iommu_get_iova_region_id(dev, data->plat_data);
+		if (region_id < 0 || mtk_iommu_domain_prepare(dom, dev, region_id)) {
+			kfree(dom);
+			return NULL;
+		}
+	}
 
 	return &dom->domain;
 }
@@ -721,9 +759,8 @@ static void mtk_iommu_domain_free(struct iommu_domain *domain)
 static int mtk_iommu_attach_device(struct iommu_domain *domain,
 				   struct device *dev, struct iommu_domain *old)
 {
-	struct mtk_iommu_data *data = dev_iommu_priv_get(dev), *frstdata;
+	struct mtk_iommu_data *data = dev_iommu_priv_get(dev);
 	struct mtk_iommu_domain *dom = to_mtk_domain(domain);
-	struct list_head *hw_list = data->hw_list;
 	struct device *m4udev = data->dev;
 	struct mtk_iommu_bank_data *bank;
 	unsigned int bankid;
@@ -735,20 +772,10 @@ static int mtk_iommu_attach_device(struct iommu_domain *domain,
 
 	bankid = mtk_iommu_get_bank_id(dev, data->plat_data);
 	mutex_lock(&dom->mutex);
-	if (!dom->bank) {
-		/* Data is in the frstdata in sharing pgtable case. */
-		frstdata = mtk_iommu_get_frst_data(hw_list);
-
-		mutex_lock(&frstdata->mutex);
-		ret = mtk_iommu_domain_finalise(dom, frstdata, region_id);
-		mutex_unlock(&frstdata->mutex);
-		if (ret) {
-			mutex_unlock(&dom->mutex);
-			return ret;
-		}
-		dom->bank = &data->bank[bankid];
-	}
+	ret = mtk_iommu_domain_prepare(dom, dev, region_id);
 	mutex_unlock(&dom->mutex);
+	if (ret)
+		return ret;
 
 	mutex_lock(&data->mutex);
 	bank = &data->bank[bankid];
@@ -1035,6 +1062,9 @@ static void mtk_iommu_get_resv_regions(struct device *dev,
 
 	if ((int)regionid < 0)
 		return;
+
+	of_iommu_get_resv_regions(dev, head);
+
 	curdom = data->plat_data->iova_region + regionid;
 	for (i = 0; i < data->plat_data->iova_region_nr; i++) {
 		resv = data->plat_data->iova_region + i;
