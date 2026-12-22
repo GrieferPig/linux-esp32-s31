@@ -1431,19 +1431,26 @@ static int mtk_iommu_probe(struct platform_device *pdev)
 	if (ret)
 		goto out_list_del;
 
-	ret = iommu_device_register(&data->iommu, &mtk_iommu_ops, dev);
-	if (ret)
-		goto out_sysfs_remove;
-
+	/*
+	 * Bind the larbs before the IOMMU's consumers appear. Registering the
+	 * IOMMU links them to their larb, and one that probes right away (from
+	 * a module being loaded) resumes it: mtk_smi_larb_resume() then needs
+	 * the pointers that mtk_smi_larb_bind() sets.
+	 */
 	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_MM)) {
 		ret = component_master_add_with_match(dev, &mtk_iommu_com_ops, match);
 		if (ret)
-			goto out_device_unregister;
+			goto out_sysfs_remove;
 	}
+
+	ret = iommu_device_register(&data->iommu, &mtk_iommu_ops, dev);
+	if (ret)
+		goto out_master_del;
 	return ret;
 
-out_device_unregister:
-	iommu_device_unregister(&data->iommu);
+out_master_del:
+	if (MTK_IOMMU_IS_TYPE(data->plat_data, MTK_IOMMU_TYPE_MM))
+		component_master_del(dev, &mtk_iommu_com_ops);
 out_sysfs_remove:
 	iommu_device_sysfs_remove(&data->iommu);
 out_list_del:
