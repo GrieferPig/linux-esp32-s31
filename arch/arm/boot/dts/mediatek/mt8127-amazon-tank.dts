@@ -6,6 +6,7 @@
 /dts-v1/;
 #include "mt8127.dtsi"
 #include <dt-bindings/memory/mt2701-larb-port.h>
+#include <dt-bindings/gpio/gpio.h>
 
 / {
 	model = "Amazon Fire TV Stick (2nd generation)";
@@ -26,6 +27,42 @@
 		device_type = "memory";
 		reg = <0 0x80000000 0 0x40000000>;
 	};
+
+	/*
+	 * Power of the BCM43569's Wi-Fi side, a USB device on usb1 (Amazon's
+	 * tank wifi board file: GPIO 27, active high).
+	 */
+	wifi_pwr: regulator-wifi {
+		compatible = "regulator-fixed";
+		regulator-name = "wifi-power";
+		gpio = <&pio 27 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+/*
+ * The BCM43569's Bluetooth side: the UART at 0x11003000 (Fire OS's ttyMT1),
+ * RX/TX on pins 81/82 and CTS/RTS on 51/52 (Amazon's tank pin table), reset
+ * on GPIO 28 (its bt_rfkill platform data).
+ */
+#define MT8127_PIN_51_UCTS1__FUNC_UCTS1		((51 << 8) | 1)
+#define MT8127_PIN_52_URTS1__FUNC_URTS1		((52 << 8) | 1)
+#define MT8127_PIN_81_URXD1__FUNC_URXD1		((81 << 8) | 1)
+#define MT8127_PIN_82_UTXD1__FUNC_UTXD1		((82 << 8) | 1)
+
+&uart1 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart1_pins>;
+	uart-has-rtscts;
+	status = "okay";
+
+	bluetooth {
+		compatible = "brcm,bcm43540-bt";
+		shutdown-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
+		max-speed = <921600>;
+	};
 };
 
 /*
@@ -38,6 +75,15 @@
 
 &uart0 {
 	status = "okay";
+};
+
+/*
+ * The stick starts Linux straight from the preloader, with no secure-world
+ * firmware to start the secondary cores: the kernel powers them up itself
+ * (Amazon's tank kernel 3.10: BOOT_ADDR and the SPM's CPU power control).
+ */
+&cpus {
+	enable-method = "mediatek,mt8127-smp";
 };
 
 /*
@@ -63,6 +109,17 @@
 };
 
 &pio {
+	uart1_pins: uart1-default {
+		pins-dat {
+			pinmux = <MT8127_PIN_81_URXD1__FUNC_URXD1>,
+				 <MT8127_PIN_82_UTXD1__FUNC_UTXD1>;
+		};
+		pins-flow {
+			pinmux = <MT8127_PIN_51_UCTS1__FUNC_UCTS1>,
+				 <MT8127_PIN_52_URTS1__FUNC_URTS1>;
+		};
+	};
+
 	hdmi_pins: hdmi-default {
 		pins-hdmi {
 			pinmux = <MT8127_PIN_139_HTPLG__FUNC_HTPLG>;
@@ -125,7 +182,7 @@
 		interrupts = <GIC_SPI 153 IRQ_TYPE_LEVEL_LOW>;
 		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		clocks = <&mmsys CLK_MM_DISP_OVL>;
-		/* bring-up test: no IOMMU (display underflows through it) */
+		iommus = <&iommu MT2701_M4U_PORT_DISP_OVL_0>;
 	};
 
 	rdma0: rdma@14008000 {
@@ -136,7 +193,7 @@
 		interrupts = <GIC_SPI 152 IRQ_TYPE_LEVEL_LOW>;
 		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		clocks = <&mmsys CLK_MM_DISP_RDMA>;
-		/* bring-up test: no IOMMU (display underflows through it) */
+		iommus = <&iommu MT2701_M4U_PORT_DISP_RDMA>;
 	};
 
 	/*
@@ -150,6 +207,7 @@
 		interrupts = <GIC_SPI 164 IRQ_TYPE_LEVEL_LOW>;
 		power-domains = <&scpsys MT2701_POWER_DOMAIN_DISP>;
 		clocks = <&mmsys CLK_MM_DISP_RDMA1>;
+		iommus = <&iommu MT2701_M4U_PORT_DISP_RDMA1>;
 	};
 
 	bls: pwm@1400a000 {
