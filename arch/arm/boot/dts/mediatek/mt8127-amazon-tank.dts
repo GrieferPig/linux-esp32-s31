@@ -51,6 +51,7 @@
 #define MT8127_PIN_52_URTS1__FUNC_URTS1		((52 << 8) | 1)
 #define MT8127_PIN_81_URXD1__FUNC_URXD1		((81 << 8) | 1)
 #define MT8127_PIN_82_UTXD1__FUNC_UTXD1		((82 << 8) | 1)
+#define MT8127_PIN_30_GPIO30__FUNC_GPIO30	((30 << 8) | 0)
 
 &uart1 {
 	pinctrl-names = "default";
@@ -60,6 +61,8 @@
 
 	bluetooth {
 		compatible = "brcm,bcm43540-bt";
+		pinctrl-names = "default";
+		pinctrl-0 = <&bt_pins>;
 		shutdown-gpios = <&pio 28 GPIO_ACTIVE_HIGH>;
 		max-speed = <921600>;
 	};
@@ -109,14 +112,34 @@
 };
 
 &pio {
+	/*
+	 * Pin 30 goes to the BCM43569: with the pin's reset pull-down its
+	 * Bluetooth core doesn't come up (no CTS, no reply); Fire OS's boot
+	 * loader leaves it an input with a pull-up (the board's pin table).
+	 */
+	bt_pins: bt-default {
+		pins-wake {
+			pinmux = <MT8127_PIN_30_GPIO30__FUNC_GPIO30>;
+			input-enable;
+			bias-pull-up;
+		};
+	};
+
 	uart1_pins: uart1-default {
+		/*
+		 * No pulls, as Fire OS's boot loader leaves them: the BCM43569
+		 * reads its UART lines at power-up, and with the pins' reset
+		 * pull-downs its Bluetooth core doesn't come up on the UART.
+		 */
 		pins-dat {
 			pinmux = <MT8127_PIN_81_URXD1__FUNC_URXD1>,
 				 <MT8127_PIN_82_UTXD1__FUNC_UTXD1>;
+			bias-disable;
 		};
 		pins-flow {
 			pinmux = <MT8127_PIN_51_UCTS1__FUNC_UCTS1>,
 				 <MT8127_PIN_52_URTS1__FUNC_URTS1>;
+			bias-disable;
 		};
 	};
 
