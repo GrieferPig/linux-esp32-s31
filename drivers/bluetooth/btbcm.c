@@ -302,7 +302,8 @@ int btbcm_write_pcm_int_params(struct hci_dev *hdev,
 }
 EXPORT_SYMBOL_GPL(btbcm_write_pcm_int_params);
 
-int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
+static int btbcm_patchram_records(struct hci_dev *hdev,
+				  const struct firmware *fw)
 {
 	const struct hci_command_hdr *cmd;
 	const u8 *fw_ptr;
@@ -310,19 +311,6 @@ int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
 	struct sk_buff *skb;
 	u16 opcode;
 	int err = 0;
-
-	/* Start Download */
-	skb = __hci_cmd_sync(hdev, 0xfc2e, 0, NULL, HCI_INIT_TIMEOUT);
-	if (IS_ERR(skb)) {
-		err = PTR_ERR(skb);
-		bt_dev_err(hdev, "BCM: Download Minidrv command failed (%d)",
-			   err);
-		return err;
-	}
-	kfree_skb(skb);
-
-	/* 50 msec delay after Download Minidrv completes */
-	msleep(50);
 
 	fw_ptr = fw->data;
 	fw_size = fw->size;
@@ -361,7 +349,66 @@ int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
 
 	return 0;
 }
+
+int btbcm_patchram(struct hci_dev *hdev, const struct firmware *fw)
+{
+	struct sk_buff *skb;
+	int err;
+
+	/* Start Download */
+	skb = __hci_cmd_sync(hdev, 0xfc2e, 0, NULL, HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb)) {
+		err = PTR_ERR(skb);
+		bt_dev_err(hdev, "BCM: Download Minidrv command failed (%d)",
+			   err);
+		return err;
+	}
+	kfree_skb(skb);
+
+	/* 50 msec delay after Download Minidrv completes */
+	msleep(50);
+
+	return btbcm_patchram_records(hdev, fw);
+}
 EXPORT_SYMBOL(btbcm_patchram);
+
+/*
+ * Some UART controllers start in download mode: until their patch is in,
+ * they answer HCI Reset and Write RAM, nothing else -- not Read Local
+ * Version, so the patch can't be chosen by the chip's name (the BCM43569A2
+ * of the Fire TV Stick, 2nd generation). Load the board's own patch first;
+ * there the Download Minidrv command has no answer either.
+ */
+static int btbcm_patch_unanswered(struct hci_dev *hdev, const char *board_name)
+{
+	const struct firmware *fw;
+	char name[64];
+	int err;
+
+	err = -ENOENT;
+	if (board_name) {
+		snprintf(name, sizeof(name), "brcm/BCM.%s.hcd", board_name);
+		err = firmware_request_nowarn(&fw, name, &hdev->dev);
+	}
+	if (err) {
+		snprintf(name, sizeof(name), "brcm/BCM.hcd");
+		err = firmware_request_nowarn(&fw, name, &hdev->dev);
+	}
+	if (err) {
+		bt_dev_err(hdev, "BCM: no answer and no patch to load (%d)", err);
+		return err;
+	}
+
+	bt_dev_info(hdev, "BCM: no answer before its patch: '%s' first", name);
+	__hci_cmd_send(hdev, 0xfc2e, 0, NULL);
+	msleep(50);
+	err = btbcm_patchram_records(hdev, fw);
+	release_firmware(fw);
+	if (err)
+		return err;
+
+	return btbcm_reset(hdev);
+}
 
 int btbcm_reset(struct hci_dev *hdev)
 {
@@ -688,6 +735,14 @@ int btbcm_initialize_variant(struct hci_dev *hdev, bool *fw_load_done,
 
 	/* Read Local Version Info */
 	skb = btbcm_read_local_version(hdev);
+	if (PTR_ERR_OR_ZERO(skb) == -ETIMEDOUT && !*fw_load_done &&
+	    hdev->bus == HCI_UART) {
+		err = btbcm_patch_unanswered(hdev, board_name);
+		if (err)
+			return err;
+		*fw_load_done = true;
+		skb = btbcm_read_local_version(hdev);
+	}
 	if (IS_ERR(skb))
 		return PTR_ERR(skb);
 
