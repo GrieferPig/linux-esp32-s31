@@ -15,3 +15,8 @@
 	model = "Apple iPad mini 5 (Cellular)";
 	chassis-type = "tablet";
 };
+
+/* ADT iop-aop-nub has-baseband */
+&aop {
+	apple,has-baseband;
+};

@@ -3,7 +3,19 @@
  * Apple iPad 8
  *
  * Parts common to the iPad 8 (Wi-Fi) and iPad 8 (Cellular), from Apple's
- * device trees (j171aap, j172aap).
+ * device trees (j171aap, j172aap). What the iPad Air 3 and the iPad mini 5
+ * wire the same way is in t8020-ipad.dtsi; this file keeps what differs:
+ *
+ * - Wi-Fi and Bluetooth: a BCM4355 C1 here, Wi-Fi on PCIe port 2 and
+ *   Bluetooth on UART1. Their ADTs have a BCM4377 with both on PCIe port 2
+ *   (pci-bridge2/wlan and bluetooth-pcie), device-wake on AP GPIO 39, not 40,
+ *   and up to 5 GT/s.
+ * - Speakers: MAX98357 amplifiers on AP GPIO 6 here; they have MAX98728s on
+ *   i2c2 (audio-speaker-cn-left/-right) and another mca1a DMA setup.
+ * - Touch: the same SPI3 wiring, but a different controller firmware
+ *   (hid-merge-personality K1F19,9 here, K1F19,5 on the Air 3, K1F1A,2 on
+ *   the mini 5); apple_z2 has an entry only for the iPad 8's.
+ * - The GPU firmware build the iPad 8 is given.
  *
  * target-type: J171a, J172a
  *
@@ -13,32 +25,6 @@
 
 #include "t8020-ipad.dtsi"
 #include "t8020-smart-connector.dtsi"
-
-/*
- * The PMP's DRAM configuration: the first entry of the ADT's
- * energy-model-dram-configs (DRAM capacity 3), the same as the iPhone XR's.
- */
-&pmp {
-	apple,dram-config = [
-		03 00 00 00 00 00 00 00 33 b3 1c 00 99 19 01 00
-		cc cc 08 00 cc 4c 03 00 cc cc 0b 00 cc cc 5e 00
-		99 99 56 00 cc 4c 0d 00 00 00 01 00 cc 4c 0b 00
-		cc cc 22 00 99 19 01 00 99 99 0e 00 66 66 03 00
-		cc cc 11 00 33 b3 b3 00 99 99 ae 00 00 00 13 00
-		00 00 01 00 66 66 17 00 66 e6 28 00 99 19 01 00
-		99 19 13 00 66 66 03 00 33 b3 16 00 cc cc 02 01
-		33 33 e8 00 00 00 18 00 00 00 01 00 99 19 22 00
-	];
-	status = "okay";
-};
-
-&pmp_mbox {
-	status = "okay";
-};
-
-&dart_pmp {
-	status = "okay";
-};
 
 /*
  * Wi-Fi (ADT /arm-io/apcie/pci-bridge2/wlan and /arm-io/uart2/wlan): a
@@ -140,18 +126,13 @@
 	};
 };
 
-/ {
-	aliases {
-		aop = &aop; /* m1n1 passes the AOP its boot arguments and calibration */
-	};
-};
-
-/* The AOP firmware comes from the IPSW (Firmware/AOP/aopfw-ipad11baop). */
+/*
+ * The iPad 8's AOP runs its own firmware: the ADT's iop-aop-nub names
+ * ipad11baop (Firmware/AOP/aopfw-ipad11baop) where the iPad Air 3 and the
+ * iPad mini 5 name ipad11aop.
+ */
 &aop {
 	firmware-name = "apple/aop-ipad11b.bin";
-	/* From the ADT's iop-aop-nub; iBoot passes it to the firmware */
-	apple,aop-memory-alignment = <0x80>;
-	status = "okay";
 };
 
 /*
