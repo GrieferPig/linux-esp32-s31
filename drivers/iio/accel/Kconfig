@@ -558,6 +558,17 @@ config MC3230
 	  To compile this driver as a module, choose M here: the
 	  module will be called mc3230.
 
+config MC3416
+	tristate "mCube MC3416 3-Axis Accelerometer Driver"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Say yes here to build support for the mCube MC3416 3-axis
+	  accelerometer.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called mc3416.
+
 config MMA7455
 	tristate
 	select IIO_BUFFER
