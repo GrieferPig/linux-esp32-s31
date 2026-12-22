@@ -9,6 +9,7 @@
 
 #include <linux/clk.h>
 #include <linux/component.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
@@ -604,6 +605,36 @@ static const struct component_ops mtk_disp_ovl_component_ops = {
 	.unbind = mtk_disp_ovl_unbind,
 };
 
+/*
+ * The bootloader may have left the OVL scanning out its framebuffer. The clock
+ * is gated at the end of probe, and gating it with a read still in flight
+ * leaves the layer's RDMA waiting for the data forever: not even DISP_REG_OVL_RST
+ * recovers it, and the CRTC never gets a vblank. Clearing DISP_REG_OVL_EN does
+ * not stop the current frame, so turn the layers off, which takes effect at the
+ * next frame, and wait for the end of a frame without any.
+ */
+static void mtk_ovl_stop_bootloader_scanout(struct device *dev,
+					    struct mtk_disp_ovl *ovl)
+{
+	u32 val;
+	int i;
+
+	if (!(readl(ovl->regs + DISP_REG_OVL_EN) & 0x1))
+		return;
+
+	writel(0x0, ovl->regs + DISP_REG_OVL_SRC_CON);
+	for (i = 0; i < 2; i++) {
+		writel(0x0, ovl->regs + DISP_REG_OVL_INTSTA);
+		if (readl_poll_timeout(ovl->regs + DISP_REG_OVL_INTSTA, val,
+				       val & OVL_FME_CPL_INT, 100, 50000)) {
+			dev_warn(dev, "bootloader scanout did not finish\n");
+			break;
+		}
+	}
+	writel(0x0, ovl->regs + DISP_REG_OVL_EN);
+	writel(0x0, ovl->regs + DISP_REG_OVL_INTSTA);
+}
+
 static int mtk_disp_ovl_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -647,14 +678,7 @@ static int mtk_disp_ovl_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to enable ovl clk\n");
 	writel(0x0, priv->regs + DISP_REG_OVL_INTEN);
 	writel(0x0, priv->regs + DISP_REG_OVL_INTSTA);
-	/*
-	 * Nor read the framebuffer the bootloader left it scanning out by
-	 * physical address: translation is on for this port by now, and the
-	 * reads would fault until the CRTC is set up. EN takes effect at once,
-	 * the layer enable at the next frame; mtk_ovl_start() enables it again.
-	 */
-	writel(0x0, priv->regs + DISP_REG_OVL_EN);
-	writel(0x0, priv->regs + DISP_REG_OVL_SRC_CON);
+	mtk_ovl_stop_bootloader_scanout(dev, priv);
 	clk_disable_unprepare(priv->clk);
 
 	ret = devm_request_irq(dev, irq, mtk_disp_ovl_irq_handler,
