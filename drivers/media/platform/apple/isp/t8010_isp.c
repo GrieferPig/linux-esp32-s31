@@ -251,15 +251,21 @@ struct isp_cpu {
 };
 #define RVBAR_ATTR		0x0081000000000001ULL
 
+struct isp_reg_val {
+	u32 off, val;
+};
+
 /* a board whose cameras differ from its SoC's phones: by the platform id */
 struct isp_board {
 	u32 platform_id;
 	const struct isp_cam *cams;
 	unsigned int n_cams;
-};
-
-struct isp_reg_val {
-	u32 off, val;
+	u32 refclk_cfg;
+	u32 refclk_override[3];
+	const struct isp_reg_val *power_on;
+	unsigned int n_power_on;
+	const struct isp_reg_val *power_off;
+	unsigned int n_power_off;
 };
 
 /* what differs between the ISPs this driver runs */
@@ -303,6 +309,7 @@ struct isp_soc {
 	u16 meta_magic;			/* a metadata buffer's first word, if not META_MAGIC */
 	const u32 *pmu_gates;		/* written 0xffff to stop the CPU, 0 when parked */
 	u32 pmu_stop;			/* the gates' stop value if not 0xffff; then never 0 */
+	bool t8020_drain;		/* A12 ISP_Suspend fabric quiesce (0x600 + TLIMIT0..2) */
 	u16 doorbell;			/* in misc, if not 0x500; the IRQ clear is 0xc after */
 	unsigned int n_pmu_gates;
 	u16 pmu_busy[2];		/* separate outstanding transaction registers */
@@ -311,8 +318,11 @@ struct isp_soc {
 	unsigned int n_refclk;		/* the sensors' reference clocks (PMGR) */
 	const struct isp_reg_val *power_on;	/* written once the clocks are on */
 	unsigned int n_power_on;
+	const struct isp_reg_val *power_off;	/* written before the domains go off */
+	unsigned int n_power_off;
 	const char * const *rails;
 	unsigned int n_rails;
+	bool optional_rails;
 	u32 version;			/* version_reg >> 16, checked if set */
 	const struct isp_reg_val *pre_boot;	/* written before the CPU starts */
 	unsigned int n_pre_boot;
@@ -485,6 +495,7 @@ struct t8010_isp {
 	const struct isp_soc *soc;
 	void __iomem *lo, *hi, *refclk;
 	struct regulator_bulk_data rails[6];
+	unsigned int n_rails;
 	struct gpio_desc *shutdown[3];		/* rear, tele, front */
 	struct gpio_desc *strobe;
 	struct gpio_desc *pmu_reset;		/* the camera PMU's reset line (A11) */
@@ -496,6 +507,7 @@ struct t8010_isp {
 	struct notifier_block bus_nb;
 	struct completion bus_off;
 	u32 platform_id;
+	const struct isp_board *board;
 	const char *fw_default;
 	struct isp_boot_seq boot_seq[MAX_CAM_CHANS];
 	u32 pool_id[MAX_CAM_CHANS][2];	/* A9: each channel's metadata and frame pools */
@@ -1538,6 +1550,31 @@ static bool isp_power_down_fw(struct t8010_isp *isp)
 		dev_warn(isp->dev, "no answer to POWER_DOWN (GPIO0 %#x)\n", v);
 		return false;
 	}
+	if (isp->soc->t8020_drain) {
+		static const u32 tlimit_cnt[] = { 0x720, 0x75c, 0x798 };
+		unsigned int i;
+
+		/* AppleH10CamIn::ISP_Suspend (v9): wait for ASCWRAP_IDLE_STATUS WFI */
+		if (readl_poll_timeout(isp_reg(isp, 0x1400048), v, v & 1,
+				       10000, 200000))
+			dev_warn(isp->dev, "ISP CPU not in WFI (%#x)\n", v);
+		isp_wr(isp, ISP_IRQ_ENABLE(isp), 0);
+		isp_wr(isp, ISP_GPIO(isp, 1), MAGIC_WARM);
+		usleep_range(10, 50);
+		for (i = 0; i < ARRAY_SIZE(tlimit_cnt); i++)
+			readl_poll_timeout(isp_reg(isp, tlimit_cnt[i]), v, !v,
+					   1000, 100000);
+		/* Clear bits 19..20 in ISP+0x600 and close TLIMIT0..2 */
+		isp_wr(isp, 0x600, isp_rd(isp, 0x600) & ~0x00180000U);
+		for (i = 0; i < isp->soc->n_pmu_gates; i++)
+			isp_wr(isp, isp->soc->pmu_gates[i], 0);
+		for (i = 0; i < ARRAY_SIZE(tlimit_cnt); i++)
+			if (readl_poll_timeout(isp_reg(isp, tlimit_cnt[i]), v, !v,
+					       1000, 100000))
+				dev_warn(isp->dev, "TLIMIT%u still pending (%#x)\n", i, v);
+		dev_dbg(isp->dev, "firmware powered down\n");
+		return true;
+	}
 	usleep_range(10000, 11000);
 	if (!isp->soc->pmu_stop)
 		isp_drain_pmu(isp);
@@ -1568,9 +1605,15 @@ static void isp_refclk(struct t8010_isp *isp, unsigned int n, bool on)
 	if (on) {
 		u32 cfg = isp->soc->refclk_cfg;
 
-		if (n < ARRAY_SIZE(isp->soc->refclk_override) &&
-		    isp->soc->refclk_override[n])
+		if (isp->board && isp->board->refclk_cfg) {
+			cfg = isp->board->refclk_cfg;
+			if (n < ARRAY_SIZE(isp->board->refclk_override) &&
+			    isp->board->refclk_override[n])
+				cfg = isp->board->refclk_override[n];
+		} else if (n < ARRAY_SIZE(isp->soc->refclk_override) &&
+			   isp->soc->refclk_override[n]) {
 			cfg = isp->soc->refclk_override[n];
+		}
 		v = (v & REFCLK_KEEP) | cfg;
 	} else {
 		v &= ~REFCLK_EN;
@@ -1651,7 +1694,7 @@ static int isp_power_on(struct t8010_isp *isp)
 	ret = pm_runtime_resume_and_get(isp->dev);
 	if (ret < 0)
 		return ret;
-	for (i = 0; i < isp->soc->n_rails; i++) {
+	for (i = 0; i < isp->n_rails; i++) {
 		ret = regulator_enable(isp->rails[i].consumer);
 		if (ret) {
 			while (i--)
@@ -1667,7 +1710,7 @@ static int isp_power_on(struct t8010_isp *isp)
 			dev_err(isp->dev, "power domain %u: %d\n", i, ret);
 			while (i--)
 				pm_runtime_put_sync(isp->pds->pd_devs[i]);
-			for (i = isp->soc->n_rails; i--; )
+			for (i = isp->n_rails; i--; )
 				regulator_disable(isp->rails[i].consumer);
 			pm_runtime_put_sync(isp->dev);
 			return ret;
@@ -1691,8 +1734,15 @@ static int isp_power_on(struct t8010_isp *isp)
 	/* the sensors: reference clocks, strobe supply, out of shutdown */
 	for (i = 0; i < isp->soc->n_refclk; i++)
 		isp_refclk(isp, i, true);
-	for (i = 0; i < isp->soc->n_power_on; i++)
-		isp_wr(isp, isp->soc->power_on[i].off, isp->soc->power_on[i].val);
+	{
+		const struct isp_reg_val *pon = (isp->board && isp->board->power_on) ?
+			isp->board->power_on : isp->soc->power_on;
+		unsigned int n_pon = (isp->board && isp->board->power_on) ?
+			isp->board->n_power_on : isp->soc->n_power_on;
+
+		for (i = 0; i < n_pon; i++)
+			isp_wr(isp, pon[i].off, pon[i].val);
+	}
 	isp_pins(isp, isp->pin_func ? isp->pin_func : 1);
 	dev_dbg(isp->dev, "reference clocks %#x %#x, pads function %u\n",
 		isp_refclk_rd(isp, 0), isp_refclk_rd(isp, 1), isp->pin_func);
@@ -1786,11 +1836,20 @@ static void isp_power_off(struct t8010_isp *isp)
 		gpiod_set_value_cansleep(isp->shutdown[i], 0);
 	gpiod_set_value_cansleep(isp->strobe, 0);
 	isp_pins(isp, 0);
+	{
+		const struct isp_reg_val *poff = (isp->board && isp->board->power_off) ?
+			isp->board->power_off : isp->soc->power_off;
+		unsigned int n_poff = (isp->board && isp->board->power_off) ?
+			isp->board->n_power_off : isp->soc->n_power_off;
+
+		for (i = 0; i < n_poff; i++)
+			isp_wr(isp, poff[i].off, poff[i].val);
+	}
 	for (i = 0; i < isp->soc->n_refclk; i++)
 		isp_refclk(isp, i, false);
 	for (i = isp->pds->num_pds - 1; i >= 0; i--)
 		pm_runtime_put_sync(isp->pds->pd_devs[i]);
-	for (i = isp->soc->n_rails - 1; i >= 0; i--)
+	for (i = isp->n_rails - 1; i >= 0; i--)
 		regulator_disable(isp->rails[i].consumer);
 	isp->powered = false;
 	/* The window is gone. Drop the DART references so ISP_SYS can turn off. */
@@ -4693,11 +4752,29 @@ static int isp_probe(struct platform_device *pdev)
 
 	if (WARN_ON(isp->soc->n_rails > ARRAY_SIZE(isp->rails)))
 		return -EINVAL;
-	for (i = 0; i < isp->soc->n_rails; i++)
-		isp->rails[i].supply = isp->soc->rails[i];
-	ret = devm_regulator_bulk_get(dev, isp->soc->n_rails, isp->rails);
-	if (ret)
-		return dev_err_probe(dev, ret, "no camera rails\n");
+	if (isp->soc->optional_rails) {
+		for (i = 0; i < isp->soc->n_rails; i++) {
+			struct regulator *reg;
+
+			reg = devm_regulator_get_optional(dev, isp->soc->rails[i]);
+			if (IS_ERR(reg)) {
+				if (PTR_ERR(reg) == -ENODEV)
+					continue;
+				return dev_err_probe(dev, PTR_ERR(reg),
+						     "camera rail %s\n",
+						     isp->soc->rails[i]);
+			}
+			isp->rails[isp->n_rails].supply = isp->soc->rails[i];
+			isp->rails[isp->n_rails++].consumer = reg;
+		}
+	} else {
+		for (i = 0; i < isp->soc->n_rails; i++)
+			isp->rails[i].supply = isp->soc->rails[i];
+		ret = devm_regulator_bulk_get(dev, isp->soc->n_rails, isp->rails);
+		if (ret)
+			return dev_err_probe(dev, ret, "no camera rails\n");
+		isp->n_rails = isp->soc->n_rails;
+	}
 	for (i = 0; i < ARRAY_SIZE(gpios); i++) {
 		isp->shutdown[i] = devm_gpiod_get_optional(dev, gpios[i], GPIOD_OUT_LOW);
 		if (IS_ERR(isp->shutdown[i]))
@@ -4739,8 +4816,9 @@ static int isp_probe(struct platform_device *pdev)
 	n_cams = isp->soc->n_cams;
 	for (i = 0; i < isp->soc->n_boards; i++)
 		if (isp->soc->boards[i].platform_id == isp->platform_id) {
-			cams = isp->soc->boards[i].cams;
-			n_cams = isp->soc->boards[i].n_cams;
+			isp->board = &isp->soc->boards[i];
+			cams = isp->board->cams;
+			n_cams = isp->board->n_cams;
 		}
 	/* Even a rear-only client can boot the ISP as soon as its node exists. */
 	for (i = 0; i < n_cams; i++) {
@@ -5484,6 +5562,11 @@ static const struct isp_reg_val isp_t8020_power_on[] = {
 	{ 0x1aa8018, 0x41 },
 };
 
+static const struct isp_reg_val isp_t8020_power_off[] = {
+	{ 0x1aa8018, 0x40 },
+	{ 0x1aa4200, 0 }, { 0x1aa4220, 0 }, { 0x1aa4240, 0 },
+};
+
 /*
  * The XR's cameras by CH_CAMERA_CONFIG_GET: channel 0 is the
  * rear wide (sensor 0x403; presets 0 4224x3176 60 fps, 1 4224x6336 (two
@@ -5521,12 +5604,85 @@ static const struct isp_mode isp_t8020_front_modes[] = {
 	{ 3392, 2324, 0, 30, 192, 232, true },
 };
 
+/*
+ * iPad Air 3 (J217, platform 0xb4):
+ * - Rear (ch 0, sensor 0x229): 0 3264x2456@30, 1 3264x1844@30,
+ *   2 1632x924@120 (binned), 3 1632x1228@60 (binned), 4 1280x720@30.
+ * - Front (ch 2, IMX314 ES2, no boot_file): 0 3856x2340@30, 1 3120x2336@30,
+ *   2 3840x2160@30, 3 3088x2320@30, 4 3088x1170@60.
+ */
+static const struct isp_mode isp_j217_rear_modes[] = {
+	{ 1280, 720, 4, 30, 192, 160, true },
+	{ 640, 360, 4, 30, 192, 160 },
+	{ 1632, 924, 2, 30, 192, 160, true },
+	{ 1632, 1228, 3, 30, 192, 160, true },
+	{ 1600, 1200, 3, 30, 192, 160 },
+	{ 1024, 768, 3, 30, 192, 160 },
+	{ 640, 480, 3, 30, 192, 160 },
+	{ 1920, 1080, 1, 30, 192, 176 },
+	{ 3264, 1844, 1, 30, 192, 176, true },
+	{ 3264, 2456, 0, 30, 192, 200, true },
+};
+
+static const struct isp_mode isp_j217_front_modes[] = {
+	{ 1280, 720, 2, 30, 192, 160 },
+	{ 640, 360, 2, 30, 192, 160 },
+	{ 1920, 1080, 2, 30, 192, 160 },
+	{ 1600, 1200, 1, 30, 192, 160 },
+	{ 1024, 768, 1, 30, 192, 160 },
+	{ 640, 480, 1, 30, 192, 160 },
+	{ 3088, 2320, 3, 30, 192, 200, true },
+	{ 3856, 2340, 0, 30, 192, 200, true },
+};
+
+static const struct isp_cam isp_j217_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .modes = isp_j217_rear_modes, .n_modes = ARRAY_SIZE(isp_j217_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
+	  .modes = isp_j217_front_modes, .n_modes = ARRAY_SIZE(isp_j217_front_modes) },
+};
+
+/*
+ * Platform 0xb4 (J217) has table byte 0x34d = 0: AppleH10CamIn writes
+ * 0x41 to 0x1aa8004 (0 on power-off) rather than 0x1aa8018, and its
+ * rear channel uses refclk 0 (0x8200001e) plus secondary refclk 2
+ * (0x83000001), while front uses refclk 1 (0x8200001e).
+ */
+static const struct isp_reg_val isp_j217_power_on[] = {
+	{ 0x1aa4200, 1 }, { 0x1aa4220, 1 }, { 0x1aa4240, 1 },
+	{ 0x1aa8004, 0x41 },
+};
+
+static const struct isp_reg_val isp_j217_power_off[] = {
+	{ 0x1aa8004, 0 },
+	{ 0x1aa4200, 0 }, { 0x1aa4220, 0 }, { 0x1aa4240, 0 },
+};
+
+static const struct isp_board isp_t8020_boards[] = {
+	{
+		.platform_id = 0xb4,	/* J217, iPad Air 3 */
+		.cams = isp_j217_cams,
+		.n_cams = ARRAY_SIZE(isp_j217_cams),
+		.refclk_cfg = 0x8200001e,
+		.refclk_override = { [2] = 0x83000001 },
+		.power_on = isp_j217_power_on,
+		.n_power_on = ARRAY_SIZE(isp_j217_power_on),
+		.power_off = isp_j217_power_off,
+		.n_power_off = ARRAY_SIZE(isp_j217_power_off),
+	},
+};
+
 static const struct isp_cam isp_t8020_cams[] = {
 	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
 	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
 	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
 	  .boot_file = "apple/isp-t8020-yonkers.dat",
 	  .modes = isp_t8020_front_modes, .n_modes = ARRAY_SIZE(isp_t8020_front_modes) },
+};
+
+/* iPad Air 3 (J217) switches its camera LDOs through the SMC. */
+static const char * const isp_t8020_rails[] = {
+	"cam-avdd", "cam-avdd2", "cam0", "cam1",
 };
 
 static const struct isp_soc isp_t8020 = {
@@ -5545,6 +5701,7 @@ static const struct isp_soc isp_t8020 = {
 	.pmu_gates = isp_t8020_fabric,
 	.n_pmu_gates = ARRAY_SIZE(isp_t8020_fabric),
 	.pmu_stop = 0xff00ff,
+	.t8020_drain = true,
 	.doorbell = 0xa00,
 	.clocks_on = 0x1a80080,
 	.irq = 0x1aa0100,
@@ -5561,6 +5718,11 @@ static const struct isp_soc isp_t8020 = {
 	.n_boot_cfg = ARRAY_SIZE(isp_t8020_boot_cfg),
 	.power_on = isp_t8020_power_on,
 	.n_power_on = ARRAY_SIZE(isp_t8020_power_on),
+	.power_off = isp_t8020_power_off,
+	.n_power_off = ARRAY_SIZE(isp_t8020_power_off),
+	.rails = isp_t8020_rails,
+	.n_rails = ARRAY_SIZE(isp_t8020_rails),
+	.optional_rails = true,
 	/*
 	 * PMGR ISP_REF0..2_CLK_CFG (pmgr + 0x40210, AppleT8020PMGR). iOS's
 	 * conf_isp_refN_clk_freq writes source 3 (the 24 MHz crystal, divider
@@ -5611,6 +5773,8 @@ static const struct isp_soc isp_t8020 = {
 	.rate_cmds = true,
 	.cams = isp_t8020_cams,
 	.n_cams = ARRAY_SIZE(isp_t8020_cams),
+	.boards = isp_t8020_boards,
+	.n_boards = ARRAY_SIZE(isp_t8020_boards),
 };
 
 static const struct of_device_id isp_of_match[] = {
