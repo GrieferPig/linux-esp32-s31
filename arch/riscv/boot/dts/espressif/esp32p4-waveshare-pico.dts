@@ -23,7 +23,7 @@
 		ranges;
 		/* TRM ch.46 UART — sole USB Type-C port connects to CH343 -> UART0 (serial0). */
 		stdout-path = "serial0:115200n8";
-		bootargs = "slub_max_order=0 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
+		bootargs = "slub_max_order=0 earlycon console=tty0 console=ttyGS0,115200n8 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 
 		/*
 		 * J2: 22-pin two-lane DSI connector. The native fb driver
@@ -186,8 +186,12 @@
  * wired to the CH343 UART0 bridge, so disable USB Serial/JTAG to keep UART0
  * as the only serial port.
  */
+/*
+ * TRM ch.56 USB Serial/JTAG stays enabled as the secondary Linux console;
+ * the CH343 bridge on UART0 remains the primary serial console.
+ */
 &usb_serial_jtag {
-	status = "disabled";
+	status = "okay";
 };
 
 /* Board wiring and enabled peripherals. */

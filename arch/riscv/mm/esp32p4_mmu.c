@@ -7118,6 +7118,14 @@ int arch_setup_additional_pages(struct linux_binprm *bprm, int uses_interp)
 	return 0;
 }
 
+/*
+ * ESP32-P4 M-mode has no hardware virtual translation for fixed MMIO
+ * aliases: kernel flash/RAM and peripherals are identity-mapped.
+ * Populating a shadow PTE here would still leave the fixmap virtual
+ * address inaccessible to the CPU. Architectures using this backend
+ * therefore must not select CONFIG_FIX_EARLYCON_MEM (see arch/riscv/Kconfig);
+ * earlycon_map() then takes its ioremap() path, which is the identity on P4.
+ */
 void __set_fixmap(enum fixed_addresses idx, phys_addr_t phys, pgprot_t prot)
 {
 }

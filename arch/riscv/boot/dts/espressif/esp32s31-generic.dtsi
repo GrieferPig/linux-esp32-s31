@@ -4,8 +4,13 @@
 
 / {
 	chosen {
-		/* S31 TRM ch.40 UART: use the UART0 serial console. */
+		/*
+		 * Boards built from this DTSI route UART0 through an onboard
+		 * USB-UART bridge.  Keep UART0 as the primary console (last
+		 * "console=" wins) and ttyGS0 as the secondary Linux console.
+		 */
 		stdout-path = "serial0:115200n8";
+		bootargs = "earlycon console=tty0 console=ttyGS0,115200n8 console=ttyS0,115200n8 rootfstype=squashfs ro irqaffinity=1 esp32s31_idle=wfi";
 	};
 };
 

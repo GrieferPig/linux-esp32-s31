@@ -504,6 +504,21 @@ OF_EARLYCON_DECLARE(esp32s3acm, "esp,esp32s3-acm",
 OF_EARLYCON_DECLARE(esp32p4acm, "espressif,esp32p4-usb-serial-jtag",
 		   esp32s3_acm_early_console_setup);
 
+static int __init esp32s31_acm_early_console_setup(struct earlycon_device *device,
+						   const char *options)
+{
+	if (!device->port.membase)
+		return -ENODEV;
+
+	/* S31-specific: ROM may leave the peripheral USB SRAM clock gated. */
+	writel(readl(device->port.membase + 0x48) | BIT(1),
+	       device->port.membase + 0x48);
+
+	return esp32s3_acm_early_console_setup(device, options);
+}
+OF_EARLYCON_DECLARE(esp32s31acm, "espressif,esp32s31-usb-serial-jtag",
+		    esp32s31_acm_early_console_setup);
+
 static struct uart_driver esp32s3_acm_reg = {
 	.owner		= THIS_MODULE,
 	.driver_name	= DRIVER_NAME,

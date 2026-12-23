@@ -8,7 +8,11 @@
 	compatible = "espressif,esp32p4-generic", "espressif,esp32p4";
 
 	chosen {
-		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
+		/*
+		 * Generic P4 board has no UART-to-USB bridge: TRM ch.56 USB
+		 * Serial/JTAG is both earlycon and the sole serial console.
+		 */
 		stdout-path = "usbserial0:115200n8";
+		bootargs = "slub_max_order=0 earlycon console=tty0 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 };

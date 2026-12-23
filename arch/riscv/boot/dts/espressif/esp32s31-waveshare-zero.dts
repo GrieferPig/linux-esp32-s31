@@ -14,8 +14,13 @@
 	};
 
 	chosen {
-		/* The board's USB Type-C port connects directly to USB Serial/JTAG. */
+		/*
+		 * The board's USB Type-C port connects directly to USB Serial/JTAG;
+		 * there is no UART-to-USB bridge.  USB Serial/JTAG is both earlycon
+		 * and the sole serial console.
+		 */
 		stdout-path = "usbserial0:115200n8";
+		bootargs = "earlycon console=tty0 console=ttyGS0,115200n8 rootfstype=squashfs ro irqaffinity=1 esp32s31_idle=wfi";
 	};
 };
 

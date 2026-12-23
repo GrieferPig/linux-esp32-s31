@@ -352,7 +352,10 @@ config GENERIC_HWEIGHT
 	def_bool y
 
 config FIX_EARLYCON_MEM
-	def_bool MMU
+	def_bool MMU && !ESP32P4_MMU
+	# P4 M-mode has no fixed virtual address translation for MMIO. Its
+	# __set_fixmap() is a no-op and ioremap() is the identity, so earlycon
+	# must take the ioremap() path rather than an unmapped fixmap slot.
 
 config ILLEGAL_POINTER_VALUE
 	hex

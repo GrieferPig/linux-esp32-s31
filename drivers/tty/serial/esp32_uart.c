@@ -1437,6 +1437,26 @@ static struct console esp32_uart_console = {
 
 static void esp32_uart_earlycon_putchar(struct uart_port *port, u8 c)
 {
+	const struct esp32_uart_variant *variant = port_variant(port);
+
+	/*
+	 * Before timers are available the generic synchronous writer can wait
+	 * forever on jiffies when the transmitter is busy.  P4 earlycon needs
+	 * a bounded poll on the TX FIFO count and must not touch the clock
+	 * divider (U-Boot already programmed UART0 for the active revision).
+	 */
+	if (variant == &esp32p4_variant) {
+		unsigned int guard = 100000;
+		u32 mask = variant->txfifo_cnt_mask;
+		unsigned int shift = __ffs(mask);
+
+		while (guard-- &&
+		       ((readl(port->membase + UART_STATUS_REG) & mask) >> shift) >= 127)
+			cpu_relax();
+		writel(c, port->membase + UART_FIFO_REG);
+		return;
+	}
+
 	esp32_uart_put_char_sync(port, c);
 }
 
@@ -1514,8 +1534,17 @@ static int __init esp32s31_uart_early_console_setup(struct earlycon_device *devi
 OF_EARLYCON_DECLARE(esp32s31uart, "espressif,esp32s31-uart",
 		    esp32s31_uart_early_console_setup);
 
+static int __init esp32p4_uart_early_console_setup(struct earlycon_device *device,
+						   const char *options)
+{
+	device->port.private_data = (void *)&esp32p4_variant;
+
+	return esp32xx_uart_early_console_setup(device, options);
+}
+
+/* P4 has the CCF divider and P4 FIFO layout; it must not use the S31 variant. */
 OF_EARLYCON_DECLARE(esp32p4uart, "espressif,esp32p4-uart",
-		    esp32s31_uart_early_console_setup);
+			 esp32p4_uart_early_console_setup);
 
 static struct uart_driver esp32_uart_reg = {
 	.owner		= THIS_MODULE,

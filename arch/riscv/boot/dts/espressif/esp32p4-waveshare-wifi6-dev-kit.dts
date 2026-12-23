@@ -297,8 +297,12 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 
 / {
 	chosen {
-		/* TRM ch.56 USB Serial/JTAG Controller - HP USB Serial/JTAG console. */
-		stdout-path = "usbserial0:115200n8";
+		/*
+		 * CH343 routes UART0 to USB; keep UART0 as the primary console
+		 * (last "console=" wins) and native USB Serial/JTAG as secondary.
+		 */
+		stdout-path = "serial0:115200n8";
+		bootargs = "slub_max_order=0 earlycon console=tty0 console=ttyGS0,115200n8 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 };
 
