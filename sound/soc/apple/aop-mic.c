@@ -86,6 +86,10 @@ static const s32 aop_mic_stage23[64] = {
 struct aop_mic_hw {
 	unsigned int leap_clkcfg;	/* the LEAP clock mux */
 	unsigned int leap_block;	/* the block of the power states below */
+	unsigned int channels;
+	u32 lpai_mask;
+	u32 channel_polarity;
+	bool skip_lpai;
 };
 
 struct aop_mic {
@@ -261,22 +265,26 @@ static void aop_mic_decimator(struct aop_decimator *d)
 static int aop_mic_setup(struct aop_mic *mic)
 {
 	struct aop_lpai_channels lpai = {
-		.enabled = cpu_to_le32(0xf),	/* ADT audio-lp-mic-in */
-		.supported = cpu_to_le32(0xf),
+		.enabled = cpu_to_le32(mic->hw->lpai_mask),
+		.supported = cpu_to_le32(mic->hw->lpai_mask),
 		.voice_trigger = cpu_to_le32(1),
-		.history = cpu_to_le32(0xf),
+		.history = cpu_to_le32(mic->hw->lpai_mask),
 	};
 	struct aop_pdm_config *cfg;
 	int ret;
 
 	ret = aop_mic_attach(mic, AUDIO_DEV_PDM0) ?:
 	      aop_mic_attach(mic, AUDIO_DEV_HPAI);
-	if (!ret)
+	if (ret)
+		return ret;
+
+	if (!mic->hw->skip_lpai) {
 		ret = aop_mic_attach(mic, AUDIO_DEV_LPAI) ?:
 		      aop_mic_set_prop(mic, AUDIO_DEV_LPAI, PROP_LPAI_CHANNELS, &lpai,
 				       sizeof(lpai));
-	if (ret)
-		return ret;
+		if (ret)
+			return ret;
+	}
 
 	cfg = kzalloc_obj(*cfg);
 	if (!cfg)
@@ -287,7 +295,7 @@ static int aop_mic_setup(struct aop_mic *mic)
 	cfg->pdmc_frequency = cpu_to_le32(24000000);
 	cfg->slow_clock_speed = cpu_to_le32(24000000);
 	cfg->fast_clock_speed = cpu_to_le32(24000000);
-	cfg->channel_polarity_select = cpu_to_le32(0x00010001);
+	cfg->channel_polarity_select = cpu_to_le32(mic->hw->channel_polarity);
 	aop_mic_decimator(&cfg->decim);
 	cfg->mic_turn_on_time_valid = cpu_to_le32(1);
 	cfg->mic_turn_on_time_ms = cpu_to_le32(20);
@@ -397,8 +405,8 @@ static int aop_mic_open(struct snd_pcm_substream *substream)
 		.rates = SNDRV_PCM_RATE_48000,
 		.rate_min = 48000,
 		.rate_max = 48000,
-		.channels_min = AOP_MIC_CHANNELS,
-		.channels_max = AOP_MIC_CHANNELS,
+		.channels_min = mic->hw->channels,
+		.channels_max = mic->hw->channels,
 		.periods_min = 2,
 		/* the SIO driver has 32 descriptors per channel */
 		.periods_max = 16,
@@ -418,6 +426,7 @@ static int aop_mic_open(struct snd_pcm_substream *substream)
 	ret = snd_dmaengine_pcm_refine_runtime_hwparams(substream, &dma_data, &hw, mic->chan);
 	if (ret)
 		goto off;
+	hw.formats = SNDRV_PCM_FMTBIT_FLOAT_LE;
 	ret = aop_mic_power(mic, PSTATE_ON, 1);
 	if (ret)
 		goto off;
@@ -523,9 +532,22 @@ static int aop_mic_probe(struct platform_device *pdev)
 static const struct aop_mic_hw aop_mic_t8027 = {
 	.leap_clkcfg = 0x40004,
 	.leap_block = 0x84000,
+	.channels = AOP_MIC_CHANNELS,
+	.lpai_mask = 0xf,
+	.channel_polarity = 0x00010001,
+};
+
+static const struct aop_mic_hw aop_mic_t8020 = {
+	.leap_clkcfg = 0x40004,
+	.leap_block = 0x84000,
+	.channels = 2,
+	.lpai_mask = 0x3,
+	.channel_polarity = 0x1,
+	.skip_lpai = true,
 };
 
 static const struct of_device_id aop_mic_of_match[] = {
+	{ .compatible = "apple,t8020-aop-mic", .data = &aop_mic_t8020 },
 	{ .compatible = "apple,t8027-aop-mic", .data = &aop_mic_t8027 },
 	{ }
 };
