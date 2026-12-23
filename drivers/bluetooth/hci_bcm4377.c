@@ -659,6 +659,44 @@ static int bcm4377_extract_msgid(struct bcm4377_data *bcm4377,
 	return 0;
 }
 
+static void bcm4377_fixup_le_adv_report(struct sk_buff *skb)
+{
+	struct hci_event_hdr *hdr;
+	struct hci_ev_le_meta *meta;
+	u8 *p, *end;
+	u8 num, i;
+
+	if (skb->len < sizeof(*hdr) + sizeof(*meta) + 1)
+		return;
+
+	hdr = (struct hci_event_hdr *)skb->data;
+	if (hdr->evt != HCI_EV_LE_META)
+		return;
+
+	meta = (struct hci_ev_le_meta *)(skb->data + sizeof(*hdr));
+	if (meta->subevent != HCI_EV_LE_ADVERTISING_REPORT)
+		return;
+
+	p = skb->data + sizeof(*hdr) + sizeof(*meta);
+	end = skb->data + skb->len;
+	num = *p++;
+
+	for (i = 0; i < num; i++) {
+		struct hci_ev_le_advertising_info *info;
+		size_t entry_len;
+
+		if (end - p < sizeof(*info) + 1)
+			break;
+		info = (struct hci_ev_le_advertising_info *)p;
+		entry_len = sizeof(*info) + info->length + 1;
+		if (end - p < entry_len)
+			break;
+		if ((info->type & ~0x30) <= LE_ADV_SCAN_RSP)
+			info->type &= ~0x30;
+		p += entry_len;
+	}
+}
+
 static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 				 struct bcm4377_transfer_ring *ring,
 				 u16 raw_msgid, u8 entry_flags, u8 type,
@@ -698,6 +736,8 @@ static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 		goto out;
 
 	memcpy(skb_put(skb, len), payload, len);
+	if (type == HCI_EVENT_PKT)
+		bcm4377_fixup_le_adv_report(skb);
 	hci_skb_pkt_type(skb) = type;
 	hci_recv_frame(bcm4377->hdev, skb);
 
