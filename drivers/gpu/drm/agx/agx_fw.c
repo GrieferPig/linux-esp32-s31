@@ -146,7 +146,7 @@ static void agx_build(struct agx_device *agx, void *init, void *table, dma_addr_
 	 * the fixed clock. 6 catch-up periods after idle, as on M1.
 	 */
 	static const struct { u16 off; u32 val; } perf[] = {
-		{ 0x788, 75 }, { 0x7ec, 75 },		/* target, % */
+		{ 0x788, 30 }, { 0x7ec, 30 },		/* target, % */
 		{ 0x7a0, 6 },				/* catch-up periods */
 		{ 0x7ac, 0x3f4ccccd }, { 0x7b4, 0x3e4ccccd },	/* 0.8, 0.2 */
 		{ 0x7b0, 0x3f7ae148 }, { 0x7b8, 0x3ca3d70a },	/* 0.98, 0.02 */
