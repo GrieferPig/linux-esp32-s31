@@ -59,6 +59,15 @@ properties:
     description:
       The "speaker-config" record of the amplifier in Apple's device tree.
 
+  cirrus,volume-limit:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 204
+    description:
+      The top of the amplifier's volume, in steps of 0.5 dB from -102 dB
+      (204 is 0 dB, the top without this property). For a loudspeaker that
+      must stay below 0 dB while nothing reads the amplifier's voltage and
+      current sense to protect it.
+
   apple,actuator:
     type: boolean
     description:
