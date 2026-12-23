@@ -37,6 +37,15 @@ properties:
           - enum:
               - infineon,cyw43439-bt
           - const: brcm,bcm4329-bt
+      - items:
+          - const: apple,s5l-bcm4329-bt
+          - const: brcm,bcm4329-bt
+      - items:
+          - const: apple,s5l-bcm4330-bt
+          - const: brcm,bcm4330-bt
+      - items:
+          - const: apple,s5l-bcm4334-bt
+          - const: brcm,bcm4334-bt
       - enum:
           - apple,d21-bcm4357b1-bt
           - apple,j81-bcm4350c2-bt
