@@ -78,6 +78,12 @@ properties:
     $ref: /schemas/types.yaml#/definitions/phandle-array
     description: Auxiliary devices of the card, such as boost converters.
 
+  widgets:
+    $ref: /schemas/types.yaml#/definitions/non-unique-string-array
+    description:
+      Optional DAPM widget pairs (template, name) passed to
+      snd_soc_of_parse_audio_simple_widgets().
+
   audio-routing:
     $ref: /schemas/types.yaml#/definitions/non-unique-string-array
     description:
@@ -140,6 +146,43 @@ properties:
       - apple,tdm-slot-width
       - cpu
       - codec
+
+  headphone:
+    type: object
+    additionalProperties: false
+    description:
+      Optional headphone codec playback link on its own MCA front end and
+      switch port.
+    properties:
+      dai-format:
+        enum: [i2s, left_j, dsp_a]
+      bitclock-inversion:
+        type: boolean
+      frame-inversion:
+        type: boolean
+      apple,bclk-ratio:
+        $ref: /schemas/types.yaml#/definitions/uint32
+      apple,tdm-slots:
+        $ref: /schemas/types.yaml#/definitions/uint32
+        maximum: 32
+      apple,tdm-slot-width:
+        $ref: /schemas/types.yaml#/definitions/uint32
+      cpu:
+        type: object
+        additionalProperties: false
+        properties:
+          sound-dai:
+            minItems: 2
+            maxItems: 2
+        required: [sound-dai]
+      codec:
+        type: object
+        additionalProperties: false
+        properties:
+          sound-dai:
+            maxItems: 1
+        required: [sound-dai]
+    required: [apple,bclk-ratio, cpu, codec]
 
   baseband:
     type: object
