@@ -645,7 +645,7 @@ static const struct drm_simple_display_pipe_funcs sgx_kms_pipe_funcs = {
  * with the vblank count it is (not at the next vblank) -- the program
  * draws its next frame into the other buffer meanwhile; the next copy
  * waits for this one.  An old framebuffer goes once no copy reads it. */
-static void sgx_kms_commit_tail(struct drm_atomic_state *state)
+static void sgx_kms_commit_tail(struct drm_atomic_commit *state)
 {
 	struct drm_device *drm = state->dev;
 	struct drm_plane_state *old_ps, *new_ps;
@@ -699,11 +699,12 @@ static const struct drm_mode_config_helper_funcs sgx_kms_mode_config_helpers = {
  * objects, imported dma-bufs too (each has a GPU address), 64-byte pitches
  * and offsets. */
 static struct drm_framebuffer *sgx_kms_fb_create(struct drm_device *drm, struct drm_file *file,
+						 const struct drm_format_info *info,
 						 const struct drm_mode_fb_cmd2 *cmd)
 {
 	if (cmd->pitches[0] % SGX_KMS_ALIGN || cmd->offsets[0] % SGX_KMS_ALIGN)
 		return ERR_PTR(-EINVAL);
-	return drm_gem_fb_create_with_dirty(drm, file, cmd);
+	return drm_gem_fb_create_with_dirty(drm, file, info, cmd);
 }
 
 static const struct drm_mode_config_funcs sgx_kms_mode_config_funcs = {
@@ -1206,8 +1207,7 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 
 	/* the vblank's timer: a frame of the mode (clock in kHz) */
 	kms->vblank_period = ns_to_ktime(div_u64((u64)m->htotal * m->vtotal * 1000000, m->clock));
-	hrtimer_init(&kms->vblank_timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-	kms->vblank_timer.function = sgx_kms_vblank;
+	hrtimer_setup(&kms->vblank_timer, sgx_kms_vblank, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	ret = drmm_add_action_or_reset(drm, sgx_kms_fini, kms);
 	if (ret)
 		return ret;
