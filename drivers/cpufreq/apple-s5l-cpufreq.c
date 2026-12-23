@@ -226,8 +226,8 @@ static int s5l_policy_init(struct cpufreq_policy *policy)
 	policy->driver_data = s;
 	policy->freq_table = s->table;
 	policy->dvfs_possible_from_any_cpu = true;
-	policy->cpuinfo.transition_latency = CPUFREQ_ETERNAL;
-	/* Use the core's normal governor interval for an unmeasured latency. */
+	/* The latency is not measured: the core's default, and its normal governor interval. */
+	policy->cpuinfo.transition_latency = CPUFREQ_DEFAULT_TRANSITION_LATENCY_NS;
 	policy->transition_delay_us = USEC_PER_MSEC;
 	return 0;
 }
@@ -318,7 +318,6 @@ static const struct cpufreq_driver s5l_driver = {
 	.verify = cpufreq_generic_frequency_table_verify,
 	.get = s5l_get,
 	.target_index = s5l_target_index,
-	.attr = cpufreq_generic_attr,
 };
 
 static const struct cpufreq_driver a5_driver = {
@@ -328,7 +327,6 @@ static const struct cpufreq_driver a5_driver = {
 	.verify = cpufreq_generic_frequency_table_verify,
 	.get = a5_get,
 	.target_index = a5_target_index,
-	.attr = cpufreq_generic_attr,
 };
 
 static int s5l_validate_table(struct s5l_cpufreq *s, struct device *cpu,
