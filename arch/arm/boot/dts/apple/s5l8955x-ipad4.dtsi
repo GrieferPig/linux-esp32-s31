@@ -67,7 +67,7 @@
  * amplifiers (0x40, 0x41);
  * i2c1 the AK8975B compass (0x0e) and an AD7147A proximity sensor (0x2c);
  * i2c2 the LIS331DLH accelerometer (0x19), a TSL2581 light sensor (0x39)
- * and the AP3GDL gyroscope (0x68).  The PMU's GPIOs, the accelerometer,
+ * and the AP3GDL gyroscope (0x68).  The PMU, the amplifiers, the accelerometer,
  * the compass and the gyroscope have nodes; the others are left to
  * userspace (i2c-dev) until their drivers are checked against this board.
  */
@@ -149,6 +149,68 @@
 			apple,wled-enables = <0x3f>;
 		};
 	};
+};
+
+&i2c0 {
+	/*
+	 * The speakers' amplifiers (ADT audio_speaker0@40 and
+	 * audio_speaker1@41): the reset line, GPIO 205 (active low), is
+	 * shared, the keep-alive, GPIO 206, is on the first.  speaker-config
+	 * is the ADT's board default for both.  There is no speaker
+	 * protection under Linux, so both end at -6 dB (192 steps of 0.5 dB
+	 * from -102 dB), the level they were brought up with.
+	 */
+	spk_left: amp@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&gpio 205 1>;
+		cirrus,keepalive-gpios = <&gpio 206 0>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left";
+		cirrus,volume-limit = <192>;
+		apple,speaker-config = /bits/ 8 <0x00 0x26 0x02 0x70 0x6a 0x80
+						 0x30 0x1e 0x02 0x04 0x14 0x8a
+						 0x8b 0x10 0x74 0x03 0x05 0x00
+						 0x00 0x40>;
+	};
+
+	spk_right: amp@41 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x41>;
+		reset-gpios = <&gpio 205 1>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right";
+		cirrus,volume-limit = <192>;
+		apple,speaker-config = /bits/ 8 <0x00 0x26 0x02 0x70 0x6a 0x80
+						 0x30 0x1e 0x02 0x04 0x14 0x8a
+						 0x8b 0x10 0x74 0x03 0x05 0x00
+						 0x00 0x40>;
+	};
+};
+
+/*
+ * The speakers: the audio controller holds CDMA's gate from probe, and
+ * MCA's and I2S1's (with their parent AUDIO) while it plays.
+ */
+&audio_ps {
+	status = "okay";
+};
+
+&i2s1_ps {
+	status = "okay";
+};
+
+&mca_ps {
+	status = "okay";
+};
+
+&audio {
+	apple,speaker-amps = <&spk_left>, <&spk_right>;
+	status = "okay";
 };
 
 &i2c1 {
