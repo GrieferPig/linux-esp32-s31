@@ -394,7 +394,7 @@ static int hx_spi_probe(struct platform_device *pdev)
     if(ret)
         return ret;
 
-    master = spi_alloc_master(&pdev->dev, sizeof(*spi));
+    master = spi_alloc_host(&pdev->dev, sizeof(*spi));
     if(!master) {
         dev_info(&pdev->dev, "master allocation failed.\n");
         return -ENOMEM;
