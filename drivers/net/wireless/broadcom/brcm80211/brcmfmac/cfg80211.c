@@ -1989,6 +1989,19 @@ static s32 brcmf_set_wpa_version(struct net_device *ndev,
 	return err;
 }
 
+/* The chips of the A5 to A6X iPhones and iPads, see brcmf_set_auth_type(). */
+static bool brcmf_auth_open_without_key(struct brcmf_if *ifp)
+{
+	switch (ifp->drvr->bus_if->chip) {
+	case BRCM_CC_4329_CHIP_ID:
+	case BRCM_CC_4330_CHIP_ID:
+	case BRCM_CC_4334_CHIP_ID:
+		return true;
+	default:
+		return false;
+	}
+}
+
 static s32 brcmf_set_auth_type(struct net_device *ndev,
 			       struct cfg80211_connect_params *sme)
 {
@@ -2017,8 +2030,11 @@ static s32 brcmf_set_auth_type(struct net_device *ndev,
 		 * key (shared or open); without one it is open system.  The
 		 * iPad's BCM4334 firmware, asked for auto (2), never gets
 		 * through authentication at all -- SET_SSID fails after the
-		 * join scan -- where open (0) connects at once. */
-		val = sme->key_len ? 2 : 0;
+		 * join scan -- where open (0) connects at once.  Asked this
+		 * way of the Apple S5L boards' chips only. */
+		val = 2;
+		if (!sme->key_len && brcmf_auth_open_without_key(ifp))
+			val = 0;
 		brcmf_dbg(CONN, "automatic, auth type (%d) -> %d\n",
 			  sme->auth_type, val);
 		break;
