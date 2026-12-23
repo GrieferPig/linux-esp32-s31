@@ -448,6 +448,15 @@ config APPLE_TRISTAR_CHARGER
 	  This driver can also be built as a module. If so, the module will be
 	  called apple_tristar_charger.
 
+config CHARGER_APPLE_T8020_TRISTAR
+	tristate "Apple T8020 Tristar (CBTL1612) charger ID and role helper"
+	depends on I2C && MFD_MACSMC
+	help
+	  Monitors the CBTL1612 Lightning port controller on A12 iPads
+	  (e.g. iPad Air 3 J217), reads BrickID via SMC when available, and
+	  offers input current limits to macsmc-ac without disrupting USB
+	  data. Say M here to build the module apple_t8020_tristar.
+
 config APPLE_TRISTAR_ACCESSORY
 	bool "Lightning accessory identification"
 	depends on APPLE_TRISTAR_CHARGER
