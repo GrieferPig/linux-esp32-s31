@@ -3,7 +3,10 @@
  * Apple VXD (Imagination MSVDX) video decoder driver
  *
  * Driver for the S8000/S8003 "VXD" block: PowerVR MSVDX with the resident
- * DEVA (MTX) firmware, following the iOS 16.7.10 AppleD5500 kext:
+ * DEVA (MTX) firmware, following the iOS 16.7.10 AppleD5500 kext, and for
+ * the S5L8950X (A6) "VXD390": the classic MSVDX host map with the "FSA"
+ * firmware, following the iOS 8.4.1 AppleVXD390 kext (the MSVDX family
+ * below, docs/video/n42-vxd-port-spec-20261203.md):
  *
  *   - core identity and the core's own GART (apple-vxd-core.c, -gart.c)
  *   - DEVA firmware boot on the MTX (apple-vxd-fw.c)
@@ -19,6 +22,7 @@
 #define __APPLE_VXD_H__
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/device.h>
@@ -46,11 +50,13 @@
 
 #define APPLE_VXD_DRV_NAME		"apple-vxd"
 #define APPLE_VXD_FW_NAME		"apple/vxd-deva.bin"
+#define APPLE_VXD390_FW_NAME		"apple/vxd390-fsa.bin"
 #define APPLE_VXD_FW_MAX_WORDS		0x10000
 /* A7 and A8: AppleVXD393's FSA image, text and data laid out as in MTX RAM. */
 #define APPLE_VXD_FSA_FW_NAME		"apple/vxd-fsa.bin"
 
 struct firmware;
+struct gen_pool;
 
 /*
  * DT advertises h264-playback-level = 42: H.264 level 4.2, 1920x1088 [E].
@@ -99,7 +105,17 @@ struct apple_vxd_variant {
 	const struct apple_vxd_comms *comms;
 	const char *fw_name;
 	unsigned int vxd_version;	/* ADT "vxd-version" */
-	bool msvdx;
+	bool msvdx;			/* A7/A8: AppleVXD393's classic MSVDX */
+	/*
+	 * A6: AppleVXD390's classic MSVDX. It shares the comms block and the
+	 * mailbox rules with the A7/A8 (vxd_classic_mbox()), but boots by a
+	 * firmware DMA, has a 32-bit GART with a device-VA window filled by
+	 * an allocator, and its own H.264 command stream.
+	 */
+	bool vxd390;
+	/* A6: the device-VA window the allocator hands out, [start, end). */
+	u32 va_start;
+	u32 va_end;
 	bool sg_frames;			/* vb2 SG buffers in a separate GART window */
 	u32 num_gart_pts;		/* max page tables (1024 = 4 GiB) */
 	bool hevc_supported;
@@ -185,6 +201,8 @@ struct apple_vxd_gart {
 	u32 num_pts;
 	u32 num_groups;
 	struct list_head mappings;	/* every live apple_vxd_mapping */
+	/* MSVDX allocates device addresses inside its 512 MiB window. */
+	struct gen_pool *va_pool;
 	/*
 	 * Set by every map/unmap.  Apple rewrites 0x1008 = 0xf00 before the
 	 * next decode submit when its GART changed (AppleD5500+0x27a0 [E]);
@@ -378,6 +396,7 @@ struct apple_vxd_dev {
 
 	/* Firmware image, buffer and boot results. */
 	const struct firmware *fw;	/* set before the video node exists */
+	const char *fw_name;		/* DT firmware-name, else the variant's */
 	bool fw_loaded;			/* MTX up: ready magic seen */
 	void *fw_vaddr;
 	dma_addr_t fw_dma;
@@ -391,6 +410,12 @@ struct apple_vxd_dev {
 	struct apple_vxd_dev_buf nalu;
 
 	struct apple_vxd_gart gart;
+
+	/* MSVDX: clocks (ps gates), init-message work buffers, MTX state. */
+	struct clk_bulk_data *clks;
+	int num_clks;
+	struct apple_vxd_dev_buf vxd390_work[2];
+	u32 vxd390_ram_ctl;		/* 0x108, kept across debug access */
 
 	/*
 	 * Host<->MTX mailbox.  mbox_lock covers ring MMIO in both
@@ -490,12 +515,26 @@ struct apple_vxd_coded_fmt_desc {
 	const struct apple_vxd_decoded_fmt_desc *decoded_fmts;
 };
 
-/* Message header word: (fence << 16) | (type << 8) | nwords. */
-static inline u32 apple_vxd_msg_hdr(u16 fence, u8 type, u32 nwords)
+static inline bool vxd_is_vxd390(const struct apple_vxd_dev *vxd)
+{
+	return vxd->variant->vxd390;
+}
+
+/* The classic MSVDX mailbox of the A6 to A8: byte-counted headers, no wrap. */
+static inline bool vxd_classic_mbox(const struct apple_vxd_dev *vxd)
+{
+	return vxd->variant->msvdx || vxd->variant->vxd390;
+}
+
+/*
+ * Message header word: (fence << 16) | (type << 8) | size, the size in
+ * words on the A9 and later and in bytes on the classic MSVDX cores.
+ */
+static inline u32 apple_vxd_msg_hdr(u16 fence, u8 type, u32 size)
 {
 	return FIELD_PREP(VXD_MSG_FENCE, fence) |
 	       FIELD_PREP(VXD_MSG_TYPE, type) |
-	       FIELD_PREP(VXD_MSG_NWORDS, nwords);
+	       FIELD_PREP(VXD_MSG_NWORDS, size);
 }
 
 /* Words in a message, from its header. */
@@ -503,8 +542,12 @@ static inline u32 apple_vxd_msg_words(const struct apple_vxd_dev *vxd, u32 hdr)
 {
 	u32 n = FIELD_GET(VXD_MSG_NWORDS, hdr);
 
+	/* The A6 kext takes all of the low byte as the size. */
+	if (vxd->variant->vxd390)
+		return (FIELD_GET(VXD390_MSG_BYTES, hdr) + 3) >> 2;
+
 	/* An MSVDX header counts bytes; bit 7 is a flag (0x8c: 12 bytes). */
-	return vxd->variant->msvdx ? DIV_ROUND_UP(n, 4) : n;
+	return vxd_classic_mbox(vxd) ? DIV_ROUND_UP(n, 4) : n;
 }
 
 /* Register access (CPVDECCore::ReadReg/WriteReg [E], native endian). */
@@ -521,7 +564,7 @@ static inline u32 vxd_read(struct apple_vxd_dev *vxd, u32 off)
 /* The DEVA firmware's stored PC, for diagnostics; MSVDX has no such word. */
 static inline u32 apple_vxd_fw_pc(struct apple_vxd_dev *vxd)
 {
-	return vxd->variant->msvdx ? 0 : vxd_read(vxd, VXD_REG_FW_PC);
+	return vxd_classic_mbox(vxd) ? 0 : vxd_read(vxd, VXD_REG_FW_PC);
 }
 
 /* core.c */
