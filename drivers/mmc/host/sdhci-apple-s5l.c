@@ -522,7 +522,6 @@ static int sdhci_apple_s5l_probe(struct platform_device *pdev)
 	clk_disable_unprepare(priv->gate);
 
 err:
-	sdhci_pltfm_free(pdev);
 	platform_set_drvdata(pdev, NULL);
 	return ret;
 }
@@ -694,7 +693,6 @@ static void sdhci_apple_s5l_remove(struct platform_device *pdev)
 	}
 	if (priv->gate_enabled)
 		clk_disable_unprepare(priv->gate);
-	sdhci_pltfm_free(pdev);
 }
 
 static const struct of_device_id sdhci_apple_s5l_of_match[] = {
