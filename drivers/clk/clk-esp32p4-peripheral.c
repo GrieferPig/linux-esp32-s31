@@ -885,6 +885,26 @@ static int p4_clk_is_enabled(struct clk_hw *hw)
 	}
 }
 
+/*
+ * TRM ch.12 HP_SYS_CLKRST_PERI_CLK_CTRL01/02 (SDIO_CLK_SOURCE/EDGES) and
+ * IDF sdmmc_ll_set_clock_div()/sdmmc_ll_init_phase_delay(): the LS divider
+ * edges and the din/dout/self clock enables are programmed together and
+ * latched with the CFG_UPDATE pulse.  EDGE_H is half the period, so div
+ * must be even.
+ */
+static void p4_sdmmc_program_edges(struct p4_cc *cc, unsigned int div)
+{
+	p4_update(cc, SDIO_CLK_EDGES, SDIO_EDGE_L | SDIO_EDGE_H | SDIO_EDGE_N |
+		  SDIO_EDGE_ENABLE | SDIO_SAMPLE_EDGE | SDIO_DRIVE_EDGE |
+		  SDIO_SELF_EDGE,
+		  FIELD_PREP(SDIO_EDGE_L, div - 1) |
+		  FIELD_PREP(SDIO_EDGE_H, div / 2 - 1) |
+		  FIELD_PREP(SDIO_EDGE_N, div - 1) |
+		  FIELD_PREP(SDIO_DRIVE_EDGE, 1) | SDIO_EDGE_ENABLE);
+	p4_update(cc, SDIO_CLK_EDGES, SDIO_EDGE_UPDATE, SDIO_EDGE_UPDATE);
+	p4_update(cc, SDIO_CLK_EDGES, SDIO_EDGE_UPDATE, 0);
+}
+
 static int p4_clk_enable(struct clk_hw *hw)
 {
 	struct p4_clk *clk = to_p4_clk(hw);
@@ -1122,15 +1142,7 @@ static int p4_clk_enable(struct clk_hw *hw)
 		p4_update(cc, SOC_CLK1, SDMMC_SYS_EN, SDMMC_SYS_EN);
 		p4_lp_pulse_reset(cc, LP_SDMMC_RESET);
 		p4_update(cc, SDIO_CLK_SOURCE, SDIO_HS_MODE | SDIO_LS_EN, SDIO_LS_EN);
-		p4_update(cc, SDIO_CLK_EDGES, SDIO_EDGE_L | SDIO_EDGE_H | SDIO_EDGE_N |
-			  SDIO_EDGE_ENABLE | SDIO_SAMPLE_EDGE | SDIO_DRIVE_EDGE |
-			  SDIO_SELF_EDGE,
-			  FIELD_PREP(SDIO_EDGE_L, div - 1) |
-			  FIELD_PREP(SDIO_EDGE_H, div / 2 - 1) |
-			  FIELD_PREP(SDIO_EDGE_N, div - 1) |
-			  FIELD_PREP(SDIO_DRIVE_EDGE, 1) | SDIO_EDGE_ENABLE);
-		p4_update(cc, SDIO_CLK_EDGES, SDIO_EDGE_UPDATE, SDIO_EDGE_UPDATE);
-		p4_update(cc, SDIO_CLK_EDGES, SDIO_EDGE_UPDATE, 0);
+		p4_sdmmc_program_edges(cc, div);
 		break;
 	}
 	case ESP32P4_CLK_IOMUX:
@@ -1537,6 +1549,7 @@ static int p4_sdmmc_set_rate(struct clk_hw *hw, unsigned long rate,
 {
 	struct p4_clk *clk = to_p4_clk(hw);
 	unsigned int div;
+	unsigned long flags;
 
 	if (!rate)
 		return -EINVAL;
@@ -1545,8 +1558,17 @@ static int p4_sdmmc_set_rate(struct clk_hw *hw, unsigned long rate,
 	    div % 2 || parent_rate / div != rate)
 		return -EINVAL;
 
-	/* The clock is gated. Program the new phase on the next enable. */
+	/*
+	 * Program the edges now, not only on the next enable: the clk core
+	 * skips set_rate entirely when the requested rate equals the cached
+	 * rate derived from the firmware leftover edges, so the enable path
+	 * must never reprogram a stale cached divider over hardware the
+	 * core rate was derived from.  See probe-time cache initialisation.
+	 */
+	spin_lock_irqsave(&clk->cc->lock, flags);
 	WRITE_ONCE(clk->cc->sdmmc_div, div);
+	p4_sdmmc_program_edges(clk->cc, div);
+	spin_unlock_irqrestore(&clk->cc->lock, flags);
 	return 0;
 }
 
@@ -2653,6 +2675,22 @@ static int p4_peripheral_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "PLL readback failed\n");
 	spin_lock_init(&cc->lock);
 	cc->sdmmc_div = SDIO_DEFAULT_DIV;
+	/*
+	 * Firmware (SPL/U-Boot) may leave the SDMMC LS clock running with a
+	 * programmed divider.  The clk core derives the initial rate from
+	 * those edges, but it skips set_rate when the requested rate matches,
+	 * so seed the cached divider from the hardware.  Otherwise the first
+	 * enable would reprogram the default divider and the DW-MSHC would
+	 * divide a clock that is off by a factor of two from bus_hz.
+	 * TRM ch.12 HP_SYS_CLKRST_PERI_CLK_CTRL01/02.
+	 */
+	if (readl(cc->base + SDIO_CLK_SOURCE) & SDIO_LS_EN) {
+		unsigned int hw_div = FIELD_GET(SDIO_EDGE_L,
+						readl(cc->base + SDIO_CLK_EDGES)) + 1;
+
+		if (hw_div >= SDIO_MIN_DIV && hw_div <= SDIO_MAX_DIV)
+			cc->sdmmc_div = hw_div;
+	}
 
 	/*
 	 * Set safe default muxes for peripherals whose POR default differs from

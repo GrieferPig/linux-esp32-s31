@@ -78,8 +78,15 @@
 	c6_pwrseq: mmc-pwrseq {
 		compatible = "mmc-pwrseq-simple";
 		reset-gpios = <&p4_pinctrl 54 GPIO_ACTIVE_LOW>;
-		/* ESP-Hosted firmware starts after the SDIO bus is pulled up. */
-		post-power-on-delay-ms = <200>;
+		/*
+		 * ESP-Hosted firmware on the C6 starts after the SDIO bus is
+		 * pulled up.  Measured on hardware: at 200 ms the slave still
+		 * does not answer CMD5/CMD52 (RTO) on a large fraction of cold
+		 * boots, and every core rescan retry re-resets the slave and
+		 * waits only 200 ms again, so all retries fail.  Wait out the
+		 * firmware startup instead of relying on rescan retries.
+		 */
+		post-power-on-delay-ms = <1000>;
 		power-off-delay-us = <10000>;
 	};
 
