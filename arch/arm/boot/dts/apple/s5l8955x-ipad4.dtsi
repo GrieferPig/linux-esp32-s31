@@ -81,7 +81,7 @@
 	status = "okay";
 
 	/*
-	 * Dialog D2018 (ADT "pmu,d2018").  GPIOs only, at 0x68 + n
+	 * Dialog D2018 (ADT "pmu,d2018").  Its GPIOs are at 0x68 + n
 	 * (apple-pmu-i2c.c).  No interrupts and no power-off here yet.
 	 */
 	pmu: pmu@3c {
@@ -89,6 +89,21 @@
 		reg = <0x3c>;
 		gpio-controller;
 		#gpio-cells = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * The backlight: the D2018's WLED block is the D1946's moved
+		 * up by 8.  After iBoot 0xd8/0xd9 hold the level (1686; the
+		 * ADT's backlight-level is 1687) and 0xdc the string enables,
+		 * 0x3f; writing 0xd8 dims the panel.
+		 */
+		backlight: wled@d8 {
+			compatible = "apple,pmu-wled";
+			reg = <0xd8>;
+			apple,enable-reg = <0xdc>;
+			apple,wled-enables = <0x3f>;
+		};
 	};
 };
 
