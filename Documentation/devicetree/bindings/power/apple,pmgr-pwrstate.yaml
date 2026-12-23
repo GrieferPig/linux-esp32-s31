@@ -108,6 +108,30 @@ properties:
       instead of enabling PMGR auto-PM while the provider is registered.
     type: boolean
 
+  apple,paired-pwrstate:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Register offset of a companion power state that must be sequenced
+      with this domain under DEV_DISABLE bus quiescing (used on T8020 to
+      pair ISP_SYS at 0x803a0 with ISP_C0 at 0x84000).
+
+  apple,on-seq:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 16
+    description:
+      Ordered list of PMGR state register offsets to power on when this
+      domain is enabled, for blocks whose power-on and power-off orders
+      are asymmetric (such as T8020 ISP core states).
+
+  apple,off-seq:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 1
+    maxItems: 16
+    description:
+      Ordered list of PMGR state register offsets to power off when this
+      domain is disabled, paired with apple,on-seq.
+
   apple,min-state:
     description:
       Specifies the minimum power state for auto-PM.
