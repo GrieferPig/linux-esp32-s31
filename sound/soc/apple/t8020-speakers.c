@@ -33,8 +33,10 @@
  */
 
 #include <linux/bitops.h>
+#include <linux/dmaengine.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
@@ -76,14 +78,23 @@ struct t8020_baseband {
 	struct snd_soc_dai_link_component fe_cpu, be_cpu, platform;
 };
 
+struct t8020_headphone {
+	u32 bclk_ratio, slots, slot_width;
+	unsigned int fe_no;
+	bool present;
+	char route_sink[32], route_source[32];
+	struct snd_soc_dai_link_component fe_cpu, be_cpu, codec, platform;
+};
+
 struct t8020_speakers {
 	struct snd_soc_card card;
-	/* Speaker front end and ports, then optional mic and baseband pairs */
-	struct snd_soc_dai_link links[1 + SPEAKERS_MAX_BES + 2 + 2];
-	struct snd_soc_dapm_route routes[SPEAKERS_MAX_BES + 1 + 2];
+	/* Speaker front end and ports, then optional mic, baseband and headphone pairs */
+	struct snd_soc_dai_link links[1 + SPEAKERS_MAX_BES + 2 + 2 + 2];
+	struct snd_soc_dapm_route routes[SPEAKERS_MAX_BES + 1 + 2 + 1];
 	char route_sink[SPEAKERS_MAX_BES][32], route_source[32];
 	struct t8020_mic mic;
 	struct t8020_baseband bb;
+	struct t8020_headphone hp;
 	u32 bclk_ratio, slots, slot_width;
 	/* The amplifiers' own slots (dai-tdm-slot-*-mask in a codec node) */
 	unsigned int codec_tx_mask[SPEAKERS_MAX_BES], codec_rx_mask[SPEAKERS_MAX_BES];
@@ -126,6 +137,9 @@ static int t8020_speakers_be_init(struct snd_soc_pcm_runtime *rtd)
 		ret = snd_soc_dai_set_tdm_slot(codec, sp->codec_tx_mask[n],
 					       sp->codec_rx_mask[n] ?: mask, sp->slots,
 					       sp->slot_width);
+		if (ret && ret != -ENOTSUPP)
+			return ret;
+		ret = snd_soc_dai_set_bclk_ratio(codec, sp->bclk_ratio);
 		if (ret && ret != -ENOTSUPP)
 			return ret;
 	}
@@ -226,7 +240,26 @@ static int t8020_speakers_late_probe(struct snd_soc_card *card)
 {
 	struct t8020_speakers *sp = snd_soc_card_get_drvdata(card);
 	unsigned int chans = hweight32(sp->cpu_tx_mask);
+	struct snd_soc_component *comp;
 	struct snd_soc_pcm_runtime *rtd;
+	int ret;
+
+	for_each_card_components(card, comp) {
+		int type = snd_soc_component_get_jack_type(comp);
+		struct snd_soc_jack *jack;
+
+		if (type <= 0)
+			continue;
+		jack = devm_kzalloc(card->dev, sizeof(*jack), GFP_KERNEL);
+		if (!jack)
+			return -ENOMEM;
+		ret = snd_soc_card_jack_new(card, "Headphone Jack", type, jack);
+		if (ret)
+			return ret;
+		ret = snd_soc_component_set_jack(comp, jack, NULL);
+		if (ret)
+			return ret;
+	}
 
 	if (chans < 3 || chans > 4 || t8020_speakers_has_haptics(sp))
 		return 0;
@@ -566,6 +599,141 @@ out:
 	return ret;
 }
 
+static int t8020_headphone_fe_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct t8020_speakers *sp = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *cpu = snd_soc_rtd_to_cpu(rtd, 0);
+	int ret;
+
+	if (sp->hp.slots) {
+		unsigned int mask = BIT(sp->hp.slots) - 1;
+
+		ret = snd_soc_dai_set_tdm_slot(cpu, mask, mask, sp->hp.slots,
+					       sp->hp.slot_width);
+		if (ret)
+			return ret;
+	}
+	return snd_soc_dai_set_bclk_ratio(cpu, sp->hp.bclk_ratio);
+}
+
+static int t8020_headphone_be_init(struct snd_soc_pcm_runtime *rtd)
+{
+	struct t8020_speakers *sp = snd_soc_card_get_drvdata(rtd->card);
+	struct snd_soc_dai *codec;
+	int i, ret;
+
+	for_each_rtd_codec_dais(rtd, i, codec) {
+		ret = snd_soc_dai_set_bclk_ratio(codec, sp->hp.bclk_ratio);
+		if (ret && ret != -ENOTSUPP)
+			return ret;
+	}
+	return 0;
+}
+
+static int t8020_headphone_links(struct device *dev, struct t8020_speakers *sp)
+{
+	struct device_node *np = of_get_child_by_name(dev->of_node, "headphone");
+	struct device_node *cpu_np = NULL, *codec_np = NULL;
+	struct t8020_headphone *hp = &sp->hp;
+	struct snd_soc_dai_link *fe, *be;
+	unsigned int fe_no, be_no, fmt;
+	int ret = 0;
+
+	if (!np)
+		return 0;
+	cpu_np = of_get_child_by_name(np, "cpu");
+	codec_np = of_get_child_by_name(np, "codec");
+	if (of_property_read_u32(np, "apple,bclk-ratio", &hp->bclk_ratio) ||
+	    !cpu_np || !codec_np) {
+		ret = dev_err_probe(dev, -EINVAL, "bad headphone node\n");
+		goto out;
+	}
+	of_property_read_u32(np, "apple,tdm-slots", &hp->slots);
+	of_property_read_u32(np, "apple,tdm-slot-width", &hp->slot_width);
+	if (hp->slots > 32) {
+		ret = dev_err_probe(dev, -EINVAL, "bad headphone tdm-slots\n");
+		goto out;
+	}
+	ret = t8020_speakers_dlc(dev, cpu_np, 0, &hp->fe_cpu, NULL) ?:
+	      t8020_speakers_dlc(dev, cpu_np, 1, &hp->be_cpu, NULL) ?:
+	      t8020_speakers_dlc(dev, codec_np, 0, &hp->codec, NULL);
+	if (ret)
+		goto out;
+	if (!hp->be_cpu.dai_name || sscanf(hp->be_cpu.dai_name, "mca-i2s-%u", &be_no) != 1 ||
+	    !hp->fe_cpu.dai_name || sscanf(hp->fe_cpu.dai_name, "mca-pcm-%u", &fe_no) != 1) {
+		ret = dev_err_probe(dev, -EINVAL, "headphone DAIs are not an MCA front and back end\n");
+		goto out;
+	}
+	hp->fe_no = fe_no;
+	hp->present = true;
+	hp->platform.of_node = hp->fe_cpu.of_node;
+
+	fmt = snd_soc_daifmt_parse_format(np, NULL);
+	if (!(fmt & SND_SOC_DAIFMT_FORMAT_MASK))
+		fmt |= SND_SOC_DAIFMT_I2S;
+	fmt &= SND_SOC_DAIFMT_FORMAT_MASK | SND_SOC_DAIFMT_INV_MASK;
+	fmt |= SND_SOC_DAIFMT_CBC_CFC;
+
+	fe = &sp->links[sp->card.num_links++];
+	be = &sp->links[sp->card.num_links++];
+
+	fe->name = "Headphones";
+	fe->stream_name = "Headphones";
+	fe->cpus = &hp->fe_cpu;
+	fe->num_cpus = 1;
+	fe->codecs = &snd_soc_dummy_dlc;
+	fe->num_codecs = 1;
+	fe->platforms = &hp->platform;
+	fe->num_platforms = 1;
+	fe->dynamic = 1;
+	fe->playback_only = 1;
+	fe->dai_fmt = fmt;
+	fe->init = t8020_headphone_fe_init;
+	fe->ops = &t8020_speakers_fe_ops;
+	fe->trigger[0] = SND_SOC_DPCM_TRIGGER_POST;
+	fe->dpcm_merged_format = 1;
+
+	be->name = "Headphone Codec";
+	be->cpus = &hp->be_cpu;
+	be->num_cpus = 1;
+	be->codecs = &hp->codec;
+	be->num_codecs = 1;
+	be->no_pcm = 1;
+	be->playback_only = 1;
+	be->dai_fmt = fmt;
+	be->be_hw_params_fixup = t8020_speakers_fixup;
+	be->init = t8020_headphone_be_init;
+
+	snprintf(hp->route_source, sizeof(hp->route_source), "PCM%u TX", fe_no);
+	snprintf(hp->route_sink, sizeof(hp->route_sink), "I2S%u TX", be_no);
+	sp->routes[sp->card.num_dapm_routes].sink = hp->route_sink;
+	sp->routes[sp->card.num_dapm_routes++].source = hp->route_source;
+out:
+	of_node_put(cpu_np);
+	of_node_put(codec_np);
+	of_node_put(np);
+	return ret;
+}
+
+static int t8020_speakers_check_dma(struct device_node *mca_np,
+				    unsigned int fe_no, bool is_tx)
+{
+	struct platform_device *pdev;
+	struct dma_chan *chan;
+	char name[16];
+
+	pdev = of_find_device_by_node(mca_np);
+	if (!pdev)
+		return -EPROBE_DEFER;
+	snprintf(name, sizeof(name), "%s%ua", is_tx ? "tx" : "rx", fe_no);
+	chan = dma_request_chan(&pdev->dev, name);
+	put_device(&pdev->dev);
+	if (IS_ERR(chan))
+		return PTR_ERR(chan);
+	dma_release_channel(chan);
+	return 0;
+}
+
 static int t8020_speakers_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -719,7 +887,9 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	sp->card.num_dapm_routes = sp->nbes;
 	sp->card.num_links = 1 + sp->nbes;
 
-	ret = t8020_mic_links(dev, sp) ?: t8020_baseband_links(dev, sp);
+	ret = t8020_mic_links(dev, sp) ?:
+	      t8020_baseband_links(dev, sp) ?:
+	      t8020_headphone_links(dev, sp);
 	if (ret)
 		goto out;
 
@@ -727,6 +897,11 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 	ret = snd_soc_of_parse_aux_devs(&sp->card, "aux-devs");
 	if (ret)
 		goto out;
+	if (of_property_present(np, "widgets")) {
+		ret = snd_soc_of_parse_audio_simple_widgets(&sp->card, "widgets");
+		if (ret)
+			goto out;
+	}
 	if (of_property_present(np, "audio-routing")) {
 		ret = snd_soc_of_parse_audio_routing(&sp->card, "audio-routing");
 		if (ret)
@@ -743,6 +918,13 @@ static int t8020_speakers_probe(struct platform_device *pdev)
 		sp->card.name = "Speakers";
 	sp->card.driver_name = "t8020-speakers";
 	snd_soc_card_set_drvdata(&sp->card, sp);
+
+	ret = t8020_speakers_check_dma(fe_cpu->of_node, fe_no, true);
+	if (!ret && sp->hp.present)
+		ret = t8020_speakers_check_dma(sp->hp.fe_cpu.of_node,
+						sp->hp.fe_no, true);
+	if (ret == -EPROBE_DEFER)
+		goto out;
 
 	ret = devm_snd_soc_register_card(dev, &sp->card);
 	if (ret)
