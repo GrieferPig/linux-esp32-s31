@@ -9,7 +9,6 @@
 #include <linux/btf.h>
 #include <linux/capability.h>
 #include <linux/mm.h>
-#include <linux/export.h>
 #include <linux/file.h>
 #include <linux/slab.h>
 #include <linux/fs.h>
@@ -24,7 +23,6 @@
 #include <linux/hardirq.h>
 #include <linux/elf.h>
 #include <linux/elfcore.h>
-#include <linux/export.h>
 #include <linux/utsname.h>
 #include <linux/numa.h>
 #include <linux/suspend.h>
@@ -63,18 +61,6 @@ bool kexec_is_in_progress(void)
 EXPORT_SYMBOL_GPL(kexec_is_in_progress);
 
 bool kexec_file_dbg_print;
-
-/**
- * kexec_reboot_in_progress - Is the kernel shutting down for kexec?
- *
- * Return: true during a normal kexec reboot, including reboot notifier
- * and device shutdown callbacks. Loading an image alone does not count.
- */
-bool kexec_reboot_in_progress(void)
-{
-	return kexec_in_progress;
-}
-EXPORT_SYMBOL_GPL(kexec_reboot_in_progress);
 
 /*
  * When kexec transitions to the new kernel there is a one-to-one

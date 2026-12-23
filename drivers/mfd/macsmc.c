@@ -455,7 +455,7 @@ static void apple_smc_shutdown(struct platform_device *pdev)
 	int ret;
 
 	/* Normal restart and poweroff still need the SMC for the final command. */
-	if (!kexec_reboot_in_progress() || !apple_rtkit_is_running(smc->rtk))
+	if (!kexec_is_in_progress() || !apple_rtkit_is_running(smc->rtk))
 		return;
 
 	/*
