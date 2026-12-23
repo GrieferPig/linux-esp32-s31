@@ -334,12 +334,16 @@ properties:
   aop-button:
     type: object
     description:
-      The click detection of the iPhone 8's solid-state Home button. The
-      firmware reports a click from the force sensor's scans while the
-      Touch ID sensor detects a finger.
+      The firmware's service for the solid-state Home button. On the iPhone 8
+      it detects the clicks, from the force sensor's scans while the Touch ID
+      sensor detects a finger. On the iPhone 7 it is used for the haptics
+      alone. The firmware switches the Taptic Engine's amplifier on only
+      after this service was told that the Maggie FPGA runs.
     properties:
       compatible:
-        const: apple,t8015-aop-button
+        enum:
+          - apple,t8010-aop-button
+          - apple,t8015-aop-button
     required:
       - compatible
     additionalProperties: false
