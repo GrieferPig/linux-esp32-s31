@@ -1,0 +1,34 @@
+What:		/sys/bus/platform/drivers/agx/<device>/kexec_handover
+Date:		December 2026
+KernelVersion:	7.3
+Contact:	gmelvill <62865282+gmelvill@users.noreply.github.com>
+Description:
+		(RW) Leaves the Apple A12's GPU as a cold boot does, so that
+		the next kernel can start it after a kexec. Needs agx.kexec=1.
+
+		Reads as one of these states, followed for all but "off" by the
+		comma separated checksums of the firmware's clean memory:
+
+		======	======================================================
+		off	no handover: not asked for, not supported by this GPU
+			or firmware, or the memory could not be copied
+		ready	the GPU is in use and can be handed over
+		done	the GPU is off and ready for the next kernel
+		failed	a handover failed; do not kexec
+		======	======================================================
+
+		Writing 1 hands the GPU over. It cannot be used again before
+		the next kernel. The write fails with:
+
+		===========	=================================================
+		-EBUSY		a program has the GPU open; nothing was changed
+		-EOPNOTSUPP	the state is "off"
+		-EIO		the handover failed, now or earlier; the GPU
+				needs a cold boot
+		===========	=================================================
+
+		After "done", pass the checksums to the next kernel as
+		agx.clean=<checksums>, together with agx.kexec=1. That kernel
+		does not start the GPU if they do not match its memory. Load it
+		with kexec_file_load(): with kexec_load() and no agx.clean=, it
+		cannot tell that the memory may have been used.
