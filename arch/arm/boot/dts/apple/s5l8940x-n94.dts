@@ -342,7 +342,7 @@
 			status = "disabled";
 
 			bluetooth {
-				compatible = "brcm,bcm4330-bt";
+				compatible = "apple,s5l-bcm4330-bt", "brcm,bcm4330-bt";
 				max-speed = <3000000>;
 				status = "disabled";
 			};

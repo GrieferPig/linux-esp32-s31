@@ -115,7 +115,7 @@
 		status = "okay";
 
 		bluetooth: bluetooth {
-			compatible = "brcm,bcm4334-bt";
+			compatible = "apple,s5l-bcm4334-bt", "brcm,bcm4334-bt";
 			shutdown-gpios = <&pmu 2 0>;
 			device-wakeup-gpios = <&gpio 9 0>;
 			vddio-supply = <&wlan_lpo>;

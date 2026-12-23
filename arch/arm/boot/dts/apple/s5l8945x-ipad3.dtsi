@@ -302,7 +302,7 @@
 			status = "okay";
 
 			bluetooth {
-				compatible = "brcm,bcm4330-bt";
+				compatible = "apple,s5l-bcm4330-bt", "brcm,bcm4330-bt";
 				shutdown-gpios = <&pmu 2 0>;
 				device-wakeup-gpios = <&gpio 41 0>;
 				max-speed = <1500000>;
