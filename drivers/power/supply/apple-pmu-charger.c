@@ -50,6 +50,7 @@
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 #include <linux/regmap.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
@@ -1099,7 +1100,7 @@ static int pmu_chg_probe(struct platform_device *pdev)
 		pmu_chg_set_usb(c, false);
 
 	cfg.drv_data = c;
-	cfg.of_node = pdev->dev.of_node;
+	cfg.fwnode = dev_fwnode(&pdev->dev);
 	cfg.supplied_to = pmu_chg_supplied_to;
 	cfg.num_supplicants = ARRAY_SIZE(pmu_chg_supplied_to);
 	c->psy = devm_power_supply_register(&pdev->dev, &pmu_chg_desc, &cfg);

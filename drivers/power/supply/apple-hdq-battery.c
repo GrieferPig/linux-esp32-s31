@@ -46,6 +46,7 @@
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/power_supply.h>
+#include <linux/property.h>
 
 #define ULCON		0x00
 #define UCON		0x04
@@ -550,7 +551,7 @@ static int hdq_probe(struct platform_device *pdev)
 			 b->soc, b->volt, b->ai, b->rm, b->fcc, b->cyct);
 
 	cfg.drv_data = b;
-	cfg.of_node = pdev->dev.of_node;
+	cfg.fwnode = dev_fwnode(&pdev->dev);
 	b->psy = devm_power_supply_register(&pdev->dev, &hdq_desc, &cfg);
 	return PTR_ERR_OR_ZERO(b->psy);
 }
