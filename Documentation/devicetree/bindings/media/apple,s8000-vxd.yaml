@@ -16,7 +16,9 @@ description:
   S8000/S8003 (A9) reports vxd-version 7, S8001 (A9X) reports vxd-version 9,
   and T8010 (A10) and T8011 (A10X) report vxd-version 10 in the Apple device
   tree. The S5L8960X (A7) and T7000 (A8) report vxd-version 4 and 5,
-  respectively. Both run FSA firmware from the MTX's own RAM. The block
+  respectively. Both run FSA firmware from the MTX's own RAM. The S5L8950X
+  (A6, vxd-version 3) runs FSA firmware as well and exposes its two PMGR
+  power states as clocks. The block
   has no DART and translates memory accesses through a two-level "GART"
   that the host programs through the MTX MMU registers.
 
@@ -24,6 +26,7 @@ properties:
   compatible:
     oneOf:
       - enum:
+          - apple,s5l8950x-vxd
           - apple,s5l8960x-vxd
           - apple,t7000-vxd
           - apple,s8000-vxd
@@ -45,13 +48,42 @@ properties:
   power-domains:
     maxItems: 1
 
+  clocks:
+    items:
+      - description: HPERF-NRT power state, the parent
+      - description: VDEC power state
+
+  clock-names:
+    items:
+      - const: hperf_nrt
+      - const: vdec
+
+  firmware-name:
+    maxItems: 1
+    description: firmware file, if not the SoC's default
+
 required:
   - compatible
   - reg
   - interrupts
-  - power-domains
 
 allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,s5l8950x-vxd
+    then:
+      required:
+        - clocks
+      properties:
+        power-domains: false
+    else:
+      required:
+        - power-domains
+      properties:
+        clocks: false
+        clock-names: false
   - if:
       properties:
         compatible:
