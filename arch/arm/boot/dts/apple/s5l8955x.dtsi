@@ -362,6 +362,24 @@
 		};
 
 		/*
+		 * GPIO and pin controller (ADT /arm-io/gpio: #gpio-ports 31,
+		 * eight pins each; IRQ 119), the A5's and A6's block.
+		 */
+		gpio: gpio@fa00000 {
+			compatible = "apple,s5l8940x-gpio";
+			reg = <0xfa00000 0x1000>;
+			interrupts = <119>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			pin-count = <248>;
+			interrupt-groups = <1>;
+			status = "okay";
+		};
+
+		/*
 		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
 		 * reachable through the Lightning connector without an accessory,
 		 * so off; the console is the USB gadget.

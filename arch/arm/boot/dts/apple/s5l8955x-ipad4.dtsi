@@ -9,6 +9,51 @@
 
 #include "s5l8955x.dtsi"
 
+/ {
+	/*
+	 * The buttons, as Project Cascadia measured them on an iPad 4 (each
+	 * pressed three times): Home pin 0, Hold pin 1, Volume Up pin 3,
+	 * Volume Down pin 12, all active low.  The ADT's /buttons node names
+	 * pin 4 for Volume Down, which never moved; the side switch showed on
+	 * none of pins 0 to 31 and is not described.  The key codes are the
+	 * other iPads'.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;
+
+		home {
+			label = "Home";
+			gpios = <&gpio 0 1>;
+			linux,code = <172>;	/* KEY_HOMEPAGE */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		hold {
+			label = "Hold";
+			gpios = <&gpio 1 1>;
+			linux,code = <116>;	/* KEY_POWER */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		volume-up {
+			label = "Volume Up";
+			gpios = <&gpio 3 1>;
+			linux,code = <115>;	/* KEY_VOLUMEUP */
+			debounce-interval = <20>;
+		};
+
+		volume-down {
+			label = "Volume Down";
+			gpios = <&gpio 12 1>;
+			linux,code = <114>;	/* KEY_VOLUMEDOWN */
+			debounce-interval = <20>;
+		};
+	};
+};
+
 /*
  * I2C, from the ADTs of P101, P102 and P103 (iOS 10.3.4), which list the
  * same devices at the same addresses: i2c0 has the Dialog D2018 PMU
