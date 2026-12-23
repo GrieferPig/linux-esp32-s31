@@ -164,6 +164,7 @@ static const struct of_device_id apple_usb_role_pmic_match[] = {
  */
 struct apple_usb_role_soc {
 	bool xhci;
+	bool t8020;
 	const struct tristar_route_targets *route;
 };
 
@@ -175,6 +176,16 @@ static const struct apple_usb_role_soc apple_usb_role_t8011 = {
 	.xhci = true,
 	.route = &tristar_route_usb_only,
 };
+
+static const struct apple_usb_role_soc apple_usb_role_t8020 = {
+	.t8020 = true,
+	.route = &tristar_route_camera,
+};
+
+#define USB_CTL_MODE_MASK_T8020	GENMASK(2, 0)
+#define USB_CTL_DEV_EN_T8020	BIT(0)
+#define USB_CTL_HOST_EN_T8020	BIT(1)
+
 
 /*
  * The port has one switch. The accessory API checks a switch handed to it
@@ -574,6 +585,15 @@ static void apple_usb_role_ctl_clear(struct apple_usb_role *ur)
 {
 	if (!ur->usb_ctl)
 		return;
+	if (ur->soc->t8020) {
+		u32 val = readl(ur->usb_ctl + USB_CTL_HOST);
+
+		val = (val & ~USB_CTL_MODE_MASK_T8020) | USB_CTL_DEV_EN_T8020;
+		writel(val, ur->usb_ctl + USB_CTL_HOST);
+		ur->ctl_host = false;
+		ur->ctl_phy_on = false;
+		return;
+	}
 	/* As iOS leaves host mode: host select first, then bit 1. */
 	if (ur->ctl_host) {
 		writel(readl(ur->usb_ctl + USB_CTL_HOST) & ~USB_CTL_HOST_EN,
@@ -659,8 +679,10 @@ static int apple_usb_role_enter_host(struct apple_usb_role *ur)
 	if (ret)
 		goto fail;
 
-	apple_usb_role_remap(ur, REMAP_EHCI0);
-	apple_usb_role_remap(ur, REMAP_OHCI0);
+	if (!ur->soc->t8020) {
+		apple_usb_role_remap(ur, REMAP_EHCI0);
+		apple_usb_role_remap(ur, REMAP_OHCI0);
+	}
 
 	ret = phy_init(ur->phy);
 	if (ret)
@@ -680,16 +702,24 @@ static int apple_usb_role_enter_host(struct apple_usb_role *ur)
 	ret = apple_usb_role_add_hcs(ur);
 	if (ret)
 		goto fail;
-	ctl = readl(ur->usb_ctl + USB_CTL_HOST);
-	if (!(ctl & USB_CTL_PHY_ON)) {
-		writel(ctl | USB_CTL_PHY_ON, ur->usb_ctl + USB_CTL_HOST);
+	if (ur->soc->t8020) {
+		ctl = readl(ur->usb_ctl + USB_CTL_HOST);
+		ctl = (ctl & ~USB_CTL_MODE_MASK_T8020) | USB_CTL_HOST_EN_T8020;
+		writel(ctl, ur->usb_ctl + USB_CTL_HOST);
+		ur->ctl_host = true;
 		ur->ctl_phy_on = true;
-	}
+	} else {
+		ctl = readl(ur->usb_ctl + USB_CTL_HOST);
+		if (!(ctl & USB_CTL_PHY_ON)) {
+			writel(ctl | USB_CTL_PHY_ON, ur->usb_ctl + USB_CTL_HOST);
+			ur->ctl_phy_on = true;
+		}
 
-	/* Host select, then the PHY's host tunables and reset. */
-	ctl = readl(ur->usb_ctl + USB_CTL_HOST);
-	writel(ctl | USB_CTL_PHY_ON | USB_CTL_HOST_EN, ur->usb_ctl + USB_CTL_HOST);
-	ur->ctl_host = true;
+		/* Host select, then the PHY's host tunables and reset. */
+		ctl = readl(ur->usb_ctl + USB_CTL_HOST);
+		writel(ctl | USB_CTL_PHY_ON | USB_CTL_HOST_EN, ur->usb_ctl + USB_CTL_HOST);
+		ur->ctl_host = true;
+	}
 	ret = phy_set_mode(ur->phy, PHY_MODE_USB_HOST);
 	if (ret)
 		goto fail;
@@ -1031,7 +1061,20 @@ static int apple_usb_role_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	if (!ur->soc->xhci) {
+	if (ur->soc->t8020) {
+		void __iomem *ctl_map = of_iomap(dev->of_node, 0);
+
+		if (!ctl_map)
+			return -ENOMEM;
+		ret = devm_add_action_or_reset(dev, apple_usb_role_iounmap, ctl_map);
+		if (ret)
+			return ret;
+		ur->usb_ctl = ctl_map;
+
+		ur->phy = devm_phy_get(dev, "usb2-phy");
+		if (IS_ERR(ur->phy))
+			return dev_err_probe(dev, PTR_ERR(ur->phy), "PHY\n");
+	} else if (!ur->soc->xhci) {
 		ur->usb_ctl = devm_platform_ioremap_resource(pdev, 0);
 		if (IS_ERR(ur->usb_ctl))
 			return PTR_ERR(ur->usb_ctl);
@@ -1125,6 +1168,7 @@ static const struct dev_pm_ops apple_usb_role_pm_ops = {
 static const struct of_device_id apple_usb_role_of_match[] = {
 	{ .compatible = "apple,s8000-usb-role-switch", .data = &apple_usb_role_s8000 },
 	{ .compatible = "apple,t8011-usb-role-switch", .data = &apple_usb_role_t8011 },
+	{ .compatible = "apple,t8020-usb-role-switch", .data = &apple_usb_role_t8020 },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_usb_role_of_match);
