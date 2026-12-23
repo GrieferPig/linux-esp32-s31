@@ -29,6 +29,9 @@ struct  cs42l42_private {
 	struct device *dev;
 	struct regulator_bulk_data supplies[CS42L42_NUM_SUPPLIES];
 	struct gpio_desc *reset_gpio;
+	struct regulator *dmic_bclk;
+	struct regulator *dmic_aop;
+	struct regulator *aop_mclk;
 	struct completion pdn_done;
 	struct snd_soc_jack *jack;
 	struct sdw_slave *sdw_peripheral;
@@ -51,6 +54,7 @@ struct  cs42l42_private {
 	u8 hs_bias_ramp_time;
 	u8 hs_bias_sense_en;
 	u8 stream_use;
+	bool sclk_on;
 	bool hp_adc_up_pending;
 	bool suspended;
 	bool sdw_waiting_first_unattach;

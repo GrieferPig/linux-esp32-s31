@@ -52,6 +52,21 @@ properties:
       CS42L42 before communication starts.
     maxItems: 1
 
+  dmic-bclk-supply:
+    description:
+      Board-level fixed regulator that gates the bit clock of the built-in
+      digital microphones. Enabled while the ADC capture path is powered up.
+
+  dmic-aop-supply:
+    description:
+      Board-level fixed regulator that gates the AOP clock of the built-in
+      digital microphones. Enabled while the ADC capture path is powered up.
+
+  aop-mclk-supply:
+    description:
+      Board-level fixed regulator that gates the master clock of the built-in
+      digital microphones. Enabled while the ADC capture path is powered up.
+
   interrupts:
     description:
       Interrupt for CS42L42 IRQ line.
