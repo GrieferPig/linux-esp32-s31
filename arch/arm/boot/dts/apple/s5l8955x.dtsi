@@ -451,6 +451,23 @@
 		};
 
 		/*
+		 * EHCI host (ADT usb-complex/usb-ehci, IRQ 12) on the OTG
+		 * PHY's host side, for HSIC devices, as on the A6.  The board
+		 * lists the HSIC ports it uses in apple,hsic-ports.
+		 */
+		ehci: usb@6400000 {
+			compatible = "apple,s5l8950x-ehci", "apple,s5l8940x-ehci",
+				     "generic-ehci";
+			reg = <0x6400000 0x10000>;
+			interrupts = <12>;
+			phys = <&otgphy 1>;
+			phy-names = "usb";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
 		 * The GPU's power states, GFX_SYS then GFX: P103's sgx node has
 		 * clock-gates <0x40 0x41>, and pmgr device-clocks "GFX" (0x40)
 		 * lists power-state indices 0x09 and 0x0a (0xf101024 and

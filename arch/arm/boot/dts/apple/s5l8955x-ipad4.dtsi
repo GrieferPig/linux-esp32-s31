@@ -10,6 +10,11 @@
 #include "s5l8955x.dtsi"
 
 / {
+	/* m1n1 fills the Wi-Fi address in through the alias. */
+	aliases {
+		wifi0 = &wifi;
+	};
+
 	/*
 	 * The buttons, as Project Cascadia measured them on an iPad 4 (each
 	 * pressed three times): Home pin 0, Hold pin 1, Volume Up pin 3,
@@ -123,6 +128,19 @@
 			enable = <0x40>;
 		};
 
+		/*
+		 * The Wi-Fi chip's REG_ON: ADT wlan function-device_reset is
+		 * PMU GPIO 3, configuration register 0x68 + 3.  Linux boots
+		 * with 0x09 there and iOS with Wi-Fi up has 0x0b: bit 1 is
+		 * the output level.  The PHY takes it as hsic-supply.
+		 */
+		wlan_reg_on: wlan_reg_on@6b {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x6b>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
 		backlight: wled@d8 {
 			compatible = "apple,pmu-wled";
 			reg = <0xd8>;
@@ -203,5 +221,28 @@
 		download-gpios = <&gpio 230 1>;
 		touchscreen-swapped-x-y;
 		clocks = <&refclk24mhz>;
+	};
+};
+
+/* The Wi-Fi chip's REG_ON powers the HSIC device on the PHY. */
+&otgphy {
+	hsic-supply = <&wlan_reg_on>;
+};
+
+/*
+ * EHCI: the BCM4334 Wi-Fi (0a5c:bd1a, the iPhone 5's and the iPad mini's
+ * radio) on HSIC port 2 (ADT usb-ehci0/wlan: port 2).  Its out-of-band
+ * lines from the ADT's wlan node: function-host_ready GPIO 11,
+ * function-device_ready GPIO 196.
+ */
+&ehci {
+	apple,hsic-ports = <0x2>;
+	status = "okay";
+
+	wifi: wifi@2 {
+		compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
+		reg = <2>;
+		apple,host-ready-gpios = <&gpio 11 0>;
+		apple,device-ready-gpios = <&gpio 196 0>;
 	};
 };
