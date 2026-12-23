@@ -1198,7 +1198,7 @@ MODULE_DEVICE_TABLE(of, apple_ppn_of_match);
 
 static struct platform_driver apple_ppn_driver = {
 	.probe = apple_ppn_probe,
-	.remove_new = apple_ppn_remove,
+	.remove = apple_ppn_remove,
 	.driver = {
 		.name = "apple-ppn",
 		.of_match_table = apple_ppn_of_match,
