@@ -379,7 +379,10 @@ static int aop_audio_probe(struct platform_device *pdev)
 		return -ENODEV;
 
 	/* The A12Z: only the children */
-	if (of_device_is_compatible(dev->of_node, "apple,t8027-aop-audio"))
+	if (of_device_is_compatible(dev->of_node, "apple,t8027-aop-audio") ||
+	    (of_device_is_compatible(dev->of_node, "apple,t8020-aop-audio") &&
+	     !of_property_present(dev->of_node, "#clock-cells") &&
+	     !of_property_present(dev->of_node, "#sound-dai-cells")))
 		return devm_of_platform_populate(dev);
 
 	audio = devm_kzalloc(dev, sizeof(*audio), GFP_KERNEL);
