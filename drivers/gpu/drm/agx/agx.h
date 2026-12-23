@@ -112,6 +112,7 @@ struct agx_device {
 	 * Jobs in the firmware: the render, or up to AGX_CP_FLIGHTS compute
 	 * jobs. Their fences are signalled from agx_recv().
 	 */
+	struct workqueue_struct *submit_wq;
 	struct drm_gpu_scheduler sched;
 	spinlock_t fence_lock;
 	u64 fence_ctx, fence_seqno;

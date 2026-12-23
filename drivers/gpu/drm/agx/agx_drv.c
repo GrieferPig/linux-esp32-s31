@@ -829,6 +829,11 @@ static const struct drm_driver agx_drm_driver = {
 	.minor = 1,
 };
 
+static void agx_wq_fini(void *wq)
+{
+	destroy_workqueue(wq);
+}
+
 static void agx_sched_fini(void *sched)
 {
 	drm_sched_fini(sched);
@@ -1045,8 +1050,15 @@ static int agx_probe(struct platform_device *pdev)
 	ret = agx_fw_init(agx, asc);
 	if (ret)
 		return ret;
+	agx->submit_wq = alloc_ordered_workqueue("agx-submit", WQ_HIGHPRI | WQ_MEM_RECLAIM);
+	if (!agx->submit_wq)
+		return -ENOMEM;
+	ret = devm_add_action_or_reset(dev, agx_wq_fini, agx->submit_wq);
+	if (ret)
+		return ret;
 	ret = drm_sched_init(&agx->sched, &(struct drm_sched_init_args){
 		.ops = &agx_sched_ops,
+		.submit_wq = agx->submit_wq,
 		.num_rqs = DRM_SCHED_PRIORITY_COUNT,
 		/* a render takes both credits, a compute job one */
 		.credit_limit = 2,

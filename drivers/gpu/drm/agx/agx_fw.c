@@ -591,7 +591,10 @@ struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stre
 	agx_pending(agx);
 	agx_fly(agx, k, fence, scratch + 0x10, DONE_STAMP);
 	if (READ_ONCE(agx->fl[agx_cp_other(k)].fence)) {
-		agx->cp_pend = cmd;
+		WRITE_ONCE(agx->cp_pend, cmd);
+		smp_mb();
+		if (!READ_ONCE(agx->fl[agx_cp_other(k)].fence))
+			agx_pending(agx);
 		agx->cp_pend_fl = k;
 	} else {
 		agx_push(agx, &agx->cpq, cmd);
@@ -1418,13 +1421,15 @@ struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,
  * Signal the fences of the jobs whose stamps have landed, the older compute
  * job first.
  */
-static bool agx_complete(struct agx_device *agx)
+static bool agx_complete_drain(struct agx_device *agx, bool do_drain)
 {
 	struct dma_fence *done[AGX_FLIGHTS];
 	unsigned long flags;
 	u32 i, k, n = 0, cfirst = 0;
 
 	spin_lock_irqsave(&agx->fence_lock, flags);
+	if (do_drain)
+		agx_drain(agx);
 	if (agx->fl[AGX_FL_CP].fence && agx->fl[AGX_FL_CP + 1].fence &&
 	    agx->fl[AGX_FL_CP].seq > agx->fl[AGX_FL_CP + 1].seq)
 		cfirst = 1;
@@ -1455,6 +1460,11 @@ static bool agx_complete(struct agx_device *agx)
 	for (i = 0; i < n; i++)
 		dma_fence_put(done[i]);
 	return n;
+}
+
+static bool agx_complete(struct agx_device *agx)
+{
+	return agx_complete_drain(agx, false);
 }
 
 /*
@@ -1661,6 +1671,17 @@ static void agx_shmem_destroy(void *cookie, struct apple_rtkit_shmem *bfr)
 {
 }
 
+static bool agx_recv_early(void *cookie, u8 ep, u64 msg)
+{
+	struct agx_device *agx = cookie;
+
+	if (msg != MSG_CHECK || !READ_ONCE(agx->ready) || agx_g11g(agx))
+		return false;
+	agx_complete_drain(agx, true);
+	smp_mb();
+	return !READ_ONCE(agx->cp_pend);
+}
+
 static void agx_recv(void *cookie, u8 ep, u64 msg)
 {
 	struct agx_device *agx = cookie;
@@ -1669,8 +1690,7 @@ static void agx_recv(void *cookie, u8 ep, u64 msg)
 	if (msg == MSG_CHECK && READ_ONCE(agx->ready)) {
 		if (agx_g11g(agx))
 			agx_grow_requests(agx);
-		agx_drain(agx);
-		agx_complete(agx);
+		agx_complete_drain(agx, true);
 		mutex_lock(&agx->q_lock);
 		agx_pending(agx);
 		mutex_unlock(&agx->q_lock);
@@ -1687,6 +1707,7 @@ static void agx_crashed(void *cookie, const void *log, size_t size)
 
 const struct apple_rtkit_ops agx_rtk_ops = {
 	.crashed = agx_crashed,
+	.recv_message_early = agx_recv_early,
 	.recv_message = agx_recv,
 	.shmem_setup = agx_shmem_setup,
 	.shmem_destroy = agx_shmem_destroy,
