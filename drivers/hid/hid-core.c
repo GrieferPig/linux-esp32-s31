@@ -846,6 +846,8 @@ static void hid_scan_input_usage(struct hid_parser *parser, u32 usage)
 
 	if (usage == HID_DG_CONTACTID)
 		hid->group = HID_GROUP_MULTITOUCH;
+	else if (usage == HID_DG_TRANSDUCER_INDEX)
+		parser->scan_flags |= HID_SCAN_FLAG_DG_TRANSDUCER_INDEX;
 }
 
 static void hid_scan_feature_usage(struct hid_parser *parser, u32 usage)
@@ -873,6 +875,12 @@ static void hid_scan_collection(struct hid_parser *parser, unsigned type)
 	    hid->product == USB_DEVICE_ID_MS_POWER_COVER &&
 	    hid->group == HID_GROUP_MULTITOUCH)
 		hid->group = HID_GROUP_GENERIC;
+
+	if ((parser->global.usage_page << 16) == HID_UP_DIGITIZER &&
+	    type == HID_COLLECTION_APPLICATION)
+		for (i = 0; i < parser->local.usage_index; i++)
+			if (parser->local.usage[i] == HID_DG_TOUCHPAD)
+				parser->scan_flags |= HID_SCAN_FLAG_DG_TOUCHPAD;
 
 	if ((parser->global.usage_page << 16) == HID_UP_GENDESK)
 		for (i = 0; i < parser->local.usage_index; i++)
@@ -974,6 +982,15 @@ static int hid_scan_report(struct hid_device *hid)
 	if ((parser->scan_flags & HID_SCAN_FLAG_MT_WIN_8) &&
 	    (hid->group == HID_GROUP_MULTITOUCH))
 		hid->group = HID_GROUP_MULTITOUCH_WIN_8;
+
+	/*
+	 * iPadOS-style BLE touchpads report finger IDs via
+	 * HID_DG_TRANSDUCER_INDEX (0x38) instead of HID_DG_CONTACTID (0x51).
+	 */
+	if (hid->group == HID_GROUP_GENERIC &&
+	    (parser->scan_flags & HID_SCAN_FLAG_DG_TOUCHPAD) &&
+	    (parser->scan_flags & HID_SCAN_FLAG_DG_TRANSDUCER_INDEX))
+		hid->group = HID_GROUP_MULTITOUCH;
 
 	/*
 	 * Vendor specific handlings
