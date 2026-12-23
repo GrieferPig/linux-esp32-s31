@@ -77,13 +77,11 @@
 	 *
 	 * The panel is the iPad 3's: the same 2048 x 1536 Retina panel in the
 	 * same housing, behind the same eDP block (the ADT's edp node is
-	 * "edp,s5l8955x", "edp,s5l8945x").  On the iPad 3 iBoot scans it out
-	 * landscape, 2048 x 1536, and simpledrm turns it upright (portrait,
-	 * home button at the bottom) with rotation 90; the same is set here.
-	 * If iBoot's boot arguments give a portrait size on this board (the
-	 * kernel log's "scanout ... turned 90 degrees: presenting ..." line),
-	 * this rotation is the one value to drop.  The ADT's /chosen
-	 * display-rotation is zero in the IPSW, filled by iBoot at boot.
+	 * "edp,s5l8955x", "edp,s5l8945x").  iBoot scans it out landscape,
+	 * 2048 x 1536, the native mode of apple-sgx KMS; no "rotation" is
+	 * set so that simpledrm, apple-sgx, touch@0 (touchscreen-swapped-x-y)
+	 * and accelerometer@19 (mount-matrix) all share the same landscape
+	 * axes (Home on the left), as the iPad 3 and iPad 2 trees do.
 	 *
 	 * simpledrm.zoom=2 on the command line would present the desktop at
 	 * half size (768 x 1024), each pixel copied as a 2 x 2 block, for a
@@ -94,7 +92,6 @@
 		reg = <0x0 0x0>;
 		memory-region = <&fb_region>;
 		format = "x8r8g8b8";
-		rotation = <90>;
 		status = "disabled";
 	};
 
