@@ -40,6 +40,35 @@
 		regulator-always-on;
 		regulator-boot-on;
 	};
+
+	/*
+	 * The eMMC's supplies. The PMIC is not described: they are taken to
+	 * be on from the preloader, which reads the eMMC itself. 3.3 V core
+	 * and 1.8 V I/O as on the Fire 7 (ford); unverified on the stick.
+	 */
+	emmc_vcc: regulator-emmc-vcc {
+		compatible = "regulator-fixed";
+		regulator-name = "emmc-vcc";
+		regulator-min-microvolt = <3300000>;
+		regulator-max-microvolt = <3300000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	emmc_vccq: regulator-emmc-vccq {
+		compatible = "regulator-fixed";
+		regulator-name = "emmc-vccq";
+		regulator-min-microvolt = <1800000>;
+		regulator-max-microvolt = <1800000>;
+		regulator-always-on;
+		regulator-boot-on;
+	};
+};
+
+&mmc0 {
+	vmmc-supply = <&emmc_vcc>;
+	vqmmc-supply = <&emmc_vccq>;
+	non-removable;
 };
 
 /*
