@@ -55,6 +55,7 @@ apple_s5l_a9_errata:
 
 /* First start of a secondary: __v7_ca9mp_setup cleans its L1 itself. */
 ENTRY(apple_s5l_secondary_startup)
+	bl	apple_s5l_swift_tune		@ Swift only (swift.S)
 	bl	apple_s5l_a9_errata
 	bl	apple_s5l_scu_inv_self
 	b	secondary_startup
@@ -65,6 +66,7 @@ ENDPROC(apple_s5l_secondary_startup)
  * reset), so invalidate it before cpu_resume turns SMP and the caches on.
  */
 ENTRY(apple_s5l_cpu_resume)
+	bl	apple_s5l_swift_tune		@ a reset Swift core has lost these
 	bl	apple_s5l_a9_errata
 	bl	v7_invalidate_l1
 	bl	apple_s5l_scu_inv_self
