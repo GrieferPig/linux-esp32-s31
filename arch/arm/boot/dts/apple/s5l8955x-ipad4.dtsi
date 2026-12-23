@@ -387,7 +387,7 @@
 	 * As on the iPad 3, the digitizer is portrait and the scanout
 	 * landscape, so x and y are swapped.
 	 */
-	touch@0 {
+	touchscreen: touch@0 {
 		compatible = "apple,z2-multitouch";
 		reg = <0>;
 		spi-max-frequency = <5000000>;
@@ -398,6 +398,8 @@
 		cs-gpios = <&gpio 227 0>;
 		irq-gpios = <&gpio 203 1>;
 		download-gpios = <&gpio 230 1>;
+		/* Z2F13's calibration slot, as iOS 9 loads it on the iPad 3 (J1). */
+		apple,calibration-address = <0x1000c000>;
 		touchscreen-swapped-x-y;
 		clocks = <&refclk24mhz>;
 	};

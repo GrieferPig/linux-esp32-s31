@@ -14,7 +14,6 @@ description: A series of touchscreen controllers used in Apple products
 
 properties:
   compatible:
-  compatible:
     oneOf:
       - enum:
           - apple,j293-touchbar
@@ -46,6 +45,7 @@ properties:
           - apple,n66-touchscreen
           - apple,n69-touchscreen
           - apple,n71-touchscreen
+          - apple,z2-multitouch
       - items:
           - const: apple,d10-touchscreen
           - const: apple,d11-touchscreen
@@ -138,6 +138,33 @@ properties:
       Firmware file name. With apple,firmware-prefix, the file used when
       the bootloader passes no personality.
 
+  cs-gpios:
+    maxItems: 1
+    description:
+      Chip-select GPIO held across a boot-loader command window on S5L
+      boards.
+
+  irq-gpios:
+    maxItems: 1
+    description:
+      Attention line read as a GPIO to see whether reports are pending on
+      S5L boards.
+
+  download-gpios:
+    maxItems: 1
+    description:
+      The digitizer's download-mode line on S5L boards, asserted while the
+      Z2 bootloader is entered.
+
+  pmuclk-supply:
+    description:
+      The PMU clock enable for the digitizer on S5L boards.
+
+  apple,calibration-address:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description:
+      Address of the Z2 GEN_1 calibration slot in the digitizer's memory.
+
   apple,firmware-prefix:
     $ref: /schemas/types.yaml#/definitions/string
     description:
@@ -224,11 +251,7 @@ properties:
 
 required:
   - compatible
-  - interrupts
   - reset-gpios
-  - firmware-name
-  - touchscreen-size-x
-  - touchscreen-size-y
 
 allOf:
   - if:
@@ -546,6 +569,25 @@ allOf:
         - ana-supply
         - core-supply
         - clocks
+
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: apple,z2-multitouch
+    then:
+      required:
+        - clocks
+        - cs-gpios
+        - irq-gpios
+        - hv-supply
+        - core-supply
+    else:
+      required:
+        - interrupts
+        - firmware-name
+        - touchscreen-size-x
+        - touchscreen-size-y
 
 unevaluatedProperties: false
 

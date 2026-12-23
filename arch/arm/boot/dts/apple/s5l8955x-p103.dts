@@ -19,6 +19,12 @@
 	compatible = "apple,p103ap", "apple,s5l8955x", "apple,s5l8950x", "apple,arm";
 	model = "Apple iPad (iPad3,6)";
 
+	/* m1n1 copies the unit's touch calibration (ADT multi-touch-calibration)
+	 * into this node as apple,z2-cal-blob. */
+	aliases {
+		touchscreen0 = &touchscreen;
+	};
+
 	chosen {
 		bootargs = "console=tty0 console=ttyGS0,115200 rdinit=/init panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:03:00:01 g_cdc.dev_addr=02:10:5a:03:00:02";
 	};
