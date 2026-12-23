@@ -35,8 +35,10 @@
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/gpio/consumer.h>
+#include <linux/hrtimer.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/regmap.h>
 #include <linux/workqueue.h>
@@ -94,10 +96,14 @@ struct cs35l19 {
 	struct gpio_desc *reset;
 	struct gpio_desc *keepalive;
 	struct delayed_work alive_work;
+	struct hrtimer alive_timer;
 	bool alive_level;
+	bool independent_reset;		/* cirrus,independent-reset */
+	struct mutex lock;		/* gain changes and power sequencing */
+	bool powered;
+	u8 volume;			/* DIG_VOL as set; the amp may be in reset */
 	struct delayed_work watch_work;
 	bool faulted;			/* OTE or AMP_SHORT seen: amp held off */
-	unsigned int fault_vol;		/* DIG_VOL before the fault mute */
 	u8 cfg[CS35L19_CFG_LEN];
 	unsigned int rev;
 	unsigned int rate_code;
@@ -138,16 +144,59 @@ static void cs35l19_alive(struct work_struct *work)
 	schedule_delayed_work(&cs->alive_work, msecs_to_jiffies(20));
 }
 
+/*
+ * A KEEPALIVE on a SoC GPIO (the iPhone 5's) is flipped from a timer, so its
+ * edges don't depend on system workqueue latency during playback.
+ */
+static enum hrtimer_restart cs35l19_alive_tick(struct hrtimer *timer)
+{
+	struct cs35l19 *cs = container_of(timer, struct cs35l19, alive_timer);
+
+	cs->alive_level = !cs->alive_level;
+	gpiod_set_value(cs->keepalive, cs->alive_level);
+	hrtimer_forward_now(timer, ms_to_ktime(20));
+	return HRTIMER_RESTART;
+}
+
 static void cs35l19_alive_start(struct cs35l19 *cs)
 {
-	if (cs->keepalive)
+	if (!cs->keepalive)
+		return;
+	if (gpiod_cansleep(cs->keepalive))
 		schedule_delayed_work(&cs->alive_work, 0);
+	else
+		hrtimer_start(&cs->alive_timer, 0, HRTIMER_MODE_REL);
 }
 
 static void cs35l19_alive_stop(struct cs35l19 *cs)
 {
-	if (cs->keepalive)
-		cancel_delayed_work_sync(&cs->alive_work);
+	if (!cs->keepalive)
+		return;
+	hrtimer_cancel(&cs->alive_timer);
+	cancel_delayed_work_sync(&cs->alive_work);
+}
+
+/* Retain the first failed register in an ordered initialization sequence. */
+struct cs35l19_seq {
+	struct cs35l19 *cs;
+	int error;
+};
+
+static void cs35l19_update(struct cs35l19_seq *seq, u8 reg, u8 mask, u8 val)
+{
+	if (seq->error)
+		return;
+	if (mask == 0xff)
+		seq->error = regmap_write(seq->cs->regmap, reg, val);
+	else
+		seq->error = regmap_update_bits(seq->cs->regmap, reg, mask, val);
+	if (seq->error)
+		dev_err(seq->cs->dev, "register %02x write failed: %d\n", reg, seq->error);
+}
+
+static void cs35l19_write(struct cs35l19_seq *seq, u8 reg, u8 val)
+{
+	cs35l19_update(seq, reg, 0xff, val);
 }
 
 /*
@@ -169,7 +218,8 @@ static void cs35l19_watch(struct work_struct *work)
 	struct regmap *map = cs->regmap;
 	unsigned int st1;
 
-	if (!regmap_read(map, CS35L19_INT_STATUS_1, &st1)) {
+	mutex_lock(&cs->lock);
+	if (cs->powered && !regmap_read(map, CS35L19_INT_STATUS_1, &st1)) {
 		if (st1 & CS35L19_INT_OTW)
 			dev_warn(cs->dev, "over-temperature warning (status %02x)\n",
 				 st1);
@@ -179,120 +229,138 @@ static void cs35l19_watch(struct work_struct *work)
 				 st1 & CS35L19_INT_AMP_SHORT ? "output short" :
 							       "over-temperature shutdown",
 				 st1);
-			if (regmap_read(map, CS35L19_DIG_VOL, &cs->fault_vol))
-				cs->fault_vol = CS35L19_VOL_MUTE;
 			cs->faulted = true;
 			regmap_write(map, CS35L19_DIG_VOL, CS35L19_VOL_MUTE);
 			regmap_update_bits(map, CS35L19_PWRCTL1, CS35L19_PDN_AMP,
 					   CS35L19_PDN_AMP);
 		}
 	}
+	mutex_unlock(&cs->lock);
 	schedule_delayed_work(&cs->watch_work, msecs_to_jiffies(CS35L19_WATCH_MS));
 }
 
-/* AppleCS35L19Amp's power-on (0x80af55d4) and serial port (0x80af5be0). */
+/*
+ * AppleCS35L19Amp's power-on (0x80af55d4) and serial port (0x80af5be0), and
+ * CS35L19_updatePower (iPhone 5 iOS 8.4.1, 0x80b41678). The sequence stops
+ * at the first register write that fails. Called with cs->lock held.
+ */
 static int cs35l19_power_on(struct cs35l19 *cs)
 {
+	struct cs35l19_seq seq = { .cs = cs };
 	struct regmap *map = cs->regmap;
 	const u8 *cfg = cs->cfg;
-	unsigned int vol, st1, st2, i;
+	unsigned int st1, st2, i;
 	int ret;
 
-	ret = regmap_read(map, CS35L19_DIG_VOL, &vol);
-	if (ret)
-		return ret;
-
 	if (cs->rev >= 0xb0) {
-		regmap_write(map, 0x00, 0x99);
-		regmap_write(map, 0x45, 0x3f);
-		regmap_write(map, 0x46, cfg[16]);
-		regmap_write(map, 0x51, 0xff);
-		regmap_write(map, 0x59, 0x0a);
-		regmap_write(map, 0x6b, 0x20);
+		cs35l19_write(&seq, 0x00, 0x99);
+		cs35l19_write(&seq, 0x45, 0x3f);
+		cs35l19_write(&seq, 0x46, cfg[16]);
+		cs35l19_write(&seq, 0x51, 0xff);
+		cs35l19_write(&seq, 0x59, 0x0a);
+		cs35l19_write(&seq, 0x6b, 0x20);
 		if (cfg[18])
-			regmap_write(map, 0x54, cfg[18]);
-		regmap_write(map, 0x00, 0x00);
+			cs35l19_write(&seq, 0x54, cfg[18]);
+		cs35l19_write(&seq, 0x00, 0x00);
 	}
 	if (cfg[17]) {
-		regmap_write(map, 0x00, 0x99);
-		regmap_write(map, 0x66, cfg[17]);
-		regmap_write(map, 0x00, 0x00);
+		cs35l19_write(&seq, 0x00, 0x99);
+		cs35l19_write(&seq, 0x66, cfg[17]);
+		cs35l19_write(&seq, 0x00, 0x00);
 	}
-	regmap_write(map, CS35L19_BST_CTL1, cfg[1] & 0x3f);
-	regmap_update_bits(map, CS35L19_BST_CTL2, 0x03, cfg[2] & 0x03);
+	cs35l19_write(&seq, CS35L19_BST_CTL1, cfg[1] & 0x3f);
+	cs35l19_update(&seq, CS35L19_BST_CTL2, 0x03, cfg[2] & 0x03);
 	/*
 	 * Without a keep-alive line (the iPhone 6s Plus has none) the alive
 	 * watchdog trips (INT_STATUS_1 bit 5) and mutes the output; turn it
 	 * off the way cs35l33 does.
 	 */
 	if (!cs->keepalive) {
-		regmap_update_bits(map, CS35L19_PROTECT_CTL, 0x0c, 0x08);
-		regmap_update_bits(map, CS35L19_BST_CTL2, 0x08, 0x08);
+		cs35l19_update(&seq, CS35L19_PROTECT_CTL, 0x0c, 0x08);
+		cs35l19_update(&seq, CS35L19_BST_CTL2, 0x08, 0x08);
 	}
 
-	regmap_write(map, CS35L19_PWRCTL1, 0x80);	/* all on but the amp */
-	regmap_write(map, CS35L19_PWRCTL2, 0xf8);	/* no V/I/VP/VBST sense, TDM */
-	regmap_update_bits(map, CS35L19_CLK_CTL, 0xc0, 0x40);	/* MCLK / 2 */
-	regmap_write(map, CS35L19_BST_PEAK, cfg[0]);
-	regmap_write(map, CS35L19_DIG_VOL, CS35L19_VOL_MUTE);
-	regmap_update_bits(map, CS35L19_DAC_CTL, 0x10, 0);
-	regmap_write(map, CS35L19_CLASSD_CTL, 0x1c);	/* calibrate */
-	regmap_update_bits(map, CS35L19_ADC_CTL, 0xcf, 0xc4);
-	regmap_update_bits(map, CS35L19_AMP_CTL, 0xf0, cfg[3] & 0xf0);
+	cs35l19_write(&seq, CS35L19_PWRCTL1, 0x80);	/* all on but the amp */
+	cs35l19_write(&seq, CS35L19_PWRCTL2, 0xf8);	/* no V/I/VP/VBST sense, TDM */
+	cs35l19_update(&seq, CS35L19_CLK_CTL, 0xc0, 0x40);	/* MCLK / 2 */
+	cs35l19_write(&seq, CS35L19_BST_PEAK, cfg[0]);
+	cs35l19_write(&seq, CS35L19_DIG_VOL, CS35L19_VOL_MUTE);
+	cs35l19_update(&seq, CS35L19_DAC_CTL, 0x10, 0);
+	cs35l19_write(&seq, CS35L19_CLASSD_CTL, 0x1c);	/* calibrate */
+	cs35l19_update(&seq, CS35L19_ADC_CTL, 0xcf, 0xc4);
+	cs35l19_update(&seq, CS35L19_AMP_CTL, 0xf0, cfg[3] & 0xf0);
 	for (i = 0; i < 4; i++)
-		regmap_write(map, 0x3a + i, cfg[12 + i]);
+		cs35l19_write(&seq, 0x3a + i, cfg[12 + i]);
+	if (seq.error)
+		return seq.error;
 	usleep_range(10000, 11000);
-	regmap_write(map, CS35L19_PWRCTL1, 0x00);
+	cs35l19_write(&seq, CS35L19_PWRCTL1, 0x00);
+	if (seq.error)
+		return seq.error;
 	usleep_range(8000, 9000);
 
-	regmap_read(map, CS35L19_INT_STATUS_1, &st1);
-	regmap_read(map, CS35L19_INT_STATUS_1, &st1);
-	regmap_read(map, CS35L19_INT_STATUS_2, &st2);
-	regmap_read(map, CS35L19_INT_STATUS_2, &st2);
+	/* the first read returns the latched events, the second what persists */
+	ret = regmap_read(map, CS35L19_INT_STATUS_1, &st1);
+	if (!ret)
+		ret = regmap_read(map, CS35L19_INT_STATUS_1, &st1);
+	if (!ret)
+		ret = regmap_read(map, CS35L19_INT_STATUS_2, &st2);
+	if (!ret)
+		ret = regmap_read(map, CS35L19_INT_STATUS_2, &st2);
+	if (ret)
+		return ret;
 	if (st2 & 0x01)
 		dev_warn(cs->dev, "still powered down after power-up (status %02x %02x): no MCLK?\n",
 			 st1, st2);
 
 	for (i = 0; i < 8; i++)
-		regmap_write(map, 0x23 + i, cfg[4 + i]);
-	regmap_update_bits(map, 0x29, 0x7f, 0x14);
-	regmap_write(map, CS35L19_CLASSD_CTL, 0x14);	/* calibration done */
+		cs35l19_write(&seq, 0x23 + i, cfg[4 + i]);
+	cs35l19_update(&seq, 0x29, 0x7f, 0x14);
+	cs35l19_write(&seq, CS35L19_CLASSD_CTL, 0x14);	/* calibration done */
 
 	/* the serial port: the audio slot only, nothing sent back */
 	for (i = 0; i < 5; i++)
-		regmap_write(map, CS35L19_TX_VMON + i, 0x80);
+		cs35l19_write(&seq, CS35L19_TX_VMON + i, 0x80);
 	for (i = 0; i < 4; i++)
-		regmap_write(map, CS35L19_TX_EN1 + i, 0);
-	regmap_write(map, CS35L19_ADSP_CTL,
-		     3 | (cs->provider ? CS35L19_ADSP_PROVIDER : 0));
-	regmap_write(map, CS35L19_CLK_CTL, cs->rate_code);
+		cs35l19_write(&seq, CS35L19_TX_EN1 + i, 0);
+	cs35l19_write(&seq, CS35L19_ADSP_CTL,
+		      3 | (cs->provider ? CS35L19_ADSP_PROVIDER : 0));
+	cs35l19_write(&seq, CS35L19_CLK_CTL, cs->rate_code);
 	/* RX_AUD: [4:0] byte offset of the slot, [6:5] its width in bytes - 1 */
-	regmap_write(map, CS35L19_RX_AUD, (cs->slot * cs->slot_bytes) |
-		     ((cs->slot_bytes - 1) << 5));
-	regmap_write(map, CS35L19_RX_SPLY, 0x80);
-	regmap_write(map, CS35L19_RX_ALIVE, 0x80);
+	cs35l19_write(&seq, CS35L19_RX_AUD, (cs->slot * cs->slot_bytes) |
+		      ((cs->slot_bytes - 1) << 5));
+	cs35l19_write(&seq, CS35L19_RX_SPLY, 0x80);
+	cs35l19_write(&seq, CS35L19_RX_ALIVE, 0x80);
+	if (cs->independent_reset) {
+		/* the end of iOS's sequence on the iPhone 5 */
+		cs35l19_update(&seq, CS35L19_BST_CTL1, 0x40, 0);
+		cs35l19_update(&seq, CS35L19_BST_CTL2, 0x10, 0);
+	}
+	if (seq.error)
+		return seq.error;
 
-	return regmap_write(map, CS35L19_DIG_VOL, cs35l19_safe_vol(cs, vol));
+	/* an amp with its own reset is kept alive once it is powered */
+	if (cs->independent_reset)
+		cs35l19_alive_start(cs);
+	return regmap_write(map, CS35L19_DIG_VOL, cs35l19_safe_vol(cs, cs->volume));
 }
 
+/* Called with cs->lock held. */
 static void cs35l19_power_off(struct cs35l19 *cs)
 {
 	struct regmap *map = cs->regmap;
-	unsigned int vol;
 
-	if (regmap_read(map, CS35L19_DIG_VOL, &vol))
-		return;
-	if (cs->faulted) {
-		vol = cs->fault_vol;
-		cs->faulted = false;
-	}
+	cs->faulted = false;
 	regmap_write(map, CS35L19_DIG_VOL, CS35L19_VOL_MUTE);
 	regmap_update_bits(map, CS35L19_PWRCTL1, 0x80, 0x80);
 	regmap_write(map, CS35L19_PWRCTL2, 0xfe);
 	usleep_range(1000, 2000);
 	regmap_write(map, CS35L19_PWRCTL1, 0x87);
 	usleep_range(4000, 5000);
-	regmap_write(map, CS35L19_DIG_VOL, cs35l19_safe_vol(cs, vol));
+	/* an amp that stays out of reset shows the gain that is set */
+	if (!cs->independent_reset)
+		regmap_write(map, CS35L19_DIG_VOL,
+			     cs35l19_safe_vol(cs, cs->volume));
 }
 
 static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
@@ -318,15 +386,35 @@ static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
 			clk_put(mclk);
 			return ret;
 		}
-		cs35l19_alive_start(cs);
+		mutex_lock(&cs->lock);
+		/*
+		 * An amp with its own reset (the iPhone 5's) leaves reset only
+		 * while it is powered and gets KEEPALIVE once it is, as iOS's
+		 * CS35L19_updatePower does; amps on a shared reset (the iPad
+		 * mini's) are kept alive from before power-on.
+		 */
+		if (cs->independent_reset) {
+			gpiod_set_value_cansleep(cs->reset, 0);
+			usleep_range(2000, 3000);
+		} else {
+			cs35l19_alive_start(cs);
+		}
 		ret = cs35l19_power_on(cs);
 		if (ret) {
 			cs35l19_alive_stop(cs);
+			/* back down from wherever the sequence stopped */
+			regmap_write(cs->regmap, 0x00, 0x00);
+			cs35l19_power_off(cs);
+			if (cs->independent_reset)
+				gpiod_set_value_cansleep(cs->reset, 1);
+			mutex_unlock(&cs->lock);
 			clk_disable_unprepare(mclk);
 			clk_put(mclk);
 			return ret;
 		}
+		cs->powered = true;
 		cs->mclk = mclk;
+		mutex_unlock(&cs->lock);
 		schedule_delayed_work(&cs->watch_work,
 				      msecs_to_jiffies(CS35L19_WATCH_MS));
 		return 0;
@@ -335,8 +423,13 @@ static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
 		if (!cs->mclk)
 			return 0;
 		cancel_delayed_work_sync(&cs->watch_work);
+		mutex_lock(&cs->lock);
 		cs35l19_power_off(cs);
 		cs35l19_alive_stop(cs);
+		if (cs->independent_reset)
+			gpiod_set_value_cansleep(cs->reset, 1);
+		cs->powered = false;
+		mutex_unlock(&cs->lock);
 		clk_disable_unprepare(cs->mclk);
 		clk_put(cs->mclk);
 		cs->mclk = NULL;
@@ -351,9 +444,49 @@ static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
  */
 static const DECLARE_TLV_DB_SCALE(cs35l19_vol_tlv, -10200, 50, 0);
 
+/*
+ * The gain is kept here and written while the amp is powered: an amp with
+ * its own reset loses its registers between streams, and a fault mute must
+ * not be undone by the control. The control counts 0.5 dB steps from -102 dB.
+ */
+static int cs35l19_volume_get(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	struct cs35l19 *cs = snd_soc_component_get_drvdata(snd_kcontrol_chip(k));
+
+	mutex_lock(&cs->lock);
+	v->value.integer.value[0] = (u8)(cs->volume - 0x34);
+	mutex_unlock(&cs->lock);
+	return 0;
+}
+
+static int cs35l19_volume_put(struct snd_kcontrol *k, struct snd_ctl_elem_value *v)
+{
+	struct cs35l19 *cs = snd_soc_component_get_drvdata(snd_kcontrol_chip(k));
+	struct soc_mixer_control *mc = (struct soc_mixer_control *)k->private_value;
+	long gain = v->value.integer.value[0];
+	u8 volume = gain + 0x34;
+	int ret = 0;
+
+	if (gain < 0 || gain > mc->max)
+		return -EINVAL;
+	mutex_lock(&cs->lock);
+	if (cs->volume != volume) {
+		/* not into a fault mute, and not to an amp held in reset */
+		if (!cs->faulted && (cs->powered || !cs->independent_reset))
+			ret = regmap_write(cs->regmap, CS35L19_DIG_VOL,
+					   cs35l19_safe_vol(cs, volume));
+		if (!ret) {
+			cs->volume = volume;
+			ret = 1;
+		}
+	}
+	mutex_unlock(&cs->lock);
+	return ret;
+}
+
 static const struct snd_kcontrol_new cs35l19_controls[] = {
-	SOC_SINGLE_SX_TLV("Speaker Volume", CS35L19_DIG_VOL, 0, 0x34, 0xcc,
-			  cs35l19_vol_tlv),
+	SOC_SINGLE_EXT_TLV("Speaker Volume", SND_SOC_NOPM, 0, 0xcc, 0,
+			   cs35l19_volume_get, cs35l19_volume_put, cs35l19_vol_tlv),
 };
 
 static const struct snd_soc_dapm_widget cs35l19_widgets[] = {
@@ -366,8 +499,9 @@ static const struct snd_soc_dapm_widget cs35l19_widgets[] = {
 
 /* -102 dB (0x34) up to the actuator's -6 dB (0xf4) */
 static const struct snd_kcontrol_new cs35l19_act_controls[] = {
-	SOC_SINGLE_RANGE_TLV("Speaker Volume", CS35L19_DIG_VOL, 0, 0x34,
-			     CS35L19_ACT_VOL_MAX, 0, cs35l19_vol_tlv),
+	SOC_SINGLE_EXT_TLV("Speaker Volume", SND_SOC_NOPM, 0,
+			   CS35L19_ACT_VOL_MAX - 0x34, 0,
+			   cs35l19_volume_get, cs35l19_volume_put, cs35l19_vol_tlv),
 };
 
 static const struct snd_kcontrol_new cs35l19_haptics_switch =
@@ -520,18 +654,30 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	cs->rate_code = 0x49;
 	cs->slot = client->addr & 1;
 	cs->slot_bytes = 4;
+	mutex_init(&cs->lock);
 	INIT_DELAYED_WORK(&cs->alive_work, cs35l19_alive);
+	hrtimer_setup(&cs->alive_timer, cs35l19_alive_tick, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 	INIT_DELAYED_WORK(&cs->watch_work, cs35l19_watch);
 	cs->actuator = of_property_read_bool(dev->of_node, "apple,actuator");
+	cs->independent_reset = of_property_read_bool(dev->of_node,
+						      "cirrus,independent-reset");
 	i2c_set_clientdata(client, cs);
 
 	cs->regmap = devm_regmap_init_i2c(client, &cs35l19_regmap);
 	if (IS_ERR(cs->regmap))
 		return PTR_ERR(cs->regmap);
 
-	/* shared by both amps: out of reset, and left there */
-	cs->reset = devm_gpiod_get_optional(dev, "reset",
-					    GPIOD_OUT_LOW | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
+	/*
+	 * Shared by both amps: out of reset, and left there. An amp with a
+	 * reset line of its own holds it alone, and is out of reset only for
+	 * this probe and while it is powered.
+	 */
+	if (cs->independent_reset)
+		cs->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
+	else
+		cs->reset = devm_gpiod_get_optional(dev, "reset",
+						    GPIOD_OUT_LOW | GPIOD_FLAGS_BIT_NONEXCLUSIVE);
 	if (IS_ERR(cs->reset))
 		return dev_err_probe(dev, PTR_ERR(cs->reset), "reset GPIO\n");
 	cs->keepalive = devm_gpiod_get_optional(dev, "cirrus,keepalive",
@@ -563,11 +709,23 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 
 	if (cs->actuator) {
 		/* start low; the control and power-on keep it under the cap */
-		ret = regmap_write(cs->regmap, CS35L19_DIG_VOL,
-				   CS35L19_ACT_VOL_DEFAULT);
+		cs->volume = CS35L19_ACT_VOL_DEFAULT;
+		ret = regmap_write(cs->regmap, CS35L19_DIG_VOL, cs->volume);
 		if (ret)
 			return ret;
+	} else {
+		unsigned int vol;
+
+		ret = regmap_read(cs->regmap, CS35L19_DIG_VOL, &vol);
+		if (ret)
+			return ret;
+		cs->volume = cs35l19_safe_vol(cs, vol);
+		/* the control has no step for the mute code */
+		if (cs->volume == CS35L19_VOL_MUTE)
+			cs->volume = 0x34;
 	}
+	if (cs->independent_reset)
+		gpiod_set_value_cansleep(cs->reset, 1);
 
 	return devm_snd_soc_register_component(dev, cs->actuator ?
 					       &cs35l19_act_component :
@@ -580,6 +738,7 @@ static void cs35l19_i2c_remove(struct i2c_client *client)
 	struct cs35l19 *cs = i2c_get_clientdata(client);
 
 	cancel_delayed_work_sync(&cs->watch_work);
+	hrtimer_cancel(&cs->alive_timer);
 	cancel_delayed_work_sync(&cs->alive_work);
 }
 
