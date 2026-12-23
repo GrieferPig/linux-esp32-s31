@@ -1352,9 +1352,9 @@
 			reg-names = "isp", "isp-hi", "pmgr-refclk";
 			interrupt-parent = <&aic>;
 			interrupts = <AIC_IRQ 153 IRQ_TYPE_LEVEL_HIGH>;
-			power-domains = <&ps_isp_c8>, <&ps_ispsens0>, <&ps_ispsens1>,
-					<&ps_ispsens2>, <&ps_isp_sys>;
-			power-domain-names = "sys", "sens0", "sens1", "sens2", "bus";
+			power-domains = <&ps_isp_sys>, <&ps_ispsens0>, <&ps_ispsens1>,
+					<&ps_ispsens2>, <&ps_isp_c8>;
+			power-domain-names = "bus", "sens0", "sens1", "sens2", "sys";
 			iommus = <&dart_isp0 0>, <&dart_isp1 0>, <&dart_isp2 0>;
 			status = "disabled";
 		};

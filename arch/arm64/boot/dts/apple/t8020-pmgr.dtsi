@@ -837,102 +837,31 @@
 		label = "isp_sys";
 		power-domains = <&ps_rmx>;
 		/*
-		 * iBoot leaves it off with the device-disable bit set (0x700,
-		 * seen on the iPhone XR), and the ISP's DARTs read their
-		 * registers first thing in their probe.
+		 * AppleT8020PMGR pairs ISP_SYS (0x803a0) with ISP_C0 (0x84000)
+		 * and gates the bus with DEV_DISABLE across transitions:
+		 * power-on raises 0x803a0 with DEV_DISABLE, raises 0x84000,
+		 * then clears DEV_DISABLE; power-off sets DEV_DISABLE, drains
+		 * BIT(11), drops 0x84000, then drops 0x803a0.
 		 */
 		apple,bus-enable;
+		apple,paired-pwrstate = <0x84000>;
 	};
 
 	/*
-	 * The ISP's own power states, which iOS switches on one after another
-	 * behind ISP_SYS. The next one, 0x84048, is the AHFD block's: iOS
-	 * leaves it off on boards without one (ADT isp cam-ahfd-available),
-	 * such as the XR, and it is left out here. Chained, so they go on in
-	 * this order and off in reverse.
-	 *
-	 * Their probe touches only their own register, and nothing powers
-	 * them on before a board enables its ISP.
+	 * The ISP's own core power states (0x84008..0x84040; 0x84000 is paired
+	 * with ISP_SYS above, and 0x84048 is AHFD, left off when absent).
+	 * AppleH10CamIn uses an asymmetric on/off order: c5 (0x84028) must
+	 * power on AFTER c1..c4, yet power off LAST (after c4..c1).
 	 */
-	ps_isp_c0: power-controller@84000 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84000 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c0";
-		power-domains = <&ps_isp_sys>;
-	};
-
-	ps_isp_c1: power-controller@84008 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84008 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c1";
-		power-domains = <&ps_isp_c0>;
-	};
-
-	ps_isp_c2: power-controller@84010 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84010 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c2";
-		power-domains = <&ps_isp_c1>;
-	};
-
-	ps_isp_c3: power-controller@84018 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84018 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c3";
-		power-domains = <&ps_isp_c2>;
-	};
-
-	ps_isp_c4: power-controller@84020 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84020 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c4";
-		power-domains = <&ps_isp_c3>;
-	};
-
-	ps_isp_c5: power-controller@84028 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84028 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c5";
-		power-domains = <&ps_isp_c4>;
-	};
-
-	ps_isp_c6: power-controller@84030 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84030 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c6";
-		power-domains = <&ps_isp_c5>;
-	};
-
-	ps_isp_c7: power-controller@84038 {
-		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
-		reg = <0x84038 4>;
-		#power-domain-cells = <0>;
-		#reset-cells = <0>;
-		label = "isp_c7";
-		power-domains = <&ps_isp_c6>;
-	};
-
 	ps_isp_c8: power-controller@84040 {
 		compatible = "apple,t8020-pmgr-pwrstate", "apple,pmgr-pwrstate";
 		reg = <0x84040 4>;
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "isp_c8";
-		power-domains = <&ps_isp_c7>;
+		power-domains = <&ps_isp_sys>;
+		apple,on-seq  = <0x84008 0x84010 0x84018 0x84020 0x84028 0x84030 0x84038 0x84040>;
+		apple,off-seq = <0x84040 0x84038 0x84030 0x84020 0x84018 0x84010 0x84008 0x84028>;
 	};
 
 	ps_venc_sys: power-controller@803a8 {
