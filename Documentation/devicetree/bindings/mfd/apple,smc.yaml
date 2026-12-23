@@ -50,6 +50,13 @@ properties:
     maxItems: 1
     description: SMC CPU power domain
 
+  apple,home-button:
+    type: boolean
+    description:
+      The device has a Home button, which the SMC reports as button event
+      0x06. Without this property, 0x06 is the combined Touch ID and power
+      button of MacBooks.
+
   gpio:
     $ref: /schemas/gpio/apple,smc-gpio.yaml
 
