@@ -1,0 +1,85 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/maxim,max98728.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Maxim MAX98728 smart speaker amplifier
+
+maintainers:
+  - GrieferPig <grieferpig@163.com>
+
+description: |
+  The Maxim MAX98728 is an I2C-controlled smart speaker amplifier used in
+  Apple A12 iPads such as the iPad Air 3 (J217). Audio samples arrive over
+  a shared TDM link while mode, path, protection and speaker tuning tables
+  are supplied from device tree.
+
+properties:
+  compatible:
+    const: maxim,max98728
+
+  reg:
+    maxItems: 1
+
+  reset-gpios:
+    maxItems: 1
+    description: Optional active-low hardware reset line (may be shared).
+
+  "#sound-dai-cells":
+    const: 0
+
+  sound-name-prefix: true
+
+  apple,rx-slot:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: TDM receive slot assigned to this amplifier.
+
+  apple,tdm-config:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 12
+    maxItems: 12
+    description: 12-byte TDM and PCM mode register table from the Apple DT.
+
+  apple,path-config:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 16
+    maxItems: 16
+    description: 16-byte signal path register table from the Apple DT.
+
+  apple,bde-config:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 32
+    maxItems: 32
+    description: 32-byte brownout/excursion protection register table.
+
+  apple,speaker-config:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 20
+    maxItems: 20
+    description: 20-byte speaker tuning register table from the Apple DT.
+
+required:
+  - compatible
+  - reg
+  - "#sound-dai-cells"
+
+additionalProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        amplifier@3a {
+            compatible = "maxim,max98728";
+            reg = <0x3a>;
+            reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_LOW>;
+            #sound-dai-cells = <0>;
+            sound-name-prefix = "Left";
+            apple,rx-slot = <0>;
+        };
+    };
