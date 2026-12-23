@@ -628,8 +628,9 @@ config CLK_DIVIDER_KUNIT_TEST
 
 config S5L8940X_PMGR_CLK
 	tristate "Apple S5L8940X (A5) PMGR clock driver"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on OF
-	default y
+	default ARCH_APPLE_S5L
 	help
 	  PMGR clock gate + touch-clock (Cmwp) controller for Apple A5 SoC.
 

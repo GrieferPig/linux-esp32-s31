@@ -217,6 +217,7 @@ config MTD_VIRT_CONCAT
 
 config MTD_APPLE_SFTL
 	tristate "Apple PPN VFL/SwissPPNFTL translation"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST || KUNIT
 	depends on BLOCK
 	select CRC32
 	help

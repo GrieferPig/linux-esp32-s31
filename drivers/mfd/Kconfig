@@ -1669,11 +1669,6 @@ config STMPE_SPI
 	depends on SPI_MASTER
 	help
 	  This is used to enable SPI interface of STMPE
-config MFD_APPLE_PMU_I2C
-	tristate "Apple I2C PMU (Dialog D2333 / Chestnut)"
-	depends on I2C && OF
-	select REGMAP_I2C
-	default y
 endmenu
 
 config MFD_SUN6I_PRCM
@@ -2470,11 +2465,6 @@ config MCP_UCB1200_TS
 	tristate "Touchscreen interface support"
 	depends on MCP_UCB1200 && INPUT
 
-config MFD_APPLE_PMU_I2C
-	tristate "Apple I2C PMU (Dialog D2333 / Chestnut)"
-	depends on I2C && OF
-	select REGMAP_I2C
-	default y
 endmenu
 
 config MFD_VEXPRESS_SYSREG
@@ -2633,8 +2623,10 @@ config MFD_MAX7360
 
 config MFD_APPLE_PMU_I2C
 	tristate "Apple I2C PMU (Dialog D2333 / Chestnut)"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on I2C && OF
 	select REGMAP_I2C
-	default y
+	default ARCH_APPLE_S5L
+
 endmenu
 endif

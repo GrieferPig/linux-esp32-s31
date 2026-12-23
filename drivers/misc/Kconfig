@@ -639,6 +639,7 @@ source "drivers/misc/rp1/Kconfig"
 source "drivers/misc/issei/Kconfig"
 config APPLE_H2FMI_RO
 	bool "Apple S5L8945X H2FMI / PPN NAND"
+	depends on ARCH_APPLE_S5L
 	depends on ARM && OF && MTD=y
 	help
 	  A driver for the flash controller of the Apple A5X (S5L8945X) and

@@ -277,7 +277,7 @@ config MTD_APPLE_H2FMI_FAULT_INJECT
 config MTD_APPLE_H2FMI_KUNIT_TEST
 	tristate "KUnit tests for Apple H2FMI PPN geometry" if !KUNIT_ALL_TESTS
 	depends on KUNIT
-	default KUNIT_ALL_TESTS
+	default KUNIT_ALL_TESTS if ARCH_APPLE_S5L
 	help
 	  Test PPN parameter parsing, erase row bounds and page-status handling.
 	  Both measured PPN package profiles are covered.

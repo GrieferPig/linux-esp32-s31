@@ -1616,6 +1616,7 @@ config I2C_VIRTIO
 
 config I2C_S5L8940X
 	tristate "Apple S5L8940X (A5) I2C controller"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on OF
-	default y
+	default ARCH_APPLE_S5L
 endmenu

@@ -1413,8 +1413,10 @@ config SPI_LOOPBACK_TEST
 
 config SPI_S5L8940X
 	tristate "Apple S5L8940X (A5) SPI controller"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on OF
-	default y
+	default ARCH_APPLE_S5L
+
 endif # SPI_MASTER
 
 #
@@ -1450,10 +1452,6 @@ config SPI_SLAVE_MT27XX
 	  say Y or M here.If you are not sure, say N.
 	  SPI slave drivers for Mediatek MT27XX series ARM SoCs.
 
-config SPI_S5L8940X
-	tristate "Apple S5L8940X (A5) SPI controller"
-	depends on OF
-	default y
 endif # SPI_SLAVE
 
 config SPI_DYNAMIC
@@ -1476,8 +1474,4 @@ config SPI_OFFLOAD_TRIGGER_PWM
 
 endif # SPI_OFFLOAD
 
-config SPI_S5L8940X
-	tristate "Apple S5L8940X (A5) SPI controller"
-	depends on OF
-	default y
 endif # SPI

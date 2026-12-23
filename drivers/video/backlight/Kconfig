@@ -524,6 +524,7 @@ config BACKLIGHT_APPLE_PMU_WLED
 
 config BACKLIGHT_APPLE_LM3534
 	tristate "Apple TI LM3534 + DWI backlight (iPhone 5 / N42)"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on I2C && OF
 	select REGMAP_I2C
 	help
