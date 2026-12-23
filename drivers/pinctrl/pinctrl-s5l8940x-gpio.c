@@ -277,7 +277,7 @@ static int apple_s5l8940x_gpio_gpio_get(struct gpio_chip *chip, unsigned offset)
     return !!(reg & REG_GPIOx_DATA);
 }
 
-static void apple_s5l8940x_gpio_gpio_set(struct gpio_chip *chip, unsigned offset, int value)
+static int apple_s5l8940x_gpio_gpio_set(struct gpio_chip *chip, unsigned offset, int value)
 {
     struct apple_s5l8940x_gpio_pinctrl *pctl = gpiochip_get_data(chip);
 
@@ -286,6 +286,8 @@ static void apple_s5l8940x_gpio_gpio_set(struct gpio_chip *chip, unsigned offset
     else
         pctl->pin_cfgs[offset].stat &= ~PINCFG_STAT_OUTVAL;
     apple_s5l8940x_gpio_refresh_reg(pctl, offset);
+
+    return 0;
 }
 
 static int apple_s5l8940x_gpio_gpio_direction_input(struct gpio_chip *chip, unsigned offset)
