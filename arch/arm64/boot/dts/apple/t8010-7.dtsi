@@ -329,6 +329,11 @@
 	apple,has-baseband;
 	status = "okay";
 
+	/* The Home button's haptics, a part of the Taptic Engine's start */
+	aop_button: aop-button {
+		compatible = "apple,t8010-aop-button";
+	};
+
 	/*
 	 * The loudspeaker service: the MCLK and enable of the top amplifier
 	 * and the Maggie FPGA, and the AOP's own amplifiers. Their
@@ -572,6 +577,7 @@
 		clocks = <&aop_spuapp 0>, <&aop_spuapp 1>;
 		clock-names = "mclk", "enable";
 		apple,spuapp = <&aop_spuapp>;
+		apple,aop-button = <&aop_button>;
 		firmware-name = "apple/maggie-t8010.bin";
 		#sound-dai-cells = <0>;
 	};
@@ -602,12 +608,14 @@
 		compatible = "simple-audio-card";
 		simple-audio-card,name = "iPhone 7";
 		simple-audio-card,widgets = "Speaker", "Speaker",
-					    "Speaker", "Earpiece";
+					    "Speaker", "Earpiece",
+					    "Speaker", "Taptic Engine";
 		simple-audio-card,routing = "Top PDMIN", "PDMOUT",
 					    "Top TDMIN", "TDMOUT",
 					    "Earpiece", "Top SPK",
 					    "Speaker", "Top SPK",
-					    "Speaker", "BOTSPK";
+					    "Speaker", "BOTSPK",
+					    "Taptic Engine", "TAPTIC";
 		simple-audio-card,aux-devs = <&speaker_top>;
 		#address-cells = <1>;
 		#size-cells = <0>;
@@ -633,8 +641,12 @@
 			bitclock-master = <&maggie_dai>;
 			frame-master = <&maggie_dai>;
 
+			/* slots 0 and 1: the speakers, 2: the Taptic Engine */
 			cpu {
 				sound-dai = <&mca1>;
+				dai-tdm-slot-num = <15>;
+				dai-tdm-slot-width = <16>;
+				dai-tdm-slot-tx-mask = <1 1 1>;
 			};
 
 			maggie_dai: codec {
