@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only OR MIT
 /*
- * Apple "Maggie" FPGA: the iPhone 7's loudspeaker frame
+ * Apple "Maggie" FPGA: the iPhone 7's loudspeaker frame and Taptic Engine
  *
  * The iPhone 7's loudspeakers and Taptic Engine sit behind a Lattice iCE5LP4K
  * FPGA ("Maggie") on SPI1 chip select 1. It provides the TDM clocks of MCA1
@@ -8,6 +8,16 @@
  * 48 kHz) and passes the bottom speaker's slot to its amplifier, a CS35L25
  * that the Always-On Processor drives, and the top speaker's slot to the
  * CS35L26 on the AP's I2C bus.
+ *
+ * The Taptic Engine is a servo that runs in the FPGA: each sample of the
+ * frame's third slot is a position, and the FPGA drives the actuator there
+ * through a third amplifier ("arc", another CS35L25 of the AOP), as long as
+ * the position sensor sends it samples. It needs the unit's calibration of
+ * that sensor and its coefficients, which the bootloader copies from Apple's
+ * device tree. The AOP takes part in the start of that amplifier, so its
+ * button service has to know that the FPGA runs. The FPGA latches faults and
+ * then ignores the third slot until MAGGIE_REG_FAULT is written, so that is
+ * done each time the amplifier comes up, as iOS does.
  *
  * The FPGA has no flash. Its bitstream is the payload of the restore image's
  * Firmware/Maggie/AppleMaggieFirmwareImage.im4p, and it is loaded the way
@@ -32,6 +42,7 @@
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/slab.h>
+#include <linux/soc/apple/aop-haptics.h>
 #include <linux/soc/apple/aop-spuapp.h>
 #include <linux/spi/spi.h>
 #include <linux/unaligned.h>
@@ -42,7 +53,27 @@
 #define MAGGIE_REG_VERSION	0x7000
 #define MAGGIE_REG_ID		0x7002
 #define MAGGIE_ID		0x2e8b
+#define MAGGIE_REG_FAULT	0x7050	/* any write clears it */
+#define MAGGIE_FAULT_STOPPED	BIT(15)
 #define MAGGIE_REG_HZ		4000000
+
+/* apple,maggie-coefficients: the registers from 0 on, le16 */
+#define MAGGIE_COEFF_WORDS	256
+#define MAGGIE_COEFF_LEN	(MAGGIE_COEFF_WORDS * 2)
+
+/* apple,maggie-calibration: the position sensor's record, le16 */
+#define MAGGIE_CAL_LEN		0x250
+#define MAGGIE_CAL_MAGIC	0x76696265
+#define MAGGIE_CAL_TABLE	0x44
+#define MAGGIE_CAL_TABLE_WORDS	256
+#define MAGGIE_CAL_R27		0x248
+#define MAGGIE_CAL_R18		0x24a
+#define MAGGIE_CAL_SUM		0x24e	/* of the bytes before it, negated */
+#define MAGGIE_REG_CAL_TABLE	0x1000
+#define MAGGIE_REG_CAL_27	0x27
+#define MAGGIE_REG_CAL_18	0x18
+
+#define MAGGIE_ACT_TRIES	3	/* failed starts in a row */
 #define MAGGIE_LOAD_TRIES	5
 #define MAGGIE_FW_WAITS		60	/* seconds for the root file system */
 
@@ -52,6 +83,10 @@ struct maggie {
 	struct gpio_desc *reset, *cdone;
 	struct clk *mclk, *enable;
 	struct apple_spuapp *spuapp;
+	struct apple_aop_haptics *button;	/* or NULL */
+	const u8 *coeff, *cal;		/* the Taptic Engine's, or both NULL */
+	bool act_on;
+	unsigned int act_fails;
 	const char *fw_name;
 	struct mutex lock;		/* loading the FPGA */
 	struct delayed_work load_work;
@@ -152,6 +187,80 @@ static int maggie_read(struct maggie *mg, u16 addr, u16 *val)
 	return ret;
 }
 
+static int maggie_write(struct maggie *mg, u16 addr, u16 val)
+{
+	u8 tx[5] = { addr >> 8, addr & 0xff, 0, val >> 8, val & 0xff };
+	struct spi_transfer t = {
+		.tx_buf = tx, .len = sizeof(tx), .speed_hz = MAGGIE_REG_HZ,
+	};
+
+	return spi_sync_transfer(mg->spi, &t, 1);
+}
+
+static int maggie_write_table(struct maggie *mg, u16 addr, const u8 *le16, unsigned int words)
+{
+	unsigned int i;
+	int ret = 0;
+
+	for (i = 0; !ret && i < words; i++)
+		ret = maggie_write(mg, addr + i, get_unaligned_le16(le16 + 2 * i));
+	return ret;
+}
+
+/* The Taptic Engine's registers, in the order of iOS */
+static int maggie_write_cal(struct maggie *mg)
+{
+	static const struct {
+		u16 addr, val;
+	} setup[] = {
+		{ 0x6001, 0 }, { 0x46, 0xffff }, { 0x47, 1 }, { 0x48, 1 }, { 0x49, 3 },
+		{ 0x3000, 0xff }, { 0x3001, 0xff },
+	};
+	unsigned int i;
+	int ret;
+
+	ret = maggie_write_table(mg, 0, mg->coeff, MAGGIE_COEFF_WORDS);
+	for (i = 0; !ret && i < ARRAY_SIZE(setup); i++)
+		ret = maggie_write(mg, setup[i].addr, setup[i].val);
+	ret = ret ?: maggie_write_table(mg, MAGGIE_REG_CAL_TABLE, mg->cal + MAGGIE_CAL_TABLE,
+					MAGGIE_CAL_TABLE_WORDS);
+	ret = ret ?: maggie_write(mg, MAGGIE_REG_CAL_27,
+				  get_unaligned_le16(mg->cal + MAGGIE_CAL_R27));
+	return ret ?: maggie_write(mg, MAGGIE_REG_CAL_18,
+				   get_unaligned_le16(mg->cal + MAGGIE_CAL_R18));
+}
+
+/* Without a valid calibration the actuator stays off; the speakers do not need it. */
+static void maggie_get_cal(struct maggie *mg)
+{
+	struct device_node *np = mg->dev->of_node;
+	const u8 *coeff, *cal;
+	int coeff_len, cal_len;
+	unsigned int i;
+	u16 sum;
+
+	coeff = of_get_property(np, "apple,maggie-coefficients", &coeff_len);
+	cal = of_get_property(np, "apple,maggie-calibration", &cal_len);
+	if (!coeff || !cal) {
+		dev_info(mg->dev, "no Taptic Engine calibration\n");
+		return;
+	}
+	if (coeff_len != MAGGIE_COEFF_LEN || cal_len != MAGGIE_CAL_LEN ||
+	    get_unaligned_le32(cal) != MAGGIE_CAL_MAGIC) {
+		dev_warn(mg->dev, "unknown Taptic Engine calibration\n");
+		return;
+	}
+	sum = get_unaligned_le16(cal + MAGGIE_CAL_SUM);
+	for (i = 0; i < MAGGIE_CAL_SUM; i++)
+		sum += cal[i];
+	if (sum) {
+		dev_warn(mg->dev, "Taptic Engine calibration checksum\n");
+		return;
+	}
+	mg->coeff = coeff;
+	mg->cal = cal;
+}
+
 static void maggie_load_work(struct work_struct *work)
 {
 	struct maggie *mg = container_of(to_delayed_work(work), struct maggie, load_work);
@@ -248,13 +357,81 @@ static int maggie_bottom_event(struct snd_soc_dapm_widget *w, struct snd_kcontro
 								     APPLE_SPUAPP_AMP_OFF);
 }
 
+static int maggie_actuator_on(struct maggie *mg)
+{
+	u16 fault = 0;
+	int ret;
+
+	/* the enable resets the FPGA's registers */
+	ret = maggie_write_cal(mg);
+	if (ret)
+		return ret;
+	ret = apple_aop_haptics_set(mg->button, true);
+	if (ret)
+		return ret;
+	ret = apple_spuapp_amp_state(mg->spuapp, "arc", APPLE_SPUAPP_AMP_PLAY);
+	if (ret)
+		goto off;
+	/* normal here: the FPGA ran without the calibration or the sensor */
+	ret = maggie_read(mg, MAGGIE_REG_FAULT, &fault);
+	if (ret)
+		goto off;
+	dev_dbg(mg->dev, "faults %#06x\n", fault);
+	ret = maggie_write(mg, MAGGIE_REG_FAULT, 0);
+	if (ret)
+		goto off;
+	return 0;
+off:
+	apple_spuapp_amp_state(mg->spuapp, "arc", APPLE_SPUAPP_AMP_OFF);
+	apple_aop_haptics_set(mg->button, false);
+	return ret;
+}
+
+/* The Taptic Engine. The speakers share its stream: they play on without it. */
+static int maggie_actuator_event(struct snd_soc_dapm_widget *w, struct snd_kcontrol *kc,
+				 int event)
+{
+	struct maggie *mg = snd_soc_component_get_drvdata(snd_soc_dapm_to_component(w->dapm));
+	u16 fault = 0;
+	int ret;
+
+	if (SND_SOC_DAPM_EVENT_ON(event)) {
+		/* a start that fails, as without the position sensor, delays the speakers */
+		if (!mg->cal || !mg->button || mg->act_fails >= MAGGIE_ACT_TRIES)
+			return 0;
+		ret = maggie_actuator_on(mg);
+		if (ret)
+			dev_err(mg->dev, "Taptic Engine: %d%s\n", ret,
+				++mg->act_fails < MAGGIE_ACT_TRIES ? "" : ", not tried again");
+		else
+			mg->act_fails = 0;
+		mg->act_on = !ret;
+		return 0;
+	}
+	if (!mg->act_on)
+		return 0;
+	mg->act_on = false;
+	if (!maggie_read(mg, MAGGIE_REG_FAULT, &fault) && (fault & MAGGIE_FAULT_STOPPED))
+		dev_warn_once(mg->dev, "the Taptic Engine had stopped, faults %#06x\n", fault);
+	ret = apple_spuapp_amp_state(mg->spuapp, "arc", APPLE_SPUAPP_AMP_OFF);
+	apple_aop_haptics_set(mg->button, false);
+	return ret;
+}
+
+static const struct snd_kcontrol_new maggie_actuator_switch =
+	SOC_DAPM_SINGLE_VIRT("Switch", 1);
+
 static const struct snd_soc_dapm_widget maggie_widgets[] = {
 	SND_SOC_DAPM_AIF_IN("TDM RX", "Speaker Playback", 0, SND_SOC_NOPM, 0, 0),
 	SND_SOC_DAPM_PGA_E("Frame", SND_SOC_NOPM, 0, 0, NULL, 0, maggie_frame_event,
 			   SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
 	SND_SOC_DAPM_OUT_DRV_E("Bottom Amp", SND_SOC_NOPM, 0, 0, NULL, 0, maggie_bottom_event,
 			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_SWITCH("Taptic Haptics", SND_SOC_NOPM, 0, 0, &maggie_actuator_switch),
+	SND_SOC_DAPM_OUT_DRV_E("Taptic Amp", SND_SOC_NOPM, 0, 0, NULL, 0, maggie_actuator_event,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
 	SND_SOC_DAPM_OUTPUT("BOTSPK"),
+	SND_SOC_DAPM_OUTPUT("TAPTIC"),
 	SND_SOC_DAPM_OUTPUT("TDMOUT"),
 };
 
@@ -262,6 +439,9 @@ static const struct snd_soc_dapm_route maggie_routes[] = {
 	{ "Frame", NULL, "TDM RX" },
 	{ "Bottom Amp", NULL, "Frame" },
 	{ "BOTSPK", NULL, "Bottom Amp" },
+	{ "Taptic Haptics", "Switch", "Frame" },
+	{ "Taptic Amp", NULL, "Taptic Haptics" },
+	{ "TAPTIC", NULL, "Taptic Amp" },
 	{ "TDMOUT", NULL, "Frame" },
 };
 
@@ -279,7 +459,7 @@ static struct snd_soc_dai_driver maggie_dai = {
 	.playback = {
 		.stream_name = "Speaker Playback",
 		.channels_min = 2,
-		.channels_max = 2,
+		.channels_max = 3,	/* the haptics layout, see s8000-mca */
 		.rates = SNDRV_PCM_RATE_48000,
 		.formats = SNDRV_PCM_FMTBIT_S16_LE,
 	},
@@ -306,6 +486,9 @@ static int maggie_probe(struct spi_device *spi)
 	mg->spuapp = devm_apple_spuapp_get(dev);
 	if (IS_ERR(mg->spuapp))
 		return dev_err_probe(dev, PTR_ERR(mg->spuapp), "AOP SPUApp service\n");
+	mg->button = devm_apple_aop_haptics_get(dev);
+	if (IS_ERR(mg->button))
+		return dev_err_probe(dev, PTR_ERR(mg->button), "AOP button service\n");
 	mg->mclk = devm_clk_get(dev, "mclk");
 	if (IS_ERR(mg->mclk))
 		return dev_err_probe(dev, PTR_ERR(mg->mclk), "MCLK\n");
@@ -320,6 +503,7 @@ static int maggie_probe(struct spi_device *spi)
 	if (IS_ERR(mg->cdone))
 		return dev_err_probe(dev, PTR_ERR(mg->cdone), "CDONE GPIO\n");
 
+	maggie_get_cal(mg);
 	ret = devm_snd_soc_register_component(dev, &maggie_component, &maggie_dai, 1);
 	if (ret)
 		return ret;
@@ -357,5 +541,5 @@ static struct spi_driver maggie_driver = {
 };
 module_spi_driver(maggie_driver);
 
-MODULE_DESCRIPTION("Apple Maggie FPGA (iPhone 7 loudspeakers)");
+MODULE_DESCRIPTION("Apple Maggie FPGA (iPhone 7 loudspeakers and Taptic Engine)");
 MODULE_LICENSE("Dual MIT/GPL");
