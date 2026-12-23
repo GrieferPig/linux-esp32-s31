@@ -12,6 +12,7 @@
 #include <linux/mfd/core.h>
 #include <linux/mfd/macsmc.h>
 #include <linux/module.h>
+#include <linux/of.h>
 #include <linux/reboot.h>
 
 /**
@@ -22,7 +23,7 @@
  * @nb: Notifier block used for incoming events from SMC (e.g. button pressed down)
  * @wakeup_mode: Set to true when system is suspended and power button events should wake it
  * @force_shutdown: True if force reset should shutdown, false if system should restart
- * @have_home: True if the SMC has a Home button (key bMEN), which then sends BTN_TOUCHID
+ * @have_home: True if the device has a Home button (apple,home-button), sent as BTN_TOUCHID
  */
 struct macsmc_input {
 	struct device *dev;
@@ -53,8 +54,8 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 	switch (button) {
 	case BTN_TOUCHID:
 		/*
-		 * Boards with a Home button (iPad 8: Touch ID in the Home button,
-		 * SMC key bMEN) send it as 0x06 and the power button as 0x01.
+		 * Devices with a Home button (the A12 iPads: Touch ID in the Home
+		 * button) send it as 0x06 and the power button as 0x01.
 		 */
 		if (smcin->have_home) {
 			pm_wakeup_dev_event(smcin->dev, 0, (smcin->wakeup_mode && state));
@@ -157,7 +158,8 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	have_volup = apple_smc_key_exists(smc, SMC_KEY(bVUP));
 	have_voldown = apple_smc_key_exists(smc, SMC_KEY(bVDN));
 	have_mute = apple_smc_key_exists(smc, SMC_KEY(bRIN));
-	have_home = apple_smc_key_exists(smc, SMC_KEY(bMEN));
+	have_home = of_property_read_bool(pdev->dev.parent->of_node,
+					  "apple,home-button");
 	if (!have_lid && !have_power && !have_volup && !have_voldown
 	    && !have_mute && !have_home)
 		return -ENODEV;
@@ -244,7 +246,7 @@ static int macsmc_input_probe(struct platform_device *pdev)
 			input_report_key(smcin->input, KEY_MUTE, val & 1);
 	}
 
-	if (have_home) {
+	if (have_home && apple_smc_key_exists(smc, SMC_KEY(bMEN))) {
 		u32 val;
 
 		error = apple_smc_read_u32(smc, SMC_KEY(bMEN), &val);
