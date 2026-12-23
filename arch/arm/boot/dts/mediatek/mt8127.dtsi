@@ -387,6 +387,9 @@
 			pinctrl-names = "default", "state_uhs";
 			pinctrl-0 = <&mmc0_pins_default>;
 			pinctrl-1 = <&mmc0_pins_uhs>;
+			/* MSDC0's pin states wire DAT0-DAT7: the eMMC port is 8 bits wide. */
+			bus-width = <8>;
+			cap-mmc-highspeed;
 		};
 
 		/* The second MUSB controller, a host port (Amazon's "USB11"). */
