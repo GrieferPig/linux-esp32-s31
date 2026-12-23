@@ -803,8 +803,8 @@ static snd_pcm_uframes_t s5l_pcm_pointer(struct snd_soc_component *component,
 			       s5l_dma_pos(s5l_dir_of(component, substream)));
 }
 
-static int s5l_pcm_construct(struct snd_soc_component *component,
-			     struct snd_soc_pcm_runtime *rtd)
+static int s5l_pcm_new(struct snd_soc_component *component,
+		       struct snd_soc_pcm_runtime *rtd)
 {
 	return snd_pcm_set_managed_buffer_all(rtd->pcm, SNDRV_DMA_TYPE_DEV,
 					      component->dev, 128 * 1024,
@@ -820,7 +820,7 @@ static const struct snd_soc_component_driver s5l_component = {
 	.prepare = s5l_pcm_prepare,
 	.trigger = s5l_pcm_trigger,
 	.pointer = s5l_pcm_pointer,
-	.pcm_construct = s5l_pcm_construct,
+	.pcm_new = s5l_pcm_new,
 };
 
 static struct snd_soc_dai_driver s5l_dai = {
@@ -1038,8 +1038,7 @@ static int s5l_audio_probe(struct platform_device *pdev)
 		d->cmds = dmam_alloc_coherent(dev, 32 * CDMA_MAX_CMDS, &d->cmds_dma, GFP_KERNEL);
 		if (!d->cmds)
 			return -ENOMEM;
-		hrtimer_init(&d->timer, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
-		d->timer.function = s5l_tick;
+		hrtimer_setup(&d->timer, s5l_tick, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 	}
 
 	init.name = a->v->mclk_name;
