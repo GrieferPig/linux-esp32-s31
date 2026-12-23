@@ -127,8 +127,6 @@ static struct inode *decmpfs_rsrc_inode(struct inode *inode)
 		return ERR_PTR(-ENOMEM);
 	hip = HFSPLUS_I(rsrc);
 	rsrc->i_ino = inode->i_ino;
-	INIT_LIST_HEAD(&hip->open_dir_list);
-	spin_lock_init(&hip->open_dir_lock);
 	mutex_init(&hip->extents_lock);
 	hip->extent_state = 0;
 	hip->flags = 0;
@@ -284,7 +282,7 @@ static int hfsplus_decmpfs_read_folio(struct file *file, struct folio *folio)
 	}
 	mutex_unlock(&d->lock);
 	if (err)
-		pr_warn_ratelimited("hfsplus: inode %lu: compressed data unreadable (%d)\n",
+		pr_warn_ratelimited("hfsplus: inode %llu: compressed data unreadable (%d)\n",
 				    inode->i_ino, err);
 	else
 		folio_mark_uptodate(folio);
@@ -404,7 +402,7 @@ void hfsplus_decmpfs_init(struct inode *inode)
 	inode->i_fop = &hfsplus_decmpfs_file_operations;
 	return;
 fail:
-	pr_warn_ratelimited("hfsplus: inode %lu: compressed (type %u), left unreadable (%d)\n",
+	pr_warn_ratelimited("hfsplus: inode %llu: compressed (type %u), left unreadable (%d)\n",
 			    inode->i_ino, d ? d->type : 0, err);
 	if (d)
 		decmpfs_free(d);
