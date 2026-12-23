@@ -1,0 +1,32 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Amazon Fire TV Stick, 2nd generation (tank), started from its eMMC:
+ * the preloader starts Amazon's TrustZone OS, which starts the LK boot
+ * loader in the normal world, which starts Linux.
+ */
+
+#include "mt8127-amazon-tank.dts"
+
+/*
+ * The TrustZone OS starts the secondary cores, as mainline's MT8127 TZ
+ * method expects: jump address at 0x80002000 + 0x3fc.
+ */
+&cpus {
+	enable-method = "mediatek,mt81xx-tz-smp";
+};
+
+/ {
+	reserved-memory {
+		/*
+		 * The TrustZone OS's memory, at the top of DRAM. The preloader
+		 * places it there with the size the TEE image's header asks
+		 * for (header offset 0x23c), and takes it off the DRAM size it
+		 * passes on: 0x6a00000 in the tz image of Fire OS 5.2.9.5
+		 * (688805020). Another TEE version may ask for another size.
+		 */
+		trustzone@b9600000 {
+			reg = <0 0xb9600000 0 0x6a00000>;
+			no-map;
+		};
+	};
+};
