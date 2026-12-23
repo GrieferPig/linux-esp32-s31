@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/sound/apple,s5l8940x-audio.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple A5 to A6X audio port with its CDMA channel
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description:
+  The audio output of the 32-bit Apple SoCs, as one device. Samples leave
+  through the MCA0 port (iPad mini 1, iPhone 5, iPad 4) or the I2S0 port
+  (iPad 2, iPad 3), fed by a channel of the CDMA engine and clocked by
+  numerically controlled oscillators in the power manager. A second I2S port
+  makes the master clock of the speaker amplifiers, which the node offers as
+  a clock. The node is also the sound card's CPU DAI and names the board's
+  amplifiers or codec.
+
+properties:
+  compatible:
+    enum:
+      - apple,s5l8940x-audio      # iPad 2: I2S0, CS42L63 codec
+      - apple,s5l8942x-audio      # iPad mini 1: MCA0, two CS35L19
+      - apple,s5l8942x-i2s-audio  # iPad 2 (Mid 2012): I2S0, CS42L63 codec
+      - apple,s5l8945x-audio      # iPad 3: I2S0, CS42L63 codec
+      - apple,s5l8950x-audio      # iPhone 5: MCA0, one CS35L19
+      - apple,s5l8955x-audio      # iPad 4: MCA0, two CS35L19
+
+  reg:
+    minItems: 6
+    maxItems: 7
+
+  reg-names:
+    minItems: 6
+    items:
+      enum: [mca, i2s, mcs, acs, switch, nco, cdma]
+    description:
+      mca is the MCA0 port (not on the I2S0 variants), i2s the I2S port,
+      mcs and acs the AE2 clock selectors, switch the i2s-switch, nco the
+      oscillators' registers in the power manager, cdma the CDMA engine.
+
+  clocks:
+    minItems: 1
+    maxItems: 3
+
+  clock-names:
+    minItems: 1
+    items:
+      enum: [mca, i2s, cdma]
+    description:
+      The power states of the ports and, where the board lets Linux switch
+      it, of the CDMA engine.
+
+  '#clock-cells':
+    const: 0
+    description: The amplifiers' or the codec's master clock.
+
+  '#sound-dai-cells':
+    const: 0
+
+  apple,dma-channel:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      The CDMA channel and request line of the port's transmit FIFO, from
+      the port's dma-channels in Apple's device tree.
+
+  apple,capture-dma-channel:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description: The same for the receive FIFO, on the boards that record.
+
+  apple,nco-reference-hz:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: The oscillators' reference clock.
+
+  apple,speaker-amps:
+    $ref: /schemas/types.yaml#/definitions/phandle-array
+    minItems: 1
+    maxItems: 2
+    items:
+      maxItems: 1
+    description:
+      The speaker amplifiers on the MCA0 port, the left one first. With two,
+      the card has one stereo "Speaker Playback Volume" over both.
+
+  apple,audio-codec:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The codec on the I2S0 port.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - clocks
+  - clock-names
+  - '#sound-dai-cells'
+  - apple,dma-channel
+
+additionalProperties: false
+
+examples:
+  - |
+    audio-controller@4196000 {
+        compatible = "apple,s5l8955x-audio";
+        reg = <0x4196000 0x1000>, <0x4191000 0x1000>,
+              <0x41e0000 0x1000>, <0x41a0000 0x1000>,
+              <0xfa01000 0x1000>, <0xf1002b0 0x70>,
+              <0x7000000 0x2d000>;
+        reg-names = "mca", "i2s", "mcs", "acs", "switch", "nco", "cdma";
+        clocks = <&mca_ps>, <&i2s1_ps>, <&cdma_ps>;
+        clock-names = "mca", "i2s", "cdma";
+        #clock-cells = <0>;
+        #sound-dai-cells = <0>;
+        apple,dma-channel = <0x23 0xb>;
+        apple,nco-reference-hz = <342000000>;
+        apple,speaker-amps = <&spk_left>, <&spk_right>;
+    };

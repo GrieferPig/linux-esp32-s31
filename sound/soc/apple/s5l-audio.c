@@ -61,6 +61,12 @@
  *     the channel's CSR and memory-read commands, and sets DCR bit 7.
  * Its amp's MCLK comes from NCO 2, with the AE2 MCS lanes set to 2 for I2S2
  * and 1 for MCA0: the clocks the speaker was heard with.
+ *
+ * The iPad 4 (A6X, S5L8955X; "apple,s5l8955x-audio") has the mini's blocks
+ * at the same addresses, MCA0, I2S1 for the MCLK, AE2, the i2s-switch's pin
+ * group 1 and two CS35L19 amps, with the A6's NCOs and its CDMA version 5:
+ * channel 0x23, request line 0xb (ADT mca0 dma-channels).  Project Cascadia
+ * read that out of the P103's iOS 8.4.1 kernelcache and heard both speakers.
  */
 
 #include <linux/clk.h>
@@ -76,6 +82,7 @@
 #include <linux/property.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
+#include <sound/tlv.h>
 
 /* MCA (AppleAE2MCA) */
 #define MCA_FMT			0x08	/* 32 - sample bits, TX | RX << 8 */
@@ -193,6 +200,7 @@ struct s5l_variant {
 	unsigned int mclk_port;		/* I2S n: its NCO n, AE2 lane n */
 	unsigned int amp_pin;		/* i2s-switch pin group */
 	bool nco_a6;			/* S5L8950X NCO sequence */
+	bool clear_pin9;		/* i2s-switch pin 9 cleared (iPhone 5) */
 	u8 mcs_mclk, mcs_mca;		/* AE2 MCS lane values */
 	u32 cdma_attr;			/* CSR and command bits 24-27 */
 	u32 cdma_dcr;			/* extra DCR bits */
@@ -237,6 +245,7 @@ struct s5l_audio {
 	struct snd_soc_card card;
 	struct snd_soc_dai_link link;
 	struct snd_soc_dai_link_component cpu, platform, *codecs;
+	struct snd_kcontrol *amp_vol[2];	/* the two amps' "Speaker Volume" */
 };
 
 /*
@@ -511,7 +520,7 @@ static int s5l_port_prepare(struct s5l_audio *a)
 	if (ret)
 		return ret;
 	/* the amps' pin group: MCA0's frame clocks and data */
-	if (a->v->nco_a6)
+	if (a->v->clear_pin9)
 		writel(0, a->sw + SW2_PIN9);
 	writel(SW2_PIN_MCA0_MASTER, a->sw + SW2_PIN(a->v->amp_pin));
 	/* the PCM holds MCA's power state; MCLK comes later, with the amp */
@@ -889,6 +898,117 @@ static const struct snd_soc_ops s5l8950x_link_ops = {
 	.hw_params = s5l8950x_hw_params,
 };
 
+/*
+ * "Speaker Playback Volume": one stereo control over the two amps' own
+ * volumes (left the first amp, right the second), the name ALSA's card
+ * profiles, and so PipeWire, take as the speakers' hardware volume.  It
+ * forwards to the amps' controls, so their limits are its limits.
+ */
+static const DECLARE_TLV_DB_SCALE(s5l_spk_vol_tlv, -10200, 50, 0);
+
+static int s5l_spk_vol_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *uinfo)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(snd_kcontrol_chip(kc));
+	struct snd_ctl_elem_info *ai;
+	long max = LONG_MAX;
+	int i, ret = 0;
+
+	ai = kzalloc(sizeof(*ai), GFP_KERNEL);
+	if (!ai)
+		return -ENOMEM;
+	for (i = 0; i < 2 && !ret; i++) {
+		memset(ai, 0, sizeof(*ai));
+		ret = a->amp_vol[i]->info(a->amp_vol[i], ai);
+		max = min(max, ai->value.integer.max);
+	}
+	kfree(ai);
+	uinfo->type = SNDRV_CTL_ELEM_TYPE_INTEGER;
+	uinfo->count = 2;
+	uinfo->value.integer.min = 0;
+	uinfo->value.integer.max = max;
+	return ret;
+}
+
+static int s5l_spk_vol_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(snd_kcontrol_chip(kc));
+	struct snd_ctl_elem_value *v;
+	int i, ret = 0;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	for (i = 0; i < 2 && !ret; i++) {
+		ret = a->amp_vol[i]->get(a->amp_vol[i], v);
+		uc->value.integer.value[i] = v->value.integer.value[0];
+	}
+	kfree(v);
+	return ret;
+}
+
+static int s5l_spk_vol_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uc)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(snd_kcontrol_chip(kc));
+	struct snd_ctl_elem_value *v;
+	int i, ret = 0, changed = 0;
+
+	v = kzalloc(sizeof(*v), GFP_KERNEL);
+	if (!v)
+		return -ENOMEM;
+	for (i = 0; i < 2; i++) {
+		memset(v, 0, sizeof(*v));
+		v->value.integer.value[0] = uc->value.integer.value[i];
+		ret = a->amp_vol[i]->put(a->amp_vol[i], v);
+		if (ret < 0)
+			break;
+		if (ret > 0) {
+			changed = 1;
+			snd_ctl_notify(a->card.snd_card, SNDRV_CTL_EVENT_MASK_VALUE,
+				       &a->amp_vol[i]->id);
+		}
+	}
+	kfree(v);
+	return ret < 0 ? ret : changed;
+}
+
+static const struct snd_kcontrol_new s5l_spk_vol = {
+	.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+	.name = "Speaker Playback Volume",
+	.access = SNDRV_CTL_ELEM_ACCESS_READWRITE | SNDRV_CTL_ELEM_ACCESS_TLV_READ,
+	.tlv.p = s5l_spk_vol_tlv,
+	.info = s5l_spk_vol_info,
+	.get = s5l_spk_vol_get,
+	.put = s5l_spk_vol_put,
+};
+
+/* after every component's controls exist: find the two amps' and add ours */
+static int s5l_card_late_probe(struct snd_soc_card *card)
+{
+	struct s5l_audio *a = snd_soc_card_get_drvdata(card);
+	struct snd_soc_pcm_runtime *rtd;
+	struct snd_soc_dai *codec_dai;
+	char name[SNDRV_CTL_ELEM_ID_NAME_MAXLEN];
+	int i;
+
+	if (!a->v->mca || a->link.num_codecs != 2)
+		return 0;
+	rtd = snd_soc_get_pcm_runtime(card, &a->link);
+	if (!rtd)
+		return 0;
+	for_each_rtd_codec_dais(rtd, i, codec_dai) {
+		const char *prefix = codec_dai->component->name_prefix;
+
+		snprintf(name, sizeof(name), "%s%sSpeaker Volume",
+			 prefix ?: "", prefix ? " " : "");
+		a->amp_vol[i] = snd_soc_card_get_kcontrol(card, name);
+		if (!a->amp_vol[i]) {
+			dev_warn(card->dev, "no \"%s\": no Speaker Playback Volume\n", name);
+			return 0;
+		}
+	}
+	return snd_soc_add_card_controls(card, &s5l_spk_vol, 1);
+}
+
 static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 {
 	struct device_node *np = a->dev->of_node;
@@ -930,6 +1050,8 @@ static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 	a->card.driver_name = "s5l-audio";
 	a->card.dai_link = l;
 	a->card.num_links = 1;
+	a->card.late_probe = s5l_card_late_probe;
+	snd_soc_card_set_drvdata(&a->card, a);
 	return devm_snd_soc_register_card(dev, &a->card);
 }
 
@@ -1091,6 +1213,32 @@ static const struct s5l_variant s5l8942x_variant = {
 	.cdma_attr = CDMA_ATTR_V3,
 };
 
+/* the iPad 4: the mini's path and two amps, with the A6's NCOs and CDMA */
+static const struct s5l_variant s5l8955x_variant = {
+	.mca = true,
+	.port_clk = "mca",
+	.mclk_name = "s5l-spk-mclk",
+	.mclk_ops = &s5l_mclk_ops,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S32_LE,
+	.dai_name = "s5l-mca0",
+	.stream_name = "Speakers",
+	.codecs_prop = "apple,speaker-amps",
+	.codec_dai = "cs35l19",
+	.card_name = "iPad4",
+	.card_long_name = "iPad 4 speakers",
+	.card_init = s5l_card_init,
+	.port_prepare = s5l_port_prepare,
+	.port_start = s5l_port_start,
+	.port_stop = s5l_port_stop,
+	.mclk_port = 1,
+	.amp_pin = 1,
+	.nco_a6 = true,
+	.mcs_mclk = 1,
+	.mcs_mca = 1,
+	.cdma_attr = CDMA_ATTR_V5,
+	.cdma_dcr = BIT(7),
+};
+
 /* the iPhone 5: the mini's path on I2S2 and pin group 2, one amp */
 static const struct s5l_variant s5l8950x_variant = {
 	.mca = true,
@@ -1112,6 +1260,7 @@ static const struct s5l_variant s5l8950x_variant = {
 	.mclk_port = 2,
 	.amp_pin = 2,
 	.nco_a6 = true,
+	.clear_pin9 = true,
 	.mcs_mclk = 2,
 	.mcs_mca = 1,
 	.cdma_attr = CDMA_ATTR_V5,
@@ -1183,6 +1332,7 @@ static const struct s5l_variant s5l8942x_i2s_variant = {
 };
 
 static const struct of_device_id s5l_audio_of_match[] = {
+	{ .compatible = "apple,s5l8955x-audio", .data = &s5l8955x_variant },
 	{ .compatible = "apple,s5l8950x-audio", .data = &s5l8950x_variant },
 	{ .compatible = "apple,s5l8942x-audio", .data = &s5l8942x_variant },
 	{ .compatible = "apple,s5l8942x-i2s-audio", .data = &s5l8942x_i2s_variant },
@@ -1216,5 +1366,5 @@ static void __exit s5l_audio_exit(void)
 }
 module_exit(s5l_audio_exit);
 
-MODULE_DESCRIPTION("Apple A5/A5X/A6 audio: MCA0 or I2S0, CDMA both ways, and the card");
+MODULE_DESCRIPTION("Apple A5/A5X/A6/A6X audio: MCA0 or I2S0, CDMA both ways, and the card");
 MODULE_LICENSE("GPL");
