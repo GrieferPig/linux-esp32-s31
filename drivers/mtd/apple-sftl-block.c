@@ -623,7 +623,7 @@ static void sftl_add_view(struct platform_device *pdev, struct sftl_disk *sftl,
 		limits.discard_granularity = SFTL_LOGICAL_BYTES;
 	}
 	ret = blk_mq_alloc_sq_tag_set(&view->tags, &sftl_view_mq_ops, 8,
-				      BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING);
+				      BLK_MQ_F_BLOCKING);
 	if (ret)
 		goto free_view;
 	/* Its reads can wait behind a write of the main disk. */
@@ -791,7 +791,7 @@ static int sftl_disk_probe(struct platform_device *pdev)
 	}
 	sftl->id = id;
 	ret = blk_mq_alloc_sq_tag_set(&sftl->tags, &sftl_mq_ops, 8,
-				      BLK_MQ_F_SHOULD_MERGE | BLK_MQ_F_BLOCKING);
+				      BLK_MQ_F_BLOCKING);
 	if (ret)
 		goto free_id;
 	/* First use verifies every page in a candidate block. Leave time for
