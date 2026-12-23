@@ -30,6 +30,8 @@ struct macsmc_input {
 	struct notifier_block nb;
 	bool wakeup_mode;
 	bool force_shutdown;
+	bool has_home;
+	u8 hall_state;
 };
 
 #define SMC_EV_BTN 0x7201
@@ -39,7 +41,9 @@ struct macsmc_input {
 #define BTN_VOLUMEUP		0x02 /* Volume up */
 #define BTN_VOLUMEDOWN		0x03 /* Volume down */
 #define BTN_MUTE		0x04 /* Mute switch */
-#define BTN_TOUCHID		0x06 /* combined TouchID / power button on MacBooks pressed */
+#define BTN_TOUCHID		0x06 /* combined TouchID / power button on MacBooks, or Home on iPads */
+#define BTN_HALL_EFFECT		0x08 /* Smart Cover hall-effect sensor */
+#define BTN_HALL_EFFECT1	0x09 /* Smart Cover hall-effect sensor 1 */
 #define BTN_POWER_HELD_SHORT	0xfe /* power button briefly held down */
 #define BTN_POWER_HELD_LONG	0x00 /* power button held down; sent just before forced poweroff */
 
@@ -50,8 +54,12 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 
 	switch (button) {
 	case BTN_POWER:
-	case BTN_TOUCHID:
-		pm_wakeup_dev_event(smcin->dev, 0, (smcin->wakeup_mode && state));
+	case BTN_TOUCHID: {
+		unsigned int code = (button == BTN_TOUCHID && smcin->has_home) ?
+				    KEY_HOMEPAGE : KEY_POWER;
+
+		if (smcin->wakeup_mode && state)
+			pm_wakeup_dev_event(smcin->dev, 0, true);
 
 		/*
 		 * Report the press that woke the system too, as gpio-keys does
@@ -60,9 +68,10 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 		 * woke the kernel and a second one was needed. The service owns
 		 * the button; logind ignores it there.
 		 */
-		input_report_key(smcin->input, KEY_POWER, state);
+		input_report_key(smcin->input, code, state);
 		input_sync(smcin->input);
 		break;
+	}
 	case BTN_VOLUMEUP:
 		input_report_key(smcin->input, KEY_VOLUMEUP, state);
 		input_sync(smcin->input);
@@ -75,6 +84,29 @@ static void macsmc_input_event_button(struct macsmc_input *smcin, unsigned long 
 		input_report_key(smcin->input, KEY_MUTE, state);
 		input_sync(smcin->input);
 		break;
+	case BTN_HALL_EFFECT:
+	case BTN_HALL_EFFECT1: {
+		u8 bit = (button == BTN_HALL_EFFECT) ? BIT(0) : BIT(1);
+		bool prev_closed = !!smcin->hall_state;
+		bool closed;
+
+		if (state)
+			smcin->hall_state |= bit;
+		else
+			smcin->hall_state &= ~bit;
+		closed = !!smcin->hall_state;
+		if (smcin->wakeup_mode && prev_closed && !closed)
+			pm_wakeup_dev_event(smcin->dev, 0, true);
+		input_report_switch(smcin->input, SW_LID, closed);
+		input_sync(smcin->input);
+		if (smcin->wakeup_mode && prev_closed && !closed) {
+			input_report_key(smcin->input, KEY_POWER, 1);
+			input_sync(smcin->input);
+			input_report_key(smcin->input, KEY_POWER, 0);
+			input_sync(smcin->input);
+		}
+		break;
+	}
 	case BTN_POWER_HELD_SHORT: /* power button held down; ignore */
 		break;
 	case BTN_POWER_HELD_LONG:
@@ -102,7 +134,8 @@ static void macsmc_input_event_lid(struct macsmc_input *smcin, unsigned long eve
 {
 	u8 lid_state = !!((event >> 8) & 0xff);
 
-	pm_wakeup_dev_event(smcin->dev, 0, (smcin->wakeup_mode && !lid_state));
+	if (smcin->wakeup_mode && !lid_state)
+		pm_wakeup_dev_event(smcin->dev, 0, true);
 	input_report_switch(smcin->input, SW_LID, lid_state);
 	input_sync(smcin->input);
 }
@@ -129,7 +162,7 @@ static int macsmc_input_probe(struct platform_device *pdev)
 {
 	struct apple_smc *smc = dev_get_drvdata(pdev->dev.parent);
 	struct macsmc_input *smcin;
-	bool have_lid, have_power, have_volup, have_voldown, have_mute;
+	bool have_lid, have_hall, have_hall1, have_power, have_home, have_volup, have_voldown, have_mute;
 	int error;
 	bool is_t8012;
 
@@ -138,14 +171,17 @@ static int macsmc_input_probe(struct platform_device *pdev)
 
 	/* Bail early if this SMC does not support lid nor any buttons */
 	have_lid = apple_smc_key_exists(smc, SMC_KEY(MSLD));
+	have_hall = apple_smc_key_exists(smc, SMC_KEY(bHES));
+	have_hall1 = apple_smc_key_exists(smc, SMC_KEY(bHE1));
 
 	/* T2's SMC reports the power button but no corresponding key */
 	have_power = apple_smc_key_exists(smc, SMC_KEY(bHLD)) || is_t8012;
+	have_home = apple_smc_key_exists(smc, SMC_KEY(bMEN));
 	have_volup = apple_smc_key_exists(smc, SMC_KEY(bVUP));
 	have_voldown = apple_smc_key_exists(smc, SMC_KEY(bVDN));
 	have_mute = apple_smc_key_exists(smc, SMC_KEY(bRIN));
-	if (!have_lid && !have_power && !have_volup && !have_voldown
-	    && !have_mute)
+	if (!have_lid && !have_hall && !have_hall1 && !have_power && !have_home
+	    && !have_volup && !have_voldown && !have_mute)
 		return -ENODEV;
 
 	smcin = devm_kzalloc(&pdev->dev, sizeof(*smcin), GFP_KERNEL);
@@ -154,6 +190,7 @@ static int macsmc_input_probe(struct platform_device *pdev)
 
 	smcin->dev = &pdev->dev;
 	smcin->smc = smc;
+	smcin->has_home = have_home;
 	platform_set_drvdata(pdev, smcin);
 
 	smcin->input = devm_input_allocate_device(&pdev->dev);
@@ -166,10 +203,12 @@ static int macsmc_input_probe(struct platform_device *pdev)
 	smcin->input->phys = "macsmc-input (0)";
 	smcin->input->name = "Apple SMC power/lid events";
 
-	if (have_lid)
+	if (have_lid || have_hall || have_hall1)
 		input_set_capability(smcin->input, EV_SW, SW_LID);
 	if (have_power)
 		input_set_capability(smcin->input, EV_KEY, KEY_POWER);
+	if (have_home)
+		input_set_capability(smcin->input, EV_KEY, KEY_HOMEPAGE);
 	if (have_volup)
 		input_set_capability(smcin->input, EV_KEY, KEY_VOLUMEUP);
 	if (have_voldown)
@@ -185,6 +224,24 @@ static int macsmc_input_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev, "Failed to read initial lid state\n");
 		else
 			input_report_switch(smcin->input, SW_LID, val);
+	} else if (have_hall || have_hall1) {
+		u32 val;
+
+		if (have_hall) {
+			error = apple_smc_read_u32(smc, SMC_KEY(bHES), &val);
+			if (error < 0)
+				dev_warn(&pdev->dev, "Failed to read initial hall-effect state\n");
+			else if (val & 1)
+				smcin->hall_state |= BIT(0);
+		}
+		if (have_hall1) {
+			error = apple_smc_read_u32(smc, SMC_KEY(bHE1), &val);
+			if (error < 0)
+				dev_warn(&pdev->dev, "Failed to read initial hall-effect1 state\n");
+			else if (val & 1)
+				smcin->hall_state |= BIT(1);
+		}
+		input_report_switch(smcin->input, SW_LID, !!smcin->hall_state);
 	}
 
 	if (have_power && !is_t8012) {
@@ -195,6 +252,16 @@ static int macsmc_input_probe(struct platform_device *pdev)
 			dev_warn(&pdev->dev, "Failed to read initial power button state\n");
 		else
 			input_report_key(smcin->input, KEY_POWER, val & 1);
+	}
+
+	if (have_home) {
+		u32 val;
+
+		error = apple_smc_read_u32(smc, SMC_KEY(bMEN), &val);
+		if (error < 0)
+			dev_warn(&pdev->dev, "Failed to read initial home button state\n");
+		else
+			input_report_key(smcin->input, KEY_HOMEPAGE, val & 1);
 	}
 
 	if (have_volup) {
