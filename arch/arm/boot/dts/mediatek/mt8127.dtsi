@@ -11,6 +11,7 @@
 #include <dt-bindings/power/mt2701-power.h>
 #include <dt-bindings/reset/mt2701-resets.h>
 #include <dt-bindings/phy/phy.h>
+#include "mt8127-pinfunc.h"
 
 / {
 	#address-cells = <2>;
@@ -302,6 +303,60 @@
 			interrupt-controller;
 			#interrupt-cells = <2>;
 			interrupts = <GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>;
+
+			mmc0_pins_default: mmc0-default {
+				pins-cmd-dat {
+					pinmux = <MT8127_PIN_127_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+						 <MT8127_PIN_128_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+						 <MT8127_PIN_129_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+						 <MT8127_PIN_130_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+						 <MT8127_PIN_134_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+						 <MT8127_PIN_135_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+						 <MT8127_PIN_136_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+						 <MT8127_PIN_137_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+						 <MT8127_PIN_132_MSDC0_CMD__FUNC_MSDC0_CMD>;
+					input-enable;
+					bias-pull-up;
+				};
+
+				pins-clk {
+					pinmux = <MT8127_PIN_133_MSDC0_CLK__FUNC_MSDC0_CLK>;
+					bias-pull-down;
+				};
+
+				pins-rst {
+					pinmux = <MT8127_PIN_131_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
+					bias-pull-up;
+				};
+			};
+
+			mmc0_pins_uhs: mmc0-uhs {
+				pins-cmd-dat {
+					pinmux = <MT8127_PIN_127_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
+						 <MT8127_PIN_128_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
+						 <MT8127_PIN_129_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
+						 <MT8127_PIN_130_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
+						 <MT8127_PIN_134_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
+						 <MT8127_PIN_135_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
+						 <MT8127_PIN_136_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
+						 <MT8127_PIN_137_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
+						 <MT8127_PIN_132_MSDC0_CMD__FUNC_MSDC0_CMD>;
+					input-enable;
+					drive-strength = <2>;
+					bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
+				};
+
+				pins-clk {
+					pinmux = <MT8127_PIN_133_MSDC0_CLK__FUNC_MSDC0_CLK>;
+					drive-strength = <2>;
+					bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
+				};
+
+				pins-rst {
+					pinmux = <MT8127_PIN_131_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
+					bias-pull-up;
+				};
+			};
 		};
 
 		usb0: usb@11200000 {
@@ -315,6 +370,22 @@
 				 <&apmixedsys CLK_APMIXED_UNIVPLL>;
 			clock-names = "main", "mcu", "univpll";
 			dr_mode = "otg";
+		};
+
+		/*
+		 * MSDC0, the SoC's eMMC port, on its MSDC0 pins. The board
+		 * adds the card's supplies.
+		 */
+		mmc0: mmc@11230000 {
+			compatible = "mediatek,mt2701-mmc";
+			reg = <0 0x11230000 0 0x1000>;
+			interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_LOW>;
+			clocks = <&pericfg CLK_PERI_MSDC30_0>,
+				 <&topckgen CLK_TOP_MSDC30_0_SEL>;
+			clock-names = "source", "hclk";
+			pinctrl-names = "default", "state_uhs";
+			pinctrl-0 = <&mmc0_pins_default>;
+			pinctrl-1 = <&mmc0_pins_uhs>;
 		};
 
 		/* The second MUSB controller, a host port (Amazon's "USB11"). */

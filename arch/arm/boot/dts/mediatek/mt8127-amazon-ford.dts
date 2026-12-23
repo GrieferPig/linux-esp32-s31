@@ -390,22 +390,6 @@
 		};
 	};
 
-	mmc0: mmc@11230000 {
-		compatible = "mediatek,mt2701-mmc";
-		reg = <0 0x11230000 0 0x1000>;
-		interrupts = <GIC_SPI 39 IRQ_TYPE_LEVEL_LOW>;
-		vmmc-supply = <&reg_3p3v>;
-		vqmmc-supply = <&reg_1p8v>;
-		clocks = <&pericfg CLK_PERI_MSDC30_0>,
-		<&topckgen CLK_TOP_MSDC30_0_SEL>;
-		clock-names = "source", "hclk";
-		pinctrl-names = "default", "state_uhs";
-		pinctrl-0 = <&mmc0_pins_default>;
-		pinctrl-1 = <&mmc0_pins_uhs>;
-		max-frequency = <50000000>;
-		non-removable;
-	};
-
 	reg_1p8v: regulator-1p8v {
 		compatible = "regulator-fixed";
 		regulator-name = "fixed-1.8V";
@@ -445,60 +429,11 @@
 	};
 };
 
-&pio {
-	mmc0_pins_default: mmc0default {
-		pins-cmd-dat {
-			pinmux = <MT8127_PIN_127_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
-			<MT8127_PIN_128_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
-			<MT8127_PIN_129_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
-			<MT8127_PIN_130_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
-			<MT8127_PIN_134_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
-			<MT8127_PIN_135_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
-			<MT8127_PIN_136_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
-			<MT8127_PIN_137_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
-			<MT8127_PIN_132_MSDC0_CMD__FUNC_MSDC0_CMD>;
-			input-enable;
-			bias-pull-up;
-		};
-
-		pins-clk {
-			pinmux = <MT8127_PIN_133_MSDC0_CLK__FUNC_MSDC0_CLK>;
-			bias-pull-down;
-		};
-
-		pins-rst {
-			pinmux = <MT8127_PIN_131_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
-			bias-pull-up;
-		};
-	};
-
-	mmc0_pins_uhs: mmc0 {
-		pins-cmd-dat {
-			pinmux = <MT8127_PIN_127_MSDC0_DAT7__FUNC_MSDC0_DAT7>,
-			<MT8127_PIN_128_MSDC0_DAT6__FUNC_MSDC0_DAT6>,
-			<MT8127_PIN_129_MSDC0_DAT5__FUNC_MSDC0_DAT5>,
-			<MT8127_PIN_130_MSDC0_DAT4__FUNC_MSDC0_DAT4>,
-			<MT8127_PIN_134_MSDC0_DAT3__FUNC_MSDC0_DAT3>,
-			<MT8127_PIN_135_MSDC0_DAT2__FUNC_MSDC0_DAT2>,
-			<MT8127_PIN_136_MSDC0_DAT1__FUNC_MSDC0_DAT1>,
-			<MT8127_PIN_137_MSDC0_DAT0__FUNC_MSDC0_DAT0>,
-			<MT8127_PIN_132_MSDC0_CMD__FUNC_MSDC0_CMD>;
-			input-enable;
-			drive-strength = <2>;
-			bias-pull-up = <MTK_PUPD_SET_R1R0_01>;
-		};
-
-		pins-clk {
-			pinmux = <MT8127_PIN_133_MSDC0_CLK__FUNC_MSDC0_CLK>;
-			drive-strength = <2>;
-			bias-pull-down = <MTK_PUPD_SET_R1R0_01>;
-		};
-
-		pins-rst {
-			pinmux = <MT8127_PIN_131_MSDC0_RSTB__FUNC_MSDC0_RSTB>;
-			bias-pull-up;
-		};
-	};
+&mmc0 {
+	vmmc-supply = <&reg_3p3v>;
+	vqmmc-supply = <&reg_1p8v>;
+	max-frequency = <50000000>;
+	non-removable;
 };
 
 &usb0 {
