@@ -2162,7 +2162,12 @@ static int apple_aop_suspend(struct device *dev)
 	ret = apple_rtkit_set_ap_power(aop->rtk, APPLE_AOP_AP_POWER_IDLE);
 	if (ret)
 		dev_warn(dev, "AP idle not acknowledged: %d\n", ret);
-	else
+	/*
+	 * Without the acknowledgement the firmware is idle all the same: it
+	 * has to hear that the AP is on again, or the next sleep tells it a
+	 * state it is in, which it answers with a panic.
+	 */
+	if (!ret || ret == -ETIME)
 		aop->ap_idle = true;
 	return 0;
 }

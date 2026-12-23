@@ -950,13 +950,23 @@ static int apple_rtkit_set_iop_power_state(struct apple_rtkit *rtk,
 
 int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, unsigned int state)
 {
+	int ret;
+
 	if (rtk->crashed)
 		return -EINVAL;
 	/* Some firmware (the AOP's) panics when told the state it is in. */
 	if (rtk->ap_power_state == state)
 		return 0;
 
-	return apple_rtkit_set_ap_power_state(rtk, state);
+	ret = apple_rtkit_set_ap_power_state(rtk, state);
+	/*
+	 * The request is out and the firmware acts on it whether or not its
+	 * acknowledgement is seen in time. Take the state as entered, so
+	 * that it is not sent a second time and the way back is.
+	 */
+	if (ret == -ETIME)
+		rtk->ap_power_state = state;
+	return ret;
 }
 EXPORT_SYMBOL_GPL(apple_rtkit_set_ap_power);
 
