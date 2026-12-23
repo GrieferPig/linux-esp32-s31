@@ -21,6 +21,7 @@
 #include <linux/types.h>
 
 #include "nvme.h"
+#include "pci-dmabuf.h"
 
 #define NVME_MAX_NR_DESCRIPTORS	5
 
@@ -85,6 +86,7 @@ struct nvme_dev {
 	bool hmb;
 	struct sg_table *hmb_sgt;
 	mempool_t *dmavec_mempool;
+	struct nvme_dma_buf_list dmabufs;
 	const struct nvme_pci_dma_ops *dma_ops;
 	void *dma_data;
 	/* Enable bus mastering only once the glue's preinit has run */
@@ -141,7 +143,6 @@ struct nvme_queue {
 	unsigned long flags;
 #define NVMEQ_ENABLED		0
 #define NVMEQ_SQ_CMB		1
-#define NVMEQ_DELETE_ERROR	2
 #define NVMEQ_POLLED		3
 	__le32 *dbbuf_sq_db;
 	__le32 *dbbuf_cq_db;

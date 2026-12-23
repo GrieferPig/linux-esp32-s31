@@ -62,7 +62,7 @@ struct apple_rtkit_shmem {
  */
 struct apple_rtkit_ops {
 	void (*crashed)(void *cookie, const void *crashlog, size_t crashlog_size);
-	void (*epmap_done)(void *cookie);
+	void (*epmap_done)(void* cookie);
 	void (*recv_message)(void *cookie, u8 endpoint, u64 message);
 	bool (*recv_message_early)(void *cookie, u8 endpoint, u64 message);
 	int (*shmem_setup)(void *cookie, struct apple_rtkit_shmem *bfr);
@@ -215,8 +215,19 @@ int apple_rtkit_poll(struct apple_rtkit *rtk);
  * co-processor runs.
  *
  * @rtk:            RTKit reference
+ * @app_ep:         Endpoint number relative to the first app endpoint
  */
 u8 apple_rtkit_app_ep_to_ep(struct apple_rtkit *rtk, u8 app_ep);
+
+/*
+ * Get RTKit protocol version.
+ *
+ * @rtk:            RTKit reference
+ * @major_ver:      Pointer to store the major version
+ * @minor_ver:      Optional, pointer to store the minor version
+ */
+void apple_rtkit_protocol_version(struct apple_rtkit *rtk, u16 *major_ver,
+				  u16 *minor_ver);
 
 /* Terminal only: bounded requests, no callback join or buffer release. */
 int apple_rtkit_shutdown_terminal(struct apple_rtkit *rtk);

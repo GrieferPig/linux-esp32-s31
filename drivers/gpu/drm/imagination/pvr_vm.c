@@ -564,6 +564,8 @@ pvr_vm_gpuva_unmap(struct drm_gpuva_op *op, void *op_ctx)
 static int
 pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 {
+	/* The split parts belong to the object of the mapping being split. */
+	struct drm_gpuvm_bo *vm_bo = op->remap.unmap->va->vm_bo;
 	struct pvr_vm_bind_op *ctx = op_ctx;
 	struct pvr_vm_gpuva *old_va;
 	u64 va_start = 0, va_range = 0;
@@ -604,20 +606,13 @@ pvr_vm_gpuva_remap(struct drm_gpuva_op *op, void *op_ctx)
 	 */
 	drm_gpuva_remap(&ctx->prev_va->base, &ctx->next_va->base, &op->remap);
 
-	/*
-	 * The kept parts belong to the split mapping's BO, which is not the op's
-	 * own BO when a map overlaps another BO's mapping (an imported dma-buf
-	 * mapped over, say): link them to that mapping's vm_bo.
-	 */
 	if (op->remap.prev) {
-		pvr_gem_object_get(gem_to_pvr_gem(ctx->prev_va->base.gem.obj));
-		drm_gpuva_link(&ctx->prev_va->base, op->remap.unmap->va->vm_bo);
+		drm_gpuva_link(&ctx->prev_va->base, vm_bo);
 		ctx->prev_va = NULL;
 	}
 
 	if (op->remap.next) {
-		pvr_gem_object_get(gem_to_pvr_gem(ctx->next_va->base.gem.obj));
-		drm_gpuva_link(&ctx->next_va->base, op->remap.unmap->va->vm_bo);
+		drm_gpuva_link(&ctx->next_va->base, vm_bo);
 		ctx->next_va = NULL;
 	}
 

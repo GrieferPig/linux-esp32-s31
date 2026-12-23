@@ -2253,7 +2253,7 @@ static int brcmf_pcie_read_otp(struct brcmf_pciedev_info *devinfo)
 			  sromctl | BCMA_CC_SROM_CONTROL_OTPSEL);
 	}
 
-	otp = kcalloc(words, sizeof(u16), GFP_KERNEL);
+	otp = kzalloc_objs(u16, words);
 	if (!otp)
 		return -ENOMEM;
 
@@ -2939,8 +2939,12 @@ static int brcmf_pcie_pm_enter(struct device *dev, bool keep_running)
 			 * could not be sent. Rather than refusing to sleep,
 			 * stop WLAN so it cannot write to host memory while we
 			 * sleep, and load its firmware again on resume, the
-			 * path a chip reset over sleep already takes.
+			 * path a chip reset over sleep already takes. A stopped
+			 * chip cannot wake the host, so wake-on-WLAN is lost
+			 * for this sleep.
 			 */
+			if (devinfo->wowl_enabled)
+				brcmf_err(bus, "No D3 acknowledge, sleeping without wake-on-WLAN\n");
 			brcmf_dbg(PCIE, "no D3 acknowledge, stopping WLAN for sleep\n");
 			brcmf_pcie_intr_disable(devinfo);
 			brcmf_pcie_halt_wlan(devinfo);

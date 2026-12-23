@@ -300,14 +300,16 @@ static int __pci_pwrctrl_power_on_device(struct device *dev, bool on_demand)
 static int pci_pwrctrl_power_on_device(struct device_node *np, bool on_demand)
 {
 	struct platform_device *pdev;
+	struct device_node *child;
 	int ret = 0;
 
-	for_each_available_child_of_node_scoped(np, child) {
+	for_each_available_child_of_node(np, child) {
 		ret = pci_pwrctrl_power_on_device(child, on_demand);
 		if (ret)
-			return ret;
+			goto err_power_off;
 	}
 
+	child = NULL;
 	if (!pci_pwrctrl_is_required(np))
 		return 0;
 
@@ -327,6 +329,19 @@ static int pci_pwrctrl_power_on_device(struct device_node *np, bool on_demand)
 	}
 
 	platform_device_put(pdev);
+
+	if (ret)
+		goto err_power_off;
+
+	return 0;
+
+err_power_off:
+	for_each_available_child_of_node_scoped(np, tmp) {
+		if (tmp == child)
+			break;
+		pci_pwrctrl_power_off_device(tmp);
+	}
+	of_node_put(child);
 
 	return ret;
 }
@@ -386,13 +401,8 @@ EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_devices);
  */
 int pci_pwrctrl_power_on_port(struct device_node *np)
 {
-	int ret;
-
-	ret = pci_pwrctrl_power_on_device(np, true);
-	if (ret)
-		pci_pwrctrl_power_off_device(np);
-
-	return ret;
+	/* On failure it has powered off again what it had powered on. */
+	return pci_pwrctrl_power_on_device(np, true);
 }
 EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_port);
 
@@ -515,6 +525,9 @@ static void pci_pwrctrl_destroy_device(struct device_node *np)
 
 	for_each_available_child_of_node_scoped(np, child)
 		pci_pwrctrl_destroy_device(child);
+
+	if (!pci_pwrctrl_is_required(np))
+		return;
 
 	pdev = of_find_device_by_node(np);
 	if (!pdev)

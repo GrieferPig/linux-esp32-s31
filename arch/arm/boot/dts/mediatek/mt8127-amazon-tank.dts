@@ -109,6 +109,11 @@
 	status = "okay";
 };
 
+/* Off in mt8127.dtsi; the stick has always run with it. */
+&watchdog {
+	status = "okay";
+};
+
 /*
  * The stick starts Linux straight from the preloader, with no secure-world
  * firmware to start the secondary cores: the kernel powers them up itself

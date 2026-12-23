@@ -26,7 +26,7 @@ enum {
 	APPLE_RTKIT_EP_OSLOG = 8,
 };
 
-#define APPLE_RTKIT_MGMT_TYPE GENMASK_ULL(59, 52)
+#define APPLE_RTKIT_MGMT_TYPE GENMASK_ULL(55, 52)
 
 enum {
 	APPLE_RTKIT_MGMT_HELLO = 1,
@@ -60,7 +60,7 @@ enum {
 #define APPLE_RTKIT_BUFFER_REQUEST_SIZE GENMASK_ULL(51, 44)
 #define APPLE_RTKIT_BUFFER_REQUEST_IOVA GENMASK_ULL(43, 0)
 
-#define APPLE_RTKIT_SYSLOG_TYPE GENMASK_ULL(59, 52)
+#define APPLE_RTKIT_SYSLOG_TYPE GENMASK_ULL(55, 52)
 
 #define APPLE_RTKIT_SYSLOG_LOG 5
 
@@ -75,6 +75,9 @@ enum {
 
 #define APPLE_RTKIT_MIN_SUPPORTED_VERSION 10
 #define APPLE_RTKIT_MAX_SUPPORTED_VERSION 12
+
+#define APPLE_RTKIT_64BIT_MSG_EP	GENMASK_ULL(63, 56)
+#define APPLE_RTKIT_64BIT_MSG_MSG	GENMASK_ULL(55, 0)
 
 struct apple_rtkit_rx_work {
 	struct apple_rtkit *rtk;
@@ -121,18 +124,14 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 	u64 reply;
 	unsigned int delay_ms = READ_ONCE(rtk->hello_delay_ms);
 
-	int min_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MINVER, msg);
-	int max_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MAXVER, msg);
-	int want_ver = min(APPLE_RTKIT_MAX_SUPPORTED_VERSION, max_ver);
+	u16 min_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MINVER, msg);
+	u16 max_ver = FIELD_GET(APPLE_RTKIT_MGMT_HELLO_MAXVER, msg);
+	u16 want_ver = min(APPLE_RTKIT_MAX_SUPPORTED_VERSION, max_ver);
 	int ret = -EINVAL;
 
-	/*
-	 * Protocol 10 firmware carries its minor version in the HELLO's
-	 * minimum-version field (10.0 to 10.2), not a lower major version.
-	 */
-	rtk->minor_version = 0;
+	/* min_ver is minor instead of minimum if major version is 10 */
 	if (max_ver == 10) {
-		rtk->minor_version = min_ver;
+		rtk->minor_ver = min_ver;
 		min_ver = max_ver;
 	}
 
@@ -154,27 +153,29 @@ static void apple_rtkit_management_rx_hello(struct apple_rtkit *rtk, u64 msg)
 	 * A coprocessor that runtime PM restarts says hello on every resume:
 	 * report the protocol once, and again only if it changes.
 	 */
-	if (rtk->version != want_ver)
-		dev_info(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
-			 want_ver);
+	if (rtk->major_ver != want_ver)
+		dev_info(rtk->dev, "RTKit: Initializing (protocol version %d.%d)\n",
+			 want_ver, rtk->minor_ver);
 	else
-		dev_dbg(rtk->dev, "RTKit: Initializing (protocol version %d)\n",
-			want_ver);
-	rtk->version = want_ver;
+		dev_dbg(rtk->dev, "RTKit: Initializing (protocol version %d.%d)\n",
+			want_ver, rtk->minor_ver);
+	rtk->major_ver = want_ver;
 
-	if (rtk->version == 10 && rtk->minor_version < 2)
+	if (rtk->major_ver == 10 && rtk->minor_ver < 2)
 		rtk->app_ep_start = APPLE_RTKIT_APP_ENDPOINT_START_V10_0;
-	else if (rtk->version == 10)
+	else if (rtk->major_ver == 10)
 		rtk->app_ep_start = APPLE_RTKIT_APP_ENDPOINT_START_V10_2;
-	else
+	else if (rtk->major_ver > 10)
 		rtk->app_ep_start = APPLE_RTKIT_APP_ENDPOINT_START_V11;
 
 	if (delay_ms)
 		msleep(delay_ms);
 
-	/* Protocol 10 echoes the minor version the firmware offered. */
-	reply = FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER,
-			   rtk->version == 10 ? rtk->minor_version : want_ver);
+	if (rtk->major_ver > 10)
+		reply = FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER, want_ver);
+	else
+		reply = FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MINVER, rtk->minor_ver);
+
 	reply |= FIELD_PREP(APPLE_RTKIT_MGMT_HELLO_MAXVER, want_ver);
 	ret = apple_rtkit_management_send(rtk, APPLE_RTKIT_MGMT_HELLO_REPLY, reply);
 	if (!ret)
@@ -204,7 +205,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 	}
 
 	reply = FIELD_PREP(APPLE_RTKIT_MGMT_EPMAP_BASE, base);
-	if (rtk->version > 10) {
+	if (rtk->major_ver > 10) {
 		if (msg & APPLE_RTKIT_MGMT_EPMAP_LAST)
 			reply |= APPLE_RTKIT_MGMT_EPMAP_LAST;
 		else
@@ -215,7 +216,7 @@ static void apple_rtkit_management_rx_epmap(struct apple_rtkit *rtk, u64 msg)
 	if (ret)
 		goto done;
 
-	if (rtk->version > 10 && !(msg & APPLE_RTKIT_MGMT_EPMAP_LAST))
+	if (rtk->major_ver > 10 && !(msg & APPLE_RTKIT_MGMT_EPMAP_LAST))
 		return;
 
 	for_each_set_bit(ep, rtk->endpoints, rtk->app_ep_start) {
@@ -637,7 +638,16 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 {
 	struct apple_rtkit *rtk = cookie;
 	struct apple_rtkit_rx_work *work;
-	u8 ep = msg.msg1;
+	u64 rtk_msg;
+	u8 ep;
+
+	if (mbox->is_96bit) {
+		rtk_msg = msg.msg0;
+		ep = msg.msg1;
+	} else {
+		rtk_msg = FIELD_GET(APPLE_RTKIT_64BIT_MSG_MSG, msg.msg0);
+		ep = FIELD_GET(APPLE_RTKIT_64BIT_MSG_EP, msg.msg0);
+	};
 
 	/*
 	 * The message was read from a MMIO FIFO and we have to make
@@ -653,7 +663,7 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 
 	if (ep >= rtk->app_ep_start &&
 	    rtk->ops->recv_message_early &&
-	    rtk->ops->recv_message_early(rtk->cookie, ep, msg.msg0))
+	    rtk->ops->recv_message_early(rtk->cookie, ep, rtk_msg))
 		return;
 
 	work = kzalloc_obj(*work, GFP_ATOMIC);
@@ -662,7 +672,7 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 
 	work->rtk = rtk;
 	work->ep = ep;
-	work->msg = msg.msg0;
+	work->msg = rtk_msg;
 	INIT_WORK(&work->work, apple_rtkit_rx_work);
 	queue_work(rtk->wq, &work->work);
 }
@@ -670,10 +680,15 @@ static void apple_rtkit_rx(struct apple_mbox *mbox, struct apple_mbox_msg msg,
 int apple_rtkit_send_message(struct apple_rtkit *rtk, u8 ep, u64 message,
 			     struct completion *completion, bool atomic)
 {
-	struct apple_mbox_msg msg = {
-		.msg0 = message,
-		.msg1 = ep,
-	};
+	struct apple_mbox_msg msg;
+
+	if (rtk->mbox->is_96bit) {
+		msg.msg0 = message;
+		msg.msg1 = ep;
+	} else {
+		msg.msg0 = FIELD_PREP(APPLE_RTKIT_64BIT_MSG_EP, ep)
+			 | FIELD_PREP(APPLE_RTKIT_64BIT_MSG_MSG, message);
+	}
 
 	if (rtk->crashed) {
 		dev_warn(rtk->dev,
@@ -746,9 +761,12 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	rtk->ops = ops;
 
 	/*
-	 * The management endpoint is required to receive the HELLO message
+	 * The management endpoint (0) is required to receive the HELLO message
 	 * and infer the start of app endpoints so assume it is a system
-	 * endpoint here and update this value when HELLO is received.
+	 * endpoint.
+	 *
+	 * All other endpoints starting at APPLE_RTKIT_EP_CRASHLOG (1) is
+	 * assumed to be an app endpoint until HELLO is received.
 	 */
 	rtk->app_ep_start = APPLE_RTKIT_EP_CRASHLOG;
 
@@ -806,6 +824,15 @@ static int apple_rtkit_wait_for_completion(struct completion *c)
 	else
 		return 0;
 }
+
+void apple_rtkit_protocol_version(struct apple_rtkit *rtk, u16 *major_ver,
+				  u16 *minor_ver)
+{
+	*major_ver = rtk->major_ver;
+	if (minor_ver)
+		*minor_ver = rtk->minor_ver;
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_protocol_version);
 
 int apple_rtkit_reinit(struct apple_rtkit *rtk)
 {
@@ -874,10 +901,13 @@ static int apple_rtkit_set_ap_power_state(struct apple_rtkit *rtk,
 	if (ret)
 		return ret;
 
-	/* Protocol 10.0 and 10.1 do not acknowledge the AP power-on. */
-	if (rtk->version == 10 && rtk->minor_version < 2 &&
-	    state == APPLE_RTKIT_PWR_STATE_ON) {
-		rtk->ap_power_state = state;
+	/*
+	 * protocol version 10.0 does not ack AP going into state 0x20
+	 * side effect such as syslog enablement is still honored.
+	 */
+	if (rtk->major_ver == 10 && rtk->minor_ver < 2
+	    && state == APPLE_RTKIT_PWR_STATE_ON) {
+		rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_ON;
 		return 0;
 	}
 
@@ -885,11 +915,10 @@ static int apple_rtkit_set_ap_power_state(struct apple_rtkit *rtk,
 	if (ret)
 		return ret;
 
-	/* ... and report quiesce as off. */
-	if (rtk->version == 10 && rtk->minor_version < 2 &&
-	    state == APPLE_RTKIT_PWR_STATE_QUIESCED &&
-	    rtk->ap_power_state == APPLE_RTKIT_PWR_STATE_OFF)
-		rtk->ap_power_state = state;
+	if (rtk->major_ver == 10 && rtk->minor_ver < 2
+	    && state == APPLE_RTKIT_PWR_STATE_QUIESCED
+	    && rtk->ap_power_state == APPLE_RTKIT_PWR_STATE_OFF)
+		rtk->ap_power_state = APPLE_RTKIT_PWR_STATE_QUIESCED;
 
 	if (rtk->ap_power_state != state)
 		return -EINVAL;
@@ -1036,7 +1065,7 @@ u8 apple_rtkit_app_ep_to_ep(struct apple_rtkit *rtk, u8 app_ep)
 	 * a driver with an epmap_done callback needs before power-on.
 	 */
 	if (!apple_rtkit_is_running(rtk) &&
-	    !(rtk->ops->epmap_done && rtk->version))
+	    !(rtk->ops->epmap_done && rtk->major_ver))
 		return 0;
 
 	return rtk->app_ep_start + app_ep;

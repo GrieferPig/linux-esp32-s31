@@ -79,6 +79,13 @@ struct apple_gpio_pinctrl {
 #define REG_GPIOx_DRIVE_STRENGTH1 GENMASK(23, 22)
 #define REG_IRQ(g, x)        (0x800 + 0x40 * (g) + 4 * ((x) >> 5))
 
+static bool apple_gpio_readable_register(struct device *dev, unsigned int reg)
+{
+	struct apple_gpio_pinctrl *pctl = dev_get_drvdata(dev);
+
+	return gpiochip_line_is_valid(&pctl->gpio_chip, reg / 4);
+}
+
 static const struct regmap_config regmap_config = {
 	.reg_bits = 32,
 	.val_bits = 32,
@@ -88,12 +95,37 @@ static const struct regmap_config regmap_config = {
 	.num_reg_defaults_raw = 512,
 	.use_relaxed_mmio = true,
 	.use_raw_spinlock = true,
+	.readable_reg = apple_gpio_readable_register,
 };
+
+/*
+ * The regmap is created at the first register access. That can be a write:
+ * a pin controller with a default pin state gets its mux set while it
+ * registers, before anything has read a pin.
+ */
+static int apple_gpio_regmap(struct apple_gpio_pinctrl *pctl)
+{
+	struct regmap *map;
+
+	if (pctl->map)
+		return 0;
+
+	map = devm_regmap_init_mmio(pctl->dev, pctl->base, &regmap_config);
+	if (IS_ERR(map))
+		return dev_err_probe(pctl->dev, PTR_ERR(map),
+				     "Failed to create regmap\n");
+
+	pctl->map = map;
+	return 0;
+}
 
 /* No locking needed to mask/unmask IRQs as the interrupt mode is per pin-register. */
 static void apple_gpio_set_reg(struct apple_gpio_pinctrl *pctl,
 			       unsigned int pin, u32 mask, u32 value)
 {
+	if (apple_gpio_regmap(pctl))
+		return;
+
 	regmap_update_bits(pctl->map, REG_GPIO(pin), mask, value);
 }
 
@@ -102,6 +134,9 @@ static u32 apple_gpio_get_reg(struct apple_gpio_pinctrl *pctl,
 {
 	int ret;
 	u32 val;
+
+	if (apple_gpio_regmap(pctl))
+		return 0;
 
 	ret = regmap_read(pctl->map, REG_GPIO(pin), &val);
 	if (ret)
@@ -438,11 +473,10 @@ static int apple_gpio_register(struct apple_gpio_pinctrl *pctl)
 		gpio_irq_chip_set_chip(girq, &apple_gpio_irqchip);
 		girq->parent_handler = apple_gpio_irq_handler;
 
-		girq->parents = devm_kcalloc(pctl->dev, girq->num_parents,
-					      sizeof(*girq->parents),
-					      GFP_KERNEL);
-		irq_data = devm_kcalloc(pctl->dev, girq->num_parents,
-					 sizeof(*irq_data), GFP_KERNEL);
+		girq->parents = devm_kzalloc_objs(pctl->dev, *girq->parents,
+						  girq->num_parents);
+		irq_data = devm_kzalloc_objs(pctl->dev, *irq_data,
+					     girq->num_parents);
 		if (!girq->parents || !irq_data) {
 			ret = -ENOMEM;
 			goto out_return;
@@ -493,8 +527,7 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 			nirqs = res;
 	}
 
-	pctl = devm_kzalloc(&pdev->dev, struct_size(pctl, irqgrps, nirqs),
-			    GFP_KERNEL);
+	pctl = devm_kzalloc_flex(&pdev->dev, *pctl, irqgrps, nirqs);
 	if (!pctl)
 		return -ENOMEM;
 	pctl->dev = &pdev->dev;
@@ -527,23 +560,15 @@ static int apple_gpio_pinctrl_probe(struct platform_device *pdev)
 		pctl->gpio_chip.irq.num_parents = 1;
 	}
 
-	pins = devm_kmalloc_array(&pdev->dev, npins, sizeof(pins[0]),
-				  GFP_KERNEL);
-	pin_names = devm_kmalloc_array(&pdev->dev, npins, sizeof(pin_names[0]),
-				       GFP_KERNEL);
-	pin_nums = devm_kmalloc_array(&pdev->dev, npins, sizeof(pin_nums[0]),
-				      GFP_KERNEL);
+	pins = devm_kmalloc_objs(&pdev->dev, pins[0], npins);
+	pin_names = devm_kmalloc_objs(&pdev->dev, pin_names[0], npins);
+	pin_nums = devm_kmalloc_objs(&pdev->dev, pin_nums[0], npins);
 	if (!pins || !pin_names || !pin_nums)
 		return -ENOMEM;
 
 	pctl->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(pctl->base))
 		return PTR_ERR(pctl->base);
-
-	pctl->map = devm_regmap_init_mmio(&pdev->dev, pctl->base, &regmap_config);
-	if (IS_ERR(pctl->map))
-		return dev_err_probe(&pdev->dev, PTR_ERR(pctl->map),
-				     "Failed to create regmap\n");
 
 	for (i = 0; i < npins; i++) {
 		pins[i].number = i;
@@ -592,6 +617,7 @@ static const struct apple_gpio_soc_data apple_gpio_s8000_data = {
 
 static const struct of_device_id apple_gpio_pinctrl_of_match[] = {
 	{ .compatible = "apple,s8000-pinctrl", .data = &apple_gpio_s8000_data },
+	{ .compatible = "apple,t8140-pinctrl", },
 	{ .compatible = "apple,t8103-pinctrl", },
 	{ .compatible = "apple,pinctrl", },
 	{ }

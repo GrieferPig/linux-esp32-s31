@@ -6700,7 +6700,7 @@ static int apple_z2_probe(struct spi_device *spi)
 		return apple_z2_d21_probe(spi, board_variant);
 	}
 
-	z2 = devm_kzalloc(dev, sizeof(*z2), GFP_KERNEL);
+	z2 = devm_kzalloc_obj(dev, *z2);
 	if (!z2)
 		return -ENOMEM;
 

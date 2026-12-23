@@ -220,7 +220,7 @@ static int dwi_bl_probe(struct platform_device *dev)
 	u32 max_brightness;
 	int ret;
 
-	dwi_bl = devm_kzalloc(&dev->dev, sizeof(*dwi_bl), GFP_KERNEL);
+	dwi_bl = devm_kzalloc_obj(&dev->dev, *dwi_bl);
 	if (!dwi_bl)
 		return -ENOMEM;
 

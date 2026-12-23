@@ -34,6 +34,30 @@
 #include <linux/types.h>
 #include "mailbox.h"
 
+#define APPLE_AKF_MBOX_IRQ_MASK		0x0
+#define APPLE_AKF_MBOX_IRQ_ENABLE	0x4
+
+#define APPLE_AKF_MBOX_IRQ_A2I_EMPTY BIT(0)
+#define APPLE_AKF_MBOX_IRQ_A2I_NOT_EMPTY BIT(4)
+#define APPLE_AKF_MBOX_IRQ_I2A_EMPTY BIT(8)
+#define APPLE_AKF_MBOX_IRQ_I2A_NOT_EMPTY BIT(12)
+
+#define APPLE_AKF_MBOX_CONTROL_ENABLE	BIT(0)
+#define APPLE_AKF_MBOX_CONTROL_FULL	BIT(16)
+#define APPLE_AKF_MBOX_CONTROL_EMPTY	BIT(17)
+
+#define APPLE_AKF_MBOX_A2I_CONTROL	0x8
+#define APPLE_AKF_MBOX_A2I_SEND0	0x10
+#define APPLE_AKF_MBOX_A2I_SEND1	0x14
+#define APPLE_AKF_MBOX_A2I_RECV0	0x18
+#define APPLE_AKF_MBOX_A2I_RECV1	0x1c
+
+#define APPLE_AKF_MBOX_I2A_CONTROL	0x20
+#define APPLE_AKF_MBOX_I2A_SEND0	0x30
+#define APPLE_AKF_MBOX_I2A_SEND1	0x34
+#define APPLE_AKF_MBOX_I2A_RECV0	0x38
+#define APPLE_AKF_MBOX_I2A_RECV1	0x3c
+
 #define APPLE_ASC_MBOX_CONTROL_FULL BIT(16)
 #define APPLE_ASC_MBOX_CONTROL_EMPTY BIT(17)
 
@@ -105,10 +129,18 @@
 
 #define APPLE_MBOX_TX_TIMEOUT 500
 
+enum irq_control_type {
+	APPLE_MBOX_IRQ_CTL_NONE = 0,
+	APPLE_MBOX_IRQ_CTL_ACK,
+	APPLE_MBOX_IRQ_CTL_MASK,
+};
+
 struct apple_mbox_hw {
 	unsigned int control_full;
 	unsigned int control_empty;
+	unsigned int control_enable;
 
+	bool is_96bit;
 	unsigned int a2i_control;
 	unsigned int a2i_send0;
 	unsigned int a2i_send1;
@@ -121,12 +153,8 @@ struct apple_mbox_hw {
 	bool packed_endpoint;
 	/* FIFOs must be enabled through APPLE_A7IOP_MBOX_CONTROL_ENABLE */
 	bool needs_enable;
-	/* A7 V1 needs FIFO setup at probe, before its IOP is started. */
-	bool needs_early_enable;
 
-	bool has_irq_controls;
-	/* A7 IOP V1 has an enable register, without the later ACK/mask pair. */
-	bool has_irq_enable_only;
+	enum irq_control_type irq_control_type;
 	unsigned int irq_enable;
 	unsigned int irq_ack;
 
@@ -188,10 +216,10 @@ static int apple_mbox_send_locked(struct apple_mbox *mbox,
 		 * If the FIFO is already empty before the ack it will fire again
 		 * immediately after the ack.
 		 */
-		if (mbox->hw->has_irq_controls) {
+		if (mbox->hw->irq_control_type == APPLE_MBOX_IRQ_CTL_ACK)
 			writel_relaxed(mbox->hw->irq_bit_send_empty,
 				       mbox->regs + mbox->hw->irq_ack);
-		}
+
 		reinit_completion(&mbox->tx_empty);
 		mbox->tx_irq_armed = true;
 		enable_irq(mbox->irq_send_empty);
@@ -217,8 +245,9 @@ static int apple_mbox_send_locked(struct apple_mbox *mbox,
 			       mbox->regs + mbox->hw->a2i_send0);
 	} else {
 		writeq_relaxed(msg.msg0, mbox->regs + mbox->hw->a2i_send0);
-		writeq_relaxed(FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1),
-			       mbox->regs + mbox->hw->a2i_send1);
+		if (mbox->is_96bit)
+			writeq_relaxed(FIELD_PREP(APPLE_MBOX_MSG1_MSG, msg.msg1),
+				       mbox->regs + mbox->hw->a2i_send1);
 	}
 
 	spin_unlock_irqrestore(&mbox->tx_lock, flags);
@@ -278,8 +307,10 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 			msg.msg1 = FIELD_GET(APPLE_A7IOP_MBOX_MSG_ENDPOINT, word);
 		} else {
 			msg.msg0 = readq_relaxed(mbox->regs + mbox->hw->i2a_recv0);
-			msg.msg1 = FIELD_GET(APPLE_MBOX_MSG1_MSG,
-					     readq_relaxed(mbox->regs + mbox->hw->i2a_recv1));
+			if (mbox->is_96bit)
+				msg.msg1 = FIELD_GET(APPLE_MBOX_MSG1_MSG,
+					   readq_relaxed(mbox->regs +
+							 mbox->hw->i2a_recv1));
 		}
 
 		mbox->rx(mbox, msg, mbox->cookie);
@@ -295,10 +326,9 @@ static int apple_mbox_poll_locked(struct apple_mbox *mbox)
 	 * those two the interrupt will just fire again immediately after the
 	 * ack since it's level triggered.
 	 */
-	if (mbox->hw->has_irq_controls) {
+	if (mbox->hw->irq_control_type == APPLE_MBOX_IRQ_CTL_ACK)
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty,
 			       mbox->regs + mbox->hw->irq_ack);
-	}
 
 	return ret;
 }
@@ -346,11 +376,10 @@ int apple_mbox_start(struct apple_mbox *mbox)
 	 * the mailbox level so that both hardware revisions behave almost
 	 * the same.
 	 */
-	if (mbox->hw->has_irq_controls || mbox->hw->has_irq_enable_only) {
+	if (mbox->hw->irq_control_type)
 		writel_relaxed(mbox->hw->irq_bit_recv_not_empty |
 				       mbox->hw->irq_bit_send_empty,
 			       mbox->regs + mbox->hw->irq_enable);
-	}
 
 	/*
 	 * Variants with an interrupt mask get the same treatment: only the two
@@ -451,18 +480,6 @@ struct apple_mbox *apple_mbox_get_byname(struct device *dev, const char *name)
 }
 EXPORT_SYMBOL(apple_mbox_get_byname);
 
-static void apple_mbox_enable_early(struct apple_mbox *mbox)
-{
-	if (!mbox->hw->needs_early_enable)
-		return;
-
-	/* Match the A7 V1 initialization before the client starts its IOP. */
-	writel(APPLE_A7IOP_MBOX_CONTROL_ENABLE,
-	       mbox->regs + mbox->hw->a2i_control);
-	writel(APPLE_A7IOP_MBOX_CONTROL_ENABLE,
-	       mbox->regs + mbox->hw->i2a_control);
-}
-
 static int apple_mbox_probe(struct platform_device *pdev)
 {
 	int ret;
@@ -470,7 +487,7 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	struct apple_mbox *mbox;
 	struct device *dev = &pdev->dev;
 
-	mbox = devm_kzalloc(dev, sizeof(*mbox), GFP_KERNEL);
+	mbox = devm_kzalloc_obj(dev, *mbox);
 	if (!mbox)
 		return -ENOMEM;
 
@@ -478,6 +495,8 @@ static int apple_mbox_probe(struct platform_device *pdev)
 	mbox->hw = of_device_get_match_data(dev);
 	if (!mbox->hw)
 		return -EINVAL;
+
+	mbox->is_96bit = mbox->hw->is_96bit;
 
 	mbox->regs = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(mbox->regs))
@@ -522,7 +541,13 @@ static int apple_mbox_probe(struct platform_device *pdev)
 		return ret;
 
 	platform_set_drvdata(pdev, mbox);
-	apple_mbox_enable_early(mbox);
+
+	if (mbox->hw->control_enable) {
+		writel(mbox->hw->control_enable, mbox->regs +
+		       mbox->hw->a2i_control);
+		writel(mbox->hw->control_enable, mbox->regs +
+		       mbox->hw->i2a_control);
+	}
 	return 0;
 }
 
@@ -530,6 +555,7 @@ static const struct apple_mbox_hw apple_mbox_t8015_hw = {
 	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
 
+	.is_96bit = true,
 	.a2i_control = APPLE_T8015_MBOX_A2I_CONTROL,
 	.a2i_send0 = APPLE_ASC_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_ASC_MBOX_A2I_SEND1,
@@ -538,7 +564,25 @@ static const struct apple_mbox_hw apple_mbox_t8015_hw = {
 	.i2a_recv0 = APPLE_ASC_MBOX_I2A_RECV0,
 	.i2a_recv1 = APPLE_ASC_MBOX_I2A_RECV1,
 
-	.has_irq_controls = false,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_NONE,
+};
+
+static const struct apple_mbox_hw __maybe_unused apple_mbox_akf_hw = {
+	.control_full = APPLE_AKF_MBOX_CONTROL_FULL,
+	.control_empty = APPLE_AKF_MBOX_CONTROL_EMPTY,
+	.control_enable = APPLE_AKF_MBOX_CONTROL_ENABLE,
+
+	.is_96bit = false,
+	.a2i_control = APPLE_AKF_MBOX_A2I_CONTROL,
+	.a2i_send0 = APPLE_AKF_MBOX_A2I_SEND0,
+
+	.i2a_control = APPLE_AKF_MBOX_I2A_CONTROL,
+	.i2a_recv0 = APPLE_AKF_MBOX_I2A_RECV0,
+
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_MASK,
+	.irq_enable = APPLE_AKF_MBOX_IRQ_ENABLE,
+	.irq_bit_recv_not_empty = APPLE_AKF_MBOX_IRQ_I2A_NOT_EMPTY,
+	.irq_bit_send_empty = APPLE_AKF_MBOX_IRQ_A2I_EMPTY,
 };
 
 static const struct apple_mbox_hw apple_mbox_a7iop_hw = {
@@ -551,9 +595,14 @@ static const struct apple_mbox_hw apple_mbox_a7iop_hw = {
 	.i2a_control = APPLE_A7IOP_MBOX_I2A_CONTROL,
 	.i2a_recv0 = APPLE_A7IOP_MBOX_I2A_RECV,
 
+	/*
+	 * The endpoint is split from the word here, so clients (RTKit) see the
+	 * same message and endpoint pair as from the 96-bit variants.
+	 */
+	.is_96bit = true,
 	.packed_endpoint = true,
 	.needs_enable = true,
-	.has_irq_controls = false,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_NONE,
 
 	.has_irq_mask = true,
 	.irq_mask_set = APPLE_A7IOP_MBOX_IRQ_MASK_SET,
@@ -563,25 +612,28 @@ static const struct apple_mbox_hw apple_mbox_a7iop_hw = {
 	.irq_bit_send_empty = APPLE_A7IOP_MBOX_IRQ_A2I_EMPTY,
 };
 
-/* S5L8960X ANS1 uses AppleA7IOP V1. Unlike the A9/A10 V2 mailbox,
- * its interrupt setup is a single enable write at +0x04. Its FIFOs
- * must be enabled at probe, before the client starts the IOP; the
- * V2 setup instead enables them when starting mailbox communication.
- * They are enabled again on every start too: after system sleep the
- * A7's ANS mailbox comes back with its FIFOs off.
+/*
+ * S5L8960X ANS1 uses AppleA7IOP V1. Unlike the A9/A10 V2 mailbox, its
+ * interrupt setup is a single enable write at +0x04 (irq_control_type MASK).
+ * Its FIFOs must be enabled at probe, before the client starts the IOP
+ * (control_enable); the V2 setup instead enables them when starting mailbox
+ * communication. They are enabled again on every start too (needs_enable):
+ * after system sleep the A7's ANS mailbox comes back with its FIFOs off.
  * The 64-bit endpoint/payload format and FIFO locations are shared.
  */
 static const struct apple_mbox_hw apple_mbox_a7iop_v1_hw = {
 	.control_full = APPLE_A7IOP_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_A7IOP_MBOX_CONTROL_EMPTY,
+	.control_enable = APPLE_A7IOP_MBOX_CONTROL_ENABLE,
+	/* The endpoint is split here; clients see a message and endpoint pair. */
+	.is_96bit = true,
 	.a2i_control = APPLE_A7IOP_MBOX_A2I_CONTROL,
 	.a2i_send0 = APPLE_A7IOP_MBOX_A2I_SEND,
 	.i2a_control = APPLE_A7IOP_MBOX_I2A_CONTROL,
 	.i2a_recv0 = APPLE_A7IOP_MBOX_I2A_RECV,
 	.packed_endpoint = true,
 	.needs_enable = true,
-	.needs_early_enable = true,
-	.has_irq_enable_only = true,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_MASK,
 	.irq_enable = 0x04,
 	.irq_bit_recv_not_empty = APPLE_A7IOP_MBOX_IRQ_I2A_NOT_EMPTY,
 	.irq_bit_send_empty = APPLE_A7IOP_MBOX_IRQ_A2I_EMPTY,
@@ -591,6 +643,7 @@ static const struct apple_mbox_hw apple_mbox_asc_hw = {
 	.control_full = APPLE_ASC_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_ASC_MBOX_CONTROL_EMPTY,
 
+	.is_96bit = true,
 	.a2i_control = APPLE_ASC_MBOX_A2I_CONTROL,
 	.a2i_send0 = APPLE_ASC_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_ASC_MBOX_A2I_SEND1,
@@ -599,13 +652,14 @@ static const struct apple_mbox_hw apple_mbox_asc_hw = {
 	.i2a_recv0 = APPLE_ASC_MBOX_I2A_RECV0,
 	.i2a_recv1 = APPLE_ASC_MBOX_I2A_RECV1,
 
-	.has_irq_controls = false,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_NONE,
 };
 
 static const struct apple_mbox_hw apple_mbox_m3_hw = {
 	.control_full = APPLE_M3_MBOX_CONTROL_FULL,
 	.control_empty = APPLE_M3_MBOX_CONTROL_EMPTY,
 
+	.is_96bit = true,
 	.a2i_control = APPLE_M3_MBOX_A2I_CONTROL,
 	.a2i_send0 = APPLE_M3_MBOX_A2I_SEND0,
 	.a2i_send1 = APPLE_M3_MBOX_A2I_SEND1,
@@ -614,7 +668,7 @@ static const struct apple_mbox_hw apple_mbox_m3_hw = {
 	.i2a_recv0 = APPLE_M3_MBOX_I2A_RECV0,
 	.i2a_recv1 = APPLE_M3_MBOX_I2A_RECV1,
 
-	.has_irq_controls = true,
+	.irq_control_type = APPLE_MBOX_IRQ_CTL_ACK,
 	.irq_enable = APPLE_M3_MBOX_IRQ_ENABLE,
 	.irq_ack = APPLE_M3_MBOX_IRQ_ACK,
 	.irq_bit_recv_not_empty = APPLE_M3_MBOX_IRQ_I2A_NOT_EMPTY,
@@ -627,7 +681,11 @@ static const struct of_device_id apple_mbox_of_match[] = {
 	{ .compatible = "apple,t8010-a7iop-mailbox", .data = &apple_mbox_a7iop_hw },
 	/* The A7's ANS mailbox needs the V1 setup; listed before its fallback. */
 	{ .compatible = "apple,s5l8960x-akf-mailbox-v1", .data = &apple_mbox_a7iop_v1_hw },
-	/* A7-A8X ANS/AKF coprocessors: same FIFO, mask and packing layout as A7IOP */
+	/*
+	 * A7-A8X ANS/AKF coprocessors: same FIFO, mask and packing layout as
+	 * A7IOP. apple_mbox_akf_hw describes the same registers with the
+	 * endpoint left in the message word for RTKit to split.
+	 */
 	{ .compatible = "apple,akf-mailbox-v1", .data = &apple_mbox_a7iop_hw },
 	{ .compatible = "apple,m3-mailbox-v2", .data = &apple_mbox_m3_hw },
 	{}

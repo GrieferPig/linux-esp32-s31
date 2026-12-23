@@ -156,7 +156,7 @@ static int macsmc_reboot_notify(struct notifier_block *this, unsigned long actio
 	switch (action) {
 	case SYS_RESTART:
 		/* Kexec replaces the kernel without a hardware restart. */
-		if (kexec_reboot_in_progress())
+		if (kexec_is_in_progress())
 			return NOTIFY_DONE;
 
 		val = SMC_KEY(rest);
@@ -247,7 +247,7 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 	if (!pdev->dev.of_node)
 		return -ENODEV;
 
-	reboot = devm_kzalloc(&pdev->dev, sizeof(*reboot), GFP_KERNEL);
+	reboot = devm_kzalloc_obj(&pdev->dev, *reboot);
 	if (!reboot)
 		return -ENOMEM;
 
@@ -276,8 +276,8 @@ static int macsmc_reboot_probe(struct platform_device *pdev)
 		if (IS_ERR(cell)) {
 			if (PTR_ERR(cell) == -EPROBE_DEFER)
 				return -EPROBE_DEFER;
-			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%ld)\n",
-				 nvmem_names[i], PTR_ERR(cell));
+			dev_warn(&pdev->dev, "Missing NVMEM cell %s (%pe)\n",
+				 nvmem_names[i], cell);
 			/* Non fatal, we'll deal with it */
 			cell = NULL;
 		}

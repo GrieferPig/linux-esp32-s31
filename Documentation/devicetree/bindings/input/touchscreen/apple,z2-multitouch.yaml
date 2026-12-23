@@ -14,6 +14,7 @@ description: A series of touchscreen controllers used in Apple products
 
 properties:
   compatible:
+  compatible:
     oneOf:
       - enum:
           - apple,j293-touchbar
@@ -50,7 +51,6 @@ properties:
           - const: apple,d11-touchscreen
       - items:
           - const: apple,d101-touchscreen
-          - const: apple,d111-touchscreen
 
   interrupts:
     maxItems: 1

@@ -36,8 +36,8 @@ struct apple_rtkit {
 	struct completion ap_pwr_ack_completion;
 
 	int boot_result;
-	int version;
-	u16 minor_version;
+	u16 major_ver;
+	u16 minor_ver;
 	u8 app_ep_start;
 	unsigned int hello_delay_ms;
 

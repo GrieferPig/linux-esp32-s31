@@ -46,12 +46,17 @@
  * On the A12, ANS2 takes the IO queues' base addresses in these registers as
  * well as in the Create IO CQ and Create IO SQ commands, each written right
  * after its command, as iOS does. Create IO SQ fails with an invalid field
- * while the completion queue's register is not set.
+ * while the completion queue's register is not set. They are the T8132's
+ * IOQ_CMDS and IOQ_CQES below, which that chip takes after both commands.
  */
 #define APPLE_ANS_IOSQ_BASE 0x1200
 #define APPLE_ANS_IOCQ_BASE 0x1208
 
-#define APPLE_ANS_MAX_PEND_CMDS_CTRL 0x1210
+#define APPLE_ANS_T8132_IOQ_CMDS 0x1200
+#define APPLE_ANS_T8132_IOQ_CQES 0x1208
+#define APPLE_ANS_T8132_IOQ_SIZE 0x1210
+
+#define APPLE_ANS_T8103_MAX_PEND_CMDS_CTRL 0x1210
 
 /*
  * Probably a chicken bit: while it is set, the A13 fails every command with
@@ -216,6 +221,7 @@ struct apple_nvme_iod {
 struct apple_nvme_hw {
 	bool has_nvmmu;
 	bool has_linear_sq;
+	bool needs_ioq_register;
 	u32 max_queue_depth;
 	/*
 	 * How many translation blocks the NVMMU is told to hold. This is the
@@ -1452,10 +1458,16 @@ static void apple_nvme_reset_work(struct work_struct *work)
 
 	if (anv->hw->has_nvmmu) {
 		/* Allow as many pending command as possible for both queues */
-		writel(anv->hw->max_queue_depth
-			| (anv->hw->max_queue_depth << 16), anv->mmio_nvme
-			+ APPLE_ANS_MAX_PEND_CMDS_CTRL);
-
+		if (!anv->hw->needs_ioq_register) {
+			/*
+			 * Since T8132, this is replaced by IOQ_SIZE which is
+			 * located at the same offset and is handled with the
+			 * IO queue setup further below.
+			 */
+			writel(anv->hw->max_queue_depth
+				| (anv->hw->max_queue_depth << 16), anv->mmio_nvme
+				+ APPLE_ANS_T8103_MAX_PEND_CMDS_CTRL);
+		}
 
 		/* Setup the NVMMU for the whole tag space */
 		writel(anv->hw->nvmmu_tcbs - 1,
@@ -1540,6 +1552,16 @@ static void apple_nvme_reset_work(struct work_struct *work)
 	if (anv->hw->has_queue_base_regs)
 		writeq(anv->ioq.sq_dma_addr,
 		       anv->mmio_nvme + APPLE_ANS_IOSQ_BASE);
+
+	if (anv->hw->needs_ioq_register) {
+		writeq(anv->ioq.cq_dma_addr,
+			anv->mmio_nvme + APPLE_ANS_T8132_IOQ_CQES);
+		writeq(anv->ioq.sq_dma_addr,
+			anv->mmio_nvme + APPLE_ANS_T8132_IOQ_CMDS);
+		writel((anv->hw->max_queue_depth - 1)
+			| ((anv->hw->max_queue_depth - 1) << 16), anv->mmio_nvme
+			+ APPLE_ANS_T8132_IOQ_SIZE);
+	}
 
 	apple_nvme_init_queue(&anv->ioq);
 
@@ -1879,13 +1901,11 @@ static int apple_nvme_attach_genpd(struct apple_nvme *anv)
 	if (anv->pd_count <= 1)
 		return 0;
 
-	anv->pd_dev = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_dev),
-				   GFP_KERNEL);
+	anv->pd_dev = devm_kzalloc_objs(dev, *anv->pd_dev, anv->pd_count);
 	if (!anv->pd_dev)
 		return -ENOMEM;
 
-	anv->pd_link = devm_kcalloc(dev, anv->pd_count, sizeof(*anv->pd_link),
-				    GFP_KERNEL);
+	anv->pd_link = devm_kzalloc_objs(dev, *anv->pd_link, anv->pd_count);
 	if (!anv->pd_link)
 		return -ENOMEM;
 
@@ -1920,7 +1940,7 @@ static struct apple_nvme *apple_nvme_alloc(struct platform_device *pdev)
 	struct apple_nvme *anv;
 	int ret;
 
-	anv = devm_kzalloc(dev, sizeof(*anv), GFP_KERNEL);
+	anv = devm_kzalloc_obj(dev, *anv);
 	if (!anv)
 		return ERR_PTR(-ENOMEM);
 
@@ -2196,6 +2216,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(apple_nvme_pm_ops, apple_nvme_suspend,
 static const struct apple_nvme_hw apple_nvme_t8015_hw = {
 	.has_nvmmu = false,
 	.has_linear_sq = false,
+	.needs_ioq_register = false,
 	.max_queue_depth = 16,
 };
 
@@ -2233,6 +2254,15 @@ static const struct apple_nvme_hw apple_nvme_t8030_hw = {
 static const struct apple_nvme_hw apple_nvme_t8103_hw = {
 	.has_nvmmu = true,
 	.has_linear_sq = true,
+	.needs_ioq_register = false,
+	.max_queue_depth = 64,
+	.nvmmu_tcbs = 64,
+};
+
+static const struct apple_nvme_hw apple_nvme_t8132_hw = {
+	.has_nvmmu = true,
+	.has_linear_sq = true,
+	.needs_ioq_register = true,
 	.max_queue_depth = 64,
 	.nvmmu_tcbs = 64,
 };
@@ -2243,6 +2273,7 @@ static const struct of_device_id apple_nvme_of_match[] = {
 	{ .compatible = "apple,t8027-nvme-ans2", .data = &apple_nvme_t8020_hw },
 	{ .compatible = "apple,t8030-nvme-ans2", .data = &apple_nvme_t8030_hw },
 	{ .compatible = "apple,t8103-nvme-ans2", .data = &apple_nvme_t8103_hw },
+	{ .compatible = "apple,t8132-nvme-ans2", .data = &apple_nvme_t8132_hw },
 	{ .compatible = "apple,nvme-ans2", .data = &apple_nvme_t8103_hw },
 	{},
 };

@@ -151,7 +151,7 @@ static int pasemi_platform_i2c_probe(struct platform_device *pdev)
 	int error;
 	int irq_num;
 
-	data = devm_kzalloc(dev, sizeof(*data), GFP_KERNEL);
+	data = devm_kzalloc_obj(dev, *data);
 	if (!data)
 		return -ENOMEM;
 

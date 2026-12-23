@@ -49,6 +49,7 @@
 #include "pvr_job.h"
 #include "pvr_mmu.h"
 #include "pvr_rogue_cr_defs.h"
+#include "pvr_rogue_defs.h"
 #include "pvr_rogue_meta.h"
 #include "pvr_stream_defs.h"
 #include "pvr_vm.h"
@@ -5813,7 +5814,7 @@ static int t7000_core_off(struct pvr_apple *apple)
 /*
  * Boot the META (Apple's prepareBoot 0x846f044 and start 0x846eb10): with
  * the core in state 0, store the boot stream (reset, boot mode, the page
- * catalogue of GPU context 0 in BIF_CAT_BASE0 as configureMMUForBoot
+ * catalogue of GPU context 0 in the first BIF_CAT_BASE register as configureMMUForBoot
  * 0x8477e8c does, the SLC setup of populateInitSequence 0x8477eb0; no spare
  * page), then release the core word and power the core up in state @q.
  * Fender replays the stream, whose last write releases the reset.
@@ -5843,7 +5844,7 @@ static int t7000_release(struct pvr_apple *apple, u32 q)
 	t7000_stream_write64(&stream, ROGUE_CR_SOFT_RESET, S8003_SOFT_RESET_CORE);
 	t7000_stream_write64(&stream, ROGUE_CR_SOFT_RESET, ROGUE_CR_SOFT_RESET_GARTEN_EN);
 	t7000_stream_write32(&stream, ROGUE_CR_META_BOOT, ROGUE_CR_META_BOOT_MODE_EN);
-	t7000_stream_write64(&stream, ROGUE_CR_BIF_CAT_BASE0,
+	t7000_stream_write64(&stream, PVR_CR_REPEAT_X(ROGUE_CR_BIF_CAT_BASE, 0),
 			     pvr_vm_get_page_table_root_addr(apple->pvr_dev->kernel_vm_ctx));
 	if (s->v->soc->slc) {
 		t7000_stream_write64(&stream, ROGUE_CR_SLC_CTRL_MISC, s->v->soc->slc_misc);

@@ -4229,7 +4229,9 @@ static int isp_sensor_enum_frame_interval(struct v4l2_subdev *sd, struct v4l2_su
 	return -EINVAL;
 }
 
-static int isp_sensor_set_fmt(struct v4l2_subdev *sd, struct v4l2_subdev_state *st,
+static int isp_sensor_set_fmt(struct v4l2_subdev *sd,
+			      const struct v4l2_subdev_client_info *ci,
+			      struct v4l2_subdev_state *st,
 			      struct v4l2_subdev_format *fmt)
 {
 	struct isp_video *v = container_of(sd, struct isp_video, sensor);

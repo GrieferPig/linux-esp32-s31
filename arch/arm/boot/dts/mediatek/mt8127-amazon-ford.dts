@@ -436,6 +436,11 @@
 	non-removable;
 };
 
+/* Off in mt8127.dtsi; this board has always run with it. */
+&watchdog {
+	status = "okay";
+};
+
 &usb0 {
 	usb-role-switch;
 

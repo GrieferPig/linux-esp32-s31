@@ -50,6 +50,8 @@ properties:
               - apple,t8027-pmgr-pwrstate
               - apple,t8030-pmgr-pwrstate
               - apple,t8122-pmgr-pwrstate
+              - apple,t8132-pmgr-pwrstate
+              - apple,t8140-pmgr-pwrstate
           - const: apple,t8103-pmgr-pwrstate
 
   reg:

@@ -41,7 +41,7 @@ void pvr_gem_lru_update_locked(struct pvr_gem_object *bo)
 	drm_gem_lru_move_tail(lru, obj);
 }
 
-static bool pvr_gem_evict(struct drm_gem_object *obj, struct ww_acquire_ctx *unused)
+static bool pvr_gem_evict(struct drm_gem_object *obj)
 {
 	struct pvr_device *dev = to_pvr_device(obj->dev);
 	struct pvr_gem_object *bo = gem_to_pvr_gem(obj);
@@ -90,7 +90,7 @@ static unsigned long pvr_gem_reclaim(struct pvr_device *dev, unsigned long pages
 	if (get_nr_swap_pages() > 0)
 		freed = drm_gem_lru_scan(&dev->base, &dev->gem_reclaim.evictable,
 					min(pages, (unsigned long)UINT_MAX), &remaining,
-					pvr_gem_evict, NULL);
+					pvr_gem_evict);
 	mutex_unlock(&dev->gem_reclaim.scan_lock);
 	return freed ? freed : SHRINK_STOP;
 }
