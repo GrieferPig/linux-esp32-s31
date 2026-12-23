@@ -1015,7 +1015,7 @@ static int hx_touch_decode_mtprops(const struct firmware *fw, u8 **packet)
 	for (; p < close; p++)
 		if (!isspace(*p))
 			encoded[len++] = *p;
-	len = base64_decode(encoded, len, decoded);
+	len = base64_decode(encoded, len, decoded, true, BASE64_STD);
 	kvfree(encoded);
 	if (len < 16 || memcmp(decoded, "\x18\xe1\x30\x01", 4)) {
 		kvfree(decoded);
