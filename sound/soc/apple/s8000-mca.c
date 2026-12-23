@@ -263,10 +263,11 @@ struct s8000_mca_hw {
 	u32 v1_ctl;			/* version 1: TX/RX_CTL word */
 	unsigned int channels;
 	/*
-	 * A TX mask of two slots from the board puts an actuator on the
-	 * link: the padded haptics layout below.
+	 * A TX mask from the board with one slot more than the speakers'
+	 * puts an actuator on the link: the padded haptics layout below.
 	 */
 	bool haptic_layout;
+	u16 haptic_max;		/* bound of the actuator's samples, 0: attenuation alone */
 	unsigned int slots;
 	unsigned int frame_bits;	/* 0: slots x slot width, no pad */
 	u32 tx_slots;
@@ -588,8 +589,11 @@ static u32 mca_tx_depth(struct s8000_mca *mca, unsigned int rate,
  *    client that stops writing without stopping the stream does not have
  *    the hardware play the last effect around again.
  *
- * The level is bounded by the attenuation here and the amplifier driver's
- * own cap. The link runs at 48 kHz only, so the limits count frames.
+ * On the iPhone 7 the speakers take slots 0 and 1 and the actuator slot 2.
+ * There is no slot to pad: the layout is cfg-haptic-pcm:3.
+ *
+ * The level is bounded by the attenuation here, haptic_max, and the amplifier
+ * driver's own cap. The link runs at 48 kHz only, so the limits count frames.
  */
 #define MCA_ACT_BLOCK		240		/* frames: 5 ms */
 #define MCA_ACT_QUIET		256		/* |sample| up to this: no signal */
@@ -748,7 +752,7 @@ static int mca_startup(struct snd_pcm_substream *substream,
 	if (substream->stream != SNDRV_PCM_STREAM_PLAYBACK ||
 	    !mca->hw->haptic_layout)
 		return 0;
-	/* mono, or with the switch on the padded layout; nothing in between */
+	/* the speakers, or with the switch on the padded layout; nothing in between */
 	mca->chan_list.count = mca->wide_channels && READ_ONCE(mca->haptics_on) ?
 			       2 : 1;
 	return snd_pcm_hw_constraint_list(substream->runtime, 0,
@@ -810,8 +814,8 @@ static int mca_hw_params(struct snd_pcm_substream *substream,
 			expected_channels = channels;
 			tx_channels = channels;
 		} else {
-			/* mono: the speaker's slot alone */
-			tx_slots &= -tx_slots;
+			/* the speakers' slots alone, without the actuator's */
+			tx_slots &= ~BIT(fls(tx_slots) - 1);
 		}
 	}
 	if (channels != expected_channels)
@@ -1213,7 +1217,7 @@ static int mca_set_tdm_slot(struct snd_soc_dai *dai, unsigned int tx_mask,
 	mca->chan_vals[0] = mca->hw->channels;
 	mca->chan_list.list = mca->chan_vals;
 	mca->chan_list.count = 1;
-	if (hweight32(tx_mask) == 2) {
+	if (hweight32(tx_mask) == mca->hw->channels + 1) {
 		struct snd_card *card = dai->component->card->snd_card;
 		char hint[24];
 		int ret;
@@ -1357,7 +1361,7 @@ static int mca_attenuate(struct snd_pcm_substream *substream, int channel,
 	s16 *sample = (s16 *)(substream->runtime->dma_area + hwoff);
 	unsigned long i, n = bytes / sizeof(*sample);
 	unsigned int chans, act, mag;
-	int div = mca->hw->attenuation;
+	int div = mca->hw->attenuation, max = mca->hw->haptic_max;
 	unsigned long flags;
 
 	if (!mca_is_wide(mca, substream)) {
@@ -1382,6 +1386,8 @@ static int mca_attenuate(struct snd_pcm_substream *substream, int channel,
 				mca_act_block(mca);
 		}
 		sample[i] /= div;
+		if (i % chans == act && max)
+			sample[i] = clamp(sample[i], -max, max);
 	}
 	spin_unlock_irqrestore(&mca->act_lock, flags);
 	return 0;
@@ -1860,12 +1866,18 @@ static const struct s8000_mca_hw t8010_codec_mca_hw = {
  *
  * As on N66, the output is capped at -12 dB until there is speaker
  * protection.
+ *
+ * Slot 2 is the Taptic Engine's (ADT virtual-mca1b/maggie-arc): Maggie moves
+ * the actuator to the position each sample gives. haptic_max is the largest
+ * one tried on a D111; its position followed all of them.
  */
 static const struct s8000_mca_hw t8010_maggie_mca_hw = {
 	.version = 5,
 	.regs = &mca_v4_regs,
 	.dai_format = SND_SOC_DAIFMT_DSP_A,
 	.channels = 2,
+	.haptic_layout = true,
+	.haptic_max = 2912,
 	.slots = 15,
 	.frame_bits = 250,
 	.tx_slots = 0x3,
