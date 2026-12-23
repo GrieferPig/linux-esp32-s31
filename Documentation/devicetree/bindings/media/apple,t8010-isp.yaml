@@ -249,25 +249,25 @@ allOf:
           maxItems: 5
         power-domain-names:
           minItems: 4
-          items:
-            - const: sys
-            - const: sens0
-            - const: sens1
-            - const: sens2
-            - const: bus
+          oneOf:
+            - items:
+                - const: bus
+                - const: sens0
+                - const: sens1
+                - const: sens2
+                - const: sys
+            - items:
+                - const: sys
+                - const: sens0
+                - const: sens1
+                - const: sens2
+                - const: bus
         iommus:
           description: stream 0 of each of the ISP's three DARTs
           maxItems: 3
-        cam-avdd-supply: false
-        cam-avdd2-supply: false
         cam-avdd3-supply: false
-        cam0-supply: false
-        cam1-supply: false
         focus-supply: false
         sphere-svdd-supply: false
-        rear-shutdown-gpios: false
-        tele-shutdown-gpios: false
-        front-shutdown-gpios: false
         strobe-gpios: false
   - if:
       properties:
