@@ -98,10 +98,34 @@ static const struct regmap_config regmap_config = {
 	.readable_reg = apple_gpio_readable_register,
 };
 
+/*
+ * The regmap is created at the first register access. That can be a write:
+ * a pin controller with a default pin state gets its mux set while it
+ * registers, before anything has read a pin.
+ */
+static int apple_gpio_regmap(struct apple_gpio_pinctrl *pctl)
+{
+	struct regmap *map;
+
+	if (pctl->map)
+		return 0;
+
+	map = devm_regmap_init_mmio(pctl->dev, pctl->base, &regmap_config);
+	if (IS_ERR(map))
+		return dev_err_probe(pctl->dev, PTR_ERR(map),
+				     "Failed to create regmap\n");
+
+	pctl->map = map;
+	return 0;
+}
+
 /* No locking needed to mask/unmask IRQs as the interrupt mode is per pin-register. */
 static void apple_gpio_set_reg(struct apple_gpio_pinctrl *pctl,
 			       unsigned int pin, u32 mask, u32 value)
 {
+	if (apple_gpio_regmap(pctl))
+		return;
+
 	regmap_update_bits(pctl->map, REG_GPIO(pin), mask, value);
 }
 
@@ -111,12 +135,8 @@ static u32 apple_gpio_get_reg(struct apple_gpio_pinctrl *pctl,
 	int ret;
 	u32 val;
 
-	if (!pctl->map)	{
-		pctl->map = devm_regmap_init_mmio(pctl->dev, pctl->base, &regmap_config);
-		if (IS_ERR(pctl->map))
-			return dev_err_probe(pctl->dev, PTR_ERR(pctl->map),
-					"Failed to create regmap\n");
-	}
+	if (apple_gpio_regmap(pctl))
+		return 0;
 
 	ret = regmap_read(pctl->map, REG_GPIO(pin), &val);
 	if (ret)
