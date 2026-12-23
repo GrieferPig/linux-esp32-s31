@@ -425,7 +425,7 @@ const struct attribute_group *agx_kexec_groups[] = {
  */
 void agx_kexec_shutdown(void)
 {
-	if (!kexec_reboot_in_progress())
+	if (!kexec_is_in_progress())
 		return;
 	mutex_lock(&handover_lock);
 	if (state == HANDOVER_READY)
