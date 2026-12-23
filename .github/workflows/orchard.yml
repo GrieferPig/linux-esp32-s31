@@ -34,8 +34,13 @@ jobs:
         run: |
           python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json, os, pathlib, tomllib
-          names = sorted(path.stem for path in pathlib.Path('platforms').glob('*.toml')
-                         if tomllib.loads(path.read_text())['kernel']['branch'] == os.environ['BRANCH'])
+          names = {path.stem for path in pathlib.Path('platforms').glob('*.toml')
+                   if tomllib.loads(path.read_text())['kernel']['branch'] == os.environ['BRANCH']}
+          # main carries the 32-bit Apple boards' series too. Until orchard
+          # builds apple-armv7 from main, build it here so it stays building.
+          if os.environ['BRANCH'] == 'main' and pathlib.Path('platforms/apple-armv7.toml').exists():
+              names.add('apple-armv7')
+          names = sorted(names)
           print('list=' + json.dumps(names))
           print('names=' + ' '.join(names))
           PY
