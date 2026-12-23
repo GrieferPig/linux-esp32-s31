@@ -401,13 +401,8 @@ EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_devices);
  */
 int pci_pwrctrl_power_on_port(struct device_node *np)
 {
-	int ret;
-
-	ret = pci_pwrctrl_power_on_device(np, true);
-	if (ret)
-		pci_pwrctrl_power_off_device(np);
-
-	return ret;
+	/* On failure it has powered off again what it had powered on. */
+	return pci_pwrctrl_power_on_device(np, true);
 }
 EXPORT_SYMBOL_GPL(pci_pwrctrl_power_on_port);
 
