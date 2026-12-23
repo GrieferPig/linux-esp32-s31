@@ -405,6 +405,40 @@
 		};
 
 		/*
+		 * The gates of UART3 and UART5: ADT clock-gates ids 0x22 and
+		 * 0x24, power-state indices 0x41 and 0x43 ("UART3", "UART5"),
+		 * the A6's registers.  Disabled with their ports.
+		 */
+		uart3_ps: uart3-ps@f101104 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101104 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart3_ps";
+			status = "disabled";
+		};
+
+		uart5_ps: uart5-ps@f10110c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10110c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart5_ps";
+			status = "disabled";
+		};
+
+		/* ADT /arm-io/uart3: uart-1,samsung, IRQ 24. */
+		uart3: serial@2800000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2800000 0x1000>;
+			interrupts = <24>;
+			clocks = <&uart3_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
 		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
 		 * reachable through the Lightning connector without an accessory,
 		 * so off; the console is the USB gadget.

@@ -10,8 +10,9 @@
 #include "s5l8955x.dtsi"
 
 / {
-	/* m1n1 fills the Wi-Fi address in through the alias. */
+	/* m1n1 fills the Bluetooth and Wi-Fi addresses in through these. */
 	aliases {
+		bluetooth0 = &bluetooth;
 		wifi0 = &wifi;
 	};
 
@@ -244,5 +245,41 @@
 		reg = <2>;
 		apple,host-ready-gpios = <&gpio 11 0>;
 		apple,device-ready-gpios = <&gpio 196 0>;
+	};
+};
+
+&gpio {
+	/*
+	 * UART3, the Bluetooth chip's: the ADT's uart3 function-tx is pin 0
+	 * of port 0x0c and function-rts pin 2, so TX 96, RX 97, RTS 98,
+	 * CTS 99.
+	 */
+	uart3_pins: uart3-pins {
+		pins = "gpio96", "gpio97", "gpio98", "gpio99";
+		function = "periph";
+	};
+};
+
+&uart3_ps {
+	status = "okay";
+};
+
+/*
+ * Bluetooth, the BCM4334's UART half (ADT uart3/bluetooth,
+ * "bluetooth,n88", transport-speed 3 Mbaud): 24 MHz / 16 makes 1.5 Mbaud
+ * the fastest rate here.  function-power_enable is PMU GPIO 2,
+ * function-bt_wake SoC GPIO 5.
+ */
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pins>;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "apple,s5l-bcm4334-bt", "brcm,bcm4334-bt";
+		shutdown-gpios = <&pmu 2 0>;
+		device-wakeup-gpios = <&gpio 5 0>;
+		max-speed = <1500000>;
+		local-bd-address = [00 00 00 00 00 00];
 	};
 };
