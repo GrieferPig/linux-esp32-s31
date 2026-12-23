@@ -1614,4 +1614,9 @@ config I2C_VIRTIO
           This driver can also be built as a module. If so, the module
           will be called i2c-virtio.
 
+config I2C_S5L8940X
+	tristate "Apple S5L8940X (A5) I2C controller"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	depends on OF
+	default ARCH_APPLE_S5L
 endmenu

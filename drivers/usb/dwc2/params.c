@@ -106,6 +106,40 @@ static void dwc2_set_s3c6400_params(struct dwc2_hsotg *hsotg)
 	p->phy_utmi_width = 8;
 }
 
+/*
+ * Cascadia: Apple's A5 (iPad 2 / iPad mini 1).  Partial power down is entered
+ * when the cable goes (PCGCTL 0x0d: STOPPCLK | PWRCLMP | RSTPDWNMODULE,
+ * measured 2026-10-02) and never left: no wake-up or session-request interrupt
+ * arrives while the core is powered down, so it stayed down when the cable came
+ * back and the host found only a hung pull-up -- full speed, STALLs, GitHub
+ * issue #1.  Keep the core powered and ungated; the session request then
+ * arrives and starts the new session (gadget.c, dwc2_s5l_new_session()).
+ *
+ * Also match AppleSynopsysOTGDevice::doCoreInit (buffer DMA with INCR16 bursts,
+ * DCFG.DescDMA disabled): S5L8940X (snpsid 0x4f54272a) advertises
+ * dma_desc_enable=1 in GHWCFG4, and running with DescDMA + INCR bursts wedges
+ * all bulk OUT endpoints under sustained FunctionFS traffic (e.g. --disk).
+ */
+static void dwc2_set_s5l8940x_params(struct dwc2_hsotg *hsotg)
+{
+	struct dwc2_core_params *p = &hsotg->params;
+
+	p->power_down = DWC2_POWER_DOWN_PARAM_NONE;
+	p->no_clock_gating = true;
+	p->ahbcfg = GAHBCFG_HBSTLEN_INCR16 << GAHBCFG_HBSTLEN_SHIFT;
+	p->g_dma_desc = false;
+}
+
+/*
+ * Apple's A6 (iPhone 5).  iOS 8.4.1 AppleSynopsysOTGDevice::doCoreInit writes
+ * GAHBCFG = ADT "ahb-burst" (0xe on N42) | DMAEn | GlblIntrMsk, i.e. buffer
+ * DMA with INCR16 bursts, and never sets DCFG.DescDMA.  Inherited from A5.
+ */
+static void dwc2_set_s5l8950x_params(struct dwc2_hsotg *hsotg)
+{
+	dwc2_set_s5l8940x_params(hsotg);
+}
+
 static void dwc2_set_socfpga_agilex_params(struct dwc2_hsotg *hsotg)
 {
 	struct dwc2_core_params *p = &hsotg->params;
@@ -374,6 +408,8 @@ const struct of_device_id dwc2_of_match_table[] = {
 	{ .compatible = "lantiq,arx100-usb", .data = &dwc2_set_ltq_ase_params },
 	{ .compatible = "lantiq,xrx200-usb", .data = &dwc2_set_ltq_xrx200_params },
 	{ .compatible = "lantiq,xrx300-usb", .data = &dwc2_set_ltq_xrx200_params },
+	{ .compatible = "apple,s5l8950x-dwc2", .data = dwc2_set_s5l8950x_params },
+	{ .compatible = "apple,s5l8940x-dwc2", .data = dwc2_set_s5l8940x_params },
 	{ .compatible = "snps,dwc2" },
 	{ .compatible = "samsung,s3c6400-hsotg",
 	  .data = dwc2_set_s3c6400_params },

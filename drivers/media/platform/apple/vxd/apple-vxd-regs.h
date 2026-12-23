@@ -12,6 +12,7 @@
 #define __APPLE_VXD_REGS_H__
 
 #include <linux/bits.h>
+#include <linux/sizes.h>
 
 /*
  * Integration registers: the second "reg" range of the vxd-version 9 and
@@ -313,5 +314,110 @@
 #define VXD_MSVDX_FLAG_INVALIDATE_MMU	0x10	/* A8: in place of 0x1008 */
 
 #define VXD_MMIO_SIZE			0x100000
+
+/*
+ * The A6 (S5L8950X) "VXD390": the classic MSVDX host map, from the iOS
+ * 8.4.1 AppleVXD390 kext (VXD390_ReadReg/WriteReg 0x8062014c/0x8062016c
+ * and their callers, docs/video/n42-vxd-port-spec-20261203.md table 1.1
+ * [E]).  Names follow the public MSVDX layout; offsets are facts, names
+ * are inferred.
+ *
+ * MTX: enable, status, doorbell, the core-register port (the PC is
+ * unit 5) and the debug slave that guards it.
+ */
+#define VXD390_MTX_ENABLE		0x0000
+#define VXD390_MTX_STATUS		0x0008
+#define VXD390_MTX_KICK			0x0080
+#define VXD390_MTX_REG_DATA		0x00f8
+#define VXD390_MTX_REG_REQUEST		0x00fc
+#define  VXD390_MTX_REG_READ		BIT(16)
+#define  VXD390_MTX_REG_READY		BIT(31)
+#define  VXD390_MTX_REG_PC		5
+#define VXD390_MTX_RAM_CONTROL		0x0108
+#define VXD390_MTX_SOFT_RESET		0x0200
+#define VXD390_MTX_PC_BOOT		0x80900000
+#define VXD390_MTX_DEBUG		0x06f0
+#define  VXD390_MTX_DEBUG_TAKE		6
+#define  VXD390_MTX_DEBUG_RELEASE	4
+#define  VXD390_MTX_DEBUG_BUSY		0x18
+
+/* MTX system DMA target (CDMAC/CDMAA/CDMAS0). */
+#define VXD390_MTX_CDMAC		0x0340
+#define  VXD390_MTX_CDMAC_ENABLE	BIT(16)
+#define VXD390_MTX_CDMAA		0x0344
+#define VXD390_MTX_CDMAS0		0x0348
+#define  VXD390_MTX_CDMAS0_DONE		BIT(0)
+
+/* DMAC channel 0: the firmware image from its GART VA into MTX RAM. */
+#define VXD390_DMAC_SETUP		0x0500
+#define VXD390_DMAC_COUNT		0x0504
+#define  VXD390_DMAC_COUNT_ENABLE	BIT(16)
+#define VXD390_DMAC_PERIPH		0x0508
+#define  VXD390_DMAC_PERIPH_VALUE	0x01000000
+#define VXD390_DMAC_IRQ_STAT		0x050c
+#define  VXD390_DMAC_IRQ_DONE		BIT(17)
+#define VXD390_DMAC_PERIPH_ADDR		0x0514
+#define  VXD390_DMAC_PERIPH_ADDR_CDMAT	0x0350
+
+/* Core control, host interrupt, clocks. */
+#define VXD390_CONTROL			0x0600
+#define  VXD390_CONTROL_SOFT_RESET	0x11110100
+#define  VXD390_CONTROL_RESET_BUSY	BIT(8)
+#define  VXD390_CONTROL_DMA_GATE	BIT(12)	/* cleared for the fw DMA */
+#define VXD390_IRQ_STATUS		0x0608
+#define VXD390_IRQ_CLEAR		0x060c
+#define VXD390_IRQ_ENABLE		0x0610
+#define  VXD390_IRQ_FW_MSG		BIT(14)
+#define  VXD390_IRQ_MMU_FAULT		GENMASK(11, 8)
+#define VXD390_MAN_CLK_ENABLE		0x0620
+#define  VXD390_MAN_CLK_BOOT		0x003e0041
+#define  VXD390_MAN_CLK_OFF		0x00000001
+#define VXD390_CORE_ID			0x0630	/* not read by the kext */
+#define VXD390_CORE_REV			0x0640
+
+/* MMU: the directory takes the page's physical address, unshifted. */
+#define VXD390_MMU_CONTROL0		0x0680
+#define  VXD390_MMU_CONTROL0_PAUSE	2
+#define VXD390_MMU_BANK_INDEX		0x0688
+#define VXD390_MMU_STATUS		0x068c	/* faulting device VA */
+#define VXD390_MMU_CONTROL2		0x0690
+#define VXD390_MMU_DIR_LIST_BASE	0x0694
+#define VXD390_MMU_MEM_REQ		0x06d0
+#define VXD390_MMU_TILE_6D4		0x06d4
+#define  VXD390_MMU_TILE_6D4_BOOT	4
+
+/*
+ * Comms: the D5500 block (0x2010..0x2030 above) moved by +0xfcc, field for
+ * field, with the ring words still at 0x2000 + base + 4 * i.  The flags
+ * word (0x2ff8) takes 8 at boot.
+ */
+#define VXD390_COMMS_DELTA		0x0fcc
+#define VXD390_COMMS_MSG_COUNT		0x2fdc	/* VXD_REG_COMMS_MSG_COUNT + delta */
+#define  VXD390_COMMS_FLAGS_BOOT	8
+
+/*
+ * Message header: (fence << 16) | (type << 8) | size in BYTES (D5500: in
+ * words).  A message that does not fit before the end of TO_MTX goes
+ * behind a type-0 pad covering the rest of the ring.
+ */
+#define VXD390_MSG_BYTES		GENMASK(7, 0)
+#define VXD390_MSG_PAD			0x00
+#define VXD390_MSG_FAILED		0xc5	/* fails the fence, reboots */
+
+/*
+ * 0x80 init: two work buffers (1 MiB, 256 KiB) and 0x0100 | the second
+ * one's 4 KiB pages << 16 (VXD390_loadFirmwareAndInitComms 0x80621fb8).
+ * 0x81 decode: five words, w3 = the GART directory's physical address,
+ * 0x10 in w1 once the GART changed (AppleVXD390_submitPacketList
+ * 0x8061efe4).
+ */
+#define VXD390_INIT_WORK0_BYTES		SZ_1M
+#define VXD390_INIT_WORK1_BYTES		SZ_256K
+#define VXD390_INIT_W3			0x0100
+#define VXD390_DECODE_MSG_WORDS		5
+#define VXD390_MSG_FLAG_GART		0x10
+
+/* The firmware image the kext DMAs: 0xa000 bytes, 0x2800 MTX words. */
+#define VXD390_FW_IMAGE_BYTES		0xa000
 
 #endif /* __APPLE_VXD_REGS_H__ */

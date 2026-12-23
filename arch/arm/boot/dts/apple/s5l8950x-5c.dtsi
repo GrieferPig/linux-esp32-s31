@@ -1,0 +1,97 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPhone 5c (N48 / iPhone5,3 and N49 / iPhone5,4, S5L8950X / Apple A6):
+ * what the two models share. The iPhone 5c is the iPhone 5's board in a new
+ * case, so this starts from the iPhone 5's description and changes only what
+ * the iOS 10.3.3 (14G60) DeviceTree.n48ap.img3 and DeviceTree.n49ap.img3 ADTs
+ * give differently: touchscreen analog power from the Chestnut display PMU,
+ * the ambient light sensor on I2C2, the gyroscope's mounting, the speaker
+ * amplifier's configuration, the accelerometers, the touch firmware and the
+ * rear camera's sensor type.
+ */
+
+#include "s5l8950x-5.dtsi"
+
+/ {
+	aliases {
+		als0 = &als;
+	};
+};
+
+&i2c2_ps {
+	status = "okay";
+};
+
+/* Touchscreen analog power comes from the Chestnut, not the D1972's LDO 12. */
+/delete-node/ &touch_ana;
+
+&i2c0 {
+	/*
+	 * Display PMU (ADT display-pmu,chestnut @0x27):
+	 * multi-touch function-power_ana = dpLE(0x0302), reg 0x05 bit 0x10.
+	 */
+	display-pmu@27 {
+		compatible = "apple,pmu-chestnut";
+		reg = <0x27>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		touch_ana_dp: touch_ana@5 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x05>;
+			mask = <0x10>;
+			enable = <0x10>;
+		};
+	};
+
+	gyroscope@6a {
+		mount-matrix = "0", "-1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "-1";
+	};
+};
+
+/* This board's ADT audio-speaker@40 speaker-config. */
+&spk_amp {
+	apple,speaker-config = /bits/ 8 <0xaa 0x30 0x02 0x70 0x6a 0x80
+					 0x30 0x1e 0x02 0x04 0x14 0x89
+					 0x80 0x10 0x74 0x03 0x05 0xd0
+					 0x04 0x40>;
+};
+
+/*
+ * The ADT gives two accelerometers, second sources of which a unit carries
+ * one: a Bosch BMA282 at 0x19 (an N49 read chip ID 0xfb, the BMA280
+ * family's) and an ST AP2DH at 0x1d. The absent one fails its probe.
+ */
+&i2c1 {
+	/delete-node/ accelerometer@1d;
+
+	accelerometer@19 {
+		compatible = "bosch,bma280";
+		reg = <0x19>;
+	};
+
+	accelerometer@1d {
+		compatible = "st,lis2dh12-accel";
+		reg = <0x1d>;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	als: light-sensor@29 {
+		compatible = "amstaos,tsl2581";
+		reg = <0x29>;
+	};
+};
+
+&touchscreen {
+	firmware-name = "apple/z2-n48.bin";
+	hv-supply = <&touch_ana_dp>;
+};
+
+&isp {
+	apple,sensor-type = <18>;
+};

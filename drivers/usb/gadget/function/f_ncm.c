@@ -90,9 +90,22 @@ static inline struct f_ncm *func_to_ncm(struct usb_function *f)
  * one max-size ethernet frame.
  * If the host can group frames, allow it to do that, 16K is selected,
  * because it's used by default by the current linux host driver
+ *
+ * On the Apple S5L platform, with its 512 MB devices, keep the NTB IN/OUT
+ * sizes at 7680 B (15 * 512 B USB HS maxpacket) so skb data + NET_SKB_PAD +
+ * skb_shared_info fits in <= 8 KiB (order:1) for both standard MTU 1500
+ * (5 frames/NTB) and jumbo MTU 4096, avoiding order:3 (32 KiB) GFP_ATOMIC
+ * allocation failures. For max_segment_size > 7168 (e.g. MTU 7986), bump
+ * to 15360 B (order:2, <= 16 KiB) in ncm_bind(), still avoiding order:3.
  */
+#ifdef CONFIG_ARCH_APPLE_S5L
+#define NTB_DEFAULT_IN_SIZE	7680
+#define NTB_OUT_SIZE		7680
+#define NTB_LARGE_SIZE		15360
+#else
 #define NTB_DEFAULT_IN_SIZE	16384
 #define NTB_OUT_SIZE		16384
+#endif
 
 /* Allocation for storing the NDP, 32 should suffice for a
  * 16k packet. This allows a maximum of 32 * 507 Byte packets to
@@ -528,7 +541,7 @@ static inline void ncm_reset_values(struct f_ncm *ncm)
 	ncm->port.header_len = 0;
 
 	ncm->port.fixed_out_len = le32_to_cpu(ntb_parameters.dwNtbOutMaxSize);
-	ncm->port.fixed_in_len = NTB_DEFAULT_IN_SIZE;
+	ncm->port.fixed_in_len = le32_to_cpu(ntb_parameters.dwNtbInMaxSize);
 }
 
 /*
@@ -1158,6 +1171,11 @@ static enum hrtimer_restart ncm_tx_timeout(struct hrtimer *data)
 		 * XXX interface.
 		 *
 		 * This will call directly into u_ether's eth_start_xmit()
+		 *
+		 * eth_start_xmit() refuses the flush while every IN request
+		 * is queued on the controller.  Nothing else flushes the
+		 * pending NTB then: the tail of a burst waits for the next
+		 * packet from the stack, i.e. a TCP retransmit.  Try again.
 		 */
 		ret = netdev->netdev_ops->ndo_start_xmit(NULL, netdev);
 		if (ret == NETDEV_TX_BUSY && !READ_ONCE(ncm->port.is_suspend)) {
@@ -1545,6 +1563,20 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 	ncm_union_desc.bSlaveInterface0 = status;
 
 	ecm_desc.wMaxSegmentSize = cpu_to_le16(ncm_opts->max_segment_size);
+
+#ifdef CONFIG_ARCH_APPLE_S5L
+	BUILD_BUG_ON(SKB_DATA_ALIGN(NET_SKB_PAD + NTB_OUT_SIZE) +
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > 8192);
+	BUILD_BUG_ON(SKB_DATA_ALIGN(NET_SKB_PAD + NTB_LARGE_SIZE) +
+		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > 16384);
+	{
+		u32 ntb_size = ncm_opts->max_segment_size > 7168 ?
+			       NTB_LARGE_SIZE : NTB_OUT_SIZE;
+
+		ntb_parameters.dwNtbInMaxSize = cpu_to_le32(ntb_size);
+		ntb_parameters.dwNtbOutMaxSize = cpu_to_le32(ntb_size);
+	}
+#endif
 
 	/* allocate instance-specific endpoints */
 	ep = usb_ep_autoconfig(cdev->gadget, &fs_ncm_in_desc);

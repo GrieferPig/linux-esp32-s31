@@ -34,6 +34,12 @@ properties:
     description:
       Shared by the amplifiers of one board, so each of them names it.
 
+  cirrus,independent-reset:
+    type: boolean
+    description:
+      The reset line is this amplifier's alone (the iPhone 5). The driver
+      then holds the amplifier in reset whenever it is not powered.
+
   cirrus,keepalive-gpios:
     maxItems: 1
     description:

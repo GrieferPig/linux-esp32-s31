@@ -1411,6 +1411,12 @@ config SPI_LOOPBACK_TEST
 # Add new SPI protocol masters in alphabetical order above this line
 #
 
+config SPI_S5L8940X
+	tristate "Apple S5L8940X (A5) SPI controller"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	depends on OF
+	default ARCH_APPLE_S5L
+
 endif # SPI_MASTER
 
 #

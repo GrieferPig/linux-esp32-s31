@@ -21,6 +21,9 @@
 
 /* The CAVLC table travels by CMD_DMA, 0x440 bytes, every slice. */
 #define APPLE_VXD_H264_VLC_BYTES	0x440
+/* The A6 takes the table's first 520 entries (psb_video's table). */
+#define APPLE_VXD390_H264_VLC_BYTES	0x410
+#define APPLE_VXD390_H264_VLC_CRC32	0xe8de3979
 
 /* Operating mode for frames of every format (CMDS 0x7008, payload +0x08). */
 #define APPLE_VXD_H264_OPMODE_BASE	0x10010000
@@ -61,6 +64,14 @@ struct apple_vxd_h264_frame {
 	struct apple_vxd_h264_bufs bufs;
 	bool first_picture;		/* first picture of the context */
 	bool msvdx;			/* A8 (AppleVXD393) register layout */
+	/*
+	 * A6 (VXD390) command stream: rebased banks, the 8-word control
+	 * header, the 0x1000/0x1400/0x103c blocks.  @colpic_bit4 sets bit 4 of
+	 * the B-slice co-located word (the A6 kext's value is unresolved,
+	 * docs/video/n42-vxd-port-spec-20261203.md section 8.1).
+	 */
+	bool vxd390;
+	bool colpic_bit4;
 };
 
 int apple_vxd_h264_validate(const struct v4l2_ctrl_h264_sps *sps,

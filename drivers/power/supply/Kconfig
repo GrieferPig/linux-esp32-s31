@@ -311,6 +311,29 @@ config MANAGER_SBS
 	  This driver can also be built as a module. If so, the module will be
 	  called sbs-manager.
 
+config BATTERY_APPLE_HDQ
+	tristate "Apple iPad mini 1 battery gauge (bq27540 on HDQ over UART)"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	help
+	  The iPad mini 1's bq27540 gas gauge, read over its one-wire HDQ bus
+	  through UART5 as iOS does it: charge, voltage, current, temperature,
+	  capacities and cycle count, as the "battery" power supply.
+
+config CHARGER_APPLE_PMU
+	tristate "Apple Dialog PMU adaptive USB charger (D1946/D1974)"
+	depends on MFD_APPLE_PMU_I2C && POWER_SUPPLY
+	depends on USB_ROLE_SWITCH || !USB_ROLE_SWITCH
+	depends on PHY_APPLE_S5L_USB || !PHY_APPLE_S5L_USB
+	help
+	  Adaptive USB input current limit driver for Apple Dialog PMUs
+	  (D1946 on iPad 2/mini 1, D1974 on iPad 3).  Identifies attached
+	  sources via USB PHY D+/D- monitoring (Apple BrickID, BC1.2 DCP)
+	  and USB device controller vbus_draw (SDP and Apple host current
+	  grants), ramps the input current limit with VBUS sag backoff and
+	  battery thermal derating, and drops back to 100 mA on unplug or
+	  source swaps.  apple_pmu_charger.armed=0 on the kernel command
+	  line disables PMU input-limit writes.
+
 config BATTERY_BQ27XXX
 	tristate "BQ27xxx battery driver"
 	help

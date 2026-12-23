@@ -41,6 +41,11 @@ u32 apple_vxd_mmu_ctx_word(struct apple_vxd_dev *vxd, u8 hw_ctx)
  * header.  Before pushing a 0x81 the submit path must rewrite 0x1008 =
  * 0xf00 if gart.dirty (the kext's +0x27a0 rule).  Returns the message type
  * or -EINVAL.
+ *
+ * The A6 (MSVDX family) makes only kind 1, as five words
+ * (AppleVXD390_submitPacketList 0x8061efe4 [E]): w1 as above plus
+ * @extra_flags (0x10 on the first message after a GART change), w2 the
+ * chunk, w3 the GART directory's physical address, w4 the operating mode.
  */
 int apple_vxd_packet_msg(struct apple_vxd_dev *vxd, u32 *pkt, u16 fence,
 			 u8 hw_ctx, bool last, u32 msg[VXD_DECODE_MSG_WORDS])
@@ -52,6 +57,21 @@ int apple_vxd_packet_msg(struct apple_vxd_dev *vxd, u32 *pkt, u16 fence,
 	if (pkt[0] != VXD_PKT_MAGIC0 || pkt[2] != VXD_PKT_MAGIC1 ||
 	    pkt[1] < VXD_PKT_H264_PAYLOAD)
 		return -EINVAL;
+
+	if (vxd_is_vxd390(vxd)) {
+		if (p[VXD_PKT_KIND / 4] != VXD_PKT_KIND_PICTURE)
+			return -EINVAL;
+		flags = p[VXD_PKT_FLAGS / 4] |
+			(last ? VXD_MSG_FLAG_LAST : VXD_MSG_FLAG_MORE);
+		msg[0] = apple_vxd_msg_hdr(fence, VXD_MSG_DECODE,
+					   VXD390_DECODE_MSG_WORDS * 4);
+		msg[1] = (p[VXD_PKT_CMD_BYTES / 4] >> 2) << 16 | (flags & 0xffff);
+		msg[2] = p[VXD_PKT_W2 / 4];
+		msg[3] = (u32)vxd->gart.dir_dma;
+		msg[4] = p[VXD_PKT_W4 / 4];
+		msg[5] = 0;
+		return VXD_MSG_DECODE;
+	}
 
 	w4 = p[VXD_PKT_W4 / 4];
 	switch (p[VXD_PKT_KIND / 4]) {

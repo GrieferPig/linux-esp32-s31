@@ -56,6 +56,7 @@ obj-$(CONFIG_ADI_AXI_ADC) += adi-axi-adc.o
 obj-$(CONFIG_APPLE_D2186_ADC) += apple-d2186-adc.o
 obj-$(CONFIG_APPLE_D2333_ADC) += apple-d2333-adc.o
 obj-$(CONFIG_APPLE_ORION_VBUS) += apple-orion-vbus.o
+obj-$(CONFIG_APPLE_D1972_ADC) += apple-d1972-adc.o
 obj-$(CONFIG_ASPEED_ADC) += aspeed_adc.o
 obj-$(CONFIG_AT91_ADC) += at91_adc.o
 obj-$(CONFIG_AT91_SAMA5D2_ADC) += at91-sama5d2_adc.o

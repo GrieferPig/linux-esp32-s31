@@ -1,0 +1,574 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPhone 5 (N41 / iPhone5,1 and N42 / iPhone5,2, S5L8950X / Apple A6):
+ * what the two models share.  Apple sells them as one phone that differs in
+ * its cellular bands, which Linux does not drive, and the N42's ADT names
+ * its touch controller "multi-touch,n41".  Everything below was read from
+ * the N42: the iPhone5,2 iOS 8.4.1 (12H321) ADT as iBoot passes it, and the
+ * iPhone5,2 10.3.4 (14G61) ADT and kernelcache.  N41 is untested.
+ */
+
+#include "s5l8950x.dtsi"
+
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/interrupt-controller/irq.h>
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	/*
+	 * The boot loader fills in the unit's Wi-Fi MAC and Bluetooth
+	 * address and its touch calibration through these.  Without the
+	 * Wi-Fi address brcmfmac would use the NVRAM placeholder
+	 * 02:00:00:00:00:00.
+	 */
+	aliases {
+		serial0 = &uart6;
+		bluetooth0 = &bluetooth;
+		touchscreen0 = &touchscreen;
+		wifi0 = &wifi;
+	};
+
+	/*
+	 * The cameras' supply: the live ADT isp function-cam0_ldo is SoC
+	 * GPIO 0x0406 = 38, an external LDO's enable, active high;
+	 * AppleH4CamIn switches it for sensor-type 9.
+	 */
+	camera_vdd: regulator-camera {
+		compatible = "regulator-fixed";
+		regulator-name = "camera-cam0-ldo";
+		gpio = <&gpio 38 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		startup-delay-us = <1000>;
+	};
+
+	/*
+	 * The buttons (ADT /buttons): active low on SoC GPIOs 0..3, the
+	 * same layout as the iPad mini 1.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;	/* a held volume button keeps going */
+
+		home {
+			label = "Home";
+			gpios = <&gpio 0 1>;
+			linux,code = <172>;	/* KEY_HOMEPAGE */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		hold {
+			label = "Hold";
+			gpios = <&gpio 1 1>;
+			linux,code = <116>;	/* KEY_POWER */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		volume-up {
+			label = "Volume Up";
+			gpios = <&gpio 2 1>;
+			linux,code = <115>;	/* KEY_VOLUMEUP */
+			debounce-interval = <20>;
+		};
+
+		volume-down {
+			label = "Volume Down";
+			gpios = <&gpio 3 1>;
+			linux,code = <114>;	/* KEY_VOLUMEDOWN */
+			debounce-interval = <20>;
+		};
+	};
+
+	/*
+	 * The ringer switch, GPIO 4, low while on silent.  Reported like
+	 * the iPads' side switch: KEY_MUTE, held while on silent, in its
+	 * own node so it does not autorepeat.
+	 */
+	gpio-keys-switch {
+		compatible = "gpio-keys";
+
+		ringer-switch {
+			label = "Ringer Switch";
+			gpios = <&gpio 4 1>;
+			linux,code = <113>;	/* KEY_MUTE */
+			debounce-interval = <50>;
+		};
+	};
+
+	pmu-hwmon {
+		compatible = "iio-hwmon";
+		io-channels = <&pmu_adc 0x02>, <&pmu_adc 0x08>, <&pmu_adc 0x0a>,
+			      <&pmu_adc 0x0b>, <&pmu_adc 0x0c>, <&pmu_adc 0x0d>,
+			      <&pmu_adc 0x0e>;
+	};
+
+	thermal-zones {
+		die0-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 0>;
+
+			trips {
+				die0_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die0_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+
+		die1-thermal {
+			polling-delay = <250>;
+			polling-delay-passive = <250>;
+			thermal-sensors = <&die_temp 3>;
+
+			trips {
+				die1_limit: cpu-limit {
+					temperature = <103000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				critical {
+					temperature = <105000>;
+					hysteresis = <0>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&die1_limit>;
+					cooling-device = <&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+&gpio {
+	/*
+	 * UART3 (Bluetooth): ADT function-tx = 0x0400 (pin 32), function-rts =
+	 * 0x0402 (pin 34), so TX=32, RX=33, RTS=34, CTS=35.
+	 */
+	uart3_pins: uart3-pins {
+		pins = "gpio32", "gpio33", "gpio34", "gpio35";
+		function = "periph";
+	};
+
+	/*
+	 * The camera sensors' clocks: ADT isp function-sensor_extclk 0x0903
+	 * (pin 75) and function-sensor_extclk2 0x0905 (pin 77), the
+	 * peripheral function while the ISP runs, GPIO (low) otherwise.
+	 */
+	camera_clk_pins: camera-clk-pins {
+		pins = "gpio75", "gpio77";
+		function = "periph";
+	};
+
+	camera_clk_idle: camera-clk-idle {
+		pins = "gpio75", "gpio77";
+		function = "gpio";
+	};
+};
+
+/*
+ * UART6 is the debug port.  Production iBEC leaves it gated off unless
+ * debug-uarts is set, so there is no earlycon on it: the serial driver
+ * switches the gate on before its first register access.
+ */
+&uart6_ps {
+	status = "okay";
+};
+
+&uart6 {
+	status = "okay";
+};
+
+/*
+ * The speaker: the audio controller holds CDMA's gate from probe, and
+ * MCA's and I2S2's (with their parent AUDIO) while it plays.
+ */
+&cdma_ps {
+	status = "okay";
+};
+
+&audio_ps {
+	status = "okay";
+};
+
+&i2s2_ps {
+	status = "okay";
+};
+
+&mca_ps {
+	status = "okay";
+};
+
+&audio {
+	apple,speaker-amps = <&spk_amp>;
+	status = "okay";
+};
+
+/*
+ * The PMGR gates of the consumers below.  Each consumer holds its gate
+ * from probe: I2C, SPI and HDQ enable their clock at probe, the LM3534
+ * backlight the DWI's, and the UART3 serial port its own while the
+ * Bluetooth line discipline has it open.
+ */
+&i2c0_ps {
+	status = "okay";
+};
+
+&i2c1_ps {
+	status = "okay";
+};
+
+&spi1_ps {
+	status = "okay";
+};
+
+&uart3_ps {
+	status = "okay";
+};
+
+&uart5_ps {
+	status = "okay";
+};
+
+&dwi_ps {
+	status = "okay";
+};
+
+&dwi {
+	status = "okay";
+};
+
+&touchclk {
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+
+	/*
+	 * The Dialog D1972 PMU (live ADT "pmu,d1972").  LDO and GPIO
+	 * numbers are from the live ADT, the enable registers from
+	 * AppleD1972PMU's LDO table (14G61 0x810ece34).
+	 */
+	pmu: pmu@74 {
+		compatible = "apple,pmu-d1972";
+		reg = <0x74>;
+		system-power-controller;
+		gpio-controller;
+		#gpio-cells = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * multi-touch function-power_ana = 0x020c, LDO 12: en_reg
+		 * 0x22, en_mask 0x04.  Whether the scan also needs LDO 15
+		 * (0x22 bit 0x40), as on the iPad mini 1, is not known.
+		 */
+		touch_ana: touch_ana@22 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x22>;
+			mask = <0x04>;
+			enable = <0x04>;
+		};
+
+		/* multi-touch function-power_ldo = 0x0213, LDO 19: 0x23 bit 0x40. */
+		touch_ldo: touch_ldo@23 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x23>;
+			mask = <0x40>;
+			enable = <0x40>;
+		};
+
+		/*
+		 * BCM4334 WL_REG_ON: wlan function-device_reset is PMU GPIO
+		 * 10 (0x68 + 10 = 0x72); bit 1 is the output level.
+		 */
+		wlan_reg_on: wlan_reg_on@72 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x72>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
+		/*
+		 * The USB input current limit.  This board has no D+/D-
+		 * sensing described, so the charger keeps its fixed 1000 mA
+		 * target with sag backoff.
+		 */
+		charger@3f {
+			compatible = "apple,pmu-d1972-charger";
+			reg = <0x3f>;
+		};
+
+		/*
+		 * The rear camera's lens actuator: ADT isp function-focus_ldo
+		 * = PMU 0x0303 (LDO 3).  12H321's AppleD1972PMU LDO table
+		 * (0x80d17ec8, 12 bytes an entry) gives LDO 3: 1.8 V base,
+		 * 50 mV steps, voltage register 0x30, enable register 0x21
+		 * bit 0x02.
+		 */
+		focus_ldo: focus_ldo@21 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x21>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
+		/* the PMU's temperature ADC */
+		pmu_adc: adc@48 {
+			compatible = "apple,d1972-adc";
+			reg = <0x48>;
+			#io-channel-cells = <1>;
+		};
+	};
+
+	/*
+	 * The panel backlight, an external TI LM3534 (live ADT
+	 * "backlight,lm3534", using-LM3534 = 1): on and off over I2C
+	 * (register 0x10 bit 0), 11-bit levels over the DWI.
+	 */
+	backlight: backlight@63 {
+		compatible = "apple,lm3534-backlight";
+		reg = <0x63>;
+		apple,dwi = <&dwi>;
+	};
+
+	/*
+	 * The gyroscope (live 12H321 ADT gyro node): mount matrix as given
+	 * there; interrupts level high, INT1 on GPIO 225 and INT2 on GPIO
+	 * 67.  Apple uses INT2 for FIFO timestamps; the ST driver takes the
+	 * first interrupt for data ready, so INT2 comes first.
+	 */
+	gyroscope@6a {
+		compatible = "apple,ap3gdl-d5";
+		reg = <0x6a>;
+		interrupt-parent = <&gpio>;
+		interrupts = <67 IRQ_TYPE_LEVEL_HIGH>,
+			     <225 IRQ_TYPE_LEVEL_HIGH>;
+		st,drdy-int-pin = <2>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "1", "0",
+			       "0", "0", "-1";
+	};
+
+	/*
+	 * The speaker amp, a Cirrus CS35L19 (live ADT audio-speaker@40,
+	 * "audio-control,cs35l19").  Its ADT GPIOs, port << 8 | pin:
+	 * function-reset 0x0502 = SoC GPIO 42 (active low, as on the
+	 * iPad mini), function-alive 0x0101 = GPIO 9 (KEEPALIVE, flipped
+	 * every 20 ms while the amp is on); its interrupt is GPIO 5,
+	 * unused here.  MCLK is I2S2's (function-mclk_control), which
+	 * the audio controller offers.  speaker-config is this board's
+	 * ADT value (boost peak current, protection and calibration as
+	 * iOS sets them), not the iPad mini's driver default.
+	 */
+	spk_amp: amp@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&gpio 42 1>;
+		cirrus,independent-reset;
+		cirrus,keepalive-gpios = <&gpio 9 0>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		apple,speaker-config = /bits/ 8 <0x9a 0x26 0x02 0x70 0x6a 0x80
+						 0x30 0x1e 0x02 0x04 0x0c 0x89
+						 0x8b 0x10 0x73 0x03 0x01 0x00
+						 0x00 0x00>;
+	};
+};
+
+/* Motion sensors: a LIS3DSH accelerometer and an AK8963 compass. */
+&i2c1 {
+	status = "okay";
+
+	accelerometer@1d {
+		compatible = "st,lis3dsh-accel";
+		reg = <0x1d>;
+	};
+
+	compass@c {
+		compatible = "asahi-kasei,ak8963";
+		reg = <0x0c>;
+	};
+};
+
+/*
+ * The Gen1 Z2 touch controller (live ADT multi-touch,n41; C1F57,1,
+ * family 0x57, 25x10, 5000x8900, N42.mtprops).  GPIOs, port << 8 | pin:
+ * function-enable_cs 0x0601 = SoC GPIO 49, function-reset 0x1c07 =
+ * GPIO 231, ATTN 0xc9 = GPIO 201 (active low).
+ */
+&spi1 {
+	status = "okay";
+
+	/*
+	 * The kernel boots the digitizer, as iOS 8.4.1's
+	 * AppleMultitouchN1SPI does.  firmware-name is the "Constructed
+	 * Firmware" of the C1F57,1 entry in N42.mtprops.  The panel and
+	 * prox calibration come from the boot loader (ADT
+	 * multi-touch-calibration and prox-calibration, copied through the
+	 * touchscreen0 alias).  The clock values are those of the
+	 * "AppleMultitouchSPI - C1,N41" personality: fll-mval 6099,
+	 * ref-clk-div-val 2, clk32-clock-enable-val 1.
+	 */
+	touchscreen: touch@0 {
+		compatible = "apple,n42-z2-multitouch";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		spi-cs-setup-delay-ns = <10000>;
+		spi-cs-hold-delay-ns = <10000>;
+		generation = <1>;
+		firmware-name = "apple/z2-n42.bin";
+		apple,fll-mval = <0x17d3>;
+		apple,ref-clk-div-val = <2>;
+		apple,firmware-execute-address = <0x10003400>;
+		apple,calibration-address = <0x10009000>;
+		apple,scan-start-report = [9b 0b 0b 02];
+		hv-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		reset-gpios = <&gpio 231 0>;
+		cs-gpios = <&gpio 49 0>;
+		irq-gpios = <&gpio 201 1>;
+		touchscreen-inverted-y;
+		clocks = <&touchclk>;
+	};
+};
+
+/*
+ * Bluetooth, the BCM4334's UART half (ADT uart3/bluetooth,
+ * "bluetooth,n88"): function-power_enable = PMU GPIO 8,
+ * function-bt_wake = SoC GPIO 7.  Patchram "BCM4334B1 37.4 MHz
+ * Centennial Murata" is brcm/BCM4334B0.hcd.
+ */
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pins>;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "apple,s5l-bcm4334-bt", "brcm,bcm4334-bt";
+		shutdown-gpios = <&pmu 8 0>;
+		device-wakeup-gpios = <&gpio 7 0>;
+		max-speed = <1500000>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+
+/* The bq27540 gas gauge on UART5's HDQ (live ADT uart5/gas-gauge). */
+&hdq {
+	status = "okay";
+};
+
+/*
+ * SanDisk 1Xnm64GeX2 PPN 1.5.5, 2 buses x 2 CAUs x 1056 blocks (12H321
+ * ADT flash-controller0/disk), driven read-only.  The boot chain lives in
+ * the same NAND (boot-from-nand 1), so nothing may write it blindly.
+ */
+&fmi0_ps {
+	status = "okay";
+};
+
+&fmi0_bch_ps {
+	status = "okay";
+};
+
+&fmi1_ps {
+	status = "okay";
+};
+
+&fmi1_bch_ps {
+	status = "okay";
+};
+
+&fmi_dll_ps {
+	status = "okay";
+};
+
+&nand {
+	status = "okay";
+};
+
+/* The Wi-Fi chip's WL_REG_ON powers the HSIC device on the PHY. */
+&otgphy {
+	hsic-supply = <&wlan_reg_on>;
+};
+
+/*
+ * EHCI: the BCM4334 Wi-Fi (Murata, 0a5c:bd1a, centennial.trx and
+ * heineken-m-ms.txt) on HSIC port 4.  Port 2, the cellular baseband,
+ * stays masked out.
+ */
+&ehci {
+	apple,hsic-ports = <0x8>;
+	status = "okay";
+
+	/*
+	 * brcm,bcm4329-fmac lets brcmfmac read local-mac-address from
+	 * this node; m1n1 fills it from the ADT's mac-address-wifi0
+	 * through the wifi0 alias.
+	 */
+	wifi: wifi@4 {
+		compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
+		reg = <4>;
+		/* wlan HOST_READY 0x0606 = GPIO 54, DEVICE_READY 0x0701 = GPIO 57 */
+		apple,host-ready-gpios = <&gpio 54 0>;
+		apple,device-ready-gpios = <&gpio 57 0>;
+	};
+};
+
+&isp_ps {
+	status = "okay";
+};
+
+/* The H.264 decoder and its two power states (apple-vxd, a module). */
+&hperf_nrt_ps {
+	status = "okay";
+};
+
+&vdec_ps {
+	status = "okay";
+};
+
+&vxd {
+	status = "okay";
+};
+
+/*
+ * The cameras.  Sensor enables: function-sensor_shutdown 0x0902 (74) and
+ * _2 0x0904 (76), active high (the ADT flags' polarity byte is 0, as on
+ * the active-high cam0_ldo; the active-low resets and chip selects have
+ * 1).  function-strobe_pwr_en 0x0b06 (94): iOS raises it with them.
+ */
+&isp {
+	vdd-supply = <&camera_vdd>;
+	focus-supply = <&focus_ldo>;
+	pinctrl-names = "active", "idle";
+	pinctrl-0 = <&camera_clk_pins>;
+	pinctrl-1 = <&camera_clk_idle>;
+	rear-enable-gpios = <&gpio 74 GPIO_ACTIVE_HIGH>;
+	front-enable-gpios = <&gpio 76 GPIO_ACTIVE_HIGH>;
+	strobe-power-gpios = <&gpio 94 GPIO_ACTIVE_HIGH>;
+	apple,sensor-type = <9>;
+	status = "okay";
+};

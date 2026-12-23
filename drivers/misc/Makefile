@@ -73,3 +73,4 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_INTEL_SSEI)	+= issei/
 obj-$(CONFIG_TC9564_PCI)	+= tc9564-pci.o
 obj-$(CONFIG_MTK_RAM_CONSOLE)	+= mtk_ram_console.o
+obj-$(CONFIG_APPLE_H2FMI_RO)	+= apple-h2fmi-ro.o

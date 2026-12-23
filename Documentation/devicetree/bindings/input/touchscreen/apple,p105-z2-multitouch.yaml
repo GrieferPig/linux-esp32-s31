@@ -1,0 +1,122 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/input/touchscreen/apple,p105-z2-multitouch.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Z2 and N1 touchscreens
+
+maintainers:
+  - Alexandre Figueiredo <17xande@gmail.com>
+
+allOf:
+  - $ref: touchscreen.yaml#
+  - $ref: /schemas/spi/spi-peripheral-props.yaml#
+
+properties:
+  compatible:
+    enum:
+      - apple,k93-z2-multitouch
+      - apple,n42-z2-multitouch
+      - apple,p105-z2-multitouch
+
+  reg:
+    maxItems: 1
+
+  clocks:
+    maxItems: 1
+    description: External 32 kHz touchscreen reference clock
+
+  cs-gpios:
+    maxItems: 1
+    description: Chip select held across the entire bootloader packet
+
+  reset-gpios:
+    maxItems: 1
+
+  irq-gpios:
+    maxItems: 1
+    description: Active-low ATTN line
+
+  download-gpios:
+    maxItems: 1
+    description:
+      enable_download, held asserted from before the reset until EXECUTE so
+      that a Z2 controller enters its bootloader
+
+  hv-supply:
+    description: Analog power supply
+
+  core-supply:
+    description: Core power supply
+
+  pmuclk-supply:
+    description: PMU switch that turns on the controller's 32 kHz clock
+
+  firmware-name:
+    maxItems: 1
+    description:
+      HBPP DATA packet on N42 or an mtprops file containing it on K93 and P105
+
+  generation:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    const: 1
+    description: Z2 report protocol generation
+
+  apple,firmware-execute-address:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Address in digitizer memory used by the HBPP EXECUTE command
+
+  apple,calibration-address:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Address in digitizer memory for the per-panel MtCl blob
+
+  apple,fll-mval:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Frequency-locked loop multiplier used to calibrate the digitizer
+
+  apple,ref-clk-div-val:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: Reference clock divider for the digitizer calibration
+    default: 32
+
+  apple,z2-prox-cal-blob:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    maxItems: 128
+    description: Per-device proximity calibration supplied by the bootloader
+
+  apple,z2-cal-blob:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    maxItems: 1536
+    description: Per-device panel calibration supplied by the bootloader
+
+  apple,scan-start-report:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 4
+    maxItems: 4
+    description: Payload of the 0xbf report that starts the digitizer scan
+
+required:
+  - compatible
+  - reg
+  - clocks
+  - cs-gpios
+  - reset-gpios
+  - irq-gpios
+  - hv-supply
+  - core-supply
+  - firmware-name
+  - apple,firmware-execute-address
+  - apple,calibration-address
+  - apple,fll-mval
+  - apple,scan-start-report
+
+if:
+  properties:
+    compatible:
+      const: apple,k93-z2-multitouch
+then:
+  required:
+    - download-gpios
+
+unevaluatedProperties: false

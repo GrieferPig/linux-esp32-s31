@@ -319,7 +319,16 @@ static void dwc2_wait_for_mode(struct dwc2_hsotg *hsotg,
 			break;
 		}
 
-		usleep_range(1000, 2000);
+		/*
+		 * On the Apple S5L boards this runs before the platform has a
+		 * clock event: usleep_range() is an hrtimer sleep and would
+		 * never return there. mdelay() busy-waits on the delay timer
+		 * and needs no tick.
+		 */
+		if (IS_ENABLED(CONFIG_ARCH_APPLE_S5L))
+			mdelay(1);
+		else
+			usleep_range(1000, 2000);
 	}
 }
 

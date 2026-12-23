@@ -1,0 +1,301 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad mini, 1st generation -- iPad2,5 / P105AP / S5L8942X (Apple A5).
+ *
+ * Shared S5L8942X silicon blocks live in s5l8942x.dtsi. Every reg, interrupt,
+ * and pin below is specific to P105AP (HSIC BCM4334 Wi-Fi, UART1 Bluetooth,
+ * PWM grape-clk + P105 touch rails/GPIOs, H2FMI PPN 1.5 NAND, MCA0 + dual
+ * CS35L19 speaker amps, and LIS3DSH accelerometer).
+ *
+ * Boot protocol (32-bit ARM):
+ *   r0 = 0, r1 = ~0 (DT-only boot, no machine ID), r2 = <dtb physical address>
+ */
+
+/dts-v1/;
+#include "s5l8942x.dtsi"
+
+/ {
+	compatible = "apple,p105ap", "apple,s5l8942x", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad mini (iPad2,5)";
+
+	aliases {
+		serial0 = &uart0;
+		serial1 = &uart1;
+		bluetooth0 = &bluetooth;
+		rtc0 = &pmu_rtc;
+	};
+
+	chosen {
+		bootargs = "earlycon=s3c6400,0x32500000 keep_bootcon lpj=5000000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:05:00:01 g_cdc.dev_addr=02:10:5a:05:00:02 apple_pmu_charger.armed=1 iomem=relaxed";
+		linux,initrd-start = <0x88000000>;
+		linux,initrd-end   = <0x88000000>;
+	};
+
+	/* Portrait Recovery scanout: 768x1024, stride 3072. */
+	framebuffer0: framebuffer@9f6fc000 {
+		compatible = "simple-framebuffer";
+		reg = <0x9f6fc000 0x400000>;
+		width = <768>;
+		height = <1024>;
+		stride = <3072>;
+		format = "a8r8g8b8";
+		memory-region = <&fb_region>;
+		status = "okay";
+	};
+};
+
+&gpio {
+	/* UART1, the Bluetooth chip's: TX 40, RX 41, RTS 42, CTS 43. */
+	uart1_pins: uart1-pins {
+		pins = "gpio40", "gpio41", "gpio42", "gpio43";
+		function = "periph";
+	};
+};
+
+&spi1 {
+	touchscreen: touch@0 {
+		compatible = "apple,p105-z2-multitouch";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		generation = <1>;
+		firmware-name = "P105.mtprops";
+		apple,firmware-execute-address = <0x10003400>;
+		apple,calibration-address = <0x10009000>;
+		/* The live iOS 8.4.1 personality uses 0x17c9. */
+		apple,fll-mval = <0x17c9>;
+		apple,scan-start-report = [9b 0b 0b 02];
+		hv-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		/* ADT: function-reset 0x0205 = 21, enable_cs 0x0c07 = 103, ATTN = 22. */
+		reset-gpios = <&gpio 21 0>;
+		cs-gpios = <&gpio 103 0>;
+		irq-gpios = <&gpio 22 1>;
+		touchscreen-inverted-y;
+		clocks = <&touchclk>;
+	};
+};
+
+&otgphy {
+	hsic-supply = <&wlan_reg_on>;
+	lpo-supply = <&wlan_lpo>;
+	/* The OTG PHY's tuning (+0x40, +0x44) per role: ADT otgphyctrl
+	 * uotgtune1/2-host and -device.  The device pair is what iBoot
+	 * leaves; the host pair goes in when otg_role (sysfs) hands the PHY
+	 * to EHCI port 1. */
+	apple,tune-host = <0x54f 0x6df3>;
+	apple,tune-device = <0x549 0x2ff3>;
+};
+
+&ehci {
+	/* Port 3 is HSIC (BCM4334 Wi-Fi). */
+	apple,hsic-ports = <0x4>;
+	#address-cells = <1>;
+	#size-cells = <0>;
+	status = "okay";
+
+	wifi@3 {
+		compatible = "usba5c,bd1a";
+		reg = <3>;
+		apple,host-ready-gpios = <&gpio 50 0>;
+		apple,device-ready-gpios = <&gpio 51 0>;
+	};
+};
+
+&soc {
+	/* UART1: BCM4334 Bluetooth (ADT uart1/bluetooth, "bluetooth,n88"). */
+	uart1: serial@2600000 {
+		compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+			     "samsung,s3c6400-uart";
+		reg = <0x2600000 0x1000>;
+		interrupts = <22>;
+		clocks = <&uart_clk>, <&uart_clk>;
+		clock-names = "uart", "clk_uart_baud0";
+		pinctrl-names = "default";
+		pinctrl-0 = <&uart1_pins>;
+		status = "okay";
+
+		bluetooth: bluetooth {
+			compatible = "apple,s5l-bcm4334-bt", "brcm,bcm4334-bt";
+			shutdown-gpios = <&pmu 2 0>;
+			device-wakeup-gpios = <&gpio 9 0>;
+			vddio-supply = <&wlan_lpo>;
+			max-speed = <1500000>;
+			local-bd-address = [00 00 00 00 00 00];
+		};
+	};
+
+	/*
+	 * H2FMI driving Hynix PPN 1.5 packages (board-local to P105AP;
+	 * raw-MLC boards like K93aAP must not enable apple,s5l8940x-fmi).
+	 */
+	nand: flash-controller@1200000 {
+		compatible = "apple,s5l8940x-fmi";
+		reg = <0x1200000 0x1000>,	/* FMI0 */
+		      <0x1240000 0x1000>,	/* FMC0 */
+		      <0x1280000 0x1000>,	/* ECC0 */
+		      <0x1300000 0x1000>,	/* FMI1 */
+		      <0x1340000 0x1000>,	/* FMC1 */
+		      <0x1380000 0x1000>;	/* ECC1 */
+		interrupts = <33>, <34>;
+		status = "okay";
+	};
+
+	/* Digitizer 32 kHz clock: PWM channel 2 (grape-clk, GPIO 63). */
+	touchclk: touchclk@3500000 {
+		compatible = "apple,s5l8940x-pwm-clk";
+		#clock-cells = <0>;
+		reg = <0x3500000 0x1000>, <0xf101124 0x4>;
+		clocks = <&refclk24mhz>;
+		clock-output-names = "touchclk";
+		clock-frequency = <32768>;
+		apple,pwm-channel = <2>;
+	};
+
+	/* Speakers' power states: MCA (id 47, index 0x50) and I2S1 (id 116, index 0x29). */
+	mca_ps: mca-ps@f101140 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf101140 0x4>;
+		clocks = <&refclk24mhz>;
+		clock-output-names = "mca_ps";
+	};
+
+	i2s1_ps: i2s1-ps@f1010a4 {
+		compatible = "apple,s5l8940x-pmgr-clk-gate";
+		#clock-cells = <0>;
+		reg = <0xf1010a4 0x4>;
+		clocks = <&refclk24mhz>;
+		clock-output-names = "i2s1_ps";
+	};
+
+	audio: audio-controller@4196000 {
+		compatible = "apple,s5l8942x-audio";
+		reg = <0x4196000 0x1000>, <0x4191000 0x1000>,
+		      <0x41e0000 0x1000>, <0x41a0000 0x1000>,
+		      <0xfa01000 0x1000>, <0xf100110 0x70>,
+		      <0x7000000 0x2d000>;
+		reg-names = "mca", "i2s", "mcs", "acs", "switch", "nco", "cdma";
+		clocks = <&mca_ps>, <&i2s1_ps>;
+		clock-names = "mca", "i2s";
+		#clock-cells = <0>;
+		#sound-dai-cells = <0>;
+		apple,dma-channel = <0x17 0xb>;
+		apple,nco-reference-hz = <342000000>;
+		apple,speaker-amps = <&spk_left>, <&spk_right>;
+	};
+};
+
+&isp_ps {
+	status = "okay";
+};
+
+/*
+ * The cameras (drivers/media/platform/apple/apple-h4isp.c): the shared H4
+ * ISP with the iPad mini's sensors: 0x5690 on channel 0 (rear, 5 MP, with a
+ * focus actuator) and 0x9760 on channel 1 (front), the IDs of iOS's
+ * MediaToolbox P105/CameraSetup.plist, sensor type 11.  The sensors'
+ * enables (function-sensor_shutdown and _2, GPIO 0x804 and 0x806): both
+ * active high, unlike the iPad 2's front -- found on the iPad: with the
+ * front's active low the firmware saw no sensor until the driver flipped
+ * it, as iOS does (ISP_InitialSensorDetection).
+ */
+&isp {
+	vdd-supply = <&camera_ldo>;
+	focus-supply = <&focus_ldo>;
+	front-enable-gpios = <&gpio 70 0>;
+	apple,sensor-type = <11>;
+	apple,sensors = <0x5690 0x9760>;
+	status = "okay";
+};
+
+&pmu {
+	/* ADT function-power_ana = LDO 12 (0x22 bit 0x04) + LDO 15 (bit 0x02). */
+	touch_ana: touch_ana@22 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x22>;
+		mask = <0x06>;
+		enable = <0x06>;
+	};
+
+	/* ADT function-power_ldo = LDO 19 (0x23 bit 0x40). */
+	touch_ldo: touch_ldo@23 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x23>;
+		mask = <0x40>;
+		enable = <0x40>;
+	};
+
+	/* Wi-Fi REG_ON: PMU GPIO 3 (0x64 bit 0x02). */
+	wlan_reg_on: wlan_reg_on@64 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x64>;
+		mask = <0x02>;
+		enable = <0x02>;
+	};
+
+	/* Wi-Fi/BT 32 kHz LPO: PMU GPIO 11 (0x6c bits 7:6 = 01). */
+	wlan_lpo: wlan_lpo@6c {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x6c>;
+		mask = <0xc0>;
+		enable = <0x40>;
+	};
+
+	/*
+	 * The cameras' supplies (the ADT's isp function-power_enable and
+	 * function-focus_ldo, pmuL 0x30a and 0x309: LDO 10 and LDO 9).  The
+	 * D1946 driver's LDO table (AppleD1946PMU, 12-byte entries at
+	 * 0x80ed2ec8 in the 12H321 kernelcache): LDO 10 enable 0x21 bit 0x80,
+	 * voltage 0x39 (1700 mV + 50 mV a step; iBoot leaves 2.8 V, and the
+	 * rail on); LDO 9 enable 0x21 bit 0x40, voltage 0x38 (2500 mV + 50 mV
+	 * a step; 2.6 V, the rail off).  The ISP driver switches both with
+	 * the cameras.
+	 */
+	camera_ldo: camera_ldo@21 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x21>;
+		mask = <0x80>;
+		enable = <0x80>;
+	};
+
+	focus_ldo: focus_ldo@2140 {
+		compatible = "apple,pmu-pwrsw";
+		reg = <0x21>;
+		mask = <0x40>;
+		enable = <0x40>;
+	};
+};
+
+&i2c0 {
+	/* Dual Cirrus CS35L19 speaker amps on i2c0. */
+	spk_left: amp@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&gpio 5 1>;
+		cirrus,keepalive-gpios = <&gpio 6 0>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left";
+	};
+
+	spk_right: amp@41 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x41>;
+		reset-gpios = <&gpio 5 1>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right";
+	};
+};
+
+&i2c2 {
+	accelerometer@1d {
+		compatible = "st,lis3dsh-accel";
+		reg = <0x1d>;
+		mount-matrix = "-1", "0", "0",
+			       "0", "-1", "0",
+			       "0", "0", "-1";
+	};
+};

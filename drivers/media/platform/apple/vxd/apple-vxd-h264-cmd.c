@@ -101,6 +101,28 @@ static const struct vxd_h264_banks vxd_h264_banks_msvdx = {
 #define VXD_H264_FIELD_FRAME		2		/* progressive */
 #define VXD_H264_WEIGHT_WORDS		64		/* 32 factors, 32 offsets */
 
+/*
+ * The A6 (VXD390) banks: VEC = A9 - 0x5800, CMDS = A9 - 0x6000, scaling
+ * 0xe000 -> 0x0700 (VXD390_buildH264PictureCommands 0x8062f1c0 [E]).
+ */
+#define VXD390_H264_FE_CONTROL		0x080c
+#define VXD390_H264_BE_CONTROL		0x0810
+#define VXD390_H264_VLC_ADDR0		0x08ec	/* + 21 */
+#define VXD390_H264_FE_SPS0		0x0a00
+#define VXD390_H264_FE_SLICE2		0x0a18
+#define VXD390_H264_BE_FOC0		0x0a50
+#define VXD390_H264_BE_SPS0		0x0ad8
+#define VXD390_H264_BE_COL_PIC0		0x0af4
+#define VXD390_H264_BE_L0		0x0b3c
+#define VXD390_H264_SCALING		0x0700
+#define VXD390_H264_CMDS_SIZE		0x1000	/* 10 words, to 0x1024 */
+#define VXD390_H264_CMDS_REFS		0x1100
+#define VXD390_H264_CMDS_WEIGHTS(list)	(0x1200 + 0x100 * (list))
+#define VXD390_H264_CMDS_SLICE_PARAMS	0x1400
+#define VXD390_H264_CMDS_ALT_FLAGS	0x103c	/* + the stride at 0x1040 */
+#define VXD390_H264_CACHE_POLICY	0x00048004	/* 4 | 0x48 << 12 */
+#define VXD390_H264_CTRL_WORDS		7	/* after 0x90000000 */
+
 /* Slice codes of the core: I 0, P 1, B 2 (0xfffffff007a6e7b4). */
 #define VXD_H264_CODE_I			0
 #define VXD_H264_CODE_P			1
@@ -117,6 +139,18 @@ static const u32 vxd_h264_vlc_addr[] = {
 
 static const u32 vxd_h264_vlc_addr_hi[] = {
 	0x0010920e, 0x0010d216, 0x0010f21c,
+};
+
+/*
+ * The A6's 22 (0x8063c1cc [E]): the A9's first 22 for the 520-entry table,
+ * entries 15, 19 and 21 differing.
+ */
+static const u32 vxd390_h264_vlc_addr[] = {
+	0x00026000, 0x000738a0, 0x000828f4, 0x000a312d, 0x000b5959,
+	0x000c517b, 0x000d1196, 0x000db1ad, 0x000e21be, 0x000e59c8,
+	0x000e79cd, 0x000eb1d3, 0x000ed1d8, 0x000f09dd, 0x000f71e7,
+	0x000001f6, 0x1256a4dd, 0x01489292, 0x11248050, 0x00000002,
+	0x00002a02, 0x0108282a,
 };
 
 /*
@@ -335,7 +369,9 @@ static void vxd_h264_emit_b(struct apple_vxd_cmdbuf *cb,
 		w[2 + 2 * i] = active ? vxd_h264_poc(e->top_field_order_cnt) : 0;
 		w[3 + 2 * i] = active ? vxd_h264_poc(e->bottom_field_order_cnt) : 0;
 	}
-	apple_vxd_cmd_block(cb, bk->vec + VXD_H264_BE_FOC0, 0, w, 2 + 2 * highwater);
+	apple_vxd_cmd_block(cb, f->vxd390 ? VXD390_H264_BE_FOC0 :
+					    bk->vec + VXD_H264_BE_FOC0, 0, w,
+			    2 + 2 * highwater);
 
 	if (col < V4L2_H264_NUM_DPB_ENTRIES && f->dpb_colocated[col]) {
 		const struct v4l2_h264_dpb_entry *e = &dp->dpb[col];
@@ -347,7 +383,7 @@ static void vxd_h264_emit_b(struct apple_vxd_cmdbuf *cb,
 		 * Frame co-located picture: COL_NOTFRAME and COL_MBAFF clear,
 		 * bottom field flag by POC distance, as psb_video and the kext.
 		 */
-		w[0] = dbot <= dtop;
+		w[0] = (dbot <= dtop) | (f->colpic_bit4 ? BIT(4) : 0);
 		w[1] = f->dpb_colocated[col];
 	} else {
 		w[0] = APPLE_VXD_H264_UNUSED_VA;
@@ -376,7 +412,9 @@ static void vxd_h264_emit_b(struct apple_vxd_cmdbuf *cb,
 	}
 	vxd_h264_pack_list(inverse, V4L2_H264_REF_LIST_LEN, &w[2]);
 	n = vxd_h264_pack_list(l1, l1_minus1 + 1, &w[10]);
-	apple_vxd_cmd_block(cb, bk->vec + VXD_H264_BE_COL_PIC0, 0, w, 10 + n);
+	apple_vxd_cmd_block(cb, f->vxd390 ? VXD390_H264_BE_COL_PIC0 :
+					    bk->vec + VXD_H264_BE_COL_PIC0, 0, w,
+			    10 + n);
 }
 
 /*
@@ -407,7 +445,8 @@ static void vxd_h264_emit_weights(struct apple_vxd_cmdbuf *cb,
 		w[32 + i] = (u32)(u8)wt->offset[2] << 16 |
 			    (u32)(u8)wt->offset[1] << 8 | (u8)wt->offset[0];
 	}
-	apple_vxd_cmd_block(cb, bk->cmds + VXD_H264_CMDS_WEIGHTS(list), 0, w,
+	apple_vxd_cmd_block(cb, f->vxd390 ? VXD390_H264_CMDS_WEIGHTS(list) :
+					    bk->cmds + VXD_H264_CMDS_WEIGHTS(list), 0, w,
 			    VXD_H264_WEIGHT_WORDS);
 }
 
@@ -626,6 +665,190 @@ static void vxd_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
 }
 
 /*
+ * One A6 slice (VXD390_buildH264PictureCommands 0x8062f1c0 [E], word by
+ * word in docs/video/n42-vxd-port-spec-20261203.md section 8.1): the A9
+ * register values in rebased banks, an 8-word control header, the 0x410
+ * byte CAVLC table with 22 address registers, the render-command words in
+ * one 0x1000 block, the slice parameters again at 0x1400 and the stride
+ * at 0x1040.  Progressive 8-bit 4:2:0 only (checked by the SPS control).
+ */
+static void vxd390_h264_emit_slice(struct apple_vxd_cmdbuf *cb,
+				   const struct apple_vxd_h264_frame *f,
+				   unsigned int idx, int code)
+{
+	const struct v4l2_ctrl_h264_sps *sps = f->sps;
+	const struct v4l2_ctrl_h264_pps *pps = f->pps;
+	const struct apple_vxd_h264_slice *sl = &f->slices[idx];
+	const u8 *l0 = f->ref_slots[idx][0];
+	const u8 *l1 = f->ref_slots[idx][1];
+	u32 w = sps->pic_width_in_mbs_minus1 + 1;
+	u32 h = sps->pic_height_in_map_units_minus1 + 1;
+	u32 mb_x = sl->first_mb_in_slice % w, mb_y = sl->first_mb_in_slice / w;
+	u32 wmode = !!(pps->flags & V4L2_H264_PPS_FLAG_WEIGHTED_PRED) |
+		    pps->weighted_bipred_idc << 1;
+	u32 hdr[VXD390_H264_CTRL_WORDS] = { };
+	u32 sps0, pps0, pic0, slice0, slice1, params, skip, bits, longterm = 0;
+	unsigned int i, n, highwater = 0;
+	bool min_bipred8, used[V4L2_H264_NUM_DPB_ENTRIES] = { };
+	u8 l0_minus1 = code ? sl->num_ref_idx_l0_active_minus1 : 0;
+	u8 l1_minus1 = code ? sl->num_ref_idx_l1_active_minus1 : 0;
+	u32 buf[VXD_H264_WEIGHT_WORDS];
+
+	/* The A6 sets this for either condition (VXD390_h264FillSequenceParams). */
+	min_bipred8 = w > 80 || sps->level_idc > 30;
+	sps0 = 1 << 14 | 3 << 12 | min_bipred8 << 11 |
+	       !!(sps->flags & V4L2_H264_SPS_FLAG_DIRECT_8X8_INFERENCE) << 10 |
+	       1 << 9 |		/* chroma_format_idc 1 */
+	       !!(sps->flags & V4L2_H264_SPS_FLAG_FRAME_MBS_ONLY) << 8 | (w - 1);
+	pps0 = ((u8)pps->second_chroma_qp_index_offset & 31) << 24 |
+	       ((u8)pps->chroma_qp_index_offset & 31) << 16 |
+	       pps->weighted_bipred_idc << 8 |
+	       pps->num_slice_groups_minus1 << 4 |
+	       !!(pps->flags & V4L2_H264_PPS_FLAG_ENTROPY_CODING_MODE) << 2 |
+	       !!(pps->flags & V4L2_H264_PPS_FLAG_CONSTRAINED_INTRA_PRED) << 1 |
+	       !!(pps->flags & V4L2_H264_PPS_FLAG_TRANSFORM_8X8_MODE);
+	pic0 = (w * h - 1) << 16 | (h - 1) << 8 | !!f->dp->nal_ref_idc << 3;
+	slice0 = sl->direct_spatial_mv_pred << 31 |
+		 sl->disable_deblocking_filter_idc << 28 |
+		 ((u8)sl->slice_alpha_c0_offset_div2 & 15) << 24 |
+		 ((u8)sl->slice_beta_offset_div2 & 15) << 20 |
+		 VXD_H264_FIELD_FRAME << 18 | code << 16 |
+		 sl->cabac_init_idc << 14 | (idx & 0x3fff);
+	slice1 = mb_y << 24 | mb_x << 16 |
+		 ((26 + pps->pic_init_qp_minus26 + sl->slice_qp_delta) & 63) << 10 |
+		 (l1_minus1 & 31) << 5 | (l0_minus1 & 31);
+	/* The 0x1400 word, also control-header word 1. */
+	params = !!(pps->flags & V4L2_H264_PPS_FLAG_CONSTRAINED_INTRA_PRED) << 23 |
+		 wmode << 17 |
+		 sl->disable_deblocking_filter_idc << 12 |
+		 ((u8)sl->slice_alpha_c0_offset_div2 & 15) << 8 |
+		 ((u8)sl->slice_beta_offset_div2 & 15) << 4 |
+		 VXD_H264_FIELD_FRAME << 2 | code;
+
+	/*
+	 * Control header: slice params, the 4 KiB extern-state buffer, 0,
+	 * geometry and first MB, then the (unused) alternate output.
+	 */
+	hdr[0] = params;
+	hdr[1] = f->bufs.stream_state;
+	hdr[3] = (h - 1) << 8 | (w - 1) | (mb_x | mb_y << 8) << 16;
+	apple_vxd_cmd_ctrl_alloc(cb, hdr, VXD390_H264_CTRL_WORDS);
+
+	apple_vxd_cmd_dma(cb, VXD_CMD_DMA_TYPE_VLC, APPLE_VXD390_H264_VLC_BYTES,
+			  f->bufs.cavlc);
+	apple_vxd_cmd_group_open(cb, 0);
+	for (i = 0; i < ARRAY_SIZE(vxd390_h264_vlc_addr); i++)
+		apple_vxd_cmd_reg(cb, VXD390_H264_VLC_ADDR0 + 4 * i,
+				  vxd390_h264_vlc_addr[i]);
+	apple_vxd_cmd_group_close(cb);
+
+	bits = vxd_h264_header_bits(pps, sl);
+	skip = (bits & 0xffe0) >> 3;
+	apple_vxd_cmd_slice_desc(cb, bits & 31, sl->nal_size - skip);
+	apple_vxd_cmd_load(cb, f->src_va + sl->nal_offset + skip,
+			   sl->nal_size - skip);
+
+	apple_vxd_cmd_group_open(cb, 0);
+	apple_vxd_cmd_reg(cb, VXD390_H264_FE_CONTROL, VXD_H264_ENTDEC_CONTROL);
+	apple_vxd_cmd_reg(cb, VXD390_H264_FE_SPS0, sps0);
+	apple_vxd_cmd_reg(cb, VXD390_H264_FE_SPS0 + 4, pps0);
+	apple_vxd_cmd_reg(cb, VXD390_H264_FE_SPS0 + 8, pic0);
+	apple_vxd_cmd_reg(cb, VXD390_H264_FE_SPS0 + 12, slice0);
+	apple_vxd_cmd_reg(cb, VXD390_H264_FE_SPS0 + 16, slice1);
+	apple_vxd_cmd_reg(cb, VXD390_H264_FE_SLICE2, sl->first_mb_in_slice << 16);
+	apple_vxd_cmd_group_close(cb);
+
+	buf[0] = VXD_H264_ENTDEC_CONTROL;
+	apple_vxd_cmd_block(cb, VXD390_H264_BE_CONTROL, 0, buf, 1);
+
+	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
+		const struct v4l2_h264_dpb_entry *e = &f->dp->dpb[i];
+
+		if (!vxd_h264_dpb_active(e))
+			continue;
+		highwater = i + 1;
+		if (e->flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM)
+			longterm |= BIT(i);
+	}
+	buf[0] = sps0;
+	buf[1] = pps0;
+	buf[2] = pic0;
+	buf[3] = slice0;
+	buf[4] = slice1;
+	buf[5] = f->colocated;
+	buf[6] = longterm;
+	apple_vxd_cmd_block(cb, VXD390_H264_BE_SPS0, 0, buf, 7);
+
+	vxd_h264_scaling_words(f, buf);
+	apple_vxd_cmd_block(cb, VXD390_H264_SCALING, 0, buf,
+			    VXD_H264_SCALING_WORDS);
+
+	if (code == VXD_H264_CODE_B)
+		vxd_h264_emit_b(cb, f, &vxd_h264_banks_d5500, l0, l1, l1_minus1,
+				highwater, buf);
+
+	if (code) {
+		n = vxd_h264_pack_list(l0, l0_minus1 + 1, buf);
+		apple_vxd_cmd_block(cb, VXD390_H264_BE_L0, 0, buf, n);
+	}
+
+	for (i = 0; code && i <= l0_minus1; i++)
+		if (l0[i] < V4L2_H264_NUM_DPB_ENTRIES)
+			used[l0[i]] = true;
+	for (i = 0; code == VXD_H264_CODE_B && i <= l1_minus1; i++)
+		if (l1[i] < V4L2_H264_NUM_DPB_ENTRIES)
+			used[l1[i]] = true;
+	if (highwater) {
+		for (i = 0; i < highwater; i++) {
+			bool real = used[i] && f->dpb_luma[i];
+
+			buf[2 * i] = real ? f->dpb_luma[i] : APPLE_VXD_H264_UNUSED_VA;
+			buf[2 * i + 1] = real ? f->dpb_chroma[i] :
+						APPLE_VXD_H264_UNUSED_VA;
+		}
+		/* No 0x08000000 flag on the A6's reference block. */
+		apple_vxd_cmd_block(cb, VXD390_H264_CMDS_REFS, 0, buf, 2 * highwater);
+	}
+
+	if (vxd_h264_weight_tables(pps, code)) {
+		vxd_h264_emit_weights(cb, f, &vxd_h264_banks_d5500, sl, l0, 0,
+				      l0_minus1, code, buf);
+		if (code == VXD_H264_CODE_B)
+			vxd_h264_emit_weights(cb, f, &vxd_h264_banks_d5500, sl, l1, 1,
+					      l1_minus1, code,
+					      buf);
+	}
+
+	/*
+	 * Display and coded size, mode, Y, UV, 0, intra buffer, cache policy,
+	 * 0, weight denominators: one block.
+	 */
+	buf[0] = (16 * h - 1) << 12 | (16 * w - 1);
+	buf[1] = buf[0];
+	buf[2] = APPLE_VXD_H264_OPMODE_BASE | 2 << 20 | 1 << 12;
+	buf[3] = f->dst_luma;
+	buf[4] = f->dst_chroma;
+	buf[5] = 0;
+	buf[6] = f->bufs.intra;
+	buf[7] = VXD390_H264_CACHE_POLICY;
+	buf[8] = 0;
+	buf[9] = vxd_h264_explicit_weights(pps, code) ?
+		 sl->chroma_log2_weight_denom << 4 | sl->luma_log2_weight_denom :
+		 VXD_H264_WEIGHTS_DEFAULT;
+	apple_vxd_cmd_block(cb, VXD390_H264_CMDS_SIZE, 0, buf, 10);
+
+	buf[0] = params;
+	apple_vxd_cmd_block(cb, VXD390_H264_CMDS_SLICE_PARAMS, 0, buf, 1);
+
+	/* No alternate output: flags 0, then the row stride. */
+	buf[0] = 0;
+	buf[1] = f->dst_stride & ~63U;
+	apple_vxd_cmd_block(cb, VXD390_H264_CMDS_ALT_FLAGS, 0, buf, 2);
+
+	apple_vxd_cmd_end_slice(cb);
+}
+
+/*
  * One picture: per slice, the chunk and its kind-1 packet (payload as
  * 0x62c4c98 fills it).  Returns 0, or -EINVAL / -ENOSPC with @why set;
  * the buffer is then unusable for this picture.
@@ -662,7 +885,10 @@ int apple_vxd_h264_build(struct apple_vxd_cmdbuf *cb,
 			return -EINVAL;
 		}
 
-		vxd_h264_emit_slice(cb, f, i, code);
+		if (f->vxd390)
+			vxd390_h264_emit_slice(cb, f, i, code);
+		else
+			vxd_h264_emit_slice(cb, f, i, code);
 		ret = apple_vxd_cmdbuf_chunk_end_exact(cb, &off, &bytes);
 		if (ret) {
 			*why = "command buffer full or misused";
@@ -675,8 +901,9 @@ int apple_vxd_h264_build(struct apple_vxd_cmdbuf *cb,
 			*why = "packet list full";
 			return -ENOSPC;
 		}
+		/* On the A6, 0x10 means "GART changed": the submit sets it. */
 		p[VXD_PKT_FLAGS / 4] = (i ? 0 : 1) |
-				       (!i && f->first_picture ? 0x10 : 0);
+				       (!i && f->first_picture && !f->vxd390 ? 0x10 : 0);
 		p[VXD_PKT_W4 / 4] = opmode;
 		p[VXD_PKT_CMD_BYTES / 4] = bytes;
 		p[VXD_PKT_W2 / 4] = cb->va + off;

@@ -843,6 +843,16 @@ config SND_SOC_CS35L27
 	  The boosted class-D speaker amplifier of the iPhone XR's top
 	  speaker, driven with Apple's power-on sequence.
 
+
+config SND_SOC_CS42L63
+	tristate "Cirrus Logic CS42L63 codec (iPad 2, iPad 3)"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  The A5 and A5X iPads' audio codec, a sibling of the CS42L73, driven
+	  with the register sequences iOS uses: the speaker, and where the
+	  board has them (the iPad 2) the headphones, microphones and jack.
+
 config SND_SOC_CS35L33
 	tristate "Cirrus Logic CS35L33 CODEC"
 	depends on I2C

@@ -2,6 +2,23 @@
 
 comment "Apple media platform drivers"
 
+config VIDEO_APPLE_H4ISP
+	tristate "Apple A5/A6 H4 camera ISP (the cameras of the A5 iPads and the iPhone 5)"
+	depends on V4L_PLATFORM_DRIVERS
+	depends on VIDEO_DEV
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	depends on HAS_DMA && OF && COMMON_CLK
+	select V4L2_FWNODE
+	select VIDEOBUF2_DMA_SG
+	select GENERIC_ALLOCATOR
+	help
+	  The camera ISP of the Apple A5 (S5L8940X) and A6 (S5L8950X): a
+	  CPU of its own that runs Apple's firmware behind an IOMMU, drives
+	  the rear and front cameras of the iPad 2, the iPad mini 1 or the
+	  iPhone 5 and writes YUYV frames.  Two V4L2 capture devices, one a
+	  camera.  Needs the ISP's firmware (apple/h4isp-firmware.bin, the
+	  same on all) and the sensors' set-files from iOS.
+
 source "drivers/media/platform/apple/isp/Kconfig"
 source "drivers/media/platform/apple/vxd/Kconfig"
 source "drivers/media/platform/apple/avd/Kconfig"

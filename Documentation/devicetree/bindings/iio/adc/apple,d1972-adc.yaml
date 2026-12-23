@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/iio/adc/apple,d1972-adc.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple Dialog D1972 PMU temperature ADC
+
+maintainers:
+  - Berkay Kösebay <brkosebay@users.noreply.github.com>
+
+description:
+  Child of the I2C PMU. Channel selectors are 0x02 for the battery
+  thermistor, 0x08 for the junction, 0x0a for the calibration thermistor
+  and 0x0b through 0x0e for the four board thermistors.
+
+properties:
+  compatible:
+    const: apple,d1972-adc
+
+  reg:
+    maxItems: 1
+    description: ADC control register in the PMU register space.
+
+  "#io-channel-cells":
+    const: 1
+
+required:
+  - compatible
+  - reg
+  - "#io-channel-cells"
+
+additionalProperties: false

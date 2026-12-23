@@ -1,0 +1,14 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad (3rd generation) Wi-Fi -- iPad3,1 / J1AP / S5L8945X (Apple A5X).
+ * Everything but its identity is in s5l8945x-ipad3.dtsi.
+ */
+
+/dts-v1/;
+
+#include "s5l8945x-ipad3.dtsi"
+
+/ {
+	compatible = "apple,j1ap", "apple,s5l8945x", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad (iPad3,1)";
+};

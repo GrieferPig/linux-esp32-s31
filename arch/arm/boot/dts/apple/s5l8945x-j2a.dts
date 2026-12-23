@@ -1,0 +1,23 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad (3rd generation) GSM -- iPad3,3 / J2AAP / S5L8945X (Apple A5X).
+ *
+ * J2A is J1 (iPad3,1) plus the cellular parts.  Its device tree (13G37)
+ * adds /baseband (baseband,n90), /arm-io/uart1 and an HSIC baseband port on
+ * usb0, and changes identity values; PMGR, GPIO, I2C/PMU, SPI1 and touch,
+ * CLCD/eDP, flash-controller0 and USB1 (Wi-Fi) are the same as J1's.  No
+ * baseband pin (GPIO 2, 38, 45, 46, 48, 59, 60, 82, 84, 98; PMU GPIO 4 and 10)
+ * is one this tree uses, and Linux leaves the modem unclaimed.
+ *
+ * Booted on hardware, RAM only, from a jailbroken iOS 9.3.6 with the J1
+ * chain (kloader, iBSS, raw-go iBEC, the J1 loader) on 2026-12-02.
+ */
+
+/dts-v1/;
+
+#include "s5l8945x-ipad3.dtsi"
+
+/ {
+	compatible = "apple,j2aap", "apple,s5l8945x", "apple,s5l8940x", "apple,arm";
+	model = "Apple iPad (iPad3,3)";
+};

@@ -26,6 +26,7 @@
  */
 #include <linux/crc32.h>
 #include <linux/dma-buf.h>
+#include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/sizes.h>
 
@@ -43,6 +44,19 @@
 /* Level 4.2 MaxFS = 8704 MBs: covers 1920x1088 landscape and 1088x1920 portrait. */
 #define APPLE_VXD_H264_MAX_DIM		1920
 #define APPLE_VXD_H264_MAX_MBS		8704
+/* The A6's (VXD390_h264CreateContextBuffers 0x8062ec7c [E]). */
+#define APPLE_VXD390_H264_INTRA_BUF	SZ_512K
+#define APPLE_VXD390_H264_STATE_BUF	SZ_4K
+
+/*
+ * Bit 4 of the A6's B-slice co-located word: the kext computes it from a
+ * field nothing was seen to write (spec section 8.1); the A9's 0 is the
+ * default, the device decides.
+ */
+static bool vxd390_colpic_bit4;
+module_param(vxd390_colpic_bit4, bool, 0644);
+MODULE_PARM_DESC(vxd390_colpic_bit4,
+		 "A6: set bit 4 of the H.264 B-slice co-located word (default off)");
 
 struct apple_vxd_h264_ctx {
 	struct apple_vxd_dev_buf cavlc;
@@ -94,6 +108,13 @@ static int apple_vxd_h264_validate_sps(struct apple_vxd_ctx *ctx,
 	 * 8-bit 4:2:0.
 	 */
 	chroma = V4L2_H264_SPS_HAS_CHROMA_FORMAT(sps) ? sps->chroma_format_idc : 1;
+	/* The A6 decodes 8-bit 4:2:0 only (High, level 4.1). */
+	if (vxd_is_vxd390(vxd) &&
+	    (chroma != 1 || sps->bit_depth_luma_minus8 ||
+	     sps->bit_depth_chroma_minus8)) {
+		dev_dbg(vxd->dev, "sps: only 8-bit 4:2:0 on this core\n");
+		return -EINVAL;
+	}
 	if (chroma < 1 || chroma > 3 ||
 	    sps->flags & V4L2_H264_SPS_FLAG_SEPARATE_COLOUR_PLANE) {
 		dev_dbg(vxd->dev, "sps: chroma format %u not supported\n", chroma);
@@ -152,6 +173,12 @@ static int apple_vxd_h264_try_ctrl(struct apple_vxd_ctx *ctx,
 static int apple_vxd_h264_start(struct apple_vxd_ctx *ctx)
 {
 	struct apple_vxd_dev *vxd = ctx->vxd;
+	bool a6 = vxd_is_vxd390(vxd);
+	size_t intra = a6 ? APPLE_VXD390_H264_INTRA_BUF : APPLE_VXD_H264_INTRA_BUF;
+	size_t state = a6 ? APPLE_VXD390_H264_STATE_BUF : APPLE_VXD_H264_STREAM_STATE_BUF;
+	/* The A6 takes the first 520 entries, 0x410 bytes (spec section 8.1). */
+	size_t vlc = a6 ? APPLE_VXD390_H264_VLC_BYTES : APPLE_VXD_H264_VLC_BYTES;
+	u32 vlc_crc = a6 ? APPLE_VXD390_H264_VLC_CRC32 : APPLE_VXD_H264_VLC_CRC32;
 	struct apple_vxd_h264_ctx *h;
 	int ret;
 
@@ -162,18 +189,15 @@ static int apple_vxd_h264_start(struct apple_vxd_ctx *ctx)
 	ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_H264_CAVLC_BUF, &h->cavlc);
 	if (ret)
 		goto err_free;
-	ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_H264_INTRA_BUF, &h->intra);
+	ret = apple_vxd_dev_buf_alloc(vxd, intra, &h->intra);
 	if (ret)
 		goto err_cavlc;
-	ret = apple_vxd_dev_buf_alloc(vxd, APPLE_VXD_H264_STREAM_STATE_BUF,
-				      &h->stream_state);
+	ret = apple_vxd_dev_buf_alloc(vxd, state, &h->stream_state);
 	if (ret)
 		goto err_intra;
 
-	memcpy(h->cavlc.mem.vaddr, apple_vxd_h264_vlc_table,
-	       sizeof(apple_vxd_h264_vlc_table));
-	if ((crc32_le(~0U, h->cavlc.mem.vaddr, APPLE_VXD_H264_VLC_BYTES) ^ ~0U) !=
-	    APPLE_VXD_H264_VLC_CRC32) {
+	memcpy(h->cavlc.mem.vaddr, apple_vxd_h264_vlc_table, vlc);
+	if ((crc32_le(~0U, h->cavlc.mem.vaddr, vlc) ^ ~0U) != vlc_crc) {
 		dev_err(vxd->dev, "h264: CAVLC table CRC mismatch\n");
 		ret = -EIO;
 		goto err_state;
@@ -184,8 +208,7 @@ static int apple_vxd_h264_start(struct apple_vxd_ctx *ctx)
 
 	dev_dbg(vxd->dev,
 		"h264: context buffers: cavlc %#x, intra %#x (%u bytes), stream state %#x (%u bytes)\n",
-		h->cavlc.va, h->intra.va, APPLE_VXD_H264_INTRA_BUF,
-		h->stream_state.va, APPLE_VXD_H264_STREAM_STATE_BUF);
+		h->cavlc.va, h->intra.va, (u32)intra, h->stream_state.va, (u32)state);
 	return 0;
 
 err_state:
@@ -472,6 +495,8 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 	f.bufs.stream_state = h->stream_state.va;
 	f.first_picture = h->first_picture;
 	f.msvdx = vxd->variant->msvdx;
+	f.vxd390 = vxd_is_vxd390(vxd);
+	f.colpic_bit4 = f.vxd390 && READ_ONCE(vxd390_colpic_bit4);
 
 	cap_q = v4l2_m2m_get_vq(ctx->fh.m2m_ctx, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 	for (i = 0; i < V4L2_H264_NUM_DPB_ENTRIES; i++) {
@@ -557,6 +582,59 @@ out:
 	apple_vxd_run_postamble(ctx, run);
 	return ret;
 }
+
+#define APPLE_VXD_H264_STATELESS_CTRLS					\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_DECODE_PARAMS,	\
+	},								\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_SPS,			\
+		.cfg.ops = &apple_vxd_ctrl_ops,				\
+	},								\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_PPS,			\
+	},								\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_SCALING_MATRIX,	\
+	},								\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_PRED_WEIGHTS,		\
+	},								\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_SLICE_PARAMS,		\
+		.cfg.flags = V4L2_CTRL_FLAG_DYNAMIC_ARRAY,		\
+	},								\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_DECODE_MODE,		\
+		.cfg.min = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,	\
+		.cfg.max = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,	\
+		.cfg.def = V4L2_STATELESS_H264_DECODE_MODE_FRAME_BASED,	\
+	},								\
+	{								\
+		.cfg.id = V4L2_CID_STATELESS_H264_START_CODE,		\
+		.cfg.min = V4L2_STATELESS_H264_START_CODE_ANNEX_B,	\
+		.cfg.def = V4L2_STATELESS_H264_START_CODE_ANNEX_B,	\
+		.cfg.max = V4L2_STATELESS_H264_START_CODE_ANNEX_B,	\
+	}
+
+/* A6: up to High, level 4.1 (ADT h264-playback-level 0x29). */
+static const struct apple_vxd_ctrl_desc apple_vxd390_h264_ctrl_descs[] = {
+	APPLE_VXD_H264_STATELESS_CTRLS,
+	{
+		.cfg.id = V4L2_CID_MPEG_VIDEO_H264_PROFILE,
+		.cfg.min = V4L2_MPEG_VIDEO_H264_PROFILE_CONSTRAINED_BASELINE,
+		.cfg.max = V4L2_MPEG_VIDEO_H264_PROFILE_HIGH,
+		.cfg.menu_skip_mask =
+			BIT(V4L2_MPEG_VIDEO_H264_PROFILE_EXTENDED),
+		.cfg.def = V4L2_MPEG_VIDEO_H264_PROFILE_MAIN,
+	},
+	{
+		.cfg.id = V4L2_CID_MPEG_VIDEO_H264_LEVEL,
+		.cfg.min = V4L2_MPEG_VIDEO_H264_LEVEL_1_0,
+		.cfg.max = V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
+		.cfg.def = V4L2_MPEG_VIDEO_H264_LEVEL_4_1,
+	},
+};
 
 static const struct apple_vxd_ctrl_desc apple_vxd_h264_ctrl_descs[] = {
 	{
@@ -656,8 +734,40 @@ static const struct apple_vxd_coded_fmt_desc apple_vxd_h264_fmt = {
 	.decoded_fmts = apple_vxd_h264_decoded_fmts,
 };
 
+static const struct apple_vxd_ctrls apple_vxd390_h264_ctrls = {
+	.ctrls = apple_vxd390_h264_ctrl_descs,
+	.num_ctrls = ARRAY_SIZE(apple_vxd390_h264_ctrl_descs),
+};
+
+/* The A6: NV12 only (the first decoded format), High at level 4.1. */
+static const struct apple_vxd_coded_fmt_desc apple_vxd390_h264_fmt = {
+	.fourcc = V4L2_PIX_FMT_H264_SLICE,
+	.frmsize = {
+		.min_width = APPLE_VXD_MIN_PIC_W,
+		.max_width = APPLE_VXD_MAX_PIC_W,
+		.step_width = 16,
+		.min_height = APPLE_VXD_MIN_PIC_H,
+		.max_height = APPLE_VXD_MAX_PIC_H,
+		.step_height = 16,
+	},
+	.ctrls = &apple_vxd390_h264_ctrls,
+	.ops = &(const struct apple_vxd_coded_fmt_ops){
+		.adjust_fmt = NULL,
+		.start = apple_vxd_h264_start,
+		.stop = apple_vxd_h264_stop,
+		.run = apple_vxd_h264_run,
+		.try_ctrl = apple_vxd_h264_try_ctrl,
+		.get_image_fmt = apple_vxd_h264_get_image_fmt,
+		.capture_aux_size = apple_vxd_h264_capture_aux_size,
+	},
+	.num_decoded_fmts = 1,
+	.decoded_fmts = apple_vxd_h264_decoded_fmts,
+};
+
 /* Adds H.264 to the device's coded formats, before any V4L2 node exists. */
 int apple_vxd_h264_register(struct apple_vxd_dev *vxd)
 {
-	return apple_vxd_register_coded_fmt(vxd, &apple_vxd_h264_fmt);
+	return apple_vxd_register_coded_fmt(vxd, vxd_is_vxd390(vxd) ?
+					    &apple_vxd390_h264_fmt :
+					    &apple_vxd_h264_fmt);
 }

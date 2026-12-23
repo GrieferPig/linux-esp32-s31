@@ -1,0 +1,902 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple A6 (S5L8950X) SoC core device tree include.
+ *
+ * Shared by iPhone 5 (N41 / iPhone5,1 and N42 / iPhone5,2).
+ *
+ * Every address, IRQ, and PMGR power-state offset below was verified from the
+ * decrypted iPhone5,2 iOS 8.4.1 (12H321) Apple Device Tree, iBEC, and
+ * kernelcache (AppleS5L8950XPerformanceController + USB PHY init).
+ *
+ * What sits outside the SoC (PMU, touch, display panel, Wi-Fi, Bluetooth,
+ * battery) is described by the iPhone 5 include, s5l8950x-5.dtsi.
+ */
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&aic>;
+
+	/*
+	 * 1 GiB DRAM at 0x80000000..0xc0000000.  m1n1 overwrites reg at boot
+	 * from iBoot's boot_args (phys_base, mem_size).
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x3fc00000>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/*
+		 * iBoot's scanout buffer.  Base and size are patched by m1n1
+		 * at boot from boot_args.video together with framebuffer0.
+		 */
+		fb_region: framebuffer@bf000000 {
+			reg = <0xbf000000 0x400000>;
+			no-map;
+		};
+
+		/*
+		 * First page of DRAM: physical 0 aliases here when a secondary
+		 * core leaves reset via PMGR+0x1214/+0x1220 (platsmp.c).
+		 */
+		cpu_reset_page: cpu-reset@80000000 {
+			reg = <0x80000000 0x1000>;
+			no-map;
+		};
+
+		/*
+		 * iBoot's 16 KiB persistent RAM (its console and panic data),
+		 * which the boot chain keeps across a reset.
+		 */
+		pram_region: pram@bfffc000 {
+			reg = <0xbfffc000 0x4000>;
+			no-map;
+		};
+	};
+
+	/*
+	 * simple-framebuffer over iBoot's live CLCD scanout (640x1136 portrait
+	 * Retina panel on iPhone 5).  m1n1 patches reg/width/height/stride
+	 * from boot_args.video before entering Linux.
+	 */
+	framebuffer0: framebuffer@bf000000 {
+		compatible = "simple-framebuffer";
+		reg = <0xbf000000 0x400000>;
+		width = <640>;
+		height = <1136>;
+		stride = <2560>;
+		format = "a8r8g8b8";
+		memory-region = <&fb_region>;
+		status = "okay";
+	};
+
+	/*
+	 * Dual Apple Swift (ARMv7s) cores with integrated architectural L2
+	 * cache (no external PL310, no Cortex-A9 SCU).
+	 *
+	 * ADT /cpus/cpu0 reg = 0, /cpus/cpu1 reg = 1.  XNU indexes cores by
+	 * MPIDR Aff0 (0 and 1, Aff1 = 0).  Secondary bring-up uses PMGR
+	 * +0x1214 (START) and +0x1220 (RUN), verified from
+	 * AppleS5L8950XPerformanceController in iOS 8.4.1 kernelcache.
+	 */
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+		apple,cpu-reset-page = <&cpu_reset_page>;
+
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "apple,swift", "arm,armv7";
+			reg = <0x0>;
+			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
+		};
+
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "apple,swift", "arm,armv7";
+			reg = <0x1>;
+			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
+		};
+	};
+
+	/*
+	 * The Swift CPUs share one performance domain.  opp-level is the
+	 * PMGR slot; the driver checks each frequency against the PLL
+	 * table the firmware left in that slot before it uses it.  Slot 5
+	 * needs SoC boost and a thermal time budget, so it stays off.
+	 */
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-600000000 {
+			opp-hz = /bits/ 64 <600000000>;
+			opp-level = <2>;
+		};
+
+		opp-840000000 {
+			opp-hz = /bits/ 64 <840000000>;
+			opp-level = <3>;
+		};
+
+		opp-1104000000 {
+			opp-hz = /bits/ 64 <1104000000>;
+			opp-level = <4>;
+		};
+
+		opp-1296000000 {
+			opp-hz = /bits/ 64 <1296000000>;
+			opp-level = <5>;
+			turbo-mode;
+			status = "disabled";
+		};
+	};
+
+	refclk24mhz: clock-24000000 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	soc: soc@30000000 {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x30000000 0x10000000>;
+
+		/* Apple Interrupt Controller rev 1 (ADT /arm-io/aic). */
+		aic: interrupt-controller@f200000 {
+			compatible = "aic,1";
+			reg = <0xf200000 0x10000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#address-cells = <0>;
+			apple,main-cpus = <2>;
+		};
+
+		/*
+		 * 24 MHz watchdog counter (ADT /arm-io/wdt, wdt-version 1):
+		 * used as wall clocksource, sched_clock, udelay timer, and
+		 * CPU frequency calibration reference.
+		 */
+		wdt: timer@f103020 {
+			compatible = "apple,s5l8940x-wdt-timer";
+			reg = <0xf103020 0x10>;
+			interrupts = <4>;
+			clock-frequency = <24000000>;
+			status = "okay";
+		};
+
+		/*
+		 * Power/clock manager (ADT /arm-io/pmgr).  Kept disabled so no
+		 * generic driver gates boot-critical clocks; platsmp.c looks
+		 * up the node directly for PMGR_CORE_STOP/START/RUN
+		 * (+0x1210/+0x1214/+0x1220).
+		 */
+		pmgr: power-management@f100000 {
+			compatible = "apple,s5l8950x-pmgr", "apple,s5l8940x-pmgr", "syscon";
+			reg = <0xf100000 0x7000>;
+			status = "disabled";
+		};
+
+		/*
+		 * The die temperature banks and the SCC thermometers; the
+		 * SCC's calibration and results are read through PMGR.
+		 */
+		die_temp: thermal-sensor@f10c000 {
+			compatible = "apple,s5l8950x-thermal";
+			reg = <0xf10c000 0x1000>;
+			interrupts = <170>, <171>;
+			apple,pmgr = <&pmgr>;
+			#thermal-sensor-cells = <1>;
+		};
+
+		/*
+		 * The CPU performance controller: PMGR switches the shared
+		 * Swift domain; reg is the memory controller (AMC) window
+		 * whose timings change above the boot slot.
+		 */
+		cpufreq: cpufreq@f800000 {
+			compatible = "apple,s5l8950x-cpufreq";
+			reg = <0x0f800000 0x1000>;
+			apple,pmgr = <&pmgr>;
+			apple,amc-high-values = <0x20400100 0x100010ff>;
+			clocks = <&refclk24mhz>;
+			status = "okay";
+		};
+
+		/*
+		 * USB OTG gates (ADT usb-complex clock-gates; device-clocks
+		 * UPERF id 0x04 index 0x21, USB-OTG id 0x35 index 0x22, USBREG
+		 * id 0x06 index 0x27).  Registered with the OTG PHY, which holds
+		 * them from probe.  The host side's USB-EHCI (+0x108c) and
+		 * USB-OHCI0 (+0x1094) stay with the PHY's host power-on and are
+		 * not clocks, so nothing at late_initcall can switch them off.
+		 */
+		uperf_ps: uperf-ps@f101084 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101084 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uperf_ps";
+		};
+
+		usb_otg_ps: usb-otg-ps@f101088 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101088 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "usb_otg_ps";
+		};
+
+		usbreg_ps: usbreg-ps@f10109c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10109c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "usbreg_ps";
+		};
+
+		/*
+		 * Individual PMGR power-state gates (offset = 0x1000 + ps_idx * 4
+		 * from the 81-entry x 44-byte ADT pmgr device-clocks table).
+		 *
+		 * Every gate is disabled here and enabled by the board next to
+		 * the consumer that claims it.  A registered gate nobody holds
+		 * is switched off by clk_disable_unused at late_initcall, and
+		 * iBoot leaves most of these on: on N42 that cut took the USB
+		 * OTG PHY with it ("PHY reference clock selection did not
+		 * latch", gadget start -EIO) although no USB gate is among
+		 * them.  An unregistered gate keeps the state iBoot left.
+		 */
+		/*
+		 * CDMA (ADT id 0x31, index 0x1f).  Its consumer is the audio
+		 * controller, which holds it from probe; a board enables it
+		 * only with that consumer, or it must stay as iBoot left it.
+		 */
+		cdma_ps: cdma-ps@f10107c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10107c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "cdma_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The audio power states (pmgr device-clocks): AUDIO (id 0x0b,
+		 * index 0x28) and its children I2S2 (id 0x6b, index 0x2b) and
+		 * MCA (id 0x6e, index 0x38).  A child finds its parent by the
+		 * parent's clock-output-names, which must be its node name, as
+		 * the gate driver registers each clock under that.
+		 */
+		audio_ps: audio-ps@f1010a0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010a0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "audio-ps";
+			status = "disabled";
+		};
+
+		i2s2_ps: i2s2-ps@f1010ac {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010ac 0x4>;
+			clocks = <&audio_ps>;
+			clock-output-names = "i2s2-ps";
+			status = "disabled";
+		};
+
+		mca_ps: mca-ps@f1010e0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010e0 0x4>;
+			clocks = <&audio_ps>;
+			clock-output-names = "mca-ps";
+			status = "disabled";
+		};
+
+		spi1_ps: spi1-ps@f1010e8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010e8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "spi1_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * H2FMI gates: ADT flash-controller0 clock-gates <0x14 0x16 0x15
+		 * 0x17 0x18>, which the pmgr device-clocks table maps to
+		 * power-state indices 0x32..0x36 ("FMI0", "FMI0-BCH", "FMI1",
+		 * "FMI1-BCH", "FMI-DLL").  Disabled with the flash controller:
+		 * only a board that enables the controller enables these, so
+		 * an unclaimed gate is never switched off by clk_disable_unused.
+		 */
+		fmi0_ps: fmi0-ps@f1010c8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010c8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_ps";
+			status = "disabled";
+		};
+
+		fmi0_bch_ps: fmi0-bch-ps@f1010cc {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010cc 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_bch_ps";
+			status = "disabled";
+		};
+
+		fmi1_ps: fmi1-ps@f1010d0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_ps";
+			status = "disabled";
+		};
+
+		fmi1_bch_ps: fmi1-bch-ps@f1010d4 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d4 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_bch_ps";
+			status = "disabled";
+		};
+
+		fmi_dll_ps: fmi-dll-ps@f1010d8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi_dll_ps";
+			status = "disabled";
+		};
+
+		uart1_ps: uart1-ps@f1010fc {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010fc 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart1_ps";
+			status = "disabled";
+		};
+
+		uart2_ps: uart2-ps@f101100 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101100 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart2_ps";
+			status = "disabled";
+		};
+
+		uart3_ps: uart3-ps@f101104 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101104 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart3_ps";
+			status = "disabled";
+		};
+
+		uart4_ps: uart4-ps@f101108 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101108 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart4_ps";
+			status = "disabled";
+		};
+
+		uart5_ps: uart5-ps@f10110c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10110c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart5_ps";
+			status = "disabled";
+		};
+
+		uart6_ps: uart6-ps@f101110 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101110 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart6_ps";
+			status = "disabled";
+		};
+
+		i2c0_ps: i2c0-ps@f101118 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101118 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c0_ps";
+			status = "disabled";
+		};
+
+		i2c1_ps: i2c1-ps@f10111c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10111c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c1_ps";
+			status = "disabled";
+		};
+
+		i2c2_ps: i2c2-ps@f101120 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101120 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c2_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * DWI (pmgr device-clocks index 0x4d).  Its consumer is the
+		 * backlight driver that sends levels over the DWI.
+		 */
+		dwi_ps: dwi-ps@f101134 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101134 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "dwi_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The digitizer's 32768 Hz clock: PWM channel 2 (ADT
+		 * /arm-io/pwm/grape-clk, reg = 2, default-hz = 32768), as on
+		 * the S5L8940X.  reg[1] is the PWM block's power state, pmgr
+		 * device-clocks index 0x49.  The vibrator (PWM channel 1)
+		 * shares the block and is not described yet.
+		 */
+		touchclk: touchclk@3500000 {
+			compatible = "apple,s5l8940x-pwm-clk";
+			#clock-cells = <0>;
+			reg = <0x3500000 0x1000>, <0xf101124 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "touchclk";
+			clock-frequency = <32768>;
+			apple,pwm-channel = <2>;
+			status = "disabled";
+		};
+
+		/*
+		 * HPERF-ISP, the ISP's and dart-rt's power state: the ADT pmgr
+		 * device-clocks give ISP (0x65) and DART-RT (0x64) no state of their
+		 * own, only the parent HPERF-ISP (0x0a), state 0x14 -> 0xf101050.
+		 * Its parent HPERF-RT (0x104c/0x1060) is the display's too, on.
+		 */
+		isp_ps: isp-ps@f101050 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101050 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "isp_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The H4 ISP (ADT isp, "isp,s5l8940x", IRQ 7) behind
+		 * dart-rt (IRQ 117).  "ps" is the register whose bit
+		 * 31 resets the ISP: HPERF-ISP's own, as on the A5.  The ADT's
+		 * function-device_reset (ARST 0x12) would be 0xf101048 if iOS passes
+		 * it to the PMGR's reset (0x80daf094) unchanged.
+		 */
+		isp: isp@a000000 {
+			compatible = "apple,s5l8950x-isp";
+			reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
+			      <0xf101050 0x4>;
+			reg-names = "isp", "dart", "ps";
+			interrupts = <7>, <117>;
+			interrupt-names = "isp", "dart";
+			clocks = <&isp_ps>;
+			status = "disabled";
+		};
+
+		/*
+		 * The H.264 decoder's power states (ADT pmgr device-clocks):
+		 * HPERF-NRT (id 0x08, index 0x05, ps 0x0b) is the parent of
+		 * VDEC (id 0x49, index 0x32, ps 0x0c), and also of VXE,
+		 * scaler0/1, jpeg0/1 and dart-nrt, which Linux does not drive.
+		 * The vxd node's power gate 0x49 only checks that ps 0x0c is
+		 * on (S5L8950XIO 0x80daef38); its clock gate turns it on to
+		 * level 0xf.  VDEC-FAST (0x4a) has no ps.
+		 */
+		hperf_nrt_ps: hperf-nrt-ps@f10102c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10102c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "hperf_nrt_ps";
+			status = "disabled";
+		};
+
+		vdec_ps: vdec-ps@f101030 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101030 0x4>;
+			clocks = <&hperf_nrt_ps>;
+			clock-output-names = "vdec_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The VXD390 H.264 decoder (ADT /arm-io/vxd, "vxd,s5l8950x",
+		 * vxd-version 3, IRQ 50, h264-playback-level 0x29): an MSVDX
+		 * core running Apple's FSA firmware, behind its own GART.
+		 */
+		vxd: video-decoder@8100000 {
+			compatible = "apple,s5l8950x-vxd";
+			reg = <0x8100000 0x100000>;
+			interrupts = <50>;
+			clocks = <&hperf_nrt_ps>, <&vdec_ps>;
+			clock-names = "hperf_nrt", "vdec";
+			firmware-name = "apple/vxd390-fsa.bin";
+			status = "disabled";
+		};
+
+		/*
+		 * The GPU's two power states, GFX_SYS then GFX: ADT pmgr
+		 * device-clocks entry 0x2f, "GFX" (id 0x40, the sgx node's
+		 * clock-gates <0x40 0x41>), lists ps indices 0x09 and 0x0a,
+		 * the same two registers as on the S5L8940X/8942X.  The
+		 * other gate, "GFX-FAST" (0x41), has no power state.
+		 * apple-sgx enables them in this order.
+		 */
+		gfx_sys_ps: gfx-sys-ps@f101024 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101024 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx_sys_ps";
+		};
+
+		gfx_ps: gfx-ps@f101028 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101028 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx_ps";
+		};
+
+		/*
+		 * PowerVR SGX543MP3 (ADT /arm-io/sgx, "gpu,s5l8950x", IRQ 0x31;
+		 * the ADT's second window, 0x3f10b000, is left out as on the
+		 * A5).  The A5's register layout: 16 KiB banks, 0 broadcast and
+		 * write-only (a read hangs the bus), 1 the master, 2 + n core
+		 * n.  iOS's driver is another build (SGXDriver543RC2), so the
+		 * microkernel is its own: apple/sgx543-s5l8950x.fw.  No
+		 * brn_31195 in this ADT node, and the A6's initSGX sets no
+		 * erratum bypass bits.
+		 */
+		sgx: gpu@5100000 {
+			compatible = "apple,s5l8950x-sgx";
+			reg = <0x5100000 0x18000>;
+			interrupts = <49>;
+			clocks = <&gfx_sys_ps>, <&gfx_ps>;
+			clock-names = "gfx_sys", "gfx";
+		};
+
+		/*
+		 * GPIO / pinctrl block (ADT /arm-io/gpio, "gpio,s5l8950x",
+		 * "gpio,s5l8930x"): 29 ports = 232 pins, IRQ 119.
+		 */
+		gpio: gpio@fa00000 {
+			compatible = "apple,s5l8950x-gpio", "apple,s5l8940x-gpio";
+			reg = <0xfa00000 0x1000>;
+			interrupts = <119>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			pin-count = <232>;
+			interrupt-groups = <1>;
+			status = "okay";
+		};
+
+		/*
+		 * I2C0 (ADT /arm-io/i2c0, irq 18): the PMU, the backlight, the
+		 * speaker amp and other devices.  The board lists them.
+		 */
+		i2c0: i2c@3200000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3200000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <18>;
+			clocks = <&i2c0_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* I2C1 (ADT /arm-io/i2c1, irq 19). */
+		i2c1: i2c@3300000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3300000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <19>;
+			clocks = <&i2c1_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* I2C2 (ADT /arm-io/i2c2, irq 20). */
+		i2c2: i2c@3400000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3400000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <20>;
+			clocks = <&i2c2_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/* SPI1 (ADT /arm-io/spi1, irq 29). */
+		spi1: spi@2100000 {
+			compatible = "apple,s5l8940x-spi";
+			reg = <0x2100000 0x1000>;
+			interrupts = <29>;
+			clocks = <&spi1_ps>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * Digital Wire Interface (ADT /arm-io/dwi, reg 0xf700000,
+		 * version 1): carries 11-bit brightness levels to an external
+		 * backlight chip.  iBoot leaves it set up (+0x00 = 1,
+		 * +0x04 = 0x78) with its last level in +0x14.
+		 */
+		dwi: dwi@f700000 {
+			compatible = "apple,s5l8950x-dwi", "apple,s5l8940x-dwi";
+			reg = <0xf700000 0x1000>;
+			clocks = <&dwi_ps>;
+			apple,dwi-version = <1>;
+			status = "disabled";
+		};
+
+		/*
+		 * The speaker path (sound/soc/apple/s5l-audio.c): MCA0 sends the
+		 * samples, CDMA channel 0x23 (request 0xb, the ADT's mca0
+		 * dma-channels TX) feeds its FIFO, NCO 6 clocks it, and I2S2
+		 * (NCO 2) makes the amp's 12 MHz MCLK, offered as this node's
+		 * clock.  The windows: MCA0, I2S2, AE2's MCS and ACS, the
+		 * i2s-switch, the PMGR's NCOs (+0x2b0, 7 x 16 bytes) and CDMA.
+		 * The NCO reference is the pmgr's clock 0x144 in the ADT's
+		 * arm-io clock-frequencies.  The board names the amps.
+		 */
+		audio: audio-controller@4196000 {
+			compatible = "apple,s5l8950x-audio";
+			reg = <0x4196000 0x1000>, <0x4192000 0x1000>,
+			      <0x41e0000 0x1000>, <0x41a0000 0x1000>,
+			      <0xfa01000 0x1000>, <0xf1002b0 0x70>,
+			      <0x7000000 0x2d000>;
+			reg-names = "mca", "i2s", "mcs", "acs", "switch", "nco", "cdma";
+			clocks = <&mca_ps>, <&i2s2_ps>, <&cdma_ps>;
+			clock-names = "mca", "i2s", "cdma";
+			#clock-cells = <0>;
+			#sound-dai-cells = <0>;
+			apple,dma-channel = <0x23 0xb>;
+			apple,nco-reference-hz = <342000000>;
+			status = "disabled";
+		};
+
+		/*
+		 * UARTs (ADT /arm-io/uart1..uart6; S5L8950X has no uart0).
+		 * uart6 is the board's boot-console / debug-console port.
+		 */
+		uart1: serial@2600000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2600000 0x1000>;
+			interrupts = <22>;
+			clocks = <&uart1_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart2: serial@2700000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2700000 0x1000>;
+			interrupts = <23>;
+			clocks = <&uart2_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart3: serial@2800000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2800000 0x1000>;
+			interrupts = <24>;
+			clocks = <&uart3_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart4: serial@2900000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2900000 0x1000>;
+			interrupts = <25>;
+			clocks = <&uart4_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		uart5: serial@2a00000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2a00000 0x1000>;
+			interrupts = <26>;
+			clocks = <&uart5_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
+		 * UART5 as a 1-wire HDQ master for a bq27540 gas gauge, with
+		 * Apple's transaction (iBEC and AppleHDQGasGaugeControl).  The
+		 * same block as uart5: a board enables one of the two.
+		 */
+		hdq: hdq@2a00000 {
+			compatible = "apple,s5l8950x-hdq-battery",
+				     "apple,s5l8940x-hdq-battery";
+			reg = <0x2a00000 0x1000>;
+			clocks = <&uart5_ps>;
+			status = "disabled";
+		};
+
+		uart6: serial@2b00000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2b00000 0x1000>;
+			interrupts = <27>;
+			clocks = <&uart6_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
+		 * NAND: H2FMI driving two PPN packages, CE0 of each bus (ADT
+		 * ce-bitmap 0x101, channels ce-map 0 and 8).  ADT
+		 * /arm-io/flash-controller0 ("fmi,s5l8950x", "fmi,s5l8920x"):
+		 * FMI, FMC, ECC for bus 0, then bus 1, IRQs 33 and 34.  The
+		 * ADT's seventh window, the FMI DLL at 0x1000000 (0x10 bytes),
+		 * is not used by the driver and not mapped.
+		 *
+		 * Page data moves by CDMA, as iBEC moves it: FMI0's data FIFO on
+		 * channel 5 (request 0), FMI1's on channel 7 (request 2), their
+		 * metadata on 6 and 8 (iBEC 12H321's table at 0xbff42c3c).
+		 * AppleCDMA takes interrupt index channel - 1 (12H321
+		 * 0x80b30a64..0x80b30a7a), and the ADT's cdma index 0 is AIC 51,
+		 * so channels 5..8 interrupt on 55..58. The CDMA window is the
+		 * one the audio controller also maps; each drives only its own
+		 * channels.
+		 *
+		 * Never add apple,s5l8940x-fmi as a fallback: a driver without
+		 * the S5L8950X entry would bind it writable and reset the
+		 * packages to SDR.
+		 */
+		nand: flash-controller@1200000 {
+			compatible = "apple,s5l8950x-fmi";
+			reg = <0x1200000 0x1000>,	/* FMI0 */
+			      <0x1240000 0x1000>,	/* FMC0 */
+			      <0x1280000 0x1000>,	/* ECC0 */
+			      <0x1300000 0x1000>,	/* FMI1 */
+			      <0x1340000 0x1000>,	/* FMC1 */
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0x7000000 0x2d000>;	/* CDMA */
+			interrupts = <33>, <34>, <55>, <56>, <57>, <58>;
+			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>, <&cdma_ps>;
+			apple,dma-channels = <5 0>, <7 2>;
+			status = "disabled";
+		};
+
+		/*
+		 * Display controller (ADT /arm-io/clcd, live AppleMobileCLCD:
+		 * 640x1136, stride 2560, a8r8g8b8), which iBoot leaves scanning
+		 * out the boot framebuffer: layer 0's window and the scanline
+		 * counter, as on the S5L8940X.
+		 */
+		clcd: display-controller@a104000 {
+			compatible = "apple,s5l8950x-clcd", "apple,s5l8940x-clcd";
+			/*
+			 * UI-0 (layer 0), the position, and the display pipe's
+			 * general control (ADT clcd reg 0 is 0xa100000:
+			 * AppleH4DisplayPipe's general control at +0x1000, UI-0
+			 * at +0x4000).  Interrupt: the pipe's (its VBI), ADT
+			 * clcd interrupts[0]; [1] (42) is AppleMobileCLCD's.
+			 */
+			reg = <0xa104000 0x1000>, <0x9200000 0x1000>,
+			      <0xa101000 0x1000>;
+			interrupts = <43>;
+		};
+
+		/*
+		 * USB OTG PHY (ADT /arm-io/otgphyctrl + /arm-io/usb-complex).
+		 * Uses S5L8950X PMGR gates (+0x1084/+0x1088/+0x109c) and
+		 * OPHY_UOTGTUNE1 = 0x749.  The PHY holds the three OTG gates
+		 * from probe.
+		 */
+		otgphy: phy@6000000 {
+			compatible = "apple,s5l8950x-otgphy";
+			reg = <0x6000000 0x1000>,	/* otgphyctrl */
+			      <0xf108000 0x1000>;	/* usb-complex */
+			#phy-cells = <1>;
+			clocks = <&refclk24mhz>, <&uperf_ps>, <&usb_otg_ps>,
+				 <&usbreg_ps>;
+			clock-names = "ref", "uperf", "otg", "usbreg";
+			status = "okay";
+		};
+
+		/*
+		 * DWC2 USB-OTG gadget controller (ADT /arm-io/usb-complex/usb-device:
+		 * reg 0x06100000, IRQ 11, num-of-eps 14, fifo-depth 0x820).
+		 */
+		dwc2: usb@6100000 {
+			compatible = "apple,s5l8950x-dwc2", "apple,s5l8942x-dwc2",
+				     "apple,s5l8940x-dwc2", "snps,dwc2";
+			reg = <0x6100000 0x10000>;
+			interrupts = <11>;
+			phys = <&otgphy 0>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			/*
+			 * The FIFO map iOS 8.4.1 programs (AppleSynopsysOTGDevice
+			 * ::doCoreInit): GRXFSIZ 0x21b, GNPTXFSIZ 16, DIEPTXF1 64,
+			 * DIEPTXF2-6 256 words, i.e. two HS bulk packets per IN
+			 * endpoint.  FIFOs 7 and 8 stay small for interrupt EPs.
+			 */
+			g-rx-fifo-size = <539>;
+			g-np-tx-fifo-size = <16>;
+			g-tx-fifo-size = <64 256 256 256 256 256 16 16>;
+			status = "okay";
+		};
+
+		/*
+		 * EHCI host (ADT usb-complex/usb-ehci, irq 12) on the OTG
+		 * PHY's host side, for HSIC devices.  The board lists the
+		 * HSIC ports it uses in apple,hsic-ports.
+		 */
+		ehci: usb@6400000 {
+			compatible = "apple,s5l8950x-ehci", "apple,s5l8940x-ehci",
+				     "generic-ehci";
+			reg = <0x6400000 0x10000>;
+			interrupts = <12>;
+			phys = <&otgphy 1>;
+			phy-names = "usb";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+	};
+};

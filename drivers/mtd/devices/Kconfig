@@ -217,6 +217,72 @@ config MTD_ST_SPI_FSM
 	  SPI Fast Sequence Mode (FSM) Serial Flash Controller and support
 	  for a subset of connected Serial Flash devices.
 
+config MTD_APPLE_H2FMI
+	tristate "Apple S5L H2FMI / PPN NAND"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
+	help
+	  Apple's flash controller as it appears on the A5 (S5L8940X/8942X),
+	  driving the Hynix PPN packages the iPad mini 1 boots iOS from.  The
+	  package does its own ECC, so this is a plain MTD and not a raw-NAND
+	  driver.  One MTD per CAU; geometry is read from each package.
+	  The driver keeps the DDR interface iBoot leaves; without it, it
+	  resets the packages and runs them in SDR.
+
+	  Pages are programmed whole, only when they read back erased, and
+	  each program is verified by reading it back. The aggregate PPN
+	  provider verifies single-block erase on every package whose
+	  reported geometry validates; the erase extent follows from that
+	  geometry.
+
+	  On the A6 (S5L8950X, iPhone 5) program and erase are offered only
+	  to the SFTL, for the package whose sequences are measured; the raw
+	  MTDs are read-only and the packages are never reset to SDR.
+
+	  If unsure, say N.
+
+config MTD_APPLE_H2FMI_P105_CAPTURE
+	tristate "Read-only raw flash capture for the iPad mini 1 (P105)"
+	depends on MTD_APPLE_H2FMI && MTD_APPLE_SFTL && OF
+	help
+	  Adds /dev/p105-capture, which streams raw pages, OOB and the
+	  controller status of each read from the P105's internal flash as
+	  PPNS records, read through the H2FMI provider's page reader: one
+	  block with its neighbours as controls, the 16 GB VFL banks, or a
+	  whole flash view in block ranges for a raw backup. The host tools
+	  that read and verify it are in OrchardLinux/orchard (tools/p105).
+
+	  The device is read-only. It is root-only (mode 0400), needs
+	  CAP_SYS_RAWIO, refuses an open for writing with -EROFS, and has
+	  no write, program or erase path. It loads only on an iPad mini 1
+	  (apple,p105ap or apple,p107ap, which share the flash) with the
+	  apple-sftl provider bound to apple-h2fmi.
+
+	  To compile this as a module, choose M here: the module will be
+	  called p105_capture. If unsure, say N.
+
+config MTD_APPLE_H2FMI_FAULT_INJECT
+	bool "Test-only program and erase failure injection"
+	depends on MTD_APPLE_H2FMI && FAULT_INJECTION_DEBUG_FS
+	default n
+	help
+	  Adds debugfs fault-injection attributes under apple-h2fmi/ that
+	  make a page program fail before or after it reaches the NAND, or a
+	  block erase fail, to exercise the translation layer's failure
+	  handling on a tablet.  A failure reported after programming resets
+	  the packages as a real one does.
+
+	  Never enable this on a device whose NAND holds data you need.
+	  Say N.
+
+config MTD_APPLE_H2FMI_KUNIT_TEST
+	tristate "KUnit tests for Apple H2FMI PPN geometry" if !KUNIT_ALL_TESTS
+	depends on KUNIT
+	default KUNIT_ALL_TESTS if ARCH_APPLE_S5L
+	help
+	  Test PPN parameter parsing, erase row bounds and page-status handling.
+	  Both measured PPN package profiles are covered.
+	  These tests use synthetic parameter pages and do not access hardware.
+
 if MTD_DOCG3
 config BCH_CONST_M
 	default 14

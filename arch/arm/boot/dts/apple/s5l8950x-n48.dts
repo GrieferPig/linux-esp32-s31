@@ -1,0 +1,21 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPhone 5c (GSM) -- iPhone5,3 / N48AP / S5L8950X (Apple A6).
+ */
+
+/dts-v1/;
+
+#include "s5l8950x-5c.dtsi"
+
+/ {
+	compatible = "apple,n48ap", "apple,s5l8950x", "apple,arm";
+	model = "Apple iPhone 5c (GSM) (iPhone5,3)";
+
+	chosen {
+		bootargs = "console=tty0 console=ttyGS0,115200 lpj=6500000 root=/dev/ram0 rw rootwait panic=10 loglevel=8 ignore_loglevel g_cdc.host_addr=02:10:5a:53:00:01 g_cdc.dev_addr=02:10:5a:53:00:02";
+
+		/* Overwritten by m1n1 kboot_prepare_dt() when an initrd is loaded. */
+		linux,initrd-start = <0x88000000>;
+		linux,initrd-end   = <0x88000000>;
+	};
+};

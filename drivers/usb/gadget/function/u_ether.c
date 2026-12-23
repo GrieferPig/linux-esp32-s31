@@ -191,7 +191,9 @@ rx_submit(struct eth_dev *dev, struct usb_request *req, gfp_t gfp_flags)
 		size = max_t(size_t, size, dev->port_usb->fixed_out_len);
 	spin_unlock_irqrestore(&dev->lock, flags);
 
-	skb = __netdev_alloc_skb(dev->net, size + NET_IP_ALIGN, gfp_flags);
+	skb = __netdev_alloc_skb(dev->net,
+				 size + (dev->no_skb_reserve ? 0 : NET_IP_ALIGN),
+				 gfp_flags);
 	if (skb == NULL) {
 		netdev_dbg(dev->net, "no rx skb\n");
 		goto enomem;
@@ -1179,6 +1181,15 @@ struct net_device *gether_connect(struct gether *link)
 
 		spin_lock(&dev->lock);
 		dev->port_usb = link;
+		/*
+		 * A link that the host has just selected is not suspended.
+		 * gether_suspend() sets is_suspend even while no link is up,
+		 * and a function's disable callback (ecm_disable()) skips
+		 * gether_disconnect(), which would clear it, when the data
+		 * endpoints were never enabled: a stale flag here would hold
+		 * every packet in eth_start_xmit() until a bus resume.
+		 */
+		link->is_suspend = false;
 		if (netif_running(dev->net)) {
 			if (link->open)
 				link->open(link);

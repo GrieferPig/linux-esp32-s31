@@ -1,0 +1,83 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple iPad (4th generation) -- S5L8955X (Apple A6X): what the three
+ * models share.  The iPad3,4 (P101, Wi-Fi), iPad3,5 (P102, GSM) and
+ * iPad3,6 (P103, global) are one board apart from the cellular parts,
+ * which Linux leaves unclaimed.  The boards' .dts files hold only their
+ * identity.
+ */
+
+#include "s5l8955x.dtsi"
+
+/*
+ * I2C, from the ADTs of P101, P102 and P103 (iOS 10.3.4), which list the
+ * same devices at the same addresses: i2c0 has the Dialog D2018 PMU
+ * (0x3c), the Tristar port controller (0x1a) and two CS35L19 speaker
+ * amplifiers (0x40, 0x41);
+ * i2c1 the AK8975B compass (0x0e) and an AD7147A proximity sensor (0x2c);
+ * i2c2 the LIS331DLH accelerometer (0x19), a TSL2581 light sensor (0x39)
+ * and the AP3GDL gyroscope (0x68).  The PMU's GPIOs, the accelerometer,
+ * the compass and the gyroscope have nodes; the others are left to
+ * userspace (i2c-dev) until their drivers are checked against this board.
+ */
+&i2c0_ps {
+	status = "okay";
+};
+
+&i2c1_ps {
+	status = "okay";
+};
+
+&i2c2_ps {
+	status = "okay";
+};
+
+&i2c0 {
+	status = "okay";
+
+	/*
+	 * Dialog D2018 (ADT "pmu,d2018").  GPIOs only, at 0x68 + n
+	 * (apple-pmu-i2c.c).  No interrupts and no power-off here yet.
+	 */
+	pmu: pmu@3c {
+		compatible = "apple,pmu-d2018";
+		reg = <0x3c>;
+		gpio-controller;
+		#gpio-cells = <2>;
+	};
+};
+
+&i2c1 {
+	status = "okay";
+
+	compass@e {
+		compatible = "asahi-kasei,ak8975";
+		reg = <0x0e>;
+	};
+};
+
+&i2c2 {
+	status = "okay";
+
+	/*
+	 * Measured on a P103 (raw, about 1000 per g): upright portrait +y,
+	 * Home on the left +x, flat screen up -z.  With this matrix,
+	 * iio-sensor-proxy reports each orientation as the iPad is held, and
+	 * Omarchy A's rotation follows it (P103, 2026-12-10).  The earlier
+	 * (-1 0 0) (0 1 0) (0 0 -1) turned the desktop upside down in portrait
+	 * and swapped the two landscapes, as the iPad 2's identity did.
+	 */
+	accelerometer@19 {
+		compatible = "st,lis331dlh-accel";
+		reg = <0x19>;
+		mount-matrix = "1", "0", "0",
+			       "0", "-1", "0",
+			       "0", "0", "-1";
+	};
+
+	/* ADT "gyro,ap3gdl"; answers WHO_AM_I 0xd3, the L3G4200D's. */
+	gyroscope@68 {
+		compatible = "st,l3g4200d-gyro";
+		reg = <0x68>;
+	};
+};

@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: GPL-2.0
+obj-$(CONFIG_VIDEO_APPLE_H4ISP) += apple-h4isp.o
 obj-y += isp/
 obj-y += vxd/
 obj-y += avd/

@@ -13,3 +13,6 @@ snd-soc-apple-t8020-speakers-y	:= t8020-speakers.o
 obj-$(CONFIG_SND_SOC_APPLE_T8020_SPEAKERS) += snd-soc-apple-t8020-speakers.o
 snd-soc-apple-aop-mic-y	:= aop-mic.o
 obj-$(CONFIG_SND_SOC_APPLE_AOP_MIC) += snd-soc-apple-aop-mic.o
+
+snd-soc-apple-s5l-audio-y	:= s5l-audio.o
+obj-$(CONFIG_SND_SOC_APPLE_S5L_AUDIO)	+= snd-soc-apple-s5l-audio.o

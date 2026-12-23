@@ -24,11 +24,14 @@
  * the full 4 GiB RAM range on 3–4 GiB devices without requiring a large
  * contiguous DMA allocation at probe time.  The tables are dma_alloc_coherent
  * memory, so no cache maintenance is needed when they change.
+ * The A6 uses an allocated VA and stores the 32-bit physical page address
+ * in each entry. The directory base is programmed unshifted.
  */
 #include <linux/dma-mapping.h>
 #include <linux/genalloc.h>
 #include <linux/io.h>
 #include <linux/scatterlist.h>
+#include <linux/genalloc.h>
 #include <linux/slab.h>
 
 #include "apple-vxd.h"
@@ -92,6 +95,27 @@ void apple_vxd_dma_free_aligned(struct apple_vxd_dev *vxd,
 
 #define VXD_GART_PTS_PER_PAGE		(PAGE_SIZE / VXD_GART_PT_SIZE)
 
+/* A directory or page-table entry for physical address @phys. */
+static u32 vxd_gart_pte(struct apple_vxd_dev *vxd, dma_addr_t phys)
+{
+	if (vxd_is_vxd390(vxd))
+		return ((u32)phys & 0xfffff000) | VXD_GART_PTE_VALID;
+	return VXD_GART_PTE(phys);
+}
+
+static unsigned int vxd_gart_pa_bits(struct apple_vxd_dev *vxd)
+{
+	return vxd_is_vxd390(vxd) ? 32 : VXD_GART_PA_BITS;
+}
+
+/* @addr + @size - 1 within the variant's physical address range. */
+static bool vxd_gart_pa_ok(struct apple_vxd_dev *vxd, dma_addr_t addr,
+			   size_t size)
+{
+	return !(upper_32_bits((u64)addr + size - 1) >> (vxd_gart_pa_bits(vxd) - 32));
+}
+
+
 int apple_vxd_gart_init(struct apple_vxd_dev *vxd)
 {
 	struct apple_vxd_gart *gart = &vxd->gart;
@@ -143,11 +167,11 @@ int apple_vxd_gart_init(struct apple_vxd_dev *vxd)
 		goto err_free_dummy;
 	}
 
-	if (upper_32_bits(gart->dir_dma) >> (VXD_GART_PA_BITS - 32) ||
-	    upper_32_bits(gart->dummy_dma) >> (VXD_GART_PA_BITS - 32) ||
-	    upper_32_bits(gart->fallback_pt_dma) >> (VXD_GART_PA_BITS - 32)) {
+	if (!vxd_gart_pa_ok(vxd, gart->dir_dma, VXD_GART_PT_SIZE) ||
+	    !vxd_gart_pa_ok(vxd, gart->dummy_dma, PAGE_SIZE) ||
+	    !vxd_gart_pa_ok(vxd, gart->fallback_pt_dma, PAGE_SIZE)) {
 		dev_err(dev, "GART tables above the %u-bit PA range\n",
-			VXD_GART_PA_BITS);
+			vxd_gart_pa_bits(vxd));
 		ret = -ERANGE;
 		goto err_free_fallback;
 	}
@@ -161,18 +185,33 @@ int apple_vxd_gart_init(struct apple_vxd_dev *vxd)
 	gart->num_pts = num_pts;
 	gart->num_groups = num_groups;
 
+	if (vxd_is_vxd390(vxd)) {
+		const struct apple_vxd_variant *v = vxd->variant;
+
+		gart->va_pool = gen_pool_create(VXD_GART_PAGE_SHIFT, -1);
+		if (!gart->va_pool) {
+			ret = -ENOMEM;
+			goto err_free_arrays;
+		}
+		ret = gen_pool_add(gart->va_pool, v->va_start, v->va_end - v->va_start, -1);
+		if (ret) {
+			gen_pool_destroy(gart->va_pool);
+			goto err_free_arrays;
+		}
+	}
+
 	/*
 	 * Fill a dedicated read-only fallback leaf table with valid PTEs to
 	 * dummy_dma so untouched directory slots resolve to dummy_dma without
 	 * faulting or reusing dummy_dma itself as a page table.
 	 */
 	for (i = 0; i < VXD_GART_PT_ENTRIES; i++)
-		gart->fallback_pt[i] = VXD_GART_PTE(gart->dummy_dma);
+		gart->fallback_pt[i] = vxd_gart_pte(vxd, gart->dummy_dma);
 	/* Ensure page-table writes are visible before publishing the directory entry. */
 	wmb();
 
 	for (i = 0; i < VXD_GART_DIR_ENTRIES; i++)
-		gart->dir[i] = VXD_GART_PTE(gart->fallback_pt_dma);
+		gart->dir[i] = vxd_gart_pte(vxd, gart->fallback_pt_dma);
 	/* Drain non-coherent directory writes before VXD accesses the GART. */
 	dma_wmb();
 
@@ -201,6 +240,9 @@ void apple_vxd_gart_fini(struct apple_vxd_dev *vxd)
 
 	WARN_ON(gart->pt_groups && !list_empty(&gart->mappings));
 
+	/* gen_pool_destroy() BUG()s on live allocations: leak the pool then. */
+	if (gart->va_pool && list_empty(&gart->mappings))
+		gen_pool_destroy(gart->va_pool);
 	if (gart->pt_groups) {
 		for (g = 0; g < gart->num_groups; g++) {
 			if (gart->pt_groups[g])
@@ -239,20 +281,20 @@ static int vxd_gart_ensure_pt(struct apple_vxd_dev *vxd, u32 dir_idx)
 	if (!chunk)
 		return -ENOMEM;
 
-	if (upper_32_bits(dma + PAGE_SIZE - 1) >> (VXD_GART_PA_BITS - 32)) {
+	if (!vxd_gart_pa_ok(vxd, dma, PAGE_SIZE)) {
 		dma_free_coherent(vxd->dev, PAGE_SIZE, chunk, dma);
 		dev_err(vxd->dev, "GART page table above the %u-bit PA range\n",
-			VXD_GART_PA_BITS);
+			vxd_gart_pa_bits(vxd));
 		return -ERANGE;
 	}
 
 	for (i = 0; i < PAGE_SIZE / sizeof(u32); i++)
-		chunk[i] = VXD_GART_PTE(gart->dummy_dma);
+		chunk[i] = vxd_gart_pte(vxd, gart->dummy_dma);
 
 	/* Page-table entries must be visible before directory entries point at them. */
 	wmb();
 	for (i = 0; i < VXD_GART_PTS_PER_PAGE && base_dir + i < gart->num_pts; i++)
-		gart->dir[base_dir + i] = VXD_GART_PTE(dma + (dma_addr_t)i * VXD_GART_PT_SIZE);
+		gart->dir[base_dir + i] = vxd_gart_pte(vxd, dma + (dma_addr_t)i * VXD_GART_PT_SIZE);
 
 	gart->pt_groups[group] = chunk;
 	gart->pt_dmas[group] = dma;
@@ -286,8 +328,9 @@ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
 	if (!size || !IS_ALIGNED(size, VXD_GART_PAGE_SIZE) ||
 	    !IS_ALIGNED(dma, VXD_GART_PAGE_SIZE) ||
 	    !IS_ALIGNED(va_base, VXD_GART_PAGE_SIZE) ||
-	    dma >= BIT_ULL(VXD_GART_PA_BITS) ||
-	    size > BIT_ULL(VXD_GART_PA_BITS) - dma)
+	    (vxd_is_vxd390(vxd) ? !vxd_gart_pa_ok(vxd, dma, size) :
+	     (dma >= BIT_ULL(VXD_GART_PA_BITS) ||
+	      size > BIT_ULL(VXD_GART_PA_BITS) - dma)))
 		return -EINVAL;
 
 	if (gart->sg_pool && va_base < VXD_SG_BASE + VXD_SG_BYTES &&
@@ -316,7 +359,7 @@ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
 	}
 	for (i = 0; i < npages; i++)
 		*vxd_gart_slot(gart, va_base + (i << VXD_GART_PAGE_SHIFT)) =
-			VXD_GART_PTE(dma + ((dma_addr_t)i << VXD_GART_PAGE_SHIFT));
+			vxd_gart_pte(vxd, dma + ((dma_addr_t)i << VXD_GART_PAGE_SHIFT));
 	/* Drain non-coherent GART writes before another CPU submits jobs to VXD. */
 	dma_wmb();
 	map->dma = dma;
@@ -329,10 +372,34 @@ int apple_vxd_gart_map_at(struct apple_vxd_dev *vxd, dma_addr_t dma,
 	return 0;
 }
 
+/*
+ * D5500: the identity window (VA = low 32 bits of the DMA address).
+ * MSVDX: a VA from the allocator, 64 KiB aligned (the command buffers need
+ * it, and the window has room for it).
+ */
 int apple_vxd_gart_map(struct apple_vxd_dev *vxd, dma_addr_t dma, size_t size,
 		       struct apple_vxd_mapping *map)
 {
-	return apple_vxd_gart_map_at(vxd, dma, size, (u32)dma, map);
+	struct genpool_data_align align = { .align = SZ_64K };
+	unsigned long va;
+	int ret;
+
+	if (!vxd->gart.va_pool)
+		return apple_vxd_gart_map_at(vxd, dma, size, (u32)dma, map);
+
+	if (!size || !IS_ALIGNED(size, VXD_GART_PAGE_SIZE))
+		return -EINVAL;
+	va = gen_pool_alloc_algo(vxd->gart.va_pool, size,
+				 gen_pool_first_fit_align, &align);
+	if (!va) {
+		dev_err(vxd->dev, "GART: no %zu-byte hole left in the %#x..%#x window\n",
+			size, vxd->variant->va_start, vxd->variant->va_end);
+		return -ENOSPC;
+	}
+	ret = apple_vxd_gart_map_at(vxd, dma, size, va, map);
+	if (ret)
+		gen_pool_free(vxd->gart.va_pool, va, size);
+	return ret;
 }
 
 /*
@@ -429,12 +496,14 @@ void apple_vxd_gart_unmap(struct apple_vxd_dev *vxd, struct apple_vxd_mapping *m
 	for (i = 0; i < npages; i++) {
 		slot = vxd_gart_slot(gart, map->va + (i << VXD_GART_PAGE_SHIFT));
 		if (slot)
-			*slot = VXD_GART_PTE(gart->dummy_dma);
+			*slot = vxd_gart_pte(vxd, gart->dummy_dma);
 	}
 	/* Drain non-coherent GART clears before another CPU invalidates VXD MMU. */
 	dma_wmb();
 	list_del(&map->list);
 	gart->dirty = true;
+	if (gart->va_pool)
+		gen_pool_free(gart->va_pool, map->va, map->size);
 	mutex_unlock(&gart->lock);
 	if (map->from_sg_pool)
 		gen_pool_free(gart->sg_pool, map->va, map->size);

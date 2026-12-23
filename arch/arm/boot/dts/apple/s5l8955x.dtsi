@@ -1,0 +1,480 @@
+// SPDX-License-Identifier: GPL-2.0 OR MIT
+/*
+ * Apple A6X (S5L8955X): the parts shared by every board on it, the iPad 4
+ * (P101 iPad3,4 Wi-Fi, P102 iPad3,5 GSM, P103 iPad3,6 Global).
+ *
+ * Every address and interrupt here comes from the boards' Apple device trees
+ * in the iOS 10.3.4 IPSWs (14G60 for P101, 14G61 for P102 and P103), which
+ * are not encrypted.  P102 and P103 agree node for node; P101 lacks only the
+ * modem (baseband, usb-ehci1/hsic-baseband, usb-ohci2) and uart1/debug.
+ *
+ * What the A6X shares with the A5 (S5L8942X), closely enough for the same
+ * drivers: arm-io at 0x30000000 (size 0x10000000), the "aic,1" interrupt
+ * controller at 0x0f200000, the wdt-version 1 watchdog at 0x0f103020, PMGR at
+ * 0x0f100000, the OTG PHY at 0x06000000, usb-complex at 0x0f108000 and its
+ * DWC2 device controller at 0x06100000 (IRQ 11, 14 endpoints, fifo-depth
+ * 0x820).
+ *
+ * What it does not:
+ *  - Apple Swift cores ("apple,swift", ARMv7), not Cortex-A9.  The ADT has no
+ *    PL310, SCU, TWD or global-timer node, so this file has none either.
+ *  - It is of the A6 family: its nodes name s5l8950x, never the A5's s5l8940x.
+ *  - The pmgr device-clocks table has 44-byte entries and USB's power states
+ *    one register further on than the A5's (phy-apple-s5l-usb.c).
+ *  - The panel is eDP (edp,s5l8955x), not MIPI-DSI.
+ *  - The boot console UART is uart6.
+ *
+ * Only what a first RAM boot needs is described: interrupt controller,
+ * watchdog counter (the clocksource), iBoot's framebuffer and the USB gadget
+ * (the console).  The second core stays off until its start-up has been
+ * checked against the A6 family's power manager: the A5's PMGR core-start
+ * registers come from its own driver (platsmp.c).
+ *
+ * Not run on a device yet.
+ */
+
+/ {
+	#address-cells = <1>;
+	#size-cells = <1>;
+	interrupt-parent = <&aic>;
+
+	chosen {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+	};
+
+	/*
+	 * DRAM starts at 0x80000000 on these chips; the static ADT's memory
+	 * node is zero.  m1n1 writes the real base and size from iBoot's boot
+	 * arguments (dt_set_memory).
+	 */
+	memory@80000000 {
+		device_type = "memory";
+		reg = <0x80000000 0x0>;
+	};
+
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* iBoot's scanout: m1n1 fills in where it is */
+		fb_region: framebuffer@0 {
+			reg = <0x0 0x0>;
+			no-map;
+		};
+	};
+
+	/*
+	 * iBoot's scanout, kept running.  m1n1 fills reg, width, height and
+	 * stride from iBoot's boot arguments and enables it (dt_set_fb).  The
+	 * pixel order is not in the boot arguments; x8r8g8b8 is the A5X's.
+	 *
+	 * The panel is the iPad 3's: the same 2048 x 1536 Retina panel in the
+	 * same housing, behind the same eDP block (the ADT's edp node is
+	 * "edp,s5l8955x", "edp,s5l8945x").  On the iPad 3 iBoot scans it out
+	 * landscape, 2048 x 1536, and simpledrm turns it upright (portrait,
+	 * home button at the bottom) with rotation 90; the same is set here.
+	 * If iBoot's boot arguments give a portrait size on this board (the
+	 * kernel log's "scanout ... turned 90 degrees: presenting ..." line),
+	 * this rotation is the one value to drop.  The ADT's /chosen
+	 * display-rotation is zero in the IPSW, filled by iBoot at boot.
+	 *
+	 * simpledrm.zoom=2 on the command line would present the desktop at
+	 * half size (768 x 1024), each pixel copied as a 2 x 2 block, for a
+	 * desktop without the GPU.  Off by default.
+	 */
+	framebuffer0: framebuffer@0 {
+		compatible = "simple-framebuffer";
+		reg = <0x0 0x0>;
+		memory-region = <&fb_region>;
+		format = "x8r8g8b8";
+		rotation = <90>;
+		status = "disabled";
+	};
+
+	cpus {
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * reg is the ADT's.  Linux matches it against MPIDR, which no
+		 * one has read on a Swift core yet: if it differs, the boot log
+		 * says so and Linux runs on the boot CPU alone, as it does here
+		 * anyway.  The first boot log's "mpidr" gives the real value.
+		 */
+		cpu0: cpu@0 {
+			device_type = "cpu";
+			compatible = "apple,swift";
+			reg = <0x0>;
+		};
+
+		/* Off: see the comment at the top of this file. */
+		cpu1: cpu@1 {
+			device_type = "cpu";
+			compatible = "apple,swift";
+			reg = <0x1>;
+			status = "disabled";
+		};
+	};
+
+	refclk24mhz: uart_clk: clock-24000000 {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <24000000>;
+	};
+
+	soc: soc@30000000 {
+		compatible = "simple-bus";
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges = <0x0 0x30000000 0x10000000>;
+
+		/* ADT /arm-io/aic: aic,1, #main-cpus 2 */
+		aic: interrupt-controller@f200000 {
+			compatible = "aic,1";
+			reg = <0xf200000 0x10000>;
+			interrupt-controller;
+			#interrupt-cells = <1>;
+			#address-cells = <0>;
+			apple,main-cpus = <2>;
+		};
+
+		/*
+		 * ADT /arm-io/wdt: wdt,s5l8955x ... wdt,s5l8920x, wdt-version 1,
+		 * the A5's block at the same address.  Its 24 MHz counter is the
+		 * clocksource (arch/arm/mach-apple/apple_wdt_clkevt.c).
+		 */
+		wdt: timer@f103020 {
+			compatible = "apple,s5l8955x-wdt-timer",
+				     "apple,s5l8940x-wdt-timer";
+			reg = <0xf103020 0x10>;
+			interrupts = <4>;
+			clock-frequency = <24000000>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT /arm-io/pmgr: pmgr,s5l8955x, pmgr,s5l8950x.  Not the A5's
+		 * driver: nothing here claims "apple,s5l8940x-pmgr", so the second
+		 * core's start-up (platsmp.c) finds no PMGR and leaves it off.
+		 */
+		pmgr: power-management@f100000 {
+			compatible = "apple,s5l8955x-pmgr", "syscon";
+			reg = <0xf100000 0x7000>;
+			status = "disabled";
+		};
+
+		/*
+		 * H2FMI gates: ADT flash-controller0 clock-gates <0x14 0x16 0x15
+		 * 0x17 0x18>, which the pmgr device-clocks table maps to
+		 * power-state indices 0x32..0x36 ("FMI0", "FMI0-BCH", "FMI1",
+		 * "FMI1-BCH", "FMI-DLL"), the same as on the S5L8950X.  On with
+		 * the flash controller on every iPad 4 (P101, P102, P103): the
+		 * controller claims them, so clk_disable_unused never switches
+		 * them off under it.
+		 */
+		fmi0_ps: fmi0-ps@f1010c8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010c8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_ps";
+			status = "okay";
+		};
+
+		fmi0_bch_ps: fmi0-bch-ps@f1010cc {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010cc 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi0_bch_ps";
+			status = "okay";
+		};
+
+		fmi1_ps: fmi1-ps@f1010d0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_ps";
+			status = "okay";
+		};
+
+		fmi1_bch_ps: fmi1-bch-ps@f1010d4 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d4 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi1_bch_ps";
+			status = "okay";
+		};
+
+		fmi_dll_ps: fmi-dll-ps@f1010d8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010d8 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "fmi_dll_ps";
+			status = "okay";
+		};
+
+		/*
+		 * CDMA's power state: P103's pmgr device-clocks give CDMA (id
+		 * 0x31) power-state index 0x1f, the A6's.  The NAND controller
+		 * below reads pages through CDMA, and it is on for every iPad 4,
+		 * so this is too.
+		 */
+		cdma_ps: cdma-ps@f10107c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10107c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "cdma_ps";
+			status = "okay";
+		};
+
+		/*
+		 * NAND: ADT /arm-io/flash-controller0 ("fmi,s5l8955x",
+		 * "fmi,s5l8950x", "fmi,s5l8920x"), the A6's controller at the same
+		 * windows: FMI, FMC, ECC for bus 0, then bus 1, IRQs 33 and 34.
+		 * The ADT's seventh window, the FMI DLL at 0x1000000 (0x10 bytes),
+		 * is not used by the driver and not described; the node's seventh
+		 * region is the CDMA engine instead (below).
+		 *
+		 * The S5L8950X entry programs and erases only through the SFTL
+		 * writer, behind its LwVM write fence: the raw MTDs stay
+		 * read-only, and the packages are never reset to SDR.  Whether a
+		 * disk is written at all is decided by the H2FMI geometry table
+		 * (h2fmi_geometry_writable()) and the SFTL layout table, not by
+		 * this node: the 64 GB package (8 CAUs a bus, 2088 blocks), the
+		 * 64 GB iPad mini 1's, is written on an iPad 4 too; the 16 GB
+		 * layout (2 CAUs a bus, 1064 blocks) reads only.  Never add
+		 * apple,s5l8940x-fmi as a fallback; a driver without the S5L8950X
+		 * entry would program the raw MTDs.  Only
+		 * CE0 of each bus is addressed; the package geometry is read from
+		 * the package and a geometry the driver does not know registers
+		 * nothing.  The boot chain lives in the same NAND
+		 * (boot-from-nand 1); the SFTL refuses its blocks.
+		 *
+		 * Page data can also move by CDMA, the engine at 0x7000000 (ADT
+		 * /arm-io/cdma, cdma-version 5) behind its power state cdma_ps.
+		 * The ADT gives the flash controller no dma-channels; the
+		 * channels are those the P103's own iOS 10.2.1 uses for every
+		 * FMI data-FIFO transfer in its IOP firmware (EmbeddedIOP for
+		 * s5l8950xiop), as iBoot does on the A6: FMI0's FIFO
+		 * (0x31200014) on channel 5, request 0, and FMI1's (0x31300014)
+		 * on channel 7, request 2.  The driver uses them only when asked
+		 * to and falls back to PIO.
+		 */
+		/*
+		 * I2C gates: ADT i2c0..2 clock-gates 0x29, 0x2a, 0x2b, which the
+		 * pmgr device-clocks table maps to power-state indices 0x46, 0x47
+		 * and 0x48 ("I2C0".."I2C2"), the S5L8950X's.  iBoot leaves all three
+		 * on.  Disabled with their buses.
+		 */
+		i2c0_ps: i2c0-ps@f101118 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101118 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c0_ps";
+			status = "disabled";
+		};
+
+		i2c1_ps: i2c1-ps@f10111c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10111c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c1_ps";
+			status = "disabled";
+		};
+
+		i2c2_ps: i2c2-ps@f101120 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101120 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2c2_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/i2c0..2: "i2c,s5l8955x", "i2c,s5l8950x",
+		 * "i2c,s5l8940x", at 0x3200000, 0x3300000 and 0x3400000, IRQs
+		 * 18, 19 and 20.  The A5's controller (i2c-s5l8940x.c).  Their pins
+		 * are as iBoot left them: no pinctrl here.
+		 */
+		i2c0: i2c@3200000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3200000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <18>;
+			clocks = <&i2c0_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c1: i2c@3300000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3300000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <19>;
+			clocks = <&i2c1_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		i2c2: i2c@3400000 {
+			compatible = "apple,s5l8940x-i2c";
+			reg = <0x3400000 0x1000>;
+			clock-frequency = <100000>;
+			interrupts = <20>;
+			clocks = <&i2c2_ps>;
+			clock-names = "i2c";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		nand: flash-controller@1200000 {
+			compatible = "apple,s5l8955x-fmi", "apple,s5l8950x-fmi";
+			reg = <0x1200000 0x1000>,	/* FMI0 */
+			      <0x1240000 0x1000>,	/* FMC0 */
+			      <0x1280000 0x1000>,	/* ECC0 */
+			      <0x1300000 0x1000>,	/* FMI1 */
+			      <0x1340000 0x1000>,	/* FMC1 */
+			      <0x1380000 0x1000>,	/* ECC1 */
+			      <0x7000000 0x2d000>;	/* CDMA */
+			interrupts = <33>, <34>;
+			clocks = <&fmi0_ps>, <&fmi0_bch_ps>, <&fmi1_ps>,
+				 <&fmi1_bch_ps>, <&fmi_dll_ps>, <&cdma_ps>;
+			apple,dma-channels = <5 0>, <7 2>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
+		 * reachable through the Lightning connector without an accessory,
+		 * so off; the console is the USB gadget.
+		 */
+		uart6: serial@2b00000 {
+			compatible = "apple,s5l-uart", "samsung,s3c6400-uart";
+			reg = <0x2b00000 0x1000>;
+			interrupts = <27>;
+			clocks = <&uart_clk>, <&uart_clk>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
+		 * ADT /arm-io/otgphyctrl (phy-version 4) and usb-complex
+		 * (0x0f108000, ranges 0 -> 0x06100000).
+		 */
+		otgphy: phy@6000000 {
+			compatible = "apple,s5l8955x-otgphy";
+			reg = <0x6000000 0x1000>,
+			      <0xf108000 0x1000>;
+			clocks = <&refclk24mhz>;
+			clock-names = "ref";
+			#phy-cells = <1>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT /arm-io/usb-complex/usb-device: usb-device,s5l8955x ...
+		 * s5l8900x, IRQ 11, num-of-eps 14, fifo-depth 0x820, as the A5's.
+		 */
+		dwc2: usb@6100000 {
+			compatible = "apple,s5l8955x-dwc2", "apple,s5l8942x-dwc2",
+				     "apple,s5l8940x-dwc2", "snps,dwc2";
+			reg = <0x6100000 0x10000>;
+			interrupts = <11>;
+			phys = <&otgphy 0>;
+			phy-names = "usb2-phy";
+			dr_mode = "peripheral";
+			g-rx-fifo-size = <512>;
+			g-np-tx-fifo-size = <128>;
+			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
+			status = "okay";
+		};
+
+		/*
+		 * The GPU's power states, GFX_SYS then GFX: P103's sgx node has
+		 * clock-gates <0x40 0x41>, and pmgr device-clocks "GFX" (0x40)
+		 * lists power-state indices 0x09 and 0x0a (0xf101024 and
+		 * 0xf101028), the A5's and A6's; "GFX-FAST" (0x41) has none.
+		 * GFX takes GFX_SYS as its parent, so that GFX goes off first
+		 * when nothing holds them at boot (clk_disable_unused, with
+		 * apple-sgx a module not loaded yet) and GFX_SYS is on before
+		 * it is.  A child finds its parent by the parent's
+		 * clock-output-names, which must be its node name.
+		 */
+		gfx_sys_ps: gfx-sys-ps@f101024 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101024 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "gfx-sys-ps";
+			status = "okay";
+		};
+
+		gfx_ps: gfx-ps@f101028 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101028 0x4>;
+			clocks = <&gfx_sys_ps>;
+			clock-output-names = "gfx-ps";
+			status = "okay";
+		};
+
+		/*
+		 * PowerVR SGX554MP4 (P103's ADT /arm-io/sgx: "gpu,s5l8955x",
+		 * "gpu,s5l8950x", IRQ 49; the ADT's second window, 0xf10b000,
+		 * left out as on the A5 and A6).  The A5's and A6's register
+		 * banks: 0 broadcast and write-only (a read hangs the bus), 1
+		 * the master, 2 + n core n, four cores in 0x18000.  Only its own
+		 * compatible: with the A6's, apple-sgx would start the A6's
+		 * microkernel on it.  apple-sgx identifies it and goes no
+		 * further unless asked.  No brn_31195 in the ADT.
+		 */
+		sgx: gpu@5100000 {
+			compatible = "apple,s5l8955x-sgx";
+			reg = <0x5100000 0x18000>;
+			interrupts = <49>;
+			clocks = <&gfx_sys_ps>, <&gfx_ps>;
+			clock-names = "gfx_sys", "gfx";
+			status = "okay";
+		};
+
+		/*
+		 * Display controller (P103's ADT /arm-io/clcd, "clcd,s5l8955x":
+		 * reg 0xa100000 + 0x7000, then 0x9200000 + 0x2000 and four more
+		 * windows; interrupts 43, 42 and 36; clock gate 0x5c), which
+		 * iBoot leaves scanning out the boot framebuffer over eDP.  As
+		 * on the A6, for apple-sgx's KMS: UI-0, layer 0, whose base is
+		 * at +0x44; the window apple-sgx reads the scan position from;
+		 * and the display pipe's general control at +0x1000 of reg 0,
+		 * with the pipe's interrupt, ADT interrupts[0].  iOS 10.2.1's
+		 * AppleH5GCLCD on this board reads layer 0's base at +0x4044
+		 * and enables the VBI, bit 0, at +0x1028 from the same base,
+		 * and clears it at +0x102c, as the A6's does.  No driver binds
+		 * this node; apple-sgx moves layer 0 only from the boot
+		 * framebuffer's address, which it reads back first, and
+		 * simpledrm keeps scanning out iBoot's framebuffer.
+		 */
+		clcd: display-controller@a104000 {
+			compatible = "apple,s5l8955x-clcd", "apple,s5l8940x-clcd";
+			reg = <0xa104000 0x1000>, <0x9200000 0x1000>,
+			      <0xa101000 0x1000>;
+			interrupts = <43>;
+			status = "okay";
+		};
+	};
+};

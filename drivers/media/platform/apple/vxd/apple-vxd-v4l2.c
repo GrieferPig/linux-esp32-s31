@@ -238,8 +238,8 @@ static int apple_vxd_init_ctrls(struct apple_vxd_ctx *ctx)
 			goto err_free_handler;
 	}
 
-	/* The A8 decodes up to High (apple_vxd_h264_validate_sps()). */
-	if (vxd->variant->msvdx) {
+	/* The A6 to A8 decode up to High (apple_vxd_h264_validate_sps()). */
+	if (vxd->variant->msvdx || vxd->variant->vxd390) {
 		struct v4l2_ctrl *profile =
 			v4l2_ctrl_find(&ctx->ctrl_hdl,
 				       V4L2_CID_MPEG_VIDEO_H264_PROFILE);
