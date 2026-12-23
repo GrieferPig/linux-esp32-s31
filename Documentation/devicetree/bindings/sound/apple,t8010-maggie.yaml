@@ -12,10 +12,11 @@ maintainers:
 description: |
   A Lattice iCE5LP4K FPGA on SPI, between the iPhone 7's loudspeaker link
   (MCA1) and its speaker amplifiers. It provides the link's bit and frame
-  clocks and passes each speaker's slot to its amplifier. It has no flash:
+  clocks and passes each speaker's slot to its amplifier. A third slot moves
+  the Taptic Engine, whose position control runs in the FPGA. It has no flash:
   the driver loads Apple's bitstream through SPI. It runs while the
   Always-On Processor provides its MCLK and its enable, and the AOP also
-  drives the bottom speaker's amplifier.
+  drives the amplifiers of the bottom speaker and the Taptic Engine.
 
 allOf:
   - $ref: dai-common.yaml#
@@ -49,7 +50,14 @@ properties:
   apple,spuapp:
     $ref: /schemas/types.yaml#/definitions/phandle
     description:
-      The AOP's SPUApp service, which drives the bottom speaker's amplifier.
+      The AOP's SPUApp service, which drives the amplifiers of the bottom
+      speaker and the Taptic Engine.
+
+  apple,aop-button:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description:
+      The AOP's button service, which has to know that the FPGA runs before
+      the Taptic Engine's amplifier can start.
 
   firmware-name:
     maxItems: 1
@@ -57,8 +65,29 @@ properties:
       The FPGA's bitstream, the payload of the restore image's
       Firmware/Maggie/AppleMaggieFirmwareImage.im4p.
 
+  apple,maggie-calibration:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 592
+    maxItems: 592
+    description:
+      The unit's calibration of the Taptic Engine's position sensor, which the
+      bootloader copies from Apple's device tree (maggie-calibration). Without
+      it the Taptic Engine is not used.
+
+  apple,maggie-coefficients:
+    $ref: /schemas/types.yaml#/definitions/uint8-array
+    minItems: 512
+    maxItems: 512
+    description:
+      The Taptic Engine's register values, 16 bits each and little-endian, which
+      the bootloader copies from Apple's device tree (maggie_coefficients).
+
   '#sound-dai-cells':
     const: 0
+
+dependentRequired:
+  apple,maggie-calibration: ['apple,maggie-coefficients', 'apple,aop-button']
+  apple,maggie-coefficients: ['apple,maggie-calibration']
 
 required:
   - compatible
@@ -92,6 +121,7 @@ examples:
             clocks = <&aop_spuapp 0>, <&aop_spuapp 1>;
             clock-names = "mclk", "enable";
             apple,spuapp = <&aop_spuapp>;
+            apple,aop-button = <&aop_button>;
             firmware-name = "apple/maggie-t8010.bin";
             #sound-dai-cells = <0>;
         };
