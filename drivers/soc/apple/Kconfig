@@ -62,6 +62,16 @@ config APPLE_AOP_SPUAPP
 
 	  Say 'y' or 'm' here if you have an iPhone 7.
 
+config APPLE_AOP_HAPTICS
+	tristate "Apple iPhone 7 AOP haptics service"
+	depends on APPLE_AOP_T8010
+	help
+	  The iPhone 7's Always-On Processor has to know that the haptics
+	  FPGA runs before it switches the Taptic Engine's amplifier on. This
+	  driver lets the FPGA's driver tell it.
+
+	  Say 'y' or 'm' here if you have an iPhone 7.
+
 config APPLE_HOMER
 	tristate "Apple Taptic Engine position sensor"
 	depends on SERIAL_DEV_BUS

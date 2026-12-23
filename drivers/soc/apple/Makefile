@@ -22,6 +22,9 @@ apple-aop-y := aop.o
 obj-$(CONFIG_APPLE_AOP_SPUAPP) += apple-aop-spuapp.o
 apple-aop-spuapp-y := aop-spuapp.o
 
+obj-$(CONFIG_APPLE_AOP_HAPTICS) += apple-aop-haptics.o
+apple-aop-haptics-y := aop-haptics.o
+
 obj-$(CONFIG_APPLE_HOMER) += apple-homer.o
 apple-homer-y := homer.o
 
