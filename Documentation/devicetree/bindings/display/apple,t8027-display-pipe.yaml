@@ -22,6 +22,7 @@ properties:
     const: apple,t8027-display-pipe
 
   reg:
+    minItems: 3
     items:
       - description: the block's read view
       - description: its write view
@@ -31,11 +32,20 @@ properties:
           DISP0_GP1 and DISP0_PPP
 
   reg-names:
+    minItems: 3
     items:
       - const: read
       - const: write
       - const: dptx
       - const: ps
+
+  power-domains:
+    minItems: 1
+    maxItems: 8
+
+  power-domain-names:
+    minItems: 1
+    maxItems: 8
 
   interrupts:
     maxItems: 1
