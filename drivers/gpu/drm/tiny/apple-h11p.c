@@ -973,10 +973,11 @@ static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * and the transmitter must not stall while the chain is still clocked.
 	 */
 	if (!h11p->panel_supply) {
-		if (h11p->soc->screen_off_power) {
-			apple_h11p_scanout(h11p, false);
-			apple_h11p_commit(h11p);
-		}
+		/*
+		 * Stopping plane 0 while the timing generator and eDP link
+		 * keep running can underrun the pipe (IRQ_STATUS bit 3) and
+		 * leave the panel stuck on the solid red fill colour.
+		 */
 		return;
 	}
 	msleep(H11P_PANEL_OFF_DELAY_MS);
