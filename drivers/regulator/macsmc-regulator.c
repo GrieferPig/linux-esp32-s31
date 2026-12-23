@@ -95,6 +95,11 @@ static const struct macsmc_rail macsmc_t8020_rails[] = {
 	  .on = 0x08000001, .off = 0x08000000 },
 	{ .name = "touch-ana", .key = SMC_KEY(rLD5), .on = 1 },
 	{ .name = "touch-ldo", .key = SMC_KEY(rLDn), .on = 1 },
+	/* iPad Air 3 (J217): camera LDOs (ADT isp function-cam*_ldo) */
+	{ .name = "cam-avdd", .key = SMC_KEY(rLDb), .on = 1 },
+	{ .name = "cam-avdd2", .key = SMC_KEY(rLDd), .on = 1 },
+	{ .name = "cam0", .key = SMC_KEY(rLDi), .on = 1 },
+	{ .name = "cam1", .key = SMC_KEY(rLDh), .on = 1 },
 	{ }
 };
 
