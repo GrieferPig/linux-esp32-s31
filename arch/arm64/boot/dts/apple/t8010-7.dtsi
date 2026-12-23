@@ -78,8 +78,8 @@
 			reg = <0x2c>;
 			vdd-supply = <&home_vdd>;
 			adi,cin-inputs = <7 9>;
-			adi,press-threshold = <400>;
-			adi,release-threshold = <250>;
+			adi,press-threshold = <180>;
+			adi,release-threshold = <108>;
 			linux,code = <KEY_HOMEPAGE>;
 		};
 	};
