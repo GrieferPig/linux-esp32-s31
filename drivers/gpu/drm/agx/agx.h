@@ -145,8 +145,27 @@ int agx21_asahi_render(void *transport, u32 ctx, u32 ta_cmd, u32 frag_cmd,
  u32 scratch);
 int agx21_render_init(struct agx_device *agx);
 
+/*
+ * The fault, heap and grow protocol of the firmware the A12X/Z's G11G runs
+ * was worked out on that firmware alone: the A12's G11P keeps today's
+ * handling until it is checked there.
+ */
+static inline bool agx_g11g(struct agx_device *agx)
+{
+	return agx->soc && agx->soc->gpu_variant == 'G';
+}
+
+/* agx_kexec.c */
+extern const struct attribute_group *agx_kexec_groups[];
+int agx_kexec_prepare(struct agx_device *agx, void __iomem *asc);
+bool agx_kexec_armed(void);
+void agx_kexec_ready(struct agx_device *agx);
+void agx_kexec_shutdown(void);
+
 /* agx_fw.c */
 int agx_fw_init(struct agx_device *agx, void __iomem *asc);
+int agx_fw_control(struct agx_device *agx, u32 type);
+bool agx_fw_idle(struct agx_device *agx);
 struct dma_fence *agx_fw_run(struct agx_device *agx, u32 ctx, u64 args, u64 stream);
 int agx_fw_render_check(const struct drm_asahi_cmd_render *r);
 struct dma_fence *agx_fw_render(struct agx_device *agx, u32 ctx,

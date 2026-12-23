@@ -2,6 +2,7 @@
 config DRM_AGX
 	tristate "Apple A12, A12X and A12Z GPUs (AGX G11P, G11G)"
 	depends on DRM && ARCH_APPLE && APPLE_RTKIT
+	select CRC32
 	select DRM_GEM_SHMEM_HELPER
 	select DRM_SCHED
 	help

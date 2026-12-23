@@ -754,21 +754,29 @@ static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
 	struct agx_job *job = to_job(sj);
 	u64 *start = agx_ts_ptr(&job->ts[0]);
 	struct dma_fence *fence;
+	int idx;
 
+	/* A job queued just as a handover stopped the scheduler still gets here. */
+	if (!drm_dev_enter(&agx->drm, &idx))
+		return ERR_PTR(-ENODEV);
 	if (job->render)
 		job->bo_capture = agx_vm_capture_begin(job->vm);
 	/*
 	 * The 21B91 backend reports a 24 MHz timestamp clock and runs each job
 	 * to its end before returning; it writes no timestamps.
 	 */
-	if (agx->ipad_memory)
-		return agx_vm_run(job->vm, job->stream, job->render);
+	if (agx->ipad_memory) {
+		fence = agx_vm_run(job->vm, job->stream, job->render);
+		goto out;
+	}
 	if (start)
 		WRITE_ONCE(*start, ktime_get_ns());
 	/* The job's flight record takes this over, see agx_fly(). */
 	agx->ts_next = agx_ts_ptr(&job->ts[1]);
 	fence = agx_vm_run(job->vm, job->stream, job->render);
 	agx->ts_next = NULL;
+out:
+	drm_dev_exit(idx);
 	return fence;
 }
 
@@ -779,7 +787,13 @@ static struct dma_fence *agx_run_job(struct drm_sched_job *sj)
  */
 static enum drm_gpu_sched_stat agx_timedout_job(struct drm_sched_job *sj)
 {
-	agx_fw_timeout(container_of(sj->sched, struct agx_device, sched));
+	struct agx_device *agx = container_of(sj->sched, struct agx_device, sched);
+	int idx;
+
+	if (drm_dev_enter(&agx->drm, &idx)) {
+		agx_fw_timeout(agx);
+		drm_dev_exit(idx);
+	}
 	return DRM_GPU_SCHED_STAT_NO_HANG;
 }
 
@@ -1059,7 +1073,16 @@ static int agx_probe(struct platform_device *pdev)
 	ret = devm_add_action_or_reset(dev, agx_sched_fini, &agx->sched);
 	if (ret)
 		return ret;
-	return drm_dev_register(&agx->drm, 0);
+	ret = drm_dev_register(&agx->drm, 0);
+	if (ret)
+		return ret;
+	agx_kexec_ready(agx);
+	return 0;
+}
+
+static void agx_shutdown(struct platform_device *pdev)
+{
+	agx_kexec_shutdown();
 }
 
 static const struct of_device_id agx_of_match[] = {
@@ -1075,8 +1098,10 @@ static struct platform_driver agx_driver = {
 		.of_match_table = agx_of_match,
 		/* The firmware cannot be restarted. */
 		.suppress_bind_attrs = true,
+		.dev_groups = agx_kexec_groups,
 	},
 	.probe = agx_probe,
+	.shutdown = agx_shutdown,
 };
 
 module_platform_driver(agx_driver);

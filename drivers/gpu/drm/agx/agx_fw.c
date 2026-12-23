@@ -439,16 +439,6 @@ unsigned int agx_fw_credits(struct agx_device *agx, bool render)
 	return render ? 2 : 1;
 }
 
-/*
- * The fault, heap and grow protocol of the firmware the A12X/Z's G11G runs
- * was worked out on that firmware alone: the A12's G11P keeps today's
- * handling until it is checked there.
- */
-static bool agx_g11g(struct agx_device *agx)
-{
-	return agx->soc && agx->soc->gpu_variant == 'G';
-}
-
 /* The compute flight record next to record k */
 static u32 agx_cp_other(u32 k)
 {
@@ -818,6 +808,42 @@ static void agx_grow_ack(struct agx_device *agx, u32 e, bool grown)
 	put32(agx, st + 0x20, (w + 1) % RING_SIZE);
 	agx_doorbell(agx, 0x11);
 	mutex_unlock(&agx->q_lock);
+}
+
+/* A device control message without arguments. Wait until it has been read. */
+int agx_fw_control(struct agx_device *agx, u32 type)
+{
+	u32 st = agx->chan_state[CH_DEVCTRL], w, next, msg, v;
+
+	mutex_lock(&agx->q_lock);
+	w = get32(agx, st + 0x20);
+	next = (w + 1) % RING_SIZE;
+	msg = agx->chan_ring[CH_DEVCTRL] + w * 0x30;
+	memset(agx->buf + msg, 0, 0x30);
+	put32(agx, msg, type);
+	/* The firmware must not see the new count before the message. */
+	wmb();
+	put32(agx, st + 0x20, next);
+	agx_doorbell(agx, 0x11);
+	mutex_unlock(&agx->q_lock);
+	return readx_poll_timeout(READ_ONCE, *(u32 *)(agx->buf + st), v, v == next,
+				  10000, 1000000);
+}
+
+/* No job in the firmware, and none held back for one that is. */
+bool agx_fw_idle(struct agx_device *agx)
+{
+	bool busy;
+	int i;
+
+	mutex_lock(&agx->q_lock);
+	busy = agx->cp_pend;
+	mutex_unlock(&agx->q_lock);
+	spin_lock_irq(&agx->fence_lock);
+	for (i = 0; i < AGX_FLIGHTS; i++)
+		busy |= !!agx->fl[i].fence;
+	spin_unlock_irq(&agx->fence_lock);
+	return !busy;
 }
 
 /*
@@ -1643,8 +1669,9 @@ static int agx_shmem_setup(void *cookie, struct apple_rtkit_shmem *bfr)
 		if (bfr->iova < iova || bfr->iova + bfr->size > iova + size)
 			continue;
 
-		bfr->buffer = devm_memremap(agx->dev, phys + bfr->iova - iova,
-					    bfr->size, MEMREMAP_WB);
+		/* A handover restores this memory uncached: no cached alias then. */
+		bfr->buffer = devm_memremap(agx->dev, phys + bfr->iova - iova, bfr->size,
+					    agx_kexec_armed() ? MEMREMAP_WC : MEMREMAP_WB);
 		return PTR_ERR_OR_ZERO(bfr->buffer);
 	}
 
@@ -1709,6 +1736,10 @@ int agx_fw_init(struct agx_device *agx, void __iomem *asc)
 	agx->rtk = devm_apple_rtkit_init(dev, agx, NULL, 0, &agx_rtk_ops);
 	if (IS_ERR(agx->rtk))
 		return dev_err_probe(dev, PTR_ERR(agx->rtk), "RTKit init failed\n");
+	/* After the last thing that may defer the probe: this works only once. */
+	ret = agx_kexec_prepare(agx, asc);
+	if (ret)
+		return ret;
 
 	writel(ASC_CPU_CONTROL_RUN, asc + ASC_CPU_CONTROL);
 
