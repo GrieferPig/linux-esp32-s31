@@ -380,6 +380,31 @@
 		};
 
 		/*
+		 * SPI3's gate: ADT clock-gates id 0x1d, which the pmgr
+		 * device-clocks table maps to power-state index 0x3c ("SPI3").
+		 * Disabled with its bus.
+		 */
+		spi3_ps: spi3-ps@f1010f0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010f0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "spi3_ps";
+			status = "disabled";
+		};
+
+		/* SPI3 (ADT /arm-io/spi3, IRQ 31), the A5's controller. */
+		spi3: spi@2300000 {
+			compatible = "apple,s5l8940x-spi";
+			reg = <0x2300000 0x1000>;
+			interrupts = <31>;
+			clocks = <&spi3_ps>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
 		 * reachable through the Lightning connector without an accessory,
 		 * so off; the console is the USB gadget.

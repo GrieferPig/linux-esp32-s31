@@ -98,6 +98,31 @@
 		 * ADT's backlight-level is 1687) and 0xdc the string enables,
 		 * 0x3f; writing 0xd8 dims the panel.
 		 */
+		/*
+		 * The digitizer's supply: ADT multi-touch function-power_ldo
+		 * is LDO 0, whose enable is register 0x24 bit 0x80
+		 * (AppleD2018PMU's LDO table).
+		 */
+		touch_ldo: touch_ldo@24 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x24>;
+			mask = <0x80>;
+			enable = <0x80>;
+		};
+
+		/*
+		 * The digitizer's 32 kHz clock: ADT multi-touch
+		 * function-clock_enable is PMU GPIO 0 in function 2, the
+		 * clock output: bit 0x40 of its configuration register.
+		 * With it the Z2's firmware runs.
+		 */
+		touch_clk_en: touch_clk_en@68 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x68>;
+			mask = <0x40>;
+			enable = <0x40>;
+		};
+
 		backlight: wled@d8 {
 			compatible = "apple,pmu-wled";
 			reg = <0xd8>;
@@ -139,5 +164,44 @@
 	gyroscope@68 {
 		compatible = "st,l3g4200d-gyro";
 		reg = <0x68>;
+	};
+};
+
+&spi3_ps {
+	status = "okay";
+};
+
+/*
+ * The digitizer's bus.  The configuration word and divider are the ones
+ * Project Cascadia found the Z2 to answer with (0x4000 with CPHA and CPOL).
+ */
+&spi3 {
+	apple,spi-config = <0x4018>;
+	apple,clkdiv = <4>;
+	status = "okay";
+
+	/*
+	 * ADT multi-touch@0 ("multi-touch,j1", Z2F13,3), the iPad 3's
+	 * controller.  GPIOs are port * 8 + pin: function-reset 231,
+	 * function-enable_cs 227, function-enable_download 230 (active low:
+	 * the Z2 answers only with it low at reset, and iBoot leaves it
+	 * high), ATTN 203.  One LDO, so hv and core are the same switch.
+	 * The driver wants a clock; the real one is the PMU's (pmuclk).
+	 * As on the iPad 3, the digitizer is portrait and the scanout
+	 * landscape, so x and y are swapped.
+	 */
+	touch@0 {
+		compatible = "apple,z2-multitouch";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		hv-supply = <&touch_ldo>;
+		core-supply = <&touch_ldo>;
+		pmuclk-supply = <&touch_clk_en>;
+		reset-gpios = <&gpio 231 0>;
+		cs-gpios = <&gpio 227 0>;
+		irq-gpios = <&gpio 203 1>;
+		download-gpios = <&gpio 230 1>;
+		touchscreen-swapped-x-y;
+		clocks = <&refclk24mhz>;
 	};
 };
