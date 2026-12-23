@@ -86,16 +86,26 @@ static inline struct f_ncm *func_to_ncm(struct usb_function *f)
 /*-------------------------------------------------------------------------*/
 
 /*
- * Keep default NTB IN/OUT sizes at 7680 B (15 * 512 B USB HS maxpacket) so
- * skb data + NET_SKB_PAD + skb_shared_info fits in <= 8 KiB (order:1) for
- * both standard MTU 1500 (5 frames/NTB) and jumbo MTU 4096, avoiding
- * order:3 (32 KiB) GFP_ATOMIC allocation failures on 512 MB devices.
- * For max_segment_size > 7168 (e.g. MTU 7986), bump to 15360 B (order:2,
- * <= 16 KiB) in ncm_bind(), still strictly avoiding order:3.
+ * We cannot group frames so use just the minimal size which ok to put
+ * one max-size ethernet frame.
+ * If the host can group frames, allow it to do that, 16K is selected,
+ * because it's used by default by the current linux host driver
+ *
+ * On the Apple S5L platform, with its 512 MB devices, keep the NTB IN/OUT
+ * sizes at 7680 B (15 * 512 B USB HS maxpacket) so skb data + NET_SKB_PAD +
+ * skb_shared_info fits in <= 8 KiB (order:1) for both standard MTU 1500
+ * (5 frames/NTB) and jumbo MTU 4096, avoiding order:3 (32 KiB) GFP_ATOMIC
+ * allocation failures. For max_segment_size > 7168 (e.g. MTU 7986), bump
+ * to 15360 B (order:2, <= 16 KiB) in ncm_bind(), still avoiding order:3.
  */
+#ifdef CONFIG_ARCH_APPLE_S5L
 #define NTB_DEFAULT_IN_SIZE	7680
 #define NTB_OUT_SIZE		7680
 #define NTB_LARGE_SIZE		15360
+#else
+#define NTB_DEFAULT_IN_SIZE	16384
+#define NTB_OUT_SIZE		16384
+#endif
 
 /* Allocation for storing the NDP, 32 should suffice for a
  * 16k packet. This allows a maximum of 32 * 507 Byte packets to
@@ -1554,6 +1564,7 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 
 	ecm_desc.wMaxSegmentSize = cpu_to_le16(ncm_opts->max_segment_size);
 
+#ifdef CONFIG_ARCH_APPLE_S5L
 	BUILD_BUG_ON(SKB_DATA_ALIGN(NET_SKB_PAD + NTB_OUT_SIZE) +
 		     SKB_DATA_ALIGN(sizeof(struct skb_shared_info)) > 8192);
 	BUILD_BUG_ON(SKB_DATA_ALIGN(NET_SKB_PAD + NTB_LARGE_SIZE) +
@@ -1565,6 +1576,7 @@ static int ncm_bind(struct usb_configuration *c, struct usb_function *f)
 		ntb_parameters.dwNtbInMaxSize = cpu_to_le32(ntb_size);
 		ntb_parameters.dwNtbOutMaxSize = cpu_to_le32(ntb_size);
 	}
+#endif
 
 	/* allocate instance-specific endpoints */
 	ep = usb_ep_autoconfig(cdev->gadget, &fs_ncm_in_desc);
