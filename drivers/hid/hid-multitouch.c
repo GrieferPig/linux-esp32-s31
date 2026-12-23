@@ -79,6 +79,7 @@ MODULE_LICENSE("GPL");
 #define MT_QUIRK_APPLE_TOUCHBAR		BIT(23)
 #define MT_QUIRK_YOGABOOK9I		BIT(24)
 #define MT_QUIRK_KEEP_LATENCY_ON_CLOSE	BIT(25)
+#define MT_QUIRK_TRANSDUCER_INDEX	BIT(26)
 
 #define MT_INPUTMODE_TOUCHSCREEN	0x02
 #define MT_INPUTMODE_TOUCHPAD		0x03
@@ -715,8 +716,9 @@ static struct mt_report_data *mt_allocate_report_data(struct mt_device *td,
 				unsigned int hid = field->usage[n].hid;
 
 				if (hid == HID_DG_CONTACTID ||
-				   (cls->quirks & MT_QUIRK_APPLE_TOUCHBAR &&
-				   hid == HID_DG_TRANSDUCER_INDEX)) {
+				   ((cls->quirks & (MT_QUIRK_APPLE_TOUCHBAR |
+						    MT_QUIRK_TRANSDUCER_INDEX)) &&
+				    hid == HID_DG_TRANSDUCER_INDEX)) {
 					rdata->is_mt_collection = true;
 					break;
 				}
@@ -908,10 +910,12 @@ static int mt_touch_input_mapping(struct hid_device *hdev, struct hid_input *hi,
 			return 1;
 		case HID_DG_TRANSDUCER_INDEX:
 			/*
-			 * Contact ID in case of Apple Touch Bars is contained
-			 * in fields with HID_DG_TRANSDUCER_INDEX usage.
+			 * Contact ID in case of Apple Touch Bars and
+			 * iPadOS-style BLE touchpads is contained in fields
+			 * with HID_DG_TRANSDUCER_INDEX usage.
 			 */
-			if (!(cls->quirks & MT_QUIRK_APPLE_TOUCHBAR))
+			if (!(cls->quirks & (MT_QUIRK_APPLE_TOUCHBAR |
+					     MT_QUIRK_TRANSDUCER_INDEX)))
 				return 0;
 			fallthrough;
 		case HID_DG_CONTACTID:
@@ -1434,7 +1438,9 @@ static int mt_touch_input_configured(struct hid_device *hdev,
 
 	/* check for clickpads */
 	if ((app->mt_flags & INPUT_MT_POINTER) &&
-	    (app->buttons_count == 1))
+	    (app->buttons_count == 1 ||
+	     ((cls->quirks & MT_QUIRK_TRANSDUCER_INDEX) &&
+	      app->buttons_count > 0)))
 		td->is_buttonpad = true;
 
 	if (td->is_buttonpad)
@@ -2171,6 +2177,22 @@ static int mt_probe(struct hid_device *hdev, const struct hid_device_id *id)
 	    !hid_find_field(hdev, HID_INPUT_REPORT,
 			    HID_DG_TOUCHPAD, HID_DG_TRANSDUCER_INDEX))
 		return -ENODEV;
+
+	/*
+	 * Third-party iPadOS-style BLE touchpads (e.g. Typecase Flexbook) use
+	 * HID_DG_TRANSDUCER_INDEX (0x38) instead of HID_DG_CONTACTID (0x51),
+	 * omit ContactCount, and report Y=0 at the bottom edge.
+	 */
+	if (mtclass->name == MT_CLS_DEFAULT &&
+	    hid_find_field(hdev, HID_INPUT_REPORT,
+			   HID_DG_TOUCHPAD, HID_DG_TRANSDUCER_INDEX) &&
+	    !hid_find_field(hdev, HID_INPUT_REPORT,
+			    HID_DG_TOUCHPAD, HID_DG_CONTACTID)) {
+		td->mtclass.quirks = MT_QUIRK_TRANSDUCER_INDEX |
+				     MT_QUIRK_ALWAYS_VALID |
+				     MT_QUIRK_SLOT_IS_CONTACTID;
+		hdev->quirks |= HID_QUIRK_Y_INVERT;
+	}
 
 	if (mtclass->quirks & MT_QUIRK_FIX_CONST_CONTACT_ID)
 		mt_fix_const_fields(hdev, HID_DG_CONTACTID);
