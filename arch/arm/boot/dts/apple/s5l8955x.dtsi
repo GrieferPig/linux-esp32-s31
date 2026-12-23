@@ -24,13 +24,8 @@
  *  - The panel is eDP (edp,s5l8955x), not MIPI-DSI.
  *  - The boot console UART is uart6.
  *
- * Only what a first RAM boot needs is described: interrupt controller,
- * watchdog counter (the clocksource), iBoot's framebuffer and the USB gadget
- * (the console).  The second core stays off until its start-up has been
- * checked against the A6 family's power manager: the A5's PMGR core-start
- * registers come from its own driver (platsmp.c).
- *
- * Not run on a device yet.
+ * Both cores run: the second is started through the PMGR's core registers,
+ * the A6's (platsmp.c), as Project Cascadia runs it on the P102 and P103.
  */
 
 / {
@@ -62,6 +57,15 @@
 		/* iBoot's scanout: m1n1 fills in where it is */
 		fb_region: framebuffer@0 {
 			reg = <0x0 0x0>;
+			no-map;
+		};
+
+		/*
+		 * First page of DRAM: physical 0 aliases here when a secondary
+		 * core leaves reset through the PMGR (platsmp.c), as on the A6.
+		 */
+		cpu_reset_page: cpu-reset@80000000 {
+			reg = <0x80000000 0x1000>;
 			no-map;
 		};
 	};
@@ -97,25 +101,21 @@
 	cpus {
 		#address-cells = <1>;
 		#size-cells = <0>;
+		apple,cpu-reset-page = <&cpu_reset_page>;
 
-		/*
-		 * reg is the ADT's.  Linux matches it against MPIDR, which no
-		 * one has read on a Swift core yet: if it differs, the boot log
-		 * says so and Linux runs on the boot CPU alone, as it does here
-		 * anyway.  The first boot log's "mpidr" gives the real value.
-		 */
+		/* reg is the ADT's, and what MPIDR's low bits read on the A6. */
 		cpu0: cpu@0 {
 			device_type = "cpu";
 			compatible = "apple,swift";
 			reg = <0x0>;
+			enable-method = "apple,pmgr-core";
 		};
 
-		/* Off: see the comment at the top of this file. */
 		cpu1: cpu@1 {
 			device_type = "cpu";
 			compatible = "apple,swift";
 			reg = <0x1>;
-			status = "disabled";
+			enable-method = "apple,pmgr-core";
 		};
 	};
 
@@ -156,12 +156,14 @@
 		};
 
 		/*
-		 * ADT /arm-io/pmgr: pmgr,s5l8955x, pmgr,s5l8950x.  Not the A5's
-		 * driver: nothing here claims "apple,s5l8940x-pmgr", so the second
-		 * core's start-up (platsmp.c) finds no PMGR and leaves it off.
+		 * ADT /arm-io/pmgr: pmgr,s5l8955x, pmgr,s5l8950x.  Kept disabled
+		 * so that no driver gates boot-critical clocks; platsmp.c looks
+		 * the node up for the A6's core registers (+0x1210 stop, +0x1214
+		 * start, +0x1220 run; ADT cpu-max-core-count 2).
 		 */
 		pmgr: power-management@f100000 {
-			compatible = "apple,s5l8955x-pmgr", "syscon";
+			compatible = "apple,s5l8955x-pmgr", "apple,s5l8950x-pmgr",
+				     "syscon";
 			reg = <0xf100000 0x7000>;
 			status = "disabled";
 		};
@@ -360,6 +362,158 @@
 		};
 
 		/*
+		 * GPIO and pin controller (ADT /arm-io/gpio: #gpio-ports 31,
+		 * eight pins each; IRQ 119), the A5's and A6's block.
+		 */
+		gpio: gpio@fa00000 {
+			compatible = "apple,s5l8940x-gpio";
+			reg = <0xfa00000 0x1000>;
+			interrupts = <119>;
+			gpio-controller;
+			#gpio-cells = <2>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			#address-cells = <0>;
+			pin-count = <248>;
+			interrupt-groups = <1>;
+			status = "okay";
+		};
+
+		/*
+		 * SPI3's gate: ADT clock-gates id 0x1d, which the pmgr
+		 * device-clocks table maps to power-state index 0x3c ("SPI3").
+		 * Disabled with its bus.
+		 */
+		spi3_ps: spi3-ps@f1010f0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010f0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "spi3_ps";
+			status = "disabled";
+		};
+
+		/* SPI3 (ADT /arm-io/spi3, IRQ 31), the A5's controller. */
+		spi3: spi@2300000 {
+			compatible = "apple,s5l8940x-spi";
+			reg = <0x2300000 0x1000>;
+			interrupts = <31>;
+			clocks = <&spi3_ps>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
+		};
+
+		/*
+		 * The gates of UART3 and UART5: ADT clock-gates ids 0x22 and
+		 * 0x24, power-state indices 0x41 and 0x43 ("UART3", "UART5"),
+		 * the A6's registers.  Disabled with their ports.
+		 */
+		uart3_ps: uart3-ps@f101104 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101104 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart3_ps";
+			status = "disabled";
+		};
+
+		uart5_ps: uart5-ps@f10110c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10110c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "uart5_ps";
+			status = "disabled";
+		};
+
+		/* ADT /arm-io/uart3: uart-1,samsung, IRQ 24. */
+		uart3: serial@2800000 {
+			compatible = "apple,s5l8940x-uart", "apple,s5l-uart",
+				     "samsung,s3c6400-uart";
+			reg = <0x2800000 0x1000>;
+			interrupts = <24>;
+			clocks = <&uart3_ps>, <&refclk24mhz>;
+			clock-names = "uart", "clk_uart_baud0";
+			status = "disabled";
+		};
+
+		/*
+		 * UART5 as the battery gauge's HDQ bus (ADT uart5@2A00000,
+		 * gas-gauge,bq27540 / gas-gauge,hdq, the iPad mini's chip at
+		 * the same address).  Not a serial port for Linux:
+		 * apple-hdq-battery talks HDQ through the UART's registers,
+		 * with the A5's transaction, which is the one Project Cascadia
+		 * read this gauge with.
+		 */
+		hdq: hdq@2a00000 {
+			compatible = "apple,s5l8940x-hdq-battery";
+			reg = <0x2a00000 0x1000>;
+			clocks = <&uart5_ps>;
+			status = "disabled";
+		};
+
+		/*
+		 * The audio power states (pmgr device-clocks): AUDIO (id 0x0b,
+		 * index 0x28) and its children I2S1 (id 0x6a, index 0x2a) and
+		 * MCA (id 0x6e, index 0x38).  A child finds its parent by the
+		 * parent's clock-output-names, which must be its node name.
+		 * Disabled with the audio controller.
+		 */
+		audio_ps: audio-ps@f1010a0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010a0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "audio-ps";
+			status = "disabled";
+		};
+
+		i2s1_ps: i2s1-ps@f1010a8 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010a8 0x4>;
+			clocks = <&audio_ps>;
+			clock-output-names = "i2s1-ps";
+			status = "disabled";
+		};
+
+		mca_ps: mca-ps@f1010e0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010e0 0x4>;
+			clocks = <&audio_ps>;
+			clock-output-names = "mca-ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The speaker path (sound/soc/apple/s5l-audio.c): MCA0 sends the
+		 * samples, CDMA channel 0x23 (request 0xb, the ADT's mca0
+		 * dma-channels TX) feeds its FIFO, and I2S1 makes the amps'
+		 * MCLK, offered as this node's clock.  The windows: MCA0,
+		 * I2S1, AE2's MCS and ACS, the i2s-switch, the PMGR's NCOs
+		 * (+0x2b0, 7 x 16 bytes) and CDMA.  The NCO reference is PLL4,
+		 * 1026 MHz / 3, from iBoot's clock setup.  The board names the
+		 * amps.
+		 */
+		audio: audio-controller@4196000 {
+			compatible = "apple,s5l8955x-audio";
+			reg = <0x4196000 0x1000>, <0x4191000 0x1000>,
+			      <0x41e0000 0x1000>, <0x41a0000 0x1000>,
+			      <0xfa01000 0x1000>, <0xf1002b0 0x70>,
+			      <0x7000000 0x2d000>;
+			reg-names = "mca", "i2s", "mcs", "acs", "switch", "nco", "cdma";
+			clocks = <&mca_ps>, <&i2s1_ps>, <&cdma_ps>;
+			clock-names = "mca", "i2s", "cdma";
+			#clock-cells = <0>;
+			#sound-dai-cells = <0>;
+			apple,dma-channel = <0x23 0xb>;
+			apple,nco-reference-hz = <342000000>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
 		 * reachable through the Lightning connector without an accessory,
 		 * so off; the console is the USB gadget.
@@ -403,6 +557,23 @@
 			g-np-tx-fifo-size = <128>;
 			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
 			status = "okay";
+		};
+
+		/*
+		 * EHCI host (ADT usb-complex/usb-ehci, IRQ 12) on the OTG
+		 * PHY's host side, for HSIC devices, as on the A6.  The board
+		 * lists the HSIC ports it uses in apple,hsic-ports.
+		 */
+		ehci: usb@6400000 {
+			compatible = "apple,s5l8950x-ehci", "apple,s5l8940x-ehci",
+				     "generic-ehci";
+			reg = <0x6400000 0x10000>;
+			interrupts = <12>;
+			phys = <&otgphy 1>;
+			phy-names = "usb";
+			#address-cells = <1>;
+			#size-cells = <0>;
+			status = "disabled";
 		};
 
 		/*

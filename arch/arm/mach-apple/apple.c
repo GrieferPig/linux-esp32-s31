@@ -13,9 +13,11 @@
 #include <linux/memblock.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
+#include <asm/barrier.h>
 #include <asm/cputype.h>
 #include <asm/mach/arch.h>
 #include <asm/memory.h>
+#include <asm/outercache.h>
 
 void __init apple_s5l_pmccntr_enable_counter(void);
 bool apple_s5l_has_pmccntr(void);
@@ -67,6 +69,67 @@ static void __init apple_s5l_a9_errata(void)
 	asm volatile("mcr p15, 0, %0, c15, c0, 1" : : "r" (diag));
 	pr_info("Cortex-A9 r%up%u: errata 743622/751472, diagnostic register %#x\n",
 		variant, midr & 0xf, diag);
+}
+
+void apple_s5l_swift_tune(void);
+
+/*
+ * Swift's L2 as an outer cache.  The ARM cache-by-address operations reach
+ * only the L1 here: with the L2 on and nothing more, USB DMA data was read
+ * stale out of it on an iPad 4 (22% of received TCP segments failed their
+ * checksum).  iOS's kernel keeps the L2 coherent with two whole-cache
+ * operations after its L1 loops: c15,c10,2 cleans the L2, c15,c14,2 cleans
+ * and invalidates it.  There is no version by range, so every outer cache
+ * call is the whole cache, and an invalidate has to be a clean and
+ * invalidate, or a dirty line would be lost.
+ */
+static void apple_s5l_swift_l2_clean(unsigned long start, unsigned long end)
+{
+	dsb(sy);
+	asm volatile("mcr p15, 0, %0, c15, c10, 2" : : "r" (0) : "memory");
+	dsb(sy);
+}
+
+static void apple_s5l_swift_l2_flush(unsigned long start, unsigned long end)
+{
+	dsb(sy);
+	asm volatile("mcr p15, 0, %0, c15, c14, 2" : : "r" (0) : "memory");
+	dsb(sy);
+}
+
+static void apple_s5l_swift_l2_flush_all(void)
+{
+	apple_s5l_swift_l2_flush(0, 0);
+}
+
+/*
+ * The boot CPU's share of the Swift tuning (the others get theirs in
+ * headsmp.S), and the outer cache operations whenever the L2 is on after
+ * it, whoever switched it on.
+ */
+static void __init apple_s5l_swift_l2_on(void)
+{
+	u32 midr = read_cpuid_id(), before, after;
+
+	if (read_cpuid_implementor() != 0x61)	/* Apple */
+		return;
+	asm volatile("mrc p15, 1, %0, c15, c2, 0" : "=r" (before));
+	apple_s5l_swift_tune();
+	asm volatile("mrc p15, 1, %0, c15, c2, 0" : "=r" (after));
+	pr_info("Swift r%up%u: L2 control %#x -> %#x\n",
+		(midr >> 20) & 0xf, midr & 0xf, before, after);
+	if (!(after & BIT(0)))
+		return;
+	outer_cache.inv_range = apple_s5l_swift_l2_flush;
+	outer_cache.clean_range = apple_s5l_swift_l2_clean;
+	outer_cache.flush_range = apple_s5l_swift_l2_flush;
+	outer_cache.flush_all = apple_s5l_swift_l2_flush_all;
+}
+
+static void __init apple_s5l_init_early(void)
+{
+	apple_s5l_a9_errata();
+	apple_s5l_swift_l2_on();
 }
 
 /*
@@ -163,7 +226,7 @@ static const char * const apple_s5l_dt_compat[] __initconst = {
 DT_MACHINE_START(APPLE_S5L, "Apple S5L (Device Tree)")
 	.dt_compat	= apple_s5l_dt_compat,
 	.reserve	= apple_s5l_reserve,
-	.init_early	= apple_s5l_a9_errata,
+	.init_early	= apple_s5l_init_early,
 	.init_irq	= apple_s5l_init_irq,
 	.init_time	= apple_s5l_init_time,
 	/* Keep iBoot's AUX (16 x 64 KB); a mask at all is what makes

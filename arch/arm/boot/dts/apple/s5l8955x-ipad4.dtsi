@@ -9,6 +9,57 @@
 
 #include "s5l8955x.dtsi"
 
+/ {
+	/* m1n1 fills the Bluetooth and Wi-Fi addresses in through these. */
+	aliases {
+		bluetooth0 = &bluetooth;
+		wifi0 = &wifi;
+	};
+
+	/*
+	 * The buttons, as Project Cascadia measured them on an iPad 4 (each
+	 * pressed three times): Home pin 0, Hold pin 1, Volume Up pin 3,
+	 * Volume Down pin 12, all active low.  The ADT's /buttons node names
+	 * pin 4 for Volume Down, which never moved; the side switch showed on
+	 * none of pins 0 to 31 and is not described.  The key codes are the
+	 * other iPads'.
+	 */
+	gpio-keys {
+		compatible = "gpio-keys";
+		autorepeat;
+
+		home {
+			label = "Home";
+			gpios = <&gpio 0 1>;
+			linux,code = <172>;	/* KEY_HOMEPAGE */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		hold {
+			label = "Hold";
+			gpios = <&gpio 1 1>;
+			linux,code = <116>;	/* KEY_POWER */
+			debounce-interval = <20>;
+			wakeup-source;
+		};
+
+		volume-up {
+			label = "Volume Up";
+			gpios = <&gpio 3 1>;
+			linux,code = <115>;	/* KEY_VOLUMEUP */
+			debounce-interval = <20>;
+		};
+
+		volume-down {
+			label = "Volume Down";
+			gpios = <&gpio 12 1>;
+			linux,code = <114>;	/* KEY_VOLUMEDOWN */
+			debounce-interval = <20>;
+		};
+	};
+};
+
 /*
  * I2C, from the ADTs of P101, P102 and P103 (iOS 10.3.4), which list the
  * same devices at the same addresses: i2c0 has the Dialog D2018 PMU
@@ -16,7 +67,7 @@
  * amplifiers (0x40, 0x41);
  * i2c1 the AK8975B compass (0x0e) and an AD7147A proximity sensor (0x2c);
  * i2c2 the LIS331DLH accelerometer (0x19), a TSL2581 light sensor (0x39)
- * and the AP3GDL gyroscope (0x68).  The PMU's GPIOs, the accelerometer,
+ * and the AP3GDL gyroscope (0x68).  The PMU, the amplifiers, the accelerometer,
  * the compass and the gyroscope have nodes; the others are left to
  * userspace (i2c-dev) until their drivers are checked against this board.
  */
@@ -36,7 +87,7 @@
 	status = "okay";
 
 	/*
-	 * Dialog D2018 (ADT "pmu,d2018").  GPIOs only, at 0x68 + n
+	 * Dialog D2018 (ADT "pmu,d2018").  Its GPIOs are at 0x68 + n
 	 * (apple-pmu-i2c.c).  No interrupts and no power-off here yet.
 	 */
 	pmu: pmu@3c {
@@ -44,7 +95,122 @@
 		reg = <0x3c>;
 		gpio-controller;
 		#gpio-cells = <2>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		/*
+		 * The backlight: the D2018's WLED block is the D1946's moved
+		 * up by 8.  After iBoot 0xd8/0xd9 hold the level (1686; the
+		 * ADT's backlight-level is 1687) and 0xdc the string enables,
+		 * 0x3f; writing 0xd8 dims the panel.
+		 */
+		/*
+		 * The digitizer's supply: ADT multi-touch function-power_ldo
+		 * is LDO 0, whose enable is register 0x24 bit 0x80
+		 * (AppleD2018PMU's LDO table).
+		 */
+		touch_ldo: touch_ldo@24 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x24>;
+			mask = <0x80>;
+			enable = <0x80>;
+		};
+
+		/*
+		 * The digitizer's 32 kHz clock: ADT multi-touch
+		 * function-clock_enable is PMU GPIO 0 in function 2, the
+		 * clock output: bit 0x40 of its configuration register.
+		 * With it the Z2's firmware runs.
+		 */
+		touch_clk_en: touch_clk_en@68 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x68>;
+			mask = <0x40>;
+			enable = <0x40>;
+		};
+
+		/*
+		 * The Wi-Fi chip's REG_ON: ADT wlan function-device_reset is
+		 * PMU GPIO 3, configuration register 0x68 + 3.  Linux boots
+		 * with 0x09 there and iOS with Wi-Fi up has 0x0b: bit 1 is
+		 * the output level.  The PHY takes it as hsic-supply.
+		 */
+		wlan_reg_on: wlan_reg_on@6b {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x6b>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
+		backlight: wled@d8 {
+			compatible = "apple,pmu-wled";
+			reg = <0xd8>;
+			apple,enable-reg = <0xdc>;
+			apple,wled-enables = <0x3f>;
+		};
 	};
+};
+
+&i2c0 {
+	/*
+	 * The speakers' amplifiers (ADT audio_speaker0@40 and
+	 * audio_speaker1@41): the reset line, GPIO 205 (active low), is
+	 * shared, the keep-alive, GPIO 206, is on the first.  speaker-config
+	 * is the ADT's board default for both.  There is no speaker
+	 * protection under Linux, so both end at -6 dB (192 steps of 0.5 dB
+	 * from -102 dB), the level they were brought up with.
+	 */
+	spk_left: amp@40 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x40>;
+		reset-gpios = <&gpio 205 1>;
+		cirrus,keepalive-gpios = <&gpio 206 0>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Left";
+		cirrus,volume-limit = <192>;
+		apple,speaker-config = /bits/ 8 <0x00 0x26 0x02 0x70 0x6a 0x80
+						 0x30 0x1e 0x02 0x04 0x14 0x8a
+						 0x8b 0x10 0x74 0x03 0x05 0x00
+						 0x00 0x40>;
+	};
+
+	spk_right: amp@41 {
+		compatible = "cirrus,cs35l19";
+		reg = <0x41>;
+		reset-gpios = <&gpio 205 1>;
+		clocks = <&audio>;
+		clock-names = "mclk";
+		#sound-dai-cells = <0>;
+		sound-name-prefix = "Right";
+		cirrus,volume-limit = <192>;
+		apple,speaker-config = /bits/ 8 <0x00 0x26 0x02 0x70 0x6a 0x80
+						 0x30 0x1e 0x02 0x04 0x14 0x8a
+						 0x8b 0x10 0x74 0x03 0x05 0x00
+						 0x00 0x40>;
+	};
+};
+
+/*
+ * The speakers: the audio controller holds CDMA's gate from probe, and
+ * MCA's and I2S1's (with their parent AUDIO) while it plays.
+ */
+&audio_ps {
+	status = "okay";
+};
+
+&i2s1_ps {
+	status = "okay";
+};
+
+&mca_ps {
+	status = "okay";
+};
+
+&audio {
+	apple,speaker-amps = <&spk_left>, <&spk_right>;
+	status = "okay";
 };
 
 &i2c1 {
@@ -80,4 +246,111 @@
 		compatible = "st,l3g4200d-gyro";
 		reg = <0x68>;
 	};
+};
+
+&spi3_ps {
+	status = "okay";
+};
+
+/*
+ * The digitizer's bus.  The configuration word and divider are the ones
+ * Project Cascadia found the Z2 to answer with (0x4000 with CPHA and CPOL).
+ */
+&spi3 {
+	apple,spi-config = <0x4018>;
+	apple,clkdiv = <4>;
+	status = "okay";
+
+	/*
+	 * ADT multi-touch@0 ("multi-touch,j1", Z2F13,3), the iPad 3's
+	 * controller.  GPIOs are port * 8 + pin: function-reset 231,
+	 * function-enable_cs 227, function-enable_download 230 (active low:
+	 * the Z2 answers only with it low at reset, and iBoot leaves it
+	 * high), ATTN 203.  One LDO, so hv and core are the same switch.
+	 * The driver wants a clock; the real one is the PMU's (pmuclk).
+	 * As on the iPad 3, the digitizer is portrait and the scanout
+	 * landscape, so x and y are swapped.
+	 */
+	touch@0 {
+		compatible = "apple,z2-multitouch";
+		reg = <0>;
+		spi-max-frequency = <5000000>;
+		hv-supply = <&touch_ldo>;
+		core-supply = <&touch_ldo>;
+		pmuclk-supply = <&touch_clk_en>;
+		reset-gpios = <&gpio 231 0>;
+		cs-gpios = <&gpio 227 0>;
+		irq-gpios = <&gpio 203 1>;
+		download-gpios = <&gpio 230 1>;
+		touchscreen-swapped-x-y;
+		clocks = <&refclk24mhz>;
+	};
+};
+
+/* The Wi-Fi chip's REG_ON powers the HSIC device on the PHY. */
+&otgphy {
+	hsic-supply = <&wlan_reg_on>;
+};
+
+/*
+ * EHCI: the BCM4334 Wi-Fi (0a5c:bd1a, the iPhone 5's and the iPad mini's
+ * radio) on HSIC port 2 (ADT usb-ehci0/wlan: port 2).  Its out-of-band
+ * lines from the ADT's wlan node: function-host_ready GPIO 11,
+ * function-device_ready GPIO 196.
+ */
+&ehci {
+	apple,hsic-ports = <0x2>;
+	status = "okay";
+
+	wifi: wifi@2 {
+		compatible = "usba5c,bd1a", "brcm,bcm4329-fmac";
+		reg = <2>;
+		apple,host-ready-gpios = <&gpio 11 0>;
+		apple,device-ready-gpios = <&gpio 196 0>;
+	};
+};
+
+&gpio {
+	/*
+	 * UART3, the Bluetooth chip's: the ADT's uart3 function-tx is pin 0
+	 * of port 0x0c and function-rts pin 2, so TX 96, RX 97, RTS 98,
+	 * CTS 99.
+	 */
+	uart3_pins: uart3-pins {
+		pins = "gpio96", "gpio97", "gpio98", "gpio99";
+		function = "periph";
+	};
+};
+
+&uart3_ps {
+	status = "okay";
+};
+
+/*
+ * Bluetooth, the BCM4334's UART half (ADT uart3/bluetooth,
+ * "bluetooth,n88", transport-speed 3 Mbaud): 24 MHz / 16 makes 1.5 Mbaud
+ * the fastest rate here.  function-power_enable is PMU GPIO 2,
+ * function-bt_wake SoC GPIO 5.
+ */
+&uart3 {
+	pinctrl-names = "default";
+	pinctrl-0 = <&uart3_pins>;
+	status = "okay";
+
+	bluetooth: bluetooth {
+		compatible = "apple,s5l-bcm4334-bt", "brcm,bcm4334-bt";
+		shutdown-gpios = <&pmu 2 0>;
+		device-wakeup-gpios = <&gpio 5 0>;
+		max-speed = <1500000>;
+		local-bd-address = [00 00 00 00 00 00];
+	};
+};
+
+&uart5_ps {
+	status = "okay";
+};
+
+/* The bq27540 gas gauge on UART5's HDQ. */
+&hdq {
+	status = "okay";
 };

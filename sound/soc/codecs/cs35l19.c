@@ -111,6 +111,9 @@ struct cs35l19 {
 	unsigned int slot_bytes;	/* TDM slot width in bytes, 2 or 4 */
 	bool provider;			/* drives the TDM frame */
 	bool actuator;			/* apple,actuator */
+	u8 vol_limit;			/* cirrus,volume-limit as a DIG_VOL code; 0: none */
+	struct snd_kcontrol_new vol_ctl;	/* this amp's "Speaker Volume" */
+	struct soc_mixer_control vol_mc;
 };
 
 /*
@@ -120,7 +123,8 @@ struct cs35l19 {
  * speaker in its limits. Linux has no speaker protection yet, so the gain
  * stays at 0 dB or below: a positive gain, however it got into the register,
  * becomes 0 dB, and the codes above +12 dB become the mute. An actuator's
- * gain stops at -6 dB instead.
+ * gain stops at -6 dB instead, and a board may give its speaker a lower top
+ * than 0 dB (cirrus,volume-limit).
  */
 static unsigned int cs35l19_safe_vol(struct cs35l19 *cs, unsigned int vol)
 {
@@ -131,6 +135,8 @@ static unsigned int cs35l19_safe_vol(struct cs35l19 *cs, unsigned int vol)
 		return CS35L19_VOL_MUTE;
 	if (cs->actuator && (vol == CS35L19_VOL_0DB || vol > CS35L19_ACT_VOL_MAX))
 		return CS35L19_ACT_VOL_MAX;
+	if (cs->vol_limit && (vol == CS35L19_VOL_0DB || vol > cs->vol_limit))
+		return cs->vol_limit;
 	return vol;
 }
 
@@ -504,6 +510,24 @@ static const struct snd_kcontrol_new cs35l19_act_controls[] = {
 			   cs35l19_volume_get, cs35l19_volume_put, cs35l19_vol_tlv),
 };
 
+/*
+ * Each amplifier gets its own copy of the control, so that its top can be
+ * the board's limit for that amplifier.
+ */
+static int cs35l19_component_probe(struct snd_soc_component *component)
+{
+	struct cs35l19 *cs = snd_soc_component_get_drvdata(component);
+	const struct snd_kcontrol_new *ctl = cs->actuator ? cs35l19_act_controls :
+							     cs35l19_controls;
+
+	cs->vol_ctl = *ctl;
+	cs->vol_mc = *(struct soc_mixer_control *)ctl->private_value;
+	if (cs->vol_limit)
+		cs->vol_mc.max = cs->vol_limit - 0x34;
+	cs->vol_ctl.private_value = (unsigned long)&cs->vol_mc;
+	return snd_soc_add_component_controls(component, &cs->vol_ctl, 1);
+}
+
 static const struct snd_kcontrol_new cs35l19_haptics_switch =
 	SOC_DAPM_SINGLE_VIRT("Switch", 1);
 
@@ -609,8 +633,7 @@ static struct snd_soc_dai_driver cs35l19_dai = {
 };
 
 static const struct snd_soc_component_driver cs35l19_component = {
-	.controls = cs35l19_controls,
-	.num_controls = ARRAY_SIZE(cs35l19_controls),
+	.probe = cs35l19_component_probe,
 	.dapm_widgets = cs35l19_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(cs35l19_widgets),
 	.dapm_routes = cs35l19_routes,
@@ -620,8 +643,7 @@ static const struct snd_soc_component_driver cs35l19_component = {
 };
 
 static const struct snd_soc_component_driver cs35l19_act_component = {
-	.controls = cs35l19_act_controls,
-	.num_controls = ARRAY_SIZE(cs35l19_act_controls),
+	.probe = cs35l19_component_probe,
 	.dapm_widgets = cs35l19_act_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(cs35l19_act_widgets),
 	.dapm_routes = cs35l19_act_routes,
@@ -644,6 +666,7 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
 	struct cs35l19 *cs;
+	u32 limit;
 	u8 id[3];
 	int ret, n;
 
@@ -662,6 +685,11 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	cs->actuator = of_property_read_bool(dev->of_node, "apple,actuator");
 	cs->independent_reset = of_property_read_bool(dev->of_node,
 						      "cirrus,independent-reset");
+	/* steps of 0.5 dB from -102 dB; 204 is 0 dB, the top without a limit */
+	if (!cs->actuator &&
+	    !of_property_read_u32(dev->of_node, "cirrus,volume-limit", &limit) &&
+	    limit < 0xcc)
+		cs->vol_limit = 0x34 + limit;
 	i2c_set_clientdata(client, cs);
 
 	cs->regmap = devm_regmap_init_i2c(client, &cs35l19_regmap);

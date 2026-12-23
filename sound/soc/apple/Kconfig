@@ -78,7 +78,7 @@ config SND_SOC_APPLE_J120_SPEAKERS
 endmenu
 
 config SND_SOC_APPLE_S5L_AUDIO
-	tristate "iPad mini 1, iPad 2, iPad 3 and iPhone 5 audio (Apple A5/A5X/A6, CDMA)"
+	tristate "iPad mini 1, iPad 2, iPad 3, iPad 4 and iPhone 5 audio (Apple A5/A5X/A6/A6X, CDMA)"
 	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on COMMON_CLK && I2C
 	select SND_SOC_CS35L19
