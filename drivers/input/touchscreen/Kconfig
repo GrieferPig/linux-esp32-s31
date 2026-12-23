@@ -1427,10 +1427,20 @@ config TOUCHSCREEN_HIMAX_HX83112B
 	  To compile this driver as a module, choose M here: the
 	  module will be called himax_hx83112b.
 
-config TOUCHSCREEN_APPLE_Z2
-	tristate "Apple Z2 multi-touch (Cypress/Broadcom) via SPI"
+config TOUCHSCREEN_APPLE_Z2_S5L
+	tristate "Apple Z2 multi-touch on the 32-bit S5L SoCs"
+	depends on ARCH_APPLE_S5L || COMPILE_TEST
 	depends on SPI && OF
 	depends on FW_LOADER
 	select INPUT_MT
-	default y
+	default ARCH_APPLE_S5L
+	help
+	  Say Y here for the multi-touch panel of the A5 to A6X iPhones and
+	  iPads (iPad 2, iPad mini 1, iPhone 5 and their siblings).
+
+	  The A7 and later devices use TOUCHSCREEN_APPLE_Z2, a separate
+	  driver.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called apple-z2-s5l.
 endif

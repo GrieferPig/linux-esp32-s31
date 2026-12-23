@@ -1943,7 +1943,7 @@ static DEFINE_SIMPLE_DEV_PM_OPS(hx_touch_pm_ops, hx_touch_suspend, hx_touch_resu
 
 static struct spi_driver hx_touch_spi_driver = {
     .driver = {
-        .name = "apple-z2",
+        .name = "apple-z2-s5l",
         .of_match_table = of_match_ptr(hx_touch_of_match),
         .pm = pm_sleep_ptr(&hx_touch_pm_ops),
     },

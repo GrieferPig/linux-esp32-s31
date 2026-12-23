@@ -357,7 +357,7 @@
 		 * Its 32 kHz clock is the D1881's GPIO 0 (the ADT's
 		 * function-clock_enable) and its power the D1881's LDO 15 and
 		 * LDO 19, both of which the pmu node below exposes; the driver
-		 * (apple-z2.c) turns them on in that order and waits before the
+		 * (apple-z2-s5l.c) turns them on in that order and waits before the
 		 * reset.  docs/n94-bringup.md.
 		 */
 		spi1: spi@2100000 {
