@@ -1565,6 +1565,16 @@ config SND_SOC_MAX98721
 	  amplifier, as used in the Apple iPad Air 2. It is driven as a TDM
 	  consumer with the register map of the MAX98925.
 
+config SND_SOC_MAX98728
+	tristate "Maxim MAX98728 speaker amplifier"
+	depends on I2C
+	select REGMAP_I2C
+	help
+	  Enable support for the Maxim MAX98728 I2C smart speaker amplifier
+	  as used in the Apple iPad Air 3 (J217) and other A12 iPads. The
+	  driver accepts DT-supplied TDM, signal path, protection, and speaker
+	  tuning tables over a 16-bit big-endian register interface.
+
 config SND_SOC_MAX98925
 	tristate
 	depends on I2C
