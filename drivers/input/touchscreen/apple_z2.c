@@ -388,6 +388,7 @@ struct apple_z2 {
 	int runtime_error;
 	struct work_struct resume_work;
 	bool boot_due;		/* resumed: boot once every device is back */
+	bool resume_irq_due;	/* resumed without reset: re-enable IRQ in complete() */
 	unsigned int rearm_attempts;
 	unsigned int control_reads;
 	unsigned long control_since;
@@ -1391,9 +1392,14 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 			return error;
 		apple_z2_post_z2_xfer_delay(z2);
 		error = apple_z2_j171a_result_length(z2, &pkt_len);
-		if (error)
-			return error;
+		if (!error)
+			break;
+		dev_dbg(&z2->spidev->dev,
+			"j171a length query %u failed (%d): %*ph\n",
+			queries, error, APPLE_Z2_CMD_SIZE, z2->rx_buf);
 	} while (--queries);
+	if (error)
+		return error;
 
 	/*
 	 * An idle reply opens a data phase too. Without it the controller
@@ -2750,42 +2756,52 @@ static int apple_z2_j172_init_writes_locked(struct apple_z2 *z2)
 	if (apple_z2_is_j71b(z2) && status == 2 && !len)
 		return apple_z2_advance_protocol(z2, APPLE_Z2_STATE_RUNTIME,
 						 APPLE_Z2_STATE_REPORTS_READY);
-	if (status || len != sizeof(rep9d))
-		return -EPROTO;
+	if (apple_z2_is_j171a(z2) && status == 2 && !len) {
+		/* J217 (K1F19,5) reports 0x9d as unsupported; continue to 0xbf. */
+	} else {
+		if (status || len != sizeof(rep9d))
+			return -EPROTO;
 
-	error = apple_z2_write_report_locked(z2, 0x9d, rep9d,
-					     sizeof(rep9d), "j172-9d-1");
-	if (error)
-		return error;
-	usleep_range(50500, 50700);
-	error = apple_z2_write_report_locked(z2, 0x9d, rep9d,
-					     sizeof(rep9d), "j172-9d-2");
-	if (error)
-		return error;
+		error = apple_z2_write_report_locked(z2, 0x9d, rep9d,
+						     sizeof(rep9d), "j172-9d-1");
+		if (error)
+			return error;
+		usleep_range(50500, 50700);
+		error = apple_z2_write_report_locked(z2, 0x9d, rep9d,
+						     sizeof(rep9d), "j172-9d-2");
+		if (error)
+			return error;
+	}
 
 	error = apple_z2_read_report_info_locked(z2, 0xbf, &status, &len,
 						 "bf");
 	if (error)
 		return error;
-	if (status || len != sizeof(repbf))
-		return -EPROTO;
-	/*
-	 * The iPad 8 writes back the mode its firmware reports. On J320
-	 * (K1F18,4), the firmware boots with tap-to-wake standby mode
-	 * (9d 31 09 00, bit 12 set), so writing back the reported mode
-	 * leaves scanning parked in standby; write the active touch mode
-	 * (9d 81 09 00) as on J172.
-	 */
-	if (z2->info->keep_reported_mode) {
-		error = apple_z2_read_report_locked(z2, 0xbf, len, "bf-read");
+	if (apple_z2_is_j171a(z2) && status == 2 && !len) {
+		/* J217 (K1F19,5) may also omit 0xbf; continue to 0xaf. */
+	} else {
+		if (status || len != sizeof(repbf))
+			return -EPROTO;
+		/*
+		 * The iPad 8 writes back the mode its firmware reports. On J320
+		 * (K1F18,4), the firmware boots with tap-to-wake standby mode
+		 * (9d 31 09 00, bit 12 set), so writing back the reported mode
+		 * leaves scanning parked in standby; write the active touch mode
+		 * (9d 81 09 00) as on J172.
+		 */
+		if (z2->info->keep_reported_mode) {
+			error = apple_z2_read_report_locked(z2, 0xbf, len, "bf-read");
+			if (error)
+				return error;
+			memcpy(repbf, z2->rx_buf + 3, sizeof(repbf));
+			dev_dbg(&z2->spidev->dev, "bf-mode %*ph\n",
+				(int)sizeof(repbf), repbf);
+		}
+		error = apple_z2_write_report_locked(z2, 0xbf, repbf,
+						     sizeof(repbf), "j172-bf");
 		if (error)
 			return error;
-		memcpy(repbf, z2->rx_buf + 3, sizeof(repbf));
 	}
-	error = apple_z2_write_report_locked(z2, 0xbf, repbf,
-					     sizeof(repbf), "j172-bf");
-	if (error)
-		return error;
 
 	error = apple_z2_read_report_info_locked(z2, 0xaf, &status, &len,
 						 "af");
@@ -7182,6 +7198,18 @@ static int apple_z2_suspend(struct device *dev)
 	/* A controller still booting from the last resume stops first */
 	cancel_work_sync(&z2->resume_work);
 	apple_z2_cancel_runtime_stop(z2);
+	/*
+	 * J171a/J217 keeps touch supplies powered across s2idle; leave the
+	 * controller booted to avoid the multi-second SPI firmware upload
+	 * on every resume.
+	 */
+	if (apple_z2_is_j171a(z2) && z2->booted) {
+		mutex_lock(&z2->io_lock);
+		apple_z2_irq_off(z2);
+		mutex_unlock(&z2->io_lock);
+		apple_z2_release_contacts(z2);
+		return 0;
+	}
 	apple_z2_stop(z2);
 
 	return 0;
@@ -7230,6 +7258,11 @@ static int apple_z2_resume(struct device *dev)
 		return apple_z2_d21_resume(dev);
 	z2->stopping = false;
 	z2->recovering = false;
+	if (apple_z2_is_j171a(z2) && z2->booted) {
+		z2->boot_due = false;
+		z2->resume_irq_due = true;
+		return 0;
+	}
 	z2->boot_due = true;
 	return 0;
 }
@@ -7241,6 +7274,13 @@ static void __maybe_unused apple_z2_complete(struct device *dev)
 
 	if (apple_z2_spi_uses_d21_backend(to_spi_device(dev))) {
 		apple_z2_d21_complete(dev);
+		return;
+	}
+	if (z2->resume_irq_due) {
+		z2->resume_irq_due = false;
+		mutex_lock(&z2->io_lock);
+		apple_z2_irq_on(z2);
+		mutex_unlock(&z2->io_lock);
 		return;
 	}
 	if (!z2->boot_due)
