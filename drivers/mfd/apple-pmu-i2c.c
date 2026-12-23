@@ -282,12 +282,12 @@ static int apple_pmu_gpio_get(struct gpio_chip *gc, unsigned int n)
     return ret ? ret : !!(cfg & D1946_GPIO_LEVEL);
 }
 
-static void apple_pmu_gpio_set(struct gpio_chip *gc, unsigned int n, int val)
+static int apple_pmu_gpio_set(struct gpio_chip *gc, unsigned int n, int val)
 {
     struct apple_pmu_gpio *g = gpiochip_get_data(gc);
 
-    regmap_update_bits(g->pmu->regmap, g->cfg_base + n, D1946_GPIO_LEVEL,
-                       val ? D1946_GPIO_LEVEL : 0);
+    return regmap_update_bits(g->pmu->regmap, g->cfg_base + n, D1946_GPIO_LEVEL,
+                              val ? D1946_GPIO_LEVEL : 0);
 }
 
 /* The output configuration the device tree gives pin n, or 0 for none. */
@@ -323,8 +323,7 @@ static int apple_pmu_gpio_direction_output(struct gpio_chip *gc, unsigned int n,
         return regmap_write(g->pmu->regmap, g->cfg_base + n,
                             out | (val ? D1946_GPIO_LEVEL : 0));
     }
-    apple_pmu_gpio_set(gc, n, val);
-    return 0;
+    return apple_pmu_gpio_set(gc, n, val);
 }
 
 static int apple_pmu_gpio_direction_input(struct gpio_chip *gc, unsigned int n)
