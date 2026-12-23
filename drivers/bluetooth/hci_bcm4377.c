@@ -15,6 +15,7 @@
 #include <linux/msi.h>
 #include <linux/of.h>
 #include <linux/pci.h>
+#include <linux/suspend.h>
 #include <linux/printk.h>
 
 #include <linux/unaligned.h>
@@ -2494,8 +2495,11 @@ static int bcm4377_suspend(struct device *dev)
 	if (ret)
 		return ret;
 
-	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
-		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	if (pm_suspend_target_state != PM_SUSPEND_TO_IDLE) {
+		iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
+			  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+		ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	}
 
 	return 0;
 }
@@ -2505,8 +2509,16 @@ static int bcm4377_resume(struct device *dev)
 	struct pci_dev *pdev = to_pci_dev(dev);
 	struct bcm4377_data *bcm4377 = pci_get_drvdata(pdev);
 
+	/*
+	 * During s2idle we skipped QUIESCE above, leaving sleep_ctl at AWAKE.
+	 * Ensure UNQUIESCE+AWAKE are flushed before sending resume HCI commands.
+	 */
 	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
 		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_AWAKE,
+		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	ioread32(bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+	usleep_range(5000, 10000);
 
 	return hci_resume_dev(bcm4377->hdev);
 }
