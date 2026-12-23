@@ -61,6 +61,7 @@ struct apple_pmgr_ps {
 	bool manual_pm;
 	/* The boot loader leaves the domain's bus disabled; see bus_enable() */
 	bool bus_enable;
+	bool retain; /* apple,no-auto-pm: inherited state is read-only */
 	/* Read the reset back; checked on the A10X only so far */
 	bool verify_reset;
 };
@@ -168,6 +169,17 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 	int ret;
 
 	spin_lock_irqsave(&ps->lock, flags);
+	if (ps->retain) {
+		ret = regmap_read(ps->regmap, ps->offset, &reg);
+		if (!ret && FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) != APPLE_PMGR_PS_ACTIVE) {
+			dev_err(ps->dev,
+				"PS %s: retained domain is off (%08x), not powering on\n",
+				ps->name, reg);
+			ret = -EPERM;
+		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		return ret;
+	}
 
 	/*
 	 * A domain held in reset is not powered on for its bus to stay
@@ -211,6 +223,9 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 	unsigned long flags;
 	int ret;
 
+	if (ps->retain)
+		return -EBUSY;
+
 	spin_lock_irqsave(&ps->lock, flags);
 	ret = apple_pmgr_ps_set(ps, APPLE_PMGR_PS_PWRGATE, false);
 	spin_unlock_irqrestore(&ps->lock, flags);
@@ -229,6 +244,8 @@ static int apple_pmgr_clk_enable(struct clk_hw *hw)
 	/* Preserve firmware state when the provider is already acquired. */
 	if (apple_pmgr_ps_is_active(ps))
 		ret = 0;
+	else if (ps->retain)
+		ret = -EPERM;
 	else
 		ret = apple_pmgr_ps_set(ps, APPLE_PMGR_PS_ACTIVE, false);
 	spin_unlock_irqrestore(&ps->lock, flags);
@@ -242,6 +259,9 @@ static void apple_pmgr_clk_disable(struct clk_hw *hw)
 	struct apple_pmgr_ps *ps = gate->ps;
 	unsigned long flags;
 	int ret;
+
+	if (ps->retain)
+		return;
 
 	spin_lock_irqsave(&ps->lock, flags);
 	ret = apple_pmgr_ps_set(ps, gate->off_state, false);
@@ -292,6 +312,12 @@ static int apple_pmgr_reset_assert(struct reset_controller_dev *rcdev, unsigned 
 	unsigned long flags;
 	int ret;
 
+	if (ps->retain) {
+		dev_err(ps->dev, "PS 0x%x: reset refused on a retained domain\n",
+			ps->offset);
+		return -EPERM;
+	}
+
 	spin_lock_irqsave(&ps->lock, flags);
 
 	if (ps->genpd.status == GENPD_STATE_OFF)
@@ -319,6 +345,12 @@ static int apple_pmgr_reset_deassert(struct reset_controller_dev *rcdev, unsigne
 	struct apple_pmgr_ps *ps = rcdev_to_apple_pmgr_ps(rcdev);
 	unsigned long flags;
 	int ret;
+
+	if (ps->retain) {
+		dev_err(ps->dev, "PS 0x%x: reset refused on a retained domain\n",
+			ps->offset);
+		return -EPERM;
+	}
 
 	spin_lock_irqsave(&ps->lock, flags);
 
@@ -418,6 +450,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 		return ret;
 	}
 
+	ps->retain = of_property_read_bool(node, "apple,no-auto-pm");
 	clock_only = of_property_read_bool(node, "apple,clock-gate-only");
 	if (!clock_only) {
 		/*
@@ -432,7 +465,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	}
 
 	ret = of_property_read_u32(node, "apple,min-state", &ps->min_state);
-	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE)
+	if (ret == 0 && ps->min_state <= APPLE_PMGR_PS_ACTIVE && !ps->retain)
 		regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_PS_MIN,
 				   FIELD_PREP(APPLE_PMGR_PS_MIN, ps->min_state));
 
@@ -440,7 +473,25 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->manual_pm = of_property_read_bool(node, "apple,manual-pm");
 	ps->bus_enable = !clock_only &&
 			 of_property_read_bool(node, "apple,bus-enable");
-	if (!clock_only && of_property_read_bool(node, "apple,always-on")) {
+	if (ps->retain) {
+		u32 inherited;
+
+		ret = regmap_read(regmap, ps->offset, &inherited);
+		if (ret)
+			return ret;
+		active = FIELD_GET(APPLE_PMGR_PS_ACTUAL, inherited) ==
+			 APPLE_PMGR_PS_ACTIVE;
+		if (active)
+			dev_info(dev,
+				 "PMGR %s retained @%x reg=%08x: no AUTO, never written\n",
+				 name, ps->offset, inherited);
+		else
+			dev_err(dev,
+				"PMGR %s retained @%x reg=%08x is off: left untouched, not always-on\n",
+				name, ps->offset, inherited);
+	}
+	if (!clock_only && of_property_read_bool(node, "apple,always-on") &&
+	    (!ps->retain || active)) {
 		ps->genpd.flags |= GENPD_FLAG_ALWAYS_ON;
 		if (!active) {
 			u32 boot_state = 0;
@@ -471,7 +522,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	 * the provider. If that fails the domain is left and registered as it
 	 * was found, which is what happened before this was done at all.
 	 */
-	if (ps->bus_enable && active) {
+	if (ps->bus_enable && active && !ps->retain) {
 		unsigned long flags;
 
 		spin_lock_irqsave(&ps->lock, flags);
@@ -485,7 +536,7 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	}
 
 	/* Turn on auto-PM if the domain is already on */
-	if (active)
+	if (active && !ps->retain)
 		regmap_update_bits(regmap, ps->offset, APPLE_PMGR_FLAGS | APPLE_PMGR_AUTO_ENABLE,
 				   ps->manual_pm ? 0 : APPLE_PMGR_AUTO_ENABLE);
 

@@ -629,6 +629,7 @@
 		#reset-cells = <0>;
 		label = "sep";
 		apple,always-on; /* Locked on */
+		apple,no-auto-pm; /* sepOS owns its power state once booted */
 	};
 
 	ps_venc_pipe: power-controller@21000 {

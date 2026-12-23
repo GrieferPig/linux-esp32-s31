@@ -1,0 +1,25 @@
+What:		/sys/class/misc/sep-bio/sensor_present
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only and non-blocking. Returns 1 when the attached
+		biometric engine reports a prepared, powered sensor and a ready
+		service with no blocked ART SAVE, 0 otherwise, or -EBUSY if an
+		exclusive /dev/sep-bio ioctl is currently in progress. Reading
+		this file does not wait, abort pending SEP work, consume events,
+		claim the device or start a scan.
+		This mirrors sensor_present in SEP_BIO_GET_INFO. It does not
+		indicate that enrolment is supported or that a finger is enrolled.
+
+What:		/sys/class/misc/sep-bio/enroll_capacity
+Date:		December 2026
+Contact:	https://github.com/OrchardLinux/linux
+Description:
+		Read-only and non-blocking. Maximum number of identities
+		permitted for enrolment in the current biometric context, in
+		decimal, 0 when enrolment is blocked (including when T7000
+		no-iOS consent has not been granted or a required store has not
+		been restored), or -EBUSY if an exclusive /dev/sep-bio ioctl is
+		in progress. Mirrors capacity in SEP_BIO_GET_INFO. This is an
+		upper bound. It does not expose the number of enrolled
+		identities or guarantee room for another one.

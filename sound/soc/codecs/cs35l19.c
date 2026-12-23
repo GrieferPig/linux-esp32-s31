@@ -22,6 +22,14 @@
  * On the iPad mini 2 the SoC is a consumer of the TDM frame: one amp drives
  * it from MCLK, and the other reads it. The link says which one, by the
  * clock provider flags of that amp's endpoint.
+ *
+ * The iPhone 6s and 6s Plus have a second one for the Taptic Engine, a
+ * linear resonant actuator (apple,actuator), on the speaker's TDM frame.
+ * iOS keeps it in its limits with the amp's voltage and current sense,
+ * which Linux does not read. Here its gain stops at -6 dB, and its path
+ * has a "Haptics" switch, off by default. Run time and duty are bounded
+ * where the samples pass, in the MCA driver (apple/s8000-mca.c), since a
+ * sound server keeps the stream running whether the actuator plays or not.
  */
 
 #include <linux/clk.h>
@@ -70,6 +78,9 @@
 #define CS35L19_VOL_0DB		0x00
 #define CS35L19_CFG_LEN		20
 
+#define CS35L19_ACT_VOL_MAX	0xf4	/* -6 dB */
+#define CS35L19_ACT_VOL_DEFAULT	0xd8	/* -20 dB */
+
 /* The ADT's speaker-config for P105AP, the same for both amps. */
 static const u8 cs35l19_default_cfg[CS35L19_CFG_LEN] = {
 	0xff, 0x26, 0x02, 0x70, 0x6a, 0x80, 0x30, 0x1e, 0x02, 0x04,
@@ -79,7 +90,7 @@ static const u8 cs35l19_default_cfg[CS35L19_CFG_LEN] = {
 struct cs35l19 {
 	struct device *dev;
 	struct regmap *regmap;
-	struct clk *mclk;
+	struct clk *mclk;		/* held while the amp is powered */
 	struct gpio_desc *reset;
 	struct gpio_desc *keepalive;
 	struct delayed_work alive_work;
@@ -93,6 +104,7 @@ struct cs35l19 {
 	unsigned int slot;		/* TDM slot index */
 	unsigned int slot_bytes;	/* TDM slot width in bytes, 2 or 4 */
 	bool provider;			/* drives the TDM frame */
+	bool actuator;			/* apple,actuator */
 };
 
 /*
@@ -101,15 +113,18 @@ struct cs35l19 {
  * protection (the amp's V/I sense, read back on the serial port) keeps the
  * speaker in its limits. Linux has no speaker protection yet, so the gain
  * stays at 0 dB or below: a positive gain, however it got into the register,
- * becomes 0 dB, and the codes above +12 dB become the mute.
+ * becomes 0 dB, and the codes above +12 dB become the mute. An actuator's
+ * gain stops at -6 dB instead.
  */
-static unsigned int cs35l19_safe_vol(unsigned int vol)
+static unsigned int cs35l19_safe_vol(struct cs35l19 *cs, unsigned int vol)
 {
 	vol &= 0xff;
 	if (vol > CS35L19_VOL_0DB && vol < CS35L19_VOL_MUTE)
-		return CS35L19_VOL_0DB;
-	if (vol >= CS35L19_VOL_MUTE && vol < 0x34)
+		vol = CS35L19_VOL_0DB;
+	else if (vol >= CS35L19_VOL_MUTE && vol < 0x34)
 		return CS35L19_VOL_MUTE;
+	if (cs->actuator && (vol == CS35L19_VOL_0DB || vol > CS35L19_ACT_VOL_MAX))
+		return CS35L19_ACT_VOL_MAX;
 	return vol;
 }
 
@@ -257,7 +272,7 @@ static int cs35l19_power_on(struct cs35l19 *cs)
 	regmap_write(map, CS35L19_RX_SPLY, 0x80);
 	regmap_write(map, CS35L19_RX_ALIVE, 0x80);
 
-	return regmap_write(map, CS35L19_DIG_VOL, cs35l19_safe_vol(vol));
+	return regmap_write(map, CS35L19_DIG_VOL, cs35l19_safe_vol(cs, vol));
 }
 
 static void cs35l19_power_off(struct cs35l19 *cs)
@@ -277,7 +292,7 @@ static void cs35l19_power_off(struct cs35l19 *cs)
 	usleep_range(1000, 2000);
 	regmap_write(map, CS35L19_PWRCTL1, 0x87);
 	usleep_range(4000, 5000);
-	regmap_write(map, CS35L19_DIG_VOL, cs35l19_safe_vol(vol));
+	regmap_write(map, CS35L19_DIG_VOL, cs35l19_safe_vol(cs, vol));
 }
 
 static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
@@ -285,39 +300,46 @@ static int cs35l19_amp_event(struct snd_soc_dapm_widget *w,
 {
 	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
 	struct cs35l19 *cs = snd_soc_component_get_drvdata(component);
+	struct clk *mclk;
 	int ret;
 
 	switch (event) {
 	case SND_SOC_DAPM_PRE_PMU:
 		/*
-		 * Looked up here, not at probe: MCLK's provider is the sound
-		 * card's own driver, which waits for this one to probe.
+		 * Taken for each power-up, not held from probe: MCLK's provider
+		 * is the MCA, which can be unbound and bound again while this
+		 * driver stays bound, and a clock kept across that only fails.
 		 */
-		if (!cs->mclk) {
-			struct clk *mclk = devm_clk_get(cs->dev, "mclk");
-
-			if (IS_ERR(mclk))
-				return dev_err_probe(cs->dev, PTR_ERR(mclk), "no MCLK\n");
-			cs->mclk = mclk;
-		}
-		ret = clk_prepare_enable(cs->mclk);
-		if (ret)
+		mclk = clk_get(cs->dev, "mclk");
+		if (IS_ERR(mclk))
+			return dev_err_probe(cs->dev, PTR_ERR(mclk), "no MCLK\n");
+		ret = clk_prepare_enable(mclk);
+		if (ret) {
+			clk_put(mclk);
 			return ret;
+		}
 		cs35l19_alive_start(cs);
 		ret = cs35l19_power_on(cs);
 		if (ret) {
 			cs35l19_alive_stop(cs);
-			clk_disable_unprepare(cs->mclk);
+			clk_disable_unprepare(mclk);
+			clk_put(mclk);
 			return ret;
 		}
+		cs->mclk = mclk;
 		schedule_delayed_work(&cs->watch_work,
 				      msecs_to_jiffies(CS35L19_WATCH_MS));
 		return 0;
 	case SND_SOC_DAPM_POST_PMD:
+		/* DAPM powers a widget down even when its power-up failed */
+		if (!cs->mclk)
+			return 0;
 		cancel_delayed_work_sync(&cs->watch_work);
 		cs35l19_power_off(cs);
 		cs35l19_alive_stop(cs);
 		clk_disable_unprepare(cs->mclk);
+		clk_put(cs->mclk);
+		cs->mclk = NULL;
 		return 0;
 	}
 	return 0;
@@ -342,8 +364,33 @@ static const struct snd_soc_dapm_widget cs35l19_widgets[] = {
 	SND_SOC_DAPM_OUTPUT("SPK"),
 };
 
+/* -102 dB (0x34) up to the actuator's -6 dB (0xf4) */
+static const struct snd_kcontrol_new cs35l19_act_controls[] = {
+	SOC_SINGLE_RANGE_TLV("Speaker Volume", CS35L19_DIG_VOL, 0, 0x34,
+			     CS35L19_ACT_VOL_MAX, 0, cs35l19_vol_tlv),
+};
+
+static const struct snd_kcontrol_new cs35l19_haptics_switch =
+	SOC_DAPM_SINGLE_VIRT("Switch", 1);
+
 static const struct snd_soc_dapm_route cs35l19_routes[] = {
 	{ "AMP", NULL, "SDIN" },
+	{ "SPK", NULL, "AMP" },
+};
+
+static const struct snd_soc_dapm_widget cs35l19_act_widgets[] = {
+	SND_SOC_DAPM_AIF_IN("SDIN", "Playback", 0, SND_SOC_NOPM, 0, 0),
+	SND_SOC_DAPM_SWITCH("Haptics", SND_SOC_NOPM, 0, 0,
+			    &cs35l19_haptics_switch),
+	SND_SOC_DAPM_OUT_DRV_E("AMP", SND_SOC_NOPM, 0, 0, NULL, 0,
+			       cs35l19_amp_event,
+			       SND_SOC_DAPM_PRE_PMU | SND_SOC_DAPM_POST_PMD),
+	SND_SOC_DAPM_OUTPUT("SPK"),
+};
+
+static const struct snd_soc_dapm_route cs35l19_act_routes[] = {
+	{ "Haptics", "Switch", "SDIN" },
+	{ "AMP", NULL, "Haptics" },
 	{ "SPK", NULL, "AMP" },
 };
 
@@ -438,6 +485,17 @@ static const struct snd_soc_component_driver cs35l19_component = {
 	.endianness = 1,
 };
 
+static const struct snd_soc_component_driver cs35l19_act_component = {
+	.controls = cs35l19_act_controls,
+	.num_controls = ARRAY_SIZE(cs35l19_act_controls),
+	.dapm_widgets = cs35l19_act_widgets,
+	.num_dapm_widgets = ARRAY_SIZE(cs35l19_act_widgets),
+	.dapm_routes = cs35l19_act_routes,
+	.num_dapm_routes = ARRAY_SIZE(cs35l19_act_routes),
+	.use_pmdown_time = 1,
+	.endianness = 1,
+};
+
 static const struct regmap_config cs35l19_regmap = {
 	.reg_bits = 8,
 	.val_bits = 8,
@@ -464,6 +522,7 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	cs->slot_bytes = 4;
 	INIT_DELAYED_WORK(&cs->alive_work, cs35l19_alive);
 	INIT_DELAYED_WORK(&cs->watch_work, cs35l19_watch);
+	cs->actuator = of_property_read_bool(dev->of_node, "apple,actuator");
 	i2c_set_clientdata(client, cs);
 
 	cs->regmap = devm_regmap_init_i2c(client, &cs35l19_regmap);
@@ -499,9 +558,20 @@ static int cs35l19_i2c_probe(struct i2c_client *client)
 	ret = regmap_read(cs->regmap, CS35L19_REV_ID, &cs->rev);
 	if (ret)
 		return ret;
-	dev_info(dev, "CS35L%s revision %02x\n", id[1] == 0xa2 ? "21" : "19", cs->rev);
+	dev_info(dev, "CS35L%s revision %02x%s\n", id[1] == 0xa2 ? "21" : "19",
+		 cs->rev, cs->actuator ? ", actuator" : "");
 
-	return devm_snd_soc_register_component(dev, &cs35l19_component,
+	if (cs->actuator) {
+		/* start low; the control and power-on keep it under the cap */
+		ret = regmap_write(cs->regmap, CS35L19_DIG_VOL,
+				   CS35L19_ACT_VOL_DEFAULT);
+		if (ret)
+			return ret;
+	}
+
+	return devm_snd_soc_register_component(dev, cs->actuator ?
+					       &cs35l19_act_component :
+					       &cs35l19_component,
 					       &cs35l19_dai, 1);
 }
 
