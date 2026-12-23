@@ -125,6 +125,9 @@
 		arm,full-line-zero-disable;
 		arm,dynamic-clock-gating = <1>;
 		arm,standby-mode = <0>;
+		prefetch-data = <1>;
+		prefetch-instr = <1>;
+		arm,prefetch-offset = <5>;
 		status = "okay";
 	};
 
@@ -337,11 +340,24 @@
 			status = "disabled";
 		};
 
+		/*
+		 * EHCI's companion for its port 1, the dock port when the OTG
+		 * PHY is handed to the host side (usb-complex USB_CTL bit 0,
+		 * as iOS's AppleS5L8930XUSBArbitrator does for a host cable;
+		 * the PHY's otg_role in sysfs): full- and low-speed devices
+		 * end up here.  ADT usb-ohci0 / usb-ohci0-port1.  <&otgphy 2>
+		 * switches its PMGR state on and nothing else: on the host
+		 * PHY (<&otgphy 1>) it would keep that one powered, and
+		 * unbinding EHCI would no longer power-cycle an HSIC Wi-Fi
+		 * chip.
+		 */
 		ohci0: usb@6500000 {
 			compatible = "apple,s5l8940x-ohci", "generic-ohci";
 			reg = <0x6500000 0x10000>;
 			interrupts = <13>;
-			status = "disabled";
+			phys = <&otgphy 2>;
+			phy-names = "usb";
+			status = "okay";
 		};
 
 		ohci1: usb@6600000 {

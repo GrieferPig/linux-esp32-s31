@@ -50,20 +50,6 @@
 		pins = "gpio40", "gpio41", "gpio42", "gpio43";
 		function = "periph";
 	};
-
-	/* The cameras' clock pins, 69 rear and 71 front (the ADT's isp
-	 * function-sensor_extclk and _extclk2, GPIO 0x805 and 0x807): the
-	 * sensors' clocks while the ISP runs, plain outputs driven low
-	 * otherwise. */
-	camera_clk_pins: camera-clk-pins {
-		pins = "gpio69", "gpio71";
-		function = "periph";
-	};
-
-	camera_clk_idle: camera-clk-idle {
-		pins = "gpio69", "gpio71";
-		function = "gpio";
-	};
 };
 
 &spi1 {
@@ -113,26 +99,6 @@
 		apple,host-ready-gpios = <&gpio 50 0>;
 		apple,device-ready-gpios = <&gpio 51 0>;
 	};
-};
-
-/* EHCI's companion for its port 1, the Lightning port when the OTG PHY is
- * handed to the host side (usb-complex USB_CTL bit 0, as iOS's
- * AppleS5L8930XUSBArbitrator does for a host cable): full- and low-speed
- * devices -- USB-serial chips among them -- end up here.  ADT usb-ohci0 /
- * usb-ohci0-port1.  <&otgphy 2> switches its PMGR state on and nothing
- * else: on the host PHY (<&otgphy 1>) it would keep that one powered, and
- * `wifi reset`, which powers the Wi-Fi chip off by unbinding EHCI, would no
- * longer power-cycle it. */
-&ohci0 {
-	phys = <&otgphy 2>;
-	phy-names = "usb";
-	status = "okay";
-};
-
-&l2 {
-	prefetch-data = <1>;
-	prefetch-instr = <1>;
-	arm,prefetch-offset = <5>;
 };
 
 &soc {
@@ -217,50 +183,29 @@
 		apple,nco-reference-hz = <342000000>;
 		apple,speaker-amps = <&spk_left>, <&spk_right>;
 	};
+};
 
-	/*
-	 * The cameras (drivers/media/platform/apple/apple-h4isp.c): the
-	 * same H4 ISP as the iPad 2's at the same place (ADT isp,s5l8940x,
-	 * IRQ 7; its IOMMU dart-rt, the second window, IRQ 117; clock 298,
-	 * gates 110 and 111), with other sensors: 0x5690 on channel 0 (rear,
-	 * 5 MP, with a focus actuator) and 0x9760 on channel 1 (front), the
-	 * IDs of iOS's MediaToolbox P105/CameraSetup.plist, sensor type 11.
-	 * "ps" is HPERF-ISP's register once more, for the ISP's reset, a
-	 * pulse on its bit 31 (function-device_reset).  The sensors' enables
-	 * (function-sensor_shutdown and _2, GPIO 0x804 and 0x806): both
-	 * active high, unlike the iPad 2's front -- found on the iPad: with
-	 * the front's active low the firmware saw no sensor until the driver
-	 * flipped it, as iOS does (ISP_InitialSensorDetection).
-	 */
-	isp: isp@a000000 {
-		compatible = "apple,s5l8940x-isp";
-		reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
-		      <0xf101048 0x4>;
-		reg-names = "isp", "dart", "ps";
-		interrupts = <7>, <117>;
-		interrupt-names = "isp", "dart";
-		clocks = <&isp_ps>;
-		vdd-supply = <&camera_ldo>;
-		focus-supply = <&focus_ldo>;
-		pinctrl-names = "active", "idle";
-		pinctrl-0 = <&camera_clk_pins>;
-		pinctrl-1 = <&camera_clk_idle>;
-		rear-enable-gpios = <&gpio 68 0>;
-		front-enable-gpios = <&gpio 70 0>;
-		apple,sensor-type = <11>;
-		apple,sensors = <0x5690 0x9760>;
-	};
+&isp_ps {
+	status = "okay";
+};
 
-	/* HPERF-ISP (device-clocks id 45, power-state index 0x12): the
-	 * camera ISP's and its IOMMU's power state, which iBoot leaves off
-	 * (0x300), as on the iPad 2. */
-	isp_ps: isp-ps@f101048 {
-		compatible = "apple,s5l8940x-pmgr-clk-gate";
-		#clock-cells = <0>;
-		reg = <0xf101048 0x4>;
-		clocks = <&refclk24mhz>;
-		clock-output-names = "isp_ps";
-	};
+/*
+ * The cameras (drivers/media/platform/apple/apple-h4isp.c): the shared H4
+ * ISP with the iPad mini's sensors: 0x5690 on channel 0 (rear, 5 MP, with a
+ * focus actuator) and 0x9760 on channel 1 (front), the IDs of iOS's
+ * MediaToolbox P105/CameraSetup.plist, sensor type 11.  The sensors'
+ * enables (function-sensor_shutdown and _2, GPIO 0x804 and 0x806): both
+ * active high, unlike the iPad 2's front -- found on the iPad: with the
+ * front's active low the firmware saw no sensor until the driver flipped
+ * it, as iOS does (ISP_InitialSensorDetection).
+ */
+&isp {
+	vdd-supply = <&camera_ldo>;
+	focus-supply = <&focus_ldo>;
+	front-enable-gpios = <&gpio 70 0>;
+	apple,sensor-type = <11>;
+	apple,sensors = <0x5690 0x9760>;
+	status = "okay";
 };
 
 &pmu {

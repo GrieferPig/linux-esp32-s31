@@ -12,7 +12,8 @@ maintainers:
 description: |
   The OTG and HSIC PHY outputs share reference-clock selection, PHY power
   and reset. The first PHY argument selects the output: 0 for USB OTG,
-  1 for the HSIC host. The HSIC supplies power the attached peripheral.
+  1 for the HSIC host, 2 for OHCI0, the EHCI's companion (its PMGR power
+  states only). The HSIC supplies power the attached peripheral.
 
   On the S5L8950X (A6) the PHY can also hold the PMGR power-state gates
   of the OTG block (UPERF, USB-OTG and USBREG), which it switches on at
@@ -84,6 +85,24 @@ properties:
       Override for the OPHY_UOTGTUNE2 (+0x44) register value in device mode,
       matching Apple's board-specific device tree tuning when a board differs
       from the SoC default (for example iPad2,4 / K93aAP on S5L8942X).
+
+  apple,tune-host:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      The OTG PHY's two tuning registers (+0x40, +0x44) for the host role,
+      the ADT's otgphyctrl uotgtune1-host and uotgtune2-host. Written when
+      the OTG PHY is handed to the host controllers. Needs apple,tune-device.
+
+  apple,tune-device:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    minItems: 2
+    maxItems: 2
+    description:
+      The same two registers for the device role, the ADT's
+      uotgtune1-device and uotgtune2-device. Written when the OTG PHY is
+      handed back to the gadget.
 
 required:
   - compatible
