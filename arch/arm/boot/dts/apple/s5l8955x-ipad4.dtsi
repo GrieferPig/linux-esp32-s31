@@ -283,3 +283,12 @@
 		local-bd-address = [00 00 00 00 00 00];
 	};
 };
+
+&uart5_ps {
+	status = "okay";
+};
+
+/* The bq27540 gas gauge on UART5's HDQ. */
+&hdq {
+	status = "okay";
+};

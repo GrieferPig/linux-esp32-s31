@@ -439,6 +439,21 @@
 		};
 
 		/*
+		 * UART5 as the battery gauge's HDQ bus (ADT uart5@2A00000,
+		 * gas-gauge,bq27540 / gas-gauge,hdq, the iPad mini's chip at
+		 * the same address).  Not a serial port for Linux:
+		 * apple-hdq-battery talks HDQ through the UART's registers,
+		 * with the A5's transaction, which is the one Project Cascadia
+		 * read this gauge with.
+		 */
+		hdq: hdq@2a00000 {
+			compatible = "apple,s5l8940x-hdq-battery";
+			reg = <0x2a00000 0x1000>;
+			clocks = <&uart5_ps>;
+			status = "disabled";
+		};
+
+		/*
 		 * ADT /arm-io/uart6: uart-1,samsung, IRQ 27, boot-console.  Not
 		 * reachable through the Lightning connector without an accessory,
 		 * so off; the console is the USB gadget.
