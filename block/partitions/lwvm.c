@@ -164,7 +164,7 @@ int lwvm_partition(struct parsed_partitions *state)
 			seen[owner] = 0xffff;
 	}
 
-	strlcat(state->pp_buf, " LwVM:", PAGE_SIZE);
+	seq_buf_puts(&state->pp_buf, " LwVM:");
 	for (i = 0; i < count; i++) {
 		const struct lwvm_part *p = &h->parts[i];
 		u64 begin = le64_to_cpu(p->begin), end = le64_to_cpu(p->end);
@@ -189,7 +189,7 @@ int lwvm_partition(struct parsed_partitions *state)
 		lwvm_name(info, p);
 		state->parts[slot].has_info = true;
 	}
-	strlcat(state->pp_buf, "\n", PAGE_SIZE);
+	seq_buf_puts(&state->pp_buf, "\n");
 	ret = 1;
 out:
 	kfree(h);
