@@ -56,6 +56,11 @@ struct apple_pmgr_ps {
 	spinlock_t lock;
 	const char *name;
 	u32 offset;
+	u32 paired_offset;
+	u32 *on_seq;
+	u32 *off_seq;
+	int n_on_seq;
+	int n_off_seq;
 	u32 min_state;
 	bool has_genpd;
 	bool manual_pm;
@@ -161,6 +166,100 @@ static int apple_pmgr_ps_bus_enable(struct apple_pmgr_ps *ps)
 	return reg & APPLE_PMGR_DEV_DISABLE ? -EIO : 0;
 }
 
+/*
+ * T8020 ISP_SYS (0x803a0) requires pairing with ISP_C0 (0x84000) and
+ * DEV_DISABLE bus quiescing (AppleT8020PMGR):
+ *  - power on:  power on main with DEV_DISABLE set, power on paired,
+ *               then clear DEV_DISABLE on main.
+ *  - power off: ensure ACTIVE, set DEV_DISABLE, wait for BIT(11) to
+ *               clear, power off paired, then power off main (keeping
+ *               DEV_DISABLE set).
+ */
+static int apple_pmgr_ps_set_reg(struct apple_pmgr_ps *ps, u32 offset,
+				 u32 pstate, u32 extra_set, bool auto_enable)
+{
+	u32 reg;
+	int ret;
+
+	ret = regmap_read(ps->regmap, offset, &reg);
+	if (ret < 0)
+		return ret;
+
+	reg &= ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS | APPLE_PMGR_PS_TARGET);
+	reg |= FIELD_PREP(APPLE_PMGR_PS_TARGET, pstate) | extra_set;
+	regmap_write(ps->regmap, offset, reg);
+
+	ret = regmap_read_poll_timeout_atomic(
+		ps->regmap, offset, reg,
+		(FIELD_GET(APPLE_PMGR_PS_ACTUAL, reg) == pstate), 1,
+		APPLE_PMGR_PS_SET_TIMEOUT);
+	if (ret < 0)
+		dev_err(ps->dev, "PS %s (0x%x): Failed to reach power state 0x%x (now: 0x%x)\n",
+			ps->name, offset, pstate, reg);
+
+	if (auto_enable) {
+		reg &= ~APPLE_PMGR_FLAGS;
+		reg |= APPLE_PMGR_AUTO_ENABLE;
+		regmap_write(ps->regmap, offset, reg);
+	}
+
+	return ret;
+}
+
+static int apple_pmgr_ps_paired_power_on(struct apple_pmgr_ps *ps)
+{
+	int ret;
+
+	ret = apple_pmgr_ps_set_reg(ps, ps->offset, APPLE_PMGR_PS_ACTIVE,
+				    APPLE_PMGR_DEV_DISABLE, false);
+	if (ret)
+		return ret;
+
+	ret = apple_pmgr_ps_set_reg(ps, ps->paired_offset, APPLE_PMGR_PS_ACTIVE,
+				    0, false);
+	if (ret) {
+		apple_pmgr_ps_set_reg(ps, ps->offset, APPLE_PMGR_PS_PWRGATE,
+				      APPLE_PMGR_DEV_DISABLE, false);
+		return ret;
+	}
+
+	return regmap_update_bits(ps->regmap, ps->offset,
+				  APPLE_PMGR_FLAGS | APPLE_PMGR_DEV_DISABLE, 0);
+}
+
+static int apple_pmgr_ps_paired_power_off(struct apple_pmgr_ps *ps)
+{
+	u32 reg;
+	int ret;
+
+	/* Ensure the domain is clocked (ACTIVE) before quiescing its bus */
+	ret = apple_pmgr_ps_set_reg(ps, ps->offset, APPLE_PMGR_PS_ACTIVE,
+				    0, false);
+	if (ret < 0)
+		return ret;
+
+	ret = regmap_read(ps->regmap, ps->offset, &reg);
+	if (ret < 0)
+		return ret;
+
+	reg &= ~(APPLE_PMGR_AUTO_ENABLE | APPLE_PMGR_FLAGS);
+	reg |= APPLE_PMGR_DEV_DISABLE;
+	regmap_write(ps->regmap, ps->offset, reg);
+
+	ret = regmap_read_poll_timeout_atomic(
+		ps->regmap, ps->offset, reg,
+		!(reg & APPLE_PMGR_PARENT_OFF), 1, 100000);
+	if (ret < 0)
+		dev_warn(ps->dev, "PS %s: bus quiesce timed out (now: 0x%x)\n",
+			 ps->name, reg);
+
+	apple_pmgr_ps_set_reg(ps, ps->paired_offset, APPLE_PMGR_PS_PWRGATE,
+			      0, false);
+
+	return apple_pmgr_ps_set_reg(ps, ps->offset, APPLE_PMGR_PS_PWRGATE,
+				     APPLE_PMGR_DEV_DISABLE, false);
+}
+
 static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 {
 	struct apple_pmgr_ps *ps = genpd_to_apple_pmgr_ps(genpd);
@@ -200,6 +299,30 @@ static int apple_pmgr_ps_power_on(struct generic_pm_domain *genpd)
 		}
 	}
 
+	if (ps->paired_offset) {
+		ret = apple_pmgr_ps_paired_power_on(ps);
+		spin_unlock_irqrestore(&ps->lock, flags);
+		return ret;
+	}
+
+	if (ps->n_on_seq > 0) {
+		int i;
+
+		ret = 0;
+		for (i = 0; i < ps->n_on_seq; i++) {
+			ret = apple_pmgr_ps_set_reg(ps, ps->on_seq[i],
+						    APPLE_PMGR_PS_ACTIVE, 0, false);
+			if (ret) {
+				while (i--)
+					apple_pmgr_ps_set_reg(ps, ps->on_seq[i],
+							      APPLE_PMGR_PS_PWRGATE, 0, false);
+				break;
+			}
+		}
+		spin_unlock_irqrestore(&ps->lock, flags);
+		return ret;
+	}
+
 	ret = apple_pmgr_ps_set(ps, APPLE_PMGR_PS_ACTIVE, !ps->manual_pm);
 	if (!ret && ps->bus_enable) {
 		ret = apple_pmgr_ps_bus_enable(ps);
@@ -227,7 +350,21 @@ static int apple_pmgr_ps_power_off(struct generic_pm_domain *genpd)
 		return -EBUSY;
 
 	spin_lock_irqsave(&ps->lock, flags);
-	ret = apple_pmgr_ps_set(ps, APPLE_PMGR_PS_PWRGATE, false);
+	if (ps->paired_offset) {
+		ret = apple_pmgr_ps_paired_power_off(ps);
+	} else if (ps->n_off_seq > 0) {
+		int i;
+
+		ret = 0;
+		for (i = 0; i < ps->n_off_seq; i++) {
+			int r = apple_pmgr_ps_set_reg(ps, ps->off_seq[i],
+						      APPLE_PMGR_PS_PWRGATE, 0, false);
+			if (r && !ret)
+				ret = r;
+		}
+	} else {
+		ret = apple_pmgr_ps_set(ps, APPLE_PMGR_PS_PWRGATE, false);
+	}
 	spin_unlock_irqrestore(&ps->lock, flags);
 
 	return ret;
@@ -473,6 +610,31 @@ static int apple_pmgr_ps_probe(struct platform_device *pdev)
 	ps->manual_pm = of_property_read_bool(node, "apple,manual-pm");
 	ps->bus_enable = !clock_only &&
 			 of_property_read_bool(node, "apple,bus-enable");
+	if (!clock_only) {
+		int cnt;
+
+		of_property_read_u32(node, "apple,paired-pwrstate", &ps->paired_offset);
+		cnt = of_property_count_u32_elems(node, "apple,on-seq");
+		if (cnt > 0) {
+			ps->on_seq = devm_kcalloc(dev, cnt, sizeof(u32), GFP_KERNEL);
+			if (!ps->on_seq)
+				return -ENOMEM;
+			ret = of_property_read_u32_array(node, "apple,on-seq", ps->on_seq, cnt);
+			if (ret)
+				return ret;
+			ps->n_on_seq = cnt;
+		}
+		cnt = of_property_count_u32_elems(node, "apple,off-seq");
+		if (cnt > 0) {
+			ps->off_seq = devm_kcalloc(dev, cnt, sizeof(u32), GFP_KERNEL);
+			if (!ps->off_seq)
+				return -ENOMEM;
+			ret = of_property_read_u32_array(node, "apple,off-seq", ps->off_seq, cnt);
+			if (ret)
+				return ret;
+			ps->n_off_seq = cnt;
+		}
+	}
 	if (ps->retain) {
 		u32 inherited;
 
