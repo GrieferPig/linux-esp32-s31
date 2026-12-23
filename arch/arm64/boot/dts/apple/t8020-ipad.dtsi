@@ -35,6 +35,15 @@
 };
 
 /*
+ * Every A12 iPad has a Home button with Touch ID. The SMC reports it as
+ * button event 0x06 (ADT buttons: menu, SMC key bMEN) and the top button
+ * as 0x01 (hold, bHLD); read on the J171a.
+ */
+&smc {
+	apple,home-button;
+};
+
+/*
  * The panel LEDs (ADT backlight, spmi-backlight): the PMIC's 11-bit level
  * at 0x1e00, as iOS's AppleSPMIBacklight writes it. iOS stops at the ADT's
  * calibratedMaxCurrent, 20.1 mA, which its milliAmps2DACTablePart2 maps
