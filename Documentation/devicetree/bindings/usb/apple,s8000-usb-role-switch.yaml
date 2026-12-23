@@ -37,6 +37,7 @@ properties:
               - apple,t7000-usb-role-switch
               - apple,t8010-usb-role-switch
           - const: apple,s8000-usb-role-switch
+      - const: apple,t8020-usb-role-switch
 
   reg:
     items:
@@ -104,7 +105,9 @@ allOf:
       properties:
         compatible:
           contains:
-            const: apple,s8000-usb-role-switch
+            enum:
+              - apple,s8000-usb-role-switch
+              - apple,t8020-usb-role-switch
     then:
       required:
         - reg
