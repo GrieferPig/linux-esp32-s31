@@ -51,6 +51,7 @@
 #include <linux/seq_file.h>
 #include <linux/suspend.h>
 #include <linux/sched_clock.h>
+#include <linux/soc/apple/s5l-idle.h>
 #include <linux/watchdog.h>
 
 #include <asm/delay.h>
@@ -243,6 +244,9 @@ unsigned long __init apple_s5l_calibrate_cpu_hz(void)
  */
 static int apple_wdt_restart(struct sys_off_data *data)
 {
+	/* only this core may still be powered when the chip resets */
+	apple_s5l_cpus_stop();
+
 	if (apple_wdt_counter_gated()) {
 		/*
 		 * S5L8950X (A6) requires both WDT_CTRL_ENABLE and WDT_CTRL_RESET_EN

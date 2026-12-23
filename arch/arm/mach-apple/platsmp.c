@@ -254,6 +254,27 @@ static int apple_cpu_kill(unsigned int cpu)
 }
 #endif
 
+/*
+ * Before a restart: power the other cores off through the PMGR.  After a
+ * panic the other core is left spinning (ARM's crash stop loop does not
+ * WFI), and a watchdog reset with it still powered left an iPad 4 on the
+ * Apple logo every time.  After a clean stop it sits in WFI, the PMGR has
+ * powered it off already, and the write changes nothing.
+ */
+void apple_s5l_cpus_stop(void)
+{
+	u32 others = 0;
+	unsigned int cpu;
+
+	if (!pmgr_base)
+		return;
+	for_each_possible_cpu(cpu)
+		if (cpu != smp_processor_id())
+			others |= core_mask(cpu);
+	if (others)
+		writel(others, pmgr_base + PMGR_CORE_STOP);
+}
+
 static const struct smp_operations apple_s5l_smp_ops __initconst = {
 	.smp_prepare_cpus	= apple_smp_prepare_cpus,
 	.smp_boot_secondary	= apple_boot_secondary,

@@ -9,7 +9,13 @@
 #if defined(CONFIG_ARCH_APPLE_S5L) && defined(CONFIG_SMP)
 int apple_s5l_idle_powerdown(void);
 bool __init apple_s5l_idle_ready(void);
+void apple_s5l_cpus_stop(void);
 #else
+static inline void apple_s5l_cpus_stop(void)
+{
+}
+
+
 static inline int apple_s5l_idle_powerdown(void)
 {
 	return -ENODEV;
