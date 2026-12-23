@@ -103,8 +103,20 @@ properties:
     $ref: /schemas/types.yaml#/definitions/uint32
     description:
       The ADT's sensor-type, which the firmware takes at boot (6 on the
-      iPad 2, 8 on the iPad 3, 9 on the iPhone 5). The default comes from
-      the compatible.
+      iPad 2, 8 on the iPad 3, 9 on the iPhone 5, 11 on the iPad mini 1). The
+      default comes from the compatible.
+
+  apple,sensors:
+    $ref: /schemas/types.yaml#/definitions/uint32-array
+    items:
+      - description: The rear camera's sensor ID
+      - description: The front camera's sensor ID
+    description:
+      The board's two sensors, by the IDs iOS's CameraSetup.plist gives
+      (0x5690 and 0x9760 on the iPad mini 1). The driver takes each sensor's
+      modes and MIPI receiver configuration from its table. Without the
+      property: the iPad 2's (0x9726, 0x7739), and 0x5651 for the rear with
+      sensor type 8. Not used where the modes come from the firmware.
 
 required:
   - compatible
