@@ -286,7 +286,7 @@ struct t7000_soc {
 	const struct t7001_pmgr_store *pmgr_prep;
 	unsigned int nr_pmgr_prep;
 	u32 pmgr_dwi;			/* the DWI domain's power state word: 0xff before the stores */
-	u32 tvm_status;			/* SOC_TVM's status word: 1 once the enable took */
+	u32 tvm_status;			/* SOC_TVM's status word: bit 0 once the enable took */
 
 	u32 bridge_reg, bridge_val;	/* the first bridge's one store */
 	bool bridges_from_dt;		/* the bridge stores are the node's apple,bridge-settings rows (A8X) */
@@ -317,13 +317,6 @@ struct t7000_soc {
 	u64 slc_misc;			/* SLC_CTRL_MISC's boot stream value: the A8's 0x200001, the A8X's 64-bit word */
 	u32 rev_major;			/* CORE_REVISION[23:16] */
 	u32 chip_info[3];		/* without an ID read */
-	/*
-	 * The pause before each group of new accesses in the power-up and
-	 * boot, in ms (T7000_SETTLE_MS). The A8 keeps its bring-up module's
-	 * 100: its first driver probe without them froze, and shorter ones were
-	 * never measured there.
-	 */
-	unsigned int settle_ms;
 	/*
 	 * The render records' chip words, from the kexts' own fillers (iOS
 	 * 12.5.8: AGXG4P 0x847b858 and 0x84760fc, AGXG3 0x8770408 and
@@ -4302,20 +4295,28 @@ static int pvr_apple_s8003_prepare_job(struct pvr_apple *apple, struct pvr_job *
  * The bring-up module paused this long before each group of new accesses
  * (its log crumbs): before the GPU's power state goes on (after SOC_TVM),
  * before Fender's wake, before the first Rogue register read, before Fender
- * state 0 after it, before the boot stream and before the release. Every
- * run had these pauses, so the driver keeps them.
+ * state 0 after it, before the boot stream and before the release. Apple's
+ * driver waits for the hardware there instead, with no fixed delay above
+ * 10 us, and so does this one: t7000_wait_rail() after SOC_TVM,
+ * t7000_wait_pll() after Fender's wake, and 10 us at each step. Each wait
+ * gives up after the module's 100 ms and goes on, as the module did.
  */
-#define T7000_SETTLE_MS			t7000_settle(apple)
+#define T7000_SETTLE_US			10
+#define T7000_SIGNAL_POLL_US		10
+#define T7000_SIGNAL_TIMEOUT_US		100000
 static unsigned int t7000_settle_ms;
 module_param_named(apple_settle_ms, t7000_settle_ms, uint, 0644);
 MODULE_PARM_DESC(apple_settle_ms,
-		 "A8/A7: the pause before each step of the GPU's power-up and firmware boot, in ms (0, the default: the chip's, A8 100, A7 10)");
+		 "A8/A7: the pause before each step of the GPU's power-up and firmware boot, in ms, on top of the waits for the hardware (0, the default: 10 us)");
 
-static unsigned int t7000_settle(struct pvr_apple *apple)
+static void t7000_settle(void)
 {
-	const struct pvr_apple_s8003 *s = apple->chip_data;
+	unsigned int ms = READ_ONCE(t7000_settle_ms);
 
-	return t7000_settle_ms ?: s->v->soc->settle_ms;
+	if (ms)
+		msleep(ms);
+	else
+		fsleep(T7000_SETTLE_US);
 }
 #define T7000_FENDER_SNOOP		0x0014	/* FENDER_WAKE: bit 1 snoop armed */
 #define T7000_FENDER_CTRL_SNOOP		BIT(29)
@@ -4948,6 +4949,7 @@ static const struct t7000_fw_layout *t7000_fw_select(const struct s8003_variant 
 static const struct t7000_soc t7000_soc_a8 = {
 	.border_fw = T7000_BORDER_FW,
 	.ps_gfx = T7000_PMGR_PS_GFX,
+	.tvm_status = 0x2d100,
 	.pll = T7000_PMGR_PLL5,
 	.pll_lock = T7000_PLL_LOCKED,
 	.a8_globals = true,
@@ -4964,7 +4966,6 @@ static const struct t7000_soc t7000_soc_a8 = {
 	.slc_misc = 0x200001,
 	.rev_major = 3,
 	.chip_info = { 2, 4, 4 },
-	.settle_ms = 100,
 	.te_psg = 0x00022000,
 	.pbe_3d = 0x118,
 	.word_3d4 = 0x00001200,
@@ -4999,8 +5000,6 @@ static const struct t7000_soc t7000_soc_a7 = {
 	.perf_count = 7,
 	.rev_major = 1,
 	.chip_info = { 1, 4, 4 },
-	/* J71: a boot with 10 ms pauses takes 46 ms, with 100 ms 418 ms */
-	.settle_ms = 10,
 	/* J71: geometry jobs and a clear-only render ran with these (28 Nov) */
 	.te_psg = 0x00020000,
 	.pbe_3d = 0xd8,
@@ -5078,7 +5077,6 @@ static const struct t7000_soc t7000_soc_a8x = {
 	.pm_blocks = 61,		/* T7000_PM_BLOCKS_MAX */
 	.rev_major = 7,
 	.chip_info = { 3, 2, 8 },
-	.settle_ms = 100,
 	.te_psg = 0x00020000,
 	.pbe_3d = 0x158,
 };
@@ -5560,6 +5558,37 @@ static int t7001_pmgr_prepare(struct pvr_apple *apple)
 	return 0;
 }
 
+/* After SOC_TVM's enable: until its status has bit 0. The A8X reads 1, the A8 0x4b4b01 */
+static void t7000_wait_rail(struct pvr_apple *apple)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	ktime_t start = ktime_get();
+	u32 val;
+
+	if (!s->v->soc->tvm_status)
+		return;
+	if (readl_poll_timeout(s->pmgr + s->v->soc->tvm_status, val, val & 1,
+			       T7000_SIGNAL_POLL_US, T7000_SIGNAL_TIMEOUT_US))
+		dev_warn_once(apple_dev(apple), "SoC voltage manager status %#x after 100 ms\n",
+			      val);
+	dev_dbg(apple_dev(apple), "SoC voltage manager status %#x after %lld us\n", val,
+		ktime_us_delta(ktime_get(), start));
+}
+
+/* After Fender's wake: until the GPU's PLL has locked (see t7000_r0_gate()) */
+static void t7000_wait_pll(struct pvr_apple *apple)
+{
+	struct pvr_apple_s8003 *s = apple->chip_data;
+	ktime_t start = ktime_get();
+	u32 val;
+
+	if (readl_poll_timeout(s->pmgr + s->v->soc->pll, val, val & s->v->soc->pll_lock,
+			       T7000_SIGNAL_POLL_US, T7000_SIGNAL_TIMEOUT_US))
+		dev_warn_once(apple_dev(apple), "GPU PLL not locked after 100 ms: %#x\n", val);
+	dev_dbg(apple_dev(apple), "GPU PLL %#x after %lld us\n", val,
+		ktime_us_delta(ktime_get(), start));
+}
+
 static int t7000_wake_fender(struct pvr_apple *apple);
 
 /*
@@ -5588,7 +5617,7 @@ static int t7000_boot_domain(struct pvr_apple *apple)
 	a7_dbg(s, "power-up: power state %#x, MISC_ACG %#x; bridges, then Fender's wake\n",
 		pmgr_read(s, s->v->soc->ps_gfx), pmgr_read(s, T7000_PMGR_MISC_ACG));
 	t7000_bridges(s);
-	msleep(T7000_SETTLE_MS);
+	t7000_settle();
 	err = t7000_wake_fender(apple);
 	a7_dbg(s, "power-up done (%d): Fender %#x, GPU PLL %#x\n", err,
 		readl(apple->fender + FENDER_POWER_STATE), pmgr_read(s, s->v->soc->pll));
@@ -5643,7 +5672,8 @@ static int t7000_boot(struct pvr_apple *apple)
 		writel(val | 1, s->pmgr + T7000_PMGR_SOC_TVM);
 		udelay(100);
 	}
-	msleep(T7000_SETTLE_MS);	/* the SRAM rail SOC_TVM raises, before the GPU powers */
+	t7000_wait_rail(apple);	/* the SRAM rail SOC_TVM raises, before the GPU powers */
+	t7000_settle();
 	/* K3 (0x84973ac): minimum state 0, history cleared */
 	val = readl(ps);
 	writel((val & 0xfff00000) | (val & 0xfcff), ps);
@@ -5652,7 +5682,7 @@ static int t7000_boot(struct pvr_apple *apple)
 		goto ps_off;
 	t7000_bridges(s);
 
-	msleep(T7000_SETTLE_MS);
+	t7000_settle();
 	err = t7000_wake_fender(apple);
 	if (err != -EAGAIN)
 		return err;
@@ -5673,8 +5703,8 @@ static int t7000_wake_fender(struct pvr_apple *apple)
 	err = t7000_fender_state(apple, 1);
 	mutex_unlock(&apple->perf_lock);
 	if (!err) {
-		usleep_range(10, 20);
-		msleep(T7000_SETTLE_MS);
+		t7000_wait_pll(apple);
+		t7000_settle();
 		return 0;
 	}
 	if (t7000_fender_state(apple, 0)) {
@@ -5723,7 +5753,7 @@ static int pvr_apple_t7000_read_gpu_id(struct pvr_apple *apple, struct pvr_gpu_i
 		t7000_core_off(apple);
 		return err;
 	}
-	msleep(T7000_SETTLE_MS);
+	t7000_settle();
 	mutex_lock(&apple->perf_lock);
 	err = t7000_fender_state(apple, 0);
 	mutex_unlock(&apple->perf_lock);
@@ -5848,7 +5878,7 @@ static int t7000_release(struct pvr_apple *apple, u32 q)
 		t7000_stuck(apple, "Fender stuck before the boot");
 		return err;
 	}
-	msleep(T7000_SETTLE_MS);
+	t7000_settle();
 	(void)readl(apple->fender + FENDER_STREAM_STATE);
 	writel(0, apple->fender + FENDER_STREAM_STATE);
 	(void)readl(apple->fender + FENDER_STREAM_STATE);
@@ -5871,7 +5901,7 @@ static int t7000_release(struct pvr_apple *apple, u32 q)
 	}
 	wmb();	/* the image and init data are in memory before the META runs */
 
-	msleep(T7000_SETTLE_MS);
+	t7000_settle();
 	writel(0, apple->fender + FENDER_CORE);
 	err = readl_poll_timeout(apple->fender + FENDER_POWER_STATE, val,
 				 !(val & FENDER_POWER_REQUEST), 5, T7000_FENDER_POLL_US);
