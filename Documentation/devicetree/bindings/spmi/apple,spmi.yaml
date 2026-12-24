@@ -37,9 +37,25 @@ properties:
   reg:
     maxItems: 1
 
+  interrupts:
+    maxItems: 1
+
+  interrupt-controller: true
+
+  "#interrupt-cells":
+    const: 1
+    description:
+      The number of the interrupt. The devices on the bus raise the numbers 0
+      to 255 with a message to the controller. Interrupts 256 to 287 are
+      events of the controller itself.
+
 required:
   - compatible
   - reg
+
+dependencies:
+  interrupt-controller: [ interrupts, "#interrupt-cells" ]
+  "#interrupt-cells": [ interrupt-controller ]
 
 unevaluatedProperties: false
 
