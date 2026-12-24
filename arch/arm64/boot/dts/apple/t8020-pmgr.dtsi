@@ -1085,6 +1085,8 @@
 		#power-domain-cells = <0>;
 		#reset-cells = <0>;
 		label = "smc-i2cm1";
+		/* Keep the SMC I2C master powered across late init. */
+		apple,always-on;
 	};
 
 	/*

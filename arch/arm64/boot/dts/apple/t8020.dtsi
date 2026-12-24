@@ -577,6 +577,36 @@
 				dr_mode = "peripheral";
 				wakeup-source;
 			};
+
+			usb_role: usb-role-switch@239000000 {
+				compatible = "apple,t8020-usb-role-switch";
+				reg = <0x2 0x39000000 0x0 0x4>;
+				#address-cells = <2>;
+				#size-cells = <2>;
+				ranges;
+				nonposted-mmio;
+				phys = <&ausbphy0 PHY_TYPE_USB2>;
+				phy-names = "usb2-phy";
+				apple,usb-device = <&usbdev>;
+				/* Enabled per board where apple,tristar is wired. */
+				status = "disabled";
+
+				ehci0: usb@239200000 {
+					compatible = "apple,t8020-ehci", "generic-ehci";
+					reg = <0x2 0x39200000 0x0 0x10000>;
+					interrupts = <AIC_IRQ 446 IRQ_TYPE_LEVEL_HIGH>;
+					iommus = <&dart_usb 1>;
+					power-domains = <&ps_usb2host0>;
+				};
+
+				ohci0: usb@239300000 {
+					compatible = "apple,t8020-ohci", "generic-ohci";
+					reg = <0x2 0x39300000 0x0 0x10000>;
+					interrupts = <AIC_IRQ 447 IRQ_TYPE_LEVEL_HIGH>;
+					iommus = <&dart_usb 2>;
+					power-domains = <&ps_usb2host0>;
+				};
+			};
 		};
 
 		aic: interrupt-controller@23b100000 {
@@ -795,6 +825,24 @@
 		};
 
 		/* The always-on processor's GPIOs, 52 pins. */
+		pinctrl_nub: pinctrl@23d1f0000 {
+			compatible = "apple,t8015-pinctrl", "apple,pinctrl";
+			reg = <0x2 0x3d1f0000 0x0 0x4000>;
+			power-domains = <&ps_nub_gpio>;
+
+			gpio-controller;
+			#gpio-cells = <2>;
+			gpio-ranges = <&pinctrl_nub 0 0 8>;
+			apple,npins = <8>;
+
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 228 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 229 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 230 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
 		pinctrl_aop: pinctrl@24a820000 {
 			compatible = "apple,t8020-pinctrl", "apple,pinctrl";
 			reg = <0x2 0x4a820000 0x0 0x4000>;
