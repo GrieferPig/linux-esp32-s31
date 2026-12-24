@@ -510,6 +510,7 @@ struct drm_gem_object *pvr_gem_create_object(struct drm_device *drm_dev, size_t 
 		return ERR_PTR(-ENOMEM);
 	INIT_LIST_HEAD(&pvr_obj->lru);
 	INIT_LIST_HEAD(&pvr_obj->scan);
+	pvr_obj->young_until = jiffies;
 
 	gem_obj = gem_from_pvr_gem(pvr_obj);
 	gem_obj->funcs = &pvr_gem_object_funcs;

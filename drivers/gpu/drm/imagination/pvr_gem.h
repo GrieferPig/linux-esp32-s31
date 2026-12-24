@@ -176,6 +176,9 @@ struct pvr_gem_object {
 	/** @scan: Entry in the list of a scan over every memcg, under gem_reclaim.scan_lock. */
 	struct list_head scan;
 
+	/** @young_until: Reclaim skips the object until these jiffies: its VM was not quiet. */
+	unsigned long young_until;
+
 	/** @pages_evicted: Backing pages released; protected by the reservation. */
 	bool pages_evicted;
 

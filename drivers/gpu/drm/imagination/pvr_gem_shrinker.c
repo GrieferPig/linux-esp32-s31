@@ -9,6 +9,7 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 #include <linux/debugfs.h>
+#include <linux/jiffies.h>
 #include <linux/list_lru.h>
 #include <linux/memcontrol.h>
 #include <linux/moduleparam.h>
@@ -28,6 +29,9 @@ MODULE_PARM_DESC(evict_idle_ms, "Quiet time after VM retirement in milliseconds"
 static bool evict_log;
 module_param(evict_log, bool, 0644);
 MODULE_PARM_DESC(evict_log, "Log BO eviction");
+
+/* How long reclaim takes a VM's "not quiet" for an answer. */
+#define PVR_GEM_YOUNG_JIFFIES msecs_to_jiffies(250)
 
 /* Take @bo off its LRU: with the reservation held, or with no reference left. */
 void pvr_gem_lru_remove(struct pvr_gem_object *bo)
@@ -92,6 +96,8 @@ static bool pvr_gem_evict(struct drm_gem_object *obj)
 					 obj->size, resident);
 			return true;
 		}
+		if (reason == 8)
+			WRITE_ONCE(bo->young_until, jiffies + PVR_GEM_YOUNG_JIFFIES);
 	}
 	atomic64_inc(&dev->gem_reclaim.skip[reason]);
 	return false;
@@ -113,7 +119,12 @@ static unsigned long pvr_gem_scan_bo(struct pvr_gem_object *bo)
 	return freed;
 }
 
-/* Take a reference to the first object, and move it behind the others. */
+static bool pvr_gem_is_young(struct pvr_gem_object *bo)
+{
+	return time_before(jiffies, READ_ONCE(bo->young_until));
+}
+
+/* Take a reference to the first object, unless young, and move it behind the others. */
 static enum lru_status pvr_gem_scan_first(struct list_head *item, struct list_lru_one *list,
 					  void *arg)
 {
@@ -121,7 +132,7 @@ static enum lru_status pvr_gem_scan_first(struct list_head *item, struct list_lr
 	struct pvr_gem_object **found = arg;
 
 	/* The object may be on its way out, waiting for the list's lock. */
-	if (kref_get_unless_zero(&gem_from_pvr_gem(bo)->refcount))
+	if (!pvr_gem_is_young(bo) && kref_get_unless_zero(&gem_from_pvr_gem(bo)->refcount))
 		*found = bo;
 	return LRU_ROTATE;
 }
@@ -206,26 +217,36 @@ static void pvr_gem_reclaim_work(struct work_struct *work)
 		pvr_gem_reclaim(dev, NULL, pages);
 }
 
+struct pvr_gem_tally {
+	unsigned long pages;
+	bool young;
+};
+
 static enum lru_status pvr_gem_count_bo(struct list_head *item, struct list_lru_one *list,
 					void *arg)
 {
 	struct pvr_gem_object *bo = container_of(item, struct pvr_gem_object, lru);
+	struct pvr_gem_tally *count = arg;
 
-	*(unsigned long *)arg += gem_from_pvr_gem(bo)->size >> PAGE_SHIFT;
+	if (pvr_gem_is_young(bo))
+		count->young = true;
+	else
+		count->pages += gem_from_pvr_gem(bo)->size >> PAGE_SHIFT;
 	return LRU_SKIP;
 }
 
 static unsigned long pvr_gem_count(struct shrinker *shrinker, struct shrink_control *sc)
 {
 	struct pvr_device *dev = shrinker->private_data;
-	unsigned long nr = ULONG_MAX, pages = 0;
+	struct pvr_gem_tally count = {};
+	unsigned long nr = ULONG_MAX;
 
 	if (!READ_ONCE(evict) || get_nr_swap_pages() <= 0)
 		return 0;
 	list_lru_walk_one(&dev->gem_reclaim.evictable, sc->nid, sc->memcg, pvr_gem_count_bo,
-			  &pages, &nr);
+			  &count, &nr);
 	/* SHRINK_EMPTY: not asked again for this memcg before its next object. */
-	return pages ? pages : SHRINK_EMPTY;
+	return count.pages || count.young ? count.pages : SHRINK_EMPTY;
 }
 
 static unsigned long pvr_gem_scan(struct shrinker *shrinker, struct shrink_control *sc)
