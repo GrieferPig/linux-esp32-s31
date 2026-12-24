@@ -9,10 +9,14 @@
 #include <drm/drm_managed.h>
 #include <drm/drm_print.h>
 #include <linux/debugfs.h>
+#include <linux/list_lru.h>
+#include <linux/memcontrol.h>
 #include <linux/moduleparam.h>
 #include <linux/pid.h>
 #include <linux/sched.h>
 #include <linux/seq_file.h>
+#include <linux/shrinker.h>
+#include <linux/slab.h>
 #include <linux/swap.h>
 
 static bool evict = true;
@@ -25,20 +29,37 @@ static bool evict_log;
 module_param(evict_log, bool, 0644);
 MODULE_PARM_DESC(evict_log, "Log BO eviction");
 
+/* Take @bo off its LRU: with the reservation held, or with no reference left. */
+void pvr_gem_lru_remove(struct pvr_gem_object *bo)
+{
+	struct drm_gem_object *obj = gem_from_pvr_gem(bo);
+	struct pvr_device *dev = to_pvr_device(obj->dev);
+
+	if (list_lru_del_obj(&dev->gem_reclaim.evictable, &bo->lru))
+		atomic_long_sub(obj->size >> PAGE_SHIFT, &dev->gem_reclaim.evictable_pages);
+	if (obj->lru)
+		drm_gem_lru_remove(obj);
+}
+
 void pvr_gem_lru_update_locked(struct pvr_gem_object *bo)
 {
 	struct drm_gem_object *obj = gem_from_pvr_gem(bo);
 	struct pvr_device *dev = to_pvr_device(obj->dev);
-	struct drm_gem_lru *lru = &dev->gem_reclaim.evictable;
 
 	dma_resv_assert_held(obj->resv);
 	if (!pvr_gem_is_resident(bo) || drm_gem_is_imported(obj))
 		return;
 	if ((bo->flags & (PVR_BO_KERNEL_PINNED | DRM_PVR_BO_PM_FW_PROTECT)) ||
 	    refcount_read(&bo->base.vmap_use_count) ||
-	    refcount_read(&bo->base.pages_pin_count))
-		lru = &dev->gem_reclaim.pinned;
-	drm_gem_lru_move_tail(lru, obj);
+	    refcount_read(&bo->base.pages_pin_count)) {
+		pvr_gem_lru_remove(bo);
+		drm_gem_lru_move_tail(&dev->gem_reclaim.pinned, obj);
+		return;
+	}
+	/* Again at the tail, as the one used last. */
+	pvr_gem_lru_remove(bo);
+	if (list_lru_add_obj(&dev->gem_reclaim.evictable, &bo->lru))
+		atomic_long_add(obj->size >> PAGE_SHIFT, &dev->gem_reclaim.evictable_pages);
 }
 
 static bool pvr_gem_evict(struct drm_gem_object *obj)
@@ -76,9 +97,89 @@ static bool pvr_gem_evict(struct drm_gem_object *obj)
 	return false;
 }
 
-static unsigned long pvr_gem_reclaim(struct pvr_device *dev, unsigned long pages)
+/* Evict @bo if it can go now, and drop the scan's reference. Returns the pages freed. */
+static unsigned long pvr_gem_scan_bo(struct pvr_gem_object *bo)
 {
-	unsigned long remaining = 0, freed = 0;
+	struct drm_gem_object *obj = gem_from_pvr_gem(bo);
+	unsigned long freed = 0;
+
+	/* Only try: reclaim can start from a page-in with this reservation held. */
+	if (dma_resv_trylock(obj->resv)) {
+		if (pvr_gem_evict(obj))
+			freed = obj->size >> PAGE_SHIFT;
+		dma_resv_unlock(obj->resv);
+	}
+	drm_gem_object_put(obj);
+	return freed;
+}
+
+/* Take a reference to the first object, and move it behind the others. */
+static enum lru_status pvr_gem_scan_first(struct list_head *item, struct list_lru_one *list,
+					  void *arg)
+{
+	struct pvr_gem_object *bo = container_of(item, struct pvr_gem_object, lru);
+	struct pvr_gem_object **found = arg;
+
+	/* The object may be on its way out, waiting for the list's lock. */
+	if (kref_get_unless_zero(&gem_from_pvr_gem(bo)->refcount))
+		*found = bo;
+	return LRU_ROTATE;
+}
+
+static unsigned long pvr_gem_scan_memcg(struct pvr_device *dev, struct shrink_control *sc)
+{
+	struct list_lru *lru = &dev->gem_reclaim.evictable;
+	unsigned long left = list_lru_shrink_count(lru, sc), freed = 0;
+
+	while (left-- && freed < sc->nr_to_scan) {
+		struct pvr_gem_object *bo = NULL;
+		unsigned long nr = 1;
+
+		list_lru_walk_one(lru, sc->nid, sc->memcg, pvr_gem_scan_first, &bo, &nr);
+		if (bo)
+			freed += pvr_gem_scan_bo(bo);
+	}
+	return freed;
+}
+
+static enum lru_status pvr_gem_scan_collect(struct list_head *item, struct list_lru_one *list,
+					    void *arg)
+{
+	struct pvr_gem_object *bo = container_of(item, struct pvr_gem_object, lru);
+
+	if (kref_get_unless_zero(&gem_from_pvr_gem(bo)->refcount))
+		list_add_tail(&bo->scan, arg);
+	return LRU_SKIP;
+}
+
+static unsigned long pvr_gem_scan_all(struct pvr_device *dev, unsigned long pages)
+{
+	struct pvr_gem_object *bo, *next;
+	unsigned long freed = 0;
+	LIST_HEAD(bos);
+	int nid;
+
+	for_each_node_state(nid, N_NORMAL_MEMORY) {
+		unsigned long nr = ULONG_MAX;
+
+		list_lru_walk_node(&dev->gem_reclaim.evictable, nid, pvr_gem_scan_collect,
+				   &bos, &nr);
+	}
+	list_for_each_entry_safe(bo, next, &bos, scan) {
+		list_del_init(&bo->scan);
+		if (freed < pages)
+			freed += pvr_gem_scan_bo(bo);
+		else
+			pvr_gem_object_put(bo);
+	}
+	return freed;
+}
+
+/* Evict from the memcg that @sc names, or @pages from all of them without @sc. */
+static unsigned long pvr_gem_reclaim(struct pvr_device *dev, struct shrink_control *sc,
+				     unsigned long pages)
+{
+	unsigned long freed = 0;
 
 	if (!READ_ONCE(evict) || !mutex_trylock(&dev->gem_reclaim.scan_lock))
 		return SHRINK_STOP;
@@ -88,9 +189,7 @@ static unsigned long pvr_gem_reclaim(struct pvr_device *dev, unsigned long pages
 	}
 	atomic64_inc(&dev->gem_reclaim.scans);
 	if (get_nr_swap_pages() > 0)
-		freed = drm_gem_lru_scan(&dev->base, &dev->gem_reclaim.evictable,
-					min(pages, (unsigned long)UINT_MAX), &remaining,
-					pvr_gem_evict);
+		freed = sc ? pvr_gem_scan_memcg(dev, sc) : pvr_gem_scan_all(dev, pages);
 	mutex_unlock(&dev->gem_reclaim.scan_lock);
 	return freed ? freed : SHRINK_STOP;
 }
@@ -104,17 +203,29 @@ static void pvr_gem_reclaim_work(struct work_struct *work)
 	unsigned long pages = atomic_long_xchg(&dev->gem_reclaim.requested, 0);
 
 	if (pages)
-		pvr_gem_reclaim(dev, pages);
+		pvr_gem_reclaim(dev, NULL, pages);
+}
+
+static enum lru_status pvr_gem_count_bo(struct list_head *item, struct list_lru_one *list,
+					void *arg)
+{
+	struct pvr_gem_object *bo = container_of(item, struct pvr_gem_object, lru);
+
+	*(unsigned long *)arg += gem_from_pvr_gem(bo)->size >> PAGE_SHIFT;
+	return LRU_SKIP;
 }
 
 static unsigned long pvr_gem_count(struct shrinker *shrinker, struct shrink_control *sc)
 {
 	struct pvr_device *dev = shrinker->private_data;
+	unsigned long nr = ULONG_MAX, pages = 0;
 
 	if (!READ_ONCE(evict) || get_nr_swap_pages() <= 0)
 		return 0;
-	return READ_ONCE(dev->gem_reclaim.evictable.count) +
-	       READ_ONCE(dev->gem_reclaim.dontneed.count);
+	list_lru_walk_one(&dev->gem_reclaim.evictable, sc->nid, sc->memcg, pvr_gem_count_bo,
+			  &pages, &nr);
+	/* SHRINK_EMPTY: not asked again for this memcg before its next object. */
+	return pages ? pages : SHRINK_EMPTY;
 }
 
 static unsigned long pvr_gem_scan(struct shrinker *shrinker, struct shrink_control *sc)
@@ -129,7 +240,7 @@ static unsigned long pvr_gem_scan(struct shrinker *shrinker, struct shrink_contr
 		schedule_work(&dev->gem_reclaim.work);
 		return SHRINK_STOP;
 	}
-	return pvr_gem_reclaim(dev, sc->nr_to_scan);
+	return pvr_gem_reclaim(dev, sc, 0);
 }
 
 static int pvr_gem_evict_show(struct seq_file *m, void *unused)
@@ -145,8 +256,8 @@ static int pvr_gem_evict_show(struct seq_file *m, void *unused)
 
 	mutex_lock(&dev->base.gem_lru_mutex);
 	dontneed = dev->gem_reclaim.dontneed.count << PAGE_SHIFT;
-	resident = (dev->gem_reclaim.evictable.count + dev->gem_reclaim.pinned.count +
-		    dev->gem_reclaim.dontneed.count) << PAGE_SHIFT;
+	resident = (atomic_long_read(&dev->gem_reclaim.evictable_pages) +
+		    dev->gem_reclaim.pinned.count + dev->gem_reclaim.dontneed.count) << PAGE_SHIFT;
 	mutex_unlock(&dev->base.gem_lru_mutex);
 	seq_printf(m, "resident=%lu evicted=%lld dontneed=%lu\n", resident,
 		   atomic64_read(&dev->gem_reclaim.evicted_bytes), dontneed);
@@ -194,7 +305,7 @@ static ssize_t pvr_gem_evict_write(struct file *file, const char __user *buf,
 		return err;
 	if (mib > (UINT_MAX >> (20 - PAGE_SHIFT)))
 		return -ERANGE;
-	pvr_gem_reclaim(dev, mib << (20 - PAGE_SHIFT));
+	pvr_gem_reclaim(dev, NULL, mib << (20 - PAGE_SHIFT));
 	return len;
 }
 
@@ -234,9 +345,9 @@ static int pvr_gem_objects_show(struct seq_file *m, void *unused)
 	struct pvr_device *dev = m->private;
 	struct drm_device *drm = from_pvr_device(dev);
 	struct drm_gem_lru *lrus[] = {
-		&dev->gem_reclaim.evictable, &dev->gem_reclaim.pinned, &dev->gem_reclaim.dontneed,
+		&dev->gem_reclaim.pinned, &dev->gem_reclaim.dontneed,
 	};
-	static const char *const lru_names[] = { "evictable", "pinned", "dontneed" };
+	static const char *const lru_names[] = { "pinned", "dontneed" };
 	struct drm_gem_object *obj;
 	struct drm_file *file;
 	unsigned int i;
@@ -292,25 +403,48 @@ void pvr_gem_shrinker_fini(struct pvr_device *dev)
 
 static void pvr_gem_shrinker_release(struct drm_device *drm, void *data)
 {
-	pvr_gem_shrinker_fini(data);
+	struct pvr_device *dev = data;
+
+	pvr_gem_shrinker_fini(dev);
+	list_lru_destroy(&dev->gem_reclaim.evictable);
+	kmem_cache_destroy(dev->gem_reclaim.bo_cache);
 }
 
 int pvr_gem_shrinker_init(struct pvr_device *dev)
 {
+	/* Other GPUs evict from a work item, which has no memcg to go by. */
+	bool memcg_aware = pvr_device_is_apple(dev);
 	struct shrinker *shrinker;
+	int err;
 
-	drm_gem_lru_init(&dev->gem_reclaim.evictable);
 	drm_gem_lru_init(&dev->gem_reclaim.dontneed);
 	drm_gem_lru_init(&dev->gem_reclaim.pinned);
 	mutex_init(&dev->gem_reclaim.scan_lock);
 	INIT_WORK(&dev->gem_reclaim.work, pvr_gem_reclaim_work);
-	shrinker = shrinker_alloc(0, "drm-powervr");
-	if (!shrinker)
+	dev->gem_reclaim.bo_cache = KMEM_CACHE(pvr_gem_object, SLAB_ACCOUNT);
+	if (!dev->gem_reclaim.bo_cache)
 		return -ENOMEM;
+	shrinker = shrinker_alloc(memcg_aware ? SHRINKER_MEMCG_AWARE | SHRINKER_NUMA_AWARE : 0,
+				  "drm-powervr");
+	if (!shrinker) {
+		err = -ENOMEM;
+		goto err_cache;
+	}
+	err = memcg_aware ? list_lru_init_memcg(&dev->gem_reclaim.evictable, shrinker) :
+			    list_lru_init(&dev->gem_reclaim.evictable);
+	if (err)
+		goto err_shrinker;
 	dev->gem_reclaim.shrinker = shrinker;
 	shrinker->private_data = dev;
 	shrinker->count_objects = pvr_gem_count;
 	shrinker->scan_objects = pvr_gem_scan;
 	shrinker_register(shrinker);
 	return drmm_add_action_or_reset(&dev->base, pvr_gem_shrinker_release, dev);
+
+err_shrinker:
+	shrinker_free(shrinker);
+err_cache:
+	kmem_cache_destroy(dev->gem_reclaim.bo_cache);
+	dev->gem_reclaim.bo_cache = NULL;
+	return err;
 }

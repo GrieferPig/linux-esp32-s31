@@ -100,9 +100,15 @@ struct pvr_device {
 	 */
 	struct mutex submit_order;
 
-	/** @gem_reclaim: GEM residency, using base.gem_lru_mutex for all LRUs. */
+	/** @gem_reclaim: GEM residency. */
 	struct {
-		struct drm_gem_lru evictable;
+		/* Every &struct pvr_gem_object, charged to the memcg that creates it. */
+		struct kmem_cache *bo_cache;
+		/* Objects that eviction may take, one list per memcg, by their @lru. */
+		struct list_lru evictable;
+		/* Sizes of the objects in @evictable. */
+		atomic_long_t evictable_pages;
+		/* Under base.gem_lru_mutex. */
 		struct drm_gem_lru dontneed;
 		struct drm_gem_lru pinned;
 		struct mutex scan_lock;

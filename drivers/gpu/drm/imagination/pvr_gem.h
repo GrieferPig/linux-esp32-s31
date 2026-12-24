@@ -170,6 +170,12 @@ struct pvr_gem_object {
 	 */
 	u64 flags;
 
+	/** @lru: Entry in &pvr_device.gem_reclaim.evictable; moved with the reservation held. */
+	struct list_head lru;
+
+	/** @scan: Entry in the list of a scan over every memcg, under gem_reclaim.scan_lock. */
+	struct list_head scan;
+
 	/** @pages_evicted: Backing pages released; protected by the reservation. */
 	bool pages_evicted;
 
@@ -214,6 +220,7 @@ struct pvr_gem_object *pvr_gem_object_create(struct pvr_device *pvr_dev,
 struct pvr_gem_object *pvr_gem_object_create_user(struct pvr_device *pvr_dev,
 						 size_t size, u64 flags);
 void pvr_gem_lru_update_locked(struct pvr_gem_object *bo);
+void pvr_gem_lru_remove(struct pvr_gem_object *bo);
 void pvr_gem_shrinker_debugfs_init(struct pvr_device *pvr_dev, struct dentry *root);
 int pvr_gem_shrinker_init(struct pvr_device *pvr_dev);
 void pvr_gem_shrinker_fini(struct pvr_device *pvr_dev);

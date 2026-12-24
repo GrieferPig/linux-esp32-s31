@@ -79,7 +79,7 @@ static void pvr_gem_object_free(struct drm_gem_object *obj)
 	struct pvr_gem_object *bo = gem_to_pvr_gem(obj);
 	struct pvr_device *pvr_dev = to_pvr_device(obj->dev);
 
-	drm_gem_lru_remove(obj);
+	pvr_gem_lru_remove(bo);
 	atomic_dec(&pvr_dev->live.gem_objs);
 	atomic64_sub(obj->size, &pvr_dev->live.gem_bytes);
 	if (bo->pages_evicted)
@@ -499,18 +499,23 @@ pvr_gem_object_zero(struct pvr_gem_object *pvr_obj)
  */
 struct drm_gem_object *pvr_gem_create_object(struct drm_device *drm_dev, size_t size)
 {
+	struct pvr_device *pvr_dev = to_pvr_device(drm_dev);
 	struct drm_gem_object *gem_obj;
 	struct pvr_gem_object *pvr_obj;
 
-	pvr_obj = kzalloc_obj(*pvr_obj);
+	pvr_obj = kmem_cache_alloc_lru(pvr_dev->gem_reclaim.bo_cache,
+				       &pvr_dev->gem_reclaim.evictable,
+				       GFP_KERNEL | __GFP_ZERO);
 	if (!pvr_obj)
 		return ERR_PTR(-ENOMEM);
+	INIT_LIST_HEAD(&pvr_obj->lru);
+	INIT_LIST_HEAD(&pvr_obj->scan);
 
 	gem_obj = gem_from_pvr_gem(pvr_obj);
 	gem_obj->funcs = &pvr_gem_object_funcs;
 	/* Counted here and in pvr_gem_object_free(): created and imported alike */
-	atomic_inc(&to_pvr_device(drm_dev)->live.gem_objs);
-	atomic64_add(size, &to_pvr_device(drm_dev)->live.gem_bytes);
+	atomic_inc(&pvr_dev->live.gem_objs);
+	atomic64_add(size, &pvr_dev->live.gem_bytes);
 
 	return gem_obj;
 }
@@ -750,7 +755,7 @@ void pvr_gem_release_pages_locked(struct pvr_gem_object *bo, u64 resident_bytes)
 	bo->evicted_bytes = resident_bytes;
 	atomic64_add(resident_bytes, &pvr_dev->gem_reclaim.evicted_bytes);
 	pvr_gem_account_locked(bo);
-	drm_gem_lru_remove(obj);
+	pvr_gem_lru_remove(bo);
 }
 
 /**
@@ -868,7 +873,7 @@ static void pvr_gem_range_idle_locked(struct pvr_gem_object *bo, bool rescue)
 		pvr_gem_range_forget_held(bo);
 	}
 	if (!bo->base.sgt)
-		drm_gem_lru_remove(obj);
+		pvr_gem_lru_remove(bo);
 }
 
 static bool pvr_gem_range_valid(struct pvr_gem_object *bo, u64 offset, u64 size)
