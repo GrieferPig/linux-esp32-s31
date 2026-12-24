@@ -8,8 +8,10 @@
  * Copyright (c) 2023, Linaro Limited
  * Copyright (c) 2025, Nick Chan
  */
+#include <linux/cleanup.h>
 #include <linux/of.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/nvmem-consumer.h>
 #include <linux/init.h>
 #include <linux/interrupt.h>
@@ -27,20 +29,27 @@
 #define RTC_ALARM_SIZE 4
 #define RTC_CONTROL_RUN BIT(0)
 #define RTC_CONTROL_ALARM BIT(6)
+#define RTC_EVENT_ALARM BIT(0)
 
 /**
  * struct apple_pmic_rtc_regs -	RTC Hardware registers
  * @control:			RTC Control
  * @counter:			Time Counter
  * @alarm:			Alarm seconds counter
+ * @event:			RTC events, cleared by writing a one
+ * @event_mask:			RTC events which do not raise the interrupt
  * @has_alarm:			Alarm registers are present
+ * @has_event:			Event registers are present
  */
 
 struct apple_pmic_rtc_regs {
 	u32 control;
 	u32 counter;
 	u32 alarm;
+	u32 event;
+	u32 event_mask;
 	bool has_alarm;
+	bool has_event;
 };
 
 /**
@@ -195,10 +204,40 @@ static int apple_pmic_rtc_read_time(struct device *dev, struct rtc_time *tm)
 	return 0;
 }
 
-static int apple_pmic_rtc_alarm_irq_enable(struct device *dev,
-					   unsigned int enabled)
+/* The D2422 alarm event is write-one-to-clear. */
+static int apple_pmic_rtc_clear_event(struct apple_pmic_rtc *ap_rtc)
 {
-	struct apple_pmic_rtc *ap_rtc = dev_get_drvdata(dev);
+	if (!ap_rtc->regs->has_event)
+		return 0;
+
+	return regmap_write(ap_rtc->regmap, ap_rtc->base + ap_rtc->regs->event,
+			    RTC_EVENT_ALARM);
+}
+
+static int apple_pmic_rtc_program_alarm(struct apple_pmic_rtc *ap_rtc,
+					const u8 *seconds, bool enabled)
+{
+	int rc;
+
+	rc = apple_pmic_rtc_clear_event(ap_rtc);
+	if (rc)
+		return rc;
+
+	if (seconds) {
+		rc = regmap_bulk_write(ap_rtc->regmap,
+				       ap_rtc->base + ap_rtc->regs->alarm,
+				       seconds, RTC_ALARM_SIZE);
+		if (rc)
+			return rc;
+	}
+
+	if (ap_rtc->regs->has_event) {
+		rc = regmap_update_bits(ap_rtc->regmap,
+					ap_rtc->base + ap_rtc->regs->event_mask,
+					RTC_EVENT_ALARM, enabled ? 0 : RTC_EVENT_ALARM);
+		if (rc)
+			return rc;
+	}
 
 	/*
 	 * AppleD2365PMU 0xfffffff006bbbc1c writes these exact values, and
@@ -208,6 +247,12 @@ static int apple_pmic_rtc_alarm_irq_enable(struct device *dev,
 			    ap_rtc->base + ap_rtc->regs->control,
 			    RTC_CONTROL_RUN |
 			    (enabled ? RTC_CONTROL_ALARM : 0));
+}
+
+static int apple_pmic_rtc_alarm_irq_enable(struct device *dev,
+					   unsigned int enabled)
+{
+	return apple_pmic_rtc_program_alarm(dev_get_drvdata(dev), NULL, enabled);
 }
 
 static int apple_pmic_rtc_read_alarm(struct device *dev,
@@ -242,7 +287,6 @@ static int apple_pmic_rtc_set_alarm(struct device *dev,
 	struct apple_pmic_rtc *ap_rtc = dev_get_drvdata(dev);
 	u8 buf[RTC_ALARM_SIZE];
 	time64_t secs;
-	int rc;
 
 	if (!alarm->enabled)
 		return apple_pmic_rtc_alarm_irq_enable(dev, 0);
@@ -252,16 +296,7 @@ static int apple_pmic_rtc_set_alarm(struct device *dev,
 		return -ERANGE;
 	put_unaligned_le32(secs, buf);
 
-	/*
-	 * iOS programs the alarm seconds first (D2365 0x508, D2186 0x5c0),
-	 * then enables the one-shot in the control byte (0x500, 0x5c4).
-	 */
-	rc = regmap_bulk_write(ap_rtc->regmap,
-			       ap_rtc->base + ap_rtc->regs->alarm,
-			       buf, sizeof(buf));
-	if (rc)
-		return rc;
-	return apple_pmic_rtc_alarm_irq_enable(dev, 1);
+	return apple_pmic_rtc_program_alarm(ap_rtc, buf, true);
 }
 
 static irqreturn_t apple_pmic_rtc_alarm_irq(int irq, void *data)
@@ -269,10 +304,28 @@ static irqreturn_t apple_pmic_rtc_alarm_irq(int irq, void *data)
 	struct apple_pmic_rtc *ap_rtc = data;
 	int rc;
 
-	/* The PMU event read is the acknowledge; iOS then clears alarm bit 6. */
-	rc = regmap_update_bits(ap_rtc->regmap,
-				ap_rtc->base + ap_rtc->regs->control,
-				RTC_CONTROL_ALARM, 0);
+	if (ap_rtc->regs->has_event) {
+		unsigned int event;
+
+		/* A delayed interrupt must not disarm a newly set alarm. */
+		guard(mutex)(&ap_rtc->rtc->ops_lock);
+		rc = regmap_read(ap_rtc->regmap,
+				 ap_rtc->base + ap_rtc->regs->event, &event);
+		if (rc) {
+			dev_warn_ratelimited(ap_rtc->dev,
+					     "failed to read the alarm event: %d\n", rc);
+			return IRQ_NONE;
+		}
+		if (!(event & RTC_EVENT_ALARM))
+			return IRQ_NONE;
+
+		rc = apple_pmic_rtc_program_alarm(ap_rtc, NULL, false);
+	} else {
+		/* The PMU event read is the acknowledge on these devices. */
+		rc = regmap_update_bits(ap_rtc->regmap,
+					ap_rtc->base + ap_rtc->regs->control,
+					RTC_CONTROL_ALARM, 0);
+	}
 	if (rc)
 		dev_warn_ratelimited(ap_rtc->dev,
 				     "failed to disable fired alarm: %d\n", rc);
@@ -318,12 +371,30 @@ static const struct apple_pmic_rtc_regs adi_regs = {
 	.has_alarm = true,
 };
 
+/*
+ * D2422 (Agnes), as iOS 16 AppleD2422PMURTC uses it: the registers of the
+ * D2365 at 0x1400, and an event and a mask byte at 0x14c0 and 0x14c2 which
+ * the RTC has for itself. Bit 0 is the alarm in both. iOS clears an old event
+ * by writing it back, writes the alarm seconds, unmasks the event and then
+ * arms the alarm in the control byte.
+ */
+static const struct apple_pmic_rtc_regs agnes_regs = {
+	.control = 0x0,
+	.counter = 0x2,
+	.alarm = 0x8,
+	.event = 0xc0,
+	.event_mask = 0xc2,
+	.has_alarm = true,
+	.has_event = true,
+};
+
 static const struct apple_pmic_rtc_regs calpe_regs = {
 	.counter = 0x5
 };
 
 static const struct of_device_id apple_pmic_id_table[] = {
 	{ .compatible = "apple,adi-pmic-rtc", .data = &adi_regs },
+	{ .compatible = "apple,agnes-pmic-rtc", .data = &agnes_regs },
 	{ .compatible = "apple,amber-pmic-rtc", .data = &amber_regs },
 	/*
 	 * D2207 (Arabela): iOS 15.8 AppleD2207PMU programs the alarm as
@@ -399,6 +470,11 @@ static int apple_pmic_rtc_probe(struct platform_device *pdev)
 		if (irq == -EPROBE_DEFER)
 			return irq;
 		if (irq > 0) {
+			/* An alarm from before the start must not hold the line. */
+			rc = apple_pmic_rtc_clear_event(ap_rtc);
+			if (rc)
+				return dev_err_probe(&pdev->dev, rc,
+						     "cannot clear the alarm event\n");
 			rc = devm_request_threaded_irq(&pdev->dev, irq, NULL,
 						       apple_pmic_rtc_alarm_irq,
 						IRQF_ONESHOT,
