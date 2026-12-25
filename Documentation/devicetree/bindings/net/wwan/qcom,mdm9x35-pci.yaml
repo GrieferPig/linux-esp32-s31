@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/net/wwan/qcom,mdm9x35-pci.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Qualcomm MDM9x35 PCIe modem in the Apple iPhone 6s and 6s Plus
+title: Qualcomm MDM9x35 and MDM9x45 PCIe modems in Apple iPhones
 
 maintainers:
   - Jeroen Trappers <jeroen.trappers@gmail.com>
@@ -13,11 +13,14 @@ description:
   The baseband of the iPhone 6s and 6s Plus, a Qualcomm MDM9x35-class
   modem (Apple "Mav13") on an apcie port. It talks MHI over PCIe once it is
   powered, which the board does with GPIOs in a fixed order before the link
-  trains. The node describes the PCIe function and those lines.
+  trains. The node describes the PCIe function and those lines. The iPhone 7
+  (D10) has an MDM9x45-class modem (Apple "Mav16") with the same lines.
 
 properties:
   compatible:
-    const: pci17cb,300
+    enum:
+      - pci17cb,300 # MDM9x35, iPhone 6s and 6s Plus
+      - pci17cb,301 # MDM9x45, iPhone 7
 
   reg:
     maxItems: 1
