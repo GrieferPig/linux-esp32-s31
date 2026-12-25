@@ -189,3 +189,4 @@ DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-4e := -@
 DTC_FLAGS_mt7988a-bananapi-bpi-r4-pro-8x := -@
 DTC_FLAGS_mt8395-radxa-nio-12l := -@
 dtb-$(CONFIG_ARCH_MEDIATEK) += mt8168-amazon-onyx.dtb
+dtb-$(CONFIG_ARCH_MEDIATEK) += mt8168-amazon-onyx-3g.dtb

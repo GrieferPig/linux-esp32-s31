@@ -1,0 +1,457 @@
+// SPDX-License-Identifier: GPL-2.0
+/*
+ * Amazon Fire HD 8 (10th generation, 3 GiB, board "dvt") for
+ * postmarketOS, started by mainline U-Boot (../uboot) from the stock LK.
+ * Based on the 3 GiB "dvt" board DT of the android17-6.18 onyx kernel.
+ */
+#include "mt8168-amazon-onyx.dts"
+#include <dt-bindings/thermal/thermal.h>
+
+/ {
+	model = "Amazon Fire HD 8 (10th generation)";
+	/*
+	 * MT8168 last, although it is the more exact one: programs that show
+	 * the SoC (fastfetch) take the last entry. The kernel only asks whether
+	 * an entry is there.
+	 */
+	compatible = "amazon,onyx-3g", "amazon,onyx", "mediatek,mt8365",
+		     "mediatek,mt8168";
+	version = "dvt";
+
+	/* Android early mount and the MTEE client are not used by pmOS. */
+	/delete-node/ firmware;
+	/delete-node/ mtee;
+
+	chosen {
+		bootargs = "console=tty0";
+		stdout-path = &framebuffer_3g;
+
+		
+		/*
+		 * The 2 GiB board's LK framebuffer: three 800x1280 ARGB
+		 * buffers from 0xf7850000. LK leaves the OVL with the first
+		 * one as layer 0 and the second (0xb7c38000) blended on top as
+		 * layer 3 (OVL_L0_ADDR and OVL_L3_ADDR read back). mediatek-drm
+		 * takes the display over later.
+		 */
+		framebuffer_3g: framebuffer@f7850000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0xf7850000 0 (800 * 1280 * 4)>;
+			width = <800>;
+			height = <1280>;
+			stride = <(800 * 4)>;
+			format = "a8r8g8b8";
+		};
+	};
+
+	/* U-Boot rewrites this from its own DT (DRAM below the framebuffer). */
+	memory@40000000 {
+		reg = <0 0x40000000 0 0xf3000000>;
+	};
+
+	/*
+	 * The rest below the TEE's part, which ignores writes from Linux
+	 * (0xb4e40000 up to the framebuffer).
+	 */
+	memory@f3000000 {
+		device_type = "memory";
+		reg = <0 0xf3000000 0 0x1e00000>;
+	};
+
+	reserved-memory {
+		/delete-node/ mtee-ree;
+		/delete-node/ mtee-mem;
+		/delete-node/ mtee-shadow@c0000000;
+
+		kedump@54520000 {
+			reg = <0 0x54520000 0 0x10000>;
+		};
+
+		/*
+		 * LK's buffers, on the screen until mediatek-drm takes over:
+		 * mapped 1:1 for the OVL as soon as the M4U is switched on.
+		 */
+		framebuffer_3g_mem: framebuffer@f7850000 {
+			reg = <0 0xf7850000 0 0xbb8000>;
+			iommu-addresses = <&ovl0 0 0xf7850000 0 0xbb8000>;
+			no-map;
+		};
+	};
+};
+
+/* Nothing here starts the audio DSP: its 24 MiB are ordinary memory. */
+/delete-node/ &adsp_reserved;
+
+/*
+ * The panel of this unit (LK passes lcm=1-jd9365d_wxga_dsi_vdo_fiti_tah_tg_
+ * boe_onyx). Supply and reset are as on the 3 GiB board. The bias (MT6370 DSV)
+ * belongs to the panel driver, which leaves it and vsim1 on while blanked.
+ */
+&dsi0 {
+	panel@0 {
+		compatible = "amazon,onyx-jd9365d-kd-hsd";
+		/delete-property/ power-supply;
+		vccio-supply = <&mt6357_vsim1_reg>;
+		vdd-supply = <&mt6370_dsvpos>;
+		avee-supply = <&mt6370_dsvneg>;
+		backlight = <&mt6370_backlight>;
+	};
+};
+
+&mt6370 {
+	mt6370_backlight: backlight {
+		/* bl_en (stock lcm_pins_bl1) */
+		enable-gpios = <&pio 79 GPIO_ACTIVE_HIGH>;
+	};
+
+	regulators {
+		/* Stock: db_vpos_disc 1, db_vneg_disc 0 */
+		mt6370_dsvpos: dsvpos {
+			/delete-property/ regulator-always-on;
+			regulator-active-discharge = <1>;
+		};
+
+		mt6370_dsvneg: dsvneg {
+			/delete-property/ regulator-always-on;
+		};
+	};
+};
+
+&ovl0 {
+	memory-region = <&framebuffer_3g_mem>;
+};
+
+/*
+ * The pull-up of the battery NTC. Nothing claims it, so it was switched off
+ * 31 s after boot, and the battery then read -40 C.
+ */
+&mt6357_vaux18_reg {
+	regulator-always-on;
+};
+
+/*
+ * vcore feeds the whole SoC. The stock tables want 0.80 V for what LK leaves
+ * running and nothing here slows down: MM at 457 MHz (0.65 V is for 200 MHz)
+ * and DRAM at its highest rate. panfrost, vcore's only consumer, took it to
+ * 0.65 V with the 450 MHz point. Keep it at 0.80 V.
+ */
+&mt6357_vcore_reg {
+	regulator-min-microvolt = <800000>;
+	regulator-max-microvolt = <800000>;
+};
+
+/*
+ * The sensors, for the IIO drivers instead of the vendor's. Both are on VIO28,
+ * which the stock kernel never switches off; unclaimed, it was switched off
+ * 31 s after boot, and the light sensor no longer answered.
+ */
+&i2c2 {
+	/delete-node/ gsensor@4c;
+	/delete-node/ alsps@23;
+
+	accelerometer@18 {
+		compatible = "bosch,bma255";
+		reg = <0x18>;
+		vdd-supply = <&mt6357_vio28_reg>;
+		vddio-supply = <&mt6357_vio18_reg>;
+	};
+
+	accelerometer@4c {
+		compatible = "mcube,mc3416";
+		reg = <0x4c>;
+		vdd-supply = <&mt6357_vio28_reg>;
+		/*
+		 * Stock: direction 5. x and y point the way of gravity, as
+		 * iio-sensor-proxy wants them (upright: y is negative).
+		 */
+		mount-matrix = "0", "-1", "0",
+			       "-1", "0", "0",
+			       "0", "0", "-1";
+	};
+
+	light-sensor@23 {
+		compatible = "liteon,ltr559";
+		reg = <0x23>;
+		interrupts-extended = <&pio 10 IRQ_TYPE_EDGE_FALLING>;
+		pinctrl-names = "default";
+		pinctrl-0 = <&alsps_int_pins>;
+		vdd-supply = <&mt6357_vio28_reg>;
+		vddio-supply = <&mt6357_vio18_reg>;
+		/* Stock: near from 900, far below 600 */
+		proximity-near-level = <750>;
+	};
+};
+
+/* The card name, which selects the UCM profile (mainline/ucm2). */
+&sound {
+	model = "amazon-onyx";
+	mediatek,accdet = <&accdet>;
+	pinctrl-names = "default", "miso_off", "miso_on", "mosi_off", "mosi_on";
+	pinctrl-0 = <&aud_default_pins>;
+	pinctrl-1 = <&aud_miso_off_pins>;
+	pinctrl-2 = <&aud_miso_on_pins>;
+	pinctrl-3 = <&aud_mosi_off_pins>;
+	pinctrl-4 = <&aud_mosi_on_pins>;
+};
+
+&mt6357_pmic {
+	/* Plug detection of the headphone jack */
+	accdet: accdet {
+		compatible = "mediatek,mt6357-accdet";
+	};
+};
+
+/*
+ * As the stock kernel leaves them. Not GPIO hogs: this pin controller adds its
+ * pin range after the GPIO chip, so a hog fails and takes the whole pin
+ * controller with it (no eMMC, no USB, waiting for the root for ever).
+ */
+&pio {
+	aud_default_pins: aud-default-pins {
+		/* The switch for a headset's microphone and ground: CTIA */
+		hp-sw1-pins {
+			pinmux = <MT8365_PIN_127_DMIC3_DAT0__FUNC_GPIO127>;
+			output-high;
+		};
+
+		/* Speaker amplifier gain: both low is 11 dB */
+		spk-gain-pins {
+			pinmux = <MT8365_PIN_71_CMDAT3__FUNC_GPIO71>,
+				 <MT8365_PIN_69_CMDAT1__FUNC_GPIO69>;
+			output-low;
+		};
+	};
+};
+
+/* Mali-G52 r1 MC1, as the GPU reports; named first for programs that show it */
+&gpu {
+	compatible = "arm,mali-g52", "mediatek,mt8365-mali", "arm,mali-bifrost";
+	status = "okay";
+};
+
+/*
+ * CPU frequency (mt8365.dtsi has the stock table, 850 MHz at 0.65 V to
+ * 2001 MHz at 1.025 V). LK leaves the CPUs at 1.4 GHz and 0.8 V.
+ */
+&cpu0 {
+	model = "MediaTek MT8168";
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&cpu1 {
+	model = "MediaTek MT8168";
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&cpu2 {
+	model = "MediaTek MT8168";
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&cpu3 {
+	model = "MediaTek MT8168";
+	proc-supply = <&mt6357_vproc_reg>;
+	sram-supply = <&mt6357_vsram_proc_reg>;
+};
+
+&{/soc} {
+	/* Only for its address: the thermal controller samples through it. */
+	auxadc: adc@11001000 {
+		compatible = "mediatek,mt8365-auxadc", "mediatek,mt8173-auxadc";
+		reg = <0 0x11001000 0 0x1000>;
+		clocks = <&infracfg CLK_IFR_AUXADC>;
+		clock-names = "main";
+		#io-channel-cells = <1>;
+		status = "disabled";
+	};
+
+	thermal: thermal@1100b000 {
+		compatible = "mediatek,mt8365-thermal";
+		reg = <0 0x1100b000 0 0x1000>;
+		interrupts = <GIC_SPI 22 IRQ_TYPE_LEVEL_LOW>;
+		clocks = <&infracfg CLK_IFR_THERM>, <&infracfg CLK_IFR_AUXADC>;
+		clock-names = "therm", "auxadc";
+		mediatek,auxadc = <&auxadc>;
+		mediatek,apmixedsys = <&apmixedsys>;
+		nvmem-cells = <&thermal_calib>;
+		nvmem-cell-names = "calibration-data";
+		#thermal-sensor-cells = <0>;
+	};
+
+	efuse@11c50000 {
+		compatible = "mediatek,mt8365-efuse", "mediatek,efuse";
+		reg = <0 0x11c50000 0 0x1000>;
+		#address-cells = <1>;
+		#size-cells = <1>;
+
+		/* The stock DTB says 0x580, but its driver reads 0x180. */
+		thermal_calib: calib@180 {
+			reg = <0x180 0xc>;
+		};
+	};
+};
+
+/*
+ * The stock kernel starts to throttle at 65 C (its own power budget
+ * governor), limits hard at 85 and 95 C and resets at 117 C.
+ */
+/ {
+	thermal-zones {
+		cpu_thermal: cpu-thermal {
+			polling-delay-passive = <250>;
+			polling-delay = <1000>;
+			thermal-sensors = <&thermal>;
+
+			trips {
+				cpu_passive: cpu-passive {
+					temperature = <70000>;
+					hysteresis = <2000>;
+					type = "passive";
+				};
+
+				cpu-crit {
+					temperature = <115000>;
+					hysteresis = <2000>;
+					type = "critical";
+				};
+			};
+
+			cooling-maps {
+				map0 {
+					trip = <&cpu_passive>;
+					cooling-device =
+						<&cpu0 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu1 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu2 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>,
+						<&cpu3 THERMAL_NO_LIMIT THERMAL_NO_LIMIT>;
+				};
+			};
+		};
+	};
+};
+
+/*
+ * The stock three points (0.65, 0.70 and 0.80 V), all at the one voltage of
+ * vcore (see &mt6357_vcore_reg).
+ */
+&gpu_opp_table {
+	opp-450000000 {
+		opp-microvolt = <800000>;
+	};
+
+	opp-560000000 {
+		opp-hz = /bits/ 64 <560000000>;
+		opp-microvolt = <800000>;
+	};
+
+	opp-800000000 {
+		opp-hz = /bits/ 64 <800000000>;
+		opp-microvolt = <800000>;
+	};
+};
+
+/*
+ * Holding the power key resets the tablet, whatever the kernel does. Without
+ * these two the key driver switches that function of the PMIC off, and a hung
+ * kernel whose watchdog still runs can only be stopped by an empty battery.
+ * One key and delay setting 2 (a register value, not seconds), as the stock
+ * kernel configuration (ONEKEY_REBOOT_NORMAL_MODE, KPD_PMIC_LPRST_TD=2).
+ */
+&mt6357_pmic {
+	keys {
+		mediatek,long-press-mode = <1>;
+		power-off-time-sec = <2>;
+	};
+};
+
+/*
+ * Both cameras of this board are GC2375H (the 3 GiB boards have a GC02M1 at the
+ * back). They answer at the same address, and only the one out of reset does.
+ * The mux gives each its own bus so that both can be described; it has nothing
+ * to switch, so its states are the two master clock pins. The driver powers one
+ * sensor at a time. Rear: reset on GPIO 2 and power down on GPIO 3, the stock
+ * cam0 pins, tried out in all four combinations.
+ */
+/delete-node/ &rear_camera;
+/delete-node/ &front_camera;
+
+/ {
+	camera-i2c-mux {
+		compatible = "i2c-mux-pinctrl";
+		i2c-parent = <&i2c3>;
+		pinctrl-0 = <&rear_mclk_pins>;
+		pinctrl-1 = <&front_camera_pins>;
+		pinctrl-names = "rear", "front";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		i2c@0 {
+			reg = <0>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@17 {
+				compatible = "galaxycore,gc2375h";
+				reg = <0x17>;
+				clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+				assigned-clocks = <&topckgen CLK_TOP_CAMTG_SEL>;
+				assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
+				reset-gpios = <&pio 2 GPIO_ACTIVE_LOW>;
+				powerdown-gpios = <&pio 3 GPIO_ACTIVE_HIGH>;
+				dovdd-supply = <&mt6357_vcamio_reg>;
+				dvdd-supply = <&mt6357_vcamd_reg>;
+				avdd-supply = <&mt6357_vcama_reg>;
+				orientation = <1>;
+				rotation = <90>;
+
+				port {
+					rear_camera_out: endpoint {
+						remote-endpoint = <&seninf_csi0_in>;
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <390000000>;
+					};
+				};
+			};
+		};
+
+		i2c@1 {
+			reg = <1>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+
+			camera@17 {
+				compatible = "galaxycore,gc2375h";
+				reg = <0x17>;
+				clocks = <&topckgen CLK_TOP_CAMTG1_SEL>;
+				assigned-clocks = <&topckgen CLK_TOP_CAMTG1_SEL>;
+				assigned-clock-parents = <&topckgen CLK_TOP_USB20_192M_D8>;
+				reset-gpios = <&pio 0 GPIO_ACTIVE_LOW>;
+				powerdown-gpios = <&pio 1 GPIO_ACTIVE_HIGH>;
+				dovdd-supply = <&mt6357_vcamio_reg>;
+				dvdd-supply = <&mt6357_vcamd_reg>;
+				avdd-supply = <&mt6357_vcama_reg>;
+				orientation = <0>;
+				rotation = <270>;
+
+				port {
+					front_camera_out: endpoint {
+						remote-endpoint = <&seninf_csi0b_in>;
+						data-lanes = <1>;
+						link-frequencies = /bits/ 64 <390000000>;
+					};
+				};
+			};
+		};
+	};
+};
+
+&pio {
+	rear_mclk_pins: rear-mclk-pins {
+		pins-mclk {
+			pinmux = <MT8365_PIN_65_CMMCLK0__FUNC_CMMCLK0>;
+		};
+	};
+};
