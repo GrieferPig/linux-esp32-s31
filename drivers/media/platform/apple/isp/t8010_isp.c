@@ -5382,46 +5382,6 @@ static const struct isp_soc isp_s5l8960x = {
 };
 
 /*
- * The A8X (T7001): AppleH6CamIn's version 4 ISP, with the A7's firmware
- * (adc-athena, byte-identical in iOS 12.5.8 and iPadOS 15.8). The kext's
- * version 4 path (ISP_Init, the stop and power-down routines of the iOS 12
- * and iPadOS 15 kernelcaches) has the A7's CPU window and the A9's PMU
- * gates, busy at 0x44 and 0x68, and no pre-boot writes. Its reference
- * clock registers (0x20e010218, the version table) are in the DT; their
- * setting is the A7's: the J81's ADT has no ISPC function. Untested: the
- * modes are the A7's, so a larger preset is cropped at its top left.
- */
-static const struct isp_soc isp_t7001 = {
-	.name = "t7001-isp",
-	.fw_name = "apple/isp-s5l8960x.bin",
-	.fw_size = 0x300000,
-	.lo_end = 0x22000,		/* first window: 0..0x22000 */
-	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
-	.pmu_gates = isp_s8000_pmu_gates,
-	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
-	.pmu_busy = { 0x44, 0x68 },
-	.cpu = &isp_cpu_a7,
-	.clocks_on = 0x20080,
-	.irq = 0x40100,
-	.misc = 0xc0000,
-	.version_reg = 0xa0000,
-	.args_version = 0xc,
-	.n_refclk = 2,
-	.refclk_cfg = 0x80000028,	/* the A7's: source 0, divider 40 */
-	.version = 4,
-	.stop_drain = 0x10081c,
-	.model = "T7001",
-	.cams = isp_s5l8960x_cams,
-	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
-	.a8_stream = true,
-	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
-	.chan_pools = 15,
-	.meta_pool = 1,
-	.preview_pool = 2,
-	.meta_size = 0x2c40,
-};
-
-/*
  * The A8 (T7000): the A8X's version 4 ISP and the A7's firmware (adc-athena,
  * byte-identical in the iPhone 6's iOS 12.5.1). Tom Ballard's iPhone 6
  * driver (linux#231) booted it the A8X's way: the A7's CPU window, the A8's
@@ -5515,6 +5475,90 @@ static const struct isp_soc isp_t7000 = {
 	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
 	.boards = isp_t7000_boards,
 	.n_boards = ARRAY_SIZE(isp_t7000_boards),
+	.a8_stream = true,
+	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
+	.chan_pools = 15,
+	.meta_pool = 1,
+	.preview_pool = 2,
+	.meta_size = 0x2c40,
+};
+
+/*
+ * iPad Air 2 (J81 platform 0x3b, J82 0x3c; the same cameras, t7001-air2.dtsi).
+ * Rear 0x229 (8 MP) presets by CH_CAMERA_CONFIG_GET (J82, Athena firmware):
+ *   0: 3272x2456 @ 30 fps (full 4:3)
+ *   1: 3272x1844 @ 30 fps (full 16:9)
+ *   2: 1636x924  @ 120 fps (2x2 binned 16:9)
+ *   3: 1636x1228 @ 30 fps (2x2 binned 4:3)
+ *   4: 1288x728  @ 30 fps
+ * The front is the iPhone 6 Plus's IMX190 (0x190), with the same presets
+ * (0: 1376x968, 4: 1376x776; also 3: 2592x1936). With the A7's table the
+ * rear's 720p came from a 1296x728 window at the top left of preset 3 and
+ * photos from 2592x1944 of preset 0: the picture was zoomed into its top
+ * left corner.
+ */
+static const struct isp_mode isp_t7001_air2_rear_modes[] = {
+	T7000_MODE(1920, 1080, 1, 30, 3272, 1844, 192, 80),
+	T7000_MODE(1280, 720, 2, 30, 1636, 924, 192, 32),
+	T7000_MODE(640, 360, 2, 30, 1636, 924, 192, 32),
+	T7000_MODE(1636, 924, 2, 30, 1636, 924, 192, 32, .unlisted = true),
+	T7000_MODE(1600, 1200, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(1296, 972, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(1024, 768, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(640, 480, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(1636, 1228, 3, 30, 1636, 1228, 192, 32, .unlisted = true),
+	T7000_MODE(3272, 2456, 0, 30, 3272, 2456, 224, 112),
+};
+
+static const struct isp_cam isp_t7001_air2_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_t7001_air2_rear_modes,
+	  .n_modes = ARRAY_SIZE(isp_t7001_air2_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
+	  .modes = isp_t7000_n56_front_modes,
+	  .n_modes = ARRAY_SIZE(isp_t7000_n56_front_modes) },
+};
+
+static const struct isp_board isp_t7001_boards[] = {
+	{ 0x3b, isp_t7001_air2_cams, ARRAY_SIZE(isp_t7001_air2_cams) },
+	{ 0x3c, isp_t7001_air2_cams, ARRAY_SIZE(isp_t7001_air2_cams) },
+};
+
+/*
+ * The A8X (T7001): AppleH6CamIn's version 4 ISP, with the A7's firmware
+ * (adc-athena, byte-identical in iOS 12.5.8 and iPadOS 15.8). The kext's
+ * version 4 path (ISP_Init, the stop and power-down routines of the iOS 12
+ * and iPadOS 15 kernelcaches) has the A7's CPU window and the A9's PMU
+ * gates, busy at 0x44 and 0x68, and no pre-boot writes. Its reference
+ * clock registers (0x20e010218, the version table) are in the DT; their
+ * setting is the A7's: the J81's ADT has no ISPC function. The iPad Air 2's
+ * cameras have tables of their own (isp_t7001_boards); another board keeps
+ * the A7's, whose larger presets are cropped at their top left.
+ */
+static const struct isp_soc isp_t7001 = {
+	.name = "t7001-isp",
+	.fw_name = "apple/isp-s5l8960x.bin",
+	.fw_size = 0x300000,
+	.lo_end = 0x22000,		/* first window: 0..0x22000 */
+	.hi_start = 0x28000,		/* second window: 0x28000..0x140000 */
+	.pmu_gates = isp_s8000_pmu_gates,
+	.n_pmu_gates = ARRAY_SIZE(isp_s8000_pmu_gates),
+	.pmu_busy = { 0x44, 0x68 },
+	.cpu = &isp_cpu_a7,
+	.clocks_on = 0x20080,
+	.irq = 0x40100,
+	.misc = 0xc0000,
+	.version_reg = 0xa0000,
+	.args_version = 0xc,
+	.n_refclk = 2,
+	.refclk_cfg = 0x80000028,	/* the A7's: source 0, divider 40 */
+	.version = 4,
+	.stop_drain = 0x10081c,
+	.model = "T7001",
+	.cams = isp_s5l8960x_cams,
+	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
+	.boards = isp_t7001_boards,
+	.n_boards = ARRAY_SIZE(isp_t7001_boards),
 	.a8_stream = true,
 	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
 	.chan_pools = 15,
