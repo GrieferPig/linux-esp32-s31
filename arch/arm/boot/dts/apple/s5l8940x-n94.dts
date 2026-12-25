@@ -18,9 +18,8 @@
  *     D1946.  It takes the same 8-bit register address and has the same GPIO
  *     layout (0x61 + n, eleven pins), so apple-pmu-i2c.c binds it and its
  *     registers dump at boot; the digitizer's two LDOs are described below.
- *     Its WLED string enables and its shutdown sequence are not reversed
- *     yet, so backlight, poweroff and the buttons' PMU wake events still
- *     wait.
+ *     Its shutdown sequence is not reversed yet, so poweroff and the
+ *     buttons' PMU wake events still wait.
  *   - the display is a 640x960 portrait panel ("lcd,pinot" behind mipi-dsim)
  *     on the CLCD at 0x3a100000, not the iPads' landscape scanout
  *   - the buttons are SoC GPIO 0..4 (Home 0, Hold 1, volume down 2, volume up
@@ -664,10 +663,6 @@
 			 * Not here yet, and why:
 			 *  - no system-power-controller: the D1946's shutdown sequence is
 			 *    a different chip's, and the D1881's is not reversed yet
-			 *  - no backlight: the panel is already lit by the strings iBoot
-			 *    set up (0x3a..0x3c read 0x0a/0x0f/0x0e, and the bit the kext
-			 *    calls the string enable, 0x10, is clear in all three), so
-			 *    writing there would be a guess at what keeps it lit
 			 *  - no charger: 0x3d reads 0x99 here, not the D1946's input
 			 *    limit, so the encoding is this chip's own and unverified
 			 */
@@ -688,6 +683,22 @@
 					compatible = "apple,pmu-d1881-charger";
 					reg = <0x3e>;
 					input-current-limit-microamp = <500000>;
+				};
+
+				/*
+				 * The backlight, laid out as the D1946's but at 0x78
+				 * (bits 10:3), 0x79 (bits 2:0) and 0x7a (AppleD1881PMU
+				 * 0x80cea4c8, 0x80cea510 and 0x80ce793c).  0x7a is more
+				 * than the string enable, bit 0 here: bits 2, 4 and 5
+				 * are the dither and bit 3 hands the level to the DWI,
+				 * which must stay off for I2C to set it.  0x15 is what
+				 * iBoot leaves, at level 1561.
+				 */
+				backlight: wled@78 {
+					compatible = "apple,pmu-wled";
+					reg = <0x78>;
+					apple,enable-reg = <0x7a>;
+					apple,wled-enables = <0x15>;
 				};
 
 				/*
