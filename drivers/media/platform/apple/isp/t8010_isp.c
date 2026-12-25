@@ -2903,6 +2903,17 @@ static int isp_stream_start(struct t8010_isp *isp, struct isp_video *v)
 	return isp_stream_bufs(isp, v);
 }
 
+/* the camera's largest size: what a photo takes */
+static bool isp_mode_largest(const struct isp_cam *cam, const struct isp_mode *m)
+{
+	unsigned int i;
+
+	for (i = 0; i < cam->n_modes; i++)
+		if (cam->modes[i].width * cam->modes[i].height > m->width * m->height)
+			return false;
+	return true;
+}
+
 /*
  * The A8's stream setup, which the A9's firmware streams with: buffer
  * recycling, the crop (the whole preset), the output at range 1, SIF format
@@ -2963,13 +2974,20 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 		 * stayed at a mean of 42 of 255; with the floor lowered, AE took
 		 * longer exposures and they rose. The floor goes down first, so it
 		 * never stands above the cap.
+		 *
+		 * The largest size, which a photo takes, keeps the preset's rate:
+		 * at half, an evening room's light gave 1/12 s exposures from a
+		 * 24 fps preset, too long to hold a tablet still, and the photos
+		 * were blurred. AE makes up with gain instead.
 		 */
-		u32 low[2] = { ch, m->max_fps * 128 }, cap[2] = { ch, m->max_fps * 256 };
+		bool photo = isp_mode_largest(v->cam, m);
+		u32 low[2] = { ch, m->max_fps * (photo ? 256 : 128) };
+		u32 cap[2] = { ch, m->max_fps * 256 };
 
 		if (isp_cmd_simple(isp, CMD_CH_AE_FPS_MIN, 0x10, low, 2, NULL) ||
 		    isp_cmd_simple(isp, CMD_CH_AE_FPS_MAX, 0x10, cap, 2, NULL))
 			dev_warn(isp->dev, "channel %u: AE rate %u..%u fps not taken\n", ch,
-				 m->max_fps / 2, m->max_fps);
+				 photo ? m->max_fps : m->max_fps / 2, m->max_fps);
 	}
 	if (!ret && v->cam->af) {
 		u32 af_en[2] = { ch, 1 };
