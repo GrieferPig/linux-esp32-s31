@@ -310,6 +310,7 @@ static int vxd_msvdx_boot_locked(struct apple_vxd_dev *vxd)
 		return ret;
 	}
 
+	vxd->msvdx_stopped = false;
 	ret = apple_vxd_msvdx_boot(vxd);
 	if (ret)
 		goto err_cmdbufs;
@@ -692,14 +693,18 @@ out_unlock:
 
 void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd)
 {
+	cancel_work_sync(&vxd->panic_work);
 	mutex_lock(&vxd->power_lock);
-	/* IRQ off and every fence waiter woken before the buffers go. */
-	apple_vxd_mbox_stop(vxd);
-	if (vxd->variant->msvdx && vxd->fw_loaded)
+	/* Quiesce IRQ and stop the core(s) before failing fences or freeing buffers. */
+	apple_vxd_mbox_quiesce(vxd);
+	if (vxd->variant->msvdx && vxd->fw_loaded && !vxd->msvdx_stopped) {
 		apple_vxd_msvdx_stop(vxd);
+		vxd->msvdx_stopped = true;
+	}
 	/* The A6 core and its DMA stop before the memory goes. */
 	if (vxd->fw_loaded && vxd_is_vxd390(vxd))
 		vxd390_shutdown(vxd);
+	apple_vxd_mbox_fail_fences(vxd);
 	vxd390_work_free(vxd);
 	apple_vxd_cmdbufs_fini(vxd);
 	if (vxd->fw_vaddr) {
@@ -711,6 +716,7 @@ void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd)
 	vxd->fw_loaded = false;
 	vxd->hw_ready = false;
 	mutex_unlock(&vxd->power_lock);
+	cancel_work_sync(&vxd->panic_work);
 }
 
 /*

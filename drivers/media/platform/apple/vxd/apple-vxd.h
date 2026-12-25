@@ -217,6 +217,7 @@ struct apple_vxd_gart {
  * validated against the MMIO window, never trusted beyond it.
  */
 struct apple_vxd_ring {
+	u32 window;			/* core_off + VXD_RING_WINDOW */
 	u32 base;			/* byte offset from VXD_RING_WINDOW */
 	u32 cap;			/* capacity in words */
 };
@@ -359,6 +360,7 @@ struct apple_vxd_job {
 	unsigned int npackets;
 	unsigned int pipe;
 	u16 seq;
+	u16 sync_id;			/* dual-core MSVDX w5/w6 sync id */
 	u32 order;
 	bool active;
 	bool submitted;
@@ -405,9 +407,11 @@ struct apple_vxd_dev {
 	u32 fw_dev_va;
 	struct apple_vxd_mapping fw_map;	/* GART mapping of fw_dev_va */
 
-	/* MSVDX: the rendec ring buffers and NALU buffer named in INIT. */
-	struct apple_vxd_dev_buf rendec[2];
-	struct apple_vxd_dev_buf nalu;
+	/* MSVDX: per-core rendec ring buffers and NALU buffer named in INIT. */
+	struct apple_vxd_dev_buf rendec[APPLE_VXD_MAX_PIPES][2];
+	struct apple_vxd_dev_buf nalu[APPLE_VXD_MAX_PIPES];
+	bool msvdx_core1_up;
+	bool msvdx_stopped;
 
 	struct apple_vxd_gart gart;
 
@@ -424,8 +428,8 @@ struct apple_vxd_dev {
 	 * power_lock.
 	 */
 	spinlock_t mbox_lock;
-	struct apple_vxd_ring to_mtx;
-	struct apple_vxd_ring to_host;
+	struct apple_vxd_ring to_mtx[APPLE_VXD_MAX_PIPES];
+	struct apple_vxd_ring to_host[APPLE_VXD_MAX_PIPES];
 	bool mbox_ready;		/* geometry read and valid */
 	bool irq_armed;			/* IRQ line enabled */
 	bool irq_storm;			/* disabled by the storm guard */
@@ -433,6 +437,7 @@ struct apple_vxd_dev {
 	bool fw_panicked;		/* 0xc7 seen since boot */
 	u16 init_seq;			/* InitMessageBuffers core[0x70] */
 	u16 fence_seq;			/* submission counter, fence[15:4] */
+	u16 msvdx_sync_id;		/* dual-core MSVDX sequential sync id */
 	struct apple_vxd_fence fences[APPLE_VXD_NUM_FENCES];
 
 	/* Command buffers, allocated and mapped before the MTX starts. */
@@ -447,6 +452,8 @@ struct apple_vxd_dev {
 	struct work_struct job_done_work;
 	/* A pipe came free: the contexts job_ready() held back may run. */
 	struct work_struct sched_work;
+	/* Dual-core MSVDX panic: stop both cores before failing fences. */
+	struct work_struct panic_work;
 	struct mutex ctx_lock;		/* the context list */
 	struct list_head ctxs;
 	u8 next_hw_ctx[2];		/* H.264, HEVC */
@@ -526,6 +533,29 @@ static inline bool vxd_classic_mbox(const struct apple_vxd_dev *vxd)
 	return vxd->variant->msvdx || vxd->variant->vxd390;
 }
 
+/* Dual-core MSVDX (A8X / T7001): two MTX cores at +0x00000 and +0x10000. */
+static inline bool vxd_msvdx_dual_core(const struct apple_vxd_dev *vxd)
+{
+	return vxd->variant->msvdx && vxd->num_pipes > 1;
+}
+
+static inline unsigned int vxd_num_mboxes(const struct apple_vxd_dev *vxd)
+{
+	return vxd_msvdx_dual_core(vxd) ? vxd->num_pipes : 1;
+}
+
+static inline unsigned int vxd_pipe_mbox(const struct apple_vxd_dev *vxd,
+					 unsigned int pipe)
+{
+	return vxd_msvdx_dual_core(vxd) ? pipe : 0;
+}
+
+static inline u32 vxd_core_off(const struct apple_vxd_dev *vxd,
+			       unsigned int core)
+{
+	return vxd_msvdx_dual_core(vxd) ? core * VXD_MSVDX_CORE_STRIDE : 0;
+}
+
 /*
  * Message header word: (fence << 16) | (type << 8) | size, the size in
  * words on the A9 and later and in bytes on the classic MSVDX cores.
@@ -572,6 +602,7 @@ irqreturn_t apple_vxd_irq(int irq, void *data);
 void apple_vxd_watchdog(struct work_struct *work);
 void apple_vxd_job_done(struct work_struct *work);
 void apple_vxd_sched(struct work_struct *work);
+void apple_vxd_panic_work(struct work_struct *work);
 struct apple_vxd_job *apple_vxd_job_reserve(struct apple_vxd_ctx *ctx,
 					    struct vb2_v4l2_buffer *src,
 					    struct vb2_v4l2_buffer *dst);
@@ -615,11 +646,15 @@ void apple_vxd_fw_cleanup(struct apple_vxd_dev *vxd);
 int apple_vxd_msvdx_probe_hw(struct apple_vxd_dev *vxd);
 int apple_vxd_msvdx_boot(struct apple_vxd_dev *vxd);
 void apple_vxd_msvdx_stop(struct apple_vxd_dev *vxd);
-void apple_vxd_msvdx_init_msg(struct apple_vxd_dev *vxd, u32 *msg);
+void apple_vxd_msvdx_free(struct apple_vxd_dev *vxd);
+void apple_vxd_msvdx_init_msg(struct apple_vxd_dev *vxd, unsigned int core,
+			      u32 *msg);
 
 /* mbox.c */
 int apple_vxd_mbox_open(struct apple_vxd_dev *vxd);
 int apple_vxd_mbox_start(struct apple_vxd_dev *vxd);
+void apple_vxd_mbox_quiesce(struct apple_vxd_dev *vxd);
+void apple_vxd_mbox_fail_fences(struct apple_vxd_dev *vxd);
 void apple_vxd_mbox_stop(struct apple_vxd_dev *vxd);
 int apple_vxd_msg_push(struct apple_vxd_dev *vxd, const u32 *msg,
 		       struct apple_vxd_msg_ticket *ticket);
@@ -646,7 +681,8 @@ int apple_vxd_cmdbuf_bind(struct apple_vxd_dev *vxd,
 void apple_vxd_cmdbuf_retire_locked(struct apple_vxd_cmdbuf *cb);
 u32 apple_vxd_mmu_ctx_word(struct apple_vxd_dev *vxd, u8 hw_ctx);
 int apple_vxd_packet_msg(struct apple_vxd_dev *vxd, u32 *pkt, u16 fence,
-			 u8 hw_ctx, bool last, u32 msg[VXD_DECODE_MSG_WORDS]);
+			 u8 hw_ctx, bool last,
+			 u32 msg[VXD_MAX_DECODE_MSG_WORDS]);
 
 /* v4l2.c */
 u32 apple_vxd_buf_va(struct vb2_v4l2_buffer *vbuf);

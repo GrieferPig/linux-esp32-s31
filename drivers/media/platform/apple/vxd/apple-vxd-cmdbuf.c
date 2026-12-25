@@ -48,7 +48,8 @@ u32 apple_vxd_mmu_ctx_word(struct apple_vxd_dev *vxd, u8 hw_ctx)
  * chunk, w3 the GART directory's physical address, w4 the operating mode.
  */
 int apple_vxd_packet_msg(struct apple_vxd_dev *vxd, u32 *pkt, u16 fence,
-			 u8 hw_ctx, bool last, u32 msg[VXD_DECODE_MSG_WORDS])
+			 u8 hw_ctx, bool last,
+			 u32 msg[VXD_MAX_DECODE_MSG_WORDS])
 {
 	u32 *p = &pkt[VXD_PKT_HDR_BYTES / 4];
 	u32 flags, words, w4;
@@ -97,15 +98,22 @@ int apple_vxd_packet_msg(struct apple_vxd_dev *vxd, u32 *pkt, u16 fence,
 	}
 
 	/*
-	 * The A8's firmware takes the first five words only (Intel's
-	 * FW_DEVA_DECODE), with the header size in bytes, and has no
-	 * deblock or render-target messages.
+	 * Single-core A7/A8 firmware takes five words (Intel's FW_DEVA_DECODE)
+	 * with the header size in bytes; dual-core A8X takes seven words with
+	 * w5 = sync/fence id and w6 = cross-core sync/dependency flags.
 	 */
 	if (vxd->variant->msvdx) {
 		if (type != VXD_MSG_DECODE)
 			return -EINVAL;
-		msg[0] = apple_vxd_msg_hdr(fence, type,
-					   VXD_MSVDX_DECODE_MSG_WORDS * 4);
+		if (vxd_msvdx_dual_core(vxd)) {
+			msg[0] = apple_vxd_msg_hdr(fence, type,
+						   VXD_MSVDX_SYNC_DECODE_MSG_WORDS * 4);
+			msg[5] = fence;
+			msg[6] = 0;
+		} else {
+			msg[0] = apple_vxd_msg_hdr(fence, type,
+						   VXD_MSVDX_DECODE_MSG_WORDS * 4);
+		}
 	} else {
 		msg[0] = apple_vxd_msg_hdr(fence, type, VXD_DECODE_MSG_WORDS);
 		msg[5] = p[VXD_PKT_W5 / 4];

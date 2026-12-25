@@ -23,6 +23,7 @@
  */
 #define VXD_INTEG_CTRL			0x0004
 #define  VXD_INTEG_CTRL_ENABLE		BIT(12)
+#define  VXD_INTEG_CTRL_T7001_CORE1	BIT(16)
 #define VXD_INTEG_ENABLE_DELAY_US	50
 
 /* Core identification (CPVDECCore::GetCoreRev [E]) */
@@ -200,6 +201,9 @@
 #define VXD_MSVDX_IRQ_CLEAR		0x060c
 #define VXD_MSVDX_IRQ_ENABLE		0x0610
 #define  VXD_MSVDX_IRQ_MTX		BIT(14)
+/* Dual-core MSVDX (A8X / T7001): Core 1 lives at +0x10000; host MMU flush. */
+#define VXD_MSVDX_CORE_STRIDE		0x10000
+#define VXD_MSVDX_HOST_MMU_INVAL	0x0b000
 
 /*
  * Message header, both directions: (fence << 16) | (type << 8) | nwords,
@@ -234,6 +238,7 @@
 
 /* 0xc0 word 2: fault class, "after core reset", REATTEMPT_SINGLEPIPE. */
 #define VXD_COMPLETION_FAULT		GENMASK(28, 27)
+#define VXD_MSVDX_COMPLETION_FAULT	BIT(27)
 #define VXD_COMPLETION_AFTER_RESET	BIT(28)
 #define VXD_COMPLETION_REATTEMPT	BIT(31)
 
@@ -311,7 +316,14 @@
 #define VXD_PKT_NOT_REF			0x50	/* AVC: host-side bookkeeping */
 #define VXD_DECODE_MSG_WORDS		6
 #define VXD_MSVDX_DECODE_MSG_WORDS	5
+#define VXD_MSVDX_SYNC_DECODE_MSG_WORDS	7
+#define VXD_MAX_DECODE_MSG_WORDS	7
 #define VXD_MSVDX_FLAG_INVALIDATE_MMU	0x10	/* A8: in place of 0x1008 */
+/* Dual-core MSVDX (A8X) decode w6 sync/dependency word (AppleVXD393). */
+#define VXD_MSVDX_SYNC_WAIT_OTHER	BIT(28)
+#define VXD_MSVDX_SYNC_REF		BIT(30)
+#define VXD_MSVDX_SYNC_WAIT_H264	BIT(31)
+#define VXD_MSVDX_SYNC_CORE_SHIFT	24
 
 #define VXD_MMIO_SIZE			0x100000
 

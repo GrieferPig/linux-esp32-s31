@@ -901,9 +901,14 @@ int apple_vxd_h264_build(struct apple_vxd_cmdbuf *cb,
 			*why = "packet list full";
 			return -ENOSPC;
 		}
-		/* On the A6, 0x10 means "GART changed": the submit sets it. */
+		/*
+		 * On the A6, 0x10 means "GART changed" (set by submit); on
+		 * dual-core A8X, both MMUs are flushed via 0xb000/0x1b000
+		 * instead of setting flag 0x10.
+		 */
 		p[VXD_PKT_FLAGS / 4] = (i ? 0 : 1) |
-				       (!i && f->first_picture && !f->vxd390 ? 0x10 : 0);
+				       (!i && f->first_picture &&
+					!f->vxd390 && !f->msvdx_dual_core ? 0x10 : 0);
 		p[VXD_PKT_W4 / 4] = opmode;
 		p[VXD_PKT_CMD_BYTES / 4] = bytes;
 		p[VXD_PKT_W2 / 4] = cb->va + off;

@@ -303,20 +303,22 @@ void apple_vxd_watchdog(struct work_struct *work)
 						 watchdog.work);
 	struct apple_vxd_dev *vxd = job->vxd;
 	struct apple_vxd_job copy;
+	u32 base;
 
 	if (!vxd_job_take(vxd, job, false, &copy))
 		return;
 
+	base = vxd_core_off(vxd, vxd_pipe_mbox(vxd, copy.pipe));
 	WRITE_ONCE(vxd->fw_restart, true);
 	dev_warn(vxd->dev,
 		 "decode job timed out: no completion for pipe %u fence %#x in %u ms (TO_MTX rd %u wr %u, TO_HOST rd %u wr %u, 0x200c %#x, irq status %#x)\n",
 		 copy.pipe, copy.fences[copy.nfences - 1]->id, APPLE_VXD_JOB_TIMEOUT_MS,
-		 vxd_read(vxd, vxd->comms->to_mtx_rd),
-		 vxd_read(vxd, vxd->comms->to_mtx_wr),
-		 vxd_read(vxd, vxd->comms->to_host_rd),
-		 vxd_read(vxd, vxd->comms->to_host_wr),
+		 vxd_read(vxd, base + vxd->comms->to_mtx_rd),
+		 vxd_read(vxd, base + vxd->comms->to_mtx_wr),
+		 vxd_read(vxd, base + vxd->comms->to_host_rd),
+		 vxd_read(vxd, base + vxd->comms->to_host_wr),
 		 apple_vxd_fw_pc(vxd),
-		 vxd_read(vxd, vxd->comms->irq_status));
+		 vxd_read(vxd, base + vxd->comms->irq_status));
 	/*
 	 * The A6 kext checks the MMU fault bits on a timeout and reboots the
 	 * core (AppleVXD390_recoverMMUFaultAndReboot); the restart above does
@@ -331,6 +333,31 @@ void apple_vxd_watchdog(struct work_struct *work)
 			 vxd_read(vxd, VXD390_MMU_MEM_REQ),
 			 vxd_read(vxd, VXD390_CONTROL));
 	vxd_job_complete(vxd, job, &copy, true);
+}
+
+/*
+ * Dual-core MSVDX panic recovery: quiesce the shared IRQ, cancel job
+ * watchdogs, and hard-reset + MMU-pause both cores before failing armed
+ * fences so neither core can DMA into released decode buffers.
+ */
+void apple_vxd_panic_work(struct work_struct *work)
+{
+	struct apple_vxd_dev *vxd = container_of(work, struct apple_vxd_dev,
+						 panic_work);
+
+	mutex_lock(&vxd->power_lock);
+	if (!vxd->fw_loaded || !READ_ONCE(vxd->fw_panicked)) {
+		mutex_unlock(&vxd->power_lock);
+		return;
+	}
+	apple_vxd_mbox_quiesce(vxd);
+	vxd_watchdogs_cancel(vxd);
+	if (vxd->variant->msvdx && !vxd->msvdx_stopped) {
+		apple_vxd_msvdx_stop(vxd);
+		vxd->msvdx_stopped = true;
+	}
+	apple_vxd_mbox_fail_fences(vxd);
+	mutex_unlock(&vxd->power_lock);
 }
 
 /* Power on and read the identity and feature registers.  Read-only. */
@@ -369,8 +396,8 @@ static int apple_vxd_probe_hw(struct apple_vxd_dev *vxd)
 
 	if (vxd->variant->msvdx) {
 		ret = apple_vxd_msvdx_probe_hw(vxd);
-		dev_dbg(vxd->dev, "coreId %#x, coreRev %#x, mtx mem %u KiB\n",
-			id, rev, vxd->mtx_mem_size);
+		dev_dbg(vxd->dev, "coreId %#x, coreRev %#x, pipes %u, mtx mem %u KiB\n",
+			id, rev, vxd->num_pipes, vxd->mtx_mem_size);
 		pm_runtime_put_autosuspend(vxd->dev);
 		return ret;
 	}
@@ -444,7 +471,7 @@ void apple_vxd_run_postamble(struct apple_vxd_ctx *ctx,
 /* The domain is on again: enable the core before anything reads it. */
 static void apple_vxd_integ_enable(struct apple_vxd_dev *vxd)
 {
-	if (vxd->integ) {
+	if (vxd->variant->has_integration && vxd->integ) {
 		writel(readl(vxd->integ + VXD_INTEG_CTRL) | VXD_INTEG_CTRL_ENABLE,
 		       vxd->integ + VXD_INTEG_CTRL);
 		udelay(VXD_INTEG_ENABLE_DELAY_US);
@@ -475,6 +502,7 @@ static int apple_vxd_runtime_suspend(struct device *dev)
 	struct apple_vxd_dev *vxd = dev_get_drvdata(dev);
 
 	apple_vxd_fw_cleanup(vxd);
+	vxd->msvdx_core1_up = false;
 	if (vxd->num_clks)
 		clk_bulk_disable_unprepare(vxd->num_clks, vxd->clks);
 	return 0;
@@ -507,6 +535,7 @@ static int apple_vxd_suspend(struct device *dev)
 	flush_work(&vxd->job_done_work);
 	vxd_watchdogs_cancel(vxd);
 	apple_vxd_fw_cleanup(vxd);
+	vxd->msvdx_core1_up = false;
 	return 0;
 }
 
@@ -584,10 +613,10 @@ static const struct apple_vxd_variant t7000_vxd_variant = {
 };
 
 /*
- * The A8X core (vxd-version 6): dual-core MSVDX393 with a separate
- * VDEC0_Integration block at 0x207e30000. Bring up Core 0 in single-core
- * mode first; do not set .has_integration = true because A8X uses BIT(16)
- * solely to bring up Core 1, not the A9X/A10 BIT(12) enable bit.
+ * The A8X core (vxd-version 6): dual-core MSVDX393 (+0x00000 and +0x10000)
+ * with a separate VDEC0_Integration block at 0x207e30000.  Do not set
+ * .has_integration = true because A8X uses BIT(16) solely to power/clock
+ * Core 1 after Core 0 boots, not the A9X/A10 BIT(12) enable bit.
  */
 static const struct apple_vxd_variant t7001_vxd_variant = {
 	.comms		= &msvdx_comms,
@@ -596,7 +625,7 @@ static const struct apple_vxd_variant t7001_vxd_variant = {
 	.sg_frames	= true,
 	.msvdx		= true,
 	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
-	.pipes		= 1,
+	.pipes		= 2,
 };
 
 /*
@@ -721,6 +750,7 @@ static int apple_vxd_probe(struct platform_device *pdev)
 	init_waitqueue_head(&vxd->job_wq);
 	INIT_WORK(&vxd->job_done_work, apple_vxd_job_done);
 	INIT_WORK(&vxd->sched_work, apple_vxd_sched);
+	INIT_WORK(&vxd->panic_work, apple_vxd_panic_work);
 	mutex_init(&vxd->ctx_lock);
 	INIT_LIST_HEAD(&vxd->ctxs);
 
@@ -735,6 +765,17 @@ static int apple_vxd_probe(struct platform_device *pdev)
 		if (IS_ERR(vxd->integ))
 			return dev_err_probe(&pdev->dev, PTR_ERR(vxd->integ),
 					     "failed to map the integration registers\n");
+	} else if (variant->msvdx && variant->pipes > 1) {
+		res = platform_get_resource(pdev, IORESOURCE_MEM, 1);
+		if (res) {
+			vxd->integ = devm_ioremap_resource(&pdev->dev, res);
+			if (IS_ERR(vxd->integ))
+				return dev_err_probe(&pdev->dev, PTR_ERR(vxd->integ),
+						     "failed to map the integration registers\n");
+		} else {
+			dev_info(&pdev->dev,
+				 "no integration register block; falling back to single-core MSVDX\n");
+		}
 	}
 
 	/* The block has no DART; DMA addresses are physical and the core's
@@ -821,6 +862,8 @@ static void apple_vxd_remove(struct platform_device *pdev)
 	flush_work(&vxd->job_done_work);
 	vxd_watchdogs_cancel(vxd);
 	cancel_work_sync(&vxd->sched_work);
+	if (vxd->variant->msvdx)
+		apple_vxd_msvdx_free(vxd);
 	apple_vxd_gart_fini(vxd);
 	pm_runtime_dont_use_autosuspend(&pdev->dev);
 	pm_runtime_disable(&pdev->dev);

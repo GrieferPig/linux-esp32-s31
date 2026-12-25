@@ -174,8 +174,11 @@ static int apple_vxd_h264_start(struct apple_vxd_ctx *ctx)
 {
 	struct apple_vxd_dev *vxd = ctx->vxd;
 	bool a6 = vxd_is_vxd390(vxd);
-	size_t intra = a6 ? APPLE_VXD390_H264_INTRA_BUF : APPLE_VXD_H264_INTRA_BUF;
-	size_t state = a6 ? APPLE_VXD390_H264_STATE_BUF : APPLE_VXD_H264_STREAM_STATE_BUF;
+	unsigned int ncores = vxd_msvdx_dual_core(vxd) ? vxd->num_pipes : 1;
+	size_t intra = (a6 ? APPLE_VXD390_H264_INTRA_BUF :
+			APPLE_VXD_H264_INTRA_BUF) * ncores;
+	size_t state = (a6 ? APPLE_VXD390_H264_STATE_BUF :
+			APPLE_VXD_H264_STREAM_STATE_BUF) * ncores;
 	/* The A6 takes the first 520 entries, 0x410 bytes (spec section 8.1). */
 	size_t vlc = a6 ? APPLE_VXD390_H264_VLC_BYTES : APPLE_VXD_H264_VLC_BYTES;
 	u32 vlc_crc = a6 ? APPLE_VXD390_H264_VLC_CRC32 : APPLE_VXD_H264_VLC_CRC32;
@@ -428,7 +431,7 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 
 	apple_vxd_run_preamble(ctx, run);
 
-	if (!vxd->hw_ready || vxd->fw_panicked) {
+	if (!vxd->hw_ready || READ_ONCE(vxd->fw_panicked)) {
 		dev_dbg(vxd->dev,
 			"decode job with no usable firmware (not booted, init message not taken, or panicked)\n");
 		ret = -EAGAIN;
@@ -491,10 +494,15 @@ static int apple_vxd_h264_run(struct apple_vxd_ctx *ctx,
 	f.dst_stride = stride;
 	f.colocated = apple_vxd_buf_aux_va(run->dst);
 	f.bufs.cavlc = h->cavlc.va;
-	f.bufs.intra = h->intra.va;
-	f.bufs.stream_state = h->stream_state.va;
+	f.bufs.intra = h->intra.va +
+		       (vxd_msvdx_dual_core(vxd) ?
+			run->pipe * APPLE_VXD_H264_INTRA_BUF : 0);
+	f.bufs.stream_state = h->stream_state.va +
+			      (vxd_msvdx_dual_core(vxd) ?
+			       run->pipe * APPLE_VXD_H264_STREAM_STATE_BUF : 0);
 	f.first_picture = h->first_picture;
 	f.msvdx = vxd->variant->msvdx;
+	f.msvdx_dual_core = vxd_msvdx_dual_core(vxd);
 	f.vxd390 = vxd_is_vxd390(vxd);
 	f.colpic_bit4 = f.vxd390 && READ_ONCE(vxd390_colpic_bit4);
 

@@ -64,6 +64,7 @@ struct apple_vxd_h264_frame {
 	struct apple_vxd_h264_bufs bufs;
 	bool first_picture;		/* first picture of the context */
 	bool msvdx;			/* A8 (AppleVXD393) register layout */
+	bool msvdx_dual_core;		/* A8X dual-core MSVDX (host MMU flush) */
 	/*
 	 * A6 (VXD390) command stream: rebased banks, the 8-word control
 	 * header, the 0x1000/0x1400/0x103c blocks.  @colpic_bit4 sets bit 4 of
