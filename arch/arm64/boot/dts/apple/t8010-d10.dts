@@ -100,3 +100,5 @@
 &isp {
 	apple,platform-id = <0x90>;
 };
+
+#include "t8010-mav16.dtsi"

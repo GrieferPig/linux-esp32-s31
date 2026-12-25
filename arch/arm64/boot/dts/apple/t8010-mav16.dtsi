@@ -1,0 +1,74 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Qualcomm MDM9x45 ("Mav16") baseband of the iPhone 7 D10, from its ADT
+ * (iOS 15.1): pci-bridge2 (PERST# GPIO 14, CLKREQ# 18, dart-apcie2, 2.5 GT/s,
+ * "manual-enable") and /baseband (bb_on PMU GPIO 2, radio_on 170, bb_rst 25,
+ * reset_det 38, coredump 163). Wi-Fi is on port 3 of these models.
+ */
+
+/ {
+	vbat: regulator-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "vbat";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	reserved-memory {
+		/*
+		 * As on the iPhone 6s: the modem only takes DMA addresses
+		 * inside its 16 MiB MHI window, 0xbefff000..0xbfffefff.
+		 */
+		baseband_iova_low: baseband-iova-low {
+			/* PCI child address: phys.hi (32-bit memory space), mid, lo; 2 size cells */
+			iommu-addresses = <&baseband 0x02000000 0x0 0x80000000 0x0 0x3efff000>;
+		};
+	};
+};
+
+&pcie0 {
+	iommu-map = <0x100 &pcie0_dart0 0 0x0 0x80000000 0x0 0x3c000000 1>,
+		    <0x200 &pcie0_dart3 0 0x0 0x80000000 0x0 0x3ffff000 1>,
+		    <0x300 &pcie0_dart2 0 0x0 0x80000000 0x0 0x3ffff000 1>;
+	pinctrl-0 = <&wifi_clkreq>, <&baseband_clkreq>;
+
+	pci@2,0 {
+		device_type = "pci";
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		bus-range = <3 3>;
+		max-link-speed = <1>;
+		apple,manual-availability-iommu = <&pcie0_dart2 0>;
+		reset-gpios = <&pinctrl_ap 14 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		baseband: modem@0,0 {
+			compatible = "pci17cb,301";
+			reg = <0x30000 0x0 0x0 0x0 0x0>;
+			vbat-supply = <&vbat>;
+			bb-on-gpios = <&pmu_gpio 2 GPIO_ACTIVE_HIGH>;
+			radio-on-gpios = <&pinctrl_ap 170 GPIO_ACTIVE_LOW>;
+			reset-gpios = <&pinctrl_ap 25 GPIO_ACTIVE_LOW>;
+			reset-detect-gpios = <&pinctrl_ap 38 GPIO_ACTIVE_HIGH>;
+			coredump-gpios = <&pinctrl_ap 163 GPIO_ACTIVE_HIGH>;
+			memory-region = <&baseband_iova_low>;
+		};
+	};
+};
+
+&pcie0_dart2 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	baseband_clkreq: baseband-clkreq-pins {
+		pinmux = <APPLE_PINMUX(18, 1)>;
+	};
+};
+
+/* As in t8010-7.dtsi, without bb_on (line 2) */
+&pmu_gpio {
+	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <12 9>;
+};
