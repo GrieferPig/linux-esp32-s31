@@ -669,10 +669,18 @@
 			phys = <&otgphy 0>;
 			phy-names = "usb2-phy";
 			dr_mode = "peripheral";
+			usb-role-switch;
+			usb-psy-name = "apple-pmu-usb";
 			g-rx-fifo-size = <512>;
 			g-np-tx-fifo-size = <128>;
 			g-tx-fifo-size = <128 128 128 128 128 128 128 128>;
 			status = "okay";
+
+			port {
+				dwc2_role_sw: endpoint {
+					remote-endpoint = <&charger_usb_role>;
+				};
+			};
 		};
 
 		/*

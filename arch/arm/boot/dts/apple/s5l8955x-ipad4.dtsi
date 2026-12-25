@@ -230,15 +230,35 @@
 
 		/*
 		 * D2018 USB charger: input current limit at 0x42 (iOS 10.2.1's
-		 * AppleD2018PMUPowerSource), VBUS online at 0x0b bit 6, ceiling
-		 * 2400 mA per ADT /charger usb-input-limit-max 0x960.  No data
-		 * monitor: the D2018's ADC channel for it is not known.
+		 * AppleD2018PMUPowerSource), VBUS online at 0x0b bit 6, ADC at
+		 * 0x48..0x4a with channel 6 measuring the Tristar mux's D+/D-
+		 * output, ceiling 2400 mA per ADT /charger usb-input-limit-max
+		 * 0x960.
 		 */
 		charger@42 {
 			compatible = "apple,pmu-d2018-charger";
 			reg = <0x42>;
+			apple,tristar = <&tristar>;
 			input-current-limit-microamp = <2400000>;
+
+			port {
+				charger_usb_role: endpoint {
+					remote-endpoint = <&dwc2_role_sw>;
+				};
+			};
 		};
+	};
+
+	/*
+	 * Tristar Lightning port controller (ADT tristar,ths7383 /
+	 * tristar,cbtl1608, i2c0 0x1a), described as the generic NXP
+	 * CBTL1610 Tristar used by the other Apple bindings.  No driver binds
+	 * it: the D2018 charger only drives its mux to route D+/D- to the USB
+	 * data-monitor ADC channel.
+	 */
+	tristar: port-controller@1a {
+		compatible = "nxp,cbtl1610";
+		reg = <0x1a>;
 	};
 };
 

@@ -43,6 +43,7 @@
  */
 #include <linux/delay.h>
 #include <linux/devm-helpers.h>
+#include <linux/i2c.h>
 #include <linux/jiffies.h>
 #include <linux/minmax.h>
 #include <linux/module.h>
@@ -123,15 +124,23 @@
  *   - 0x1f bit 2 is input suspend (iOS sets it below 75 mA; never here).
  *   - Armed on a Mac's port with the gauge's temperature: 0x42 ramped to
  *     0x4a (1000 mA) with no sag and the battery charged.
- * Its ADC's data monitor channel is not known: no adc entry, so the board
- * keeps the fixed target with sag backoff.  The P103's ADT /charger gives
- * usb-input-limit-max 0x960 (2400 mA), as the iPad 3's does.
+ *   - 12-bit ADC at 0x48..0x4a: control 0x48, start bit 0x40, channel in
+ *     bits 5:0; result low nibble 0x49 and high byte 0x4a.  Channel 6 is
+ *     the USB data-monitor input, fed by the Tristar mux (0x1a) on P101.
+ * The P103's ADT /charger gives usb-input-limit-max 0x960 (2400 mA), as
+ * the iPad 3's does.
  */
 #define D2018_STATUS0		0x0b	/* bit 6: VBUS present */
 #define D2018_STATUS0_VBUS	BIT(6)
 #define D2018_INSUSP0		0x1f	/* bit 2: input suspend */
 #define D2018_INSUSP0_SUSPEND	BIT(2)
 #define D2018_ILIM		0x42
+#define D2018_ADC_CTL		0x48
+#define D2018_ADC_START		BIT(6)
+#define D2018_ADC_CH_MASK	0x3f
+#define D2018_ADC_LO		0x49
+#define D2018_ADC_HI		0x4a
+#define D2018_ADC_CH_DMON	6
 #define D2018_HARD_MAX_MA	2400
 
 /*
@@ -227,6 +236,7 @@ struct pmu_chg {
 	struct regmap *map;
 	const struct pmu_chg_chip *chip;
 	struct phy *dmon_phy;
+	struct i2c_client *tristar;
 	struct usb_role_switch *role_sw;
 	struct power_supply *psy;
 	struct delayed_work work;
@@ -438,6 +448,16 @@ static const struct pmu_chg_chip pmu_d2018_chip = {
 	.hard_max_ma = D2018_HARD_MAX_MA,
 	.ma_to_code = d2018_ma_to_code,
 	.code_to_ma = d1946_code_to_ma,
+	.adc = {
+		.ctl_reg = D2018_ADC_CTL,
+		.start_bit = D2018_ADC_START,
+		.ch_mask = D2018_ADC_CH_MASK,
+		.lo_reg = D2018_ADC_LO,
+		.hi_reg = D2018_ADC_HI,
+		.dmon_ch = D2018_ADC_CH_DMON,
+		.mv_offset = 40,
+		.mv_fullscale = 5000,
+	},
 };
 
 static unsigned int pmu_chg_code_to_ma(const struct pmu_chg *c, u8 code)
@@ -535,10 +555,170 @@ clear:
 	return ret;
 }
 
+static unsigned int pmu_chg_classify_brick(unsigned int dp_mv,
+					   unsigned int dm_mv,
+					   unsigned int *id_out);
+
+/* Tristar (CBTL1610/THS7383) Lightning port controller, on its own I2C bus. */
+#define TRISTAR_MUX_ROUTE	0x01
+#define TRISTAR_MUX_STATE	0x03
+#define TRISTAR_BC12_DM_MIN	326
+#define TRISTAR_BC12_DM_MAX	899
+#define TRISTAR_SETTLE_MS	5
+#define TRISTAR_BC12_MS		40
+
+static const u8 pmu_chg_tristar_dminus[2][2] = {
+	{ 0x11, 0x1d }, { 0x10, 0xd0 },
+};
+static const u8 pmu_chg_tristar_dplus[2][2] = {
+	{ 0x11, 0x1c }, { 0x10, 0xc0 },
+};
+
+static int pmu_chg_tristar_read(struct pmu_chg *c, u8 reg, u8 *val)
+{
+	struct i2c_client *client = c->tristar;
+	struct i2c_msg msgs[2] = {
+		{ .addr = client->addr, .len = 1, .buf = &reg },
+		{ .addr = client->addr, .flags = I2C_M_RD, .len = 1, .buf = val },
+	};
+	int ret = i2c_transfer(client->adapter, msgs, ARRAY_SIZE(msgs));
+
+	return ret == ARRAY_SIZE(msgs) ? 0 : ret < 0 ? ret : -EIO;
+}
+
+static int pmu_chg_tristar_write(struct pmu_chg *c, u8 reg, u8 val)
+{
+	struct i2c_client *client = c->tristar;
+	u8 bytes[2] = { reg, val };
+	struct i2c_msg msg = { .addr = client->addr, .len = 2, .buf = bytes };
+	u8 readback;
+	int ret = i2c_transfer(client->adapter, &msg, 1);
+
+	if (ret != 1)
+		return ret < 0 ? ret : -EIO;
+	ret = pmu_chg_tristar_read(c, reg, &readback);
+	return ret ?: readback == val ? 0 : -EIO;
+}
+
+/*
+ * Route the Tristar mux, optionally excite the pair for BC1.2, convert the
+ * PMU's USB data-monitor channel (6 on the D2018), then restore the mux.
+ */
+static int pmu_chg_tristar_adc(struct pmu_chg *c, const u8 *routes,
+			       unsigned int count, u8 excite, unsigned int *mv)
+{
+	int ret = 0, i, restore = 0;
+	u8 state;
+
+	for (i = 0; i < count && !ret; i++)
+		ret = pmu_chg_tristar_write(c, TRISTAR_MUX_ROUTE, routes[i]);
+	if (!ret) {
+		msleep(TRISTAR_SETTLE_MS);
+		if (excite) {
+			ret = pmu_chg_tristar_write(c, TRISTAR_MUX_STATE, excite);
+			if (!ret)
+				msleep(TRISTAR_BC12_MS);
+		}
+		if (!ret)
+			ret = pmu_chg_adc_read_mv(c, c->chip->adc.dmon_ch, mv);
+	}
+	if (excite)
+		restore = pmu_chg_tristar_write(c, TRISTAR_MUX_STATE, 0);
+	if (!restore)
+		restore = pmu_chg_tristar_write(c, TRISTAR_MUX_ROUTE, 0);
+	if (!restore)
+		restore = pmu_chg_tristar_read(c, TRISTAR_MUX_STATE, &state);
+	if (!restore && state)
+		restore = -EIO;
+	if (restore)
+		dev_warn_ratelimited(c->dev, "Tristar mux restore failed: %d\n", restore);
+	return ret ?: restore;
+}
+
+static unsigned int pmu_chg_tristar_brick(struct pmu_chg *c,
+					  unsigned int *dp_out,
+					  unsigned int *dm_out,
+					  unsigned int *id_out)
+{
+	unsigned int best_ma = 0, best_id = 0, best_dp = 0, best_dm = 0;
+	unsigned int dp = 0, dm = 0, id = 0, ma;
+	bool seeded = false;
+	int bank, ret;
+
+	for (bank = 0; bank < 2; bank++) {
+		ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dminus[bank], 2,
+					  0, &dm);
+		if (!ret)
+			ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dplus[bank], 2,
+						  0, &dp);
+		if (ret) {
+			dev_warn_ratelimited(c->dev,
+					     "Tristar D+/D- measurement failed: %d\n",
+					     ret);
+			continue;
+		}
+		/* Report the first measurable bank even when no ID matches. */
+		if (!seeded) {
+			best_dp = dp;
+			best_dm = dm;
+			seeded = true;
+		}
+		ma = pmu_chg_classify_brick(dp, dm, &id);
+
+		if (ma && (!best_ma || ma < best_ma)) {
+			best_ma = ma;
+			best_id = id;
+			best_dp = dp;
+			best_dm = dm;
+		}
+	}
+	*dp_out = best_dp;
+	*dm_out = best_dm;
+	*id_out = best_id;
+	return best_ma;
+}
+
+static int pmu_chg_tristar_bc12(struct pmu_chg *c, unsigned int *dm_out,
+				unsigned int *dp_out,
+				enum power_supply_usb_type *type)
+{
+	unsigned int dm, dp;
+	int bank, ret, err = -ENOENT;
+
+	for (bank = 0; bank < 2; bank++) {
+		ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dminus[bank], 2,
+					  9 + 2 * bank, &dm);
+		if (ret) {
+			dev_warn_ratelimited(c->dev,
+					     "Tristar BC1.2 D- measurement failed on bank %d: %d\n",
+					     bank, ret);
+			err = ret;
+			continue;
+		}
+		if (dm < TRISTAR_BC12_DM_MIN || dm > TRISTAR_BC12_DM_MAX)
+			continue;
+		ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dplus[bank], 2,
+					  10 + 2 * bank, &dp);
+		if (ret) {
+			dev_warn_ratelimited(c->dev,
+					     "Tristar BC1.2 D+ measurement failed on bank %d: %d\n",
+					     bank, ret);
+			err = ret;
+			continue;
+		}
+		*dm_out = dm;
+		*dp_out = dp;
+		*type = dp < TRISTAR_BC12_DM_MIN ? POWER_SUPPLY_USB_TYPE_CDP :
+						   POWER_SUPPLY_USB_TYPE_DCP;
+		return 0;
+	}
+	return err;
+}
+
 /* Whether the board is wired for D+/D- source detection. */
 static bool pmu_chg_can_detect(const struct pmu_chg *c)
 {
-	return c->dmon_phy && c->chip->adc.ctl_reg;
+	return (c->dmon_phy || c->tristar) && c->chip->adc.ctl_reg;
 }
 
 /* Sample one USB data-monitor mode through the S5L PHY + PMU ADC. */
@@ -715,15 +895,9 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 			return;
 		}
 
-		ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DM,
-					   DMON_SETTLE_MS, &dm_mv);
-		if (!ret)
-			ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DP,
-						   DMON_SETTLE_MS, &dp_mv);
-		if (ret) {
-			dev_warn(c->dev, "D+/D- measurement failed: %d\n", ret);
-		} else {
-			brick_ma = pmu_chg_classify_brick(dp_mv, dm_mv, &brick_id);
+		if (c->tristar) {
+			brick_ma = pmu_chg_tristar_brick(c, &dp_mv, &dm_mv,
+							 &brick_id);
 			if (brick_ma) {
 				c->usb_type = POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
 				c->source_ma = min(brick_ma, pmu_chg_max_ma(c));
@@ -734,24 +908,65 @@ static void pmu_chg_identify(struct pmu_chg *c, bool is_armed)
 				return;
 			}
 
-			/* Hardware BC1.2 primary detection on phy-version >= 4 */
-			ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_BC12_PRIMARY,
-						   DMON_BC12_SETTLE_MS, &pri_mv);
-			if (!ret && pri_mv >= BC12_PRI_MIN_MV && pri_mv <= BC12_PRI_MAX_MV) {
-				c->usb_type = POWER_SUPPLY_USB_TYPE_DCP;
+			ret = pmu_chg_tristar_bc12(c, &dm_mv, &dp_mv,
+						   &c->usb_type);
+			if (!ret) {
 				c->source_ma = min_t(unsigned int, ILIM_BC12_DCP_MA,
 						     pmu_chg_max_ma(c));
 				c->identified = true;
 				pmu_chg_set_usb(c, true);
 				dev_info(c->dev,
-					 "source: BC1.2 charging port (primary %u mV), %u mA\n",
-					 pri_mv, c->source_ma);
+					 "source: BC1.2 charging port (%s, D- %u mV, D+ %u mV), %u mA\n",
+					 c->usb_type == POWER_SUPPLY_USB_TYPE_CDP ? "CDP" : "DCP",
+					 dm_mv, dp_mv, c->source_ma);
 				return;
 			}
 
+			if (ret != -ENOENT)
+				dev_warn(c->dev,
+					 "BC1.2 source detection failed: %d\n", ret);
 			dev_info(c->dev,
 				 "source: no BrickID (D+ %u mV, D- %u mV); awaiting USB host\n",
 				 dp_mv, dm_mv);
+		} else {
+			ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DM,
+						   DMON_SETTLE_MS, &dm_mv);
+			if (!ret)
+				ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DP,
+							   DMON_SETTLE_MS, &dp_mv);
+			if (ret) {
+				dev_warn(c->dev, "D+/D- measurement failed: %d\n", ret);
+			} else {
+				brick_ma = pmu_chg_classify_brick(dp_mv, dm_mv, &brick_id);
+				if (brick_ma) {
+					c->usb_type = POWER_SUPPLY_USB_TYPE_APPLE_BRICK_ID;
+					c->source_ma = min(brick_ma, pmu_chg_max_ma(c));
+					c->identified = true;
+					dev_info(c->dev,
+						 "source: Apple BrickID %u (D+ %u mV, D- %u mV), %u mA\n",
+						 brick_id, dp_mv, dm_mv, c->source_ma);
+					return;
+				}
+
+				/* Hardware BC1.2 primary detection on phy-version >= 4 */
+				ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_BC12_PRIMARY,
+							   DMON_BC12_SETTLE_MS, &pri_mv);
+				if (!ret && pri_mv >= BC12_PRI_MIN_MV && pri_mv <= BC12_PRI_MAX_MV) {
+					c->usb_type = POWER_SUPPLY_USB_TYPE_DCP;
+					c->source_ma = min_t(unsigned int, ILIM_BC12_DCP_MA,
+							     pmu_chg_max_ma(c));
+					c->identified = true;
+					pmu_chg_set_usb(c, true);
+					dev_info(c->dev,
+						 "source: BC1.2 charging port (primary %u mV), %u mA\n",
+						 pri_mv, c->source_ma);
+					return;
+				}
+
+				dev_info(c->dev,
+					 "source: no BrickID (D+ %u mV, D- %u mV); awaiting USB host\n",
+					 dp_mv, dm_mv);
+			}
 		}
 	}
 
@@ -794,9 +1009,34 @@ static bool pmu_chg_check_no_host(struct pmu_chg *c)
 	c->dcp_checked = true;
 
 	if (pmu_chg_can_detect(c)) {
-		ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DM,
-					   DMON_SETTLE_MS, &dm_mv);
-		if (!ret && dm_mv >= SHORTED_DCP_DM_MV) {
+		if (c->tristar) {
+			unsigned int dm;
+			int bank, err;
+			bool measured = false;
+
+			dm_mv = 0;
+			ret = -ENOENT;
+			for (bank = 0; bank < 2; bank++) {
+				err = pmu_chg_tristar_adc(c, pmu_chg_tristar_dminus[bank], 2,
+							  0, &dm);
+				if (err) {
+					ret = err;
+					continue;
+				}
+				measured = true;
+				if (dm > dm_mv)
+					dm_mv = dm;
+			}
+			if (measured)
+				ret = 0;
+		} else {
+			ret = pmu_chg_measure_dmon(c, APPLE_S5L_USBPHY_DMON_DM,
+						   DMON_SETTLE_MS, &dm_mv);
+		}
+		if (ret) {
+			dev_warn_ratelimited(c->dev,
+					     "D- measurement failed: %d\n", ret);
+		} else if (dm_mv >= SHORTED_DCP_DM_MV) {
 			c->usb_type = POWER_SUPPLY_USB_TYPE_DCP;
 			c->source_ma = min_t(unsigned int, ILIM_BC12_DCP_MA,
 					     pmu_chg_max_ma(c));
@@ -1161,6 +1401,11 @@ static void pmu_chg_put_role_switch(void *data)
 	usb_role_switch_put(data);
 }
 
+static void pmu_chg_put_tristar(void *data)
+{
+	put_device(&((struct i2c_client *)data)->dev);
+}
+
 static int pmu_chg_probe(struct platform_device *pdev)
 {
 	struct apple_pmu_i2c *pmu = dev_get_drvdata(pdev->dev.parent);
@@ -1193,6 +1438,23 @@ static int pmu_chg_probe(struct platform_device *pdev)
 	if (IS_ERR(c->dmon_phy))
 		return dev_err_probe(&pdev->dev, PTR_ERR(c->dmon_phy),
 				     "USB data monitor PHY not ready\n");
+
+	{
+		struct device_node *np = of_parse_phandle(pdev->dev.of_node,
+							  "apple,tristar", 0);
+
+		if (np) {
+			c->tristar = of_find_i2c_device_by_node(np);
+			of_node_put(np);
+			if (!c->tristar)
+				return dev_err_probe(&pdev->dev, -EPROBE_DEFER,
+						     "Tristar not available yet\n");
+			ret = devm_add_action_or_reset(&pdev->dev, pmu_chg_put_tristar,
+						       c->tristar);
+			if (ret)
+				return ret;
+		}
+	}
 
 	c->role_sw = usb_role_switch_get(&pdev->dev);
 	if (IS_ERR(c->role_sw))

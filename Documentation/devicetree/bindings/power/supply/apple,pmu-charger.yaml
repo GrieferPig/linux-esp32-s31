@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: GPL-2.0-only OR BSD-2-Clause
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/apple,pmu-charger.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Apple PMU adaptive USB charger
+
+maintainers:
+  - Josh Pavlovich <joshpavlovich@gmail.com>
+
+description: |
+  The USB charger block inside the Apple Dialog PMU (D1881, D1946, D1972,
+  D1974 and D2018). It sets the USB input-current limit from the attached
+  source's identification, which is measured either through the SoC USB
+  PHY's data-monitor mode or, on boards whose PMU ADC is wired to a Tristar
+  mux, through the PMU's data-monitor ADC channel.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    enum:
+      - apple,pmu-d1881-charger
+      - apple,pmu-d1946-charger
+      - apple,pmu-d1972-charger
+      - apple,pmu-d1974-charger
+      - apple,pmu-d2018-charger
+
+  reg:
+    maxItems: 1
+
+  phys:
+    maxItems: 1
+    description: The SoC USB PHY that provides the D+/D- data-monitor mode.
+
+  phy-names:
+    const: dmon
+
+  input-current-limit-microamp:
+    description: |
+      Board maximum USB input current, which caps the limit the charger
+      requests for an identified source and the PMU's hard maximum.
+
+  apple,tristar:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: |
+      The Tristar Lightning port controller on its I2C bus. Its mux routes
+      D+/D- to the PMU's USB data-monitor ADC channel for source detection.
+
+  port:
+    $ref: /schemas/graph.yaml#/properties/port
+    description: Link to the USB role switch whose role the charger sets.
+
+required:
+  - compatible
+  - reg
+
+additionalProperties: false
+
+examples:
+  - |
+    usb {
+        usb-role-switch;
+
+        port {
+            usb_role: endpoint {
+                remote-endpoint = <&charger_usb>;
+            };
+        };
+    };
+
+    i2c {
+        #address-cells = <1>;
+        #size-cells = <0>;
+
+        tristar: port-controller@1a {
+            compatible = "nxp,cbtl1610";
+            reg = <0x1a>;
+        };
+
+        pmu@3c {
+            compatible = "apple,pmu-d2018";
+            reg = <0x3c>;
+            #address-cells = <1>;
+            #size-cells = <0>;
+
+            charger@42 {
+                compatible = "apple,pmu-d2018-charger";
+                reg = <0x42>;
+                apple,tristar = <&tristar>;
+                input-current-limit-microamp = <2400000>;
+
+                port {
+                    charger_usb: endpoint {
+                        remote-endpoint = <&usb_role>;
+                    };
+                };
+            };
+        };
+    };
