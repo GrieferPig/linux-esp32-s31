@@ -25,6 +25,9 @@
  * 2.78 ms as illuminance, with a scale that defaults to 0.002 lux and can
  * be set to a measured one. The report interval sets their integration
  * time: 256 cycles at most.
+ *
+ * The CT709's firmware on the A11 answers every calibration with the same
+ * error, also one that it took. It takes one of 0x91 bytes for 4 channels.
  */
 
 #include <linux/completion.h>
@@ -70,6 +73,8 @@
 
 /* CT720: the report has R, G, B and clear, then the gain and integration time */
 #define AOP_ALS_CT720_CAL_LEN		0x91
+#define AOP_ALS_CT709_CAL_CHANNELS	0x17
+#define AOP_ALS_CT709_CAL_STATUS	0xe00002bc	/* taken or not */
 #define AOP_ALS_CT720_REPORT_LEN	0x37
 #define AOP_ALS_CT720_NUM_CHANNELS	4
 #define AOP_ALS_CT720_CLEAR		3
@@ -97,12 +102,15 @@ struct apple_aop_als_sensor {
 	unsigned int max_us;
 	/* CT709/CT720: max gain exponent (2^n) in test mode, 0 if none */
 	unsigned int gain_max;
+	/* The answer to a calibration even if the firmware took it, 0 if none */
+	u32 cal_status;
 };
 
 static const struct apple_aop_als_sensor apple_aop_als_sensors[] = {
 	{ "Redbird", 0x28, .max_us = AOP_ALS_MAX_US },
 	{ "FireFish", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
-	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT709_GAIN_MAX },
+	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT709_GAIN_MAX,
+	  AOP_ALS_CT709_CAL_STATUS },
 	{ "FireFish2", 0x1d, AOP_ALS_CT720_NUM_CHANNELS, AOP_ALS_CT720_REPORT_LEN,
 	  AOP_ALS_CT720_CAL_LEN, AOP_ALS_CT720_MAX_US, AOP_ALS_CT720_GAIN_MAX },
 	{ "IceFish", 0x25, AOP_ALS_CT721_NUM_CHANNELS, AOP_ALS_CT721_REPORT_LEN,
@@ -492,6 +500,11 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 	if (als->sensor->num_raw == AOP_ALS_CT721_NUM_CHANNELS &&
 	    blob[AOP_ALS_CT721_CAL_CHANNELS] != AOP_ALS_CT721_NUM_CHANNELS)
 		return -EINVAL;
+	/* The CT709's firmware makes these checks, but does not tell the result */
+	if (als->sensor->cal_status &&
+	    (len != als->sensor->cal_len ||
+	     blob[AOP_ALS_CT709_CAL_CHANNELS] != als->sensor->num_raw))
+		return -EINVAL;
 	buf = kmalloc(8 + len, GFP_KERNEL);
 	if (!buf)
 		return -ENOMEM;
@@ -505,6 +518,8 @@ static int apple_aop_als_send_calibration(struct apple_aop_als *als, const u8 *b
 	kfree(buf);
 	if (ret)
 		return ret;
+	if (status && status == als->sensor->cal_status)
+		return 0;
 	/*
 	 * A calibration the firmware did not take leaves the sensor
 	 * uncalibrated: the CT720 then runs in test mode (its firmware on the
