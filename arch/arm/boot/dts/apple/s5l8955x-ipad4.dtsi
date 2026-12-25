@@ -196,6 +196,21 @@
 		};
 
 		/*
+		 * The cameras' supply: ADT isp function-power_enable is
+		 * pmuL(0x30a), LDO 10.  The D2018's LDO table (12-byte
+		 * entries in AppleD2018PMU's __TEXT,__const) gives enable
+		 * register 0x26 bit 0x02; the voltage register 0x3e stays
+		 * as iBoot sets it.  The ISP driver switches it with the
+		 * cameras.
+		 */
+		camera_ldo: camera_ldo@26 {
+			compatible = "apple,pmu-pwrsw";
+			reg = <0x26>;
+			mask = <0x02>;
+			enable = <0x02>;
+		};
+
+		/*
 		 * The digitizer's 32 kHz clock: ADT multi-touch
 		 * function-clock_enable is PMU GPIO 0 in function 2, the
 		 * clock output: bit 0x40 of its configuration register.
@@ -473,6 +488,21 @@
 		pins = "gpio96", "gpio97", "gpio98", "gpio99";
 		function = "periph";
 	};
+
+	/*
+	 * The camera sensors' clocks: ADT isp function-sensor_extclk is
+	 * port 0x11 pin 1 (GPIO 137) and _extclk2 pin 3 (GPIO 139), the
+	 * peripheral function while the ISP runs, GPIO (low) otherwise.
+	 */
+	camera_clk_pins: camera-clk-pins {
+		pins = "gpio137", "gpio139";
+		function = "periph";
+	};
+
+	camera_clk_idle: camera-clk-idle {
+		pins = "gpio137", "gpio139";
+		function = "gpio";
+	};
 };
 
 &uart3_ps {
@@ -517,4 +547,35 @@
 &framebuffer0 {
 	compatible = "apple,simple-framebuffer", "simple-framebuffer";
 	lcd-supply = <&panel_ldo>;
+};
+
+/*
+ * The cameras (drivers/media/platform/apple/apple-h4isp.c): the A6's H4
+ * ISP with the iPad 4's sensors, rear 0x5651 (OV5651) and front 0x9760,
+ * from the board's CameraSetup.  The ADT's sensor-type is 12;
+ * function-sensor_shutdown and _2 are SoC GPIOs 136 (active low) and
+ * 138 (active high); function-sensor_reset is GPIO 163, active low;
+ * the sensors' clocks are GPIOs 137 and 139; the supply is the PMU's
+ * LDO 10 (camera_ldo).
+ */
+&isp_ps {
+	status = "okay";
+};
+
+&isp {
+	vdd-supply = <&camera_ldo>;
+	pinctrl-names = "active", "idle";
+	pinctrl-0 = <&camera_clk_pins>;
+	pinctrl-1 = <&camera_clk_idle>;
+	rear-enable-gpios = <&gpio 136 1>;
+	front-enable-gpios = <&gpio 138 0>;
+	rear-reset-gpios = <&gpio 163 1>;
+	apple,sensor-type = <12>;
+	/*
+	 * The rear sensor is mounted upside down in the panel's landscape
+	 * orientation and the front sensor upright, as on the iPad 2.
+	 */
+	apple,rear-rotation = <180>;
+	apple,front-rotation = <0>;
+	status = "okay";
 };

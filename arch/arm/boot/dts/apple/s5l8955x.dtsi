@@ -749,6 +749,39 @@
 		};
 
 		/*
+		 * HPERF-ISP, the ISP's and dart-rt's power state: the ADT
+		 * pmgr device-clocks give ISP (0x65) and DART-RT (0x64) no
+		 * state of their own, only the parent HPERF-ISP (0x0a),
+		 * state 0x14 -> 0xf101050.  Its parent HPERF-RT
+		 * (0x104c/0x1060) is the display's too, on.
+		 */
+		isp_ps: isp-ps@f101050 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101050 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "isp_ps";
+			status = "disabled";
+		};
+
+		/*
+		 * The H4 ISP (ADT isp, "isp,s5l8940x", IRQ 7) behind
+		 * dart-rt (IRQ 117): the A6X's is the A6's.  "ps" is the
+		 * register whose bit 31 resets the ISP (HPERF-ISP's own).
+		 * The board sets the sensors, supplies and sensor-type.
+		 */
+		isp: isp@a000000 {
+			compatible = "apple,s5l8950x-isp";
+			reg = <0xa000000 0x100000>, <0xa400000 0x2000>,
+			      <0xf101050 0x4>;
+			reg-names = "isp", "dart", "ps";
+			interrupts = <7>, <117>;
+			interrupt-names = "isp", "dart";
+			clocks = <&isp_ps>;
+			status = "disabled";
+		};
+
+		/*
 		 * Display controller (P103's ADT /arm-io/clcd, "clcd,s5l8955x":
 		 * reg 0xa100000 + 0x7000, then 0x9200000 + 0x2000 and four more
 		 * windows; interrupts 43, 42 and 36; clock gate 0x5c), which
