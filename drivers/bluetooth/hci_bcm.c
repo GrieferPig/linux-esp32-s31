@@ -2378,16 +2378,27 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	/* The iPad 5 BCM4355C0 needs the same sequence as the iPad 7 C1. */
 	{ .compatible = "apple,j71t-bcm4355c0-bt",
 	  .data = &bcm4355_j172_device_data },
-	/* The iPad Air 2 BCM4350C2 runs the plain sequence at 115,200 baud. */
-	{ .compatible = "apple,j81-bcm4350c2-bt" },
+	/*
+	 * The iPad Air 2 BCM4350C2 (compatible covers both C0 and C2 board
+	 * variants): the plain sequence at 115,200 baud; reserved bits in LE
+	 * advertising event types, as the A7 iPads' BCM4324B5 and iPad mini
+	 * 4's BCM4350C5.
+	 */
+	{ .compatible = "apple,j81-bcm4350c2-bt",
+	  .data = &bcm4324b5_a7_device_data },
 	/*
 	 * The iPhone 5s BCM43342A1: the plain sequence, Patchram at 115,200
 	 * baud, as the A7 iPads' BCM4324B5; the loader's address.
 	 */
 	{ .compatible = "apple,n51-bcm43342a1-bt",
 	  .data = &bcm43342a1_n51_device_data },
-	/* The iPhone 6s Plus BCM4350C5, as the iPad Air 2's C2 so far. */
-	{ .compatible = "apple,n66-bcm4350c5-bt" },
+	/*
+	 * The iPhone 6s Plus BCM4350C5: the plain sequence at 115,200 baud
+	 * and reserved bits in LE advertising event types, as the iPad Air 2
+	 * and iPad mini 4 BCM4350.
+	 */
+	{ .compatible = "apple,n66-bcm4350c5-bt",
+	  .data = &bcm4324b5_a7_device_data },
 	/* The iPhone SE BCM43452 uses the plain sequence at 115,200 baud. */
 	{ .compatible = "apple,n69-bcm43452-bt" },
 	/* The iPhone 8 Plus BCM4357B1: legacy LE scanning and connections. */
@@ -2404,8 +2415,13 @@ static const struct of_device_id bcm_bluetooth_of_match[] = {
 	/* The iPad Pro (9.7-inch) BCM4355B3 (SimbaA, SimbaB). */
 	{ .compatible = "apple,s8001-bcm4355b3-bt",
 	  .data = &bcm4355c1_ipad8_device_data },
-	/* The iPad Pro (12.9-inch) BCM4350C5, as the iPhone 6s's so far. */
-	{ .compatible = "apple,s8001-bcm4350c5-bt" },
+	/*
+	 * The iPad Pro (12.9-inch) BCM4350C5: the plain sequence at 115,200
+	 * baud and reserved bits in LE advertising event types, as the
+	 * iPhone 6s and iPad mini 4 BCM4350C5.
+	 */
+	{ .compatible = "apple,s8001-bcm4350c5-bt",
+	  .data = &bcm4324b5_a7_device_data },
 	/*
 	 * The iPad mini 4 BCM4350C5: the plain sequence, Patchram at 115,200
 	 * baud, as the iPhone 6s's; reserved bits in LE advertising event
