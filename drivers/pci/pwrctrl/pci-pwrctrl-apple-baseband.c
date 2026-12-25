@@ -305,9 +305,9 @@ static int apple_bb_pwrctrl_probe(struct platform_device *pdev)
 	if (!bb->data)
 		return -ENODEV;
 
-	/* XMM7480 and XMM7360 start with the power rail disabled. */
-	flags = (bb->data->power_cycle || bb->data->has_ldo) ?
-		GPIOD_OUT_LOW : GPIOD_OUT_HIGH;
+	/* XMM7480, XMM7360 and Mav16 start with the power rail disabled. */
+	flags = (bb->data->power_cycle || bb->data->has_ldo ||
+		 bb->data->on_demand) ? GPIOD_OUT_LOW : GPIOD_OUT_HIGH;
 	bb->bb_on = devm_gpiod_get(dev, "bb-on", flags);
 	if (IS_ERR(bb->bb_on))
 		return dev_err_probe(dev, PTR_ERR(bb->bb_on), "bb-on GPIO\n");
@@ -366,6 +366,18 @@ static const struct apple_bb_pwrctrl_data apple_bb_mav13_data = {
 	.power_off = apple_bb_power_off,
 };
 
+/*
+ * The iPhone 7's Mav16 (MDM9x45). iOS drives it with the iPhone 6s's driver
+ * and the same timing. Left off until its slot is powered, as the XMM7360.
+ */
+static const struct apple_bb_pwrctrl_data apple_bb_mav16_data = {
+	.has_radio_on = true,
+	.on_demand = true,
+	.reset_timeout_us = APPLE_BB_MAV13_RESET_US,
+	.power_on = apple_bb_power_on,
+	.power_off = apple_bb_power_off,
+};
+
 static const struct apple_bb_pwrctrl_data apple_bb_ice18_data = {
 	.has_radio_on = false,
 	.reset_timeout_us = APPLE_BB_ICE18_RESET_US,
@@ -399,6 +411,8 @@ static const struct apple_bb_pwrctrl_data apple_bb_xmm7360_data = {
 static const struct of_device_id apple_bb_pwrctrl_of_match[] = {
 	/* Qualcomm MDM9x35, iPhone 6s and 6s Plus */
 	{ .compatible = "pci17cb,300", .data = &apple_bb_mav13_data },
+	/* Qualcomm MDM9x45, iPhone 7 */
+	{ .compatible = "pci17cb,301", .data = &apple_bb_mav16_data },
 	{ .compatible = "pci8086,7360", .data = &apple_bb_xmm7360_data },
 	{ .compatible = "pci8086,7480", .data = &apple_bb_xmm7480_data },
 	/* Intel XMM7560 ("ice18"), Apple A12 iPhones */
