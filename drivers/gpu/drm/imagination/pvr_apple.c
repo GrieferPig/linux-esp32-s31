@@ -3002,8 +3002,8 @@ int pvr_apple_resume(struct pvr_device *pvr_dev)
  * every Vulkan device can point at the same pages instead of pinning its own
  * (32 MiB each from Mesa: 36 MB per GPU client, 2026-11-03).
  *
- * The pages are as many as Mesa's G9P parameter buffer (32 MiB): a device's
- * smaller lists, created first, must not size them.
+ * The pages are as many as the chip's largest list in Mesa: a device's smaller
+ * lists, created first, must not size them, and a larger one gets its own.
  *
  * Return: a new reference to the shared pages, ERR_PTR(-E2BIG) if a list
  * needs more than they hold (it then gets its own), or another ERR_PTR().
@@ -3013,11 +3013,12 @@ int pvr_apple_resume(struct pvr_device *pvr_dev)
 struct pvr_gem_object *pvr_apple_pm_pages(struct pvr_device *pvr_dev, size_t size)
 {
 	struct pvr_apple *apple = to_apple(pvr_dev);
+	size_t shared = apple->chip->pm_pages_size ?: APPLE_PM_PAGES_SIZE;
 	struct pvr_gem_object *obj;
 
 	mutex_lock(&apple->pm_lock);
 	if (!apple->pm_pages) {
-		obj = pvr_gem_object_create(pvr_dev, max_t(size_t, size, APPLE_PM_PAGES_SIZE),
+		obj = pvr_gem_object_create(pvr_dev, max(size, shared),
 					    PVR_BO_FW_FLAGS_DEVICE_CACHED);
 		if (IS_ERR(obj)) {
 			mutex_unlock(&apple->pm_lock);
