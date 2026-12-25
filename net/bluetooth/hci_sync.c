@@ -3567,6 +3567,7 @@ static int hci_passive_scan_sync(struct hci_dev *hdev)
 	u8 filter_policy;
 	u16 window, interval;
 	u8 filter_dups = LE_SCAN_FILTER_DUP_ENABLE;
+	bool use_rpa = scan_use_rpa(hdev);
 	int err;
 
 	if (hdev->scanning_paused) {
@@ -3580,13 +3581,30 @@ static int hci_passive_scan_sync(struct hci_dev *hdev)
 		return err;
 	}
 
-	/* Set require_privacy to false since no SCAN_REQ are send
-	 * during passive scanning. Not using an non-resolvable address
+	/* Set require_privacy to false since no SCAN_REQ are sent
+	 * during passive scanning. Not using a non-resolvable address
 	 * here is important so that peer devices using direct
 	 * advertising with our address will be correctly reported
 	 * by the controller.
+	 *
+	 * On controllers without LL Privacy or Extended Scanner Filter
+	 * Policies that have a public identity address, using a host
+	 * RPA as Own_Address_Type during passive scanning provides no
+	 * over-the-air privacy benefit and prevents the controller
+	 * from reporting directed advertisements aimed at our public
+	 * identity address. Use the public address instead; guard on
+	 * a public identity address so hci_update_random_address_sync()
+	 * never writes static_addr into hdev->random_addr without
+	 * setting HCI_RPA_EXPIRED.
 	 */
-	if (hci_update_random_address_sync(hdev, false, scan_use_rpa(hdev),
+	if (use_rpa && !ll_privacy_capable(hdev) &&
+	    !(hdev->le_features[0] & HCI_LE_EXT_SCAN_POLICY) &&
+	    bacmp(&hdev->bdaddr, BDADDR_ANY) &&
+	    !hci_dev_test_flag(hdev, HCI_FORCE_STATIC_ADDR) &&
+	    hci_dev_test_flag(hdev, HCI_BREDR_ENABLED))
+		use_rpa = false;
+
+	if (hci_update_random_address_sync(hdev, false, use_rpa,
 					   &own_addr_type))
 		return 0;
 
