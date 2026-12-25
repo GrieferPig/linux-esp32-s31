@@ -1026,10 +1026,29 @@ static const struct mhi_pci_dev_info mhi_apple_mav13_info = {
 	.no_m3 = true,
 };
 
+/*
+ * Apple Mav16 (MDM9x45) on the iPhone 7 (D10): iOS drives it with the Mav13's
+ * driver and MHI descriptor. Buffers and window as for the Mav13.
+ */
+static const struct mhi_pci_dev_info mhi_apple_mav16_info = {
+	.name = "apple-mav16",
+	.fw = "apple/mav16/sbl1.mbn",
+	.config = &mhi_apple_mav13_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 32,
+	.mru_default = SZ_2K,
+	.mhi_window = SZ_16M,
+	.sideband_wake = false,
+	.no_m3 = true,
+};
+
 static const struct pci_device_id mhi_pci_id_table[] = {
 	/* Apple Mav13 (MDM9635 class), iPhone 6s */
 	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0300),
 		.driver_data = (kernel_ulong_t) &mhi_apple_mav13_info },
+	/* Apple Mav16 (MDM9x45 class), iPhone 7 */
+	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0301),
+		.driver_data = (kernel_ulong_t) &mhi_apple_mav16_info },
 	{PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0116),
 		.driver_data = (kernel_ulong_t) &mhi_qcom_sa8775p_info },
 	/* Telit FN920C04 (sdx35) */
