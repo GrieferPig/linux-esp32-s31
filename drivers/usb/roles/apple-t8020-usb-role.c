@@ -8,6 +8,7 @@
 #include <linux/delay.h>
 #include <linux/i2c.h>
 #include <linux/module.h>
+#include <linux/notifier.h>
 #include <linux/of_platform.h>
 #include <linux/phy/phy.h>
 #include <linux/platform_device.h>
@@ -37,6 +38,7 @@ struct t8020_role {
 	struct usb_role_switch *sw;
 	struct delayed_work poll;
 	struct delayed_work watch;
+	struct notifier_block usb_nb;
 	int plug;
 	int id_tries;
 	bool plug_done;
@@ -105,6 +107,23 @@ static bool t8020_hub_ready(struct device *dev)
 	usb_unlock_device(hub);
 	usb_put_dev(hub);
 	return true;
+}
+
+/*
+ * An empty hub runtime suspends as soon as it is set up. On the iPhone XR
+ * that resets the phone, although both root hubs stay awake. Hold the device
+ * on the port active, too. The reference goes away with the device.
+ */
+static int t8020_usb_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct t8020_role *port = container_of(nb, struct t8020_role, usb_nb);
+	struct usb_device *udev = data;
+
+	/* The USB core still holds the new device active here. */
+	if (action == USB_DEVICE_ADD && udev->parent && !udev->parent->parent &&
+	    udev->bus->controller->parent == port->dev)
+		pm_runtime_get_noresume(&udev->dev);
+	return NOTIFY_OK;
 }
 
 static int t8020_add_hc(struct t8020_role *port, const char *compat,
@@ -377,6 +396,8 @@ static int t8020_probe(struct platform_device *pdev)
 	port->sw = usb_role_switch_register(dev, &desc);
 	if (IS_ERR(port->sw))
 		return PTR_ERR(port->sw);
+	port->usb_nb.notifier_call = t8020_usb_notify;
+	usb_register_notify(&port->usb_nb);
 	queue_delayed_work(system_freezable_power_efficient_wq, &port->watch, 0);
 	return 0;
 }
@@ -399,6 +420,7 @@ static void t8020_remove(struct platform_device *pdev)
 	struct t8020_role *port = platform_get_drvdata(pdev);
 
 	t8020_shutdown(pdev);
+	usb_unregister_notify(&port->usb_nb);
 	usb_role_switch_unregister(port->sw);
 }
 
