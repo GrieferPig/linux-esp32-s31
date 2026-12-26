@@ -259,6 +259,15 @@ config BACKLIGHT_HP700
 	  If you have an HP Jornada 700 series,
 	  say Y to include backlight control driver.
 
+config BACKLIGHT_EXYNOS_DSIM
+	tristate "Panel behind a Samsung DSIM set up by the bootloader"
+	depends on ARCH_EXYNOS || COMPILE_TEST
+	depends on HAS_IOMEM
+	help
+	  Brightness and power of a command-mode MIPI DSI panel, such as the
+	  Samsung Galaxy S6's, whose picture is still the bootloader's
+	  framebuffer.
+
 config BACKLIGHT_PWM
 	tristate "Generic PWM based Backlight Driver"
 	depends on PWM
