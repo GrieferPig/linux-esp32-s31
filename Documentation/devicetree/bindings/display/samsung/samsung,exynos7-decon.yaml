@@ -33,6 +33,15 @@ properties:
       - const: decon0_eclk
       - const: decon0_vclk
 
+  te-gpios:
+    maxItems: 1
+    description: The tearing effect line of a command mode panel.
+
+  samsung,mic-ratio:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    enum: [2, 3]
+    description: How far the picture is compressed (MIC) for the panel's link.
+
   display-timings:
     $ref: ../panel/display-timings.yaml#
 

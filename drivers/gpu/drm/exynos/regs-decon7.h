@@ -37,6 +37,7 @@
 
 /* VCLKCON0 */
 #define VCLKCON0				0x10
+#define VCLKCON0_ECLK_IDLE_GATE_EN		(1 << 12)
 #define VCLKCON0_CLKVALUP			(1 << 8)
 #define VCLKCON0_VCLKFREE			(1 << 0)
 
@@ -89,8 +90,8 @@
 
 /* Frame buffer start addresses: VIDWxxADD0n */
 #define VIDW_BUF_START(_base, _win)		((_base) + ((_win) * 0x10))
-#define VIDW_BUF_START1(_base, _win)		((_base) + ((_win) * 0x10))
-#define VIDW_BUF_START2(_base, _win)		((_base) + ((_win) * 0x10))
+#define VIDW_BUF_START1(_base, _win)		((_base) + 0x4 + ((_win) * 0x10))
+#define VIDW_BUF_START2(_base, _win)		((_base) + 0x8 + ((_win) * 0x10))
 
 #define VIDW_WHOLE_X(_win)			(0x0130 + ((_win) * 8))
 #define VIDW_WHOLE_Y(_win)			(0x0134 + ((_win) * 8))
@@ -255,6 +256,8 @@
 /* VIDCON1 */
 #define VIDCON1(_x)				(0x0600 + ((_x) * 0x50))
 #define VIDCON1_LINECNT_GET(_v)			(((_v) >> 17) & 0x1fff)
+#define VIDCON1_VSTATUS_MASK			(0x7 << 13)
+#define VIDCON1_VSTATUS_IDLE			(0x0 << 13)
 #define VIDCON1_VCLK_MASK			(0x3 << 9)
 #define VIDCON1_VCLK_HOLD			(0x0 << 9)
 #define VIDCON1_VCLK_RUN			(0x1 << 9)
@@ -344,5 +347,31 @@
 
 #define DECON_UPDATE_SLAVE_SYNC			(1 << 4)
 #define DECON_UPDATE_STANDALONE_F		(1 << 0)
+
+/* Command mode (i80) */
+#define VIDINTCON0_INT_I80_EN			(1 << 17)
+
+#define TRIGCON					0x6B0
+#define TRIGCON_TRIG_SAVE_DISABLE_SYNCMGR	(1 << 13)
+#define TRIGCON_HWTRIGMASK_DISPIF1		(1 << 5)
+#define TRIGCON_HWTRIGMASK_DISPIF0		(1 << 4)
+#define TRIGCON_HWTRIGEN_I80_RGB		(1 << 3)
+#define TRIGCON_HWTRIG_INV_I80_RGB		(1 << 2)
+#define TRIGCON_SWTRIGCMD_I80_RGB		(1 << 1)
+#define TRIGCON_SWTRIGEN_I80_RGB		(1 << 0)
+
+/* MIC (Mobile Image Compression) */
+#define VIDTCON5				0x624
+#define VIDTCON5_LINEVAL(_x)			(((_x) & 0x1fff) << 16)
+#define VIDTCON5_HOZVAL(_x)			(((_x) & 0x1fff) << 0)
+#define VIDTCON6				0x638
+#define VIDTCON6_LINEVAL(_x)			(((_x) & 0x1fff) << 16)
+#define VIDTCON6_HOZVAL(_x)			(((_x) & 0x1fff) << 0)
+#define ENHANCER_MIC_CTRL			0x6D0
+#define ENHANCER_MIC_CTRL_MIC_ON_F		(1 << 16)
+#define DECON_MIC_CON0				0x2404
+#define DECON_MIC_CON0_WIDTH_C(_x)		(((_x) & 0x7fff) << 8)
+#define DECON_MIC_CON0_MIC_PIXEL_ORDER_F	(1 << 4)
+#define DECON_MIC_CON0_MIC_PARA_CR_CTRL_F	(1 << 1)
 
 #endif /* EXYNOS_REGS_DECON7_H */
