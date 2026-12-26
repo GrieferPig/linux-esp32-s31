@@ -575,11 +575,12 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 	/*
 	 * The request PDU is reused across requests of the same tag: only an
 	 * admin request (REQ_OP_DRV_IN) arrives with its command and buffer
-	 * set up, nothing else may see a previous request's buffer or
-	 * scatterlist.
+	 * set up, nothing else may see a previous request's command, buffer
+	 * or scatterlist.
 	 */
 	iod->sg = NULL;
 	if (req_op(req) != REQ_OP_DRV_IN) {
+		memset(cmd, 0, sizeof(*cmd));
 		iod->buffer = NULL;
 		iod->buf_len = 0;
 	}
@@ -608,8 +609,6 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 			ret = asp_setup_rw(qd, req, req_op(req) == REQ_OP_WRITE);
 			break;
 		case REQ_OP_FLUSH:
-			memset(cmd, 0, sizeof(*cmd));
-			cmd->tag = req->tag;
 			cmd->op = ASP_CMD_FLUSH;
 			ret = BLK_STS_OK;
 			break;
@@ -983,7 +982,7 @@ static int apple_asp_start_disk(struct apple_asp *asp)
 
 	// identify
 	// one queue for each namespace
-	cmd = kmalloc_obj(struct asp_cmd_hdr);
+	cmd = kzalloc_obj(struct asp_cmd_hdr);
 	if (!cmd) {
 		ret = -ENOMEM;
 		goto out_free_admin_rq;
