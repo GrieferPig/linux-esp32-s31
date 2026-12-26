@@ -1094,3 +1094,4 @@ module_platform_driver(madera_pin_driver);
 MODULE_DESCRIPTION("Madera pinctrl driver");
 MODULE_AUTHOR("Richard Fitzgerald <rf@opensource.cirrus.com>");
 MODULE_LICENSE("GPL v2");
+MODULE_ALIAS("platform:madera-pinctrl");

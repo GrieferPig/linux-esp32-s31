@@ -248,3 +248,4 @@ MODULE_SOFTDEP("pre: madera");
 MODULE_DESCRIPTION("Madera IRQ driver");
 MODULE_AUTHOR("Richard Fitzgerald <rf@opensource.cirrus.com>");
 MODULE_LICENSE("GPL v2");
+MODULE_ALIAS("platform:madera-irq");
