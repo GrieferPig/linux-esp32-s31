@@ -2160,6 +2160,43 @@ static int s2mps11_handle_ext_control(struct s2mps11_info *s2mps11,
 	return ret;
 }
 
+/* Every S2MPS15 revision but the first has the LDO25 and LDO26 registers swapped. */
+static const struct regulator_desc *
+s2mps15_get_regulators(struct device *dev, struct regmap *regmap)
+{
+	struct regulator_desc *regulators;
+	unsigned int id, i;
+	int ret;
+
+	ret = regmap_read(regmap, S2MPS15_REG_ID, &id);
+	if (ret)
+		return ERR_PTR(ret);
+
+	if (!(id & S2MPS15_ID_REV_MASK))
+		return s2mps15_regulators;
+
+	regulators = devm_kmemdup(dev, s2mps15_regulators,
+				  sizeof(s2mps15_regulators), GFP_KERNEL);
+	if (!regulators)
+		return ERR_PTR(-ENOMEM);
+
+	for (i = 0; i < ARRAY_SIZE(s2mps15_regulators); i++) {
+		unsigned int reg;
+
+		if (regulators[i].id == S2MPS15_LDO25)
+			reg = S2MPS15_REG_L26CTRL;
+		else if (regulators[i].id == S2MPS15_LDO26)
+			reg = S2MPS15_REG_L25CTRL;
+		else
+			continue;
+
+		regulators[i].vsel_reg = reg;
+		regulators[i].enable_reg = reg;
+	}
+
+	return regulators;
+}
+
 static int s2mps11_pmic_probe(struct platform_device *pdev)
 {
 	struct sec_pmic_dev *iodev = dev_get_drvdata(pdev->dev.parent);
@@ -2203,7 +2240,11 @@ static int s2mps11_pmic_probe(struct platform_device *pdev)
 		break;
 	case S2MPS15X:
 		rdev_num = ARRAY_SIZE(s2mps15_regulators);
-		regulators = s2mps15_regulators;
+		regulators = s2mps15_get_regulators(&pdev->dev,
+						    iodev->regmap_pmic);
+		if (IS_ERR(regulators))
+			return dev_err_probe(&pdev->dev, PTR_ERR(regulators),
+					     "failed to read the revision\n");
 		BUILD_BUG_ON(ARRAY_SIZE(s2mps15_regulators) > S2MPS_REGULATOR_MAX);
 		break;
 	case S2MPU02:

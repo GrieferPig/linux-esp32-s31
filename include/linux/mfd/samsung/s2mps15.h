@@ -137,6 +137,7 @@ enum s2mps15_regulators {
 	S2MPS15_REGULATOR_MAX,
 };
 
+#define S2MPS15_ID_REV_MASK		(0x0F)
 #define S2MPS15_LDO_VSEL_MASK		(0x3F)
 #define S2MPS15_BUCK_VSEL_MASK		(0xFF)
 
