@@ -35,6 +35,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm_runtime.h>
 #include <linux/serial.h>
 #include <linux/serial_core.h>
 #include <linux/serial_s3c.h>
@@ -2090,6 +2091,15 @@ static int s3c24xx_serial_probe(struct platform_device *pdev)
 		}
 	}
 
+	/*
+	 * In use for as long as it is there: the port may sit in a subsystem
+	 * (Exynos' audio block) that would otherwise suspend and mask its
+	 * interrupts.
+	 */
+	pm_runtime_get_noresume(&pdev->dev);
+	pm_runtime_set_active(&pdev->dev);
+	pm_runtime_enable(&pdev->dev);
+
 	dev_dbg(&pdev->dev, "%s: adding port\n", __func__);
 	uart_add_one_port(&s3c24xx_uart_drv, &ourport->port);
 	platform_set_drvdata(pdev, &ourport->port);
@@ -2114,6 +2124,10 @@ static void s3c24xx_serial_remove(struct platform_device *dev)
 
 	if (port)
 		uart_remove_one_port(&s3c24xx_uart_drv, port);
+
+	pm_runtime_disable(&dev->dev);
+	pm_runtime_set_suspended(&dev->dev);
+	pm_runtime_put_noidle(&dev->dev);
 }
 
 /* UART power management code */
