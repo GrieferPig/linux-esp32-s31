@@ -5,6 +5,7 @@
  * Copyright (c) 2026 Nick Chan <towinchenmi@gmail.com>
  */
 
+#include <linux/apple-asp-nvram.h>
 #include <linux/async.h>
 #include <linux/blkdev.h>
 #include <linux/blk-mq.h>
@@ -17,15 +18,20 @@
 #include <linux/jiffies.h>
 #include <linux/mempool.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/of_platform.h>
 #include <linux/once.h>
+#include <linux/pagemap.h>
 #include <linux/platform_device.h>
 #include <linux/soc/apple/rtkit.h>
 #include <linux/pm_domain.h>
 #include <linux/reset.h>
-#include <linux/dmapool.h>
+#include <linux/slab.h>
+#include <linux/string.h>
+
+#include "asp-nvram-art.h"
 
 #define DEVICE_NAME	"asp"
 #define DISK_NAME	"asp%dn%d"
@@ -255,6 +261,9 @@ struct apple_asp {
 	};
 	dma_addr_t q_iova;
 	mempool_t *iod_mempool;
+	struct mutex nvram_io_lock;
+	struct request *nvram_read_req;
+	struct request *nvram_write_req;
 	u32 lba_size;
 	u8 ep;
 };
@@ -359,15 +368,18 @@ static bool asp_is_write(struct asp_cmd_hdr *cmd)
 
 /*
  * The only commands that may reach the controller: identify, the user
- * area's read, write, unmap and flush, the write unlock, and reads of the
- * auxiliary namespaces. The write unlock opens the whole controller, not
- * one namespace, so this is what keeps writes to the auxiliary namespaces
- * (0x40-0x48: LLB, firmware, defect maps, control bits, effaceable
- * storage, NVRAM, SysCfg, panic log) and the format commands from ever
- * being sent, whatever the request path above builds. SysCfg holds the
- * factory calibration, which no restore brings back.
+ * area's read, write, unmap and flush, the write unlock, reads of the
+ * auxiliary namespaces, and the kernel-internal scoped 8 KiB NVRAM ART commit
+ * (ASP_CMD_OP_WRITE_NVRAM at LBA 0, 2 sectors, exclusively for the active
+ * request owned by asp_nvram_rw_sectors()). The write unlock opens the whole
+ * controller, not one namespace, so this is what keeps writes to the other
+ * auxiliary namespaces (LLB, firmware, defect maps, control bits, effaceable
+ * storage, SysCfg, panic log) and raw userspace NVRAM writes from ever being
+ * sent. SysCfg holds the factory calibration, which no restore brings back.
  */
-static bool asp_cmd_allowed(const struct asp_cmd_hdr *cmd)
+static bool asp_cmd_allowed(const struct apple_asp *asp,
+			    const struct asp_cmd_hdr *cmd,
+			    const struct request *req)
 {
 	switch (cmd->op) {
 	case ASP_CMD_IDENTIFY:
@@ -386,6 +398,9 @@ static bool asp_cmd_allowed(const struct asp_cmd_hdr *cmd)
 	case ASP_CMD_OP_READ_SYSCFG:
 	case ASP_CMD_OP_READ_PANICLOG:
 		return true;
+	case ASP_CMD_OP_WRITE_NVRAM:
+		return req && req == READ_ONCE(asp->nvram_write_req) &&
+		       !cmd->slba && cmd->length == APPLE_NVRAM_SECTORS;
 	default:
 		return false;
 	}
@@ -472,6 +487,18 @@ static blk_status_t asp_setup_rw(struct asp_queue *qd, struct request *req,
 	cmd->slba = blk_rq_pos(req) >> 3;
 	cmd->length = blk_rq_bytes(req) >> ASP_LBA_SHIFT;
 
+	if (qd->type > ASP_QUEUE_TYPE_USERAREA &&
+	    rq_dma_dir(req) == DMA_FROM_DEVICE) {
+		/*
+		 * Zero auxiliary read buffers BEFORE DMA mapping so the CPU
+		 * does not touch DMA-owned memory while the controller may
+		 * transfer into it. Unwritten trailing sectors truncate the
+		 * read and remain zero-filled, matching iOS behavior.
+		 */
+		rq_for_each_segment(bvec, req, iter)
+			memzero_bvec(&bvec);
+	}
+
 	if (blk_rq_nr_phys_segments(req) <= ASP_INLINE_SEGS)
 		iod->sg = iod->inline_sg;
 	else
@@ -490,22 +517,6 @@ static blk_status_t asp_setup_rw(struct asp_queue *qd, struct request *req,
 
 	if (!iod->nr_mapped)
 		goto out_free_sg;
-
-	//dev_dbg(asp->dev, "queue type: %d nr_mapped: %d", qd->type, iod->nr_mapped);
-
-	if (qd->type > ASP_QUEUE_TYPE_USERAREA
-	    && rq_dma_dir(req) == DMA_FROM_DEVICE) {
-		/*
-		 * If reading auxiliary storage, then zero the dma memory
-		 * beforehand, as the request gets truncated when trying to
-		 * read "unwritten" sectors.
-		 *
-		 * This matches iOS' behavior except in the case where the
-		 * first sector is unwritten due to an iOS bug.
-		 */
-		rq_for_each_segment(bvec, req, iter)
-			memzero_bvec(&bvec);
-	}
 
 	return BLK_STS_OK;
 
@@ -551,8 +562,11 @@ static blk_status_t asp_setup_discard(struct asp_queue *qd, struct request *req)
 }
 
 /*
- * The controller requires writes to auxiliary storage to start at sector 0,
- * so do not bother with their write support for now.
+ * Auxiliary namespaces stay strictly read-only to userspace (set_disk_ro).
+ * The controller requires auxiliary writes to start at LBA 0; the sole
+ * internal write path is the scoped 8 KiB NVRAM ART commit helper, which uses
+ * REQ_OP_DRV_OUT matched by exact active request pointer and re-checked in
+ * asp_cmd_allowed().
  */
 
 /*
@@ -571,37 +585,52 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 	blk_status_t ret;
 	struct asp_iod *iod = blk_mq_rq_to_pdu(req);
 	struct asp_cmd_hdr *cmd = &iod->cmd;
+	struct apple_asp *asp = queue_to_apple_asp(qd);
+	bool scoped_nvram_read, scoped_nvram_write;
+
+	/*
+	 * Only the user area takes normal writes, flushes and discards; the
+	 * auxiliary namespaces stay read-only to userspace. The sole internal
+	 * passthrough R/W exceptions are scoped NVRAM requests owned by
+	 * asp_nvram_rw_sectors() (re-checked in asp_cmd_allowed()).
+	 */
+	scoped_nvram_read = req_op(req) == REQ_OP_DRV_IN &&
+			    qd->type == ASP_QUEUE_TYPE_NVRAM &&
+			    req == READ_ONCE(asp->nvram_read_req);
+	scoped_nvram_write = req_op(req) == REQ_OP_DRV_OUT &&
+			     qd->type == ASP_QUEUE_TYPE_NVRAM &&
+			     req == READ_ONCE(asp->nvram_write_req);
 
 	/*
 	 * The request PDU is reused across requests of the same tag: only an
-	 * admin request (REQ_OP_DRV_IN) arrives with its command and buffer
-	 * set up, nothing else may see a previous request's command, buffer
-	 * or scatterlist.
+	 * admin request (REQ_OP_DRV_IN other than scoped_nvram_read) arrives
+	 * with its command and buffer set up; nothing else may see a previous
+	 * request's command, buffer or scatterlist.
 	 */
 	iod->sg = NULL;
-	if (req_op(req) != REQ_OP_DRV_IN) {
+	if (req_op(req) != REQ_OP_DRV_IN || scoped_nvram_read) {
 		memset(cmd, 0, sizeof(*cmd));
 		iod->buffer = NULL;
 		iod->buf_len = 0;
 	}
 	cmd->tag = req->tag;
 
-	/*
-	 * Only the user area takes writes: the auxiliary namespaces are
-	 * read-only (see apple_asp_start_disk()), and no admin output is
-	 * passed through.
-	 */
-	if (req_op(req) == REQ_OP_DRV_OUT)
+	if (req_op(req) == REQ_OP_DRV_OUT && !scoped_nvram_write)
 		return BLK_STS_NOTSUPP;
-	if ((req_op(req) == REQ_OP_WRITE || req_op(req) == REQ_OP_FLUSH ||
-	     req_op(req) == REQ_OP_DISCARD) &&
+	if ((req_op(req) == REQ_OP_FLUSH || req_op(req) == REQ_OP_DISCARD) &&
 	    qd->type != ASP_QUEUE_TYPE_USERAREA)
+		return BLK_STS_NOTSUPP;
+	if (req_op(req) == REQ_OP_WRITE && qd->type != ASP_QUEUE_TYPE_USERAREA)
 		return BLK_STS_NOTSUPP;
 
 	switch (req_op(req)) {
-		/* already setup */
 		case REQ_OP_DRV_IN:
-			ret = BLK_STS_OK;
+			ret = scoped_nvram_read ?
+				asp_setup_rw(qd, req, false) : BLK_STS_OK;
+			break;
+
+		case REQ_OP_DRV_OUT:
+			ret = asp_setup_rw(qd, req, true);
 			break;
 
 		case REQ_OP_READ:
@@ -625,12 +654,13 @@ static blk_status_t asp_setup_cmd(struct asp_queue *qd, struct request *req)
 }
 
 static blk_status_t apple_asp_submit_cmd(struct apple_asp *asp,
-					 struct asp_cmd_hdr *cmd)
+					 struct asp_cmd_hdr *cmd,
+					 const struct request *req)
 {
 	int ret;
 
 	/* every command comes through apple_asp_queue_rq(); checked again */
-	if (WARN_ON_ONCE(!asp_cmd_allowed(cmd)))
+	if (WARN_ON_ONCE(!asp_cmd_allowed(asp, cmd, req)))
 		return BLK_STS_NOTSUPP;
 
 	memcpy(asp_q_cmd_hdr(asp, cmd), cmd, ASP_CMD_HDR_SIZE);
@@ -731,11 +761,10 @@ static blk_status_t apple_asp_queue_rq(struct blk_mq_hw_ctx *hctx,
 	if (ret)
 		return ret;
 
-	if (!asp_cmd_allowed(&iod->cmd)) {
+	if (!asp_cmd_allowed(asp, &iod->cmd, req)) {
 		dev_err_ratelimited(asp->dev, "refusing command 0x%02x\n",
 				    iod->cmd.op);
-		if (req_op(req) == REQ_OP_READ || req_op(req) == REQ_OP_WRITE) {
-			/* asp_setup_rw() mapped it; nothing was sent */
+		if (iod->sg) {
 			dma_unmap_sg(asp->dev, iod->sg, iod->nents,
 				     rq_dma_dir(req));
 			asp_free_sg(asp, iod);
@@ -748,9 +777,15 @@ static blk_status_t apple_asp_queue_rq(struct blk_mq_hw_ctx *hctx,
 
 	blk_mq_start_request(req);
 
-	ret = apple_asp_submit_cmd(asp, &iod->cmd);
-	if (ret)
+	ret = apple_asp_submit_cmd(asp, &iod->cmd, req);
+	if (ret) {
+		if (iod->sg) {
+			dma_unmap_sg(asp->dev, iod->sg, iod->nents,
+				     rq_dma_dir(req));
+			asp_free_sg(asp, iod);
+		}
 		return ret;
+	}
 
 	return BLK_STS_OK;
 }
@@ -798,6 +833,327 @@ static blk_status_t asp_submit_sync_admin_cmd(struct request_queue *q,
 
 	return ret;
 }
+
+static int asp_nvram_rw_sectors(struct apple_asp *asp, void *kbuf,
+				size_t len, u32 lba, bool write)
+{
+	struct request_queue *q;
+	struct request *req;
+	blk_status_t status;
+	int ret;
+
+	if (!kbuf || !len || !IS_ALIGNED((unsigned long)kbuf, ASP_LBA_SIZE) ||
+	    !IS_ALIGNED(len, ASP_LBA_SIZE))
+		return -EINVAL;
+	if (lba > ASP_NVRAM_NUM_SECTORS ||
+	    (len >> ASP_LBA_SHIFT) > ASP_NVRAM_NUM_SECTORS - lba)
+		return -EINVAL;
+	if (write && (lba != 0 || len != APPLE_NVRAM_SIZE))
+		return -EINVAL;
+
+	q = asp->q_data[ASP_QUEUE_TYPE_NVRAM].disk->queue;
+	req = blk_mq_alloc_request(q, write ? REQ_OP_DRV_OUT : REQ_OP_DRV_IN, 0);
+	if (IS_ERR(req))
+		return PTR_ERR(req);
+
+	ret = blk_rq_map_kern(req, kbuf, len, GFP_KERNEL);
+	if (ret) {
+		blk_mq_free_request(req);
+		return ret;
+	}
+
+	req->__sector = (sector_t)lba << 3;
+	if (write)
+		WRITE_ONCE(asp->nvram_write_req, req);
+	else
+		WRITE_ONCE(asp->nvram_read_req, req);
+	status = blk_execute_rq(req, false);
+	if (write)
+		WRITE_ONCE(asp->nvram_write_req, NULL);
+	else
+		WRITE_ONCE(asp->nvram_read_req, NULL);
+	blk_mq_free_request(req);
+	return blk_status_to_errno(status);
+}
+
+static int asp_flush_userarea(struct apple_asp *asp)
+{
+	struct block_device *bdev = asp->q_data[ASP_QUEUE_TYPE_USERAREA].disk->part0;
+
+	/*
+	 * blkdev_issue_flush() returns 0 without issuing a controller flush if
+	 * the queue write cache is disabled. Refuse the commit rather than
+	 * treating a silent no-op as durable.
+	 */
+	if (!bdev_write_cache(bdev))
+		return -EIO;
+	return blkdev_issue_flush(bdev);
+}
+
+/*
+ * Verify LBA 2..31 are all zero. Must read one sector (4 KiB) per request:
+ * ASP aborts an auxiliary read whose starting LBA is unwritten (which
+ * apple_asp_complete_rq() converts to zero-filled success), so a multi-sector
+ * read starting on an unwritten sector could mask a written following sector.
+ * Must be called with asp->nvram_io_lock held.
+ */
+static int asp_nvram_verify_tail_zero_locked(struct apple_asp *asp, u8 *scratch)
+{
+	u32 lba;
+	int ret;
+
+	for (lba = APPLE_NVRAM_SECTORS; lba < ASP_NVRAM_NUM_SECTORS; lba++) {
+		ret = asp_nvram_rw_sectors(asp, scratch, ASP_LBA_SIZE, lba,
+					   false);
+		if (ret)
+			return ret;
+		if (memchr_inv(scratch, 0, ASP_LBA_SIZE))
+			return -EEXIST;
+	}
+	return 0;
+}
+
+static int asp_nvram_commit_sep_art_op(void *priv, const u8 *der,
+				       size_t der_len, u32 allow_mask,
+				       struct apple_nvram_art_info *info)
+{
+	struct apple_asp *asp = priv;
+	struct apple_nvram_parsed *live = NULL, *check = NULL;
+	struct apple_art_parsed *cand = NULL;
+	u8 *live_raw = NULL, *next_raw = NULL, *back_raw = NULL;
+	u8 *esc_buf = NULL;
+	bool wrote = false;
+	int ret = -ENOMEM;
+
+	if (!info)
+		return -EINVAL;
+	memset(info, 0, sizeof(*info));
+	if (!der || der_len < 64 || der_len > APPLE_NVRAM_ART_MAX) {
+		info->stage = APPLE_NVRAM_STAGE_PARSE_CAND;
+		return -EINVAL;
+	}
+
+	live_raw = alloc_pages_exact(APPLE_NVRAM_SIZE, GFP_KERNEL);
+	next_raw = alloc_pages_exact(APPLE_NVRAM_SIZE, GFP_KERNEL);
+	back_raw = alloc_pages_exact(APPLE_NVRAM_SIZE, GFP_KERNEL);
+	live = kzalloc(sizeof(*live), GFP_KERNEL);
+	check = kzalloc(sizeof(*check), GFP_KERNEL);
+	cand = kzalloc(sizeof(*cand), GFP_KERNEL);
+	esc_buf = kzalloc(2 * APPLE_NVRAM_ART_MAX, GFP_KERNEL);
+	if (!live_raw || !next_raw || !back_raw || !live || !check ||
+	    !cand || !esc_buf)
+		goto out_free;
+
+	mutex_lock(&asp->nvram_io_lock);
+
+	ret = asp_nvram_rw_sectors(asp, live_raw, APPLE_NVRAM_SIZE, 0, false);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_READ;
+		goto out_unlock;
+	}
+
+	ret = apple_nvram_parse_and_verify(live_raw, live, next_raw,
+					   esc_buf, 2 * APPLE_NVRAM_ART_MAX,
+					   check);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_PARSE_LIVE;
+		goto out_unlock;
+	}
+	info->old_nvram_gen = live->generation;
+	info->new_nvram_gen = live->generation;
+
+	ret = apple_art_parse(der, der_len, cand);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_PARSE_CAND;
+		goto out_unlock;
+	}
+
+	ret = apple_art_compare_policy(&live->tok, live->tok_der,
+				       cand, der, allow_mask, info);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_POLICY;
+		goto out_unlock;
+	}
+
+	if (info->unchanged) {
+		/*
+		 * Even on an identical-token retry, enforce flush + readback
+		 * verification so a prior incomplete commit cannot be treated
+		 * as durable without controller barrier confirmation.
+		 */
+		ret = asp_flush_userarea(asp);
+		if (ret) {
+			info->stage = APPLE_NVRAM_STAGE_FLUSH;
+			goto out_unlock;
+		}
+		ret = asp_nvram_rw_sectors(asp, back_raw, APPLE_NVRAM_SIZE, 0,
+					   false);
+		if (ret) {
+			info->stage = APPLE_NVRAM_STAGE_READBACK;
+			goto out_unlock;
+		}
+		if (memcmp(back_raw, live_raw, APPLE_NVRAM_SIZE) != 0) {
+			info->stage = APPLE_NVRAM_STAGE_MISMATCH;
+			ret = -EIO;
+			goto out_unlock;
+		}
+		info->stage = APPLE_NVRAM_STAGE_OK;
+		ret = 0;
+		goto out_unlock;
+	}
+
+	/* Refuse writing if any secondary bank / tail sector (LBA 2..31) is non-zero. */
+	ret = asp_nvram_verify_tail_zero_locked(asp, back_raw);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_PARSE_LIVE;
+		goto out_unlock;
+	}
+
+	ret = apple_nvram_build_image(live_raw, live, der, der_len, 1,
+				      next_raw, esc_buf,
+				      2 * APPLE_NVRAM_ART_MAX, check);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_BUILD;
+		goto out_unlock;
+	}
+	info->new_nvram_gen = check->generation;
+
+	wrote = true;
+	ret = asp_nvram_rw_sectors(asp, next_raw, APPLE_NVRAM_SIZE, 0, true);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_WRITE;
+		goto out_unlock;
+	}
+
+	ret = asp_flush_userarea(asp);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_FLUSH;
+		goto out_unlock;
+	}
+
+	ret = asp_nvram_rw_sectors(asp, back_raw, APPLE_NVRAM_SIZE, 0, false);
+	if (ret) {
+		info->stage = APPLE_NVRAM_STAGE_READBACK;
+		goto out_unlock;
+	}
+
+	if (memcmp(back_raw, next_raw, APPLE_NVRAM_SIZE) != 0) {
+		info->stage = APPLE_NVRAM_STAGE_MISMATCH;
+		ret = -EIO;
+		goto out_unlock;
+	}
+
+	info->stage = APPLE_NVRAM_STAGE_OK;
+	ret = 0;
+
+out_unlock:
+	mutex_unlock(&asp->nvram_io_lock);
+	if (wrote) {
+		int inv = invalidate_inode_pages2_range(
+			asp->q_data[ASP_QUEUE_TYPE_NVRAM].disk->part0->bd_mapping,
+			0, (APPLE_NVRAM_SIZE - 1) >> PAGE_SHIFT);
+		if (inv)
+			dev_warn(asp->dev,
+				 "nvram: page-cache invalidation failed (%d)\n",
+				 inv);
+	}
+out_free:
+	kfree_sensitive(esc_buf);
+	kfree_sensitive(cand);
+	kfree_sensitive(check);
+	kfree_sensitive(live);
+	if (back_raw) {
+		memzero_explicit(back_raw, APPLE_NVRAM_SIZE);
+		free_pages_exact(back_raw, APPLE_NVRAM_SIZE);
+	}
+	if (next_raw) {
+		memzero_explicit(next_raw, APPLE_NVRAM_SIZE);
+		free_pages_exact(next_raw, APPLE_NVRAM_SIZE);
+	}
+	if (live_raw) {
+		memzero_explicit(live_raw, APPLE_NVRAM_SIZE);
+		free_pages_exact(live_raw, APPLE_NVRAM_SIZE);
+	}
+	return ret;
+}
+
+/*
+ * Read the boot ART from live NVRAM and run every write-readiness preflight
+ * BEFORE SEP cold boot: write-cache present, LBA 2..31 all zero, canonical
+ * round-trip image validity, and free-space/generation headroom.
+ */
+static int asp_nvram_read_sep_art_op(void *priv, u8 *der_out, size_t der_cap,
+				     size_t *der_len_out)
+{
+	struct apple_asp *asp = priv;
+	struct block_device *user_bdev;
+	struct apple_nvram_parsed *live = NULL, *check = NULL;
+	u8 *live_raw = NULL, *scratch = NULL, *esc_buf = NULL;
+	int ret = -ENOMEM;
+
+	if (!der_out || !der_len_out || der_cap < 64)
+		return -EINVAL;
+	*der_len_out = 0;
+
+	user_bdev = asp->q_data[ASP_QUEUE_TYPE_USERAREA].disk->part0;
+	if (!bdev_write_cache(user_bdev))
+		return -EIO;
+
+	live_raw = alloc_pages_exact(APPLE_NVRAM_SIZE, GFP_KERNEL);
+	scratch = alloc_pages_exact(APPLE_NVRAM_SIZE, GFP_KERNEL);
+	live = kzalloc(sizeof(*live), GFP_KERNEL);
+	check = kzalloc(sizeof(*check), GFP_KERNEL);
+	esc_buf = kzalloc(2 * APPLE_NVRAM_ART_MAX, GFP_KERNEL);
+	if (!live_raw || !scratch || !live || !check || !esc_buf)
+		goto out_free;
+
+	mutex_lock(&asp->nvram_io_lock);
+	ret = asp_nvram_rw_sectors(asp, live_raw, APPLE_NVRAM_SIZE, 0, false);
+	if (!ret)
+		ret = asp_nvram_verify_tail_zero_locked(asp, scratch);
+	mutex_unlock(&asp->nvram_io_lock);
+	if (ret)
+		goto out_free;
+
+	ret = apple_nvram_parse_and_verify(live_raw, live, scratch,
+					   esc_buf, 2 * APPLE_NVRAM_ART_MAX,
+					   check);
+	if (ret)
+		goto out_free;
+
+	if (!apple_nvram_has_headroom(live, APPLE_NVRAM_MIN_HEADROOM)) {
+		ret = -ENOSPC;
+		goto out_free;
+	}
+
+	if (live->tok.len > der_cap) {
+		ret = -ENOSPC;
+		goto out_free;
+	}
+	memcpy(der_out, live->tok_der, live->tok.len);
+	*der_len_out = live->tok.len;
+	ret = 0;
+
+out_free:
+	kfree_sensitive(esc_buf);
+	kfree_sensitive(check);
+	kfree_sensitive(live);
+	if (scratch) {
+		memzero_explicit(scratch, APPLE_NVRAM_SIZE);
+		free_pages_exact(scratch, APPLE_NVRAM_SIZE);
+	}
+	if (live_raw) {
+		memzero_explicit(live_raw, APPLE_NVRAM_SIZE);
+		free_pages_exact(live_raw, APPLE_NVRAM_SIZE);
+	}
+	return ret;
+}
+
+static const struct apple_asp_nvram_ops asp_nvram_ops = {
+	.owner = THIS_MODULE,
+	.read_sep_art = asp_nvram_read_sep_art_op,
+	.commit_sep_art = asp_nvram_commit_sep_art_op,
+};
 
 #if 0
 static enum blk_eh_timer_return apple_asp_timeout(struct request *req)
@@ -1137,6 +1493,10 @@ static int apple_asp_start_disk(struct apple_asp *asp)
 	set_capacity(asp->q_data[ASP_QUEUE_TYPE_PANICLOG].disk,
 		     ASP_PANICLOG_NUM_SECTORS << 3);
 
+	mutex_init(&asp->nvram_io_lock);
+	asp->nvram_read_req = NULL;
+	asp->nvram_write_req = NULL;
+
 	for (int i = ASP_QUEUE_TYPE_USERAREA; i < ASP_QUEUE_TYPE_COUNT; i++) {
 		/* TODO: sysfs attributes for serial number etc? */
 		ret = device_add_disk(asp->dev, asp->q_data[i].disk, NULL);
@@ -1145,6 +1505,12 @@ static int apple_asp_start_disk(struct apple_asp *asp)
 
 		disk_added = i;
 	}
+
+	ret = apple_sep_a9_nvram_register(&asp_nvram_ops, asp);
+	if (ret)
+		dev_warn(asp->dev,
+			 "could not register scoped SEP NVRAM bridge (%d)\n",
+			 ret);
 
 	kfree(cmd);
 	return 0;
@@ -1482,6 +1848,8 @@ static void apple_asp_remove(struct platform_device *pdev)
 	dev_notice(&pdev->dev, "Removing ASP");
 
 	struct apple_asp *asp = platform_get_drvdata(pdev);
+
+	apple_sep_a9_nvram_unregister(asp);
 
 	for (int i = ASP_QUEUE_TYPE_USERAREA; i < ASP_QUEUE_TYPE_COUNT; i++) {
 		del_gendisk(asp->q_data[i].disk);

@@ -47,6 +47,7 @@
  * +0x4038, but only after recv_sts bit 17 says that the FIFO is nonempty.
  */
 
+#include <linux/apple-asp-nvram.h>
 #include <linux/bitfield.h>
 #include <linux/capability.h>
 #include <linux/poll.h>
@@ -4358,6 +4359,41 @@ void apple_sep_a9_bio_unregister(void *priv)
 	mutex_unlock(&sep_bio_lock);
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_bio_unregister);
+
+/* Scoped kernel-only Apple NVRAM ART bridge registered by drivers/block/asp.c */
+static DECLARE_RWSEM(sep_nvram_rwsem);
+static const struct apple_asp_nvram_ops *sep_nvram_ops;
+static void *sep_nvram_priv;
+
+int apple_sep_a9_nvram_register(const struct apple_asp_nvram_ops *ops,
+				void *priv)
+{
+	int ret = 0;
+
+	if (!ops || !ops->read_sep_art || !ops->commit_sep_art)
+		return -EINVAL;
+	down_write(&sep_nvram_rwsem);
+	if (sep_nvram_ops) {
+		ret = -EBUSY;
+	} else {
+		sep_nvram_ops = ops;
+		sep_nvram_priv = priv;
+	}
+	up_write(&sep_nvram_rwsem);
+	return ret;
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_nvram_register);
+
+void apple_sep_a9_nvram_unregister(void *priv)
+{
+	down_write(&sep_nvram_rwsem);
+	if (sep_nvram_priv == priv) {
+		sep_nvram_ops = NULL;
+		sep_nvram_priv = NULL;
+	}
+	up_write(&sep_nvram_rwsem);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_nvram_unregister);
 
 static int sep_bio_open(struct inode *inode, struct file *file)
 {
