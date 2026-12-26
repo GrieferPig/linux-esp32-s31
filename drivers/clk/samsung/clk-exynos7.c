@@ -7,6 +7,7 @@
 #include <linux/clk-provider.h>
 
 #include "clk.h"
+#include "clk-cpu.h"
 #include <dt-bindings/clock/exynos7-clk.h>
 
 /* Register Offset definitions for CMU_TOPC (0x10570000) */
@@ -60,7 +61,6 @@ PNAME(mout_topc_cc_pll_half_p) = { "mout_topc_cc_pll",
 PNAME(mout_topc_mfc_pll_half_p) = { "mout_topc_mfc_pll",
 	"ffac_topc_mfc_pll_div2"};
 
-
 PNAME(mout_topc_bus0_pll_out_p) = {"mout_topc_bus0_pll",
 	"ffac_topc_bus0_pll_div2"};
 
@@ -104,6 +104,10 @@ static const struct samsung_mux_clock topc_mux_clks[] __initconst = {
 
 	MUX(0, "mout_topc_aud_pll", mout_topc_aud_pll_ctrl_p,
 		MUX_SEL_TOPC1, 0, 1),
+	MUX(MOUT_SCLK_BUS0_PLL_ATLAS, "mout_sclk_bus0_pll_atlas",
+		mout_topc_bus0_pll_half_p, MUX_SEL_TOPC1, 4, 2),
+	MUX(MOUT_SCLK_BUS0_PLL_APOLLO, "mout_sclk_bus0_pll_apollo",
+		mout_topc_bus0_pll_half_p, MUX_SEL_TOPC1, 8, 2),
 	MUX(0, "mout_topc_bus0_pll_out", mout_topc_bus0_pll_out_p,
 		MUX_SEL_TOPC1, 16, 1),
 
@@ -151,22 +155,26 @@ static const struct samsung_gate_clock topc_gate_clks[] __initconst = {
 
 	GATE(SCLK_AUD_PLL, "sclk_aud_pll", "dout_sclk_aud_pll",
 		ENABLE_SCLK_TOPC1, 20, 0, 0),
+	/*
+	 * The buses' clocks: some of the blocks they feed are run by the
+	 * firmware on some boards, so Linux does not see all their users.
+	 */
 	GATE(SCLK_MFC_PLL_B, "sclk_mfc_pll_b", "dout_sclk_mfc_pll",
-		ENABLE_SCLK_TOPC1, 17, 0, 0),
+		ENABLE_SCLK_TOPC1, 17, CLK_IS_CRITICAL, 0),
 	GATE(SCLK_MFC_PLL_A, "sclk_mfc_pll_a", "dout_sclk_mfc_pll",
-		ENABLE_SCLK_TOPC1, 16, 0, 0),
+		ENABLE_SCLK_TOPC1, 16, CLK_IS_CRITICAL, 0),
 	GATE(SCLK_BUS1_PLL_B, "sclk_bus1_pll_b", "dout_sclk_bus1_pll",
-		ENABLE_SCLK_TOPC1, 13, 0, 0),
+		ENABLE_SCLK_TOPC1, 13, CLK_IS_CRITICAL, 0),
 	GATE(SCLK_BUS1_PLL_A, "sclk_bus1_pll_a", "dout_sclk_bus1_pll",
-		ENABLE_SCLK_TOPC1, 12, 0, 0),
+		ENABLE_SCLK_TOPC1, 12, CLK_IS_CRITICAL, 0),
 	GATE(SCLK_BUS0_PLL_B, "sclk_bus0_pll_b", "dout_sclk_bus0_pll",
-		ENABLE_SCLK_TOPC1, 5, 0, 0),
+		ENABLE_SCLK_TOPC1, 5, CLK_IS_CRITICAL, 0),
 	GATE(SCLK_BUS0_PLL_A, "sclk_bus0_pll_a", "dout_sclk_bus0_pll",
-		ENABLE_SCLK_TOPC1, 4, 0, 0),
+		ENABLE_SCLK_TOPC1, 4, CLK_IS_CRITICAL, 0),
 	GATE(SCLK_CC_PLL_B, "sclk_cc_pll_b", "dout_sclk_cc_pll",
-		ENABLE_SCLK_TOPC1, 1, 0, 0),
+		ENABLE_SCLK_TOPC1, 1, CLK_IS_CRITICAL, 0),
 	GATE(SCLK_CC_PLL_A, "sclk_cc_pll_a", "dout_sclk_cc_pll",
-		ENABLE_SCLK_TOPC1, 0, 0, 0),
+		ENABLE_SCLK_TOPC1, 0, CLK_IS_CRITICAL, 0),
 };
 
 static const struct samsung_pll_clock topc_pll_clks[] __initconst = {
@@ -334,10 +342,13 @@ static const struct samsung_div_clock top0_div_clks[] __initconst = {
 };
 
 static const struct samsung_gate_clock top0_gate_clks[] __initconst = {
+	/* Without its bus clock a block's own clock registers hang the CPU. */
 	GATE(CLK_ACLK_PERIC0_66, "aclk_peric0_66", "dout_aclk_peric0_66",
-		ENABLE_ACLK_TOP03, 20, CLK_SET_RATE_PARENT, 0),
+		ENABLE_ACLK_TOP03, 20, CLK_SET_RATE_PARENT |
+		CLK_IS_CRITICAL, 0),
 	GATE(CLK_ACLK_PERIC1_66, "aclk_peric1_66", "dout_aclk_peric1_66",
-		ENABLE_ACLK_TOP03, 12, CLK_SET_RATE_PARENT, 0),
+		ENABLE_ACLK_TOP03, 12, CLK_SET_RATE_PARENT |
+		CLK_IS_CRITICAL, 0),
 
 	GATE(CLK_SCLK_SPDIF, "sclk_spdif", "dout_sclk_spdif",
 		ENABLE_SCLK_TOP0_PERIC0, 4, CLK_SET_RATE_PARENT, 0),
@@ -840,6 +851,8 @@ static const struct samsung_mux_clock peris_mux_clks[] __initconst = {
 };
 
 static const struct samsung_gate_clock peris_gate_clks[] __initconst = {
+	GATE(PCLK_MCT, "pclk_mct", "mout_aclk_peris_66_user",
+		ENABLE_PCLK_PERIS, 5, 0, 0),
 	GATE(PCLK_WDT, "pclk_wdt", "mout_aclk_peris_66_user",
 		ENABLE_PCLK_PERIS, 6, 0, 0),
 	GATE(PCLK_TMU, "pclk_tmu_apbif", "mout_aclk_peris_66_user",
@@ -1068,7 +1081,7 @@ static const struct samsung_gate_clock fsys1_gate_clks[] __initconst = {
 	GATE(ACLK_UFS20_LINK, "aclk_ufs20_link", "dout_pclk_fsys1",
 		ENABLE_ACLK_FSYS1, 31, 0, 0),
 	GATE(PCLK_GPIO_FSYS1, "pclk_gpio_fsys1", "mout_aclk_fsys1_200_user",
-		ENABLE_PCLK_FSYS1, 30, 0, 0),
+		ENABLE_PCLK_FSYS1, 30, CLK_IS_CRITICAL, 0),
 
 	GATE(PHYCLK_UFS20_RX1_SYMBOL_USER, "phyclk_ufs20_rx1_symbol_user",
 		"mout_phyclk_ufs20_rx1_symbol_user",
@@ -1271,26 +1284,33 @@ static const struct samsung_gate_clock aud_gate_clks[] __initconst = {
 			ENABLE_SCLK_AUD, 27, CLK_SET_RATE_PARENT, 0),
 	GATE(SCLK_I2S, "sclk_i2s", "dout_sclk_i2s",
 			ENABLE_SCLK_AUD, 28, CLK_SET_RATE_PARENT, 0),
-	GATE(0, "sclk_uart", "dout_sclk_uart", ENABLE_SCLK_AUD, 29, 0, 0),
+	GATE(SCLK_AUD_UART, "sclk_uart", "dout_sclk_uart",
+			ENABLE_SCLK_AUD, 29, 0, 0),
 	GATE(0, "sclk_slimbus", "dout_sclk_slimbus",
 			ENABLE_SCLK_AUD, 30, 0, 0),
 
 	GATE(0, "pclk_dbg_aud", "dout_aud_pclk_dbg", ENABLE_PCLK_AUD, 19, 0, 0),
-	GATE(0, "pclk_gpio_aud", "dout_aclk_aud", ENABLE_PCLK_AUD, 20, 0, 0),
+	/* The pins belong to no driver that would hold their clock. */
+	GATE(0, "pclk_gpio_aud", "dout_aclk_aud", ENABLE_PCLK_AUD, 20,
+			CLK_IS_CRITICAL, 0),
 	GATE(0, "pclk_wdt1", "dout_aclk_aud", ENABLE_PCLK_AUD, 22, 0, 0),
 	GATE(0, "pclk_wdt0", "dout_aclk_aud", ENABLE_PCLK_AUD, 23, 0, 0),
 	GATE(0, "pclk_slimbus", "dout_aclk_aud", ENABLE_PCLK_AUD, 24, 0, 0),
-	GATE(0, "pclk_uart", "dout_aclk_aud", ENABLE_PCLK_AUD, 25, 0, 0),
+	GATE(PCLK_AUD_UART, "pclk_uart", "dout_aclk_aud",
+			ENABLE_PCLK_AUD, 25, 0, 0),
 	GATE(PCLK_PCM, "pclk_pcm", "dout_aclk_aud",
 			ENABLE_PCLK_AUD, 26, CLK_SET_RATE_PARENT, 0),
 	GATE(PCLK_I2S, "pclk_i2s", "dout_aclk_aud",
 			ENABLE_PCLK_AUD, 27, CLK_SET_RATE_PARENT, 0),
 	GATE(0, "pclk_timer", "dout_aclk_aud", ENABLE_PCLK_AUD, 28, 0, 0),
-	GATE(0, "pclk_smmu_aud", "dout_aclk_aud", ENABLE_PCLK_AUD, 31, 0, 0),
+	GATE(0, "pclk_smmu_aud", "dout_aclk_aud", ENABLE_PCLK_AUD, 31,
+			CLK_IGNORE_UNUSED, 0),
 
-	GATE(0, "aclk_smmu_aud", "dout_aclk_aud", ENABLE_ACLK_AUD, 27, 0, 0),
+	/* The DMA controller's way to memory. */
+	GATE(0, "aclk_smmu_aud", "dout_aclk_aud", ENABLE_ACLK_AUD, 27,
+			CLK_IGNORE_UNUSED, 0),
 	GATE(0, "aclk_acel_lh_async_si_top", "dout_aclk_aud",
-			 ENABLE_ACLK_AUD, 28, 0, 0),
+			 ENABLE_ACLK_AUD, 28, CLK_IS_CRITICAL, 0),
 	GATE(ACLK_ADMA, "aclk_dmac", "dout_aclk_aud", ENABLE_ACLK_AUD, 31, 0, 0),
 };
 
@@ -1313,3 +1333,256 @@ static void __init exynos7_clk_aud_init(struct device_node *np)
 
 CLK_OF_DECLARE(exynos7_clk_aud, "samsung,exynos7-clock-aud",
 		exynos7_clk_aud_init);
+
+/* Register Offset definitions for CMU_G3D (0x14AA0000) */
+#define G3D_PLL_LOCK			0x0000
+#define G3D_PLL_CON0			0x0100
+#define MUX_SEL_G3D			0x0200
+#define ENABLE_ACLK_G3D			0x0800
+
+static const unsigned long g3d_clk_regs[] __initconst = {
+	G3D_PLL_LOCK,
+	G3D_PLL_CON0,
+	MUX_SEL_G3D,
+	ENABLE_ACLK_G3D,
+};
+
+static const struct samsung_pll_rate_table g3d_pll_rates[] __initconst = {
+	PLL_35XX_RATE(24 * MHZ, 772000000, 193, 6, 0),
+	PLL_35XX_RATE(24 * MHZ, 700000000, 175, 6, 0),
+	PLL_35XX_RATE(24 * MHZ, 600000000, 75, 3, 0),
+	PLL_35XX_RATE(24 * MHZ, 544000000, 68, 3, 0),
+	PLL_35XX_RATE(24 * MHZ, 420000000, 105, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 350000000, 175, 6, 1),
+	PLL_35XX_RATE(24 * MHZ, 266000000, 133, 6, 1),
+	{ /* sentinel */ }
+};
+
+static const struct samsung_pll_clock g3d_pll_clks[] __initconst = {
+	PLL(pll_1452x, FOUT_G3D_PLL, "fout_g3d_pll", "fin_pll",
+	    G3D_PLL_LOCK, G3D_PLL_CON0, g3d_pll_rates),
+};
+
+PNAME(mout_g3d_p) = { "fout_g3d_pll", "fin_pll" };
+
+static const struct samsung_mux_clock g3d_mux_clks[] __initconst = {
+	MUX_F(MOUT_G3D, "mout_g3d", mout_g3d_p, MUX_SEL_G3D, 8, 1,
+	      CLK_SET_RATE_PARENT | CLK_SET_RATE_NO_REPARENT, 0),
+};
+
+static const struct samsung_gate_clock g3d_gate_clks[] __initconst = {
+	GATE(ACLK_G3D, "aclk_g3d", "mout_g3d",
+	     ENABLE_ACLK_G3D, 0, CLK_SET_RATE_PARENT, 0),
+};
+
+static const struct samsung_cmu_info g3d_cmu_info __initconst = {
+	.pll_clks		= g3d_pll_clks,
+	.nr_pll_clks		= ARRAY_SIZE(g3d_pll_clks),
+	.mux_clks		= g3d_mux_clks,
+	.nr_mux_clks		= ARRAY_SIZE(g3d_mux_clks),
+	.gate_clks		= g3d_gate_clks,
+	.nr_gate_clks		= ARRAY_SIZE(g3d_gate_clks),
+	.nr_clk_ids		= ACLK_G3D + 1,
+	.clk_regs		= g3d_clk_regs,
+	.nr_clk_regs		= ARRAY_SIZE(g3d_clk_regs),
+};
+
+static void __init exynos7_clk_g3d_init(struct device_node *np)
+{
+	samsung_cmu_register_one(np, &g3d_cmu_info);
+}
+
+CLK_OF_DECLARE(exynos7_clk_g3d, "samsung,exynos7-clock-g3d",
+	       exynos7_clk_g3d_init);
+
+/* Register Offset definitions for the CPU clusters' CMUs */
+#define CPU_PLL_LOCK			0x0000
+#define CPU_PLL_CON0			0x0100
+#define MUX_SEL_CPU0			0x0200
+#define MUX_SEL_CPU1			0x0204
+#define MUX_SEL_CPU2			0x0208
+#define DIV_CPU0			0x0600
+#define DIV_CPU1			0x0604
+
+#define ATLAS_NR_CLK			(CLK_ATLAS + 1)
+#define APOLLO_NR_CLK			(CLK_APOLLO + 1)
+
+#define ATLAS_DIV0(pclk_dbg, atclk, pclk, aclk) \
+		(((pclk_dbg) << 26) | ((atclk) << 20) | ((pclk) << 12) | \
+		 ((aclk) << 8))
+#define ATLAS_DIV1(cntclk, hpm, pll) \
+		(((cntclk) << 8) | ((hpm) << 4) | ((pll) << 0))
+
+#define APOLLO_DIV0(cntclk, pclk_dbg, atclk, pclk, aclk) \
+		(((cntclk) << 24) | ((pclk_dbg) << 20) | ((atclk) << 16) | \
+		 ((pclk) << 12) | ((aclk) << 8))
+#define APOLLO_DIV1(hpm, pll) \
+		(((hpm) << 4) | ((pll) << 0))
+
+/* Register Offset definitions for CMU_ATLAS (0x11800000) */
+static const unsigned long atlas_clk_regs[] __initconst = {
+	CPU_PLL_LOCK,
+	CPU_PLL_CON0,
+	MUX_SEL_CPU0,
+	MUX_SEL_CPU1,
+	MUX_SEL_CPU2,
+	DIV_CPU0,
+	DIV_CPU1,
+};
+
+PNAME(mout_atlas_pll_p)		= { "fin_pll", "fout_atlas_pll" };
+PNAME(mout_bus0_pll_atlas_user_p)	= { "fin_pll", "mout_sclk_bus0_pll_atlas" };
+
+static const struct samsung_pll_rate_table atlas_pll_24mhz_tbl[] __initconst = {
+	PLL_35XX_RATE(24 * MHZ, 1500000000, 250, 2, 1),
+	PLL_35XX_RATE(24 * MHZ, 1400000000, 350, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 1300000000, 325, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 1200000000, 200, 2, 1),
+	PLL_35XX_RATE(24 * MHZ, 1100000000, 275, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 1000000000, 250, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 900000000, 150, 2, 1),
+	PLL_35XX_RATE(24 * MHZ, 800000000, 200, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 700000000, 350, 3, 2),
+	PLL_35XX_RATE(24 * MHZ, 600000000, 200, 2, 2),
+	PLL_35XX_RATE(24 * MHZ, 500000000, 250, 3, 2),
+	PLL_35XX_RATE(24 * MHZ, 400000000, 200, 3, 2),
+	{},
+};
+
+static const struct samsung_pll_clock atlas_pll_clks[] __initconst = {
+	PLL(pll_1450x, 0, "fout_atlas_pll", "fin_pll", CPU_PLL_LOCK,
+		CPU_PLL_CON0, atlas_pll_24mhz_tbl),
+};
+
+static const struct samsung_mux_clock atlas_mux_clks[] __initconst = {
+	MUX_F(MOUT_ATLAS_PLL, "mout_atlas_pll", mout_atlas_pll_p,
+		MUX_SEL_CPU0, 0, 1, CLK_SET_RATE_PARENT |
+		CLK_RECALC_NEW_RATES, 0),
+	MUX(MOUT_BUS0_PLL_ATLAS_USER, "mout_bus0_pll_atlas_user",
+		mout_bus0_pll_atlas_user_p, MUX_SEL_CPU1, 0, 1),
+};
+
+static const struct exynos_cpuclk_cfg_data atlasclk_d[] __initconst = {
+	{ 1500000, ATLAS_DIV0(6, 6, 6, 2), ATLAS_DIV1(6, 4, 1), },
+	{ 1400000, ATLAS_DIV0(6, 6, 6, 2), ATLAS_DIV1(6, 4, 1), },
+	{ 1300000, ATLAS_DIV0(6, 6, 6, 2), ATLAS_DIV1(6, 4, 1), },
+	{ 1200000, ATLAS_DIV0(6, 6, 6, 1), ATLAS_DIV1(6, 3, 1), },
+	{ 1100000, ATLAS_DIV0(6, 6, 6, 1), ATLAS_DIV1(6, 3, 1), },
+	{ 1000000, ATLAS_DIV0(6, 6, 6, 1), ATLAS_DIV1(6, 3, 1), },
+	{  900000, ATLAS_DIV0(6, 6, 6, 1), ATLAS_DIV1(6, 3, 1), },
+	{  800000, ATLAS_DIV0(5, 5, 5, 1), ATLAS_DIV1(5, 3, 1), },
+	{  700000, ATLAS_DIV0(5, 5, 5, 1), ATLAS_DIV1(5, 3, 1), },
+	{  600000, ATLAS_DIV0(4, 4, 4, 1), ATLAS_DIV1(4, 3, 1), },
+	{  500000, ATLAS_DIV0(3, 3, 3, 1), ATLAS_DIV1(3, 2, 1), },
+	{  400000, ATLAS_DIV0(3, 3, 3, 1), ATLAS_DIV1(3, 2, 1), },
+	{  0 },
+};
+
+static const struct samsung_cpu_clock atlas_cpu_clks[] __initconst = {
+	CPU_CLK(CLK_ATLAS, "atlasclk", MOUT_ATLAS_PLL,
+		MOUT_BUS0_PLL_ATLAS_USER, 0, 0x0,
+		CPUCLK_LAYOUT_E7, atlasclk_d),
+};
+
+static const struct samsung_cmu_info atlas_cmu_info __initconst = {
+	.pll_clks		= atlas_pll_clks,
+	.nr_pll_clks		= ARRAY_SIZE(atlas_pll_clks),
+	.mux_clks		= atlas_mux_clks,
+	.nr_mux_clks		= ARRAY_SIZE(atlas_mux_clks),
+	.cpu_clks		= atlas_cpu_clks,
+	.nr_cpu_clks		= ARRAY_SIZE(atlas_cpu_clks),
+	.nr_clk_ids		= ATLAS_NR_CLK,
+	.clk_regs		= atlas_clk_regs,
+	.nr_clk_regs		= ARRAY_SIZE(atlas_clk_regs),
+};
+
+static void __init exynos7_clk_atlas_init(struct device_node *np)
+{
+	samsung_cmu_register_one(np, &atlas_cmu_info);
+}
+
+CLK_OF_DECLARE(exynos7_clk_atlas, "samsung,exynos7-clock-atlas",
+	exynos7_clk_atlas_init);
+
+/* Register Offset definitions for CMU_APOLLO (0x11900000) */
+static const unsigned long apollo_clk_regs[] __initconst = {
+	CPU_PLL_LOCK,
+	CPU_PLL_CON0,
+	MUX_SEL_CPU0,
+	MUX_SEL_CPU1,
+	MUX_SEL_CPU2,
+	DIV_CPU0,
+	DIV_CPU1,
+};
+
+PNAME(mout_apollo_pll_p)		= { "fin_pll", "fout_apollo_pll" };
+PNAME(mout_bus0_pll_apollo_user_p)	= { "fin_pll", "mout_sclk_bus0_pll_apollo" };
+
+static const struct samsung_pll_rate_table apollo_pll_24mhz_tbl[] __initconst = {
+	PLL_35XX_RATE(24 * MHZ, 1400000000, 175, 3, 0),
+	PLL_35XX_RATE(24 * MHZ, 1296000000, 108, 2, 0),
+	PLL_35XX_RATE(24 * MHZ, 1200000000, 100, 2, 0),
+	PLL_35XX_RATE(24 * MHZ, 1104000000, 92, 2, 0),
+	PLL_35XX_RATE(24 * MHZ, 1000000000, 125, 3, 0),
+	PLL_35XX_RATE(24 * MHZ, 900000000, 150, 2, 1),
+	PLL_35XX_RATE(24 * MHZ, 800000000, 200, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 700000000, 175, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 600000000, 100, 2, 1),
+	PLL_35XX_RATE(24 * MHZ, 500000000, 125, 3, 1),
+	PLL_35XX_RATE(24 * MHZ, 400000000, 200, 3, 2),
+	{},
+};
+
+static const struct samsung_pll_clock apollo_pll_clks[] __initconst = {
+	PLL(pll_1451x, 0, "fout_apollo_pll", "fin_pll", CPU_PLL_LOCK,
+		CPU_PLL_CON0, apollo_pll_24mhz_tbl),
+};
+
+static const struct samsung_mux_clock apollo_mux_clks[] __initconst = {
+	MUX_F(MOUT_APOLLO_PLL, "mout_apollo_pll", mout_apollo_pll_p,
+		MUX_SEL_CPU0, 0, 1, CLK_SET_RATE_PARENT |
+		CLK_RECALC_NEW_RATES, 0),
+	MUX(MOUT_BUS0_PLL_APOLLO_USER, "mout_bus0_pll_apollo_user",
+		mout_bus0_pll_apollo_user_p, MUX_SEL_CPU1, 0, 1),
+};
+
+static const struct exynos_cpuclk_cfg_data apolloclk_d[] __initconst = {
+	{ 1400000, APOLLO_DIV0(5, 5, 5, 5, 2), APOLLO_DIV1(3, 1), },
+	{ 1296000, APOLLO_DIV0(5, 5, 5, 5, 2), APOLLO_DIV1(3, 1), },
+	{ 1200000, APOLLO_DIV0(5, 5, 5, 5, 2), APOLLO_DIV1(3, 1), },
+	{ 1104000, APOLLO_DIV0(5, 5, 5, 5, 2), APOLLO_DIV1(3, 1), },
+	{ 1000000, APOLLO_DIV0(5, 5, 5, 5, 2), APOLLO_DIV1(3, 1), },
+	{  900000, APOLLO_DIV0(5, 5, 5, 5, 1), APOLLO_DIV1(2, 1), },
+	{  800000, APOLLO_DIV0(5, 5, 5, 5, 1), APOLLO_DIV1(2, 1), },
+	{  700000, APOLLO_DIV0(4, 4, 4, 4, 1), APOLLO_DIV1(2, 1), },
+	{  600000, APOLLO_DIV0(4, 4, 4, 4, 1), APOLLO_DIV1(2, 1), },
+	{  500000, APOLLO_DIV0(4, 4, 4, 4, 1), APOLLO_DIV1(2, 1), },
+	{  400000, APOLLO_DIV0(3, 3, 3, 3, 1), APOLLO_DIV1(2, 1), },
+	{  0 },
+};
+
+static const struct samsung_cpu_clock apollo_cpu_clks[] __initconst = {
+	CPU_CLK(CLK_APOLLO, "apolloclk", MOUT_APOLLO_PLL,
+		MOUT_BUS0_PLL_APOLLO_USER, 0, 0x0,
+		CPUCLK_LAYOUT_E7, apolloclk_d),
+};
+
+static const struct samsung_cmu_info apollo_cmu_info __initconst = {
+	.pll_clks		= apollo_pll_clks,
+	.nr_pll_clks		= ARRAY_SIZE(apollo_pll_clks),
+	.mux_clks		= apollo_mux_clks,
+	.nr_mux_clks		= ARRAY_SIZE(apollo_mux_clks),
+	.cpu_clks		= apollo_cpu_clks,
+	.nr_cpu_clks		= ARRAY_SIZE(apollo_cpu_clks),
+	.nr_clk_ids		= APOLLO_NR_CLK,
+	.clk_regs		= apollo_clk_regs,
+	.nr_clk_regs		= ARRAY_SIZE(apollo_clk_regs),
+};
+
+static void __init exynos7_clk_apollo_init(struct device_node *np)
+{
+	samsung_cmu_register_one(np, &apollo_cmu_info);
+}
+
+CLK_OF_DECLARE(exynos7_clk_apollo, "samsung,exynos7-clock-apollo",
+	exynos7_clk_apollo_init);

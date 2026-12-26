@@ -34,6 +34,9 @@ properties:
       - samsung,exynos7-clock-fsys1
       - samsung,exynos7-clock-mscl
       - samsung,exynos7-clock-aud
+      - samsung,exynos7-clock-g3d
+      - samsung,exynos7-clock-atlas
+      - samsung,exynos7-clock-apollo
 
   clocks:
     minItems: 1
