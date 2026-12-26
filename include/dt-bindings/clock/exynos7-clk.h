@@ -50,7 +50,10 @@
 #define CLK_SCLK_I2S1			14
 #define CLK_ACLK_PERIC0_66		15
 #define CLK_ACLK_PERIC1_66		16
-#define TOP0_NR_CLK			17
+#define CLK_ACLK_DISP_400		17
+#define CLK_SCLK_DECON_INT_ECLK		18
+#define CLK_SCLK_DECON_VCLK		19
+#define TOP0_NR_CLK			20
 
 /* TOP1 */
 #define DOUT_ACLK_FSYS1_200		1
@@ -221,4 +224,12 @@
 #define MOUT_APOLLO_PLL			1
 #define MOUT_BUS0_PLL_APOLLO_USER	2
 #define CLK_APOLLO			3
+
+/* DISP */
+#define CLK_ACLK_DECON0			1
+#define CLK_ACLK_XIU_DISP_RW		2
+#define CLK_PCLK_DECON0			3
+#define CLK_PCLK_DSIM0			4
+#define CLK_SCLK_DECON0_ECLK		5
+#define CLK_SCLK_DECON0_VCLK		6
 #endif /* _DT_BINDINGS_CLOCK_EXYNOS7_H */

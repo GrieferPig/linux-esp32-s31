@@ -37,6 +37,7 @@ properties:
       - samsung,exynos7-clock-g3d
       - samsung,exynos7-clock-atlas
       - samsung,exynos7-clock-apollo
+      - samsung,exynos7-clock-disp
 
   clocks:
     minItems: 1
