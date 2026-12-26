@@ -40,6 +40,7 @@ struct touchkey_variant {
 	u8 cmd_led_off;
 	bool no_reg;
 	bool fixed_regulator;
+	bool key_pairs;		/* two bits a key: 1 is pressed, 2 released */
 };
 
 struct tm2_touchkey_data {
@@ -78,6 +79,15 @@ static const struct touchkey_variant tc360_touchkey_variant = {
 	.keycode_reg = 0x00,
 	.base_reg = 0x00,
 	.fixed_regulator = true,
+	.cmd_led_on = TM2_TOUCHKEY_CMD_LED_ON,
+	.cmd_led_off = TM2_TOUCHKEY_CMD_LED_OFF,
+};
+
+static const struct touchkey_variant zero_touchkey_variant = {
+	.keycode_reg = 0x03,
+	.base_reg = 0x00,
+	.fixed_regulator = true,
+	.key_pairs = true,
 	.cmd_led_on = TM2_TOUCHKEY_CMD_LED_ON,
 	.cmd_led_off = TM2_TOUCHKEY_CMD_LED_OFF,
 };
@@ -146,6 +156,18 @@ static irqreturn_t tm2_touchkey_irq_handler(int irq, void *devid)
 		dev_err(&touchkey->client->dev,
 			"failed to read i2c data: %d\n", data);
 		goto out;
+	}
+
+	if (touchkey->variant->key_pairs) {
+		for (i = 0; i < touchkey->num_keycodes; i++) {
+			int state = (data >> (2 * i)) & 3;
+
+			if (state)
+				input_report_key(touchkey->input_dev,
+						 touchkey->keycodes[i], state & 1);
+		}
+		input_sync(touchkey->input_dev);
+		return IRQ_HANDLED;
 	}
 
 	index = (data & TM2_TOUCHKEY_BIT_KEYCODE) - 1;
@@ -357,6 +379,9 @@ static const struct of_device_id tm2_touchkey_of_match[] = {
 	}, {
 		.compatible = "coreriver,tc360-touchkey",
 		.data = &tc360_touchkey_variant,
+	}, {
+		.compatible = "cypress,zero-touchkey",
+		.data = &zero_touchkey_variant,
 	},
 	{ },
 };
