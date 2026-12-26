@@ -702,6 +702,22 @@ static const struct apple_vxd_variant t8010_vxd_variant = {
 	},
 };
 
+/*
+ * The T8015 (A11) VXD core handles H.264 (ADT vxd-version 12); HEVC is
+ * handled by the separate apple-avd block. Use scatter-gather GART frames
+ * so multi-stream 1080p decode does not exhaust contiguous CMA memory.
+ */
+static const struct apple_vxd_variant t8015_vxd_variant = {
+	.comms		= &pvdec_comms,
+	.fw_name	= APPLE_VXD_FW_NAME,
+	.vxd_version	= 12,
+	.sg_frames	= true,
+	.num_gart_pts	= VXD_GART_DIR_ENTRIES,
+	.pipes		= 2,
+	.hevc_supported	= false,
+	.has_integration = true,
+};
+
 static const struct of_device_id apple_vxd_of_match[] = {
 	{ .compatible = "apple,s5l8950x-vxd", .data = &s5l8950x_vxd_variant },
 	{ .compatible = "apple,s5l8960x-vxd", .data = &s5l8960x_vxd_variant },
@@ -710,6 +726,7 @@ static const struct of_device_id apple_vxd_of_match[] = {
 	{ .compatible = "apple,s8000-vxd", .data = &s8000_vxd_variant },
 	{ .compatible = "apple,s8001-vxd", .data = &s8001_vxd_variant },
 	{ .compatible = "apple,t8010-vxd", .data = &t8010_vxd_variant },
+	{ .compatible = "apple,t8015-vxd", .data = &t8015_vxd_variant },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, apple_vxd_of_match);
