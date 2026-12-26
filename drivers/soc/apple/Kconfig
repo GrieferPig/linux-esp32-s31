@@ -125,9 +125,11 @@ config APPLE_PMP_T8020
 	tristate "Apple T8020 PMP"
 	depends on ARCH_APPLE || COMPILE_TEST
 	depends on APPLE_RTKIT
+	select MFD_SYSCON
 	help
 	  Boots the A12's power management coprocessor with its firmware,
-	  which lets the SoC lower its power.
+	  which lets the SoC lower its power, and has it run the SoC fabric
+	  and the DRAM at their lowest states in system sleep.
 
 config APPLE_PMP_T8015_V1
 	tristate "Apple T8015 PMP"

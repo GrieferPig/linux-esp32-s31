@@ -16,18 +16,31 @@
  * buffer: the board's DRAM configuration at 0x2000 and, at 0xe000, a table
  * of {DVA, size} for each MMIO window the PMP reaches through its DART. The
  * PMP acknowledges it, and needs nothing more to run.
+ *
+ * The PMP also drives the performance states of the SoC fabric (SOC) and of
+ * the DRAM (DCS), but only once it is told to: until then both stay where the
+ * boot loader left them, awake and asleep, above their lowest state. iOS turns
+ * this on at start and never writes the two PMGR state words itself on this
+ * SoC. Here it is turned on by the first system sleep. In control, the PMP
+ * runs each domain at the highest state any of its clients asks for, and one
+ * of the clients is the AP: it asks for the lowest state for the time of the
+ * sleep and for the boot loader's state again on resume.
  */
 
 #include <linux/bitfield.h>
+#include <linux/completion.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
+#include <linux/mfd/syscon.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/workqueue.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/pm_domain.h>
+#include <linux/regmap.h>
 #include <linux/soc/apple/rtkit.h>
 
 #define ASC_CPU_CONTROL		0x44
@@ -42,13 +55,43 @@
 #define PMP_SUB_SHMEM		1
 #define PMP_SUB_SHMEM_ACK	2
 
+/* Power management commands. The PMP answers each with its number + 1. */
+#define PMP_TYPE_PM		2
+#define PMP_PM_CMD		GENMASK_ULL(51, 44)
+#define PMP_PM_DOMAIN		GENMASK_ULL(43, 40)
+#define PMP_PM_ARG1		GENMASK_ULL(31, 16)
+#define PMP_PM_ARG2		GENMASK_ULL(15, 0)
+#define PMP_PM_HEADER		(PMP_MSG_TYPE | PMP_PM_CMD | PMP_PM_DOMAIN)
+#define PMP_CMD_SETUP		0	/* arguments as iOS sends them: 1, 3 */
+#define PMP_CMD_MODE		2	/* 1: the PMP controls the states */
+#define PMP_CMD_FLOOR		4	/* answered once the state is reached */
+#define PMP_FLOORS		3	/* the PMP takes a higher one as 0 */
+
+#define PMP_CMD_TIMEOUT_MS	100
+#define PMP_RAISE_TRIES		3
+
+/* The state words in the PMGR. A lower number is a faster state. */
+#define PMGR_PERF_STATE		GENMASK(3, 0)
+#define PMGR_PERF_PENDING	BIT(31)
+
 #define PMP_SHMEM_SIZE		0xe400
 #define PMP_SHMEM_DRAM		0x2000
 #define PMP_SHMEM_DRAM_SIZE	0x80
 #define PMP_SHMEM_PIO		0xe000
 
+/* In the PMP's order: the index is the domain number in its commands. */
+static const struct apple_pmp_domain {
+	const char *name;
+	u32 reg;
+	u32 lowest;	/* the slowest state's number, floor 0 in the commands */
+} apple_pmp_domains[] = {
+	{ "SOC", 0x68000, 13 },
+	{ "DCS", 0x6c000, 4 },
+};
+
 struct apple_pmp {
 	struct device *dev;
+	struct regmap *pmgr;
 	void __iomem *asc;
 	void __iomem *rvbar;
 	void __iomem *sram;
@@ -59,6 +102,14 @@ struct apple_pmp {
 	void *shmem;
 	dma_addr_t shmem_dva;
 	struct work_struct ready;
+	bool running;
+
+	struct completion answered;
+	u64 answer;		/* type, command and domain of the one awaited */
+	u32 floor[ARRAY_SIZE(apple_pmp_domains)];	/* when awake */
+	bool in_control;	/* the PMP controls the states */
+	bool lowered;		/* the floors may be below the ones for awake */
+	bool failed;		/* a command failed: do not lower them again */
 };
 
 /* Each window as iOS passes it: {DVA, size}, in the ADT's reg order. */
@@ -132,8 +183,14 @@ static void apple_pmp_recv(void *cookie, u8 ep, u64 msg)
 			return;
 		case PMP_SUB_SHMEM_ACK:
 			dev_info(pmp->dev, "PMP took the shared buffer\n");
+			WRITE_ONCE(pmp->running, true);
 			return;
 		}
+	}
+	if (FIELD_GET(PMP_MSG_TYPE, msg) == PMP_TYPE_PM &&
+	    (msg & PMP_PM_HEADER) == READ_ONCE(pmp->answer)) {
+		complete(&pmp->answered);
+		return;
 	}
 	dev_dbg(pmp->dev, "PMP message %#llx\n", msg);
 }
@@ -162,9 +219,157 @@ static int apple_pmp_load(struct apple_pmp *pmp)
 	return 0;
 }
 
+/*
+ * Used in the noirq phases of system sleep: the mailbox's interrupts stay on
+ * there (IRQF_NO_SUSPEND) and RTKit's workqueue is not frozen.
+ */
+static int apple_pmp_command(struct apple_pmp *pmp, u8 cmd, u8 domain, u16 arg1, u16 arg2)
+{
+	u64 msg = FIELD_PREP(PMP_MSG_TYPE, PMP_TYPE_PM) |
+		  FIELD_PREP(PMP_PM_DOMAIN, domain);
+	int ret;
+
+	reinit_completion(&pmp->answered);
+	WRITE_ONCE(pmp->answer, msg | FIELD_PREP(PMP_PM_CMD, cmd + 1));
+	ret = apple_rtkit_send_message(pmp->rtk, PMP_EP,
+				       msg | FIELD_PREP(PMP_PM_CMD, cmd) |
+				       FIELD_PREP(PMP_PM_ARG1, arg1) |
+				       FIELD_PREP(PMP_PM_ARG2, arg2),
+				       NULL, true);
+	if (ret)
+		return ret;
+	if (!wait_for_completion_timeout(&pmp->answered,
+					 msecs_to_jiffies(PMP_CMD_TIMEOUT_MS)))
+		return -ETIMEDOUT;
+	return 0;
+}
+
+/* Let the PMP control the states, with the present ones as floors for awake. */
+static int apple_pmp_take_control(struct apple_pmp *pmp)
+{
+	int ret, i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_domains); i++) {
+		const struct apple_pmp_domain *domain = &apple_pmp_domains[i];
+		u32 val;
+
+		ret = regmap_read(pmp->pmgr, domain->reg, &val);
+		if (ret)
+			return ret;
+		/* A state it could not be asked for again must not be left. */
+		pmp->floor[i] = domain->lowest - FIELD_GET(PMGR_PERF_STATE, val);
+		if (val & PMGR_PERF_PENDING || pmp->floor[i] >= PMP_FLOORS)
+			return -EINVAL;
+	}
+
+	ret = apple_pmp_command(pmp, PMP_CMD_SETUP, 0, 1, 3);
+	if (ret)
+		return ret;
+
+	/* Nobody has asked for anything yet, so this lowers both at once. */
+	pmp->lowered = true;
+	ret = apple_pmp_command(pmp, PMP_CMD_MODE, 0, 1, 0);
+	if (ret)
+		return ret;
+	pmp->in_control = true;
+	return 0;
+}
+
+/* Done only when the PMP has answered and the state word agrees. */
+static int apple_pmp_raise_domain(struct apple_pmp *pmp, int i)
+{
+	const struct apple_pmp_domain *domain = &apple_pmp_domains[i];
+	int try, ret;
+	u32 val = 0;
+
+	for (try = 0; try < PMP_RAISE_TRIES; try++) {
+		ret = apple_pmp_command(pmp, PMP_CMD_FLOOR, i, pmp->floor[i], 0);
+		if (ret)
+			continue;
+		ret = regmap_read_poll_timeout(pmp->pmgr, domain->reg, val,
+					       !(val & PMGR_PERF_PENDING) &&
+					       FIELD_GET(PMGR_PERF_STATE, val) <=
+					       domain->lowest - pmp->floor[i],
+					       10, 10 * USEC_PER_MSEC);
+		if (!ret)
+			return 0;
+	}
+	regmap_read(pmp->pmgr, domain->reg, &val);
+	dev_err(pmp->dev, "%s state not confirmed as restored (%#x): %d\n",
+		domain->name, val, ret);
+	return ret;
+}
+
+static void apple_pmp_raise(struct apple_pmp *pmp)
+{
+	bool raised = true;
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(apple_pmp_domains); i++)
+		if (apple_pmp_raise_domain(pmp, i))
+			raised = false;
+
+	/* If one was not raised, the next resume tries again. */
+	if (raised)
+		pmp->lowered = false;
+	else
+		pmp->failed = true;
+}
+
+/* Never fails: a sleep at the higher states is better than none. */
+static int apple_pmp_suspend_noirq(struct device *dev)
+{
+	struct apple_pmp *pmp = dev_get_drvdata(dev);
+	int ret = 0, i;
+
+	if (!READ_ONCE(pmp->running) || pmp->failed)
+		return 0;
+
+	if (!pmp->in_control)
+		ret = apple_pmp_take_control(pmp);
+	for (i = 0; !ret && i < ARRAY_SIZE(apple_pmp_domains); i++) {
+		pmp->lowered = true;
+		ret = apple_pmp_command(pmp, PMP_CMD_FLOOR, i, 0, 0);
+	}
+	if (ret) {
+		dev_warn(dev, "SOC and DRAM states not lowered: %d\n", ret);
+		pmp->failed = true;
+		if (pmp->lowered)
+			apple_pmp_raise(pmp);
+	}
+	return 0;
+}
+
+/* Also runs when a later device fails to suspend or a wakeup ends the sleep. */
+static int apple_pmp_resume_noirq(struct device *dev)
+{
+	struct apple_pmp *pmp = dev_get_drvdata(dev);
+
+	if (pmp->lowered)
+		apple_pmp_raise(pmp);
+	return 0;
+}
+
+static const struct dev_pm_ops apple_pmp_pm_ops = {
+	.suspend_noirq = apple_pmp_suspend_noirq,
+	.resume_noirq = apple_pmp_resume_noirq,
+};
+
 static const struct dev_pm_domain_attach_data pd_data = {
 	.pd_flags = PD_FLAG_DEV_LINK_ON,
 };
+
+/* The SoC has two PMGRs: the state words are in the one with the PMP's domain. */
+static struct regmap *apple_pmp_get_pmgr(struct device *dev)
+{
+	struct device_node *domain __free(device_node) =
+		of_parse_phandle(dev->of_node, "power-domains", 0);
+	struct device_node *pmgr __free(device_node) = of_get_parent(domain);
+
+	if (!pmgr)
+		return ERR_PTR(-ENODEV);
+	return syscon_node_to_regmap(pmgr);
+}
 
 static int apple_pmp_probe(struct platform_device *pdev)
 {
@@ -183,6 +388,12 @@ static int apple_pmp_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	pmp->dev = dev;
 	INIT_WORK(&pmp->ready, apple_pmp_ready_work);
+	init_completion(&pmp->answered);
+	platform_set_drvdata(pdev, pmp);
+
+	pmp->pmgr = apple_pmp_get_pmgr(dev);
+	if (IS_ERR(pmp->pmgr))
+		return dev_err_probe(dev, PTR_ERR(pmp->pmgr), "no PMGR\n");
 
 	pmp->rvbar = devm_platform_ioremap_resource_byname(pdev, "rvbar");
 	if (IS_ERR(pmp->rvbar))
@@ -242,6 +453,7 @@ static struct platform_driver apple_pmp_driver = {
 	.driver = {
 		.name = "apple-pmp-t8020",
 		.of_match_table = apple_pmp_of_match,
+		.pm = pm_sleep_ptr(&apple_pmp_pm_ops),
 		.suppress_bind_attrs = true,
 	},
 };
