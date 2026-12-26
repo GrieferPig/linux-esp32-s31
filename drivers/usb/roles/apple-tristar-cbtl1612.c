@@ -258,8 +258,8 @@ static int camera_state(struct apple_camera *cam, bool on)
 	ret = apple_cbtl1612_command(cam->tri, &cmd, 1, state, sizeof(state));
 	if (ret)
 		return ret;
-	/* Without VBUS a camera adapter ACKs the request but its state stays 80. */
-	if (on && !cam->type->ldo_only && !camera_powered(cam) && state[1] == 0x80)
+	/* Some camera adapters ACK the request but their state stays 80. */
+	if (on && !cam->type->ldo_only && state[1] == 0x80)
 		expected[1] = 0x80;
 	return memcmp(state, expected, sizeof(expected)) ? -EPROTO : 0;
 }
