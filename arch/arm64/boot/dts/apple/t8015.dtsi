@@ -851,6 +851,20 @@
 		};
 
 		/*
+		 * Imagination PVDEC ("VXD") H.264 decoder, ADT vxd@227000000.
+		 * It has its own two-level GART, so no DART.
+		 */
+		vxd: video-codec@227000000 {
+			compatible = "apple,t8015-vxd";
+			reg = <0x2 0x27000000 0x0 0x30000>,
+			      <0x2 0x27030000 0x0 0x1000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 244 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_vdec0>;
+			status = "okay";
+		};
+
+		/*
 		 * The HEVC decoder uses the upper half of the ADT avd range.
 		 * Keep the translation units outside the decoder's resources.
 		 */
