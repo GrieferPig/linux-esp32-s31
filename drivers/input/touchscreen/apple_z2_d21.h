@@ -126,6 +126,11 @@ static int apple_z2_d21_smc_rw(struct apple_smc *smc, smc_key key,
 /* "4b c1" on the wire: the boot ROM took a data block */
 #define APPLE_Z2_D21_HBPP_ACK_DATA                    0xc14b
 
+/* Timing of a report read, see apple_z2_d21_fast_read_begin(). */
+#define APPLE_Z2_D21_READ_HZ                 3000000
+#define APPLE_Z2_D21_READ_CS_US              10
+#define APPLE_Z2_D21_READ_GAP_US             125
+
 #define APPLE_Z2_D21_FW_CONFIG_WORDS         11
 #define APPLE_Z2_D21_FW_CONFIG_MIN_DMA       BIT(0)
 #define APPLE_Z2_D21_FW_CONFIG_Z2_DELAY      BIT(1)
@@ -179,6 +184,8 @@ struct apple_z2_d21 {
 	struct input_dev *input_dev;
 	struct completion boot_irq;
 	struct mutex io_lock; /* Serializes command and IRQ transfers. */
+	bool d21_fast_read;	/* under io_lock */
+	unsigned int d21_saved_gap_us;
 	enum apple_z2_d21_variant variant;
 	bool no_init_ack;
 	bool booted;
@@ -993,8 +1000,8 @@ static int apple_z2_d21_gen1_read_frame(struct apple_z2_d21 *z2, u8 *buf, size_t
 
 /*
  * Run the data phase of a D21 read: transmit the acknowledgement frame from
- * tx_buf while receiving into rx_buf, at the reduced clock the controller
- * expects once a transfer spans more than one command frame.
+ * tx_buf while receiving into rx_buf.  D21 report reads run it faster, see
+ * apple_z2_d21_fast_read_begin().
  */
 static int apple_z2_d21_gen1_exchange(struct apple_z2_d21 *z2, size_t len)
 {
@@ -1003,7 +1010,7 @@ static int apple_z2_d21_gen1_exchange(struct apple_z2_d21 *z2, size_t len)
 		.rx_buf = z2->rx_buf,
 		.len = len,
 		.bits_per_word = 8,
-		.speed_hz = 500000,
+		.speed_hz = z2->d21_fast_read ? APPLE_Z2_D21_READ_HZ : 500000,
 	};
 	u32 saved_mode = z2->spidev->mode;
 	bool changed = len > APPLE_Z2_D21_CMD_SIZE;
@@ -1876,6 +1883,31 @@ static int apple_z2_d21_j172_init_writes_locked(struct apple_z2_d21 *z2)
 					 APPLE_Z2_D21_STATE_REPORTS_READY);
 }
 
+/*
+ * D21: the bootloader and the control reports keep the long delays, a report
+ * read does not need them.  With them one read takes 10 to 16 ms of the 16.6 ms
+ * between two scans, and the controller overwrites reports before they are
+ * fetched: 967 in one minute of typing by its own count (report 0xf8).  Apple's
+ * device tree gives this controller 5 us from chip select to the first clock
+ * and 10 us from the last one to its release.  Call with io_lock held.
+ */
+static void apple_z2_d21_fast_read_begin(struct apple_z2_d21 *z2)
+{
+	z2->d21_fast_read = true;
+	z2->d21_saved_gap_us = z2->z2_inter_packet_delay_us;
+	z2->z2_inter_packet_delay_us = APPLE_Z2_D21_READ_GAP_US;
+	apple_z2_d21_set_spi_delay(&z2->spidev->cs_setup, APPLE_Z2_D21_READ_CS_US);
+	apple_z2_d21_set_spi_delay(&z2->spidev->cs_hold, APPLE_Z2_D21_READ_CS_US);
+	apple_z2_d21_set_spi_delay(&z2->spidev->cs_inactive, APPLE_Z2_D21_READ_CS_US);
+}
+
+static void apple_z2_d21_fast_read_end(struct apple_z2_d21 *z2)
+{
+	z2->d21_fast_read = false;
+	z2->z2_inter_packet_delay_us = z2->d21_saved_gap_us;
+	apple_z2_d21_apply_z2_delays(z2);
+}
+
 static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 {
 	struct apple_z2_d21 *z2 = data;
@@ -1950,6 +1982,7 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 		 * (apple_z2_d21_rearm_work): release contacts, mask the
 		 * IRQ, bounded resync x3, then a full in-driver restart.
 		 */
+		apple_z2_d21_fast_read_begin(z2);
 		for (attempt = 0; attempt < 3; attempt++) {
 			if (attempt)
 				usleep_range(1000, 2000);
@@ -1957,6 +1990,7 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 			if (!error)
 				break;
 		}
+		apple_z2_d21_fast_read_end(z2);
 		mutex_unlock(&z2->io_lock);
 		if (error) {
 			dev_warn_ratelimited(&z2->spidev->dev,
@@ -3404,7 +3438,7 @@ module_param_named(d21_irq_level, d21_irq_level, bool, 0444);
 MODULE_PARM_DESC(d21_irq_level, "D21: switch the touch IRQ to level-low at runtime");
 static int d21_ip_delay = -1;
 module_param_named(d21_ip_delay, d21_ip_delay, int, 0444);
-MODULE_PARM_DESC(d21_ip_delay, "D21: inter-packet delay us (Apple profile: 125), -1 keeps");
+MODULE_PARM_DESC(d21_ip_delay, "D21: inter-packet delay us, except for report reads (Apple profile: 125), -1 keeps");
 static int d21_dma_min = -1;
 module_param_named(d21_dma_min, d21_dma_min, int, 0444);
 MODULE_PARM_DESC(d21_dma_min, "D21: minimum DMA transfer size (Apple profile: 16), -1 keeps");
