@@ -634,7 +634,20 @@ static int brcmf_netdev_open(struct net_device *ndev)
 	return 0;
 }
 
+/* Closing the interface as it is unregistered sets the multicast list once
+ * more. Here it is closed for good and nothing can queue the work again,
+ * while ifp and drvr are still there for it.
+ */
+static void brcmf_netdev_uninit(struct net_device *ndev)
+{
+	struct brcmf_if *ifp = netdev_priv(ndev);
+
+	cancel_work_sync(&ifp->multicast_work);
+	cancel_work_sync(&ifp->ndoffload_work);
+}
+
 static const struct net_device_ops brcmf_netdev_ops_pri = {
+	.ndo_uninit = brcmf_netdev_uninit,
 	.ndo_open = brcmf_netdev_open,
 	.ndo_stop = brcmf_netdev_stop,
 	.ndo_start_xmit = brcmf_netdev_start_xmit,
