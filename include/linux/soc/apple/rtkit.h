@@ -165,6 +165,14 @@ int apple_rtkit_idle(struct apple_rtkit *rtk);
 int apple_rtkit_set_ap_power(struct apple_rtkit *rtk, unsigned int state);
 
 /*
+ * Defer RTKit syslog ACKs across system sleep so noisy coprocessor syslog
+ * streams fill their finite ring and stop waking the CPU, then flush deferred
+ * ACKs on resume.
+ */
+void apple_rtkit_syslog_suspend(struct apple_rtkit *rtk);
+void apple_rtkit_syslog_resume(struct apple_rtkit *rtk);
+
+/*
  * Checks if RTKit is running and ready to handle messages.
  */
 bool apple_rtkit_is_running(struct apple_rtkit *rtk);

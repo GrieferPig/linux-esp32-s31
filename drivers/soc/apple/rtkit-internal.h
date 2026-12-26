@@ -16,6 +16,7 @@
 #include <linux/module.h>
 #include <linux/slab.h>
 #include <linux/soc/apple/rtkit.h>
+#include <linux/spinlock.h>
 #include <linux/workqueue.h>
 #include "mailbox.h"
 
@@ -23,6 +24,7 @@
 #define APPLE_RTKIT_APP_ENDPOINT_START_V10_2 0x6
 #define APPLE_RTKIT_APP_ENDPOINT_START_V11 0x20
 #define APPLE_RTKIT_MAX_ENDPOINTS 0x100
+#define APPLE_RTKIT_SYSLOG_MAX_PENDING 256
 
 struct apple_rtkit {
 	void *cookie;
@@ -57,6 +59,11 @@ struct apple_rtkit {
 	size_t syslog_msg_size;
 	u32 syslog_last_hash;		/* the last message printed, to fold repeats */
 	unsigned int syslog_repeats;
+	spinlock_t syslog_lock;
+	bool syslog_suspended;
+	u16 syslog_pending_head;
+	u16 syslog_pending_count;
+	u64 syslog_pending_acks[APPLE_RTKIT_SYSLOG_MAX_PENDING];
 
 	struct workqueue_struct *wq;
 };

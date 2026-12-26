@@ -483,6 +483,104 @@ static bool should_crop_syslog_char(char c)
 	return c == '\n' || c == '\r' || c == ' ' || c == '\0';
 }
 
+static void apple_rtkit_syslog_ack(struct apple_rtkit *rtk, u64 msg)
+{
+	unsigned long flags;
+	bool defer = false;
+
+	spin_lock_irqsave(&rtk->syslog_lock, flags);
+	if (rtk->syslog_suspended) {
+		unsigned int i;
+		bool dup = false;
+
+		for (i = 0; i < rtk->syslog_pending_count; i++) {
+			unsigned int pos = (rtk->syslog_pending_head + i) %
+					   ARRAY_SIZE(rtk->syslog_pending_acks);
+
+			if (rtk->syslog_pending_acks[pos] == msg) {
+				dup = true;
+				break;
+			}
+		}
+
+		if (dup) {
+			defer = true;
+		} else if (rtk->syslog_pending_count <
+			   ARRAY_SIZE(rtk->syslog_pending_acks)) {
+			unsigned int tail = (rtk->syslog_pending_head +
+					     rtk->syslog_pending_count) %
+					    ARRAY_SIZE(rtk->syslog_pending_acks);
+
+			rtk->syslog_pending_acks[tail] = msg;
+			rtk->syslog_pending_count++;
+			defer = true;
+		}
+	}
+	spin_unlock_irqrestore(&rtk->syslog_lock, flags);
+
+	if (!defer)
+		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_SYSLOG, msg,
+					 NULL, false);
+}
+
+void apple_rtkit_syslog_suspend(struct apple_rtkit *rtk)
+{
+	unsigned long flags;
+
+	if (!rtk)
+		return;
+
+	spin_lock_irqsave(&rtk->syslog_lock, flags);
+	rtk->syslog_suspended = true;
+	spin_unlock_irqrestore(&rtk->syslog_lock, flags);
+	dev_dbg(rtk->dev, "RTKit: syslog ACK deferral enabled for sleep\n");
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_syslog_suspend);
+
+void apple_rtkit_syslog_resume(struct apple_rtkit *rtk)
+{
+	unsigned long flags;
+	unsigned int count, flushed = 0, i;
+
+	if (!rtk)
+		return;
+
+	spin_lock_irqsave(&rtk->syslog_lock, flags);
+	rtk->syslog_suspended = false;
+	count = rtk->syslog_pending_count;
+	spin_unlock_irqrestore(&rtk->syslog_lock, flags);
+
+	for (i = 0; i < count; i++) {
+		u64 msg;
+
+		spin_lock_irqsave(&rtk->syslog_lock, flags);
+		if (!rtk->syslog_pending_count) {
+			spin_unlock_irqrestore(&rtk->syslog_lock, flags);
+			break;
+		}
+		msg = rtk->syslog_pending_acks[rtk->syslog_pending_head];
+		rtk->syslog_pending_head = (rtk->syslog_pending_head + 1) %
+					   ARRAY_SIZE(rtk->syslog_pending_acks);
+		rtk->syslog_pending_count--;
+		spin_unlock_irqrestore(&rtk->syslog_lock, flags);
+
+		if (rtk->crashed)
+			continue;
+
+		apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_SYSLOG, msg,
+					 NULL, false);
+		flushed++;
+	}
+
+	if (count)
+		dev_info(rtk->dev,
+			 "RTKit: syslog resume: deferred=%u flushed=%u\n",
+			 count, flushed);
+	else
+		dev_dbg(rtk->dev, "RTKit: syslog resume: deferred=0\n");
+}
+EXPORT_SYMBOL_GPL(apple_rtkit_syslog_resume);
+
 static void apple_rtkit_syslog_rx_log(struct apple_rtkit *rtk, u64 msg)
 {
 	u8 idx = msg & 0xff;
@@ -552,7 +650,7 @@ static void apple_rtkit_syslog_rx_log(struct apple_rtkit *rtk, u64 msg)
 		 rtk->syslog_msg_buffer);
 
 done:
-	apple_rtkit_send_message(rtk, APPLE_RTKIT_EP_SYSLOG, msg, NULL, false);
+	apple_rtkit_syslog_ack(rtk, msg);
 }
 
 static void apple_rtkit_syslog_rx(struct apple_rtkit *rtk, u64 msg)
@@ -773,6 +871,7 @@ struct apple_rtkit *apple_rtkit_init(struct device *dev, void *cookie,
 	init_completion(&rtk->epmap_completion);
 	init_completion(&rtk->iop_pwr_ack_completion);
 	init_completion(&rtk->ap_pwr_ack_completion);
+	spin_lock_init(&rtk->syslog_lock);
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
@@ -836,6 +935,8 @@ EXPORT_SYMBOL_GPL(apple_rtkit_protocol_version);
 
 int apple_rtkit_reinit(struct apple_rtkit *rtk)
 {
+	unsigned long flags;
+
 	/* make sure we don't handle any messages while reinitializing */
 	apple_mbox_stop(rtk->mbox);
 	flush_workqueue(rtk->wq);
@@ -850,6 +951,11 @@ int apple_rtkit_reinit(struct apple_rtkit *rtk)
 	rtk->syslog_msg_buffer = NULL;
 	rtk->syslog_n_entries = 0;
 	rtk->syslog_msg_size = 0;
+	spin_lock_irqsave(&rtk->syslog_lock, flags);
+	rtk->syslog_suspended = false;
+	rtk->syslog_pending_head = 0;
+	rtk->syslog_pending_count = 0;
+	spin_unlock_irqrestore(&rtk->syslog_lock, flags);
 
 	bitmap_zero(rtk->endpoints, APPLE_RTKIT_MAX_ENDPOINTS);
 	set_bit(APPLE_RTKIT_EP_MGMT, rtk->endpoints);
