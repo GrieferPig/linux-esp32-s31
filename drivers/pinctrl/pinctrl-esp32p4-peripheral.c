@@ -7,7 +7,10 @@
 #include <linux/bitmap.h>
 #include <linux/clk.h>
 #include <linux/gpio/driver.h>
+#include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/irq.h>
+#include <linux/irqchip/chained_irq.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/pinctrl/machine.h>
@@ -15,6 +18,7 @@
 #include <linux/pinctrl/pinmux.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
 
 #include "pinctrl-utils.h"
 
@@ -31,6 +35,10 @@
 #define GPIO_ENABLE1_CLR	0x34
 #define GPIO_IN			0x3c
 #define GPIO_IN1		0x40
+#define GPIO_STATUS_W1TC	0x4c
+#define GPIO_STATUS1_W1TC	0x58
+#define GPIO_INT0		0x5c	/* CPU interrupt 0 status, GPIO0-31 */
+#define GPIO_INT0_1		0x60	/* CPU interrupt 0 status, GPIO32-56 */
 #define P4_GPIO_NR		57
 #define GPIO_PIN_CTRL(p)	(0x74 + 4 * (p))
 #define GPIO_IN_SEL(s)		(0x158 + 4 * (s))
@@ -39,6 +47,9 @@
 #define GPIO_CLK_EN		BIT(0)
 #define GPIO_IN_MATRIX		BIT(7)
 #define GPIO_OD			BIT(2)
+#define GPIO_PIN_INT_TYPE	GENMASK(9, 7)
+#define GPIO_PIN_INT_ENA	GENMASK(17, 13)
+#define GPIO_PIN_INT0_ENA	BIT(13)
 #define GPIO_OUT_SW_EN		BIT(10)
 #define GPIO_OUT_SW		256
 
@@ -396,6 +407,7 @@ struct p4_pinctrl {
 	void __iomem *lp_gpio;
 	void __iomem *lp_iomux;
 	DECLARE_BITMAP(armed_outputs, P4_GPIO_NR);
+	raw_spinlock_t irq_lock;
 };
 
 static int p4_group_count(struct pinctrl_dev *pctldev)
@@ -648,6 +660,128 @@ static int p4_gpio_direction_output(struct gpio_chip *gc, unsigned int pin,
 	return 0;
 }
 
+/* TRM ch.11: GPIO_PINn_REG INT_TYPE values. */
+enum p4_gpio_int_type {
+	P4_INT_POSEDGE = 1,
+	P4_INT_NEGEDGE = 2,
+	P4_INT_ANYEDGE = 3,
+	P4_INT_LOW = 4,
+	P4_INT_HIGH = 5,
+};
+
+static void p4_gpio_pin_update(struct p4_pinctrl *pc, unsigned int pin,
+			       u32 mask, u32 val)
+{
+	unsigned long flags;
+	u32 reg;
+
+	raw_spin_lock_irqsave(&pc->irq_lock, flags);
+	reg = readl(pc->gpio + GPIO_PIN_CTRL(pin));
+	writel((reg & ~mask) | (val & mask), pc->gpio + GPIO_PIN_CTRL(pin));
+	raw_spin_unlock_irqrestore(&pc->irq_lock, flags);
+}
+
+static void p4_gpio_irq_ack(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	struct p4_pinctrl *pc = gpiochip_get_data(gc);
+	unsigned int pin = irqd_to_hwirq(d);
+
+	writel(BIT(pin % 32), pc->gpio +
+	       (pin >= 32 ? GPIO_STATUS1_W1TC : GPIO_STATUS_W1TC));
+}
+
+static void p4_gpio_irq_mask(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	struct p4_pinctrl *pc = gpiochip_get_data(gc);
+	unsigned int pin = irqd_to_hwirq(d);
+
+	p4_gpio_pin_update(pc, pin, GPIO_PIN_INT_ENA, 0);
+	gpiochip_disable_irq(gc, pin);
+}
+
+static void p4_gpio_irq_unmask(struct irq_data *d)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	struct p4_pinctrl *pc = gpiochip_get_data(gc);
+	unsigned int pin = irqd_to_hwirq(d);
+
+	gpiochip_enable_irq(gc, pin);
+	p4_gpio_pin_update(pc, pin, GPIO_PIN_INT_ENA, GPIO_PIN_INT0_ENA);
+}
+
+static int p4_gpio_irq_set_type(struct irq_data *d, unsigned int type)
+{
+	struct gpio_chip *gc = irq_data_get_irq_chip_data(d);
+	struct p4_pinctrl *pc = gpiochip_get_data(gc);
+	unsigned int pin = irqd_to_hwirq(d);
+	void __iomem *mux = pc->iomux + IO_MUX_PAD(pin);
+	u32 hw;
+
+	switch (type & IRQ_TYPE_SENSE_MASK) {
+	case IRQ_TYPE_EDGE_RISING:
+		hw = P4_INT_POSEDGE;
+		irq_set_handler_locked(d, handle_edge_irq);
+		break;
+	case IRQ_TYPE_EDGE_FALLING:
+		hw = P4_INT_NEGEDGE;
+		irq_set_handler_locked(d, handle_edge_irq);
+		break;
+	case IRQ_TYPE_EDGE_BOTH:
+		hw = P4_INT_ANYEDGE;
+		irq_set_handler_locked(d, handle_edge_irq);
+		break;
+	case IRQ_TYPE_LEVEL_LOW:
+		hw = P4_INT_LOW;
+		irq_set_handler_locked(d, handle_level_irq);
+		break;
+	case IRQ_TYPE_LEVEL_HIGH:
+		hw = P4_INT_HIGH;
+		irq_set_handler_locked(d, handle_level_irq);
+		break;
+	default:
+		return -EINVAL;
+	}
+
+	/* The pad must be a GPIO-matrix input for the interrupt to see it. */
+	writel(BIT(pin % 32), pc->gpio +
+	       (pin >= 32 ? GPIO_ENABLE1_CLR : GPIO_ENABLE_CLR));
+	writel((readl(mux) & ~(IO_MUX_FUNC_MASK | IO_MUX_SLEEP_SEL)) |
+	       IO_MUX_FUNC_MATRIX | IO_MUX_IE, mux);
+
+	p4_gpio_pin_update(pc, pin, GPIO_PIN_INT_TYPE,
+			   FIELD_PREP(GPIO_PIN_INT_TYPE, hw));
+	p4_gpio_irq_ack(d);
+	return 0;
+}
+
+static const struct irq_chip p4_gpio_irq_chip = {
+	.name = "ESP32-P4-GPIO",
+	.irq_ack = p4_gpio_irq_ack,
+	.irq_mask = p4_gpio_irq_mask,
+	.irq_unmask = p4_gpio_irq_unmask,
+	.irq_set_type = p4_gpio_irq_set_type,
+	.flags = IRQCHIP_IMMUTABLE,
+	GPIOCHIP_IRQ_RESOURCE_HELPERS,
+};
+
+static void p4_gpio_irq_handler(struct irq_desc *desc)
+{
+	struct gpio_chip *gc = irq_desc_get_handler_data(desc);
+	struct p4_pinctrl *pc = gpiochip_get_data(gc);
+	struct irq_chip *chip = irq_desc_get_chip(desc);
+	unsigned long pending[BITS_TO_LONGS(64)];
+	unsigned int pin;
+
+	chained_irq_enter(chip, desc);
+	bitmap_from_u64(pending, readl(pc->gpio + GPIO_INT0) |
+			((u64)readl(pc->gpio + GPIO_INT0_1) << 32));
+	for_each_set_bit(pin, pending, P4_GPIO_NR)
+		generic_handle_domain_irq(gc->irq.domain, pin);
+	chained_irq_exit(chip, desc);
+}
+
 static const struct pinctrl_ops p4_pctl_ops = {
 	.get_groups_count = p4_group_count,
 	.get_group_name = p4_group_name,
@@ -682,7 +816,7 @@ static int p4_pinctrl_probe(struct platform_device *pdev)
 	struct pinctrl_dev *pctldev;
 	struct clk *clk;
 	u32 val;
-	int ret;
+	int irq, ret;
 
 	pc = devm_kzalloc(dev, sizeof(*pc), GFP_KERNEL);
 	if (!pc)
@@ -729,6 +863,30 @@ static int p4_pinctrl_probe(struct platform_device *pdev)
 		.base = -1,
 		.ngpio = P4_GPIO_NR,
 	};
+
+	irq = platform_get_irq_optional(pdev, 0);
+	if (irq > 0) {
+		struct gpio_irq_chip *girq = &pc->gpiochip.irq;
+		unsigned int i;
+
+		raw_spin_lock_init(&pc->irq_lock);
+		/* Drop interrupt enables and status left by the boot stages. */
+		for (i = 0; i < P4_GPIO_NR; i++)
+			p4_gpio_pin_update(pc, i, GPIO_PIN_INT_ENA, 0);
+		writel(~0U, pc->gpio + GPIO_STATUS_W1TC);
+		writel(~0U, pc->gpio + GPIO_STATUS1_W1TC);
+
+		gpio_irq_chip_set_chip(girq, &p4_gpio_irq_chip);
+		girq->parent_handler = p4_gpio_irq_handler;
+		girq->num_parents = 1;
+		girq->parents = devm_kcalloc(dev, 1, sizeof(*girq->parents),
+					     GFP_KERNEL);
+		if (!girq->parents)
+			return -ENOMEM;
+		girq->parents[0] = irq;
+		girq->default_type = IRQ_TYPE_NONE;
+		girq->handler = handle_bad_irq;
+	}
 	return devm_gpiochip_add_data(dev, &pc->gpiochip, pc);
 }
 
