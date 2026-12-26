@@ -81,6 +81,7 @@
 #define PHYUTMI_FORCESLEEP			BIT(0)
 
 #define EXYNOS5_DRD_PHYPIPE			0x0c
+#define PHYPIPE_PHY_CLOCK_SEL			BIT(4)
 
 #define EXYNOS5_DRD_PHYCLKRST			0x10
 #define PHYCLKRST_EN_UTMISUSPEND		BIT(31)
@@ -955,6 +956,82 @@ disable_clks:
 	return ret;
 }
 
+/*
+ * On Exynos7 both PHYs run from the pad's reference clock, and the controller
+ * from the clocks they make, which the high-speed PHY alone does not give.
+ */
+static int exynos7_usbdrd_phy_init(struct phy *phy)
+{
+	struct phy_usb_instance *inst = phy_get_drvdata(phy);
+	struct exynos5_usbdrd_phy *phy_drd = to_usbdrd_phy(inst);
+	void __iomem *base = phy_drd->reg_phy;
+	u32 reg;
+	int ret;
+
+	ret = clk_bulk_prepare_enable(phy_drd->drv_data->n_clks, phy_drd->clks);
+	if (ret)
+		return ret;
+
+	/* The registers answer only while the PHY isn't isolated. */
+	inst->phy_cfg->phy_isol(inst, false);
+	fsleep(2000);
+
+	/*
+	 * The bootloader may have left the PHY running. Its PLL locks again
+	 * only after it was really off.
+	 */
+	reg = readl(base + EXYNOS5_DRD_PHYTEST);
+	reg |= PHYTEST_POWERDOWN_SSP | PHYTEST_POWERDOWN_HSP;
+	writel(reg, base + EXYNOS5_DRD_PHYTEST);
+	fsleep(5000);
+	reg &= ~(PHYTEST_POWERDOWN_SSP | PHYTEST_POWERDOWN_HSP);
+	writel(reg, base + EXYNOS5_DRD_PHYTEST);
+	fsleep(500);
+
+	reg = readl(base + EXYNOS5_DRD_PHYUTMI);
+	reg &= ~(PHYUTMI_OTGDISABLE | PHYUTMI_IDPULLUP | PHYUTMI_DRVVBUS |
+		 PHYUTMI_DPPULLDOWN | PHYUTMI_DMPULLDOWN |
+		 PHYUTMI_FORCESUSPEND | PHYUTMI_FORCESLEEP);
+	writel(reg, base + EXYNOS5_DRD_PHYUTMI);
+
+	reg = readl(base + EXYNOS5_DRD_PHYPIPE);
+	reg |= PHYPIPE_PHY_CLOCK_SEL;
+	writel(reg, base + EXYNOS5_DRD_PHYPIPE);
+
+	reg = readl(base + EXYNOS5_DRD_PHYPARAM0);
+	reg &= ~PHYPARAM0_REF_USE_PAD;
+	writel(reg, base + EXYNOS5_DRD_PHYPARAM0);
+
+	reg = readl(base + EXYNOS5_DRD_LINKSYSTEM);
+	reg &= ~LINKSYSTEM_FLADJ;
+	reg |= LINKSYSTEM_XHCI_VERSION_CONTROL |
+	       FIELD_PREP(LINKSYSTEM_FLADJ, 0x20);
+	writel(reg, base + EXYNOS5_DRD_LINKSYSTEM);
+
+	reg = readl(base + EXYNOS5_DRD_PHYCLKRST);
+	reg &= ~(PHYCLKRST_EN_UTMISUSPEND | PHYCLKRST_SSC_REFCLKSEL |
+		 PHYCLKRST_SSC_RANGE | PHYCLKRST_REF_CLKDIV2 |
+		 PHYCLKRST_MPLL_MULTIPLIER | PHYCLKRST_FSEL_PIPE |
+		 PHYCLKRST_FSEL_UTMI | PHYCLKRST_REFCLKSEL);
+	reg |= PHYCLKRST_COMMONONN | PHYCLKRST_PORTRESET |
+	       PHYCLKRST_RETENABLEN | PHYCLKRST_REF_SSP_EN | PHYCLKRST_SSC_EN |
+	       FIELD_PREP(PHYCLKRST_REFCLKSEL, PHYCLKRST_REFCLKSEL_PAD_REFCLK) |
+	       FIELD_PREP(PHYCLKRST_FSEL_UTMI, phy_drd->extrefclk) |
+	       FIELD_PREP(PHYCLKRST_MPLL_MULTIPLIER,
+			  PHYCLKRST_MPLL_MULTIPLIER_24MHZ_REF) |
+	       FIELD_PREP(PHYCLKRST_SSC_REFCLKSEL, 0x88);
+	writel(reg, base + EXYNOS5_DRD_PHYCLKRST);
+	fsleep(100);
+
+	reg &= ~PHYCLKRST_PORTRESET;
+	writel(reg, base + EXYNOS5_DRD_PHYCLKRST);
+	fsleep(1000);
+
+	clk_bulk_disable_unprepare(phy_drd->drv_data->n_clks, phy_drd->clks);
+
+	return 0;
+}
+
 static int exynos5_usbdrd_phy_exit(struct phy *phy)
 {
 	int ret;
@@ -1192,6 +1269,15 @@ static int exynos5_usbdrd_phy_calibrate(struct phy *phy)
 
 static const struct phy_ops exynos5_usbdrd_phy_ops = {
 	.init		= exynos5_usbdrd_phy_init,
+	.exit		= exynos5_usbdrd_phy_exit,
+	.power_on	= exynos5_usbdrd_phy_power_on,
+	.power_off	= exynos5_usbdrd_phy_power_off,
+	.calibrate	= exynos5_usbdrd_phy_calibrate,
+	.owner		= THIS_MODULE,
+};
+
+static const struct phy_ops exynos7_usbdrd_phy_ops = {
+	.init		= exynos7_usbdrd_phy_init,
 	.exit		= exynos5_usbdrd_phy_exit,
 	.power_on	= exynos5_usbdrd_phy_power_on,
 	.power_off	= exynos5_usbdrd_phy_power_off,
@@ -2077,7 +2163,7 @@ static const struct exynos5_usbdrd_phy_drvdata exynos5433_usbdrd_phy = {
 static const struct exynos5_usbdrd_phy_drvdata exynos7_usbdrd_phy = {
 	.phy_cfg		= phy_cfg_exynos5,
 	.n_phy_cfg		= ARRAY_SIZE(phy_cfg_exynos5),
-	.phy_ops		= &exynos5_usbdrd_phy_ops,
+	.phy_ops		= &exynos7_usbdrd_phy_ops,
 	.pmu_offset_usbdrd0_phy	= EXYNOS5_USBDRD_PHY_CONTROL,
 	.clk_names		= exynos5_clk_names,
 	.n_clks			= ARRAY_SIZE(exynos5_clk_names),
