@@ -157,6 +157,7 @@ struct apple_sgx {
 	resource_size_t size;
 	struct clk_bulk_data *clks;
 	int num_clks;
+	bool powered;			/* the clocks above are on */
 	const struct sgx_variant *var;	/* the kext build its microkernel is from */
 	u32 clock_khz;			/* the core's clock */
 	/* the render details (the render target's, which the TA command names

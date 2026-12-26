@@ -674,6 +674,35 @@ static void sgx_init(struct apple_sgx *sgx, bool again)
 	sgx_write(sgx, SGX_BCAST + SGX_REG_310, 1);
 }
 
+/*
+ * The power gates.  They are on from the probe, and stay on once a microkernel
+ * may be running.  A GPU whose microkernel never got as far as its buffers (no
+ * firmware) has nothing to run: it is switched off, until the next try finds
+ * the firmware.  Under sgx->lock, but for the probe and devm.
+ */
+static int sgx_power_on(struct apple_sgx *sgx)
+{
+	int ret;
+
+	if (sgx->powered)
+		return 0;
+	/* GFX_SYS, then GFX: clk_bulk enables in DT order. */
+	ret = clk_bulk_prepare_enable(sgx->num_clks, sgx->clks);
+	if (!ret)
+		sgx->powered = true;
+	return ret;
+}
+
+static void sgx_power_off(void *data)
+{
+	struct apple_sgx *sgx = data;
+
+	if (!sgx->powered)
+		return;
+	sgx->powered = false;
+	clk_bulk_disable_unprepare(sgx->num_clks, sgx->clks);
+}
+
 /* ---- the MMU ------------------------------------------------------------ */
 
 /* Page tables are allocated as needed and kept.  A change to a live mapping
@@ -1080,6 +1109,15 @@ static int sgx_boot_ukernel(struct apple_sgx *sgx)
 		dev_err(sgx->dev, "%s is not %s's microkernel\n", v->fw_name, v->kext);
 		ret = -EINVAL;
 		goto out;
+	}
+
+	if (!sgx->powered) {
+		ret = sgx_power_on(sgx);
+		if (ret) {
+			dev_err(sgx->dev, "cannot power the GPU on: %d\n", ret);
+			goto out;
+		}
+		sgx_init(sgx, false);	/* as the probe left it */
 	}
 
 	ret = sgx_bufs_alloc(sgx);
@@ -2439,6 +2477,12 @@ static int sgx_regs_show(struct seq_file *s, void *unused)
 	unsigned int i, n;
 
 	mutex_lock(&sgx->lock);
+	if (!sgx->powered) {
+		seq_printf(s, "switched off: the microkernel did not start (%d)\n",
+			   sgx->boot_result);
+		mutex_unlock(&sgx->lock);
+		return 0;
+	}
 	for (i = 0; i < ARRAY_SIZE(sgx_master_regs); i++)
 		seq_printf(s, "+0x%05x  %-24s 0x%08x\n", sgx_master_regs[i].off,
 			   sgx_master_regs[i].name,
@@ -2532,6 +2576,8 @@ static int sgx_boot(struct apple_sgx *sgx)
 	sgx->blt_broken = false;
 	sgx->blt_pending = 0;
 	spin_unlock_irqrestore(&sgx->blt_lock, flags);
+	if (ret && !sgx->bufs_ready)
+		sgx_power_off(sgx);	/* never started: nothing is using it */
 	if (!ret && fbcon_gpu)
 		sgx_fbcon_hook(sgx);
 	return ret;
@@ -2910,13 +2956,6 @@ static int sgx_a6x_probe(struct apple_sgx *sgx, struct resource *res)
 
 /* ---- the device ----------------------------------------------------------- */
 
-static void sgx_power_off(void *data)
-{
-	struct apple_sgx *sgx = data;
-
-	clk_bulk_disable_unprepare(sgx->num_clks, sgx->clks);
-}
-
 static int apple_sgx_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -2965,11 +3004,10 @@ static int apple_sgx_probe(struct platform_device *pdev)
 	if (sgx->size < SGX_CORE(1))
 		return dev_err_probe(dev, -EINVAL, "register window too small\n");
 
-	/* GFX_SYS, then GFX: clk_bulk enables in DT order. */
 	sgx->num_clks = devm_clk_bulk_get_all(dev, &sgx->clks);
 	if (sgx->num_clks < 0)
 		return dev_err_probe(dev, sgx->num_clks, "no power-state clocks\n");
-	ret = clk_bulk_prepare_enable(sgx->num_clks, sgx->clks);
+	ret = sgx_power_on(sgx);
 	if (ret)
 		return dev_err_probe(dev, ret, "cannot power the GPU on\n");
 	ret = devm_add_action_or_reset(dev, sgx_power_off, sgx);
