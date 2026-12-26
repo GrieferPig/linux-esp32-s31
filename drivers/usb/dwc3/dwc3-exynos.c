@@ -15,6 +15,7 @@
 #include <linux/clk.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/phy/phy.h>
 #include <linux/regulator/consumer.h>
 
 #define DWC3_EXYNOS_MAX_CLOCKS	4
@@ -35,6 +36,7 @@ struct dwc3_exynos {
 
 	struct regulator	*vdd33;
 	struct regulator	*vdd10;
+	struct phy		*phy;
 };
 
 static int dwc3_exynos_probe(struct platform_device *pdev)
@@ -100,6 +102,23 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 		goto vdd10_err;
 	}
 
+	/*
+	 * On Exynos7 the controller's registers answer only while its PHY
+	 * runs, so it has to run before the core driver first reads one.
+	 */
+	exynos->phy = devm_phy_optional_get(dev, "usb2-phy");
+	if (IS_ERR(exynos->phy)) {
+		ret = dev_err_probe(dev, PTR_ERR(exynos->phy),
+				    "failed to get the PHY\n");
+		goto phy_err;
+	}
+	ret = phy_init(exynos->phy);
+	if (ret)
+		goto phy_err;
+	ret = phy_power_on(exynos->phy);
+	if (ret)
+		goto phy_power_err;
+
 	if (node) {
 		ret = of_platform_populate(node, NULL, NULL, dev);
 		if (ret) {
@@ -115,6 +134,10 @@ static int dwc3_exynos_probe(struct platform_device *pdev)
 	return 0;
 
 populate_err:
+	phy_power_off(exynos->phy);
+phy_power_err:
+	phy_exit(exynos->phy);
+phy_err:
 	regulator_disable(exynos->vdd10);
 vdd10_err:
 	regulator_disable(exynos->vdd33);
@@ -134,6 +157,8 @@ static void dwc3_exynos_remove(struct platform_device *pdev)
 	int i;
 
 	of_platform_depopulate(&pdev->dev);
+	phy_power_off(exynos->phy);
+	phy_exit(exynos->phy);
 
 	for (i = exynos->num_clks - 1; i >= 0; i--)
 		clk_disable_unprepare(exynos->clks[i]);
