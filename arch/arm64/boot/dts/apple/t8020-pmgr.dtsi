@@ -791,6 +791,12 @@
 		label = "apcie_gp";
 		/* The PCIe complex's reference clock. */
 		power-domains = <&ps_apcie>, <&ps_pcie_ref>;
+		/*
+		 * The storage link needs it over system sleep too: powered off
+		 * there, the link came back with errors and dropped, and the
+		 * ANS firmware crashed (iPhone XR).
+		 */
+		apple,always-on;
 	};
 
 	ps_ans2: power-controller@80378 {
