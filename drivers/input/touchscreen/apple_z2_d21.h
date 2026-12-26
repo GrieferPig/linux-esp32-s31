@@ -125,6 +125,10 @@ static int apple_z2_d21_smc_rw(struct apple_smc *smc, smc_key key,
 #define APPLE_Z2_D21_ORB_FORCE_CAL_PROP_NAME          "apple,z2-orb-force-cal-blob"
 #define APPLE_Z2_D21_SHAPE_ACCEL_CAL_PROP_NAME        "apple,z2-shape-accel-cal-blob"
 #define APPLE_Z2_D21_PROX_CAL_PROP_NAME               "apple,z2-prox-cal-blob"
+#define APPLE_Z2_D21_PROX_CAL_ADDR                    0x00400180
+#define APPLE_Z2_D21_PROX_CAL_MAX_SIZE                0x400
+/* "4b c1" on the wire: the boot ROM took a data block */
+#define APPLE_Z2_D21_HBPP_ACK_DATA                    0xc14b
 
 #define APPLE_Z2_D21_FW_CONFIG_WORDS         11
 #define APPLE_Z2_D21_FW_CONFIG_MIN_DMA       BIT(0)
@@ -2011,8 +2015,7 @@ static irqreturn_t apple_z2_d21_irq(int irq, void *data)
 
 	/*
 	 * Every edge satisfies a pending wait, including the one the
-	 * controller raises after the boot sequence to ask for its
-	 * calibration.
+	 * controller raises after the boot sequence.
 	 */
 	complete(&z2->boot_irq);
 	dev_dbg_ratelimited(&z2->spidev->dev, "D21: touch IRQ edge, booted=%d\n",
@@ -3255,11 +3258,8 @@ static bool apple_z2_d21_wait_firmware_irq(struct apple_z2_d21 *z2, u32 timeout_
 
 	/*
 	 * Re-arm before waiting. The controller raises an edge for each phase
-	 * it wants serviced, and Apple's loader for this part waits for the
-	 * one that follows the boot sequence before it hands over calibration.
-	 * Without re-arming, a completion left over from an earlier phase
-	 * satisfies the wait immediately and the calibration goes out before
-	 * the controller asked for it.
+	 * it wants serviced. Without re-arming, a completion left over from an
+	 * earlier phase satisfies the wait immediately.
 	 */
 	reinit_completion(&z2->boot_irq);
 
@@ -3276,14 +3276,13 @@ static int apple_z2_d21_wait_ready_irq(struct apple_z2_d21 *z2, u32 timeout_ms)
 {
 	if (!apple_z2_d21_wait_firmware_irq(z2, timeout_ms)) {
 		/*
-		 * Missing the edge does not abort an otherwise completed boot,
-		 * but it does mean the calibration that follows was not asked
-		 * for, so say so rather than failing silently.
+		 * Missing the edge does not abort an otherwise completed boot
+		 * on D21, so say so rather than failing silently.
 		 */
 		if (!apple_z2_d21_is_d21(z2))
 			return -ETIMEDOUT;
 		dev_warn(&z2->spidev->dev,
-			 "calibration request IRQ not seen within %u ms\n",
+			 "boot sequence IRQ not seen within %u ms\n",
 			 timeout_ms);
 	}
 	if (!apple_z2_d21_is_j172(z2) && !apple_z2_d21_uses_iphone_protocol(z2))
@@ -3575,12 +3574,12 @@ static char *d21_poke =
 	"10003060:17d3,1000305c:2,10003058:6,10003000:3,10003518:1";
 module_param_named(d21_poke, d21_poke, charp, 0444);
 MODULE_PARM_DESC(d21_poke,
-		 "D21: pre-calibration memory pokes 'addr:val[,addr:val]' (hex), blob path. "
+		 "D21: memory pokes after the firmware started, 'addr:val[,addr:val]' (hex), blob path. "
 		 "C1F5E,4 fwconfig Boot Sequence: 10003060:17d3,1000305c:2,10003058:6,10003000:3,10003458:1");
 static char *d21_poke_after = "10003458:1";
 module_param_named(d21_poke_after, d21_poke_after, charp, 0444);
 MODULE_PARM_DESC(d21_poke_after,
-		 "D21: post-calibration memory pokes, same format as poke= (C1F5E,4: 10003300:1)");
+		 "D21: second list of memory pokes, same format as poke= (C1F5E,4: 10003300:1)");
 
 /*
  * Settle delay in ms before each poke list.  The container's readiness
@@ -4573,7 +4572,8 @@ static int apple_z2_d21_probe_tail(struct apple_z2_d21 *z2)
 
 /*
  * Write one 32-bit word to controller memory via the HBPP blob path, framed
- * exactly like the calibration packets (see apple_z2_d21_build_iphone7_cal):
+ * like the calibration packets of apple_z2_d21_build_iphone7_cal(), but with
+ * the word count of HBPP 0x104:
  * 12-byte header, one payload word byte-swapped for the 16-bit SPI word
  * order (bpw16_min_len is 1 on D21), trailing checksum.
  */
@@ -4743,150 +4743,58 @@ static int apple_z2_d21_poke_list(struct apple_z2_d21 *z2, const char *spec,
 	return error;
 }
 
-/*
- * Send the container's calibration blobs, but only after the rest of it.
- *
- * The container lists calibration before the boot sequence. The boot sequence is
- * what asks for it though: it ends with a RequestCalibration action that puts
- * the controller into the state where it accepts and retains calibration data.
- * Sending the blobs first, as replaying the container in its written order does,
- * leaves the controller uncalibrated - and an uncalibrated controller does not
- * report contacts. Apple's own configuration for this personality (the
- * C1F5E,3 entry of D21.mtprops, which is what iOS feeds the same controller)
- * lists the boot sequence first and the calibration sequence after it, so match
- * that ordering here.
- */
-static int apple_z2_d21_send_late_calibration(struct apple_z2_d21 *z2,
-					  const struct firmware *fw)
+static void apple_z2_d21_check_cal_ack(struct apple_z2_d21 *z2,
+				       const char *property)
 {
-	size_t fw_idx = sizeof(struct apple_z2_d21_fw_hdr);
-	u32 load_cmd;
-	u32 size;
+	if (apple_z2_d21_is_d21(z2) &&
+	    z2->last_blob_ack != APPLE_Z2_D21_HBPP_ACK_DATA)
+		dev_warn(&z2->spidev->dev,
+			 "controller refused %s (ack %*ph)\n",
+			 property, 2, z2->ack_buf);
+}
 
-	while (fw_idx < fw->size) {
-		if (fw->size - fw_idx < 2 * sizeof(__le32))
-			return -EINVAL;
-		if (z2->stopping || time_after(jiffies, z2->boot_deadline)) {
-			dev_warn(&z2->spidev->dev,
-				 "firmware load aborted (%s at %u/%u)\n",
-				 z2->stopping ? "stopping" : "boot deadline",
-				 (unsigned int)fw_idx, (unsigned int)fw->size);
-			return -ETIMEDOUT;
-		}
+/*
+ * D21: iOS also loads the in-pocket prox calibration (syscfg PxCl), which the
+ * container does not list.  Its address is a default in Apple's driver; the
+ * device tree does not override it.  Like the other calibration blocks it has
+ * to arrive before the firmware starts.  Optional and non-fatal.
+ */
+static void apple_z2_d21_send_prox_cal(struct apple_z2_d21 *z2)
+{
+	const char *property = APPLE_Z2_D21_PROX_CAL_PROP_NAME;
+	const u8 *data __free(kfree) = NULL;
+	size_t size;
+	int error;
 
-		load_cmd = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
-		size = get_unaligned_le32(fw->data + fw_idx);
-		fw_idx += sizeof(__le32);
+	if (!device_property_present(&z2->spidev->dev, property)) {
+		const struct firmware *fw __free(firmware) = NULL;
 
-		if (load_cmd == APPLE_Z2_D21_LOAD_COMMAND_SEND_CALIBRATION_V2) {
-			const u8 *data __free(kfree) = NULL;
-			const char *property;
-			u32 address, max_size, provider;
-			size_t len;
-			int error;
-
-			if (size != sizeof(struct apple_z2_d21_fw_calibration) ||
-			    size > fw->size - fw_idx)
-				return -EINVAL;
-
-			address = get_unaligned_le32(fw->data + fw_idx);
-			max_size = get_unaligned_le32(fw->data + fw_idx +
-						      sizeof(__le32));
-			provider = get_unaligned_le32(fw->data + fw_idx +
-						      2 * sizeof(__le32));
-			property = apple_z2_d21_calibration_property(provider);
-			if (!property || !max_size)
-				return -EINVAL;
-
-			data = apple_z2_d21_build_iphone7_cal(z2, property, address,
-							  max_size, &len);
-			if (IS_ERR(data))
-				return PTR_ERR(data);
-
-			dev_info(&z2->spidev->dev,
-				 "D21: calibration %s -> 0x%08x after boot sequence\n",
-				 property, address);
-			error = apple_z2_d21_send_firmware_blob(z2, data, len, false,
-							    false);
-			if (error)
-				return error;
-		}
-
-		fw_idx = round_up(fw_idx + size, 4);
-	}
-
-	/*
-	 * D21: iOS's AppleMultitouchZ2SPI also bootloads the in-pocket prox
-	 * calibration (syscfg PxCl, 144 B on this unit) to controller SRAM.
-	 * The target address comes from the kext's Z2 defaults initializer
-	 * (kernelcache 20H392, MTSPI defaults fn): prox_cal_addr = 0x00400180
-	 * (in DTCM's calibration region, below orb-gap-cal at 0x400568),
-	 * alongside cal_dl_addr = 0x00400200 and fw_execute_addr =
-	 * 0x10001800.  The DT properties that could override these
-	 * (fll-mval, fll-mval-addr, cal-dl-addr, fw-execute-addr,
-	 * prox-cal-addr) are ABSENT from the D21 ADT, so iOS on this unit
-	 * runs the defaults, and the container (C1F5E,3) declares no prox
-	 * provider - the fw-loop never carries it.  The kext sends PxCl as
-	 * HBPP DATA packets (hdr 0xe118, <= 0x3f0 chunks, status 0x4bc1)
-	 * BEFORE the EXECUTE packet; post-boot is our proven equivalent
-	 * (the four cals land and take effect through the same path).
-	 * The earlier target 0x10009600 (the makez2fw GEN_1 slot guess)
-	 * acked e1 0e but is a region the firmware never reads - three
-	 * fully-calibrated boots still rolled the bottom-region-deaf
-	 * mode lottery with the in-pocket baseline effectively absent.
-	 * Without PxCl the firmware's in-pocket baseline subsystem runs
-	 * on absent data - the lead suspect for the phantom/guard boot
-	 * modes and the bottom-region (pocket-gradient) delivery loss
-	 * (docs/phantom-pocketguard-research.md).  Optional and non-fatal:
-	 * with neither the DT property nor apple/z2-proxcal.bin present,
-	 * or on a rejected send, the boot proceeds exactly as before.
-	 * Never zero-fills blind into controller SRAM.  A pre-fw attempt
-	 * (GEN_1 ordering) acked 1f 01 but derailed the firmware download
-	 * (-EPROTO, 2026-11-04), so this must stay after the fw.
-	 */
-	if (apple_z2_d21_is_d21(z2) && d21_prox_cal) {
-		const u8 *px __free(kfree) = NULL;
-		bool have = device_property_present(&z2->spidev->dev,
-						    APPLE_Z2_D21_PROX_CAL_PROP_NAME);
-		size_t pxlen = 0;
-		int perr;
-
-		if (!have) {
-			const struct firmware *pxfw __free(firmware) = NULL;
-
-			have = !request_firmware(&pxfw, "apple/z2-proxcal.bin",
-						 &z2->spidev->dev);
-		}
-		if (!have) {
-			dev_warn(&z2->spidev->dev,
-				 "D21: no prox calibration (apple,z2-prox-cal-blob / apple/z2-proxcal.bin), in-pocket baseline not programmed\n");
-		} else {
-			px = apple_z2_d21_build_iphone7_cal(z2,
-							APPLE_Z2_D21_PROX_CAL_PROP_NAME,
-							0x00400180, 0x400,
-							&pxlen);
-			if (IS_ERR(px)) {
-				dev_warn(&z2->spidev->dev,
-					 "D21: prox calibration build failed (%ld), skipping\n",
-					 PTR_ERR(px));
-			} else {
-				perr = apple_z2_d21_send_firmware_blob(z2, px,
-								   pxlen, false,
-								   false);
-				if (perr)
-					dev_warn(&z2->spidev->dev,
-						 "D21: prox calibration send failed (%d), continuing\n",
-						 perr);
-				else
-					dev_info(&z2->spidev->dev,
-						 "D21: prox calibration -> 0x00400180 (%zu bytes)\n",
-						 pxlen);
-			}
+		/* Without data the block builder would send zeroes. */
+		if (request_firmware(&fw, apple_z2_d21_cal_firmware_name(property),
+				     &z2->spidev->dev)) {
+			dev_warn(&z2->spidev->dev, "no %s, skipping\n",
+				 property);
+			return;
 		}
 	}
 
-	return 0;
+	data = apple_z2_d21_build_iphone7_cal(z2, property,
+					      APPLE_Z2_D21_PROX_CAL_ADDR,
+					      APPLE_Z2_D21_PROX_CAL_MAX_SIZE,
+					      &size);
+	if (IS_ERR(data)) {
+		dev_warn(&z2->spidev->dev, "cannot build %s (%pe), skipping\n",
+			 property, data);
+		return;
+	}
+
+	error = apple_z2_d21_send_firmware_blob(z2, data, size, false, false);
+	if (error) {
+		dev_warn(&z2->spidev->dev, "cannot send %s (%d), continuing\n",
+			 property, error);
+		return;
+	}
+	apple_z2_d21_check_cal_ack(z2, property);
 }
 
 static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
@@ -5003,11 +4911,6 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 				return -EINVAL;
 			fw_idx += size;
 
-			if (apple_z2_d21_is_d21(z2)) {
-				/* Sent after the boot sequence requests it. */
-				break;
-			}
-
 			data = apple_z2_d21_build_iphone7_cal(z2, property, address,
 							  max_size, &size);
 			if (IS_ERR(data)) {
@@ -5028,6 +4931,16 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 							    false, false);
 			if (error)
 				return error;
+			apple_z2_d21_check_cal_ack(z2, property);
+
+			/* The prox block follows the container's last one. */
+			next_idx = round_up(fw_idx, 4);
+			if (apple_z2_d21_is_d21(z2) && d21_prox_cal &&
+			    (next_idx > fw->size ||
+			     fw->size - next_idx < 2 * sizeof(__le32) ||
+			     get_unaligned_le32(fw->data + next_idx) !=
+				     APPLE_Z2_D21_LOAD_COMMAND_SEND_CALIBRATION_V2))
+				apple_z2_d21_send_prox_cal(z2);
 			break;
 		}
 		case APPLE_Z2_D21_LOAD_COMMAND_WAIT_IRQ:
@@ -5060,12 +4973,10 @@ static int apple_z2_d21_upload_firmware(struct apple_z2_d21 *z2)
 
 	if (apple_z2_d21_is_d21(z2)) {
 		mutex_lock(&z2->io_lock);
-		error = apple_z2_d21_poke_list(z2, d21_poke, "pre-cal");
-		if (!error)
-			error = apple_z2_d21_send_late_calibration(z2, fw);
+		error = apple_z2_d21_poke_list(z2, d21_poke, "first");
 		if (!error)
 			error = apple_z2_d21_poke_list(z2, d21_poke_after,
-						       "post-cal");
+						       "second");
 		mutex_unlock(&z2->io_lock);
 		if (error)
 			return error;
@@ -5459,6 +5370,13 @@ static int apple_z2_d21_probe(struct spi_device *spi,
 		z2->boot_timeout_ms = 500;
 	}
 	if (apple_z2_d21_is_d21(z2)) {
+		/*
+		 * The D21 container declares no version either, but its own
+		 * firmware blocks carry the full word count.  With one word
+		 * less in a calibration block, the controller takes the last
+		 * data word for the checksum and refuses the block.
+		 */
+		z2->hbpp_version = 0x103;
 		/*
 		 * Apple's configuration for this personality allows five
 		 * seconds for the first boot after a reset, well beyond the
