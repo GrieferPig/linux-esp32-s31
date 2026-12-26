@@ -35,13 +35,16 @@
 /*
  * Apple A5 (S5L8940X) PMGR registers, verified against iOS 9.3.5 iBEC
  * disassembly and live K93AP silicon readback:
- *   - PLL0 (+0x00): f = (2 * ref_hz) * M / (P * 2^S) when EN=1 and OFF=0.
- *   - CPU_CLK_CFG (+0x38): SRC=[29:28] (1 = PLL0), BUSY=BIT(30), DIV=[4:0].
+ *   - PLLn (+n * 8): f = (2 * ref_hz) * M / (P * 2^S) when EN=1 and OFF=0.
+ *   - CPU_CLK_CFG (+0x38): SRC=[29:28] (1 = PLL0, 2 = PLL1), BUSY=BIT(30),
+ *     DIV=[4:0].
  *
- * Divider-only mode stays strictly on PLL0 at the boot voltage (never touching
- * PLL1 or DWI Buck0) and refuses any OPP above the boot frequency.
+ * The iPad 2 is handed over on PLL0 (1000 MHz), the iPhone 4S on PLL1
+ * (800 MHz). Divider-only mode stays on the PLL the CPUs were booted from, at
+ * the boot voltage (never touching the PLLs or DWI Buck0), and refuses any OPP
+ * above the boot frequency.
  */
-#define A5_PMGR_PLL0		0x0000
+#define A5_PMGR_PLL(src)	(((src) - 1) * 8)
 #define A5_PLL_EN		BIT(31)
 #define A5_PLL_OFF_MASK		0x40800000U
 #define A5_PLL_P_MASK		GENMASK(19, 14)
@@ -52,6 +55,7 @@
 #define A5_CPU_CLK_BUSY		BIT(30)
 #define A5_CPU_CLK_SRC_MASK	GENMASK(29, 28)
 #define A5_CPU_CLK_SRC_PLL0	1U
+#define A5_CPU_CLK_SRC_PLL1	2U
 #define A5_CPU_CLK_DIV_MASK	GENMASK(4, 0)
 #define A5_CPU_CLK_MAX_DIV	31U
 
@@ -71,7 +75,8 @@ struct s5l_cpufreq {
 	u32 boot_fields;
 	unsigned int last_slot;
 	bool uncertain;
-	u64 a5_pll0_hz;
+	u64 a5_pll_hz;
+	unsigned int a5_src;
 	unsigned int a5_boot_div;
 	struct delayed_work readback;
 	struct mutex lock;
@@ -266,10 +271,10 @@ static unsigned int a5_get(unsigned int cpu)
 
 	src = FIELD_GET(A5_CPU_CLK_SRC_MASK, cfg);
 	div = FIELD_GET(A5_CPU_CLK_DIV_MASK, cfg);
-	if (src != A5_CPU_CLK_SRC_PLL0 || !div)
+	if (src != s->a5_src || !div)
 		return 0;
 
-	return div64_u64(s->a5_pll0_hz, (u64)div * 1000ULL);
+	return div64_u64(s->a5_pll_hz, (u64)div * 1000ULL);
 }
 
 static int a5_target_index(struct cpufreq_policy *policy, unsigned int index)
@@ -286,12 +291,12 @@ static int a5_target_index(struct cpufreq_policy *policy, unsigned int index)
 	ret = a5_wait_idle(s, &cfg);
 	if (ret)
 		goto unlock;
-	if (FIELD_GET(A5_CPU_CLK_SRC_MASK, cfg) != A5_CPU_CLK_SRC_PLL0) {
+	if (FIELD_GET(A5_CPU_CLK_SRC_MASK, cfg) != s->a5_src) {
 		ret = -EIO;
 		goto unlock;
 	}
 
-	/* Divider-only update on PLL0: keep SRC and all upper bits intact. */
+	/* Divider-only update: keep SRC and all upper bits intact. */
 	ret = regmap_write_bits(s->pmgr, A5_PMGR_CPU_CLK_CFG,
 				A5_CPU_CLK_DIV_MASK,
 				FIELD_PREP(A5_CPU_CLK_DIV_MASK, div));
@@ -299,7 +304,7 @@ static int a5_target_index(struct cpufreq_policy *policy, unsigned int index)
 		goto unlock;
 
 	ret = a5_wait_idle(s, &cfg);
-	if (!ret && (FIELD_GET(A5_CPU_CLK_SRC_MASK, cfg) != A5_CPU_CLK_SRC_PLL0 ||
+	if (!ret && (FIELD_GET(A5_CPU_CLK_SRC_MASK, cfg) != s->a5_src ||
 		     FIELD_GET(A5_CPU_CLK_DIV_MASK, cfg) != div))
 		ret = -EIO;
 	if (ret)
@@ -404,33 +409,36 @@ static int s5l8940x_probe_hw(struct platform_device *pdev, struct s5l_cpufreq *s
 {
 	struct device *dev = &pdev->dev;
 	struct cpufreq_frequency_table *entry;
-	unsigned int pll, m, p, shift, cfg, src;
+	unsigned int pll, m, p, shift, cfg;
 	unsigned long seen_divs = 0;
 	bool has_boot_div = false;
 	int ret;
 
-	ret = regmap_read(s->pmgr, A5_PMGR_PLL0, &pll);
+	ret = a5_wait_idle(s, &cfg);
+	if (ret)
+		return dev_err_probe(dev, ret, "PMGR CPU_CLK_CFG busy at handoff\n");
+	s->a5_src = FIELD_GET(A5_CPU_CLK_SRC_MASK, cfg);
+	s->a5_boot_div = FIELD_GET(A5_CPU_CLK_DIV_MASK, cfg);
+	if ((s->a5_src != A5_CPU_CLK_SRC_PLL0 && s->a5_src != A5_CPU_CLK_SRC_PLL1) ||
+	    !s->a5_boot_div)
+		return dev_err_probe(dev, -EINVAL,
+				     "unexpected A5 handoff src=%u div=%u (cfg=0x%08x)\n",
+				     s->a5_src, s->a5_boot_div, cfg);
+
+	ret = regmap_read(s->pmgr, A5_PMGR_PLL(s->a5_src), &pll);
 	if (ret)
 		return ret;
 	if (!(pll & A5_PLL_EN) || (pll & A5_PLL_OFF_MASK))
-		return dev_err_probe(dev, -EINVAL, "PLL0 not enabled (0x%08x)\n", pll);
+		return dev_err_probe(dev, -EINVAL, "PLL%u not enabled (0x%08x)\n",
+				     s->a5_src - 1, pll);
 
 	m = FIELD_GET(A5_PLL_M_MASK, pll);
 	p = FIELD_GET(A5_PLL_P_MASK, pll);
 	shift = FIELD_GET(A5_PLL_S_MASK, pll);
-	if (!m || !p || shift > 7)
-		return dev_err_probe(dev, -EINVAL, "invalid PLL0 params (0x%08x)\n", pll);
-	s->a5_pll0_hz = div64_u64((u64)ref_hz * 2ULL * m, (u64)p << shift);
-
-	ret = a5_wait_idle(s, &cfg);
-	if (ret)
-		return dev_err_probe(dev, ret, "PMGR CPU_CLK_CFG busy at handoff\n");
-	src = FIELD_GET(A5_CPU_CLK_SRC_MASK, cfg);
-	s->a5_boot_div = FIELD_GET(A5_CPU_CLK_DIV_MASK, cfg);
-	if (src != A5_CPU_CLK_SRC_PLL0 || !s->a5_boot_div)
-		return dev_err_probe(dev, -EINVAL,
-				     "unexpected A5 handoff src=%u div=%u (cfg=0x%08x)\n",
-				     src, s->a5_boot_div, cfg);
+	if (!m || !p)
+		return dev_err_probe(dev, -EINVAL, "invalid PLL%u params (0x%08x)\n",
+				     s->a5_src - 1, pll);
+	s->a5_pll_hz = div64_u64((u64)ref_hz * 2ULL * m, (u64)p << shift);
 
 	cpufreq_for_each_valid_entry(entry, s->table) {
 		unsigned long hz = entry->frequency * 1000UL;
@@ -452,11 +460,11 @@ static int s5l8940x_probe_hw(struct platform_device *pdev, struct s5l_cpufreq *s
 					     "OPP %lu Hz (div %u) exceeds boot clock (div %u)\n",
 					     hz, div, s->a5_boot_div);
 
-		expected_hz = div64_u64(s->a5_pll0_hz, div);
+		expected_hz = div64_u64(s->a5_pll_hz, div);
 		if (expected_hz != (u64)hz)
 			return dev_err_probe(dev, -EINVAL,
-					     "PLL0 %llu Hz / %u = %llu Hz != OPP %lu Hz\n",
-					     s->a5_pll0_hz, div, expected_hz, hz);
+					     "PLL%u %llu Hz / %u = %llu Hz != OPP %lu Hz\n",
+					     s->a5_src - 1, s->a5_pll_hz, div, expected_hz, hz);
 
 		if (div == s->a5_boot_div)
 			has_boot_div = true;
@@ -467,8 +475,8 @@ static int s5l8940x_probe_hw(struct platform_device *pdev, struct s5l_cpufreq *s
 		return dev_err_probe(dev, -EINVAL,
 				     "OPP table missing boot divider %u\n", s->a5_boot_div);
 
-	dev_info(dev, "S5L8940X A5 divider-only cpufreq: PLL0=%llu Hz, boot_div=%u\n",
-		 s->a5_pll0_hz, s->a5_boot_div);
+	dev_info(dev, "S5L8940X A5 divider-only cpufreq: PLL%u=%llu Hz, boot_div=%u\n",
+		 s->a5_src - 1, s->a5_pll_hz, s->a5_boot_div);
 	return 0;
 }
 
