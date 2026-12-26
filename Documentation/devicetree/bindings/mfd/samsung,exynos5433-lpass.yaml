@@ -12,7 +12,9 @@ maintainers:
 
 properties:
   compatible:
-    const: samsung,exynos5433-lpass
+    enum:
+      - samsung,exynos5433-lpass
+      - samsung,exynos7-lpass
 
   '#address-cells':
     const: 1
@@ -49,11 +51,28 @@ patternProperties:
 required:
   - compatible
   - '#address-cells'
-  - clocks
-  - clock-names
   - ranges
   - reg
   - '#size-cells'
+
+allOf:
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: samsung,exynos5433-lpass
+    then:
+      required:
+        - clocks
+        - clock-names
+    else:
+      properties:
+        clocks: false
+        clock-names: false
+        reg:
+          items:
+            - description: LPASS TOP registers
+            - description: The SMMU in front of the DMA controller
 
 additionalProperties: false
 

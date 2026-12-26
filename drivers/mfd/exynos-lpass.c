@@ -52,6 +52,7 @@ struct exynos_lpass {
 	/* pointer to the LPASS TOP regmap */
 	struct regmap *top;
 	struct clk *sfr0_clk;
+	void __iomem *sysmmu;
 };
 
 static void exynos_lpass_core_sw_reset(struct exynos_lpass *lpass, int mask)
@@ -72,6 +73,13 @@ static void exynos_lpass_core_sw_reset(struct exynos_lpass *lpass, int mask)
 static void exynos_lpass_enable(struct exynos_lpass *lpass)
 {
 	clk_prepare_enable(lpass->sfr0_clk);
+
+	/*
+	 * The Exynos7's SMMU comes up blocking the DMA controller's way to
+	 * memory. Nothing uses it: let everything through.
+	 */
+	if (lpass->sysmmu)
+		writel(0, lpass->sysmmu);
 
 	/* Unmask SFR, DMA and I2S interrupt */
 	regmap_write(lpass->top, SFR_LPASS_INTR_CA5_MASK,
@@ -128,7 +136,14 @@ static int exynos_lpass_probe(struct platform_device *pdev)
 	if (IS_ERR(base_top))
 		return PTR_ERR(base_top);
 
-	lpass->sfr0_clk = devm_clk_get(dev, "sfr0_ctrl");
+	if (of_device_is_compatible(dev->of_node, "samsung,exynos7-lpass")) {
+		lpass->sysmmu = devm_platform_ioremap_resource(pdev, 1);
+		if (IS_ERR(lpass->sysmmu))
+			return PTR_ERR(lpass->sysmmu);
+	}
+
+	/* The Exynos7 has no gate of its own for these registers. */
+	lpass->sfr0_clk = devm_clk_get_optional(dev, "sfr0_ctrl");
 	if (IS_ERR(lpass->sfr0_clk))
 		return PTR_ERR(lpass->sfr0_clk);
 
@@ -177,6 +192,7 @@ static const struct dev_pm_ops lpass_pm_ops = {
 
 static const struct of_device_id exynos_lpass_of_match[] = {
 	{ .compatible = "samsung,exynos5433-lpass" },
+	{ .compatible = "samsung,exynos7-lpass" },
 	{ },
 };
 MODULE_DEVICE_TABLE(of, exynos_lpass_of_match);
