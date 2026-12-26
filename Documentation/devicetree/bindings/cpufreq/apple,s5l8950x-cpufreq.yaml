@@ -14,7 +14,8 @@ description: |
   Each entry gives the frequency in opp-hz and the PMGR selector in
   opp-level. On S5L8950X, PMGR sequences the clock and calibrated
   voltage together, and AMC settings depend on the active slot. On
-  S5L8940X, opp-level encodes the PLL0 divider at the boot voltage.
+  S5L8940X, opp-level encodes the divider of the PLL the CPUs were booted
+  from (PLL0 or PLL1), at the boot voltage.
 
 properties:
   compatible:
