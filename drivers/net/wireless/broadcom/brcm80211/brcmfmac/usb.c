@@ -44,6 +44,7 @@ MODULE_PARM_DESC(hsic_bind, "Opt in to the Apple A7 HSIC USB firmware probe afte
 						   has boot up */
 #define BRCMF_USB_NRXQ			50
 #define BRCMF_USB_NTXQ			50
+#define BRCMF_USB_RX_RETRY_MS		100
 
 #define BRCMF_USB_CBCTL_WRITE		0
 #define BRCMF_USB_CBCTL_READ		1
@@ -189,6 +190,7 @@ struct brcmf_usbdev_info {
 	spinlock_t qlock;
 	struct list_head rx_freeq;
 	struct list_head rx_postq;
+	struct delayed_work rx_refill_work;
 	struct list_head tx_freeq;
 	struct list_head tx_postq;
 	uint rx_pipe, tx_pipe;
@@ -236,8 +238,8 @@ struct brcmf_usbdev_info {
 	struct brcmf_mp_device *settings;
 };
 
-static void brcmf_usb_rx_refill(struct brcmf_usbdev_info *devinfo,
-				struct brcmf_usbreq  *req);
+static int brcmf_usb_rx_refill(struct brcmf_usbdev_info *devinfo,
+			       struct brcmf_usbreq  *req);
 
 static struct brcmf_usbdev *brcmf_usb_get_buspub(struct device *dev)
 {
@@ -625,19 +627,19 @@ static void brcmf_usb_rx_complete(struct urb *urb)
 
 }
 
-static void brcmf_usb_rx_refill(struct brcmf_usbdev_info *devinfo,
-				struct brcmf_usbreq  *req)
+static int brcmf_usb_rx_refill(struct brcmf_usbdev_info *devinfo,
+			       struct brcmf_usbreq  *req)
 {
 	struct sk_buff *skb;
 	int ret;
 
 	if (!req || !devinfo)
-		return;
+		return -EINVAL;
 
 	skb = dev_alloc_skb(devinfo->bus_pub.bus_mtu);
 	if (!skb) {
-		brcmf_usb_enq(devinfo, &devinfo->rx_freeq, req, NULL);
-		return;
+		ret = -ENOMEM;
+		goto park;
 	}
 	req->skb = skb;
 
@@ -648,13 +650,19 @@ static void brcmf_usb_rx_refill(struct brcmf_usbdev_info *devinfo,
 	brcmf_usb_enq(devinfo, &devinfo->rx_postq, req, NULL);
 
 	ret = usb_submit_urb(req->urb, GFP_ATOMIC);
-	if (ret) {
-		brcmf_usb_del_fromq(devinfo, req);
-		brcmu_pkt_buf_free_skb(req->skb);
-		req->skb = NULL;
-		brcmf_usb_enq(devinfo, &devinfo->rx_freeq, req, NULL);
-	}
-	return;
+	if (!ret)
+		return 0;
+
+	brcmf_usb_del_fromq(devinfo, req);
+	brcmu_pkt_buf_free_skb(req->skb);
+	req->skb = NULL;
+park:
+	brcmf_usb_enq(devinfo, &devinfo->rx_freeq, req, NULL);
+	/* Nothing else posts a parked request while the bus stays up. */
+	if (ret == -ENOMEM && devinfo->bus_pub.state == BRCMFMAC_USB_STATE_UP)
+		schedule_delayed_work(&devinfo->rx_refill_work,
+				      msecs_to_jiffies(BRCMF_USB_RX_RETRY_MS));
+	return ret;
 }
 
 static void brcmf_usb_rx_fill_all(struct brcmf_usbdev_info *devinfo)
@@ -665,8 +673,20 @@ static void brcmf_usb_rx_fill_all(struct brcmf_usbdev_info *devinfo)
 		brcmf_err("bus is not up=%d\n", devinfo->bus_pub.state);
 		return;
 	}
+	/* A failed refill puts its request back on rx_freeq: stop there. */
 	while ((req = brcmf_usb_deq(devinfo, &devinfo->rx_freeq, NULL)) != NULL)
-		brcmf_usb_rx_refill(devinfo, req);
+		if (brcmf_usb_rx_refill(devinfo, req))
+			break;
+}
+
+static void brcmf_usb_rx_refill_work(struct work_struct *work)
+{
+	struct brcmf_usbdev_info *devinfo =
+		container_of(to_delayed_work(work), struct brcmf_usbdev_info,
+			     rx_refill_work);
+
+	if (devinfo->bus_pub.state == BRCMFMAC_USB_STATE_UP)
+		brcmf_usb_rx_fill_all(devinfo);
 }
 
 static void
@@ -835,10 +855,12 @@ static int brcmf_usb_up(struct device *dev)
 	return 0;
 }
 
+/* The caller has moved the bus out of BRCMFMAC_USB_STATE_UP. */
 static void brcmf_cancel_all_urbs(struct brcmf_usbdev_info *devinfo)
 {
 	int i;
 
+	cancel_delayed_work_sync(&devinfo->rx_refill_work);
 	if (devinfo->ctl_urb)
 		usb_kill_urb(devinfo->ctl_urb);
 	if (devinfo->bulk_urb)
@@ -851,6 +873,8 @@ static void brcmf_cancel_all_urbs(struct brcmf_usbdev_info *devinfo)
 	if (devinfo->rx_reqs)
 		for (i = 0; i < devinfo->bus_pub.nrxq; i++)
 			usb_kill_urb(devinfo->rx_reqs[i].urb);
+	/* A completion that still saw the bus up may have queued it again. */
+	cancel_delayed_work_sync(&devinfo->rx_refill_work);
 }
 
 static void brcmf_usb_down(struct device *dev)
@@ -1474,6 +1498,7 @@ struct brcmf_usbdev *brcmf_usb_attach(struct brcmf_usbdev_info *devinfo,
 	spin_lock_init(&devinfo->qlock);
 	spin_lock_init(&devinfo->tx_flowblock_lock);
 
+	INIT_DELAYED_WORK(&devinfo->rx_refill_work, brcmf_usb_rx_refill_work);
 	INIT_LIST_HEAD(&devinfo->rx_freeq);
 	INIT_LIST_HEAD(&devinfo->rx_postq);
 
