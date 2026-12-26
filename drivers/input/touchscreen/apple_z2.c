@@ -80,6 +80,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 
 #define APPLE_Z2_NUM_FINGERS_OFFSET      16
 #define APPLE_Z2_FINGERS_OFFSET          24
+/* Raw units; the highest seen on an iPhone 7 is 1615 */
+#define APPLE_Z2_FORCE_MAX               2047U
 #define APPLE_Z2_TOUCH_STARTED           3
 #define APPLE_Z2_TOUCH_MOVED             4
 #define APPLE_Z2_CMD_READ_INTERRUPT_DATA 0xEB
@@ -419,6 +421,7 @@ struct apple_z2 {
 	bool irq_type_changed;
 	unsigned int saved_irq_type;
 	bool surface_descriptor_valid;
+	bool has_force;
 	bool j172_sync_pinctrl_active;
 	bool hv_enabled;
 	bool core_enabled;
@@ -1136,6 +1139,11 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
 				 le16_to_cpu(fingers[i].touch_major));
 		input_report_abs(z2->input_dev, ABS_MT_TOUCH_MINOR,
 				 le16_to_cpu(fingers[i].touch_minor));
+		/* User space may take 0 for a finger that hovers */
+		if (z2->has_force)
+			input_report_abs(z2->input_dev, ABS_MT_PRESSURE,
+					 clamp(le16_to_cpu(fingers[i].pressure),
+					       1U, APPLE_Z2_FORCE_MAX));
 	}
 	input_mt_sync_frame(z2->input_dev);
 	input_sync(z2->input_dev);
@@ -7018,6 +7026,13 @@ static int apple_z2_probe(struct spi_device *spi)
 	input_set_abs_params(z2->input_dev, ABS_MT_TOUCH_MINOR, 0, 65535, 0, 0);
 	input_set_abs_params(z2->input_dev, ABS_MT_ORIENTATION, -32768, 32767,
 			     0, 0);
+	/* 3D Touch: only panels with the sensor have its calibration */
+	if (apple_z2_is_iphone7_plus(z2) &&
+	    device_property_present(dev, ORB_FORCE_CAL_PROP_NAME)) {
+		z2->has_force = true;
+		input_set_abs_params(z2->input_dev, ABS_MT_PRESSURE, 0,
+				     APPLE_Z2_FORCE_MAX, 0, 0);
+	}
 
 	if (apple_z2_uses_ipad_protocol(z2)) {
 		slots = APPLE_Z2_J172_MAX_CONTACTS;
