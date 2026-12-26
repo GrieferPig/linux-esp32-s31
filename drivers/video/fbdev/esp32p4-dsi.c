@@ -127,21 +127,36 @@
 /* ILI9881C datasheet rates two data lanes at up to 850 Mbps/lane.
  * RGB565 at 80 MHz requires 640 Mbps/lane during active video.
  */
-#define DSI_LANE_BIT_RATE_MBPS		800
+#define DSI_LANE_BIT_RATE_MBPS		(dsi->lane_mbps)
+#define TD2_LANE_BIT_RATE_MBPS		800
 #define DSI_PHY_REF_MHZ			20
 #define DSI_DPI_CLK_SRC_MHZ		240	/* MIPI_DSI_DPI_CLK_SRC_DEFAULT */
-#define DSI_DPI_CLK_MHZ			80
+#define DSI_DPI_CLK_MHZ			(dsi->dpi_mhz)
+#define TD2_DPI_CLK_MHZ			80
 #define DSI_DPI_CLK_SRC_SEL		1	/* PLL_F240M */
-#define DSI_DPI_CLK_DIV			3	/* 240 MHz / 3 = 80 MHz */
+#define DSI_DPI_CLK_DIV			(DSI_DPI_CLK_SRC_MHZ / DSI_DPI_CLK_MHZ)
 #define DSI_DPI_TIMEOUT_CLK_MHZ		10
 #define DSI_DPI_ESCAPE_CLK_MHZ		18
 
-#define DSI_HSA				2
-#define DSI_HBP				105
-#define DSI_HFP				110
-#define DSI_VSA				2
-#define DSI_VBP				100
-#define DSI_VFP				100
+/* Per-panel timing lives in struct esp32p4_dsi (set in create()). */
+#define DSI_HSA				(dsi->hsa)
+#define DSI_HBP				(dsi->hbp)
+#define DSI_HFP				(dsi->hfp)
+#define DSI_VSA				(dsi->vsa)
+#define DSI_VBP				(dsi->vbp)
+#define DSI_VFP				(dsi->vfp)
+
+/*
+ * ESP32-P4-Function-EV-Board 7-inch EK79007 1024x600 panel.
+ * Values from espressif esp-bsp esp32_p4_function_ev_board (2 lanes,
+ * 1000 Mbps/lane) and esp-iot-solution esp_lcd_ek79007
+ * EK79007_1024_600_PANEL_60HZ_CONFIG (hsync 10/160/160, vsync 1/23/12).
+ * The DPI clock is 240 MHz / 5 = 48 MHz (IDF requests 52 MHz).
+ */
+#define EK79007_LANE_BIT_RATE_MBPS	1000
+#define EK79007_DPI_CLK_MHZ		48
+#define EK79007_PAD_CONTROL		0xb2
+#define EK79007_DSI_2_LANE		0x10
 
 #define DSI_MCU_I2C_ADDR		0x45
 #define DSI_MCU_BRIGHTNESS		0x90
@@ -256,6 +271,11 @@ struct esp32p4_dsi {
 
 	struct esp32p4_dsi_lli *lli;
 	dma_addr_t lli_dma;
+
+	bool ek79007;
+	u32 lane_mbps;
+	u32 dpi_mhz;
+	u32 hsa, hbp, hfp, vsa, vbp, vfp;
 
 	unsigned int irq;
 	u32 dpi_src_mhz;
@@ -968,6 +988,39 @@ static int dsi_panel_mcu_reset(struct esp32p4_dsi *dsi)
 	return 0;
 }
 
+static int dsi_panel_ek79007_init(struct esp32p4_dsi *dsi)
+{
+	/* esp_lcd_ek79007 vendor_specific_init_default, preceded by pad mode. */
+	static const u8 init[][2] = {
+		{ 0x80, 0x8b }, { 0x81, 0x78 }, { 0x82, 0x84 }, { 0x83, 0x88 },
+		{ 0x84, 0xa8 }, { 0x85, 0xe3 }, { 0x86, 0x88 },
+	};
+	const u8 lane = EK79007_DSI_2_LANE;
+	size_t i;
+	int ret, try;
+
+	/* Retry the first write: the panel may still be waking up. */
+	for (try = 0; try < 10; try++) {
+		ret = dsi_dcs_write(dsi, EK79007_PAD_CONTROL, &lane, 1);
+		if (!ret)
+			break;
+		msleep(20);
+	}
+	if (ret)
+		return ret;
+	for (i = 0; i < ARRAY_SIZE(init); i++) {
+		ret = dsi_dcs_write(dsi, init[i][0], &init[i][1], 1);
+		if (ret)
+			return ret;
+	}
+	ret = dsi_dcs_write(dsi, 0x11, NULL, 0);	/* sleep out */
+	if (ret)
+		return ret;
+	msleep(120);
+	dev_info(dsi->dev, "EK79007 init sent (2 lanes)\n");
+	return 0;
+}
+
 static int dsi_panel_dcs_init(struct esp32p4_dsi *dsi)
 {
 	const u8 lane_mode = 0x03, madctl = 0x00, rgb565 = 0x55;
@@ -1568,6 +1621,11 @@ int esp32p4_dsi_late_init(struct esp32p4_dsi *dsi)
 	if (dsi->backlight)
 		return backlight_enable(dsi->backlight);
 	msleep(200);
+	if (!dsi->mcu) {
+		/* No panel MCU and no backlight device: nothing else to do. */
+		dev_info(dsi->dev, "display on (no backlight device)\n");
+		return 0;
+	}
 
 	dev_info(dsi->dev, "dsi st: host0=0x%08x host1=0x%08x phy=0x%08x brg=0x%08x fifo=0x%08x en=0x%08x\n",
 		 dsi->host->int_st0.val, dsi->host->int_st1.val,
@@ -1681,6 +1739,24 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 	dsi->height = cfg->height;
 	spin_lock_init(&dsi->lock);
 
+	/* Panel selection: "espressif,panel" in the framebuffer node. */
+	dsi->ek79007 = of_property_match_string(dev->of_node, "espressif,panel",
+						"ek79007-1024x600") >= 0;
+	if (dsi->ek79007) {
+		dsi->lane_mbps = EK79007_LANE_BIT_RATE_MBPS;
+		dsi->dpi_mhz = EK79007_DPI_CLK_MHZ;
+		dsi->hsa = 10; dsi->hbp = 160; dsi->hfp = 160;
+		dsi->vsa = 1; dsi->vbp = 23; dsi->vfp = 12;
+	} else {
+		dsi->lane_mbps = TD2_LANE_BIT_RATE_MBPS;
+		dsi->dpi_mhz = TD2_DPI_CLK_MHZ;
+		dsi->hsa = 2; dsi->hbp = 105; dsi->hfp = 110;
+		dsi->vsa = 2; dsi->vbp = 100; dsi->vfp = 100;
+	}
+	dev_info(dev, "panel %s: %u Mbps/lane, dpi %u MHz\n",
+		 dsi->ek79007 ? "EK79007" : "Touch Display 2",
+		 dsi->lane_mbps, dsi->dpi_mhz);
+
 	dsi->host_base = devm_ioremap(dev, DSI_HOST_BASE, 0x1000);
 	if (!dsi->host_base)
 		return ERR_PTR(-ENOMEM);
@@ -1703,7 +1779,7 @@ struct esp32p4_dsi *esp32p4_dsi_create(struct device *dev,
 		dsi->backlight = devm_of_find_backlight(dev);
 		if (IS_ERR(dsi->backlight))
 			return ERR_CAST(dsi->backlight);
-		if (!dsi->backlight)
+		if (!dsi->backlight && !dsi->ek79007)
 			return ERR_PTR(-EINVAL);
 	} else {
 		np = of_find_compatible_node(NULL, NULL,
@@ -1826,7 +1902,8 @@ int esp32p4_dsi_probe(struct esp32p4_dsi *dsi)
 		}
 	}
 
-	ret = dsi_panel_dcs_init(dsi);
+	ret = dsi->ek79007 ? dsi_panel_ek79007_init(dsi) :
+			     dsi_panel_dcs_init(dsi);
 	if (ret) {
 		dev_err(dsi->dev, "panel DCS init failed: %d\n", ret);
 		return ret;
