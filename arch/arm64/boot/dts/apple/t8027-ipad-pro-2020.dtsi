@@ -446,6 +446,17 @@
 	status = "okay";
 };
 
+/*
+ * The display scans out landscape. As on the 12.9-inch J98a/J99a, the AOP's
+ * accelerometer frame is the device frame negated, with the display's y the
+ * sensor's x and the display's x the sensor's -y.
+ */
+&aop_accel {
+	mount-matrix = "0", "-1", "0",
+		       "1", "0", "0",
+		       "0", "0", "-1";
+};
+
 &aop_mbox {
 	status = "okay";
 };
