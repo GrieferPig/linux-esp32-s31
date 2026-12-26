@@ -16,8 +16,6 @@
 #include <linux/platform_device.h>
 #include <linux/workqueue.h>
 
-#define DELAY_MS_DEFAULT		15000	/* unit: millisecond */
-
 enum max77843_muic_status {
 	MAX77843_MUIC_STATUS1 = 0,
 	MAX77843_MUIC_STATUS2,
@@ -554,12 +552,14 @@ static int max77843_muic_chg_handler(struct max77843_muic_info *info)
 					attached);
 		break;
 	case MAX77843_MUIC_CHG_DOWNSTREAM:
+		/* A computer's port with more current: it carries data too. */
 		ret = max77843_muic_set_path(info,
-					     MAX77843_MUIC_CONTROL1_SW_OPEN,
+					     MAX77843_MUIC_CONTROL1_SW_USB,
 					     attached, false);
 		if (ret < 0)
 			return ret;
 
+		extcon_set_state_sync(info->edev, EXTCON_USB, attached);
 		extcon_set_state_sync(info->edev, EXTCON_CHG_USB_CDP,
 					attached);
 		break;
@@ -914,10 +914,12 @@ static int max77843_muic_probe(struct platform_device *pdev)
 		}
 	}
 
-	/* Detect accessory after completing the initialization of platform */
+	/*
+	 * The switch no longer follows the cable by itself: set it for the
+	 * attached cable at once, or USB stays cut.
+	 */
 	INIT_DELAYED_WORK(&info->wq_detcable, max77843_muic_detect_cable_wq);
-	queue_delayed_work(system_power_efficient_wq,
-			&info->wq_detcable, msecs_to_jiffies(DELAY_MS_DEFAULT));
+	queue_delayed_work(system_power_efficient_wq, &info->wq_detcable, 0);
 
 	return 0;
 
