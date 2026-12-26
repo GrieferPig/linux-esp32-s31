@@ -1553,6 +1553,14 @@ static void h4isp_read_modes(struct h4isp_cam *cam)
 			 cam->desc->name, i, w, h, fps / 256, (fps % 256) * 100 / 256, p[8]);
 		if (w < 16 || h < 16 || !fps)
 			continue;
+		/*
+		 * The A6's 0x9760 front sensor reports two 640x360 modes
+		 * whose frames are a zoomed, off-centre crop of the field,
+		 * while its 640x480 and larger modes show the whole field.
+		 * Do not offer them: applications pick them for small previews.
+		 */
+		if (isp->sensor_id[cam->ch] == 0x9760 && w == 640 && h == 360)
+			continue;
 		s->width = w & ~15;
 		s->height = h & ~15;
 		s->mode = i;
