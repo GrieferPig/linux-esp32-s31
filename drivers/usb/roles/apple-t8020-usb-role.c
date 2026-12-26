@@ -24,7 +24,7 @@
 #define CAMERA_POLL_MS		65
 #define PORT_WATCH_MS		1000
 #define PORT_DEBOUNCE_MS	300
-#define PORT_ID_TRIES		5
+#define PORT_ID_TRIES		10
 #define TRI_PRESENT		BIT(7)
 
 struct t8020_role {

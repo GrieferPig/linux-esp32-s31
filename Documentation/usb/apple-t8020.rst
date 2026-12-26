@@ -56,5 +56,5 @@ A watchdog holds the accessory supply in reset if the checks stall for five
 seconds. A kernel lockup can prevent software recovery.
 
 Tested on the iPhone XS with a powered Camera Adapter, and on the iPhone XR
-with an unpowered one and the RODE lead. The XS Max has the same wiring and
-was not tested. Charging during a session was not tested on the XR.
+with a powered and an unpowered one and the RODE lead. The XR charges during
+a session. The XS Max has the same wiring and was not tested.
