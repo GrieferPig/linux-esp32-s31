@@ -25,6 +25,8 @@
 		pinctrl6 = &pinctrl_fsys0;
 		pinctrl7 = &pinctrl_fsys1;
 		pinctrl8 = &pinctrl_bus1;
+		pinctrl9 = &pinctrl_aud;
+		spi0 = &spi_0;
 	};
 
 	arm-pmu {
@@ -53,6 +55,8 @@
 			compatible = "arm,cortex-a57";
 			reg = <0x0>;
 			enable-method = "psci";
+			clocks = <&clock_atlas CLK_ATLAS>;
+			#cooling-cells = <2>;
 			i-cache-size = <0xc000>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -67,6 +71,8 @@
 			compatible = "arm,cortex-a57";
 			reg = <0x1>;
 			enable-method = "psci";
+			clocks = <&clock_atlas CLK_ATLAS>;
+			#cooling-cells = <2>;
 			i-cache-size = <0xc000>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -81,6 +87,8 @@
 			compatible = "arm,cortex-a57";
 			reg = <0x2>;
 			enable-method = "psci";
+			clocks = <&clock_atlas CLK_ATLAS>;
+			#cooling-cells = <2>;
 			i-cache-size = <0xc000>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -95,6 +103,8 @@
 			compatible = "arm,cortex-a57";
 			reg = <0x3>;
 			enable-method = "psci";
+			clocks = <&clock_atlas CLK_ATLAS>;
+			#cooling-cells = <2>;
 			i-cache-size = <0xc000>;
 			i-cache-line-size = <64>;
 			i-cache-sets = <256>;
@@ -131,6 +141,27 @@
 			compatible = "samsung,exynos7-chipid",
 				     "samsung,exynos4210-chipid";
 			reg = <0x10000000 0x100>;
+		};
+
+		mct: timer@101c0000 {
+			compatible = "samsung,exynos4210-mct";
+			reg = <0x101c0000 0x800>;
+			interrupts = <GIC_SPI 112 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 113 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 114 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 115 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 116 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 117 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 118 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 119 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 120 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 122 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>;
+			samsung,local-timers = <0 1 2 3 4 5 6 7>;
+			clocks = <&fin_pll>, <&clock_peris PCLK_MCT>;
+			clock-names = "fin_pll", "mct";
+			status = "disabled";
 		};
 
 		gic: interrupt-controller@11001000 {
@@ -193,6 +224,24 @@
 			clock-names = "fin_pll", "dout_sclk_bus0_pll",
 				      "dout_sclk_bus1_pll", "dout_sclk_cc_pll",
 				      "dout_sclk_mfc_pll";
+		};
+
+		clock_atlas: clock-controller@11800000 {
+			compatible = "samsung,exynos7-clock-atlas";
+			reg = <0x11800000 0x1100>;
+			#clock-cells = <1>;
+			clocks = <&fin_pll>,
+				 <&clock_topc MOUT_SCLK_BUS0_PLL_ATLAS>;
+			clock-names = "fin_pll", "mout_sclk_bus0_pll_atlas";
+		};
+
+		clock_apollo: clock-controller@11900000 {
+			compatible = "samsung,exynos7-clock-apollo";
+			reg = <0x11900000 0x1100>;
+			#clock-cells = <1>;
+			clocks = <&fin_pll>,
+				 <&clock_topc MOUT_SCLK_BUS0_PLL_APOLLO>;
+			clock-names = "fin_pll", "mout_sclk_bus0_pll_apollo";
 		};
 
 		clock_ccore: clock-controller@105b0000 {
@@ -261,6 +310,15 @@
 				 <&clock_top1 DOUT_SCLK_MMC2>;
 			clock-names = "fin_pll", "dout_aclk_fsys0_200",
 				      "dout_sclk_mmc2";
+		};
+
+		clock_g3d: clock-controller@14aa0000 {
+			compatible = "samsung,exynos7-clock-g3d";
+			reg = <0x14aa0000 0xd00>;
+			#clock-cells = <1>;
+			clocks = <&fin_pll>;
+			clock-names = "fin_pll";
+			status = "disabled";
 		};
 
 		clock_fsys1: clock-controller@156e0000 {
@@ -334,6 +392,35 @@
 			};
 		};
 
+		decon: decon@13930000 {
+			compatible = "samsung,exynos7-decon";
+			reg = <0x13930000 0x10000>;
+			interrupts = <GIC_SPI 190 IRQ_TYPE_LEVEL_HIGH>,
+				     <GIC_SPI 188 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "vsync", "lcd_sys";
+			clocks = <&clock_disp CLK_PCLK_DECON0>,
+				 <&clock_disp CLK_ACLK_DECON0>,
+				 <&clock_disp CLK_SCLK_DECON0_ECLK>,
+				 <&clock_disp CLK_SCLK_DECON0_VCLK>;
+			clock-names = "pclk_decon0", "aclk_decon0",
+				      "decon0_eclk", "decon0_vclk";
+			status = "disabled";
+		};
+
+		clock_disp: clock-controller@13ad0000 {
+			compatible = "samsung,exynos7-clock-disp";
+			reg = <0x13ad0000 0x1000>;
+			#clock-cells = <1>;
+			clocks = <&fin_pll>, <&clock_top0 CLK_ACLK_DISP_400>,
+				 <&clock_top0 CLK_SCLK_DECON_INT_ECLK>,
+				 <&clock_top0 CLK_SCLK_DECON_VCLK>;
+			clock-names = "fin_pll", "top_aclk_disp_400",
+				      "top_sclk_decon_int_eclk",
+				      "top_sclk_decon_vclk";
+			/* Unreadable while its power domain is off. */
+			status = "disabled";
+		};
+
 		pinctrl_bus0: pinctrl@13470000 {
 			compatible = "samsung,exynos7-pinctrl";
 			reg = <0x13470000 0x1000>;
@@ -382,6 +469,66 @@
 			interrupts = <GIC_SPI 384 IRQ_TYPE_LEVEL_HIGH>;
 		};
 
+		pinctrl_aud: pinctrl@114b0000 {
+			compatible = "samsung,exynos7-pinctrl";
+			reg = <0x114b0000 0x1000>;
+			interrupts = <GIC_SPI 92 IRQ_TYPE_LEVEL_HIGH>;
+		};
+
+		clock_aud: clock-controller@114c0000 {
+			compatible = "samsung,exynos7-clock-aud";
+			reg = <0x114c0000 0xb04>;
+			#clock-cells = <1>;
+			clocks = <&fin_pll>, <&clock_topc FOUT_AUD_PLL>;
+			clock-names = "fin_pll", "fout_aud_pll";
+		};
+
+		audio-subsystem@11400000 {
+			compatible = "samsung,exynos7-lpass";
+			reg = <0x11400000 0x100>, <0x114e0000 0x1000>;
+			#address-cells = <1>;
+			#size-cells = <1>;
+			ranges;
+
+			adma: dma-controller@11420000 {
+				compatible = "arm,pl330", "arm,primecell";
+				reg = <0x11420000 0x1000>;
+				interrupts = <GIC_SPI 97 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&clock_aud ACLK_ADMA>;
+				clock-names = "apb_pclk";
+				#dma-cells = <1>;
+			};
+
+			i2s_0: i2s@11440000 {
+				compatible = "samsung,exynos7-i2s";
+				reg = <0x11440000 0x100>;
+				interrupts = <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>;
+				dmas = <&adma 0>, <&adma 2>, <&adma 1>;
+				dma-names = "tx", "rx", "tx-sec";
+				clocks = <&clock_aud PCLK_I2S>,
+					 <&clock_aud SCLK_I2S>;
+				clock-names = "iis", "i2s_opclk0";
+				#sound-dai-cells = <1>;
+				pinctrl-names = "default";
+				pinctrl-0 = <&i2s0_bus>;
+
+				status = "disabled";
+			};
+
+			serial_4: serial@11460000 {
+				compatible = "samsung,exynos7-uart", "samsung,exynos4210-uart";
+				reg = <0x11460000 0x100>;
+				interrupts = <GIC_SPI 91 IRQ_TYPE_LEVEL_HIGH>;
+				clocks = <&clock_aud PCLK_AUD_UART>,
+					 <&clock_aud SCLK_AUD_UART>;
+				clock-names = "uart", "clk_uart_baud0";
+				pinctrl-names = "default";
+				pinctrl-0 = <&uart_aud_bus>;
+
+				status = "disabled";
+			};
+		};
+
 		hsi2c_0: i2c@13640000 {
 			compatible = "samsung,exynos7-hsi2c";
 			reg = <0x13640000 0x1000>;
@@ -406,6 +553,23 @@
 			pinctrl-0 = <&hs_i2c1_bus>;
 			clocks = <&clock_peric0 PCLK_HSI2C1>;
 			clock-names = "hsi2c";
+
+			status = "disabled";
+		};
+
+		spi_0: spi@14d20000 {
+			compatible = "samsung,exynos7-spi";
+			reg = <0x14d20000 0x100>;
+			interrupts = <GIC_SPI 464 IRQ_TYPE_LEVEL_HIGH>;
+			#address-cells = <1>;
+			#size-cells = <0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&spi0_bus>;
+			clocks = <&clock_peric1 PCLK_SPI0>,
+				 <&clock_peric1 SCLK_SPI0>;
+			clock-names = "spi", "spi_busclk0";
+			num-cs = <1>;
+			samsung,spi-src-clk = <0>;
 
 			status = "disabled";
 		};
@@ -480,9 +644,9 @@
 			status = "disabled";
 		};
 
-		hsi2c_7: i2c@13e10000 {
+		hsi2c_7: i2c@14e10000 {
 			compatible = "samsung,exynos7-hsi2c";
-			reg = <0x13e10000 0x1000>;
+			reg = <0x14e10000 0x1000>;
 			interrupts = <GIC_SPI 462 IRQ_TYPE_LEVEL_HIGH>;
 			#address-cells = <1>;
 			#size-cells = <0>;
@@ -553,6 +717,9 @@
 		pmu_system_controller: system-controller@105c0000 {
 			compatible = "samsung,exynos7-pmu", "syscon";
 			reg = <0x105c0000 0x5000>;
+			#clock-cells = <1>;
+			clock-names = "clkout16";
+			clocks = <&fin_pll>;
 		};
 
 		rtc: rtc@10590000 {
@@ -585,6 +752,7 @@
 				     <GIC_SPI 242 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 240 IRQ_TYPE_LEVEL_HIGH>;
 			interrupt-names = "job", "mmu", "gpu";
+			clocks = <&clock_g3d ACLK_G3D>;
 
 			status = "disabled";
 			/* TODO: operating points for DVFS, cooling device */
