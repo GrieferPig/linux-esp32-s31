@@ -36,6 +36,7 @@ config PINCTRL_ESP32P4_PERIPHERAL
 	depends on SOC_ESP32P4 && OF && ESP32P4_PERIPHERAL_CLK
 	select PINMUX
 	select GPIOLIB
+	select GPIOLIB_IRQCHIP
 	help
 	  Expose board-specific pin groups and available GPIO lines on the
 	  Waveshare ESP32-P4-WIFI6-DEV-KIT. The board device tree declares

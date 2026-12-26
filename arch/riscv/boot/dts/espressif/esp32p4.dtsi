@@ -341,6 +341,10 @@
 			gpio-controller;
 			#gpio-cells = <2>;
 			gpio-ranges = <&p4_pinctrl 0 0 57>;
+			interrupt-controller;
+			#interrupt-cells = <2>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <74 4>;
 			/*
 			 * Waveshare schematic sheet 1, U10: expose the header
 			 * GPIOs and the GPIO53 amplifier enable. Keep the
