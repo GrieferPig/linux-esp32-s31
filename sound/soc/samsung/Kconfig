@@ -125,6 +125,17 @@ config SND_SOC_SAMSUNG_TM2_WM5110
 	help
 	  Say Y if you want to add support for SoC audio on the TM2 board.
 
+config SND_SOC_SAMSUNG_EXYNOS7420_WM1840
+	tristate "SoC I2S Audio support for WM1840 on Exynos 7420 phones"
+	depends on SND_SOC_SAMSUNG && MFD_MADERA && MFD_CS47L85 && I2C && SPI_MASTER
+	select SND_SOC_CS47L85
+	select SND_SOC_MAX98505
+	select SND_SAMSUNG_I2S
+	help
+	  Say Y if you want to add support for the sound of Exynos 7420 phones
+	  with a WM1840 codec and a MAX98505 speaker amplifier, such as the
+	  Samsung Galaxy S6.
+
 config SND_SOC_SAMSUNG_ARIES_WM8994
 	tristate "SoC I2S Audio support for WM8994 on Aries"
 	depends on SND_SOC_SAMSUNG && I2C && IIO && EXTCON
