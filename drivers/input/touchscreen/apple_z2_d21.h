@@ -3385,7 +3385,11 @@ MODULE_PARM_DESC(d21_poll, "Poll the interrupt-data queue after init (probe_time
 static char *d21_watch_ids;
 module_param_named(d21_watch_ids, d21_watch_ids, charp, 0444);
 MODULE_PARM_DESC(d21_watch_ids, "Comma-separated hex report ids to watch with full-payload dumps");
-static char *d21_write = "70:08";
+/*
+ * 0x70 bit 0 lets the controller repair a baseline it took with a finger on the
+ * glass.  With 08 that spot stays dead after the finger lifts.
+ */
+static char *d21_write = "70:09";
 module_param_named(d21_write, d21_write, charp, 0444);
 MODULE_PARM_DESC(d21_write,
 		 "D21: comma-separated id:hexpayload report writes applied after the whole init (e.g. write=c8:01,9d:0200)");
