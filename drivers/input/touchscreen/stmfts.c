@@ -331,20 +331,13 @@ static int stmfts_command(struct stmfts_data *sdata, const u8 cmd)
 	return 0;
 }
 
-static int stmfts_input_open(struct input_dev *dev)
+static int stmfts_sense_on(struct stmfts_data *sdata)
 {
-	struct stmfts_data *sdata = input_get_drvdata(dev);
 	int err;
 
-	err = pm_runtime_resume_and_get(&sdata->client->dev);
+	err = i2c_smbus_write_byte(sdata->client, STMFTS_MS_MT_SENSE_ON);
 	if (err)
 		return err;
-
-	err = i2c_smbus_write_byte(sdata->client, STMFTS_MS_MT_SENSE_ON);
-	if (err) {
-		pm_runtime_put_sync(&sdata->client->dev);
-		return err;
-	}
 
 	scoped_guard(mutex, &sdata->mutex) {
 		sdata->running = true;
@@ -368,6 +361,22 @@ static int stmfts_input_open(struct input_dev *dev)
 	}
 
 	return 0;
+}
+
+static int stmfts_input_open(struct input_dev *dev)
+{
+	struct stmfts_data *sdata = input_get_drvdata(dev);
+	int err;
+
+	err = pm_runtime_resume_and_get(&sdata->client->dev);
+	if (err)
+		return err;
+
+	err = stmfts_sense_on(sdata);
+	if (err)
+		pm_runtime_put_sync(&sdata->client->dev);
+
+	return err;
 }
 
 static void stmfts_input_close(struct input_dev *dev)
@@ -822,8 +831,21 @@ static int stmfts_suspend(struct device *dev)
 static int stmfts_resume(struct device *dev)
 {
 	struct stmfts_data *sdata = dev_get_drvdata(dev);
+	int err;
 
-	return stmfts_power_on(sdata);
+	err = stmfts_power_on(sdata);
+	if (err)
+		return err;
+
+	/* Power on leaves the chip asleep, but its user expects touches. */
+	if (!sdata->running)
+		return 0;
+
+	err = i2c_smbus_write_byte(sdata->client, STMFTS_SLEEP_OUT);
+	if (err)
+		return err;
+
+	return stmfts_sense_on(sdata);
 }
 
 static const struct dev_pm_ops stmfts_pm_ops = {
