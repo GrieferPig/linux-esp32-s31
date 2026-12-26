@@ -138,6 +138,8 @@
 			compatible = "arm,cortex-a9";
 			reg = <0x900>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
+			#cooling-cells = <2>;
 		};
 
 		cpu1: cpu@901 {
@@ -145,7 +147,40 @@
 			compatible = "arm,cortex-a9";
 			reg = <0x901>;
 			enable-method = "apple,pmgr-core";
+			operating-points-v2 = <&cpu_opp_table>;
 		};
+	};
+
+	/*
+	 * The 4S's CPUs are booted from PLL1 (800 MHz), not from the iPad 2's
+	 * PLL0 (1000 MHz): PMGR +0x38 reads 0xa0011041, source 2, divider 1.
+	 * opp-level is the divider in its [4:0]; the voltage stays as booted.
+	 */
+	cpu_opp_table: opp-table {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-200000000 {
+			opp-hz = /bits/ 64 <200000000>;
+			opp-level = <4>;
+		};
+
+		opp-400000000 {
+			opp-hz = /bits/ 64 <400000000>;
+			opp-level = <2>;
+		};
+
+		opp-800000000 {
+			opp-hz = /bits/ 64 <800000000>;
+			opp-level = <1>;
+		};
+	};
+
+	cpufreq {
+		compatible = "apple,s5l8940x-cpufreq";
+		apple,pmgr = <&pmgr>;
+		clocks = <&refclk24mhz>;
+		status = "okay";
 	};
 
 	/*
