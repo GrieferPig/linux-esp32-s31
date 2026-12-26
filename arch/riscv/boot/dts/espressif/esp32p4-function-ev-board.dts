@@ -112,3 +112,23 @@
 &usbhs {
 	status = "okay";
 };
+
+/*
+ * GT911 on the 7" panel, I2C on GPIO7/GPIO8. The adapter board leaves
+ * INT_TP and RESET_TP on header J6 unconnected, so goodix polls. With
+ * INT_TP jumpered to a free GPIO (tested on GPIO47), add:
+ *	interrupt-parent = <&p4_pinctrl>;
+ *	interrupts = <47 IRQ_TYPE_EDGE_FALLING>;
+ */
+&i2c0 {
+	status = "okay";
+
+	touchscreen@5d {
+		compatible = "goodix,gt911";
+		reg = <0x5d>;
+		touchscreen-size-x = <1024>;
+		touchscreen-size-y = <600>;
+		touchscreen-inverted-x;
+		touchscreen-inverted-y;
+	};
+};
