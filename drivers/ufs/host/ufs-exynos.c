@@ -175,6 +175,12 @@ enum {
 #define UFSPSLUN0	0x208
 #define UFSPSCTRL0	0x20C
 
+/* Exynos7420 firmware calls for the inline encryption and protector units */
+#define EXYNOS7420_SMC_FMP		0xc2001810
+#define EXYNOS7420_SMC_SMU		0xc2001820
+#define EXYNOS7420_FMP_SECURITY		0x8
+#define EXYNOS7420_UFSP_BASE		0x15572000
+
 #define CNTR_DIV_VAL 40
 
 static void exynos_ufs_auto_ctrl_hcc(struct exynos_ufs *ufs, bool en);
@@ -841,12 +847,36 @@ static void exynos_ufs_establish_connt(struct exynos_ufs *ufs)
 	ufshcd_dme_set(hba, UIC_ARG_MIB(T_CONNECTIONSTATE), CPORT_CONNECTED);
 }
 
-static void exynos_ufs_config_smu(struct exynos_ufs *ufs)
+/*
+ * The protector's registers are the secure firmware's on Exynos7420: it opens
+ * the whole device, without encryption, when asked.
+ */
+static int exynos7420_ufs_config_smu(struct exynos_ufs *ufs)
+{
+	struct arm_smccc_res res;
+
+	arm_smccc_smc(EXYNOS7420_SMC_FMP, EXYNOS7420_FMP_SECURITY,
+		      EXYNOS7420_UFSP_BASE, 0, 0, 0, 0, 0, &res);
+	if (!res.a0)
+		arm_smccc_smc(EXYNOS7420_SMC_SMU, 0, 0, 0, 0, 0, 0, 0, &res);
+	if (res.a0) {
+		dev_err(ufs->hba->dev, "firmware refused SMU setup: %ld\n",
+			(long)res.a0);
+		return -EIO;
+	}
+
+	return 0;
+}
+
+static int exynos_ufs_config_smu(struct exynos_ufs *ufs)
 {
 	u32 reg, val;
 
+	if (ufs->opts & EXYNOS_UFS_OPT_SMU_SMC)
+		return exynos7420_ufs_config_smu(ufs);
+
 	if (ufs->opts & EXYNOS_UFS_OPT_UFSPR_SECURE)
-		return;
+		return 0;
 
 	exynos_ufs_disable_auto_ctrl_hcc_save(ufs, &val);
 
@@ -859,6 +889,8 @@ static void exynos_ufs_config_smu(struct exynos_ufs *ufs)
 	ufsp_writel(ufs, 0xf1, UFSPSCTRL0);
 
 	exynos_ufs_auto_ctrl_hcc_restore(ufs, &val);
+
+	return 0;
 }
 
 static void exynos_ufs_config_sync_pattern_mask(struct exynos_ufs *ufs,
@@ -1108,19 +1140,32 @@ static void exynos_ufs_config_intr(struct exynos_ufs *ufs, u32 errs, u8 index)
 	}
 }
 
+static bool exynos_ufs_core_clk_enabled(struct ufs_hba *hba)
+{
+	struct ufs_clk_info *clki;
+
+	list_for_each_entry(clki, &hba->clk_list_head, list) {
+		if (!strcmp(clki->name, "core_clk"))
+			return clki->enabled;
+	}
+
+	return false;
+}
+
 static int exynos_ufs_setup_clocks(struct ufs_hba *hba, bool on,
 				   enum ufs_notify_change_status status)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
 
-	if (!ufs)
+	/* The registers answer only while the external clock runs. */
+	if (!ufs || !exynos_ufs_core_clk_enabled(hba))
 		return 0;
 
-	if (on && status == PRE_CHANGE) {
+	if (on && status == POST_CHANGE) {
 		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
 			exynos_ufs_disable_auto_ctrl_hcc(ufs);
 		exynos_ufs_ungate_clks(ufs);
-	} else if (!on && status == POST_CHANGE) {
+	} else if (!on && status == PRE_CHANGE) {
 		exynos_ufs_gate_clks(ufs);
 		if (ufs->opts & EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL)
 			exynos_ufs_enable_auto_ctrl_hcc(ufs);
@@ -1139,7 +1184,7 @@ static int exynos_ufs_pre_link(struct ufs_hba *hba)
 	exynos_ufs_config_intr(ufs, DFES_DEF_L4_ERRS, UNIPRO_L4);
 	exynos_ufs_set_unipro_pclk_div(ufs);
 
-	exynos_ufs_setup_clocks(hba, true, PRE_CHANGE);
+	exynos_ufs_setup_clocks(hba, true, POST_CHANGE);
 
 	/* unipro */
 	exynos_ufs_config_unipro(ufs);
@@ -1592,7 +1637,9 @@ static int exynos_ufs_init(struct ufs_hba *hba)
 		goto out;
 	exynos_ufs_specify_phy_time_attr(ufs);
 
-	exynos_ufs_config_smu(ufs);
+	ret = exynos_ufs_config_smu(ufs);
+	if (ret)
+		goto out;
 
 	hba->host->dma_alignment = DATA_UNIT_SIZE - 1;
 	return 0;
@@ -1831,11 +1878,14 @@ static int exynos_ufs_suspend(struct ufs_hba *hba, enum ufs_pm_op pm_op,
 static int exynos_ufs_resume(struct ufs_hba *hba, enum ufs_pm_op pm_op)
 {
 	struct exynos_ufs *ufs = ufshcd_get_variant(hba);
+	int ret;
 
 	if (!ufshcd_is_link_active(hba))
 		phy_power_on(ufs->phy);
 
-	exynos_ufs_config_smu(ufs);
+	ret = exynos_ufs_config_smu(ufs);
+	if (ret)
+		return ret;
 	exynos_ufs_fmp_resume(hba);
 	return 0;
 }
@@ -2225,6 +2275,36 @@ static const struct exynos_ufs_drv_data exynos_ufs_drvs = {
 	.post_pwr_change	= exynos7_ufs_post_pwr_change,
 };
 
+static int exynos7420_ufs_drv_init(struct exynos_ufs *ufs)
+{
+	/* The link does not come back from hibern8 after a system sleep. */
+	ufs->hba->spm_lvl = UFS_PM_LVL_5;
+
+	return 0;
+}
+
+static const struct exynos_ufs_drv_data exynos7420_ufs_drvs = {
+	.drv_init		= exynos7420_ufs_drv_init,
+	.uic_attr		= &exynos7_uic_attr,
+	.quirks			= UFSHCD_QUIRK_PRDT_BYTE_GRAN |
+				  UFSHCI_QUIRK_BROKEN_REQ_LIST_CLR |
+				  UFSHCI_QUIRK_BROKEN_HCE |
+				  UFSHCI_QUIRK_SKIP_RESET_INTR_AGGR |
+				  UFSHCD_QUIRK_BROKEN_OCS_FATAL_ERROR |
+				  UFSHCI_QUIRK_SKIP_MANUAL_WB_FLUSH_CTRL |
+				  UFSHCD_QUIRK_SKIP_DEF_UNIPRO_TIMEOUT_SETTING,
+	.opts			= EXYNOS_UFS_OPT_HAS_APB_CLK_CTRL |
+				  EXYNOS_UFS_OPT_BROKEN_AUTO_CLK_CTRL |
+				  EXYNOS_UFS_OPT_BROKEN_RX_SEL_IDX |
+				  EXYNOS_UFS_OPT_SKIP_CONNECTION_ESTAB |
+				  EXYNOS_UFS_OPT_USE_SW_HIBERN8_TIMER |
+				  EXYNOS_UFS_OPT_SMU_SMC,
+	.pre_link		= exynos7_ufs_pre_link,
+	.post_link		= exynos7_ufs_post_link,
+	.pre_pwr_change		= exynos7_ufs_pre_pwr_change,
+	.post_pwr_change	= exynos7_ufs_post_pwr_change,
+};
+
 static struct exynos_ufs_uic_attr gs101_uic_attr = {
 	.tx_trailingclks		= 0xff,
 	.pa_dbg_opt_suite1_val		= 0x90913C1C,
@@ -2314,6 +2394,8 @@ static const struct exynos_ufs_drv_data exynosautov920_ufs_drvs = {
 static const struct of_device_id exynos_ufs_of_match[] = {
 	{ .compatible = "google,gs101-ufs",
 	  .data	      = &gs101_ufs_drvs },
+	{ .compatible = "samsung,exynos7420-ufs",
+	  .data	      = &exynos7420_ufs_drvs },
 	{ .compatible = "samsung,exynos7-ufs",
 	  .data	      = &exynos_ufs_drvs },
 	{ .compatible = "samsung,exynosautov9-ufs",
