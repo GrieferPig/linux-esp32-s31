@@ -65,6 +65,16 @@ config LEDS_LP5860_SPI
 	  To compile this driver as a module, choose M here: the
 	  module will be called leds-lp5860-spi.
 
+config LEDS_MAX77843
+	tristate "LED support for Maxim MAX77843"
+	depends on MFD_MAX77843
+	help
+	  This option enables support for the RGB LED of the Maxim MAX77843
+	  companion chip, the notification LED of the Samsung Galaxy S6.
+
+	  To compile this driver as a module, choose M here: the module will
+	  be called leds-max77843.
+
 config LEDS_NCP5623
 	tristate "LED support for NCP5623"
 	depends on I2C

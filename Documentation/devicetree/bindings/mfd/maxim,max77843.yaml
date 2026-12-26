@@ -27,6 +27,9 @@ properties:
   reg:
     maxItems: 1
 
+  charger:
+    $ref: /schemas/power/supply/maxim,max77843-charger.yaml
+
   extcon:
     $ref: /schemas/extcon/maxim,max77843.yaml
 
@@ -47,6 +50,9 @@ properties:
       - compatible
       - haptic-supply
       - pwms
+
+  multi-led:
+    $ref: /schemas/leds/maxim,max77843-led.yaml
 
   regulators:
     $ref: /schemas/regulator/maxim,max77843.yaml
