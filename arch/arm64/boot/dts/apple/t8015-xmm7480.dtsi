@@ -5,6 +5,10 @@
  */
 
 / {
+	aliases {
+		serial2 = &serial2;
+	};
+
 	vbat: regulator-vbat {
 		compatible = "regulator-fixed";
 		regulator-name = "vbat";
@@ -59,5 +63,31 @@
 &pinctrl_ap {
 	baseband_clkreq: baseband-clkreq-pins {
 		pinmux = <APPLE_PINMUX(162, 1)>;
+	};
+
+	gnss_uart2_pins: gnss-uart2-pins {
+		pinmux = <APPLE_PINMUX(17, 1)>,
+			 <APPLE_PINMUX(18, 1)>,
+			 <APPLE_PINMUX(19, 1)>,
+			 <APPLE_PINMUX(20, 1)>;
+	};
+};
+
+/*
+ * The Intel variants have a separate Broadcom receiver on UART2.
+ * The receiver runs with nSTANDBY high. Its time-mark line is
+ * shared with baseband time sync.
+ */
+&serial2 {
+	pinctrl-0 = <&gnss_uart2_pins>;
+	pinctrl-names = "default";
+	uart-has-rtscts;
+	status = "okay";
+
+	gnss {
+		compatible = "brcm,bcm4773";
+		current-speed = <921600>;
+		enable-gpios = <&smc_gpio 7 GPIO_ACTIVE_HIGH>;
+		device-wakeup-gpios = <&pinctrl_ap 0 GPIO_ACTIVE_HIGH>;
 	};
 };

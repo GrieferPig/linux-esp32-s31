@@ -482,6 +482,19 @@
 			status = "disabled";
 		};
 
+		serial2: serial@22e608000 {
+			compatible = "apple,t8015-uart", "apple,t8010-uart",
+				     "apple,s5l-uart";
+			reg = <0x2 0x2e608000 0x0 0x4000>;
+			reg-io-width = <4>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 284 IRQ_TYPE_LEVEL_HIGH>;
+			clocks = <&clkref>, <&clkref>;
+			clock-names = "uart", "clk_uart_baud0";
+			power-domains = <&ps_uart2>;
+			status = "disabled";
+		};
+
 		bus@230000000 {
 			compatible = "apple,t8015-usb-complex", "simple-pm-bus";
 			#address-cells = <2>;
