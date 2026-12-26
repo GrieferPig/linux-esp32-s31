@@ -23,9 +23,11 @@
 
 #include "esp32p4-dsi.h"
 
-#define P4_FB_WIDTH 720U
-#define P4_FB_HEIGHT 1280U
-#define P4_FB_STRIDE 1440U
+/* Single instance: geometry comes from the DT node (720x1280 or 1024x600). */
+static u32 p4_fb_width = 720U, p4_fb_height = 1280U;
+#define P4_FB_WIDTH p4_fb_width
+#define P4_FB_HEIGHT p4_fb_height
+#define P4_FB_STRIDE (p4_fb_width * 2U)
 #define P4_FB_SIZE (P4_FB_WIDTH * P4_FB_HEIGHT * 2U)
 #define P4_FB_CHUNK ESP32P4_CACHE_CHUNK
 #define P4_FB_COMPAT "espressif,esp32p4-idf-framebuffer"
@@ -335,8 +337,9 @@ static int p4_fb_probe(struct platform_device *pdev)
 		dev_err(&pdev->dev, "node is missing framebuffer geometry\n");
 		return -EINVAL;
 	}
-	if (width != P4_FB_WIDTH || height != P4_FB_HEIGHT ||
-	    stride != P4_FB_STRIDE || strcmp(format, "r5g6b5")) {
+	if (!((width == 720 && height == 1280) ||
+	      (width == 1024 && height == 600)) ||
+	    stride != width * 2 || strcmp(format, "r5g6b5")) {
 		dev_err(&pdev->dev, "unexpected geometry: %ux%u stride %u %s\n",
 			width, height, stride, format);
 		return -EINVAL;
@@ -346,6 +349,8 @@ static int p4_fb_probe(struct platform_device *pdev)
 			interrupts[0], interrupts[1]);
 		return -EINVAL;
 	}
+	p4_fb_width = width;
+	p4_fb_height = height;
 	info = framebuffer_alloc(sizeof(*fb), &pdev->dev);
 	if (!info)
 		return -ENOMEM;
