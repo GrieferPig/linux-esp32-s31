@@ -783,6 +783,14 @@ config CHARGER_MAX77693
 	help
 	  Say Y to enable support for the Maxim MAX77693 battery charger.
 
+config CHARGER_MAX77843
+	tristate "Maxim MAX77843 battery charger driver"
+	depends on MFD_MAX77843 && IIO
+	depends on EXTCON || !EXTCON
+	help
+	  Say Y to enable support for the battery charger of the Maxim MAX77843
+	  companion PMIC, found in the Samsung Galaxy S6.
+
 config CHARGER_MAX77705
 	tristate "Maxim MAX77705 battery charger driver"
 	depends on MFD_MAX77705

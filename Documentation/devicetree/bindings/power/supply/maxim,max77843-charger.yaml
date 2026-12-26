@@ -1,0 +1,53 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/power/supply/maxim,max77843-charger.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Maxim MAX77843 battery charger
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description:
+  The battery charger of the MAX77843 companion PMIC. It does not know the
+  battery's temperature, which comes from a sensor of the board.
+
+allOf:
+  - $ref: power-supply.yaml#
+
+properties:
+  compatible:
+    const: maxim,max77843-charger
+
+  extcon:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: The USB switch, which tells a charger from a computer.
+
+  io-channels:
+    items:
+      - description: Battery temperature
+
+  io-channel-names:
+    items:
+      - const: battery-temp
+
+  monitored-battery: true
+
+required:
+  - compatible
+  - io-channels
+  - io-channel-names
+  - monitored-battery
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    charger {
+        compatible = "maxim,max77843-charger";
+        extcon = <&muic>;
+        monitored-battery = <&battery>;
+        io-channels = <&battery_temp>;
+        io-channel-names = "battery-temp";
+    };
