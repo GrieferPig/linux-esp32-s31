@@ -444,7 +444,6 @@ struct apple_z2 {
 	u8 *rx_buf;
 	size_t rx_buf_size;
 	u16 max_packet_size;	/* DeviceInfo's runtime window, J171a */
-	bool runtime_resync;	/* J171a: query the result length twice */
 };
 
 static bool apple_z2_uses_ipad_protocol(const struct apple_z2 *z2)
@@ -1377,7 +1376,7 @@ static int apple_z2_j171a_result_length(struct apple_z2 *z2, size_t *wire_len)
 static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 {
 	struct spi_transfer xfer = { };
-	unsigned int queries = z2->runtime_resync ? 2 : 1;
+	bool resynced = false;
 	size_t pkt_len;
 	u16 payload_len;
 	u8 counter;
@@ -1386,30 +1385,31 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	z2->runtime_frame_valid = false;
 	z2->runtime_queue_empty = false;
 	counter = z2->index_parity + 1;
-	do {
-		memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
-		memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
-		z2->tx_buf[0] = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
-		z2->tx_buf[1] = counter;
-		apple_z2_z2_checksum(z2->tx_buf, APPLE_Z2_CMD_SIZE);
-		xfer.tx_buf = z2->tx_buf;
-		xfer.rx_buf = z2->rx_buf;
-		xfer.len = APPLE_Z2_CMD_SIZE;
-		error = apple_z2_spi_transfer(z2, &xfer, 1);
-		if (error)
-			return error;
-		apple_z2_post_z2_xfer_delay(z2);
-		error = apple_z2_j171a_result_length(z2, &pkt_len);
-		if (error)
-			return error;
-	} while (--queries);
+	memset(z2->tx_buf, 0, APPLE_Z2_CMD_SIZE);
+	memset(z2->rx_buf, 0, APPLE_Z2_CMD_SIZE);
+	z2->tx_buf[0] = APPLE_Z2_CMD_READ_INTERRUPT_DATA;
+	z2->tx_buf[1] = counter;
+	apple_z2_z2_checksum(z2->tx_buf, APPLE_Z2_CMD_SIZE);
+	xfer.tx_buf = z2->tx_buf;
+	xfer.rx_buf = z2->rx_buf;
+	xfer.len = APPLE_Z2_CMD_SIZE;
+	error = apple_z2_spi_transfer(z2, &xfer, 1);
+	if (error)
+		return error;
+	apple_z2_post_z2_xfer_delay(z2);
+	error = apple_z2_j171a_result_length(z2, &pkt_len);
+	if (error)
+		return error;
 
 	/*
 	 * An idle reply opens a data phase too. Without it the controller
 	 * takes the next length request as that data phase, and stays a
 	 * transfer ahead: it answers the requests after it with zeros or
 	 * with the frame itself, and touch is dead until the next boot.
+	 * Any valid length reply opens its data phase, so never ask for the
+	 * length twice before clocking it.
 	 */
+data_phase:
 	memset(z2->rx_buf, 0xa5, pkt_len);
 	xfer.tx_buf = z2->rx_buf;
 	xfer.rx_buf = z2->rx_buf;
@@ -1417,6 +1417,31 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	error = apple_z2_spi_transfer(z2, &xfer, 1);
 	if (error)
 		return error;
+	apple_z2_post_z2_xfer_delay(z2);
+
+	/*
+	 * A length header answering the data phase means the controller and
+	 * this driver are a transfer apart. Take it as the next frame's
+	 * header and clock that frame, as the J71b path does. An idle data
+	 * phase is only five bytes, too short to validate as a header.
+	 */
+	if (pkt_len >= APPLE_Z2_CMD_SIZE &&
+	    z2->rx_buf[0] == APPLE_Z2_REPLY_INTERRUPT_DATA &&
+	    apple_z2_z2_checksum_valid(z2->rx_buf, APPLE_Z2_CMD_SIZE)) {
+		u16 pending = get_unaligned_le16(z2->rx_buf + 1);
+		size_t next_len = (size_t)pending + 5;
+
+		if (resynced)
+			return -EPROTO;
+		if (next_len > z2->max_packet_size || next_len > z2->rx_buf_size)
+			return -EMSGSIZE;
+		resynced = true;
+		pkt_len = next_len;
+		dev_dbg(&z2->spidev->dev,
+			"header in the data phase (%u bytes pending): resynchronising\n",
+			pending);
+		goto data_phase;
+	}
 
 	if (pkt_len == 5) {
 		/* iOS accepts an idle reply and moves on to the other tag. */
@@ -1435,7 +1460,7 @@ static int apple_z2_j171a_read_packet_once(struct apple_z2 *z2)
 	return 0;
 }
 
-/* iOS retries a rejected result up to five times, asking the length twice. */
+/* iOS retries a rejected result up to five times. */
 static int apple_z2_j171a_read_packet(struct apple_z2 *z2)
 {
 	unsigned int attempt;
@@ -1445,11 +1470,8 @@ static int apple_z2_j171a_read_packet(struct apple_z2 *z2)
 		if (attempt)
 			usleep_range(1000, 1100);
 		error = apple_z2_j171a_read_packet_once(z2);
-		if (!error) {
-			z2->runtime_resync = false;
+		if (!error)
 			return 0;
-		}
-		z2->runtime_resync = true;
 	}
 	dev_warn_ratelimited(&z2->spidev->dev,
 			     "result read failed after %u attempts: %d\n",
@@ -1800,7 +1822,6 @@ static void apple_z2_reset_protocol(struct apple_z2 *z2)
 	z2->runtime_frame_valid = false;
 	z2->surface_descriptor_valid = false;
 	z2->control_reads = 0;
-	z2->runtime_resync = false;
 }
 
 static int apple_z2_advance_protocol(struct apple_z2 *z2,
@@ -5349,7 +5370,6 @@ static int apple_z2_upload_firmware(struct apple_z2 *z2)
 		 * any report queued after that is a new edge on an armed pin.
 		 * The interrupt thread waits for io_lock meanwhile.
 		 */
-		z2->runtime_resync = true;
 		z2->booted = true;
 		if (z2->upload_irq_masked) {
 			z2->upload_irq_masked = false;
