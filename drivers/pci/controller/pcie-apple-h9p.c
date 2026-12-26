@@ -937,6 +937,11 @@ enum apple_h9p_port_result {
  *                  and before (re)initializing the NVMMU, in iOS's S8003 order
  * @nvmmu_optional: an NVMMU that can't be set up only disables storage
  * @j172_bridge_quirk: replay J172 firmware's bridge transactions on port 3
+ * @l1ss_enable: use the L1 PM substates and clock PM on the endpoint ports
+ * @ltr_max_latency: LTR Max Snoop and No-Snoop Latency of the endpoints, in the
+ *                   format of the register (optional)
+ * @ltr_l1_2_threshold: LTR_L1.2_THRESHOLD of the links, as in L1 PM Substates
+ *                      Control 1 (optional)
  */
 struct apple_s800x_regs {
 	u32 stat;
@@ -979,6 +984,8 @@ struct apple_h9p_hw {
 	bool nvmmu_optional;
 	bool j172_bridge_quirk;
 	bool l1ss_enable;
+	u16 ltr_max_latency;
+	u32 ltr_l1_2_threshold;
 };
 
 struct apple_h9p_pcie {
@@ -4348,6 +4355,43 @@ struct apple_h9p_aspm_ctx {
 	int only_port;
 };
 
+/*
+ * The PCI core derives the threshold from the time the link needs to enter
+ * and leave L1.2. iOS uses a longer one, so that an endpoint in use stays out
+ * of L1.2. L1.2 has to be off while the threshold changes, in the endpoint
+ * first (PCIe r6.0, sec 5.5.4).
+ */
+static void apple_h9p_set_l1_2_threshold(struct pci_dev *rp,
+					 struct pci_dev *pdev, u32 threshold)
+{
+	const u32 mask = PCI_L1SS_CTL1_LTR_L12_TH_VALUE |
+			 PCI_L1SS_CTL1_LTR_L12_TH_SCALE;
+	u32 rp_ctl1, ep_ctl1;
+
+	if (!threshold || !rp->l1ss || !pdev->l1ss)
+		return;
+
+	pci_read_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1, &rp_ctl1);
+	pci_read_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1, &ep_ctl1);
+
+	pci_write_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1,
+			       ep_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+	pci_write_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1,
+			       rp_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+
+	rp_ctl1 = (rp_ctl1 & ~mask) | threshold;
+	ep_ctl1 = (ep_ctl1 & ~mask) | threshold;
+	pci_write_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1,
+			       rp_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+	pci_write_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1,
+			       ep_ctl1 & ~PCI_L1SS_CTL1_L1_2_MASK);
+
+	if ((rp_ctl1 | ep_ctl1) & PCI_L1SS_CTL1_L1_2_MASK) {
+		pci_write_config_dword(rp, rp->l1ss + PCI_L1SS_CTL1, rp_ctl1);
+		pci_write_config_dword(pdev, pdev->l1ss + PCI_L1SS_CTL1, ep_ctl1);
+	}
+}
+
 static int apple_h9p_enable_aspm(struct pci_dev *pdev, void *data)
 {
 	struct apple_h9p_aspm_ctx *ctx = data;
@@ -4383,6 +4427,7 @@ static int apple_h9p_enable_aspm(struct pci_dev *pdev, void *data)
 	 */
 	if (pci_set_power_state_locked(pdev, PCI_D0))
 		return 0;
+	apple_h9p_set_l1_2_threshold(rp, pdev, pcie->hw->ltr_l1_2_threshold);
 	pci_enable_link_state_locked(pdev, PCIE_LINK_STATE_ALL);
 	return 0;
 }
@@ -4822,6 +4867,37 @@ static const struct pci_ecam_ops apple_h9p_pcie_ecam_ops = {
 		.write = apple_h9p_pcie_config_write,
 	},
 };
+
+/*
+ * No firmware tells the endpoints how much latency the platform puts up with.
+ * Left at zero, an endpoint may not report that it tolerates any, although
+ * L1.2 depends on these reports, and a quirk keeps the Intel modems out of
+ * L1.2. Give the endpoints what iOS gives them, before the PCI core enables
+ * LTR.
+ */
+static void apple_h9p_set_ltr_max_latency(struct pci_dev *pdev)
+{
+	struct apple_h9p_pcie *pcie;
+	struct pci_config_window *cfg;
+	u16 ltr;
+
+	if (pdev->bus->ops != &apple_h9p_pcie_ecam_ops.pci_ops ||
+	    pci_pcie_type(pdev) != PCI_EXP_TYPE_ENDPOINT)
+		return;
+
+	cfg = pdev->bus->sysdata;
+	pcie = apple_h9p_pcie_lookup(cfg->parent);
+	if (!pcie || !pcie->hw->ltr_max_latency)
+		return;
+
+	/* One dword, max snoop below max no-snoop latency */
+	ltr = pci_find_ext_capability(pdev, PCI_EXT_CAP_ID_LTR);
+	if (ltr)
+		pci_write_config_dword(pdev, ltr + PCI_LTR_MAX_SNOOP_LAT,
+				       (u32)pcie->hw->ltr_max_latency << 16 |
+				       pcie->hw->ltr_max_latency);
+}
+DECLARE_PCI_FIXUP_EARLY(PCI_ANY_ID, PCI_ANY_ID, apple_h9p_set_ltr_max_latency);
 
 static int apple_h9p_pcie_map_resources(struct platform_device *pdev,
 					struct apple_h9p_pcie *pcie)
@@ -5290,6 +5366,11 @@ static const struct apple_h9p_hw apple_h9p_hw_t8015 = {
 	.has_phy = true,
 	.has_phy_ip = true,
 	.l1ss_enable = true,
+	/* The ADT's pci-max-latency and pci-l1pm-control, modem and Wi-Fi alike */
+	.ltr_max_latency = 0x1008,	/* 8 x 1048576 ns */
+	.ltr_l1_2_threshold =
+		FIELD_PREP_CONST(PCI_L1SS_CTL1_LTR_L12_TH_SCALE, 2) |
+		FIELD_PREP_CONST(PCI_L1SS_CTL1_LTR_L12_TH_VALUE, 85), /* x 1024 ns */
 	.phy_tunables = H9P_TUNABLES(t8015_phy_tunables),
 	.common_tunables = H9P_TUNABLES(t8015_rc_common_tunables),
 	.config_tunables = H9P_TUNABLES(t8015_config_tunables),
