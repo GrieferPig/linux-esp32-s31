@@ -851,9 +851,6 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 		return -ENOMEM;
 	muxed_data->nr_banks = muxed_banks;
 
-	irq_set_chained_handler_and_data(irq, exynos_irq_demux_eint16_31,
-					 muxed_data);
-
 	bank = d->pin_banks;
 	idx = 0;
 	for (i = 0; i < d->nr_banks; ++i, ++bank) {
@@ -862,6 +859,9 @@ __init int exynos_eint_wkup_init(struct samsung_pinctrl_drv_data *d)
 
 		muxed_data->banks[idx++] = bank;
 	}
+
+	irq_set_chained_handler_and_data(irq, exynos_irq_demux_eint16_31,
+					 muxed_data);
 
 	return 0;
 }
