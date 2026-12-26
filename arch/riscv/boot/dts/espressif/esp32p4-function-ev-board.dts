@@ -1,0 +1,114 @@
+// SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+/*
+ * Espressif ESP32-P4-Function-EV-Board (v1.4) with the bundled 7-inch
+ * EK79007 1024x600 MIPI-DSI panel. Tested on ESP32-P4NRW32 silicon rev v1.0.
+ *
+ * Board wiring from the esp-bsp esp32_p4_function_ev_board component:
+ * UART0 via CP2102N, IP101 RMII PHY at MDIO address 1 (reset GPIO51),
+ * LCD reset GPIO27, LCD backlight GPIO26, USB 2.0 HS OTG port.
+ */
+#include <dt-bindings/gpio/gpio.h>
+#include <dt-bindings/clock/esp32p4-peripheral-clock.h>
+
+/dts-v1/;
+#include "esp32p4-generic.dtsi"
+
+/ {
+	model = "Espressif ESP32-P4-Function-EV-Board";
+	compatible = "espressif,esp32p4-function-ev-board",
+		     "espressif,esp32p4-generic", "espressif,esp32p4";
+
+	aliases {
+		ethernet0 = &emac;
+	};
+
+	chosen {
+		/* UART0 is wired to the on-board CP2102N; USB-Serial-JTAG is not. */
+		stdout-path = "serial0:115200n8";
+		bootargs = "slub_max_order=0 console=tty0 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
+
+		p4_fb: framebuffer {
+			compatible = "espressif,esp32p4-idf-framebuffer";
+			espressif,panel = "ek79007-1024x600";
+			interrupt-parent = <0x01>;
+			interrupts = <0x18 0x04>;
+			status = "okay";
+			format = "r5g6b5";
+			width = <1024>;
+			height = <600>;
+			stride = <2048>;
+			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
+				 <&periphclk ESP32P4_CLK_VDMA>,
+				 <&periphclk ESP32P4_CLK_DSI_PHY>,
+				 <&periphclk ESP32P4_CLK_DSI_DPI>;
+			clock-names = "bus", "vdma", "phy", "dpi";
+			/* PHY 20 MHz; DPI 240 MHz / 5 = 48 MHz (IDF asks for 52). */
+			assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
+					  <&periphclk ESP32P4_CLK_DSI_DPI>;
+			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
+						 <&periphclk ESP32P4_CLK_PLL_F240M>;
+			assigned-clock-rates = <0>, <48000000>;
+			reset-gpios = <&p4_pinctrl 27 GPIO_ACTIVE_LOW>;
+			backlight = <&panel_backlight>;
+		};
+	};
+
+	panel_backlight: backlight {
+		compatible = "gpio-backlight";
+		gpios = <&p4_pinctrl 26 GPIO_ACTIVE_HIGH>;
+		default-on;
+	};
+
+	rmii_ref: clock-50m {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <50000000>;
+	};
+};
+
+/* TRM ch.9 HP L2MEM: EMAC descriptors, as on the Waveshare WIFI6-DEV-KIT. */
+&{/reserved-memory} {
+	emac_dma: dma-pool@8ff04000 {
+		compatible = "shared-dma-pool";
+		reg = <0x8ff04000 0x30000>;
+		no-map;
+		espressif,esp32p4-dma-sram;
+	};
+};
+
+&{/soc} {
+	dma-ranges = ESP32P4_SOC_DMA_RANGES,
+		     <0x4ff04000 0x8ff04000 0x30000>;
+};
+
+&periphclk {
+	clocks = <&xtal>, <&rmii_ref>;
+	clock-names = "xtal", "rmii-ref";
+};
+
+&emac {
+	memory-region = <&emac_dma>;
+	phy-handle = <&ip101>;
+	status = "okay";
+
+	mdio {
+		compatible = "snps,dwmac-mdio";
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		ip101: ethernet-phy@1 {
+			reg = <1>;
+			reset-gpios = <&p4_pinctrl 51 GPIO_ACTIVE_LOW>;
+			reset-assert-us = <10000>;
+			reset-deassert-us = <30000>;
+		};
+	};
+};
+
+&usb_phy {
+	status = "okay";
+};
+
+&usbhs {
+	status = "okay";
+};
