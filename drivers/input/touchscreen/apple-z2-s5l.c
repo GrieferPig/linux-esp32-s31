@@ -1614,6 +1614,50 @@ failed:
 	}
 }
 
+/* Stop the controller and take its power away.  Under input_dev->mutex. */
+static void hx_touch_stop(struct hx_touch_data *hxt)
+{
+	mutex_lock(&hxt->mutex);
+	WRITE_ONCE(hxt->suspended, true);
+	hx_touch_lift_all(hxt);
+	mutex_unlock(&hxt->mutex);
+
+	cancel_delayed_work_sync(&hxt->boot_work);
+	if (hxt->powered)
+		hx_touch_power_off(hxt);
+	cancel_delayed_work_sync(&hxt->lost_work);
+	cancel_work_sync(&hxt->drain_work);
+	cancel_delayed_work_sync(&hxt->boot_work);
+}
+
+/* Power and boot it again, from work: that takes about a second. */
+static void hx_touch_start(struct hx_touch_data *hxt)
+{
+	mutex_lock(&hxt->mutex);
+	WRITE_ONCE(hxt->suspended, false);
+	hxt->recovering = false;
+	mutex_unlock(&hxt->mutex);
+
+	if (!READ_ONCE(hxt->removed))
+		schedule_delayed_work(&hxt->boot_work, 0);
+}
+
+/*
+ * The controller is on only while something listens: from the first open to the
+ * last close, and not while the device is inhibited (its sysfs "inhibited"),
+ * which is how userspace turns it off along with the screen.
+ */
+static int hx_touch_open(struct input_dev *input)
+{
+	hx_touch_start(input_get_drvdata(input));
+	return 0;
+}
+
+static void hx_touch_close(struct input_dev *input)
+{
+	hx_touch_stop(input_get_drvdata(input));
+}
+
 static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
 {
     struct device *dev = &hxt->spi->dev;
@@ -1653,6 +1697,11 @@ static int hx_touch_spi_create_touch_input(struct hx_touch_data *hxt)
     input->id.vendor = 0x05ac;
     input->id.product = 0x0001;
     input->id.version = 0x0000;
+    input_set_drvdata(input, hxt);
+    if (hxt->firmware_name) {
+        input->open = hx_touch_open;
+        input->close = hx_touch_close;
+    }
 
     ret = input_register_device(input);
     if(ret) {
@@ -1814,19 +1863,9 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     gpiod_direction_output(hxt->gpiod_reset, 0);
     gpiod_direction_output(hxt->gpiod_cs, 0);
 
-    ret = hx_touch_spi_create_touch_input(hxt);
-    if(ret)
-        return ret;
-
-    ret = hx_touch_debugfs_init(hxt);
-    if(ret)
-        return ret;
-
     INIT_DELAYED_WORK(&hxt->lost_work, hx_touch_lost_work);
     INIT_WORK(&hxt->drain_work, hx_touch_drain_work);
-    ret = devm_add_action_or_reset(&spi->dev, hx_touch_cancel_lost, hxt);
-    if(ret)
-        return ret;
+    INIT_DELAYED_WORK(&hxt->boot_work, hx_touch_boot_work);
 
     ret = devm_request_threaded_irq(&spi->dev, hxt->virq, NULL, hx_touch_irq_handler,
                                     IRQF_TRIGGER_FALLING | IRQF_ONESHOT | IRQF_NO_AUTOEN,
@@ -1834,9 +1873,22 @@ static int hx_touch_spi_probe(struct spi_device *spi)
     if(ret)
         return ret;
 
+    /* Off until the first open, which may come as soon as it is registered. */
+    if (hxt->firmware_name)
+        hxt->suspended = true;
+    ret = hx_touch_spi_create_touch_input(hxt);
+    if(ret)
+        return ret;
+
+    ret = devm_add_action_or_reset(&spi->dev, hx_touch_cancel_lost, hxt);
+    if(ret)
+        return ret;
+
+    ret = hx_touch_debugfs_init(hxt);
+    if(ret)
+        return ret;
+
     if (hxt->firmware_name) {
-        INIT_DELAYED_WORK(&hxt->boot_work, hx_touch_boot_work);
-        schedule_delayed_work(&hxt->boot_work, 0);
         return 0;
     }
 
@@ -1923,17 +1975,9 @@ static int hx_touch_suspend(struct device *dev)
 	if (!hxt->firmware_name)
 		return 0;
 
-	mutex_lock(&hxt->mutex);
-	WRITE_ONCE(hxt->suspended, true);
-	hx_touch_lift_all(hxt);
-	mutex_unlock(&hxt->mutex);
-
-	cancel_delayed_work_sync(&hxt->boot_work);
-	if (hxt->powered)
-		hx_touch_power_off(hxt);
-	cancel_delayed_work_sync(&hxt->lost_work);
-	cancel_work_sync(&hxt->drain_work);
-	cancel_delayed_work_sync(&hxt->boot_work);
+	guard(mutex)(&hxt->input_dev->mutex);
+	if (input_device_enabled(hxt->input_dev))
+		hx_touch_stop(hxt);
 	return 0;
 }
 
@@ -1944,13 +1988,9 @@ static int hx_touch_resume(struct device *dev)
 	if (!hxt->firmware_name)
 		return 0;
 
-	mutex_lock(&hxt->mutex);
-	WRITE_ONCE(hxt->suspended, false);
-	hxt->recovering = false;
-	mutex_unlock(&hxt->mutex);
-
-	if (!READ_ONCE(hxt->removed))
-		schedule_delayed_work(&hxt->boot_work, 0);
+	guard(mutex)(&hxt->input_dev->mutex);
+	if (input_device_enabled(hxt->input_dev))
+		hx_touch_start(hxt);
 	return 0;
 }
 
