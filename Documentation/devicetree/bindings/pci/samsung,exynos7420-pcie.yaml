@@ -1,0 +1,100 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/pci/samsung,exynos7420-pcie.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Samsung Exynos 7420 PCIe host controller
+
+maintainers:
+  - Henrik Klee <henrik@goat-code.com>
+
+description: A Synopsys DesignWare PCIe root complex with Samsung's combo PHY.
+
+allOf:
+  - $ref: /schemas/pci/snps,dw-pcie.yaml#
+
+properties:
+  compatible:
+    const: samsung,exynos7420-pcie
+
+  reg:
+    items:
+      - description: DesignWare registers
+      - description: Samsung's link control (ELBI)
+      - description: PHY
+      - description: PHY reference clock and reset, in the system registers
+      - description: PHY isolation, in the PMU
+      - description: PHY clock gate, in CMU_FSYS1
+      - description: PHY's PCS
+      - description: Controller's clock gates, in CMU_FSYS1
+      - description: Configuration space
+
+  reg-names:
+    items:
+      - const: dbi
+      - const: elbi
+      - const: phy
+      - const: block
+      - const: pmu
+      - const: cmu
+      - const: phy_pcs
+      - const: gates
+      - const: config
+
+  interrupts:
+    maxItems: 1
+
+  num-lanes:
+    const: 1
+
+  perst-gpios:
+    maxItems: 1
+
+  wl-en-gpios:
+    maxItems: 1
+    description: Turns on the Wi-Fi module behind the port.
+
+required:
+  - compatible
+  - reg
+  - reg-names
+  - interrupts
+  - num-lanes
+  - perst-gpios
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    #include <dt-bindings/gpio/gpio.h>
+    #include <dt-bindings/interrupt-controller/arm-gic.h>
+
+    soc {
+        #address-cells = <2>;
+        #size-cells = <2>;
+
+        pcie@157b0000 {
+            compatible = "samsung,exynos7420-pcie";
+            reg = <0x0 0x157b0000 0x0 0x1000>,
+                  <0x0 0x15660000 0x0 0x1000>,
+                  <0x0 0x15630000 0x0 0x1000>,
+                  <0x0 0x1005265c 0x0 0x4>,
+                  <0x0 0x105c071c 0x0 0x4>,
+                  <0x0 0x156e0f00 0x0 0x4>,
+                  <0x0 0x156f00e4 0x0 0x4>,
+                  <0x0 0x156e0000 0x0 0xd00>,
+                  <0x0 0x1c000000 0x0 0x1000>;
+            reg-names = "dbi", "elbi", "phy", "block", "pmu", "cmu",
+                        "phy_pcs", "gates", "config";
+            #address-cells = <3>;
+            #size-cells = <2>;
+            device_type = "pci";
+            interrupts = <GIC_SPI 205 IRQ_TYPE_LEVEL_HIGH>;
+            bus-range = <0x0 0xff>;
+            num-lanes = <1>;
+            ranges = <0x82000000 0 0x1c011000 0 0x1c011000 0 0x03fef000>;
+            perst-gpios = <&gpg2 0 GPIO_ACTIVE_LOW>;
+            wl-en-gpios = <&gpf4 6 GPIO_ACTIVE_HIGH>;
+        };
+    };
