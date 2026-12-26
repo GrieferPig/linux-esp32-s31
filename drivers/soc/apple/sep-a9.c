@@ -1061,6 +1061,7 @@ struct sep_arts_save_state {
 	bool pending;
 	bool overflow;
 	bool reply_attempted;
+	bool reply_in_flight;
 	bool replied;
 	bool aborted;
 	int reply_ret;
@@ -1092,6 +1093,16 @@ static int sep_arts_save_capture(struct sep_arts_save_state *state, u64 request,
 		state->faults++;
 		return -EOVERFLOW;
 	}
+	/*
+	 * A new SAVE arriving while reply N is in flight proves the SEP
+	 * already consumed reply N: complete reply N cleanly before capturing
+	 * generation N+1.
+	 */
+	if (state->reply_in_flight) {
+		state->reply_in_flight = false;
+		state->replied = true;
+		state->stored = 0;
+	}
 	if (state->pending && !state->replied) {
 		state->faults++;
 		state->overflow = true;
@@ -1104,6 +1115,7 @@ static int sep_arts_save_capture(struct sep_arts_save_state *state, u64 request,
 	state->pending = true;
 	state->replied = false;
 	state->reply_attempted = false;
+	state->reply_in_flight = false;
 	if (state->stored >= SEP_ARTS_SAVE_SLOTS) {
 		state->faults++;
 		state->overflow = true;
@@ -1182,21 +1194,189 @@ static int sep_arts_save_prepare_reply(struct sep_arts_save_state *state,
 	if (saved && (!record->valid || record->der_len < SEP_ARTS_DER_MIN ||
 		      record->der_len > SEP_ARTS_DER_MAX))
 		return -EBADMSG;
-	if (state->reply_attempted || state->replied)
+	if (state->reply_attempted || state->reply_in_flight || state->replied)
 		return -EALREADY;
 
 	*reply = sep_arts_save_reply_word(record->request, saved);
 	return 0;
 }
 
-static void sep_arts_save_mark_reply_sent(struct sep_arts_save_state *state,
-					  bool saved)
+static void sep_arts_save_mark_reply_started(struct sep_arts_save_state *state)
 {
-	/* Durable storage has the newest ART now: the retained copy is obsolete. */
+	state->reply_attempted = true;
+	state->reply_in_flight = true;
+}
+
+static void sep_arts_save_mark_reply_complete(struct sep_arts_save_state *state,
+					      bool saved)
+{
+	/* Durable storage has the newest ART now and the reply drained cleanly. */
 	if (saved)
 		state->stored = 0;
-	state->reply_attempted = true;
+	state->reply_in_flight = false;
 	state->replied = true;
+}
+
+/*
+ * Unconditional terminal abort latch used when a reply drain fails or
+ * shared-NVRAM mode faults: closes the traffic gate and blocks any future
+ * SAVE capture for the rest of the boot regardless of prior reply state.
+ */
+static void sep_arts_save_force_abort(struct sep_arts_save_state *state)
+{
+	state->pending = true;
+	state->aborted = true;
+	state->reply_attempted = true;
+	state->reply_in_flight = false;
+	state->replied = false;
+}
+
+/*
+ * Post-drain completion transition for one SAVE reply.
+ *
+ * Returns 0 if reply N drained cleanly (either completing generation N or
+ * observing a valid generation N+1 already captured because SEP consumed
+ * reply N). Returns a negative errno and latches terminal abort on drain
+ * timeout, overflow, malformed successor, or invariant mismatch.
+ */
+static int sep_arts_save_finish_reply(struct sep_arts_save_state *state,
+				      u32 answered_gen, bool saved,
+				      int drain_ret)
+{
+	state->reply_ret = drain_ret;
+	if (drain_ret) {
+		sep_arts_save_force_abort(state);
+		return drain_ret;
+	}
+	if (state->overflow) {
+		sep_arts_save_force_abort(state);
+		return -EOVERFLOW;
+	}
+	if (state->aborted)
+		return -ECANCELED;
+	if (state->count == answered_gen && state->reply_in_flight) {
+		sep_arts_save_mark_reply_complete(state, saved);
+		return 0;
+	}
+	if (state->count == answered_gen + 1U && !state->reply_in_flight &&
+	    state->pending && !state->replied && state->stored == 1U) {
+		if (!state->record[0].valid) {
+			sep_arts_save_force_abort(state);
+			return -EBADMSG;
+		}
+		return 0;
+	}
+	sep_arts_save_force_abort(state);
+	return -EIO;
+}
+
+static inline u32 sep_arts_le32(const u8 *p)
+{
+	return (u32)p[0] | ((u32)p[1] << 8) | ((u32)p[2] << 16) |
+	       ((u32)p[3] << 24);
+}
+
+static inline u64 sep_arts_le64(const u8 *p)
+{
+	return (u64)sep_arts_le32(p) | ((u64)sep_arts_le32(p + 4U) << 32);
+}
+
+static bool sep_arts_all_zero(const u8 *p, size_t n)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++) {
+		if (p[i])
+			return false;
+	}
+	return true;
+}
+
+#define SEP_SKS_CLIENT_LINUX	0x4c494e5558534b53ULL /* 'LINUXSKS' */
+
+/*
+ * Strict SKS request payload validator for T7000 shared-NVRAM dual-boot mode:
+ * requires canonical 0x50-byte header with zero flags/reserved bytes
+ * (0x20..0x53), pinned client IDs, and exact no-passcode system-keybag body
+ * shapes so passcode transitions (which move c2), side-state framing tricks,
+ * or arbitrary bags cannot reach the SEP even from a privileged caller.
+ */
+static bool sep_t7000_shared_nvram_sks_req_allowed(u8 tag, const u8 *in,
+						   size_t in_len)
+{
+	const u8 *body;
+	size_t body_len;
+	u32 hdr_ver;
+
+	if (!in || in_len < 0x54U)
+		return false;
+	if (sep_arts_le32(in) != 0x50U)
+		return false;
+	hdr_ver = sep_arts_le32(in + 0x14U);
+	if (hdr_ver != 1U && hdr_ver != 2U)
+		return false;
+	/* Header flags and all reserved header bytes [0x20..0x53] must be 0. */
+	if (!sep_arts_all_zero(in + 0x20U, 0x54U - 0x20U))
+		return false;
+
+	body = in + 0x54U;
+	body_len = in_len - 0x54U;
+
+	switch (tag) {
+	case 0x4d: /* SKS_GET_CAPS */
+		return body_len == 16U && sep_arts_le32(body) == 0U &&
+		       sep_arts_le64(body + 4U) == 1ULL &&
+		       sep_arts_le32(body + 12U) == 0U;
+	case 0x2a: /* SKS_SET_ENV: version=1, mode=0, reason=0, rest zero */
+		return body_len == 16U + 0x40cU &&
+		       sep_arts_le32(body) == 0U &&
+		       sep_arts_le64(body + 4U) == 1ULL &&
+		       sep_arts_le32(body + 12U) == 0x40cU &&
+		       sep_arts_le32(body + 16U) == 1U &&
+		       sep_arts_all_zero(body + 20U, 0x40cU - 4U);
+	case 0x01: /* SKS_CREATE: system bag, empty secret, empty second */
+		return body_len == 28U && sep_arts_le32(body) == 1U &&
+		       sep_arts_le64(body + 4U) == SEP_SKS_CLIENT_LINUX &&
+		       sep_arts_le32(body + 12U) == 0x400000U &&
+		       (s32)sep_arts_le32(body + 16U) == -1 &&
+		       sep_arts_le32(body + 20U) == 0U &&
+		       sep_arts_le32(body + 24U) == 0U;
+	case 0x02: /* SKS_COPY */
+		return body_len == 16U && sep_arts_le32(body) == 0U &&
+		       sep_arts_le64(body + 4U) == SEP_SKS_CLIENT_LINUX &&
+		       (s32)sep_arts_le32(body + 12U) >= 1;
+	case 0x03: { /* SKS_LOAD: DATA-prefixed wrapped keybag */
+		u32 blob_len;
+		size_t pad;
+
+		if (body_len < 20U || sep_arts_le32(body) != 0U ||
+		    sep_arts_le64(body + 4U) != SEP_SKS_CLIENT_LINUX)
+			return false;
+		blob_len = sep_arts_le32(body + 12U);
+		if (blob_len < 4U || blob_len > body_len - 16U)
+			return false;
+		pad = (4U - (blob_len & 3U)) & 3U;
+		if (body_len != 16U + (size_t)blob_len + pad)
+			return false;
+		if (pad && !sep_arts_all_zero(body + 16U + blob_len, pad))
+			return false;
+		return memcmp(body + 16U, "DATA", 4U) == 0;
+	}
+	case 0x0d: /* SKS_SET_SYSTEM: handle >= 1, special == 0, empty secret */
+		return body_len == 24U && sep_arts_le32(body) == 0U &&
+		       sep_arts_le64(body + 4U) == SEP_SKS_CLIENT_LINUX &&
+		       (s32)sep_arts_le32(body + 12U) >= 1 &&
+		       (s32)sep_arts_le32(body + 16U) == 0 &&
+		       sep_arts_le32(body + 20U) == 0U;
+	case 0x04: /* SKS_CHANGE_LOCK: query-only (handle 0, state -1, empty secret) */
+		return body_len == 24U && sep_arts_le32(body) == 0U &&
+		       sep_arts_le64(body + 4U) == SEP_SKS_CLIENT_LINUX &&
+		       (s32)sep_arts_le32(body + 12U) == 0 &&
+		       (s32)sep_arts_le32(body + 16U) == -1 &&
+		       sep_arts_le32(body + 20U) == 0U;
+	default:
+		return false;
+	}
 }
 
 /*
@@ -1215,29 +1395,31 @@ static int sep_arts_save_abort(struct sep_arts_save_state *state,
 		return -ENODATA;
 	if (expected_gen && state->count != expected_gen)
 		return -ESTALE;
-	if (state->replied)
+	if (state->replied || state->reply_in_flight)
 		return -EALREADY;
 	state->aborted = true;
 	state->reply_attempted = true;
-	state->replied = true;
+	state->reply_in_flight = false;
+	state->replied = false;
 	return 0;
 }
 
 static bool sep_arts_save_blocks_timeout(const struct sep_arts_save_state *state)
 {
-	return state->pending && !state->replied;
+	return state->pending && !state->replied && !state->aborted;
 }
 
 /*
- * An unanswered SAVE holds every endpoint: the SEP waits for its reply before
- * any later request. The operator's reject reply releases that wait, so the
- * gate opens once replied is set without an abort. An abort deliberately
- * answers nothing and keeps the gate.
+ * An unanswered or in-flight SAVE holds every endpoint: the SEP waits for its
+ * reply to drain before any later request. An abort (or forced fault) keeps
+ * the gate closed for the rest of the boot.
  */
 static bool sep_arts_save_gates_traffic(const struct sep_arts_save_state *state)
 {
-	return READ_ONCE(state->pending) &&
-	       !(READ_ONCE(state->replied) && !READ_ONCE(state->aborted));
+	return READ_ONCE(state->overflow) ||
+	       (READ_ONCE(state->pending) &&
+		(!READ_ONCE(state->replied) || READ_ONCE(state->aborted) ||
+		 READ_ONCE(state->reply_in_flight)));
 }
 
 /* <<< SEP_ARTS_CORE_END */
@@ -1305,11 +1487,28 @@ struct sep_boot {
 	bool booted, discovered;
 };
 
+/*
+ * Off by default: allow opt-in T7000 shared-NVRAM ART persistence via the
+ * scoped kernel-only asp.c commit helper (no raw userspace NVRAM writes).
+ */
+static bool dualboot_nvram_art;
+module_param(dualboot_nvram_art, bool, 0444);
+MODULE_PARM_DESC(dualboot_nvram_art,
+		 "Allow opt-in T7000 shared-NVRAM ART mode via scoped asp commit (default: off)");
+
+enum sep_art_mode {
+	SEP_ART_MODE_NONE = 0,
+	SEP_ART_MODE_NO_IOS,
+	SEP_ART_MODE_SHARED_NVRAM,
+	SEP_ART_MODE_FAULTED,
+};
+
 struct sep_a9 {
 	const struct sep_soc_data *soc;
 	struct sep_boot *boot;		/* synchronous cold path, under cfg_lock */
 	int boot_result;		/* under lock */
 	bool boot_ok;			/* under lock */
+	bool boot_art_from_nvram;	/* under lock; true iff booted with USE_NVRAM_ART */
 	bool arts_manifest_ok;		/* under lock */
 	bool arts_loaded;		/* under lock */
 	/* Optional anti-replay token (NVRAM com.apple.System.sep.art), sent before the image. */
@@ -1331,8 +1530,23 @@ struct sep_a9 {
 
 	struct delayed_work poll;
 	struct work_struct xart_work;
+	struct work_struct arts_nvram_work;
+	struct work_struct arts_fault_uevent_work;
 	unsigned int poll_us;
 	bool running;
+
+	enum sep_art_mode art_mode;	/* under lock (and mirrored atomically) */
+	u32 nvram_commits;		/* under lock */
+	int nvram_last_err;		/* under lock */
+	u32 nvram_moved_mask;		/* under lock */
+	u32 nvram_last_stage;		/* under lock */
+	bool shared_sks_create_attempted; /* under cfg_lock + lock */
+	bool shared_sks_load_attempted;	/* under cfg_lock + lock */
+	bool shared_sks_system_attempted; /* under cfg_lock + lock */
+	bool shared_sks_created;	/* under cfg_lock + lock */
+	bool shared_sks_bag_prepared;	/* under cfg_lock + lock */
+	bool shared_sks_system_set;	/* under cfg_lock + lock */
+	bool shared_sbio_nocatacomb_sent; /* SEP-lifetime 0x2d one-shot */
 
 	/* Debug-only, per-boot xarm RAM responder.  No field is persistent. */
 	bool xart_enabled;		/* routing state, under lock */
@@ -1496,7 +1710,15 @@ static DECLARE_WAIT_QUEUE_HEAD(sep_ctrl_wq);
 static struct sep_a9 *sep_ctrl_sep;
 static struct sep_a9 *sep_a9_instance;
 static bool sep_a9_no_ios_flag;
+static bool sep_a9_shared_nvram_flag;
 static bool sep_a9_single_user_store;
+
+static bool sep_t7000_write_allowed(const struct sep_a9 *sep)
+{
+	enum sep_art_mode mode = READ_ONCE(sep->art_mode);
+
+	return mode == SEP_ART_MODE_NO_IOS || mode == SEP_ART_MODE_SHARED_NVRAM;
+}
 
 static void sep_wrap_snapshot(struct sep_a9 *sep, u32 *v)
 {
@@ -1832,8 +2054,17 @@ static void sep_arts_save_rx(struct sep_a9 *sep, u8 ep, u64 msg)
 	}
 	{
 		u32 prev_count = sep->arts_save.count;
+		enum sep_art_mode mode = sep->art_mode;
 		int ret;
 
+		if (mode == SEP_ART_MODE_FAULTED) {
+			sep->arts_save.faults++;
+			sep_arts_save_force_abort(&sep->arts_save);
+			dev_crit(sep->dev,
+				 "arts: SAVE received while FAULTED; ignoring and keeping gate closed\n");
+			wake_up_all(&sep_ctrl_wq);
+			return;
+		}
 		ret = sep_arts_save_capture(&sep->arts_save, msg, recv,
 					    recv_len,
 					    SEP_ARTS_SAVE_SLOTS *
@@ -1845,6 +2076,22 @@ static void sep_arts_save_rx(struct sep_a9 *sep, u8 ep, u64 msg)
 			dev_crit(sep->dev,
 				 "arts: SAVE request capture fault; stored=%u requests=%u, no reply sent\n",
 				 sep->arts_save.stored, sep->arts_save.count);
+			if (mode == SEP_ART_MODE_SHARED_NVRAM) {
+				WRITE_ONCE(sep->art_mode, SEP_ART_MODE_FAULTED);
+				WRITE_ONCE(sep_a9_shared_nvram_flag, false);
+				sep->nvram_last_err = ret;
+				sep->nvram_last_stage = APPLE_NVRAM_STAGE_PARSE_CAND;
+				sep_arts_save_force_abort(&sep->arts_save);
+				queue_work(system_wq, &sep->arts_fault_uevent_work);
+			}
+		} else if (mode == SEP_ART_MODE_SHARED_NVRAM) {
+			dev_info(sep->dev,
+				 "arts: SAVE %u captured (raw=%zu DER=%s/%zu); scheduling scoped NVRAM commit\n",
+				 sep->arts_save.count,
+				 sep->arts_save.record[0].raw_len,
+				 sep->arts_save.record[0].valid ? "valid" : "invalid",
+				 sep->arts_save.record[0].der_len);
+			queue_work(system_long_wq, &sep->arts_nvram_work);
 		} else {
 			dev_info(sep->dev,
 				 "arts: SAVE %u captured (raw=%zu DER=%s/%zu); awaiting durable export\n",
@@ -2852,7 +3099,9 @@ static int sep_gt_send_chunk(struct sep_a9 *sep, struct sep_ep *e,
 	}
 
 	mutex_lock(&sep->lock);
-	if (!sep->gt_active) {
+	if (sep->art_mode == SEP_ART_MODE_FAULTED) {
+		ret = -EIO;
+	} else if (!sep->gt_active) {
 		ret = -ECANCELED;
 	} else if (x->err) {
 		ret = x->err;
@@ -2876,6 +3125,9 @@ static int sep_gt_send_chunk(struct sep_a9 *sep, struct sep_ep *e,
 					 (unsigned long)e->send + staged);
 			if (consume_credit)
 				x->credit = false;
+			else if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM &&
+				 sep->gt_ep == sep->sbio_ep && x->cmd == 0x2d)
+				sep->shared_sbio_nocatacomb_sent = true;
 			writeq(sep_gt_word(sep->gt_ep, tag, x->cmd, seq),
 			       sep->mbox + SEP_MBOX_SND);
 			mb();
@@ -2919,7 +3171,9 @@ static int sep_gt_send_credit(struct sep_a9 *sep)
 	}
 
 	mutex_lock(&sep->lock);
-	if (!sep->gt_active) {
+	if (sep->art_mode == SEP_ART_MODE_FAULTED) {
+		ret = -EIO;
+	} else if (!sep->gt_active) {
 		ret = -ECANCELED;
 	} else if (x->err) {
 		ret = x->err;
@@ -2995,6 +3249,7 @@ static int sep_arts_wait_pending(struct sep_a9 *sep)
 
 			if (ret)
 				return ret;
+			msleep_interruptible(2);
 			continue;
 		}
 		if (signal_pending(current))
@@ -3048,17 +3303,67 @@ static bool sep_t7000_sbio_cmd_readonly(u8 cmd)
 }
 
 /*
+ * Positive SBIO command allowlist for T7000 shared-NVRAM dual-boot mode (Mode A):
+ * permits read-only/volatile queries, abort (0x05), live identity query (0x6e),
+ * session-only NoCatacomb (0x2d), ephemeral enrolment (0x03/0x08), and
+ * session-only identity delete (0x57, qualified on J97 with 0 ART SAVEs across
+ * 3->2->1->0, re-enrol, and 1->0).
+ * Unconditionally refuses catacomb load (0x55), export (0x56), confirm (0x0d),
+ * reset (0x3c), multi-user catacomb commands (0x6c/0x6d), and unknown opcodes
+ * to protect iPadOS c0.
+ */
+static bool sep_t7000_shared_nvram_sbio_allowed(u8 cmd)
+{
+	if (sep_t7000_sbio_cmd_readonly(cmd))
+		return true;
+	switch (cmd) {
+	case 0x03:
+	case 0x05:
+	case 0x08:
+	case 0x2d:
+	case 0x57:
+	case 0x6e:
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
+ * Positive SKS tag allowlist for T7000 shared-NVRAM dual-boot mode:
+ * permits only the exact keybag lifecycle tags used by Linux system-keybag
+ * bring-up (CREATE, COPY, LOAD, CHANGE_LOCK, SET_SYSTEM, SET_ENV, GET_CAPS).
+ */
+static bool sep_t7000_shared_nvram_sks_tag_allowed(u8 tag)
+{
+	switch (tag) {
+	case 0x01: /* SKS_CREATE */
+	case 0x02: /* SKS_COPY */
+	case 0x03: /* SKS_LOAD */
+	case 0x04: /* SKS_CHANGE_LOCK */
+	case 0x0d: /* SKS_SET_SYSTEM */
+	case 0x2a: /* SKS_SET_ENV */
+	case 0x4d: /* SKS_GET_CAPS */
+		return true;
+	default:
+		return false;
+	}
+}
+
+/*
  * Centralized endpoint/command safety policy shared by SKS ioctl and kernel
- * SBIO transfers. allow_readonly_sbio is false for SKS, whose payload byte 0
- * is not an SBIO command byte.
+ * SBIO transfers. allow_readonly_sbio is false for SKS, where cmd carries the
+ * SKS message tag rather than an SBIO command byte.
  */
 static int sep_ep_policy_check(struct sep_a9 *sep, u8 ep, bool has_cmd, u8 cmd,
 			       bool allow_readonly_sbio)
 {
-	bool is_arts, is_sbio, trusted, conflict;
+	bool is_arts, is_sbio, is_sks, trusted, conflict;
+	enum sep_art_mode mode;
 	int ret = 0;
 
 	mutex_lock(&sep->lock);
+	mode = sep->art_mode;
 	if (ep <= SEP_EP_CLIENT_MAX) {
 		struct sep_ep *e = &sep->eps[ep];
 
@@ -3068,11 +3373,13 @@ static int sep_ep_policy_check(struct sep_a9 *sep, u8 ep, bool has_cmd, u8 cmd,
 			  e->name == SEP_NAME_ARTS || e->name == SEP_NAME_ARTR;
 		is_sbio = (sep->sbio_ep >= 0 && (int)ep == sep->sbio_ep) ||
 			  (e->has_name && e->name == SEP_NAME_SBIO);
+		is_sks = e->has_name && e->name == SEP_NAME_SKS;
 	} else {
 		conflict = false;
 		trusted = false;
 		is_arts = false;
 		is_sbio = false;
+		is_sks = false;
 	}
 	mutex_unlock(&sep->lock);
 
@@ -3080,18 +3387,38 @@ static int sep_ep_policy_check(struct sep_a9 *sep, u8 ep, bool has_cmd, u8 cmd,
 		return -EOPNOTSUPP;
 	if (conflict)
 		return -EPROTO;
+	if (mode == SEP_ART_MODE_FAULTED)
+		return -EIO;
 
-	if (sep->soc->arts_save_gate && !READ_ONCE(sep->xart_no_ios)) {
-		if (!ep)
-			return 0;
-		if (!trusted)
-			return -EPERM;
-		if (is_sbio) {
-			if (!allow_readonly_sbio || !has_cmd ||
-			    !sep_t7000_sbio_cmd_readonly(cmd))
+	if (sep->soc->arts_save_gate) {
+		if (mode == SEP_ART_MODE_SHARED_NVRAM) {
+			if (!ep)
+				return 0;
+			if (!trusted)
 				return -EPERM;
-		} else {
-			return -EPERM;
+			if (is_sbio) {
+				if (!allow_readonly_sbio || !has_cmd ||
+				    !sep_t7000_shared_nvram_sbio_allowed(cmd))
+					return -EOPNOTSUPP;
+			} else if (is_sks) {
+				if (allow_readonly_sbio || !has_cmd ||
+				    !sep_t7000_shared_nvram_sks_tag_allowed(cmd))
+					return -EOPNOTSUPP;
+			} else {
+				return -EPERM;
+			}
+		} else if (!sep_t7000_write_allowed(sep)) {
+			if (!ep)
+				return 0;
+			if (!trusted)
+				return -EPERM;
+			if (is_sbio) {
+				if (!allow_readonly_sbio || !has_cmd ||
+				    !sep_t7000_sbio_cmd_readonly(cmd))
+					return -EPERM;
+			} else {
+				return -EPERM;
+			}
 		}
 	}
 	return ret;
@@ -3149,6 +3476,7 @@ static int sep_gt_wait(struct sep_a9 *sep, ktime_t *deadline)
 
 				if (ret)
 					return ret;
+				msleep_interruptible(2);
 				continue;
 			}
 			if (signal_pending(current))
@@ -3281,6 +3609,12 @@ static int sep_gt_transfer(struct sep_a9 *sep, u8 ep, u8 cmd,
 	if (ret)
 		return ret;
 	mutex_lock(&sep->lock);
+	if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM &&
+	    ep == sep->sbio_ep && cmd == 0x2d &&
+	    sep->shared_sbio_nocatacomb_sent) {
+		mutex_unlock(&sep->lock);
+		return -EALREADY;
+	}
 	reinit_completion(&sep->gt_ev);
 	sep->gt_ep = ep;
 	if (ep == sep->sbio_ep && cmd == SEP_CMD_SBIO_INIT)
@@ -3429,6 +3763,19 @@ bool apple_sep_a9_no_ios_consented(void)
 	return READ_ONCE(sep_a9_no_ios_flag);
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_no_ios_consented);
+
+bool apple_sep_a9_shared_nvram_active(void)
+{
+	return READ_ONCE(sep_a9_shared_nvram_flag);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_shared_nvram_active);
+
+bool apple_sep_a9_write_consented(void)
+{
+	return READ_ONCE(sep_a9_no_ios_flag) ||
+	       READ_ONCE(sep_a9_shared_nvram_flag);
+}
+EXPORT_SYMBOL_GPL(apple_sep_a9_write_consented);
 
 int apple_sep_a9_sbio_transfer_ex(u8 command, const void *input,
 				  size_t input_len, void *output,
@@ -4041,19 +4388,28 @@ cancel:
  * can ever be constructed, "abort" is the terminal local disposition: it sends
  * nothing, keeps the captured bytes and fails paused waiters with -ECANCELED.
  */
-static int sep_arts_save_answer(struct sep_a9 *sep, u32 saved)
+static int sep_arts_save_answer_ex(struct sep_a9 *sep, u32 saved, bool internal)
 {
+	enum sep_art_mode mode = READ_ONCE(sep->art_mode);
 	u64 reply = 0;
-	u32 sts;
+	u32 sts, answered_gen = 0;
 	int ret;
 
 	if (!sep->running)
 		return -ENXIO;
-	if (saved && !READ_ONCE(sep->xart_no_ios)) {
-		dev_warn(sep->dev,
-			 "arts: refusing saved %u without xart-no-ios consent\n",
-			 saved);
-		return -EPERM;
+	if (internal) {
+		if (!saved || mode != SEP_ART_MODE_SHARED_NVRAM)
+			return -EPERM;
+	} else {
+		if (mode == SEP_ART_MODE_SHARED_NVRAM ||
+		    mode == SEP_ART_MODE_FAULTED)
+			return -EPERM;
+		if (saved && mode != SEP_ART_MODE_NO_IOS) {
+			dev_warn(sep->dev,
+				 "arts: refusing saved %u without xart-no-ios consent\n",
+				 saved);
+			return -EPERM;
+		}
 	}
 
 	mutex_lock(&sep->tx_lock);
@@ -4078,7 +4434,8 @@ static int sep_arts_save_answer(struct sep_a9 *sep, u32 saved)
 		mutex_unlock(&sep->lock);
 		goto out_unlock_tx;
 	}
-	sep_arts_save_mark_reply_sent(&sep->arts_save, saved);
+	answered_gen = sep->arts_save.count;
+	sep_arts_save_mark_reply_started(&sep->arts_save);
 	writeq(reply, sep->mbox + SEP_MBOX_SND);
 	mb();
 	sep->tx_count++;
@@ -4088,7 +4445,21 @@ static int sep_arts_save_answer(struct sep_a9 *sep, u32 saved)
 				 SEP_DRAIN_TIMEOUT_US);
 	mutex_unlock(&sep->tx_lock);
 	mutex_lock(&sep->lock);
-	sep->arts_save.reply_ret = ret;
+	ret = sep_arts_save_finish_reply(&sep->arts_save, answered_gen,
+					 saved != 0, ret);
+	if (ret) {
+		if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM) {
+			WRITE_ONCE(sep->art_mode, SEP_ART_MODE_FAULTED);
+			WRITE_ONCE(sep_a9_shared_nvram_flag, false);
+			sep->nvram_last_err = ret;
+			queue_work(system_wq, &sep->arts_fault_uevent_work);
+		}
+	} else if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM &&
+		   sep->arts_save.pending && !sep->arts_save.replied) {
+		/* Valid SAVE N+1 arrived while reply N drained: process it next. */
+		queue_work(system_long_wq, &sep->arts_nvram_work);
+	}
+	wake_up_all(&sep_ctrl_wq);
 	mutex_unlock(&sep->lock);
 	memzero_explicit(&reply, sizeof(reply));
 	return ret;
@@ -4105,12 +4476,23 @@ out_unlock_tx:
 	return ret;
 }
 
+static int sep_arts_save_answer(struct sep_a9 *sep, u32 saved)
+{
+	return sep_arts_save_answer_ex(sep, saved, false);
+}
+
 static int sep_arts_save_abort_locked(struct sep_a9 *sep, u32 expected_gen)
 {
 	int ret;
 
 	mutex_lock(&sep->lock);
 	ret = sep_arts_save_abort(&sep->arts_save, expected_gen);
+	if (!ret && sep->art_mode == SEP_ART_MODE_SHARED_NVRAM) {
+		WRITE_ONCE(sep->art_mode, SEP_ART_MODE_FAULTED);
+		WRITE_ONCE(sep_a9_shared_nvram_flag, false);
+		sep->nvram_last_err = -ECANCELED;
+		queue_work(system_wq, &sep->arts_fault_uevent_work);
+	}
 	wake_up_all(&sep_ctrl_wq);
 	mutex_unlock(&sep->lock);
 	return ret;
@@ -4168,6 +4550,7 @@ static int sep_raw_wait(struct sep_a9 *sep)
 
 				if (ret)
 					return ret;
+				msleep_interruptible(2);
 				continue;
 			}
 			if (signal_pending(current))
@@ -4305,6 +4688,8 @@ static bool bio_opened, bio_detached, bio_online;
 /* Workers can emit an event while release holds sep_bio_lock to drain them. */
 static DEFINE_MUTEX(sep_bio_event_lock);
 static struct device *bio_event_dev;
+static DEFINE_MUTEX(sep_ctrl_event_lock);
+static struct device *ctrl_event_dev;
 
 static void sep_bio_event(char *variable)
 {
@@ -4314,6 +4699,22 @@ static void sep_bio_event(char *variable)
 	if (bio_event_dev)
 		kobject_uevent_env(&bio_event_dev->kobj, KOBJ_CHANGE, env);
 	mutex_unlock(&sep_bio_event_lock);
+}
+
+static void sep_ctrl_event(char *variable)
+{
+	char *env[] = { variable, NULL };
+
+	mutex_lock(&sep_ctrl_event_lock);
+	if (ctrl_event_dev)
+		kobject_uevent_env(&ctrl_event_dev->kobj, KOBJ_CHANGE, env);
+	mutex_unlock(&sep_ctrl_event_lock);
+}
+
+static void sep_arts_fault_uevent_work_fn(struct work_struct *work)
+{
+	(void)work;
+	sep_ctrl_event("SEP_A9_NVRAM_FAULT=1");
 }
 
 void apple_sep_a9_bio_dirty(void)
@@ -4394,6 +4795,186 @@ void apple_sep_a9_nvram_unregister(void *priv)
 	up_write(&sep_nvram_rwsem);
 }
 EXPORT_SYMBOL_GPL(apple_sep_a9_nvram_unregister);
+
+static bool sep_nvram_bridge_ready(void)
+{
+	bool ready;
+
+	down_read(&sep_nvram_rwsem);
+	ready = sep_nvram_ops != NULL;
+	up_read(&sep_nvram_rwsem);
+	return ready;
+}
+
+static int sep_nvram_read_sep_art(u8 *der_out, size_t der_cap,
+				  size_t *der_len_out)
+{
+	int ret = -ENODEV;
+
+	down_read(&sep_nvram_rwsem);
+	if (sep_nvram_ops && try_module_get(sep_nvram_ops->owner)) {
+		ret = sep_nvram_ops->read_sep_art(sep_nvram_priv, der_out,
+						  der_cap, der_len_out);
+		module_put(sep_nvram_ops->owner);
+	}
+	up_read(&sep_nvram_rwsem);
+	return ret;
+}
+
+static int sep_nvram_commit_sep_art(const u8 *der, size_t der_len,
+				    u32 allow_mask,
+				    struct apple_nvram_art_info *info)
+{
+	int ret = -ENODEV;
+
+	down_read(&sep_nvram_rwsem);
+	if (sep_nvram_ops && try_module_get(sep_nvram_ops->owner)) {
+		ret = sep_nvram_ops->commit_sep_art(sep_nvram_priv, der,
+						    der_len, allow_mask, info);
+		module_put(sep_nvram_ops->owner);
+	}
+	up_read(&sep_nvram_rwsem);
+	return ret;
+}
+
+static void sep_arts_nvram_fault(struct sep_a9 *sep, u32 gen, int err,
+				 u32 stage, u32 moved_mask)
+{
+	mutex_lock(&sep->lock);
+	(void)gen;
+	WRITE_ONCE(sep->art_mode, SEP_ART_MODE_FAULTED);
+	WRITE_ONCE(sep_a9_shared_nvram_flag, false);
+	sep->nvram_last_err = err;
+	sep->nvram_last_stage = stage;
+	sep->nvram_moved_mask |= moved_mask;
+	sep_arts_save_force_abort(&sep->arts_save);
+	queue_work(system_wq, &sep->arts_fault_uevent_work);
+	wake_up_all(&sep_ctrl_wq);
+	mutex_unlock(&sep->lock);
+}
+
+/*
+ * Mode A dual-boot emits exactly two ART SAVEs during bring-up (SEP boot
+ * c1:+1 and SKS unlock c3:+1) and zero SAVEs afterwards. Cap commits at two
+ * so the kernel cannot write NVRAM after bring-up releases the durable latch.
+ */
+#define SEP_SHARED_NVRAM_MAX_COMMITS	2U
+
+static void sep_arts_nvram_work_fn(struct work_struct *work)
+{
+	struct sep_a9 *sep = container_of(work, struct sep_a9, arts_nvram_work);
+	struct apple_nvram_art_info info = { };
+	u8 *der_buf;
+	size_t der_len = 0;
+	u32 gen = 0;
+	int ret;
+
+	der_buf = kzalloc(SEP_ARTS_DER_MAX, GFP_KERNEL);
+	if (!der_buf) {
+		mutex_lock(&sep->lock);
+		gen = sep->arts_save.count;
+		mutex_unlock(&sep->lock);
+		sep_arts_nvram_fault(sep, gen, -ENOMEM,
+				     APPLE_NVRAM_STAGE_PARSE_CAND, 0);
+		return;
+	}
+
+	mutex_lock(&sep->lock);
+	if (!READ_ONCE(sep->running) ||
+	    sep->art_mode != SEP_ART_MODE_SHARED_NVRAM) {
+		mutex_unlock(&sep->lock);
+		kfree_sensitive(der_buf);
+		return;
+	}
+	if (!sep->arts_save.pending || sep->arts_save.replied ||
+	    sep->arts_save.reply_in_flight) {
+		mutex_unlock(&sep->lock);
+		kfree_sensitive(der_buf);
+		return;
+	}
+	if (sep->nvram_commits >= SEP_SHARED_NVRAM_MAX_COMMITS) {
+		gen = sep->arts_save.count;
+		mutex_unlock(&sep->lock);
+		kfree_sensitive(der_buf);
+		dev_crit(sep->dev,
+			 "arts-nvram: SAVE %u exceeds Mode A commit cap (%u); halting without NVRAM write\n",
+			 gen, SEP_SHARED_NVRAM_MAX_COMMITS);
+		sep_arts_nvram_fault(sep, gen, -EPERM,
+				     APPLE_NVRAM_STAGE_POLICY, 0);
+		return;
+	}
+	if (sep->arts_save.aborted || sep->arts_save.overflow ||
+	    sep->arts_save.stored != 1 || !sep->arts_save.record[0].valid ||
+	    sep->arts_save.record[0].der_len > SEP_ARTS_DER_MAX) {
+		gen = sep->arts_save.count;
+		mutex_unlock(&sep->lock);
+		kfree_sensitive(der_buf);
+		sep_arts_nvram_fault(sep, gen, -ECANCELED,
+				     APPLE_NVRAM_STAGE_PARSE_CAND, 0);
+		return;
+	}
+	gen = sep->arts_save.count;
+	der_len = sep->arts_save.record[0].der_len;
+	memcpy(der_buf, sep->arts_save.art, der_len);
+	mutex_unlock(&sep->lock);
+
+	ret = sep_nvram_commit_sep_art(der_buf, der_len,
+				       APPLE_ART_ALLOW_DUALBOOT, &info);
+	kfree_sensitive(der_buf);
+
+	if (ret) {
+		dev_crit(sep->dev,
+			 "arts-nvram: SAVE %u refused/failed (err=%d stage=%u moved=0x%x); halting without reply\n",
+			 gen, ret, info.stage, info.moved_mask);
+		sep_arts_nvram_fault(sep, gen, ret, info.stage, info.moved_mask);
+		return;
+	}
+
+	mutex_lock(&sep->lock);
+	if (!READ_ONCE(sep->running) ||
+	    sep->art_mode != SEP_ART_MODE_SHARED_NVRAM ||
+	    !sep->arts_save.pending || sep->arts_save.replied ||
+	    sep->arts_save.aborted || sep->arts_save.count != gen ||
+	    !sep_arts_save_mark_exported(&sep->arts_save, gen,
+					 SEP_ARTS_OOL_SIZE)) {
+		mutex_unlock(&sep->lock);
+		sep_arts_nvram_fault(sep, gen, -ESTALE, APPLE_NVRAM_STAGE_OK,
+				     info.moved_mask);
+		return;
+	}
+	sep->nvram_commits++;
+	sep->nvram_last_err = 0;
+	sep->nvram_last_stage = info.stage;
+	sep->nvram_moved_mask |= info.moved_mask;
+	mutex_unlock(&sep->lock);
+
+	{
+		ktime_t deadline = ktime_add_ms(ktime_get(), 5000);
+
+		for (;;) {
+			ret = sep_arts_save_answer_ex(sep, gen, true);
+			if (ret != -EBUSY || !READ_ONCE(sep->running) ||
+			    ktime_after(ktime_get(), deadline))
+				break;
+			msleep(10);
+		}
+	}
+	if (ret) {
+		dev_crit(sep->dev,
+			 "arts-nvram: SAVE %u committed to NVRAM but reply failed (%d); halting\n",
+			 gen, ret);
+		sep_arts_nvram_fault(sep, gen, ret, APPLE_NVRAM_STAGE_OK,
+				     info.moved_mask);
+		return;
+	}
+
+	dev_info(sep->dev,
+		 "arts-nvram: SAVE %u committed & answered (gen_delta=+%u counter_delta=+%llu moved=0x%x unchanged=%u)\n",
+		 gen, info.new_nvram_gen - info.old_nvram_gen,
+		 (unsigned long long)(info.new_counter - info.old_counter),
+		 info.moved_mask, info.unchanged ? 1U : 0U);
+	wake_up_all(&sep_ctrl_wq);
+}
 
 static int sep_bio_open(struct inode *inode, struct file *file)
 {
@@ -4528,6 +5109,10 @@ static int sep_bio_dispatch(unsigned int cmd, void *buf, u64 *generation)
 	case SEP_BIO_A9_IDENTITIES_GET:
 	case SEP_BIO_A9_IDENTITIES_SET:
 		return bio_ops->identities(bio_priv, buf, cmd == SEP_BIO_A9_IDENTITIES_SET);
+	case SEP_BIO_A9_IDENTITIES_LIVE:
+		if (!bio_ops->live_identities)
+			return -EOPNOTSUPP;
+		return bio_ops->live_identities(bio_priv, buf);
 	default:
 		return -ENOTTY;
 	}
@@ -4551,6 +5136,7 @@ static long sep_bio_ioctl(struct file *file, unsigned int cmd, unsigned long arg
 	case SEP_BIO_A9_CATACOMB_LOAD:
 	case SEP_BIO_A9_IDENTITIES_GET:
 	case SEP_BIO_A9_IDENTITIES_SET:
+	case SEP_BIO_A9_IDENTITIES_LIVE:
 		admin = true;
 		break;
 	case SEP_BIO_GET_INFO:
@@ -5361,6 +5947,7 @@ static size_t sep_ctrl_choose_ool_size(size_t preferred, u8 min_pg, u8 max_pg)
 static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 {
 	struct sep_arts_save_record *rec;
+	bool nvram_ready = sep_nvram_bridge_ready();
 	unsigned int i, eps = 0;
 	u32 flags = 0;
 
@@ -5382,6 +5969,14 @@ static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 		flags |= SEP_A9_ST_SBIO_READY;
 	if (READ_ONCE(sep->xart_no_ios))
 		flags |= SEP_A9_ST_XART_NO_IOS;
+	if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM)
+		flags |= SEP_A9_ST_SHARED_NVRAM;
+	if (sep->art_mode == SEP_ART_MODE_FAULTED)
+		flags |= SEP_A9_ST_NVRAM_FAULTED;
+	if (dualboot_nvram_art)
+		flags |= SEP_A9_ST_NVRAM_OPT_IN;
+	if (nvram_ready)
+		flags |= SEP_A9_ST_NVRAM_BRIDGE_READY;
 	if (sep->arts_manifest_ok)
 		flags |= SEP_A9_ST_ARTS_MANIFEST_OK;
 	if (sep->arts_loaded)
@@ -5412,6 +6007,10 @@ static int sep_ctrl_get_status(struct sep_a9 *sep, struct sep_a9_status *st)
 	st->save_der_len = rec ? (u32)rec->der_len : 0;
 	st->save_raw_len = rec ? (u32)rec->raw_len : 0;
 	st->save_reply_ret = sep->arts_save.reply_ret;
+	st->nvram_commits = sep->nvram_commits;
+	st->nvram_last_err = sep->nvram_last_err;
+	st->nvram_moved_mask = sep->nvram_moved_mask;
+	st->nvram_last_stage = sep->nvram_last_stage;
 	mutex_unlock(&sep->lock);
 	return 0;
 }
@@ -5445,9 +6044,26 @@ static int sep_ctrl_boot(struct sep_a9 *sep, const struct sep_a9_boot *arg)
 	size_t der_len = 0;
 	int ret;
 
-	if (arg->flags)
+	if (arg->flags & ~SEP_A9_BOOT_USE_NVRAM_ART)
 		return -EINVAL;
-	if (arg->art_len) {
+	if (dualboot_nvram_art && !(arg->flags & SEP_A9_BOOT_USE_NVRAM_ART))
+		return -EPERM;
+	if (arg->flags & SEP_A9_BOOT_USE_NVRAM_ART) {
+		if (arg->art_len || arg->art_data)
+			return -EINVAL;
+		art_tmp = kzalloc(SEP_A9_ART_MAX, GFP_KERNEL);
+		if (!art_tmp)
+			return -ENOMEM;
+		ret = sep_nvram_read_sep_art(art_tmp, SEP_A9_ART_MAX, &der_len);
+		if (ret) {
+			kfree_sensitive(art_tmp);
+			return ret;
+		}
+		if (der_len < SEP_ARTS_DER_MIN || der_len > SEP_ARTS_DER_MAX) {
+			kfree_sensitive(art_tmp);
+			return -EBADMSG;
+		}
+	} else if (arg->art_len) {
 		if (arg->art_len < SEP_ARTS_DER_MIN ||
 		    arg->art_len > SEP_A9_ART_MAX || !arg->art_data)
 			return -EINVAL;
@@ -5489,6 +6105,17 @@ static int sep_ctrl_boot(struct sep_a9 *sep, const struct sep_a9_boot *arg)
 		ret = -EALREADY;
 		goto out_unlock;
 	}
+	mutex_lock(&sep->lock);
+	if (((arg->flags & SEP_A9_BOOT_USE_NVRAM_ART) &&
+	     sep->art_mode == SEP_ART_MODE_NO_IOS) ||
+	    (!(arg->flags & SEP_A9_BOOT_USE_NVRAM_ART) &&
+	     sep->art_mode == SEP_ART_MODE_SHARED_NVRAM))
+		ret = -EBUSY;
+	else
+		ret = 0;
+	mutex_unlock(&sep->lock);
+	if (ret)
+		goto out_unlock;
 	sep->boot = devm_kzalloc(sep->dev, sizeof(*sep->boot), GFP_KERNEL);
 	if (!sep->boot) {
 		ret = -ENOMEM;
@@ -5508,6 +6135,8 @@ static int sep_ctrl_boot(struct sep_a9 *sep, const struct sep_a9_boot *arg)
 	mutex_lock(&sep->lock);
 	sep->boot_result = ret;
 	sep->boot_ok = (!ret && sep->boot->booted && sep->boot->discovered);
+	sep->boot_art_from_nvram = sep->boot_ok &&
+				   !!(arg->flags & SEP_A9_BOOT_USE_NVRAM_ART);
 	mutex_unlock(&sep->lock);
 	if (ret)
 		dev_err(sep->dev, "cold boot failed: %d\n", ret);
@@ -5694,6 +6323,8 @@ static int sep_ctrl_set_no_ios(struct sep_a9 *sep,
 {
 	int ret = 0;
 
+	if (dualboot_nvram_art)
+		return -EPERM;
 	if (arg->reserved[0] || arg->reserved[1])
 		return -EINVAL;
 	if (memcmp(arg->confirm, SEP_A9_NO_IOS_CONFIRM, SEP_A9_NO_IOS_LEN))
@@ -5701,13 +6332,57 @@ static int sep_ctrl_set_no_ios(struct sep_a9 *sep,
 
 	mutex_lock(&sep->cfg_lock);
 	mutex_lock(&sep->lock);
-	if (sep->xart_ran && !sep->xart_no_ios) {
+	if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM ||
+	    sep->art_mode == SEP_ART_MODE_FAULTED ||
+	    sep->boot_art_from_nvram) {
+		ret = -EBUSY;
+	} else if (sep->xart_ran && !sep->xart_no_ios) {
 		ret = -EBUSY;
 	} else if (!sep->xart_no_ios) {
 		WRITE_ONCE(sep->xart_no_ios, true);
+		WRITE_ONCE(sep->art_mode, SEP_ART_MODE_NO_IOS);
 		WRITE_ONCE(sep_a9_no_ios_flag, true);
 		dev_warn(sep->dev,
 			 "xart-no-ios: override set; a Linux-owned xART store makes an installed iOS unbootable\n");
+	}
+	mutex_unlock(&sep->lock);
+	mutex_unlock(&sep->cfg_lock);
+	return ret;
+}
+
+static int sep_ctrl_set_shared_nvram(struct sep_a9 *sep,
+				     const struct sep_a9_shared_nvram *arg)
+{
+	int ret = 0;
+
+	if (!dualboot_nvram_art)
+		return -EPERM;
+	if (!sep->soc->arts_save_gate)
+		return -EOPNOTSUPP;
+	if (arg->reserved[0] || arg->reserved[1] ||
+	    arg->reserved[2] || arg->reserved[3])
+		return -EINVAL;
+	if (memcmp(arg->confirm, SEP_A9_SHARED_NVRAM_CONFIRM,
+		   SEP_A9_SHARED_NVRAM_LEN))
+		return -EINVAL;
+	if (!sep_nvram_bridge_ready())
+		return -ENODEV;
+
+	mutex_lock(&sep->cfg_lock);
+	mutex_lock(&sep->lock);
+	if (!sep->running || !sep->boot_ok || !sep->boot_art_from_nvram ||
+	    !sep->arts_loaded) {
+		ret = -EPERM;
+	} else if (sep->art_mode == SEP_ART_MODE_NO_IOS ||
+		   sep->art_mode == SEP_ART_MODE_FAULTED ||
+		   sep->xart_ran || sep->arts_save.pending ||
+		   sep->arts_save.aborted) {
+		ret = -EBUSY;
+	} else if (sep->art_mode != SEP_ART_MODE_SHARED_NVRAM) {
+		WRITE_ONCE(sep->art_mode, SEP_ART_MODE_SHARED_NVRAM);
+		WRITE_ONCE(sep_a9_shared_nvram_flag, true);
+		dev_info(sep->dev,
+			 "arts-nvram: T7000 shared-NVRAM dual-boot mode enabled (scoped c1/c3 commits)\n");
 	}
 	mutex_unlock(&sep->lock);
 	mutex_unlock(&sep->cfg_lock);
@@ -5758,8 +6433,54 @@ static int sep_ctrl_sks_xfer(struct sep_a9 *sep, struct sep_a9_sks_xfer *arg)
 		ret = sks_ep == -1 ? -ENOENT : sks_ep;
 		goto out_busy;
 	}
-	ret = sep_ep_policy_check(sep, sks_ep, arg->in_len > 0,
-				  arg->in_len ? in_buf[0] : 0, false);
+	ret = sep_ep_policy_check(sep, sks_ep, true, (u8)arg->tag, false);
+	if (ret)
+		goto out_busy;
+
+	mutex_lock(&sep->lock);
+	if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM) {
+		if (!sep_t7000_shared_nvram_sks_req_allowed((u8)arg->tag,
+							    in_buf,
+							    arg->in_len)) {
+			ret = -EOPNOTSUPP;
+		} else {
+			switch (arg->tag) {
+			case 0x4d: /* SKS_GET_CAPS */
+			case 0x04: /* SKS_CHANGE_LOCK (query-only) */
+				break;
+			case 0x2a: /* SKS_SET_ENV */
+				if (sep->shared_sks_system_attempted ||
+				    sep->shared_sks_system_set)
+					ret = -EPERM;
+				break;
+			case 0x01: /* SKS_CREATE */
+			case 0x03: /* SKS_LOAD */
+				if (sep->shared_sks_create_attempted ||
+				    sep->shared_sks_load_attempted ||
+				    sep->shared_sks_bag_prepared ||
+				    sep->shared_sks_system_attempted ||
+				    sep->shared_sks_system_set)
+					ret = -EPERM;
+				break;
+			case 0x02: /* SKS_COPY */
+				if (!sep->shared_sks_created ||
+				    sep->shared_sks_system_attempted ||
+				    sep->shared_sks_system_set)
+					ret = -EPERM;
+				break;
+			case 0x0d: /* SKS_SET_SYSTEM */
+				if (!sep->shared_sks_bag_prepared ||
+				    sep->shared_sks_system_attempted ||
+				    sep->shared_sks_system_set)
+					ret = -EPERM;
+				break;
+			default:
+				ret = -EOPNOTSUPP;
+				break;
+			}
+		}
+	}
+	mutex_unlock(&sep->lock);
 	if (ret)
 		goto out_busy;
 
@@ -5800,6 +6521,19 @@ static int sep_ctrl_sks_xfer(struct sep_a9 *sep, struct sep_a9_sks_xfer *arg)
 	}
 	reinit_completion(&sep->raw_done);
 	mutex_lock(&sep->lock);
+	if (sep->art_mode == SEP_ART_MODE_FAULTED) {
+		mutex_unlock(&sep->lock);
+		ret = -EIO;
+		goto out_wipe;
+	}
+	if (sep->art_mode == SEP_ART_MODE_SHARED_NVRAM) {
+		if (arg->tag == 0x01)
+			sep->shared_sks_create_attempted = true;
+		else if (arg->tag == 0x03)
+			sep->shared_sks_load_attempted = true;
+		else if (arg->tag == 0x0d)
+			sep->shared_sks_system_attempted = true;
+	}
 	sep->raw_ep = sks_ep;
 	sep->raw_tag = (u8)arg->tag;
 	sep->raw_seq++;
@@ -5817,6 +6551,17 @@ static int sep_ctrl_sks_xfer(struct sep_a9 *sep, struct sep_a9_sks_xfer *arg)
 	mutex_lock(&sep->lock);
 	sep->raw_waiting = false;
 	reply_msg = sep->raw_reply;
+	if (!ret && sep->art_mode == SEP_ART_MODE_SHARED_NVRAM &&
+	    ((s8)((reply_msg >> 24) & 0xff) == 0)) {
+		if (arg->tag == 0x01) {
+			sep->shared_sks_created = true;
+			sep->shared_sks_bag_prepared = true;
+		} else if (arg->tag == 0x03) {
+			sep->shared_sks_bag_prepared = true;
+		} else if (arg->tag == 0x0d) {
+			sep->shared_sks_system_set = true;
+		}
+	}
 	mutex_unlock(&sep->lock);
 
 	if (!ret) {
@@ -6424,6 +7169,17 @@ static long sep_ctrl_ioctl(struct file *file, unsigned int cmd,
 			ret = -EFAULT;
 		break;
 	}
+	case SEP_A9_SET_SHARED_NVRAM: {
+		struct sep_a9_shared_nvram arg;
+
+		if (copy_from_user(&arg, user, sizeof(arg))) {
+			ret = -EFAULT;
+			break;
+		}
+		ret = sep_ctrl_set_shared_nvram(sep, &arg);
+		memzero_explicit(&arg, sizeof(arg));
+		break;
+	}
 	default:
 		ret = -ENOTTY;
 		break;
@@ -6643,6 +7399,8 @@ static int sep_probe(struct platform_device *pdev)
 	sep->raw_ep = -1;
 	INIT_DELAYED_WORK(&sep->poll, sep_poll_work);
 	INIT_WORK(&sep->xart_work, sep_xart_work);
+	INIT_WORK(&sep->arts_nvram_work, sep_arts_nvram_work_fn);
+	INIT_WORK(&sep->arts_fault_uevent_work, sep_arts_fault_uevent_work_fn);
 	sep->poll_us = 10000;
 	sep->sbio_ep = -1;
 	sep->last_ep = -1;
@@ -6702,6 +7460,7 @@ static int sep_probe(struct platform_device *pdev)
 	sep_a9_instance = sep;
 	sep_ctrl_sep = sep;
 	WRITE_ONCE(sep_a9_no_ios_flag, false);
+	WRITE_ONCE(sep_a9_shared_nvram_flag, false);
 	WRITE_ONCE(sep_a9_single_user_store,
 		   sep->soc == &sep_t8010 || sep->soc == &sep_t7000);
 	up_write(&sep_ctrl_rwsem);
@@ -6722,6 +7481,10 @@ static int sep_probe(struct platform_device *pdev)
 		down_write(&sep_ctrl_rwsem);
 		sep_ctrl_sep = NULL;
 		up_write(&sep_ctrl_rwsem);
+	} else {
+		mutex_lock(&sep_ctrl_event_lock);
+		ctrl_event_dev = sep_ctrl_dev.this_device;
+		mutex_unlock(&sep_ctrl_event_lock);
 	}
 	sep_debugfs_init(sep);
 
@@ -6746,12 +7509,17 @@ static void sep_remove(struct platform_device *pdev)
 	if (sep_a9_instance == sep) {
 		sep_a9_instance = NULL;
 		WRITE_ONCE(sep_a9_no_ios_flag, false);
+		WRITE_ONCE(sep_a9_shared_nvram_flag, false);
 		WRITE_ONCE(sep_a9_single_user_store, false);
 	}
 	wake_up_all(&sep_ctrl_wq);
 	up_write(&sep_ctrl_rwsem);
-	if (dereg_ctrl)
+	if (dereg_ctrl) {
+		mutex_lock(&sep_ctrl_event_lock);
+		ctrl_event_dev = NULL;
+		mutex_unlock(&sep_ctrl_event_lock);
 		misc_deregister(&sep_ctrl_dev);
+	}
 
 	mutex_lock(&sep_bio_lock);
 	bio_online = false;
@@ -6770,6 +7538,8 @@ static void sep_remove(struct platform_device *pdev)
 	sep->running = false;
 	cancel_delayed_work_sync(&sep->poll);
 	cancel_work_sync(&sep->xart_work);
+	cancel_work_sync(&sep->arts_nvram_work);
+	cancel_work_sync(&sep->arts_fault_uevent_work);
 	sep_mmio_ok = sep->armed_once && sep_pwrstate_active();
 	mutex_lock(&sep->lock);
 	if (sep->xart_enabled)

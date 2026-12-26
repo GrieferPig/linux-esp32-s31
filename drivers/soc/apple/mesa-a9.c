@@ -2928,7 +2928,7 @@ static bool mesa_bio_missing_store(struct mesa_a9 *mesa)
 static bool mesa_t7000_needs_consent(const struct mesa_a9 *mesa)
 {
 	return mesa->variant->catacomb == MESA_CATACOMB_T7000 &&
-	       !apple_sep_a9_no_ios_consented();
+	       !apple_sep_a9_write_consented();
 }
 
 static bool mesa_bio_fresh_enrol_allowed(const struct mesa_a9 *mesa)
@@ -3026,14 +3026,21 @@ static int mesa_a9_enroll_locked(struct mesa_a9 *mesa, unsigned int touches)
 		goto out;
 	if (!mesa->enroll_no_catacomb_sent && !mesa->bio.global_loaded &&
 	    !mesa->bio.user_loaded && !mesa->bio.ids.count) {
-		ret = mesa_a9_sbio_xfer(0x2d, no_catacomb, sizeof(no_catacomb),
-					NULL, 0, &out_len, &status);
+		bool submitted = false;
+
+		ret = apple_sep_a9_sbio_transfer_ex(0x2d, no_catacomb,
+						    sizeof(no_catacomb),
+						    NULL, 0, &out_len, &status,
+						    &submitted);
+		if (submitted)
+			mesa->enroll_no_catacomb_sent = true;
 		if (ret) {
+			if (submitted)
+				WRITE_ONCE(mesa->bio.needs_recovery, true);
 			mesa->enroll_failed_cmd = 0x2d;
 			mesa->enroll_sep_status = status;
 			goto out;
 		}
-		mesa->enroll_no_catacomb_sent = true;
 	}
 	put_unaligned_le32(MESA_A9_USER_ID, record + 4);
 	put_unaligned_le32(1, record + 8);	/* auth-token form, length 0 */
@@ -3357,7 +3364,8 @@ static void mesa_bio_work(struct work_struct *work)
 	mesa_bio_changed(bio);
 	mutex_unlock(&bio->lock);
 	mutex_unlock(&mesa->lock);
-	if (dirty)
+	if (dirty && (mesa->variant->catacomb != MESA_CATACOMB_T7000 ||
+		      apple_sep_a9_no_ios_consented()))
 		apple_sep_a9_bio_dirty();
 }
 
@@ -3525,7 +3533,8 @@ static int mesa_bio_delete(void *priv, const struct sep_bio_delete *req)
 		}
 	}
 	mutex_unlock(&mesa->lock);
-	if (removed)
+	if (removed && (mesa->variant->catacomb != MESA_CATACOMB_T7000 ||
+			apple_sep_a9_no_ios_consented()))
 		apple_sep_a9_bio_dirty();
 	return ret;
 }
@@ -3607,6 +3616,14 @@ static int mesa_t7000_blob(struct mesa_a9 *mesa, unsigned int cmd, u32 kind,
 	u32 status;
 	int ret;
 
+	/*
+	 * Catacomb export/load/confirm are strictly no-iOS persistence
+	 * operations. Refuse every command (including empty global LOAD) in
+	 * shared-NVRAM or faulted/unconsented state so local restore flags
+	 * can never be mutated outside no-iOS mode.
+	 */
+	if (apple_sep_a9_shared_nvram_active())
+		return -EOPNOTSUPP;
 	if (!apple_sep_a9_no_ios_consented())
 		return -EPERM;
 
@@ -3733,9 +3750,15 @@ static int mesa_bio_identities(void *priv, struct sep_bio_a9_identities *ids, bo
 		*ids = bio->ids;
 		goto out;
 	}
-	if (mesa_t7000_needs_consent(mesa)) {
-		ret = -EPERM;
-		goto out;
+	if (mesa->variant->catacomb == MESA_CATACOMB_T7000) {
+		if (apple_sep_a9_shared_nvram_active()) {
+			ret = -EOPNOTSUPP;
+			goto out;
+		}
+		if (!apple_sep_a9_no_ios_consented()) {
+			ret = -EPERM;
+			goto out;
+		}
 	}
 	if (ids->count > SEP_BIO_A9_CAPACITY || ids->reserved) {
 		ret = -EINVAL;
@@ -3769,6 +3792,50 @@ out:
 	return ret;
 }
 
+static int mesa_bio_live_identities(void *priv,
+				    struct sep_bio_a9_live_identities *out)
+{
+	struct mesa_a9 *mesa = priv;
+	struct {
+		__le32 user;
+		u8 uuid[SEP_BIO_UUID_LEN];
+	} __packed raw[SEP_BIO_MAX_IDENTITIES];
+	__le32 query = cpu_to_le32(U32_MAX);
+	size_t out_len = 0;
+	u32 status = 0;
+	unsigned int i, count;
+	int ret;
+
+	memset(out, 0, sizeof(*out));
+	ret = mesa_bio_lock_idle(mesa);
+	if (ret)
+		return ret;
+	if (mesa_t7000_needs_consent(mesa)) {
+		ret = -EPERM;
+		goto out;
+	}
+	ret = apple_sep_a9_sbio_transfer(0x6e, &query, sizeof(query),
+					 raw, sizeof(raw), &out_len, &status);
+	if (ret)
+		goto out;
+	if (out_len % sizeof(raw[0]) != 0 ||
+	    out_len / sizeof(raw[0]) > SEP_BIO_MAX_IDENTITIES) {
+		ret = -EPROTO;
+		goto out;
+	}
+	count = (unsigned int)(out_len / sizeof(raw[0]));
+	out->sep_status = status;
+	out->count = count;
+	for (i = 0; i < count; i++) {
+		out->id[i].user = le32_to_cpu(raw[i].user);
+		memcpy(out->id[i].uuid, raw[i].uuid, SEP_BIO_UUID_LEN);
+	}
+out:
+	memzero_explicit(raw, sizeof(raw));
+	mutex_unlock(&mesa->lock);
+	return ret;
+}
+
 static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 	.info = mesa_bio_info,
 	.list = mesa_bio_list,
@@ -3781,6 +3848,7 @@ static const struct apple_sep_a9_bio_ops mesa_bio_ops = {
 	.delete = mesa_bio_delete,
 	.blob = mesa_bio_blob,
 	.identities = mesa_bio_identities,
+	.live_identities = mesa_bio_live_identities,
 };
 
 /*
@@ -3917,6 +3985,47 @@ static ssize_t enroll_fresh_allow_store(struct device *dev,
 	if (on && mesa_t7000_needs_consent(mesa)) {
 		ret = -EPERM;
 		goto out;
+	}
+	if (on) {
+		bool busy_or_populated;
+
+		mutex_lock(&mesa->bio.lock);
+		busy_or_populated = mesa->bio.active || mesa->bio.ids.count ||
+				    mesa->bio.global_loaded ||
+				    mesa->bio.user_loaded ||
+				    READ_ONCE(mesa->bio.restore_failed);
+		mutex_unlock(&mesa->bio.lock);
+		if (busy_or_populated) {
+			ret = -EBUSY;
+			goto out;
+		}
+		if (mesa->variant->catacomb == MESA_CATACOMB_T7000 &&
+		    apple_sep_a9_shared_nvram_active()) {
+			struct {
+				__le32 user;
+				u8 uuid[SEP_BIO_UUID_LEN];
+			} __packed raw[SEP_BIO_MAX_IDENTITIES];
+			__le32 query = cpu_to_le32(U32_MAX);
+			size_t out_len = 0;
+			u32 status = 0;
+
+			if (!READ_ONCE(mesa->session_ready) ||
+			    !READ_ONCE(mesa->patch_loaded)) {
+				ret = -ENODEV;
+				goto out;
+			}
+			ret = apple_sep_a9_sbio_transfer(0x6e, &query,
+							 sizeof(query), raw,
+							 sizeof(raw), &out_len,
+							 &status);
+			memzero_explicit(raw, sizeof(raw));
+			if (ret)
+				goto out;
+			if (out_len != 0) {
+				ret = -EEXIST;
+				goto out;
+			}
+		}
 	}
 
 	was_allowed = mesa->enroll_fresh_allowed;

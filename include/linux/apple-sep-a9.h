@@ -13,6 +13,10 @@
  */
 /* True once userspace wrote "this-device-has-no-ios" to xart-no-ios. */
 bool apple_sep_a9_no_ios_consented(void);
+/* True while T7000 shared-NVRAM dual-boot persistence is active and healthy. */
+bool apple_sep_a9_shared_nvram_active(void);
+/* True in either no-iOS mode or active healthy shared-NVRAM mode. */
+bool apple_sep_a9_write_consented(void);
 
 int apple_sep_a9_sbio_transfer(u8 command, const void *input, size_t input_len,
 			       void *output, size_t output_capacity,
@@ -62,6 +66,7 @@ struct apple_sep_a9_bio_ops {
 	int (*delete)(void *priv, const struct sep_bio_delete *req); /* NULL = all */
 	int (*blob)(void *priv, unsigned int cmd, u32 kind, void *data, u32 *len);
 	int (*identities)(void *priv, struct sep_bio_a9_identities *ids, bool set);
+	int (*live_identities)(void *priv, struct sep_bio_a9_live_identities *out);
 };
 
 int apple_sep_a9_bio_register(const struct apple_sep_a9_bio_ops *ops, void *priv,

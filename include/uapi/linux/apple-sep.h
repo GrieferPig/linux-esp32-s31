@@ -148,11 +148,23 @@ struct sep_bio_a9_identities {
 	struct sep_bio_identity id[SEP_BIO_A9_CAPACITY];
 };
 
+struct sep_bio_a9_live_entry {
+	__u32 user;
+	__u8  uuid[SEP_BIO_UUID_LEN];
+};
+
+struct sep_bio_a9_live_identities {
+	__u32 count;
+	__u32 sep_status;
+	struct sep_bio_a9_live_entry id[SEP_BIO_MAX_IDENTITIES];
+};
+
 #define SEP_BIO_A9_CATACOMB_PREPARE _IOWR(SEP_BIO_IOC_MAGIC, 0x40, struct sep_bio_a9_blob)
 #define SEP_BIO_A9_CATACOMB_CONFIRM _IOW(SEP_BIO_IOC_MAGIC, 0x41, __u32)
 #define SEP_BIO_A9_CATACOMB_LOAD    _IOW(SEP_BIO_IOC_MAGIC, 0x42, struct sep_bio_a9_blob)
 #define SEP_BIO_A9_IDENTITIES_GET   _IOR(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
 #define SEP_BIO_A9_IDENTITIES_SET   _IOW(SEP_BIO_IOC_MAGIC, 0x43, struct sep_bio_a9_identities)
+#define SEP_BIO_A9_IDENTITIES_LIVE  _IOR(SEP_BIO_IOC_MAGIC, 0x44, struct sep_bio_a9_live_identities)
 
 /*
  * Userspace control interface for the Apple A8/A9/A10 Secure Enclave
@@ -170,24 +182,33 @@ struct sep_bio_a9_identities {
 #define SEP_A9_IM4M_MAX        16384U
 #define SEP_A9_SKS_MAX         65536U
 #define SEP_A9_XART_STORE_MAX  (1024U * 1024U)
-#define SEP_A9_NO_IOS_CONFIRM  "this-device-has-no-ios"
-#define SEP_A9_NO_IOS_LEN      22U
+#define SEP_A9_NO_IOS_CONFIRM        "this-device-has-no-ios"
+#define SEP_A9_NO_IOS_LEN            22U
+#define SEP_A9_SHARED_NVRAM_CONFIRM  "this-device-shares-ios-nvram"
+#define SEP_A9_SHARED_NVRAM_LEN      28U
+
+/* struct sep_a9_boot.flags */
+#define SEP_A9_BOOT_USE_NVRAM_ART    (1U << 0)
 
 /* struct sep_a9_status.flags */
-#define SEP_A9_ST_RUNNING           (1U << 0)
-#define SEP_A9_ST_BOOT_ATTEMPTED    (1U << 1)
-#define SEP_A9_ST_BOOT_OK           (1U << 2)
-#define SEP_A9_ST_SBIO_READY        (1U << 3)
-#define SEP_A9_ST_XART_NO_IOS       (1U << 4)
-#define SEP_A9_ST_ARTS_MANIFEST_OK  (1U << 5)
-#define SEP_A9_ST_ARTS_LOADED       (1U << 6)
-#define SEP_A9_ST_SAVE_PENDING      (1U << 7)
-#define SEP_A9_ST_SAVE_ABORTED      (1U << 8)
-#define SEP_A9_ST_SAVE_OVERFLOW     (1U << 9)
-#define SEP_A9_ST_SAVE_VALID        (1U << 10)
-#define SEP_A9_ST_SAVE_EXPORTED     (1U << 11)
-#define SEP_A9_ST_SAVE_REPLY_SENT   (1U << 12)
-#define SEP_A9_ST_SAVE_REPLY_TRIED  (1U << 13)
+#define SEP_A9_ST_RUNNING            (1U << 0)
+#define SEP_A9_ST_BOOT_ATTEMPTED     (1U << 1)
+#define SEP_A9_ST_BOOT_OK            (1U << 2)
+#define SEP_A9_ST_SBIO_READY         (1U << 3)
+#define SEP_A9_ST_XART_NO_IOS        (1U << 4)
+#define SEP_A9_ST_ARTS_MANIFEST_OK   (1U << 5)
+#define SEP_A9_ST_ARTS_LOADED        (1U << 6)
+#define SEP_A9_ST_SAVE_PENDING       (1U << 7)
+#define SEP_A9_ST_SAVE_ABORTED       (1U << 8)
+#define SEP_A9_ST_SAVE_OVERFLOW      (1U << 9)
+#define SEP_A9_ST_SAVE_VALID         (1U << 10)
+#define SEP_A9_ST_SAVE_EXPORTED      (1U << 11)
+#define SEP_A9_ST_SAVE_REPLY_SENT    (1U << 12)
+#define SEP_A9_ST_SAVE_REPLY_TRIED   (1U << 13)
+#define SEP_A9_ST_SHARED_NVRAM       (1U << 14)
+#define SEP_A9_ST_NVRAM_FAULTED      (1U << 15)
+#define SEP_A9_ST_NVRAM_OPT_IN       (1U << 16)
+#define SEP_A9_ST_NVRAM_BRIDGE_READY (1U << 17)
 
 struct sep_a9_status {
 	__u32 version;
@@ -200,7 +221,11 @@ struct sep_a9_status {
 	__u32 save_der_len;
 	__u32 save_raw_len;
 	__s32 save_reply_ret;
-	__u32 reserved[6];
+	__u32 nvram_commits;
+	__s32 nvram_last_err;
+	__u32 nvram_moved_mask;
+	__u32 nvram_last_stage;
+	__u32 reserved[2];
 };
 
 struct sep_a9_endpoint_info {
@@ -231,6 +256,11 @@ struct sep_a9_blob {
 struct sep_a9_no_ios {
 	__u8 confirm[SEP_A9_NO_IOS_LEN];
 	__u8 reserved[2];
+};
+
+struct sep_a9_shared_nvram {
+	__u8 confirm[SEP_A9_SHARED_NVRAM_LEN];
+	__u8 reserved[4];
 };
 
 struct sep_a9_sks_xfer {
@@ -283,5 +313,6 @@ struct sep_a9_xart_start {
 #define SEP_A9_XART_START       _IOW(SEP_A9_IOC_MAGIC, 0x0b, struct sep_a9_xart_start)
 #define SEP_A9_XART_STORE_LOAD  _IOW(SEP_A9_IOC_MAGIC, 0x0c, struct sep_a9_blob)
 #define SEP_A9_XART_STORE_SAVE  _IOWR(SEP_A9_IOC_MAGIC, 0x0d, struct sep_a9_blob)
+#define SEP_A9_SET_SHARED_NVRAM _IOW(SEP_A9_IOC_MAGIC, 0x0e, struct sep_a9_shared_nvram)
 
 #endif /* _UAPI_LINUX_APPLE_SEP_H */
