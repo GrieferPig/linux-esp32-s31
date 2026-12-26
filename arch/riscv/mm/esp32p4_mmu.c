@@ -339,8 +339,12 @@ static unsigned int __init p4_pmp_detect_slots(void)
 	u32 rev = major * 100 + (reg & 0xf);
 	unsigned int slots;
 
-	/* ESP32-P4 Chip Revision v3.x User Guide: v3 adds 16 PMP entries. */
-	if (rev == 103)
+	/*
+	 * ESP32-P4 Chip Revision v3.x User Guide: v3 adds 16 PMP entries.
+	 * v1.0 silicon (e.g. early ESP32-P4-Function-EV-Board) behaves like
+	 * v1.3 here; treat every v1.x part as the legacy layout.
+	 */
+	if (rev == 103 || major == 1)
 		slots = P4_PMP_LEGACY_SLOTS;
 	else if (major == 3)
 		slots = P4_PMP_SLOTS;
