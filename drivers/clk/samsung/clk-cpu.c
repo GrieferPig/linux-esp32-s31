@@ -48,6 +48,8 @@ typedef int (*exynos_rate_change_fn_t)(struct clk_notifier_data *ndata,
  * struct exynos_cpuclk_regs - Register offsets for CPU related clocks
  * @mux_sel: offset of CPU MUX_SEL register (for selecting MUX clock parent)
  * @mux_stat: offset of CPU MUX_STAT register (for checking MUX clock status)
+ * @mux_stat_pll: MUX_STAT value while the PLL is selected; the alternate parent
+ *		  is the next one
  * @div_cpu0: offset of CPU DIV0 register (for modifying divider values)
  * @div_cpu1: offset of CPU DIV1 register (for modifying divider values)
  * @div_stat_cpu0: offset of CPU DIV0_STAT register (for checking DIV status)
@@ -58,6 +60,7 @@ typedef int (*exynos_rate_change_fn_t)(struct clk_notifier_data *ndata,
 struct exynos_cpuclk_regs {
 	u32 mux_sel;
 	u32 mux_stat;
+	u32 mux_stat_pll;
 	u32 div_cpu0;
 	u32 div_cpu1;
 	u32 div_stat_cpu0;
@@ -313,6 +316,17 @@ static int exynos_cpuclk_post_rate_change(struct clk_notifier_data *ndata,
 static const struct exynos_cpuclk_regs e5433_cpuclk_regs = {
 	.mux_sel	= 0x208,
 	.mux_stat	= 0x408,
+	.mux_stat_pll	= 1,
+	.div_cpu0	= 0x600,
+	.div_cpu1	= 0x604,
+	.div_stat_cpu0	= 0x700,
+	.div_stat_cpu1	= 0x704,
+};
+
+static const struct exynos_cpuclk_regs e7_cpuclk_regs = {
+	.mux_sel	= 0x208,
+	.mux_stat	= 0x408,
+	.mux_stat_pll	= 0,
 	.div_cpu0	= 0x600,
 	.div_cpu1	= 0x604,
 	.div_stat_cpu0	= 0x700,
@@ -368,7 +382,8 @@ static int exynos5433_cpuclk_pre_rate_change(struct clk_notifier_data *ndata,
 	/* select the alternate parent */
 	mux_reg = readl(base + regs->mux_sel);
 	writel(mux_reg | 1, base + regs->mux_sel);
-	wait_until_mux_stable(base + regs->mux_stat, 0, MUX_MASK, 2);
+	wait_until_mux_stable(base + regs->mux_stat, 0, MUX_MASK,
+			      regs->mux_stat_pll + 1);
 
 	/* alternate parent is active now. set the dividers */
 	writel(div0, base + regs->div_cpu0);
@@ -396,7 +411,8 @@ static int exynos5433_cpuclk_post_rate_change(struct clk_notifier_data *ndata,
 	/* select apll as the alternate parent */
 	mux_reg = readl(base + regs->mux_sel);
 	writel(mux_reg & ~1, base + regs->mux_sel);
-	wait_until_mux_stable(base + regs->mux_stat, 0, MUX_MASK, 1);
+	wait_until_mux_stable(base + regs->mux_stat, 0, MUX_MASK,
+			      regs->mux_stat_pll);
 
 	exynos_set_safe_div(cpuclk, div, div_mask);
 	spin_unlock_irqrestore(cpuclk->lock, flags);
@@ -625,6 +641,11 @@ static const struct exynos_cpuclk_chip exynos_clkcpu_chips[] = {
 	},
 	[CPUCLK_LAYOUT_E5433] = {
 		.regs		= &e5433_cpuclk_regs,
+		.pre_rate_cb	= exynos5433_cpuclk_pre_rate_change,
+		.post_rate_cb	= exynos5433_cpuclk_post_rate_change,
+	},
+	[CPUCLK_LAYOUT_E7] = {
+		.regs		= &e7_cpuclk_regs,
 		.pre_rate_cb	= exynos5433_cpuclk_pre_rate_change,
 		.post_rate_cb	= exynos5433_cpuclk_post_rate_change,
 	},
