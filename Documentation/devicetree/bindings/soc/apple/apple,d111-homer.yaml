@@ -11,13 +11,17 @@ maintainers:
 
 description:
   An STM32L0 microcontroller that measures the position of the moving mass in
-  the iPhone 7 Plus's Taptic Engine. It streams the position to the Maggie
+  the iPhone 7's and 7 Plus's Taptic Engine. It streams the position to the Maggie
   FPGA, which drives the actuator, over a serial link of their own. The host
   starts its firmware through a UART.
 
 properties:
   compatible:
-    const: apple,d111-homer
+    oneOf:
+      - const: apple,d111-homer
+      - items:
+          - const: apple,d10-homer
+          - const: apple,d111-homer
 
   reset-gpios:
     maxItems: 1
