@@ -471,6 +471,12 @@ static int exynos4_mct_starting_cpu(unsigned int cpu)
 	evt->features = CLOCK_EVT_FEAT_PERIODIC | CLOCK_EVT_FEAT_ONESHOT |
 			CLOCK_EVT_FEAT_PERCPU;
 	evt->rating = MCT_CLKEVENTS_RATING;
+	/*
+	 * The Galaxy S6's firmware is made for the MCT as its only event
+	 * timer: prefer it to the architected timer (450).
+	 */
+	if (of_machine_is_compatible("samsung,exynos7420"))
+		evt->rating = 500;
 
 	exynos4_mct_write(TICK_BASE_CNT, mevt->base + MCT_L_TCNTB_OFFSET);
 

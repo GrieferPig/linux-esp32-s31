@@ -410,6 +410,19 @@ static const struct arch_timer_erratum_workaround ool_workarounds[] = {
 		.disable_compat_vdso = true,
 	},
 #endif
+#ifdef CONFIG_ARM64
+	{
+		/*
+		 * Entered at EL1 by firmware that never set CNTVOFF_EL2: each
+		 * CPU's virtual counter has an offset of its own. The physical
+		 * counter is the same for all of them.
+		 */
+		.match_type = ate_match_dt,
+		.id = "arm,cpu-registers-not-fw-configured",
+		.desc = "firmware that leaves CNTVOFF unset",
+		.read_cntvct_el0 = arch_counter_get_cntpct,
+	},
+#endif
 };
 
 typedef bool (*ate_match_fn_t)(const struct arch_timer_erratum_workaround *,
