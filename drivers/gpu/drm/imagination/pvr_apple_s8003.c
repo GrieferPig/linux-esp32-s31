@@ -7181,6 +7181,7 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
  *    +0x138 inside the zeroed partition words; the firmware reads it here;
  *  - ISP_CTL (+0x3c0, RGX 0xf38) is 0x0003700f, both ISP pipes enabled
  *    (PIPE_ENABLE 7): the A9's 0x0023000f leaves ISP1 idle on this 8-USC core;
+ *    bit 17 (PROCESS_EMPTY_TILES) is off if user space's A9-form word has it off;
  *  - RGX 0x4070 (+0x3c4) follows the pixel output width as AGXG4G writes it:
  *    0x1fc at width 2, 0x3d at 4, 0x3e at 8 (the A9's word there is 0x408).
  */
@@ -7188,6 +7189,8 @@ static int t7001_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 			 const struct pvr_hwrt_data *hwrt, const struct s8003_rt *rt)
 {
 	const struct pvr_apple_g5p_frag_regs *g = &cmd->g5p;
+	u32 ctl = cmd->cmd.regs.isp_ctl;
+	bool skip = ctl && !(ctl & BIT(17)) && !(g->flags & PVR_APPLE_G5P_FRAG_MSAA_RESOLVE);
 	unsigned int i;
 	int err;
 
@@ -7203,7 +7206,7 @@ static int t7001_fill_3d(u8 *w, const struct t7000_soc *soc, const struct pvr_ap
 	put64(w + 0x1d8, g->zls[5]);
 	/* usc_sr_size (bits 9-14) counted at twice the unit: 0x202 -> 0x402; the other fields, as the undocumented bits 15 and up, stay */
 	put32(w + 0x3bc, (g->eot[2] & ~(0x3fu << 9)) | (((((g->eot[2] >> 9) & 0x3f) * 2) & 0x3f) << 9));
-	put32(w + 0x3c0, 0x0003700f);
+	put32(w + 0x3c0, 0x0001700f | (skip ? 0 : BIT(17)));
 	put32(w + 0x3c4, g->pixel_output_width == 8 ? 0x3e :
 			 g->pixel_output_width == 4 ? 0x3d : 0x1fc);
 	put32(w + 0x3c8, max(1u, 0x2000u / ((g->pixel_output_width ?: 2) << 10)));	/* half the A9's count: 4 at width 2 */
