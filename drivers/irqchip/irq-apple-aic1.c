@@ -721,11 +721,17 @@ static int __init aic1_of_init(struct device_node *node,
  *                    root cause of dead peripheral IRQs is elsewhere
  *                    (MASK/TARGET readback lies; per-line enable missing)
  */
+static bool aic1_late_smoke_enabled;
+module_param_named(late_smoke, aic1_late_smoke_enabled, bool, 0444);
+
 static int __init aic1_late_smoke(void)
 {
 	struct apple_aic1 *aic = apple_aic1;
 	u32 cpsr_before, cpsr_after;
 	unsigned int handler_before, handler_after;
+
+	if (!aic1_late_smoke_enabled)
+		return 0;
 
 	if (!aic) {
 		pr_err("LATE-SMOKE: apple_aic1 not initialized\n");
@@ -1144,8 +1150,21 @@ static int __init aic1_timer_init(void)
 	pr_err("AIC-TIMER: timebase at %#llx; trying the AIC's own timer (recipe from iBEC 12H321)\n",
 	       aic1_time(aic));
 
-	if (!aic1_tmr_try(aic, AIC1_ALIAS_WINDOW, "alias") &&
-	    !aic1_tmr_try(aic, AIC1_CPU_WINDOW(0), "cpu0")) {
+	/*
+	 * S5L8945X (A5X) has per-CPU timer windows at AIC1_CPU_WINDOW(n) and
+	 * does not implement AIC1_ALIAS_WINDOW (0x2000); try CPU0's window
+	 * first on A5X while keeping the fallback so every other SoC is
+	 * probed in its existing order.
+	 */
+	if (of_machine_is_compatible("apple,s5l8945x")) {
+		if (!aic1_tmr_try(aic, AIC1_CPU_WINDOW(0), "cpu0") &&
+		    !aic1_tmr_try(aic, AIC1_ALIAS_WINDOW, "alias")) {
+			aic1_tmr_win = AIC1_ALIAS_WINDOW;
+			pr_err("AIC-TIMER: FAIL -- no timer event in either window; the tick stays on USB SOF.\n");
+			return 0;
+		}
+	} else if (!aic1_tmr_try(aic, AIC1_ALIAS_WINDOW, "alias") &&
+		   !aic1_tmr_try(aic, AIC1_CPU_WINDOW(0), "cpu0")) {
 		aic1_tmr_win = AIC1_ALIAS_WINDOW;
 		pr_err("AIC-TIMER: FAIL -- no timer event in either window; the tick stays on USB SOF.\n");
 		return 0;
