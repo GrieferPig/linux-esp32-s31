@@ -54,6 +54,7 @@
 #include <linux/power_supply.h>
 #include <linux/property.h>
 #include <linux/regmap.h>
+#include <linux/suspend.h>
 #include <linux/usb/role.h>
 #include <linux/workqueue.h>
 #include <linux/apple-pmu-i2c.h>
@@ -247,6 +248,7 @@ struct pmu_chg {
 	bool dcp_checked;
 	bool was_armed;
 	bool hot;
+	bool notify_pending;		/* power_supply_changed() deferred out of suspend */
 	u8 logged_code;			/* last "would set" logged, to say it once */
 };
 
@@ -1028,6 +1030,14 @@ static void pmu_chg_work(struct work_struct *w)
 		changed = true;
 
 out:
+	if (c->notify_pending && !pm_suspend_in_progress())
+		changed = true;
+	if (changed && pm_suspend_in_progress()) {
+		c->notify_pending = true;
+		changed = false;
+	} else if (changed) {
+		c->notify_pending = false;
+	}
 	mutex_unlock(&c->lock);
 	if (changed)
 		power_supply_changed(c->psy);
@@ -1072,7 +1082,7 @@ static int pmu_chg_set(struct power_supply *psy, enum power_supply_property psp,
 {
 	struct pmu_chg *c = power_supply_get_drvdata(psy);
 	unsigned int report_ma, accept_ma, old_ma;
-	bool changed = false;
+	bool changed = false, defer;
 
 	if (psp != POWER_SUPPLY_PROP_INPUT_CURRENT_LIMIT)
 		return -EINVAL;
@@ -1103,10 +1113,21 @@ static int pmu_chg_set(struct power_supply *psy, enum power_supply_property psp,
 		c->logged_code = 0;
 		changed = true;
 	}
+	/*
+	 * dwc2 reports vbus_draw = 0/2 mA while its gadget suspends.
+	 * power_supply_changed() calls pm_stay_awake() on the power supply's
+	 * wakeup source, so the next device_suspend() sees a pending wakeup
+	 * and aborts system suspend with -EBUSY.  Keep the notification for
+	 * this driver's freezable work, which runs after the system wakes.
+	 */
+	defer = changed && pm_suspend_in_progress();
+	if (defer)
+		c->notify_pending = true;
 	mutex_unlock(&c->lock);
 
 	if (changed) {
-		power_supply_changed(psy);
+		if (!defer)
+			power_supply_changed(psy);
 		mod_delayed_work(system_freezable_wq, &c->work, 0);
 	}
 	return 0;
