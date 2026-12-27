@@ -14,9 +14,10 @@ description:
   Imagination PowerVR MSVDX core whose MTX (META) microcontroller runs the
   DEVA firmware. Apple has used this IP family since the S5L8940X (A4); the
   S8000/S8003 (A9) reports vxd-version 7, S8001 (A9X) reports vxd-version 9,
-  and T8010 (A10) and T8011 (A10X) report vxd-version 10 in the Apple device
-  tree. The S5L8960X (A7), T7000 (A8) and T7001 (A8X) report vxd-version 4, 5
-  and 6, respectively. All three run FSA firmware from the MTX's own RAM.
+  T8010 (A10) and T8011 (A10X) report vxd-version 10, and T8015 (A11)
+  reports vxd-version 12 in the Apple device tree. The S5L8960X (A7), T7000
+  (A8) and T7001 (A8X) report vxd-version 4, 5 and 6, respectively. All three
+  run FSA firmware from the MTX's own RAM.
   The S5L8950X (A6, vxd-version 3) runs FSA firmware as well and exposes its
   two PMGR
   power states as clocks. The block
@@ -34,6 +35,7 @@ properties:
           - apple,s8000-vxd
           - apple,s8001-vxd
           - apple,t8010-vxd
+          - apple,t8015-vxd
       - items:
           - const: apple,t8011-vxd
           - const: apple,t8010-vxd
@@ -42,7 +44,7 @@ properties:
     minItems: 1
     items:
       - description: decoder core registers
-      - description: integration registers on T7001 (Core 1 power), S8001, T8010 and T8011
+      - description: integration registers on T7001 (Core 1 power), S8001, T8010, T8011 and T8015
 
   interrupts:
     maxItems: 1
@@ -94,6 +96,7 @@ allOf:
               - apple,t7001-vxd
               - apple,s8001-vxd
               - apple,t8010-vxd
+              - apple,t8015-vxd
     then:
       properties:
         reg:
