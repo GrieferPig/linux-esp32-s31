@@ -1419,6 +1419,17 @@ static int mca_trigger(struct snd_soc_component *component,
 	return snd_dmaengine_pcm_trigger(substream, cmd);
 }
 
+static int mca_sync_stop(struct snd_soc_component *component,
+			 struct snd_pcm_substream *substream)
+{
+	struct snd_soc_pcm_runtime *rtd = snd_soc_substream_to_rtd(substream);
+
+	if (rtd->dai_link->no_pcm)
+		return 0;
+
+	return snd_dmaengine_pcm_sync_stop(substream);
+}
+
 static snd_pcm_uframes_t mca_pointer(struct snd_soc_component *component,
 				     struct snd_pcm_substream *substream)
 {
@@ -1511,6 +1522,7 @@ static const struct snd_soc_component_driver mca_component = {
 	.close = mca_close,
 	.hw_params = mca_hw_params,
 	.trigger = mca_trigger,
+	.sync_stop = mca_sync_stop,
 	.pointer = mca_pointer,
 	.pcm_new = mca_pcm_new,
 	.pcm_free = mca_pcm_free,
