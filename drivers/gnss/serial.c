@@ -8,6 +8,7 @@
 #include <linux/errno.h>
 #include <linux/gnss.h>
 #include <linux/init.h>
+#include <linux/jiffies.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
 #include <linux/of.h>
@@ -61,6 +62,7 @@ static void gnss_serial_close(struct gnss_device *gdev)
 	}
 
 	serdev_device_close(serdev);
+	gserial->last_rx = 0;
 
 	pm_runtime_put(&serdev->dev);
 }
@@ -94,6 +96,8 @@ static size_t gnss_serial_receive_buf(struct serdev_device *serdev,
 {
 	struct gnss_serial *gserial = serdev_device_get_drvdata(serdev);
 	struct gnss_device *gdev = gserial->gdev;
+
+	gserial->last_rx = jiffies ?: 1;
 
 	return gnss_insert_raw(gdev, buf, count);
 }
@@ -255,7 +259,12 @@ static int gnss_serial_suspend(struct device *dev)
 	 * device here if it is open.
 	 */
 
-	if (!pm_runtime_suspended(dev))
+	if (pm_runtime_suspended(dev))
+		return 0;
+
+	if (gserial->ops && gserial->ops->suspend)
+		ret = gserial->ops->suspend(gserial);
+	else
 		ret = gnss_serial_set_power(gserial, GNSS_SERIAL_STANDBY);
 
 	return ret;
@@ -266,7 +275,12 @@ static int gnss_serial_resume(struct device *dev)
 	struct gnss_serial *gserial = dev_get_drvdata(dev);
 	int ret = 0;
 
-	if (!pm_runtime_suspended(dev))
+	if (pm_runtime_suspended(dev))
+		return 0;
+
+	if (gserial->ops && gserial->ops->resume)
+		ret = gserial->ops->resume(gserial);
+	else
 		ret = gnss_serial_set_power(gserial, GNSS_SERIAL_ACTIVE);
 
 	return ret;

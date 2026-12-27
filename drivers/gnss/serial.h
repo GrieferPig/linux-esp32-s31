@@ -17,6 +17,7 @@ struct gnss_serial {
 	speed_t	speed;
 	bool flow_control;
 	unsigned long write_timeout;	/* jiffies, zero for no timeout */
+	unsigned long last_rx;		/* jiffies, zero for none since open */
 	const struct gnss_serial_ops *ops;
 	unsigned long drvdata[];
 };
@@ -30,6 +31,9 @@ enum gnss_serial_pm_state {
 struct gnss_serial_ops {
 	int (*set_power)(struct gnss_serial *gserial,
 				enum gnss_serial_pm_state state);
+	/* Optional, for system sleep of an active receiver. */
+	int (*suspend)(struct gnss_serial *gserial);
+	int (*resume)(struct gnss_serial *gserial);
 };
 
 extern const struct dev_pm_ops gnss_serial_pm_ops;
