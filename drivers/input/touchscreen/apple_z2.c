@@ -185,6 +185,8 @@ static const char *apple_z2_fw_name(struct device *dev, const char *fw_name)
 #define APPLE_Z2_CLASSIC_HEADER_MIN      22
 #define APPLE_Z2_CLASSIC_CONTACT_MIN     20
 #define APPLE_Z2_CLASSIC_CONTACT_MAX     64
+/* LE16 contact force at 26 (iOS zPressure); highest seen on an N66: 1569 */
+#define APPLE_Z2_CLASSIC_FORCE_OFFSET    26
 #define APPLE_Z2_CLASSIC_MAX_CONTACTS    32
 
 /* N1 HBPP bootloader (iOS MTSPIBootloader_N1). */
@@ -1154,13 +1156,14 @@ static void apple_z2_parse_touches(struct apple_z2 *z2,
  * is the header length, LE16 at 14 the image bytes after the header, byte
  * 16 the contact count and byte 17 the contact stride. Each contact holds
  * its ID, its state, signed LE16 X/Y at 4/6 in 0.01 mm, the ellipse radii
- * at 12/14 and the angle at 16.
+ * at 12/14, the angle at 16 and, on panels with a force sensor, the force
+ * at 26.
  */
 static void apple_z2_parse_classic_touches(struct apple_z2 *z2,
 					   const u8 *report, size_t len)
 {
 	DECLARE_BITMAP(ids, 256);
-	unsigned int header_len, offset, stride, count, i, x, y;
+	unsigned int header_len, offset, stride, count, i, x, y, force;
 	const u8 *contact;
 	bool active;
 	int slot;
@@ -1228,6 +1231,14 @@ static void apple_z2_parse_classic_touches(struct apple_z2 *z2,
 				 get_unaligned_le16(contact + 14));
 		input_report_abs(z2->input_dev, ABS_MT_ORIENTATION,
 				 (s16)get_unaligned_le16(contact + 16));
+		if (z2->has_force &&
+		    stride >= APPLE_Z2_CLASSIC_FORCE_OFFSET + 2) {
+			force = get_unaligned_le16(contact +
+						   APPLE_Z2_CLASSIC_FORCE_OFFSET);
+			/* User space may take 0 for a finger that hovers */
+			input_report_abs(z2->input_dev, ABS_MT_PRESSURE,
+					 clamp(force, 1U, APPLE_Z2_FORCE_MAX));
+		}
 	}
 
 	input_mt_sync_frame(z2->input_dev);
@@ -7047,7 +7058,7 @@ static int apple_z2_probe(struct spi_device *spi)
 	input_set_abs_params(z2->input_dev, ABS_MT_ORIENTATION, -32768, 32767,
 			     0, 0);
 	/* 3D Touch: only panels with the sensor have its calibration */
-	if (apple_z2_is_iphone7_plus(z2) &&
+	if ((apple_z2_is_iphone7_plus(z2) || apple_z2_is_j71t(z2)) &&
 	    device_property_present(dev, ORB_FORCE_CAL_PROP_NAME)) {
 		z2->has_force = true;
 		input_set_abs_params(z2->input_dev, ABS_MT_PRESSURE, 0,
