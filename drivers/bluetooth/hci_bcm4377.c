@@ -511,6 +511,11 @@ struct bcm4377_data;
  *                               reserved bits of Primary/Secondary_PHY inside
  *                               LE Extended Advertising Report events which
  *                               have to be ignored
+ * fixup_le_adv_report_evt_type: Set to true if this chip sets vendor channel
+ *                               bits in the upper nibble of legacy LE
+ *                               Advertising Report Event_Type
+ * broken_ll_privacy: Set to true if controller-side LE Address Resolution
+ *                    breaks Accept List filtering of random advertisers
  * send_calibration: Optional callback to send calibration data
  * send_ptb: Callback to send "PTB" regulatory/calibration data
  */
@@ -531,6 +536,8 @@ struct bcm4377_hw {
 	unsigned long broken_mws_transport_config : 1;
 	unsigned long broken_le_coded : 1;
 	unsigned long broken_le_ext_adv_report_phy : 1;
+	unsigned long fixup_le_adv_report_evt_type : 1;
+	unsigned long broken_ll_privacy : 1;
 
 	int (*send_calibration)(struct bcm4377_data *bcm4377);
 	int (*send_ptb)(struct bcm4377_data *bcm4377,
@@ -659,6 +666,35 @@ static int bcm4377_extract_msgid(struct bcm4377_data *bcm4377,
 	return 0;
 }
 
+static void bcm4377_fixup_event(struct bcm4377_data *bcm4377,
+				struct sk_buff *skb)
+{
+	const struct hci_event_hdr *hdr;
+	const struct hci_ev_cmd_complete *cc;
+	struct hci_rp_le_read_local_features *rp;
+
+	if (!bcm4377->hw->broken_ll_privacy)
+		return;
+
+	if (skb->len < sizeof(*hdr) + sizeof(*cc) + sizeof(*rp))
+		return;
+
+	hdr = (const void *)skb->data;
+	if (hdr->evt != HCI_EV_CMD_COMPLETE ||
+	    hdr->plen < sizeof(*cc) + sizeof(*rp))
+		return;
+
+	cc = (const void *)(skb->data + sizeof(*hdr));
+	if (get_unaligned_le16(&cc->opcode) != HCI_OP_LE_READ_LOCAL_FEATURES)
+		return;
+
+	rp = (void *)(skb->data + sizeof(*hdr) + sizeof(*cc));
+	if (rp->status)
+		return;
+
+	rp->features[0] &= ~(HCI_LE_LL_PRIVACY | HCI_LE_EXT_SCAN_POLICY);
+}
+
 static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 				 struct bcm4377_transfer_ring *ring,
 				 u16 raw_msgid, u8 entry_flags, u8 type,
@@ -699,6 +735,8 @@ static void bcm4377_handle_event(struct bcm4377_data *bcm4377,
 
 	memcpy(skb_put(skb, len), payload, len);
 	hci_skb_pkt_type(skb) = type;
+	if (type == HCI_EVENT_PKT)
+		bcm4377_fixup_event(bcm4377, skb);
 	hci_recv_frame(bcm4377->hdev, skb);
 
 out:
@@ -2423,6 +2461,8 @@ static int bcm4377_probe(struct pci_dev *pdev, const struct pci_device_id *id)
 		hci_set_quirk(hdev, HCI_QUIRK_BROKEN_LE_CODED);
 	if (bcm4377->hw->broken_le_ext_adv_report_phy)
 		hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_EXT_ADV_REPORT_PHY);
+	if (bcm4377->hw->fixup_le_adv_report_evt_type)
+		hci_set_quirk(hdev, HCI_QUIRK_FIXUP_LE_ADV_REPORT_EVT_TYPE);
 
 	pci_set_drvdata(pdev, bcm4377);
 	hci_set_drvdata(hdev, bcm4377);
@@ -2505,6 +2545,8 @@ static const struct bcm4377_hw bcm4377_hw_variants[] = {
 		.bar0_window2 = 0x1810c000,
 		.disable_aspm = true,
 		.broken_ext_scan = true,
+		.fixup_le_adv_report_evt_type = true,
+		.broken_ll_privacy = true,
 		.send_ptb = bcm4377_send_ptb,
 	},
 
