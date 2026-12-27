@@ -2597,8 +2597,59 @@ static __printf(3, 4) int sep_tx_drain(struct sep_a9 *sep, u32 before,
  * single MMIO store are one non-sleeping sep->lock critical section.  Thus a
  * terminal stop and a response store have an unambiguous order.
  */
+/* What the worker knows about the request it answers; see sep_xart_done_locked(). */
+struct sep_xart_done {
+	const struct sep_xart_word *request;
+	const u8 *data;		/* the worker's private copy of a SAVE payload */
+	u16 reply_len;
+	u8 ns;
+	bool locker;
+	bool save;
+};
+
+/*
+ * Account for an answered request and take the next one. sepOS may send its
+ * next request as soon as the response word is in the FIFO, so this runs under
+ * the lock that the write was made under: the receive path cannot see the
+ * answered request as still pending and stop the responder on it.
+ */
+static void sep_xart_done_locked(struct sep_a9 *sep,
+				 const struct sep_xart_done *done)
+{
+	u8 ns = done->ns;
+
+	lockdep_assert_held(&sep->lock);
+	if (done->locker) {
+		sep->xart_locker_ops++;
+	} else if (done->save) {
+		memzero_explicit(sep->xart_record[ns], SEP_XART_MAX_PAYLOAD);
+		memcpy(sep->xart_record[ns], done->data, done->request->len);
+		sep->xart_record_len[ns] = done->request->len;
+		sep->xart_record_valid[ns] = true;
+		sep->xart_saved_len = done->request->len;
+		if (ns)
+			sep->xart_save_sep++;
+		else
+			sep->xart_save_user++;
+		sep->xart_phase = SEP_XART_EXPECT_HIT;
+	} else if (!sep->xart_record_valid[ns]) {
+		sep->xart_get_miss++;
+		sep->xart_flow_ns = ns;
+	} else {
+		/* Boot-lifetime service: a hit does not end the responder. */
+		sep->xart_final_len = done->reply_len;
+		sep->xart_final_verified = true;
+		sep->xart_get_hit++;
+	}
+	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
+	sep->xart_request = 0;
+	sep->xart_pending = false;
+	sep->xart_ok++;
+}
+
 static int sep_xart_commit_response(struct sep_a9 *sep, u64 response,
-				    u32 generation)
+				    u32 generation,
+				    const struct sep_xart_done *done)
 {
 	u32 sts;
 	int ret;
@@ -2626,6 +2677,7 @@ static int sep_xart_commit_response(struct sep_a9 *sep, u64 response,
 		writeq(response, sep->mbox + SEP_MBOX_SND);
 		mb();
 		sep->tx_count++;
+		sep_xart_done_locked(sep, done);
 		ret = 0;
 	}
 	mutex_unlock(&sep->lock);
@@ -2762,10 +2814,16 @@ static void sep_xart_work(struct work_struct *work)
 	}
 
 	if (!ret) {
+		const struct sep_xart_done done = {
+			.request = &request, .data = scratch,
+			.reply_len = reply_len, .ns = ns,
+			.locker = locker, .save = save,
+		};
+
 		before = readl(sep->mbox + SEP_MBOX_SND_STS);
 		ret = sep_xart_commit_response(sep,
 				sep_xart_response(&request, SEP_XART_RESULT_OK,
-						  reply_len), generation);
+						  reply_len), generation, &done);
 		committed = !ret;
 		if (!ret)
 			ret = sep_tx_drain(sep, before, "xart-ram response");
@@ -2779,39 +2837,15 @@ static void sep_xart_work(struct work_struct *work)
 			else
 				sep_xart_stop_locked(sep);
 		}
-	} else if (sep->xart_enabled && !sep->xart_stopped &&
-		   sep->xart_pending && sep->xart_generation == generation &&
-		   sep->xart_pending_generation == generation) {
-		if (locker) {
-			sep->xart_locker_ops++;
-		} else if (save) {
-			memzero_explicit(sep->xart_record[ns],
-					 SEP_XART_MAX_PAYLOAD);
-			memcpy(sep->xart_record[ns], scratch, request.len);
-			sep->xart_record_len[ns] = request.len;
-			sep->xart_record_valid[ns] = true;
-			sep->xart_saved_len = request.len;
-			if (ns)
-				sep->xart_save_sep++;
-			else
-				sep->xart_save_user++;
-			sep->xart_phase = SEP_XART_EXPECT_HIT;
-		} else if (!sep->xart_record_valid[ns]) {
-			sep->xart_get_miss++;
-			sep->xart_flow_ns = ns;
-		} else {
-			/* Boot-lifetime service: a hit does not end the responder. */
-			sep->xart_final_len = reply_len;
-			sep->xart_final_verified = true;
-			sep->xart_get_hit++;
-		}
-		if (sep->xart_enabled) {
-			sep->xart_pending = false;
-			sep->xart_ok++;
-		}
 	}
-	memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
-	sep->xart_request = 0;
+	/*
+	 * A committed response was accounted for under the lock it was sent
+	 * under; by now the request buffer may hold sepOS's next request.
+	 */
+	if (!committed) {
+		memzero_explicit(sep->xart_request_data, SEP_XART_MAX_PAYLOAD);
+		sep->xart_request = 0;
+	}
 	/* The store changed: a record was saved, or a locker was saved or deleted. */
 	store_changed = !ret && (save || (locker && request.op != SEP_XART_OP_GET_LOCKER));
 out_locked:
