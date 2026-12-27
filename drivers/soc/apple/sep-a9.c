@@ -202,6 +202,14 @@ static const struct sep_soc_data sep_s800x = {
 	.regs = &sep_regs_v2,
 	.handoff = 0x4f0000ff, .dram_base = 0x800000000ULL,
 };
+/*
+ * S8001 (A9X): the same block as S8000/S8003, but no boot stage leaves a root
+ * page behind on the tablets, so Linux supplies one as on T8010.
+ */
+static const struct sep_soc_data sep_s8001 = {
+	.regs = &sep_regs_v2,
+	.handoff = 0x4f0000ff, .dram_base = 0x800000000ULL, .alloc_root = true,
+};
 static const struct sep_soc_data sep_t8010 = {
 	.regs = &sep_regs_v2,
 	.handoff = 0x5f0000ff, .dram_base = 0x800000000ULL, .alloc_root = true,
@@ -7579,6 +7587,7 @@ static void sep_remove(struct platform_device *pdev)
 
 static const struct of_device_id sep_of_match[] = {
 	{ .compatible = "apple,t7000-sep", .data = &sep_t7000 },
+	{ .compatible = "apple,s8001-sep", .data = &sep_s8001 },
 	{ .compatible = "apple,s8000-sep", .data = &sep_s800x },
 	{ .compatible = "apple,s8003-sep", .data = &sep_s800x },
 	{ .compatible = "apple,t8010-sep", .data = &sep_t8010 },
