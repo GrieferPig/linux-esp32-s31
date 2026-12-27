@@ -105,6 +105,7 @@ struct macsmc_power {
 	bool has_ch0i; /* Force discharge (Older firmware) */
 	bool has_ch0c; /* Inhibit charge (Older firmware) */
 	bool has_chte; /* Inhibit charge (Modern firmware) */
+	bool has_iq1u; /* Dual-phase charger telemetry (IQ1u) */
 	/*
 	 * Battery critical key is 1 byte and charge key is little endian
 	 * (Modern firmware)
@@ -167,8 +168,28 @@ static int macsmc_battery_get_status(struct macsmc_power *power)
 	ret = apple_smc_read_flag(power->smc, SMC_KEY(CHCC), &flag);
 	if (ret < 0)
 		return ret;
-	if (!flag)
-		return POWER_SUPPLY_STATUS_DISCHARGING;
+	if (!flag) {
+		u32 chis = 0;
+		bool chsc = false, bsfc = false;
+		s16 b0ac = 0;
+
+		/*
+		 * Dual-dock iPads with an unelected adapter (AC-W=0xff) can
+		 * actively charge via Dock 2 with CHCE=1, CHIS!=0, CHSC=1,
+		 * and net battery current B0AC > 0 while CHCC stays 0. Never
+		 * report Charging unless hardware proves positive net current.
+		 */
+		if (apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis) < 0 || !chis)
+			return POWER_SUPPLY_STATUS_DISCHARGING;
+		if (apple_smc_read_s16(power->smc, SMC_KEY(B0AC), &b0ac) < 0)
+			return POWER_SUPPLY_STATUS_DISCHARGING;
+		if (apple_smc_read_flag(power->smc, SMC_KEY(BSFC), &bsfc) == 0 &&
+		    bsfc && b0ac >= 0)
+			return POWER_SUPPLY_STATUS_FULL;
+		if (b0ac <= 0 ||
+		    apple_smc_read_flag(power->smc, SMC_KEY(CHSC), &chsc) < 0 || !chsc)
+			return POWER_SUPPLY_STATUS_DISCHARGING;
+	}
 
 	/* Check if AC input limit is too low */
 	ret = apple_smc_read_u16(power->smc, SMC_KEY(AC-i), &ac_current);
@@ -603,6 +624,30 @@ static int macsmc_ac_get_property(struct power_supply *psy,
 		break;
 	case POWER_SUPPLY_PROP_INPUT_POWER_LIMIT:
 		ret = apple_smc_read_u32(power->smc, SMC_KEY(ACPW), &vu32);
+		if (!ret && !vu32) {
+			u32 chis = 0, d2ap = 0, d2vr = 0, d2ir = 0, cha1 = 0;
+			bool chce = false;
+			u8 d2id = 1;
+
+			if (apple_smc_read_u32(power->smc, SMC_KEY(CHIS), &chis) == 0 && chis &&
+			    apple_smc_read_flag(power->smc, SMC_KEY(CHCE), &chce) == 0 && chce &&
+			    apple_smc_read_u32(power->smc, SMC_KEY(D2AP), &d2ap) == 0 &&
+			    d2ap == 1 &&
+			    apple_smc_read_u8(power->smc, SMC_KEY(D2ID), &d2id) == 0 && d2id == 0 &&
+			    apple_smc_read_u32(power->smc, SMC_KEY(D2VR), &d2vr) == 0 && d2vr > 0 &&
+			    apple_smc_read_u32(power->smc, SMC_KEY(D2IR), &d2ir) == 0 && d2ir > 0) {
+				u64 eff_ma = d2ir;
+
+				if (apple_smc_read_u32(power->smc, SMC_KEY(CHA1), &cha1) == 0 &&
+				    cha1 > 0) {
+					unsigned int phases = power->has_iq1u ? 2U : 1U;
+
+					eff_ma = min_t(u64, d2ir, (u64)cha1 * phases);
+				}
+				val->intval = min_t(u64, (u64)d2vr * eff_ma, INT_MAX);
+				break;
+			}
+		}
 		val->intval = vu32 * 1000;
 		break;
 	default:
@@ -1125,6 +1170,8 @@ static int macsmc_power_probe(struct platform_device *pdev)
 		/* Input power limits are usually available */
 		if (apple_smc_key_exists(power->smc, SMC_KEY(ACPW)))
 			props[nprops++] = POWER_SUPPLY_PROP_INPUT_POWER_LIMIT;
+		if (apple_smc_key_exists(power->smc, SMC_KEY(IQ1u)))
+			power->has_iq1u = true;
 
 		/* macOS 15.4+ firmware dropped legacy AC keys (AC-n, AC-i) */
 		has_ac_i = apple_smc_read_u16(power->smc, SMC_KEY(AC-n), &vu16) >= 0;
