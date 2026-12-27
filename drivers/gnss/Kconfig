@@ -16,6 +16,18 @@ if GNSS
 config GNSS_SERIAL
 	tristate
 
+config GNSS_BCM_SERIAL
+	tristate "Broadcom BCM4773 family serial GNSS receiver support"
+	depends on SERIAL_DEV_BUS && GPIOLIB
+	select GNSS_SERIAL
+	help
+	  Say Y here for a Broadcom BCM4773 family receiver on a serial
+	  port with hardware flow control. Userspace handles the binary
+	  protocol and firmware using the GNSS character device.
+
+	  To compile this driver as a module, choose M here. The module
+	  will be called gnss-bcm.
+
 config GNSS_MTK_SERIAL
 	tristate "Mediatek GNSS receiver support"
 	depends on SERIAL_DEV_BUS
