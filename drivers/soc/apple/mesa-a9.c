@@ -770,6 +770,23 @@ static const struct mesa_variant mesa_s8000 = {
 	.catacomb = MESA_CATACOMB_S8000,
 };
 
+/*
+ * A9X iPads: the A9's Secure Enclave and store, but not always its two-rail
+ * sensor. The 12.9-inch iPad Pro's sensor has the 3 V rail only (ADT
+ * spi2/mesa has function-mesa_pwr and no function-mesa_pwr1v8, on the J98a
+ * and J99a); the 9.7-inch one has both. Run on a J99a: enrolment and match.
+ */
+static const struct mesa_variant mesa_s8001 = {
+	.id_min = MESA_A9_SENSOR_ID, .id_max = MESA_A9_SENSOR_ID,
+	.status_mask = 0xff, .patch_state = MESA_A9_MODE1_SENSOR_TYPE,
+	.counter_len = MESA_A9_COUNTER_CHALLENGE_LEN, .param_opcode = 0x50,
+	.param_max = MESA_A9_ENCRYPTED_PARAM_MAX, .pair_failcode = MESA_A9_FAILCODE_TYPE1,
+	.frame_len = MESA_A9_FRAME_LEN, .on_gap_ms = 1, .on_delay_ms = 100,
+	.off_gap_ms = 1, .off_delay_ms = MESA_A9_OFF_DEFAULT_MS,
+	.catacomb = MESA_CATACOMB_S8000,
+	.vdd_1v8_optional = true,
+};
+
 static const struct mesa_variant mesa_t8010 = {
 	.id_min = 0x3351, .id_max = 0x3352, .status_mask = 0x3f,
 	.patch_state = 0x20, .flagged_state = 0x1d,
@@ -4233,6 +4250,7 @@ static void mesa_a9_shutdown(struct spi_device *spi)
 static const struct of_device_id mesa_a9_of_match[] = {
 	{ .compatible = "apple,t7000-mesa", .data = &mesa_t7000 },
 	{ .compatible = "apple,s8000-mesa", .data = &mesa_s8000 },
+	{ .compatible = "apple,s8001-mesa", .data = &mesa_s8001 },
 	{ .compatible = "apple,t8010-mesa", .data = &mesa_t8010 },
 	{ }
 };
@@ -4241,6 +4259,7 @@ MODULE_DEVICE_TABLE(of, mesa_a9_of_match);
 static const struct spi_device_id mesa_a9_spi_id[] = {
 	{ "t7000-mesa", (kernel_ulong_t)&mesa_t7000 },
 	{ "s8000-mesa", (kernel_ulong_t)&mesa_s8000 },
+	{ "s8001-mesa", (kernel_ulong_t)&mesa_s8001 },
 	{ "t8010-mesa", (kernel_ulong_t)&mesa_t8010 },
 	{ }
 };
