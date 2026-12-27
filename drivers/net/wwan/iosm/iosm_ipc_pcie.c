@@ -316,10 +316,12 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 	if (ipc_pcie->is_apple_ice18) {
 		ret = pci_enable_link_state(pci, PCIE_LINK_STATE_L1 |
 					    PCIE_LINK_STATE_L1_1 |
-					    PCIE_LINK_STATE_L1_1_PCIPM);
+					    PCIE_LINK_STATE_L1_2 |
+					    PCIE_LINK_STATE_L1_1_PCIPM |
+					    PCIE_LINK_STATE_L1_2_PCIPM);
 		if (ret)
 			dev_warn(ipc_pcie->dev,
-				 "failed to enable PCIe L1 and L1.1: %d\n", ret);
+				 "failed to enable PCIe L1 and its substates: %d\n", ret);
 	}
 	dev_dbg(ipc_pcie->dev, "PCIe device enabled.");
 
