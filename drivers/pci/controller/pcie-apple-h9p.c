@@ -1037,6 +1037,8 @@ struct apple_h9p_pcie {
 	/* System sleep: the ports are down; the ports that were up before */
 	bool asleep;
 	u32 sleep_ports;
+	/* Ports kept up during system sleep because a child is on the awake path */
+	u32 awake_ports;
 	/* Endpoint ports that need their endpoint power cycled after resume */
 	u32 lost_ports;
 	struct work_struct recover_work;
@@ -4721,10 +4723,36 @@ static void apple_h9p_pcie_complete(struct device *dev)
 				      msecs_to_jiffies(S8003_LATE_PORT_RETRY_MS));
 }
 
+static u32 apple_h9p_awake_ports(struct apple_h9p_pcie *pcie)
+{
+	u32 awake = 0;
+	unsigned int port;
+
+	if (!pcie->bridge || !pcie->bridge->bus)
+		return 0;
+
+	for (port = 0; port < pcie->num_ports; port++) {
+		struct pci_dev *rp;
+
+		if (!(pcie->enabled_ports & BIT(port)))
+			continue;
+		rp = pci_get_slot(pcie->bridge->bus, PCI_DEVFN(port, 0));
+		if (!rp)
+			continue;
+		if (device_awake_path(&rp->dev))
+			awake |= BIT(port);
+		pci_dev_put(rp);
+	}
+
+	return awake;
+}
+
 static int apple_h9p_pcie_suspend_noirq(struct device *dev)
 {
 	struct apple_h9p_pcie *pcie = apple_h9p_pcie_lookup(dev);
 	unsigned int port;
+	u32 awake;
+	u32 down_ports;
 
 	if (!pcie || !pcie->hw->port_down)
 		return 0;
@@ -4741,16 +4769,27 @@ static int apple_h9p_pcie_suspend_noirq(struct device *dev)
 		return 0;
 	}
 
-	pcie->sleep_ports = pcie->enabled_ports;
-	WRITE_ONCE(pcie->enabled_ports, 0);
-	pcie->nvmmu.ready = false;
+	awake = apple_h9p_awake_ports(pcie);
+	pcie->awake_ports = awake;
+	pcie->sleep_ports = pcie->enabled_ports & ~awake;
+	WRITE_ONCE(pcie->enabled_ports, awake);
+	if (pcie->sleep_ports & BIT(0))
+		pcie->nvmmu.ready = false;
+
+	/*
+	 * Keep preinit PHY ports and controller clocks up when any port stays
+	 * awake so the shared root-complex and PHY state survives sleep.
+	 */
+	down_ports = pcie->sleep_ports;
+	if (!awake)
+		down_ports |= pcie->preinit_phy_ports;
 
 	/* The reverse of the bring-up: the storage port goes last */
 	for (port = pcie->num_ports; port-- > 0;)
-		if ((pcie->sleep_ports | pcie->preinit_phy_ports) & BIT(port))
+		if (down_ports & BIT(port))
 			pcie->hw->port_down(pcie, port);
 
-	if (pcie->hw->has_clocks)
+	if (!awake && pcie->hw->has_clocks)
 		clk_bulk_disable_unprepare(ARRAY_SIZE(pcie->clks), pcie->clks);
 
 	pcie->asleep = true;
@@ -4763,25 +4802,30 @@ static int apple_h9p_pcie_resume_noirq(struct device *dev)
 	struct apple_h9p_nvmmu *nvmmu;
 	unsigned long ports;
 	unsigned int port;
+	bool kept_up;
 	int ret = 0;
 
 	if (!pcie || !pcie->asleep)
 		return 0;
 
+	kept_up = pcie->awake_ports != 0;
 	pcie->asleep = false;
+	pcie->awake_ports = 0;
 	nvmmu = &pcie->nvmmu;
 	ports = pcie->sleep_ports;
 
-	if (pcie->hw->has_clocks) {
-		ret = clk_bulk_prepare_enable(ARRAY_SIZE(pcie->clks),
-					      pcie->clks);
-		if (ret)
-			pcie->clks_enabled = 0;
+	if (!kept_up) {
+		if (pcie->hw->has_clocks) {
+			ret = clk_bulk_prepare_enable(ARRAY_SIZE(pcie->clks),
+						      pcie->clks);
+			if (ret)
+				pcie->clks_enabled = 0;
+		}
+		if (!ret && pcie->hw->setup_common)
+			ret = pcie->hw->setup_common(pcie);
+		if (!ret)
+			ret = apple_h9p_prepare_phy_ports(pcie);
 	}
-	if (!ret && pcie->hw->setup_common)
-		ret = pcie->hw->setup_common(pcie);
-	if (!ret)
-		ret = apple_h9p_prepare_phy_ports(pcie);
 
 	for_each_set_bit(port, &ports, pcie->num_ports) {
 		int err = ret ?: pcie->hw->resume_port(pcie, port);
@@ -4795,11 +4839,12 @@ static int apple_h9p_pcie_resume_noirq(struct device *dev)
 	}
 
 	/* PCIe r6.0 sec 6.6.1: 100 ms after link-up before configuration */
-	if (pcie->hw->link_settle_ms && pcie->enabled_ports)
+	if (pcie->hw->link_settle_ms && (pcie->enabled_ports & ports))
 		msleep(pcie->hw->link_settle_ms);
 
 	/* Storage needs its NVMMU as the probe set it up, on zeroed tables */
-	if (nvmmu->tcb_sgl && (pcie->enabled_ports & BIT(0))) {
+	if (nvmmu->tcb_sgl && (ports & BIT(0)) &&
+	    (pcie->enabled_ports & BIT(0))) {
 		memset(nvmmu->tcb, 0, nvmmu->tcb_size);
 		memset(nvmmu->tcb_table, 0, nvmmu->tcb_table_size);
 		memset(nvmmu->tcb_sgl, 0, nvmmu->tcb_sgl_size);
