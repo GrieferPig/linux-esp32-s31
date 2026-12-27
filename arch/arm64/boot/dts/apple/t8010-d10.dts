@@ -71,9 +71,12 @@
 	};
 };
 
-/* As in t8010-7.dtsi, without line 19: the position sensor's reset */
+/*
+ * As in t8010-7.dtsi, without line 2, the modem's bb_on, and line 19, the
+ * position sensor's reset
+ */
 &pmu_gpio {
-	gpio-reserved-ranges = <0 8>, <9 1>, <12 7>, <20 1>;
+	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <12 7>, <20 1>;
 };
 
 /* ADT uart7/homer: the Taptic Engine's position sensor, wired as on D111 */

@@ -71,3 +71,10 @@
 	tele-shutdown-gpios = <&pinctrl_ap 69 GPIO_ACTIVE_HIGH>;
 	apple,platform-id = <0x91>;
 };
+
+/* As in t8010-7.dtsi, without line 2: the modem's bb_on */
+&pmu_gpio {
+	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <12 9>;
+};
+
+#include "t8010-mav16.dtsi"

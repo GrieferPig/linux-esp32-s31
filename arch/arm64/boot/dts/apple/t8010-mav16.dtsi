@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0+ OR MIT
 /*
- * Qualcomm MDM9x45 ("Mav16") baseband of the iPhone 7 D10, from its ADT
- * (iOS 15.1): pci-bridge2 (PERST# GPIO 14, CLKREQ# 18, dart-apcie2, 2.5 GT/s,
+ * Qualcomm MDM9x45 ("Mav16") baseband of the iPhone 7 D10 and 7 Plus D11, from
+ * their ADTs (iOS 15.1): pci-bridge2 (PERST# GPIO 14, CLKREQ# 18, dart-apcie2, 2.5 GT/s,
  * "manual-enable") and /baseband (bb_on PMU GPIO 2, radio_on 170, bb_rst 25,
  * reset_det 38, coredump 163). Wi-Fi is on port 3 of these models.
+ * Each board takes bb_on out of its pmu_gpio's gpio-reserved-ranges.
  */
 
 / {
@@ -66,9 +67,4 @@
 	baseband_clkreq: baseband-clkreq-pins {
 		pinmux = <APPLE_PINMUX(18, 1)>;
 	};
-};
-
-/* As in t8010-7.dtsi, without bb_on (line 2) */
-&pmu_gpio {
-	gpio-reserved-ranges = <0 2>, <3 5>, <9 1>, <12 9>;
 };
