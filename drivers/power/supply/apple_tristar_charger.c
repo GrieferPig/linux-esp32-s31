@@ -62,6 +62,7 @@
 
 #include "apple_tristar_accessory.h"
 #include "apple_tristar_idbus.h"
+#include "apple_tristar_mux.h"
 
 /* PMIC connection state: bit 0 is "connected" on every PMIC */
 #define TRISTAR_CHG_CONNECTED_NOW	BIT(0)
@@ -308,8 +309,6 @@ static const struct tristar_pmic tristar_d2231 = {
 #define TRISTAR_CHG_FALLBACK_CODE	0x22	/* 500 mA */
 
 /* Tristar (CBTL1610) registers */
-#define CBTL_MUX_ROUTE			0x01
-#define CBTL_MUX_STATE			0x03	/* also the BC1.2 excitation */
 #define CBTL_CAP_STATUS			0x0c
 #define CBTL_CAP_RESPONSE		0x20
 #define CBTL_CAP_LEN			8
@@ -1169,7 +1168,7 @@ static int cbtl_write(struct tristar_charger *chg, u8 reg, u8 value)
 
 static int cbtl_route(struct tristar_charger *chg, u8 value)
 {
-	return cbtl_write(chg, CBTL_MUX_ROUTE, value);
+	return cbtl_write(chg, APPLE_TRISTAR_MUX_ROUTE, value);
 }
 
 /* Forward CRC-8: seed 0xff, reflected polynomial 0x8c. */
@@ -1336,43 +1335,54 @@ static int tristar_adc_mv(struct tristar_charger *chg, unsigned int epoch,
 	return 0;
 }
 
-/*
- * Route the Tristar mux, optionally excite the other line of the pair for
- * BC1.2 detection, convert, and always restore the mux and the excitation.
- */
+struct tristar_mux_arg {
+	struct tristar_charger *chg;
+	unsigned int epoch;
+};
+
+static int tristar_mux_route(void *ctx, u8 route)
+{
+	struct tristar_mux_arg *arg = ctx;
+
+	return cbtl_route(arg->chg, route);
+}
+
+static int tristar_mux_write_state(void *ctx, u8 state)
+{
+	struct tristar_mux_arg *arg = ctx;
+
+	return cbtl_write(arg->chg, APPLE_TRISTAR_MUX_STATE, state);
+}
+
+static int tristar_mux_read_state(void *ctx, u8 *state)
+{
+	struct tristar_mux_arg *arg = ctx;
+
+	return cbtl_read(arg->chg, APPLE_TRISTAR_MUX_STATE, state, 1);
+}
+
+static int tristar_mux_adc_mv(void *ctx, unsigned int *mv)
+{
+	struct tristar_mux_arg *arg = ctx;
+
+	return tristar_adc_mv(arg->chg, arg->epoch, mv);
+}
+
 static int tristar_mux_sample(struct tristar_charger *chg, const u8 *routes,
 			      unsigned int count, u8 excite, unsigned int epoch,
 			      unsigned int *mv)
 {
-	unsigned int i;
-	int ret = 0, restore = 0;
-	u8 state;
+	struct tristar_mux_arg arg = { .chg = chg, .epoch = epoch };
+	struct apple_tristar_mux_ops ops = {
+		.dev = chg->dev,
+		.ctx = &arg,
+		.route = tristar_mux_route,
+		.write_state = tristar_mux_write_state,
+		.read_state = tristar_mux_read_state,
+		.adc_mv = tristar_mux_adc_mv,
+	};
 
-	for (i = 0; i < count && !ret; i++)
-		ret = cbtl_route(chg, routes[i]);
-	if (!ret) {
-		usleep_range(5000, 6000);
-		if (excite) {
-			ret = cbtl_write(chg, CBTL_MUX_STATE, excite);
-			if (!ret)
-				msleep(40);
-		}
-		if (!ret)
-			ret = tristar_adc_mv(chg, epoch, mv);
-	}
-	if (excite)
-		restore = cbtl_write(chg, CBTL_MUX_STATE, 0);
-	if (!restore)
-		restore = cbtl_route(chg, 0);
-	if (!restore)
-		restore = cbtl_read(chg, CBTL_MUX_STATE, &state, 1);
-	if (!restore && state)
-		restore = -EIO;
-	if (restore) {
-		dev_crit(chg->dev, "Tristar mux restore unverified (%d)\n", restore);
-		return -EUCLEAN;
-	}
-	return ret;
+	return apple_tristar_mux_sample(&ops, routes, count, excite, mv);
 }
 
 /* Apple USB-A chargers: D+ and D- divider bands select the BrickID. */
@@ -1403,10 +1413,6 @@ struct tristar_ident {
 	char what[96];
 };
 
-/* Mux routes per bank: D- and D+ through the USB-selected bank. */
-static const u8 tristar_dminus[2][2] = { { 0x11, 0x1d }, { 0x10, 0xd0 } };
-static const u8 tristar_dplus[2][2] = { { 0x11, 0x1c }, { 0x10, 0xc0 } };
-
 /*
  * BC1.2 primary and secondary detection on the oriented USB pair, as iOS
  * does for an ordinary USB source (5de33e4, 5de35dc): with the measured line
@@ -1421,7 +1427,7 @@ static int tristar_identify_bc12(struct tristar_charger *chg, unsigned int bank,
 	unsigned int dm, dp;
 	int ret;
 
-	ret = tristar_mux_sample(chg, tristar_dminus[bank], 2, 9 + 2 * bank,
+	ret = tristar_mux_sample(chg, apple_tristar_dminus[bank], 2, 9 + 2 * bank,
 				 epoch, &dm);
 	if (ret)
 		return ret;
@@ -1429,7 +1435,7 @@ static int tristar_identify_bc12(struct tristar_charger *chg, unsigned int bank,
 		dev_dbg(chg->dev, "BC1.2 primary detection: D- %u mV, no charging port\n", dm);
 		return 0;
 	}
-	ret = tristar_mux_sample(chg, tristar_dplus[bank], 2, 10 + 2 * bank,
+	ret = tristar_mux_sample(chg, apple_tristar_dplus[bank], 2, 10 + 2 * bank,
 				 epoch, &dp);
 	if (ret)
 		return ret;
@@ -1487,9 +1493,9 @@ static int tristar_identify_usba(struct tristar_charger *chg, unsigned int orien
 	int ret, bank;
 
 	for (bank = 0; bank < 2; bank++) {
-		ret = tristar_mux_sample(chg, tristar_dminus[bank], 2, 0, epoch, &dm);
+		ret = tristar_mux_sample(chg, apple_tristar_dminus[bank], 2, 0, epoch, &dm);
 		if (!ret)
-			ret = tristar_mux_sample(chg, tristar_dplus[bank], 2, 0, epoch, &dp);
+			ret = tristar_mux_sample(chg, apple_tristar_dplus[bank], 2, 0, epoch, &dp);
 		if (ret)
 			return ret;
 		bank_ma[bank] = tristar_brick_ma(dp, dm, &bank_id[bank]);
@@ -1540,9 +1546,9 @@ static int tristar_identify(struct tristar_charger *chg, struct tristar_ident *i
 		strscpy(id->what, holder, sizeof(id->what));
 		return 0;
 	}
-	ret = cbtl_read(chg, CBTL_MUX_ROUTE, &route, 1);
+	ret = cbtl_read(chg, APPLE_TRISTAR_MUX_ROUTE, &route, 1);
 	if (!ret)
-		ret = cbtl_read(chg, CBTL_MUX_STATE, &state, 1);
+		ret = cbtl_read(chg, APPLE_TRISTAR_MUX_STATE, &state, 1);
 	if (ret)
 		return ret;
 	if (route || state) {

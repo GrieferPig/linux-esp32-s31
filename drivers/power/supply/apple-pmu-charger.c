@@ -60,6 +60,8 @@
 #include <linux/workqueue.h>
 #include <linux/apple-pmu-i2c.h>
 
+#include "apple_tristar_mux.h"
+
 /* Dialog D1946 (iPad 2 K93, iPad mini 1 P105) */
 #define D1946_STATUS0		0x0a	/* bit 6: VBUS present */
 #define D1946_STATUS0_VBUS	BIT(6)
@@ -560,19 +562,6 @@ static unsigned int pmu_chg_classify_brick(unsigned int dp_mv,
 					   unsigned int *id_out);
 
 /* Tristar (CBTL1610/THS7383) Lightning port controller, on its own I2C bus. */
-#define TRISTAR_MUX_ROUTE	0x01
-#define TRISTAR_MUX_STATE	0x03
-#define TRISTAR_BC12_DM_MIN	326
-#define TRISTAR_BC12_DM_MAX	899
-#define TRISTAR_SETTLE_MS	5
-#define TRISTAR_BC12_MS		40
-
-static const u8 pmu_chg_tristar_dminus[2][2] = {
-	{ 0x11, 0x1d }, { 0x10, 0xd0 },
-};
-static const u8 pmu_chg_tristar_dplus[2][2] = {
-	{ 0x11, 0x1c }, { 0x10, 0xc0 },
-};
 
 static int pmu_chg_tristar_read(struct pmu_chg *c, u8 reg, u8 *val)
 {
@@ -600,39 +589,47 @@ static int pmu_chg_tristar_write(struct pmu_chg *c, u8 reg, u8 val)
 	return ret ?: readback == val ? 0 : -EIO;
 }
 
-/*
- * Route the Tristar mux, optionally excite the pair for BC1.2, convert the
- * PMU's USB data-monitor channel (6 on the D2018), then restore the mux.
- */
+static int pmu_chg_tristar_route(void *ctx, u8 route)
+{
+	struct pmu_chg *c = ctx;
+
+	return pmu_chg_tristar_write(c, APPLE_TRISTAR_MUX_ROUTE, route);
+}
+
+static int pmu_chg_tristar_write_state(void *ctx, u8 state)
+{
+	struct pmu_chg *c = ctx;
+
+	return pmu_chg_tristar_write(c, APPLE_TRISTAR_MUX_STATE, state);
+}
+
+static int pmu_chg_tristar_read_state(void *ctx, u8 *state)
+{
+	struct pmu_chg *c = ctx;
+
+	return pmu_chg_tristar_read(c, APPLE_TRISTAR_MUX_STATE, state);
+}
+
+static int pmu_chg_tristar_adc_mv(void *ctx, unsigned int *mv)
+{
+	struct pmu_chg *c = ctx;
+
+	return pmu_chg_adc_read_mv(c, c->chip->adc.dmon_ch, mv);
+}
+
 static int pmu_chg_tristar_adc(struct pmu_chg *c, const u8 *routes,
 			       unsigned int count, u8 excite, unsigned int *mv)
 {
-	int ret = 0, i, restore = 0;
-	u8 state;
+	struct apple_tristar_mux_ops ops = {
+		.dev = c->dev,
+		.ctx = c,
+		.route = pmu_chg_tristar_route,
+		.write_state = pmu_chg_tristar_write_state,
+		.read_state = pmu_chg_tristar_read_state,
+		.adc_mv = pmu_chg_tristar_adc_mv,
+	};
 
-	for (i = 0; i < count && !ret; i++)
-		ret = pmu_chg_tristar_write(c, TRISTAR_MUX_ROUTE, routes[i]);
-	if (!ret) {
-		msleep(TRISTAR_SETTLE_MS);
-		if (excite) {
-			ret = pmu_chg_tristar_write(c, TRISTAR_MUX_STATE, excite);
-			if (!ret)
-				msleep(TRISTAR_BC12_MS);
-		}
-		if (!ret)
-			ret = pmu_chg_adc_read_mv(c, c->chip->adc.dmon_ch, mv);
-	}
-	if (excite)
-		restore = pmu_chg_tristar_write(c, TRISTAR_MUX_STATE, 0);
-	if (!restore)
-		restore = pmu_chg_tristar_write(c, TRISTAR_MUX_ROUTE, 0);
-	if (!restore)
-		restore = pmu_chg_tristar_read(c, TRISTAR_MUX_STATE, &state);
-	if (!restore && state)
-		restore = -EIO;
-	if (restore)
-		dev_warn_ratelimited(c->dev, "Tristar mux restore failed: %d\n", restore);
-	return ret ?: restore;
+	return apple_tristar_mux_sample(&ops, routes, count, excite, mv);
 }
 
 static unsigned int pmu_chg_tristar_brick(struct pmu_chg *c,
@@ -646,10 +643,10 @@ static unsigned int pmu_chg_tristar_brick(struct pmu_chg *c,
 	int bank, ret;
 
 	for (bank = 0; bank < 2; bank++) {
-		ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dminus[bank], 2,
+		ret = pmu_chg_tristar_adc(c, apple_tristar_dminus[bank], 2,
 					  0, &dm);
 		if (!ret)
-			ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dplus[bank], 2,
+			ret = pmu_chg_tristar_adc(c, apple_tristar_dplus[bank], 2,
 						  0, &dp);
 		if (ret) {
 			dev_warn_ratelimited(c->dev,
@@ -686,7 +683,7 @@ static int pmu_chg_tristar_bc12(struct pmu_chg *c, unsigned int *dm_out,
 	int bank, ret, err = -ENOENT;
 
 	for (bank = 0; bank < 2; bank++) {
-		ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dminus[bank], 2,
+		ret = pmu_chg_tristar_adc(c, apple_tristar_dminus[bank], 2,
 					  9 + 2 * bank, &dm);
 		if (ret) {
 			dev_warn_ratelimited(c->dev,
@@ -695,9 +692,9 @@ static int pmu_chg_tristar_bc12(struct pmu_chg *c, unsigned int *dm_out,
 			err = ret;
 			continue;
 		}
-		if (dm < TRISTAR_BC12_DM_MIN || dm > TRISTAR_BC12_DM_MAX)
+		if (dm < APPLE_TRISTAR_BC12_DM_MIN || dm > APPLE_TRISTAR_BC12_DM_MAX)
 			continue;
-		ret = pmu_chg_tristar_adc(c, pmu_chg_tristar_dplus[bank], 2,
+		ret = pmu_chg_tristar_adc(c, apple_tristar_dplus[bank], 2,
 					  10 + 2 * bank, &dp);
 		if (ret) {
 			dev_warn_ratelimited(c->dev,
@@ -708,7 +705,7 @@ static int pmu_chg_tristar_bc12(struct pmu_chg *c, unsigned int *dm_out,
 		}
 		*dm_out = dm;
 		*dp_out = dp;
-		*type = dp < TRISTAR_BC12_DM_MIN ? POWER_SUPPLY_USB_TYPE_CDP :
+		*type = dp < APPLE_TRISTAR_BC12_DM_MIN ? POWER_SUPPLY_USB_TYPE_CDP :
 						   POWER_SUPPLY_USB_TYPE_DCP;
 		return 0;
 	}
@@ -1017,7 +1014,7 @@ static bool pmu_chg_check_no_host(struct pmu_chg *c)
 			dm_mv = 0;
 			ret = -ENOENT;
 			for (bank = 0; bank < 2; bank++) {
-				err = pmu_chg_tristar_adc(c, pmu_chg_tristar_dminus[bank], 2,
+				err = pmu_chg_tristar_adc(c, apple_tristar_dminus[bank], 2,
 							  0, &dm);
 				if (err) {
 					ret = err;
