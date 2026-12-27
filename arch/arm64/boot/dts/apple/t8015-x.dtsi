@@ -60,10 +60,10 @@
 };
 
 /*
- * The cameras: rear 12 MP wide and front 7 MP (ADT isp, sensor-type 0xa2).
- * Both D22 and D221 ADTs share the same DART/ISP registers, sensor reset
- * and reference clock pads (t8015.dtsi), and function-anselpmu_reset on
- * AP GPIO 207 (0xcf, active high).
+ * The cameras: rear 12 MP wide, rear 12 MP telephoto and front 7 MP
+ * (ADT isp, sensor-type 0xa2). Both D22 and D221 ADTs share the same
+ * DART/ISP registers, sensor reset and reference clock pads (t8015.dtsi),
+ * and function-anselpmu_reset on AP GPIO 207 (0xcf, active high).
  */
 &dart_isp {
 	status = "okay";
@@ -76,6 +76,7 @@
 &isp {
 	pmu-reset-gpios = <&pinctrl_ap 207 GPIO_ACTIVE_HIGH>;
 	apple,platform-id = <0xa2>;
+	apple,telephoto;
 	firmware-name = "apple/isp-t8015-d22.bin";
 	status = "okay";
 };
