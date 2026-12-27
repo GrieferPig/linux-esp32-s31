@@ -6739,7 +6739,7 @@ static int sep_ctrl_xart_start(struct sep_a9 *sep,
 	u32 before;
 	int ep, ret = 0;
 
-	if (arg->flags || arg->tag > 0xff)
+	if ((arg->flags & ~SEP_A9_XART_ANY_TAG) || arg->tag > 0xff)
 		return -EINVAL;
 	if (sep_xart_blocks_unrelated_io(sep))
 		return -EBUSY;
@@ -6793,7 +6793,8 @@ static int sep_ctrl_xart_start(struct sep_a9 *sep,
 	}
 	raw = sep->xart_cap_query;
 	sep_xart_unpack(raw, &request);
-	if (request.ep != ep || request.tag != arg->tag) {
+	if (request.ep != ep ||
+	    (!(arg->flags & SEP_A9_XART_ANY_TAG) && request.tag != arg->tag)) {
 		ret = -ENOENT;
 		goto out_lock;
 	}

@@ -294,9 +294,16 @@ struct sep_a9_art_reply {
 	__u32 generation;	/* > 0 for SAVED; optional expected gen for ABORT */
 };
 
+/*
+ * The tag belongs to sepOS's capability query and carries nothing a caller
+ * could know beforehand: SEP_A9_XART_ANY_TAG answers whichever query the
+ * kernel captured.
+ */
+#define SEP_A9_XART_ANY_TAG	(1U << 0)
+
 struct sep_a9_xart_start {
 	__u32 tag;
-	__u32 flags;
+	__u32 flags;		/* SEP_A9_XART_ANY_TAG or 0 */
 	__u64 cap_query;	/* optional pre-captured capability query (0 = kernel-captured) */
 };
 
