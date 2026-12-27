@@ -690,7 +690,13 @@ static int s5l_hostphy_power_on(struct phy *phy)
 		}
 		p->hsic_supply_on = true;
 		hsic_enabled = true;
-		msleep(10);
+		/*
+		 * The Wi-Fi chip's boot ROM needs time after REG_ON before its
+		 * HSIC port answers.  At probe the EHCI bus comes up later and
+		 * gives it that time; at resume the root hub resets the port
+		 * right after this, before the chip is listening.
+		 */
+		msleep(200);
 	}
 
 	ret = s5l_pmgr_on(p, p->data->pmgr_usb_ehci);
