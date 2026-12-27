@@ -284,10 +284,10 @@ static int ipc_pcie_probe(struct pci_dev *pci,
 	/* Save the address of the PCI device configuration. */
 	ipc_pcie->pci = pci;
 	ipc_pcie->flags = pci_id->driver_data;
-	/* The XMM7560 of the iPhones needs it too. M.2 cards with the same ID are
-	 * not known to.
+	/* The XMM7560 and XMM7360 of the iPhones need it too. M.2 cards with
+	 * the same IDs are not known to.
 	 */
-	if (ipc_pcie->is_apple_ice18)
+	if (ipc_pcie->is_apple_ice18 || ipc_pcie->is_apple_ice16)
 		ipc_pcie->flags |= IPC_PCIE_KEEP_RUNNING;
 
 	/* Update platform configuration */
