@@ -10,7 +10,7 @@ maintainers:
   - Berkay Kösebay <berkaykosebay@gmail.com>
 
 description: |
-  The Secure Enclave Processor (SEP) in Apple T7000, S8000, S8003, and T8010
+  The Secure Enclave Processor (SEP) in Apple T7000, S8000, S8001, S8003, and T8010
   SoCs. The AP talks to it through a mailbox in the SEP's register window. To
   cold boot sepOS, the AP also reads the SoC's TZ0 range registers and sets
   the AP fuse lock, and hands sepOS a root shared-memory page.
@@ -19,7 +19,9 @@ properties:
   compatible:
     oneOf:
       - items:
-          - const: apple,s8003-sep
+          - enum:
+              - apple,s8001-sep
+              - apple,s8003-sep
           - const: apple,s8000-sep
       - const: apple,s8000-sep
       - const: apple,t7000-sep

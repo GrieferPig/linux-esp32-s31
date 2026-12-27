@@ -10,7 +10,8 @@ maintainers:
   - Berkay Kösebay <berkaykosebay@gmail.com>
 
 description:
-  The Touch ID sensor on Apple T7000 (A8), S8000/S8003 (A9), and T8010 (A10)
+  The Touch ID sensor on Apple T7000 (A8), S8000/S8003 (A9), S8001 (A9X), and
+  T8010 (A10)
   devices. It sits on its own SPI bus, has a 3 V supply (plus a 1.8 V supply
   on dual-rail S8000/T8010 sensors) and an interrupt line, and talks to the
   Secure Enclave, which does all fingerprint matching; the AP powers the
@@ -23,6 +24,7 @@ properties:
   compatible:
     enum:
       - apple,s8000-mesa
+      - apple,s8001-mesa
       - apple,t7000-mesa
       - apple,t8010-mesa
 
