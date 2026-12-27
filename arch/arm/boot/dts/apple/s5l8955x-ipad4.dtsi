@@ -7,12 +7,28 @@
  * identity.
  */
 
+#include <dt-bindings/gpio/gpio.h>
 #include <dt-bindings/interrupt-controller/irq.h>
 
 #include "s5l8955x.dtsi"
 #include <dt-bindings/thermal/thermal.h>
 
 / {
+	/*
+	 * The eDP panel's supply: ADT /arm-io/edp function-lcd_ldo, the SoC
+	 * GPIO block's port 26 pin 0 (gpio 208), active high.  iBoot leaves
+	 * it on; the panel goes dark while it is off and picks the running
+	 * eDP stream up again once it is back.  simpledrm's
+	 * apple,simple-framebuffer turns it off in system sleep.
+	 */
+	panel_ldo: regulator-panel-ldo {
+		compatible = "regulator-fixed";
+		regulator-name = "panel-ldo";
+		gpio = <&gpio 208 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		regulator-boot-on;
+	};
+
 	thermal-zones {
 		die0-thermal {
 			polling-delay = <250>;
@@ -470,4 +486,15 @@
 /* The bq27540 gas gauge on UART5's HDQ. */
 &hdq {
 	status = "okay";
+};
+
+/*
+ * iBoot's scanout and the panel supply.  simpledrm releases lcd-supply in
+ * system sleep when the node is an apple,simple-framebuffer; the display
+ * controller and eDP link keep running and the panel picks the stream up
+ * again when the supply returns.
+ */
+&framebuffer0 {
+	compatible = "apple,simple-framebuffer", "simple-framebuffer";
+	lcd-supply = <&panel_ldo>;
 };
