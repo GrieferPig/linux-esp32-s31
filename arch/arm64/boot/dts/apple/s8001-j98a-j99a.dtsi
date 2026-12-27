@@ -325,6 +325,38 @@
 	apple,always-on; /* LPDDR4 interface */
 };
 
+/*
+ * The Touch ID sensor's supply (ADT spi2/mesa function-mesa_pwr, pmuL(0x307)
+ * = Aria LDO8; nothing else in either board's device tree uses the rail).
+ * With mesa_a9 disabled by default nothing claims it and the regulator core
+ * switches it off after boot; with mesa_a9.enable=1 the Touch ID driver
+ * controls it.
+ */
+&pmic0 {
+	mesa_3v0: regulator-touch-id {
+		compatible = "apple,d2257-ldo8-regulator";
+		regulator-name = "touch-id";
+	};
+};
+
+/* ADT /arm-io/spi2/mesa: Touch ID sensor, inert without mesa_a9.enable=1. */
+&spi2 {
+	/* ADT function-spi_cs0 is null: the controller drives CS0 natively. */
+	status = "okay";
+
+	mesa: biosensor@0 {
+		compatible = "apple,s8001-mesa";
+		reg = <0>;
+		spi-max-frequency = <8000000>;
+		spi-cpha;
+		apple,s8000-spi-clock-phase = <3>;
+		spi-cs-setup-delay-ns = <1000>;
+		spi-cs-hold-delay-ns = <1000>;
+		vdd-3v0-supply = <&mesa_3v0>;
+		interrupts-extended = <&pinctrl_ap 163 IRQ_TYPE_EDGE_BOTH>;
+	};
+};
+
 &spi3 {
 	status = "okay";
 };
