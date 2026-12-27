@@ -1290,9 +1290,14 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		/*
+		 * While it takes the command in, the sensor can answer a status read with nothing
+		 * but zeroes for some milliseconds: on an iPad Pro (J99a) that outlasted the reads
+		 * above and ended the bring-up for the boot.  It is not idle yet; ask again.
+		 */
+		if (ret && ret != -EPROTO)
 			goto done;
-		if (st.state == 0)
+		if (!ret && st.state == 0)
 			break;
 		msleep(MESA_A9_POLL_INTERVAL_MS);
 	}
@@ -1311,10 +1316,11 @@ static int mesa_a9_apply_patch_locked(struct mesa_a9 *mesa)
 				 MESA_A9_POLL_INTERVAL_MS);
 	for (polls = 0; polls < max_polls; polls++) {
 		ret = mesa_a9_status_once_locked(mesa, &st);
-		if (ret)
+		/* As above: an unreadable status while the patch goes in is not a result. */
+		if (ret && ret != -EPROTO)
 			goto done;
 		/* AppleMesa case 0x19 gates completion only on status 0x29. */
-		if (st.raw[MESA_A9_STATUS_ST_STATUS] ==
+		if (!ret && st.raw[MESA_A9_STATUS_ST_STATUS] ==
 					MESA_A9_PATCH_DONE_STATUS) {
 			WRITE_ONCE(mesa->patch_loaded, true);
 			mesa->patch_version = st.raw[15] |
