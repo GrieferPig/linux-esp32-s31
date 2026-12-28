@@ -58,6 +58,7 @@
 #define BRCMF_MSGBUF_RXBUFPOST_THRESHOLD	32
 #define BRCMF_MSGBUF_MAX_IOCTLRESPBUF_POST	8
 #define BRCMF_MSGBUF_MAX_EVENTBUF_POST		8
+#define BRCMF_MSGBUF_RXBUF_RETRY_MS		100
 
 #define BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_3	0x01
 #define BRCMF_MSGBUF_PKT_FLAGS_FRAME_802_11	0x02
@@ -280,6 +281,8 @@ struct brcmf_msgbuf {
 	struct work_struct flowring_work;
 	spinlock_t flowring_work_lock;
 	struct list_head work_queue;
+
+	struct delayed_work rxbuf_refill_work;
 };
 
 struct brcmf_msgbuf_pktid {
@@ -296,7 +299,9 @@ struct brcmf_msgbuf_pktids {
 	struct brcmf_msgbuf_pktid *array;
 };
 
-static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf);
+static void brcmf_msgbuf_rxbuf_ctrl_fill(struct brcmf_msgbuf *msgbuf,
+					 bool event_buf, u32 completed,
+					 gfp_t gfp);
 
 
 static struct brcmf_msgbuf_pktids *
@@ -342,7 +347,8 @@ brcmf_msgbuf_alloc_pktid(struct device *dev,
 		return -ENOMEM;
 	}
 
-	*idx = pktids->last_allocated_idx;
+	/* Only a hint: the two receive rings allocate under different locks. */
+	*idx = READ_ONCE(pktids->last_allocated_idx);
 
 	count = 0;
 	do {
@@ -365,7 +371,7 @@ brcmf_msgbuf_alloc_pktid(struct device *dev,
 	array[*idx].physaddr = *physaddr;
 	array[*idx].skb = skb;
 
-	pktids->last_allocated_idx = *idx;
+	WRITE_ONCE(pktids->last_allocated_idx, *idx);
 
 	return 0;
 }
@@ -389,7 +395,8 @@ brcmf_msgbuf_get_pktid(struct device *dev, struct brcmf_msgbuf_pktids *pktids,
 				 pktid->skb->len - pktid->data_offset,
 				 pktids->direction);
 		skb = pktid->skb;
-		pktid->allocated.counter = 0;
+		/* The refill work may claim the entry as soon as it is free. */
+		atomic_set_release(&pktid->allocated, 0);
 		return skb;
 	} else {
 		brcmf_err("Invalid packet id %d (not in use)\n", idx);
@@ -903,9 +910,7 @@ brcmf_msgbuf_process_ioctl_complete(struct brcmf_msgbuf *msgbuf, void *buf)
 
 	brcmf_msgbuf_ioctl_resp_wake(msgbuf);
 
-	if (msgbuf->cur_ioctlrespbuf)
-		msgbuf->cur_ioctlrespbuf--;
-	brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
+	brcmf_msgbuf_rxbuf_ctrl_fill(msgbuf, false, 1, GFP_ATOMIC);
 }
 
 
@@ -942,7 +947,38 @@ brcmf_msgbuf_process_txstatus(struct brcmf_msgbuf *msgbuf, void *buf)
 }
 
 
-static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
+/* Allocate up to @count buffers; called without a ring lock, so may sleep. */
+static void brcmf_msgbuf_rxbuf_alloc(struct brcmf_msgbuf *msgbuf,
+				     struct sk_buff_head *skbs, u32 count,
+				     u32 len, gfp_t gfp)
+{
+	struct brcmf_pub *drvr = msgbuf->drvr;
+	struct sk_buff *skb;
+
+	__skb_queue_head_init(skbs);
+	while (skb_queue_len(skbs) < count) {
+		skb = __dev_alloc_skb(len, gfp);
+		if (!skb)
+			break;
+		skb_put(skb, len);
+		__skb_queue_tail(skbs, skb);
+	}
+
+	if (skb_queue_len(skbs) < count)
+		bphy_err(drvr, "Failed to alloc SKB (%u/%u)\n",
+			 skb_queue_len(skbs), count);
+}
+
+/* A pool that ran dry gets no completion, so nothing else would refill it. */
+static void brcmf_msgbuf_rxbuf_retry(struct brcmf_msgbuf *msgbuf)
+{
+	queue_delayed_work(system_freezable_wq, &msgbuf->rxbuf_refill_work,
+			   msecs_to_jiffies(BRCMF_MSGBUF_RXBUF_RETRY_MS));
+}
+
+/* The caller holds the ring lock and has at least @count buffers in @skbs. */
+static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count,
+					struct sk_buff_head *skbs)
 {
 	struct brcmf_pub *drvr = msgbuf->drvr;
 	struct brcmf_commonring *commonring;
@@ -969,14 +1005,7 @@ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
 		rx_bufpost = (struct msgbuf_rx_bufpost *)ret_ptr;
 		memset(rx_bufpost, 0, sizeof(*rx_bufpost));
 
-		skb = brcmu_pkt_buf_get_skb(BRCMF_MSGBUF_MAX_PKT_SIZE);
-
-		if (skb == NULL) {
-			bphy_err(drvr, "Failed to alloc SKB\n");
-			brcmf_commonring_write_cancel(commonring, alloced - i);
-			break;
-		}
-
+		skb = __skb_dequeue(skbs);
 		pktlen = skb->len;
 		if (brcmf_msgbuf_alloc_pktid(msgbuf->drvr->bus_if->dev,
 					     msgbuf->rx_pktids, skb, 0,
@@ -1021,36 +1050,66 @@ static u32 brcmf_msgbuf_rxbuf_data_post(struct brcmf_msgbuf *msgbuf, u32 count)
 
 
 static void
-brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf)
+brcmf_msgbuf_rxbuf_data_fill(struct brcmf_msgbuf *msgbuf, gfp_t gfp)
 {
+	struct brcmf_commonring *commonring;
+	struct sk_buff_head skbs;
 	u32 fillbufs;
 	u32 retcount;
 
-	fillbufs = msgbuf->max_rxbufpost - msgbuf->rxbufpost;
+	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
 
-	while (fillbufs) {
-		retcount = brcmf_msgbuf_rxbuf_data_post(msgbuf, fillbufs);
-		if (!retcount)
-			break;
+	do {
+		brcmf_commonring_lock(commonring);
+		fillbufs = msgbuf->max_rxbufpost - msgbuf->rxbufpost;
+		brcmf_commonring_unlock(commonring);
+		if (!fillbufs)
+			return;
+
+		fillbufs = min(fillbufs, BRCMF_MSGBUF_RXBUFPOST_THRESHOLD);
+		brcmf_msgbuf_rxbuf_alloc(msgbuf, &skbs, fillbufs,
+					 BRCMF_MSGBUF_MAX_PKT_SIZE, gfp);
+
+		/* The pool may have been filled meanwhile. */
+		retcount = 0;
+		brcmf_commonring_lock(commonring);
+		fillbufs = min(msgbuf->max_rxbufpost - msgbuf->rxbufpost,
+			       skb_queue_len(&skbs));
+		if (fillbufs)
+			retcount = brcmf_msgbuf_rxbuf_data_post(msgbuf,
+								fillbufs,
+								&skbs);
 		msgbuf->rxbufpost += retcount;
-		fillbufs -= retcount;
-	}
+		brcmf_commonring_unlock(commonring);
+		__skb_queue_purge(&skbs);
+	} while (retcount);
+
+	brcmf_msgbuf_rxbuf_retry(msgbuf);
 }
 
 
 static void
 brcmf_msgbuf_update_rxbufpost_count(struct brcmf_msgbuf *msgbuf, u16 rxcnt)
 {
+	struct brcmf_commonring *commonring;
+	bool fill;
+
+	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_RXPOST_SUBMIT];
+	brcmf_commonring_lock(commonring);
 	msgbuf->rxbufpost -= rxcnt;
-	if (msgbuf->rxbufpost <= (msgbuf->max_rxbufpost -
-				  BRCMF_MSGBUF_RXBUFPOST_THRESHOLD))
-		brcmf_msgbuf_rxbuf_data_fill(msgbuf);
+	fill = msgbuf->rxbufpost <= (msgbuf->max_rxbufpost -
+				     BRCMF_MSGBUF_RXBUFPOST_THRESHOLD);
+	brcmf_commonring_unlock(commonring);
+
+	if (fill)
+		brcmf_msgbuf_rxbuf_data_fill(msgbuf, GFP_ATOMIC);
 }
 
 
+/* The caller holds the ring lock and has at least @count buffers in @skbs. */
 static u32
 brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
-			     u32 count)
+			     u32 count, struct sk_buff_head *skbs)
 {
 	struct brcmf_pub *drvr = msgbuf->drvr;
 	struct brcmf_commonring *commonring;
@@ -1065,13 +1124,11 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
 	u32 i;
 
 	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
-	brcmf_commonring_lock(commonring);
 	ret_ptr = brcmf_commonring_reserve_for_write_multiple(commonring,
 							      count,
 							      &alloced);
 	if (!ret_ptr) {
 		bphy_err(drvr, "Failed to reserve space in commonring\n");
-		brcmf_commonring_unlock(commonring);
 		return 0;
 	}
 
@@ -1079,14 +1136,7 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
 		rx_bufpost = (struct msgbuf_rx_ioctl_resp_or_event *)ret_ptr;
 		memset(rx_bufpost, 0, sizeof(*rx_bufpost));
 
-		skb = brcmu_pkt_buf_get_skb(BRCMF_MSGBUF_MAX_CTL_PKT_SIZE);
-
-		if (skb == NULL) {
-			bphy_err(drvr, "Failed to alloc SKB\n");
-			brcmf_commonring_write_cancel(commonring, alloced - i);
-			break;
-		}
-
+		skb = __skb_dequeue(skbs);
 		pktlen = skb->len;
 		if (brcmf_msgbuf_alloc_pktid(msgbuf->drvr->bus_if->dev,
 					     msgbuf->rx_pktids, skb, 0,
@@ -1116,29 +1166,60 @@ brcmf_msgbuf_rxbuf_ctrl_post(struct brcmf_msgbuf *msgbuf, bool event_buf,
 	if (i)
 		brcmf_commonring_write_complete(commonring);
 
-	brcmf_commonring_unlock(commonring);
-
 	return i;
 }
 
 
-static void brcmf_msgbuf_rxbuf_ioctlresp_post(struct brcmf_msgbuf *msgbuf)
+/* Account for @completed used buffers, then fill the pool up again. */
+static void brcmf_msgbuf_rxbuf_ctrl_fill(struct brcmf_msgbuf *msgbuf,
+					 bool event_buf, u32 completed,
+					 gfp_t gfp)
 {
-	u32 count;
+	struct brcmf_commonring *commonring;
+	struct sk_buff_head skbs;
+	u32 *cur, max, count;
 
-	count = msgbuf->max_ioctlrespbuf - msgbuf->cur_ioctlrespbuf;
-	count = brcmf_msgbuf_rxbuf_ctrl_post(msgbuf, false, count);
-	msgbuf->cur_ioctlrespbuf += count;
+	commonring = msgbuf->commonrings[BRCMF_H2D_MSGRING_CONTROL_SUBMIT];
+	cur = event_buf ? &msgbuf->cur_eventbuf : &msgbuf->cur_ioctlrespbuf;
+	max = event_buf ? msgbuf->max_eventbuf : msgbuf->max_ioctlrespbuf;
+
+	brcmf_commonring_lock(commonring);
+	*cur -= min(*cur, completed);
+	count = max - *cur;
+	brcmf_commonring_unlock(commonring);
+
+	brcmf_msgbuf_rxbuf_alloc(msgbuf, &skbs, count,
+				 BRCMF_MSGBUF_MAX_CTL_PKT_SIZE, gfp);
+
+	/* The pool may have been filled meanwhile. */
+	brcmf_commonring_lock(commonring);
+	count = min(max - *cur, skb_queue_len(&skbs));
+	if (count)
+		*cur += brcmf_msgbuf_rxbuf_ctrl_post(msgbuf, event_buf, count,
+						     &skbs);
+	count = max - *cur;
+	brcmf_commonring_unlock(commonring);
+	__skb_queue_purge(&skbs);
+
+	if (count)
+		brcmf_msgbuf_rxbuf_retry(msgbuf);
 }
 
 
-static void brcmf_msgbuf_rxbuf_event_post(struct brcmf_msgbuf *msgbuf)
+static void brcmf_msgbuf_rxbuf_refill_worker(struct work_struct *work)
 {
-	u32 count;
+	struct brcmf_msgbuf *msgbuf;
 
-	count = msgbuf->max_eventbuf - msgbuf->cur_eventbuf;
-	count = brcmf_msgbuf_rxbuf_ctrl_post(msgbuf, true, count);
-	msgbuf->cur_eventbuf += count;
+	msgbuf = container_of(to_delayed_work(work), struct brcmf_msgbuf,
+			      rxbuf_refill_work);
+
+	/* Not started, removed or being reset; a reset attaches new pools. */
+	if (msgbuf->drvr->bus_if->state != BRCMF_BUS_UP)
+		return;
+
+	brcmf_msgbuf_rxbuf_ctrl_fill(msgbuf, false, 0, GFP_KERNEL);
+	brcmf_msgbuf_rxbuf_ctrl_fill(msgbuf, true, 0, GFP_KERNEL);
+	brcmf_msgbuf_rxbuf_data_fill(msgbuf, GFP_KERNEL);
 }
 
 
@@ -1155,9 +1236,7 @@ static void brcmf_msgbuf_process_event(struct brcmf_msgbuf *msgbuf, void *buf)
 	idx = le32_to_cpu(event->msg.request_id);
 	buflen = le16_to_cpu(event->event_data_len);
 
-	if (msgbuf->cur_eventbuf)
-		msgbuf->cur_eventbuf--;
-	brcmf_msgbuf_rxbuf_event_post(msgbuf);
+	brcmf_msgbuf_rxbuf_ctrl_fill(msgbuf, true, 1, GFP_ATOMIC);
 
 	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
 				     msgbuf->rx_pktids, idx);
@@ -1666,17 +1745,19 @@ int brcmf_proto_msgbuf_attach(struct brcmf_pub *drvr)
 	brcmf_dbg(MSGBUF, "Feeding buffers, rx data %d, rx event %d, rx ioctl resp %d\n",
 		  msgbuf->max_rxbufpost, msgbuf->max_eventbuf,
 		  msgbuf->max_ioctlrespbuf);
+	INIT_DELAYED_WORK(&msgbuf->rxbuf_refill_work,
+			  brcmf_msgbuf_rxbuf_refill_worker);
 	count = 0;
 	do {
-		brcmf_msgbuf_rxbuf_data_fill(msgbuf);
+		brcmf_msgbuf_rxbuf_data_fill(msgbuf, GFP_KERNEL);
 		if (msgbuf->max_rxbufpost != msgbuf->rxbufpost)
 			msleep(10);
 		else
 			break;
 		count++;
 	} while (count < 10);
-	brcmf_msgbuf_rxbuf_event_post(msgbuf);
-	brcmf_msgbuf_rxbuf_ioctlresp_post(msgbuf);
+	brcmf_msgbuf_rxbuf_ctrl_fill(msgbuf, true, 0, GFP_KERNEL);
+	brcmf_msgbuf_rxbuf_ctrl_fill(msgbuf, false, 0, GFP_KERNEL);
 
 	INIT_WORK(&msgbuf->flowring_work, brcmf_msgbuf_flowring_worker);
 	spin_lock_init(&msgbuf->flowring_work_lock);
@@ -1711,6 +1792,7 @@ void brcmf_proto_msgbuf_detach(struct brcmf_pub *drvr)
 	brcmf_dbg(TRACE, "Enter\n");
 	if (drvr->proto->pd) {
 		msgbuf = (struct brcmf_msgbuf *)drvr->proto->pd;
+		cancel_delayed_work_sync(&msgbuf->rxbuf_refill_work);
 		cancel_work_sync(&msgbuf->flowring_work);
 		while (!list_empty(&msgbuf->work_queue)) {
 			work = list_first_entry(&msgbuf->work_queue,
