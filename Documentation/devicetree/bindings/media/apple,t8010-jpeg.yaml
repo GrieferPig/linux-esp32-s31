@@ -10,16 +10,17 @@ maintainers:
   - Paul Scalise <paulscalise1@users.noreply.github.com>
 
 description:
-  One core of the Apple JPEG codec found on the A8X (T7001), A10 (T8010) and
-  later SoCs. T7001 has a single core (0x2000 register window, no RST-log
-  SRAM), while T8010 and later SoCs have two identical cores, each behind a
-  DART of its own. A core decodes baseline JPEG, parsing the markers itself,
-  and encodes pictures into whole JPEG files.
+  One core of the Apple JPEG codec found on the A8 (T7000), A8X (T7001), A10
+  (T8010) and later SoCs. T7000 and T7001 have a single core (0x2000 register
+  window, no RST-log SRAM), while T8010 and later SoCs have two identical
+  cores, each behind a DART of its own. A core decodes baseline JPEG, parsing
+  the markers itself, and encodes pictures into whole JPEG files.
 
 properties:
   compatible:
     oneOf:
       - enum:
+          - apple,t7000-jpeg
           - apple,t7001-jpeg
           - apple,t8010-jpeg
       - items:
