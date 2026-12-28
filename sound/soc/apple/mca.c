@@ -816,10 +816,18 @@ static int mca_fe_startup(struct snd_pcm_substream *substream,
 	int ret;
 
 	if (cl->tdm_slots) {
-		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK)
+		if (substream->stream == SNDRV_PCM_STREAM_PLAYBACK) {
 			mask = cl->tdm_tx_mask;
-		else
+		} else {
 			mask = cl->tdm_rx_mask;
+			/* A wider container cannot add bits to a TDM slot. */
+			if (cl->tdm_slot_width > 0 && cl->tdm_slot_width < 32) {
+				ret = snd_pcm_hw_constraint_msbits(substream->runtime, 0,
+								   32, cl->tdm_slot_width);
+				if (ret < 0)
+					return ret;
+			}
+		}
 
 		nchannels = hweight32(mask);
 	} else {
