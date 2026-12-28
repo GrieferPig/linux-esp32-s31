@@ -1120,6 +1120,9 @@ static int s5l_card_setup(struct s5l_audio *a, struct device *dev)
 	a->card.owner = THIS_MODULE;
 	a->card.name = a->v->card_name;
 	a->card.long_name = a->v->card_long_name;
+	/* another board with the same port and codec names its own card */
+	if (!of_property_read_string(np, "model", &a->card.name))
+		a->card.long_name = a->card.name;
 	a->card.driver_name = "s5l-audio";
 	a->card.dai_link = l;
 	a->card.num_links = 1;
