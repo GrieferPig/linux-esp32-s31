@@ -337,6 +337,12 @@ struct isp_soc {
 	 * set-files, the metadata's layout, YUYV output
 	 */
 	bool controls;
+	/*
+	 * The A8 (T7000) runs the A7's H6ISP firmware: the A10's 3A commands
+	 * (AE, AWB, focus) are accepted while streaming, with the A8's own
+	 * set-files and metadata
+	 */
+	bool has_3a;
 	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
 	u32 torch_max;
 	/* the firmware's level for each step 1..torch_max; NULL: the step itself */
@@ -927,8 +933,8 @@ static void isp_parse_meta(struct t8010_isp *isp, struct isp_buf *b)
 	struct isp_meta *md;
 	u32 n, off[5] = { 0 }, i, size;
 
-	if (!isp->soc->controls && !isp->soc->meta_known)	/* the A9's layout is not known */
-		return;
+	if (!isp->soc->controls && !isp->soc->meta_known && !isp->soc->has_3a)
+		return;	/* the A9's layout is not known */
 	if (!isp->streaming)
 		return;
 	/*
@@ -5539,6 +5545,11 @@ static const struct isp_soc isp_t7000 = {
 	.boards = isp_t7000_boards,
 	.n_boards = ARRAY_SIZE(isp_t7000_boards),
 	.a8_stream = true,
+	/* the A7's firmware takes the 3A commands once the stream starts */
+	.has_3a = true,
+	/* its metadata: magic 0x32c, the A10's sections, the reported size */
+	.meta_magic = 0x32c,
+	.meta_known = true,
 	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
 	.chan_pools = 15,
 	.meta_pool = 1,
