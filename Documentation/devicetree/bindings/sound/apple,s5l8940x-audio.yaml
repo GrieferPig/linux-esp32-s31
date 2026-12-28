@@ -12,7 +12,7 @@ maintainers:
 description:
   The audio output of the 32-bit Apple SoCs, as one device. Samples leave
   through the MCA0 port (iPad mini 1, iPhone 5, iPad 4) or the I2S0 port
-  (iPad 2, iPad 3), fed by a channel of the CDMA engine and clocked by
+  (iPad 2, iPad 3, iPhone 4S), fed by a channel of the CDMA engine and clocked by
   numerically controlled oscillators in the power manager. A second I2S port
   makes the master clock of the speaker amplifiers, which the node offers as
   a clock. The node is also the sound card's CPU DAI and names the board's
@@ -21,13 +21,18 @@ description:
 properties:
   compatible:
     enum:
-      - apple,s5l8940x-audio      # iPad 2: I2S0, CS42L63 codec
+      - apple,s5l8940x-audio      # iPad 2, iPhone 4S: I2S0, CS42L63 codec
       - apple,s5l8942x-audio      # iPad mini 1: MCA0, two CS35L19
       - apple,s5l8942x-i2s-audio  # iPad 2 (Mid 2012): I2S0, CS42L63 codec
       - apple,s5l8945x-audio      # iPad 3: I2S0, CS42L63 codec
       - apple,s5l8950x-audio      # iPhone 5: MCA0, one CS35L19
       - apple,s5l8955x-audio      # iPad 4: MCA0, two CS35L19
       - apple,s5l8955x-i2s-audio  # iPad 4: I2S0, CS42L81 codec (microphone)
+
+  model:
+    $ref: /schemas/types.yaml#/definitions/string
+    description:
+      The sound card's name, on a board that shares another one's compatible.
 
   reg:
     minItems: 6
