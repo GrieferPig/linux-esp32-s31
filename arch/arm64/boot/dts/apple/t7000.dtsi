@@ -331,6 +331,47 @@
 		};
 
 		/*
+		 * The video encoder's DART and SMMU (ADT dart-ave, "dart,t7000"
+		 * with "dart,s5l8960x" fallback, AIC 128/127, PMGR gate 0x23
+		 * under VENC).
+		 */
+		dart_ave: iommu@207c30000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07c30000 0x0 0x4000>,
+			      <0x2 0x07c20000 0x0 0x4000>;
+			reg-names = "dart", "smmu";
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 128 IRQ_TYPE_LEVEL_HIGH>,
+				     <AIC_IRQ 127 IRQ_TYPE_LEVEL_HIGH>;
+			interrupt-names = "dart", "smmu";
+			power-domains = <&ps_venc>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+		};
+
+		/*
+		 * Video encoder (AVE H7 / "Hermes", ADT ave,t7000, AIC 130).
+		 * Firmware (apple/ave-t7001.bin) runs on its own ARM32 CPU and
+		 * accesses DRAM and the VENC PMGR page through dart_ave.
+		 */
+		ave: video-encoder@207c80000 {
+			compatible = "apple,t7000-ave";
+			reg = <0x2 0x07c80000 0x0 0x80000>,
+			      <0x2 0x0e021000 0x0 0x1000>;
+			reg-names = "cpu", "pmgr";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 130 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_venc>, <&ps_venc_pipe>,
+					<&ps_venc_me0>, <&ps_venc_me1>;
+			power-domain-names = "sys", "pipe4", "me0", "me1";
+			iommus = <&dart_ave 0>;
+			firmware-name = "apple/ave-t7001.bin";
+		};
+
+		/*
 		 * Imagination MSVDX ("VXD393") H.264 decoder, ADT vxd@7F00000
 		 * (vxd-version 5). It has its own two-level GART, so no DART.
 		 * Part of the SoC: every A8 device has it.
