@@ -32,6 +32,9 @@
  *                        the headphones, a headset's microphone and the jack,
  *                        watched by polling the codec's Mikey block
  *   apple,internal-mic   the built-in microphone on digital mic input B (K93)
+ *   apple,speaker-out-a  the speaker on the codec's own speaker output A, in
+ *                        mono (N94; the ADT's speakerouta-spkr), instead of
+ *                        line out 2
  *
  * Power.  With nothing to watch, the codec is powered for streams only:
  * "Codec Power", a DAPM supply, powers it up before a stream and down once
@@ -51,7 +54,11 @@
  *                                1 dB); with no headset jack it is the board's
  *                                volume and starts at -22 dB, with one it
  *                                starts at iOS's level (62) and the master is
- *                                the volume
+ *                                the volume; on speaker output A (N94) it is
+ *                                that output's digital volume, 0x1f = 0x34 + v,
+ *                                0..188 = -102..-8 dB in 0.5 dB steps (0x19
+ *                                mutes; the CS42L73's SPKDVOL coding), and
+ *                                starts at -30 dB
  *   "Headphone Playback Volume"  the headphones' level, 0x23/0x25, the same
  *                                coding (headset jack)
  *   "Master Playback Volume"     the mixer's attenuation of the output in use
@@ -127,6 +134,53 @@ struct cs42l63_step {
 
 #include "cs42l63-seq.h"
 
+/*
+ * The iPhone 4S's speaker, on speaker output A.  The same routine of iOS
+ * 8.4.1's AppleCS42L63Audio as speaker_start and speaker_stop (the N94's
+ * 0x80cc2bd8), run in an emulator with that board's flags: both channels go
+ * to the one mixer (0x45, 0x49), 0x1f is the level and 0x07 bit 0 the power.
+ */
+static const struct cs42l63_step cs42l63_speaker_a_start[] = {
+	CS42L63_W(0x1d, 0x19),
+	CS42L63_W(0x3d, 0x3f),
+	CS42L63_W(0x3e, 0x3f),
+	CS42L63_W(0x41, 0x7f),
+	CS42L63_W(0x42, 0x3f),
+	CS42L63_W(0x45, 0x80),
+	CS42L63_W(0x46, 0x3f),
+	CS42L63_W(0x49, 0xbf),
+	CS42L63_W(0x4a, 0x3f),
+	CS42L63_U(0x3b, 0x07, 0x03),
+	CS42L63_U(0x66, 0x03, 0x00),
+	CS42L63_U(0x08, 0xac, 0x2c),
+	CS42L63_W(0x23, 0x40),
+	CS42L63_W(0x25, 0x40),
+	CS42L63_W(0x1f, 0x00),
+	CS42L63_U(0x07, 0x65, 0x64),
+	CS42L63_SPK(1),
+	CS42L63_SLEEP(50),
+};
+
+static const struct cs42l63_step cs42l63_speaker_a_stop[] = {
+	CS42L63_SPK(0),
+	CS42L63_W(0x1d, 0x19),
+	CS42L63_W(0x3d, 0x3f),
+	CS42L63_W(0x3e, 0x3f),
+	CS42L63_W(0x41, 0x7f),
+	CS42L63_W(0x42, 0x3f),
+	CS42L63_W(0x45, 0x3f),
+	CS42L63_W(0x46, 0x3f),
+	CS42L63_W(0x49, 0x7f),
+	CS42L63_W(0x4a, 0x3f),
+	CS42L63_U(0x3b, 0x07, 0x03),
+	CS42L63_U(0x66, 0x03, 0x00),
+	CS42L63_U(0x08, 0xac, 0xac),
+	CS42L63_W(0x23, 0x40),
+	CS42L63_W(0x25, 0x40),
+	CS42L63_W(0x1f, 0x19),
+	CS42L63_U(0x07, 0x65, 0x65),
+};
+
 #define CS42L63_DEVID_AB	0x01	/* 0x42 0xa6 0x3x */
 #define CS42L63_REV_ID		0x05
 #define CS42L63_PWR1		0x06	/* bit 0: power down */
@@ -136,6 +190,14 @@ struct cs42l63_step {
 
 #define CS42L63_VOL_MAX		62	/* 0x7f = -1 dB, iOS's maximum */
 #define CS42L63_VOL_SPEAKER	41	/* -22 dB: a speaker-only board's start */
+#define CS42L63_SPKA_MUTE	0x19
+/*
+ * -8 dB.  iOS goes to +12, behind a speaker protection in software that is
+ * not here; dense speech with full-scale peaks was clean at -8, the loudest
+ * the speaker was tried at.
+ */
+#define CS42L63_SPKA_MAX	188
+#define CS42L63_SPKA_START	144	/* -30 dB */
 #define CS42L63_GAIN_MAX	(ARRAY_SIZE(cs42l63_gain_internal) - 1)
 static_assert(ARRAY_SIZE(cs42l63_gain_internal) == ARRAY_SIZE(cs42l63_gain_headset));
 
@@ -155,6 +217,8 @@ struct cs42l63 {
 	bool playing, recording;
 	bool hp;			/* playback to the headphones, not the speaker */
 	bool headset_mic;		/* capture from the headset's mic, not the built-in one */
+	bool speaker_a;			/* the speaker on output A (apple,speaker-out-a) */
+	unsigned int speaker_a_vol;	/* its level, 0..CS42L63_SPKA_MAX */
 	unsigned int speaker[2], headphone[2];	/* 0..62, iOS's units, A and B */
 	unsigned int master;		/* 0..62; 62 (no attenuation) without a jack */
 	unsigned int capture;		/* the input volume, 0..128 = -96..+32 dB */
@@ -216,6 +280,14 @@ static u8 cs42l63_vol_subst(struct cs42l63 *c, u8 reg, u8 val)
 {
 	u8 att = cs42l63_att(c);
 
+	if (c->speaker_a) {
+		switch (reg) {
+		case 0x1f:
+			return val == CS42L63_SPKA_MUTE ? val : 0x34 + c->speaker_a_vol;
+		case 0x45: case 0x49:		/* the mono mix: no attenuation */
+			return val;
+		}
+	}
 	switch (reg) {
 	case 0x21: case 0x22:			/* speaker (line out 2) level A / B */
 		return val == 0x40 ? val : 0x41 + c->speaker[reg - 0x21];
@@ -318,6 +390,8 @@ static int cs42l63_power_up(struct cs42l63 *c)
 	ret = ret ?: cs42l63_upd(c, CS42L63_SPC, 0x0f, c->rate_code);
 	gpiod_set_value_cansleep(c->spk, 0);
 	ret = ret ?: RUN(c, outputs_idle);
+	if (!ret && c->speaker_a)
+		ret = RUN(c, speaker_a_stop);
 	if (!ret && (c->imic || c->hsw))
 		ret = RUN(c, inputs_idle);
 	if (ret)
@@ -420,6 +494,8 @@ static int cs42l63_set_volumes(struct cs42l63 *c)
 	u8 l0 = c->hp ? 0x23 : 0x21, l1 = c->hp ? 0x25 : 0x22;
 	int ret;
 
+	if (c->speaker_a && !c->hp)
+		return i2c_smbus_write_byte_data(c->i2c, 0x1f, (u8)(0x34 + c->speaker_a_vol));
 	ret = i2c_smbus_write_byte_data(c->i2c, m0, att);
 	ret = ret ?: i2c_smbus_write_byte_data(c->i2c, m1, 0x40 | att);
 	ret = ret ?: i2c_smbus_write_byte_data(c->i2c, l0, 0x41 + lvl[0]);
@@ -430,11 +506,15 @@ static int cs42l63_set_volumes(struct cs42l63 *c)
 /* the output in use on and off (iOS's routing: the other one stays muted) */
 static int cs42l63_out_start(struct cs42l63 *c)
 {
+	if (c->speaker_a && !c->hp)
+		return RUN(c, speaker_a_start);
 	return c->hp ? RUN(c, hp_start) : RUN(c, speaker_start);
 }
 
 static int cs42l63_out_stop(struct cs42l63 *c)
 {
+	if (c->speaker_a && !c->hp)
+		return RUN(c, speaker_a_stop);
 	return c->hp ? RUN(c, hp_stop) : RUN(c, speaker_stop);
 }
 
@@ -661,11 +741,17 @@ static int cs42l63_set_source(struct cs42l63 *c, bool headset)
 
 /* --- controls ------------------------------------------------------------- */
 
-enum { CTL_SPEAKER, CTL_HEADPHONE, CTL_MASTER, CTL_CAPTURE };
+enum { CTL_SPEAKER, CTL_HEADPHONE, CTL_MASTER, CTL_CAPTURE, CTL_SPEAKER_A };
 
 static unsigned int cs42l63_vol_max(struct snd_kcontrol *kc)
 {
-	return kc->private_value == CTL_CAPTURE ? CS42L63_GAIN_MAX : CS42L63_VOL_MAX;
+	switch (kc->private_value) {
+	case CTL_CAPTURE:
+		return CS42L63_GAIN_MAX;
+	case CTL_SPEAKER_A:
+		return CS42L63_SPKA_MAX;
+	}
+	return CS42L63_VOL_MAX;
 }
 
 /* A and B for the outputs' levels, one value for the master and the input */
@@ -692,6 +778,8 @@ static unsigned int *cs42l63_vol_field(struct cs42l63 *c, struct snd_kcontrol *k
 		return c->headphone;
 	case CTL_CAPTURE:
 		return &c->capture;
+	case CTL_SPEAKER_A:
+		return &c->speaker_a_vol;
 	}
 	return &c->master;
 }
@@ -802,6 +890,8 @@ static const DECLARE_TLV_DB_RANGE(cs42l63_vol_tlv,
 );
 /* the mixer's attenuation, 1 dB a step down from 0 dB */
 static const DECLARE_TLV_DB_SCALE(cs42l63_master_tlv, -6200, 100, 0);
+/* speaker output A: 0..188 = -102..-8 dB */
+static const DECLARE_TLV_DB_SCALE(cs42l63_speaker_a_tlv, -10200, 50, 0);
 /* the input volume: 0..128 = -96..+32 dB, for either mic */
 static const DECLARE_TLV_DB_SCALE(cs42l63_capture_tlv, -9600, 100, 0);
 
@@ -818,6 +908,11 @@ static const DECLARE_TLV_DB_SCALE(cs42l63_capture_tlv, -9600, 100, 0);
 /* every board: its speaker */
 static const struct snd_kcontrol_new cs42l63_speaker_controls[] = {
 	CS42L63_VOLUME("Speaker Playback Volume", cs42l63_vol_tlv, CTL_SPEAKER),
+};
+
+/* a board with the speaker on output A: one level */
+static const struct snd_kcontrol_new cs42l63_speaker_a_controls[] = {
+	CS42L63_VOLUME("Speaker Playback Volume", cs42l63_speaker_a_tlv, CTL_SPEAKER_A),
 };
 
 /* a board with the headset jack: the headphones, the master over both */
@@ -1026,8 +1121,12 @@ static int cs42l63_add_controls(struct snd_soc_component *comp)
 	struct cs42l63 *c = snd_soc_component_get_drvdata(comp);
 	int ret;
 
-	ret = snd_soc_add_component_controls(comp, cs42l63_speaker_controls,
-					     ARRAY_SIZE(cs42l63_speaker_controls));
+	if (c->speaker_a)
+		ret = snd_soc_add_component_controls(comp, cs42l63_speaker_a_controls,
+						     ARRAY_SIZE(cs42l63_speaker_a_controls));
+	else
+		ret = snd_soc_add_component_controls(comp, cs42l63_speaker_controls,
+						     ARRAY_SIZE(cs42l63_speaker_controls));
 	if (!ret && c->hsw)
 		ret = snd_soc_add_component_controls(comp, cs42l63_headphone_controls,
 						     ARRAY_SIZE(cs42l63_headphone_controls));
@@ -1172,6 +1271,8 @@ static int cs42l63_i2c_probe(struct i2c_client *i2c)
 			return ret;
 	}
 	c->imic = of_property_read_bool(dev->of_node, "apple,internal-mic");
+	c->speaker_a = of_property_read_bool(dev->of_node, "apple,speaker-out-a");
+	c->speaker_a_vol = CS42L63_SPKA_START;
 	c->keep_powered = c->hsw;
 
 	if (c->hsw) {
