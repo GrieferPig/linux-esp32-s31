@@ -5101,6 +5101,8 @@ static const struct t7000_soc t7000_soc_a7 = {
 	.nr_mhz = ARRAY_SIZE(s5l8960x_mhz),
 	.perf_states = 3,
 	.perf_count = 7,
+	/* The TA stalled at 32 blocks. The driver cannot grow the pool mid-scene. */
+	.pm_blocks = 61,		/* T7000_PM_BLOCKS_MAX */
 	.rev_major = 1,
 	.chip_info = { 1, 4, 4 },
 	/* J71: geometry jobs and a clear-only render ran with these (28 Nov) */
@@ -6523,7 +6525,7 @@ static int t7001_submit_compute(struct pvr_apple *apple, struct s8003_vm *vm, st
 #define T7000_PM_FEEDBACK_TAKEN		0x60	/* list: 1 once the host took them */
 static unsigned int a8_pm_blocks = 32;
 module_param(a8_pm_blocks, uint, 0644);
-MODULE_PARM_DESC(a8_pm_blocks, "A8: a new VM's PM pool in 128 KiB blocks (2..61, default 32 = 4 MiB; the A8X starts at 61)");
+MODULE_PARM_DESC(a8_pm_blocks, "A8: a new VM's PM pool in 128 KiB blocks (2..61, default 32 = 4 MiB; A7 and A8X always use 61)");
 
 /* A new VM's pool: a8_pm_blocks, raised to the SoC's start and the stall floor */
 static u32 t7000_new_pool_blocks(const struct pvr_apple_s8003 *s)
