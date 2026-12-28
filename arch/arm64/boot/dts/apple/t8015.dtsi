@@ -185,14 +185,14 @@
 		};
 	};
 
+	/*
+	 * Level 1 of each cluster, 300 MHz, is left out: a switch to it does
+	 * not change the voltage. A cluster that comes from a faster level
+	 * would idle there at that level's voltage.
+	 */
 	mistral_opp: opp-table-0 {
 		compatible = "operating-points-v2";
 
-		opp01 {
-			opp-hz = /bits/ 64 <300000000>;
-			opp-level = <1>;
-			clock-latency-ns = <1800>;
-		};
 		opp02 {
 			opp-hz = /bits/ 64 <453000000>;
 			opp-level = <2>;
@@ -232,11 +232,6 @@
 	monsoon_opp: opp-table-1 {
 		compatible = "operating-points-v2";
 
-		opp01 {
-			opp-hz = /bits/ 64 <300000000>;
-			opp-level = <1>;
-			clock-latency-ns = <1400>;
-		};
 		opp02 {
 			opp-hz = /bits/ 64 <453000000>;
 			opp-level = <2>;
