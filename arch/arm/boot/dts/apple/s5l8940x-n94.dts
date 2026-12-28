@@ -308,6 +308,13 @@
 			pin-count = <224>;
 			interrupt-groups = <1>;
 			status = "okay";
+
+			/* I2S0's pin group 0: MCK 76, BCLK 77, LRCK 78, DOUT
+			 * 79, DIN 80, as on the iPad 2 */
+			i2s0_pins: i2s0-pins {
+				pins = "gpio76", "gpio77", "gpio78", "gpio79", "gpio80";
+				function = "periph";
+			};
 		};
 
 		/*
@@ -472,6 +479,15 @@
 			reg = <0xf1010e8 0x4>;
 			clocks = <&refclk24mhz>;
 			clock-output-names = "spi1_ps";
+		};
+
+		/* I2S0, the audio port: ADT clock-gates 115 */
+		i2s0_ps: i2s0-ps@f1010a0 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf1010a0 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "i2s0_ps";
 		};
 
 		/* The 24 MHz counter in the watchdog block: the clocksource,
@@ -639,6 +655,31 @@
 		};
 
 		/*
+		 * The speaker: I2S0 as clock master, fed by CDMA channel 0x1f
+		 * (request line 1), its MCK the codec's 6 MHz MCLK, all on the
+		 * i2s-switch's pin group 0.  The ADT has the iPad 2's i2s0,
+		 * dma-channels and default route, so this is that node
+		 * (s5l8940x-k93.dts has what each window is).
+		 */
+		audio: audio-controller@4190000 {
+			compatible = "apple,s5l8940x-audio";
+			model = "iPhone4S";
+			reg = <0x4190000 0x1000>, <0x41e0000 0x1000>,
+			      <0x41a0000 0x1000>, <0xfa01000 0x1000>,
+			      <0xf100110 0x70>, <0x7000000 0x2d000>;
+			reg-names = "i2s", "mcs", "acs", "switch", "nco", "cdma";
+			clocks = <&i2s0_ps>;
+			clock-names = "i2s";
+			#clock-cells = <0>;
+			#sound-dai-cells = <0>;
+			pinctrl-names = "default";
+			pinctrl-0 = <&i2s0_pins>;
+			apple,dma-channel = <0x1f 1>;
+			apple,nco-reference-hz = <342000000>;
+			apple,audio-codec = <&codec>;
+		};
+
+		/*
 		 * i2c0: the D1881 PMU at 0x74 and the CS42L63 codec at 0x4a
 		 * (ADT i2c0).  apple-pmu-i2c.c binds the PMU as "apple,pmu-d1881"
 		 * for its GPIOs and the digitizer's switches only: no power-off,
@@ -791,11 +832,22 @@
 				status = "disabled";
 			};
 
+			/*
+			 * The ADT's audio0.  One speaker, on the codec's output
+			 * A (speakerouta-spkr); SoC GPIO 5 is its
+			 * function-spkr_mute, high plays, as on the K93a.  The
+			 * ADT names no reset line.  The jack (behind the switch
+			 * above), the receiver and the microphones are not
+			 * described yet.
+			 */
 			codec: codec@4a {
 				compatible = "cirrus,cs42l63";
 				reg = <0x4a>;
+				speaker-amp-gpios = <&gpio 5 0>;
+				apple,speaker-out-a;
+				clocks = <&audio>;
+				clock-names = "mclk";
 				#sound-dai-cells = <0>;
-				status = "disabled";
 			};
 		};
 
