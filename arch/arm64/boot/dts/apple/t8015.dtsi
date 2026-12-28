@@ -87,6 +87,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -102,6 +103,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -117,6 +119,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -132,6 +135,7 @@
 			performance-domains = <&cpufreq_e>;
 			operating-points-v2 = <&mistral_opp>;
 			capacity-dmips-mhz = <633>;
+			dynamic-power-coefficient = <150>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_0>;
@@ -147,6 +151,7 @@
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&monsoon_opp>;
 			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <700>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
@@ -162,6 +167,7 @@
 			performance-domains = <&cpufreq_p>;
 			operating-points-v2 = <&monsoon_opp>;
 			capacity-dmips-mhz = <1024>;
+			dynamic-power-coefficient = <700>;
 			enable-method = "spin-table";
 			device_type = "cpu";
 			next-level-cache = <&l2_cache_1>;
@@ -186,6 +192,12 @@
 	};
 
 	/*
+	 * opp-level is the number of the cluster's performance state.
+	 * opp-microvolt is from the tables that iBoot fills into Apple's
+	 * device tree at boot (voltage-states1 and voltage-states5, read on an
+	 * iPhone 8 Plus). Only the energy model uses it: the clusters set their
+	 * voltages themselves.
+	 *
 	 * Level 1 of each cluster, 300 MHz, is left out: a switch to it does
 	 * not change the voltage. A cluster that comes from a faster level
 	 * would idle there at that level's voltage.
@@ -196,26 +208,31 @@
 		opp02 {
 			opp-hz = /bits/ 64 <453000000>;
 			opp-level = <2>;
+			opp-microvolt = <587000>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <672000000>;
 			opp-level = <3>;
+			opp-microvolt = <612000>;
 			clock-latency-ns = <105000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <972000000>;
 			opp-level = <4>;
+			opp-microvolt = <734000>;
 			clock-latency-ns = <115000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1272000000>;
 			opp-level = <5>;
+			opp-microvolt = <840000>;
 			clock-latency-ns = <125000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <1572000000>;
 			opp-level = <6>;
+			opp-microvolt = <968000>;
 			clock-latency-ns = <135000>;
 		};
 #if 0
@@ -223,6 +240,7 @@
 		opp07 {
 			opp-hz = /bits/ 64 <1680000000>;
 			opp-level = <7>;
+			opp-microvolt = <968000>;
 			clock-latency-ns = <135000>;
 			turbo-mode;
 		};
@@ -235,31 +253,37 @@
 		opp02 {
 			opp-hz = /bits/ 64 <453000000>;
 			opp-level = <2>;
+			opp-microvolt = <600000>;
 			clock-latency-ns = <140000>;
 		};
 		opp03 {
 			opp-hz = /bits/ 64 <853000000>;
 			opp-level = <3>;
+			opp-microvolt = <668000>;
 			clock-latency-ns = <110000>;
 		};
 		opp04 {
 			opp-hz = /bits/ 64 <1332000000>;
 			opp-level = <4>;
+			opp-microvolt = <778000>;
 			clock-latency-ns = <110000>;
 		};
 		opp05 {
 			opp-hz = /bits/ 64 <1812000000>;
 			opp-level = <5>;
+			opp-microvolt = <909000>;
 			clock-latency-ns = <125000>;
 		};
 		opp06 {
 			opp-hz = /bits/ 64 <2064000000>;
 			opp-level = <6>;
+			opp-microvolt = <940000>;
 			clock-latency-ns = <130000>;
 		};
 		opp07 {
 			opp-hz = /bits/ 64 <2304000000>;
 			opp-level = <7>;
+			opp-microvolt = <1056000>;
 			clock-latency-ns = <140000>;
 		};
 #if 0
@@ -267,6 +291,7 @@
 		opp08 {
 			opp-hz = /bits/ 64 <2376000000>;
 			opp-level = <8>;
+			opp-microvolt = <1056000>;
 			clock-latency-ns = <140000>;
 			turbo-mode;
 		};
