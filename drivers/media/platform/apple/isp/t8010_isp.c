@@ -2807,10 +2807,16 @@ static int isp_apply_focus(struct t8010_isp *isp, struct isp_video *v)
 
 static int isp_apply_controls(struct t8010_isp *isp, struct isp_video *v)
 {
-	int ret = isp_apply_exposure(isp, v);
+	int ret;
 
-	if (!ret)
-		ret = isp_apply_bias(isp, v);
+	/*
+	 * The A8's firmware (has_3a) drops a manual exposure when the AE bias
+	 * update arrives after it: bias first there.
+	 */
+	if (isp->soc->has_3a && v->set.exp_auto == V4L2_EXPOSURE_MANUAL)
+		ret = isp_apply_bias(isp, v) ?: isp_apply_exposure(isp, v);
+	else
+		ret = isp_apply_exposure(isp, v) ?: isp_apply_bias(isp, v);
 	if (!ret)
 		ret = isp_apply_wb(isp, v);
 	v->af_on = false;
@@ -2995,7 +3001,9 @@ static int isp_stream_start_a8(struct t8010_isp *isp, struct isp_video *v)
 			dev_warn(isp->dev, "channel %u: AE rate %u..%u fps not taken\n", ch,
 				 photo ? m->max_fps : m->max_fps / 2, m->max_fps);
 	}
-	if (!ret && v->cam->af) {
+	if (!ret && isp->soc->has_3a)
+		ret = isp_apply_controls(isp, v);
+	if (!ret && v->cam->af && !isp->soc->has_3a) {
 		u32 af_en[2] = { ch, 1 };
 
 		if (isp_cmd_simple(isp, CMD_CH_AF_CONTINUOUS, 0x10, af_en, 2, NULL) ||
@@ -3964,10 +3972,17 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 		case V4L2_CID_EXPOSURE_ABSOLUTE:
 		case V4L2_CID_EXPOSURE:
 		case V4L2_CID_ANALOGUE_GAIN:
-			ret = isp_apply_exposure(isp, v);
+			if (isp->soc->has_3a && v->set.exp_auto == V4L2_EXPOSURE_MANUAL)
+				ret = isp_apply_bias(isp, v) ?: isp_apply_exposure(isp, v);
+			else
+				ret = isp_apply_exposure(isp, v);
 			break;
 		case V4L2_CID_AUTO_EXPOSURE_BIAS:
 			ret = isp_apply_bias(isp, v);
+			/* the A8's firmware resets manual exposure on a bias update */
+			if (!ret && isp->soc->has_3a &&
+			    v->set.exp_auto == V4L2_EXPOSURE_MANUAL)
+				ret = isp_apply_exposure(isp, v);
 			break;
 		case V4L2_CID_AUTO_WHITE_BALANCE:
 		case V4L2_CID_WHITE_BALANCE_TEMPERATURE:
@@ -4079,8 +4094,8 @@ static void isp_torch_ctrls(struct isp_video *v)
 				     1, max, 1, DIV_ROUND_UP(max, 2));
 }
 
-/* the A10's controls: 3A, the rear's focus and torch, sizes and rates */
-static int isp_video_ctrls(struct isp_video *v)
+/* the 3A controls: the A10's and the A8's (T7000, has_3a) run the same commands */
+static int isp_3a_ctrls(struct isp_video *v)
 {
 	const struct isp_cam *cam = v->cam;
 
@@ -4119,14 +4134,11 @@ static int isp_video_ctrls(struct isp_video *v)
 						 V4L2_AUTO_FOCUS_STATUS_REACHED |
 						 V4L2_AUTO_FOCUS_STATUS_FAILED, 0, 0);
 	}
-	if (cam->torch) {	/* the rear camera: the flash, high frame rates */
-		if (isp_has_torch(v->isp))
-			isp_torch_ctrls(v);
-		v4l2_ctrl_new_custom(&v->ctrls, &isp_hfr_ctrl, NULL);
-	}
-	v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
-	if (v->ctrls.error)
-		return v->ctrls.error;
+	return v->ctrls.error;
+}
+
+static void isp_3a_ctrls_setup(struct isp_video *v)
+{
 	/* reads give what the auto modes chose; writes still reach s_ctrl */
 	v->exp_abs->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
 	v->exp_us->flags |= V4L2_CTRL_FLAG_VOLATILE | V4L2_CTRL_FLAG_EXECUTE_ON_WRITE;
@@ -4145,6 +4157,24 @@ static int isp_video_ctrls(struct isp_video *v)
 	v->set.lock = 0;
 	v->set.focus_auto = v->focus_auto ? v->focus_auto->default_value : 0;
 	v->set.focus = v->focus_abs ? v->focus_abs->default_value : 0;
+}
+
+/* the A10's controls: 3A, the rear's focus and torch, sizes and rates */
+static int isp_video_ctrls(struct isp_video *v)
+{
+	int ret = isp_3a_ctrls(v);
+
+	if (ret)
+		return ret;
+	if (v->cam->torch) {	/* the rear camera: the flash, high frame rates */
+		if (isp_has_torch(v->isp))
+			isp_torch_ctrls(v);
+		v4l2_ctrl_new_custom(&v->ctrls, &isp_hfr_ctrl, NULL);
+	}
+	v4l2_ctrl_new_custom(&v->ctrls, &isp_uhd_ctrl, NULL);
+	if (v->ctrls.error)
+		return v->ctrls.error;
+	isp_3a_ctrls_setup(v);
 	return 0;
 }
 
@@ -4206,6 +4236,10 @@ static int isp_video_register(struct t8010_isp *isp, unsigned int i,
 	v4l2_ctrl_new_std(&v->ctrls, NULL, V4L2_CID_CAMERA_SENSOR_ROTATION, 270, 270, 1, 270);
 	if (isp->soc->controls) {
 		ret = isp_video_ctrls(v);
+	} else if (isp->soc->has_3a) {
+		ret = isp_3a_ctrls(v);
+		if (!ret)
+			isp_3a_ctrls_setup(v);
 	} else {
 		if (cam->torch && isp_has_torch(isp))	/* the A9: the torch only */
 			isp_torch_ctrls(v);
