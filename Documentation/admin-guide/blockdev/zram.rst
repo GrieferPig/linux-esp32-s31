@@ -173,8 +173,9 @@ Examples::
 
 Note:
 There is little point creating a zram of greater than twice the size of memory
-since we expect a 2:1 compression ratio. Note that zram uses about 0.1% of the
-size of the disk when not in use so a huge zram is wasteful.
+since we expect a 2:1 compression ratio. Note that zram also needs memory to
+keep track of the pages of the disk, up to about 0.4% of its size with 4K pages.
+This memory is allocated as the disk is first written to, and freed on reset.
 
 Set memory limit: Optional
 ==========================

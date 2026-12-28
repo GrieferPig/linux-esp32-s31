@@ -90,6 +90,12 @@ struct zram_table_entry {
 	};
 };
 
+/*
+ * The table is allocated in page-sized chunks, each when one of its slots
+ * is first written to.
+ */
+#define ZRAM_CHUNK_SLOTS	(PAGE_SIZE / sizeof(struct zram_table_entry))
+
 struct zram_stats {
 	atomic64_t compr_data_size;	/* compressed size of pages stored */
 	atomic64_t failed_reads;	/* can happen when memory is too low */
@@ -119,7 +125,7 @@ struct zram_stats {
 #endif
 
 struct zram {
-	struct zram_table_entry *table;
+	struct zram_table_entry **table;
 	struct lockdep_map table_lock_map;
 	struct lock_class_key table_lock_key;
 	struct zs_pool *mem_pool;
