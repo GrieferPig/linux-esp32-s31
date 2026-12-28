@@ -132,6 +132,7 @@ enum {
 	TPS_MODE_DISC,
 	TPS_MODE_PTCH,
 	TPS_MODE_APP1,
+	TPS_MODE_DFUF,	/* CD321x only, see tps6598x_check_mode() */
 };
 
 static const char *const modes[] = {
@@ -190,6 +191,9 @@ struct tps6598x {
 	u32 data_status;
 	u16 pwr_status;
 	struct delayed_work	wq_poll;
+	/* waiting for a CD321x to leave "DFUf": nothing is set up yet */
+	struct delayed_work	wq_dfuf;
+	bool dfuf;
 
 	const struct tipd_data *data;
 };
@@ -1132,7 +1136,9 @@ static int tps6598x_check_mode(struct tps6598x *tps)
 	 * After a DFU boot the CD3217 of the A12X/A12Z iPads stays in "DFUf"
 	 * (forced DFU, the port pinned to USB2 device). Its firmware is
 	 * running; a cold reset brings it back to "APP " without touching the
-	 * AP, as Apple's AppleHPM does ("out of ADFU").
+	 * AP, as Apple's AppleHPM does ("out of ADFU"). The 2018 boards'
+	 * controller refuses the reset and leaves "DFUf" by itself once the
+	 * cable is pulled.
 	 */
 	if (!strcmp(mode, "DFUf") && device_is_compatible(tps->dev, "apple,cd321x")) {
 		dev_info(tps->dev, "controller in mode DFUf, resetting it\n");
@@ -1144,6 +1150,8 @@ static int tps6598x_check_mode(struct tps6598x *tps)
 		ret = tps6598x_read32(tps, TPS_REG_MODE, (void *)mode);
 		if (ret)
 			return ret;
+		if (!strcmp(mode, "DFUf"))
+			return TPS_MODE_DFUF;
 	}
 
 	ret = match_string(modes, ARRAY_SIZE(modes), mode);
@@ -1849,72 +1857,13 @@ static void cd321x_remove(struct tps6598x *tps)
 	cancel_delayed_work_sync(&cd321x->power_work);
 }
 
-static int tps6598x_probe(struct i2c_client *client)
+/* What probe does once the controller runs its application firmware */
+static int tps6598x_start(struct tps6598x *tps, bool patch_loaded)
 {
-	const struct tipd_data *data;
-	struct tps6598x *tps;
+	struct i2c_client *client = to_i2c_client(tps->dev);
 	struct fwnode_handle *fwnode;
-	bool patch_loaded = false;
 	u32 status;
-	u32 vid = 0;
 	int ret;
-
-	data = i2c_get_match_data(client);
-	if (!data)
-		return -EINVAL;
-
-	tps = devm_kzalloc(&client->dev, data->tps_struct_size, GFP_KERNEL);
-	if (!tps)
-		return -ENOMEM;
-
-	mutex_init(&tps->lock);
-	tps->dev = &client->dev;
-	tps->data = data;
-
-	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
-	if (IS_ERR(tps->reset))
-		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),
-				     "failed to get reset GPIO\n");
-	if (tps->reset)
-		msleep(TPS_SETUP_MS);
-
-	tps->regmap = devm_regmap_init_i2c(client, &tps6598x_regmap_config);
-	if (IS_ERR(tps->regmap))
-		return PTR_ERR(tps->regmap);
-
-	if (!device_is_compatible(tps->dev, "ti,tps25750")) {
-		ret = tps6598x_read32(tps, TPS_REG_VID, &vid);
-		if (ret < 0 || !vid) {
-			dev_err(tps->dev, "failed to read vendor ID: %d, vid: %#x\n",
-				ret, vid);
-			return -ENODEV;
-		}
-	}
-
-	/*
-	 * Checking can the adapter handle SMBus protocol. If it can not, the
-	 * driver needs to take care of block reads separately.
-	 */
-	if (i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
-		tps->i2c_protocol = true;
-
-	if (tps->data->switch_power_state) {
-		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
-		if (ret)
-			return ret;
-	}
-
-	/* Make sure the controller has application firmware running */
-	ret = tps6598x_check_mode(tps);
-	if (ret < 0)
-		return ret;
-
-	if (ret == TPS_MODE_PTCH) {
-		patch_loaded = true;
-		ret = tps->data->init(tps);
-		if (ret)
-			return ret;
-	}
 
 	ret = tps6598x_write64(tps, TPS_REG_INT_MASK1, tps->data->irq_mask1);
 	if (ret)
@@ -1978,7 +1927,6 @@ static int tps6598x_probe(struct i2c_client *client)
 	if (ret)
 		goto err_disconnect;
 
-	i2c_set_clientdata(client, tps);
 	fwnode_handle_put(fwnode);
 
 	tps->wakeup = device_property_read_bool(tps->dev, "wakeup-source");
@@ -2018,9 +1966,121 @@ err_reset_controller:
 	return ret;
 }
 
+#define DFUF_POLL_MS	1000
+static void tps6598x_dfuf_work(struct work_struct *work)
+{
+	struct tps6598x *tps = container_of(to_delayed_work(work),
+					    struct tps6598x, wq_dfuf);
+	char mode[5] = { };
+	int ret;
+
+	ret = tps6598x_read32(tps, TPS_REG_MODE, (void *)mode);
+	if (ret || !strcmp(mode, "DFUf")) {
+		schedule_delayed_work(&tps->wq_dfuf, msecs_to_jiffies(DFUF_POLL_MS));
+		return;
+	}
+
+	ret = tps6598x_check_mode(tps);
+	if (ret == TPS_MODE_DFUF) {
+		schedule_delayed_work(&tps->wq_dfuf, msecs_to_jiffies(DFUF_POLL_MS));
+		return;
+	}
+	if (ret >= 0)
+		ret = tps6598x_start(tps, false);
+	if (ret < 0) {
+		dev_err(tps->dev, "setup after DFUf failed: %d\n", ret);
+		return;
+	}
+	tps->dfuf = false;
+}
+
+static int tps6598x_probe(struct i2c_client *client)
+{
+	const struct tipd_data *data;
+	struct tps6598x *tps;
+	bool patch_loaded = false;
+	u32 vid = 0;
+	int ret;
+
+	data = i2c_get_match_data(client);
+	if (!data)
+		return -EINVAL;
+
+	tps = devm_kzalloc(&client->dev, data->tps_struct_size, GFP_KERNEL);
+	if (!tps)
+		return -ENOMEM;
+
+	mutex_init(&tps->lock);
+	tps->dev = &client->dev;
+	tps->data = data;
+
+	tps->reset = devm_gpiod_get_optional(tps->dev, "reset", GPIOD_OUT_LOW);
+	if (IS_ERR(tps->reset))
+		return dev_err_probe(tps->dev, PTR_ERR(tps->reset),
+				     "failed to get reset GPIO\n");
+	if (tps->reset)
+		msleep(TPS_SETUP_MS);
+
+	tps->regmap = devm_regmap_init_i2c(client, &tps6598x_regmap_config);
+	if (IS_ERR(tps->regmap))
+		return PTR_ERR(tps->regmap);
+
+	if (!device_is_compatible(tps->dev, "ti,tps25750")) {
+		ret = tps6598x_read32(tps, TPS_REG_VID, &vid);
+		if (ret < 0 || !vid) {
+			dev_err(tps->dev, "failed to read vendor ID: %d, vid: %#x\n",
+				ret, vid);
+			return -ENODEV;
+		}
+	}
+
+	/*
+	 * Checking can the adapter handle SMBus protocol. If it can not, the
+	 * driver needs to take care of block reads separately.
+	 */
+	if (i2c_check_functionality(client->adapter, I2C_FUNC_I2C))
+		tps->i2c_protocol = true;
+
+	if (tps->data->switch_power_state) {
+		ret = tps->data->switch_power_state(tps, TPS_SYSTEM_POWER_STATE_S0);
+		if (ret)
+			return ret;
+	}
+
+	/* Make sure the controller has application firmware running */
+	ret = tps6598x_check_mode(tps);
+	if (ret < 0)
+		return ret;
+
+	i2c_set_clientdata(client, tps);
+
+	if (ret == TPS_MODE_DFUF) {
+		dev_info(tps->dev, "controller stays in DFUf, waiting for it\n");
+		tps->dfuf = true;
+		INIT_DELAYED_WORK(&tps->wq_dfuf, tps6598x_dfuf_work);
+		schedule_delayed_work(&tps->wq_dfuf, msecs_to_jiffies(DFUF_POLL_MS));
+		return 0;
+	}
+
+	if (ret == TPS_MODE_PTCH) {
+		patch_loaded = true;
+		ret = tps->data->init(tps);
+		if (ret)
+			return ret;
+	}
+
+	return tps6598x_start(tps, patch_loaded);
+}
+
 static void tps6598x_remove(struct i2c_client *client)
 {
 	struct tps6598x *tps = i2c_get_clientdata(client);
+
+	if (tps->dfuf) {
+		cancel_delayed_work_sync(&tps->wq_dfuf);
+		if (tps->dfuf)
+			return;
+	}
 
 	if (!client->irq)
 		cancel_delayed_work_sync(&tps->wq_poll);
@@ -2045,6 +2105,12 @@ static int __maybe_unused tps6598x_suspend(struct device *dev)
 {
 	struct i2c_client *client = to_i2c_client(dev);
 	struct tps6598x *tps = i2c_get_clientdata(client);
+
+	if (tps->dfuf) {
+		cancel_delayed_work_sync(&tps->wq_dfuf);
+		if (tps->dfuf)
+			return 0;
+	}
 
 	/*
 	 * CD321x: asleep, the I2C bus is powered down and a read of the
@@ -2084,7 +2150,14 @@ static int __maybe_unused tps6598x_resume(struct device *dev)
 			      !tps->wakeup && client->irq;
 	int ret;
 
+	if (tps->dfuf) {
+		schedule_delayed_work(&tps->wq_dfuf, msecs_to_jiffies(DFUF_POLL_MS));
+		return 0;
+	}
+
 	ret = tps6598x_check_mode(tps);
+	if (ret == TPS_MODE_DFUF)
+		ret = -ENODEV;
 	if (ret < 0)
 		goto err_irq;
 
