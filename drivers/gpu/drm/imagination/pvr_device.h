@@ -253,6 +253,13 @@ struct pvr_device {
 	atomic_t mmu_flush_cache_flags;
 
 	/**
+	 * @mmu_flush_lock: Held on Apple GPUs from taking
+	 * @mmu_flush_cache_flags until the TLB generation has changed: another
+	 * submission that finds the flags clear must see the change too.
+	 */
+	spinlock_t mmu_flush_lock;
+
+	/**
 	 * @ctx_ids: Array of contexts belonging to this device. Array members
 	 *           are of type "struct pvr_context *".
 	 *

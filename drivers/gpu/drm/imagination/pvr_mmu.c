@@ -137,8 +137,10 @@ int pvr_mmu_flush_exec(struct pvr_device *pvr_dev, bool wait)
 
 	/* Apple's firmware invalidates on a context generation change instead. */
 	if (pvr_device_is_apple(pvr_dev)) {
-		if (atomic_xchg(&pvr_dev->mmu_flush_cache_flags, 0))
-			pvr_apple_mmu_flush(pvr_dev);
+		scoped_guard(spinlock_irqsave, &pvr_dev->mmu_flush_lock) {
+			if (atomic_xchg(&pvr_dev->mmu_flush_cache_flags, 0))
+				pvr_apple_mmu_flush(pvr_dev);
+		}
 		goto err_drm_dev_exit;
 	}
 

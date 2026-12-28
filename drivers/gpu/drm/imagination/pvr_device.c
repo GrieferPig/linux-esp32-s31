@@ -26,6 +26,7 @@
 #include <linux/gfp.h>
 #include <linux/interrupt.h>
 #include <linux/of.h>
+#include <linux/property.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/reset.h>
@@ -797,6 +798,7 @@ pvr_device_init(struct pvr_device *pvr_dev)
 	struct device *dev = drm_dev->dev;
 	int err;
 
+	spin_lock_init(&pvr_dev->mmu_flush_lock);
 	err = drmm_mutex_init(drm_dev, &pvr_dev->submit_order);
 	if (err)
 		return err;
