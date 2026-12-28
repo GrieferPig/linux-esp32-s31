@@ -5399,8 +5399,8 @@ static const struct isp_soc isp_s5l8960x = {
  * clock registers are the kext's version 4 ones, as on the A8X; their
  * setting is ADT ISPC byte 0x28, the A7's. The iPhones' sensors have supplies
  * of their own (ADT cam_avdd_ldo and focus_ldo); the 6 Plus (0x1a) uses its
- * IMX237 / IMX190 mode tables, while the other A8 boards fall back to the
- * A7's.
+ * IMX237 / IMX190 mode tables, the iPad mini 4 (0x38, 0x39) the iPad Air 2's,
+ * while the other A8 boards fall back to the A7's.
  */
 static const char * const isp_t7000_rails[] = { "cam-avdd", "cam-focus" };
 
@@ -5450,6 +5450,47 @@ static const struct isp_cam isp_t7000_n56_cams[] = {
 };
 
 /*
+ * The iPad Air 2 (J81 platform 0x3b, J82 0x3c; T7001, t7001-air2.dtsi) and
+ * the iPad mini 4 (J96 0x38, J97 0x39; T7000) share the cameras: rear 0x229
+ * (8 MP) and front 0x190 (the iPhone 6 Plus's IMX190).
+ * Rear presets by CH_CAMERA_CONFIG_GET (J82, Athena firmware):
+ *   0: 3272x2456 @ 30 fps (full 4:3)
+ *   1: 3272x1844 @ 30 fps (full 16:9)
+ *   2: 1636x924  @ 120 fps (2x2 binned 16:9)
+ *   3: 1636x1228 @ 30 fps (2x2 binned 4:3)
+ *   4: 1288x728  @ 30 fps
+ * The front's presets are the 6 Plus's (0: 1376x968, 4: 1376x776; also 3:
+ * 2592x1936). With the A7's table the rear's 720p came from a 1296x728
+ * window at the top left of preset 3 and photos from 2592x1944 of preset 0:
+ * the picture was zoomed into its top left corner.
+ * On the iPad mini 4 (J97) preset 0 streams at 30 fps steady (120 frames,
+ * 60-frame delta 2.012 s = 29.8 fps), presets 1..3 stream too, and the
+ * 3272x2456 window reads live pixels to its right edge; J96 is the same
+ * board family, untested.
+ */
+static const struct isp_mode isp_air2_rear_modes[] = {
+	T7000_MODE(1920, 1080, 1, 30, 3272, 1844, 192, 80),
+	T7000_MODE(1280, 720, 2, 30, 1636, 924, 192, 32),
+	T7000_MODE(640, 360, 2, 30, 1636, 924, 192, 32),
+	T7000_MODE(1636, 924, 2, 30, 1636, 924, 192, 32, .unlisted = true),
+	T7000_MODE(1600, 1200, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(1296, 972, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(1024, 768, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(640, 480, 3, 30, 1636, 1228, 192, 32),
+	T7000_MODE(1636, 1228, 3, 30, 1636, 1228, 192, 32, .unlisted = true),
+	T7000_MODE(3272, 2456, 0, 30, 3272, 2456, 224, 112),
+};
+
+static const struct isp_cam isp_air2_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
+	  .modes = isp_air2_rear_modes,
+	  .n_modes = ARRAY_SIZE(isp_air2_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
+	  .modes = isp_t7000_n56_front_modes,
+	  .n_modes = ARRAY_SIZE(isp_t7000_n56_front_modes) },
+};
+
+/*
  * The tables are chosen by the ADT isp sensor-type. The iPhone 6 (N61)
  * reports 0x2a, not the 6 Plus's 0x1a (t7000-n61.dts, t7000-n56.dts), and
  * which sensor that is, with which presets, is not known: it keeps the A7's
@@ -5457,6 +5498,8 @@ static const struct isp_cam isp_t7000_n56_cams[] = {
  */
 static const struct isp_board isp_t7000_boards[] = {
 	{ 0x1a, isp_t7000_n56_cams, ARRAY_SIZE(isp_t7000_n56_cams) },
+	{ 0x38, isp_air2_cams, ARRAY_SIZE(isp_air2_cams) },
+	{ 0x39, isp_air2_cams, ARRAY_SIZE(isp_air2_cams) },
 };
 
 static const struct isp_soc isp_t7000 = {
@@ -5493,45 +5536,9 @@ static const struct isp_soc isp_t7000 = {
 	.meta_size = 0x2c40,
 };
 
-/*
- * iPad Air 2 (J81 platform 0x3b, J82 0x3c; the same cameras, t7001-air2.dtsi).
- * Rear 0x229 (8 MP) presets by CH_CAMERA_CONFIG_GET (J82, Athena firmware):
- *   0: 3272x2456 @ 30 fps (full 4:3)
- *   1: 3272x1844 @ 30 fps (full 16:9)
- *   2: 1636x924  @ 120 fps (2x2 binned 16:9)
- *   3: 1636x1228 @ 30 fps (2x2 binned 4:3)
- *   4: 1288x728  @ 30 fps
- * The front is the iPhone 6 Plus's IMX190 (0x190), with the same presets
- * (0: 1376x968, 4: 1376x776; also 3: 2592x1936). With the A7's table the
- * rear's 720p came from a 1296x728 window at the top left of preset 3 and
- * photos from 2592x1944 of preset 0: the picture was zoomed into its top
- * left corner.
- */
-static const struct isp_mode isp_t7001_air2_rear_modes[] = {
-	T7000_MODE(1920, 1080, 1, 30, 3272, 1844, 192, 80),
-	T7000_MODE(1280, 720, 2, 30, 1636, 924, 192, 32),
-	T7000_MODE(640, 360, 2, 30, 1636, 924, 192, 32),
-	T7000_MODE(1636, 924, 2, 30, 1636, 924, 192, 32, .unlisted = true),
-	T7000_MODE(1600, 1200, 3, 30, 1636, 1228, 192, 32),
-	T7000_MODE(1296, 972, 3, 30, 1636, 1228, 192, 32),
-	T7000_MODE(1024, 768, 3, 30, 1636, 1228, 192, 32),
-	T7000_MODE(640, 480, 3, 30, 1636, 1228, 192, 32),
-	T7000_MODE(1636, 1228, 3, 30, 1636, 1228, 192, 32, .unlisted = true),
-	T7000_MODE(3272, 2456, 0, 30, 3272, 2456, 224, 112),
-};
-
-static const struct isp_cam isp_t7001_air2_cams[] = {
-	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .af = true,
-	  .modes = isp_t7001_air2_rear_modes,
-	  .n_modes = ARRAY_SIZE(isp_t7001_air2_rear_modes) },
-	{ .name = "front", .label = "Front camera", .ch = 1, .shutdown = 2, .front = true,
-	  .modes = isp_t7000_n56_front_modes,
-	  .n_modes = ARRAY_SIZE(isp_t7000_n56_front_modes) },
-};
-
 static const struct isp_board isp_t7001_boards[] = {
-	{ 0x3b, isp_t7001_air2_cams, ARRAY_SIZE(isp_t7001_air2_cams) },
-	{ 0x3c, isp_t7001_air2_cams, ARRAY_SIZE(isp_t7001_air2_cams) },
+	{ 0x3b, isp_air2_cams, ARRAY_SIZE(isp_air2_cams) },
+	{ 0x3c, isp_air2_cams, ARRAY_SIZE(isp_air2_cams) },
 };
 
 /*
