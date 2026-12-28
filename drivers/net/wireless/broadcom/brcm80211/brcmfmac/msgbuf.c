@@ -73,6 +73,12 @@
 
 #define BRCMF_MAX_TXSTATUS_WAIT_RETRIES		10
 
+/*
+ * A firmware that leaves this many query commands unanswered in a row has
+ * stopped serving the host; the reset path reloads it.
+ */
+#define BRCMF_MSGBUF_DCMD_TIMEOUT_MAX		3
+
 struct msgbuf_common_hdr {
 	u8				msgtype;
 	u8				ifidx;
@@ -258,6 +264,7 @@ struct brcmf_msgbuf {
 	u16 data_seq_no;
 	u16 ioctl_seq_no;
 	u32 reqid;
+	u32 ioctl_timeouts;
 	wait_queue_head_t ioctl_resp_wait;
 	bool ctl_completed;
 
@@ -508,8 +515,14 @@ static int brcmf_msgbuf_query_dcmd(struct brcmf_pub *drvr, int ifidx,
 	timeout = brcmf_msgbuf_ioctl_resp_wait(msgbuf);
 	if (!timeout) {
 		bphy_err(drvr, "Timeout on response for query command\n");
+		if (++msgbuf->ioctl_timeouts >= BRCMF_MSGBUF_DCMD_TIMEOUT_MAX) {
+			msgbuf->ioctl_timeouts = 0;
+			bphy_err(drvr, "Firmware stopped answering, resetting it\n");
+			brcmf_fw_crashed(drvr->bus_if->dev);
+		}
 		return -EIO;
 	}
+	msgbuf->ioctl_timeouts = 0;
 
 	skb = brcmf_msgbuf_get_pktid(msgbuf->drvr->bus_if->dev,
 				     msgbuf->rx_pktids,
