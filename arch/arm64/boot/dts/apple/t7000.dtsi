@@ -372,6 +372,41 @@
 		};
 
 		/*
+		 * JPEG codec: a single core in a 0x2000 MMIO window (no
+		 * RST-log SRAM) through dart-jpeg stream 0, ADT jpeg@207b00000
+		 * and dart-jpeg@207b02000 (AIC 139/140), on ps_jpg.
+		 */
+		jpeg: jpeg@207b00000 {
+			compatible = "apple,t7000-jpeg";
+			reg = <0x2 0x07b00000 0x0 0x2000>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 139 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			iommus = <&dart_jpeg 0>;
+			status = "okay";
+		};
+
+		/*
+		 * ADT dart-jpeg ("dart,t7000", "dart,s5l8960x"): single 0x2000
+		 * DART register window with no SMMU front end, on the JPEG
+		 * core's power state. ADT lists IRQs 0x8c and 0x8d; the first
+		 * is the DART fault interrupt.
+		 */
+		dart_jpeg: iommu@207b02000 {
+			compatible = "apple,t7000-dart", "apple,s5l8960x-dart";
+			reg = <0x2 0x07b02000 0x0 0x2000>;
+			#iommu-cells = <1>;
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 140 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_jpg>;
+			apple,runtime-pm;
+			apple,error-reflector = /bits/ 64 <0x20ffff000>;
+			apple,fetch-config = <0x000e0303>;
+			apple,diag-config = <0x00000100>;
+			status = "okay";
+		};
+
+		/*
 		 * Imagination MSVDX ("VXD393") H.264 decoder, ADT vxd@7F00000
 		 * (vxd-version 5). It has its own two-level GART, so no DART.
 		 * Part of the SoC: every A8 device has it.
