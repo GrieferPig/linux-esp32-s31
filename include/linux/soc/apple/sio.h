@@ -13,6 +13,10 @@ struct apple_sio_async;
 /* Request tags are allocated per endpoint in 1..APPLE_SIO_MAX_TAG. */
 #define APPLE_SIO_MAX_TAG		31
 
+/* MCA transfer words in the SmartIO shim records. */
+#define APPLE_SIO_MCA_16		0x21
+#define APPLE_SIO_MCA_32		0x22
+
 /*
  * Shim configuration of a DMA endpoint (op 5): the words of an Apple ADT
  * "dma-channels" record after the endpoint number, as sent by

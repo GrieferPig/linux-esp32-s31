@@ -93,9 +93,9 @@ struct sio_dma_chan {
 	u8 endpoint;
 	struct apple_sio_dma_config cfg;
 	bool cfg_dirty;
-	/* The endpoint's record from apple,dma-configs, for clients without one */
-	bool has_dt_record;
-	struct apple_sio_dma_config dt_record;
+	/* Firmware defaults for clients that do not provide their own record. */
+	const struct apple_sio_dma_config *dt_record;
+	const struct apple_sio_dma_config *dt_wide;
 	struct sio_dma_desc *active;
 	unsigned int inflight;
 	bool stopping;
@@ -624,6 +624,17 @@ static u32 sio_dma_valid_depth(const struct apple_sio_dma_config *cfg,
 	return req < lo ? lo : min(req, cfg->fifo);
 }
 
+static void sio_dma_caps(struct dma_chan *c, struct dma_slave_caps *caps)
+{
+	struct sio_dma_chan *chan = to_sio_chan(c);
+
+	if (chan->dt_record && chan->dt_record->xfer == APPLE_SIO_MCA_16) {
+		caps->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_2_BYTES);
+		if (chan->dt_wide)
+			caps->src_addr_widths |= BIT(DMA_SLAVE_BUSWIDTH_4_BYTES);
+	}
+}
+
 static int sio_dma_slave_config(struct dma_chan *c,
 				struct dma_slave_config *sc)
 {
@@ -634,13 +645,18 @@ static int sio_dma_slave_config(struct dma_chan *c,
 	if (!sio_dma_dir_ok(sc->direction))
 		return -EINVAL;
 
-	if (sc->peripheral_config || chan->has_dt_record) {
-		if (!sc->peripheral_config)
-			cfg = chan->dt_record;
-		else if (sc->peripheral_size != sizeof(cfg))
-			return -EINVAL;
-		else
+	if (sc->peripheral_config || chan->dt_record) {
+		if (sc->peripheral_config) {
+			if (sc->peripheral_size != sizeof(cfg))
+				return -EINVAL;
 			memcpy(&cfg, sc->peripheral_config, sizeof(cfg));
+		} else if (sc->direction == DMA_DEV_TO_MEM &&
+			   sc->src_addr_width == DMA_SLAVE_BUSWIDTH_4_BYTES &&
+			   chan->dt_wide) {
+			cfg = *chan->dt_wide;
+		} else {
+			cfg = *chan->dt_record;
+		}
 		if (cfg.fifo <= cfg.trigger)
 			return -EINVAL;
 		if (!cfg.limit) {
@@ -734,6 +750,7 @@ static int sio_dma_parse_configs(struct sio_dma *host, struct device_node *np)
 		return dev_err_probe(host->dev, -EINVAL, "bad apple,dma-configs\n");
 
 	for (i = 0; i < n; i += 8) {
+		struct apple_sio_dma_config *record;
 		struct sio_dma_chan *chan = NULL;
 		u32 w[8];
 
@@ -745,16 +762,27 @@ static int sio_dma_parse_configs(struct sio_dma *host, struct device_node *np)
 		if (!chan)
 			return dev_err_probe(host->dev, -EINVAL,
 					     "apple,dma-configs: endpoint %#x\n", w[0]);
-		if (chan->has_dt_record)
+		/*
+		 * The first record is the default. MCA receive endpoints can
+		 * also have a second record for four-byte DMA transfers.
+		 */
+		if (chan->dt_record && (chan->dt_record->xfer != APPLE_SIO_MCA_16 ||
+					w[1] != APPLE_SIO_MCA_32 || chan->dt_wide))
 			continue;
 		if (w[3] <= w[4])
 			return dev_err_probe(host->dev, -EINVAL,
 					     "apple,dma-configs: endpoint %#x FIFO\n", w[0]);
-		chan->dt_record = (struct apple_sio_dma_config){
+		record = devm_kzalloc(host->dev, sizeof(*record), GFP_KERNEL);
+		if (!record)
+			return -ENOMEM;
+		*record = (struct apple_sio_dma_config){
 			.xfer = w[1], .timeout = w[2], .fifo = w[3], .trigger = w[4],
 			.word5 = w[5], .word7 = w[6],
 		};
-		chan->has_dt_record = true;
+		if (!chan->dt_record)
+			chan->dt_record = record;
+		else
+			chan->dt_wide = record;
 	}
 	return 0;
 }
@@ -805,6 +833,7 @@ static int sio_dma_probe(struct platform_device *pdev)
 	dma->device_terminate_all = sio_dma_terminate_all;
 	dma->device_synchronize = sio_dma_synchronize;
 	dma->device_config = sio_dma_slave_config;
+	dma->device_caps = sio_dma_caps;
 	dma->directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
 	dma->residue_granularity = DMA_RESIDUE_GRANULARITY_SEGMENT;
 	dma->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
