@@ -12,6 +12,17 @@ config LEDS_EXPRESSWIRE
 	bool
 	depends on GPIOLIB
 
+config LEDS_ESP32S31_RMT
+	tristate "ESP32-S31 RMT WS2812 support"
+	depends on LEDS_CLASS_MULTICOLOR
+	depends on OF
+	depends on HAS_IOMEM
+	depends on COMMON_CLK
+	depends on RESET_CONTROLLER
+	help
+	  Say Y or M to support WS2812-compatible LEDs driven by the ESP32-S31
+	  RMT peripheral. The driver exposes a multicolor LED class device.
+
 menuconfig NEW_LEDS
 	bool "LED Support"
 	help

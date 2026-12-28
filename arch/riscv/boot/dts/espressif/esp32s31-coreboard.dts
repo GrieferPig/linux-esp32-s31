@@ -2,6 +2,7 @@
 
 /dts-v1/;
 #include <dt-bindings/input/input.h>
+#include <dt-bindings/leds/common.h>
 #include "esp32s31-generic.dtsi"
 #include "esp32s31-coreboard.dtsi"
 
@@ -64,7 +65,7 @@
 &gpio {
 	coreboard_rmt: rmt-pins {
 		led-pins {
-			pinmux = <ESP32S31_MATRIX_OUT(60, 246, 0)>;
+			pinmux = <ESP32S31_MATRIX_OUT(60, 247, 0)>;
 			drive-strength = <20>;
 		};
 	};
@@ -160,6 +161,21 @@
 &rmt {
 	pinctrl-0 = <&coreboard_rmt>;
 	status = "okay";
+	#address-cells = <1>;
+	#size-cells = <0>;
+
+	ws2812@1 {
+		compatible = "worldsemi,ws2812b";
+		reg = <1>;
+		#address-cells = <1>;
+		#size-cells = <0>;
+
+		multi-led@0 {
+			reg = <0>;
+			color = <LED_COLOR_ID_RGB>;
+			label = "rgb";
+		};
+	};
 };
 
 &dma2d {

@@ -6,12 +6,14 @@
 
 #include <linux/bitfield.h>
 #include <linux/clk.h>
+#include <linux/esp32s31-rmt.h>
 #include <linux/completion.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/reset.h>
@@ -74,23 +76,6 @@
 #define RMT_DURATION		GENMASK(14, 0)
 #define RMT_LEVEL		BIT(15)
 #define RMT_DEFAULT_TIMEOUT	20000
-
-struct esp32s31_rmt {
-	void __iomem *base;
-	struct rc_dev *rc;
-	struct completion tx_done;
-	struct mutex tx_lock;
-	spinlock_t lock;
-	unsigned long clk_rate;
-	unsigned int clock_div;
-	u32 carrier;
-	u32 duty_cycle;
-	u32 rx_timeout;
-	bool rx_enabled;
-	bool rx_active_low;
-	int tx_result;
-	int irq;
-};
 
 static void esp32s31_rmt_rx_stop(struct esp32s31_rmt *rmt)
 {
@@ -398,7 +383,12 @@ static int esp32s31_rmt_probe(struct platform_device *pdev)
 		return ret;
 
 	writel(RMT_TX_IRQS, rmt->base + RMT_INT_ENA);
-	return devm_rc_register_device(dev, rc);
+	ret = devm_rc_register_device(dev, rc);
+	if (ret)
+		return ret;
+
+	dev_set_drvdata(dev, rmt);
+	return devm_of_platform_populate(dev);
 }
 
 static const struct of_device_id esp32s31_rmt_of_match[] = {
