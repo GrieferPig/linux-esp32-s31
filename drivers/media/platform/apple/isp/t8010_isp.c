@@ -4098,11 +4098,13 @@ static void isp_torch_ctrls(struct isp_video *v)
 static int isp_3a_ctrls(struct isp_video *v)
 {
 	const struct isp_cam *cam = v->cam;
+	/* the A8's firmware ignores the integration time command: auto or manual */
+	u32 exp_max = v->isp->soc->has_3a ? V4L2_EXPOSURE_MANUAL :
+					     V4L2_EXPOSURE_SHUTTER_PRIORITY;
+	u32 exp_mask = v->isp->soc->has_3a ? 0 : BIT(V4L2_EXPOSURE_APERTURE_PRIORITY);
 
 	v->exp_auto = v4l2_ctrl_new_std_menu(&v->ctrls, &isp_ctrl_ops, V4L2_CID_EXPOSURE_AUTO,
-					     V4L2_EXPOSURE_SHUTTER_PRIORITY,
-					     BIT(V4L2_EXPOSURE_APERTURE_PRIORITY),
-					     V4L2_EXPOSURE_AUTO);
+					     exp_max, exp_mask, V4L2_EXPOSURE_AUTO);
 	/* 100 us units, up to the longest frame (2.9 fps) */
 	v->exp_abs = v4l2_ctrl_new_std(&v->ctrls, &isp_ctrl_ops, V4L2_CID_EXPOSURE_ABSOLUTE,
 				       1, 3400, 1, 333);
