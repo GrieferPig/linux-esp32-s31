@@ -788,6 +788,16 @@ static u32 sio_valid_depth(const struct apple_sio_dma_config *cfg, u32 req,
 	return req < lo ? lo : min(req, cfg->fifo);
 }
 
+static void sio_device_caps(struct dma_chan *chan, struct dma_slave_caps *caps)
+{
+	struct sio_chan *ch = to_sio_chan(chan);
+
+	/* This shim sends the first DT record regardless of transfer width. */
+	if (sio_chan_direction(ch->no) == DMA_DEV_TO_MEM &&
+	    ch->has_dt_record && ch->dt_record.xfer == APPLE_SIO_MCA_16)
+		caps->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_2_BYTES);
+}
+
 static int sio_device_config(struct dma_chan *chan,
 			     struct dma_slave_config *config)
 {
@@ -1209,6 +1219,7 @@ static int sio_probe(struct platform_device *pdev)
 	dma->device_prep_dma_cyclic = sio_prep_dma_cyclic;
 	dma->device_prep_slave_sg = sio_prep_slave_sg;
 	dma->device_config = sio_device_config;
+	dma->device_caps = sio_device_caps;
 
 	dma->directions = BIT(DMA_MEM_TO_DEV) | BIT(DMA_DEV_TO_MEM);
 	dma->residue_granularity = DMA_RESIDUE_GRANULARITY_SEGMENT;
