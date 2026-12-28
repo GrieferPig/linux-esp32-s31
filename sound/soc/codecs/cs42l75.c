@@ -737,11 +737,10 @@ static struct snd_soc_dai_driver cs42l75_dai = {
 		.channels_min = 1,
 		.channels_max = 4,
 		.rates = SNDRV_PCM_RATE_48000,
-		/*
-		 * The codec sends 24 bits; the A12's MCA receives only their top 16
-		 * correctly so far (24 and 32-bit captures came out as garbage).
-		 */
-		.formats = SNDRV_PCM_FMTBIT_S16_LE,
+		/* ASP2 sends 24 bits per slot. The receiver may take fewer. */
+		.sig_bits = 24,
+		.formats = SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE |
+			   SNDRV_PCM_FMTBIT_S32_LE,
 	},
 };
 
