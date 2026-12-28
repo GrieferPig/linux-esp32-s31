@@ -565,6 +565,7 @@ struct s8003_vm {
 	struct mutex prepare_lock;
 	u32 slot[2];			/* geometry and compute, fragment; 0: none */
 	u32 attached;			/* the firmware start the slots were loaded for */
+	u64 used;			/* &pvr_apple_s8003.use_clock at its last job */
 	struct s8003_pm pm[2];
 	u32 fb_blocks;			/* pool size the firmware's feedback asked for */
 	ktime_t fb_at;			/* when that feedback was last taken */
@@ -636,6 +637,7 @@ struct pvr_apple_s8003 {
 	DECLARE_BITMAP(slots, S8003_SLOTS);
 	DECLARE_BITMAP(parked, S8003_SLOTS);	/* left on @park_vm's tables */
 	u32 next_slot;
+	u64 use_clock;			/* one tick per job submitted; submit_lock */
 	spinlock_t set_lock;		/* @sets, @next_set, @pm_scene2, &s8003_pm.set */
 	DECLARE_BITMAP(sets, S8003_PM_SETS);
 	u32 next_set;
@@ -731,6 +733,7 @@ struct pvr_apple_s8003 {
 	u32 t7000_pm_floor;
 	struct s8003_vm *t7000_geom_vm;
 	struct s8003_vm *t7000_frag_vm;	/* the last fragment record's VM (submit_lock) */
+	u32 t7000_named[2][2];		/* [frag]: the slot its last record names, the one before */
 	bool t7000_mmu_arm;		/* a lockup event came from the MMU-fault arm */
 	/*
 	 * The A8's job timeline (debugfs apple_jobs), per engine: the system
@@ -2051,6 +2054,79 @@ static int s8003_slots_load(struct pvr_apple *apple, const u32 *slot, u64 root, 
 	return err;
 }
 
+/* A slot the last two geometry or fragment records name */
+static bool t7000_slot_named(const struct pvr_apple_s8003 *s, u32 slot)
+{
+	return slot == s->t7000_named[0][0] || slot == s->t7000_named[0][1] ||
+	       slot == s->t7000_named[1][0] || slot == s->t7000_named[1][1];
+}
+
+/* A record of @vm goes to the firmware */
+static void t7000_slot_name(struct pvr_apple_s8003 *s, const struct s8003_vm *vm, bool frag)
+{
+	u32 *named = s->t7000_named[frag];
+
+	if (named[0] == vm->slot[0])
+		return;
+	named[1] = named[0];
+	named[0] = vm->slot[0];
+}
+
+/*
+ * A slot for a VM of the A7, A8 or A8X, which have seven. With none free, the
+ * VM that has gone longest without a job gives up its slot, as in Apple's
+ * kext; it gets another with its next job. The slot comes with a PM set and
+ * a PM id here, so these keep theirs:
+ *
+ *  - a VM with an open scene, whose fragment job needs the PM set;
+ *  - the slots the last two geometry and fragment records name: the PM may
+ *    still have their ids loaded, and would not load a new set under the same
+ *    id; it may still write their free lists (pvr_apple_s8003_vm_fini()); and
+ *    a partial render may replay the last fragment record.
+ *
+ * Of the free slots too, those are taken last. 0: no slot.
+ */
+static u32 t7000_slot_take(struct pvr_apple_s8003 *s)
+{
+	const struct s8003_variant *v = s->v;
+	struct s8003_vm *vm, *victim = NULL;
+	u32 i, slot = s->next_slot, named = 0;
+	unsigned long index;
+
+	for (i = v->slot_first; i < v->slots; i++) {
+		if (slot < v->slot_first || slot >= v->slots)
+			slot = v->slot_first;
+		if (!test_bit(slot, s->slots)) {
+			if (!t7000_slot_named(s, slot))
+				return slot;
+			if (!named)
+				named = slot;
+		}
+		slot++;
+	}
+
+	xa_for_each(&s->vms, index, vm) {
+		if (!vm->slot[0])
+			continue;
+		if (vm->attached == s->gen &&
+		    (vm->t7000.open || t7000_slot_named(s, vm->slot[0])))
+			continue;
+		if (!victim || vm->used < victim->used)
+			victim = vm;
+	}
+	if (!victim)
+		return named;
+
+	slot = victim->slot[0];
+	/* Emptied before the next VM's tables go in, as after pvr_apple_s8003_vm_fini() */
+	if (victim->attached == s->gen)
+		__set_bit(slot, s->parked);
+	victim->slot[0] = 0;
+	victim->attached = 0;
+	victim->t7000.built = 0;
+	return slot;
+}
+
 /*
  * The slots of a VM for this start of the firmware. Slots are handed out
  * in turn, so that one a VM gave back is used again as late as possible; if
@@ -2066,13 +2142,19 @@ static int s8003_vm_attach(struct pvr_apple *apple, struct s8003_vm *vm)
 	int err = 0;
 
 	lockdep_assert_held(&apple->submit_lock);
+	vm->used = ++s->use_clock;
 	if (vm->attached == s->gen)
 		return 0;
 	for (e = v->vm_slots; e-- > 0 && !vm->slot[e];) {
-		u32 slot = find_next_zero_bit(s->slots, v->slots, s->next_slot);
+		u32 slot;
 
-		if (slot >= v->slots)
-			slot = find_next_zero_bit(s->slots, v->slots, v->slot_first);
+		if (v->vm_slots == 1) {
+			slot = t7000_slot_take(s) ?: v->slots;
+		} else {
+			slot = find_next_zero_bit(s->slots, v->slots, s->next_slot);
+			if (slot >= v->slots)
+				slot = find_next_zero_bit(s->slots, v->slots, v->slot_first);
+		}
 		if (slot >= v->slots) {
 			if (vm->slot[1])
 				__clear_bit(vm->slot[1], s->slots);
@@ -3958,6 +4040,7 @@ static void s8003_jobs_reset(struct pvr_apple_s8003 *s)
 	memset(s->set_frag, 0, sizeof(s->set_frag));
 	/* No fragment record yet: the second one (T7000_RCH_SLOT1) is not zeroed */
 	s->t7000_frag_w = 0;
+	memset(s->t7000_named, 0, sizeof(s->t7000_named));
 	if (s->pmsets.map)
 		memset(s->pmsets.map, 0, s->pmsets.size);
 	s->v->channels_init(s);
@@ -7073,6 +7156,7 @@ static int t7001_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	vm->t7000.hwrt = job->hwrt;
 	vm->t7000.ta_seq = seq;
 	vm->t7000.rgn_addr = job->hwrt->data.rgn_header_dev_addr;
+	t7000_slot_name(s, vm, false);
 	apple->ta_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_GEOM, (2 * seq) % S8003_CH_ENTRIES);
 	return seq;
@@ -7170,6 +7254,7 @@ static int t7001_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 			vm->slot[0], true, seq, ta_addr + S8003_CH_STAMP + 4, vm->t7000.ta_seq, true, 0, true);
 	s->t7000_frag_vm = vm;
 	vm->t7000.open = false;
+	t7000_slot_name(s, vm, true);
 	apple->frag_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_FRAG, (2 * seq) % S8003_CH_ENTRIES);
 	return seq;
@@ -7629,6 +7714,7 @@ static int t7000_submit_geom(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	vm->t7000.hwrt = job->hwrt;
 	vm->t7000.ta_seq = seq;
 	vm->t7000.rgn_addr = slice_addr;
+	t7000_slot_name(s, vm, false);
 	apple->ta_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_GEOM, seq % T7000_RCH_ENTRIES);
 	return seq;
@@ -7722,6 +7808,7 @@ static int t7000_submit_frag(struct pvr_apple *apple, struct s8003_vm *vm, struc
 	s->t7000_frag_vm = vm;
 
 	vm->t7000.open = false;
+	t7000_slot_name(s, vm, true);
 	apple->frag_seq = seq;
 	t7000_publish(apple, APPLE_ENGINE_FRAG, (2 * seq) % T7000_RCH_ENTRIES);
 	return seq;
