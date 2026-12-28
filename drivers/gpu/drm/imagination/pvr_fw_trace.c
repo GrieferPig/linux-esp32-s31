@@ -542,7 +542,8 @@ pvr_fw_trace_debugfs_init(struct pvr_device *pvr_dev, struct dentry *dir)
 {
 	struct pvr_fw_trace *fw_trace = &pvr_dev->fw_dev.fw_trace;
 
-	if (!IS_ENABLED(CONFIG_DEBUG_FS))
+	/* Apple firmware does not use Rogue trace buffers. */
+	if (!IS_ENABLED(CONFIG_DEBUG_FS) || pvr_device_is_apple(pvr_dev))
 		return;
 
 	static_assert(ARRAY_SIZE(fw_trace->buffers) <= 10,
