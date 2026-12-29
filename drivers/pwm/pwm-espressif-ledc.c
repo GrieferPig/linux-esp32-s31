@@ -203,8 +203,7 @@ static int espressif_ledc_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 	bool period_changed;
 	int ret;
 
-	if (!state->period || state->duty_cycle > state->period ||
-	    state->polarity != PWM_POLARITY_NORMAL)
+	if (!state->period || state->duty_cycle > state->period)
 		return -EINVAL;
 
 	ret = espressif_ledc_choose_timer(ledc, state->period,
@@ -251,9 +250,13 @@ static int espressif_ledc_apply(struct pwm_chip *chip, struct pwm_device *pwm,
 
 	duty = espressif_ledc_duty_ticks(state->duty_cycle,
 				       state->period, resolution);
+	if (state->polarity == PWM_POLARITY_INVERSED)
+		duty = BIT(resolution) - duty;
 	writel(0, ledc->base + LEDC_CH_HPOINT(ch));
 
 	conf = FIELD_PREP(LEDC_CH_TIMER_SEL, timer);
+	if (state->polarity == PWM_POLARITY_INVERSED)
+		conf |= LEDC_CH_IDLE_LEVEL;
 	if (state->enabled)
 		conf |= LEDC_CH_SIG_OUT_EN;
 	if (ledc->mem_lp)
@@ -355,12 +358,76 @@ static const struct of_device_id espressif_ledc_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, espressif_ledc_of_match);
 
+static ssize_t fade_time_ms_show(struct device *dev,
+				 struct device_attribute *attr, char *buf)
+{
+	struct pwm_chip *chip = dev_get_drvdata(dev);
+	struct espressif_ledc *ledc = to_espressif_ledc(chip);
+
+	return sysfs_emit(buf, "%u\n", ledc->fade_time_ms);
+}
+
+static ssize_t fade_time_ms_store(struct device *dev,
+				  struct device_attribute *attr,
+				  const char *buf, size_t count)
+{
+	struct pwm_chip *chip = dev_get_drvdata(dev);
+	struct espressif_ledc *ledc = to_espressif_ledc(chip);
+	u32 val;
+	int ret;
+
+	ret = kstrtou32(buf, 10, &val);
+	if (ret || val > 60000)
+		return -EINVAL;
+	mutex_lock(&ledc->lock);
+	ledc->fade_time_ms = val;
+	mutex_unlock(&ledc->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(fade_time_ms);
+
+static ssize_t gamma_correction_show(struct device *dev,
+				     struct device_attribute *attr, char *buf)
+{
+	struct pwm_chip *chip = dev_get_drvdata(dev);
+	struct espressif_ledc *ledc = to_espressif_ledc(chip);
+
+	return sysfs_emit(buf, "%u\n", ledc->gamma_correction);
+}
+
+static ssize_t gamma_correction_store(struct device *dev,
+				      struct device_attribute *attr,
+				      const char *buf, size_t count)
+{
+	struct pwm_chip *chip = dev_get_drvdata(dev);
+	struct espressif_ledc *ledc = to_espressif_ledc(chip);
+	bool val;
+	int ret;
+
+	ret = kstrtobool(buf, &val);
+	if (ret)
+		return ret;
+	mutex_lock(&ledc->lock);
+	ledc->gamma_correction = val;
+	mutex_unlock(&ledc->lock);
+	return count;
+}
+static DEVICE_ATTR_RW(gamma_correction);
+
+static struct attribute *espressif_ledc_attrs[] = {
+	&dev_attr_fade_time_ms.attr,
+	&dev_attr_gamma_correction.attr,
+	NULL,
+};
+ATTRIBUTE_GROUPS(espressif_ledc);
+
 static struct platform_driver espressif_ledc_driver = {
 	.probe = espressif_ledc_probe,
 	.remove = espressif_ledc_remove,
 	.driver = {
-		.name = "esp32s31-ledc",
+		.name = "espressif-ledc",
 		.of_match_table = espressif_ledc_of_match,
+		.dev_groups = espressif_ledc_groups,
 	},
 };
 module_platform_driver(espressif_ledc_driver);
