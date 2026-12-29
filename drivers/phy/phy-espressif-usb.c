@@ -311,7 +311,7 @@ MODULE_DEVICE_TABLE(of, espressif_usb_phy_of_match);
 static struct platform_driver espressif_usb_phy_driver = {
 	.probe = espressif_usb_phy_probe,
 	.driver = {
-		.name = "esp32s31-usb-phy",
+		.name = "espressif-usb-phy",
 		.of_match_table = espressif_usb_phy_of_match,
 	},
 };

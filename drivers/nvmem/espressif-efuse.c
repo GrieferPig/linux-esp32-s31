@@ -104,7 +104,7 @@ MODULE_DEVICE_TABLE(of, espressif_efuse_of_match);
 static struct platform_driver espressif_efuse_driver = {
 	.probe = espressif_efuse_probe,
 	.driver = {
-		.name = "esp32s31-efuse",
+		.name = "espressif-efuse",
 		.of_match_table = espressif_efuse_of_match,
 	},
 };

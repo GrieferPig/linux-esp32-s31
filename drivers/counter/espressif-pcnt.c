@@ -369,7 +369,7 @@ MODULE_DEVICE_TABLE(of, esp32s31_pcnt_of_match);
 static struct platform_driver esp32s31_pcnt_driver = {
 	.probe = esp32s31_pcnt_probe,
 	.driver = {
-		.name = "esp32s31-pcnt",
+		.name = "espressif-pcnt",
 		.of_match_table = esp32s31_pcnt_of_match,
 	},
 };

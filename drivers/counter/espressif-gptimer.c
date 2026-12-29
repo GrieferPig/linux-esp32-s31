@@ -564,7 +564,7 @@ MODULE_DEVICE_TABLE(of, esp32s31_gptimer_of_match);
 static struct platform_driver esp32s31_gptimer_driver = {
 	.probe = esp32s31_gptimer_probe,
 	.driver = {
-		.name = "esp32s31-gptimer",
+		.name = "espressif-gptimer",
 		.of_match_table = esp32s31_gptimer_of_match,
 	},
 };

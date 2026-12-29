@@ -76,7 +76,7 @@ static const struct regulator_ops esp32s31_ana_i2c_ops = {
 
 static const struct esp_ana_i2c_soc esp32s31_ana_i2c_soc = {
 	.desc = {
-		.name = "esp32s31-ana-i2c",
+		.name = "espressif-ana-i2c",
 		.of_match = "ana-i2c",
 		.ops = &esp32s31_ana_i2c_ops,
 		.type = REGULATOR_VOLTAGE,
@@ -90,7 +90,7 @@ static const struct esp_ana_i2c_soc esp32s31_ana_i2c_soc = {
 
 static const struct esp_ana_i2c_soc esp32p4_ana_i2c_soc = {
 	.desc = {
-		.name = "esp32p4-ana-i2c",
+		.name = "espressif-ana-i2c",
 		.ops = &esp32s31_ana_i2c_ops,
 		.type = REGULATOR_VOLTAGE,
 		.owner = THIS_MODULE,
@@ -134,7 +134,7 @@ MODULE_DEVICE_TABLE(of, esp32s31_ana_i2c_of_match);
 static struct platform_driver esp32s31_ana_i2c_driver = {
 	.probe = esp32s31_ana_i2c_probe,
 	.driver = {
-		.name = "esp32s31-ana-i2c",
+		.name = "espressif-ana-i2c",
 		.of_match_table = esp32s31_ana_i2c_of_match,
 	},
 };

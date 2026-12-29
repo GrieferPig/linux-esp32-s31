@@ -1029,7 +1029,7 @@ MODULE_DEVICE_TABLE(of, esp_dma2d_of_match);
 static struct platform_driver esp_dma2d_driver = {
 	.probe = esp_dma2d_probe,
 	.driver = {
-		.name = "esp-dma2d",
+		.name = "espressif-dma2d",
 		.of_match_table = esp_dma2d_of_match,
 	},
 };
