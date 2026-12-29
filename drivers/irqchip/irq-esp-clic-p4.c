@@ -28,17 +28,16 @@
 #include <asm/ptrace.h>
 #include <asm/smp.h>
 
+#include "irq-esp-clic.h"
+
 #define P4_SOURCES             128
 #define P4_SLOTS               48
-#define P4_FIRST_SLOT          16
+#define P4_FIRST_SLOT          CLIC_EXT_INTR_NUM_OFFSET
 #define P4_IPI_SLOT            47
 #define P4_IRQ_SLOT_COUNT      (P4_IPI_SLOT - P4_FIRST_SLOT)
 #define P4_IPI_SOURCE(hart)     (79 + (hart))
 #define P4_IPI_OFFSET(hart)     (0x10 + (hart) * 4)
 #define P4_MATRIX_STRIDE        0x800
-#define P4_CLIC_PEER            0x10000
-#define P4_CLIC_CTRL(slot)      (0x1000 + 4 * (slot))
-#define P4_CLIC_ATTR_M_LEVEL    0xc0
 #define P4_IPI_COUNT           8
 
 struct p4_irq_route {
@@ -66,8 +65,8 @@ static void __iomem *p4_slot_reg(unsigned int hart, unsigned int slot)
 {
 	unsigned long here = csr_read(CSR_MHARTID);
 
-	return p4_clic + (here == hart ? 0 : P4_CLIC_PEER) +
-	       P4_CLIC_CTRL(slot);
+	return p4_clic + (here == hart ? 0 : CLIC_OTHER_HART_OFF) +
+	       CLIC_CTRL_REG(slot);
 }
 
 static void p4_route(unsigned int hart, unsigned int source, unsigned int slot)
@@ -79,10 +78,10 @@ static void p4_configure_slot(unsigned int hart, unsigned int slot,
 			      unsigned int type, bool enabled)
 {
 	void __iomem *reg = p4_slot_reg(hart, slot);
-	u8 attr = P4_CLIC_ATTR_M_LEVEL;
+	u8 attr = CLIC_ATTR_MODE_M | CLIC_ATTR_TRIG_LEVEL;
 
 	if (type == IRQ_TYPE_EDGE_RISING)
-		attr |= BIT(1);
+		attr |= CLIC_ATTR_TRIG_EDGE;
 	writeb(0, reg + 1);
 	writeb(0, reg);
 	writeb(attr, reg + 2);
@@ -550,16 +549,16 @@ int esp32p4_irq_cpu_starting(unsigned int cpu)
 		return -EINVAL;
 
 	/* Only the executing hart's view. Never reset the peer's live slots. */
-	writel(esp32p4_clic_rev1 ? 6 : 3, p4_clic);
+	writel(esp32p4_clic_rev1 ? 6 : CLIC_NLBITS, p4_clic + CLIC_INT_CONFIG_OFF);
 	if (esp32p4_clic_rev1)
-		writel(0x1f000000, p4_clic + 8);
+		writel(0x1f000000, p4_clic + CLIC_INT_THRESH_OFF);
 	else
 		csr_write(0x347, 0x1f);
 	for (slot = 0; slot < P4_SLOTS; slot++) {
 		reg = p4_slot_reg(hart, slot);
 		writeb(0, reg + 1);
 		writeb(0, reg);
-		writeb(P4_CLIC_ATTR_M_LEVEL, reg + 2);
+		writeb(CLIC_ATTR_MODE_M | CLIC_ATTR_TRIG_LEVEL, reg + 2);
 		writeb(0xff, reg + 3);
 	}
 	for (slot = P4_FIRST_SLOT; slot < P4_IPI_SLOT; slot++) {

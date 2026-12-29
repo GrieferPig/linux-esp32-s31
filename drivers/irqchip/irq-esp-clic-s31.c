@@ -47,35 +47,12 @@
 #include <linux/smp.h>
 #include <linux/syscore_ops.h>
 
+#include "irq-esp-clic.h"
 #include "irq-esp-smp-s31.h"
-
-/* Supervisor bank per-source byte layout (mirror of M-bank in OpenSBI):
- *   +0 clicintip   pending bit
- *   +1 clicintie   interrupt enable
- *   +2 clicintattr [7:6] mode, [2:1] trigger, [0] SHV
- *   +3 clicintctl  priority/level
- */
-#define CLIC_CTRL_OFF		0x1000U
-
-#define CLIC_INTIP_OFF(s)	(CLIC_CTRL_OFF + (s) * 4U + 0U)
-#define CLIC_INTIE_OFF(s)	(CLIC_CTRL_OFF + (s) * 4U + 1U)
-#define CLIC_INTATTR_OFF(s)	(CLIC_CTRL_OFF + (s) * 4U + 2U)
-#define CLIC_INTCTL_OFF(s)	(CLIC_CTRL_OFF + (s) * 4U + 3U)
-
-#define CLIC_ATTR_TRIG_MASK	0x6U
-#define CLIC_ATTR_TRIG_LEVEL	0x0U
-#define CLIC_ATTR_MODE_MASK	0xC0U
-#define CLIC_ATTR_MODE_S	0x40U
-#define CLIC_ATTR_SHV		0x1U
-
-#define CLIC_CTL_MAX_PRIO	0xE0U
 
 #define CLIC_EXT_FIRST		ESP32S31_CLIC_EXT_FIRST
 #define CLIC_EXT_LAST		ESP32S31_CLIC_EXT_LAST
 #define CLIC_EXT_COUNT		(CLIC_EXT_LAST - CLIC_EXT_FIRST + 1U)
-
-/* The S-mode view is hart-relative; +64 KiB selects the other hart. */
-#define CLIC_OTHER_HART_OFF	0x10000U
 
 struct esp_clic {
 	void __iomem		*base;
