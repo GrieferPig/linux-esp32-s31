@@ -240,47 +240,7 @@
 };
 #endif
 
-&{/soc/jpeg@50086000} {
-	status = "okay";
-};
-
-&isp {
-	status = "okay";
-};
-
-&dma2d {
-	status = "okay";
-};
-
-&axi_dma {
-	status = "okay";
-};
-
-&ahb_dma {
-	status = "okay";
-};
-
-&rtc_counter {
-	status = "okay";
-};
-
-&gptimer0 {
-	status = "okay";
-};
-
-&gptimer1 {
-	status = "okay";
-};
-
-&mwdt0 {
-	status = "okay";
-	timeout-sec = <30>;
-};
-
-&mwdt1 {
-	status = "okay";
-	timeout-sec = <30>;
-};
+#include "esp32p4-waveshare-common.dtsi"
 
 / {
 	chosen {
