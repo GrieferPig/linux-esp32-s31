@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Native open/WPA2-CCMP STA mac80211 frontend. */
 #include <linux/etherdevice.h>
-#include <linux/cpu.h>
 #include <linux/esp32s31-radio.h>
 #include <linux/workqueue.h>
 #include <linux/module.h>
@@ -27,45 +26,17 @@ static const unsigned int sm_io_cpu = 1;
 static_assert(S31_SOFTMAC_PENDING &&
               !(S31_SOFTMAC_PENDING & (S31_SOFTMAC_PENDING - 1)));
 
-/* The bounded source lease retains fragments until CPU0 copies directly
- * into the final vendor allocation. No intermediate linearization. */
-
-/* Publish only bounded metadata/source leases from atomic context.
- * CPU0 reserves/fills/submits under its persistent radio owner. */
-/* Consume native completions on the sole RX/TX-status NAPI owner.
- * Submission publishes metadata, never calls PP from NAPI. */
-
-static const bool sm_direct_status = true;
-
-static const bool sm_direct_tx = true;
-
-enum sm_peer_mode { SM_PEER_LEGACY, SM_PEER_HT, SM_PEER_HE };
 static unsigned int sm_data_tx_rate = 11;
 module_param(sm_data_tx_rate, uint, 0644);
+enum sm_peer_mode { SM_PEER_LEGACY, SM_PEER_HT, SM_PEER_HE };
+
 static int sm_data_tx_mcs = 9;
 module_param(sm_data_tx_mcs, int, 0644);
-static const bool sm_tx_amsdu = true;
-static const unsigned int sm_tx_ampdu = 16;
-
-/* Allow the next aggregate to be prepared while one is outstanding.
- * The source ring, native allocator and per-pass batch retain their own
- * backpressure; this window uses the existing pending/flight tables. */
-static const unsigned int sm_tx_pending_limit = 64;
-
-static unsigned int sm_direct_tx_calls;
-
-static const bool sm_direct_rx = true;
-
-/* Preserve the producer's IRQ-disabled section, but release the shared
- * consumer lock during its bounded copy/checksum. The separate producer
- * lock serializes callbacks; .stop joins it before resetting RX slots. */
-
-static const bool sm_rx_view = true;
-
-static unsigned int sm_rx_view_hits;
+#define SM_TX_AMPDU 16
+#define SM_TX_PENDING_LIMIT S31_SOFTMAC_PENDING
+static_assert(SM_TX_PENDING_LIMIT >= SM_TX_AMPDU);
 
 /* Keep the measured CPU0 IRQ wake behavior only while associated. */
-static const bool sm_auto_idle_poll = true;
 static bool sm_idle_poll_active;
 
 static void sm_set_idle_poll(bool active)
@@ -76,12 +47,6 @@ static void sm_set_idle_poll(bool active)
 	cpu_idle_poll_ctrl(active);
 }
 
-static const bool sm_ht = true;
-static const bool sm_he = true;
-static const bool sm_he_tx = true;
-
-static const bool sm_rx_ba = true;
-
 /* Legacy group RX only; the normal CCMP pairwise/HE path is unchanged. */
 static bool sm_group_tkip;
 module_param_named(group_tkip, sm_group_tkip, bool, 0400);
@@ -91,12 +56,6 @@ static const u32 sm_ciphers[] = {
 	WLAN_CIPHER_SUITE_CCMP,
 	WLAN_CIPHER_SUITE_TKIP,
 };
-
-static const bool sm_hw_ccmp = true;
-
-static const bool sm_hw_tx_ccmp = true;
-
-static const bool sm_hw_tx_ccmp_fast = true;
 
 static unsigned int sm_rx_buf_len = 1600;
 
@@ -109,18 +68,6 @@ static const unsigned int sm_gro_batch = 32;
  * consumer until the batch publishes replacements and advances tail. */
 #define SM_NAPI_RX_BATCH 8
 #define SM_NAPI_STATUS_BATCH 8
-
-static const bool sm_hw_bssid_filter = true;
-
-static bool sm_hw_bssid_filter_active;
-
-static unsigned int sm_hw_bssid_filter_updates;
-
-static const bool sm_rx_filter = true;
-static const bool sm_native_rx_filter = true;
-static const bool sm_native_rx_error_filter = true;
-
-static const bool sm_native_bssid_filter = true;
 
 #define SM_RX_SLOTS 128
 #define SM_RX_LARGE_RESERVE 8
@@ -302,7 +249,7 @@ static void sm_tx_retire_locked(struct s31_sm *sm)
 	 * NAPI drains ready statuses before TXQ service, so completions still
 	 * coalesce into a refill batch without an artificial low watermark. */
 	if (sm->running && sm->tx_gate_stopped &&
-	    sm->tx_outstanding < sm_tx_pending_limit) {
+	    sm->tx_outstanding < SM_TX_PENDING_LIMIT) {
 		sm->tx_gate_stopped = false;
 
 		ieee80211_wake_queues(sm->hw);
@@ -728,11 +675,6 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 /* Publish the ready metadata batch without entering vendor code. The
  * source lease ring wakes NAPI on consumed entries. A full ring must not
  * queue a second worker which immediately retries the same unavailable slot. */
-static void sm_flush_tx(struct s31_sm *sm)
-{
-	sm_submit_queued(sm);
-}
-
 static int sm_tx_ba_flush(struct s31_sm *sm, const u8 *addr);
 static void sm_tx_drain_failed(struct s31_sm *sm, int error);
 
@@ -827,11 +769,11 @@ static void sm_io(struct work_struct *work)
 			spin_unlock_irqrestore(&sm->lock, flags);
 			continue;
 		}
-        if (sm_direct_status && sm->running && sm->pending[i].done) {
-            sm_schedule_rx_locked(sm);
-            spin_unlock_irqrestore(&sm->lock, flags);
-            continue;
-        }
+		if (sm->running && sm->pending[i].done) {
+			sm_schedule_rx_locked(sm);
+			spin_unlock_irqrestore(&sm->lock, flags);
+			continue;
+		}
 		/* mac80211 may change skb layout during status reporting. A source
 		 * lease must finish reading before timeout gives that skb back. */
 		if (!sm->pending[i].done &&
@@ -1292,8 +1234,6 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
 
 	if (!sm->running)
 		goto out;
-	if (borrowed)
-		sm_rx_view_hits++;
 	if (interface == S31_WIFI_IF_TX_STATUS) {
 		bool matched = false;
 		struct s31_softmac_tx_status status;
@@ -1301,7 +1241,7 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
 			goto out;
 		memcpy(&status, frame, sizeof(status));
 		matched = sm_tx_status_locked(sm, status);
-		if (sm_direct_status && matched) {
+		if (matched) {
 			sm_schedule_rx_locked(sm);
 			goto out;
 		}
@@ -1515,17 +1455,7 @@ static int sm_start(struct ieee80211_hw *hw)
 		WRITE_ONCE(sm->tx_drain_error, 0);
 		ctl.operation = S31_WIFI_SOFTMAC_START;
 	}
-	if (sm_data_tx_mcs < -1 || sm_data_tx_mcs > 9 ||
-	    (sm_data_tx_mcs > 7 && !sm_he_tx)) return -EINVAL;
-	/* Without a credit gate generic TXQ drain is unbounded. */
-
-	if (sm_tx_pending_limit > S31_SOFTMAC_PENDING ||
-	    (sm_tx_amsdu && (!sm_ht || sm_data_tx_mcs < 0 || !sm_tx_pending_limit)))
-		return -EINVAL;
-	if (sm_tx_ampdu && (!sm_ht || sm_data_tx_mcs < 0 ||
-	    (sm_tx_ampdu != 2 && sm_tx_ampdu != 4 &&
-	     sm_tx_ampdu != 8 && sm_tx_ampdu != 16) ||
-        sm_tx_pending_limit < sm_tx_ampdu))
+	if (sm_data_tx_mcs < 0 || sm_data_tx_mcs > 9)
 		return -EINVAL;
 
 	{
@@ -1553,12 +1483,10 @@ static int sm_start(struct ieee80211_hw *hw)
 	memcpy(ctl.mac, hw->wiphy->perm_addr, ETH_ALEN);
 	ctl.channel = sm->channel ?: 1;
 	ctl.offset = ++sm->epoch;
-	ctl.field = (sm_ht ? 1 : 0) | (sm_ht && sm_he ? 2 : 0) |
-		(sm_rx_view ? S31_SOFTMAC_START_RX_VIEW : 0) |
-		(sm_rx_filter && sm_native_rx_filter ? S31_SOFTMAC_START_RX_RA_FILTER : 0) |
-  (sm_native_rx_error_filter ? S31_SOFTMAC_START_RX_DROP_ERRORS : 0) |
-  (sm_native_bssid_filter && sm_rx_filter && sm_hw_bssid_filter ? S31_SOFTMAC_START_RX_BSSID_FILTER : 0);
- ctl.total = sm_direct_rx;
+	ctl.field = BIT(0) | BIT(1) | S31_SOFTMAC_START_RX_VIEW |
+		    S31_SOFTMAC_START_RX_RA_FILTER | S31_SOFTMAC_START_RX_DROP_ERRORS |
+		    S31_SOFTMAC_START_RX_BSSID_FILTER;
+	ctl.total = 1; /* Install the direct RX callback. */
 	ret = esp32s31_radio_wifi_control(&ctl);
 	if (ret)
 		return ret;
@@ -1633,7 +1561,6 @@ static void sm_stop(struct ieee80211_hw *hw, bool suspend)
 	sm->timer_armed = false;
 	cancel_work_sync(&sm->io);
  cancel_work_sync(&sm->filter_io);
- WRITE_ONCE(sm_hw_bssid_filter_active,false);
 	if (sm->napi_active) {
 		napi_disable(&sm->napi);
 		sm->napi_active = false;
@@ -1765,15 +1692,14 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 		__skb_queue_tail(&sm->tx, skb);
 		sm->tx_outstanding++;
 
-		if (sm_tx_pending_limit && !sm->tx_gate_stopped &&
-		    sm->tx_outstanding >= sm_tx_pending_limit) {
+		if (!sm->tx_gate_stopped &&
+		    sm->tx_outstanding >= SM_TX_PENDING_LIMIT) {
 			sm->tx_gate_stopped = true;
 
 			ieee80211_stop_queues(hw);
 		}
 		defer_submit = sm->txq_batch_users != 0;
 
-		sm_direct_tx_calls++;
 		accepted = true;
 	}
 	spin_unlock_irqrestore(&sm->lock, flags);
@@ -1788,8 +1714,8 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 	}
 	if (!accepted)
 		sm_status(sm, skb, false, 1, 0);
-	else if (sm_direct_tx && !defer_submit)
-		sm_flush_tx(sm);
+	else if (!defer_submit)
+		sm_submit_queued(sm);
 }
 
 static void sm_wake_txq(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
@@ -2014,15 +1940,10 @@ static void sm_filter_io(struct work_struct *work)
   * state; no per-packet work or duplicate MLME/power-save timers are added. */
  if (esp32s31_radio_wifi_control(&ctl))
   pr_warn("esp32s31-softmac: coexistence BSS update failed\n");
- if (!sm_hw_bssid_filter) return;
  ctl.operation=S31_WIFI_SOFTMAC_BSSID_FILTER;
  ctl.field=filter;
  if (esp32s31_radio_wifi_control(&ctl))
   pr_warn("esp32s31-softmac: hardware BSSID filter update failed\n");
- else {
-  WRITE_ONCE(sm_hw_bssid_filter_active,!!ctl.field);
-  sm_hw_bssid_filter_updates++;
- }
 }
 static void sm_queue_filter_locked(struct s31_sm *sm)
 {
@@ -2368,7 +2289,7 @@ static noinline int sm_tx_ba_action_locked(struct s31_sm *sm, struct ieee80211_v
 			c.field = mode == SM_PEER_HE ? sm_data_tx_mcs : min(sm_data_tx_mcs, 7);
 			c.total = p->sta->deflink.ht_cap.ampdu_factor;
 			c.length = p->sta->deflink.ht_cap.ampdu_density;
-			c.dtim_period = sm_tx_ampdu;
+			c.dtim_period = SM_TX_AMPDU;
 			c.hidden = mode == SM_PEER_HE;
 			ret = esp32s31_radio_wifi_control(&c);
 			if (!ret)
@@ -2382,7 +2303,7 @@ static noinline int sm_tx_ba_action_locked(struct s31_sm *sm, struct ieee80211_v
 		 * shim enables TRC BA without conveying the full buffer size.
 		 * Small-window/retry-hole qualification remains separate from
 		 * the frontend's global pending/source/descriptor ownership. */
-		if (p->buf_size < sm_tx_ampdu)
+		if (p->buf_size < SM_TX_AMPDU)
 			return -EOPNOTSUPP;
 		c.operation = S31_WIFI_SOFTMAC_TX_BA_ON;
 		c.length = p->buf_size;
@@ -2601,7 +2522,7 @@ static int sm_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	struct s31_wifi_control ctl = {0};
 	struct s31_sm *sm = hw->priv;
 	bool pairwise = key->flags & IEEE80211_KEY_FLAG_PAIRWISE;
-	bool tx_offload = sm_hw_tx_ccmp && pairwise;
+	bool tx_offload = pairwise;
 	u8 token = 0;
 	int ret;
 	if (vif->type == NL80211_IFTYPE_AP)
@@ -2625,7 +2546,7 @@ static int sm_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 			sm_tkip_retire(sm, ctl.field);
 		ctl.offset = key->keyidx;
 		ctl.length = key->keylen;
-		ctl.total = (sm_hw_ccmp || sm_hw_tx_ccmp) ? S31_SOFTMAC_KEY_RX_CCMP : 0;
+		ctl.total = S31_SOFTMAC_KEY_RX_CCMP;
 		if (cmd != DISABLE_KEY && tx_offload) {
 			/* Never wrap a token within an active hardware lifetime. */
 			token = ((sm->tx_key_generation + 1) << 1) | S31_SOFTMAC_TX_MAC_CCMP;
@@ -2666,7 +2587,6 @@ static int sm_conf_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	ctl.beacon_interval = p->txop * 32;
 	return esp32s31_radio_wifi_control(&ctl);
 }
-static const unsigned int sm_rx_ba_window = 64;
 
 static int sm_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		    struct ieee80211_ampdu_params *p)
@@ -2676,8 +2596,6 @@ static int sm_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	unsigned int slot;
 	int ret;
 	if (p->tid > 15) return -EINVAL;
-	if (!READ_ONCE(sm_rx_ba) && p->action == IEEE80211_AMPDU_RX_START)
-		return -EOPNOTSUPP;
 	if (p->action != IEEE80211_AMPDU_RX_START && p->action != IEEE80211_AMPDU_RX_STOP)
 		return sm_tx_ba_action(sm, vif, p);
 	for (slot = 0; slot < 4; slot++)
@@ -2897,11 +2815,9 @@ static int s31_wifi_probe(struct platform_device *pdev)
 		sm->band.ht_cap.mcs.rx_highest = cpu_to_le16(72);
 		sm->band.ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
 		ieee80211_hw_set(hw, AMPDU_AGGREGATION);
-		hw->max_rx_aggregation_subframes = sm_rx_ba_window <= 32 ? 32 : 64;
-		/* BA window is distinct from the bounded native assembly cap.
-		 * Outstanding gate <=8, and operational callback rejects windows
-		 * smaller than that gate to bound losses/retries within the window. */
-		hw->max_tx_aggregation_subframes = sm_tx_ampdu ? 64 : 1;
+		hw->max_rx_aggregation_subframes = 64;
+		/* The BA window can exceed the native assembly cap. */
+		hw->max_tx_aggregation_subframes = 64;
 		{
 			ieee80211_hw_set(hw, SUPPORT_FAST_XMIT);
 			/* Finish Internet checksums at the final private SRAM copy,
@@ -2932,7 +2848,7 @@ static int s31_wifi_probe(struct platform_device *pdev)
 		 * indices0..9; do not artificially restrict AP downlink to MCS7. */
 		sm->iftype.he_cap.he_mcs_nss_supp.rx_mcs_80 = cpu_to_le16(0xfffd);
 		sm->iftype.he_cap.he_mcs_nss_supp.tx_mcs_80 =
-			cpu_to_le16(sm_he_tx && sm_data_tx_mcs > 7 ? 0xfffd : 0xfffc);
+			cpu_to_le16(sm_data_tx_mcs > 7 ? 0xfffd : 0xfffc);
 		/* HE160 and80+80 are unsupported by this20MHz radio. */
 		sm->iftype.he_cap.he_mcs_nss_supp.rx_mcs_160 = cpu_to_le16(0xffff);
 		sm->iftype.he_cap.he_mcs_nss_supp.tx_mcs_160 = cpu_to_le16(0xffff);
@@ -2954,8 +2870,7 @@ static int s31_wifi_probe(struct platform_device *pdev)
 	hw->max_rate_tries = 1;
 	/* mac80211 fast TX requires disabled fragmentation, not the largest
 	 * finite threshold. Native raw TX already rejects fragmented MPDUs. */
-	hw->wiphy->frag_threshold = sm_hw_tx_ccmp && sm_hw_tx_ccmp_fast ?
-		(u32)-1 : IEEE80211_MAX_FRAG_THRESHOLD;
+	hw->wiphy->frag_threshold = (u32)-1;
 	hw->wiphy->rts_threshold = IEEE80211_MAX_RTS_THRESHOLD;
 	ieee80211_hw_set(hw, SIGNAL_DBM);
 	ieee80211_hw_set(hw, IGNORE_HT_MCS_FF);
@@ -2991,7 +2906,6 @@ static void s31_wifi_remove(struct platform_device *pdev)
 	cancel_delayed_work_sync(&sm->timer);
 	cancel_work_sync(&sm->io);
  cancel_work_sync(&sm->filter_io);
- WRITE_ONCE(sm_hw_bssid_filter_active,false);
 	if (sm->napi_active) {
 		napi_disable(&sm->napi);
 		sm->napi_active = false;
