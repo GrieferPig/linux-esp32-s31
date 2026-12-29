@@ -31,8 +31,6 @@ static void esp32p4_remote_fence_i(void *info)
  */
 void esp32p4_flush_icache_range(unsigned long start, unsigned long end)
 {
-	BUILD_BUG_ON(IS_ENABLED(CONFIG_HOTPLUG_CPU));
-
 #ifdef CONFIG_SMP
 	if (num_online_cpus() < 2) {
 		local_flush_icache_range(start, end);
@@ -41,7 +39,11 @@ void esp32p4_flush_icache_range(unsigned long start, unsigned long end)
 	if (unlikely(!in_task() || irqs_disabled()))
 		panic("P4 global icache range requires task context with IRQs enabled");
 
-	/* Pin the publisher without blocking reception of a peer's fence IPI. */
+	/*
+	 * Pin the publisher without blocking reception of a peer's fence IPI.
+	 * preempt_disable() also serializes against CPU hotplug stop_machine(),
+	 * keeping cpu_online_mask stable for smp_call_function().
+	 */
 	preempt_disable();
 	local_flush_icache_range(start, end);
 	/*

@@ -105,6 +105,10 @@ static int __ref p4_prepare_secondary(unsigned int cpu,
 
 #ifdef CONFIG_ESP32P4_XIP
 extern int esp32p4_boot_secondary(unsigned int hart);
+#ifdef CONFIG_HOTPLUG_CPU
+extern void __noreturn esp32p4_cpu_stop(void);
+extern int esp32p4_cpu_is_stopped(unsigned int cpuid);
+#endif
 #endif
 
 static int spinwait_cpu_start(unsigned int cpuid, struct task_struct *tidle)
@@ -141,4 +145,8 @@ static int spinwait_cpu_start(unsigned int cpuid, struct task_struct *tidle)
 
 const struct cpu_operations cpu_ops_spinwait = {
 	.cpu_start	= spinwait_cpu_start,
+#if defined(CONFIG_ESP32P4_XIP) && defined(CONFIG_HOTPLUG_CPU)
+	.cpu_stop	= esp32p4_cpu_stop,
+	.cpu_is_stopped	= esp32p4_cpu_is_stopped,
+#endif
 };
