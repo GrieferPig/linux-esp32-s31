@@ -78,4 +78,3 @@ obj-$(CONFIG_MISC_RP1)		+= rp1/
 obj-$(CONFIG_ESPRESSIF_PARLIO)	+= espressif-parlio.o
 obj-$(CONFIG_ESP32S31_BITSCRAMBLER)	+= esp32s31-bitscrambler.o
 obj-$(CONFIG_ESP32S31_ETM)	+= esp32s31-etm.o
-obj-$(CONFIG_ESP32S31_CORDIC)	+= esp32s31-cordic.o

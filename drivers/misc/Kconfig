@@ -683,11 +683,4 @@ config ESP32S31_ETM
 	  Route timer compare events to GPIO tasks using the ESP32-S31
 	  Event Task Matrix. Routes can be set in DT or through a misc device.
 
-config ESP32S31_CORDIC
-	tristate "Espressif ESP32-S31 CORDIC accelerator"
-	depends on SOC_ESP32S31 && OF && COMMON_CLK && RESET_CONTROLLER
-	help
-	  Calculate fixed-point trigonometric and hyperbolic functions with
-	  the ESP32-S31 CORDIC accelerator.
-
 endmenu
