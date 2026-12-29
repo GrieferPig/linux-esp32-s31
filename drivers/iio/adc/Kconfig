@@ -22,16 +22,6 @@ config 88PM886_GPADC
 	  To compile this driver as a module, choose M here: the module will be
 	  called 88pm886-gpadc.
 
-config ESP32P4_LP_ADC
-	tristate "Espressif ESP32-P4 SAR ADC"
-	depends on SOC_ESP32P4 && REGULATOR && NVMEM
-	select MFD_ESP32P4_ANALOG
-	select IIO_BUFFER
-	select IIO_KFIFO_BUF
-	help
-	  Expose 12-bit one-shot samples via the LP controller and buffered
-	  ADC1 scans via the HP controller and AHB GDMA.
-
 config ESP32S31_ADC
 	tristate "Espressif ESP32-S31 SAR ADC"
 	depends on SOC_ESP32S31 || COMPILE_TEST
