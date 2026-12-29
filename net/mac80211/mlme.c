@@ -359,7 +359,7 @@ ieee80211_verify_sta_ht_mcs_support(struct ieee80211_sub_if_data *sdata,
 
 	if (!ht_op)
 		return false;
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31) &&
+	if (ieee80211_hw_check(&sdata->local->hw, IGNORE_HT_MCS_FF) &&
 	    !memchr_inv(ht_op->basic_set, 0xff, sizeof(ht_op->basic_set))) {
 		sdata_info(sdata, "ignoring invalid all-ones Basic HT-MCS placeholder\n");
 		return true;

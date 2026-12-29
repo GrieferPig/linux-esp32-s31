@@ -2867,6 +2867,11 @@ struct ieee80211_txq {
  *	HW flag so drivers can opt in according to their own control, e.g. in
  *	testing.
  *
+ * @IEEE80211_HW_IGNORE_HT_MCS_FF: Ignore an all-ones placeholder in the
+ *	Basic HT-MCS set when checking station compatibility.
+ * @IEEE80211_HW_FAST_RX_AFTER_DECRYPT: Permit station fast RX after software
+ *	reordering and CCMP verification on non-RSS devices.
+ *
  * @NUM_IEEE80211_HW_FLAGS: number of hardware flags, used for sizing arrays
  */
 enum ieee80211_hw_flags {
@@ -2927,6 +2932,8 @@ enum ieee80211_hw_flags {
 	IEEE80211_HW_DISALLOW_PUNCTURING,
 	IEEE80211_HW_HANDLES_QUIET_CSA,
 	IEEE80211_HW_STRICT,
+	IEEE80211_HW_IGNORE_HT_MCS_FF,
+	IEEE80211_HW_FAST_RX_AFTER_DECRYPT,
 
 	/* keep last, obviously */
 	NUM_IEEE80211_HW_FLAGS

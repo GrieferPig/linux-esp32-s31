@@ -2661,6 +2661,8 @@ static int s31_wifi_probe(struct platform_device *pdev)
 		(u32)-1 : IEEE80211_MAX_FRAG_THRESHOLD;
 	hw->wiphy->rts_threshold = IEEE80211_MAX_RTS_THRESHOLD;
 	ieee80211_hw_set(hw, SIGNAL_DBM);
+	ieee80211_hw_set(hw, IGNORE_HT_MCS_FF);
+	ieee80211_hw_set(hw, FAST_RX_AFTER_DECRYPT);
 	/* Group keys deliberately use mac80211 TX crypto (set_key returns1).
 	 * A failed pairwise hardware install must not silently select it too. */
 	ieee80211_hw_set(hw, SW_CRYPTO_CONTROL);
