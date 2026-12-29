@@ -1,0 +1,73 @@
+// SPDX-License-Identifier: GPL-2.0+ OR MIT
+/*
+ * Qualcomm MDM9655 ("Mav17") baseband on the Global versions of the
+ * iPhone 8, 8 Plus and X (D20, D21, D22), from D21's iOS 16.7.16 ADT:
+ * pci-bridge2 (PERST# AP GPIO 166, CLKREQ# 162, dart-apcie2, 2.5 GT/s,
+ * "manual-enable") and /baseband (bb_on SMC GPIO 19 / gP13, radio_on 39,
+ * bb_rst 210, reset_det 101, coredump 209).
+ *
+ * AppleBasebandPCIMAVControl's dart_limits gives Mav17 a 32 MiB MHI DMA
+ * window (0x2000000), vs 16 MiB on Mav13/Mav16.
+ */
+
+/ {
+	vbat: regulator-vbat {
+		compatible = "regulator-fixed";
+		regulator-name = "vbat";
+		regulator-always-on;
+		regulator-boot-on;
+	};
+
+	reserved-memory {
+		/*
+		 * Keep DMA addresses inside Mav17's 32 MiB MHI window at the
+		 * top of dart-apcie2's aperture, 0xbdfff000..0xbfffefff.
+		 */
+		baseband_iova_low: baseband-iova-low {
+			/* PCI child addr: phys.hi (32-bit mem), mid, lo; 2 size cells */
+			iommu-addresses = <&baseband 0x02000000 0x0 0x80000000 0x0 0x3dfff000>;
+		};
+	};
+};
+
+&apcie {
+	/* Port 3 (Wi-Fi) stays bus 1; port 2 (on-demand modem) takes bus 2 */
+	iommu-map = <0x100 &dart_apcie3 0 0x0 0x80000000 0x0 0x3ffff000 1>,
+		    <0x200 &dart_apcie2 0 0x0 0x80000000 0x0 0x3ffff000 1>;
+	pinctrl-0 = <&wifi_clkreq>, <&baseband_clkreq>;
+
+	pci@2,0 {
+		device_type = "pci";
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		bus-range = <2 2>;
+		max-link-speed = <1>;
+		apple,manual-availability-iommu = <&dart_apcie2 0>;
+		reset-gpios = <&pinctrl_ap 166 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		baseband: modem@0,0 {
+			compatible = "pci17cb,302";
+			reg = <0x20000 0x0 0x0 0x0 0x0>;
+			vbat-supply = <&vbat>;
+			bb-on-gpios = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
+			radio-on-gpios = <&pinctrl_ap 39 GPIO_ACTIVE_LOW>;
+			reset-gpios = <&pinctrl_ap 210 GPIO_ACTIVE_LOW>;
+			reset-detect-gpios = <&pinctrl_ap 101 GPIO_ACTIVE_HIGH>;
+			coredump-gpios = <&pinctrl_ap 209 GPIO_ACTIVE_HIGH>;
+			memory-region = <&baseband_iova_low>;
+		};
+	};
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&pinctrl_ap {
+	baseband_clkreq: baseband-clkreq-pins {
+		pinmux = <APPLE_PINMUX(162, 1)>;
+	};
+};
