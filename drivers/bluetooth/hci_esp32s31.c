@@ -21,27 +21,7 @@
 
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
-#include "../platform/esp32s31-radio-hci-frame.h"
-
-struct s31_hci {
-	struct hci_dev *hdev;
-	struct device *dev;
-	struct delayed_work register_work;
-	struct miscdevice direct_miscdev;
-	wait_queue_head_t direct_waitq;
-	struct mutex direct_read_lock;
-	struct mutex direct_write_lock;
-	atomic_t direct_open;
-	bool direct_hci;
-	bool direct_detached;
-	bool radio_registered;
-	bool suspended;
-	bool reset_pending;
-	u32 suspend_generation;
-	struct sk_buff_head tx_queue;
-	bool tx_stopped;
-	u8 direct_write_buf[1 + 8 * (2 + ESP32S31_RADIO_HCI_FRAME_MAX)];
-};
+#include "hci_esp32s31.h"
 
 /* Files can outlive platform unbind. Keep their synchronization objects
  * stable until module unload, and refuse rebind until the last file closes. */
@@ -51,8 +31,6 @@ static struct s31_hci s31_hci = {
 	.direct_write_lock = __MUTEX_INITIALIZER(s31_hci.direct_write_lock),
 	.direct_open = ATOMIC_INIT(0),
 };
-
-#include "hci_esp32s31_tx.inc"
 
 static int s31_hci_open(struct hci_dev *hdev)
 {
