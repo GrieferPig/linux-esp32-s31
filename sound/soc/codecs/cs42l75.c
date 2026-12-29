@@ -827,14 +827,25 @@ static int cs42l75_suspend(struct device *dev)
 
 	if (cs->reset)
 		gpiod_set_value_cansleep(cs->reset, 1);
+	if (cs->mclk2_on) {
+		clk_disable_unprepare(cs->mclk2);
+		cs->mclk2_on = false;
+	}
+	clk_disable_unprepare(cs->mclk);
 	return 0;
 }
 
 static int cs42l75_resume(struct device *dev)
 {
 	struct cs42l75 *cs = dev_get_drvdata(dev);
-	int ret = cs42l75_start(cs);
+	int ret;
 
+	ret = clk_prepare_enable(cs->mclk);
+	if (ret) {
+		dev_err(dev, "MCLK after resume: %d\n", ret);
+		return 0;
+	}
+	ret = cs42l75_start(cs);
 	if (ret)
 		dev_err(dev, "codec start after resume: %d\n", ret);
 	return 0;
