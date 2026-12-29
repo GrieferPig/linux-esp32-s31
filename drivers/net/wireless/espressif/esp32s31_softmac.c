@@ -38,6 +38,7 @@ static const bool sm_direct_status = true;
 
 static const bool sm_direct_tx = true;
 
+enum sm_peer_mode { SM_PEER_LEGACY, SM_PEER_HT, SM_PEER_HE };
 static unsigned int sm_data_tx_rate = 11;
 module_param(sm_data_tx_rate, uint, 0644);
 static int sm_data_tx_mcs = 9;
@@ -164,6 +165,7 @@ struct s31_sm {
 
  bool scanning, associated, connecting;
 	u8 bssid[ETH_ALEN];
+	u8 tx_peer_mac[ETH_ALEN];
 	u8 rx_ba_tid[4];
 	u8 rx_ba_peer[4][ETH_ALEN];
 	u8 rx_ba_mask;
@@ -209,7 +211,6 @@ struct s31_sm {
 	bool running, registered, radio_registered, has_vif;
 	/* Replay identity, owned only by mac80211's serialized interface hooks. */
 	struct ieee80211_vif *vif;
-	bool tx_ht_peer, tx_he_peer;
 	bool tx_ba_requested, tx_ba_operational, tx_native_peer, tx_ba_flushing;
 
 	u8 channel;
@@ -673,7 +674,7 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 		header.cookie = cookie;
 		header.epoch = sm->epoch;
 		header.rate_index = rate;
-		if (READ_ONCE(sm->associated) && READ_ONCE(sm->tx_ht_peer) &&
+		if (READ_ONCE(sm->associated) && IEEE80211_SKB_CB(skb)->rate_driver_data[1] &&
 		    ieee80211_is_data(((struct ieee80211_hdr *)skb->data)->frame_control) &&
 		    !is_multicast_ether_addr(((struct ieee80211_hdr *)skb->data)->addr1)) {
 			header.reserved[0] = 1;
@@ -682,7 +683,8 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 		if (header.reserved[0] &&
 		    (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_AMPDU))
 			header.reserved[1] = 1;
-		if (header.reserved[1] && READ_ONCE(sm->tx_he_peer)) {
+		if (header.reserved[1] &&
+		    (unsigned long)IEEE80211_SKB_CB(skb)->rate_driver_data[1] == SM_PEER_HE) {
 			header.reserved[0] = 2;
 			header.rate_index = sm_data_tx_mcs;
 		}
@@ -756,7 +758,7 @@ static void sm_io(struct work_struct *work)
 			timeout_bytes = sm->pending[i].skb->len;
 			timeout_depth = sm->tx_outstanding;
 			timeout_late = jiffies - sm->pending[i].expires;
-			ether_addr_copy(ap, sm->bssid);
+			ether_addr_copy(ap, is_valid_ether_addr(sm->tx_peer_mac) ? sm->tx_peer_mac : sm->bssid);
 
 			break;
 		}
@@ -939,6 +941,8 @@ static void sm_napi_status(struct s31_sm *sm, struct sk_buff *skb)
   };
   rcu_read_lock();
   st.sta = rcu_dereference(sm->rx_sta);
+  if (st.sta && !ether_addr_equal(((const struct ieee80211_hdr *)skb->data)->addr1, st.sta->addr))
+   st.sta = NULL;
   ieee80211_tx_status_ext(sm->hw, &st);
   rcu_read_unlock();
  } else {
@@ -1517,32 +1521,24 @@ static int sm_start(struct ieee80211_hw *hw)
 		return -EINVAL;
 
 	{
-		ctl.operation = sm_data_tx_mcs > 7 ? S31_WIFI_SOFTMAC_TX_HE9_CAP :
-		                                  S31_WIFI_SOFTMAC_TX_HE_CAP;
-		ret = esp32s31_radio_wifi_control(&ctl);
-		if (ret) return ret == -EIO ? -EOPNOTSUPP : ret;
-		ctl.operation = S31_WIFI_SOFTMAC_START;
+		const u32 caps[] = {
+			sm_data_tx_mcs > 7 ? S31_WIFI_SOFTMAC_TX_HE9_CAP :
+					     S31_WIFI_SOFTMAC_TX_HE_CAP,
+			S31_WIFI_SOFTMAC_TX_BATCH_CAP,
+			S31_WIFI_SOFTMAC_TX_AGG_CAP,
+			S31_WIFI_SOFTMAC_TX_HT_CAP,
+		};
+		unsigned int i;
+
+		for (i = 0; i < ARRAY_SIZE(caps); i++) {
+			ctl.operation = caps[i];
+			ret = esp32s31_radio_wifi_control(&ctl);
+			if (ret)
+				return ret == -EIO ? -EOPNOTSUPP : ret;
+		}
 	}
-	ctl.operation = S31_WIFI_SOFTMAC_TX_BATCH_CAP;
-	ret = esp32s31_radio_wifi_control(&ctl);
-	if (ret) return ret == -EIO ? -EOPNOTSUPP : ret;
 	ctl.operation = S31_WIFI_SOFTMAC_START;
-	WRITE_ONCE(sm->tx_he_peer, false);
-
-	{
-		ctl.operation = S31_WIFI_SOFTMAC_TX_AGG_CAP;
-		ret = esp32s31_radio_wifi_control(&ctl);
-		if (ret) return ret == -EIO ? -EOPNOTSUPP : ret;
-		ctl.operation = S31_WIFI_SOFTMAC_START;
-	}
-
-	{
-		ctl.operation = S31_WIFI_SOFTMAC_TX_HT_CAP;
-		ret = esp32s31_radio_wifi_control(&ctl);
-		if (ret) return ret == -EIO ? -EOPNOTSUPP : ret;
-		ctl.operation = S31_WIFI_SOFTMAC_START;
-	}
-	WRITE_ONCE(sm->tx_ht_peer, false);
+	eth_zero_addr(sm->tx_peer_mac);
 	sm->tx_ba_requested = sm->tx_ba_operational = sm->tx_native_peer = false;
 	sm->tx_ba_flushing = false;
 
@@ -1678,8 +1674,27 @@ static void sm_stop(struct ieee80211_hw *hw, bool suspend)
 		sm_rx_mark_ready(sm, i, skb);
 	}
 }
-static void __aligned(64) sm_tx_inner(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctl,
-		  struct sk_buff *skb)
+
+static __always_inline enum sm_peer_mode sm_peer_mode(const struct ieee80211_sta *sta)
+{
+	int mcs = READ_ONCE(sm_data_tx_mcs);
+	u16 map;
+
+	if (!sta || mcs < 0 || mcs > 9 || !sta->deflink.ht_cap.ht_supported ||
+	    !(sta->deflink.ht_cap.mcs.rx_mask[0] & BIT(min(mcs, 7))))
+		return SM_PEER_LEGACY;
+	if (!sta->deflink.he_cap.has_he)
+		return SM_PEER_HT;
+	map = le16_to_cpu(sta->deflink.he_cap.he_mcs_nss_supp.rx_mcs_80) & 3;
+	if (map == IEEE80211_HE_MCS_NOT_SUPPORTED ||
+	    (mcs > 7 && map == IEEE80211_HE_MCS_SUPPORT_0_7))
+		return SM_PEER_HT;
+	return SM_PEER_HE;
+}
+
+static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
+				struct ieee80211_tx_control *ctl,
+				struct sk_buff *skb)
 {
 	struct s31_sm *sm = hw->priv;
 	struct ieee80211_hdr *hdr = (void *)skb->data;
@@ -1687,6 +1702,7 @@ static void __aligned(64) sm_tx_inner(struct ieee80211_hw *hw, struct ieee80211_
 	bool accepted = false;
 	bool defer_submit = false;
 	bool request_ba = false;
+	enum sm_peer_mode mode = sm_peer_mode(ctl->sta);
 	struct ieee80211_tx_info *txinfo = IEEE80211_SKB_CB(skb);
 	u8 key_token = txinfo->control.hw_key ? txinfo->control.hw_key->hw_key_idx : 0;
 
@@ -1710,6 +1726,7 @@ static void __aligned(64) sm_tx_inner(struct ieee80211_hw *hw, struct ieee80211_
 	/* .tx owns the driver area. Preserve rates, but never retain/dereference
 	 * a key_conf pointer after this callback or after key removal. */
 	txinfo->rate_driver_data[0] = (void *)(unsigned long)key_token;
+	txinfo->rate_driver_data[1] = (void *)(unsigned long)mode;
 
 	if (skb->len < 24 || skb->len > S31_SOFTMAC_FRAME_MAX ||
 	    (!ieee80211_is_mgmt(hdr->frame_control) &&
@@ -1723,11 +1740,12 @@ static void __aligned(64) sm_tx_inner(struct ieee80211_hw *hw, struct ieee80211_
 		return;
 	}
 	spin_lock_irqsave(&sm->lock, flags);
-	if (sm_tx_ampdu && sm->associated && sm->tx_ht_peer && ctl->sta &&
+	if (sm->associated && mode != SM_PEER_LEGACY && !sm->tx_ba_flushing &&
 	    ctl->sta->wme && !sm->tx_ba_requested &&
 	    ieee80211_is_data_qos(hdr->frame_control) &&
 	    !(*ieee80211_get_qos_ctl(hdr) & IEEE80211_QOS_CTL_TID_MASK) &&
 	    skb->protocol != cpu_to_be16(ETH_P_PAE)) {
+		ether_addr_copy(sm->tx_peer_mac, ctl->sta->addr);
 		sm->tx_ba_requested = true;
 		request_ba = true;
 	}
@@ -1748,20 +1766,20 @@ static void __aligned(64) sm_tx_inner(struct ieee80211_hw *hw, struct ieee80211_
 	}
 	spin_unlock_irqrestore(&sm->lock, flags);
 	/* Uses mac80211's existing BA work; never invokes native PP here. */
-	if (request_ba) ieee80211_start_tx_ba_session(ctl->sta, 0, 0);
+	if (request_ba && ieee80211_start_tx_ba_session(ctl->sta, 0, 0)) {
+		spin_lock_irqsave(&sm->lock, flags);
+		if (ether_addr_equal(sm->tx_peer_mac, ctl->sta->addr)) {
+			sm->tx_ba_requested = false;
+			eth_zero_addr(sm->tx_peer_mac);
+		}
+		spin_unlock_irqrestore(&sm->lock, flags);
+	}
 	if (!accepted)
 		sm_status(sm, skb, false, 1, 0);
 	else if (sm_direct_tx && !defer_submit)
 		sm_flush_tx(sm);
 }
 
-static void sm_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctl,
-                  struct sk_buff *skb)
-{
-
- sm_tx_inner(hw, ctl, skb);
-
-}
 static void sm_wake_txq(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
 {
 
@@ -2161,32 +2179,35 @@ static noinline int sm_tx_ba_flush(struct s31_sm *sm, const u8 *addr)
 static noinline int sm_tx_ba_action_locked(struct s31_sm *sm, struct ieee80211_vif *vif,
 			   struct ieee80211_ampdu_params *p)
 {
-	struct s31_wifi_control c = {0};
+	struct s31_wifi_control c = {};
+	enum sm_peer_mode mode = sm_peer_mode(p->sta);
 	int ret = 0;
-	if (READ_ONCE(sm->tx_drain_error) &&
-	    (p->action == IEEE80211_AMPDU_TX_START ||
-	     p->action == IEEE80211_AMPDU_TX_OPERATIONAL)) return -EIO;
-	if (!sm_tx_ampdu || p->tid || !READ_ONCE(sm->tx_ht_peer)) {
-		/* Stop callbacks remain valid after sta_pre_rcu_remove. */
-		if (p->action == IEEE80211_AMPDU_TX_START ||
-		    p->action == IEEE80211_AMPDU_TX_OPERATIONAL) return -EOPNOTSUPP;
-		if (!sm_tx_ampdu || p->tid) return -EOPNOTSUPP;
+
+	if (p->tid)
+		return -EOPNOTSUPP;
+	if (p->action == IEEE80211_AMPDU_TX_START ||
+	    p->action == IEEE80211_AMPDU_TX_OPERATIONAL) {
+		if (READ_ONCE(sm->tx_drain_error))
+			return -EIO;
+		if (mode == SM_PEER_LEGACY)
+			return -EOPNOTSUPP;
 	}
 	memcpy(c.mac, p->sta->addr, ETH_ALEN);
 	switch (p->action) {
 	case IEEE80211_AMPDU_TX_START:
+		if (!sm->tx_ba_requested || !ether_addr_equal(sm->tx_peer_mac, p->sta->addr))
+			return -EOPNOTSUPP;
 		if (!sm->tx_native_peer) {
 			c.operation = S31_WIFI_SOFTMAC_TX_PEER_ADD;
-			/* sta->aid is what an AP assigned to its client. Our station's
-			 * association response AID belongs to the managed interface. */
-			c.offset = vif->cfg.aid;
-			c.field = READ_ONCE(sm->tx_he_peer) ? sm_data_tx_mcs : min(sm_data_tx_mcs, 7);
+			c.offset = vif->type == NL80211_IFTYPE_AP ? p->sta->aid : vif->cfg.aid;
+			c.field = mode == SM_PEER_HE ? sm_data_tx_mcs : min(sm_data_tx_mcs, 7);
 			c.total = p->sta->deflink.ht_cap.ampdu_factor;
 			c.length = p->sta->deflink.ht_cap.ampdu_density;
 			c.dtim_period = sm_tx_ampdu;
-			c.hidden = READ_ONCE(sm->tx_he_peer);
+			c.hidden = mode == SM_PEER_HE;
 			ret = esp32s31_radio_wifi_control(&c);
-			if (!ret) sm->tx_native_peer = true;
+			if (!ret)
+				sm->tx_native_peer = true;
 		}
 		if (!ret) ret = IEEE80211_AMPDU_TX_START_IMMEDIATE;
 		break;
@@ -2196,7 +2217,8 @@ static noinline int sm_tx_ba_action_locked(struct s31_sm *sm, struct ieee80211_v
 		 * shim enables TRC BA without conveying the full buffer size.
 		 * Small-window/retry-hole qualification remains separate from
 		 * the frontend's global pending/source/descriptor ownership. */
-		if (p->buf_size < sm_tx_ampdu) return -EOPNOTSUPP;
+		if (p->buf_size < sm_tx_ampdu)
+			return -EOPNOTSUPP;
 		c.operation = S31_WIFI_SOFTMAC_TX_BA_ON;
 		c.length = p->buf_size;
 		ret = esp32s31_radio_wifi_control(&c);
@@ -2251,50 +2273,65 @@ static int sm_tx_ba_action(struct s31_sm *sm, struct ieee80211_vif *vif,
 }
 
 static int sm_sta_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-                      struct ieee80211_sta *sta)
+		      struct ieee80211_sta *sta)
 {
- struct s31_sm *sm = hw->priv;
- WRITE_ONCE(sm->tx_ht_peer, sm_data_tx_mcs >= 0 &&
-            sta->deflink.ht_cap.ht_supported &&
-            (sta->deflink.ht_cap.mcs.rx_mask[0] & BIT(min(sm_data_tx_mcs, 7))));
- WRITE_ONCE(sm->tx_he_peer, sm_he_tx && sm->tx_ht_peer &&
-            sta->deflink.he_cap.has_he &&
-            (le16_to_cpu(sta->deflink.he_cap.he_mcs_nss_supp.rx_mcs_80) & 3) != 3 &&
-            (sm_data_tx_mcs <= 7 ||
-             (le16_to_cpu(sta->deflink.he_cap.he_mcs_nss_supp.rx_mcs_80) & 3) >= 1));
+	struct s31_sm *sm = hw->priv;
 
- /* A single associated AP is an RX lookup hint, never a substitute for
-  * mac80211's address, key, duplicate or replay checks. */
- if (!rcu_access_pointer(sm->rx_sta)) rcu_assign_pointer(sm->rx_sta, sta);
- return 0;
+	/* A single associated AP is an RX lookup hint, never a substitute for
+	 * mac80211's address, key, duplicate or replay checks.
+	 */
+	if (!rcu_access_pointer(sm->rx_sta))
+		rcu_assign_pointer(sm->rx_sta, sta);
+	return 0;
 }
-static void sm_sta_pre_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-                              struct ieee80211_sta *sta)
+
+static void sm_sta_pre_remove(struct ieee80211_hw *hw,
+			      struct ieee80211_vif *vif,
+			      struct ieee80211_sta *sta)
 {
- struct s31_sm *sm = hw->priv;
- WRITE_ONCE(sm->tx_ht_peer, false);
- WRITE_ONCE(sm->tx_he_peer, false);
- if (rcu_access_pointer(sm->rx_sta) == sta) RCU_INIT_POINTER(sm->rx_sta, NULL);
+	struct s31_sm *sm = hw->priv;
+
+	if (rcu_access_pointer(sm->rx_sta) == sta)
+		RCU_INIT_POINTER(sm->rx_sta, NULL);
 }
-static int sm_sta_remove_locked(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-                         struct ieee80211_sta *sta)
+
+static int sm_sta_remove_locked(struct ieee80211_hw *hw,
+				struct ieee80211_vif *vif,
+				struct ieee80211_sta *sta)
 {
- struct s31_sm *sm = hw->priv;
- struct s31_wifi_control c = { .operation = S31_WIFI_SOFTMAC_TX_PEER_DEL };
- int ret = 0;
- ret = sm_tx_ba_flush(sm, sta->addr);
- if (!ret && sm->tx_native_peer && !READ_ONCE(sm->tx_native_stopped)) {
-   memcpy(c.mac, sta->addr, ETH_ALEN);
-   ret = esp32s31_radio_wifi_control(&c);
- }
- if (!ret) sm->tx_native_peer = false;
- else sm_tx_drain_failed(sm, ret);
- sm->tx_ba_requested = false;
- sm_tx_ba_disable(sm, false);
- /* Native failure remains sticky; the Linux station can retire safely
+	struct s31_sm *sm = hw->priv;
+	struct s31_wifi_control c = { .operation = S31_WIFI_SOFTMAC_TX_PEER_DEL };
+	unsigned long flags;
+	int ret;
+
+	/* The firmware accepts a drain only for the current aggregation peer. */
+	spin_lock_irqsave(&sm->lock, flags);
+	if (vif->type == NL80211_IFTYPE_AP && sm->tx_ba_requested &&
+	    !ether_addr_equal(sm->tx_peer_mac, sta->addr)) {
+		spin_unlock_irqrestore(&sm->lock, flags);
+		return 0;
+	}
+	spin_unlock_irqrestore(&sm->lock, flags);
+	ret = sm_tx_ba_flush(sm, sta->addr);
+	if (!ret && sm->tx_native_peer && !READ_ONCE(sm->tx_native_stopped)) {
+		ether_addr_copy(c.mac, sta->addr);
+		ret = esp32s31_radio_wifi_control(&c);
+		if (ret)
+			sm_tx_drain_failed(sm, ret);
+	}
+	if (!ret) {
+		spin_lock_irqsave(&sm->lock, flags);
+		sm->tx_native_peer = false;
+		sm->tx_ba_requested = false;
+		eth_zero_addr(sm->tx_peer_mac);
+		spin_unlock_irqrestore(&sm->lock, flags);
+	}
+	sm_tx_ba_disable(sm, false);
+	/* Native failure remains sticky; the Linux station can retire safely
   * after source join because PP owns final copies, not Linux skb data. */
- return 0;
+	return 0;
 }
+
 static int sm_sta_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
                          struct ieee80211_sta *sta)
 {
