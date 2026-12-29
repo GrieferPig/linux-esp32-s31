@@ -284,7 +284,52 @@ static const struct snd_soc_dapm_route spuapp_btm_routes[] = {
 	{ "SPK", NULL, "Bottom Amp" },
 };
 
+/* The actuator shares the codec bus, but must stay off for normal playback. */
+static int spuapp_arc_event(struct snd_soc_dapm_widget *w,
+			    struct snd_kcontrol *kcontrol, int event)
+{
+	struct snd_soc_component *component = snd_soc_dapm_to_component(w->dapm);
+	struct apple_spuapp *sp = snd_soc_component_get_drvdata(component);
+
+	if (SND_SOC_DAPM_EVENT_ON(event))
+		return apple_spuapp_amp_state(sp, "arc", APPLE_SPUAPP_AMP_PLAY);
+
+	return apple_spuapp_amp_state(sp, "arc", APPLE_SPUAPP_AMP_OFF);
+}
+
+static const struct snd_kcontrol_new spuapp_arc_switch =
+	SOC_DAPM_SINGLE_VIRT("Switch", 1);
+
+static const struct snd_soc_dapm_widget spuapp_arc_widgets[] = {
+	SND_SOC_DAPM_SWITCH("Haptics", SND_SOC_NOPM, 0, 0, &spuapp_arc_switch),
+	SND_SOC_DAPM_OUT_DRV_E("Haptic Amp", SND_SOC_NOPM, 0, 0, NULL, 0, spuapp_arc_event,
+			       SND_SOC_DAPM_POST_PMU | SND_SOC_DAPM_PRE_PMD),
+	SND_SOC_DAPM_OUTPUT("HAPTIC"),
+};
+
+static const struct snd_soc_dapm_route spuapp_arc_routes[] = {
+	{ "Haptics", "Switch", "RX" },
+	{ "Haptic Amp", NULL, "Haptics" },
+	{ "HAPTIC", NULL, "Haptic Amp" },
+};
+
+static int spuapp_amp_probe(struct snd_soc_component *component)
+{
+	struct snd_soc_dapm_context *dapm = snd_soc_component_to_dapm(component);
+	int ret;
+
+	if (!of_property_present(component->dev->of_node, "apple,arc-config"))
+		return 0;
+
+	ret = snd_soc_dapm_new_controls(dapm, spuapp_arc_widgets, ARRAY_SIZE(spuapp_arc_widgets));
+	if (ret)
+		return ret;
+
+	return snd_soc_dapm_add_routes(dapm, spuapp_arc_routes, ARRAY_SIZE(spuapp_arc_routes));
+}
+
 static const struct snd_soc_component_driver spuapp_btm_component = {
+	.probe = spuapp_amp_probe,
 	.dapm_widgets = spuapp_btm_widgets,
 	.num_dapm_widgets = ARRAY_SIZE(spuapp_btm_widgets),
 	.dapm_routes = spuapp_btm_routes,
