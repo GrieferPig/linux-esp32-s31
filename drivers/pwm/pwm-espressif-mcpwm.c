@@ -126,11 +126,11 @@ static int espressif_mcpwm_apply(struct pwm_chip *chip,
 	unsigned long rate = clk_get_rate(pc->clk);
 	u64 raw_ticks;
 	u32 prescale, peak, compare, val, action;
+	bool inv = state->polarity == PWM_POLARITY_INVERSED;
 	bool run_timer = state->enabled;
 	int ret = 0;
 
-	if (!state->period || state->duty_cycle > state->period ||
-	    state->polarity != PWM_POLARITY_NORMAL)
+	if (!state->period || state->duty_cycle > state->period)
 		return -EINVAL;
 
 	if (!rate || state->period > DIV_ROUND_UP_ULL(65536ULL * 256 *
@@ -170,9 +170,12 @@ static int espressif_mcpwm_apply(struct pwm_chip *chip,
 	 * The action encoding is IDF's KEEP/LOW/HIGH/TOGGLE = 0/1/2/3.
 	 */
 	if (!state->enabled || !compare)
-		action = MCPWM_ACTION_LOW;
+		action = inv ? MCPWM_ACTION_HIGH : MCPWM_ACTION_LOW;
 	else if (compare >= peak)
-		action = MCPWM_ACTION_HIGH;
+		action = inv ? MCPWM_ACTION_LOW : MCPWM_ACTION_HIGH;
+	else if (inv)
+		action = MCPWM_ACTION_LOW |
+			 (MCPWM_ACTION_HIGH << (4 + gen * 2));
 	else
 		action = MCPWM_ACTION_HIGH |
 			 (MCPWM_ACTION_LOW << (4 + gen * 2));
@@ -185,9 +188,9 @@ static int espressif_mcpwm_apply(struct pwm_chip *chip,
 
 		/* TRM ch.61: GENx_FORCE.CNTUFORCE_MODE acts on each output. */
 		if (!state->enabled || !compare)
-			level = MCPWM_ACTION_LOW;
+			level = inv ? MCPWM_ACTION_HIGH : MCPWM_ACTION_LOW;
 		else if (compare >= peak)
-			level = MCPWM_ACTION_HIGH;
+			level = inv ? MCPWM_ACTION_LOW : MCPWM_ACTION_HIGH;
 		val = readl(force) & ~(MCPWM_CONT_FORCE_UPMETHOD |
 				     (MCPWM_CONT_FORCE_MASK << shift));
 		writel(val | (level << shift), force);
@@ -384,7 +387,7 @@ static struct platform_driver espressif_mcpwm_driver = {
 	.probe = espressif_mcpwm_probe,
 	.remove = espressif_mcpwm_remove,
 	.driver = {
-		.name = "esp32s31-mcpwm",
+		.name = "espressif-mcpwm",
 		.of_match_table = espressif_mcpwm_of_match,
 	},
 };
