@@ -8,7 +8,6 @@
 #include <linux/device.h>
 #include <linux/delay.h>
 #include <linux/interrupt.h>
-#include <linux/i2c.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/kfifo.h>
@@ -24,16 +23,11 @@
 #include <linux/pm_wakeirq.h>
 #include <linux/remoteproc.h>
 #include <linux/reboot.h>
-#include <linux/spi/spi.h>
 #include <linux/suspend.h>
-#include <linux/tty.h>
-#include <linux/tty_flip.h>
 #include <linux/uaccess.h>
 #include <linux/wait.h>
-#include <linux/workqueue.h>
 
 #include <linux/soc/espressif/esp32s31-lp.h>
-#include <uapi/linux/esp32s31-lp.h>
 
 #define S31_LP_RESET_VECTOR             0x2e000080U
 
@@ -61,20 +55,6 @@
 #define S31_LP_RX_DEPTH                 64
 #define S31_LP_TIMEOUT_MS               1000
 
-#if IS_ENABLED(CONFIG_TTY)
-struct esp32s31_lp_uart {
-	struct tty_port port;
-	struct tty_driver *driver;
-	struct esp32s31_lp *lp;
-	struct work_struct work;
-	struct mutex lock;
-	u32 pins;
-	unsigned int tx_pending;
-	bool active;
-	bool needs_stop;
-};
-#endif
-
 struct esp32s31_lp {
 	struct device *dev;
 	void __iomem *sram;
@@ -94,7 +74,6 @@ struct esp32s31_lp {
 	struct mutex user_tx_lock;
 	struct mutex rpc_lock;
 	struct completion rpc_done;
-	bool peripheral_rpc;
 	u32 rpc_expected;
 	u32 rpc_response;
 	atomic_t rpc_sequence;
@@ -114,28 +93,6 @@ struct esp32s31_lp {
 	atomic64_t ack_count;
 	atomic64_t timeout_count;
 
-#if IS_REACHABLE(CONFIG_I2C)
-	struct i2c_adapter i2c;
-	u32 i2c_pins;
-	u32 i2c_hz;
-	u32 i2c_flags;
-	bool i2c_registered;
-#endif
-
-#if IS_REACHABLE(CONFIG_SPI)
-	struct spi_controller *spi;
-	struct mutex spi_lock;
-	u32 spi_pins;
-	u32 spi_mode;
-	bool spi_selected;
-#endif
-
-#if IS_ENABLED(CONFIG_TTY)
-	struct esp32s31_lp_uart *uart;
-	struct mutex uart_lock;
-	bool uart_removing;
-#endif
-
 	struct miscdevice miscdev;
 	struct s31_lp_sleep_control s2idle_control;
 	bool s2idle_armed;
@@ -148,10 +105,6 @@ struct esp32s31_lp {
 	struct s31_lp_sleep_control gpio_test_control;
 	int gpio_test_result;
 };
-
-#if IS_ENABLED(CONFIG_TTY)
-static void esp32s31_lp_uart_event(struct esp32s31_lp *lp);
-#endif
 
 static struct esp32s31_lp *esp32s31_lp_sleep_owner;
 static unsigned int esp32s31_lp_s2idle_wake_ms;
@@ -415,10 +368,6 @@ static irqreturn_t esp32s31_lp_irq(int irq, void *data)
 		       lp->mailbox + S31_MB_HP_CLR);
 		handled |= BIT(slot);
 
-#if IS_ENABLED(CONFIG_TTY)
-		if (message == S31_LP_MSG_UART_EVENT)
-			esp32s31_lp_uart_event(lp);
-#endif
 		WRITE_ONCE(lp->last_message, message);
 		if (message == S31_LP_MSG_WAKE) {
 			pm_wakeup_event(lp->dev, 0);
@@ -680,813 +629,11 @@ void esp32s31_lp_system_suspend_finish(void)
 }
 EXPORT_SYMBOL_GPL(esp32s31_lp_system_suspend_finish);
 
-static int esp32s31_lp_peripheral_rpc(struct esp32s31_lp *lp,
-				      struct s31_lp_rpc_slot *request)
-{
-	struct s31_lp_rpc_ring __iomem *ring = lp->sram + S31_LP_RPC_OFFSET;
-	struct s31_lp_rpc_slot __iomem *slot;
-	u32 operation = request->operation;
-	u32 output_capacity = request->output_len;
-	u32 producer, sequence;
-	long timeout;
-	int ret;
-
-	ret = mutex_lock_interruptible(&lp->rpc_lock);
-	if (ret)
-		return ret;
-	/* Pair with attach publishing the validated firmware capabilities. */
-	if (!smp_load_acquire(&lp->ready)) {
-		ret = -ENOTCONN;
-		goto unlock;
-	}
-	if (!lp->peripheral_rpc) {
-		ret = -EOPNOTSUPP;
-		goto unlock;
-	}
-
-	producer = readl(&ring->producer);
-	if (producer != readl(&ring->consumer)) {
-		ret = -EBUSY;
-		goto unlock;
-	}
-
-	sequence = esp32s31_lp_next_sequence(lp);
-	slot = &ring->slots[producer % S31_LP_RPC_SLOTS];
-	request->generation = producer + 1;
-	request->sequence = sequence;
-	memcpy_toio(slot, request, sizeof(*request));
-	/* TRM ch.11 LP Mailbox: the doorbell follows the LP SRAM publication. */
-	writel(producer + 1, &ring->producer);
-
-	reinit_completion(&lp->rpc_done);
-	WRITE_ONCE(lp->rpc_response, 0);
-	WRITE_ONCE(lp->rpc_expected, S31_LP_RSP_PERIPHERAL_RPC | sequence);
-	ret = esp32s31_lp_send_sync(lp, S31_LP_CMD_PERIPHERAL_RPC | sequence);
-	if (ret) {
-		/* These errors occur before start_tx writes the mailbox. */
-		if (ret == -EBUSY || ret == -ENOTCONN)
-			writel(producer, &ring->producer);
-		goto clear;
-	}
-
-	timeout = wait_for_completion_interruptible_timeout(&lp->rpc_done,
-						msecs_to_jiffies(S31_LP_TIMEOUT_MS));
-	if (timeout <= 0) {
-		ret = timeout ? (int)timeout : -ETIMEDOUT;
-		goto clear;
-	}
-	if (READ_ONCE(lp->rpc_response) != (S31_LP_RSP_PERIPHERAL_RPC | sequence) ||
-	    readl(&ring->consumer) != producer + 1) {
-		ret = -EPROTO;
-		goto clear;
-	}
-
-	memcpy_fromio(request, slot, sizeof(*request));
-	if (request->generation != producer + 1 || request->operation != operation ||
-	    request->sequence != sequence || request->output_len > output_capacity) {
-		ret = -EPROTO;
-		goto clear;
-	}
-	switch (request->result) {
-	case S31_LP_RPC_OK:
-		ret = 0;
-		break;
-	case S31_LP_RPC_INVALID:
-		ret = -EINVAL;
-		break;
-	case S31_LP_RPC_BUSY:
-		ret = -EBUSY;
-		break;
-	case S31_LP_RPC_NACK:
-		ret = -EREMOTEIO;
-		break;
-	case S31_LP_RPC_TIMEOUT:
-		ret = -ETIMEDOUT;
-		break;
-	case S31_LP_RPC_IO:
-		ret = -EIO;
-		break;
-	case S31_LP_RPC_ARBITRATION:
-		ret = -EAGAIN;
-		break;
-	case S31_LP_RPC_UNSUPPORTED:
-		ret = -EOPNOTSUPP;
-		break;
-	default:
-		ret = -EPROTO;
-		break;
-	}
-
-clear:
-	WRITE_ONCE(lp->rpc_expected, 0);
-unlock:
-	mutex_unlock(&lp->rpc_lock);
-	return ret;
-}
-
-#if IS_REACHABLE(CONFIG_I2C)
-static int esp32s31_lp_i2c_xfer(struct i2c_adapter *adapter, struct i2c_msg *msgs, int num)
-{
-	struct esp32s31_lp *lp = i2c_get_adapdata(adapter);
-	struct s31_lp_rpc_slot request = {
-		.operation = S31_LP_RPC_I2C_XFER,
-		.args = { 0, lp->i2c_pins, lp->i2c_hz, lp->i2c_flags },
-	};
-	struct i2c_msg *rd = NULL, *wr = NULL;
-	int ret;
-
-	if (num < 1 || num > 2)
-		return -EINVAL;
-	request.args[0] = msgs[0].addr;
-	for (int i = 0; i < num; i++) {
-		if (msgs[i].len > sizeof(request.data))
-			return -EMSGSIZE;
-		if (msgs[i].flags & ~(I2C_M_RD | I2C_M_DMA_SAFE))
-			return -EOPNOTSUPP;
-		if (msgs[i].flags & I2C_M_RD)
-			rd = &msgs[i];
-		else
-			wr = &msgs[i];
-	}
-
-	if (wr) {
-		request.input_len = wr->len;
-		memcpy(request.data, wr->buf, wr->len);
-	}
-	if (rd)
-		request.output_len = rd->len;
-
-	ret = esp32s31_lp_peripheral_rpc(lp, &request);
-	if (ret)
-		return ret;
-	if (rd) {
-		if (request.output_len != rd->len)
-			return -EPROTO;
-		memcpy(rd->buf, request.data, rd->len);
-	}
-	return num;
-}
-
-static u32 esp32s31_lp_i2c_functionality(struct i2c_adapter *adapter)
-{
-	return I2C_FUNC_I2C;
-}
-
-/* TRM ch.26.5 LP I2C has a 16-byte FIFO, including address bytes on TX. */
-static const struct i2c_adapter_quirks esp32s31_lp_i2c_quirks = {
-	.flags = I2C_AQ_COMB_WRITE_THEN_READ | I2C_AQ_NO_ZERO_LEN,
-	.max_num_msgs = 2,
-	.max_write_len = S31_LP_I2C_FIFO_BYTES - 1,
-	.max_read_len = S31_LP_I2C_FIFO_BYTES,
-	.max_comb_1st_msg_len = S31_LP_I2C_FIFO_BYTES - 2,
-	.max_comb_2nd_msg_len = S31_LP_I2C_FIFO_BYTES,
-};
-
-static const struct i2c_algorithm esp32s31_lp_i2c_algo = {
-	.xfer = esp32s31_lp_i2c_xfer,
-	.functionality = esp32s31_lp_i2c_functionality,
-};
-
-static void esp32s31_lp_del_i2c(void *data)
-{
-	struct esp32s31_lp *lp = data;
-	struct device_node *node = lp->i2c.dev.of_node;
-
-	if (lp->i2c_registered) {
-		i2c_del_adapter(&lp->i2c);
-		of_node_put(node);
-	}
-}
-
-static int esp32s31_lp_add_i2c(struct esp32s31_lp *lp)
-{
-	struct device_node *node __free(device_node) =
-		of_get_compatible_child(lp->dev->of_node, "espressif,esp32s31-lp-i2c");
-	struct s31_lp_rpc_slot caps = { .operation = S31_LP_RPC_CAPABILITIES };
-	struct i2c_adapter *adapter = &lp->i2c;
-	u32 sda, scl, hz = S31_LP_I2C_STANDARD_HZ;
-	int ret;
-
-	if (!of_device_is_available(node) || lp->i2c_registered)
-		return 0;
-	if (of_property_read_u32(node, "espressif,sda-pin", &sda) ||
-	    of_property_read_u32(node, "espressif,scl-pin", &scl) ||
-	    sda >= S31_LP_GPIO_COUNT || scl >= S31_LP_GPIO_COUNT || sda == scl)
-		return -EINVAL;
-	if (of_property_present(node, "clock-frequency") &&
-	    of_property_read_u32(node, "clock-frequency", &hz))
-		return -EINVAL;
-	if (hz != S31_LP_I2C_STANDARD_HZ && hz != S31_LP_I2C_FAST_HZ)
-		return -EINVAL;
-	ret = esp32s31_lp_peripheral_rpc(lp, &caps);
-	if (ret)
-		return ret;
-	if (!(caps.args[0] & S31_LP_SERVICE_I2C))
-		return -EOPNOTSUPP;
-
-	lp->i2c_pins = sda | scl << 8;
-	lp->i2c_hz = hz;
-	lp->i2c_flags = of_property_read_bool(node, "espressif,internal-pullups") ?
-			S31_LP_I2C_PULLUP : 0;
-	adapter->owner = THIS_MODULE;
-	adapter->algo = &esp32s31_lp_i2c_algo;
-	adapter->quirks = &esp32s31_lp_i2c_quirks;
-	adapter->dev.parent = lp->dev;
-	adapter->dev.of_node = node;
-	strscpy(adapter->name, "ESP32-S31 LP I2C", sizeof(adapter->name));
-	i2c_set_adapdata(adapter, lp);
-	ret = i2c_add_adapter(adapter);
-	if (!ret) {
-		of_node_get(node);
-		lp->i2c_registered = true;
-	}
-	return ret;
-}
-#endif
-
-#if IS_REACHABLE(CONFIG_SPI)
-static int esp32s31_lp_spi_rpc(struct esp32s31_lp *lp, u32 mode, u32 speed, u32 action,
-			       const u8 *tx, u8 *rx, unsigned int len, u32 *effective)
-{
-	struct s31_lp_rpc_slot req = {
-		.operation = S31_LP_RPC_SPI,
-		.args = { lp->spi_pins, speed, mode, action },
-		.input_len = tx ? len : 0,
-		.output_len = rx ? len : 0,
-	};
-	int ret;
-
-	if (tx)
-		memcpy(req.data, tx, len);
-	ret = esp32s31_lp_peripheral_rpc(lp, &req);
-	if (ret)
-		return ret;
-	if (rx) {
-		if (req.output_len != len)
-			return -EPROTO;
-		memcpy(rx, req.data, len);
-	}
-	if (effective)
-		*effective = req.args[1];
-	return 0;
-}
-
-static int esp32s31_lp_spi_release(struct esp32s31_lp *lp)
-{
-	int ret;
-
-	if (!lp->spi_selected)
-		return 0;
-	ret = esp32s31_lp_spi_rpc(lp, lp->spi_mode, 0, S31_LP_SPI_RELEASE,
-				   NULL, NULL, 0, NULL);
-	if (!ret)
-		lp->spi_selected = false;
-	return ret;
-}
-
-static int esp32s31_lp_spi_message(struct spi_controller *ctlr, struct spi_message *msg)
-{
-	struct esp32s31_lp *lp = spi_controller_get_devdata(ctlr);
-	struct spi_device *spi = msg->spi;
-	const u32 mode = spi->mode & (SPI_CPOL | SPI_CPHA | SPI_CS_HIGH | SPI_LSB_FIRST);
-	struct spi_transfer *xfer, *last = NULL;
-	bool keep_cs = false;
-	int ret = 0;
-
-	static_assert(S31_LP_SPI_CPHA == SPI_CPHA && S31_LP_SPI_CPOL == SPI_CPOL);
-	static_assert(S31_LP_SPI_CS_HIGH == SPI_CS_HIGH && S31_LP_SPI_LSB_FIRST == SPI_LSB_FIRST);
-
-	mutex_lock(&lp->spi_lock);
-	list_for_each_entry(xfer, &msg->transfers, transfer_list) {
-		u32 speed = xfer->speed_hz;
-		bool first = !last;
-		const u8 *tx = xfer->tx_buf;
-		u8 *rx = xfer->rx_buf;
-
-		/* Drop a selection retained by the preceding message or transfer. */
-		if (lp->spi_selected && (xfer->cs_off || lp->spi_mode != mode)) {
-			ret = spi_delay_exec(&spi->cs_hold, last ?: xfer);
-			if (!ret)
-				ret = esp32s31_lp_spi_release(lp);
-			if (!ret)
-				ret = spi_delay_exec(&spi->cs_inactive, last ?: xfer);
-			if (ret)
-				break;
-		}
-		last = xfer;
-		if (!xfer->cs_off && (first || !lp->spi_selected)) {
-			/* SELECT is idempotent, including after an interrupted RPC. */
-			lp->spi_selected = true;
-			lp->spi_mode = mode;
-			ret = esp32s31_lp_spi_rpc(lp, mode, speed, S31_LP_SPI_SELECT,
-						   NULL, NULL, 0, &xfer->effective_speed_hz);
-			if (ret == -ENOTCONN)
-				lp->spi_selected = false;
-			if (ret)
-				break;
-			ret = spi_delay_exec(&spi->cs_setup, xfer);
-			if (ret)
-				break;
-		}
-
-		if (xfer->len && !tx && !rx) {
-			ret = -EINVAL;
-			break;
-		}
-		for (unsigned int offset = 0; offset < xfer->len; ) {
-			unsigned int count = xfer->word_delay.value ? 1 :
-					     min(xfer->len - offset, S31_LP_SPI_CHUNK_BYTES);
-
-			ret = esp32s31_lp_spi_rpc(lp, mode, speed, S31_LP_SPI_CLOCK,
-						   tx ? tx + offset : NULL,
-						   rx ? rx + offset : NULL, count,
-						   &xfer->effective_speed_hz);
-			if (ret)
-				break;
-			offset += count;
-			msg->actual_length += count;
-			if (offset < xfer->len && xfer->word_delay.value) {
-				ret = spi_delay_exec(&xfer->word_delay, xfer);
-				if (ret)
-					break;
-			}
-		}
-		if (ret)
-			break;
-
-		ret = spi_transfer_delay_exec(xfer);
-		if (ret)
-			break;
-		if (!xfer->cs_change)
-			continue;
-		if (list_is_last(&xfer->transfer_list, &msg->transfers)) {
-			keep_cs = !xfer->cs_off;
-			continue;
-		}
-		if (lp->spi_selected) {
-			ret = spi_delay_exec(&spi->cs_hold, xfer);
-			if (!ret)
-				ret = esp32s31_lp_spi_release(lp);
-			if (!ret)
-				ret = spi_delay_exec(&spi->cs_inactive, xfer);
-			if (ret)
-				break;
-		}
-		if (!xfer->cs_change_delay.value &&
-		    xfer->cs_change_delay.unit == SPI_DELAY_UNIT_USECS) {
-			/* Match the default delay in the SPI core. */
-			udelay(10);
-		} else {
-			ret = spi_delay_exec(&xfer->cs_change_delay, xfer);
-			if (ret)
-				break;
-		}
-	}
-
-	if ((ret || !keep_cs) && lp->spi_selected) {
-		int cleanup;
-
-		if (!ret && last)
-			ret = spi_delay_exec(&spi->cs_hold, last);
-		cleanup = esp32s31_lp_spi_release(lp);
-		if (!ret)
-			ret = cleanup;
-		if (!ret && last)
-			ret = spi_delay_exec(&spi->cs_inactive, last);
-	}
-	mutex_unlock(&lp->spi_lock);
-
-	msg->status = ret;
-	spi_finalize_current_message(ctlr);
-	return 0;
-}
-
-static void esp32s31_lp_del_spi(void *data)
-{
-	struct esp32s31_lp *lp = data;
-
-	if (lp->spi) {
-		struct device_node *node = lp->spi->dev.of_node;
-
-		spi_unregister_controller(lp->spi);
-		of_node_put(node);
-	}
-}
-
-static int esp32s31_lp_add_spi(struct esp32s31_lp *lp)
-{
-	struct device_node *node __free(device_node) =
-		of_get_compatible_child(lp->dev->of_node, "espressif,esp32s31-lp-spi");
-	struct s31_lp_rpc_slot caps = { .operation = S31_LP_RPC_CAPABILITIES };
-	struct spi_controller *ctlr;
-	u32 pin[4], mask = 0;
-	int ret;
-
-	if (!of_device_is_available(node) || lp->spi)
-		return 0;
-	/* SCLK, MOSI, MISO, and LP-driven chip select. */
-	if (of_property_read_u32_array(node, "espressif,pins", pin, ARRAY_SIZE(pin)))
-		return -EINVAL;
-	for (unsigned int i = 0; i < ARRAY_SIZE(pin); i++) {
-		if (pin[i] >= S31_LP_GPIO_COUNT || mask & BIT(pin[i]))
-			return -EINVAL;
-		mask |= BIT(pin[i]);
-	}
-	ret = esp32s31_lp_peripheral_rpc(lp, &caps);
-	if (ret)
-		return ret;
-	if (!(caps.args[0] & S31_LP_SERVICE_SPI))
-		return -EOPNOTSUPP;
-
-	ctlr = spi_alloc_host(lp->dev, 0);
-	if (!ctlr)
-		return -ENOMEM;
-	lp->spi_pins = pin[0] | pin[1] << 8 | pin[2] << 16 | pin[3] << 24;
-	ctlr->dev.of_node = node;
-	ctlr->bus_num = -1;
-	ctlr->num_chipselect = 1;
-	ctlr->mode_bits = SPI_CPOL | SPI_CPHA | SPI_CS_HIGH | SPI_LSB_FIRST;
-	ctlr->bits_per_word_mask = SPI_BPW_MASK(8);
-	ctlr->min_speed_hz = S31_LP_SPI_MIN_HZ;
-	ctlr->max_speed_hz = S31_LP_SPI_MAX_HZ;
-	ctlr->transfer_one_message = esp32s31_lp_spi_message;
-	spi_controller_set_devdata(ctlr, lp);
-	ret = spi_register_controller(ctlr);
-	if (ret) {
-		spi_controller_put(ctlr);
-		return ret;
-	}
-	of_node_get(node);
-	lp->spi = ctlr;
-	return 0;
-}
-#endif
-
-#if IS_ENABLED(CONFIG_TTY)
-static int esp32s31_lp_uart_config(struct esp32s31_lp_uart *uart, struct tty_struct *tty)
-{
-	tcflag_t cflag = tty->termios.c_cflag;
-	unsigned int baud = tty_get_baud_rate(tty);
-	u32 format = (cflag & CSIZE) >> __ffs(CSIZE);
-	struct s31_lp_rpc_slot request = {
-		.operation = S31_LP_RPC_UART,
-		.args = { S31_LP_UART_CONFIG, uart->pins },
-	};
-	int ret;
-
-	if (!uart->lp)
-		return -ENODEV;
-	if (!READ_ONCE(uart->lp->ready))
-		return -ENOTCONN;
-
-	if (cflag & CSTOPB)
-		format |= S31_LP_UART_STOP_2;
-	if (cflag & PARENB)
-		format |= S31_LP_UART_PARITY;
-	if (cflag & PARODD)
-		format |= S31_LP_UART_ODD;
-
-	request.args[2] = clamp(baud ?: 115200, S31_LP_UART_MIN_BAUD, S31_LP_UART_MAX_BAUD);
-	request.args[3] = format;
-
-	/* A timed-out CONFIG may still be executed by the LP firmware. */
-	uart->needs_stop = true;
-	ret = esp32s31_lp_peripheral_rpc(uart->lp, &request);
-	if (ret)
-		return ret;
-	if (!request.args[2])
-		return -EPROTO;
-
-	tty->termios.c_cflag &= ~(CMSPAR | CRTSCTS);
-	tty->termios.c_cflag |= CLOCAL;
-	tty_encode_baud_rate(tty, request.args[2], request.args[2]);
-	return 0;
-}
-
-static int esp32s31_lp_uart_stop(struct esp32s31_lp_uart *uart)
-{
-	struct s31_lp_rpc_slot request = {
-		.operation = S31_LP_RPC_UART,
-		.args = { S31_LP_UART_STOP },
-	};
-	int ret;
-
-	if (!uart->needs_stop)
-		return 0;
-	ret = esp32s31_lp_peripheral_rpc(uart->lp, &request);
-	if (!ret)
-		uart->needs_stop = false;
-	return ret;
-}
-
-static int esp32s31_lp_uart_activate(struct tty_port *port, struct tty_struct *tty)
-{
-	struct esp32s31_lp_uart *uart = container_of(port, struct esp32s31_lp_uart, port);
-	int ret;
-
-	mutex_lock(&uart->lock);
-	ret = esp32s31_lp_uart_config(uart, tty);
-	if (!ret) {
-		WRITE_ONCE(uart->tx_pending, 0);
-		WRITE_ONCE(uart->active, true);
-	} else if (uart->lp && esp32s31_lp_uart_stop(uart)) {
-		dev_warn(uart->lp->dev, "could not disable LP UART after activation failed\n");
-	}
-	mutex_unlock(&uart->lock);
-	return ret;
-}
-
-static void esp32s31_lp_uart_shutdown(struct tty_port *port)
-{
-	struct esp32s31_lp_uart *uart = container_of(port, struct esp32s31_lp_uart, port);
-	int ret;
-
-	mutex_lock(&uart->lock);
-	WRITE_ONCE(uart->active, false);
-	if (uart->lp) {
-		ret = esp32s31_lp_uart_stop(uart);
-		if (ret)
-			dev_warn(uart->lp->dev, "LP UART shutdown failed: %d\n", ret);
-	}
-	mutex_unlock(&uart->lock);
-}
-
-static void esp32s31_lp_uart_destruct(struct tty_port *port)
-{
-	kfree(container_of(port, struct esp32s31_lp_uart, port));
-}
-
-static const struct tty_port_operations esp32s31_lp_uart_port_ops = {
-	.activate = esp32s31_lp_uart_activate,
-	.shutdown = esp32s31_lp_uart_shutdown,
-	.destruct = esp32s31_lp_uart_destruct,
-};
-
-static int esp32s31_lp_uart_install(struct tty_driver *driver, struct tty_struct *tty)
-{
-	struct esp32s31_lp_uart *uart = driver->driver_state;
-	struct tty_port *port = tty_port_get(&uart->port);
-	int ret;
-
-	ret = tty_port_install(port, driver, tty);
-	if (ret)
-		tty_port_put(port);
-	return ret;
-}
-
-static void esp32s31_lp_uart_tty_put(struct tty_struct *tty)
-{
-	tty_port_put(tty->port);
-}
-
-static int esp32s31_lp_uart_exchange(struct esp32s31_lp_uart *uart, const u8 *buf,
-				    unsigned int len)
-{
-	struct s31_lp_rpc_slot request = {
-		.operation = S31_LP_RPC_UART,
-		.input_len = len,
-		.output_len = S31_LP_RPC_DATA_BYTES,
-		.args = { S31_LP_UART_EXCHANGE },
-	};
-	u32 errors;
-	int ret, copied;
-
-	if (len)
-		memcpy(request.data, buf, len);
-	ret = esp32s31_lp_peripheral_rpc(uart->lp, &request);
-	if (ret)
-		return ret;
-	if (request.args[1] > len || request.args[2] > 1)
-		return -EPROTO;
-
-	if (request.args[1] || request.args[2])
-		WRITE_ONCE(uart->tx_pending, request.args[1]);
-	errors = request.args[3];
-	copied = tty_insert_flip_string(&uart->port, request.data, request.output_len);
-	if (errors & S31_LP_UART_BREAK)
-		tty_insert_flip_char(&uart->port, 0, TTY_BREAK);
-	if (errors & S31_LP_UART_BAD_FRAME)
-		tty_insert_flip_char(&uart->port, 0, TTY_FRAME);
-	if (errors & S31_LP_UART_BAD_PARITY)
-		tty_insert_flip_char(&uart->port, 0, TTY_PARITY);
-	if (errors & S31_LP_UART_OVERRUN || copied != request.output_len)
-		tty_insert_flip_char(&uart->port, 0, TTY_OVERRUN);
-	if (request.output_len || errors)
-		tty_flip_buffer_push(&uart->port);
-	return request.args[1];
-}
-
-static void esp32s31_lp_uart_work(struct work_struct *work)
-{
-	struct esp32s31_lp_uart *uart = container_of(work, struct esp32s31_lp_uart, work);
-	bool wake = false;
-	int ret;
-
-	mutex_lock(&uart->lock);
-	if (uart->active) {
-		ret = esp32s31_lp_uart_exchange(uart, NULL, 0);
-		if (ret < 0)
-			dev_warn_ratelimited(uart->lp->dev, "LP UART event failed: %d\n", ret);
-		wake = !ret && !uart->tx_pending;
-	}
-	mutex_unlock(&uart->lock);
-
-	if (wake)
-		tty_port_tty_wakeup(&uart->port);
-}
-
-static void esp32s31_lp_uart_event(struct esp32s31_lp *lp)
-{
-	struct esp32s31_lp_uart *uart = READ_ONCE(lp->uart);
-
-	if (uart)
-		schedule_work(&uart->work);
-}
-
-static ssize_t esp32s31_lp_uart_write(struct tty_struct *tty, const u8 *buf, size_t len)
-{
-	struct esp32s31_lp_uart *uart = container_of(tty->port, struct esp32s31_lp_uart, port);
-	int ret = -EIO;
-
-	mutex_lock(&uart->lock);
-	if (uart->active)
-		ret = esp32s31_lp_uart_exchange(uart, buf,
-					       min_t(size_t, len, S31_LP_UART_TX_BYTES));
-	mutex_unlock(&uart->lock);
-	return ret;
-}
-
-static unsigned int esp32s31_lp_uart_room(struct tty_struct *tty)
-{
-	struct esp32s31_lp_uart *uart = container_of(tty->port, struct esp32s31_lp_uart, port);
-
-	return READ_ONCE(uart->active) && !READ_ONCE(uart->tx_pending) ? S31_LP_UART_TX_BYTES : 0;
-}
-
-static unsigned int esp32s31_lp_uart_pending(struct tty_struct *tty)
-{
-	struct esp32s31_lp_uart *uart = container_of(tty->port, struct esp32s31_lp_uart, port);
-
-	return READ_ONCE(uart->active) ? READ_ONCE(uart->tx_pending) : 0;
-}
-
-static void esp32s31_lp_uart_termios(struct tty_struct *tty, const struct ktermios *old)
-{
-	struct esp32s31_lp_uart *uart = container_of(tty->port, struct esp32s31_lp_uart, port);
-	int ret;
-
-	mutex_lock(&uart->lock);
-	if (uart->active) {
-		ret = esp32s31_lp_uart_config(uart, tty);
-		if (ret) {
-			tty_termios_copy_hw(&tty->termios, old);
-			dev_warn_ratelimited(uart->lp->dev, "LP UART config failed: %d\n", ret);
-		}
-	}
-	mutex_unlock(&uart->lock);
-}
-
-static int esp32s31_lp_uart_open(struct tty_struct *tty, struct file *file)
-{
-	return tty_port_open(tty->port, tty, file);
-}
-
-static void esp32s31_lp_uart_close(struct tty_struct *tty, struct file *file)
-{
-	tty_port_close(tty->port, tty, file);
-}
-
-static void esp32s31_lp_uart_hangup(struct tty_struct *tty)
-{
-	tty_port_hangup(tty->port);
-}
-
-static const struct tty_operations esp32s31_lp_uart_tty_ops = {
-	.install = esp32s31_lp_uart_install,
-	.cleanup = esp32s31_lp_uart_tty_put,
-	.open = esp32s31_lp_uart_open,
-	.close = esp32s31_lp_uart_close,
-	.hangup = esp32s31_lp_uart_hangup,
-	.write = esp32s31_lp_uart_write,
-	.write_room = esp32s31_lp_uart_room,
-	.chars_in_buffer = esp32s31_lp_uart_pending,
-	.set_termios = esp32s31_lp_uart_termios,
-};
-
-static void esp32s31_lp_del_uart(void *data)
-{
-	struct esp32s31_lp *lp = data;
-	struct esp32s31_lp_uart *uart;
-	int ret;
-
-	mutex_lock(&lp->uart_lock);
-	lp->uart_removing = true;
-	uart = lp->uart;
-	WRITE_ONCE(lp->uart, NULL);
-	mutex_unlock(&lp->uart_lock);
-	if (!uart)
-		return;
-
-	synchronize_irq(lp->irq);
-	cancel_work_sync(&uart->work);
-	mutex_lock(&uart->lock);
-	WRITE_ONCE(uart->active, false);
-	ret = esp32s31_lp_uart_stop(uart);
-	if (ret)
-		dev_warn(lp->dev, "could not disable LP UART on removal: %d\n", ret);
-	uart->lp = NULL;
-	mutex_unlock(&uart->lock);
-
-	tty_port_tty_hangup(&uart->port, false);
-	tty_unregister_device(uart->driver, 0);
-	tty_unregister_driver(uart->driver);
-	tty_driver_kref_put(uart->driver);
-	tty_port_put(&uart->port);
-}
-
-static int esp32s31_lp_add_uart(struct esp32s31_lp *lp)
-{
-	struct s31_lp_rpc_slot caps = { .operation = S31_LP_RPC_CAPABILITIES };
-	struct device_node *node __free(device_node) =
-		of_get_child_by_name(lp->dev->of_node, "serial");
-	struct esp32s31_lp_uart *uart;
-	struct tty_driver *driver;
-	struct device *tty_dev;
-	u32 pin[2];
-	int ret;
-
-	guard(mutex)(&lp->uart_lock);
-	if (lp->uart || lp->uart_removing || !of_device_is_available(node))
-		return 0;
-
-	if (of_property_count_u32_elems(node, "espressif,pins") != ARRAY_SIZE(pin) ||
-	    of_property_read_u32_array(node, "espressif,pins", pin, ARRAY_SIZE(pin)) ||
-	    pin[0] >= S31_LP_GPIO_COUNT || pin[1] >= S31_LP_GPIO_COUNT || pin[0] == pin[1])
-		return -EINVAL;
-
-	ret = esp32s31_lp_peripheral_rpc(lp, &caps);
-	if (ret)
-		return ret;
-	if (!(caps.args[0] & S31_LP_SERVICE_UART))
-		return -EOPNOTSUPP;
-
-	driver = tty_alloc_driver(1, TTY_DRIVER_REAL_RAW | TTY_DRIVER_DYNAMIC_DEV);
-	if (IS_ERR(driver))
-		return PTR_ERR(driver);
-	uart = kzalloc(sizeof(*uart), GFP_KERNEL);
-	if (!uart) {
-		tty_driver_kref_put(driver);
-		return -ENOMEM;
-	}
-
-	uart->lp = lp;
-	uart->driver = driver;
-	uart->pins = pin[0] | pin[1] << 8;
-	mutex_init(&uart->lock);
-	INIT_WORK(&uart->work, esp32s31_lp_uart_work);
-	tty_port_init(&uart->port);
-	uart->port.ops = &esp32s31_lp_uart_port_ops;
-
-	driver->driver_state = uart;
-	driver->driver_name = "esp32s31-lp-uart";
-	driver->name = "ttyLP";
-	driver->type = TTY_DRIVER_TYPE_SERIAL;
-	driver->subtype = SERIAL_TYPE_NORMAL;
-	driver->init_termios = tty_std_termios;
-	driver->init_termios.c_cflag = B115200 | CS8 | CREAD | CLOCAL;
-	tty_set_operations(driver, &esp32s31_lp_uart_tty_ops);
-	ret = tty_register_driver(driver);
-	if (ret)
-		goto free_uart;
-
-	WRITE_ONCE(lp->uart, uart);
-	tty_dev = tty_port_register_device(&uart->port, driver, 0, lp->dev);
-	if (IS_ERR(tty_dev)) {
-		ret = PTR_ERR(tty_dev);
-		WRITE_ONCE(lp->uart, NULL);
-		synchronize_irq(lp->irq);
-		cancel_work_sync(&uart->work);
-		tty_unregister_driver(driver);
-		goto free_uart;
-	}
-	return 0;
-
-free_uart:
-	tty_driver_kref_put(driver);
-	tty_port_put(&uart->port);
-	return ret;
-}
-#endif
-
 static int esp32s31_lp_attach(struct rproc *rproc)
 {
 	struct esp32s31_lp *lp = rproc->priv;
-	struct s31_lp_rpc_ring __iomem *ring = lp->sram + S31_LP_RPC_OFFSET;
 	struct s31_lp_sleep_control control;
 	int ret;
-
-	static_assert(sizeof(*ring) <= S31_LP_RPC_BYTES);
-	static_assert(S31_LP_SLEEP_CONTROL_OFFSET + sizeof(control) <= S31_LP_RPC_OFFSET);
 
 	if (readl(lp->lp_sys + S31_LP_SYS_BOOT_ADDR_REG) != S31_LP_RESET_VECTOR ||
 	    readl(lp->lp_sys + S31_LP_SYS_STORE0_REG) != S31_LP_STAGE_RUNNING)
@@ -1500,33 +647,11 @@ static int esp32s31_lp_attach(struct rproc *rproc)
 	    control.state == S31_LP_SLEEP_BOOT)
 		return -EPROTO;
 
-	lp->peripheral_rpc = control.capabilities & S31_LP_CAP_PERIPHERAL_RPC;
-	if (lp->peripheral_rpc &&
-	    (readl(&ring->magic) != S31_LP_RPC_MAGIC ||
-	     readl(&ring->version) != S31_LP_RPC_VERSION))
-		return -EPROTO;
-
 	/* TRM ch.11 LP Mailbox: enable HP delivery and keep any pending messages. */
 	if (!(readl(lp->mailbox + S31_MB_CLK_REG) & S31_MB_CLK_EN))
 		return -EIO;
 	writel(S31_MB_IRQ_MASK, lp->mailbox + S31_MB_HP_ENA);
-	/* Publish peripheral_rpc before accepting its first request. */
 	smp_store_release(&lp->ready, true);
-#if IS_REACHABLE(CONFIG_I2C)
-	ret = esp32s31_lp_add_i2c(lp);
-	if (ret)
-		dev_warn(lp->dev, "LP I2C unavailable: %d\n", ret);
-#endif
-#if IS_REACHABLE(CONFIG_SPI)
-	ret = esp32s31_lp_add_spi(lp);
-	if (ret)
-		dev_warn(lp->dev, "LP SPI unavailable: %d\n", ret);
-#endif
-#if IS_ENABLED(CONFIG_TTY)
-	ret = esp32s31_lp_add_uart(lp);
-	if (ret)
-		dev_warn(lp->dev, "LP UART unavailable: %d\n", ret);
-#endif
 	return 0;
 }
 
@@ -1536,24 +661,6 @@ static int esp32s31_lp_detach(struct rproc *rproc)
 	unsigned long flags;
 	int ret = 0;
 
-#if IS_ENABLED(CONFIG_TTY)
-	guard(mutex)(&lp->uart_lock);
-	if (lp->uart) {
-		mutex_lock(&lp->uart->lock);
-		ret = lp->uart->active ? -EBUSY : esp32s31_lp_uart_stop(lp->uart);
-		if (ret) {
-			mutex_unlock(&lp->uart->lock);
-			return ret;
-		}
-	}
-#endif
-
-#if IS_REACHABLE(CONFIG_SPI)
-	mutex_lock(&lp->spi_lock);
-	ret = esp32s31_lp_spi_release(lp);
-	if (ret)
-		goto unlock_spi;
-#endif
 	mutex_lock(&lp->rpc_lock);
 	mutex_lock(&lp->user_tx_lock);
 	spin_lock_irqsave(&lp->tx_state_lock, flags);
@@ -1568,14 +675,6 @@ static int esp32s31_lp_detach(struct rproc *rproc)
 		synchronize_irq(lp->irq);
 	mutex_unlock(&lp->user_tx_lock);
 	mutex_unlock(&lp->rpc_lock);
-#if IS_REACHABLE(CONFIG_SPI)
-unlock_spi:
-	mutex_unlock(&lp->spi_lock);
-#endif
-#if IS_ENABLED(CONFIG_TTY)
-	if (lp->uart)
-		mutex_unlock(&lp->uart->lock);
-#endif
 	return ret;
 }
 
@@ -1652,63 +751,12 @@ static __poll_t esp32s31_lp_poll(struct file *file, poll_table *wait)
 	return mask;
 }
 
-static long esp32s31_lp_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	struct esp32s31_lp *lp = file->private_data;
-	void __user *user = (void __user *)arg;
-	struct s31_lp_rpc_slot request = {
-		.operation = S31_LP_RPC_GDMA,
-	};
-	struct esp32s31_lp_gdma_copy copy;
-	u32 capacity;
-	int ret;
-
-	static_assert(sizeof(copy.data) == sizeof(request.data));
-
-	switch (cmd) {
-	case ESP32S31_LP_IOC_GDMA_INFO:
-		request.args[0] = S31_LP_GDMA_INFO;
-		ret = esp32s31_lp_peripheral_rpc(lp, &request);
-		if (ret)
-			return ret;
-		capacity = request.args[1];
-		if (!capacity || capacity > sizeof(request.data))
-			return -EPROTO;
-		return put_user(capacity, (__u32 __user *)user);
-
-	case ESP32S31_LP_IOC_GDMA_COPY:
-		if (!(file->f_mode & FMODE_WRITE))
-			return -EBADF;
-		if (copy_from_user(&copy, user, sizeof(copy)))
-			return -EFAULT;
-		if (copy.reserved || !copy.length || copy.length > sizeof(copy.data))
-			return -EINVAL;
-
-		request.args[0] = S31_LP_GDMA_COPY;
-		request.input_len = copy.length;
-		request.output_len = copy.length;
-		memcpy(request.data, copy.data, copy.length);
-		ret = esp32s31_lp_peripheral_rpc(lp, &request);
-		if (ret)
-			return ret;
-		if (request.output_len != copy.length)
-			return -EPROTO;
-		memcpy(copy.data, request.data, copy.length);
-		return copy_to_user(user, &copy, sizeof(copy)) ? -EFAULT : 0;
-
-	default:
-		return -ENOTTY;
-	}
-}
-
 static const struct file_operations esp32s31_lp_fops = {
 	.owner = THIS_MODULE,
 	.open = esp32s31_lp_open,
 	.read = esp32s31_lp_read,
 	.write = esp32s31_lp_write,
 	.poll = esp32s31_lp_poll,
-	.unlocked_ioctl = esp32s31_lp_ioctl,
-	.compat_ioctl = compat_ptr_ioctl,
 	.llseek = noop_llseek,
 };
 
@@ -1757,20 +805,6 @@ static ssize_t tx_message_store(struct device *dev,
 	return ret ? ret : count;
 }
 static DEVICE_ATTR_WO(tx_message);
-
-static ssize_t rpc_capabilities_show(struct device *dev,
-				     struct device_attribute *attr, char *buf)
-{
-	struct esp32s31_lp *lp = dev_get_drvdata(dev);
-	struct s31_lp_rpc_slot request = { .operation = S31_LP_RPC_CAPABILITIES };
-	int ret = esp32s31_lp_peripheral_rpc(lp, &request);
-
-	if (ret)
-		return ret;
-	return sysfs_emit(buf, "version=%u services=0x%08x\n",
-			  S31_LP_RPC_VERSION, request.args[0]);
-}
-static DEVICE_ATTR_RO(rpc_capabilities);
 
 static ssize_t ping_show(struct device *dev, struct device_attribute *attr,
 			 char *buffer)
@@ -2042,7 +1076,6 @@ static struct attribute *esp32s31_lp_attrs[] = {
 	&dev_attr_last_message.attr,
 	&dev_attr_mailbox_stats.attr,
 	&dev_attr_tx_message.attr,
-	&dev_attr_rpc_capabilities.attr,
 	&dev_attr_ping.attr,
 	&dev_attr_sleep_test.attr,
 	&dev_attr_gpio_test.attr,
@@ -2190,34 +1223,11 @@ static int esp32s31_lp_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-#if IS_REACHABLE(CONFIG_I2C)
-	ret = devm_add_action_or_reset(dev, esp32s31_lp_del_i2c, lp);
-	if (ret)
-		return ret;
-#endif
-
-#if IS_REACHABLE(CONFIG_SPI)
-	mutex_init(&lp->spi_lock);
-	ret = devm_add_action_or_reset(dev, esp32s31_lp_del_spi, lp);
-	if (ret)
-		return ret;
-#endif
-
-#if IS_ENABLED(CONFIG_TTY)
-	mutex_init(&lp->uart_lock);
-#endif
-
 	rproc->state = RPROC_DETACHED;
 	rproc->auto_boot = true;
 	ret = devm_rproc_add(dev, rproc);
 	if (ret)
 		return ret;
-
-#if IS_ENABLED(CONFIG_TTY)
-	ret = devm_add_action_or_reset(dev, esp32s31_lp_del_uart, lp);
-	if (ret)
-		return ret;
-#endif
 
 	if (cmpxchg(&esp32s31_lp_sleep_owner, NULL, lp))
 		return dev_err_probe(dev, -EBUSY,
