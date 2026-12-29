@@ -50,7 +50,6 @@ dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-usb-device.dtbo
 dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-radio-wifi.dtbo
 dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-radio-bluetooth.dtbo
 dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-radio-combo.dtbo
-dtb-$(CONFIG_ARCH_ESPRESSIF) += esp32s31-overlay-lp.dtbo
 
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-waveshare-pico.dtb
 DTC_FLAGS_esp32p4-waveshare-pico := -@
@@ -68,9 +67,6 @@ dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-uart4.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-gpspi2.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-gpspi3.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-i2c0.dtbo
-dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-lp-i2c.dtbo
-dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-lp-uart.dtbo
-dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-lp-spi.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-i2s1.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-i2s2.dtbo
 dtb-$(CONFIG_ESP32P4_MMU) += esp32p4-overlay-parlio.dtbo

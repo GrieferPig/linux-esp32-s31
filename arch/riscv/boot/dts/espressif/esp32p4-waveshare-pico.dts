@@ -236,9 +236,6 @@
 	status = "okay";
 };
 
-&p4_adc {
-	status = "okay";
-};
 
 &tsens {
 	status = "okay";

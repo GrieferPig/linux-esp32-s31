@@ -395,9 +395,6 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	status = "okay";
 };
 
-&p4_adc {
-	status = "okay";
-};
 
 &tsens {
 	status = "okay";
