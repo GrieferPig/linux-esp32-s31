@@ -174,6 +174,7 @@ struct esp32_port {
 	struct clk *clk;
 	struct reset_control *rst;
 	bool irda_mode;
+	bool irq_wake;
 #if IS_ENABLED(CONFIG_SERIAL_ESP32_UHCI)
 	struct clk *uhci_clk;
 	struct reset_control *uhci_rst;
@@ -1414,26 +1415,18 @@ static struct console esp32_uart_console = {
 static void esp32_uart_earlycon_putchar(struct uart_port *port, u8 c)
 {
 	const struct esp32_uart_variant *variant = port_variant(port);
+	unsigned int guard = 100000;
+	u32 mask = variant->txfifo_cnt_mask;
+	unsigned int shift = __ffs(mask);
 
 	/*
-	 * Before timers are available the generic synchronous writer can wait
-	 * forever on jiffies when the transmitter is busy.  P4 earlycon needs
-	 * a bounded poll on the TX FIFO count and must not touch the clock
-	 * divider (U-Boot already programmed UART0 for the active revision).
+	 * Before timers are available, use a bounded TX FIFO poll on all
+	 * variants and leave the bootloader-configured clock divider intact.
 	 */
-	if (variant == &esp32p4_variant) {
-		unsigned int guard = 100000;
-		u32 mask = variant->txfifo_cnt_mask;
-		unsigned int shift = __ffs(mask);
-
-		while (guard-- &&
-		       ((readl(port->membase + UART_STATUS_REG) & mask) >> shift) >= 127)
-			cpu_relax();
-		writel(c, port->membase + UART_FIFO_REG);
-		return;
-	}
-
-	esp32_uart_put_char_sync(port, c);
+	while (guard-- &&
+	       ((readl(port->membase + UART_STATUS_REG) & mask) >> shift) >= 127)
+		cpu_relax();
+	writel(c, port->membase + UART_FIFO_REG);
 }
 
 static void esp32_uart_earlycon_write(struct console *con, const char *s,
@@ -1779,8 +1772,12 @@ static int esp32_uart_probe(struct platform_device *pdev)
 		if (variant->uhci_dma)
 			goto err_dma;
 #endif
+		return ret;
 	}
-	return ret;
+	device_set_wakeup_capable(&pdev->dev, true);
+	if (uart_console(port))
+		device_set_wakeup_enable(&pdev->dev, true);
+	return 0;
 
 err_port:
 #if IS_ENABLED(CONFIG_SERIAL_ESP32_UHCI)
@@ -1812,11 +1809,40 @@ static void esp32_uart_remove(struct platform_device *pdev)
 #endif
 }
 
+static int esp32_uart_suspend(struct device *dev)
+{
+	struct uart_port *port = dev_get_drvdata(dev);
+	struct esp32_port *sport = container_of(port, struct esp32_port, port);
+
+	if (device_may_wakeup(dev) && port->irq > 0) {
+		sport->irq_wake = (enable_irq_wake(port->irq) == 0);
+		return 0;
+	}
+	return uart_suspend_port(&esp32_uart_reg, port);
+}
+
+static int esp32_uart_resume(struct device *dev)
+{
+	struct uart_port *port = dev_get_drvdata(dev);
+	struct esp32_port *sport = container_of(port, struct esp32_port, port);
+
+	if (sport->irq_wake) {
+		disable_irq_wake(port->irq);
+		sport->irq_wake = false;
+		return 0;
+	}
+	return uart_resume_port(&esp32_uart_reg, port);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(esp32_uart_pm_ops,
+				esp32_uart_suspend, esp32_uart_resume);
+
 static struct platform_driver esp32_uart_driver = {
 	.probe		= esp32_uart_probe,
 	.remove		= esp32_uart_remove,
 	.driver		= {
 		.name	= DRIVER_NAME,
+		.pm	= pm_sleep_ptr(&esp32_uart_pm_ops),
 		.of_match_table	= esp32_uart_dt_ids,
 	},
 };
