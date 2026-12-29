@@ -370,6 +370,13 @@ config TOUCHSCREEN_EXC3000
 	  To compile this driver as a module, choose M here: the
 	  module will be called exc3000.
 
+config TOUCHSCREEN_ESP32S31_LCD
+	tristate "ESP32-S31 shared-pin resistive LCD touchscreen"
+	depends on OF && IIO && INPUT_TOUCHSCREEN && SOC_ESP32S31
+	help
+	  Standalone polled ADC/pinctrl resistive touchscreen driver split out
+	  from the ESP32-S31 Intel 8080 ILI9341 LCD driver.
+
 config TOUCHSCREEN_FUJITSU
 	tristate "Fujitsu serial touchscreen"
 	select SERIO
