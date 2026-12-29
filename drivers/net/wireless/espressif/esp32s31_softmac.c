@@ -928,11 +928,11 @@ static void sm_napi_status(struct s31_sm *sm, struct sk_buff *skb)
  struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
  unsigned int rate = (unsigned long)info->status.status_driver_data[0];
  if (sm_tx_rate_is_he(rate)) {
-  pr_info_once("esp32s31-softmac: HE TX completion MCS%u GI1.6\n", rate & 15);
+  pr_info_once("esp32s31-softmac: HE TX completion MCS%u GI0.8\n", rate & 15);
   struct ieee80211_rate_status rs = {
    .rate_idx = { .flags = RATE_INFO_FLAGS_HE_MCS, .mcs = rate & 15,
                  .nss = 1, .bw = RATE_INFO_BW_20,
-                 .he_gi = NL80211_RATE_INFO_HE_GI_1_6 },
+                 .he_gi = NL80211_RATE_INFO_HE_GI_0_8 },
    .try_count = info->status.rates[0].count,
   };
   struct ieee80211_tx_status st = {
