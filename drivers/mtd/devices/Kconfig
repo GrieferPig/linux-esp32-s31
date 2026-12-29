@@ -3,6 +3,9 @@ menu "Self-contained MTD device drivers"
 	depends on MTD!=n
 	depends on HAS_IOMEM
 
+config MTD_ESPRESSIF_FLASH
+	def_bool MTD_ESP32S31_FLASH || MTD_ESP32P4_FLASH
+
 config MTD_ESP32S31_FLASH
 	bool "Espressif ESP32-S31 flash XIP window"
 	depends on SOC_ESP32S31 && OF

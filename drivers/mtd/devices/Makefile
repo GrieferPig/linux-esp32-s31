@@ -19,8 +19,7 @@ obj-$(CONFIG_MTD_BCM47XXSFLASH)	+= bcm47xxsflash.o
 obj-$(CONFIG_MTD_ST_SPI_FSM)    += st_spi_fsm.o
 obj-$(CONFIG_MTD_POWERNV_FLASH)	+= powernv_flash.o
 obj-$(CONFIG_MTD_INTEL_DG)	+= mtd_intel_dg.o
-obj-$(CONFIG_MTD_ESP32S31_FLASH)	+= esp32s31_flash.o
-obj-$(CONFIG_MTD_ESP32P4_FLASH)		+= esp32p4_flash.o
+obj-$(CONFIG_MTD_ESPRESSIF_FLASH)	+= espressif-flash.o
 
 
 CFLAGS_docg3.o			+= -I$(src)
@@ -44,5 +43,5 @@ OBJCOPYFLAGS_p4-ram-worker.bin := -O binary
 $(obj)/p4-ram-worker.bin: $(obj)/p4-ram-worker.elf FORCE
 	$(call if_changed,objcopy)
 
-$(obj)/esp32p4_flash.o: $(obj)/p4-ram-worker.bin
+$(obj)/espressif-flash.o: $(obj)/p4-ram-worker.bin
 endif
