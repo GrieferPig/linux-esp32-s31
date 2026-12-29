@@ -3106,112 +3106,124 @@ static void s31_radio_wifi_tx_batch_close(bool *open)
 
 static void s31_radio_wifi_process_tx(void)
 {
+	unsigned int budget = S31_WIFI_TX_BATCH_MAX;
+	bool consumed = false, batch_open = false;
 
- unsigned int budget = S31_WIFI_TX_BATCH_MAX;
- bool consumed = false, batch_open = false;
+	if (!s31_radio_wifi_tx_retry_ready())
+		return;
+	atomic_set(&s31_tx_credit_wait, 0);
+	while (budget-- &&
+	       /* Acquire the descriptor published by the producer. */
+	       s31_wifi_tx_tail != smp_load_acquire(&s31_wifi_tx_head)) {
+		struct s31_wifi_frame *frame = &s31_wifi_tx[s31_wifi_tx_tail];
+		unsigned int generation[S31_TX_CREDIT_COUNT], resource, i;
+		u32 pool_generation;
 
- if (!s31_radio_wifi_tx_retry_ready())
-  return;
- atomic_set(&s31_tx_credit_wait, 0);
- while (budget-- && s31_wifi_tx_tail != smp_load_acquire(&s31_wifi_tx_head)) {
-  struct s31_wifi_frame *frame = &s31_wifi_tx[s31_wifi_tx_tail];
-  unsigned int generation[S31_TX_CREDIT_COUNT], resource, i;
-  u32 pool_generation;
+		int ret;
 
-  int ret;
+		if (READ_ONCE(frame->cancel_requested)) {
+			struct s31_softmac_tx_status status = {
+				.cookie = frame->view.header.cookie
+			};
 
-  if (READ_ONCE(frame->cancel_requested)) {
-   struct s31_softmac_tx_status status = { .cookie = frame->view.header.cookie };
+			if (frame->interface == S31_WIFI_IF_SOFTMAC_TX_VIEW)
+				s31_radio_wifi_receive_aux(
+					S31_WIFI_IF_TX_STATUS,
+					(const u8 *)&status, sizeof(status), 0,
+					0);
+			goto consume_source;
+		}
 
-   if (frame->interface == S31_WIFI_IF_SOFTMAC_TX_VIEW)
-    s31_radio_wifi_receive_aux(S31_WIFI_IF_TX_STATUS, (const u8 *)&status,
-                               sizeof(status), 0, 0);
-   goto consume_source;
-  }
+		for (i = 0; i < S31_TX_CREDIT_COUNT; i++)
+			generation[i] = atomic_read(&s31_tx_credit_sequence[i]);
+		pool_generation = s31_radio_tx_pool_generation();
+		WRITE_ONCE(s31_tx_attempt_owner, current);
 
-  for (i = 0; i < S31_TX_CREDIT_COUNT; i++)
-   generation[i] = atomic_read(&s31_tx_credit_sequence[i]);
-  pool_generation = s31_radio_tx_pool_generation();
-  WRITE_ONCE(s31_tx_attempt_owner, current);
+		ret = 0;
+		if ((frame->interface == S31_WIFI_IF_STA ||
+		     frame->interface == S31_WIFI_IF_AP ||
+		     frame->interface == S31_WIFI_IF_SOFTMAC_TX_VIEW) &&
+		    !batch_open) {
+			ret = s31_radio_wifi_try_send_interface(
+				S31_WIFI_IF_TX_BATCH_BEGIN, NULL, 0);
+			if (!ret)
+				batch_open = true;
+		} else if (frame->interface != S31_WIFI_IF_STA &&
+			   frame->interface != S31_WIFI_IF_AP &&
+			   frame->interface != S31_WIFI_IF_SOFTMAC_TX_VIEW) {
+			s31_radio_wifi_tx_batch_close(&batch_open);
+		}
+		if (!ret) {
+			ret = s31_radio_wifi_try_send_interface(
+				frame->interface,
+				frame->interface ==
+						S31_WIFI_IF_SOFTMAC_TX_VIEW ?
+					frame->data :
+					frame->skb->data,
+				frame->length);
+		}
 
-  ret = 0;
-  if ((frame->interface == S31_WIFI_IF_STA || frame->interface == S31_WIFI_IF_AP ||
-       frame->interface == S31_WIFI_IF_SOFTMAC_TX_VIEW) &&
-      !batch_open) {
-   ret = s31_radio_wifi_try_send_interface(S31_WIFI_IF_TX_BATCH_BEGIN,
-                                          NULL, 0);
-   if (!ret) {
-    batch_open = true;
+		WRITE_ONCE(s31_tx_attempt_owner, NULL);
+		if (ret == S31_WIFI_TX_BATCH_CLOSED) {
+			/* PP owns this accepted frame. Its notification wait already ran with
+			 * the resource mutex released; the next frame starts a fresh scope.
+			 */
+			batch_open = false;
 
-   }
-  } else if (frame->interface != S31_WIFI_IF_STA && frame->interface != S31_WIFI_IF_AP &&
-             frame->interface != S31_WIFI_IF_SOFTMAC_TX_VIEW) {
-   s31_radio_wifi_tx_batch_close(&batch_open);
-  }
-  if (!ret) {
+			ret = 0;
+		}
+		if (ret == S31_WIFI_TX_RETRY_LOCK ||
+		    ret == S31_WIFI_TX_RETRY_FLIGHT || ret == -EAGAIN ||
+		    ret == 257) {
+			s31_radio_wifi_tx_batch_close(&batch_open);
+			resource = ret == S31_WIFI_TX_RETRY_LOCK ?
+					   S31_TX_CREDIT_LOCK :
+				   ret == S31_WIFI_TX_RETRY_FLIGHT ?
+					   S31_TX_CREDIT_FLIGHT :
+					   S31_TX_CREDIT_BUFFER;
 
-   ret = s31_radio_wifi_try_send_interface(frame->interface,
-          frame->interface == S31_WIFI_IF_SOFTMAC_TX_VIEW ? frame->data : frame->skb->data,
-          frame->length);
-  }
-
-  WRITE_ONCE(s31_tx_attempt_owner, NULL);
-  if (ret == S31_WIFI_TX_BATCH_CLOSED) {
-   /* PP owns this accepted frame. Its notification wait already ran with
-    * the resource mutex released; the next frame starts a fresh scope. */
-   batch_open = false;
-
-   ret = 0;
-  }
-  if (ret == S31_WIFI_TX_RETRY_LOCK || ret == S31_WIFI_TX_RETRY_FLIGHT ||
-      ret == -EAGAIN || ret == 257) {
-   s31_radio_wifi_tx_batch_close(&batch_open);
-   resource = ret == S31_WIFI_TX_RETRY_LOCK ? S31_TX_CREDIT_LOCK :
-              ret == S31_WIFI_TX_RETRY_FLIGHT ? S31_TX_CREDIT_FLIGHT : S31_TX_CREDIT_BUFFER;
-
-   /* Sample before the allocation attempt, publish before interest, then
-    * recheck: returns before publication need no separate wake edge. */
-   WRITE_ONCE(s31_tx_pool_wait_generation, pool_generation);
-   s31_radio_wifi_tx_wait_publish(resource, generation[resource]);
-   s31_radio_wifi_tx_wait_recheck(resource, generation[resource]);
-   if (consumed)
-    wake_up_all(&s31_wifi_tx_source_wait);
-   return;
-  }
-  if (ret) {
-
-   pr_warn_ratelimited("esp32s31-radio: dropping Wi-Fi TX frame: %d\n", ret);
-  }
+			/* Sample before the allocation attempt, publish before interest, then
+			 * recheck: returns before publication need no separate wake edge.
+			 */
+			WRITE_ONCE(s31_tx_pool_wait_generation,
+				   pool_generation);
+			s31_radio_wifi_tx_wait_publish(resource,
+						       generation[resource]);
+			s31_radio_wifi_tx_wait_recheck(resource,
+						       generation[resource]);
+			if (consumed)
+				wake_up_all(&s31_wifi_tx_source_wait);
+			return;
+		}
+		if (ret) {
+			pr_warn_ratelimited(
+				"esp32s31-radio: dropping Wi-Fi TX frame: %d\n",
+				ret);
+		}
 consume_source:
-  /* The final descriptor, never this source skb, passes to PP. Keep an
-   * independent skb reference even if NAPI status/timeout ran concurrently. */
-  {
+		{
+			struct sk_buff *skb = READ_ONCE(frame->skb);
+			unsigned long flags;
 
-   struct sk_buff *skb;
-   unsigned long flags;
-   /* Cold cancellation scans never dereference an unretained skb. Once
-    * this publication removes the source, payload reads have finished. */
-   skb = READ_ONCE(frame->skb);
-   if (skb)
-    consume_skb(skb);
-   /* Publish drain acknowledgement after the independent reference has
-    * actually been released. Cold scanners inspect only metadata/token,
-    * never the skb; the slot cannot be reused before tail publication. */
-   spin_lock_irqsave(&s31_wifi_tx_lock, flags);
-   frame->skb = NULL;
-   smp_store_release(&s31_wifi_tx_tail,
-                    (s31_wifi_tx_tail + 1) % S31_WIFI_TX_SLOTS);
-   if (s31_wifi_tx_space_waiting) {
-    s31_wifi_tx_space_waiting = false;
-    s31_wifi_tx_space_ready = true;
-   }
-   spin_unlock_irqrestore(&s31_wifi_tx_lock, flags);
-   consumed = true;
-  }
- }
- s31_radio_wifi_tx_batch_close(&batch_open);
- if (consumed)
-  wake_up_all(&s31_wifi_tx_source_wait);
+			if (skb)
+				consume_skb(skb);
+			spin_lock_irqsave(&s31_wifi_tx_lock, flags);
+			frame->skb = NULL;
+			/* Publish slot reuse only after releasing the source reference. */
+			smp_store_release(&s31_wifi_tx_tail,
+					  (s31_wifi_tx_tail + 1) %
+						  S31_WIFI_TX_SLOTS);
+			if (s31_wifi_tx_space_waiting) {
+				s31_wifi_tx_space_waiting = false;
+				s31_wifi_tx_space_ready = true;
+			}
+			spin_unlock_irqrestore(&s31_wifi_tx_lock, flags);
+			consumed = true;
+		}
+	}
+	s31_radio_wifi_tx_batch_close(&batch_open);
+	if (consumed)
+		wake_up_all(&s31_wifi_tx_source_wait);
 }
 
 static bool s31_radio_wifi_tx_pending(void)
