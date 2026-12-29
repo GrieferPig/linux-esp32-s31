@@ -75,7 +75,9 @@ properties:
   cam-avdd3-supply: true
   cam0-supply: true
   cam1-supply: true
-  focus-supply: true
+  focus-supply:
+    description: the rear camera's lens actuator, on the boards whose
+      autofocus has its own supply
   sphere-svdd-supply: true
 
   rear-shutdown-gpios:
@@ -147,7 +149,6 @@ allOf:
             - const: sens0
             - const: sens1
         cam-avdd3-supply: false
-        focus-supply: false
         sphere-svdd-supply: false
         tele-shutdown-gpios: false
         iommus:
@@ -166,6 +167,17 @@ allOf:
     then:
       properties:
         cam1-supply: false
+  - if:
+      properties:
+        compatible:
+          enum:
+            - apple,s5l8960x-isp
+            - apple,s8001-isp
+            - apple,t7000-isp
+            - apple,t7001-isp
+    then:
+      properties:
+        focus-supply: false
   - if:
       properties:
         compatible:
