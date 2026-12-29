@@ -165,6 +165,7 @@ struct s31_sm {
  bool scanning, associated, connecting;
 	u8 bssid[ETH_ALEN];
 	u8 rx_ba_tid[4];
+	u8 rx_ba_peer[4][ETH_ALEN];
 	u8 rx_ba_mask;
 	u8 tx_key_generation;
 	u8 tkip_generation;
@@ -2476,7 +2477,9 @@ static int sm_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (p->action != IEEE80211_AMPDU_RX_START && p->action != IEEE80211_AMPDU_RX_STOP)
 		return sm_tx_ba_action(sm, vif, p);
 	for (slot = 0; slot < 4; slot++)
-		if ((sm->rx_ba_mask & BIT(slot)) && sm->rx_ba_tid[slot] == p->tid) break;
+		if ((sm->rx_ba_mask & BIT(slot)) && sm->rx_ba_tid[slot] == p->tid &&
+		    ether_addr_equal(sm->rx_ba_peer[slot], p->sta->addr))
+			break;
 	if (p->action == IEEE80211_AMPDU_RX_STOP && slot == 4) return 0;
 	if (p->action == IEEE80211_AMPDU_RX_START && slot == 4)
 		for (slot = 0; slot < 4; slot++) if (!(sm->rx_ba_mask & BIT(slot))) break;
@@ -2486,8 +2489,13 @@ static int sm_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	memcpy(ctl.mac, p->sta->addr, ETH_ALEN);
 	ret = esp32s31_radio_wifi_control(&ctl);
 	if (!ret) {
-		if (p->action == IEEE80211_AMPDU_RX_START) { sm->rx_ba_mask |= BIT(slot); sm->rx_ba_tid[slot] = p->tid; }
-		else sm->rx_ba_mask &= ~BIT(slot);
+		if (p->action == IEEE80211_AMPDU_RX_START) {
+			sm->rx_ba_mask |= BIT(slot);
+			sm->rx_ba_tid[slot] = p->tid;
+			ether_addr_copy(sm->rx_ba_peer[slot], p->sta->addr);
+		} else {
+			sm->rx_ba_mask &= ~BIT(slot);
+		}
 	}
 
 	return ret;
