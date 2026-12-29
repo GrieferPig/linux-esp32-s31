@@ -234,6 +234,7 @@ void task_work_run(void)
 	}
 }
 
+#if defined(CONFIG_ESP32S31_COPROC_CONTEXT) || defined(CONFIG_ESP32S31_RADIO_SMODE)
 /* An exit callback has exactly one executor: the target's exit continuation
  * or its task_work safe point after a request. pi_lock serializes transfer
  * against exit detachment, never callback execution. */
@@ -364,3 +365,4 @@ void task_exit_work_run(void)
   cond_resched();
  }
 }
+#endif

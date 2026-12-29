@@ -1208,10 +1208,12 @@ struct task_struct {
 	unsigned int			sas_ss_flags;
 
 	struct callback_head		*task_works;
+#if defined(CONFIG_ESP32S31_COPROC_CONTEXT) || defined(CONFIG_ESP32S31_RADIO_SMODE)
 	struct callback_head		*task_exit_works;
 	/* Only the running owner may add finite guards during exit delivery. */
 	struct task_exit_work		*task_exit_work_active;
 	bool				task_exit_work_closing;
+#endif
 
 #ifdef CONFIG_AUDIT
 #ifdef CONFIG_AUDITSYSCALL

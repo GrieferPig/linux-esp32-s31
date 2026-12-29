@@ -3295,7 +3295,7 @@ __acquires(&pool->lock)
 	if (worker->task) {
 		cond_resched();
 		/* Process targeted owner work with no pool lock or workfn frame. */
-		if (task_work_pending(current))
+		if (IS_ENABLED(CONFIG_ESP32S31_RADIO_SMODE) && task_work_pending(current))
 			task_work_run();
 	}
 
@@ -3381,7 +3381,7 @@ static int worker_thread(void *__worker)
 	/* tell the scheduler that this is a workqueue worker */
 	set_pf_worker(true);
 woke_up:
-	if (task_work_pending(current))
+	if (IS_ENABLED(CONFIG_ESP32S31_RADIO_SMODE) && task_work_pending(current))
 		task_work_run();
 	raw_spin_lock_irq(&pool->lock);
 
@@ -3447,7 +3447,7 @@ sleep:
 	raw_spin_unlock_irq(&pool->lock);
 	/* Publish TASK_IDLE first, then check: a concurrent request either is
 	 * observed here or wakes the published sleeper. No lost request. */
-	if (task_work_pending(current)) {
+	if (IS_ENABLED(CONFIG_ESP32S31_RADIO_SMODE) && task_work_pending(current)) {
 		__set_current_state(TASK_RUNNING);
 		task_work_run();
 	} else {

@@ -2285,9 +2285,11 @@ __latent_entropy struct task_struct *copy_process(
 
 	p->pdeath_signal = 0;
 	p->task_works = NULL;
+#if defined(CONFIG_ESP32S31_COPROC_CONTEXT) || defined(CONFIG_ESP32S31_RADIO_SMODE)
 	p->task_exit_works = NULL;
 	p->task_exit_work_active = NULL;
 	p->task_exit_work_closing = false;
+#endif
 	clear_posix_cputimers_work(p);
 
 #ifdef CONFIG_KRETPROBES

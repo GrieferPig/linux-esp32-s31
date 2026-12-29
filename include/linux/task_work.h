@@ -36,6 +36,7 @@ struct callback_head *task_work_cancel_func(struct task_struct *, task_work_func
 bool task_work_cancel(struct task_struct *task, struct callback_head *cb);
 void task_work_run(void);
 
+#if defined(CONFIG_ESP32S31_COPROC_CONTEXT) || defined(CONFIG_ESP32S31_RADIO_SMODE)
 /* Owner-thread callbacks retained until exit or explicitly requested at a
  * task_work safe point. The object must live until done; completion happens
  * in generic kernel code AFTER func returns, allowing module teardown to
@@ -56,6 +57,9 @@ int task_exit_work_request(struct task_struct *task, struct task_exit_work *work
  * invocation before calling; generic completion follows callback return. */
 int task_exit_work_finish_current(struct task_exit_work *work);
 void task_exit_work_run(void);
+#else
+static inline void task_exit_work_run(void) { }
+#endif
 
 static inline void exit_task_work(struct task_struct *task)
 {
