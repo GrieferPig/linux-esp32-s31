@@ -25,6 +25,7 @@
 #include <linux/reset-controller.h>
 #include <linux/slab.h>
 #include <linux/spinlock.h>
+#include <linux/stop_machine.h>
 
 #include <dt-bindings/clock/esp32p4-peripheral-clock.h>
 
@@ -81,6 +82,10 @@
 #define CPU_CLK_STATUS0		0xe0
 
 /* TRM ch.12 §12.5.1 HP_SYS_CLKRST_ROOT_CLK_CTRL0..3 & CPU_CLK_STATUS0 */
+#define SOC_CLK_DIV_UPDATE	BIT(4)
+#define CPU_DIV_NUM		GENMASK(12, 5)
+#define CPU_DIV_N		GENMASK(20, 13)
+#define CPU_DIV_D		GENMASK(28, 21)
 #define CPU_DIV_NUM_CUR		GENMASK(10, 3)
 #define CPU_DIV_N_CUR		GENMASK(18, 11)
 #define CPU_DIV_D_CUR		GENMASK(26, 19)
@@ -2194,6 +2199,232 @@ static const struct clk_ops p4_soc_clk_ops = {
 	.recalc_rate = p4_soc_rate,
 };
 
+/*
+ * ESP32-P4 dynamic CPU/MEM/SYS/APB operating points (ESP-IDF rtc_clk.c).
+ * Constraints: MEM_CLK <= 200 MHz, APB_CLK <= 100 MHz, mem_div <= 2.
+ * CPLL stays enabled across XTAL transitions so switching back is instant.
+ */
+struct p4_cpu_rate {
+	unsigned long rate;
+	u8 src;		/* 0 = XTAL (40 MHz), 1 = CPLL (360/400 MHz) */
+	u8 cpu_div;
+	u8 mem_div;
+	u8 sys_div;
+	u8 apb_div;
+};
+
+static const struct p4_cpu_rate p4_cpu_rates_360[] = {
+	{  90000000UL, 1, 4, 1, 1, 1 },
+	{ 180000000UL, 1, 2, 1, 1, 2 },
+	{ 360000000UL, 1, 1, 2, 1, 2 },
+};
+
+static const struct p4_cpu_rate p4_cpu_rates_400[] = {
+	{ 100000000UL, 1, 4, 1, 1, 1 },
+	{ 200000000UL, 1, 2, 1, 1, 2 },
+	{ 400000000UL, 1, 1, 2, 1, 2 },
+};
+
+static const struct p4_cpu_rate *p4_cpu_table(struct p4_cc *cc, size_t *count)
+{
+	if (cc->cpll_rate >= 380000000UL) {
+		*count = ARRAY_SIZE(p4_cpu_rates_400);
+		return p4_cpu_rates_400;
+	}
+	*count = ARRAY_SIZE(p4_cpu_rates_360);
+	return p4_cpu_rates_360;
+}
+
+static const struct p4_cpu_rate *p4_cpu_find_rate(struct p4_cc *cc,
+						  unsigned long rate)
+{
+	size_t i, count;
+	const struct p4_cpu_rate *tbl = p4_cpu_table(cc, &count);
+
+	for (i = 0; i < count; i++) {
+		if (tbl[i].rate == rate)
+			return &tbl[i];
+	}
+	return NULL;
+}
+
+static int p4_cpu_determine_rate(struct clk_hw *hw, struct clk_rate_request *req)
+{
+	struct p4_clk *clk = to_p4_clk(hw);
+	size_t i, count;
+	const struct p4_cpu_rate *tbl = p4_cpu_table(clk->cc, &count);
+	const struct p4_cpu_rate *best = &tbl[0];
+
+	for (i = 0; i < count; i++) {
+		if (tbl[i].rate <= req->rate)
+			best = &tbl[i];
+	}
+	req->rate = best->rate;
+	return 0;
+}
+
+struct p4_cpu_switch_args {
+	void __iomem *base;
+	void __iomem *lp_hp_clk;
+	const struct p4_cpu_rate *cfg;
+	unsigned long old_rate;
+	u32 old_src;
+};
+
+static inline void p4_rmw_raw(void __iomem *addr, u32 mask, u32 val)
+{
+	__raw_writel((__raw_readl(addr) & ~mask) | val, addr);
+}
+
+static inline int p4_bus_update_raw(void __iomem *base)
+{
+	int timeout;
+
+	asm volatile("fence iorw, iorw" ::: "memory");
+	__raw_writel(__raw_readl(base + ROOT_CLK0) | SOC_CLK_DIV_UPDATE,
+		     base + ROOT_CLK0);
+	asm volatile("fence iorw, iorw" ::: "memory");
+	for (timeout = 20000; timeout > 0; timeout--) {
+		if (!(__raw_readl(base + ROOT_CLK0) & SOC_CLK_DIV_UPDATE))
+			return 0;
+	}
+	return -ETIMEDOUT;
+}
+
+static int __section(".p4_sram.text") noinline p4_cpu_hw_switch(void *data)
+{
+	struct p4_cpu_switch_args *a = data;
+	void __iomem *base = a->base;
+	const struct p4_cpu_rate *cfg = a->cfg;
+	int ret = 0;
+
+	/*
+	 * Both harts are parked in stop_machine() with IRQs off and this code
+	 * executes from L2MEM SRAM so XIP/PSRAM/APB cannot be accessed while
+	 * root clock dividers or LP_HP_ROOT_SRC transition.
+	 */
+	if (cfg->src == 0) {
+		p4_rmw_raw(a->lp_hp_clk, LP_HP_ROOT_SRC,
+			   FIELD_PREP(LP_HP_ROOT_SRC, 0));
+		asm volatile("fence iorw, iorw" ::: "memory");
+		(void)__raw_readl(a->lp_hp_clk);
+		p4_rmw_raw(base + ROOT_CLK0,
+			   CPU_DIV_NUM | CPU_DIV_N | CPU_DIV_D,
+			   FIELD_PREP(CPU_DIV_NUM, cfg->cpu_div - 1));
+		p4_rmw_raw(base + ROOT_CLK1,
+			   MEM_DIV_NUM | MEM_DIV_N | MEM_DIV_D | SYS_DIV_NUM,
+			   FIELD_PREP(MEM_DIV_NUM, cfg->mem_div - 1) |
+			   FIELD_PREP(SYS_DIV_NUM, cfg->sys_div - 1));
+		p4_rmw_raw(base + ROOT_CLK2,
+			   SYS_DIV_N | SYS_DIV_D | APB_DIV_NUM | APB_DIV_N,
+			   FIELD_PREP(APB_DIV_NUM, cfg->apb_div - 1));
+		p4_rmw_raw(base + ROOT_CLK3, APB_DIV_D, 0);
+		ret = p4_bus_update_raw(base);
+	} else if (a->old_src != 1 || cfg->rate >= a->old_rate) {
+		/* Upscaling (or XTAL->CPLL): APB -> SYS -> MEM -> CPU. */
+		p4_rmw_raw(base + ROOT_CLK2, APB_DIV_NUM | APB_DIV_N,
+			   FIELD_PREP(APB_DIV_NUM, cfg->apb_div - 1));
+		p4_rmw_raw(base + ROOT_CLK3, APB_DIV_D, 0);
+		ret = p4_bus_update_raw(base);
+		if (!ret) {
+			p4_rmw_raw(base + ROOT_CLK1, SYS_DIV_NUM,
+				   FIELD_PREP(SYS_DIV_NUM, cfg->sys_div - 1));
+			p4_rmw_raw(base + ROOT_CLK2, SYS_DIV_N | SYS_DIV_D, 0);
+			ret = p4_bus_update_raw(base);
+		}
+		if (!ret) {
+			p4_rmw_raw(base + ROOT_CLK1,
+				   MEM_DIV_NUM | MEM_DIV_N | MEM_DIV_D,
+				   FIELD_PREP(MEM_DIV_NUM, cfg->mem_div - 1));
+			ret = p4_bus_update_raw(base);
+		}
+		if (!ret) {
+			p4_rmw_raw(base + ROOT_CLK0,
+				   CPU_DIV_NUM | CPU_DIV_N | CPU_DIV_D,
+				   FIELD_PREP(CPU_DIV_NUM, cfg->cpu_div - 1));
+			ret = p4_bus_update_raw(base);
+		}
+		if (!ret && a->old_src != 1) {
+			p4_rmw_raw(a->lp_hp_clk, LP_HP_ROOT_SRC,
+				   FIELD_PREP(LP_HP_ROOT_SRC, 1));
+			asm volatile("fence iorw, iorw" ::: "memory");
+			(void)__raw_readl(a->lp_hp_clk);
+		}
+	} else {
+		/* Downscaling on CPLL: CPU -> MEM -> SYS -> APB. */
+		p4_rmw_raw(base + ROOT_CLK0,
+			   CPU_DIV_NUM | CPU_DIV_N | CPU_DIV_D,
+			   FIELD_PREP(CPU_DIV_NUM, cfg->cpu_div - 1));
+		ret = p4_bus_update_raw(base);
+		if (!ret) {
+			p4_rmw_raw(base + ROOT_CLK1,
+				   MEM_DIV_NUM | MEM_DIV_N | MEM_DIV_D,
+				   FIELD_PREP(MEM_DIV_NUM, cfg->mem_div - 1));
+			ret = p4_bus_update_raw(base);
+		}
+		if (!ret) {
+			p4_rmw_raw(base + ROOT_CLK1, SYS_DIV_NUM,
+				   FIELD_PREP(SYS_DIV_NUM, cfg->sys_div - 1));
+			p4_rmw_raw(base + ROOT_CLK2, SYS_DIV_N | SYS_DIV_D, 0);
+			ret = p4_bus_update_raw(base);
+		}
+		if (!ret) {
+			p4_rmw_raw(base + ROOT_CLK2, APB_DIV_NUM | APB_DIV_N,
+				   FIELD_PREP(APB_DIV_NUM, cfg->apb_div - 1));
+			p4_rmw_raw(base + ROOT_CLK3, APB_DIV_D, 0);
+			ret = p4_bus_update_raw(base);
+		}
+	}
+	asm volatile("fence iorw, iorw" ::: "memory");
+	return ret;
+}
+
+static int p4_cpu_set_rate(struct clk_hw *hw, unsigned long rate,
+			   unsigned long parent_rate)
+{
+	struct p4_clk *clk = to_p4_clk(hw);
+	struct p4_cc *cc = clk->cc;
+	struct p4_cpu_switch_args args;
+	unsigned long old_parent_rate;
+
+	args.cfg = p4_cpu_find_rate(cc, rate);
+	if (!args.cfg)
+		return -EINVAL;
+
+	args.base = cc->base;
+	args.lp_hp_clk = cc->lp_hp_clk;
+	args.old_src = FIELD_GET(LP_HP_ROOT_SRC, readl(cc->lp_hp_clk));
+	old_parent_rate = (args.old_src == 1) ? cc->cpll_rate :
+			  (args.old_src == 2) ? RC_FAST_FREQ_HZ :
+			  clk_hw_get_rate(cc->xtal_hw);
+	args.old_rate = p4_soc_rate(hw, old_parent_rate);
+
+	return stop_machine(p4_cpu_hw_switch, &args, NULL);
+}
+
+static unsigned long p4_cpu_recalc_rate(struct clk_hw *hw,
+					unsigned long parent_rate)
+{
+	struct p4_clk *clk = to_p4_clk(hw);
+	struct p4_cc *cc = clk->cc;
+	u32 src = FIELD_GET(LP_HP_ROOT_SRC, readl(cc->lp_hp_clk));
+	unsigned long root = (src == 1) ? cc->cpll_rate :
+			     (src == 2) ? RC_FAST_FREQ_HZ :
+			     clk_hw_get_rate(cc->xtal_hw);
+	u32 s = readl(cc->base + CPU_CLK_STATUS0);
+
+	return p4_frac_div_rate(root, FIELD_GET(CPU_DIV_NUM_CUR, s),
+				FIELD_GET(CPU_DIV_N_CUR, s),
+				FIELD_GET(CPU_DIV_D_CUR, s));
+}
+
+static const struct clk_ops p4_cpu_clk_ops = {
+	.is_enabled = p4_soc_is_enabled,
+	.recalc_rate = p4_cpu_recalc_rate,
+	.determine_rate = p4_cpu_determine_rate,
+	.set_rate = p4_cpu_set_rate,
+};
+
 static int p4_reset(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct p4_cc *cc = container_of(rcdev, struct p4_cc, reset);
@@ -2646,12 +2877,17 @@ static int p4_peripheral_probe(struct platform_device *pdev)
 	REG(ESP32P4_CLK_PLL_F12M,  "p4-pll-f12m",  &p4_pll_tap_ops, 0, h[ESP32P4_CLK_SPLL]);
 
 	/* HP & LP system/bus hierarchy (TRM §12.2.4.1 & §12.2.4.2). Always-on. */
-	REG(ESP32P4_CLK_HP_ROOT, "p4-hp-root", &p4_soc_clk_ops, CLK_IS_CRITICAL,
+	REG(ESP32P4_CLK_HP_ROOT, "p4-hp-root", &p4_soc_clk_ops,
+	    CLK_IS_CRITICAL | CLK_GET_RATE_NOCACHE,
 	    cc->xtal_hw, h[ESP32P4_CLK_CPLL], h[ESP32P4_CLK_RC_FAST]);
-	REG(ESP32P4_CLK_CPU, "p4-cpu", &p4_soc_clk_ops, CLK_IS_CRITICAL, h[ESP32P4_CLK_HP_ROOT]);
-	REG(ESP32P4_CLK_MEM, "p4-mem", &p4_soc_clk_ops, CLK_IS_CRITICAL, h[ESP32P4_CLK_CPU]);
-	REG(ESP32P4_CLK_SYS, "p4-sys", &p4_soc_clk_ops, CLK_IS_CRITICAL, h[ESP32P4_CLK_MEM]);
-	REG(ESP32P4_CLK_APB, "p4-apb", &p4_soc_clk_ops, CLK_IS_CRITICAL, h[ESP32P4_CLK_SYS]);
+	REG(ESP32P4_CLK_CPU, "p4-cpu", &p4_cpu_clk_ops,
+	    CLK_IS_CRITICAL | CLK_GET_RATE_NOCACHE, h[ESP32P4_CLK_HP_ROOT]);
+	REG(ESP32P4_CLK_MEM, "p4-mem", &p4_soc_clk_ops,
+	    CLK_IS_CRITICAL | CLK_GET_RATE_NOCACHE, h[ESP32P4_CLK_CPU]);
+	REG(ESP32P4_CLK_SYS, "p4-sys", &p4_soc_clk_ops,
+	    CLK_IS_CRITICAL | CLK_GET_RATE_NOCACHE, h[ESP32P4_CLK_MEM]);
+	REG(ESP32P4_CLK_APB, "p4-apb", &p4_soc_clk_ops,
+	    CLK_IS_CRITICAL | CLK_GET_RATE_NOCACHE, h[ESP32P4_CLK_SYS]);
 
 	REG(ESP32P4_CLK_LP_SLOW, "p4-lp-slow", &p4_soc_clk_ops, CLK_IS_CRITICAL,
 	    h[ESP32P4_CLK_RC_SLOW], NULL, h[ESP32P4_CLK_RC32K], NULL);
