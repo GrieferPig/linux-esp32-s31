@@ -36,6 +36,9 @@
 	aliases {
 		serial0 = &uart0;
 		serial3 = &uart3;
+		/* m1n1 copies the unit's touch calibration (ADT
+		 * multi-touch-calibration) into this node as apple,z2-cal-blob. */
+		touchscreen0 = &touchscreen;
 	};
 
 	chosen {
@@ -762,10 +765,13 @@
 			 * has one LDO, so hv and core are the same switch. The
 			 * driver insists on a clock; the 24 MHz reference is a
 			 * no-op stand-in (the real 32k clock is the PMU GPIO). */
-			touch@0 {
+			touchscreen: touch@0 {
 				compatible = "apple,z2-multitouch";
 				reg = <0>;
 				spi-max-frequency = <5000000>;
+				firmware-name = "J1.mtprops";
+				/* Z2F13's calibration slot, as iOS 9 loads it on the iPad 3. */
+				apple,calibration-address = <0x1000c000>;
 				hv-supply = <&touch_ldo>;
 				core-supply = <&touch_ldo>;
 				pmuclk-supply = <&touch_clk_en>;

@@ -15,3 +15,8 @@
 	compatible = "apple,j2ap", "apple,s5l8945x", "apple,s5l8940x", "apple,arm";
 	model = "Apple iPad (iPad3,2)";
 };
+
+/* Orchard's J2 firmware recipe installs the file under this board's name. */
+&touchscreen {
+	firmware-name = "J2.mtprops";
+};
