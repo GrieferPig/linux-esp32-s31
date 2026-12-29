@@ -36,10 +36,6 @@ static_assert(S31_SOFTMAC_PENDING &&
 
 static const bool sm_direct_status = true;
 
-/* Consume scheduled TXQs on the existing sole NAPI owner. No retained TXQ
- * pointer, extra worker, timer delay, or additional packet pool. */
-static const bool sm_txq_napi = true;
-
 static const bool sm_direct_tx = true;
 
 static unsigned int sm_data_tx_rate = 11;
@@ -459,11 +455,11 @@ out:
  return n;
 }
 
-/* The sole NAPI owner has consumed every metadata field before calling.
- * Publish all replacements and advance tail in one fence, so capture cannot
- * reuse a slot before status construction has finished. */
-static void __aligned(64) sm_finish_rx_batch(struct s31_sm *sm, struct sm_rx *rx,
-                               struct sk_buff **replacement, unsigned int n)
+/* Publish replacements together. NAPI owns the detached skbs and a
+ * private copy of the metadata after advancing the tail.
+ */
+static void __aligned(64) sm_finish_rx_batch(struct s31_sm *sm,
+					     struct sk_buff **replacement, unsigned int n)
 {
  unsigned long flags;
  unsigned int i, target;
@@ -959,232 +955,239 @@ static void sm_tx(struct ieee80211_hw *hw, struct ieee80211_tx_control *ctl,
  * Preserve undrained ACs at a gate/budget boundary, never poll an empty TXQ. */
 static int __aligned(64) sm_napi_txqs(struct s31_sm *sm, int budget)
 {
- struct ieee80211_hw *hw = sm->hw;
- struct ieee80211_txq *queue;
- unsigned long flags;
- unsigned int ac, count = 0;
- u8 ready;
- bool flush;
+	struct ieee80211_hw *hw = sm->hw;
+	struct ieee80211_txq *queue;
+	unsigned long flags;
+	unsigned int ac, count = 0;
+	u8 ready;
+	bool flush;
 
- spin_lock_irqsave(&sm->lock, flags);
- if (!sm->running || !sm->txq_pending_ac || sm->tx_gate_stopped || sm->tx_ba_flushing) {
-  spin_unlock_irqrestore(&sm->lock, flags);
-  return 0;
- }
- ready = sm->txq_pending_ac;
- sm->txq_pending_ac = 0;
- sm->txq_batch_users++;
+	spin_lock_irqsave(&sm->lock, flags);
+	if (!sm->running || !sm->txq_pending_ac || sm->tx_gate_stopped ||
+	    sm->tx_ba_flushing) {
+		spin_unlock_irqrestore(&sm->lock, flags);
+		return 0;
+	}
+	ready = sm->txq_pending_ac;
+	sm->txq_pending_ac = 0;
+	sm->txq_batch_users++;
 
- spin_unlock_irqrestore(&sm->lock, flags);
+	spin_unlock_irqrestore(&sm->lock, flags);
 
- rcu_read_lock();
- for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
-  if (!(ready & BIT(ac))) continue;
-  if (count == budget || READ_ONCE(sm->tx_gate_stopped) || READ_ONCE(sm->tx_ba_flushing)) break;
-  ieee80211_txq_schedule_start(hw, ac);
-  while (count < budget && (queue = ieee80211_next_txq(hw, ac))) {
-   struct ieee80211_tx_control ctl = { .sta = queue->sta };
-   struct sk_buff *skb;
-   while (count < budget && !READ_ONCE(sm->tx_gate_stopped) && !READ_ONCE(sm->tx_ba_flushing) &&
-          (skb = ieee80211_tx_dequeue(hw, queue))) {
-    sm_tx(hw, &ctl, skb);
-    count++;
-   }
-   ieee80211_return_txq(hw, queue, false);
-  }
-  ieee80211_txq_schedule_end(hw, ac);
-  if (count < budget && !READ_ONCE(sm->tx_gate_stopped) && !READ_ONCE(sm->tx_ba_flushing)) ready &= ~BIT(ac);
- }
- rcu_read_unlock();
+	rcu_read_lock();
+	for (ac = 0; ac < IEEE80211_NUM_ACS; ac++) {
+		if (!(ready & BIT(ac)))
+			continue;
+		if (count == budget || READ_ONCE(sm->tx_gate_stopped) ||
+		    READ_ONCE(sm->tx_ba_flushing))
+			break;
+		ieee80211_txq_schedule_start(hw, ac);
+		while (count < budget && (queue = ieee80211_next_txq(hw, ac))) {
+			struct ieee80211_tx_control ctl = { .sta = queue->sta };
+			struct sk_buff *skb;
 
- spin_lock_irqsave(&sm->lock, flags);
- sm->txq_batch_users--;
+			while (count < budget &&
+			       !READ_ONCE(sm->tx_gate_stopped) &&
+			       !READ_ONCE(sm->tx_ba_flushing) &&
+			       (skb = ieee80211_tx_dequeue(hw, queue))) {
+				sm_tx(hw, &ctl, skb);
+				count++;
+			}
+			ieee80211_return_txq(hw, queue, false);
+		}
+		ieee80211_txq_schedule_end(hw, ac);
+		if (count < budget && !READ_ONCE(sm->tx_gate_stopped) &&
+		    !READ_ONCE(sm->tx_ba_flushing))
+			ready &= ~BIT(ac);
+	}
+	rcu_read_unlock();
 
- /* Preserve ACs not visited before the gate/budget closed. They may not
-  * yet be marked DIRTY by dequeue. A full gate excludes these bits from
-  * NAPI readiness; real completion reopens it before the next drain. */
- if (sm->running) sm->txq_pending_ac |= ready;
- flush = !sm->txq_batch_users && sm->running && !skb_queue_empty(&sm->tx);
+	spin_lock_irqsave(&sm->lock, flags);
+	sm->txq_batch_users--;
 
- spin_unlock_irqrestore(&sm->lock, flags);
- if (flush) sm_flush_tx(sm);
+	/* Preserve ACs not visited before the gate/budget closed. They may not
+	 * yet be marked DIRTY by dequeue. A full gate excludes these bits from
+	 * NAPI readiness; real completion reopens it before the next drain.
+	 */
+	if (sm->running)
+		sm->txq_pending_ac |= ready;
+	flush = !sm->txq_batch_users && sm->running &&
+		!skb_queue_empty(&sm->tx);
 
- return count;
+	spin_unlock_irqrestore(&sm->lock, flags);
+	if (flush)
+		sm_submit_queued(sm);
+
+	return count;
 }
 
 /* Caller holds sm->lock. A full source ring sleeps until its consumption
- * notification; queued metadata alone must never keep NAPI busy polling. */
+ * notification; queued metadata alone must never keep NAPI busy polling.
+ */
 static bool sm_tx_batch_ready_locked(struct s31_sm *sm)
 {
- return sm->running && !sm->tx_ba_flushing && !sm->txq_batch_users &&
-        !skb_queue_empty(&sm->tx) &&
-        esp32s31_radio_wifi_tx_has_space();
+	return sm->running && !sm->tx_ba_flushing && !sm->txq_batch_users &&
+	       !skb_queue_empty(&sm->tx) && esp32s31_radio_wifi_tx_has_space();
+}
+
+/* Caller holds the RCU read lock for this batch. */
+static inline void sm_deliver_rx(struct s31_sm *sm, struct napi_struct *napi,
+				 struct sm_rx *rx)
+{
+	struct sk_buff *skb = rx->skb;
+	struct ieee80211_rx_status *status;
+	struct ieee80211_sta *sta;
+	struct ieee80211_hdr *hdr;
+
+	if (!skb)
+		return;
+	if (rx->tkip_token &&
+	    /* Pair with key publication and retirement during the ring delay. */
+	    rx->tkip_token != smp_load_acquire(&sm->tkip_tokens[rx->tkip_keyidx])) {
+		dev_kfree_skb_any(skb);
+		return;
+	}
+	status = IEEE80211_SKB_RXCB(skb);
+	memset(status, 0, sizeof(*status));
+	status->band = NL80211_BAND_2GHZ;
+	status->freq = ieee80211_channel_to_frequency(rx->channel, status->band);
+	status->signal = rx->signal;
+	sm_rx_status(status, rx);
+
+	hdr = (void *)skb->data;
+	sta = rcu_dereference(sm->rx_sta);
+	if (sta && (!ieee80211_is_data(hdr->frame_control) ||
+		    !ether_addr_equal(hdr->addr2, sta->addr)))
+		sta = NULL;
+	ieee80211_rx_napi(sm->hw, sta, skb, napi);
 }
 
 static int __aligned(64) sm_napi_poll(struct napi_struct *napi, int budget)
 {
+	struct s31_sm *sm = container_of(napi, struct s31_sm, napi);
 
- struct s31_sm *sm = container_of(napi, struct s31_sm, napi);
+	struct sm_pending status_batch[SM_NAPI_STATUS_BATCH];
+	struct sm_rx rx_batch[SM_NAPI_RX_BATCH];
+	struct sk_buff *replacement[SM_NAPI_RX_BATCH];
+	unsigned long flags;
+	int done = 0, rx_since_flush = 0;
 
- struct sm_pending status_batch[SM_NAPI_STATUS_BATCH];
- struct sm_rx rx_batch[SM_NAPI_RX_BATCH];
- struct sk_buff *replacement[SM_NAPI_RX_BATCH];
- struct sk_buff *deliver_skb[SM_NAPI_RX_BATCH];
- unsigned long flags;
- int done = 0, rx_since_flush = 0;
+	sm_refill_empty(sm, true);
+	if (!skb_queue_empty(&sm->tx))
+		sm_submit_queued(sm);
+	while (done < budget) {
+		struct sk_buff *skb;
+		unsigned int i, n;
 
- sm_refill_empty(sm, true);
- if (!skb_queue_empty(&sm->tx)) sm_submit_queued(sm);
- while (done < budget) {
-  struct sk_buff *skb;
-  unsigned int i, n;
+		n = sm_napi_take_status(sm, status_batch,
+					min_t(unsigned int,
+					      SM_NAPI_STATUS_BATCH,
+					      budget - done));
+		if (n) {
+			for (i = 0; i < n; i++)
+				sm_napi_status(sm, status_batch[i].skb);
 
-  n = sm_napi_take_status(sm, status_batch,
-                          min_t(unsigned int, SM_NAPI_STATUS_BATCH,
-                                budget - done));
-  if (n) {
-   for (i = 0; i < n; i++) {
-    sm_napi_status(sm, status_batch[i].skb);
-   }
-   sm_submit_queued(sm);
-   done += n;
-   continue;
-  }
-  skb = skb_dequeue(&sm->status_queue);
-  if (skb) {
-   sm_napi_status(sm, skb);
-   done++;
-   continue;
-  }
-  /* Avoid another driver-lock round trip on RX-only or gated iterations.
-   * The helper and completion recheck validate readiness under lock. */
-  if (sm_txq_napi && READ_ONCE(sm->txq_pending_ac) &&
-      !READ_ONCE(sm->tx_gate_stopped) && !READ_ONCE(sm->tx_ba_flushing)) {
-   int sent = sm_napi_txqs(sm, budget - done);
-   if (sent) { done += sent; if (done >= budget) break; }
-  }
-  if (!skb_queue_empty(&sm->tx)) sm_submit_queued(sm);
+			sm_submit_queued(sm);
+			done += n;
+			continue;
+		}
+		skb = skb_dequeue(&sm->status_queue);
+		if (skb) {
+			sm_napi_status(sm, skb);
+			done++;
+			continue;
+		}
+		/* Avoid another driver-lock round trip on RX-only or gated iterations.
+		 * The helper and completion recheck validate readiness under lock.
+		 */
+		if (READ_ONCE(sm->txq_pending_ac) &&
+		    !READ_ONCE(sm->tx_gate_stopped) &&
+		    !READ_ONCE(sm->tx_ba_flushing)) {
+			int sent = sm_napi_txqs(sm, budget - done);
 
-  /* Drain one run of owned RX slots per ring-lock round trip. Replacements
-   * are allocated outside the lock; the producer cannot overwrite the
-   * peeked slots while tail is still behind them. */
-  n = sm_napi_take_rx(sm, rx_batch,
-                      min_t(unsigned int, SM_NAPI_RX_BATCH,
-                            budget - done));
-  if (n) {
-   for (i = 0; i < n; i++) {
+			if (sent) {
+				done += sent;
+				if (done >= budget)
+					break;
+			}
+		}
+		if (!skb_queue_empty(&sm->tx))
+			sm_submit_queued(sm);
 
-    replacement[i] = sm_alloc_rx_skb(sm, true);
+		/* Drain one run of owned RX slots per ring-lock round trip. Replacements
+		 * are allocated outside the lock; the producer cannot overwrite the
+		 * peeked slots while tail is still behind them.
+		 */
+		n = sm_napi_take_rx(sm, rx_batch,
+				    min_t(unsigned int, SM_NAPI_RX_BATCH,
+					  budget - done));
+		if (n) {
+			for (i = 0; i < n; i++)
+				replacement[i] = sm_alloc_rx_skb(sm, true);
 
-   }
-   for (i = 0; i < n; i++) {
-    struct ieee80211_rx_status *status;
+			sm_finish_rx_batch(sm, replacement, n);
+			rcu_read_lock();
+			for (i = 0; i < n; i++)
+				sm_deliver_rx(sm, napi, &rx_batch[i]);
+			rcu_read_unlock();
 
-    skb = rx_batch[i].skb;
-    deliver_skb[i] = NULL;
-    if (!skb)
-     continue;
-    status = IEEE80211_SKB_RXCB(skb);
-    memset(status, 0, sizeof(*status));
-    status->band = NL80211_BAND_2GHZ;
-    status->freq = ieee80211_channel_to_frequency(rx_batch[i].channel,
-                                                  NL80211_BAND_2GHZ);
-    status->signal = rx_batch[i].signal;
-    sm_rx_status(status, &rx_batch[i]);
-    deliver_skb[i] = skb;
-   }
-   /* Free the producer slots before synchronous decrypt/stack processing. */
-   sm_finish_rx_batch(sm, rx_batch, replacement, n);
-   {
-    /* One RCU section for the run. mac80211's per-frame reorder/PN/
-     * decrypt, GRO and delivery semantics are unchanged. */
+			rx_since_flush += n;
+			if (READ_ONCE(sm_gro_batch) &&
+			    rx_since_flush >= READ_ONCE(sm_gro_batch)) {
+				gro_flush_normal(&napi->gro, false);
+				rx_since_flush = 0;
+			}
+			done += n;
+			continue;
+		}
 
-    rcu_read_lock();
-    for (i = 0; i < n; i++) {
-     struct ieee80211_sta *sta;
-     struct ieee80211_hdr *hdr;
+		spin_lock_irqsave(&sm->lock, flags);
+		if (!sm->running || sm->head == sm->tail) {
+			/* Service the idle request at the same ownership boundary as refill.
+			 * A request arriving after this check is caught by completion's locked
+			 * recheck below; it must not leave an already scheduled NAPI spinning.
+			 */
+			if (sm->rx_trim_pending) {
+				spin_unlock_irqrestore(&sm->lock, flags);
+				sm_trim_idle_rx_skbs(sm);
+				continue;
+			}
+			if (skb_queue_empty(&sm->status_queue) &&
+			    !sm_pending_status_ready_locked(sm) &&
+			    !sm_tx_batch_ready_locked(sm) &&
+			    !(sm->txq_pending_ac && !sm->tx_gate_stopped &&
+			      !sm->tx_ba_flushing)) {
+				spin_unlock_irqrestore(&sm->lock, flags);
+				/* Completion can flush GRO and generate TX; never hold sm->lock.
+				 * Recheck after completion so a producer racing SCHED clear cannot
+				 * lose the final wakeup. All delivery remains on this one NAPI.
+				 */
 
-     skb = deliver_skb[i];
-     if (!skb)
-      continue;
-     if (rx_batch[i].tkip_token &&
-         rx_batch[i].tkip_token !=
-         smp_load_acquire(&sm->tkip_tokens[rx_batch[i].tkip_keyidx])) {
-      dev_kfree_skb_any(skb);
-      continue;
-     }
-     hdr = (void *)skb->data;
-     /* The pre-RCU removal callback withdraws this hint before mac80211's
-      * grace period. Unknown senders retain normal mac80211 lookup. */
-     sta = rcu_dereference(sm->rx_sta);
-     if (!sta || !ieee80211_is_data(hdr->frame_control) ||
-         !ether_addr_equal(hdr->addr2, sta->addr)) sta = NULL;
-     {
-       ieee80211_rx_napi(sm->hw, sta, skb, napi);
-     }
-    }
-    rcu_read_unlock();
+				napi_complete_done(napi, done);
 
-   }
-   rx_since_flush += n;
-   if (READ_ONCE(sm_gro_batch) &&
-       rx_since_flush >= READ_ONCE(sm_gro_batch)) {
-    /* Same sole NAPI owner; no driver lock or RCU read section held. */
+				spin_lock_irqsave(&sm->lock, flags);
+				if (sm->running &&
+				    (sm->rx_trim_pending ||
+				     sm->head != sm->tail ||
+				     !skb_queue_empty(&sm->status_queue) ||
+				     sm_pending_status_ready_locked(sm) ||
+				     sm_tx_batch_ready_locked(sm) ||
+				     (sm->txq_pending_ac &&
+				      !sm->tx_gate_stopped &&
+				      !sm->tx_ba_flushing)))
+					napi_schedule(napi);
+				sm_idle_deadline_locked(sm);
+				spin_unlock_irqrestore(&sm->lock, flags);
 
-    {
-      napi_gro_flush(napi, false);
-      if (napi->gro.rx_count) {
-       netif_receive_skb_list(&napi->gro.rx_list);
-       INIT_LIST_HEAD(&napi->gro.rx_list);
-       napi->gro.rx_count = 0;
-      }
-    }
+				return done;
+			}
+			spin_unlock_irqrestore(&sm->lock, flags);
+			continue;
+		}
+		spin_unlock_irqrestore(&sm->lock, flags);
+	}
 
-    rx_since_flush = 0;
-   }
-   done += n;
-   continue;
-  }
-
-  spin_lock_irqsave(&sm->lock, flags);
-  if (!sm->running || sm->head == sm->tail) {
-   /* Service the idle request at the same ownership boundary as refill.
-    * A request arriving after this check is caught by completion's locked
-    * recheck below; it must not leave an already scheduled NAPI spinning. */
-   if (sm->rx_trim_pending) {
-    spin_unlock_irqrestore(&sm->lock, flags);
-    sm_trim_idle_rx_skbs(sm);
-    continue;
-   }
-   if (skb_queue_empty(&sm->status_queue) && !sm_pending_status_ready_locked(sm) &&
-       !sm_tx_batch_ready_locked(sm) &&
-       !(sm_txq_napi && sm->txq_pending_ac && !sm->tx_gate_stopped && !sm->tx_ba_flushing)) {
-    spin_unlock_irqrestore(&sm->lock, flags);
-    /* Completion can flush GRO and generate TX; never hold sm->lock.
-     * Recheck after completion so a producer racing SCHED clear cannot
-     * lose the final wakeup. All delivery remains on this one NAPI.
-     */
-
-    napi_complete_done(napi, done);
-
-    spin_lock_irqsave(&sm->lock, flags);
-    if (sm->running && (sm->rx_trim_pending || sm->head != sm->tail ||
-        !skb_queue_empty(&sm->status_queue) || sm_pending_status_ready_locked(sm) ||
-        sm_tx_batch_ready_locked(sm) ||
-        (sm_txq_napi && sm->txq_pending_ac && !sm->tx_gate_stopped && !sm->tx_ba_flushing)))
-     napi_schedule(napi);
-    sm_idle_deadline_locked(sm);
-    spin_unlock_irqrestore(&sm->lock, flags);
-
-    return done;
-   }
-   spin_unlock_irqrestore(&sm->lock, flags);
-   continue;
-  }
-  spin_unlock_irqrestore(&sm->lock, flags);
- }
-
- return done;
+	return done;
 }
 
 /* TX acceptance, watchdog rearm and stop all serialize on sm->lock. */
