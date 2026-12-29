@@ -13,11 +13,19 @@
 	#size-cells = <0>;
 
 	backlight@45 {
-		compatible = "raspberrypi,touch-display-2-backlight";
+		compatible = "raspberrypi,touchscreen-panel-regulator-v2";
 		reg = <0x45>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		#pwm-cells = <3>;
 	};
 };
 
-&p4_fb {
+&dsi {
 	status = "okay";
+
+	panel@0 {
+		compatible = "raspberrypi,dsi-5inch";
+		reg = <0>;
+	};
 };
