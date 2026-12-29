@@ -3,7 +3,7 @@
 / {
 	chosen {
 		espressif,chip-revision = <0x67>;
-		bootargs = "slub_max_order=0 console=ttyS0,115200n8 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
+		bootargs = "slub_max_order=0 earlycon console=ttyS0,115200n8 console=ttyGS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 
 	memory@48000000 {
@@ -58,20 +58,14 @@
 			};
 
 			partition@40000 {
-				label = "linux";
-				reg = <0x00040000 0x00800000>;
-				read-only;
-			};
-
-			partition@840000 {
 				label = "rootfs";
-				reg = <0x00840000 0x00640000>;
+				reg = <0x00040000 0x00e3c000>;
 				read-only;
 			};
 
-			partition@e80000 {
+			partition@e7c000 {
 				label = "dtb";
-				reg = <0x00e80000 0x0000c000>;
+				reg = <0x00e7c000 0x00010000>;
 				read-only;
 			};
 

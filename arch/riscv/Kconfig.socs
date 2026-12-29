@@ -127,10 +127,10 @@ config ESP32P4_XIP
 	  At entry, copy initialized writable sections to PSRAM and clear BSS.
 
 config ESP32P4_XIP_PHYS_ADDR
-	hex
+	hex "Physical address of ESP32-P4 XIP kernel"
 	depends on ESP32P4_XIP
-	# Linear NOR aperture at 0x40000000, Linux partition at offset 0x040000.
-	default 0x40040000
+	# Dedicated flash-MMU XIP window above the 1:1 16 MiB NOR aperture.
+	default 0x41000000
 
 config ESP32P4_HOT_SRAM
 	bool "Place hot ESP32-P4 MM/VFS/scheduler paths in HP L2MEM SRAM"
