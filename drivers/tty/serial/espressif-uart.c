@@ -26,8 +26,8 @@
 
 #define DRIVER_NAME	"esp32-uart"
 #define DEV_NAME	"ttyS"
-/* P4 has five HP UARTs and a separate LP UART. */
-#define UART_NR		(IS_ENABLED(CONFIG_SOC_ESP32P4) ? 6 : 4)
+/* P4 has five HP UARTs and S31 has four; LP UART is owned by the LP core. */
+#define UART_NR		5
 
 #define ESP32_UART_TX_FIFO_SIZE	127
 #define ESP32_UART_RX_FIFO_SIZE	127
@@ -200,13 +200,6 @@ struct esp32_port {
 #endif
 };
 
-/* P4 TRM ch.46 UART — LP_UART_STATUS FIFO counts and LP_UART_CONF1. */
-#define ESP32P4_LP_RXFIFO_CNT		GENMASK(7, 3)
-#define ESP32P4_LP_TXFIFO_CNT		GENMASK(23, 19)
-#define ESP32P4_LP_RXFIFO_THRHD_SHIFT	3
-#define ESP32P4_LP_TXFIFO_THRHD_SHIFT	11
-#define ESP32P4_LP_FIFO_SIZE		16
-
 struct esp32_uart_variant {
 	u32 clkdiv_mask;
 	u32 rxfifo_cnt_mask;
@@ -274,20 +267,6 @@ static const struct esp32_uart_variant esp32p4_variant = {
 	.rx_batch_threshold = 32,
 };
 
-static const struct esp32_uart_variant esp32p4_lp_variant = {
-	.clkdiv_mask = ESP32S3_UART_CLKDIV,
-	.rxfifo_cnt_mask = ESP32P4_LP_RXFIFO_CNT,
-	.txfifo_cnt_mask = ESP32P4_LP_TXFIFO_CNT,
-	.txfifo_empty_thrhd_shift = ESP32P4_LP_TXFIFO_THRHD_SHIFT,
-	.rxfifo_full_thrhd_shift = ESP32P4_LP_RXFIFO_THRHD_SHIFT,
-	.rx_flow_en = ESP32S31_UART_RX_FLOW_EN,
-	.rx_flow_reg = ESP32S31_UART_HWFC_CONF_REG,
-	.fifo_size = ESP32P4_LP_FIFO_SIZE,
-	.rx_batch_threshold = 4,
-	.type = "ESP32-P4 LP UART",
-	.needs_reg_update = true,
-};
-
 #if IS_ENABLED(CONFIG_SERIAL_ESP32_UHCI)
 static const struct esp32_uart_variant esp32p4_uhci_variant = {
 	.clkdiv_mask = ESP32S3_UART_CLKDIV,
@@ -324,9 +303,6 @@ static const struct of_device_id esp32_uart_dt_ids[] = {
 	{
 		.compatible = "espressif,esp32p4-uart",
 		.data = &esp32p4_variant,
-	}, {
-		.compatible = "espressif,esp32p4-lp-uart",
-		.data = &esp32p4_lp_variant,
 	},
 	{
 		.compatible = "esp,esp32-uart",
