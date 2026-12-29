@@ -16,3 +16,18 @@ config DRM_ESP32P4_DSI
 	  DRM/KMS driver for the ESP32-P4 MIPI DSI host, bridge and VDMA
 	  scanout engine. Uses standard struct mipi_dsi_host and drm_panel
 	  drivers (such as panel-ilitek-ili9881c and panel-fitipower-ek79007).
+
+config DRM_ESPRESSIF_RGB
+	tristate "Espressif ESP32-P4 / ESP32-S31 LCD_CAM parallel RGB DRM/KMS driver"
+	depends on DRM && OF && (SOC_ESP32P4 || SOC_ESP32S31) && MMU && ESPRESSIF_GDMA_AXI
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_PANEL
+	select DRM_PANEL_BRIDGE
+	select DRM_CLIENT_SELECTION
+	select DRM_FBDEV_EMULATION
+	select RATIONAL
+	select VIDEOMODE_HELPERS
+	help
+	  Unified DRM/KMS driver for the ESP32-P4 and ESP32-S31 LCD_CAM
+	  parallel RGB interface over AXI-GDMA, with DRM fbdev emulation.
