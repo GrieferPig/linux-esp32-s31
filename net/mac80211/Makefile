@@ -70,15 +70,3 @@ obj-y += tests/
 mac80211-y += wbrf.o
 
 ccflags-y += -DDEBUG
-
-# S31 executes networking from XIP flash. Keep the receive hot path optimized
-# with size optimization consistently with the rest of the kernel.
-ifeq ($(CONFIG_SOC_ESP32S31),y)
-CFLAGS_rx.o += -Os
-CFLAGS_aead_api.o += -Os
-CFLAGS_wpa.o += -Os
-CFLAGS_tx.o += -Os
-CFLAGS_status.o += -Os
-CFLAGS_util.o += -Os
-CFLAGS_sta_info.o += -Os
-endif
