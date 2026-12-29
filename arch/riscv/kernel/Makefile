@@ -94,7 +94,9 @@ endif
 obj-$(CONFIG_MODULES)		+= module.o
 obj-$(CONFIG_MODULE_SECTIONS)	+= module-sections.o
 
+ifneq ($(CONFIG_ESP32P4_XIP),y)
 obj-$(CONFIG_CPU_PM)		+= suspend_entry.o suspend.o
+endif
 obj-$(CONFIG_HIBERNATION)	+= hibernate.o hibernate-asm.o
 
 obj-$(CONFIG_FUNCTION_TRACER)	+= mcount.o ftrace.o

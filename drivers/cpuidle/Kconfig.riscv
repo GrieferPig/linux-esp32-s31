@@ -22,3 +22,11 @@ config ESP32S31_CPUIDLE
 	  Enter WFI through the ESP32-S31 OpenSBI CLIC service. Each hart uses
 	  its own SYSTIMER comparator as a bounded wake source, avoiding the
 	  shared CLINT alias while allowing both harts to idle concurrently.
+
+config ESP32P4_CPUIDLE
+	bool "ESP32-P4 WFI CPU idle"
+	depends on SOC_ESP32P4 && CPU_IDLE
+	default y
+	help
+	  Expose a standard WFI idle state for ESP32-P4 harts under cpuidle
+	  sysfs without requiring OpenSBI.
