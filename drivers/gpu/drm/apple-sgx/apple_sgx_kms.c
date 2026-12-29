@@ -43,12 +43,14 @@
  * with no compositor (tools/screenpad).
  */
 
+#include <linux/clk.h>
 #include <linux/debugfs.h>
 #include <linux/delay.h>
 #include <linux/dma-mapping.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/log2.h>
 #include <linux/moduleparam.h>
 #include <linux/of.h>
@@ -107,9 +109,66 @@
  * AppleMobileCLCD's index 1 */
 #define SGX_DP_INT_EN		0x28
 #define SGX_DP_INT_STAT		0x2c
+#define SGX_DP_ENABLE		0x38
 #define SGX_DP_INT_VBI		BIT(0)
 /* how long a flip waits for the VBI before it writes the base itself */
 #define SGX_KMS_VBI_WAIT_MS	40
+
+/* eDP transmitter registers (A7 adbe_h4's save/restore list; the A6X block
+ * at 0x9500000 reads the same registers; 0 is a msleep(50) marker)
+ */
+#define SGX_EDP_PLL_LOCK	0x6c0
+static const u16 sgx_edp_regs[] = {
+	0x1d4, 0x370, 0x374, 0x37c, 0x390, 0x788, 0x720, 0x71c, 0x680,
+	0x684, 0x68c, 0x690, 0x694, 0x698, 0, 0x1c, 0x18, 0x604, 0x640,
+	0x3ec, 0x688, 0x20,
+};
+#define SGX_EDP_NR		ARRAY_SIZE(sgx_edp_regs)
+
+/* (A6X) the display pipe, CLCD/MIE, dither and scaler registers, and the
+ * CLCD gamma LUT SRAM, that HPERF-RT power-off resets.  The pipe's window
+ * is mapped from its control page (+0x1000 of reg 0); ADP_FIRST is 0x1000
+ * there, so dp+0x00 is +0x1000 of the window.
+ */
+#define SGX_DP_PARMST		0x1c
+#define SGX_DP_FRAME		0x34
+#define SGX_DP_FIFO_PTR		0x40
+#define SGX_DP_FIFO_LEVEL	0x44
+#define SGX_DP_TOKEN		0x48
+#define SGX_DP_FIFO_AUTO	0x4c
+#define SGX_DP_FIFO_FLUSH	0x50
+#define SGX_DP_PKT		0xc0
+#define SGX_DP_UI0_FETCH	0x3094
+#define SGX_PIPE_REGS		(0x6000 / 4)
+#define SGX_CLCD_W1_REGS	(0x2000 / 4)
+#define SGX_DITHER_REGS		(0x1000 / 4)
+#define SGX_INLINE_SCALER_REGS	(0x1000 / 4)
+#define SGX_SAMSUNG_SCALER_REGS	(0x1000 / 4)
+
+/* the CLCD LUT port: +0x2c bit 0 gates it (cleared to see the gamma
+ * banks), +0x34 selector, +0x38 write data (top byte 0x80), +0x3c read
+ * data; banks 4..6 are the red/green/blue gamma curves
+ */
+#define SGX_CLCD_GATE		0x2c
+#define SGX_CLCD_LUT_SEL	0x34
+#define SGX_CLCD_LUT_WDATA	0x38
+#define SGX_CLCD_LUT_RDATA	0x3c
+#define SGX_CLCD_LUT_MASK	0xfffe0f00u
+#define SGX_GAMMA_BANK_FIRST	4
+#define SGX_GAMMA_BANKS		3
+#define SGX_GAMMA_ENTRIES	256
+
+struct sgx_display_state {
+	u32 pipe[SGX_PIPE_REGS];
+	u32 clcd_l0_base;
+	u32 clcd_w1[SGX_CLCD_W1_REGS];
+	u32 dither[SGX_DITHER_REGS];
+	u32 inline_scaler[SGX_INLINE_SCALER_REGS];
+	u32 samsung_scaler[SGX_SAMSUNG_SCALER_REGS];
+	u32 gamma[SGX_GAMMA_BANKS][SGX_GAMMA_ENTRIES];
+	u32 edp[SGX_EDP_NR];
+	u32 enable;
+};
 
 /* (M49) off: every update copied onto the boot framebuffer, as before;
  * looked at in each update */
@@ -134,6 +193,16 @@ struct apple_sgx_kms {
 	bool flipped;
 	/* updates shown by pointing the layer, by copies (debugfs screen) */
 	unsigned long n_pointed, n_copied;
+
+	/* display power (S5L8955X): HPERF-RT, CLCD parent/child and eDP
+	 * PMGR gates, and the state kept across system sleep
+	 */
+	struct clk *clcd_clks[2];
+	struct clk *edp_clk;
+	void __iomem *edp;
+	void __iomem *dither, *inline_scaler, *samsung_scaler;
+	struct sgx_display_state *display_state;
+	bool display_pm, display_off;
 
 	/* (A6) the pipe's general control and VBI (0: none).  Under vbi_lock:
 	 * vbl_irq, the vblank is the VBI's (not the timer's); base_pending,
@@ -743,8 +812,30 @@ static void sgx_kms_fini(struct drm_device *drm, void *data)
 	sgx_kms_overlay_drop(kms);
 
 	hrtimer_cancel(&kms->vblank_timer);
-	if (kms->clcd) {
+	if (kms->clcd && !(kms->display_pm && kms->display_off))
 		writel(kms->boot_pa, kms->clcd + SGX_CLCD_L0_BASE);
+	if (kms->display_pm) {
+		if (!kms->display_off) {
+			/* do not gate the clocks under a scanning pipe */
+			writel(0, kms->dp + SGX_DP_ENABLE);
+			msleep(20);
+			clk_disable_unprepare(kms->clcd_clks[1]);
+			clk_disable_unprepare(kms->clcd_clks[0]);
+			clk_disable_unprepare(kms->edp_clk);
+		}
+		clk_put(kms->clcd_clks[1]);
+		clk_put(kms->clcd_clks[0]);
+		clk_put(kms->edp_clk);
+	}
+	if (kms->edp)
+		iounmap(kms->edp);
+	if (kms->dither)
+		iounmap(kms->dither);
+	if (kms->inline_scaler)
+		iounmap(kms->inline_scaler);
+	if (kms->samsung_scaler)
+		iounmap(kms->samsung_scaler);
+	if (kms->clcd) {
 		iounmap(kms->clcd);
 		iounmap(kms->clcd_pos);
 	}
@@ -1086,17 +1177,257 @@ static const struct file_operations sgx_kms_screen_fops = {
 	.write = sgx_kms_screen_write,
 };
 
+/* Status, counters, strobes and the words the resume sequence writes itself. */
+static bool sgx_kms_pipe_plain(u32 off)
+{
+	switch (off) {
+	case SGX_DP_PARMST:
+	case SGX_DP_INT_EN:
+	case SGX_DP_INT_STAT:
+	case SGX_DP_FRAME:
+	case SGX_DP_ENABLE:
+	case SGX_DP_FIFO_PTR:
+	case SGX_DP_FIFO_LEVEL:
+	case SGX_DP_TOKEN:
+	case SGX_DP_FIFO_AUTO:
+	case SGX_DP_FIFO_FLUSH:
+	case SGX_DP_PKT:
+	case SGX_DP_UI0_FETCH:
+		return false;
+	}
+	return true;
+}
+
+static void sgx_kms_display_save(struct apple_sgx_kms *kms)
+{
+	struct sgx_display_state *st = kms->display_state;
+	u32 off, orig2c, orig34, base;
+	int b, i;
+
+	for (off = 0; off < 0x6000; off += 4)
+		st->pipe[off / 4] = readl(kms->dp + off);
+	st->clcd_l0_base = readl(kms->clcd + SGX_CLCD_L0_BASE);
+	for (off = 0; off < 0x2000; off += 4)
+		st->clcd_w1[off / 4] = readl(kms->clcd_pos + off);
+	for (off = 0; off < 0x1000; off += 4) {
+		st->dither[off / 4] = readl(kms->dither + off);
+		st->inline_scaler[off / 4] = readl(kms->inline_scaler + off);
+		st->samsung_scaler[off / 4] = readl(kms->samsung_scaler + off);
+	}
+	for (i = 0; i < SGX_EDP_NR; i++)
+		if (sgx_edp_regs[i])
+			st->edp[i] = readl(kms->edp + sgx_edp_regs[i]);
+	st->enable = readl(kms->dp + SGX_DP_ENABLE);
+
+	/* The gamma LUTs need the CLCD LUT gate open (0x2c bit 0 clear), as
+	 * AppleCLCD::readGammaTable does; otherwise they read as zero.
+	 */
+	orig2c = readl(kms->clcd_pos + SGX_CLCD_GATE);
+	orig34 = readl(kms->clcd_pos + SGX_CLCD_LUT_SEL);
+	base = orig34 & SGX_CLCD_LUT_MASK;
+	writel(orig2c & ~9u, kms->clcd_pos + SGX_CLCD_GATE);
+	usleep_range(1000, 2000);
+	for (b = 0; b < SGX_GAMMA_BANKS; b++) {
+		for (i = 0; i < SGX_GAMMA_ENTRIES; i++) {
+			writel(base | ((b + SGX_GAMMA_BANK_FIRST) << 12) | i,
+			       kms->clcd_pos + SGX_CLCD_LUT_SEL);
+			st->gamma[b][i] = readl(kms->clcd_pos + SGX_CLCD_LUT_RDATA);
+		}
+	}
+	writel(orig2c, kms->clcd_pos + SGX_CLCD_GATE);
+	writel(orig34, kms->clcd_pos + SGX_CLCD_LUT_SEL);
+}
+
+static void sgx_kms_gamma_restore(struct apple_sgx_kms *kms)
+{
+	struct sgx_display_state *st = kms->display_state;
+	u32 orig2c = st->clcd_w1[SGX_CLCD_GATE / 4];
+	u32 orig34 = st->clcd_w1[SGX_CLCD_LUT_SEL / 4];
+	u32 base = orig34 & SGX_CLCD_LUT_MASK;
+	int b, i;
+
+	/* as AppleCLCD::writeGammaTable: clear the gate, select bank 4..6
+	 * with the write bit, stream 256 words with the top byte 0x80.
+	 */
+	writel(orig2c & ~9u, kms->clcd_pos + SGX_CLCD_GATE);
+	usleep_range(1000, 2000);
+	for (b = 0; b < SGX_GAMMA_BANKS; b++) {
+		writel(base | BIT(16) | ((b + SGX_GAMMA_BANK_FIRST) << 12),
+		       kms->clcd_pos + SGX_CLCD_LUT_SEL);
+		for (i = 0; i < SGX_GAMMA_ENTRIES; i++)
+			writel(st->gamma[b][i] | BIT(31),
+			       kms->clcd_pos + SGX_CLCD_LUT_WDATA);
+	}
+	writel(orig2c, kms->clcd_pos + SGX_CLCD_GATE);
+	writel(orig34, kms->clcd_pos + SGX_CLCD_LUT_SEL);
+	msleep(20);
+}
+
+static void sgx_kms_display_restore(struct apple_sgx_kms *kms)
+{
+	struct sgx_display_state *st = kms->display_state;
+	u32 off;
+	int i;
+
+	for (off = 0; off < 0x2000; off += 4) {
+		/* (the LUT selector and data ports are restored with the
+		 * gamma banks, after the pipe scans again; replaying the
+		 * saved data port here could write into another bank)
+		 */
+		if (off == SGX_CLCD_POS || off == SGX_CLCD_LUT_SEL ||
+		    off == SGX_CLCD_LUT_WDATA || off == SGX_CLCD_LUT_RDATA)
+			continue;
+		writel(st->clcd_w1[off / 4], kms->clcd_pos + off);
+	}
+	for (off = 0; off < 0x1000; off += 4) {
+		writel(st->dither[off / 4], kms->dither + off);
+		writel(st->inline_scaler[off / 4], kms->inline_scaler + off);
+		writel(st->samsung_scaler[off / 4], kms->samsung_scaler + off);
+	}
+	writel(st->clcd_l0_base, kms->clcd + SGX_CLCD_L0_BASE);
+	for (off = 0; off < 0x6000; off += 4)
+		if (sgx_kms_pipe_plain(off))
+			writel(st->pipe[off / 4], kms->dp + off);
+	writel(st->enable, kms->dp + SGX_DP_ENABLE);
+	writel(1, kms->dp + SGX_DP_FIFO_FLUSH);
+	writel(st->pipe[SGX_DP_FIFO_AUTO / 4], kms->dp + SGX_DP_FIFO_AUTO);
+	writel(~0u, kms->dp + SGX_DP_INT_STAT);
+	writel(st->pipe[SGX_DP_INT_EN / 4], kms->dp + SGX_DP_INT_EN);
+
+	for (i = 0; i < SGX_EDP_NR; i++) {
+		if (!sgx_edp_regs[i])
+			msleep(50);
+		else
+			writel(st->edp[i], kms->edp + sgx_edp_regs[i]);
+	}
+	msleep(50);
+}
+
+/* Hold the HPERF-RT, CLCD and eDP PMGR gates while awake; they are disabled
+ * only in system sleep together with the stopped pipe.
+ */
+static int sgx_kms_display_power_init(struct apple_sgx_kms *kms, struct device_node *np)
+{
+	struct device_node *edp_np;
+	int ret;
+
+	if (!of_property_present(np, "clocks"))
+		return 0;
+
+	kms->clcd_clks[0] = of_clk_get(np, 0);
+	if (IS_ERR(kms->clcd_clks[0])) {
+		ret = PTR_ERR(kms->clcd_clks[0]);
+		kms->clcd_clks[0] = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(kms->sgx->dev, "display CLCD clock: %d\n", ret);
+		return 0;
+	}
+	kms->clcd_clks[1] = of_clk_get(np, 1);
+	if (IS_ERR(kms->clcd_clks[1])) {
+		ret = PTR_ERR(kms->clcd_clks[1]);
+		kms->clcd_clks[1] = NULL;
+		clk_put(kms->clcd_clks[0]);
+		kms->clcd_clks[0] = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(kms->sgx->dev, "display CLCD child clock: %d\n", ret);
+		return 0;
+	}
+	edp_np = of_find_compatible_node(NULL, NULL, "apple,s5l8955x-edp");
+	if (!edp_np) {
+		dev_warn(kms->sgx->dev, "no eDP node; display not gated in sleep\n");
+		clk_put(kms->clcd_clks[1]);
+		clk_put(kms->clcd_clks[0]);
+		kms->clcd_clks[0] = kms->clcd_clks[1] = NULL;
+		return 0;
+	}
+	kms->edp = of_iomap(edp_np, 0);
+	kms->edp_clk = of_clk_get(edp_np, 0);
+	of_node_put(edp_np);
+	if (!kms->edp || IS_ERR(kms->edp_clk)) {
+		ret = kms->edp ? PTR_ERR(kms->edp_clk) : -ENOMEM;
+		if (!IS_ERR_OR_NULL(kms->edp_clk))
+			clk_put(kms->edp_clk);
+		kms->edp_clk = NULL;
+		if (kms->edp) {
+			iounmap(kms->edp);
+			kms->edp = NULL;
+		}
+		clk_put(kms->clcd_clks[1]);
+		clk_put(kms->clcd_clks[0]);
+		kms->clcd_clks[0] = kms->clcd_clks[1] = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(kms->sgx->dev, "display eDP resources: %d\n", ret);
+		return 0;
+	}
+	kms->dither = of_iomap(np, 3);
+	kms->inline_scaler = of_iomap(np, 4);
+	kms->samsung_scaler = of_iomap(np, 5);
+	if (!kms->dither || !kms->inline_scaler || !kms->samsung_scaler) {
+		dev_warn(kms->sgx->dev, "display block windows missing; display not gated in sleep\n");
+		ret = 0;
+		goto err_maps;
+	}
+	kms->display_state = devm_kzalloc(kms->sgx->dev, sizeof(*kms->display_state),
+					  GFP_KERNEL);
+	if (!kms->display_state) {
+		ret = -ENOMEM;
+		goto err_maps;
+	}
+	ret = clk_prepare_enable(kms->clcd_clks[0]);
+	if (ret)
+		goto err_maps_warn;
+	msleep(20);
+	ret = clk_prepare_enable(kms->clcd_clks[1]);
+	if (ret) {
+		clk_disable_unprepare(kms->clcd_clks[0]);
+		goto err_maps_warn;
+	}
+	ret = clk_prepare_enable(kms->edp_clk);
+	if (ret) {
+		clk_disable_unprepare(kms->clcd_clks[1]);
+		clk_disable_unprepare(kms->clcd_clks[0]);
+		goto err_maps_warn;
+	}
+	msleep(20);
+	kms->display_pm = true;
+	dev_info(kms->sgx->dev, "display power: HPERF-RT, CLCD and eDP clocks held, state saved in system sleep\n");
+	return 0;
+
+err_maps_warn:
+	if (ret != -EPROBE_DEFER)
+		dev_warn(kms->sgx->dev, "cannot enable display clocks: %d\n", ret);
+err_maps:
+	if (kms->samsung_scaler)
+		iounmap(kms->samsung_scaler);
+	if (kms->inline_scaler)
+		iounmap(kms->inline_scaler);
+	if (kms->dither)
+		iounmap(kms->dither);
+	kms->samsung_scaler = kms->inline_scaler = kms->dither = NULL;
+	clk_put(kms->edp_clk);
+	clk_put(kms->clcd_clks[1]);
+	clk_put(kms->clcd_clks[0]);
+	kms->edp_clk = NULL;
+	kms->clcd_clks[0] = kms->clcd_clks[1] = NULL;
+	iounmap(kms->edp);
+	kms->edp = NULL;
+	return ret == -EPROBE_DEFER ? ret : 0;
+}
+
 /* The display controller, if the device tree has it and its layer reads
  * the boot framebuffer (what iBoot left; anything else is not touched). */
-static void sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *fb)
+static int sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *fb)
 {
 	struct device_node *np = of_find_compatible_node(NULL, NULL, "apple,s5l8940x-clcd");
 
 	if (!np)
-		return;
+		return 0;
 	if (!of_device_is_available(np)) {
 		of_node_put(np);
-		return;
+		return 0;
 	}
 	kms->clcd = of_iomap(np, 0);
 	kms->clcd_pos = of_iomap(np, 1);
@@ -1120,8 +1451,16 @@ static void sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *
 			iounmap(kms->dp);
 			kms->dp = NULL;
 		}
+		if (kms->dp) {
+			int ret = sgx_kms_display_power_init(kms, np);
+
+			if (ret) {
+				of_node_put(np);
+				return ret;
+			}
+		}
 		of_node_put(np);
-		return;
+		return 0;
 	}
 	of_node_put(np);
 	if (kms->clcd)
@@ -1129,6 +1468,78 @@ static void sgx_kms_find_clcd(struct apple_sgx_kms *kms, const struct resource *
 	if (kms->clcd_pos)
 		iounmap(kms->clcd_pos);
 	kms->clcd = kms->clcd_pos = NULL;
+	return 0;
+}
+
+int apple_sgx_kms_display_suspend(struct apple_sgx *sgx)
+{
+	struct apple_sgx_kms *kms = sgx->kms;
+
+	if (!kms || !kms->display_pm || kms->display_off)
+		return 0;
+
+	sgx_kms_display_save(kms);
+	writel(0, kms->dp + SGX_DP_ENABLE);
+	msleep(20);
+	/* child, parents, then the transmitter; the HPERF-RT parents are
+	 * disabled by CCF after clcd_clks[0].
+	 */
+	clk_disable_unprepare(kms->clcd_clks[1]);
+	clk_disable_unprepare(kms->clcd_clks[0]);
+	clk_disable_unprepare(kms->edp_clk);
+	kms->display_off = true;
+	dev_dbg(kms->sgx->dev, "display off: ENABLE=0x%08x saved\n",
+		kms->display_state->enable);
+	return 0;
+}
+
+int apple_sgx_kms_display_resume(struct apple_sgx *sgx)
+{
+	struct apple_sgx_kms *kms = sgx->kms;
+	u32 f0, v;
+	int i, ret;
+
+	if (!kms || !kms->display_pm || !kms->display_off)
+		return 0;
+
+	ret = clk_prepare_enable(kms->clcd_clks[0]);
+	if (ret)
+		goto err_clk;
+	msleep(20);
+	ret = clk_prepare_enable(kms->clcd_clks[1]);
+	if (ret) {
+		clk_disable_unprepare(kms->clcd_clks[0]);
+		goto err_clk;
+	}
+	ret = clk_prepare_enable(kms->edp_clk);
+	if (ret) {
+		clk_disable_unprepare(kms->clcd_clks[1]);
+		clk_disable_unprepare(kms->clcd_clks[0]);
+		goto err_clk;
+	}
+	msleep(20);
+	sgx_kms_display_restore(kms);
+	if (readl_poll_timeout(kms->edp + SGX_EDP_PLL_LOCK, v, v & BIT(4),
+			       1000, 100000))
+		dev_warn(kms->sgx->dev, "eDP PLL not locked after resume\n");
+	f0 = readl(kms->dp + SGX_DP_FRAME);
+	for (i = 0; i < 20; i++) {
+		msleep(20);
+		if (readl(kms->dp + SGX_DP_FRAME) != f0)
+			break;
+	}
+	if (i == 20)
+		dev_warn(kms->sgx->dev, "display did not resume scanning\n");
+	msleep(50);
+	sgx_kms_gamma_restore(kms);
+	kms->display_off = false;
+	dev_dbg(kms->sgx->dev, "display on: ENABLE=0x%08x\n",
+		readl(kms->dp + SGX_DP_ENABLE));
+	return 0;
+
+err_clk:
+	dev_err(kms->sgx->dev, "display clock on failed: %d\n", ret);
+	return ret;
 }
 
 /* Before the device is registered.  -ENODEV: no framebuffer, no screen. */
@@ -1225,7 +1636,9 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx)
 	drm_mode_config_reset(drm);
 	spin_lock_init(&kms->vbi_lock);
 	init_waitqueue_head(&kms->vbi_wq);
-	sgx_kms_find_clcd(kms, &fb);
+	ret = sgx_kms_find_clcd(kms, &fb);
+	if (ret)
+		return ret;
 	if (kms->vbi_irq > 0) {
 		drm_dbg(drm, "display pipe interrupts as found (VBI on IRQ %d): enable 0x%08x status 0x%08x\n",
 			kms->vbi_irq, readl(kms->dp + SGX_DP_INT_EN),

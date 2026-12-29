@@ -259,5 +259,7 @@ int apple_sgx_kms_init(struct drm_device *drm, struct apple_sgx *sgx);
 int apple_sgx_kms_overlay(struct apple_sgx *sgx, struct drm_file *file,
 			  struct drm_apple_sgx_overlay *args);
 void apple_sgx_kms_overlay_close(struct apple_sgx *sgx, struct drm_file *file);
+int apple_sgx_kms_display_suspend(struct apple_sgx *sgx);
+int apple_sgx_kms_display_resume(struct apple_sgx *sgx);
 
 #endif

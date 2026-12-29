@@ -3102,6 +3102,15 @@ static int apple_sgx_suspend(struct device *dev)
 	spin_unlock_irqrestore(&sgx->blt_lock, flags);
 	apple_sgx_blt_sync(sgx);
 
+	ret = apple_sgx_kms_display_suspend(sgx);
+	if (ret) {
+		spin_lock_irqsave(&sgx->blt_lock, flags);
+		sgx->suspended = false;
+		spin_unlock_irqrestore(&sgx->blt_lock, flags);
+		apple_sgx_drm_resume(sgx);
+		return ret;
+	}
+
 	mutex_lock(&sgx->lock);
 	if (sgx->boot_result == 1)
 		ret = sgx_power_cmd(sgx, SGX_POWERCMD_IDLE);
@@ -3110,6 +3119,7 @@ static int apple_sgx_suspend(struct device *dev)
 		spin_lock_irqsave(&sgx->blt_lock, flags);
 		sgx->suspended = false;
 		spin_unlock_irqrestore(&sgx->blt_lock, flags);
+		apple_sgx_kms_display_resume(sgx);
 		apple_sgx_drm_resume(sgx);
 	}
 	return ret;
@@ -3119,6 +3129,7 @@ static int apple_sgx_resume(struct device *dev)
 {
 	struct apple_sgx *sgx = dev_get_drvdata(dev);
 	unsigned long flags;
+	int display_ret;
 	int ret = 0;
 
 	mutex_lock(&sgx->lock);
@@ -3135,6 +3146,9 @@ static int apple_sgx_resume(struct device *dev)
 		sgx->suspended = false;
 		spin_unlock_irqrestore(&sgx->blt_lock, flags);
 	}
+	display_ret = apple_sgx_kms_display_resume(sgx);
+	if (display_ret)
+		dev_warn(dev, "display resume failed: %d\n", display_ret);
 	apple_sgx_drm_resume(sgx);
 	return ret;
 }
