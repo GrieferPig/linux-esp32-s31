@@ -45,6 +45,15 @@
 #define ESP32P4_USB_CORE_RST_EN		BIT(2)
 #define ESP32P4_USB_OTG_SUSPENDM		BIT(21)
 
+/* TRM ch.12 / ch.22 / ch.55 — ESP32-P4 USB Full-Speed OTG PHY selection. */
+#define ESP32P4_USBFS_CLK48_EN		BIT(4)
+#define ESP32P4_USBFS_RESET		BIT(3)
+#define ESP32P4_USB_PHY_SW_SEL		BIT(0)
+#define ESP32P4_USB_PHY_SWAP		BIT(1)
+#define ESP32P4_USB_WRAP_EXTERNAL	BIT(2)
+#define ESP32P4_USB_WRAP_PAD_EN		BIT(18)
+#define ESP32P4_USB_WRAP_CLK_OVERRIDE	(BIT(19) | BIT(20))
+
 struct espressif_usb_phy_variant {
 	u32 refclk;
 	u32 phy_reset;
@@ -53,6 +62,7 @@ struct espressif_usb_phy_variant {
 	u32 suspendm;
 	u32 pulldowns;
 	bool external_bus_clock;
+	bool is_usbfs;
 };
 
 struct espressif_usb_phy {
@@ -64,6 +74,11 @@ struct espressif_usb_phy {
 	struct regmap *otg_clkrst;
 	void __iomem *usb_ctrl;
 	void __iomem *phy_ctrl;
+	void __iomem *wrap;
+	void __iomem *phy_clock;
+	void __iomem *phy_route;
+	u32 route_before;
+	u32 phy_index;
 	struct phy *phy;
 	enum phy_mode mode;
 	bool powered;
@@ -201,6 +216,124 @@ static const struct phy_ops espressif_usb_phy_ops = {
 	.owner = THIS_MODULE,
 };
 
+static int esp32p4_usbfs_reset(struct espressif_usb_phy *priv)
+{
+	int ret;
+
+	ret = clk_prepare_enable(priv->bus_clock);
+	if (ret)
+		return ret;
+	espressif_usb_update(priv->phy_clock, ESP32P4_USBFS_CLK48_EN,
+			     ESP32P4_USBFS_CLK48_EN);
+	ret = regmap_set_bits(priv->otg_clkrst, 0, ESP32P4_USBFS_RESET);
+	if (!ret)
+		ret = regmap_clear_bits(priv->otg_clkrst, 0, ESP32P4_USBFS_RESET);
+	espressif_usb_update(priv->phy_clock, ESP32P4_USBFS_CLK48_EN, 0);
+	clk_disable_unprepare(priv->bus_clock);
+	return ret;
+}
+
+static int esp32p4_usbfs_init(struct phy *phy)
+{
+	struct espressif_usb_phy *priv = phy_get_drvdata(phy);
+	u32 route_mask = ESP32P4_USB_PHY_SW_SEL | ESP32P4_USB_PHY_SWAP;
+	u32 swap = priv->phy_index == 0 ? ESP32P4_USB_PHY_SWAP : 0;
+	int ret;
+
+	ret = clk_prepare_enable(priv->bus_clock);
+	if (ret)
+		return ret;
+
+	espressif_usb_update(priv->phy_clock, ESP32P4_USBFS_CLK48_EN,
+			     ESP32P4_USBFS_CLK48_EN);
+	/* Keep the controller disconnected until its internal PHY is routed. */
+	espressif_usb_update(priv->wrap, ESP32P4_USB_WRAP_EXTERNAL |
+			     ESP32P4_USB_WRAP_PAD_EN |
+			     ESP32P4_USB_WRAP_CLK_OVERRIDE, 0);
+	priv->route_before = readl(priv->phy_route) & route_mask;
+	espressif_usb_update(priv->phy_route, route_mask,
+			     ESP32P4_USB_PHY_SW_SEL | swap);
+	espressif_usb_update(priv->wrap, ESP32P4_USB_WRAP_PAD_EN,
+			     ESP32P4_USB_WRAP_PAD_EN);
+	return 0;
+}
+
+static int esp32p4_usbfs_exit(struct phy *phy)
+{
+	struct espressif_usb_phy *priv = phy_get_drvdata(phy);
+
+	espressif_usb_update(priv->wrap, ESP32P4_USB_WRAP_PAD_EN, 0);
+	espressif_usb_update(priv->phy_route,
+			     ESP32P4_USB_PHY_SW_SEL | ESP32P4_USB_PHY_SWAP,
+			     priv->route_before);
+	espressif_usb_update(priv->phy_clock, ESP32P4_USBFS_CLK48_EN, 0);
+	clk_disable_unprepare(priv->bus_clock);
+	return 0;
+}
+
+static const struct phy_ops esp32p4_usbfs_ops = {
+	.init = esp32p4_usbfs_init,
+	.exit = esp32p4_usbfs_exit,
+	.owner = THIS_MODULE,
+};
+
+static int esp32p4_usbfs_probe(struct platform_device *pdev,
+			       struct espressif_usb_phy *priv)
+{
+	struct device *dev = &pdev->dev;
+	struct device_node *usj;
+	bool usj_enabled;
+	int ret;
+
+	ret = of_property_read_u32(dev->of_node, "espressif,phy-index",
+				   &priv->phy_index);
+	if (ret || priv->phy_index > 1)
+		return dev_err_probe(dev, -EINVAL, "invalid USB FS PHY index\n");
+
+	usj = of_parse_phandle(dev->of_node, "espressif,shared-serial-jtag", 0);
+	usj_enabled = usj && of_device_is_available(usj);
+	of_node_put(usj);
+	if (priv->phy_index == 0 && usj_enabled)
+		return dev_err_probe(dev, -EBUSY,
+				     "PHY 0 is assigned to USB Serial/JTAG\n");
+
+	priv->wrap = devm_platform_ioremap_resource_byname(pdev, "wrap");
+	if (IS_ERR(priv->wrap))
+		return PTR_ERR(priv->wrap);
+	priv->phy_clock = devm_platform_ioremap_resource_byname(pdev, "phy-clock");
+	if (IS_ERR(priv->phy_clock))
+		return PTR_ERR(priv->phy_clock);
+	priv->phy_route = devm_platform_ioremap_resource_byname(pdev, "phy-route");
+	if (IS_ERR(priv->phy_route))
+		return PTR_ERR(priv->phy_route);
+
+	priv->bus_clock = devm_clk_get(dev, NULL);
+	if (IS_ERR(priv->bus_clock))
+		return dev_err_probe(dev, PTR_ERR(priv->bus_clock),
+				     "cannot get bus clock\n");
+
+	priv->otg_clkrst = syscon_regmap_lookup_by_phandle(dev->of_node,
+							   "espressif,otg-clkrst");
+	if (IS_ERR(priv->otg_clkrst))
+		return dev_err_probe(dev, PTR_ERR(priv->otg_clkrst),
+				     "cannot get OTG reset register\n");
+
+	/*
+	 * DWC2 gates the PHY before any gadget is bound. Only reset at
+	 * probe so opening the PHY again preserves GUSBCFG force-device.
+	 */
+	ret = esp32p4_usbfs_reset(priv);
+	if (ret)
+		return dev_err_probe(dev, ret, "cannot reset OTG FS controller\n");
+
+	priv->phy = devm_phy_create(dev, NULL, &esp32p4_usbfs_ops);
+	if (IS_ERR(priv->phy))
+		return PTR_ERR(priv->phy);
+	phy_set_drvdata(priv->phy, priv);
+
+	return PTR_ERR_OR_ZERO(devm_of_phy_provider_register(dev, of_phy_simple_xlate));
+}
+
 static int espressif_usb_phy_probe(struct platform_device *pdev)
 {
 	struct phy_provider *provider;
@@ -212,6 +345,8 @@ static int espressif_usb_phy_probe(struct platform_device *pdev)
 		return -ENOMEM;
 
 	priv->variant = device_get_match_data(&pdev->dev);
+	if (priv->variant->is_usbfs)
+		return esp32p4_usbfs_probe(pdev, priv);
 
 	priv->utmi = devm_platform_ioremap_resource_byname(pdev, "utmi");
 	if (IS_ERR(priv->utmi))
@@ -301,9 +436,15 @@ static const struct espressif_usb_phy_variant esp32p4_rev1_phy = {
 	.external_bus_clock = true,
 };
 
+static const struct espressif_usb_phy_variant esp32p4_rev1_usbfs_phy = {
+	.external_bus_clock = true,
+	.is_usbfs = true,
+};
+
 static const struct of_device_id espressif_usb_phy_of_match[] = {
 	{ .compatible = "espressif,esp32s31-usb-phy", .data = &esp32s31_phy },
 	{ .compatible = "espressif,esp32p4-rev1-usb-phy", .data = &esp32p4_rev1_phy },
+	{ .compatible = "espressif,esp32p4-rev1-usb-fs-phy", .data = &esp32p4_rev1_usbfs_phy },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, espressif_usb_phy_of_match);
