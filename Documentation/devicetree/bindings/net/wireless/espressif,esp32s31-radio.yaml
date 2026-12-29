@@ -25,6 +25,8 @@ properties:
   '#size-cells':
     const: 1
   ranges: true
+  sram:
+    maxItems: 1
 
   espressif,cramfs-xip-extents:
     description:
@@ -43,15 +45,18 @@ properties:
         - minimum: 8192
   status: true
 
-  wifi:
+  wifi@20104000:
     type: object
     additionalProperties: false
     properties:
       compatible:
         const: espressif,esp32s31-wifi
+      reg:
+        maxItems: 1
       status: true
     required:
       - compatible
+      - reg
 
   bluetooth:
     type: object
@@ -68,7 +73,7 @@ properties:
 
 required:
   - compatible
-  - wifi
+  - wifi@20104000
   - bluetooth
 
 additionalProperties: false
@@ -79,8 +84,12 @@ examples:
         compatible = "espressif,esp32s31-radio";
         status = "okay";
 
-        wifi {
+        #address-cells = <1>;
+        #size-cells = <1>;
+
+        wifi@20104000 {
             compatible = "espressif,esp32s31-wifi";
+            reg = <0x20104000 0x900>;
             status = "okay";
         };
 
