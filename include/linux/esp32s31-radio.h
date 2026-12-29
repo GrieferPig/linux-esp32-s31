@@ -21,6 +21,7 @@ enum esp32s31_radio_role {
 	ESP32S31_RADIO_ROLES,
 };
 
+int esp32s31_radio_link_consumer(struct device *dev);
 int esp32s31_radio_role_get_dev(enum esp32s31_radio_role role, struct device *dev);
 int esp32s31_radio_role_get(enum esp32s31_radio_role role);
 void esp32s31_radio_role_put(enum esp32s31_radio_role role);

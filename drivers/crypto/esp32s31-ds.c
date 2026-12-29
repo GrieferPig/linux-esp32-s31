@@ -5,7 +5,6 @@
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -62,23 +61,13 @@ static const struct file_operations s31_ds_fops = {
 static int s31_ds_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
-	struct device_node *radio_node __free(device_node) =
-		of_parse_phandle(dev->of_node, "espressif,radio", 0);
 	struct s31_wifi_control cap = { .operation = S31_RADIO_DS_CAP };
-	struct platform_device *radio;
-	struct device_link *link;
 	struct miscdevice *misc;
 	int ret;
 
-	if (!radio_node)
-		return -EINVAL;
-	radio = of_find_device_by_node(radio_node);
-	if (!radio)
-		return -EPROBE_DEFER;
-	link = device_link_add(dev, &radio->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
-	put_device(&radio->dev);
-	if (!link)
-		return -EINVAL;
+	ret = esp32s31_radio_link_consumer(dev);
+	if (ret)
+		return ret;
 
 	ret = esp32s31_radio_security_control(&cap);
 	if (ret)

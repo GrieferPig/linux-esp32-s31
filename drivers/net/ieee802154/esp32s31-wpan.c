@@ -4,7 +4,6 @@
 #include <linux/esp32s31-radio.h>
 #include <linux/module.h>
 #include <linux/of.h>
-#include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/skbuff.h>
 #include <linux/unaligned.h>
@@ -375,23 +374,13 @@ static int s31_wpan_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct s31_wifi_control request = { .operation = S31_RADIO_WPAN_CAP };
-	struct device_node *radio_node __free(device_node) =
-		of_parse_phandle(dev->of_node, "espressif,radio", 0);
-	struct platform_device *radio;
 	struct ieee802154_hw *hw;
 	struct s31_wpan *wpan;
-	struct device_link *link;
 	int ret;
 
-	if (!radio_node)
-		return -EINVAL;
-	radio = of_find_device_by_node(radio_node);
-	if (!radio)
-		return -EPROBE_DEFER;
-	link = device_link_add(dev, &radio->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
-	put_device(&radio->dev);
-	if (!link)
-		return -EINVAL;
+	ret = esp32s31_radio_link_consumer(dev);
+	if (ret)
+		return ret;
 
 	ret = esp32s31_radio_role_get_dev(ESP32S31_RADIO_WPAN, dev);
 	if (ret)

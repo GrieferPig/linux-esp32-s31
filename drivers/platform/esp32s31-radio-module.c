@@ -121,6 +121,24 @@ static int s31_radio_stop_locked(void)
 	return ret;
 }
 
+int esp32s31_radio_link_consumer(struct device *dev)
+{
+	struct device_node *node __free(device_node) =
+		of_parse_phandle(dev->of_node, "espressif,radio", 0);
+	struct platform_device *radio;
+	struct device_link *link;
+
+	if (!node)
+		return -EINVAL;
+	radio = of_find_device_by_node(node);
+	if (!radio)
+		return -EPROBE_DEFER;
+	link = device_link_add(dev, &radio->dev, DL_FLAG_AUTOREMOVE_CONSUMER);
+	put_device(&radio->dev);
+	return link ? 0 : -EINVAL;
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_link_consumer);
+
 int esp32s31_radio_role_get_dev(enum esp32s31_radio_role role, struct device *dev)
 {
 	unsigned long needed = 0, active;
