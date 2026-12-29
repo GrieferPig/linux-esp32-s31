@@ -40,6 +40,7 @@ struct s31_radio_fw_exports {
 	void (*wifi_disconnect_task)(void *arg);
 	void (*wifi_control_task)(void *arg);
 	void (*wpan_control_task)(void *arg);
+	int (*wpan_transmit)(const u8 *frame, bool cca);
 	void (*security_control_task)(void *arg);
 	int (*wifi_try_send_interface)(u8 interface, u8 *frame, u16 length);
 	int (*wifi_read_mac)(u8 *mac);
@@ -178,6 +179,7 @@ static const struct s31_fw_export_desc s31_role_exports[] = {
 	S31_EXPORT(BT, FN, bt_disable_task, s31_radio_bt_disable_task),
 	S31_EXPORT(BT, FN, vhci_try_send, s31_radio_vhci_try_send),
 	S31_EXPORT(WPAN, FN, wpan_control_task, s31_radio_wpan_feature_control_task),
+	S31_EXPORT(WPAN, FN, wpan_transmit, esp_ieee802154_transmit),
 };
 #undef S31_EXPORT
 
@@ -250,11 +252,13 @@ static int s31_fw_validate_segments(struct s31_fw_role *image,
 			    !s31_fw_in_range(sec->addr, PAGE_ALIGN(sec->size), va, space))
 				return -EINVAL;
 		} else if (i == S31P_IRAM) {
-			/* WPAN can attach after the shared SRAM allocator starts. */
-			if (role == ESP32S31_RADIO_WPAN)
-				return -EINVAL;
 			if (!s31_fw_in_range(sec->addr, sec->size, S31_XIP_WIFI_IRAM_BASE,
 					     S31_XIP_WIFI_IRAM_CAPACITY))
+				return -EINVAL;
+		} else if (role == ESP32S31_RADIO_WPAN) {
+			/* ZB MAC DMA uses raw addresses and requires identity-mapped HP SRAM. */
+			if (!s31_fw_in_range(sec->addr, sec->size,
+					     S31_XIP_WPAN_RAM_BASE, S31_XIP_WPAN_RAM_SIZE))
 				return -EINVAL;
 		} else if (!s31_fw_in_range(sec->addr, sec->size, arena, S31_XIP_RAM_SIZE)) {
 			return -EINVAL;
@@ -796,6 +800,13 @@ void s31_radio_wifi_control_task(void *arg)
 	} else {
 		s31_fw.wifi_control_task(arg);
 	}
+}
+int s31_radio_wpan_hw_transmit(const u8 *frame, bool cca)
+{
+	if (!smp_load_acquire(&s31_roles[ESP32S31_RADIO_WPAN].header) ||
+	    !s31_fw.wpan_transmit)
+		return -ENODEV;
+	return s31_fw.wpan_transmit(frame, cca);
 }
 int s31_radio_wifi_try_send_interface(u8 interface, u8 *frame, u16 length)
 {

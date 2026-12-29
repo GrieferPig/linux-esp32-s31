@@ -1031,6 +1031,162 @@ static struct esp32s31_radio_wifi_connect_params *s31_wifi_connect_params;
 static struct s31_wifi_scan_params *s31_wifi_scan_params;
 static u16 *s31_wifi_disconnect_reason;
 static struct s31_wifi_control *s31_wifi_control_buffer;
+static void *s31_wpan_tx_dma_base;
+static bool s31_wpan_cca = true;
+module_param_named(wpan_cca, s31_wpan_cca, bool, 0644);
+MODULE_PARM_DESC(wpan_cca, "Perform CCA before IEEE 802.15.4 TX (default Y)");
+#define S31_WPAN_MAC_BASE		0x20103000UL
+#define S31_WPAN_MAC_CONF		0x04
+#define S31_WPAN_MAC_CONF_IFS_DIS	BIT(5)
+#define S31_WPAN_MAC_ED_DURATION	0x50
+#define S31_WPAN_MAC_IFS_CFG		0x58
+#define S31_WPAN_MAC_EVENT_EN		0x60
+#define S31_WPAN_MAC_EVT_TX_SFD_DONE	BIT(11)
+#define S31_WPAN_MAC_EVT_RX_SFD_DONE	BIT(12)
+#define S31_WPAN_MAC_PTI		0x70
+static bool s31_wpan_sfd_irq;
+static bool s31_wpan_ifs_dis;
+static bool s31_wpan_running;
+
+static void s31_wpan_apply_mac_opts(bool log_regs)
+{
+	void __iomem *mac;
+	u32 conf, evt;
+
+	if (!READ_ONCE(s31_wpan_running))
+		return;
+	mac = ioremap(S31_WPAN_MAC_BASE, 0x100);
+	if (!mac)
+		return;
+	if (log_regs)
+		pr_info("wpan-mac: conf=%#x ed_dur=%#x ifs=%#x evt_en=%#x pti=%#x\n",
+			readl(mac + S31_WPAN_MAC_CONF),
+			readl(mac + S31_WPAN_MAC_ED_DURATION),
+			readl(mac + S31_WPAN_MAC_IFS_CFG),
+			readl(mac + S31_WPAN_MAC_EVENT_EN),
+			readl(mac + S31_WPAN_MAC_PTI));
+	evt = readl(mac + S31_WPAN_MAC_EVENT_EN);
+	if (READ_ONCE(s31_wpan_sfd_irq))
+		evt |= S31_WPAN_MAC_EVT_TX_SFD_DONE | S31_WPAN_MAC_EVT_RX_SFD_DONE;
+	else
+		evt &= ~(S31_WPAN_MAC_EVT_TX_SFD_DONE | S31_WPAN_MAC_EVT_RX_SFD_DONE);
+	writel(evt, mac + S31_WPAN_MAC_EVENT_EN);
+	conf = readl(mac + S31_WPAN_MAC_CONF);
+	if (READ_ONCE(s31_wpan_ifs_dis))
+		conf |= S31_WPAN_MAC_CONF_IFS_DIS;
+	else
+		conf &= ~S31_WPAN_MAC_CONF_IFS_DIS;
+	writel(conf, mac + S31_WPAN_MAC_CONF);
+	iounmap(mac);
+}
+
+static int s31_wpan_mac_bool_set(const char *val, const struct kernel_param *kp)
+{
+	int ret = param_set_bool(val, kp);
+
+	if (!ret)
+		s31_wpan_apply_mac_opts(false);
+	return ret;
+}
+
+static const struct kernel_param_ops s31_wpan_mac_bool_ops = {
+	.set = s31_wpan_mac_bool_set,
+	.get = param_get_bool,
+};
+module_param_cb(wpan_sfd_irq, &s31_wpan_mac_bool_ops, &s31_wpan_sfd_irq, 0644);
+MODULE_PARM_DESC(wpan_sfd_irq, "Keep TX/RX SFD_DONE IRQs enabled (default N)");
+module_param_cb(wpan_ifs_dis, &s31_wpan_mac_bool_ops, &s31_wpan_ifs_dis, 0644);
+MODULE_PARM_DESC(wpan_ifs_dis, "Disable hardware IEEE 802.15.4 IFS wait (default N)");
+#define S31_WPAN_TX_DMA_OFFSET 0x800U
+#define S31_WPAN_TX_DMA_STRIDE 128U
+#define S31_WPAN_TX_DMA_PHYS(slot) \
+	(S31_XIP_WPAN_RAM_BASE + S31_WPAN_TX_DMA_OFFSET + (slot) * S31_WPAN_TX_DMA_STRIDE)
+static u32 s31_wpan_tx_tok[S31_WPAN_TX_SLOTS];
+/* 0=idle, 1=filling, 2=queued, 3=active on hardware */
+static atomic_t s31_wpan_tx_state[S31_WPAN_TX_SLOTS];
+static atomic_t s31_wpan_tx_hw_busy;
+static atomic_t s31_wpan_active_slot = ATOMIC_INIT(-1);
+static atomic_t s31_wpan_chain_pending;
+static u32 s31_wpan_hw_token;
+static unsigned int s31_wpan_tx_head;
+static unsigned int s31_wpan_tx_tail;
+#define S31_WPAN_DONE_SLOTS 16
+static u32 s31_wpan_done_tok[S31_WPAN_DONE_SLOTS];
+static u8 s31_wpan_done_st[S31_WPAN_DONE_SLOTS];
+static unsigned int s31_wpan_done_head;
+static unsigned int s31_wpan_done_tail;
+static bool s31_wpan_direct_tx = true;
+module_param_named(wpan_direct_tx, s31_wpan_direct_tx, bool, 0644);
+MODULE_PARM_DESC(wpan_direct_tx, "Launch idle WPAN TX directly from CPU0 softirq (default Y)");
+static bool s31_wpan_fast_rx = true;
+module_param_named(wpan_fast_rx, s31_wpan_fast_rx, bool, 0644);
+MODULE_PARM_DESC(wpan_fast_rx, "Defer WPAN RX skb delivery until after blob ISR re-arms RX (default Y)");
+
+#define S31_WPAN_RX_SLOTS 16
+struct s31_wpan_rx_slot {
+	u8 data[S31_WPAN_MAX_PSDU];
+	u16 len;
+	u8 lqi;
+	s8 rssi;
+};
+static struct s31_wpan_rx_slot s31_wpan_rx_ring[S31_WPAN_RX_SLOTS];
+static unsigned int s31_wpan_rx_head;
+static unsigned int s31_wpan_rx_tail;
+
+struct s31_wpan_prof_stats {
+	u32 submits, chain_isr, direct_tx, thr_tx, isr_defer, rx_cnt, rx_drop;
+	u32 launch_cnt, air_cnt, d2c_cnt, d2s_cnt, s2l_cnt, rx_cb_cnt, hirq_cnt;
+	u64 launch_ns, air_ns, d2c_ns, d2s_ns, s2l_ns, rx_cb_ns, hirq_ns;
+	u64 last_submit_ns, last_launch_exit_ns, last_txdone_ns;
+	u8 last_launch_src; /* 1=isr, 2=direct_tx, 3=thread */
+};
+static struct s31_wpan_prof_stats s31_wpan_prof;
+static bool s31_wpan_prof_en;
+
+static int s31_wpan_prof_get(char *buf, const struct kernel_param *kp)
+{
+	struct s31_wpan_prof_stats st = s31_wpan_prof;
+	u64 avg_launch = st.launch_cnt ? div64_u64(st.launch_ns, (u64)st.launch_cnt * 1000) : 0;
+	u64 avg_air = st.air_cnt ? div64_u64(st.air_ns, (u64)st.air_cnt * 1000) : 0;
+	u64 avg_d2c = st.d2c_cnt ? div64_u64(st.d2c_ns, (u64)st.d2c_cnt * 1000) : 0;
+	u64 avg_d2s = st.d2s_cnt ? div64_u64(st.d2s_ns, (u64)st.d2s_cnt * 1000) : 0;
+	u64 avg_s2l = st.s2l_cnt ? div64_u64(st.s2l_ns, (u64)st.s2l_cnt * 1000) : 0;
+	u64 avg_rxcb = st.rx_cb_cnt ? div64_u64(st.rx_cb_ns, (u64)st.rx_cb_cnt * 1000) : 0;
+	u64 avg_hirq = st.hirq_cnt ? div64_u64(st.hirq_ns, (u64)st.hirq_cnt * 1000) : 0;
+
+	return sysfs_emit(buf,
+		"sub=%u isr_ch=%u dir_tx=%u thr_tx=%u defer=%u rx=%u rxdrop=%u | "
+		"launch=%lluus(%u) air=%lluus(%u) d2c=%lluus(%u) d2s=%lluus(%u) "
+		"s2l=%lluus(%u) rxcb=%lluus(%u) hirq=%lluus(%u)\n",
+		st.submits, st.chain_isr, st.direct_tx, st.thr_tx, st.isr_defer,
+		st.rx_cnt, st.rx_drop,
+		avg_launch, st.launch_cnt, avg_air, st.air_cnt,
+		avg_d2c, st.d2c_cnt, avg_d2s, st.d2s_cnt,
+		avg_s2l, st.s2l_cnt, avg_rxcb, st.rx_cb_cnt,
+		avg_hirq, st.hirq_cnt);
+}
+
+static int s31_wpan_prof_set(const char *val, const struct kernel_param *kp)
+{
+	bool en = false;
+
+	if (val && (val[0] == '1' || val[0] == 'y' || val[0] == 'Y'))
+		en = true;
+	WRITE_ONCE(s31_wpan_prof_en, en);
+	memset(&s31_wpan_prof, 0, sizeof(s31_wpan_prof));
+	return 0;
+}
+
+static const struct kernel_param_ops s31_wpan_prof_ops = {
+	.get = s31_wpan_prof_get,
+	.set = s31_wpan_prof_set,
+};
+module_param_cb(wpan_prof, &s31_wpan_prof_ops, NULL, 0644);
+MODULE_PARM_DESC(wpan_prof, "WPAN microsecond profile (read=dump, write=reset)");
+
+static void s31_wpan_drain_done(void);
+static void s31_wpan_drain_rx(void);
+static void s31_wpan_chain_launch(void *unused);
 static struct s31_radio_ds_payload *s31_radio_ds_inflight;
 static DEFINE_MUTEX(s31_wifi_control_mutex);
 static DECLARE_COMPLETION(s31_wifi_control_done);
@@ -1606,6 +1762,17 @@ static bool s31_radio_worker_irq_service(struct s31_idf_irq_registration *r)
  s31_rtos_isr_depth++;
  handled=s31_linux_closed_isr_call(r->handler,r->arg);
  s31_rtos_isr_depth--;
+ if (handled && atomic_xchg(&s31_wpan_chain_pending, 0)) {
+  s31_wpan_prof.chain_isr++;
+  s31_wpan_prof.last_launch_src = 1;
+  s31_rtos_isr_depth++;
+  s31_linux_closed_isr_call(s31_wpan_chain_launch, NULL);
+  s31_rtos_isr_depth--;
+  if (smp_load_acquire(&s31_wifi_control_started) && s31_wifi_control_sync)
+   s31_linux_sync_wake(s31_wifi_control_sync);
+ }
+ if (handled)
+  s31_wpan_drain_rx();
  if (!handled) {
   atomic_set(&r->callback_pending,1);
   atomic_set(&s31_radio_pending_isrs,1);
@@ -1642,8 +1809,34 @@ static irqreturn_t s31_radio_hardirq(int irq, void *data)
   return IRQ_HANDLED;
  }
 
-	direct_result = s31_linux_blob_run_direct_isr(registration->handler,
-						      registration->arg);
+	{
+		bool prof = READ_ONCE(s31_wpan_prof_en);
+		u64 t0 = prof ? ktime_get_mono_fast_ns() : 0;
+
+		direct_result = s31_linux_blob_run_direct_isr(registration->handler,
+							      registration->arg);
+		if (direct_result == S31_DIRECT_ISR_HANDLED &&
+		    atomic_xchg(&s31_wpan_chain_pending, 0)) {
+			s31_wpan_prof.chain_isr++;
+			s31_wpan_prof.last_launch_src = 1;
+			s31_linux_blob_run_direct_isr(s31_wpan_chain_launch, NULL);
+			if (smp_load_acquire(&s31_wifi_control_started) &&
+			    s31_wifi_control_sync &&
+			    ((unsigned int)(READ_ONCE(s31_wpan_done_head) -
+					    READ_ONCE(s31_wpan_done_tail)) >= 4 ||
+			     READ_ONCE(s31_wpan_tx_head) == READ_ONCE(s31_wpan_tx_tail)))
+				s31_linux_sync_wake(s31_wifi_control_sync);
+		}
+		if (direct_result == S31_DIRECT_ISR_HANDLED) {
+			s31_wpan_drain_rx();
+			if (unlikely(prof) && READ_ONCE(s31_wpan_running)) {
+				s31_wpan_prof.hirq_ns += ktime_get_mono_fast_ns() - t0;
+				s31_wpan_prof.hirq_cnt++;
+			}
+		} else if (READ_ONCE(s31_wpan_running)) {
+			s31_wpan_prof.isr_defer++;
+		}
+	}
 
 	if (direct_result == S31_DIRECT_ISR_HANDLED) {
 
@@ -3198,7 +3391,14 @@ static void s31_wifi_control_owner_entry(void *unused)
  complete(&s31_wifi_control_ready);
  for (;;) {
   u32 sequence = s31_linux_sync_sequence(s31_wifi_control_sync);
-  if (atomic_xchg(&s31_wifi_control_pending, 0)) {
+
+  s31_wpan_drain_done();
+  if (!atomic_read(&s31_wpan_tx_hw_busy) &&
+      READ_ONCE(s31_wpan_tx_head) != READ_ONCE(s31_wpan_tx_tail)) {
+   s31_wpan_prof.thr_tx++;
+   s31_wpan_prof.last_launch_src = 3;
+   s31_wpan_chain_launch(NULL);
+  } else if (atomic_xchg(&s31_wifi_control_pending, 0)) {
    WRITE_ONCE(s31_wifi_control_result, -EINPROGRESS);
    s31_radio_wifi_control_task(s31_wifi_control_buffer);
 
@@ -3999,6 +4199,117 @@ void esp32s31_radio_wpan_unregister(const struct esp32s31_radio_wpan_ops *ops)
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_wpan_unregister);
 
+static void s31_wpan_deliver_tx(const u8 *frame, u16 length, u8 status)
+{
+	const struct esp32s31_radio_wpan_ops *wpan;
+
+	rcu_read_lock();
+	wpan = rcu_dereference(s31_wpan_ops);
+	if (wpan)
+		wpan->event(READ_ONCE(s31_wpan_context), S31_RADIO_IF_WPAN_TX,
+			    frame, length, status, 0);
+	rcu_read_unlock();
+}
+
+static void s31_wpan_drain_done(void)
+{
+	for (;;) {
+		unsigned long flags;
+		u32 tok;
+		u8 st;
+
+		spin_lock_irqsave(&s31_radio_q_lock, flags);
+		if (s31_wpan_done_head == s31_wpan_done_tail) {
+			spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+			break;
+		}
+		tok = s31_wpan_done_tok[s31_wpan_done_tail & (S31_WPAN_DONE_SLOTS - 1)];
+		st = s31_wpan_done_st[s31_wpan_done_tail & (S31_WPAN_DONE_SLOTS - 1)];
+		s31_wpan_done_tail++;
+		spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+		s31_wpan_deliver_tx((const u8 *)&tok, sizeof(tok), st);
+	}
+}
+
+static void s31_wpan_drain_rx(void)
+{
+	const struct esp32s31_radio_wpan_ops *wpan;
+
+	if (READ_ONCE(s31_wpan_rx_head) == READ_ONCE(s31_wpan_rx_tail))
+		return;
+	rcu_read_lock();
+	wpan = rcu_dereference(s31_wpan_ops);
+	while (READ_ONCE(s31_wpan_rx_head) != READ_ONCE(s31_wpan_rx_tail)) {
+		unsigned int idx = s31_wpan_rx_tail & (S31_WPAN_RX_SLOTS - 1);
+		struct s31_wpan_rx_slot *sl = &s31_wpan_rx_ring[idx];
+
+		if (wpan) {
+			u64 t0 = unlikely(READ_ONCE(s31_wpan_prof_en)) ? ktime_get_mono_fast_ns() : 0;
+
+			wpan->event(READ_ONCE(s31_wpan_context), S31_RADIO_IF_WPAN_RX,
+				    sl->data, sl->len, sl->lqi, sl->rssi);
+			if (unlikely(t0)) {
+				s31_wpan_prof.rx_cb_ns += ktime_get_mono_fast_ns() - t0;
+				s31_wpan_prof.rx_cb_cnt++;
+			}
+		}
+		smp_store_release(&s31_wpan_rx_tail, s31_wpan_rx_tail + 1);
+	}
+	rcu_read_unlock();
+}
+
+static void s31_wpan_chain_launch(void *unused)
+{
+	unsigned int tail, slot;
+	const u8 *dma_frame;
+	u32 token;
+	u64 t0, t1;
+	int rc;
+
+	(void)unused;
+	if (atomic_cmpxchg_acquire(&s31_wpan_tx_hw_busy, 0, 1))
+		return;
+	tail = READ_ONCE(s31_wpan_tx_tail);
+	slot = tail & (S31_WPAN_TX_SLOTS - 1);
+	if (atomic_cmpxchg_acquire(&s31_wpan_tx_state[slot], 2, 3) != 2) {
+		atomic_set_release(&s31_wpan_tx_hw_busy, 0);
+		return;
+	}
+	t0 = unlikely(READ_ONCE(s31_wpan_prof_en)) ? ktime_get_mono_fast_ns() : 0;
+	if (unlikely(t0)) {
+		if (s31_wpan_prof.last_launch_src == 1 && s31_wpan_prof.last_txdone_ns) {
+			s31_wpan_prof.d2c_ns += t0 - s31_wpan_prof.last_txdone_ns;
+			s31_wpan_prof.d2c_cnt++;
+		} else if (s31_wpan_prof.last_launch_src >= 2 && s31_wpan_prof.last_submit_ns) {
+			s31_wpan_prof.s2l_ns += t0 - s31_wpan_prof.last_submit_ns;
+			s31_wpan_prof.s2l_cnt++;
+		}
+	}
+	dma_frame = (const u8 *)(uintptr_t)S31_WPAN_TX_DMA_PHYS(slot);
+	token = READ_ONCE(s31_wpan_tx_tok[slot]);
+	WRITE_ONCE(s31_wpan_hw_token, token);
+	atomic_set_release(&s31_wpan_active_slot, slot);
+	rc = s31_radio_wpan_hw_transmit(dma_frame, READ_ONCE(s31_wpan_cca));
+	if (unlikely(t0)) {
+		t1 = ktime_get_mono_fast_ns();
+		s31_wpan_prof.launch_ns += t1 - t0;
+		s31_wpan_prof.launch_cnt++;
+		if (!rc)
+			s31_wpan_prof.last_launch_exit_ns = t1;
+	}
+	if (rc) {
+		int active = atomic_xchg(&s31_wpan_active_slot, -1);
+
+		if (active >= 0) {
+			WRITE_ONCE(s31_wpan_tx_tail, READ_ONCE(s31_wpan_tx_tail) + 1);
+			atomic_set_release(&s31_wpan_tx_state[active], 0);
+		}
+		atomic_set_release(&s31_wpan_tx_hw_busy, 0);
+		s31_radio_wifi_receive_aux(S31_RADIO_IF_WPAN_TX, (const u8 *)&token,
+					   sizeof(token), S31_WPAN_TX_FAILED, 0);
+	}
+}
+
 void s31_radio_wifi_receive_aux(u8 interface, const u8 *frame, u16 length,
 			      u8 channel, s8 signal)
 {
@@ -4008,11 +4319,85 @@ void s31_radio_wifi_receive_aux(u8 interface, const u8 *frame, u16 length,
 	if (interface >= S31_RADIO_IF_WPAN_RX && interface <= S31_RADIO_IF_WPAN_ED) {
 		const struct esp32s31_radio_wpan_ops *wpan;
 
+		if (interface == S31_RADIO_IF_WPAN_RX) {
+			s31_wpan_prof.rx_cnt++;
+			if (READ_ONCE(s31_wpan_fast_rx) && length <= S31_WPAN_MAX_PSDU) {
+				if ((unsigned int)(s31_wpan_rx_head - READ_ONCE(s31_wpan_rx_tail)) <
+				    S31_WPAN_RX_SLOTS) {
+					struct s31_wpan_rx_slot *sl =
+						&s31_wpan_rx_ring[s31_wpan_rx_head & (S31_WPAN_RX_SLOTS - 1)];
+					memcpy(sl->data, frame, length);
+					sl->len = length;
+					sl->lqi = channel;
+					sl->rssi = signal;
+					smp_store_release(&s31_wpan_rx_head, s31_wpan_rx_head + 1);
+				} else {
+					s31_wpan_prof.rx_drop++;
+				}
+				return;
+			}
+		}
+		if (interface == S31_RADIO_IF_WPAN_TX) {
+			u32 real_tok = READ_ONCE(s31_wpan_hw_token);
+			int active = atomic_xchg(&s31_wpan_active_slot, -1);
+			bool has_next;
+
+			if (unlikely(READ_ONCE(s31_wpan_prof_en))) {
+				u64 now = ktime_get_mono_fast_ns();
+
+				s31_wpan_prof.last_txdone_ns = now;
+				if (s31_wpan_prof.last_launch_exit_ns) {
+					s31_wpan_prof.air_ns += now - s31_wpan_prof.last_launch_exit_ns;
+					s31_wpan_prof.air_cnt++;
+					s31_wpan_prof.last_launch_exit_ns = 0;
+				}
+			}
+			if (active >= 0) {
+				WRITE_ONCE(s31_wpan_tx_tail,
+					   READ_ONCE(s31_wpan_tx_tail) + 1);
+				atomic_set_release(&s31_wpan_tx_state[active], 0);
+			}
+			atomic_set_release(&s31_wpan_tx_hw_busy, 0);
+			smp_mb();
+			has_next = READ_ONCE(s31_wpan_tx_head) != READ_ONCE(s31_wpan_tx_tail);
+			if (has_next) {
+				unsigned long flags;
+				bool deferred = false;
+
+				spin_lock_irqsave(&s31_radio_q_lock, flags);
+				if ((unsigned int)(s31_wpan_done_head - s31_wpan_done_tail) <
+				    S31_WPAN_DONE_SLOTS) {
+					unsigned int idx = s31_wpan_done_head &
+							   (S31_WPAN_DONE_SLOTS - 1);
+
+					s31_wpan_done_tok[idx] = real_tok;
+					s31_wpan_done_st[idx] = channel;
+					s31_wpan_done_head++;
+					deferred = true;
+				}
+				spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+				/* Launch Frame N+1 immediately after ieee802154_isr()
+				 * finishes next_operation() and drops its spinlock. */
+				atomic_set_release(&s31_wpan_chain_pending, 1);
+				if (deferred)
+					return;
+			}
+			frame = (const u8 *)&real_tok;
+			length = sizeof(real_tok);
+			s31_wpan_drain_done();
+		}
 		rcu_read_lock();
 		wpan = rcu_dereference(s31_wpan_ops);
-		if (wpan)
+		if (wpan) {
+			u64 t0 = (interface == S31_RADIO_IF_WPAN_RX && unlikely(READ_ONCE(s31_wpan_prof_en))) ? ktime_get_mono_fast_ns() : 0;
+
 			wpan->event(READ_ONCE(s31_wpan_context), interface, frame,
 				    length, channel, signal);
+			if (t0) {
+				s31_wpan_prof.rx_cb_ns += ktime_get_mono_fast_ns() - t0;
+				s31_wpan_prof.rx_cb_cnt++;
+			}
+		}
 		rcu_read_unlock();
 		return;
 	}
@@ -4059,7 +4444,12 @@ static int s31_radio_control(const struct s31_wifi_control *control,
 		}
 		memcpy(s31_radio_sram_linux_alias(s31_radio_ds_inflight), ds, sizeof(*ds));
 	}
-	memcpy(wire, control, sizeof(*control));
+	size_t copy_size = sizeof(*control);
+	bool wpan_tx = control->operation == S31_RADIO_WPAN_TX;
+
+	if (wpan_tx && control->length <= S31_EAP_CHUNK)
+		copy_size = offsetof(struct s31_wifi_control, data) + control->length;
+	memcpy(wire, control, copy_size);
 	if (ds)
 		wire->offset = (uintptr_t)s31_radio_ds_inflight;
 	reinit_completion(&s31_wifi_control_done);
@@ -4087,7 +4477,10 @@ static int s31_radio_control(const struct s31_wifi_control *control,
 			       sizeof(*ds));
 	}
 	if (!s31_wifi_control_poisoned) {
-		memzero_explicit(wire, sizeof(*wire));
+		if (wpan_tx)
+			WRITE_ONCE(wire->operation, 0);
+		else
+			memzero_explicit(wire, sizeof(*wire));
 		if (ds) {
 			memzero_explicit(s31_radio_sram_linux_alias(s31_radio_ds_inflight),
 					 sizeof(*ds));
@@ -4151,12 +4544,125 @@ EXPORT_SYMBOL_GPL(esp32s31_radio_ds_sign);
 
 int esp32s31_radio_wpan_control(struct s31_wifi_control *control)
 {
+	struct s31_wifi_control *reply;
+	int ret;
+
 	if (control->operation < S31_RADIO_WPAN_CAP ||
 	    control->operation > S31_RADIO_WPAN_ED)
 		return -EINVAL;
-	return s31_radio_control(control, control, NULL);
+	reply = control->operation == S31_RADIO_WPAN_CAP ? control : NULL;
+	if (control->operation == S31_RADIO_WPAN_STOP)
+		WRITE_ONCE(s31_wpan_running, false);
+	ret = s31_radio_control(control, reply, NULL);
+	if (!ret && control->operation == S31_RADIO_WPAN_START) {
+		WRITE_ONCE(s31_wpan_running, true);
+		s31_wpan_apply_mac_opts(true);
+	}
+	return ret;
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_wpan_control);
+
+int esp32s31_radio_wpan_tx_submit(const struct sk_buff *skb, u32 token)
+{
+	u8 *dst;
+	unsigned long flags;
+	unsigned int slot;
+	int ret = 0;
+
+	if (!skb->len || skb->len > S31_WPAN_MAX_PSDU - S31_WPAN_FCS_BYTES)
+		return -EMSGSIZE;
+	if (!s31_wpan_tx_dma_base ||
+	    s31_wifi_control_poisoned ||
+	    !smp_load_acquire(&s31_wifi_control_started))
+		return -EAGAIN;
+
+	spin_lock_irqsave(&s31_radio_q_lock, flags);
+	if (s31_radio_q_state != S31_Q_RUNNING ||
+	    atomic_read(&s31_radio_state) != ESP32S31_RADIO_READY ||
+	    !s31_wifi_control_started) {
+		spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+		return -ESHUTDOWN;
+	}
+	if ((unsigned int)(s31_wpan_tx_head - READ_ONCE(s31_wpan_tx_tail)) >=
+	    S31_WPAN_TX_SLOTS) {
+		spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+		return -EBUSY;
+	}
+	slot = s31_wpan_tx_head & (S31_WPAN_TX_SLOTS - 1);
+	if (atomic_cmpxchg(&s31_wpan_tx_state[slot], 0, 1)) {
+		spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+		return -EBUSY;
+	}
+	s31_wpan_tx_head++;
+	dst = (u8 *)s31_wpan_tx_dma_base + slot * S31_WPAN_TX_DMA_STRIDE;
+	dst[0] = skb->len + S31_WPAN_FCS_BYTES;
+	ret = skb_copy_bits(skb, 0, dst + 1, skb->len);
+	if (ret) {
+		s31_wpan_tx_head--;
+		atomic_set_release(&s31_wpan_tx_state[slot], 0);
+		spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+		return ret;
+	}
+	WRITE_ONCE(s31_wpan_tx_tok[slot], token);
+	atomic_set_release(&s31_wpan_tx_state[slot], 2);
+	smp_mb();
+	if (unlikely(READ_ONCE(s31_wpan_prof_en))) {
+		u64 now = ktime_get_mono_fast_ns();
+
+		s31_wpan_prof.submits++;
+		if (!atomic_read(&s31_wpan_tx_hw_busy) && s31_wpan_prof.last_txdone_ns) {
+			u64 d = now - s31_wpan_prof.last_txdone_ns;
+			if (d < 50000000ULL) {
+				s31_wpan_prof.d2s_ns += d;
+				s31_wpan_prof.d2s_cnt++;
+			}
+		}
+		s31_wpan_prof.last_submit_ns = now;
+	}
+	spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+	if (!atomic_read(&s31_wpan_tx_hw_busy)) {
+		bool launched = false;
+
+		if (READ_ONCE(s31_wpan_direct_tx)) {
+			unsigned long irqflags;
+
+			local_irq_save(irqflags);
+			s31_wpan_prof.last_launch_src = 2;
+			if (s31_linux_blob_run_direct_softirq(s31_wpan_chain_launch, NULL) ==
+			    S31_DIRECT_ISR_HANDLED) {
+				s31_wpan_prof.direct_tx++;
+				launched = true;
+			}
+			local_irq_restore(irqflags);
+		}
+		if (!launched) {
+			spin_lock_irqsave(&s31_radio_q_lock, flags);
+			if (s31_radio_q_state == S31_Q_RUNNING &&
+			    s31_wifi_control_started && s31_wifi_control_sync)
+				s31_linux_sync_wake(s31_wifi_control_sync);
+			spin_unlock_irqrestore(&s31_radio_q_lock, flags);
+		}
+	}
+	return 0;
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_wpan_tx_submit);
+
+void esp32s31_radio_wpan_tx_hw_timeout(void)
+{
+	int active = atomic_xchg(&s31_wpan_active_slot, -1);
+
+	atomic_set_release(&s31_wpan_chain_pending, 0);
+	if (active >= 0) {
+		WRITE_ONCE(s31_wpan_tx_tail, READ_ONCE(s31_wpan_tx_tail) + 1);
+		atomic_set_release(&s31_wpan_tx_state[active], 0);
+	}
+	atomic_set_release(&s31_wpan_tx_hw_busy, 0);
+	if (READ_ONCE(s31_wpan_tx_head) != READ_ONCE(s31_wpan_tx_tail) &&
+	    smp_load_acquire(&s31_wifi_control_started) &&
+	    s31_wifi_control_sync)
+		s31_linux_sync_wake(s31_wifi_control_sync);
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_wpan_tx_hw_timeout);
 
 
 bool esp32s31_radio_wifi_tx_has_space(void)
@@ -4747,7 +5253,13 @@ int s31_radio_runtime_init(bool enable_wifi, bool enable_bt)
 	}
 	/* The serialized wire also carries common security and WPAN requests. */
 	s31_wifi_control_buffer = s31_radio_sram_alloc(sizeof(*s31_wifi_control_buffer));
-	if (!s31_wifi_control_buffer ||
+	s31_wpan_tx_dma_base = memremap(S31_XIP_WPAN_RAM_BASE + S31_WPAN_TX_DMA_OFFSET,
+					S31_WPAN_TX_SLOTS * S31_WPAN_TX_DMA_STRIDE,
+					MEMREMAP_WB);
+	atomic_set(&s31_wpan_tx_hw_busy, 0);
+	atomic_set(&s31_wpan_active_slot, -1);
+	atomic_set(&s31_wpan_chain_pending, 0);
+	if (!s31_wifi_control_buffer || !s31_wpan_tx_dma_base ||
 	    (enable_bt && (!s31_hci_rx || !s31_hci_tx || !s31_hci_tx_bounce)) ||
 	    (enable_wifi && (!s31_wifi_tx || !s31_wifi_connect_params ||
 			     !s31_wifi_disconnect_reason))) {
@@ -5082,6 +5594,10 @@ int s31_radio_runtime_shutdown(void)
 		s31_radio_ds_inflight = NULL;
 	}
 	s31_radio_sram_free(s31_wifi_disconnect_reason);
+	if (s31_wpan_tx_dma_base) {
+		memunmap(s31_wpan_tx_dma_base);
+		s31_wpan_tx_dma_base = NULL;
+	}
 	s31_radio_sram_free(s31_wifi_control_buffer);
 	s31_wifi_control_buffer = NULL;
 	s31_radio_sram_free(s31_wifi_connect_params);

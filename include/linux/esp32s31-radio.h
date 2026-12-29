@@ -147,7 +147,10 @@ int esp32s31_radio_wifi_control(const struct s31_wifi_control *control);
 int esp32s31_radio_security_control(struct s31_wifi_control *control);
 int esp32s31_radio_ds_sign(struct s31_radio_ds_payload *payload,
 			       u32 slot, u32 bytes);
+#define S31_WPAN_TX_SLOTS	8
 int esp32s31_radio_wpan_control(struct s31_wifi_control *control);
+int esp32s31_radio_wpan_tx_submit(const struct sk_buff *skb, u32 token);
+void esp32s31_radio_wpan_tx_hw_timeout(void);
 struct esp32s31_radio_wpan_ops {
 	void (*event)(void *context, u8 type, const u8 *frame, u16 length,
 		      u8 status, s8 signal);

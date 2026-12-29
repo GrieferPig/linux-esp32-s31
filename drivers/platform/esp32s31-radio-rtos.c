@@ -1062,6 +1062,50 @@ int s31_linux_blob_run_direct_isr(void (*handler)(void *), void *arg)
 	return S31_DIRECT_ISR_HANDLED;
 }
 
+int s31_linux_blob_run_direct_softirq(void (*handler)(void *), void *arg)
+{
+	struct s31_linux_task *task;
+	unsigned long fs, tp;
+	unsigned int count, sync_depth;
+	int errno_before;
+
+	if (!handler || in_nmi() || !irqs_disabled() ||
+	    !esp32s31_radio_on_irq_stack())
+		return S31_DIRECT_ISR_DEFER_CONTEXT;
+	if (READ_ONCE(s31_rtos_isr_depth))
+		return S31_DIRECT_ISR_DEFER_NESTED;
+	task = s31_linux_current_task();
+	if (task && ((task->critical.depth && !task->critical.suspended) ||
+		     READ_ONCE(task->sync_lock_depth)))
+		return S31_DIRECT_ISR_DEFER_UNSAFE;
+	if (!task && ((s31_current_service() && s31_service_context.active) ||
+		     this_cpu_read(s31_foreign_installed)))
+		return S31_DIRECT_ISR_DEFER_OWNER;
+	if (task && (!s31_blob_active() || task->finalizing))
+		return S31_DIRECT_ISR_DEFER_UNSAFE;
+
+	count = preempt_count();
+	sync_depth = task ? task->sync_lock_depth : 0;
+	errno_before = s31_errno_irq_save();
+	fs = csr_read_clear(CSR_SSTATUS, SR_FS) & SR_FS;
+	tp = s31_tp_guard_save();
+	s31_rtos_isr_depth++;
+
+	handler(arg);
+	s31_tp_guard_restore(tp);
+	if (fs)
+		csr_set(CSR_SSTATUS, fs);
+
+	if (!irqs_disabled() || preempt_count() != count ||
+	    s31_rtos_isr_depth != 1 ||
+	    (task && task->sync_lock_depth != sync_depth) ||
+	    !s31_irq_critical_quiescent())
+		panic("esp32s31-radio: direct softirq call escaped its ownership");
+	s31_rtos_isr_depth--;
+	s31_errno_irq_restore(errno_before);
+	return S31_DIRECT_ISR_HANDLED;
+}
+
 uint64_t s31_linux_time_ns(void)
 {
 

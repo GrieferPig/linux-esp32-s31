@@ -1,117 +1,42 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
 #include <linux/completion.h>
+#include <linux/delay.h>
 #include <linux/esp32s31-radio.h>
+#include <linux/ieee802154.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/skbuff.h>
+#include <linux/timer.h>
 #include <linux/unaligned.h>
-#include <linux/workqueue.h>
 #include <net/mac802154.h>
 
 #define S31_WPAN_MIN_CHANNEL	11
 #define S31_WPAN_MAX_CHANNEL	26
-#define S31_WPAN_RX_SLOTS	8
-#define S31_WPAN_WAIT_MS	100
-
-struct s31_wpan_frame {
-	u8 data[S31_WPAN_MAX_PSDU - S31_WPAN_FCS_BYTES];
-	u8 length;
-	u8 lqi;
-};
+#define S31_WPAN_WAIT_MS	250
 
 struct s31_wpan {
 	struct ieee802154_hw *hw;
 	struct mutex config_lock;
 	spinlock_t event_lock;
-	struct work_struct tx_work;
-	struct work_struct rx_work;
-	struct completion tx_ready;
+	struct timer_list tx_timer;
 	struct completion ed_ready;
-	struct sk_buff *tx_pending;
-	struct s31_wpan_frame rx[S31_WPAN_RX_SLOTS];
-	unsigned int rx_head;
-	unsigned int rx_tail;
+	struct sk_buff *tx_held;
 	struct ieee802154_hw_addr_filt filter;
 	u8 channel;
-	u8 tx_status;
+	u32 tx_inflight;
 	u32 tx_token;
+	u32 tx_held_token;
+	u32 tx_done_seq;
+	u32 tx_wd_seq;
 	u32 ed_token;
 	s8 ed_value;
+	bool tx_held_is_ack;
 	bool promiscuous;
 	bool started;
 	bool suspended;
 };
-
-static void s31_wpan_event(void *context, u8 type, const u8 *data, u16 length,
-			    u8 status, s8 signal)
-{
-	struct s31_wpan *wpan = context;
-	unsigned long flags;
-	unsigned int next;
-
-	switch (type) {
-	case S31_RADIO_IF_WPAN_RX:
-		if (!length || length > sizeof(wpan->rx[0].data))
-			return;
-		spin_lock_irqsave(&wpan->event_lock, flags);
-		next = (wpan->rx_head + 1) % S31_WPAN_RX_SLOTS;
-		if (wpan->started && next != wpan->rx_tail) {
-			struct s31_wpan_frame *frame = &wpan->rx[wpan->rx_head];
-
-			memcpy(frame->data, data, length);
-			frame->length = length;
-			frame->lqi = status;
-			wpan->rx_head = next;
-			schedule_work(&wpan->rx_work);
-		}
-		spin_unlock_irqrestore(&wpan->event_lock, flags);
-		break;
-	case S31_RADIO_IF_WPAN_TX:
-		if (length == sizeof(u32) && get_unaligned_le32(data) == READ_ONCE(wpan->tx_token)) {
-			WRITE_ONCE(wpan->tx_status, status);
-			complete(&wpan->tx_ready);
-		}
-		break;
-	case S31_RADIO_IF_WPAN_ED:
-		if (length == sizeof(u32) && get_unaligned_le32(data) == READ_ONCE(wpan->ed_token)) {
-			WRITE_ONCE(wpan->ed_value, signal);
-			complete(&wpan->ed_ready);
-		}
-		break;
-	}
-}
-
-static const struct esp32s31_radio_wpan_ops s31_wpan_events = {
-	.event = s31_wpan_event,
-};
-
-static void s31_wpan_rx_work(struct work_struct *work)
-{
-	struct s31_wpan *wpan = container_of(work, struct s31_wpan, rx_work);
-	unsigned long flags;
-
-	for (;;) {
-		struct s31_wpan_frame frame;
-		struct sk_buff *skb;
-
-		spin_lock_irqsave(&wpan->event_lock, flags);
-		if (!wpan->started || wpan->rx_head == wpan->rx_tail) {
-			spin_unlock_irqrestore(&wpan->event_lock, flags);
-			break;
-		}
-		frame = wpan->rx[wpan->rx_tail];
-		wpan->rx_tail = (wpan->rx_tail + 1) % S31_WPAN_RX_SLOTS;
-		spin_unlock_irqrestore(&wpan->event_lock, flags);
-
-		skb = alloc_skb(frame.length, GFP_KERNEL);
-		if (skb) {
-			skb_put_data(skb, frame.data, frame.length);
-			ieee802154_rx_irqsafe(wpan->hw, skb, frame.lqi);
-		}
-	}
-}
 
 static void s31_wpan_report_tx(struct s31_wpan *wpan, struct sk_buff *skb,
 			       int ret, u8 status)
@@ -137,62 +62,153 @@ static void s31_wpan_report_tx(struct s31_wpan *wpan, struct sk_buff *skb,
 	}
 }
 
-static void s31_wpan_tx_work(struct work_struct *work)
+static void s31_wpan_tx_timeout(struct timer_list *t)
 {
-	struct s31_wpan *wpan = container_of(work, struct s31_wpan, tx_work);
-	struct s31_wifi_control request = { .operation = S31_RADIO_WPAN_TX };
+	struct s31_wpan *wpan = timer_container_of(wpan, t, tx_timer);
 	unsigned long flags;
-	struct sk_buff *skb;
-	int ret = -ESHUTDOWN;
-	u8 status = S31_WPAN_TX_FAILED;
+	struct sk_buff *skb = NULL;
+	bool rearm = false, timed_out = false;
 
-	mutex_lock(&wpan->config_lock);
 	spin_lock_irqsave(&wpan->event_lock, flags);
-	skb = wpan->tx_pending;
-	spin_unlock_irqrestore(&wpan->event_lock, flags);
-	if (skb && READ_ONCE(wpan->started)) {
-		request.length = skb->len;
-		ret = skb_copy_bits(skb, 0, request.data, skb->len);
-		if (!ret) {
-			reinit_completion(&wpan->tx_ready);
-			request.total = wpan->tx_token + 1;
-			WRITE_ONCE(wpan->tx_token, request.total);
-			ret = esp32s31_radio_wpan_control(&request);
+	if (wpan->tx_inflight) {
+		if (wpan->tx_done_seq != wpan->tx_wd_seq) {
+			wpan->tx_wd_seq = wpan->tx_done_seq;
+			rearm = true;
+		} else {
+			wpan->tx_inflight = 0;
+			skb = wpan->tx_held;
+			wpan->tx_held = NULL;
+			wpan->tx_held_is_ack = false;
+			timed_out = true;
 		}
-		if (!ret && !wait_for_completion_timeout(&wpan->tx_ready,
-							  msecs_to_jiffies(S31_WPAN_WAIT_MS)))
-			ret = -ETIMEDOUT;
-		if (!ret)
-			status = READ_ONCE(wpan->tx_status);
 	}
-	spin_lock_irqsave(&wpan->event_lock, flags);
-	wpan->tx_pending = NULL;
 	spin_unlock_irqrestore(&wpan->event_lock, flags);
-	mutex_unlock(&wpan->config_lock);
+	if (rearm) {
+		mod_timer(&wpan->tx_timer, jiffies + msecs_to_jiffies(S31_WPAN_WAIT_MS));
+		return;
+	}
+	if (!timed_out)
+		return;
+	esp32s31_radio_wpan_tx_hw_timeout();
 	if (skb)
-		s31_wpan_report_tx(wpan, skb, ret, status);
+		s31_wpan_report_tx(wpan, skb, -ETIMEDOUT, S31_WPAN_TX_FAILED);
 }
+
+static void s31_wpan_event(void *context, u8 type, const u8 *data, u16 length,
+			    u8 status, s8 signal)
+{
+	struct s31_wpan *wpan = context;
+	unsigned long flags;
+	struct sk_buff *skb = NULL;
+	u8 report_status = status;
+	bool stop_timer = false;
+
+	switch (type) {
+	case S31_RADIO_IF_WPAN_RX:
+		if (!length || length > S31_WPAN_MAX_PSDU - S31_WPAN_FCS_BYTES ||
+		    !READ_ONCE(wpan->started))
+			return;
+		/* Deliver directly from radio event context (skips rx_work hop). */
+		skb = dev_alloc_skb(length);
+		if (skb) {
+			skb_put_data(skb, data, length);
+			ieee802154_rx_irqsafe(wpan->hw, skb, status);
+		}
+		break;
+	case S31_RADIO_IF_WPAN_TX:
+		if (length != sizeof(u32))
+			return;
+		spin_lock_irqsave(&wpan->event_lock, flags);
+		wpan->tx_done_seq++;
+		if (wpan->tx_inflight)
+			wpan->tx_inflight--;
+		if (wpan->tx_held) {
+			if (!wpan->tx_held_is_ack) {
+				skb = wpan->tx_held;
+				wpan->tx_held = NULL;
+				report_status = S31_WPAN_TX_OK;
+			} else if (get_unaligned_le32(data) == wpan->tx_held_token) {
+				skb = wpan->tx_held;
+				wpan->tx_held = NULL;
+				wpan->tx_held_is_ack = false;
+			}
+		}
+		(void)stop_timer;
+		spin_unlock_irqrestore(&wpan->event_lock, flags);
+		if (skb)
+			s31_wpan_report_tx(wpan, skb, 0, report_status);
+		break;
+	case S31_RADIO_IF_WPAN_ED:
+		if (length == sizeof(u32) && get_unaligned_le32(data) == READ_ONCE(wpan->ed_token)) {
+			WRITE_ONCE(wpan->ed_value, signal);
+			complete(&wpan->ed_ready);
+		}
+		break;
+	}
+}
+
+static const struct esp32s31_radio_wpan_ops s31_wpan_events = {
+	.event = s31_wpan_event,
+};
 
 static int s31_wpan_xmit(struct ieee802154_hw *hw, struct sk_buff *skb)
 {
 	struct s31_wpan *wpan = hw->priv;
 	unsigned long flags;
-	int ret = 0;
+	bool ack_req, early_done, arm_timer;
+	u32 token;
+	int ret;
 
 	if (!skb->len || skb->len > S31_WPAN_MAX_PSDU - S31_WPAN_FCS_BYTES)
 		return -EMSGSIZE;
 
+	ack_req = !!(skb->data[0] & IEEE802154_FC_ACK_REQ);
 	spin_lock_irqsave(&wpan->event_lock, flags);
 	if (!wpan->started) {
-		ret = -ESHUTDOWN;
-	} else if (wpan->tx_pending) {
-		ret = -EBUSY;
-	} else {
-		wpan->tx_pending = skb;
-		schedule_work(&wpan->tx_work);
+		spin_unlock_irqrestore(&wpan->event_lock, flags);
+		return -ESHUTDOWN;
+	}
+	if (wpan->tx_held || wpan->tx_inflight >= S31_WPAN_TX_SLOTS - 1) {
+		spin_unlock_irqrestore(&wpan->event_lock, flags);
+		return -EBUSY;
+	}
+	token = ++wpan->tx_token;
+	wpan->tx_inflight++;
+	arm_timer = (wpan->tx_inflight == 1);
+	if (arm_timer && !timer_pending(&wpan->tx_timer))
+		wpan->tx_wd_seq = wpan->tx_done_seq;
+	/* Early-complete non-ACK frames while ring space remains so mac802154
+	 * keeps the next frame staged in SRAM ahead of TX_DONE IRQ. */
+	early_done = !ack_req && wpan->tx_inflight < S31_WPAN_TX_SLOTS - 1;
+	if (!early_done) {
+		wpan->tx_held = skb;
+		wpan->tx_held_token = token;
+		wpan->tx_held_is_ack = ack_req;
 	}
 	spin_unlock_irqrestore(&wpan->event_lock, flags);
-	return ret;
+
+	ret = esp32s31_radio_wpan_tx_submit(skb, token);
+	if (ret) {
+		bool stop_timer;
+
+		spin_lock_irqsave(&wpan->event_lock, flags);
+		if (wpan->tx_inflight)
+			wpan->tx_inflight--;
+		if (wpan->tx_held == skb) {
+			wpan->tx_held = NULL;
+			wpan->tx_held_is_ack = false;
+		}
+		stop_timer = !wpan->tx_inflight;
+		spin_unlock_irqrestore(&wpan->event_lock, flags);
+		if (stop_timer)
+			timer_delete(&wpan->tx_timer);
+		return ret;
+	}
+	if (arm_timer && !timer_pending(&wpan->tx_timer))
+		mod_timer(&wpan->tx_timer, jiffies + msecs_to_jiffies(S31_WPAN_WAIT_MS));
+	if (early_done)
+		ieee802154_xmit_complete(hw, skb, false);
+	return 0;
 }
 
 static int s31_wpan_config(struct s31_wpan *wpan, u32 operation,
@@ -233,7 +249,7 @@ static int s31_wpan_disable(struct ieee802154_hw *hw)
 	struct s31_wpan *wpan = hw->priv;
 	struct s31_wifi_control request = { .operation = S31_RADIO_WPAN_STOP };
 	unsigned long flags;
-	struct sk_buff *skb;
+	struct sk_buff *inflight;
 	bool started;
 	int ret;
 
@@ -244,15 +260,20 @@ static int s31_wpan_disable(struct ieee802154_hw *hw)
 	if (!started)
 		return 0;
 
-	cancel_work_sync(&wpan->tx_work);
-	cancel_work_sync(&wpan->rx_work);
+	unsigned long deadline = jiffies + msecs_to_jiffies(S31_WPAN_WAIT_MS);
+	while (READ_ONCE(wpan->tx_inflight) && time_before(jiffies, deadline))
+		usleep_range(1000, 2000);
+	timer_delete_sync(&wpan->tx_timer);
+	synchronize_rcu();
 	spin_lock_irqsave(&wpan->event_lock, flags);
-	skb = wpan->tx_pending;
-	wpan->tx_pending = NULL;
-	wpan->rx_head = wpan->rx_tail = 0;
+	inflight = wpan->tx_held;
+	wpan->tx_held = NULL;
+	wpan->tx_held_is_ack = false;
+	wpan->tx_inflight = 0;
 	spin_unlock_irqrestore(&wpan->event_lock, flags);
-	if (skb)
-		ieee802154_xmit_hw_error(hw, skb);
+	esp32s31_radio_wpan_tx_hw_timeout();
+	if (inflight)
+		ieee802154_xmit_hw_error(hw, inflight);
 
 	mutex_lock(&wpan->config_lock);
 	ret = esp32s31_radio_wpan_control(&request);
@@ -403,9 +424,7 @@ static int s31_wpan_probe(struct platform_device *pdev)
 	wpan->hw = hw;
 	mutex_init(&wpan->config_lock);
 	spin_lock_init(&wpan->event_lock);
-	INIT_WORK(&wpan->rx_work, s31_wpan_rx_work);
-	INIT_WORK(&wpan->tx_work, s31_wpan_tx_work);
-	init_completion(&wpan->tx_ready);
+	timer_setup(&wpan->tx_timer, s31_wpan_tx_timeout, 0);
 	init_completion(&wpan->ed_ready);
 
 	hw->parent = dev;

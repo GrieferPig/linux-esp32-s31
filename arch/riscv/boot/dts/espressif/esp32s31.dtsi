@@ -141,16 +141,17 @@
 		};
 
 		/*
-		 * 100 KiB contiguous free HP SRAM tail (0x2f063000..0x2f07c000),
-		 * strictly below ROM stack and legacy data (0x2f07cfb0..0x2f07ffff).
+		 * 96 KiB contiguous free HP SRAM tail (0x2f063000..0x2f07b000),
+		 * strictly below the 4 KiB WPAN (ZB_MAC) DMA arena (0x2f07b000..0x2f07c000)
+		 * and ROM stack and legacy data (0x2f07cfb0..0x2f07ffff).
 		 * Shared gen_pool for radio HCI rings and peripheral DMA buffers.
 		 */
 		hp_sram: sram@2f063000 {
 			compatible = "mmio-sram";
-			reg = <0x2f063000 0x19000>;
+			reg = <0x2f063000 0x18000>;
 			#address-cells = <1>;
 			#size-cells = <1>;
-			ranges = <0 0x2f063000 0x19000>;
+			ranges = <0 0x2f063000 0x18000>;
 		};
 
 		axi_gdma: dma-controller@20348000 {
