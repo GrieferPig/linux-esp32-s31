@@ -332,8 +332,9 @@
 			sram = <&hp_sram>;
 			status = "disabled";
 
-			wifi: wifi {
+			wifi: wifi@20104000 {
 				compatible = "espressif,esp32s31-wifi";
+				reg = <0x20104000 0x900>;
 				status = "disabled";
 			};
 
