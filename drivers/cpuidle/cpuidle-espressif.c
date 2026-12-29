@@ -59,17 +59,26 @@ static __cpuidle int esp32p4_cpuidle_enter(struct cpuidle_device *dev,
 	return index;
 }
 
+static __cpuidle int esp32p4_cpuidle_enter_s2idle(struct cpuidle_device *dev,
+						  struct cpuidle_driver *drv,
+						  int index)
+{
+	asm volatile("wfi" ::: "memory");
+	return index;
+}
+
 static struct cpuidle_driver esp32p4_cpuidle_driver = {
 	.name = "espressif_cpuidle",
 	.owner = THIS_MODULE,
 	.states = {
 		{
 			.enter = esp32p4_cpuidle_enter,
+			.enter_s2idle = esp32p4_cpuidle_enter_s2idle,
 			.exit_latency = 2,
 			.target_residency = 20,
 			.power_usage = UINT_MAX,
 			.name = "WFI",
-			.desc = "ESP32-P4 RISC-V wait-for-interrupt",
+			.desc = "ESP32-P4 wait-for-interrupt",
 		},
 	},
 	.safe_state_index = 0,
