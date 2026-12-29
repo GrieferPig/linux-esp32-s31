@@ -9,6 +9,7 @@
  */
 #define pr_fmt(fmt) "esp32p4-irq: " fmt
 
+#include <linux/bitmap.h>
 #include <linux/bitops.h>
 #include <linux/cpu.h>
 #include <linux/interrupt.h>
@@ -45,13 +46,17 @@ struct p4_irq_route {
 	unsigned int hart;
 	unsigned int type;
 	bool enabled;
+	bool no_share;
 };
 
 static void __iomem *p4_clic, *p4_matrix, *p4_ipi;
 static struct irq_domain *p4_domain;
 static struct p4_irq_route p4_routes[P4_SOURCES];
-/* Zero means unmapped; values are source + 1. */
-static unsigned int p4_slot_source[2][P4_SLOTS];
+/* Zero means unmapped/shared; values are source + 1 when count == 1. */
+static unsigned int p4_slot_single[2][P4_SLOTS];
+static DECLARE_BITMAP(p4_slot_sources[2][P4_SLOTS], P4_SOURCES);
+static u8 p4_slot_count[2][P4_SLOTS];
+static u8 p4_slot_enabled[2][P4_SLOTS];
 /* TRM v1.3 ch.12 — each core has an independent matrix output bank. */
 static unsigned long p4_slots[2];
 static DEFINE_RAW_SPINLOCK(p4_irq_lock);
@@ -70,34 +75,206 @@ static void p4_route(unsigned int hart, unsigned int source, unsigned int slot)
 	writel(slot, p4_matrix + hart * P4_MATRIX_STRIDE + source * 4);
 }
 
-static void p4_configure_slot(struct p4_irq_route *r)
+static void p4_configure_slot(unsigned int hart, unsigned int slot,
+			      unsigned int type, bool enabled)
 {
-	void __iomem *reg = p4_slot_reg(r->hart, r->slot);
+	void __iomem *reg = p4_slot_reg(hart, slot);
 	u8 attr = P4_CLIC_ATTR_M_LEVEL;
 
-	if (r->type == IRQ_TYPE_EDGE_RISING)
+	if (type == IRQ_TYPE_EDGE_RISING)
 		attr |= BIT(1);
 	writeb(0, reg + 1);
 	writeb(0, reg);
 	writeb(attr, reg + 2);
 	writeb(0xff, reg + 3);
-	writeb(r->enabled, reg + 1);
+	writeb(enabled, reg + 1);
+}
+
+static bool p4_slot_is_shareable_locked(unsigned int hart, unsigned int slot)
+{
+	unsigned int src;
+
+	for_each_set_bit(src, p4_slot_sources[hart][slot], P4_SOURCES) {
+		if (p4_routes[src].type != IRQ_TYPE_LEVEL_HIGH ||
+		    p4_routes[src].no_share)
+			return false;
+	}
+	return true;
+}
+
+static void p4_slot_detach_locked(unsigned int source, struct p4_irq_route *r)
+{
+	unsigned int hart = r->hart;
+	unsigned int slot = r->slot;
+	int rem;
+
+	if (!slot)
+		return;
+	p4_route(hart, source, 0);
+	if (r->enabled && p4_slot_enabled[hart][slot])
+		p4_slot_enabled[hart][slot]--;
+	__clear_bit(source, p4_slot_sources[hart][slot]);
+	if (p4_slot_count[hart][slot])
+		p4_slot_count[hart][slot]--;
+
+	if (!p4_slot_count[hart][slot]) {
+		writeb(0, p4_slot_reg(hart, slot) + 1);
+		WRITE_ONCE(p4_slot_single[hart][slot], 0);
+		__clear_bit(slot - P4_FIRST_SLOT, &p4_slots[hart]);
+	} else {
+		if (p4_slot_count[hart][slot] == 1) {
+			rem = find_first_bit(p4_slot_sources[hart][slot], P4_SOURCES);
+			WRITE_ONCE(p4_slot_single[hart][slot],
+				   rem < P4_SOURCES ? rem + 1 : 0);
+		} else {
+			WRITE_ONCE(p4_slot_single[hart][slot], 0);
+		}
+		writeb(p4_slot_enabled[hart][slot] ? 1 : 0,
+		       p4_slot_reg(hart, slot) + 1);
+	}
+	r->slot = 0;
+}
+
+static void p4_slot_attach_locked(unsigned int hart, unsigned int slot,
+				  unsigned int source, struct p4_irq_route *r)
+{
+	bool was_empty = (p4_slot_count[hart][slot] == 0);
+
+	__set_bit(slot - P4_FIRST_SLOT, &p4_slots[hart]);
+	__set_bit(source, p4_slot_sources[hart][slot]);
+	p4_slot_count[hart][slot]++;
+	if (r->enabled)
+		p4_slot_enabled[hart][slot]++;
+	r->hart = hart;
+	r->slot = slot;
+
+	if (was_empty) {
+		WRITE_ONCE(p4_slot_single[hart][slot], source + 1);
+		p4_configure_slot(hart, slot, r->type, r->enabled);
+	} else {
+		WRITE_ONCE(p4_slot_single[hart][slot], 0);
+		writeb(p4_slot_enabled[hart][slot] ? 1 : 0,
+		       p4_slot_reg(hart, slot) + 1);
+	}
+	p4_route(hart, source, r->enabled ? slot : 0);
+}
+
+static int p4_free_slot(unsigned int hart)
+{
+	unsigned int bit = find_first_zero_bit(&p4_slots[hart], P4_IRQ_SLOT_COUNT);
+
+	return bit < P4_IRQ_SLOT_COUNT ? P4_FIRST_SLOT + bit : -ENOSPC;
+}
+
+static int p4_alloc_slot_locked(unsigned int hart, bool allow_share,
+				unsigned int type, bool no_share)
+{
+	unsigned int slot, src, next;
+	int best_slot = -ENOSPC;
+	u8 best_cnt = 0xff;
+
+	slot = p4_free_slot(hart);
+	if ((int)slot >= 0)
+		return slot;
+
+	/* Reclaim any slot whose mapped sources are all disabled. */
+	for (slot = P4_FIRST_SLOT; slot < P4_IPI_SLOT; slot++) {
+		if (!p4_slot_count[hart][slot] || p4_slot_enabled[hart][slot])
+			continue;
+		for (src = find_first_bit(p4_slot_sources[hart][slot], P4_SOURCES);
+		     src < P4_SOURCES; src = next) {
+			next = find_next_bit(p4_slot_sources[hart][slot],
+					     P4_SOURCES, src + 1);
+			p4_slot_detach_locked(src, &p4_routes[src]);
+		}
+		return slot;
+	}
+
+	if (!allow_share || type != IRQ_TYPE_LEVEL_HIGH || no_share)
+		return -ENOSPC;
+
+	/* Overflow: share the least-loaded level-triggered shareable slot. */
+	for (slot = P4_IPI_SLOT - 1; slot >= P4_FIRST_SLOT; slot--) {
+		if (!p4_slot_count[hart][slot] ||
+		    !p4_slot_is_shareable_locked(hart, slot))
+			continue;
+		if (p4_slot_count[hart][slot] < best_cnt) {
+			best_cnt = p4_slot_count[hart][slot];
+			best_slot = slot;
+		}
+	}
+	return best_slot;
+}
+
+static void p4_update_no_share(struct irq_data *d, struct p4_irq_route *r)
+{
+	struct irq_desc *desc = irq_data_to_desc(d);
+
+	r->no_share = (desc && desc->action &&
+		       (desc->action->flags & (IRQF_TIMER | IRQF_NOBALANCING)));
 }
 
 static void p4_irq_mask(struct irq_data *d)
 {
 	struct p4_irq_route *r = irq_data_get_irq_chip_data(d);
+	unsigned long flags;
 
-	r->enabled = false;
-	writeb(0, p4_slot_reg(r->hart, r->slot) + 1);
+	raw_spin_lock_irqsave(&p4_irq_lock, flags);
+	if (r->enabled) {
+		r->enabled = false;
+		if (r->slot) {
+			if (p4_slot_enabled[r->hart][r->slot])
+				p4_slot_enabled[r->hart][r->slot]--;
+			if (p4_slot_count[r->hart][r->slot] > 1)
+				p4_route(r->hart, d->hwirq, 0);
+			if (!p4_slot_enabled[r->hart][r->slot])
+				writeb(0, p4_slot_reg(r->hart, r->slot) + 1);
+		}
+	}
+	raw_spin_unlock_irqrestore(&p4_irq_lock, flags);
 }
 
 static void p4_irq_unmask(struct irq_data *d)
 {
 	struct p4_irq_route *r = irq_data_get_irq_chip_data(d);
+	unsigned long flags;
+	unsigned int cpu, hart;
+	int slot;
 
-	r->enabled = true;
-	writeb(1, p4_slot_reg(r->hart, r->slot) + 1);
+	p4_update_no_share(d, r);
+	raw_spin_lock_irqsave(&p4_irq_lock, flags);
+	if (!r->enabled) {
+		r->enabled = true;
+		if (r->slot)
+			p4_slot_enabled[r->hart][r->slot]++;
+	}
+	if (r->slot) {
+		p4_route(r->hart, d->hwirq, r->slot);
+		writeb(1, p4_slot_reg(r->hart, r->slot) + 1);
+		raw_spin_unlock_irqrestore(&p4_irq_lock, flags);
+		return;
+	}
+
+	hart = r->hart;
+	/* During CPUHP_*_STARTING, this hart is active before cpu_online() is set. */
+	slot = (cpu_online(hart) || hart == csr_read(CSR_MHARTID)) ?
+	       p4_alloc_slot_locked(hart, true, r->type, r->no_share) : -ENOSPC;
+	if (slot < 0) {
+		for_each_online_cpu(cpu) {
+			unsigned int cand = cpuid_to_hartid_map(cpu);
+
+			if (cand > 1)
+				continue;
+			slot = p4_alloc_slot_locked(cand, true, r->type, r->no_share);
+			if (slot >= 0) {
+				hart = cand;
+				break;
+			}
+		}
+	}
+	if (slot >= 0)
+		p4_slot_attach_locked(hart, slot, d->hwirq, r);
+	raw_spin_unlock_irqrestore(&p4_irq_lock, flags);
 }
 
 static void p4_irq_ack(struct irq_data *d)
@@ -105,7 +282,7 @@ static void p4_irq_ack(struct irq_data *d)
 	struct p4_irq_route *r = irq_data_get_irq_chip_data(d);
 
 	/* Level pending follows its peripheral. Only edge IP is SW-cleared. */
-	if (r->type == IRQ_TYPE_EDGE_RISING)
+	if (r->slot && r->type == IRQ_TYPE_EDGE_RISING)
 		writeb(0, p4_slot_reg(r->hart, r->slot));
 }
 
@@ -116,18 +293,16 @@ static int p4_irq_set_type(struct irq_data *d, unsigned int type)
 	type &= IRQ_TYPE_SENSE_MASK;
 	if (type != IRQ_TYPE_LEVEL_HIGH && type != IRQ_TYPE_EDGE_RISING)
 		return -EINVAL;
+	if (type == IRQ_TYPE_EDGE_RISING && r->slot &&
+	    p4_slot_count[r->hart][r->slot] > 1)
+		return -EBUSY;
 	r->type = type;
-	p4_configure_slot(r);
+	if (r->slot)
+		p4_configure_slot(r->hart, r->slot, r->type,
+				  p4_slot_enabled[r->hart][r->slot] > 0);
 	irq_set_handler_locked(d, type == IRQ_TYPE_LEVEL_HIGH ?
 			       handle_level_irq : handle_edge_irq);
 	return 0;
-}
-
-static int p4_free_slot(unsigned int hart)
-{
-	unsigned int bit = find_first_zero_bit(&p4_slots[hart], P4_IRQ_SLOT_COUNT);
-
-	return bit < P4_IRQ_SLOT_COUNT ? P4_FIRST_SLOT + bit : -ENOSPC;
 }
 
 #ifdef CONFIG_SMP
@@ -142,6 +317,7 @@ static int p4_irq_set_affinity(struct irq_data *d, const struct cpumask *mask,
 	bool pending = false;
 	int slot;
 
+	p4_update_no_share(d, r);
 	raw_spin_lock_irqsave(&p4_irq_lock, flags);
 	for_each_cpu_and(cpu, mask, allowed) {
 		hart = cpuid_to_hartid_map(cpu);
@@ -149,27 +325,27 @@ static int p4_irq_set_affinity(struct irq_data *d, const struct cpumask *mask,
 			continue;
 		if (hart == r->hart)
 			goto out;
-		slot = p4_free_slot(hart);
+		if (!r->enabled && p4_free_slot(hart) < 0) {
+			p4_slot_detach_locked(d->hwirq, r);
+			r->hart = hart;
+			goto out;
+		}
+		slot = p4_alloc_slot_locked(hart, true, r->type, r->no_share);
 		if (slot < 0)
 			continue;
 
-		old_reg = p4_slot_reg(r->hart, r->slot);
-		writeb(0, old_reg + 1);
-		p4_route(r->hart, d->hwirq, 0);
-		if (r->type == IRQ_TYPE_EDGE_RISING)
-			pending = readb(old_reg) & BIT(0);
-		WRITE_ONCE(p4_slot_source[r->hart][r->slot], 0);
-		__clear_bit(r->slot - P4_FIRST_SLOT, &p4_slots[r->hart]);
+		if (r->slot) {
+			if (r->type == IRQ_TYPE_EDGE_RISING) {
+				old_reg = p4_slot_reg(r->hart, r->slot);
+				pending = readb(old_reg) & BIT(0);
+			}
+			p4_slot_detach_locked(d->hwirq, r);
+		}
 
-		__set_bit(slot - P4_FIRST_SLOT, &p4_slots[hart]);
-		r->hart = hart;
-		r->slot = slot;
-		WRITE_ONCE(p4_slot_source[hart][slot], d->hwirq + 1);
-		p4_configure_slot(r);
+		p4_slot_attach_locked(hart, slot, d->hwirq, r);
 		/* TRM v1.3 ch.1 clicintip is writable for an edge-triggered slot. */
 		if (pending)
 			writeb(1, p4_slot_reg(hart, slot));
-		p4_route(hart, d->hwirq, slot);
 		goto out;
 	}
 
@@ -188,6 +364,7 @@ static struct irq_chip p4_irq_chip = {
 	.irq_unmask = p4_irq_unmask,
 	.irq_ack = p4_irq_ack,
 	.irq_set_type = p4_irq_set_type,
+	.flags = IRQCHIP_SKIP_SET_WAKE,
 #ifdef CONFIG_SMP
 	.irq_set_affinity = p4_irq_set_affinity,
 #endif
@@ -218,15 +395,11 @@ static int p4_domain_map(struct irq_domain *d, unsigned int virq,
 		raw_spin_unlock_irqrestore(&p4_irq_lock, flags);
 		return -ENOSPC;
 	}
-	__set_bit(slot - P4_FIRST_SLOT, &p4_slots[hart]);
 	r = &p4_routes[source];
-	r->slot = slot;
-	r->hart = hart;
 	r->type = IRQ_TYPE_LEVEL_HIGH;
 	r->enabled = false;
-	WRITE_ONCE(p4_slot_source[r->hart][r->slot], source + 1);
-	p4_configure_slot(r);
-	p4_route(r->hart, source, r->slot);
+	r->no_share = false;
+	p4_slot_attach_locked(hart, slot, source, r);
 	raw_spin_unlock_irqrestore(&p4_irq_lock, flags);
 	irq_domain_set_info(d, virq, source, &p4_irq_chip, r,
 			    handle_level_irq, NULL, NULL);
@@ -241,12 +414,9 @@ static void p4_domain_unmap(struct irq_domain *d, unsigned int virq)
 	unsigned long flags;
 
 	raw_spin_lock_irqsave(&p4_irq_lock, flags);
-	writeb(0, p4_slot_reg(r->hart, r->slot) + 1);
-	p4_route(r->hart, data->hwirq, 0);
-	WRITE_ONCE(p4_slot_source[r->hart][r->slot], 0);
-	__clear_bit(r->slot - P4_FIRST_SLOT, &p4_slots[r->hart]);
-	r->slot = 0;
+	p4_slot_detach_locked(data->hwirq, r);
 	r->enabled = false;
+	r->no_share = false;
 	raw_spin_unlock_irqrestore(&p4_irq_lock, flags);
 	irq_set_chip_and_handler(virq, NULL, NULL);
 	irq_set_chip_data(virq, NULL);
@@ -334,10 +504,36 @@ static void p4_handle_irq(struct pt_regs *regs)
 		return;
 	}
 #endif
-	source = READ_ONCE(p4_slot_source[hart][slot]);
-	if (source && !generic_handle_domain_irq(p4_domain, source - 1)) {
-		p4_clic_irq_level_complete();
-		return;
+	{
+		u8 cnt = READ_ONCE(p4_slot_count[hart][slot]);
+
+		if (likely(cnt == 1)) {
+			source = READ_ONCE(p4_slot_single[hart][slot]);
+			if (source && !generic_handle_domain_irq(p4_domain, source - 1)) {
+				p4_clic_irq_level_complete();
+				return;
+			}
+		} else if (cnt > 1) {
+			DECLARE_BITMAP(active, P4_SOURCES);
+			unsigned long flags;
+			unsigned int src;
+			bool handled = false;
+
+			raw_spin_lock_irqsave(&p4_irq_lock, flags);
+			bitmap_zero(active, P4_SOURCES);
+			for_each_set_bit(src, p4_slot_sources[hart][slot], P4_SOURCES)
+				if (p4_routes[src].enabled)
+					__set_bit(src, active);
+			raw_spin_unlock_irqrestore(&p4_irq_lock, flags);
+
+			for_each_set_bit(src, active, P4_SOURCES)
+				if (!generic_handle_domain_irq(p4_domain, src))
+					handled = true;
+			if (handled) {
+				p4_clic_irq_level_complete();
+				return;
+			}
+		}
 	}
 bad_irq:
 	pr_warn_ratelimited("unexpected hart %u CLIC slot %u\n", hart, slot);
@@ -366,9 +562,18 @@ int esp32p4_irq_cpu_starting(unsigned int cpu)
 		writeb(P4_CLIC_ATTR_M_LEVEL, reg + 2);
 		writeb(0xff, reg + 3);
 	}
+	for (slot = P4_FIRST_SLOT; slot < P4_IPI_SLOT; slot++) {
+		if (!p4_slot_count[hart][slot])
+			continue;
+		source = find_first_bit(p4_slot_sources[hart][slot], P4_SOURCES);
+		if (source < P4_SOURCES)
+			p4_configure_slot(hart, slot, p4_routes[source].type,
+					  p4_slot_enabled[hart][slot] > 0);
+	}
 	for (source = 0; source < P4_SOURCES; source++)
-		if (p4_routes[source].slot && p4_routes[source].hart == hart)
-			p4_configure_slot(&p4_routes[source]);
+		if (p4_routes[source].slot && p4_routes[source].hart == hart &&
+		    p4_routes[source].enabled)
+			p4_route(hart, source, p4_routes[source].slot);
 #ifdef CONFIG_SMP
 	writel(0, p4_ipi + P4_IPI_OFFSET(hart));
 	p4_route(hart, P4_IPI_SOURCE(hart), P4_IPI_SLOT);
