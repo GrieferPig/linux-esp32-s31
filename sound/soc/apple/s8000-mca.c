@@ -275,6 +275,7 @@ struct s8000_mca_hw {
 	u32 rx_cfg;
 	u32 rx_slots;
 	u64 formats;
+	unsigned int rates;		/* optional mask for externally clocked links */
 	u32 frame_flags;		/* FRAME bits 6:2 */
 	unsigned int sync_bits;		/* 0: half a frame */
 	u32 stream_irqs;		/* error causes open while TX is prepared */
@@ -1718,6 +1719,10 @@ static int s8000_mca_probe(struct platform_device *pdev)
 		return 0;
 
 	mca->dai_drv = mca_dai;
+	if (mca->hw->rates) {
+		mca->dai_drv.playback.rates = mca->hw->rates;
+		mca->dai_drv.capture.rates = mca->hw->rates;
+	}
 	mca->dai_drv.playback.channels_min = mca->hw->channels;
 	mca->dai_drv.playback.channels_max = mca->hw->haptic_layout ?
 					     mca->hw->slots : mca->hw->channels;
@@ -1742,6 +1747,8 @@ static int s8000_mca_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, ret, "failed to register component\n");
 
 	mca->pcm_hw = mca_dma_hw;
+	if (mca->hw->rates)
+		mca->pcm_hw.rates = mca->hw->rates;
 	mca->pcm_hw.channels_min = mca->hw->channels;
 	mca->pcm_hw.channels_max = mca->hw->capture_channels ?: mca->hw->channels;
 	if (mca->hw->haptic_layout)
@@ -1782,6 +1789,34 @@ static const struct s8000_mca_hw s8000_mca_hw = {
 	.sio_timeout = 0,
 	.sio_fifo = 0x300,
 	.sio_trigger = 0x180,
+};
+
+/*
+ * N66 (iPhone 6s Plus) MCA3 to the Mav13 baseband's voice port, from the
+ * ADT's /arm-io/mca3/audio-baseband-voice iisConfig: a consumer stereo I2S
+ * link, 2 x 16-bit slots, with no MCLK output, clocked by the modem. The
+ * SmartIO shim words are the ADT's dma-channels for endpoints 0x2e (TX)
+ * and 0x2f (RX), FIFO 0xcc and trigger 0xac. The card limits the rate to
+ * the vocoder's 8, 16 and 24 kHz.
+ */
+static const struct s8000_mca_hw s8000_baseband_mca_hw = {
+	.version = 4,
+	.regs = &mca_v4_regs,
+	.rates = SNDRV_PCM_RATE_8000 | SNDRV_PCM_RATE_16000 | SNDRV_PCM_RATE_24000,
+	.dai_format = SND_SOC_DAIFMT_I2S,
+	.channels = 2,
+	.slots = 2,
+	.tx_slots = 0x3,
+	.tx_cfg = MCA_TX_CFG_I2S,
+	.rx_cfg = MCA_RX_CFG_I2S,
+	.rx_slots = 0x3,
+	.formats = SNDRV_PCM_FMTBIT_S16_LE,
+	.frame_flags = MCA_FRAME_DUTY | MCA_FRAME_FMT,
+	.sio_xfer16 = 0x21,
+	.sio_xfer32 = 0x22,
+	.sio_timeout = 0,
+	.sio_fifo = 0xcc,
+	.sio_trigger = 0xac,
 };
 
 /*
@@ -2276,6 +2311,7 @@ static const struct of_device_id s8000_mca_of_match[] = {
 	{ .compatible = "apple,s5l8960x-mca-provider", .data = &s5l8960x_provider_mca_hw },
 	{ .compatible = "apple,s5l8960x-mca-tdm", .data = &s5l8960x_tdm_mca_hw },
 	{ .compatible = "apple,s8000-mca", .data = &s8000_mca_hw },
+	{ .compatible = "apple,s8000-mca-baseband", .data = &s8000_baseband_mca_hw },
 	{ .compatible = "apple,s8000-mca-codec", .data = &s8000_codec_mca_hw },
 	{ .compatible = "apple,s8000-mca-tdm", .data = &s8000_tdm_mca_hw },
 	{ .compatible = "apple,s8001-mca-i2s", .data = &s8001_i2s_mca_hw },
