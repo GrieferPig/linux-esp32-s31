@@ -80,10 +80,6 @@
 #define S31_I2C_INT_XFER			(S31_I2C_INT_TRANS_COMPLETE | \
 					 S31_I2C_INT_ERRORS)
 #define S31_I2C_INT_ALL			GENMASK(18, 0)
-/* TRM ch.48 I2C Controller — LP FIFO depth and master interrupt fields. */
-#define P4_LP_I2C_INT_ALL		GENMASK(15, 0)
-#define P4_LP_I2C_FIFO_LEN		16
-#define P4_LP_I2C_RX_FULL_NACK		BIT(3)
 #define S31_I2C_INT_SLAVE		(S31_I2C_INT_RXFIFO_WM | \
 					 S31_I2C_INT_TXFIFO_WM | \
 					 S31_I2C_INT_RXFIFO_OVF | \
@@ -133,7 +129,6 @@ struct esp_i2c_variant {
 	int (*prepare)(struct device *dev, struct esp_i2c *i2c,
 		       const struct resource *res);
 	bool hardware_bus_clear;
-	bool lp_master;
 };
 
 struct esp_i2c {
@@ -668,10 +663,7 @@ static u32 s31_i2c_functionality(struct i2c_adapter *adapter)
 			    I2C_FUNC_SMBUS_EMUL;
 
 #if IS_ENABLED(CONFIG_I2C_SLAVE)
-	struct esp_i2c *i2c = i2c_get_adapdata(adapter);
-
-	if (!i2c->variant->lp_master)
-		functionality |= I2C_FUNC_SLAVE;
+	functionality |= I2C_FUNC_SLAVE;
 #endif
 	return functionality;
 }
@@ -682,8 +674,6 @@ static int s31_i2c_reg_slave(struct i2c_client *slave)
 	struct esp_i2c *i2c = i2c_get_adapdata(slave->adapter);
 	u32 address, ctr, fifo;
 
-	if (i2c->variant->lp_master)
-		return -EOPNOTSUPP;
 	if (i2c->slave)
 		return -EBUSY;
 	if (slave->flags & I2C_CLIENT_PEC)
@@ -774,17 +764,7 @@ static int s31_i2c_init_hardware(struct esp_i2c *i2c)
 	timeout_exp = min_t(u32, fls(max_t(u32, source_rate / 10, 1) - 1),
 			    31);
 
-	ctr = S31_I2C_CTR_CLK_EN | S31_I2C_CTR_ARB_EN;
-	/*
-	 * TRM ch.48, LP_I2C_CTR.RX_FULL_ACK_LEVEL overrides the read-command
-	 * ACK at full FIFO. A short batch can finish exactly at 16 bytes;
-	 * it must send NACK there so the target releases SDA for STOP.
-	 * Multi-batch reads leave space until the final NACK.
-	 */
-	if (i2c->variant->lp_master)
-		ctr |= P4_LP_I2C_RX_FULL_NACK;
-	else
-		ctr |= S31_I2C_CTR_MASTER;
+	ctr = S31_I2C_CTR_CLK_EN | S31_I2C_CTR_ARB_EN | S31_I2C_CTR_MASTER;
 	s31_i2c_write(i2c, S31_I2C_CTR, ctr);
 	s31_i2c_write(i2c, S31_I2C_SCL_LOW, half_cycle - 1);
 	s31_i2c_write(i2c, S31_I2C_SCL_HIGH,
@@ -862,11 +842,6 @@ static int esp_i2c_s31_prepare(struct device *dev, struct esp_i2c *i2c,
 	return esp_i2c_prepare_clocked(dev, i2c, false);
 }
 
-static bool esp_i2c_is_p4_i2c1(const struct resource *res)
-{
-	return res->start == 0x500c5000 && resource_size(res) >= 0xfc;
-}
-
 static int esp_i2c_p4_prepare(struct device *dev, struct esp_i2c *i2c,
 			      const struct resource *res)
 {
@@ -884,32 +859,6 @@ static int esp_i2c_p4_prepare(struct device *dev, struct esp_i2c *i2c,
 	return esp_i2c_prepare_clocked(dev, i2c, true);
 }
 
-static int esp_i2c_p4_lp_prepare(struct device *dev, struct esp_i2c *i2c,
-				 const struct resource *res)
-{
-	if (res->start != 0x50122000 || resource_size(res) < 0xfc ||
-	    !IS_ENABLED(CONFIG_PINCTRL_ESP32P4_PERIPHERAL) ||
-	    !of_property_present(dev->of_node, "pinctrl-0"))
-		return dev_err_probe(dev, -EINVAL, "invalid P4 LP I2C resources\n");
-
-	return esp_i2c_prepare_clocked(dev, i2c, true);
-}
-
-static int esp_i2c_p4_retained_prepare(struct device *dev, struct esp_i2c *i2c,
-				       const struct resource *res)
-{
-	/* The revision-103 loader supplies the XTAL, pins and master mode. */
-	if (!IS_ENABLED(CONFIG_SOC_ESP32P4) || !esp_i2c_is_p4_i2c1(res) ||
-	    !(s31_i2c_read(i2c, S31_I2C_CTR) & S31_I2C_CTR_MASTER))
-		return dev_err_probe(dev, -ENODEV, "missing P4 IDF I2C1 handoff\n");
-
-	device_property_read_u32(dev, "clock-frequency", &i2c->frequency);
-	if (i2c->frequency < 50000)
-		i2c->frequency = 100000;
-	i2c->source_rate = 40000000;
-	return 0;
-}
-
 static const struct esp_i2c_variant esp_i2c_s31 = {
 	.adapter_name = "ESP32-S31 I2C",
 	.prepare = esp_i2c_s31_prepare,
@@ -920,18 +869,6 @@ static const struct esp_i2c_variant esp_i2c_p4 = {
 	.adapter_name = "ESP32-P4 native I2C",
 	.prepare = esp_i2c_p4_prepare,
 	.hardware_bus_clear = true,
-};
-
-static const struct esp_i2c_variant esp_i2c_p4_lp = {
-	.adapter_name = "ESP32-P4 LP I2C",
-	.prepare = esp_i2c_p4_lp_prepare,
-	.hardware_bus_clear = true,
-	.lp_master = true,
-};
-
-static const struct esp_i2c_variant esp_i2c_p4_retained = {
-	.adapter_name = "ESP32-P4 retained I2C",
-	.prepare = esp_i2c_p4_retained_prepare,
 };
 
 static int s31_i2c_probe(struct platform_device *pdev)
@@ -951,10 +888,8 @@ static int s31_i2c_probe(struct platform_device *pdev)
 	i2c->variant = device_get_match_data(dev);
 	if (!i2c->variant)
 		i2c->variant = &esp_i2c_s31;
-	i2c->fifo_len = i2c->variant->lp_master ? P4_LP_I2C_FIFO_LEN :
-						S31_I2C_FIFO_LEN;
-	i2c->int_mask = i2c->variant->lp_master ? P4_LP_I2C_INT_ALL :
-						S31_I2C_INT_ALL;
+	i2c->fifo_len = S31_I2C_FIFO_LEN;
+	i2c->int_mask = S31_I2C_INT_ALL;
 	ret = i2c->variant->prepare(dev, i2c, res);
 	if (ret)
 		return ret;
@@ -998,9 +933,7 @@ static int s31_i2c_probe(struct platform_device *pdev)
 
 static const struct of_device_id s31_i2c_of_match[] = {
 	{ .compatible = "espressif,esp32s31-i2c", .data = &esp_i2c_s31 },
-	{ .compatible = "espressif,esp32p4-idf-i2c", .data = &esp_i2c_p4_retained },
 	{ .compatible = "espressif,esp32p4-rev1-i2c", .data = &esp_i2c_p4 },
-	{ .compatible = "espressif,esp32p4-lp-i2c", .data = &esp_i2c_p4_lp },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, s31_i2c_of_match);
@@ -1008,7 +941,7 @@ MODULE_DEVICE_TABLE(of, s31_i2c_of_match);
 static struct platform_driver s31_i2c_driver = {
 	.probe = s31_i2c_probe,
 	.driver = {
-		.name = "esp32s31-i2c",
+		.name = "espressif-i2c",
 		.of_match_table = s31_i2c_of_match,
 	},
 };
