@@ -38,6 +38,7 @@
 #include <linux/wait.h>
 #include <linux/workqueue.h>
 #include <linux/esp32s31-radio.h>
+#include <linux/esp32s31-radio-copy.h>
 #include <linux/irqchip/irq-esp-clic-s31.h>
 #include <net/checksum.h>
 #include <net/bluetooth/bluetooth.h>
@@ -2888,71 +2889,21 @@ void esp32s31_radio_softmac_tx_quiesce(u32 epoch)
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_softmac_tx_quiesce);
 
-/* netif_tx_disable joins enqueue admission before this sleepable cold drain.
- * An attempt already inside the vendor copy must return before acknowledgement. */
-
-/* CPU0 is the sole final-copy owner. These are calculation counters, not
- * delivered-packet counters; an attempt can still fail before PP publication. */
-
-/* 802.11 skb data is commonly +2 aligned, so the generic skb copy falls back
- * to byte-wise stores into the radio TX SRAM. Merge aligned source words the
- * same way the RX copy does, after fixing destination alignment. The source
- * and destination must not overlap and every load stays inside the span. */
-static void s31_tx_sram_copy(u8 *d, const u8 *s, size_t length)
-{
-	while (length && ((unsigned long)d & 3)) {
-		*d++ = *s++;
-		length--;
-	}
-	while (length >= 4) {
-		u32 v = get_unaligned((const u32 *)s);
-
-		*(u32 *)d = v;
-		d += 4;
-		s += 4;
-		length -= 4;
-	}
-	while (length--)
-		*d++ = *s++;
-}
-
-/* Same unfolded one's-complement sum as csum_partial() for the linear span.
- * csum_partial is not exported to modules; this keeps the fast path local. */
-static u32 s31_csum_linear(const u8 *p, unsigned int length)
-{
-	u32 sum = 0;
-
-	while (length >= 4) {
-		u32 v = get_unaligned_le32(p);
-
-		sum += (v & 0xffff) + (v >> 16);
-		p += 4;
-		length -= 4;
-	}
-	if (length >= 2) {
-		sum += get_unaligned_le16(p);
-		p += 2;
-		length -= 2;
-	}
-	if (length)
-		sum += *p;
-	return sum;
-}
-
 static int s31_tx_copy_checksum_part(const struct sk_buff *skb, u8 *to,
 					unsigned int length)
 {
 	int start, field;
 	__sum16 checksum;
-	bool linear = !skb_is_nonlinear(skb) && skb->len == length;
+	unsigned int head = min(skb_headlen(skb), length);
+	__wsum sum;
 
+	if (length > skb->len)
+		return -EINVAL;
 	if (skb->ip_summed != CHECKSUM_PARTIAL) {
-		if (linear) {
-			s31_tx_sram_copy(to, skb->data, length);
-			return 0;
-		}
-
-		return skb_copy_bits(skb, 0, to, length);
+		if (head != length)
+			return skb_copy_bits(skb, 0, to, length);
+		s31_copy_frame(to, skb->data, length, false);
+		return 0;
 	}
 	/* Internet CHECKSUM_PARTIAL only. The netdev does not advertise SCTP CRC,
 	 * so the core completes CRC32c before calling the frontend. */
@@ -2963,55 +2914,22 @@ static int s31_tx_copy_checksum_part(const struct sk_buff *skb, u8 *to,
 	if (!skb_frags_readable(skb))
 		return -EOPNOTSUPP;
 	start = skb_checksum_start_offset(skb);
-	if (start < 0 || start > length || start > skb_headlen(skb) ||
-	    length - start < sizeof(checksum) ||
-	    skb->csum_offset > length - start - sizeof(checksum) ||
-	    skb_headlen(skb) - start < sizeof(checksum) ||
-	    skb->csum_offset > skb_headlen(skb) - start - sizeof(checksum))
+	if (start < 0 || start > head || head - start < sizeof(checksum) ||
+	    skb->csum_offset > head - start - sizeof(checksum))
 		return -EINVAL;
+
 	field = start + skb->csum_offset;
-	if (linear) {
-		s31_tx_sram_copy(to, skb->data, length);
-		checksum = csum_fold((__force __wsum)
-				     s31_csum_linear(skb->data + start,
-						     length - start));
-		put_unaligned(checksum ? checksum : CSUM_MANGLED_0,
-			      (__sum16 *)(to + field));
-
-		return 0;
-	} else {
-		/* A-MSDU parents keep the first MSDU in the linear head and the
-		 * second in page fragments. Copy/checksum the unaligned head with
-		 * aligned stores, then let the skb helper walk only the fragments. */
-		unsigned int head = skb_headlen(skb);
-		__wsum sum;
-
-		if (head >= start && head <= length &&
-		    !((head - start) & 1)) {
-			s31_tx_sram_copy(to, skb->data, head);
-			sum = (__force __wsum)s31_csum_linear(skb->data + start,
-							     head - start);
-			if (length > head)
-				sum += skb_copy_and_csum_bits(skb, head, to + head,
-							      length - head);
-			checksum = csum_fold(sum);
-			put_unaligned(checksum ? checksum : CSUM_MANGLED_0,
-				      (__sum16 *)(to + field));
-
-			return 0;
-		}
-	}
-	/* Preserve the source skb and its pseudo-header seed, including cloned
-	 * and nonlinear data. The standard helper copies/checksums into SRAM;
-	 * this is completed before PP can see the new descriptor. */
- { int copy_error; {  copy_error=skb_copy_bits(skb, 0, to, start); } if(copy_error)return -EFAULT; }
- {
-	checksum = csum_fold(skb_copy_and_csum_bits(skb, start, to + start,
-						 length - start));
- }
-	put_unaligned(checksum ? checksum : CSUM_MANGLED_0,
-		      (__sum16 *)(to + field));
-
+	s31_copy_frame(to, skb->data, start, false);
+	sum = s31_copy_frame(to + start, skb->data + start, head - start, true);
+	/* skb_copy_and_csum_bits starts at byte zero of the fragment span.
+	 * Rotate its sum when the linear checksum span ends on an odd byte.
+	 */
+	if (length > head)
+		sum = csum_block_add(sum, skb_copy_and_csum_bits(skb, head,
+								to + head, length - head),
+				     head - start);
+	checksum = csum_fold(sum);
+	put_unaligned(checksum ?: CSUM_MANGLED_0, (__sum16 *)(to + field));
 	return 0;
 }
 
