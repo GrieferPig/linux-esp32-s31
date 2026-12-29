@@ -338,9 +338,9 @@ struct isp_soc {
 	 */
 	bool controls;
 	/*
-	 * The A8 (T7000) runs the A7's H6ISP firmware: the A10's 3A commands
-	 * (AE, AWB, focus) are accepted while streaming, with the A8's own
-	 * set-files and metadata
+	 * The A7, A8 and A8X run the same H6ISP firmware
+	 * (apple/isp-s5l8960x.bin): the A10's 3A commands (AE, AWB, focus) are
+	 * accepted while streaming, with their own set-files and metadata
 	 */
 	bool has_3a;
 	/* the torch's top level (the rear's flash controls, the torch LED); 0: none */
@@ -2810,7 +2810,7 @@ static int isp_apply_controls(struct t8010_isp *isp, struct isp_video *v)
 	int ret;
 
 	/*
-	 * The A8's firmware (has_3a) drops a manual exposure when the AE bias
+	 * The H6ISP firmware (has_3a) drops a manual exposure when the AE bias
 	 * update arrives after it: bias first there.
 	 */
 	if (isp->soc->has_3a && v->set.exp_auto == V4L2_EXPOSURE_MANUAL)
@@ -3979,7 +3979,7 @@ static int isp_s_ctrl(struct v4l2_ctrl *ctrl)
 			break;
 		case V4L2_CID_AUTO_EXPOSURE_BIAS:
 			ret = isp_apply_bias(isp, v);
-			/* the A8's firmware resets manual exposure on a bias update */
+			/* the H6ISP firmware resets manual exposure on a bias update */
 			if (!ret && isp->soc->has_3a &&
 			    v->set.exp_auto == V4L2_EXPOSURE_MANUAL)
 				ret = isp_apply_exposure(isp, v);
@@ -4094,11 +4094,11 @@ static void isp_torch_ctrls(struct isp_video *v)
 				     1, max, 1, DIV_ROUND_UP(max, 2));
 }
 
-/* the 3A controls: the A10's and the A8's (T7000, has_3a) run the same commands */
+/* the 3A controls: the A10's and the A7/A8/A8X's (has_3a) run the same commands */
 static int isp_3a_ctrls(struct isp_video *v)
 {
 	const struct isp_cam *cam = v->cam;
-	/* the A8's firmware ignores the integration time command: auto or manual */
+	/* the H6ISP firmware ignores the integration time command: auto or manual */
 	u32 exp_max = v->isp->soc->has_3a ? V4L2_EXPOSURE_MANUAL :
 					     V4L2_EXPOSURE_SHUTTER_PRIORITY;
 	u32 exp_mask = v->isp->soc->has_3a ? 0 : BIT(V4L2_EXPOSURE_APERTURE_PRIORITY);
@@ -5436,6 +5436,11 @@ static const struct isp_soc isp_s5l8960x = {
 	.cams = isp_s5l8960x_cams,
 	.n_cams = ARRAY_SIZE(isp_s5l8960x_cams),
 	.a8_stream = true,
+	/* the A7's H6ISP firmware takes the 3A commands once the stream starts */
+	.has_3a = true,
+	/* its metadata: same firmware as the A8, magic 0x32c, the A10's sections */
+	.meta_magic = 0x32c,
+	.meta_known = true,
 	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering */
 	.chan_pools = 15,
 	.meta_pool = 1,
@@ -5634,6 +5639,11 @@ static const struct isp_soc isp_t7001 = {
 	.boards = isp_t7001_boards,
 	.n_boards = ARRAY_SIZE(isp_t7001_boards),
 	.a8_stream = true,
+	/* the A8X's H6ISP firmware takes the 3A commands once the stream starts */
+	.has_3a = true,
+	/* its metadata: same firmware as the A8, magic 0x32c, the A10's sections */
+	.meta_magic = 0x32c,
+	.meta_known = true,
 	/* CH_BUFFER_POOL_CONFIG_GET: the A9's numbering, as on the A7 */
 	.chan_pools = 15,
 	.meta_pool = 1,
