@@ -59,8 +59,7 @@ void tcp_mstamp_refresh(struct tcp_sock *tp)
 	u64 val = tcp_clock_ns();
 
 	tp->tcp_clock_cache = val;
-	do_div(val, NSEC_PER_USEC);
-	tp->tcp_mstamp = val;
+	tp->tcp_mstamp = tcp_ns_to_ts(true, val);
 }
 
 static bool tcp_write_xmit(struct sock *sk, unsigned int mss_now, int nonagle,
@@ -1205,6 +1204,7 @@ static unsigned int tcp_established_options(struct sock *sk, struct sk_buff *skb
 	return size;
 }
 
+
 /* TCP SMALL QUEUES (TSQ)
  *
  * TSQ goal is to keep small amount of skbs per tcp flow in tx queues (qdisc+dev)
@@ -2265,6 +2265,7 @@ static int tcp_init_tso_segs(struct sk_buff *skb, unsigned int mss_now)
 	return tso_segs;
 }
 
+
 /* Return true if the Nagle test allows this packet to be
  * sent now.
  */
@@ -2839,6 +2840,7 @@ void tcp_chrono_start(struct sock *sk, const enum tcp_chrono type)
 void tcp_chrono_stop(struct sock *sk, const enum tcp_chrono type)
 {
 	struct tcp_sock *tp = tcp_sk(sk);
+
 
 	/* There are multiple conditions worthy of tracking in a
 	 * chronograph, so that the highest priority enum takes

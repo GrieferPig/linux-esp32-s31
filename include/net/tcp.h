@@ -654,18 +654,6 @@ static inline u32 tcp_cookie_time(void)
 	return val;
 }
 
-/* Convert one nsec 64bit timestamp to ts (ms or usec resolution) */
-static inline u64 tcp_ns_to_ts(bool usec_ts, u64 val)
-{
-	/* Keep the divisor constant at do_div even in size-optimized RV32
-	 * builds where div_u64_rem may be emitted out of line. */
-	if (usec_ts)
-		do_div(val, NSEC_PER_USEC);
-	else
-		do_div(val, NSEC_PER_MSEC);
-	return val;
-}
-
 u32 __cookie_v4_init_sequence(const struct iphdr *iph, const struct tcphdr *th,
 			      u16 *mssp);
 __u32 cookie_v4_init_sequence(const struct sk_buff *skb, __u16 *mss);
@@ -902,6 +890,26 @@ void tcp_send_window_probe(struct sock *sk);
  */
 #define TCP_TS_HZ	1000
 
+/* Keep constant divisors visible to do_div on size-optimized RV32. */
+static __always_inline u64 tcp_stamp_div(u64 val, u32 divisor)
+{
+#if defined(CONFIG_RISCV) && defined(CONFIG_32BIT) && defined(CONFIG_CC_OPTIMIZE_FOR_SIZE)
+	do_div(val, divisor);
+	return val;
+#else
+	return div_u64(val, divisor);
+#endif
+}
+
+/* Convert one nsec 64bit timestamp to ts (ms or usec resolution) */
+static inline u64 tcp_ns_to_ts(bool usec_ts, u64 val)
+{
+	if (usec_ts)
+		return tcp_stamp_div(val, NSEC_PER_USEC);
+
+	return tcp_stamp_div(val, NSEC_PER_MSEC);
+}
+
 static inline u64 tcp_clock_ns(void)
 {
 	return ktime_get_ns();
@@ -909,18 +917,12 @@ static inline u64 tcp_clock_ns(void)
 
 static inline u64 tcp_clock_us(void)
 {
-	u64 stamp = tcp_clock_ns();
-
-	do_div(stamp, NSEC_PER_USEC);
-	return stamp;
+	return tcp_ns_to_ts(true, tcp_clock_ns());
 }
 
 static inline u64 tcp_clock_ms(void)
 {
-	u64 stamp = tcp_clock_ns();
-
-	do_div(stamp, NSEC_PER_MSEC);
-	return stamp;
+	return tcp_ns_to_ts(false, tcp_clock_ns());
 }
 
 /* TCP Timestamp included in TS option (RFC 1323) can either use ms
@@ -935,10 +937,7 @@ static inline u32 tcp_clock_ts(bool usec_ts)
 
 static inline u32 tcp_time_stamp_ms(const struct tcp_sock *tp)
 {
-	u64 stamp = tp->tcp_mstamp;
-
-	do_div(stamp, USEC_PER_MSEC);
-	return stamp;
+	return tcp_stamp_div(tp->tcp_mstamp, USEC_PER_MSEC);
 }
 
 static inline u32 tcp_time_stamp_ts(const struct tcp_sock *tp)
@@ -958,23 +957,13 @@ static inline u32 tcp_stamp_us_delta(u64 t1, u64 t0)
 /* provide the departure time in us unit */
 static inline u64 tcp_skb_timestamp_us(const struct sk_buff *skb)
 {
-	u64 stamp = skb->skb_mstamp_ns;
-
-	do_div(stamp, NSEC_PER_USEC);
-	return stamp;
+	return tcp_ns_to_ts(true, skb->skb_mstamp_ns);
 }
 
 /* Provide skb TSval in usec or ms unit */
 static inline u32 tcp_skb_timestamp_ts(bool usec_ts, const struct sk_buff *skb)
 {
-	u64 stamp;
-
-	if (usec_ts)
-		return tcp_skb_timestamp_us(skb);
-
-	stamp = skb->skb_mstamp_ns;
-	do_div(stamp, NSEC_PER_MSEC);
-	return stamp;
+	return tcp_ns_to_ts(usec_ts, skb->skb_mstamp_ns);
 }
 
 static inline u32 tcp_tw_tsval(const struct tcp_timewait_sock *tcptw)
