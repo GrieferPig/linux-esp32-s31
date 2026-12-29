@@ -21,7 +21,6 @@
 #include <linux/kernel.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
-#include <linux/vmalloc.h>
 #include <linux/zlib.h>
 #include "internal.h"
 
@@ -60,12 +59,7 @@ err:
 int cramfs_uncompress_init(void)
 {
 	if (!initialized++) {
-#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
-		stream.workspace = kmalloc(zlib_inflate_workspacesize(),
-					   GFP_KERNEL);
-#else
-		stream.workspace = vmalloc(zlib_inflate_workspacesize());
-#endif
+		stream.workspace = kvmalloc(zlib_inflate_workspacesize(), GFP_KERNEL);
 		if (!stream.workspace) {
 			initialized = 0;
 			return -ENOMEM;
@@ -81,10 +75,6 @@ void cramfs_uncompress_exit(void)
 {
 	if (!--initialized) {
 		zlib_inflateEnd(&stream);
-#ifdef CONFIG_ESP32P4_SLUB_SUBPAGE
-		kfree(stream.workspace);
-#else
-		vfree(stream.workspace);
-#endif
+		kvfree(stream.workspace);
 	}
 }
