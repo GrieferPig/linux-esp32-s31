@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-2.0-only
 obj-y					+= actions/
 obj-$(CONFIG_ESP32S31_PMU)		+= espressif-pmu.o
+obj-$(CONFIG_ESP32P4_PMU)		+= espressif-pmu.o
 obj-y					+= amlogic/
 obj-y					+= apple/
 obj-y					+= arm/
