@@ -35,7 +35,8 @@ SECTIONS {
 		 * every coalesced kick. Keep their small steady-state wrappers
 		 * beside the existing CSD/IRQ-flow code; cold setup stays XIP. */
 		*drivers/irqchip/irq-esp-smp-s31.o(.text.esp32s31_ipi_chained
-			.text.esp32s31_ipi_send .text.esp32s31_tlb_flush_poll)
+			.text.esp32s31_ipi_send)
+		*drivers/irqchip/irq-esp-tlb-fence-s31.o(.text.esp32s31_tlb_flush_poll)
 		*kernel/irq/ipi-mux.o(.text.ipi_mux_process .text.ipi_mux_pending
 			.text.ipi_mux_send_mask)
 		*kernel/irq/irqdesc.o(.text.handle_irq_desc)

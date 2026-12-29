@@ -42,8 +42,6 @@
 
 #define ESP32S31_IPI_DOORBELL_BASE	0x20586010U
 #define ESP32S31_IPI_DOORBELL_SIZE	0x8U
-#define ESP32S31_IPI_TO_CPU0_OFF		0x0U
-#define ESP32S31_IPI_TO_CPU1_OFF		0x4U
 
 #define ESP32S31_IPI_TO_CPU0_SOURCE	65U
 #define ESP32S31_IPI_TO_CPU1_SOURCE	66U
@@ -58,7 +56,7 @@
 #define ESP32S31_SBI_CLIC_WFI		4
 
 #ifdef CONFIG_SMP
-static void __iomem *esp32s31_doorbells;
+void __iomem *esp32s31_doorbells;
 #endif
 /* Keep real WFI command-line gated so older OpenSBI images fail safe. */
 static bool esp32s31_idle_requested;
@@ -149,11 +147,6 @@ void noinstr esp32s31_sbi_wfi(void)
 }
 
 #ifdef CONFIG_SMP
-static unsigned int esp32s31_doorbell_offset(unsigned int cpu)
-{
-	return cpu ? ESP32S31_IPI_TO_CPU1_OFF : ESP32S31_IPI_TO_CPU0_OFF;
-}
-
 static unsigned int esp32s31_ipi_source(unsigned int cpu)
 {
 	return cpu ? ESP32S31_IPI_TO_CPU1_SOURCE :
@@ -178,8 +171,6 @@ static void esp32s31_ipi_send(unsigned int cpu)
 	writel(1, esp32s31_doorbells + esp32s31_doorbell_offset(cpu));
 }
 #endif
-
-#include "irq-esp-tlb-fence-s31.inc"
 
 #ifdef CONFIG_SMP
 static void esp32s31_ipi_chained(struct irq_desc *desc)

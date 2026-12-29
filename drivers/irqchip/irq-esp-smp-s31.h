@@ -31,4 +31,22 @@ void esp32s31_irq_poll(void);
 u32 esp_clic_pending_mask(unsigned int cpu);
 void esp_clic_handle_pending(u32 pending);
 
+#ifdef CONFIG_SMP
+#define ESP32S31_IPI_TO_CPU0_OFF	0x0U
+#define ESP32S31_IPI_TO_CPU1_OFF	0x4U
+
+extern void __iomem *esp32s31_doorbells;
+
+static inline unsigned int esp32s31_doorbell_offset(unsigned int cpu)
+{
+	return cpu ? ESP32S31_IPI_TO_CPU1_OFF : ESP32S31_IPI_TO_CPU0_OFF;
+}
+
+void esp32s31_tlb_fence_init(void);
+void esp32s31_tlb_cpu_ready(unsigned int cpu, bool ready);
+#else
+static inline void esp32s31_tlb_fence_init(void) { }
+static inline void esp32s31_tlb_cpu_ready(unsigned int cpu, bool ready) { }
+#endif
+
 #endif
