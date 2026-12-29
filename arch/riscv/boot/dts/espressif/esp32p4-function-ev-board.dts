@@ -25,32 +25,7 @@
 	chosen {
 		/* UART0 is wired to the on-board CP2102N; USB-Serial-JTAG is not. */
 		stdout-path = "serial0:115200n8";
-		bootargs = "slub_max_order=0 console=tty0 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
-
-		p4_fb: framebuffer {
-			compatible = "espressif,esp32p4-idf-framebuffer";
-			espressif,panel = "ek79007-1024x600";
-			interrupt-parent = <0x01>;
-			interrupts = <0x18 0x04>;
-			status = "okay";
-			format = "r5g6b5";
-			width = <1024>;
-			height = <600>;
-			stride = <2048>;
-			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
-				 <&periphclk ESP32P4_CLK_VDMA>,
-				 <&periphclk ESP32P4_CLK_DSI_PHY>,
-				 <&periphclk ESP32P4_CLK_DSI_DPI>;
-			clock-names = "bus", "vdma", "phy", "dpi";
-			/* PHY 20 MHz; DPI 240 MHz / 5 = 48 MHz (IDF asks for 52). */
-			assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
-					  <&periphclk ESP32P4_CLK_DSI_DPI>;
-			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
-						 <&periphclk ESP32P4_CLK_PLL_F240M>;
-			assigned-clock-rates = <0>, <48000000>;
-			reset-gpios = <&p4_pinctrl 27 GPIO_ACTIVE_LOW>;
-			backlight = <&panel_backlight>;
-		};
+		bootargs = "slub_max_order=0 earlycon console=tty0 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
 	};
 
 	panel_backlight: backlight {
@@ -102,6 +77,23 @@
 			reset-assert-us = <10000>;
 			reset-deassert-us = <30000>;
 		};
+	};
+};
+
+&mipi_fabric {
+	status = "okay";
+};
+
+&dsi {
+	/* PHY 20 MHz; DPI 240 MHz / 5 = 48 MHz (IDF asks for 52). */
+	assigned-clock-rates = <0>, <48000000>;
+	status = "okay";
+
+	panel@0 {
+		compatible = "fitipower,ek79007", "espressif,ek79007-1024x600";
+		reg = <0>;
+		reset-gpios = <&p4_pinctrl 27 GPIO_ACTIVE_LOW>;
+		backlight = <&panel_backlight>;
 	};
 };
 

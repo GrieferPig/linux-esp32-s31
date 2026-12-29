@@ -24,34 +24,6 @@
 		/* TRM ch.46 UART — sole USB Type-C port connects to CH343 -> UART0 (serial0). */
 		stdout-path = "serial0:115200n8";
 		bootargs = "slub_max_order=0 earlycon console=tty0 console=ttyGS0,115200n8 console=ttyS0,115200n8 rootfstype=cramfs root=mtd:rootfs ro";
-
-		/*
-		 * J2: 22-pin two-lane DSI connector. The native fb driver
-		 * supports the 720x1280 ILI9881C Touch Display 2 only.
-		 * Apply the matching boot-time overlay for that display.
-		 */
-		p4_fb: framebuffer {
-			compatible = "espressif,esp32p4-idf-framebuffer";
-
-			width = <720>;
-			height = <1280>;
-			stride = <1440>;
-			format = "r5g6b5";
-			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
-			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
-			espressif,mipi-supplier = <&mipi_fabric>;
-			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
-				 <&periphclk ESP32P4_CLK_DSI_PHY>,
-				 <&periphclk ESP32P4_CLK_DSI_DPI>;
-			clock-names = "bus", "phy", "dpi";
-			assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
-					  <&periphclk ESP32P4_CLK_DSI_DPI>;
-			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
-						 <&periphclk ESP32P4_CLK_PLL_F240M>;
-			assigned-clock-rates = <0>, <80000000>;
-
-			status = "okay";
-		};
 	};
 
 	aliases {
@@ -66,6 +38,33 @@
 		regulator-min-microvolt = <5000000>;
 		regulator-max-microvolt = <5000000>;
 		regulator-always-on;
+	};
+
+	pico_ov5647_xclk: ov5647-xclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <25000000>;
+	};
+
+	pico_csi: csi {
+		compatible = "espressif,esp32p4-csi";
+		reg = <0x5009f000 0x800>, <0x5009f800 0x800>,
+		      <0x500a1000 0x1000>, <0x500e6000 0x1000>,
+		      <0x50081000 0x500>;
+		reg-names = "host", "bridge", "isp", "clkrst", "vdma";
+		interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+		interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
+		espressif,mipi-supplier = <&mipi_fabric>;
+		clocks = <&periphclk ESP32P4_CLK_ISP>;
+		resets = <&periphclk ESP32P4_RST_ISP>;
+		status = "okay";
+
+		port {
+			pico_csi_in: endpoint {
+				remote-endpoint = <&pico_ov5647_out>;
+				data-lanes = <1 2>;
+			};
+		};
 	};
 
 	/* BSP_POWER_AMP_IO = GPIO53 on Waveshare ESP32-P4-Pico. */
@@ -108,26 +107,26 @@
 &i2c1 {
 	status = "okay";
 
-	/*
-	 * J1: 22-pin two-lane CSI connector. The media driver matches the
-	 * Waveshare-supported OV5647 at 0x36, not the connector itself.
-	 * J1 shares this already active 100 kHz GPIO7/8 bus with J2/codec.
-	 */
 	pico_ov5647: camera@36 {
-		compatible = "espressif,esp32p4-ov5647";
+		compatible = "ovti,ov5647";
 		reg = <0x36>;
-		interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
-		interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
-
-		espressif,mipi-supplier = <&mipi_fabric>;
-		clocks = <&periphclk ESP32P4_CLK_ISP>;
-		resets = <&periphclk ESP32P4_RST_ISP>;
+		clocks = <&pico_ov5647_xclk>;
 		status = "okay";
+
+		port {
+			pico_ov5647_out: endpoint {
+				remote-endpoint = <&pico_csi_in>;
+				data-lanes = <1 2>;
+			};
+		};
 	};
 
 	backlight@45 {
-		compatible = "raspberrypi,touch-display-2-backlight";
+		compatible = "raspberrypi,touchscreen-panel-regulator-v2";
 		reg = <0x45>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		#pwm-cells = <3>;
 	};
 
 	codec: codec@18 {
@@ -236,7 +235,6 @@
 	status = "okay";
 };
 
-
 &tsens {
 	status = "okay";
 };
@@ -277,6 +275,15 @@
 
 &mipi_fabric {
 	status = "okay";
+};
+
+&dsi {
+	status = "okay";
+
+	panel@0 {
+		compatible = "raspberrypi,dsi-5inch";
+		reg = <0>;
+	};
 };
 
 &ppa {

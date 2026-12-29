@@ -6,49 +6,6 @@
 /dts-v1/;
 #include "esp32p4-generic.dtsi"
 
-/ {
-	chosen {
-		p4_fb: framebuffer {
-			interrupts = <0x18 0x04>;
-			interrupt-parent = <0x01>;
-			espressif,ppa-service-entry = <0x00>;
-			espressif,rotation-controller = <&ppa>;
-			espressif,scanout-controller = <&dsi>;
-			espressif,panel-i2c = <&i2c1>;
-			espressif,panel-i2c-address = <0x45>;
-			status = "okay";
-			format = "r5g6b5";
-			stride = <0x5a0>;
-			height = <0x500>;
-			width = <0x2d0>;
-
-			compatible = "espressif,esp32p4-idf-framebuffer";
-			clocks = <&periphclk ESP32P4_CLK_DSI_BUS>,
-				 <&periphclk ESP32P4_CLK_VDMA>,
-				 <&periphclk ESP32P4_CLK_DSI_PHY>,
-				 <&periphclk ESP32P4_CLK_DSI_DPI>;
-			clock-names = "bus", "vdma", "phy", "dpi";
-			/* TRM ch.12 PERI_CLK_CTRL02/03: PHY 20 MHz, DPI 240 / 3. */
-			assigned-clocks = <&periphclk ESP32P4_CLK_DSI_PHY>,
-					  <&periphclk ESP32P4_CLK_DSI_DPI>;
-			assigned-clock-parents = <&periphclk ESP32P4_CLK_PLL_F20M>,
-						 <&periphclk ESP32P4_CLK_PLL_F240M>;
-			assigned-clock-rates = <0>, <80000000>;
-		};
-	};
-
-	soc {
-
-		display-controller@500a0000 {
-			compatible = "espressif,esp32p4-idf-dsi";
-			reg = <0x500a0000 0x1000 0x500e603c 0x04>;
-			interrupt-parent = <0x01>;
-			interrupts = <86 4>;
-			phandle = <0x03>;
-		};
-	};
-};
-
 /* Set to 1 to select UART4 DMA and reserve AHB GDMA pair 2 for it. */
 #define ESP32P4_UART4_UHCI 0
 
@@ -134,6 +91,33 @@
 		num-interpolated-steps = <31>;
 		default-brightness-level = <16>;
 	};
+
+	ov5647_xclk: ov5647-xclk {
+		compatible = "fixed-clock";
+		#clock-cells = <0>;
+		clock-frequency = <25000000>;
+	};
+
+	csi: csi {
+		compatible = "espressif,esp32p4-csi";
+		reg = <0x5009f000 0x800>, <0x5009f800 0x800>,
+		      <0x500a1000 0x1000>, <0x500e6000 0x1000>,
+		      <0x50081000 0x500>;
+		reg-names = "host", "bridge", "isp", "clkrst", "vdma";
+		interrupt-parent = <0x01>;
+		interrupts = <24 4>;
+		espressif,mipi-supplier = <&mipi_fabric>;
+		clocks = <&periphclk ESP32P4_CLK_ISP>;
+		resets = <&periphclk ESP32P4_RST_ISP>;
+		status = "okay";
+
+		port {
+			csi_in: endpoint {
+				remote-endpoint = <&ov5647_out>;
+				data-lanes = <1 2>;
+			};
+		};
+	};
 };
 
 /* TRM ch.48 I2C Controller - I2C1 APB gate, XTAL source and master mode.
@@ -142,16 +126,25 @@
 &i2c1 {
 	status = "okay";
 
-	camera@36 {
-		compatible = "espressif,esp32p4-ov5647";
+	ov5647: camera@36 {
+		compatible = "ovti,ov5647";
 		reg = <0x36>;
-		interrupt-parent = <0x01>;
-		interrupts = <24 4>;
+		clocks = <&ov5647_xclk>;
+
+		port {
+			ov5647_out: endpoint {
+				remote-endpoint = <&csi_in>;
+				data-lanes = <1 2>;
+			};
+		};
 	};
 
-	backlight@45 {
-		compatible = "raspberrypi,touch-display-2-backlight";
+	panel_mcu: backlight@45 {
+		compatible = "raspberrypi,touchscreen-panel-regulator-v2";
 		reg = <0x45>;
+		gpio-controller;
+		#gpio-cells = <2>;
+		#pwm-cells = <3>;
 	};
 
 	touchscreen@5d {
@@ -174,16 +167,19 @@
 	};
 };
 
-&p4_fb {
-	reset-gpios = <&panel_mcu 0 GPIO_ACTIVE_LOW>;
-	backlight = <&panel_backlight>;
+&mipi_fabric {
+	status = "okay";
 };
 
-panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
-	compatible = "raspberrypi,touchscreen-panel-regulator-v2";
-	gpio-controller;
-	#gpio-cells = <2>;
-	#pwm-cells = <3>;
+&dsi {
+	status = "okay";
+
+	panel@0 {
+		compatible = "raspberrypi,dsi-5inch";
+		reg = <0>;
+		reset-gpios = <&panel_mcu 0 GPIO_ACTIVE_LOW>;
+		backlight = <&panel_backlight>;
+	};
 };
 
 &{/soc/i2c@500c5000/touchscreen@5d} {
@@ -216,12 +212,6 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 
 };
 
-&{/soc/i2c@500c5000/camera@36} {
-	espressif,mipi-supplier = <&p4_fb>;
-	clocks = <&periphclk ESP32P4_CLK_ISP>;
-	resets = <&periphclk ESP32P4_RST_ISP>;
-};
-
 / {
 	/* The loopback routes the configured TX clock to the receiver pad. */
 	parlio_rx_pad: clock-parlio-rx {
@@ -247,16 +237,6 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	dmas = <&ahb_dma 2 2>;
 	dma-names = "tx";
 	status = "okay";
-};
-
-/* Pair 2 is dedicated to UHCI. Keep the ADC's LP one-shot controller. */
-&{/soc/adc@50127000} {
-	reg = <0x50127000 0x100>;
-	/delete-property/ reg-names;
-	/delete-property/ clocks;
-	/delete-property/ resets;
-	/delete-property/ dmas;
-	/delete-property/ dma-names;
 };
 #endif
 
@@ -395,7 +375,6 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	status = "okay";
 };
 
-
 &tsens {
 	status = "okay";
 };
@@ -408,7 +387,7 @@ panel_mcu: &{/soc/i2c@500c5000/backlight@45} {
 	status = "okay";
 };
 
-&lcdcam {
+&cam {
 	status = "okay";
 };
 

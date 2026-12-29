@@ -306,18 +306,30 @@
 			status = "disabled";
 		};
 
-		/* TRM rev1.3 ch.37 LCD_CAM — parallel LCD & DVP camera (IRQ 36, AXI-GDMA 0). */
-		lcdcam: lcdcam@500dc000 {
-			compatible = "espressif,esp32p4-lcdcam";
+		/* TRM rev1.3 ch.37 LCD_CAM — parallel RGB LCD & DVP camera (IRQ 36, AXI-GDMA 0). */
+		lcd: lcd@500dc000 {
+			compatible = "espressif,esp32p4-lcd-rgb";
 			reg = <0x500dc000 0x1000>;
 			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
 			interrupts = <36 4>;
-			clocks = <&periphclk ESP32P4_CLK_LCD>,
-				 <&periphclk ESP32P4_CLK_CAM>;
-			clock-names = "lcd", "cam";
+			clocks = <&periphclk ESP32P4_CLK_LCD>;
+			clock-names = "lcd";
 			resets = <&periphclk ESP32P4_RST_LCDCAM>;
-			dmas = <&axi_dma 1 0>, <&axi_dma 2 0>;
-			dma-names = "tx", "rx";
+			dmas = <&axi_dma 1 0>;
+			dma-names = "tx";
+			status = "disabled";
+		};
+
+		cam: cam@500dc000 {
+			compatible = "espressif,esp32p4-cam";
+			reg = <0x500dc000 0x1000>;
+			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
+			interrupts = <36 4>;
+			clocks = <&periphclk ESP32P4_CLK_CAM>;
+			clock-names = "cam";
+			resets = <&periphclk ESP32P4_RST_LCDCAM>;
+			dmas = <&axi_dma 2 0>;
+			dma-names = "rx";
 			status = "disabled";
 		};
 
@@ -886,8 +898,13 @@
 
 		/* TRM ch.38 MIPI DSI — board panel supplies and timings are optional. */
 		dsi: display-controller@500a0000 {
-			compatible = "espressif,esp32p4-dsi-kms";
-			reg = <0x500a0000 0x1000>;
+			compatible = "espressif,esp32p4-dsi-drm";
+			reg = <0x500a0000 0x1000>, <0x500e6000 0x1000>,
+			      <0x50081000 0x500>, <0x50115000 0x400>,
+			      <0x5012d000 0x100>;
+			reg-names = "host", "clkrst", "vdma", "pmu", "efuse";
+			#address-cells = <1>;
+			#size-cells = <0>;
 			interrupt-parent = <&intc>;
 			interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
 			espressif,mipi-supplier = <&mipi_fabric>;

@@ -7,6 +7,6 @@
 	espressif,resource-claims = "framebuffer";
 };
 
-&p4_fb {
+&dsi {
 	status = "okay";
 };

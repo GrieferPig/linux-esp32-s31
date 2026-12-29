@@ -12,24 +12,19 @@
 	espressif,resource-claims = "framebuffer";
 };
 
-&p4_fb {
-	status = "disabled";
-};
-
-
 &mipi_fabric {
 	status = "okay";
 };
 
 &dsi {
-	/* Replace the legacy firmware service's DSI host description. */
-	compatible = "espressif,esp32p4-dsi-kms";
-	reg = <0x500a0000 0x1000>;
-	interrupt-parent = <&intc>;
-	interrupts = <24 IRQ_TYPE_LEVEL_HIGH>;
-	reset-gpios = <&panel_mcu 0 GPIO_ACTIVE_LOW>;
-	backlight = <&panel_backlight>;
 	status = "okay";
+
+	panel@0 {
+		compatible = "raspberrypi,dsi-5inch";
+		reg = <0>;
+		reset-gpios = <&panel_mcu 0 GPIO_ACTIVE_LOW>;
+		backlight = <&panel_backlight>;
+	};
 };
 
 &{/soc/i2c@500c5000/camera@36} {
