@@ -22,6 +22,8 @@ properties:
           - const: option,gtm601
       - description: GTM601 (8kHz mono)
         const: option,gtm601
+      - description: Apple S8000 baseband voice link (8, 16 or 24kHz stereo)
+        const: apple,s8000-baseband
 
   '#sound-dai-cells':
     const: 0
