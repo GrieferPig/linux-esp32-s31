@@ -33,6 +33,8 @@
 
 #include "asp-nvram-art.h"
 
+#include <clocksource/arm_arch_timer.h>
+
 #define DEVICE_NAME	"asp"
 #define DISK_NAME	"asp%dn%d"
 
@@ -48,6 +50,11 @@
 
 #define AKF_V1_CPU_CONTROL		0x28
 #define AKF_V1_CPU_CONTROL_START	BIT(4)
+
+#define AKF_V1_TIMEBASE_CONTROL		0x80c
+#define AKF_V1_TIMEBASE_CONTROL_LOAD	BIT(1)
+#define AKF_V1_TIMEBASE_LO		0x810
+#define AKF_V1_TIMEBASE_HI		0x818
 
 /*
  * The command buffer must be less than 262144 bytes, and must be alinged
@@ -1539,6 +1546,32 @@ out_free_ida:
 	return ret;
 }
 
+/*
+ * The ANS has its own copy of the system counter, which restarts at zero when
+ * its power domain does. Its firmware keeps timestamps from before that, taken
+ * under iBoot or before a suspend, and holds the first write until the counter
+ * has passed them. Load the counter before every start, as iOS does.
+ */
+static void apple_asp_start_cpu(struct apple_asp *asp)
+{
+	unsigned long flags;
+	u32 ctl;
+	u64 now;
+
+	local_irq_save(flags);
+	ctl = readl(asp->akf_base + AKF_V1_TIMEBASE_CONTROL);
+	writel(ctl & ~AKF_V1_TIMEBASE_CONTROL_LOAD,
+	       asp->akf_base + AKF_V1_TIMEBASE_CONTROL);
+	now = arch_timer_read_counter();
+	writel(lower_32_bits(now), asp->akf_base + AKF_V1_TIMEBASE_LO);
+	writel(upper_32_bits(now), asp->akf_base + AKF_V1_TIMEBASE_HI);
+	writel(ctl | AKF_V1_TIMEBASE_CONTROL_LOAD,
+	       asp->akf_base + AKF_V1_TIMEBASE_CONTROL);
+	local_irq_restore(flags);
+
+	writel(AKF_V1_CPU_CONTROL_START, asp->akf_base + AKF_V1_CPU_CONTROL);
+}
+
 static int apple_asp_setup_firmware(struct apple_asp *asp)
 {
 	struct device_node *mem_node;
@@ -1800,7 +1833,7 @@ static int apple_asp_probe(struct platform_device *pdev)
 	 * of the start bit: before RTKit has started the mailbox, that message
 	 * can be lost and the wake below times out.
 	 */
-	writel(AKF_V1_CPU_CONTROL_START, asp->akf_base + AKF_V1_CPU_CONTROL);
+	apple_asp_start_cpu(asp);
 
 	ret = apple_rtkit_wake(asp->rtk);
 	if (ret) {
@@ -1944,7 +1977,7 @@ static int apple_asp_resume(struct device *dev)
 
 	reinit_completion(&asp->init_done);
 	asp->init_ret = 0;
-	writel(AKF_V1_CPU_CONTROL_START, asp->akf_base + AKF_V1_CPU_CONTROL);
+	apple_asp_start_cpu(asp);
 
 	ret = apple_rtkit_wake(asp->rtk);
 	if (ret)
