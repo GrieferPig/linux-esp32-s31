@@ -224,6 +224,37 @@ static ssize_t store_store(struct device *dev,
 }
 static DEVICE_ATTR_RW(store);
 
+static ssize_t lp_sram_read(struct file *filp, struct kobject *kobj,
+			    const struct bin_attribute *attr, char *buf,
+			    loff_t off, size_t count)
+{
+	struct esp32p4_lp *lp = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (off < 0 || off >= lp->sram_size)
+		return 0;
+	if (count > lp->sram_size - off)
+		count = lp->sram_size - off;
+	memcpy_fromio(buf, lp->sram + off, count);
+	return count;
+}
+
+static ssize_t lp_sram_write(struct file *filp, struct kobject *kobj,
+			     const struct bin_attribute *attr, char *buf,
+			     loff_t off, size_t count)
+{
+	struct esp32p4_lp *lp = dev_get_drvdata(kobj_to_dev(kobj));
+
+	if (off < 0 || off >= lp->sram_size)
+		return -EINVAL;
+	if (count > lp->sram_size - off)
+		count = lp->sram_size - off;
+	memcpy_toio(lp->sram + off, buf, count);
+	wmb();
+	return count;
+}
+
+static BIN_ATTR_RW(lp_sram, 0);
+
 static struct attribute *esp32p4_lp_attrs[] = {
 	&dev_attr_lp_status.attr,
 	&dev_attr_trigger_lp.attr,
@@ -231,8 +262,14 @@ static struct attribute *esp32p4_lp_attrs[] = {
 	NULL,
 };
 
+static const struct bin_attribute *const esp32p4_lp_bin_attrs[] = {
+	&bin_attr_lp_sram,
+	NULL,
+};
+
 static const struct attribute_group esp32p4_lp_attr_group = {
 	.attrs = esp32p4_lp_attrs,
+	.bin_attrs = esp32p4_lp_bin_attrs,
 };
 
 static int esp32p4_lp_probe(struct platform_device *pdev)
@@ -281,6 +318,7 @@ static int esp32p4_lp_probe(struct platform_device *pdev)
 		return dev_err_probe(dev, PTR_ERR(lp->lpperi), "missing espressif,lpperi\n");
 
 	platform_set_drvdata(pdev, lp);
+	bin_attr_lp_sram.size = lp->sram_size;
 	ret = devm_device_add_group(dev, &esp32p4_lp_attr_group);
 	if (ret)
 		return ret;
