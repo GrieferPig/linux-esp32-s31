@@ -169,146 +169,6 @@ static u32 s31_i2c_command(u32 opcode, u32 length, bool ack_check,
 	       (ack_value ? S31_I2C_CMD_ACK_VALUE : 0);
 }
 
-static int s31_i2c_add_command(u32 *commands, unsigned int *count,
-			       u32 opcode, u32 length, bool ack_check,
-			       bool ack_value)
-{
-	if (*count >= S31_I2C_COMMANDS)
-		return -EOPNOTSUPP;
-
-	commands[(*count)++] = s31_i2c_command(opcode, length, ack_check,
-					       ack_value);
-	return 0;
-}
-
-static int s31_i2c_put_byte(struct esp_i2c *i2c, u8 *fifo,
-			    unsigned int *count, u8 value)
-{
-	if (*count >= i2c->fifo_len)
-		return -EOPNOTSUPP;
-	fifo[(*count)++] = value;
-	return 0;
-}
-
-static int s31_i2c_build_commands(struct esp_i2c *i2c, struct i2c_msg *msgs, int num,
-				   u32 *commands, unsigned int *command_count,
-				   u8 *tx_fifo, unsigned int *tx_count,
-				   unsigned int *rx_count)
-{
-	int i, ret;
-
-	*command_count = 0;
-	*tx_count = 0;
-	*rx_count = 0;
-
-	for (i = 0; i < num; i++) {
-		struct i2c_msg *msg = &msgs[i];
-		bool read = msg->flags & I2C_M_RD;
-		bool ten = msg->flags & I2C_M_TEN;
-		bool ten_read_after_write = i && read && ten &&
-			!(msgs[i - 1].flags & I2C_M_RD) &&
-			(msgs[i - 1].flags & I2C_M_TEN) &&
-			msgs[i - 1].addr == msg->addr;
-		unsigned int write_start;
-		u8 header;
-		int j;
-
-		if (msg->flags & ~(I2C_M_RD | I2C_M_TEN | I2C_M_DMA_SAFE))
-			return -EOPNOTSUPP;
-
-		/*
-		 * A standalone 10-bit read first selects A9..A0 using the
-		 * write header, then repeats START with the read header.  A
-		 * combined write/read to the same target already selected the
-		 * low address byte in the first message.
-		 */
-		if (read && ten && !ten_read_after_write) {
-			ret = s31_i2c_add_command(commands, command_count,
-						  S31_I2C_CMD_RESTART, 0,
-						  false, false);
-			if (ret)
-				return ret;
-			write_start = *tx_count;
-			header = 0xf0 | ((msg->addr >> 7) & 0x06);
-			ret = s31_i2c_put_byte(i2c, tx_fifo, tx_count, header);
-			if (ret)
-				return ret;
-			ret = s31_i2c_put_byte(i2c, tx_fifo, tx_count, msg->addr);
-			if (ret)
-				return ret;
-			ret = s31_i2c_add_command(commands, command_count,
-						  S31_I2C_CMD_WRITE,
-						  *tx_count - write_start,
-						  true, false);
-			if (ret)
-				return ret;
-		}
-
-		ret = s31_i2c_add_command(commands, command_count,
-					  S31_I2C_CMD_RESTART, 0, false, false);
-		if (ret)
-			return ret;
-
-		write_start = *tx_count;
-		if (ten) {
-			header = 0xf0 | ((msg->addr >> 7) & 0x06) |
-				 (read ? 1 : 0);
-			ret = s31_i2c_put_byte(i2c, tx_fifo, tx_count, header);
-			if (ret)
-				return ret;
-			if (!read) {
-				ret = s31_i2c_put_byte(i2c, tx_fifo, tx_count,
-						       msg->addr);
-				if (ret)
-					return ret;
-			}
-		} else {
-			ret = s31_i2c_put_byte(i2c, tx_fifo, tx_count,
-					       (msg->addr << 1) | read);
-			if (ret)
-				return ret;
-		}
-
-		if (!read)
-			for (j = 0; j < msg->len; j++) {
-				ret = s31_i2c_put_byte(i2c, tx_fifo, tx_count,
-						       msg->buf[j]);
-				if (ret)
-					return ret;
-			}
-
-		ret = s31_i2c_add_command(commands, command_count,
-					  S31_I2C_CMD_WRITE,
-					  *tx_count - write_start, true, false);
-		if (ret)
-			return ret;
-
-		if (read) {
-			if (msg->len > 1) {
-				ret = s31_i2c_add_command(commands, command_count,
-							  S31_I2C_CMD_READ,
-							  msg->len - 1,
-							  false, false);
-				if (ret)
-					return ret;
-			}
-			if (msg->len) {
-				ret = s31_i2c_add_command(commands, command_count,
-							  S31_I2C_CMD_READ, 1,
-							  false, true);
-				if (ret)
-					return ret;
-			}
-			*rx_count += msg->len;
-			if (*rx_count > i2c->fifo_len)
-				return -EOPNOTSUPP;
-		}
-	}
-
-	return s31_i2c_add_command(commands, command_count,
-				   S31_I2C_CMD_STOP, 0, false, false);
-}
-
 static void s31_i2c_reset_fifos(struct esp_i2c *i2c)
 {
 	u32 value = s31_i2c_read(i2c, S31_I2C_FIFO_CONF);
@@ -557,104 +417,110 @@ static int s31_i2c_long_xfer(struct esp_i2c *i2c,
 	return num;
 }
 
-static int s31_i2c_xfer(struct i2c_adapter *adapter,
-			 struct i2c_msg *msgs, int num)
+static int s31_i2c_try_atomic_xfer(struct esp_i2c *i2c,
+				   struct i2c_msg *msgs, int num)
 {
-	struct esp_i2c *i2c = i2c_get_adapdata(adapter);
 	u32 commands[S31_I2C_COMMANDS] = {};
 	u8 tx_fifo[S31_I2C_FIFO_LEN];
-	unsigned int command_count, tx_count, rx_count;
-	unsigned long completed;
-	unsigned int i, rx_pos = 0;
-	int ret;
+	u8 rx_fifo[S31_I2C_FIFO_LEN];
+	unsigned int ncmd = 0, ntx = 0, nrx = 0, rx_pos = 0;
+	int i, j, ret;
+
+	/*
+	 * Build a single STOP-terminated batch when the entire transfer fits
+	 * with at least one free RX FIFO slot (avoiding the len == fifo_len
+	 * hardware quirk) and without any END pause that trips short MCU
+	 * clock-stretch timeouts (e.g. Raspberry Pi Touch Display 2 @ 0x45).
+	 */
+	for (i = 0; i < num; i++) {
+		struct i2c_msg *msg = &msgs[i];
+		bool read = msg->flags & I2C_M_RD;
+		bool ten = msg->flags & I2C_M_TEN;
+		unsigned int start;
+
+		if (ten)
+			return -EOPNOTSUPP;
+		if (ncmd + 2 >= S31_I2C_COMMANDS ||
+		    ntx + 1 + (read ? 0 : msg->len) > i2c->fifo_len)
+			return -EOPNOTSUPP;
+		if (read) {
+			nrx += msg->len;
+			if (nrx >= i2c->fifo_len)
+				return -EOPNOTSUPP;
+		}
+		commands[ncmd++] = s31_i2c_command(S31_I2C_CMD_RESTART, 0, false, false);
+		start = ntx;
+		tx_fifo[ntx++] = (msg->addr << 1) | read;
+		if (!read) {
+			for (j = 0; j < msg->len; j++)
+				tx_fifo[ntx++] = msg->buf[j];
+		}
+		commands[ncmd++] = s31_i2c_command(S31_I2C_CMD_WRITE,
+						   ntx - start, true, false);
+		if (read && msg->len) {
+			if (msg->len > 1) {
+				if (ncmd + 2 >= S31_I2C_COMMANDS)
+					return -EOPNOTSUPP;
+				commands[ncmd++] = s31_i2c_command(S31_I2C_CMD_READ,
+								   msg->len - 1, false, false);
+			}
+			commands[ncmd++] = s31_i2c_command(S31_I2C_CMD_READ,
+							   1, false, true);
+		}
+	}
+	if (ncmd >= S31_I2C_COMMANDS)
+		return -EOPNOTSUPP;
+	commands[ncmd++] = s31_i2c_command(S31_I2C_CMD_STOP, 0, false, false);
+
+	ret = s31_i2c_batch(i2c, commands, ncmd, tx_fifo, ntx,
+			    nrx ? rx_fifo : NULL, nrx);
+	if (ret)
+		return ret;
+	for (i = 0; i < num; i++) {
+		if (msgs[i].flags & I2C_M_RD) {
+			memcpy(msgs[i].buf, rx_fifo + rx_pos, msgs[i].len);
+			rx_pos += msgs[i].len;
+		}
+	}
+	return num;
+}
+
+static int s31_i2c_xfer(struct i2c_adapter *adapter,
+			struct i2c_msg *msgs, int num)
+{
+	struct esp_i2c *i2c = i2c_get_adapdata(adapter);
+	int i, ret;
 
 #if IS_ENABLED(CONFIG_I2C_SLAVE)
 	if (i2c->slave)
 		return -EBUSY;
 #endif
 
-	ret = s31_i2c_build_commands(i2c, msgs, num, commands, &command_count,
-				      tx_fifo, &tx_count, &rx_count);
-	if (ret && ret != -EOPNOTSUPP)
-		return ret;
-	if (ret == -EOPNOTSUPP) {
-		/* Reject an unsupported message before placing any START on wire. */
-		for (i = 0; i < num; i++)
-			if (msgs[i].flags & ~(I2C_M_RD | I2C_M_TEN | I2C_M_DMA_SAFE))
-				return -EOPNOTSUPP;
-	}
+	/* Reject an unsupported message before placing any START on wire. */
+	for (i = 0; i < num; i++)
+		if (msgs[i].flags & ~(I2C_M_RD | I2C_M_TEN | I2C_M_DMA_SAFE))
+			return -EOPNOTSUPP;
 
 	if (s31_i2c_read(i2c, S31_I2C_SR) & S31_I2C_SR_BUS_BUSY) {
-		int recovery = s31_i2c_recover_bus(adapter);
-
-		if (recovery)
-			return recovery;
+		ret = s31_i2c_recover_bus(adapter);
+		if (ret)
+			return ret;
 	}
-	if (ret == -EOPNOTSUPP) {
+
+	/*
+	 * Use the atomic single-batch path when no END pause is needed and
+	 * RX stays strictly below fifo_len; fall back to END-batch for 10-bit,
+	 * multi-message overflows, and reads >= fifo_len (incl. len == 32).
+	 */
+	ret = s31_i2c_try_atomic_xfer(i2c, msgs, num);
+	if (ret == -EOPNOTSUPP)
 		ret = s31_i2c_long_xfer(i2c, msgs, num);
-		if (ret < 0) {
-			s31_i2c_reset_fsm(i2c);
-			if (ret != -EAGAIN)
-				s31_i2c_recover_bus(adapter);
-		}
-		return ret;
-	}
-
-	reinit_completion(&i2c->complete);
-	i2c->result = -ETIMEDOUT;
-	s31_i2c_write(i2c, S31_I2C_INT_ENA, 0);
-	synchronize_irq(i2c->irq);
-	s31_i2c_write(i2c, S31_I2C_INT_CLR, i2c->int_mask);
-	s31_i2c_reset_fifos(i2c);
-
-	for (i = 0; i < S31_I2C_COMMANDS; i++)
-		s31_i2c_write(i2c, S31_I2C_COMMAND(i),
-			      i < command_count ? commands[i] : 0);
-	for (i = 0; i < tx_count; i++)
-		s31_i2c_write(i2c, S31_I2C_DATA, tx_fifo[i]);
-
-	s31_i2c_write(i2c, S31_I2C_INT_ENA, S31_I2C_INT_XFER);
-	s31_i2c_write(i2c, S31_I2C_CTR,
-		      s31_i2c_read(i2c, S31_I2C_CTR) |
-		      S31_I2C_CTR_CONF_UPDATE);
-	s31_i2c_write(i2c, S31_I2C_CTR,
-		      s31_i2c_read(i2c, S31_I2C_CTR) |
-		      S31_I2C_CTR_TRANS_START);
-
-	completed = wait_for_completion_timeout(&i2c->complete,
-					msecs_to_jiffies(S31_I2C_XFER_TIMEOUT_MS));
-	s31_i2c_write(i2c, S31_I2C_INT_ENA, 0);
-	synchronize_irq(i2c->irq);
-	if (!completed)
-		i2c->result = -ETIMEDOUT;
-	ret = i2c->result;
-	if (ret) {
+	if (ret < 0) {
 		s31_i2c_reset_fsm(i2c);
-		if (ret == -ETIMEDOUT)
+		if (ret != -EAGAIN)
 			s31_i2c_recover_bus(adapter);
-		return ret;
 	}
-
-	if (FIELD_GET(S31_I2C_SR_RXFIFO_CNT,
-		      s31_i2c_read(i2c, S31_I2C_SR)) < rx_count) {
-		s31_i2c_reset_fsm(i2c);
-		return -EIO;
-	}
-
-	for (i = 0; i < num; i++)
-		if (msgs[i].flags & I2C_M_RD) {
-			unsigned int j;
-
-			for (j = 0; j < msgs[i].len; j++)
-				msgs[i].buf[j] =
-					s31_i2c_read(i2c, S31_I2C_DATA);
-			rx_pos += msgs[i].len;
-		}
-
-	if (rx_pos != rx_count)
-		return -EIO;
-
-	return num;
+	return ret;
 }
 
 static u32 s31_i2c_functionality(struct i2c_adapter *adapter)
