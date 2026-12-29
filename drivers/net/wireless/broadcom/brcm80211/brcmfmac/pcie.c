@@ -3074,8 +3074,14 @@ static void brcmf_pcie_pm_complete(struct device *dev)
 
 static int brcmf_pcie_pm_suspend(struct device *dev)
 {
-	return brcmf_pcie_pm_enter(dev,
-				   pm_suspend_target_state == PM_SUSPEND_TO_IDLE);
+	/*
+	 * T8015 (A11) takes its PCIe Wi-Fi port down over s2idle, so halt the
+	 * BCM4357 cleanly before PERST# asserts and reload firmware on resume.
+	 */
+	bool keep_running = pm_suspend_target_state == PM_SUSPEND_TO_IDLE &&
+			    !of_machine_is_compatible("apple,t8015");
+
+	return brcmf_pcie_pm_enter(dev, keep_running);
 }
 
 static int brcmf_pcie_pm_freeze(struct device *dev)
