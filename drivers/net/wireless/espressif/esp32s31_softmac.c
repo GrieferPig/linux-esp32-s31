@@ -11,6 +11,7 @@
 #include <linux/mutex.h>
 #include <linux/cpu.h>
 #include <linux/completion.h>
+#include <linux/hrtimer.h>
 #include <linux/bitmap.h>
 #include <linux/kernel_stat.h>
 #include <linux/io.h>
@@ -149,7 +150,12 @@ struct sm_pending {
 
 struct s31_sm {
 	struct ieee80211_hw *hw;
+	void __iomem *mac_regs;
+	bool ap_mac_enabled;
+	u32 sta_reg_04, sta_reg_60, sta_reg_80, sta_reg_d8, sta_reg_dc, sta_reg_804;
 	struct delayed_work register_work, timer;
+	struct work_struct beacon_work;
+	struct hrtimer beacon_timer;
 	unsigned long timer_deadline;
 	bool timer_armed;
 	struct work_struct io, filter_io;
@@ -163,7 +169,8 @@ struct s31_sm {
 	int tx_drain_error;
 	bool tx_native_stopped;
 
- bool scanning, associated, connecting;
+ bool scanning, associated, connecting, ap_mode, beacon_enabled;
+	u16 beacon_int;
 	u8 bssid[ETH_ALEN];
 	u8 tx_peer_mac[ETH_ALEN];
 	u8 rx_ba_tid[4];
@@ -1352,7 +1359,7 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
               (ieee80211_is_beacon(hdr->frame_control) ||
                ieee80211_is_probe_resp(hdr->frame_control))) ||
              (!own && !group) ||
-             (selected && ieee80211_is_data(hdr->frame_control) && group &&
+             (!sm->ap_mode && selected && ieee80211_is_data(hdr->frame_control) && group &&
               !ether_addr_equal(hdr->addr2, sm->bssid)) ||
              (selected && !(sm->filter_flags & FIF_BCN_PRBRESP_PROMISC) &&
               (ieee80211_is_beacon(hdr->frame_control) ||
@@ -1479,6 +1486,7 @@ static const struct esp32s31_radio_wifi_ops sm_radio_ops = {
 	 * lifecycle events must not clear its connection during hardware replay. */
 	.tx_wakeup = sm_wakeup, .receive_aux = sm_aux,
 };
+static void sm_hw_ap_mac(struct s31_sm *sm, const u8 *mac, bool enable);
 static void sm_stop(struct ieee80211_hw *hw, bool suspend);
 static int sm_start(struct ieee80211_hw *hw)
 {
@@ -1596,6 +1604,7 @@ static void sm_stop(struct ieee80211_hw *hw, bool suspend)
 
 	spin_lock_irqsave(&sm->lock, flags);
 	sm->running = false;
+	sm->beacon_enabled = false;
  sm->rx_trim_pending = false;
  complete_all(&sm->tx_ba_drained);
  sm->txq_pending_ac = 0;
@@ -1617,6 +1626,9 @@ static void sm_stop(struct ieee80211_hw *hw, bool suspend)
 	 * memory access and return the idle token for the next .start epoch. */
 	wait_for_completion(&sm->rx_kick_done);
 	complete(&sm->rx_kick_done);
+	hrtimer_cancel(&sm->beacon_timer);
+	cancel_work_sync(&sm->beacon_work);
+	sm_hw_ap_mac(sm, NULL, false);
 	cancel_delayed_work_sync(&sm->timer);
 	sm->timer_armed = false;
 	cancel_work_sync(&sm->io);
@@ -1795,11 +1807,104 @@ static void sm_wake_txq(struct ieee80211_hw *hw, struct ieee80211_txq *txq)
  spin_unlock_irqrestore(&sm->lock, flags);
 }
 
+static void sm_hw_ap_mac(struct s31_sm *sm, const u8 *mac, bool enable)
+{
+	u32 lo, hi, v;
+
+	if (!enable && !sm->ap_mac_enabled)
+		return;
+	if (enable && mac) {
+		if (!sm->ap_mac_enabled) {
+			sm->sta_reg_04 = readl(sm->mac_regs + 0x04);
+			sm->sta_reg_60 = readl(sm->mac_regs + 0x60);
+			sm->sta_reg_80 = readl(sm->mac_regs + 0x80);
+			sm->sta_reg_d8 = readl(sm->mac_regs + 0xd8);
+			sm->sta_reg_dc = readl(sm->mac_regs + 0xdc);
+			sm->sta_reg_804 = readl(sm->mac_regs + 0x804);
+		}
+		sm->ap_mac_enabled = true;
+		lo = get_unaligned_le32(mac);
+		hi = get_unaligned_le16(mac + 4);
+		/* Disable STA ifx=0 addr/bssid so AP ifx=1 owns this MAC & ACKs ToDS=1 */
+		writel(sm->sta_reg_60 & ~0x00010000U, sm->mac_regs + 0x60);
+		writel(sm->sta_reg_04 & ~0x80000000U, sm->mac_regs + 0x04);
+		writel(sm->sta_reg_d8 & ~0x00000450U, sm->mac_regs + 0xd8);
+		/* Program hardware interface 1 (AP) BSSID + bit 18 (ToDS RX/ACK) + bit 31 (valid) */
+		v = readl(sm->mac_regs + 0x0c) & ~0x8000ffffU;
+		writel(v, sm->mac_regs + 0x0c);
+		writel(lo, sm->mac_regs + 0x08);
+		writel((v | hi) | 0xc0000000U, sm->mac_regs + 0x0c);
+		/* Program hardware interface 1 (AP) MAC address + bit 16 (valid) */
+		writel(lo, sm->mac_regs + 0x64);
+		v = (readl(sm->mac_regs + 0x68) & ~0x0000ffffU) | hi | 0x00010000U;
+		writel(v, sm->mac_regs + 0x68);
+		/* RX policy for interface 1: AP mode (same as hal_mac_rx_set_policy(1, 0, 1, 1)) */
+		v = sm->sta_reg_dc & ~0x00000552U;
+		writel(v, sm->mac_regs + 0xdc);
+		/* Disable AP ifx=1 hardware RX crypto truncation (hal_crypto_init sets 0x30000) */
+		writel(sm->sta_reg_804 & ~0x00030000U, sm->mac_regs + 0x804);
+		/* Enable active VIF bit in 0x20104080 (ic_set_vif) */
+		writel(sm->sta_reg_80 | 0x80000000U, sm->mac_regs + 0x80);
+	} else {
+		sm->ap_mac_enabled = false;
+		writel(readl(sm->mac_regs + 0x0c) & ~0xc0000000U, sm->mac_regs + 0x0c);
+		writel(readl(sm->mac_regs + 0x68) & ~0x00010000U, sm->mac_regs + 0x68);
+		/* Restore STA ifx=0 addr/bssid, RX policy, VIF, and crypto registers. */
+		writel(sm->sta_reg_804, sm->mac_regs + 0x804);
+		writel(sm->sta_reg_dc, sm->mac_regs + 0xdc);
+		writel(sm->sta_reg_d8, sm->mac_regs + 0xd8);
+		writel(sm->sta_reg_80, sm->mac_regs + 0x80);
+		writel(sm->sta_reg_04, sm->mac_regs + 0x04);
+		writel(sm->sta_reg_60, sm->mac_regs + 0x60);
+	}
+}
+
+static enum hrtimer_restart sm_beacon_timer(struct hrtimer *timer)
+{
+	struct s31_sm *sm = container_of(timer, struct s31_sm, beacon_timer);
+	u16 interval = READ_ONCE(sm->beacon_int);
+
+	if (!READ_ONCE(sm->running) || !READ_ONCE(sm->ap_mode) ||
+	    !READ_ONCE(sm->beacon_enabled))
+		return HRTIMER_NORESTART;
+	queue_work(system_highpri_wq, &sm->beacon_work);
+	hrtimer_forward_now(timer, us_to_ktime((u32)(interval ? interval : 100) * 1024U));
+	return HRTIMER_RESTART;
+}
+
+static void sm_beacon_work(struct work_struct *work)
+{
+	struct s31_sm *sm = container_of(work, struct s31_sm, beacon_work);
+	struct ieee80211_tx_control tx_ctl = { .sta = NULL };
+	struct ieee80211_vif *vif;
+	struct sk_buff *skb;
+	unsigned long flags;
+	bool enabled;
+
+	spin_lock_irqsave(&sm->lock, flags);
+	enabled = sm->running && sm->ap_mode && sm->beacon_enabled;
+	vif = sm->vif;
+	spin_unlock_irqrestore(&sm->lock, flags);
+	if (!enabled || !vif)
+		return;
+	skb = ieee80211_beacon_get(sm->hw, vif, 0);
+	if (skb) {
+		if (skb->len >= offsetofend(struct ieee80211_mgmt, u.beacon.timestamp)) {
+			struct ieee80211_mgmt *mgmt = (struct ieee80211_mgmt *)skb->data;
+
+			mgmt->u.beacon.timestamp =
+				cpu_to_le64(ktime_to_us(ktime_get_boottime()));
+		}
+		IEEE80211_SKB_CB(skb)->flags |= IEEE80211_TX_CTL_NO_ACK;
+		sm_tx(sm->hw, &tx_ctl, skb);
+	}
+}
 static int sm_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct s31_sm *sm = hw->priv;
+	unsigned long flags;
 
-	if (vif->type != NL80211_IFTYPE_STATION ||
+	if ((vif->type != NL80211_IFTYPE_STATION && vif->type != NL80211_IFTYPE_AP) ||
 	    !ether_addr_equal(vif->addr, hw->wiphy->perm_addr))
 		return -EOPNOTSUPP;
 	/* Hardware reconfiguration replays the same persistent vif; it does
@@ -1811,17 +1916,31 @@ static int sm_add(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 	ieee80211_vif_to_wdev(vif)->netdev->max_mtu = S31_SOFTMAC_FRAME_MAX - 48;
 	if (!sm->has_vif)
 		ieee80211_vif_to_wdev(vif)->netdev->mtu = ETH_DATA_LEN;
+	spin_lock_irqsave(&sm->lock, flags);
 	sm->vif = vif;
 	sm->has_vif = true;
+	sm->ap_mode = (vif->type == NL80211_IFTYPE_AP);
+	sm->beacon_enabled = false;
+	WRITE_ONCE(sm->beacon_int, 100);
+	spin_unlock_irqrestore(&sm->lock, flags);
 	return 0;
 }
 static void sm_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 {
 	struct s31_sm *sm = hw->priv;
+	unsigned long flags;
 
 	if (sm->vif == vif) {
+		spin_lock_irqsave(&sm->lock, flags);
+		sm->beacon_enabled = false;
+		sm->ap_mode = false;
+		sm->associated = false;
 		sm->vif = NULL;
 		sm->has_vif = false;
+		spin_unlock_irqrestore(&sm->lock, flags);
+		hrtimer_cancel(&sm->beacon_timer);
+		cancel_work_sync(&sm->beacon_work);
+		sm_hw_ap_mac(sm, NULL, false);
 	}
 }
 static int sm_get_txpower(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -1880,10 +1999,12 @@ static void sm_filter_io(struct work_struct *work)
  bool running, filter;
  spin_lock_irqsave(&sm->lock,flags);
  running=sm->running;
- ctl.field=sm->scanning ? 1 : sm->connecting ? 3 : sm->associated ? 2 : 0;
+	ctl.field = sm->scanning ? 1 :
+		    (sm->connecting || (sm->ap_mode && sm->beacon_enabled)) ? 3 :
+		    (!sm->ap_mode && sm->associated) ? 2 : 0;
  ctl.beacon_interval=sm->coex_beacon_interval;
  ctl.offset=sm->coex_aid;
- filter=running && sm->associated && !sm->scanning &&
+	filter = running && !sm->ap_mode && sm->associated && !sm->scanning &&
    !(sm->filter_flags & (FIF_OTHER_BSS | FIF_BCN_PRBRESP_PROMISC)) &&
    is_valid_ether_addr(sm->bssid);
  ether_addr_copy(ctl.mac,sm->bssid);
@@ -2005,55 +2126,78 @@ static void sm_tkip_publish(struct wiphy *wiphy, struct wiphy_work *work)
 }
 
 static void sm_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
-                           struct ieee80211_bss_conf *info, u64 changed)
+			   struct ieee80211_bss_conf *info, u64 changed)
 {
- struct s31_sm *sm = hw->priv;
- unsigned long flags;
- spin_lock_irqsave(&sm->lock,flags);
- if (changed & BSS_CHANGED_ASSOC) {
-  sm->associated=vif->cfg.assoc;
-  if (!sm->associated) sm->connecting=false;
- }
- if (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_BEACON_INT)) {
-  sm->coex_beacon_interval=info->beacon_int;
-  sm->coex_aid=vif->cfg.assoc ? vif->cfg.aid : 0;
- }
- if (changed & BSS_CHANGED_BSSID) {
-  if (info->bssid) ether_addr_copy(sm->bssid,info->bssid);
-  else eth_zero_addr(sm->bssid);
-  if (!is_valid_ether_addr(sm->bssid)) sm->connecting=false;
- }
- if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc)
-  sm_queue_filter_locked(sm);
- spin_unlock_irqrestore(&sm->lock,flags);
- if (changed & BSS_CHANGED_ASSOC)
-  sm_set_idle_poll(sm_auto_idle_poll && vif->cfg.assoc &&
-                                READ_ONCE(sm->running));
- if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc)
-  flush_work(&sm->filter_io);
- if ((sm_hw_ccmp || sm_hw_tx_ccmp) && (changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc && READ_ONCE(sm->running)) {
-  struct s31_wifi_control ctl = { .operation = S31_WIFI_SOFTMAC_RX_KEY_DEL, .length = 16 };
-  /* Software TX keys do not receive DISABLE_KEY callbacks. Disassociation
-   * therefore explicitly retires all RX-only hardware slots. */
-  for (ctl.field = 0; ctl.field < 5; ctl.field++) {
-   if (ctl.field < S31_SOFTMAC_GTK_SLOTS)
-    sm_tkip_retire(sm, ctl.field);
-   if (esp32s31_radio_wifi_control(&ctl))
-    pr_warn("esp32s31-softmac: RX key retirement failed\n");
-  }
- }
- if (sm_he && READ_ONCE(sm->running) &&
-     (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID | BSS_CHANGED_HE_BSS_COLOR))) {
-  struct s31_wifi_control ctl = { .operation = S31_WIFI_SOFTMAC_HE_BSS };
-  ctl.length = vif->cfg.assoc && info->he_support;
-  ctl.field = vif->cfg.aid;
-  ctl.offset = info->he_bss_color.color;
-  ctl.total = info->he_bss_color.enabled;
-  ctl.hidden = info->he_bss_color.partial;
-  if (info->bssid) ether_addr_copy(ctl.mac, info->bssid);
-  if (esp32s31_radio_wifi_control(&ctl))
-   pr_warn("esp32s31-softmac: HE BSS setup failed\n");
- }
+	struct s31_sm *sm = hw->priv;
+	unsigned long flags;
+
+	spin_lock_irqsave(&sm->lock, flags);
+	if (changed & BSS_CHANGED_ASSOC) {
+		sm->associated = vif->cfg.assoc;
+		if (!sm->associated)
+			sm->connecting = false;
+	}
+	if (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_BEACON_INT)) {
+		sm->coex_beacon_interval = info->beacon_int;
+		sm->coex_aid = vif->cfg.assoc ? vif->cfg.aid : 0;
+		if (info->beacon_int)
+			WRITE_ONCE(sm->beacon_int, info->beacon_int);
+	}
+	if (vif->type == NL80211_IFTYPE_AP &&
+	    (changed & BSS_CHANGED_BEACON_ENABLED)) {
+		sm->beacon_enabled = info->enable_beacon;
+		sm->associated = info->enable_beacon;
+		if (info->enable_beacon)
+			ether_addr_copy(sm->bssid, vif->addr);
+		else
+			eth_zero_addr(sm->bssid);
+	}
+	if (changed & BSS_CHANGED_BSSID) {
+		if (info->bssid)
+			ether_addr_copy(sm->bssid, info->bssid);
+		else
+			eth_zero_addr(sm->bssid);
+		if (!is_valid_ether_addr(sm->bssid))
+			sm->connecting = false;
+	}
+	if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc)
+		sm_queue_filter_locked(sm);
+	spin_unlock_irqrestore(&sm->lock, flags);
+	if (changed & BSS_CHANGED_ASSOC)
+		sm_set_idle_poll(vif->cfg.assoc && READ_ONCE(sm->running));
+	if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc)
+		flush_work(&sm->filter_io);
+	if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc &&
+	    READ_ONCE(sm->running)) {
+		struct s31_wifi_control ctl = {
+			.operation = S31_WIFI_SOFTMAC_RX_KEY_DEL, .length = 16
+		};
+		/* Software TX keys do not receive DISABLE_KEY callbacks. Disassociation
+		 * therefore explicitly retires all RX-only hardware slots.
+		 */
+		for (ctl.field = 0; ctl.field < 5; ctl.field++) {
+			if (ctl.field < S31_SOFTMAC_GTK_SLOTS)
+				sm_tkip_retire(sm, ctl.field);
+			if (esp32s31_radio_wifi_control(&ctl))
+				pr_warn("esp32s31-softmac: RX key retirement failed\n");
+		}
+	}
+	if (vif->type == NL80211_IFTYPE_STATION && READ_ONCE(sm->running) &&
+	    (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_BSSID |
+			BSS_CHANGED_HE_BSS_COLOR))) {
+		struct s31_wifi_control ctl = {
+			.operation = S31_WIFI_SOFTMAC_HE_BSS
+		};
+		ctl.length = vif->cfg.assoc && info->he_support;
+		ctl.field = vif->cfg.aid;
+		ctl.offset = info->he_bss_color.color;
+		ctl.total = info->he_bss_color.enabled;
+		ctl.hidden = info->he_bss_color.partial;
+		if (info->bssid)
+			ether_addr_copy(ctl.mac, info->bssid);
+		if (esp32s31_radio_wifi_control(&ctl))
+			pr_warn("esp32s31-softmac: HE BSS setup failed\n");
+	}
 	if ((changed & BSS_CHANGED_TXPOWER) && READ_ONCE(sm->running) &&
 	    info->txpower != INT_MIN) {
 		int dbm = clamp(info->txpower, 2, 20);
@@ -2065,14 +2209,35 @@ static void sm_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		if (!esp32s31_radio_wifi_control(&ctl))
 			sm->tx_power = dbm;
 	}
- spin_lock_irqsave(&sm->lock,flags);
- sm_queue_filter_locked(sm);
- spin_unlock_irqrestore(&sm->lock,flags);
- if (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_BEACON_INT | BSS_CHANGED_BSSID))
-  flush_work(&sm->filter_io);
+	spin_lock_irqsave(&sm->lock, flags);
+	sm_queue_filter_locked(sm);
+	spin_unlock_irqrestore(&sm->lock, flags);
+	if (vif->type == NL80211_IFTYPE_AP &&
+	    (changed & (BSS_CHANGED_BEACON_ENABLED | BSS_CHANGED_BEACON |
+			BSS_CHANGED_BEACON_INT))) {
+		if (info->enable_beacon && READ_ONCE(sm->running)) {
+			u16 interval = READ_ONCE(sm->beacon_int);
+
+			sm_hw_ap_mac(sm, vif->addr, true);
+			sm_set_idle_poll(true);
+			hrtimer_start(&sm->beacon_timer,
+				      us_to_ktime((u32)(interval ? interval : 100) * 1024U),
+				      HRTIMER_MODE_REL);
+			queue_work(system_highpri_wq, &sm->beacon_work);
+		} else {
+			hrtimer_cancel(&sm->beacon_timer);
+			cancel_work_sync(&sm->beacon_work);
+			sm_hw_ap_mac(sm, NULL, false);
+			sm_set_idle_poll(false);
+		}
+	}
+	if (changed & (BSS_CHANGED_ASSOC | BSS_CHANGED_BEACON_INT |
+		       BSS_CHANGED_BSSID | BSS_CHANGED_BEACON_ENABLED))
+		flush_work(&sm->filter_io);
 }
 /* Single AP frontend. Join SRAM publication before any native cancel.
- * No submit/spin lock is held while entering the sleeping control API. */
+ * No submit/spin lock is held while entering the sleeping control API.
+ */
 static void sm_tx_ba_disable(struct s31_sm *sm, bool flushing)
 {
 	unsigned long flags;
@@ -2306,7 +2471,7 @@ static int sm_sta_remove_locked(struct ieee80211_hw *hw,
 
 	/* The firmware accepts a drain only for the current aggregation peer. */
 	spin_lock_irqsave(&sm->lock, flags);
-	if (vif->type == NL80211_IFTYPE_AP && sm->tx_ba_requested &&
+	if (sm->ap_mode && sm->tx_ba_requested &&
 	    !ether_addr_equal(sm->tx_peer_mac, sta->addr)) {
 		spin_unlock_irqrestore(&sm->lock, flags);
 		return 0;
@@ -2363,7 +2528,7 @@ static int sm_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
    * connecting airtime through the key exchange; authorization is the
    * controlled-port boundary for both protected and open networks. */
   spin_lock_irqsave(&sm->lock, flags);
-  sm->connecting = new != IEEE80211_STA_AUTHORIZED &&
+  sm->connecting = !sm->ap_mode && new != IEEE80211_STA_AUTHORIZED &&
                    new != IEEE80211_STA_NOTEXIST && sm->associated;
   sm_queue_filter_locked(sm);
   spin_unlock_irqrestore(&sm->lock, flags);
@@ -2439,6 +2604,8 @@ static int sm_key(struct ieee80211_hw *hw, enum set_key_cmd cmd,
 	bool tx_offload = sm_hw_tx_ccmp && pairwise;
 	u8 token = 0;
 	int ret;
+	if (vif->type == NL80211_IFTYPE_AP)
+		return cmd == DISABLE_KEY ? 0 : 1;
 	if (key->cipher == WLAN_CIPHER_SUITE_TKIP)
 		return sm_tkip_key(sm, cmd, vif, key);
 	if (key->cipher != WLAN_CIPHER_SUITE_CCMP)
@@ -2523,6 +2690,7 @@ static int sm_ampdu(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 	if (slot == 4) return -ENOSPC;
 	ctl.operation = p->action == IEEE80211_AMPDU_RX_START ? S31_WIFI_SOFTMAC_RX_BA_ADD : S31_WIFI_SOFTMAC_RX_BA_DEL;
 	ctl.field = slot; ctl.offset = p->ssn; ctl.total = p->tid; ctl.length = p->buf_size;
+	ctl.hidden = vif->type == NL80211_IFTYPE_AP ? 1 : 0;
 	memcpy(ctl.mac, p->sta->addr, ETH_ALEN);
 	ret = esp32s31_radio_wifi_control(&ctl);
 	if (!ret) {
@@ -2620,6 +2788,7 @@ static void s31_wifi_release_role(void *unused)
 static int s31_wifi_probe(struct platform_device *pdev)
 {
 	struct ieee80211_hw *hw;
+	struct resource *regs;
 	struct s31_sm *sm;
 	unsigned int i;
 	int ret;
@@ -2638,6 +2807,26 @@ static int s31_wifi_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	sm = hw->priv;
 	sm->hw = hw;
+	regs = platform_get_resource(pdev, IORESOURCE_MEM, 0);
+	if (regs) {
+		if (resource_size(regs) < 0x808) {
+			ieee80211_free_hw(hw);
+			return -EINVAL;
+		}
+		sm->mac_regs = devm_ioremap_resource(&pdev->dev, regs);
+		if (IS_ERR(sm->mac_regs)) {
+			ret = PTR_ERR(sm->mac_regs);
+			ieee80211_free_hw(hw);
+			return ret;
+		}
+	} else {
+		/* Older S31 device trees lack the Wi-Fi register range. */
+		sm->mac_regs = devm_ioremap(&pdev->dev, 0x20104000, 0x900);
+		if (!sm->mac_regs) {
+			ieee80211_free_hw(hw);
+			return -ENOMEM;
+		}
+	}
 	sm->rx_slots=roundup_pow_of_two(clamp_t(unsigned int,sm_rx_ring_slots,32,SM_RX_SLOTS));
  sm->rx_mask=sm->rx_slots-1;
 	sm->rx_idle_limit = sm_rx_idle_skb_limit ?
@@ -2677,6 +2866,9 @@ static int s31_wifi_probe(struct platform_device *pdev)
 	INIT_WORK(&sm->io, sm_io);
  INIT_WORK(&sm->filter_io, sm_filter_io);
 	INIT_DELAYED_WORK(&sm->timer, sm_timer);
+	INIT_WORK(&sm->beacon_work, sm_beacon_work);
+	hrtimer_setup(&sm->beacon_timer, sm_beacon_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 	INIT_DELAYED_WORK(&sm->register_work, sm_register);
 	wiphy_work_init(&sm->tkip_publish, sm_tkip_publish);
 	for (i = 0; i < ARRAY_SIZE(sm->channels); i++) {
@@ -2722,7 +2914,7 @@ static int s31_wifi_probe(struct platform_device *pdev)
 		}
 	}
 	{
-		sm->iftype.types_mask = BIT(NL80211_IFTYPE_STATION);
+		sm->iftype.types_mask = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP);
 		sm->iftype.he_cap.has_he = true;
 		sm->iftype.he_cap.he_cap_elem.mac_cap_info[0] =
 			IEEE80211_HE_MAC_CAP0_HTC_HE;
@@ -2750,8 +2942,8 @@ static int s31_wifi_probe(struct platform_device *pdev)
 		sm->band.n_iftype_data = 1;
 	}
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &sm->band;
-	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION);
-	hw->queues = sm_ht ? 4 : 1;
+	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP);
+	hw->queues = 4;
 	ieee80211_hw_set(hw, HAS_RATE_CONTROL);
 	/* Feed the bounded MPDU gate across native completion/ACK latency.
 	 * A 1/32-second TSQ budget improves already-queued A-MSDU pairing;
