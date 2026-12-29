@@ -296,6 +296,12 @@
 	status = "okay";
 };
 
+/* ADT mca3 function-i2s_route: aud3 -> pin3 */
+&mca3 {
+	apple,i2s-switch = <&i2s_switch 3 3>;
+	status = "okay";
+};
+
 /* ADT mca2 function-i2s_route: aud2 -> pin2 */
 &mca2 {
 	apple,i2s-switch = <&i2s_switch 2 2>;
@@ -430,6 +436,31 @@
 		headset_codec: simple-audio-card,codec {
 			sound-dai = <&cs42l71>;
 		};
+	};
+
+	sound-baseband {
+		compatible = "simple-audio-card";
+		simple-audio-card,name = "iPhone Baseband";
+		simple-audio-card,format = "i2s";
+		/*
+		 * simple-card matches these against the simple-audio-card,codec
+		 * link node, so point them at that container, not the codec device.
+		 */
+		simple-audio-card,bitclock-master = <&baseband_link_codec>;
+		simple-audio-card,frame-master = <&baseband_link_codec>;
+
+		simple-audio-card,cpu {
+			sound-dai = <&mca3>;
+		};
+
+		baseband_link_codec: simple-audio-card,codec {
+			sound-dai = <&baseband_codec>;
+		};
+	};
+
+	baseband_codec: codec {
+		compatible = "apple,s8000-baseband";
+		#sound-dai-cells = <0>;
 	};
 };
 

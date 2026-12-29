@@ -422,6 +422,28 @@
 			status = "disabled";
 		};
 
+		/*
+		 * ADT /arm-io/mca3: the baseband voice link (aud3 -> pin3),
+		 * SmartIO endpoints 0x2e (TX) and 0x2f (RX). The iPhone 6s and
+		 * 6s Plus use it for the Mav13 modem's voice port, which
+		 * clocks both directions.
+		 */
+		mca3: mca@20a0ac000 {
+			compatible = "apple,s8000-mca-baseband";
+			reg = <0x2 0x0a0ac000 0x0 0x4000>,
+			      <0x2 0x0a00200c 0x0 0x4>;
+			reg-names = "mca", "mclk";
+			interrupt-parent = <&aic>;
+			interrupts = <AIC_IRQ 204 IRQ_TYPE_LEVEL_HIGH>;
+			power-domains = <&ps_mca3>;
+			dmas = <&sio 0x2e>, <&sio 0x2f>;
+			dma-names = "tx", "rx";
+			#clock-cells = <0>;
+			clock-output-names = "mca3-mclk";
+			#sound-dai-cells = <0>;
+			status = "disabled";
+		};
+
 		serial0: serial@20a0c0000 {
 			compatible = "apple,s5l-uart";
 			reg = <0x2 0x0a0c0000 0x0 0x4000>;
