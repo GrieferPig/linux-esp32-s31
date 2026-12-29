@@ -5172,6 +5172,14 @@ static const u32 isp_s8000_pmu_gates[] = {
 	0x48, 0x4c, 0x50, 0x54, 0x58, 0x5c, 0x60, 0x64,
 };
 static const char * const isp_s8000_rails[] = { "cam-avdd", "cam-avdd2", "cam0" };
+/*
+ * The 6s Plus adds the lens actuator's enable (ADT function-focus_subdev),
+ * which iOS raises before the sensor and drops after it. The firmware
+ * probes the actuator at boot: with the enable low it never moves the lens.
+ */
+static const char * const isp_n66_rails[] = {
+	"cam-avdd", "cam-avdd2", "cam0", "focus",
+};
 /* iOS's version 5 path (AppleH6CamIn) */
 static const struct isp_reg_val isp_s8000_pre_boot[] = {
 	{ 0x20, 0x80550034 }, { 0x10080c, 0x60000001 }, { 0x100040, 0x000f0401 },
@@ -5198,6 +5206,8 @@ static const struct isp_cam isp_s8000_se_cams[] = {
 };
 
 static const struct isp_board isp_s8000_boards[] = {
+	{ 0x82, isp_s8000_cams, ARRAY_SIZE(isp_s8000_cams),	/* N66, 6s Plus */
+	  .rails = isp_n66_rails, .n_rails = ARRAY_SIZE(isp_n66_rails) },
 	{ 0x84, isp_s8000_se_cams, ARRAY_SIZE(isp_s8000_se_cams) },
 };
 
