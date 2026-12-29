@@ -34,6 +34,7 @@
 		cpu@0 {
 			device_type = "cpu";
 			clocks = <&periphclk ESP32P4_CLK_CPU>;
+			operating-points-v2 = <&cpu_opp_table>;
 			compatible = "espressif,esp32p4-cpu\0riscv";
 			reg = <0x00>;
 			status = "okay";
@@ -46,6 +47,7 @@
 		cpu@1 {
 			device_type = "cpu";
 			clocks = <&periphclk ESP32P4_CLK_CPU>;
+			operating-points-v2 = <&cpu_opp_table>;
 			compatible = "espressif,esp32p4-cpu\0riscv";
 			reg = <0x01>;
 			status = "okay";
@@ -53,6 +55,26 @@
 			riscv,isa-base = "rv32i";
 			riscv,isa-extensions = "i\0m\0a\0f\0c\0zicsr\0zifencei\0zicntr\0zihpm\0zmmul\0zaamo\0zalrsc\0zca\0zcb\0zcf\0zcmp\0zcmt";
 			clock-frequency = <0x15752a00>;
+		};
+	};
+
+	cpu_opp_table: opp-table-cpu {
+		compatible = "operating-points-v2";
+		opp-shared;
+
+		opp-90000000 {
+			opp-hz = /bits/ 64 <90000000>;
+			clock-latency-ns = <100000>;
+		};
+
+		opp-180000000 {
+			opp-hz = /bits/ 64 <180000000>;
+			clock-latency-ns = <100000>;
+		};
+
+		opp-360000000 {
+			opp-hz = /bits/ 64 <360000000>;
+			clock-latency-ns = <100000>;
 		};
 	};
 
