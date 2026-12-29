@@ -2732,8 +2732,9 @@ static void s31_radio_wifi_deliver_scan(void)
 	 * cold request before publishing final completion. No idle SRAM reserve. */
 	s31_radio_sram_free(s31_wifi_scan_params);
 	s31_wifi_scan_params = NULL;
-	ops->scan_complete(s31_wifi_context, s31_wifi_scan_status,
-			   NULL, s31_wifi_scan_count);
+	if (ops->scan_complete)
+		ops->scan_complete(s31_wifi_context, s31_wifi_scan_status,
+				   NULL, s31_wifi_scan_count);
 }
 
 /* Bound each native pass so TX batching cannot monopolize the owner. */
@@ -3862,7 +3863,8 @@ EXPORT_SYMBOL_GPL(esp32s31_radio_hci_purge);
 int esp32s31_radio_wifi_register(const struct esp32s31_radio_wifi_ops *ops,
 				 void *context)
 {
-	if (!ops || !ops->scan_complete || !ops->rx_ready)
+	if (!ops || (!ops->receive_aux && !ops->rx_copy) ||
+	    (ops->rx_copy && !ops->rx_ready))
 		return -EINVAL;
 	if (atomic_read(&s31_radio_state) != ESP32S31_RADIO_READY)
 		return -EAGAIN;
@@ -3916,6 +3918,7 @@ EXPORT_SYMBOL_GPL(esp32s31_radio_wifi_get_mac);
 
 int esp32s31_radio_wifi_scan(const struct s31_wifi_scan_params *params)
 {
+	const struct esp32s31_radio_wifi_ops *ops;
 	struct s31_radio_command command;
 	unsigned int i;
 
@@ -3929,8 +3932,14 @@ int esp32s31_radio_wifi_scan(const struct s31_wifi_scan_params *params)
 		    params->ssid[i][params->ssid_length[i]] ||
 		    memchr(params->ssid[i], 0, params->ssid_length[i]))
 			return -EINVAL;
-	if (!s31_wifi_ops)
-		return -ENODEV;
+	rcu_read_lock();
+	/* Pair with publication of the callback table during registration. */
+	ops = smp_load_acquire(&s31_wifi_ops);
+	if (!ops || !ops->scan_complete) {
+		rcu_read_unlock();
+		return ops ? -EOPNOTSUPP : -ENODEV;
+	}
+	rcu_read_unlock();
 	INIT_LIST_HEAD(&command.node);
 	init_completion(&command.done);
 	command.type = S31_RADIO_COMMAND_WIFI_SCAN;

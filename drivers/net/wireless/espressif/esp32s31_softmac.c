@@ -1463,13 +1463,9 @@ static void sm_wakeup(void *context)
 		sm_schedule_rx_locked(sm);
 	spin_unlock_irqrestore(&sm->lock, flags);
 }
-static void sm_scan(void *ctx, int rc, const struct esp32s31_radio_wifi_ap *aps,
-		    size_t count) {}
-static void sm_unused_rx(void *ctx) {}
 static const struct esp32s31_radio_wifi_ops sm_radio_ops = {
 	/* mac80211 owns auth/assoc and cfg80211 notifications. Firmware STA
 	 * lifecycle events must not clear its connection during hardware replay. */
-	.scan_complete = sm_scan, .rx_ready = sm_unused_rx,
 	.tx_wakeup = sm_wakeup, .receive_aux = sm_aux,
 };
 static void sm_stop(struct ieee80211_hw *hw, bool suspend);
