@@ -289,6 +289,12 @@
 			status = "disabled";
 		};
 
+		/* LP_WDT (shared non-exclusively with PMU restart/halt handlers). */
+		lp_wdt: watchdog@50116000 {
+			compatible = "espressif,esp32p4-lp-wdt";
+			reg = <0x50116000 0x400>;
+		};
+
 		/* TRM ch.62 RMT - pulse send and capture using the on-chip RAM. */
 		rmt@500a2000 {
 			compatible = "espressif,esp32p4-rmt";
@@ -712,6 +718,23 @@
 			resets = <&periphclk ESP32P4_RST_LEDC>;
 			#pwm-cells = <3>;
 			status = "disabled";
+		};
+
+		pmu: power-controller@50115000 {
+			compatible = "espressif,esp32p4-pmu", "syscon";
+			reg = <0x50115000 0x200>, <0x50116000 0x400>;
+			reg-names = "pmu", "lp-wdt";
+			#power-domain-cells = <1>;
+		};
+
+		lp_core: remoteproc@50108000 {
+			compatible = "espressif,esp32p4-lp-core";
+			reg = <0x50108000 0x8000>,
+			      <0x50110000 0x200>,
+			      <0x50115000 0x200>;
+			reg-names = "sram", "lp-sys", "pmu";
+			espressif,lpperi = <&lpperi>;
+			firmware-name = "esp32p4-lp.elf";
 		};
 
 		analog_power: regulator@5011515c {
