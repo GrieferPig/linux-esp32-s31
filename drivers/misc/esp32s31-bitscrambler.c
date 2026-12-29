@@ -4,20 +4,17 @@
 #include <linux/clk.h>
 #include <linux/completion.h>
 #include <linux/dma-mapping.h>
+#include <linux/esp32s31-bitscrambler.h>
 #include <linux/esp32s31-gdma.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
-#include <linux/kref.h>
-#include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
-#include <linux/uaccess.h>
 #include <linux/unaligned.h>
-
-#include <uapi/linux/esp32s31-bitscrambler.h>
 
 /*
  * S31 TRM ch.5 lists the BitScrambler address. The BitScrambler chapter
@@ -78,10 +75,7 @@ struct s31_bitscrambler {
 	void __iomem *memory;
 	u32 saved_memory;
 	struct dma_chan *dma;
-	struct miscdevice misc;
 	struct mutex lock;
-	struct kref refs;
-	bool removed;
 };
 
 struct s31_bs_transfer {
@@ -145,8 +139,8 @@ static void s31_bs_dma_done(void *arg, const struct dmaengine_result *result)
 }
 
 static int s31_bs_execute(struct s31_bitscrambler *bs, const u8 *program,
-			  struct esp32s31_bitscrambler_run *request,
-			  dma_addr_t dst, dma_addr_t src)
+			  size_t program_len, dma_addr_t dst, size_t *dst_len,
+			  dma_addr_t src, size_t src_len)
 {
 	struct dma_async_tx_descriptor *desc;
 	struct s31_bs_transfer transfer;
@@ -155,7 +149,7 @@ static int s31_bs_execute(struct s31_bitscrambler *bs, const u8 *program,
 	long wait;
 	int ret, stop;
 
-	ret = s31_bs_load(bs, program, request->program_len, &control);
+	ret = s31_bs_load(bs, program, program_len, &control);
 	if (ret)
 		return ret;
 
@@ -168,9 +162,9 @@ static int s31_bs_execute(struct s31_bitscrambler *bs, const u8 *program,
 	writel(control | TX_HALT, bs->base + TX_CONTROL);
 	writel(TX_EOF_TRACE_CLEAR, bs->base + TX_STATE);
 
-	desc = esp32s31_gdma_prep_bitscrambler(bs->dma, dst, request->dst_len,
-					     src, request->src_len,
-					     DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
+	desc = esp32s31_gdma_prep_bitscrambler(bs->dma, dst, *dst_len,
+					       src, src_len,
+					       DMA_PREP_INTERRUPT | DMA_CTRL_ACK);
 	if (!desc)
 		return -ENOMEM;
 
@@ -198,10 +192,10 @@ static int s31_bs_execute(struct s31_bitscrambler *bs, const u8 *program,
 	} else if (!wait) {
 		ret = -ETIMEDOUT;
 	} else if (transfer.result.result != DMA_TRANS_NOERROR ||
-		   transfer.result.residue > request->dst_len) {
+		   transfer.result.residue > *dst_len) {
 		ret = -EIO;
 	} else {
-		request->dst_len -= transfer.result.residue;
+		*dst_len -= transfer.result.residue;
 	}
 	writel(control | TX_HALT, bs->base + TX_CONTROL);
 	stop = dmaengine_terminate_sync(bs->dma);
@@ -210,124 +204,78 @@ static int s31_bs_execute(struct s31_bitscrambler *bs, const u8 *program,
 	return ret ? ret : stop;
 }
 
-static int s31_bs_run(struct s31_bitscrambler *bs, struct esp32s31_bitscrambler_run *r)
+static struct platform_driver s31_bs_driver;
+
+int esp32s31_bitscrambler_run(struct device *dev, const void *program,
+			      size_t program_len, const void *src,
+			      size_t src_len, void *dst, size_t *dst_len)
 {
-	struct device *dev;
+	struct s31_bitscrambler *bs;
+	struct device *dma_dev;
 	dma_addr_t src_dma, dst_dma;
-	void *src, *dst;
-	u8 *program;
-	size_t dst_len = r->dst_len;
-	int ret;
+	void *src_buf, *dst_buf;
+	size_t cap;
+	int ret = -ENODEV;
 
-	if (!r->src || !r->dst || !r->program || r->reserved ||
-	    !r->src_len || !dst_len || r->src_len > SZ_4K || dst_len > SZ_4K ||
-	    r->program_len < HEADER_SIZE || r->program_len > MAX_PROGRAM_SIZE)
+	if (!dev || !program || !src || !dst || !dst_len ||
+	    !src_len || !*dst_len || src_len > SZ_4K || *dst_len > SZ_4K ||
+	    program_len < HEADER_SIZE || program_len > MAX_PROGRAM_SIZE)
 		return -EINVAL;
-	if (r->src > ULONG_MAX || r->dst > ULONG_MAX || r->program > ULONG_MAX)
-		return -EFAULT;
 
-	program = memdup_user(u64_to_user_ptr(r->program), r->program_len);
-	if (IS_ERR(program))
-		return PTR_ERR(program);
+	cap = *dst_len;
+	device_lock(dev);
+	if (dev->driver != &s31_bs_driver.driver) {
+		device_unlock(dev);
+		return -ENODEV;
+	}
+	bs = dev_get_drvdata(dev);
 	ret = mutex_lock_interruptible(&bs->lock);
-	if (ret)
-		goto out_program;
-	if (bs->removed) {
-		ret = -ENODEV;
-		goto out_unlock;
+	if (ret) {
+		device_unlock(dev);
+		return ret;
 	}
 
-	dev = dmaengine_get_dma_device(bs->dma);
-	src = dma_alloc_noncoherent(dev, r->src_len, &src_dma, DMA_TO_DEVICE,
-				    GFP_KERNEL);
-	if (!src) {
+	dma_dev = dmaengine_get_dma_device(bs->dma);
+	src_buf = dma_alloc_noncoherent(dma_dev, src_len, &src_dma,
+					DMA_TO_DEVICE, GFP_KERNEL);
+	if (!src_buf) {
 		ret = -ENOMEM;
 		goto out_unlock;
 	}
-	if (copy_from_user(src, u64_to_user_ptr(r->src), r->src_len)) {
-		ret = -EFAULT;
-		goto out_src;
-	}
-	dst = dma_alloc_noncoherent(dev, dst_len, &dst_dma, DMA_FROM_DEVICE, GFP_KERNEL);
-	if (!dst) {
+	memcpy(src_buf, src, src_len);
+
+	dst_buf = dma_alloc_noncoherent(dma_dev, cap, &dst_dma,
+					DMA_FROM_DEVICE, GFP_KERNEL);
+	if (!dst_buf) {
 		ret = -ENOMEM;
 		goto out_src;
 	}
-	memset(dst, 0, dst_len);
+	memset(dst_buf, 0, cap);
 
-	dma_sync_single_for_device(dev, src_dma, r->src_len, DMA_TO_DEVICE);
-	dma_sync_single_for_device(dev, dst_dma, dst_len, DMA_FROM_DEVICE);
-	ret = s31_bs_execute(bs, program, r, dst_dma, src_dma);
-	dma_sync_single_for_cpu(dev, dst_dma, dst_len, DMA_FROM_DEVICE);
-	dma_sync_single_for_cpu(dev, src_dma, r->src_len, DMA_TO_DEVICE);
-	if (!ret && copy_to_user(u64_to_user_ptr(r->dst), dst, r->dst_len))
-		ret = -EFAULT;
-	dma_free_noncoherent(dev, dst_len, dst, dst_dma, DMA_FROM_DEVICE);
+	dma_sync_single_for_device(dma_dev, src_dma, src_len, DMA_TO_DEVICE);
+	dma_sync_single_for_device(dma_dev, dst_dma, cap, DMA_FROM_DEVICE);
+	ret = s31_bs_execute(bs, program, program_len, dst_dma, dst_len,
+			     src_dma, src_len);
+	dma_sync_single_for_cpu(dma_dev, dst_dma, cap, DMA_FROM_DEVICE);
+	dma_sync_single_for_cpu(dma_dev, src_dma, src_len, DMA_TO_DEVICE);
+	if (!ret)
+		memcpy(dst, dst_buf, *dst_len);
+	dma_free_noncoherent(dma_dev, cap, dst_buf, dst_dma, DMA_FROM_DEVICE);
 out_src:
-	dma_free_noncoherent(dev, r->src_len, src, src_dma, DMA_TO_DEVICE);
+	dma_free_noncoherent(dma_dev, src_len, src_buf, src_dma, DMA_TO_DEVICE);
 out_unlock:
 	mutex_unlock(&bs->lock);
-out_program:
-	kfree(program);
+	device_unlock(dev);
 	return ret;
 }
-
-static long s31_bs_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	struct esp32s31_bitscrambler_run request;
-	void __user *user = (void __user *)arg;
-	int ret;
-
-	if (cmd != ESP32S31_BITSCRAMBLER_IOC_RUN)
-		return -ENOTTY;
-	if (copy_from_user(&request, user, sizeof(request)))
-		return -EFAULT;
-	ret = s31_bs_run(file->private_data, &request);
-	if (ret)
-		return ret;
-	return copy_to_user(user, &request, sizeof(request)) ? -EFAULT : 0;
-}
-
-static void s31_bs_free(struct kref *refs)
-{
-	kfree(container_of(refs, struct s31_bitscrambler, refs));
-}
-
-static void s31_bs_put(void *data)
-{
-	struct s31_bitscrambler *bs = data;
-
-	kref_put(&bs->refs, s31_bs_free);
-}
-
-static int s31_bs_open(struct inode *inode, struct file *file)
-{
-	struct s31_bitscrambler *bs = container_of(file->private_data,
-						  struct s31_bitscrambler, misc);
-
-	kref_get(&bs->refs);
-	file->private_data = bs;
-	return nonseekable_open(inode, file);
-}
-
-static int s31_bs_release(struct inode *inode, struct file *file)
-{
-	s31_bs_put(file->private_data);
-	return 0;
-}
-
-static const struct file_operations s31_bs_fops = {
-	.owner = THIS_MODULE,
-	.open = s31_bs_open,
-	.release = s31_bs_release,
-	.unlocked_ioctl = s31_bs_ioctl,
-	.compat_ioctl = compat_ptr_ioctl,
-};
+EXPORT_SYMBOL_GPL(esp32s31_bitscrambler_run);
 
 static void s31_bs_restore_memory(void *data)
 {
 	struct s31_bitscrambler *bs = data;
 
+	writel(TX_HALT, bs->base + TX_CONTROL);
+	writel(0, bs->base + SYSTEM);
 	writel(bs->saved_memory, bs->memory);
 }
 
@@ -345,13 +293,9 @@ static int s31_bs_probe(struct platform_device *pdev)
 	struct clk *clk;
 	int ret;
 
-	bs = kzalloc(sizeof(*bs), GFP_KERNEL);
+	bs = devm_kzalloc(dev, sizeof(*bs), GFP_KERNEL);
 	if (!bs)
 		return -ENOMEM;
-	kref_init(&bs->refs);
-	ret = devm_add_action_or_reset(dev, s31_bs_put, bs);
-	if (ret)
-		return ret;
 	mutex_init(&bs->lock);
 
 	bs->base = devm_platform_ioremap_resource(pdev, 0);
@@ -389,25 +333,8 @@ static int s31_bs_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
-	bs->misc.minor = MISC_DYNAMIC_MINOR;
-	bs->misc.name = "esp32s31-bitscrambler";
-	bs->misc.fops = &s31_bs_fops;
-	bs->misc.parent = dev;
-	bs->misc.mode = 0600;
 	platform_set_drvdata(pdev, bs);
-	return misc_register(&bs->misc);
-}
-
-static void s31_bs_remove(struct platform_device *pdev)
-{
-	struct s31_bitscrambler *bs = platform_get_drvdata(pdev);
-
-	misc_deregister(&bs->misc);
-	mutex_lock(&bs->lock);
-	bs->removed = true;
-	writel(TX_HALT, bs->base + TX_CONTROL);
-	writel(0, bs->base + SYSTEM);
-	mutex_unlock(&bs->lock);
+	return 0;
 }
 
 static const struct of_device_id s31_bs_of_match[] = {
@@ -418,7 +345,6 @@ MODULE_DEVICE_TABLE(of, s31_bs_of_match);
 
 static struct platform_driver s31_bs_driver = {
 	.probe = s31_bs_probe,
-	.remove = s31_bs_remove,
 	.driver = {
 		.name = "esp32s31-bitscrambler",
 		.of_match_table = s31_bs_of_match,
