@@ -21,9 +21,7 @@ allOf:
   - if:
       properties:
         compatible:
-          enum:
-            - espressif,esp32p4-rev1-gpspi
-            - espressif,esp32p4-rev1-lp-spi
+          const: espressif,esp32p4-rev1-gpspi
     then:
       properties:
         dmas: false
@@ -44,7 +42,6 @@ properties:
     enum:
       - espressif,esp32s31-gpspi
       - espressif,esp32p4-rev1-gpspi
-      - espressif,esp32p4-rev1-lp-spi
 
   reg:
     maxItems: 1
