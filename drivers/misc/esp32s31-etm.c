@@ -5,14 +5,12 @@
 #include <linux/esp32s31-etm.h>
 #include <linux/gpio/consumer.h>
 #include <linux/io.h>
-#include <linux/kref.h>
-#include <linux/miscdevice.h>
 #include <linux/module.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/pinctrl/pinconf-generic.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
-#include <linux/uaccess.h>
 
 /*
  * S31 TRM ch.5 maps SOC_ETM and GPIO_EXT. The ETM register chapter is
@@ -38,9 +36,6 @@ struct s31_etm {
 	unsigned int num_outputs;
 	const void *owners[ETM_CHANNELS];
 	struct mutex lock;
-	struct miscdevice misc;
-	struct kref refs;
-	bool removed;
 };
 
 static int s31_etm_bind(struct s31_etm *etm, const struct esp32s31_etm_route *route,
@@ -48,8 +43,6 @@ static int s31_etm_bind(struct s31_etm *etm, const struct esp32s31_etm_route *ro
 {
 	unsigned int ch = route->channel;
 
-	if (etm->removed)
-		return -ENODEV;
 	if (!owner || ch >= ETM_CHANNELS ||
 	    route->event < ESP32S31_ETM_TG0_T0_COMPARE ||
 	    route->event > ESP32S31_ETM_TG1_T1_COMPARE ||
@@ -69,8 +62,6 @@ static int s31_etm_bind(struct s31_etm *etm, const struct esp32s31_etm_route *ro
 
 static int s31_etm_unbind(struct s31_etm *etm, unsigned int ch, const void *owner)
 {
-	if (etm->removed)
-		return -ENODEV;
 	if (!owner || ch >= ETM_CHANNELS)
 		return -EINVAL;
 	if (etm->owners[ch] != owner)
@@ -123,94 +114,6 @@ int esp32s31_etm_unbind(struct device *dev, unsigned int ch, const void *owner)
 	return ret;
 }
 EXPORT_SYMBOL_GPL(esp32s31_etm_unbind);
-
-static void s31_etm_free(struct kref *refs)
-{
-	kfree(container_of(refs, struct s31_etm, refs));
-}
-
-static void s31_etm_put(void *data)
-{
-	struct s31_etm *etm = data;
-
-	kref_put(&etm->refs, s31_etm_free);
-}
-
-static int s31_etm_open(struct inode *inode, struct file *file)
-{
-	struct s31_etm *etm = container_of(file->private_data, struct s31_etm, misc);
-
-	kref_get(&etm->refs);
-	file->private_data = etm;
-	return nonseekable_open(inode, file);
-}
-
-static int s31_etm_release(struct inode *inode, struct file *file)
-{
-	struct s31_etm *etm = file->private_data;
-	unsigned int ch;
-
-	mutex_lock(&etm->lock);
-	if (!etm->removed)
-		for (ch = 0; ch < ETM_CHANNELS; ch++)
-			if (etm->owners[ch] == file)
-				s31_etm_unbind(etm, ch, file);
-	mutex_unlock(&etm->lock);
-	s31_etm_put(etm);
-	return 0;
-}
-
-static long s31_etm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
-{
-	struct s31_etm *etm = file->private_data;
-	void __user *user = (void __user *)arg;
-	struct esp32s31_etm_route route;
-	struct esp32s31_etm_level level;
-	u32 ch;
-	int ret;
-
-	switch (cmd) {
-	case ESP32S31_ETM_IOC_BIND:
-		if (copy_from_user(&route, user, sizeof(route)))
-			return -EFAULT;
-		mutex_lock(&etm->lock);
-		ret = s31_etm_bind(etm, &route, file);
-		mutex_unlock(&etm->lock);
-		return ret;
-	case ESP32S31_ETM_IOC_UNBIND:
-		if (get_user(ch, (u32 __user *)user))
-			return -EFAULT;
-		mutex_lock(&etm->lock);
-		ret = s31_etm_unbind(etm, ch, file);
-		mutex_unlock(&etm->lock);
-		return ret;
-	case ESP32S31_ETM_IOC_LEVEL:
-		if (copy_from_user(&level, user, sizeof(level)))
-			return -EFAULT;
-		mutex_lock(&etm->lock);
-		if (etm->removed)
-			ret = -ENODEV;
-		else if (level.slot >= etm->num_outputs)
-			ret = -EINVAL;
-		else
-			ret = gpiod_get_raw_value_cansleep(etm->outputs[level.slot]);
-		mutex_unlock(&etm->lock);
-		if (ret < 0)
-			return ret;
-		level.value = ret;
-		return copy_to_user(user, &level, sizeof(level)) ? -EFAULT : 0;
-	default:
-		return -ENOTTY;
-	}
-}
-
-static const struct file_operations s31_etm_fops = {
-	.owner = THIS_MODULE,
-	.open = s31_etm_open,
-	.release = s31_etm_release,
-	.unlocked_ioctl = s31_etm_ioctl,
-	.compat_ioctl = compat_ptr_ioctl,
-};
 
 static void s31_etm_set_gpio(struct s31_etm *etm, unsigned int pin, u32 config)
 {
@@ -298,13 +201,9 @@ static int s31_etm_probe(struct platform_device *pdev)
 	struct clk *clk;
 	int n, ret;
 
-	etm = kzalloc(sizeof(*etm), GFP_KERNEL);
+	etm = devm_kzalloc(dev, sizeof(*etm), GFP_KERNEL);
 	if (!etm)
 		return -ENOMEM;
-	kref_init(&etm->refs);
-	ret = devm_add_action_or_reset(dev, s31_etm_put, etm);
-	if (ret)
-		return ret;
 	mutex_init(&etm->lock);
 
 	etm->base = devm_platform_ioremap_resource(pdev, 0);
@@ -340,23 +239,8 @@ static int s31_etm_probe(struct platform_device *pdev)
 	if (ret)
 		return dev_err_probe(dev, ret, "invalid static ETM route\n");
 
-	etm->misc.minor = MISC_DYNAMIC_MINOR;
-	etm->misc.name = "esp32s31-etm";
-	etm->misc.fops = &s31_etm_fops;
-	etm->misc.parent = dev;
-	etm->misc.mode = 0600;
 	platform_set_drvdata(pdev, etm);
-	return misc_register(&etm->misc);
-}
-
-static void s31_etm_remove(struct platform_device *pdev)
-{
-	struct s31_etm *etm = platform_get_drvdata(pdev);
-
-	misc_deregister(&etm->misc);
-	mutex_lock(&etm->lock);
-	etm->removed = true;
-	mutex_unlock(&etm->lock);
+	return 0;
 }
 
 static const struct of_device_id s31_etm_of_match[] = {
@@ -367,7 +251,6 @@ MODULE_DEVICE_TABLE(of, s31_etm_of_match);
 
 static struct platform_driver s31_etm_driver = {
 	.probe = s31_etm_probe,
-	.remove = s31_etm_remove,
 	.driver = {
 		.name = "esp32s31-etm",
 		.of_match_table = s31_etm_of_match,

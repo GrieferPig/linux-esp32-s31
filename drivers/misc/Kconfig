@@ -681,6 +681,7 @@ config ESP32S31_ETM
 	depends on SOC_ESP32S31 && GPIOLIB
 	help
 	  Route timer compare events to GPIO tasks using the ESP32-S31
-	  Event Task Matrix. Routes can be set in DT or through a misc device.
+	  Event Task Matrix. Static routes are configured via Device Tree
+	  and dynamic routes via the in-kernel esp32s31_etm_bind() API.
 
 endmenu
