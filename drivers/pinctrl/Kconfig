@@ -31,6 +31,9 @@ config DEBUG_PINCTRL
 	help
 	  Say Y here to add some extra checks and diagnostics to PINCTRL calls.
 
+config PINCTRL_ESPRESSIF_COMMON
+	def_bool PINCTRL_ESP32P4_PERIPHERAL || PINCTRL_ESPRESSIF
+
 config PINCTRL_ESP32P4_PERIPHERAL
 	bool "ESP32-P4 rev1 Waveshare expansion pin groups"
 	depends on SOC_ESP32P4 && OF && ESP32P4_PERIPHERAL_CLK
