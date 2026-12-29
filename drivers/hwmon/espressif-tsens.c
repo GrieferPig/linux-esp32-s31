@@ -67,10 +67,26 @@
 #define P4_ANA_I2C_CLK160M		0x34
 #define P4_ANA_I2C_CLK_SEL_160M		BIT(0)
 
+struct esp_tsens_range {
+	u8 dac;
+	s8 offset;
+	long min_mc;
+	long max_mc;
+};
+
+/* Official ESP-IDF temperature_sensor_attributes ranges. */
+static const struct esp_tsens_range espressif_tsens_ranges[] = {
+	{ .dac = 5,  .offset = -2, .min_mc =  50000, .max_mc = 125000 },
+	{ .dac = 7,  .offset = -1, .min_mc =  20000, .max_mc = 100000 },
+	{ .dac = 15, .offset =  0, .min_mc = -10000, .max_mc =  80000 },
+	{ .dac = 11, .offset =  1, .min_mc = -30000, .max_mc =  50000 },
+	{ .dac = 10, .offset =  2, .min_mc = -40000, .max_mc =  20000 },
+};
+
 struct esp_tsens_layout {
 	const char *name;
 	int (*setup)(struct platform_device *pdev, void __iomem *base,
-		     void __iomem *clkrst);
+		     void __iomem *clkrst, u8 dac);
 };
 
 struct esp32p4_tsens_power {
@@ -87,20 +103,22 @@ struct espressif_tsens {
 	void __iomem *base;
 	struct device *hwmon;
 	struct mutex lock;
+	const struct esp_tsens_range *range;
 	long low_mc;
 	long high_mc;
 	int irq;
 };
 
-static long espressif_tsens_raw_to_mc(u8 raw)
+static long espressif_tsens_raw_to_mc(const struct espressif_tsens *tsens, u8 raw)
 {
-	/* IDF range with offset 0: C = 0.4386 * raw - 20.52. */
-	return ((long)raw * 4386 - 205200) / 10;
+	/* IDF formula: C = 0.4386 * raw - 27.88 * offset - 20.52. */
+	return ((long)raw * 4386 - (long)tsens->range->offset * 278800 - 205200) / 10;
 }
 
-static u8 espressif_tsens_mc_to_raw(long value)
+static u8 espressif_tsens_mc_to_raw(const struct espressif_tsens *tsens, long value)
 {
-	long raw = DIV_ROUND_CLOSEST(value * 10 + 205200, 4386);
+	long raw = DIV_ROUND_CLOSEST(value * 10 + (long)tsens->range->offset * 278800 +
+				     205200, 4386);
 
 	return clamp_val(raw, 0, U8_MAX);
 }
@@ -108,9 +126,9 @@ static u8 espressif_tsens_mc_to_raw(long value)
 static void espressif_tsens_program_thresholds(struct espressif_tsens *tsens)
 {
 	u32 ctrl = FIELD_PREP(TSENS_WAKE_LOW,
-			      espressif_tsens_mc_to_raw(tsens->low_mc)) |
+			      espressif_tsens_mc_to_raw(tsens, tsens->low_mc)) |
 		   FIELD_PREP(TSENS_WAKE_HIGH,
-			      espressif_tsens_mc_to_raw(tsens->high_mc)) |
+			      espressif_tsens_mc_to_raw(tsens, tsens->high_mc)) |
 		   TSENS_WAKE_ENABLE;
 
 	/* Absolute comparison mode; relative/delta mode is not a hwmon ABI. */
@@ -223,7 +241,7 @@ static int espressif_tsens_read(struct device *dev,
 	raw = ctrl & 0xff;
 	switch (attr) {
 	case hwmon_temp_input:
-		*value = espressif_tsens_raw_to_mc(raw);
+		*value = espressif_tsens_raw_to_mc(tsens, raw);
 		return 0;
 	case hwmon_temp_min:
 		*value = READ_ONCE(tsens->low_mc);
@@ -232,10 +250,10 @@ static int espressif_tsens_read(struct device *dev,
 		*value = READ_ONCE(tsens->high_mc);
 		return 0;
 	case hwmon_temp_min_alarm:
-		*value = raw < espressif_tsens_mc_to_raw(READ_ONCE(tsens->low_mc));
+		*value = raw < espressif_tsens_mc_to_raw(tsens, READ_ONCE(tsens->low_mc));
 		return 0;
 	case hwmon_temp_max_alarm:
-		*value = raw > espressif_tsens_mc_to_raw(READ_ONCE(tsens->high_mc));
+		*value = raw > espressif_tsens_mc_to_raw(tsens, READ_ONCE(tsens->high_mc));
 		return 0;
 	default:
 		return -EOPNOTSUPP;
@@ -252,8 +270,8 @@ static int espressif_tsens_write(struct device *dev,
 	if (type != hwmon_temp ||
 	    (attr != hwmon_temp_min && attr != hwmon_temp_max))
 		return -EOPNOTSUPP;
-	if (value < espressif_tsens_raw_to_mc(0) ||
-	    value > espressif_tsens_raw_to_mc(U8_MAX))
+	if (value < espressif_tsens_raw_to_mc(tsens, 0) ||
+	    value > espressif_tsens_raw_to_mc(tsens, U8_MAX))
 		return -ERANGE;
 
 	mutex_lock(&tsens->lock);
@@ -292,7 +310,7 @@ static const struct hwmon_chip_info espressif_tsens_chip_info = {
 };
 
 static int esp32s31_tsens_setup(struct platform_device *pdev, void __iomem *base,
-			      void __iomem *clkrst)
+			      void __iomem *clkrst, u8 dac)
 {
 	int ret;
 
@@ -304,8 +322,7 @@ static int esp32s31_tsens_setup(struct platform_device *pdev, void __iomem *base
 	writel(readl(clkrst) | LP_TSENS_CLK_EN | LP_TSENS_RST, clkrst);
 	writel(readl(clkrst) & ~LP_TSENS_RST, clkrst);
 	writel(TSENS_REG_CLK, base + TSENS_CLK_CONF);
-	/* IDF's middle range: DAC 15, -10..80 C, nominal 1 C error. */
-	ret = esp32s31_tsens_set_range(&pdev->dev, 15);
+	ret = esp32s31_tsens_set_range(&pdev->dev, dac);
 	if (ret)
 		return dev_err_probe(&pdev->dev, ret,
 				     "analog range setup failed\n");
@@ -337,7 +354,7 @@ static void esp32p4_tsens_power_release(void *data)
 	       power->pmu);
 }
 
-static int esp32p4_tsens_set_range(void __iomem *ana)
+static int esp32p4_tsens_set_range(void __iomem *ana, u8 dac)
 {
 	u32 conf1, conf2, clock, ctrl, cmd;
 	int ret;
@@ -361,8 +378,7 @@ static int esp32p4_tsens_set_range(void __iomem *ana)
 	writel(cmd, ana);
 	ret = readl_poll_timeout(ana, ctrl, !(ctrl & REGI2C_BUSY), 1, 10000);
 	if (!ret) {
-		/* temperature_sensor_ll_set_range(): offset 0 uses DAC code 15. */
-		ctrl = (ctrl & GENMASK(23, 20)) | FIELD_PREP(GENMASK(19, 16), 15);
+		ctrl = (ctrl & GENMASK(23, 20)) | FIELD_PREP(GENMASK(19, 16), dac);
 		writel(cmd | REGI2C_WRITE | ctrl, ana);
 		ret = readl_poll_timeout(ana, ctrl, !(ctrl & REGI2C_BUSY), 1, 10000);
 	}
@@ -373,7 +389,7 @@ static int esp32p4_tsens_set_range(void __iomem *ana)
 }
 
 static int esp32p4_tsens_setup(struct platform_device *pdev, void __iomem *base,
-			     void __iomem *clkrst)
+			     void __iomem *clkrst, u8 dac)
 {
 	struct device *dev = &pdev->dev;
 	struct esp32p4_tsens_power *power;
@@ -455,11 +471,10 @@ static int esp32p4_tsens_setup(struct platform_device *pdev, void __iomem *base,
 		}
 	}
 
-	/* temperature_sensor_ll_set_range(): offset 0 uses DAC code 15. */
 	if (analog)
-		ret = regmap_update_bits(analog, REGI2C_TSENS_DAC, GENMASK(3, 0), 15);
+		ret = regmap_update_bits(analog, REGI2C_TSENS_DAC, GENMASK(3, 0), dac);
 	else
-		ret = esp32p4_tsens_set_range(ana);
+		ret = esp32p4_tsens_set_range(ana, dac);
 	if (ret)
 		return dev_err_probe(dev, ret, "analog range setup timed out\n");
 	return 0;
@@ -481,6 +496,7 @@ static int espressif_tsens_probe(struct platform_device *pdev)
 	struct espressif_tsens *tsens;
 	void __iomem *clkrst;
 	struct device *hwmon;
+	u32 range_idx = 2; /* Default: -10..80 C (offset 0, DAC 15). */
 	int ret;
 
 	if (!layout)
@@ -489,9 +505,13 @@ static int espressif_tsens_probe(struct platform_device *pdev)
 	tsens = devm_kzalloc(&pdev->dev, sizeof(*tsens), GFP_KERNEL);
 	if (!tsens)
 		return -ENOMEM;
+	device_property_read_u32(&pdev->dev, "espressif,range-index", &range_idx);
+	if (range_idx >= ARRAY_SIZE(espressif_tsens_ranges))
+		return -EINVAL;
+	tsens->range = &espressif_tsens_ranges[range_idx];
 	mutex_init(&tsens->lock);
-	tsens->low_mc = -10000;
-	tsens->high_mc = 80000;
+	tsens->low_mc = tsens->range->min_mc;
+	tsens->high_mc = tsens->range->max_mc;
 	tsens->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(tsens->base))
 		return PTR_ERR(tsens->base);
@@ -503,7 +523,7 @@ static int espressif_tsens_probe(struct platform_device *pdev)
 			return PTR_ERR(clkrst);
 	}
 
-	ret = layout->setup(pdev, tsens->base, clkrst);
+	ret = layout->setup(pdev, tsens->base, clkrst, tsens->range->dac);
 	if (ret)
 		return ret;
 	/* P4 TRM ch.66 Temperature Sensor: TSENS_POWER_UP, TSENS_SAMPLE_EN. */
@@ -554,7 +574,7 @@ static struct platform_driver espressif_tsens_driver = {
 	.probe = espressif_tsens_probe,
 	.remove = espressif_tsens_remove,
 	.driver = {
-		.name = "esp32s31-tsens",
+		.name = "espressif-tsens",
 		.of_match_table = espressif_tsens_of_match,
 	},
 };
