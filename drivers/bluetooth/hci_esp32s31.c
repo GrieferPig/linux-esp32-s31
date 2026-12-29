@@ -419,6 +419,10 @@ static void s31_hci_register_work(struct work_struct *work)
 	 * failure workaround in the transport.
 	 */
 	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_SCAN);
+	/* BLE 5.0 disallows mixing legacy LE scan (0x200B/0x200C) with
+	 * LE Extended Create Connection (0x2043), returning 0x0C (EBUSY).
+	 */
+	hci_set_quirk(hdev, HCI_QUIRK_BROKEN_EXT_CREATE_CONN);
 	/* Linux's generic active-discovery defaults use a 100% scan window
 	 * (11.25 ms / 11.25 ms).  The integrated Wi-Fi and BLE controllers share
 	 * one 2.4 GHz radio, so cap discovery at 25% duty to leave deterministic
