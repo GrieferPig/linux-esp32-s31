@@ -74,6 +74,10 @@ properties:
     maxItems: 1
     description: Coherent HP L2 SRAM for the DMA descriptor rings and frame buffers.
 
+  sram:
+    $ref: /schemas/types.yaml#/definitions/phandle
+    description: Internal SRAM pool for DMA descriptors on ESP32-S31.
+
   resets:
     maxItems: 1
 

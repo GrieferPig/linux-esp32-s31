@@ -20,6 +20,9 @@ properties:
   reg:
     maxItems: 1
 
+  clocks:
+    maxItems: 1
+
   espressif,lpperi:
     $ref: /schemas/types.yaml#/definitions/phandle
     description: LP peripheral clock and reset register block.
