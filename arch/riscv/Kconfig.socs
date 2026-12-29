@@ -157,7 +157,7 @@ config HIGHMEM
 
 config SOC_ESP32S31
 	bool "Espressif ESP32-S31 SoC"
-	depends on ARCH_ESPRESSIF
+	depends on ARCH_ESPRESSIF && 32BIT && RISCV_SBI && !SOC_ESP32P4
 	select ESP32S31_CLIC
 	help
 	  This enables support for the Espressif ESP32-S31 SoC.
