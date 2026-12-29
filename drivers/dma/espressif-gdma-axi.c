@@ -25,6 +25,7 @@
 #include <linux/slab.h>
 
 #include "virt-dma.h"
+#include "espressif-gdma-common.h"
 
 #define ESPRESSIF_GDMA_AXI_CHANNELS	3
 #define ESPRESSIF_GDMA_AXI_DESC_MAX	4095U
@@ -107,10 +108,6 @@
 #define ESP32S31_AXI_CLK_EN		BIT(0)
 #define ESP32S31_AXI_RESET		BIT(1)
 
-#define ESP32S31_DESC_SIZE		GENMASK(11, 0)
-#define ESP32S31_DESC_LENGTH		GENMASK(23, 12)
-#define ESP32S31_DESC_SUC_EOF		BIT(30)
-#define ESP32S31_DESC_OWNER_DMA		BIT(31)
 
 struct esp32s31_axi_hw_desc {
 	__le32 control;
@@ -504,24 +501,18 @@ esp32s31_axi_alloc_desc(struct esp32s31_axi_chan *chan,
 		u32 control;
 		dma_addr_t addr = tx_seg[i].addr ? tx_seg[i].addr : pattern_dma;
 
-		control = FIELD_PREP(ESP32S31_DESC_SIZE, tx_seg[i].len) |
-			  FIELD_PREP(ESP32S31_DESC_LENGTH, tx_seg[i].len) |
-			  ESP32S31_DESC_OWNER_DMA;
-		if (tx_seg[i].eof)
-			control |= ESP32S31_DESC_SUC_EOF;
-		writel(control, desc->tx[i].hw);
-		writel(lower_32_bits(addr), desc->tx[i].hw + 4);
-		writel(i + 1 == tx_count ? 0 : lower_32_bits(desc->tx[i + 1].dma),
-		       desc->tx[i].hw + 8);
+		control = espressif_gdma_desc_ctl(tx_seg[i].len, tx_seg[i].len,
+						    tx_seg[i].eof);
+		espressif_gdma_write_desc(desc->tx[i].hw, control, addr,
+					  i + 1 == tx_count ? 0 : desc->tx[i + 1].dma);
 		desc->tx[i].len = tx_seg[i].len;
 		desc->tx[i].period = tx_seg[i].period;
 		desc->tx[i].period_end = tx_seg[i].eof;
 	}
 
 	for (i = 0; i < rx_count; i++) {
-		u32 control = FIELD_PREP(ESP32S31_DESC_SIZE, rx_seg[i].len) |
-			      FIELD_PREP(ESP32S31_DESC_LENGTH, rx_seg[i].len) |
-			      ESP32S31_DESC_OWNER_DMA;
+		u32 control = espressif_gdma_desc_ctl(rx_seg[i].len, rx_seg[i].len,
+						    false);
 		dma_addr_t addr = rx_seg[i].addr;
 
 		if (rx_seg[i].stash) {
@@ -532,10 +523,8 @@ esp32s31_axi_alloc_desc(struct esp32s31_axi_chan *chan,
 			stash->len = rx_seg[i].len;
 			stash->period = rx_seg[i].period;
 		}
-		writel(control, desc->rx[i].hw);
-		writel(lower_32_bits(addr), desc->rx[i].hw + 4);
-		writel(i + 1 == rx_count ? 0 : lower_32_bits(desc->rx[i + 1].dma),
-		       desc->rx[i].hw + 8);
+		espressif_gdma_write_desc(desc->rx[i].hw, control, addr,
+					  i + 1 == rx_count ? 0 : desc->rx[i + 1].dma);
 		desc->rx[i].len = rx_seg[i].len;
 		desc->rx[i].period = rx_seg[i].period;
 		desc->rx[i].period_end = rx_seg[i].eof;
@@ -739,14 +728,14 @@ static void esp32s31_axi_complete_desc(struct esp32s31_axi_chan *chan,
 		/* TRM ch.3.4.1: RX writeback reports valid bytes and EOF. */
 		for (i = 0; i < desc->rx_count; i++) {
 			u32 ctrl = readl(desc->rx[i].hw);
-			size_t bytes = FIELD_GET(ESP32S31_DESC_LENGTH, ctrl);
+			size_t bytes = FIELD_GET(ESPRESSIF_GDMA_DESC_LENGTH, ctrl);
 
-			if (ctrl & ESP32S31_DESC_OWNER_DMA || bytes > desc->rx[i].len) {
+			if (ctrl & ESPRESSIF_GDMA_DESC_OWNER_DMA || bytes > desc->rx[i].len) {
 				result = DMA_TRANS_WRITE_FAILED;
 				break;
 			}
 			received += bytes;
-			if (ctrl & ESP32S31_DESC_SUC_EOF)
+			if (ctrl & ESPRESSIF_GDMA_DESC_SUC_EOF)
 				break;
 		}
 		if (i == desc->rx_count)
@@ -782,8 +771,8 @@ static void esp32s31_axi_cyclic_advance(struct esp32s31_axi_chan *chan,
 
 		/* AUTO_WRBACK/RX completion returns ownership to the CPU. */
 		if (!tx)
-			control &= ~ESP32S31_DESC_SUC_EOF;
-		writel(control | ESP32S31_DESC_OWNER_DMA, nodes[pos].hw);
+			control &= ~ESPRESSIF_GDMA_DESC_SUC_EOF;
+		writel(control | ESPRESSIF_GDMA_DESC_OWNER_DMA, nodes[pos].hw);
 		if (nodes[pos].period_end) {
 			esp32s31_axi_recover_stash(chan, desc, nodes[pos].period);
 			desc->current_period = (nodes[pos].period + 1) % desc->periods;
@@ -1466,7 +1455,7 @@ static struct platform_driver esp32s31_axi_driver = {
 	.probe = esp32s31_axi_probe,
 	.remove = esp32s31_axi_remove,
 	.driver = {
-		.name = "esp32s31-axi-gdma",
+		.name = "espressif-axi-gdma",
 		.of_match_table = esp32s31_axi_of_match,
 	},
 };

@@ -26,6 +26,7 @@
 #include <linux/reset.h>
 
 #include "virt-dma.h"
+#include "espressif-gdma-common.h"
 #include "espressif-gdma-ahb.h"
 
 #define AHB_MAX_CHANNELS		5
@@ -62,10 +63,6 @@
 					 AHB_RX_DESC_EMPTY | AHB_RX_RESP_ERR)
 #define AHB_MISC_RESET			BIT(0)
 #define AHB_MISC_CLK			BIT(3)
-#define AHB_DESC_BUF_SIZE		GENMASK(11, 0)
-#define AHB_DESC_DATA_LEN		GENMASK(23, 12)
-#define AHB_DESC_EOF			BIT(30)
-#define AHB_DESC_OWNER			BIT(31)
 #define AHB_M2M_DUMMY			9
 
 enum ahb_channel_reg {
@@ -448,23 +445,15 @@ esp32s31_ahb_prep_memcpy(struct dma_chan *dchan, dma_addr_t dst,
 		void __iomem *tx = desc->pool + i * AHB_DESC_SIZE;
 		void __iomem *rx = desc->pool + (count + i) * AHB_DESC_SIZE;
 		size_t chunk = min_t(size_t, remaining, AHB_MEMCPY_DESC_MAX);
-		u32 tx_control = FIELD_PREP(AHB_DESC_BUF_SIZE, chunk) |
-				 FIELD_PREP(AHB_DESC_DATA_LEN, chunk) |
-				 AHB_DESC_OWNER;
-		u32 rx_control = FIELD_PREP(AHB_DESC_BUF_SIZE, chunk) |
-				 FIELD_PREP(AHB_DESC_DATA_LEN, chunk) |
-				 AHB_DESC_OWNER;
+		u32 control = espressif_gdma_desc_ctl(chunk, chunk, false);
 		dma_addr_t next_tx = i + 1 == count ? 0 :
 				     desc->tx_dma + (i + 1) * AHB_DESC_SIZE;
 		dma_addr_t next_rx = i + 1 == count ? 0 :
 				     desc->rx_dma + (i + 1) * AHB_DESC_SIZE;
 
-		writel(tx_control | (i + 1 == count ? AHB_DESC_EOF : 0), tx);
-		writel(lower_32_bits(src), tx + 4);
-		writel(lower_32_bits(next_tx), tx + 8);
-		writel(rx_control, rx);
-		writel(lower_32_bits(dst), rx + 4);
-		writel(lower_32_bits(next_rx), rx + 8);
+		espressif_gdma_write_desc(tx, control | (i + 1 == count ?
+					 ESPRESSIF_GDMA_DESC_SUC_EOF : 0), src, next_tx);
+		espressif_gdma_write_desc(rx, control, dst, next_rx);
 		src += chunk;
 		dst += chunk;
 		remaining -= chunk;
@@ -527,23 +516,11 @@ esp32s31_ahb_prep_slave_sg(struct dma_chan *dchan, struct scatterlist *sgl,
 			size_t chunk = min_t(size_t, remaining, AHB_DESC_MAX);
 			dma_addr_t next = j + 1 == count ? 0 :
 				pool_dma + (j + 1) * AHB_DESC_SIZE;
-			u32 control = FIELD_PREP(AHB_DESC_BUF_SIZE, chunk) |
-				AHB_DESC_OWNER;
+			/* Slave RX DATA_LEN is hardware writeback, initially zero. */
+			u32 len = direction == DMA_MEM_TO_DEV ? chunk : 0;
+			u32 control = espressif_gdma_desc_ctl(chunk, len, j + 1 == count);
 
-			/*
-			 * RX descriptors advertise their capacity in BUF_SIZE, while
-			 * DATA_LEN is hardware writeback and must start at zero.  If it
-			 * is pre-filled with the capacity, an early EOF/error callback
-			 * reports untouched receive buffers as valid data.
-			 */
-			if (direction == DMA_MEM_TO_DEV)
-				control |= FIELD_PREP(AHB_DESC_DATA_LEN, chunk);
-
-			if (j + 1 == count)
-				control |= AHB_DESC_EOF;
-			writel(control, hw);
-			writel(lower_32_bits(addr), hw + 4);
-			writel(lower_32_bits(next), hw + 8);
+			espressif_gdma_write_desc(hw, control, addr, next);
 			addr += chunk;
 			remaining -= chunk;
 			j++;
@@ -603,15 +580,10 @@ esp32s31_ahb_prep_dma_cyclic(struct dma_chan *dchan, dma_addr_t buf_addr,
 		void __iomem *hw = desc->pool + i * AHB_DESC_SIZE;
 		dma_addr_t next = pool_dma +
 			((i + 1) % count) * AHB_DESC_SIZE;
-		u32 control = FIELD_PREP(AHB_DESC_BUF_SIZE, period_len) |
-			      FIELD_PREP(AHB_DESC_DATA_LEN, period_len) |
-			      AHB_DESC_OWNER;
+		u32 control = espressif_gdma_desc_ctl(period_len, period_len,
+						      direction == DMA_MEM_TO_DEV);
 
-		if (direction == DMA_MEM_TO_DEV)
-			control |= AHB_DESC_EOF;
-		writel(control, hw);
-		writel(lower_32_bits(buf_addr + i * period_len), hw + 4);
-		writel(lower_32_bits(next), hw + 8);
+		espressif_gdma_write_desc(hw, control, buf_addr + i * period_len, next);
 	}
 	/* RX EOF is written back by the peripheral; TX marks every period. */
 	return vchan_tx_prep(&chan->vc, &desc->vd, flags);
@@ -687,7 +659,7 @@ static irqreturn_t esp32s31_ahb_irq(int irq, void *data)
 		if (!eof) {
 			ctrl = readl(desc->pool +
 				     chan->rx_node * AHB_DESC_SIZE);
-			actual = FIELD_GET(AHB_DESC_DATA_LEN, ctrl);
+			actual = FIELD_GET(ESPRESSIF_GDMA_DESC_LENGTH, ctrl);
 			done = 1;
 		} else if (status & AHB_RX_SUC_EOF) {
 			dma_addr_t eof_dma = readl(ahb_ch_reg(chan,
@@ -705,7 +677,7 @@ static irqreturn_t esp32s31_ahb_irq(int irq, void *data)
 
 					ctrl = readl(desc->pool +
 						     node * AHB_DESC_SIZE);
-					actual += FIELD_GET(AHB_DESC_DATA_LEN,
+					actual += FIELD_GET(ESPRESSIF_GDMA_DESC_LENGTH,
 							    ctrl);
 					done++;
 					if (node == eof_node)
@@ -735,13 +707,11 @@ static irqreturn_t esp32s31_ahb_irq(int irq, void *data)
 			 * remount only after a real DMA error.
 			 */
 			for (k = 0; k < desc->ndesc; k++) {
-				u32 size = FIELD_GET(AHB_DESC_BUF_SIZE,
+				u32 size = FIELD_GET(ESPRESSIF_GDMA_DESC_SIZE,
 						     readl(desc->pool +
 							   k * AHB_DESC_SIZE));
 
-				writel(FIELD_PREP(AHB_DESC_BUF_SIZE, size) |
-				       FIELD_PREP(AHB_DESC_DATA_LEN, size) |
-				       AHB_DESC_OWNER,
+				writel(espressif_gdma_desc_ctl(size, size, false),
 				       desc->pool + k * AHB_DESC_SIZE);
 			}
 			chan->rx_node = 0;
@@ -792,9 +762,9 @@ static irqreturn_t esp32s31_ahb_irq(int irq, void *data)
 				for (i = 0; i < desc->ndesc; i++) {
 					ctrl = readl(desc->pool +
 						    i * AHB_DESC_SIZE);
-					if (ctrl & AHB_DESC_OWNER)
+					if (ctrl & ESPRESSIF_GDMA_DESC_OWNER_DMA)
 						break;
-					actual += FIELD_GET(AHB_DESC_DATA_LEN,
+					actual += FIELD_GET(ESPRESSIF_GDMA_DESC_LENGTH,
 							   ctrl);
 				}
 				if (actual == prev)
@@ -1331,7 +1301,7 @@ static struct platform_driver esp32s31_ahb_driver = {
 	.probe = esp32s31_ahb_probe,
 	.remove = esp32s31_ahb_remove,
 	.driver = {
-		.name = "esp32s31-ahb-gdma",
+		.name = "espressif-ahb-gdma",
 		.of_match_table = esp32s31_ahb_of_match,
 	},
 };
