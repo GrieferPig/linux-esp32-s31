@@ -1,9 +1,8 @@
 # SPDX-License-Identifier: GPL-2.0
 
-obj-$(CONFIG_ESP32S31_CACHE)		+= esp32s31_cache.o
 obj-$(CONFIG_AX45MP_L2_CACHE)		+= ax45mp_cache.o
-obj-$(CONFIG_ESP32S31_CACHE)		+= esp32s31_cache.o
+obj-$(CONFIG_ESP32S31_CACHE)		+= esp32s31-cache.o
 obj-$(CONFIG_SIFIVE_CCACHE)		+= sifive_ccache.o
 obj-$(CONFIG_STARFIVE_STARLINK_CACHE)	+= starfive_starlink_cache.o
 
-obj-$(CONFIG_ESP32P4_CACHE) += esp32p4_cache.o
+obj-$(CONFIG_ESP32P4_CACHE) += esp32p4-cache.o

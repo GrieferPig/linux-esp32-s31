@@ -59,11 +59,6 @@ static struct sbiret esp32s31_cache_op(unsigned long func, phys_addr_t paddr,
 	return ret;
 }
 
-static void esp32s31_cache_dma_writeback(phys_addr_t paddr, size_t size)
-{
-	esp32s31_cache_op(S31_SBI_CACHE_WBACK, paddr, size);
-}
-
 static void esp32s31_cache_dma_invalidate(phys_addr_t paddr, size_t size)
 {
 	esp32s31_cache_op(S31_SBI_CACHE_INVAL, paddr, size);
@@ -109,7 +104,7 @@ void esp32s31_cache_sync_all_for_exec(void)
 }
 
 static const struct riscv_nonstd_cache_ops esp32s31_cache_ops __initconst = {
-	.wback = esp32s31_cache_dma_writeback,
+	.wback = esp32s31_cache_writeback,
 	.inv = esp32s31_cache_dma_invalidate,
 	.wback_inv = esp32s31_cache_dma_wback_invalidate,
 };
