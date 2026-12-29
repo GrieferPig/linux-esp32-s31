@@ -19,6 +19,9 @@
 #include <linux/of.h>
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
+#include <linux/regulator/consumer.h>
+#include <linux/regulator/driver.h>
+#include <linux/regulator/machine.h>
 #include <linux/reset.h>
 #include <linux/soc/espressif/esp32p4-dw-gdma.h>
 #include <linux/soc/espressif/esp32p4-mipi.h>
@@ -42,6 +45,8 @@ struct p4_mipi_fabric {
 	void __iomem *cal;
 	struct clk *clk;
 	struct reset_control *reset;
+	struct regulator_dev *rdev;
+	struct regulator *ldo_reg;
 	struct mutex lock;
 	unsigned int users;
 	bool enabled;
@@ -99,10 +104,60 @@ static void p4_mipi_ldo_on(struct p4_mipi_fabric *mipi)
 		 best_dref, best_mul);
 }
 
+static int p4_mipi_ldo_reg_enable(struct regulator_dev *rdev)
+{
+	struct p4_mipi_fabric *mipi = rdev_get_drvdata(rdev);
+
+	p4_mipi_ldo_on(mipi);
+	return 0;
+}
+
+static int p4_mipi_ldo_reg_disable(struct regulator_dev *rdev)
+{
+	struct p4_mipi_fabric *mipi = rdev_get_drvdata(rdev);
+
+	p4_mipi_update(mipi->ldo, P4_LDO_XPD, 0);
+	return 0;
+}
+
+static int p4_mipi_ldo_reg_is_enabled(struct regulator_dev *rdev)
+{
+	struct p4_mipi_fabric *mipi = rdev_get_drvdata(rdev);
+
+	return !!(readl(mipi->ldo) & P4_LDO_XPD);
+}
+
+static const struct regulator_ops p4_mipi_ldo_ops = {
+	.enable = p4_mipi_ldo_reg_enable,
+	.disable = p4_mipi_ldo_reg_disable,
+	.is_enabled = p4_mipi_ldo_reg_is_enabled,
+};
+
+static const struct regulator_desc p4_mipi_ldo_desc = {
+	.name = "esp32p4-mipi-ldo3",
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.ops = &p4_mipi_ldo_ops,
+	.fixed_uV = 2500000,
+	.n_voltages = 1,
+};
+
+static const struct regulator_init_data p4_mipi_ldo_init = {
+	.constraints = {
+		.name = "vdd-mipi-dphy",
+		.min_uV = 2500000,
+		.max_uV = 2500000,
+		.valid_ops_mask = REGULATOR_CHANGE_STATUS,
+	},
+};
+
 static void p4_mipi_disable(struct p4_mipi_fabric *mipi)
 {
 	writel(0, mipi->vdma + DW_GDMA_CFG0);
-	p4_mipi_update(mipi->ldo, P4_LDO_XPD, 0);
+	if (mipi->ldo_reg)
+		regulator_disable(mipi->ldo_reg);
+	else
+		p4_mipi_update(mipi->ldo, P4_LDO_XPD, 0);
 	clk_disable_unprepare(mipi->clk);
 	mipi->enabled = false;
 }
@@ -133,7 +188,13 @@ static int p4_mipi_get(struct p4_mipi_fabric *mipi)
 	if (ret)
 		goto disable_clk;
 
-	p4_mipi_ldo_on(mipi);
+	if (mipi->ldo_reg) {
+		ret = regulator_enable(mipi->ldo_reg);
+		if (ret)
+			goto disable_clk;
+	} else {
+		p4_mipi_ldo_on(mipi);
+	}
 	writel(DW_GDMA_CFG0_EN | DW_GDMA_CFG0_INT_EN, mipi->vdma + DW_GDMA_CFG0);
 	mipi->enabled = true;
 incref:
@@ -225,6 +286,30 @@ static int p4_mipi_probe(struct platform_device *pdev)
 	mipi->reset = devm_reset_control_get_exclusive(dev, NULL);
 	if (IS_ERR(mipi->reset))
 		return dev_err_probe(dev, PTR_ERR(mipi->reset), "VDMA reset\n");
+
+	if (IS_ENABLED(CONFIG_REGULATOR)) {
+		struct regulator_consumer_supply supply = {
+			.supply = "vdd-mipi-dphy",
+			.dev_name = dev_name(dev),
+		};
+		struct regulator_init_data init_data = p4_mipi_ldo_init;
+		struct regulator_config rcfg = {
+			.dev = dev,
+			.init_data = &init_data,
+			.driver_data = mipi,
+		};
+
+		init_data.num_consumer_supplies = 1;
+		init_data.consumer_supplies = &supply;
+		mipi->rdev = devm_regulator_register(dev, &p4_mipi_ldo_desc, &rcfg);
+		if (IS_ERR(mipi->rdev))
+			return dev_err_probe(dev, PTR_ERR(mipi->rdev),
+					     "MIPI LDO3 regulator\n");
+		mipi->ldo_reg = devm_regulator_get_exclusive(dev, "vdd-mipi-dphy");
+		if (IS_ERR(mipi->ldo_reg))
+			return dev_err_probe(dev, PTR_ERR(mipi->ldo_reg),
+					     "MIPI LDO3 consumer\n");
+	}
 
 	platform_set_drvdata(pdev, mipi);
 	dev_info(dev, "shared MIPI CSI/DSI resources ready\n");
