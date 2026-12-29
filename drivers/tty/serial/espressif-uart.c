@@ -1470,50 +1470,20 @@ static int __init esp32xx_uart_early_console_setup(struct earlycon_device *devic
 	return 0;
 }
 
-static int __init esp32_uart_early_console_setup(struct earlycon_device *device,
-						 const char *options)
-{
-	device->port.private_data = (void *)&esp32_variant;
+#define ESP32_UART_EARLYCON_DECLARE(name, compat, var)			\
+static int __init name##_early_console_setup(struct earlycon_device *device, \
+					     const char *options)	\
+{									\
+	device->port.private_data = (void *)&(var);			\
+	return esp32xx_uart_early_console_setup(device, options);	\
+}									\
+OF_EARLYCON_DECLARE(name, compat, name##_early_console_setup)
 
-	return esp32xx_uart_early_console_setup(device, options);
-}
-
-OF_EARLYCON_DECLARE(esp32uart, "esp,esp32-uart",
-		    esp32_uart_early_console_setup);
-
-static int __init esp32s3_uart_early_console_setup(struct earlycon_device *device,
-						   const char *options)
-{
-	device->port.private_data = (void *)&esp32s3_variant;
-
-	return esp32xx_uart_early_console_setup(device, options);
-}
-
-OF_EARLYCON_DECLARE(esp32s3uart, "esp,esp32s3-uart",
-		    esp32s3_uart_early_console_setup);
-
-static int __init esp32s31_uart_early_console_setup(struct earlycon_device *device,
-						    const char *options)
-{
-	device->port.private_data = (void *)&esp32s31_variant;
-
-	return esp32xx_uart_early_console_setup(device, options);
-}
-
-OF_EARLYCON_DECLARE(esp32s31uart, "espressif,esp32s31-uart",
-		    esp32s31_uart_early_console_setup);
-
-static int __init esp32p4_uart_early_console_setup(struct earlycon_device *device,
-						   const char *options)
-{
-	device->port.private_data = (void *)&esp32p4_variant;
-
-	return esp32xx_uart_early_console_setup(device, options);
-}
-
+ESP32_UART_EARLYCON_DECLARE(esp32uart, "esp,esp32-uart", esp32_variant);
+ESP32_UART_EARLYCON_DECLARE(esp32s3uart, "esp,esp32s3-uart", esp32s3_variant);
+ESP32_UART_EARLYCON_DECLARE(esp32s31uart, "espressif,esp32s31-uart", esp32s31_variant);
 /* P4 has the CCF divider and P4 FIFO layout; it must not use the S31 variant. */
-OF_EARLYCON_DECLARE(esp32p4uart, "espressif,esp32p4-uart",
-			 esp32p4_uart_early_console_setup);
+ESP32_UART_EARLYCON_DECLARE(esp32p4uart, "espressif,esp32p4-uart", esp32p4_variant);
 
 static struct uart_driver esp32_uart_reg = {
 	.owner		= THIS_MODULE,
