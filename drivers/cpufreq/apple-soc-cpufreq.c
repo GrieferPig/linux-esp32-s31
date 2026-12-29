@@ -450,16 +450,33 @@ out_free_priv:
 	return ret;
 }
 
+static int apple_soc_cpufreq_online(struct cpufreq_policy *policy)
+{
+	/* Light-weight tear down in ->offline() preserved resources. */
+	return 0;
+}
+
+static int apple_soc_cpufreq_offline(struct cpufreq_policy *policy)
+{
+	/*
+	 * Preserve policy->driver_data, policy->freq_table, MMIO mappings, and
+	 * OPP tables across CPU hotplug so cpufreq_cooling never sees a NULL
+	 * freq_table and re-onlining the cluster is fast.
+	 */
+	return 0;
+}
+
 static void apple_soc_cpufreq_exit(struct cpufreq_policy *policy)
 {
 	struct apple_cpu_priv *priv = policy->driver_data;
 
 	dev_pm_opp_free_cpufreq_table(priv->cpu_dev, &policy->freq_table);
-	dev_pm_opp_of_cpumask_remove_table(policy->cpus);
+	dev_pm_opp_of_cpumask_remove_table(policy->related_cpus);
 	if (priv->rail)
 		iounmap(priv->rail);
 	iounmap(priv->reg_base);
 	kfree(priv);
+	policy->driver_data = NULL;
 }
 
 static struct cpufreq_driver apple_soc_cpufreq_driver = {
@@ -470,6 +487,8 @@ static struct cpufreq_driver apple_soc_cpufreq_driver = {
 	.get		= apple_soc_cpufreq_get_rate,
 	.init		= apple_soc_cpufreq_init,
 	.exit		= apple_soc_cpufreq_exit,
+	.online		= apple_soc_cpufreq_online,
+	.offline	= apple_soc_cpufreq_offline,
 	.target_index	= apple_soc_cpufreq_set_target,
 	.fast_switch	= apple_soc_cpufreq_fast_switch,
 	.register_em	= cpufreq_register_em_with_opp,
