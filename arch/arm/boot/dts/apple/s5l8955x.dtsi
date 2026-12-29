@@ -782,6 +782,65 @@
 		};
 
 		/*
+		 * HPERF-RT's two PMGR states (ADT device-clocks id 0x09,
+		 * indices 0x13 and 0x18) are the display subsystem's parent
+		 * gates, with CLCD below them.  Powering them off resets the
+		 * display pipe, CLCD, dither and scaler registers and the
+		 * CLCD gamma LUT SRAM; apple-sgx saves and restores all of
+		 * them across system sleep.
+		 */
+		hperf_rt_sys_ps: hperf-rt-sys-ps@f10104c {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf10104c 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "hperf-rt-sys-ps";
+			status = "okay";
+		};
+
+		hperf_rt_ps: hperf-rt-ps@f101060 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101060 0x4>;
+			clocks = <&hperf_rt_sys_ps>;
+			clock-output-names = "hperf-rt-ps";
+			status = "okay";
+		};
+
+		/*
+		 * CLCD's two PMGR states (ADT device-clocks id 0x5c, indices
+		 * 0x16 and 0x1a) and the eDP transmitter's state (id 0x62,
+		 * index 0x15), under HPERF-RT.  apple-sgx holds them while
+		 * awake and gates them in system sleep.
+		 */
+		clcd_sys_ps: clcd-sys-ps@f101058 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101058 0x4>;
+			clocks = <&hperf_rt_ps>;
+			clock-output-names = "clcd-sys-ps";
+			status = "okay";
+		};
+
+		clcd_ps: clcd-ps@f101068 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101068 0x4>;
+			clocks = <&clcd_sys_ps>;
+			clock-output-names = "clcd-ps";
+			status = "okay";
+		};
+
+		edp_ps: edp-ps@f101054 {
+			compatible = "apple,s5l8940x-pmgr-clk-gate";
+			#clock-cells = <0>;
+			reg = <0xf101054 0x4>;
+			clocks = <&refclk24mhz>;
+			clock-output-names = "edp-ps";
+			status = "okay";
+		};
+
+		/*
 		 * Display controller (P103's ADT /arm-io/clcd, "clcd,s5l8955x":
 		 * reg 0xa100000 + 0x7000, then 0x9200000 + 0x2000 and four more
 		 * windows; interrupts 43, 42 and 36; clock gate 0x5c), which
@@ -792,16 +851,34 @@
 		 * with the pipe's interrupt, ADT interrupts[0].  iOS 10.2.1's
 		 * AppleH5GCLCD on this board reads layer 0's base at +0x4044
 		 * and enables the VBI, bit 0, at +0x1028 from the same base,
-		 * and clears it at +0x102c, as the A6's does.  No driver binds
-		 * this node; apple-sgx moves layer 0 only from the boot
-		 * framebuffer's address, which it reads back first, and
-		 * simpledrm keeps scanning out iBoot's framebuffer.
+		 * and clears it at +0x102c, as the A6's does.  After the
+		 * first three, the windows HPERF-RT power-off resets are the
+		 * dither (0x9300000), inline scaler (0x9900000) and Samsung
+		 * scaler (0x9380000) blocks, saved and restored by apple-sgx
+		 * across system sleep.  No driver binds this node; apple-sgx
+		 * moves layer 0 only from the boot framebuffer's address,
+		 * which it reads back first, and simpledrm keeps scanning
+		 * out iBoot's framebuffer.
 		 */
 		clcd: display-controller@a104000 {
 			compatible = "apple,s5l8955x-clcd", "apple,s5l8940x-clcd";
-			reg = <0xa104000 0x1000>, <0x9200000 0x1000>,
-			      <0xa101000 0x1000>;
+			reg = <0xa104000 0x1000>, <0x9200000 0x2000>,
+			      <0xa101000 0x6000>, <0x9300000 0x1000>,
+			      <0x9900000 0x1000>, <0x9380000 0x1000>;
+			clocks = <&clcd_sys_ps>, <&clcd_ps>;
 			interrupts = <43>;
+			status = "okay";
+		};
+
+		/*
+		 * eDP transmitter (ADT /arm-io/edp, "edp,s5l8955x",
+		 * "edp,s5l8945x", 0x9500000 + 0x2000, gate id 0x62).
+		 * apple-sgx maps its registers for save/restore around sleep.
+		 */
+		edp: edp@9500000 {
+			compatible = "apple,s5l8955x-edp", "apple,s5l8945x-edp";
+			reg = <0x09500000 0x2000>;
+			clocks = <&edp_ps>;
 			status = "okay";
 		};
 	};
