@@ -128,9 +128,11 @@ struct s5l_usbphy_soc_data {
 	u32 pmgr_uperf;
 	u32 pmgr_usb_otg;
 	u32 pmgr_usbreg;
+	u32 pmgr_usbreg2;	/* optional second USBREG power-state register */
 	u32 pmgr_usb_ehci;
 	u32 pmgr_usb_ohci0;
 	u32 uotgtune1_device;
+	u32 uotgtune2_device;	/* 0 selects OPHY_UOTGTUNE2_DEVICE */
 	u32 hsic_tuning;	/* OPHY_HSICTUNE, when non-zero */
 };
 
@@ -152,6 +154,28 @@ static const struct s5l_usbphy_soc_data s5l8942x_usbphy_data = {
 	.pmgr_usb_ehci = PMGR_USB_EHCI,
 	.pmgr_usb_ohci0 = PMGR_USB_OHCI0,
 	.uotgtune1_device = OPHY_UOTGTUNE1_DEVICE,
+};
+
+/*
+ * S5L8945X (Apple A5X): from the J2A ADT (iOS 8.4.1 / 12H321), pmgr
+ * device-clocks with 44-byte entries:
+ *   UPERF0     id 44  index 0x20        -> PMGR + 0x1080
+ *   USB-OTG    id 88  index 0x22        -> PMGR + 0x1088
+ *   USB-EHCI   id 89  index 0x23        -> PMGR + 0x108c
+ *   USB0-REG   id 46  indices 0x24,0x27 -> PMGR + 0x1090, 0x109c
+ *   USB-OHCI0  id 90  index 0x25        -> PMGR + 0x1094
+ * otgphyctrl0 gives uotgtune1-device 0x349 and uotgtune2-device 0x733.
+ */
+static const struct s5l_usbphy_soc_data s5l8945x_usbphy_data = {
+	.cold_init = true,
+	.pmgr_uperf = 0x1080,
+	.pmgr_usb_otg = 0x1088,
+	.pmgr_usbreg = 0x1090,
+	.pmgr_usbreg2 = 0x109c,
+	.pmgr_usb_ehci = 0x108c,
+	.pmgr_usb_ohci0 = 0x1094,
+	.uotgtune1_device = 0x349,
+	.uotgtune2_device = 0x733,
 };
 
 /*
@@ -368,7 +392,9 @@ static int s5l_usbphy_init(struct phy *phy)
 	/* Native firmware enables these parents in this order. */
 	if ((readl(p->pmgr + p->data->pmgr_uperf) & 0xff) != 0xff ||
 	    (readl(p->pmgr + p->data->pmgr_usb_otg) & 0xff) != 0xff ||
-	    (readl(p->pmgr + p->data->pmgr_usbreg) & 0xff) != 0xff)
+	    (readl(p->pmgr + p->data->pmgr_usbreg) & 0xff) != 0xff ||
+	    (p->data->pmgr_usbreg2 &&
+	     (readl(p->pmgr + p->data->pmgr_usbreg2) & 0xff) != 0xff))
 		usleep_range(10000, 11000);
 
 	/* The legacy compatibles also name the A5X, whose power-state registers
@@ -382,6 +408,11 @@ static int s5l_usbphy_init(struct phy *phy)
 	ret = s5l_pmgr_on(p, p->data->pmgr_usbreg);
 	if (ret && p->data->cold_init)
 		goto disable_clock;
+	if (p->data->pmgr_usbreg2) {
+		ret = s5l_pmgr_on(p, p->data->pmgr_usbreg2);
+		if (ret && p->data->cold_init)
+			goto disable_clock;
+	}
 	ret = 0;
 	udelay(100);
 
@@ -614,6 +645,11 @@ int apple_s5l_usbphy_set_dmon(struct phy *phy,
 			ret = s5l_pmgr_on(p, p->data->pmgr_usbreg);
 			if (ret)
 				goto out;
+			if (p->data->pmgr_usbreg2) {
+				ret = s5l_pmgr_on(p, p->data->pmgr_usbreg2);
+				if (ret)
+					goto out;
+			}
 		}
 	}
 	val = readl(p->base + OPHY_DMON);
@@ -943,7 +979,7 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 	if (!p->data)
 		p->data = &s5l8940x_usbphy_data;
 	p->uotgtune1_device = p->data->uotgtune1_device;
-	p->uotgtune2_device = OPHY_UOTGTUNE2_DEVICE;
+	p->uotgtune2_device = p->data->uotgtune2_device ?: OPHY_UOTGTUNE2_DEVICE;
 	of_property_read_u32(pdev->dev.of_node, "apple,uotgtune1-device",
 			     &p->uotgtune1_device);
 	of_property_read_u32(pdev->dev.of_node, "apple,uotgtune2-device",
@@ -1027,6 +1063,7 @@ static int s5l_usbphy_probe(struct platform_device *pdev)
 static const struct of_device_id s5l_usbphy_of_match[] = {
 	{ .compatible = "apple,s5l8950x-otgphy", .data = &s5l8950x_usbphy_data },
 	{ .compatible = "apple,s5l8955x-otgphy", .data = &s5l8955x_usbphy_data },
+	{ .compatible = "apple,s5l8945x-otgphy", .data = &s5l8945x_usbphy_data },
 	{ .compatible = "apple,s5l8942x-otgphy", .data = &s5l8942x_usbphy_data },
 	{ .compatible = "apple,s5l8940x-otgphy", .data = &s5l8940x_usbphy_data },
 	{ .compatible = "apple,s5l8930x-otgphy", .data = &s5l8940x_usbphy_data },
