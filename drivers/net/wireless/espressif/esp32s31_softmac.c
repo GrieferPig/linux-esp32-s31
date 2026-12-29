@@ -1416,8 +1416,8 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
          sm->rx_capture_active = true;
          spin_unlock(&sm->lock);
 
-         s31_sm_rx_copy(skb_put(skb, length), frame, length);
-         skb->ip_summed = CHECKSUM_NONE;
+         skb->ip_summed = s31_sm_rx_copy_verified(skb_put(skb, length),
+                                                  frame, length, phy_flags);
          spin_lock(&sm->lock);
          sm->rx_capture_active = false;
 
