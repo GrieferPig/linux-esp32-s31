@@ -3209,6 +3209,13 @@ static int apple_t8015_setup_port(struct apple_h9p_pcie *pcie, unsigned int port
 	if (pcie->manual_dart[port]) {
 		ret = apple_dart_reload_configuration(pcie->manual_dart[port],
 						      pcie->manual_dart_sid[port]);
+		/*
+		 * -EBUSY: a device is attached to the stream, so this isn't
+		 * the probe. Its translation is rebuilt by the DART driver's
+		 * resume, or by the next attach.
+		 */
+		if (ret == -EBUSY)
+			ret = 0;
 		if (ret)
 			return dev_err_probe(dev, ret,
 					     "failed to reload port %u DART\n",
@@ -3291,6 +3298,34 @@ disable_port:
 		 port, ret, linksts);
 	*result = APPLE_H9P_PORT_DISABLED;
 	return 0;
+}
+
+/*
+ * System sleep on T8015: assert PERST#, stop LTSSM, and reverse
+ * apple_t8015_enable_rc_port() so the port REFCLK and RC hardware go down
+ * over s2idle instead of keeping the Wi-Fi link and endpoint powered.
+ */
+static void apple_t8015_port_down(struct apple_h9p_pcie *pcie,
+				  unsigned int port)
+{
+	void __iomem *pb = pcie->base_port[port];
+	void __iomem *rc = pcie->base_rc;
+
+	if (pb) {
+		if (port == 3)
+			apple_h9p_disable_port_irq(pcie, port);
+		writel(H9P_PORT_IRQMASK_ALL, pb + H9P_PORT_IRQMASK);
+		gpiod_direction_output(pcie->perst[port], 1);
+		h9p_rmw(pb + H9P_PORT_LTSSMCTL, H9P_PORT_LTSSM_ENABLE, 0);
+		readl(pb + H9P_PORT_LTSSMCTL);
+		fsleep(H9P_PERST_TO_REFCLK_US);
+	}
+
+	h9p_rmw(rc + T8015_RC_PORT_CTL3(port), T8015_RC_PORT_CTL3_ENABLE, 0);
+	h9p_rmw(rc + T8015_RC_PORT_CTL0(port), T8015_RC_PORT_CTL0_ENABLE, 0);
+	h9p_rmw(rc + T8015_RC_PORT_CTL2(port), 0, T8015_RC_PORT_CTL2_PIPE_RESET);
+	h9p_rmw(rc + T8015_RC_PORT_CTL0(port), 0, T8015_RC_PORT_CTL0_REFCLK);
+	h9p_rmw(rc + T8015_RC_PORT_CTL1(port), T8015_RC_PORT_CTL1_ENABLE, 0);
 }
 
 /* Read-modify-write every entry, as iOS does, even when it already matches. */
@@ -5406,6 +5441,10 @@ static const struct apple_h9p_hw apple_h9p_hw_j172 = {
 static const struct apple_h9p_hw apple_h9p_hw_t8015 = {
 	.setup_common = apple_t8015_setup_common,
 	.setup_port = apple_t8015_setup_port,
+	.port_down = apple_t8015_port_down,
+	.resume_port = apple_h9p_resume_port,
+	.recover_port = apple_h9p_recover_port,
+	.link_settle_ms = 100,
 	.default_link_speed = H9P_LINK_SPEED_2_5GT,
 	.has_clocks = true,
 	.has_phy = true,
