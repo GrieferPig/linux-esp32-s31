@@ -38,7 +38,22 @@ struct esp_ppa_blend_req {
 	__u8 fg_alpha;		/* 0..255 */
 };
 
+#define ESP_PPA_BLEND_FLAG_BYPASS	(1U << 0) /* S31: bypass alpha math */
+#define ESP_PPA_BLEND_FLAG_COLORKEY_FG	(1U << 1) /* enable FG color-key range */
+#define ESP_PPA_BLEND_FLAG_COLORKEY_BG	(1U << 2) /* enable BG color-key range */
+
+struct esp_ppa_blend_ex_req {
+	struct esp_ppa_blend_req base;
+	__u32 flags;		/* ESP_PPA_BLEND_FLAG_* */
+	__u32 fg_ck_low;	/* 0x00RRGGBB */
+	__u32 fg_ck_high;	/* 0x00RRGGBB */
+	__u32 bg_ck_low;	/* 0x00RRGGBB */
+	__u32 bg_ck_high;	/* 0x00RRGGBB */
+	__u32 ck_default;	/* 0x00RRGGBB replacement when both match */
+};
+
 #define ESP_PPA_IOC_FILL	_IOW('P', 0x01, struct esp_ppa_fill_req)
 #define ESP_PPA_IOC_BLEND	_IOW('P', 0x02, struct esp_ppa_blend_req)
+#define ESP_PPA_IOC_BLEND_EX	_IOW('P', 0x03, struct esp_ppa_blend_ex_req)
 
 #endif /* _UAPI_LINUX_ESP_PPA_H */

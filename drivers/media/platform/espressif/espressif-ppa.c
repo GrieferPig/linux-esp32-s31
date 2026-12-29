@@ -1,5 +1,17 @@
 // SPDX-License-Identifier: GPL-2.0-only
-/* ESP32-P4 Pixel Processing Accelerator. */
+/*
+ * Espressif ESP32-P4 / ESP32-S31 Pixel Processing Accelerator (PPA) V4L2 M2M driver.
+ *
+ * Supports:
+ * - SRM (Scale, Rotate, Mirror) via standard V4L2 M2M (RGB565) with compose rect.
+ * - Solid-color ROI Fill via ESP_PPA_IOC_FILL.
+ * - Two-plane Alpha Blend via ESP_PPA_IOC_BLEND and color-key/bypass via
+ *   ESP_PPA_IOC_BLEND_EX.
+ *
+ * Hardware reference:
+ *   - ESP32-P4 rev1.3 TRM ch.35 PPA (IDF hw_ver1)
+ *   - ESP32-S31 TRM ch.34 PPA (IDF esp32s31/ppa_ll.h)
+ */
 #include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
@@ -9,6 +21,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/reset.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -21,30 +34,40 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
+#ifdef CONFIG_ESP32P4_MMU
 #include <asm/esp32p4_mmu.h>
+#endif
 
 #include "../../../dma/espressif-dma2d.h"
 
-/* TRM rev1.3 ch.35 PPA — SRM and Blend/Fill registers (IDF hw_ver1). */
-#define PPA_IRQ_CLEAR		0x1c
+#define PPA_INT_CLR		0x1c
 #define PPA_SRM_IRQS		(BIT(0) | BIT(2))
 #define PPA_BLEND_IRQS		(BIT(1) | BIT(3))
+
 #define PPA_SRM_COLOR		0x20
 #define PPA_SRM_RX_RGB565	FIELD_PREP(GENMASK(3, 0), 2)
 #define PPA_SRM_TX_RGB565	FIELD_PREP(GENMASK(7, 4), 2)
+
 #define PPA_BLEND_COLOR		0x24
 #define PPA_BLEND0_RX_CM	GENMASK(3, 0)
 #define PPA_BLEND1_RX_CM	GENMASK(7, 4)
 #define PPA_BLEND_TX_CM		GENMASK(11, 8)
+
+#define PPA_SRM_BYTE_ORDER	0x28
+#define PPA_SRM_BK_SIZE_16X16	BIT(3)
 #define PPA_BLEND_BYTE_ORDER	0x2c
+
 #define PPA_BLEND_TRANS_MODE	0x34
 #define PPA_BLEND_EN		BIT(0)
+#define PPA_BLEND_BYPASS	BIT(1)
 #define PPA_BLEND_FILL_EN	BIT(2)
 #define PPA_BLEND_MODE_UPDATE	BIT(3)
 #define PPA_BLEND_RST		BIT(4)
+
 #define PPA_BLEND_TX_SIZE	0x3c
 #define PPA_BLEND_HB		GENMASK(13, 0)
 #define PPA_BLEND_VB		GENMASK(27, 14)
+
 #define PPA_BLEND_FIX_ALPHA	0x40
 #define PPA_BLEND0_FIX_ALPHA	GENMASK(7, 0)
 #define PPA_BLEND1_FIX_ALPHA	GENMASK(15, 8)
@@ -52,12 +75,14 @@
 #define PPA_BLEND1_ALPHA_MOD	GENMASK(19, 18)
 #define PPA_BLEND0_ALPHA_INV	BIT(20)
 #define PPA_BLEND1_ALPHA_INV	BIT(21)
+
 #define PPA_BLEND_FIX_PIXEL	0x4c
 #define PPA_CK_FG_LOW		0x50
 #define PPA_CK_FG_HIGH		0x54
 #define PPA_CK_BG_LOW		0x58
 #define PPA_CK_BG_HIGH		0x5c
 #define PPA_CK_DEFAULT		0x60
+
 #define PPA_SRM_CTRL		0x64
 #define PPA_SCALE_X_INT		GENMASK(7, 0)
 #define PPA_SCALE_X_FRAC	GENMASK(11, 8)
@@ -68,6 +93,7 @@
 #define PPA_SRM_START		BIT(27)
 #define PPA_MIRROR_X		BIT(28)
 #define PPA_MIRROR_Y		BIT(29)
+
 #define PPA_REG_CONF		0x6c
 #define PPA_REG_CLK		BIT(0)
 #define PPA_BLEND_ST		0x74
@@ -83,9 +109,37 @@
 #define PPA_MIN_DIMENSION	2
 #define PPA_MAX_IOCTL_BUF	(2 * 1024 * 1024)
 #define PPA_SCALE_FRAC		16
-#define PPA_TIMEOUT_MS		100
+#define PPA_TIMEOUT_MS		500
+
+struct espressif_ppa_cfg {
+	const char *name;
+	const char *card;
+	bool has_srm_bk_size;
+	bool has_blend_bypass;
+	bool sync_p4_mmu_aliases;
+	bool has_dmabuf;
+};
+
+static const struct espressif_ppa_cfg esp32p4_ppa_cfg = {
+	.name = "esp32p4-ppa",
+	.card = "ESP32-P4 PPA",
+	.has_srm_bk_size = false,
+	.has_blend_bypass = false,
+	.sync_p4_mmu_aliases = true,
+	.has_dmabuf = true,
+};
+
+static const struct espressif_ppa_cfg esp32s31_ppa_cfg = {
+	.name = "esp32s31-ppa",
+	.card = "ESP32-S31 PPA",
+	.has_srm_bk_size = true,
+	.has_blend_bypass = true,
+	.sync_p4_mmu_aliases = false,
+	.has_dmabuf = true,
+};
 
 struct ppa_device {
+	const struct espressif_ppa_cfg *cfg;
 	struct device *dev;
 	void __iomem *base;
 	struct clk *clk;
@@ -130,7 +184,7 @@ static struct v4l2_pix_format *ppa_format(struct ppa_context *ctx,
 static void ppa_bound_format(struct v4l2_pix_format *pix)
 {
 	pix->width = ALIGN_DOWN(clamp_t(u32, pix->width, PPA_MIN_DIMENSION,
-				      PPA_MAX_DIMENSION), 2);
+					PPA_MAX_DIMENSION), 2);
 	pix->height = clamp_t(u32, pix->height, PPA_MIN_DIMENSION, PPA_MAX_DIMENSION);
 	pix->pixelformat = V4L2_PIX_FMT_RGB565;
 	pix->field = V4L2_FIELD_NONE;
@@ -147,8 +201,8 @@ static int ppa_querycap(struct file *file, void *fh, struct v4l2_capability *cap
 {
 	struct ppa_device *ppa = video_drvdata(file);
 
-	strscpy(cap->driver, "esp32p4-ppa", sizeof(cap->driver));
-	strscpy(cap->card, "ESP32-P4 PPA", sizeof(cap->card));
+	strscpy(cap->driver, ppa->cfg->name, sizeof(cap->driver));
+	strscpy(cap->card, ppa->cfg->card, sizeof(cap->card));
 	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", dev_name(ppa->dev));
 	return 0;
 }
@@ -234,14 +288,12 @@ static int ppa_s_selection(struct file *file, void *fh, struct v4l2_selection *s
 
 static int ppa_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *req)
 {
-	/* Allocate images in PSRAM and leave the coherent SRAM for DMA descriptors. */
 	if (req->count && req->memory == V4L2_MEMORY_MMAP)
 		req->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
 
 	return v4l2_m2m_ioctl_reqbufs(file, fh, req);
 }
 
-static void ppa_dma_complete(void *data, const struct dmaengine_result *result);
 static long ppa_default_ioctl(struct file *file, void *fh, bool valid_prio,
 			      unsigned int cmd, void *arg);
 
@@ -332,7 +384,8 @@ static int ppa_queue_init(void *data, struct vb2_queue *src, struct vb2_queue *d
 
 	*src = (struct vb2_queue) {
 		.type = V4L2_BUF_TYPE_VIDEO_OUTPUT,
-		.io_modes = VB2_MMAP | VB2_USERPTR | VB2_DMABUF,
+		.io_modes = VB2_MMAP | VB2_USERPTR |
+			    (ppa->cfg->has_dmabuf ? VB2_DMABUF : 0),
 		.drv_priv = ctx,
 		.buf_struct_size = sizeof(struct v4l2_m2m_buffer),
 		.ops = &ppa_queue_ops,
@@ -361,8 +414,8 @@ static int ppa_open(struct file *file)
 	if (!ctx)
 		return -ENOMEM;
 	ctx->ppa = ppa;
-	ctx->source.width = 320;
-	ctx->source.height = 240;
+	ctx->source.width = 64;
+	ctx->source.height = 64;
 	ppa_bound_format(&ctx->source);
 	ctx->target = ctx->source;
 	ctx->compose = (struct v4l2_rect) {
@@ -414,6 +467,9 @@ static const struct v4l2_file_operations ppa_fops = {
 	.poll = v4l2_m2m_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
+#ifndef CONFIG_MMU
+	.get_unmapped_area = v4l2_m2m_get_unmapped_area,
+#endif
 };
 
 static int ppa_scale_ctrl(struct ppa_context *ctx, u32 *config)
@@ -432,7 +488,6 @@ static int ppa_scale_ctrl(struct ppa_context *ctx, u32 *config)
 	    y * ctx->source.height / PPA_SCALE_FRAC != height)
 		return -ERANGE;
 
-	/* TRM reg.40.19: integer bits come before fractional bits. */
 	*config = FIELD_PREP(PPA_SCALE_X_INT, x / PPA_SCALE_FRAC) |
 		  FIELD_PREP(PPA_SCALE_X_FRAC, x % PPA_SCALE_FRAC) |
 		  FIELD_PREP(PPA_SCALE_Y_INT, y / PPA_SCALE_FRAC) |
@@ -492,16 +547,12 @@ static int ppa_pixfmt_info(u32 pixfmt, u8 *cm, u8 *pbyte, u8 *bpp)
 
 static void ppa_blend_start(struct ppa_device *ppa, u32 mode)
 {
-	/*
-	 * TRM rev1.3 ch.35.7.4–5 — program BLEND_EN and the operation
-	 * before strobing BLEND_TRANS_MODE_UPDATE (IDF ppa_ll_blend_start()).
-	 */
+	/* Latch BLEND_EN and operation bits before strobing MODE_UPDATE. */
 	writel(mode | PPA_BLEND_EN, ppa->base + PPA_BLEND_TRANS_MODE);
 	writel(mode | PPA_BLEND_EN | PPA_BLEND_MODE_UPDATE,
 	       ppa->base + PPA_BLEND_TRANS_MODE);
 }
 
-/* TRM ch.40 PPA / IDF ppa_fill.c: solid ROI fill via BLEND engine + RX 2D-DMA. */
 static int ppa_do_fill(struct ppa_device *ppa, const struct esp_ppa_fill_req *req)
 {
 	struct esp_dma2d_ppa_rect dst_rect;
@@ -561,7 +612,7 @@ static int ppa_do_fill(struct ppa_device *ppa, const struct esp_ppa_fill_req *re
 	writel(PPA_REG_CLK, ppa->base + PPA_REG_CONF);
 	writel(PPA_BLEND_RST, ppa->base + PPA_BLEND_TRANS_MODE);
 	writel(0, ppa->base + PPA_BLEND_TRANS_MODE);
-	writel(PPA_BLEND_IRQS, ppa->base + PPA_IRQ_CLEAR);
+	writel(PPA_BLEND_IRQS, ppa->base + PPA_INT_CLR);
 
 	dst_rect = (struct esp_dma2d_ppa_rect) {
 		.address = dst_dma,
@@ -639,56 +690,70 @@ static u32 ppa_encode_alpha(u8 bg_mode, u8 bg_val, u8 fg_mode, u8 fg_val)
 	return reg;
 }
 
-/* TRM ch.40 PPA / IDF ppa_blend.c: two-plane alpha blend via BG+FG TX and RX 2D-DMA. */
-static int ppa_do_blend(struct ppa_device *ppa, const struct esp_ppa_blend_req *req)
+static int ppa_do_blend_ex(struct ppa_device *ppa,
+			   const struct esp_ppa_blend_ex_req *ex)
 {
+	const struct esp_ppa_blend_req *req = &ex->base;
 	struct esp_dma2d_ppa_rect bg_rect, fg_rect, dst_rect;
-	struct dma_async_tx_descriptor *bg_desc, *fg_desc;
-	struct dma_chan *bg_chan, *fg_chan;
+	struct dma_async_tx_descriptor *bg_desc, *fg_desc = NULL;
+	struct dma_chan *bg_chan, *fg_chan = NULL;
 	dma_cookie_t c1, c2;
-	dma_addr_t bg_dma, fg_dma, dst_dma;
-	size_t bg_sz, fg_sz, dst_sz;
+	dma_addr_t bg_dma = DMA_MAPPING_ERROR, fg_dma = DMA_MAPPING_ERROR;
+	dma_addr_t dst_dma = DMA_MAPPING_ERROR;
+	size_t bg_sz, fg_sz = 0, dst_sz;
 	void *bg_buf = NULL, *fg_buf = NULL, *dst_buf = NULL;
-	u8 bg_cm, bg_pbyte, bg_bpp, fg_cm, fg_pbyte, fg_bpp, dst_cm, dst_pbyte, dst_bpp;
+	u8 bg_cm, bg_pbyte, bg_bpp, fg_cm = PPA_CM_RGB565, fg_pbyte = 0, fg_bpp = 0;
+	u8 dst_cm, dst_pbyte, dst_bpp;
+	bool bypass = !!(ex->flags & ESP_PPA_BLEND_FLAG_BYPASS);
+	u32 mode = 0;
 	int ret;
 
-	if (!req->bg_ptr || !req->fg_ptr || !req->dst_ptr ||
+	if (!req->bg_ptr || (!bypass && !req->fg_ptr) || !req->dst_ptr ||
 	    !req->width || !req->height ||
 	    req->width > PPA_MAX_DIMENSION || req->height > PPA_MAX_DIMENSION ||
 	    req->bg_alpha_mode > ESP_PPA_ALPHA_INVERT ||
-	    req->fg_alpha_mode > ESP_PPA_ALPHA_INVERT)
+	    (!bypass && req->fg_alpha_mode > ESP_PPA_ALPHA_INVERT))
+		return -EINVAL;
+	if ((ex->flags & ESP_PPA_BLEND_FLAG_BYPASS) && !ppa->cfg->has_blend_bypass)
+		return -EOPNOTSUPP;
+	if (ex->flags & ~(ESP_PPA_BLEND_FLAG_BYPASS |
+			  ESP_PPA_BLEND_FLAG_COLORKEY_FG |
+			  ESP_PPA_BLEND_FLAG_COLORKEY_BG))
 		return -EINVAL;
 	if (ppa_pixfmt_info(req->bg_pixfmt, &bg_cm, &bg_pbyte, &bg_bpp) ||
-	    ppa_pixfmt_info(req->fg_pixfmt, &fg_cm, &fg_pbyte, &fg_bpp) ||
 	    ppa_pixfmt_info(req->dst_pixfmt, &dst_cm, &dst_pbyte, &dst_bpp) ||
-	    fg_cm == PPA_CM_GRAY8)
+	    (!bypass && (ppa_pixfmt_info(req->fg_pixfmt, &fg_cm, &fg_pbyte, &fg_bpp) ||
+			 fg_cm == PPA_CM_GRAY8)))
 		return -EINVAL;
 
 	bg_sz = (size_t)req->width * req->height * bg_bpp;
-	fg_sz = (size_t)req->width * req->height * fg_bpp;
 	dst_sz = (size_t)req->width * req->height * dst_bpp;
+	if (!bypass)
+		fg_sz = (size_t)req->width * req->height * fg_bpp;
 	if (bg_sz > PPA_MAX_IOCTL_BUF || fg_sz > PPA_MAX_IOCTL_BUF ||
 	    dst_sz > PPA_MAX_IOCTL_BUF)
 		return -EINVAL;
 
 	bg_buf = kmalloc(ALIGN(bg_sz, 64), GFP_KERNEL);
-	fg_buf = kmalloc(ALIGN(fg_sz, 64), GFP_KERNEL);
 	dst_buf = kmalloc(ALIGN(dst_sz, 64), GFP_KERNEL);
-	if (!bg_buf || !fg_buf || !dst_buf) {
+	if (!bypass)
+		fg_buf = kmalloc(ALIGN(fg_sz, 64), GFP_KERNEL);
+	if (!bg_buf || (!bypass && !fg_buf) || !dst_buf) {
 		ret = -ENOMEM;
 		goto free_bufs;
 	}
 	if (copy_from_user(bg_buf, u64_to_user_ptr(req->bg_ptr), bg_sz) ||
-	    copy_from_user(fg_buf, u64_to_user_ptr(req->fg_ptr), fg_sz)) {
+	    (!bypass && copy_from_user(fg_buf, u64_to_user_ptr(req->fg_ptr), fg_sz))) {
 		ret = -EFAULT;
 		goto free_bufs;
 	}
 
 	bg_dma = dma_map_single(ppa->dev, bg_buf, bg_sz, DMA_TO_DEVICE);
-	fg_dma = dma_map_single(ppa->dev, fg_buf, fg_sz, DMA_TO_DEVICE);
+	if (!bypass)
+		fg_dma = dma_map_single(ppa->dev, fg_buf, fg_sz, DMA_TO_DEVICE);
 	dst_dma = dma_map_single(ppa->dev, dst_buf, dst_sz, DMA_FROM_DEVICE);
 	if (dma_mapping_error(ppa->dev, bg_dma) ||
-	    dma_mapping_error(ppa->dev, fg_dma) ||
+	    (!bypass && dma_mapping_error(ppa->dev, fg_dma)) ||
 	    dma_mapping_error(ppa->dev, dst_dma)) {
 		ret = -ENOMEM;
 		goto unmap_bufs;
@@ -700,10 +765,12 @@ static int ppa_do_blend(struct ppa_device *ppa, const struct esp_ppa_blend_req *
 		ret = PTR_ERR(bg_chan);
 		goto unlock_hw;
 	}
-	fg_chan = dma_request_chan(ppa->dev, "fg");
-	if (IS_ERR(fg_chan)) {
-		ret = PTR_ERR(fg_chan);
-		goto release_bg;
+	if (!bypass) {
+		fg_chan = dma_request_chan(ppa->dev, "fg");
+		if (IS_ERR(fg_chan)) {
+			ret = PTR_ERR(fg_chan);
+			goto release_bg;
+		}
 	}
 	ret = clk_prepare_enable(ppa->clk);
 	if (ret)
@@ -715,15 +782,11 @@ static int ppa_do_blend(struct ppa_device *ppa, const struct esp_ppa_blend_req *
 	writel(PPA_REG_CLK, ppa->base + PPA_REG_CONF);
 	writel(PPA_BLEND_RST, ppa->base + PPA_BLEND_TRANS_MODE);
 	writel(0, ppa->base + PPA_BLEND_TRANS_MODE);
-	writel(PPA_BLEND_IRQS, ppa->base + PPA_IRQ_CLEAR);
+	writel(PPA_BLEND_IRQS, ppa->base + PPA_INT_CLR);
 
 	bg_rect = (struct esp_dma2d_ppa_rect) {
 		.address = bg_dma, .pic_w = req->width, .pic_h = req->height,
 		.block_w = req->width, .block_h = req->height, .pbyte = bg_pbyte,
-	};
-	fg_rect = (struct esp_dma2d_ppa_rect) {
-		.address = fg_dma, .pic_w = req->width, .pic_h = req->height,
-		.block_w = req->width, .block_h = req->height, .pbyte = fg_pbyte,
 	};
 	dst_rect = (struct esp_dma2d_ppa_rect) {
 		.address = dst_dma, .pic_w = req->width, .pic_h = req->height,
@@ -732,27 +795,37 @@ static int ppa_do_blend(struct ppa_device *ppa, const struct esp_ppa_blend_req *
 
 	bg_desc = esp_dma2d_prep_ppa_blend_bg(bg_chan, &bg_rect, &dst_rect,
 					      DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
-	fg_desc = esp_dma2d_prep_ppa_blend_fg(fg_chan, &fg_rect,
-					      DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
-	if (!bg_desc || !fg_desc) {
+	if (!bypass) {
+		fg_rect = (struct esp_dma2d_ppa_rect) {
+			.address = fg_dma, .pic_w = req->width, .pic_h = req->height,
+			.block_w = req->width, .block_h = req->height, .pbyte = fg_pbyte,
+		};
+		fg_desc = esp_dma2d_prep_ppa_blend_fg(fg_chan, &fg_rect,
+						      DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
+	}
+	if (!bg_desc || (!bypass && !fg_desc)) {
 		ret = -EIO;
 		goto disable_clk;
 	}
 
 	reinit_completion(&ppa->dma_done);
-	reinit_completion(&ppa->fg_done);
 	bg_desc->callback_result = ppa_dma_complete;
 	bg_desc->callback_param = ppa;
-	fg_desc->callback_result = ppa_fg_complete;
-	fg_desc->callback_param = ppa;
 	c1 = dmaengine_submit(bg_desc);
-	c2 = dmaengine_submit(fg_desc);
-	ret = dma_submit_error(c1) ?: dma_submit_error(c2);
+	ret = dma_submit_error(c1);
+	if (!bypass && !ret) {
+		reinit_completion(&ppa->fg_done);
+		fg_desc->callback_result = ppa_fg_complete;
+		fg_desc->callback_param = ppa;
+		c2 = dmaengine_submit(fg_desc);
+		ret = dma_submit_error(c2);
+	}
 	if (ret)
 		goto disable_clk;
 
 	dma_async_issue_pending(bg_chan);
-	dma_async_issue_pending(fg_chan);
+	if (!bypass)
+		dma_async_issue_pending(fg_chan);
 
 	writel(FIELD_PREP(PPA_BLEND0_RX_CM, bg_cm) |
 	       FIELD_PREP(PPA_BLEND1_RX_CM, fg_cm) |
@@ -765,18 +838,38 @@ static int ppa_do_blend(struct ppa_device *ppa, const struct esp_ppa_blend_req *
 	writel(FIELD_PREP(PPA_BLEND_HB, req->width) |
 	       FIELD_PREP(PPA_BLEND_VB, req->height),
 	       ppa->base + PPA_BLEND_TX_SIZE);
-	writel(0x00ffffff, ppa->base + PPA_CK_BG_LOW);
-	writel(0x00000000, ppa->base + PPA_CK_BG_HIGH);
-	writel(0x00ffffff, ppa->base + PPA_CK_FG_LOW);
-	writel(0x00000000, ppa->base + PPA_CK_FG_HIGH);
-	writel(0x00000000, ppa->base + PPA_CK_DEFAULT);
-	ppa_blend_start(ppa, 0);
+
+	if (ex->flags & ESP_PPA_BLEND_FLAG_COLORKEY_BG) {
+		writel(ex->bg_ck_low & 0x00ffffff, ppa->base + PPA_CK_BG_LOW);
+		writel(ex->bg_ck_high & 0x00ffffff, ppa->base + PPA_CK_BG_HIGH);
+	} else {
+		writel(0x00ffffff, ppa->base + PPA_CK_BG_LOW);
+		writel(0x00000000, ppa->base + PPA_CK_BG_HIGH);
+	}
+	if (ex->flags & ESP_PPA_BLEND_FLAG_COLORKEY_FG) {
+		writel(ex->fg_ck_low & 0x00ffffff, ppa->base + PPA_CK_FG_LOW);
+		writel(ex->fg_ck_high & 0x00ffffff, ppa->base + PPA_CK_FG_HIGH);
+	} else {
+		writel(0x00ffffff, ppa->base + PPA_CK_FG_LOW);
+		writel(0x00000000, ppa->base + PPA_CK_FG_HIGH);
+	}
+	writel(ex->ck_default & 0x00ffffff, ppa->base + PPA_CK_DEFAULT);
+
+	if (bypass) {
+		/* BLEND_BYPASS replaces BLEND_EN on S31 to route BG straight to TX. */
+		writel(PPA_BLEND_BYPASS, ppa->base + PPA_BLEND_TRANS_MODE);
+		writel(PPA_BLEND_BYPASS | PPA_BLEND_MODE_UPDATE,
+		       ppa->base + PPA_BLEND_TRANS_MODE);
+	} else {
+		ppa_blend_start(ppa, mode);
+	}
 
 	if (!wait_for_completion_timeout(&ppa->dma_done, msecs_to_jiffies(PPA_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
 	else if (ppa->dma_result != DMA_TRANS_NOERROR)
 		ret = -EIO;
-	if (!ret && !wait_for_completion_timeout(&ppa->fg_done, msecs_to_jiffies(PPA_TIMEOUT_MS)))
+	if (!bypass && !ret &&
+	    !wait_for_completion_timeout(&ppa->fg_done, msecs_to_jiffies(PPA_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
 
 	if (ret) {
@@ -785,13 +878,15 @@ static int ppa_do_blend(struct ppa_device *ppa, const struct esp_ppa_blend_req *
 		writel(PPA_BLEND_RST, ppa->base + PPA_BLEND_TRANS_MODE);
 		writel(0, ppa->base + PPA_BLEND_TRANS_MODE);
 		dmaengine_terminate_sync(bg_chan);
-		dmaengine_terminate_sync(fg_chan);
+		if (fg_chan)
+			dmaengine_terminate_sync(fg_chan);
 	}
 
 disable_clk:
 	clk_disable_unprepare(ppa->clk);
 release_fg:
-	dma_release_channel(fg_chan);
+	if (fg_chan)
+		dma_release_channel(fg_chan);
 release_bg:
 	dma_release_channel(bg_chan);
 unlock_hw:
@@ -816,31 +911,32 @@ static long ppa_default_ioctl(struct file *file, void *fh, bool valid_prio,
 			      unsigned int cmd, void *arg)
 {
 	struct ppa_device *ppa = video_drvdata(file);
+	struct esp_ppa_blend_ex_req ex = {};
 
 	switch (cmd) {
 	case ESP_PPA_IOC_FILL:
 		return ppa_do_fill(ppa, arg);
 	case ESP_PPA_IOC_BLEND:
-		return ppa_do_blend(ppa, arg);
+		ex.base = *(const struct esp_ppa_blend_req *)arg;
+		return ppa_do_blend_ex(ppa, &ex);
+	case ESP_PPA_IOC_BLEND_EX:
+		return ppa_do_blend_ex(ppa, arg);
 	default:
 		return -ENOTTY;
 	}
 }
 
-static int ppa_sync_mmap(struct device *dev, struct vb2_buffer *buf,
+static int ppa_sync_mmap(struct ppa_device *ppa, struct vb2_buffer *buf,
 			 dma_addr_t addr, size_t bytes, bool for_device)
 {
-	/*
-	 * REQBUFS allocates MMAP planes as private, page-rounded noncoherent
-	 * buffers. VB2 syncs their DMA mapping; also service cached P4 user
-	 * aliases while VB2 owns the buffer. Neither USERPTR nor imported
-	 * DMA-BUF has this allocation/ownership contract.
-	 */
-	if (buf->memory == VB2_MEMORY_MMAP &&
+#ifdef CONFIG_ESP32P4_MMU
+	if (ppa->cfg->sync_p4_mmu_aliases &&
+	    buf->memory == VB2_MEMORY_MMAP &&
 	    !(for_device ? buf->skip_cache_sync_on_prepare :
 			   buf->skip_cache_sync_on_finish))
-		return esp32p4_mmu_sync_dma_aliases(dma_to_phys(dev, addr), bytes,
-						  for_device);
+		return esp32p4_mmu_sync_dma_aliases(dma_to_phys(ppa->dev, addr),
+						    bytes, for_device);
+#endif
 	return 0;
 }
 
@@ -876,10 +972,10 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 	if (ret)
 		return ret;
 	mutex_lock(&ppa->hw_lock);
-	ret = ppa_sync_mmap(ppa->dev, &src->vb2_buf, source.address,
+	ret = ppa_sync_mmap(ppa, &src->vb2_buf, source.address,
 			    ctx->source.sizeimage, true);
 	if (!ret)
-		ret = ppa_sync_mmap(ppa->dev, &dst->vb2_buf, target.address,
+		ret = ppa_sync_mmap(ppa, &dst->vb2_buf, target.address,
 				    ctx->target.sizeimage, true);
 	if (ret)
 		goto unlock_hw;
@@ -894,20 +990,19 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 		dev_err_ratelimited(ppa->dev, "SRM clock: %d\n", ret);
 		goto release_channel;
 	}
-	/*
-	 * TRM ch.40.7.1–2: initialize the accelerator before configuring
-	 * SRM. In particular, rotation changes must clear its prior block
-	 * dimensions before associating the next pair of DMA descriptors.
-	 */
 	ret = reset_control_reset(ppa->reset);
 	if (ret) {
 		dev_err_ratelimited(ppa->dev, "SRM reset: %d\n", ret);
 		goto release;
 	}
 	writel(PPA_REG_CLK, ppa->base + PPA_REG_CONF);
+	if (ppa->cfg->has_srm_bk_size) {
+		writel(PPA_SRM_RESET, ppa->base + PPA_SRM_CTRL);
+		writel(0, ppa->base + PPA_SRM_CTRL);
+	}
 
 	desc = esp_dma2d_prep_ppa_srm(chan, &source, &target,
-				     DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
+				      DMA_CTRL_ACK | DMA_PREP_INTERRUPT);
 	if (!desc) {
 		ret = -EIO;
 		dev_err_ratelimited(ppa->dev, "SRM DMA preparation failed\n");
@@ -921,8 +1016,9 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 	if (ret)
 		goto release;
 
-	/* TRM ch.40.7.2: mount both descriptor ports before starting SRM. */
-	writel(PPA_SRM_IRQS, ppa->base + PPA_IRQ_CLEAR);
+	writel(PPA_SRM_IRQS, ppa->base + PPA_INT_CLR);
+	if (ppa->cfg->has_srm_bk_size)
+		writel(0, ppa->base + PPA_SRM_BYTE_ORDER);
 	dma_async_issue_pending(chan);
 	writel(PPA_SRM_RX_RGB565 | PPA_SRM_TX_RGB565, ppa->base + PPA_SRM_COLOR);
 	writel(config, ppa->base + PPA_SRM_CTRL);
@@ -936,17 +1032,13 @@ static int ppa_process(struct ppa_context *ctx, struct vb2_v4l2_buffer *src,
 	if (error)
 		ret = -EIO;
 	if (ret) {
-		int stop;
-
-		dev_err_ratelimited(ppa->dev, "SRM failed: %d, parameter error %#x, state %#x\n",
+		dev_err_ratelimited(ppa->dev, "SRM failed: %d, err=%#x, state=%#x\n",
 				    ret, error, readl(ppa->base + PPA_SRM_STATUS));
 		writel(PPA_SRM_RESET, ppa->base + PPA_SRM_CTRL);
 		writel(0, ppa->base + PPA_SRM_CTRL);
-		stop = dmaengine_terminate_sync(chan);
-		if (stop)
-			dev_err(ppa->dev, "failed to stop 2D DMA: %d\n", stop);
+		dmaengine_terminate_sync(chan);
 	} else {
-		ret = ppa_sync_mmap(ppa->dev, &dst->vb2_buf, target.address,
+		ret = ppa_sync_mmap(ppa, &dst->vb2_buf, target.address,
 				    ctx->target.sizeimage, false);
 	}
 
@@ -977,7 +1069,7 @@ static void ppa_worker(struct work_struct *work)
 		vb2_set_plane_payload(&dst->vb2_buf, 0, 0);
 	}
 	v4l2_m2m_buf_done_and_job_finish(ppa->m2m, m2m,
-					ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
+					 ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
 
 static void ppa_run(void *data)
@@ -1004,25 +1096,29 @@ static void ppa_video_release(struct video_device *video)
 static int ppa_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct espressif_ppa_cfg *cfg;
 	struct reset_control *reset;
 	struct ppa_device *ppa;
 	void __iomem *base;
 	struct clk *clk;
 	int ret;
 
+	cfg = device_get_match_data(dev);
+	if (!cfg)
+		return -ENODEV;
+
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
 		return PTR_ERR(base);
 	clk = devm_clk_get(dev, NULL);
 	if (IS_ERR(clk))
-		return PTR_ERR(clk);
+		return dev_err_probe(dev, PTR_ERR(clk), "cannot get clock\n");
 	reset = devm_reset_control_get_exclusive(dev, NULL);
 	if (IS_ERR(reset))
-		return PTR_ERR(reset);
+		return dev_err_probe(dev, PTR_ERR(reset), "cannot get reset\n");
 	ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
-	/* Imported camera and scanout surfaces are contiguous DMA spans. */
 	ret = vb2_dma_contig_set_max_seg_size(dev, DMA_BIT_MASK(32));
 	if (ret)
 		return ret;
@@ -1030,6 +1126,7 @@ static int ppa_probe(struct platform_device *pdev)
 	ppa = kzalloc(sizeof(*ppa), GFP_KERNEL);
 	if (!ppa)
 		return -ENOMEM;
+	ppa->cfg = cfg;
 	ppa->dev = dev;
 	ppa->base = base;
 	ppa->clk = clk;
@@ -1050,7 +1147,6 @@ static int ppa_probe(struct platform_device *pdev)
 	}
 
 	ppa->video = (struct video_device) {
-		.name = "esp32p4-ppa",
 		.v4l2_dev = &ppa->v4l2,
 		.fops = &ppa_fops,
 		.ioctl_ops = &ppa_ioctl_ops,
@@ -1059,11 +1155,14 @@ static int ppa_probe(struct platform_device *pdev)
 		.vfl_dir = VFL_DIR_M2M,
 		.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING,
 	};
+	strscpy(ppa->video.name, cfg->name, sizeof(ppa->video.name));
 	video_set_drvdata(&ppa->video, ppa);
 	ret = video_register_device(&ppa->video, VFL_TYPE_VIDEO, -1);
 	if (ret)
 		goto release_m2m;
 	platform_set_drvdata(pdev, ppa);
+	dev_info(dev, "registered /dev/%s (SRM + Fill + Blend)\n",
+		 video_device_node_name(&ppa->video));
 	return 0;
 
 release_m2m:
@@ -1088,7 +1187,8 @@ static void ppa_remove(struct platform_device *pdev)
 }
 
 static const struct of_device_id ppa_match[] = {
-	{ .compatible = "espressif,esp32p4-ppa" },
+	{ .compatible = "espressif,esp32p4-ppa", .data = &esp32p4_ppa_cfg },
+	{ .compatible = "espressif,esp32s31-ppa", .data = &esp32s31_ppa_cfg },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, ppa_match);
@@ -1097,11 +1197,11 @@ static struct platform_driver ppa_driver = {
 	.probe = ppa_probe,
 	.remove = ppa_remove,
 	.driver = {
-		.name = "esp32p4-ppa",
+		.name = "espressif-ppa",
 		.of_match_table = ppa_match,
 	},
 };
 module_platform_driver(ppa_driver);
 
-MODULE_DESCRIPTION("Espressif ESP32-P4 V4L2 Pixel Processing Accelerator");
+MODULE_DESCRIPTION("Espressif ESP32-P4 / ESP32-S31 V4L2 Pixel Processing Accelerator");
 MODULE_LICENSE("GPL");

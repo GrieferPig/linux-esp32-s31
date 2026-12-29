@@ -12,15 +12,16 @@ config VIDEO_ESPRESSIF_CSI
 	  to bind any v4l2_subdev sensor (e.g. upstream ovti,ov5647) with the
 	  ESP32-P4 MIPI CSI-2 host, bridge, ISP, and VDMA.
 
-config VIDEO_ESP32P4_PPA
-	bool "ESP32-P4 Pixel Processing Accelerator"
-	depends on SOC_ESP32P4 && VIDEO_DEV && ESPRESSIF_DMA2D=y
+config VIDEO_ESPRESSIF_PPA
+	tristate "Espressif ESP32-P4 / ESP32-S31 Pixel Processing Accelerator"
+	depends on (SOC_ESP32P4 || SOC_ESP32S31) && VIDEO_DEV && ESPRESSIF_DMA2D
 	select V4L2_MEM2MEM_DEV
 	select VIDEOBUF2_DMA_CONTIG
 	select VIDEOBUF2_V4L2
 	help
-	  V4L2 memory-to-memory RGB565 scaling, rotation and mirroring
-	  through the ESP32-P4 PPA and 2D DMA.
+	  V4L2 memory-to-memory scaling, rotation, mirroring (SRM), solid fill,
+	  and alpha blending (with color-keying) through the Espressif PPA and
+	  2D-DMA on ESP32-P4 and ESP32-S31.
 
 config VIDEO_ESP32P4_JPEG
 	bool "ESP32-P4 JPEG encoder and decoder"
@@ -73,16 +74,6 @@ config VIDEO_ESP32S31_JPEG
 	help
 	  Encode and decode baseline JPEG images (grayscale and color)
 	  through the ESP32-S31 JPEG codec and 2D-DMA using V4L2 M2M.
-
-config VIDEO_ESP32S31_PPA
-	tristate "ESP32-S31 Pixel Processing Accelerator"
-	depends on SOC_ESP32S31 && VIDEO_DEV && ESPRESSIF_DMA2D
-	select V4L2_MEM2MEM_DEV
-	select VIDEOBUF2_DMA_CONTIG
-	select VIDEOBUF2_V4L2
-	help
-	  V4L2 memory-to-memory scaling, rotation, mirroring (SRM), solid fill,
-	  and alpha blending through the ESP32-S31 PPA and 2D-DMA.
 
 config VIDEO_ESP32S31_CAM
 	tristate "ESP32-S31 LCD_CAM DVP camera capture"
