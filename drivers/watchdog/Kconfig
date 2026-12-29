@@ -150,21 +150,21 @@ comment "Watchdog Device Drivers"
 # Architecture Independent
 
 config ESP32S31_WATCHDOG
-	tristate "Espressif ESP32-S31 timer-group watchdog"
+	tristate "Espressif ESP32-S31 timer-group and RTC watchdogs"
 	depends on SOC_ESP32S31 || COMPILE_TEST
 	select WATCHDOG_CORE
 	help
-	  Support for the main watchdog timer in an ESP32-S31 timer group.
+	  Support the timer-group watchdogs and the RTC watchdog.
 	  The watchdog resets the complete SoC when its timeout expires.
 
 config ESP32P4_WATCHDOG
-	tristate "Espressif ESP32-P4 timer-group watchdogs"
+	tristate "Espressif ESP32-P4 timer-group and low-power watchdogs"
 	depends on SOC_ESP32P4
 	select WATCHDOG_CORE
 	help
-	  Support the main watchdogs in the two ESP32-P4 timer groups.
+	  Support both timer-group watchdogs and the low-power watchdog.
 
-config ESPRESSIF_TIMG_WATCHDOG
+config ESPRESSIF_WATCHDOG
 	tristate
 	default ESP32S31_WATCHDOG || ESP32P4_WATCHDOG
 
