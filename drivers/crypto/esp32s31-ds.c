@@ -1,68 +1,147 @@
 // SPDX-License-Identifier: GPL-2.0-only
 
+#include <crypto/akcipher.h>
+#include <crypto/internal/akcipher.h>
 #include <linux/esp32s31-radio.h>
-#include <linux/fs.h>
-#include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/scatterlist.h>
 #include <linux/slab.h>
-#include <linux/uaccess.h>
-#include <uapi/linux/esp32s31-ds.h>
+#include <linux/string.h>
 
-static long s31_ds_ioctl(struct file *file, unsigned int command, unsigned long arg)
+#define S31_DS_KEY_BYTES	1604U
+
+/*
+ * Private key blob passed to crypto_akcipher_set_priv_key():
+ * little-endian eFuse slot (0..S31_RADIO_DS_SLOTS-1) followed by the
+ * ESP-IDF esp_ds_encrypt_params() key blob (rsa_length, iv[16], ciphertext[1584]).
+ */
+struct s31_ds_priv_key {
+	__le32 slot;
+	__le32 rsa_length;
+	u8 iv[16];
+	u8 ciphertext[1584];
+} __packed;
+
+struct s31_ds_ctx {
+	u32 slot;
+	unsigned int key_bytes;
+	u8 key[S31_DS_KEY_BYTES];
+};
+
+static int s31_ds_set_priv_key(struct crypto_akcipher *tfm, const void *key,
+			       unsigned int keylen)
 {
-	struct esp32s31_ds_sign __user *out = (void __user *)arg;
-	struct s31_radio_ds_payload *payload;
-	struct esp32s31_ds_sign *request;
-	u32 words, bytes;
-	int ret = -EINVAL;
+	struct s31_ds_ctx *ctx = akcipher_tfm_ctx(tfm);
+	const struct s31_ds_priv_key *priv = key;
+	u32 slot, words;
 
-	if (command != ESP32S31_DS_IOC_SIGN)
-		return -ENOTTY;
+	if (!key || keylen != sizeof(*priv))
+		return -EINVAL;
 
-	request = memdup_user(out, offsetof(struct esp32s31_ds_sign, signature));
-	if (IS_ERR(request))
-		return PTR_ERR(request);
-
-	words = le32_to_cpu(request->key.rsa_length);
-	if (request->reserved || request->slot >= S31_RADIO_DS_SLOTS)
-		goto free_request;
+	slot = le32_to_cpu(priv->slot);
+	words = le32_to_cpu(priv->rsa_length);
+	if (slot >= S31_RADIO_DS_SLOTS)
+		return -EINVAL;
 	if (words != 31 && words != 63 && words != 95 && words != 127)
-		goto free_request;
-	bytes = (words + 1) * 4;
+		return -EINVAL;
+
+	static_assert(sizeof(ctx->key) == sizeof(*priv) - sizeof(priv->slot));
+	ctx->slot = slot;
+	ctx->key_bytes = (words + 1) * 4;
+	memcpy(ctx->key, &priv->rsa_length, sizeof(ctx->key));
+	return 0;
+}
+
+static int s31_ds_set_pub_key(struct crypto_akcipher *tfm, const void *key,
+			      unsigned int keylen)
+{
+	return -EOPNOTSUPP;
+}
+
+static int s31_ds_encrypt(struct akcipher_request *req)
+{
+	return -EOPNOTSUPP;
+}
+
+static int s31_ds_decrypt(struct akcipher_request *req)
+{
+	struct crypto_akcipher *tfm = crypto_akcipher_reqtfm(req);
+	struct s31_ds_ctx *ctx = akcipher_tfm_ctx(tfm);
+	struct s31_radio_ds_payload *payload;
+	int ret;
+
+	if (!ctx->key_bytes)
+		return -EINVAL;
+	if (req->src_len != ctx->key_bytes)
+		return -EINVAL;
+	if (req->dst_len < ctx->key_bytes) {
+		req->dst_len = ctx->key_bytes;
+		return -EOVERFLOW;
+	}
 
 	payload = kzalloc(sizeof(*payload), GFP_KERNEL);
-	if (!payload) {
-		ret = -ENOMEM;
-		goto free_request;
+	if (!payload)
+		return -ENOMEM;
+
+	static_assert(sizeof(payload->key) == sizeof(ctx->key));
+	memcpy(payload->key, ctx->key, sizeof(payload->key));
+	if (sg_pcopy_to_buffer(req->src, sg_nents(req->src),
+			       payload->message, ctx->key_bytes, 0) != ctx->key_bytes) {
+		ret = -EINVAL;
+		goto out;
 	}
-	static_assert(sizeof(payload->key) == sizeof(request->key));
-	memcpy(payload->key, &request->key, sizeof(payload->key));
-	memcpy(payload->message, request->message, bytes);
 
 	/* The IDF owner coordinates HMAC, RSA, SHA and AES for DS. */
-	ret = esp32s31_radio_ds_sign(payload, request->slot, bytes);
-	if (!ret && copy_to_user(out->signature, payload->signature,
-				 sizeof(payload->signature)))
-		ret = -EFAULT;
+	ret = esp32s31_radio_ds_sign(payload, ctx->slot, ctx->key_bytes);
+	if (!ret) {
+		if (sg_pcopy_from_buffer(req->dst, sg_nents(req->dst),
+					 payload->signature, ctx->key_bytes, 0) !=
+		    ctx->key_bytes)
+			ret = -EINVAL;
+		else
+			req->dst_len = ctx->key_bytes;
+	}
+out:
 	kfree_sensitive(payload);
-free_request:
-	kfree_sensitive(request);
 	return ret;
 }
 
-static const struct file_operations s31_ds_fops = {
-	.owner = THIS_MODULE,
-	.unlocked_ioctl = s31_ds_ioctl,
-	.compat_ioctl = compat_ptr_ioctl,
+static unsigned int s31_ds_max_size(struct crypto_akcipher *tfm)
+{
+	struct s31_ds_ctx *ctx = akcipher_tfm_ctx(tfm);
+
+	return ctx->key_bytes;
+}
+
+static void s31_ds_exit(struct crypto_akcipher *tfm)
+{
+	struct s31_ds_ctx *ctx = akcipher_tfm_ctx(tfm);
+
+	memzero_explicit(ctx, sizeof(*ctx));
+}
+
+static struct akcipher_alg s31_ds_alg = {
+	.encrypt = s31_ds_encrypt,
+	.decrypt = s31_ds_decrypt,
+	.set_priv_key = s31_ds_set_priv_key,
+	.set_pub_key = s31_ds_set_pub_key,
+	.max_size = s31_ds_max_size,
+	.exit = s31_ds_exit,
+	.base = {
+		.cra_name = "rsa-esp32s31-ds",
+		.cra_driver_name = "rsa-esp32s31-ds",
+		.cra_priority = 300,
+		.cra_module = THIS_MODULE,
+		.cra_ctxsize = sizeof(struct s31_ds_ctx),
+	},
 };
 
 static int s31_ds_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct s31_wifi_control cap = { .operation = S31_RADIO_DS_CAP };
-	struct miscdevice *misc;
 	int ret;
 
 	ret = esp32s31_radio_link_consumer(dev);
@@ -76,21 +155,12 @@ static int s31_ds_probe(struct platform_device *pdev)
 	if (cap.field != S31_RADIO_DS_ABI)
 		return -EPROTONOSUPPORT;
 
-	misc = devm_kzalloc(dev, sizeof(*misc), GFP_KERNEL);
-	if (!misc)
-		return -ENOMEM;
-	misc->minor = MISC_DYNAMIC_MINOR;
-	misc->name = "esp32s31-ds";
-	misc->fops = &s31_ds_fops;
-	misc->parent = dev;
-	misc->mode = 0600;
-	platform_set_drvdata(pdev, misc);
-	return misc_register(misc);
+	return crypto_register_akcipher(&s31_ds_alg);
 }
 
 static void s31_ds_remove(struct platform_device *pdev)
 {
-	misc_deregister(platform_get_drvdata(pdev));
+	crypto_unregister_akcipher(&s31_ds_alg);
 }
 
 static const struct of_device_id s31_ds_of_match[] = {

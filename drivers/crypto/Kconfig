@@ -28,10 +28,11 @@ config CRYPTO_DEV_ESP32S31
 config CRYPTO_DEV_ESP32S31_DS
 	tristate "ESP32-S31 protected RSA signature peripheral"
 	depends on SOC_ESP32S31 && OF && ESP32S31_RADIO_SMODE_DRIVER
+	select CRYPTO_AKCIPHER
 	help
-	  Sign a padded RSA representative with an encrypted key blob and a
-	  pre-provisioned eFuse key. The native S31 crypto owner arbitrates
-	  the RSA, HMAC, SHA and AES peripherals.
+	  Expose the ESP32-S31 Digital Signature peripheral through the
+	  Linux Crypto akcipher API ("rsa-esp32s31-ds") using encrypted
+	  key blobs bound to pre-provisioned eFuse HMAC slots.
 
 config CRYPTO_DEV_ESP32S31_ECDSA
 	tristate "Espressif ESP32-S31 ECDSA verification"
