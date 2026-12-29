@@ -96,13 +96,35 @@ static inline u32 mv_color_size(u32 w, u32 h)
 
 /* sorry for the formatting */
 
+static void stream_ref(struct avd_ctx *ctx, struct avd_decoded_buffer *ref,
+		       u32 num, bool long_term, s32 delta_poc)
+{
+	dma_addr_t addr;
+
+	addr = vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
+	       ref->comp.start_offset;
+
+	if (ctx->dev->variant->quirks & AVD_QUIRK_CLOVER_HDR)
+		push(AVD_REF_NUM(num - 1) |
+			     AVD_REF_CLOVER_FLAG_LONG(long_term) |
+			     AVD_REF_CLOVER_DELTA_POC(delta_poc),
+		     "hdr_c8_ref_hdr");
+	else
+		push(AVD_REF_NUM(num - 1) |
+			     AVD_REF_FLAG_CONST |
+			     AVD_REF_FLAG_LONG(long_term) |
+			     AVD_REF_DELTA_POC(delta_poc),
+		     "hdr_d0_ref_hdr");
+
+	push_comp(ctx, addr, ctx->comp.offsets);
+}
+
 static void stream_refs(struct avd_ctx *ctx, struct avd_h264_run *run)
 {
 	const struct v4l2_ctrl_h264_decode_params *decode = run->decode_params;
 	const struct v4l2_h264_dpb_entry *dpb = decode->dpb;
 	struct avd_h264_ctx *h264_ctx = ctx->priv;
 	struct avd_decoded_buffer *dst, *ref;
-	dma_addr_t addr;
 
 	dst = vb2_to_avd_decoded_buf(&run->base.bufs.dst->vb2_buf);
 
@@ -115,36 +137,25 @@ static void stream_refs(struct avd_ctx *ctx, struct avd_h264_run *run)
 	push(0, "");
 	push(0, "");
 
+	/*
+	 * The decoder hangs when a non-IDR picture comes with no reference at
+	 * all. That is what a seek or a quality switch to an open GOP gives: an
+	 * I picture with an empty DPB. Point one entry at the picture itself,
+	 * as avd_get_ref_buf() does for a reference that is missing.
+	 */
+	if (!run->num_valid) {
+		stream_ref(ctx, dst, 1, false, 0);
+		return;
+	}
+
 	for (int i = 0; i < ARRAY_SIZE(decode->dpb); i++) {
 		if (!(dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_VALID))
 			continue;
 
 		ref = avd_get_ref_buf(ctx, &dst->base.vb, dpb[i].reference_ts);
-
-		addr = vb2_dma_contig_plane_dma_addr(&ref->base.vb.vb2_buf, 0) +
-		       ref->comp.start_offset;
-
-		if (ctx->dev->variant->quirks & AVD_QUIRK_CLOVER_HDR)
-			push(AVD_REF_NUM(run->num_valid - 1) |
-				     AVD_REF_CLOVER_FLAG_LONG(
-					     dpb[i].flags &
-					     V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) |
-				     AVD_REF_CLOVER_DELTA_POC(
-					     run->cur_poc -
-					     dpb[i].top_field_order_cnt),
-			     "hdr_c8_ref_hdr");
-		else
-			push(AVD_REF_NUM(run->num_valid - 1) |
-				     AVD_REF_FLAG_CONST |
-				     AVD_REF_FLAG_LONG(
-					     dpb[i].flags &
-					     V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM) |
-				     AVD_REF_DELTA_POC(
-					     run->cur_poc -
-					     dpb[i].top_field_order_cnt),
-			     "hdr_d0_ref_hdr");
-
-		push_comp(ctx, addr, ctx->comp.offsets);
+		stream_ref(ctx, ref, run->num_valid,
+			   dpb[i].flags & V4L2_H264_DPB_ENTRY_FLAG_LONG_TERM,
+			   run->cur_poc - dpb[i].top_field_order_cnt);
 	}
 }
 
