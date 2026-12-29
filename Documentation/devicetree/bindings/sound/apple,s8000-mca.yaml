@@ -20,7 +20,10 @@ description: |
   codec, which also records its headset microphone where the board has a
   receive endpoint (the iPad 6 and 7). apple,s8000-mca-tdm is an A9 MCA
   driving its own clocks from an AP NCO channel, the playback-only speaker
-  link (TDM) of the iPhone 6s Plus. apple,s8000-mca-codec is the A9 MCA0 link
+  link (TDM) of the iPhone 6s Plus. apple,s8000-mca-baseband is the A9 MCA3
+  consumer stereo I2S link to the baseband voice port of the iPhone 6s Plus,
+  with two 16-bit slots and no MCLK output.
+  apple,s8000-mca-codec is the A9 MCA0 link
   to the iPhone 6s and 6s Plus headset codec, a clock consumer with four 16-bit
   TDM slots, and apple,t8010-mca-codec the same link to the iPhone 7's codec.
   apple,t8010-mca-maggie is the iPhone 7's playback-only loudspeaker link
@@ -110,6 +113,7 @@ properties:
       - apple,s5l8960x-mca-provider
       - apple,s5l8960x-mca-tdm
       - apple,s8000-mca
+      - apple,s8000-mca-baseband
       - apple,s8000-mca-codec
       - apple,s8000-mca-tdm
       - apple,s8001-mca-i2s
