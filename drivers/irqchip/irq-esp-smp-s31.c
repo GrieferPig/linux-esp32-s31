@@ -16,7 +16,7 @@
 #include <linux/sched/task.h>
 #include <linux/cpu.h>
 #include <linux/init.h>
-#include <linux/clocksource/esp-systimer-s31.h>
+#include <linux/clocksource/timer-espressif-systimer.h>
 #include <linux/cpuhotplug.h>
 #include <linux/export.h>
 #include <linux/io.h>

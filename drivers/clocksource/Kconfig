@@ -782,9 +782,11 @@ config NXP_STM_TIMER
           Enables the support for NXP System Timer Module found in the
           s32g NXP platform series.
 
+config ESPRESSIF_SYSTIMER
+	def_bool ESP32S31_SYSTIMER || ESP32P4_SYSTIMER
+
 config ESP32S31_SYSTIMER
-	bool "Espressif ESP32-S31 systimer clocksource/clockevent"
-	depends on RISCV || COMPILE_TEST
+	def_bool SOC_ESP32S31
 	select TIMER_OF
 	help
 	  Always-on, XTAL-fed (16 MHz) systimer used as the ESP32-S31's

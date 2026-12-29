@@ -83,8 +83,8 @@ SECTIONS {
 			.text.irqtime_account_irq .text.irqtime_account_delta
 			.text.update_rt_rq_load_avg .text.__update_load_avg_se
 			.text.decay_load .text.dequeue_rt_stack)
-		*drivers/clocksource/timer-espressif-systimer-s31.o(
-			.text.s31_systimer_read_counter_locked)
+		*drivers/clocksource/timer-espressif-systimer.o(
+			.text.esp_systimer_read_counter_locked)
 		*arch/riscv/kernel/s31-blob-fp-adapter.o(
 			.text.esp32s31_radio_task_current_data)
 		*kernel/irq/irqdesc.o(.text.generic_handle_domain_irq)

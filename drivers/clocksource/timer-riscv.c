@@ -25,9 +25,7 @@
 #include <linux/of.h>
 #include <linux/limits.h>
 #include <clocksource/timer-riscv.h>
-#ifdef CONFIG_SOC_ESP32S31
-#include <linux/clocksource/esp-systimer-s31.h>
-#endif
+#include <linux/clocksource/timer-espressif-systimer.h>
 #include <asm/smp.h>
 #include <asm/cpufeature.h>
 #include <asm/sbi.h>
@@ -130,7 +128,7 @@ static int riscv_timer_starting_cpu(unsigned int cpu)
 	if (static_branch_likely(&riscv_sstc_available))
 		ce->rating = 450;
 	clockevents_config_and_register(ce,
-		IS_ENABLED(CONFIG_SOC_ESP32S31) ? ESP32S31_SYSTIMER_RATE :
+		IS_ENABLED(CONFIG_SOC_ESP32S31) ? ESPRESSIF_SYSTIMER_RATE :
 						   riscv_timebase,
 		100, ULONG_MAX);
 
@@ -205,13 +203,12 @@ static int __init riscv_timer_init_common(void)
 	/*
 	 * ESP32-S31: rdtime/CSR_TIME is the CPU-clocked CLINT MTIME, which freezes
 	 * in WFI. Suppress this registration so the always-on systimer
-	 * (timer-espressif-systimer-s31) can own sched_clock. sched_clock_register keeps
+	 * (timer-espressif-systimer) can own sched_clock. sched_clock_register keeps
 	 * the HIGHER rate, so this 320 MHz one would otherwise win over the
 	 * systimer's 16 MHz and reject it -- hence the hard skip rather than relying
 	 * on rate arbitration.
 	 */
-	if (!IS_ENABLED(CONFIG_ESP32S31_SYSTIMER) &&
-	    !IS_ENABLED(CONFIG_ESP32S31_SYSTIMER))
+	if (!IS_ENABLED(CONFIG_ESP32S31_SYSTIMER))
 		sched_clock_register(riscv_sched_clock, 64, riscv_timebase);
 
 	error = request_percpu_irq(riscv_clock_event_irq,

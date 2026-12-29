@@ -6,7 +6,7 @@
 
 #include <linux/clk.h>
 #include <linux/counter.h>
-#include <linux/iopoll.h>
+#include <linux/clocksource/timer-espressif-systimer.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -26,7 +26,6 @@ enum esp32s31_timer_kind {
 #define RTC_TIMER_DATE		0x3fc
 #define RTC_TIMER_CLK_EN	BIT(31)
 #define P4_RTC_TIMER_LATCH	BIT(28)
-#define S31_RTC_TIMER_LATCH	BIT(27)
 
 struct esp32s31_system_timer {
 	void __iomem *base;
@@ -44,36 +43,21 @@ static int esp32s31_timer_count_read(struct counter_device *counter,
 				     struct counter_count *count, u64 *value)
 {
 	struct esp32s31_system_timer *timer = counter_priv(counter);
-	u32 hi, lo, status, latch;
-	int ret = 0;
+	u32 hi, lo, latch;
+
+	if (IS_ENABLED(CONFIG_ESP32S31_SYSTIMER) && timer->kind != ESP32P4_RTC_TIMER)
+		return esp32s31_counter_snapshot(timer->base,
+				timer->kind == ESP32S31_RTC_TIMER, count->id, value);
 
 	mutex_lock(&timer->lock);
-	if (timer->kind == ESP32S31_SYSTIMER) {
-		/* Snapshot unit n, then read its 52-bit synchronized value. */
-		writel(BIT(30), timer->base + 0x04 + count->id * 4);
-		ret = readl_poll_timeout(timer->base + 0x04 + count->id * 4,
-					 status, status & BIT(29), 0, 1000);
-		if (ret)
-			goto unlock;
-		hi = readl(timer->base + 0x40 + count->id * 8) & GENMASK(19, 0);
-		lo = readl(timer->base + 0x44 + count->id * 8);
-	} else {
-		if (timer->kind == ESP32P4_RTC_TIMER) {
-			/* Preserve the hardware-triggered event latching enables. */
-			latch = readl(timer->base + RTC_TIMER_UPDATE) |
-				P4_RTC_TIMER_LATCH;
-		} else {
-			latch = S31_RTC_TIMER_LATCH;
-		}
-		writel(latch, timer->base + RTC_TIMER_UPDATE);
-		lo = readl(timer->base + RTC_TIMER_BUF_LO + count->id * 8);
-		hi = readl(timer->base + RTC_TIMER_BUF_HI + count->id * 8) &
-		     GENMASK(15, 0);
-	}
-	*value = ((u64)hi << 32) | lo;
-unlock:
+	/* Preserve P4 hardware-triggered event latching enables. */
+	latch = readl(timer->base + RTC_TIMER_UPDATE) | P4_RTC_TIMER_LATCH;
+	writel(latch, timer->base + RTC_TIMER_UPDATE);
+	lo = readl(timer->base + RTC_TIMER_BUF_LO);
+	hi = readl(timer->base + RTC_TIMER_BUF_HI) & GENMASK(15, 0);
 	mutex_unlock(&timer->lock);
-	return ret;
+	*value = ((u64)hi << 32) | lo;
+	return 0;
 }
 
 static int esp32s31_timer_function_read(struct counter_device *counter,
@@ -101,15 +85,16 @@ static int esp32s31_system_timer_probe(struct platform_device *pdev)
 	timer = counter_priv(counter);
 	mutex_init(&timer->lock);
 	timer->kind = (uintptr_t)of_device_get_match_data(&pdev->dev);
+	if (!IS_ENABLED(CONFIG_ESP32S31_SYSTIMER) && timer->kind != ESP32P4_RTC_TIMER)
+		return -ENODEV;
 	timer->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(timer->base))
 		return PTR_ERR(timer->base);
 	timer->clk = devm_clk_get_optional_enabled(&pdev->dev, NULL);
 	if (IS_ERR(timer->clk))
 		return PTR_ERR(timer->clk);
-	if (timer->kind == ESP32S31_SYSTIMER)
-		writel(readl(timer->base) | BIT(31) | BIT(30) | BIT(29),
-		       timer->base);
+	if (IS_ENABLED(CONFIG_ESP32S31_SYSTIMER) && timer->kind != ESP32P4_RTC_TIMER)
+		esp32s31_counter_enable(timer->base, timer->kind == ESP32S31_RTC_TIMER);
 	else
 		writel(readl(timer->base + RTC_TIMER_DATE) | RTC_TIMER_CLK_EN,
 		       timer->base + RTC_TIMER_DATE);
@@ -148,7 +133,7 @@ MODULE_DEVICE_TABLE(of, esp32s31_system_timer_of_match);
 static struct platform_driver esp32s31_system_timer_driver = {
 	.probe = esp32s31_system_timer_probe,
 	.driver = {
-		.name = "esp32s31-system-timers",
+		.name = "espressif-system-timers",
 		.of_match_table = esp32s31_system_timer_of_match,
 	},
 };
