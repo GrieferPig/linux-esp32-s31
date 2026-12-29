@@ -413,16 +413,8 @@ static const struct p4_i2s_layout *p4_i2s_layout(unsigned int id)
 #define LP_SLOW_CLK_SEL		GENMASK(1, 0)
 #define LP_FAST_CLK_SEL		GENMASK(3, 2)
 #define LP_PERI_DIV_NUM		GENMASK(9, 4)
-#define LP_UART_CLK_SEL		GENMASK(31, 30)
-#define LP_I2C_CLK_SEL_MASK	GENMASK(29, 28)
-#define LP_UART_CLOCK_EN	BIT(29)
-#define LP_I2C_CLOCK_EN		BIT(28)
 #define LP_I2CMST_CLOCK_EN	BIT(27)
-#define LP_SPI_CLOCK_EN		BIT(22)
 #define LP_EFUSE_CLOCK_EN	BIT(19)
-#define LP_UART_RESET_EN	BIT(28)
-#define LP_I2C_RESET_EN		BIT(27)
-#define LP_SPI_RESET_EN		BIT(23)
 
 /* TRM ch.12 — UART<0..4> */
 #define UART_SYS_EN(port)	BIT(18 + (port))
@@ -722,18 +714,13 @@ static int p4_clk_is_enabled(struct clk_hw *hw)
 	u32 val;
 	int port;
 
-	if (clk->id == ESP32P4_CLK_LP_UART || clk->id == ESP32P4_CLK_LP_I2C ||
-	    clk->id == ESP32P4_CLK_LP_SPI || clk->id == ESP32P4_CLK_LP_EFUSE ||
-	    clk->id == ESP32P4_CLK_ANA_I2C) {
+	if (clk->id == ESP32P4_CLK_LP_EFUSE || clk->id == ESP32P4_CLK_ANA_I2C) {
 		if (!cc->lpperi)
 			return -ENODEV;
 		port = regmap_read(cc->lpperi, LP_PERI_CLOCK_EN, &val);
 		if (port)
 			return port;
 		switch (clk->id) {
-		case ESP32P4_CLK_LP_UART:  return !!(val & LP_UART_CLOCK_EN);
-		case ESP32P4_CLK_LP_I2C:   return !!(val & LP_I2C_CLOCK_EN);
-		case ESP32P4_CLK_LP_SPI:   return !!(val & LP_SPI_CLOCK_EN);
 		case ESP32P4_CLK_LP_EFUSE: return !!(val & LP_EFUSE_CLOCK_EN);
 		case ESP32P4_CLK_ANA_I2C:  return !!(val & LP_I2CMST_CLOCK_EN);
 		}
@@ -914,16 +901,10 @@ static int p4_clk_enable(struct clk_hw *hw)
 
 	/* TRM ch.12 §12.5.3 LPPERI clocks */
 	switch (clk->id) {
-	case ESP32P4_CLK_LP_UART:
-		return regmap_set_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_UART_CLOCK_EN);
-	case ESP32P4_CLK_LP_I2C:
-		return regmap_set_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_I2C_CLOCK_EN);
 	case ESP32P4_CLK_LP_EFUSE:
 		return regmap_set_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_EFUSE_CLOCK_EN);
 	case ESP32P4_CLK_ANA_I2C:
 		return regmap_set_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_I2CMST_CLOCK_EN);
-	case ESP32P4_CLK_LP_SPI:
-		return regmap_set_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_SPI_CLOCK_EN);
 	}
 
 	spin_lock_irqsave(&cc->lock, flags);
@@ -1173,21 +1154,6 @@ static void p4_clk_disable(struct clk_hw *hw)
 	int port, ret;
 
 	switch (clk->id) {
-	case ESP32P4_CLK_LP_UART:
-		ret = regmap_clear_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_UART_CLOCK_EN);
-		if (ret)
-			dev_err(cc->dev, "cannot gate LP UART clock: %d\n", ret);
-		return;
-	case ESP32P4_CLK_LP_SPI:
-		ret = regmap_clear_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_SPI_CLOCK_EN);
-		if (ret)
-			dev_err(cc->dev, "cannot gate LP SPI clock: %d\n", ret);
-		return;
-	case ESP32P4_CLK_LP_I2C:
-		ret = regmap_clear_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_I2C_CLOCK_EN);
-		if (ret)
-			dev_err(cc->dev, "cannot gate LP I2C clock: %d\n", ret);
-		return;
 	case ESP32P4_CLK_LP_EFUSE:
 		ret = regmap_clear_bits(cc->lpperi, LP_PERI_CLOCK_EN, LP_EFUSE_CLOCK_EN);
 		if (ret)
@@ -1428,8 +1394,6 @@ static unsigned long p4_clk_rate(struct clk_hw *hw, unsigned long parent_rate)
 		       (FIELD_GET(GPSPI3_HS_DIV, r) + 1) /
 		       (FIELD_GET(GPSPI3_MST_DIV, r) + 1);
 	}
-	case ESP32P4_CLK_LP_SPI:
-		return parent_rate;
 	case ESP32P4_CLK_ADC:
 		return p4_frac_field_rate(cc, parent_rate, ADC_CLK23,
 					  ADC_CLK_DIV, ADC_CLK_DIV_NUM, ADC_CLK_DIV_DEN);
@@ -2230,76 +2194,13 @@ static const struct clk_ops p4_soc_clk_ops = {
 	.recalc_rate = p4_soc_rate,
 };
 
-static u8 p4_lp_get_parent(struct clk_hw *hw)
-{
-	struct p4_clk *clk = to_p4_clk(hw);
-	u32 val = 0, sel;
-
-	if (!clk->cc->lpperi ||
-	    regmap_read(clk->cc->lpperi, LP_PERI_CLOCK_SEL, &val))
-		return 0;
-
-	if (clk->id == ESP32P4_CLK_LP_UART) {
-		sel = FIELD_GET(LP_UART_CLK_SEL, val);
-		return sel;
-	}
-	if (clk->id == ESP32P4_CLK_LP_I2C) {
-		sel = FIELD_GET(LP_I2C_CLK_SEL_MASK, val);
-		return sel;
-	}
-	return 0;
-}
-
-static int p4_lp_set_parent(struct clk_hw *hw, u8 index)
-{
-	struct p4_clk *clk = to_p4_clk(hw);
-
-	if (index >= 3)
-		return -EINVAL;
-	if (clk->id == ESP32P4_CLK_LP_UART)
-		return regmap_update_bits(clk->cc->lpperi, LP_PERI_CLOCK_SEL,
-					  LP_UART_CLK_SEL,
-					  FIELD_PREP(LP_UART_CLK_SEL, index));
-	if (clk->id == ESP32P4_CLK_LP_I2C)
-		return regmap_update_bits(clk->cc->lpperi, LP_PERI_CLOCK_SEL,
-					  LP_I2C_CLK_SEL_MASK,
-					  FIELD_PREP(LP_I2C_CLK_SEL_MASK, index));
-	return -EINVAL;
-}
-
-static const struct clk_ops p4_lp_clk_ops = {
-	.enable = p4_clk_enable,
-	.disable = p4_clk_disable,
-	.is_enabled = p4_clk_is_enabled,
-	.get_parent = p4_lp_get_parent,
-	.set_parent = p4_lp_set_parent,
-	.recalc_rate = p4_clk_rate,
-	.determine_rate = __clk_mux_determine_rate,
-};
-
 static int p4_reset(struct reset_controller_dev *rcdev, unsigned long id)
 {
 	struct p4_cc *cc = container_of(rcdev, struct p4_cc, reset);
 	unsigned long flags;
 	u32 reg, bit;
-	int ret;
 
 	switch (id) {
-	case ESP32P4_RST_LP_UART:
-		if (!cc->lpperi)
-			return -ENODEV;
-		ret = regmap_set_bits(cc->lpperi, LP_PERI_RESET_EN, LP_UART_RESET_EN);
-		return ret ?: regmap_clear_bits(cc->lpperi, LP_PERI_RESET_EN, LP_UART_RESET_EN);
-	case ESP32P4_RST_LP_SPI:
-		if (!cc->lpperi)
-			return -ENODEV;
-		ret = regmap_set_bits(cc->lpperi, LP_PERI_RESET_EN, LP_SPI_RESET_EN);
-		return ret ?: regmap_clear_bits(cc->lpperi, LP_PERI_RESET_EN, LP_SPI_RESET_EN);
-	case ESP32P4_RST_LP_I2C:
-		if (!cc->lpperi)
-			return -ENOENT;
-		ret = regmap_set_bits(cc->lpperi, LP_PERI_RESET_EN, LP_I2C_RESET_EN);
-		return ret ?: regmap_clear_bits(cc->lpperi, LP_PERI_RESET_EN, LP_I2C_RESET_EN);
 	case ESP32P4_RST_I2C0:
 		reg = HP_RST1;
 		bit = I2C0_RST;
@@ -2639,35 +2540,19 @@ static int p4_peripheral_probe(struct platform_device *pdev)
 	    !cc->lpperi)
 		return dev_err_probe(dev, -EINVAL, "missing clock register resources\n");
 
-	/* Resolve DT clock inputs: clock-names preferred, positional fallback for old DTBs. */
-	c = devm_clk_get_optional(dev, "xtal");
+	c = devm_clk_get(dev, "xtal");
 	if (IS_ERR(c))
 		return PTR_ERR(c);
-	if (!c) {
-		c = of_clk_get(dev->of_node, 0);
-		if (IS_ERR(c))
-			return PTR_ERR(c);
-	}
 	cc->xtal_hw = __clk_get_hw(c);
 
 	c = devm_clk_get_optional(dev, "rmii-ref");
 	if (IS_ERR(c))
 		return PTR_ERR(c);
-	if (!c && !of_property_present(dev->of_node, "clock-names")) {
-		c = of_clk_get(dev->of_node, 2);
-		if (IS_ERR(c))
-			c = NULL;
-	}
 	cc->rmii_ref_hw = c ? __clk_get_hw(c) : NULL;
 
 	c = devm_clk_get_optional(dev, "parlio-rx");
 	if (IS_ERR(c))
 		return PTR_ERR(c);
-	if (!c && !of_property_present(dev->of_node, "clock-names")) {
-		c = of_clk_get(dev->of_node, 3);
-		if (IS_ERR(c))
-			c = NULL;
-	}
 	cc->parlio_rx_hw = c ? __clk_get_hw(c) : NULL;
 
 	ret = p4_read_plls(pdev, cc);
@@ -2701,14 +2586,6 @@ static int p4_peripheral_probe(struct platform_device *pdev)
 	    !(readl(cc->base + CRYPTO_CLK25) & ISP_CLK_EN)) {
 		p4_update(cc, CRYPTO_CLK25, ISP_CLK_SRC, ISP_CLK_PLL240);
 		p4_update(cc, IOMUX_CLK26, ISP_CLK_DIV, FIELD_PREP(ISP_CLK_DIV, 2));
-	}
-	if (cc->lpperi) {
-		ret = regmap_update_bits(cc->lpperi, LP_PERI_CLOCK_SEL,
-				   LP_UART_CLK_SEL | LP_I2C_CLK_SEL_MASK,
-				   FIELD_PREP(LP_UART_CLK_SEL, 1) |
-				   FIELD_PREP(LP_I2C_CLK_SEL_MASK, 1));
-		if (ret)
-			return ret;
 	}
 
 	h = cc->hws;
@@ -2919,12 +2796,6 @@ static int p4_peripheral_probe(struct platform_device *pdev)
 		    h[ESP32P4_CLK_PLL_F160M]);
 	}
 	if (cc->lpperi) {
-		REG(ESP32P4_CLK_LP_I2C, "p4-lp-i2c", &p4_lp_clk_ops, 0,
-		    h[ESP32P4_CLK_LP_FAST], h[ESP32P4_CLK_XTAL_D2], h[ESP32P4_CLK_LP_PLL]);
-		REG(ESP32P4_CLK_LP_UART, "p4-lp-uart", &p4_lp_clk_ops, 0,
-		    h[ESP32P4_CLK_RC_FAST], h[ESP32P4_CLK_XTAL_D2], h[ESP32P4_CLK_LP_PLL]);
-		REG(ESP32P4_CLK_LP_SPI, "p4-lp-spi", &p4_clk_ops, 0,
-		    h[ESP32P4_CLK_LP_PERI]);
 		/* Always-on eFuse clock (shared S31/P4 nvmem driver has no clk_get). */
 		REG(ESP32P4_CLK_LP_EFUSE, "p4-lp-efuse", &p4_clk_ops, CLK_IS_CRITICAL,
 		    h[ESP32P4_CLK_LP_PERI]);
