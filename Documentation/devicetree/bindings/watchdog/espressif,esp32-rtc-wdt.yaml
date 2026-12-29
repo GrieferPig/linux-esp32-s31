@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: (GPL-2.0-only OR BSD-2-Clause)
+%YAML 1.2
+---
+$id: http://devicetree.org/schemas/watchdog/espressif,esp32-rtc-wdt.yaml#
+$schema: http://devicetree.org/meta-schemas/core.yaml#
+
+title: Espressif ESP32 RTC and low-power watchdogs
+
+maintainers:
+  - Espressif Linux Port Maintainers <linux-riscv@espressif.com>
+
+description: |
+  The ESP32-S31 RTC watchdog and ESP32-P4 low-power watchdog use the
+  slow clock in the low-power domain. They have a separate register
+  window from the timer-group watchdogs.
+
+allOf:
+  - $ref: watchdog.yaml#
+
+properties:
+  compatible:
+    enum:
+      - espressif,esp32p4-lp-wdt
+      - espressif,esp32s31-rtc-wdt
+
+  reg:
+    maxItems: 1
+
+required:
+  - compatible
+  - reg
+
+unevaluatedProperties: false
+
+examples:
+  - |
+    watchdog@20801000 {
+        compatible = "espressif,esp32s31-rtc-wdt";
+        reg = <0x20801000 0x400>;
+        timeout-sec = <30>;
+    };
