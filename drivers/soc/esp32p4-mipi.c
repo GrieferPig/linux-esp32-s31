@@ -20,16 +20,11 @@
 #include <linux/of_platform.h>
 #include <linux/platform_device.h>
 #include <linux/reset.h>
+#include <linux/soc/espressif/esp32p4-dw-gdma.h>
 #include <linux/soc/espressif/esp32p4-mipi.h>
 
 #define P4_MIPI_COMPAT			"espressif,esp32p4-mipi-fabric"
-#define P4_VDMA_CFG			0x10
-#define P4_VDMA_CHEN			0x18
 #define P4_VDMA_CH_ACTIVE		GENMASK(3, 0)
-#define P4_VDMA_EN			BIT(0)
-#define P4_VDMA_INT_EN			BIT(1)
-#define P4_VDMA_RESET			0x58
-#define P4_VDMA_RESET_REQ		BIT(0)
 
 #define P4_LDO_TIEH_SEL			GENMASK(11, 9)
 #define P4_LDO_XPD			BIT(8)
@@ -106,7 +101,7 @@ static void p4_mipi_ldo_on(struct p4_mipi_fabric *mipi)
 
 static void p4_mipi_disable(struct p4_mipi_fabric *mipi)
 {
-	writel(0, mipi->vdma + P4_VDMA_CFG);
+	writel(0, mipi->vdma + DW_GDMA_CFG0);
 	p4_mipi_update(mipi->ldo, P4_LDO_XPD, 0);
 	clk_disable_unprepare(mipi->clk);
 	mipi->enabled = false;
@@ -125,21 +120,21 @@ static int p4_mipi_get(struct p4_mipi_fabric *mipi)
 	if (ret)
 		goto unlock;
 	/* Never reset a VDMA channel left running by another owner. */
-	if (readl(mipi->vdma + P4_VDMA_CHEN) & P4_VDMA_CH_ACTIVE) {
+	if (readl(mipi->vdma + DW_GDMA_CHEN0) & P4_VDMA_CH_ACTIVE) {
 		ret = -EBUSY;
 		goto disable_clk;
 	}
 	ret = reset_control_reset(mipi->reset);
 	if (ret)
 		goto disable_clk;
-	writel(P4_VDMA_RESET_REQ, mipi->vdma + P4_VDMA_RESET);
-	ret = readl_poll_timeout(mipi->vdma + P4_VDMA_RESET, val,
-				 !(val & P4_VDMA_RESET_REQ), 1, 1000);
+	writel(DW_GDMA_RESET0_RST, mipi->vdma + DW_GDMA_RESET0);
+	ret = readl_poll_timeout(mipi->vdma + DW_GDMA_RESET0, val,
+				 !(val & DW_GDMA_RESET0_RST), 1, 1000);
 	if (ret)
 		goto disable_clk;
 
 	p4_mipi_ldo_on(mipi);
-	writel(P4_VDMA_EN | P4_VDMA_INT_EN, mipi->vdma + P4_VDMA_CFG);
+	writel(DW_GDMA_CFG0_EN | DW_GDMA_CFG0_INT_EN, mipi->vdma + DW_GDMA_CFG0);
 	mipi->enabled = true;
 incref:
 	mipi->users++;
@@ -157,7 +152,7 @@ static void p4_mipi_put(void *data)
 
 	mutex_lock(&mipi->lock);
 	if (!--mipi->users) {
-		if (readl(mipi->vdma + P4_VDMA_CHEN) & P4_VDMA_CH_ACTIVE)
+		if (readl(mipi->vdma + DW_GDMA_CHEN0) & P4_VDMA_CH_ACTIVE)
 			dev_warn(mipi->dev, "VDMA busy on last put; leaving fabric powered\n");
 		else
 			p4_mipi_disable(mipi);
