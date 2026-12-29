@@ -133,7 +133,6 @@ struct esp_i2c_variant {
 
 struct esp_i2c {
 	void __iomem *base;
-	struct clk *clk;
 	struct completion complete;
 	struct i2c_adapter adapter;
 	struct i2c_bus_recovery_info recovery;
@@ -657,11 +656,6 @@ static int s31_i2c_init_hardware(struct esp_i2c *i2c)
 	return 0;
 }
 
-static void s31_i2c_disable_clock(void *data)
-{
-	clk_disable_unprepare(data);
-}
-
 static void s31_i2c_quiesce(void *data)
 {
 	struct esp_i2c *i2c = data;
@@ -675,18 +669,12 @@ static int esp_i2c_prepare_clocked(struct device *dev, struct esp_i2c *i2c,
 				   bool require_reset)
 {
 	struct reset_control *rst;
+	struct clk *clk;
 	int ret;
 
-	i2c->clk = devm_clk_get(dev, NULL);
-	if (IS_ERR(i2c->clk))
-		return dev_err_probe(dev, PTR_ERR(i2c->clk),
-				     "failed to get controller clock\n");
-	ret = clk_prepare_enable(i2c->clk);
-	if (ret)
-		return dev_err_probe(dev, ret, "failed to enable clock\n");
-	ret = devm_add_action_or_reset(dev, s31_i2c_disable_clock, i2c->clk);
-	if (ret)
-		return ret;
+	clk = devm_clk_get_enabled(dev, NULL);
+	if (IS_ERR(clk))
+		return dev_err_probe(dev, PTR_ERR(clk), "failed to enable clock\n");
 
 	rst = require_reset ? devm_reset_control_get_exclusive(dev, NULL) :
 			      devm_reset_control_get_optional_exclusive(dev, NULL);
@@ -696,7 +684,7 @@ static int esp_i2c_prepare_clocked(struct device *dev, struct esp_i2c *i2c,
 	if (ret)
 		return dev_err_probe(dev, ret, "reset failed\n");
 
-	i2c->source_rate = clk_get_rate(i2c->clk);
+	i2c->source_rate = clk_get_rate(clk);
 	i2c->frequency = 100000;
 	device_property_read_u32(dev, "clock-frequency", &i2c->frequency);
 	return 0;
