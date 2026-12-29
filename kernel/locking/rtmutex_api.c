@@ -107,7 +107,7 @@ int __sched rt_mutex_lock_interruptible(struct rt_mutex *lock)
 EXPORT_SYMBOL_GPL(rt_mutex_lock_interruptible);
 
 /**
- * rt_mutex_lock_kthread_common - acquire with PI and native cancellation
+ * rt_mutex_lock_kthread_until_cancel - acquire with PI and native cancellation
  * @lock: mutex to acquire
  * @deadline: absolute CLOCK_MONOTONIC deadline, or KTIME_MAX for an infinite wait
  * @cancelled: optional lifetime-pinned flag for object deletion
@@ -116,9 +116,11 @@ EXPORT_SYMBOL_GPL(rt_mutex_lock_interruptible);
  * the normal PI waiter and returns -EINTR without requiring its owner to give.
  * A successful acquisition always returns ownership, including acquisition
  * racing with stop or expiry; callers must unlock before honouring cancellation.
+ * The deleter publishes cancellation with atomic_set_release() and wakes
+ * waiters with rt_mutex_wake_waiters(). Recheck the flag after acquisition.
  * Ordinary rtmutex and PI-futex callers keep their existing wait semantics.
  */
-static int __sched rt_mutex_lock_kthread_common(struct rt_mutex *lock,
+int __sched rt_mutex_lock_kthread_until_cancel(struct rt_mutex *lock,
 						ktime_t deadline,
 						const atomic_t *cancelled)
 {
@@ -168,30 +170,6 @@ failed:
 	if (ret)
 		mutex_release(&lock->dep_map, _RET_IP_);
 	return ret;
-}
-int __sched rt_mutex_lock_kthread_until(struct rt_mutex *lock, ktime_t deadline)
-{
-	return rt_mutex_lock_kthread_common(lock, deadline, NULL);
-}
-EXPORT_SYMBOL_GPL(rt_mutex_lock_kthread_until);
-
-/**
- * rt_mutex_lock_kthread_until_cancel - native wait with object cancellation
- * @lock: mutex to acquire
- * @deadline: absolute CLOCK_MONOTONIC time, or KTIME_MAX
- * @cancelled: optional flag, pinned and not reset until this call returns
- *
- * The deleter publishes atomic_set_release(cancelled, 1), then calls
- * rt_mutex_wake_waiters(). Cancellation returns -EIDRM without ownership.
- * Acquiring the mutex during cancellation still returns owned success, so a
- * caller must recheck object state and unlock before dropping its lifetime pin.
- * The flag and mutex must remain alive until every admitted call has returned.
- */
-int __sched rt_mutex_lock_kthread_until_cancel(struct rt_mutex *lock,
-					      ktime_t deadline,
-					      const atomic_t *cancelled)
-{
-	return rt_mutex_lock_kthread_common(lock, deadline, cancelled);
 }
 EXPORT_SYMBOL_GPL(rt_mutex_lock_kthread_until_cancel);
 
