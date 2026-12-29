@@ -1227,11 +1227,6 @@ static const struct esp_crypto_variant esp32p4_crypto = {
 	.num_ecdh = ARRAY_SIZE(p4_ecdh_algs),
 };
 
-static const struct esp_crypto_variant esp32p4_aes_sha = {
-	.aes = p4_aes_algs,
-	.sha = p4_sha_algs,
-};
-
 static int s31_crypto_setup(struct platform_device *pdev,
 			    struct s31_crypto_dev *dev)
 {
@@ -1413,7 +1408,6 @@ static void s31_crypto_remove(struct platform_device *pdev)
 static const struct of_device_id s31_crypto_of_match[] = {
 	{ .compatible = "espressif,esp32s31-crypto", .data = &esp32s31_crypto },
 	{ .compatible = "espressif,esp32p4-crypto", .data = &esp32p4_crypto },
-	{ .compatible = "espressif,esp32p4-aes-sha", .data = &esp32p4_aes_sha },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, s31_crypto_of_match);
@@ -1422,7 +1416,7 @@ static struct platform_driver s31_crypto_driver = {
 	.probe = s31_crypto_probe,
 	.remove = s31_crypto_remove,
 	.driver = {
-		.name = "esp32s31-crypto",
+		.name = "espressif-crypto",
 		.of_match_table = s31_crypto_of_match,
 	},
 };

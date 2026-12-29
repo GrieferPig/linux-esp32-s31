@@ -13,7 +13,6 @@ properties:
   compatible:
     enum:
       - espressif,esp32s31-crypto
-      - espressif,esp32p4-aes-sha
       - espressif,esp32p4-crypto
 
 required:
@@ -45,21 +44,6 @@ oneOf:
       - reg-names
       - dmas
       - dma-names
-  - properties:
-      compatible:
-        const: espressif,esp32p4-aes-sha
-
-      reg:
-        maxItems: 1
-        description: Combined range covering the AES and SHA register banks.
-
-      clocks:
-        maxItems: 1
-        description: Clock enabling the AES and SHA register banks and engines.
-
-    required:
-      - reg
-      - clocks
   - properties:
       compatible:
         const: espressif,esp32p4-crypto
