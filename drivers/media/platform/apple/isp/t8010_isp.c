@@ -3834,12 +3834,22 @@ static const u32 isp_s8000_torch_levels[] = { 1, 3, 5, 6 };
 /*
  * Only a board with a flash has the torch: its DT wires the flash's enable
  * (strobe-gpios). The iPads with these ISPs have no flash and no torch.
- * The A11 is in iPhones only, all with a flash, and Apple's device tree has no
- * function-torch_enable for it: the firmware's commands alone light it.
+ * The A11 and A12 iPhones have no function-torch_enable in Apple's device
+ * tree: the firmware's commands alone light it, so torch_no_gpio enables it
+ * whenever the board's camera table marks a camera with .torch = true.
  */
 static bool isp_has_torch(struct t8010_isp *isp)
 {
-	return isp->soc->torch_max && (isp->strobe || isp->soc->torch_no_gpio);
+	const struct isp_cam *cams = isp->board ? isp->board->cams : isp->soc->cams;
+	unsigned int n_cams = isp->board ? isp->board->n_cams : isp->soc->n_cams;
+	unsigned int i;
+
+	if (!isp->soc->torch_max || (!isp->strobe && !isp->soc->torch_no_gpio))
+		return false;
+	for (i = 0; i < n_cams; i++)
+		if (cams[i].torch)
+			return true;
+	return false;
 }
 
 static int isp_set_torch(struct t8010_isp *isp, u32 level)
@@ -5717,7 +5727,7 @@ static const struct isp_mode isp_t8020_front_modes[] = {
 };
 
 static const struct isp_cam isp_t8020_cams[] = {
-	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0, .torch = true,
 	  .modes = isp_t8020_rear_modes, .n_modes = ARRAY_SIZE(isp_t8020_rear_modes) },
 	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
 	  .boot_file = "apple/isp-t8020-yonkers.dat",
@@ -5872,6 +5882,8 @@ static const struct isp_soc isp_t8020 = {
 	.fw_mem_off = 0x4014,
 	/* the rear camera: 120 -> 30.01 fps, the same scene twice as bright */
 	.rate_cmds = true,
+	.torch_max = 255,
+	.torch_no_gpio = true,
 	.cams = isp_t8020_cams,
 	.n_cams = ARRAY_SIZE(isp_t8020_cams),
 	.boards = isp_t8020_boards,
