@@ -2647,9 +2647,10 @@ static int s31_wifi_probe(struct platform_device *pdev)
 	sm->band.n_bitrates = ARRAY_SIZE(sm->rates);
 	{
 		sm->band.ht_cap.ht_supported = true;
-		sm->band.ht_cap.cap = IEEE80211_HT_CAP_SGI_20;
+		sm->band.ht_cap.cap = IEEE80211_HT_CAP_SGI_20 |
+			(1 << IEEE80211_HT_CAP_RX_STBC_SHIFT);
 		sm->band.ht_cap.ampdu_factor = IEEE80211_HT_MAX_AMPDU_64K;
-		sm->band.ht_cap.ampdu_density = IEEE80211_HT_MPDU_DENSITY_4;
+		sm->band.ht_cap.ampdu_density = IEEE80211_HT_MPDU_DENSITY_2;
 		sm->band.ht_cap.mcs.rx_mask[0] = 0xff;
 		sm->band.ht_cap.mcs.rx_highest = cpu_to_le16(72);
 		sm->band.ht_cap.mcs.tx_params = IEEE80211_HT_MCS_TX_DEFINED;
@@ -2673,9 +2674,18 @@ static int s31_wifi_probe(struct platform_device *pdev)
 	{
 		sm->iftype.types_mask = BIT(NL80211_IFTYPE_STATION);
 		sm->iftype.he_cap.has_he = true;
+		sm->iftype.he_cap.he_cap_elem.mac_cap_info[0] =
+			IEEE80211_HE_MAC_CAP0_HTC_HE;
+		sm->iftype.he_cap.he_cap_elem.mac_cap_info[3] =
+			IEEE80211_HE_MAC_CAP3_MAX_AMPDU_LEN_EXP_EXT_2;
 		sm->iftype.he_cap.he_cap_elem.phy_cap_info[1] =
 			IEEE80211_HE_PHY_CAP1_DEVICE_CLASS_A |
 			IEEE80211_HE_PHY_CAP1_HE_LTF_AND_GI_FOR_HE_PPDUS_0_8US;
+		sm->iftype.he_cap.he_cap_elem.phy_cap_info[2] =
+			IEEE80211_HE_PHY_CAP2_NDP_4x_LTF_AND_3_2US |
+			IEEE80211_HE_PHY_CAP2_STBC_RX_UNDER_80MHZ;
+		sm->iftype.he_cap.he_cap_elem.phy_cap_info[3] =
+			IEEE80211_HE_PHY_CAP3_DCM_MAX_CONST_RX_BPSK;
 		/* S31 HE20 is one stream, MCS0..9. The native HE decoder accepts
 		 * indices0..9; do not artificially restrict AP downlink to MCS7. */
 		sm->iftype.he_cap.he_mcs_nss_supp.rx_mcs_80 = cpu_to_le16(0xfffd);
