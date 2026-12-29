@@ -30,10 +30,21 @@
 
 /*
  * The cameras: ADT isp sensor-type. The 6s Plus adds the rear camera's
- * optical stabiliser (ADT has-sphere, function-sphere_buck_mode GPIO 111,
- * function-focus_subdev GPIO 47), which the firmware drives; the driver does
- * not touch those lines.
+ * optical stabiliser (ADT has-sphere, function-sphere_buck_mode GPIO 111),
+ * which the firmware drives, and the lens actuator's enable (ADT
+ * function-focus_subdev GPIO 47), which must be high before the firmware
+ * boots.
  */
+/ {
+	cam_focus: regulator-cam-focus {
+		compatible = "regulator-fixed";
+		regulator-name = "cam-focus";
+		gpio = <&pinctrl_ap 47 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+	};
+};
+
 &isp {
+	focus-supply = <&cam_focus>;
 	apple,platform-id = <0x82>;
 };
