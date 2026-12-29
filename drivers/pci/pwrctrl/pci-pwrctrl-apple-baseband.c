@@ -413,6 +413,8 @@ static const struct of_device_id apple_bb_pwrctrl_of_match[] = {
 	{ .compatible = "pci17cb,300", .data = &apple_bb_mav13_data },
 	/* Qualcomm MDM9x45, iPhone 7 */
 	{ .compatible = "pci17cb,301", .data = &apple_bb_mav16_data },
+	/* Qualcomm MDM9655 ("Mav17"), iPhone 8 / 8 Plus / X Global */
+	{ .compatible = "pci17cb,302", .data = &apple_bb_mav16_data },
 	{ .compatible = "pci8086,7360", .data = &apple_bb_xmm7360_data },
 	{ .compatible = "pci8086,7480", .data = &apple_bb_xmm7480_data },
 	/* Intel XMM7560 ("ice18"), Apple A12 iPhones */
