@@ -24,6 +24,15 @@ config ESP32S31_LP_REMOTEPROC
 	  The driver also exposes the hardware LP mailbox through the Linux
 	  mailbox framework and provides /dev/s31-lp for simple 32-bit IPC.
 
+config ESP32P4_LP_REMOTEPROC
+	tristate "ESP32-P4 low-power core firmware support"
+	depends on SOC_ESP32P4
+	select MFD_SYSCON
+	help
+	  Load and control standard RISC-V ELF firmware on the ESP32-P4
+	  LP core (LP SRAM 0x50108000, 32 KiB) via the Linux remoteproc
+	  framework.
+
 config REMOTEPROC_CDEV
 	bool "Remoteproc character device interface"
 	help
