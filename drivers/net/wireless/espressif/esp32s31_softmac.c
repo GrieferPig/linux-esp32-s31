@@ -32,7 +32,7 @@ enum sm_peer_mode { SM_PEER_LEGACY, SM_PEER_HT, SM_PEER_HE };
 
 static int sm_data_tx_mcs = 9;
 module_param(sm_data_tx_mcs, int, 0644);
-#define SM_TX_AMPDU 16
+#define SM_TX_AMPDU 32
 #define SM_TX_PENDING_LIMIT S31_SOFTMAC_PENDING
 static_assert(SM_TX_PENDING_LIMIT >= SM_TX_AMPDU);
 
