@@ -42,8 +42,10 @@ static const bool sm_txq_napi = true;
 
 static const bool sm_direct_tx = true;
 
-static const unsigned int sm_data_tx_rate = 11;
-static const int sm_data_tx_mcs = 9;
+static unsigned int sm_data_tx_rate = 11;
+module_param(sm_data_tx_rate, uint, 0644);
+static int sm_data_tx_mcs = 9;
+module_param(sm_data_tx_mcs, int, 0644);
 static const bool sm_tx_amsdu = true;
 static const unsigned int sm_tx_ampdu = 16;
 
@@ -654,7 +656,7 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 		/* RX may be HT/HE aggregated. Initial QoS TX remains unaggregated
 		 * legacy OFDM; never interpret an MCS index as a legacy rate index. */
 		if (ieee80211_is_data(((struct ieee80211_hdr *)skb->data)->frame_control))
-			rate = clamp_t(unsigned int, READ_ONCE(sm_data_tx_rate), 4, 11);
+			rate = clamp_t(unsigned int, READ_ONCE(sm_data_tx_rate), 0, 11);
 		if (rate < 0 || rate >= ARRAY_SIZE(sm->rates)) {
 			sm_tx_retire_locked(sm);
 			spin_unlock_irqrestore(&sm->lock, flags);
