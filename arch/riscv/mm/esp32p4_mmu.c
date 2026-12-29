@@ -4478,11 +4478,55 @@ slow_fault:
 	need_mm_fault = (p4_pmp_perm_map_get(&ctx->perm_map, admit_slot) & need_perm) != 0;
 	raw_spin_unlock_irqrestore(&ctx->lock, flags);
 
-	if (need_mm_fault)
+	if (need_mm_fault) {
 		p4_admit_mm_txn(mm, admit_slot, P4_MMU_FLASH_XIP_SLOTS,
 				need_perm, regs->epc, regs->sp);
+		return true;
+	}
+	/*
+	 * A present VM_IO/VM_PFNMAP mapping outside PSRAM cannot be backed by
+	 * P4's PSRAM PMP table. Return false so Linux delivers SIGSEGV instead
+	 * of re-executing the faulting instruction in an infinite trap loop.
+	 */
+	{
+		struct vm_area_struct *vma;
+		bool unbackable = false;
+
+		if (mmap_read_trylock(mm)) {
+			vma = vma_lookup(mm, addr);
+			if (vma && (vma->vm_flags & (VM_IO | VM_PFNMAP)))
+				unbackable = true;
+			mmap_read_unlock(mm);
+		}
+		if (unbackable)
+			return false;
+	}
 	/* handle_page_fault() already delivered SIGSEGV/SIGBUS on error */
 	return true;
+}
+
+int phys_mem_access_prot_allowed(struct file *file, unsigned long pfn,
+				 unsigned long size, pgprot_t *vma_prot)
+{
+	unsigned long end_pfn;
+	u16 phys_page;
+
+	if (!size)
+		return 1;
+	end_pfn = pfn + DIV_ROUND_UP(size, PAGE_SIZE);
+	if (end_pfn < pfn)
+		return 0;
+
+	/* Allow /dev/mem mmap only for apertures P4's PMP can map to U-mode. */
+	if (pfn >= (P4_MMU_FLASH_XIP_START >> PAGE_SHIFT) &&
+	    end_pfn <= (P4_MMU_FLASH_XIP_END >> PAGE_SHIFT))
+		return 1;
+	while (pfn < end_pfn) {
+		if (!p4_pfn_to_psram_page(pfn, &phys_page))
+			return 0;
+		pfn++;
+	}
+	return 1;
 }
 
 /* ---- Complete M-Mode Kernel Uaccess (Software PTE Walk + COW + Atomic-Safe) ---- */
