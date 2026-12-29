@@ -1042,6 +1042,24 @@ static const struct mhi_pci_dev_info mhi_apple_mav16_info = {
 	.no_m3 = true,
 };
 
+/*
+ * Apple Mav17 (MDM9655) on the iPhone 8 / 8 Plus / X Global (D20/D21/D22):
+ * iOS's AppleBasebandPCIMAVControl maps it to MHIDeviceLegacyADPL, whose
+ * Sahara/DIAG/QMI/DUN/IP_HW0 channels and event rings match Mav13/Mav16,
+ * with a 32 MiB DART window (dart_limits 0x2000000).
+ */
+static const struct mhi_pci_dev_info mhi_apple_mav17_info = {
+	.name = "apple-mav17",
+	.fw = "apple/mav17/sbl1.mbn",
+	.config = &mhi_apple_mav13_config,
+	.bar_num = MHI_PCI_DEFAULT_BAR_NUM,
+	.dma_data_width = 32,
+	.mru_default = SZ_2K,
+	.mhi_window = SZ_32M,
+	.sideband_wake = false,
+	.no_m3 = true,
+};
+
 static const struct pci_device_id mhi_pci_id_table[] = {
 	/* Apple Mav13 (MDM9635 class), iPhone 6s */
 	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0300),
@@ -1049,6 +1067,9 @@ static const struct pci_device_id mhi_pci_id_table[] = {
 	/* Apple Mav16 (MDM9x45 class), iPhone 7 */
 	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0301),
 		.driver_data = (kernel_ulong_t) &mhi_apple_mav16_info },
+	/* Apple Mav17 (MDM9655 class), iPhone 8 / 8 Plus / X Global */
+	{ PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0302),
+		.driver_data = (kernel_ulong_t)&mhi_apple_mav17_info },
 	{PCI_DEVICE(PCI_VENDOR_ID_QCOM, 0x0116),
 		.driver_data = (kernel_ulong_t) &mhi_qcom_sa8775p_info },
 	/* Telit FN920C04 (sdx35) */
