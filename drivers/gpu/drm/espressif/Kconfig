@@ -31,3 +31,15 @@ config DRM_ESPRESSIF_RGB
 	help
 	  Unified DRM/KMS driver for the ESP32-P4 and ESP32-S31 LCD_CAM
 	  parallel RGB interface over AXI-GDMA, with DRM fbdev emulation.
+
+config DRM_ESP32S31_I80
+	tristate "ESP32-S31 LCD_CAM Intel 8080 MIPI-DBI DRM/KMS driver"
+	depends on DRM && OF && SOC_ESP32S31 && MMU && ESPRESSIF_GDMA_AXI
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_MIPI_DBI
+	select DRM_CLIENT_SELECTION
+	select DRM_FBDEV_EMULATION
+	help
+	  DRM/KMS driver for the ESP32-S31 LCD_CAM 8-bit Intel 8080 interface
+	  using drm_mipi_dbi and partial damage updates (e.g., ILI9341).
