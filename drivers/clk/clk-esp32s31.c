@@ -234,7 +234,11 @@
  */
 #define HP_CORDIC_APB_CLK_EN		BIT(0)
 #define HP_CORDIC_APB_RST_EN		BIT(1)
+#define HP_CORDIC_SYS_CLK_EN		BIT(2)
+#define HP_CORDIC_SYS_RST_EN		BIT(3)
 #define HP_CORDIC_CLK_EN		BIT(4)
+#define HP_CORDIC_CORE_RST_EN		BIT(5)
+#define HP_CORDIC_FORCE_NORST		BIT(6)
 #define HP_CORDIC_CLK_SRC_SEL		GENMASK(8, 7)
 /* S31 TRM ch.39 LCD_CAM / IDF cam_ll_enable_bus_clock(), cam_ll_reset_register(), cam_ll_enable_clk(). */
 #define HP_LCDCAM_APB_CLK_EN		BIT(0)
@@ -458,7 +462,7 @@ static const struct esp32s31_reset_desc esp32s31_resets[ESP32S31_RST_NR] = {
 		HP_BITSCRAMBLER_RST_EN, 0, ESP32S31_BANK_HP },
 	[ESP32S31_RST_ETM] = { HP_ETM_CTRL0, HP_ETM_RST_EN, 0, ESP32S31_BANK_HP },
 	[ESP32S31_RST_CORDIC] = { HP_CORDIC_CTRL0, HP_CORDIC_APB_RST_EN,
-		0, ESP32S31_BANK_HP },
+		HP_CORDIC_FORCE_NORST, ESP32S31_BANK_HP },
 	[ESP32S31_RST_PARLIO_BUS] = { HP_PARLIO_BUS_CTRL0, HP_PARLIO_BUS_RST_EN,
 		0, ESP32S31_BANK_HP },
 	[ESP32S31_RST_PARLIO_RX] = { HP_PARLIO_RX_CTRL0, HP_PARLIO_CORE_RST_EN,
@@ -1621,6 +1625,7 @@ static bool esp32s31_clk_is_critical(unsigned int id)
 	case ESP32S31_CLK_MPLL:
 	case ESP32S31_CLK_UART0:
 	case ESP32S31_CLK_SYSTIMER:
+	case ESP32S31_CLK_CORDIC:
 	case ESP32S31_CLK_CPLL:
 	case ESP32S31_CLK_BBPLL:
 	case ESP32S31_CLK_CPU:
@@ -1756,19 +1761,37 @@ static int esp32s31_register_gate(struct device *dev,
 				  u32 enable_mask, u32 reset_mask,
 				  u32 force_norst_mask)
 {
+	struct clk_init_data init = {};
 	struct esp32s31_clk *clk;
 	int ret;
 
-	ret = esp32s31_register_clk(dev, priv, id, name,
-				    ESP32S31_CLK_KIND_GENERIC, rate);
-	if (ret)
-		return ret;
+	clk = devm_kzalloc(dev, sizeof(*clk), GFP_KERNEL);
+	if (!clk)
+		return -ENOMEM;
 
-	clk = to_esp32s31_clk(priv->onecell->hws[id]);
+	init.name = name;
+	init.ops = &esp32s31_gate_ops;
+	if (esp32s31_clk_is_critical(id))
+		init.flags |= CLK_IS_CRITICAL;
+
+	/*
+	 * Populate gate register and masks before devm_clk_hw_register() so
+	 * CLK_IS_CRITICAL clocks unreset and enable the right register.
+	 */
+	clk->hw.init = &init;
+	clk->priv = priv;
+	clk->kind = ESP32S31_CLK_KIND_GENERIC;
+	clk->fixed_rate = rate;
 	clk->reg = reg;
 	clk->enable_mask = enable_mask;
 	clk->reset_mask = reset_mask;
 	clk->force_norst_mask = force_norst_mask;
+
+	ret = devm_clk_hw_register(dev, &clk->hw);
+	if (ret)
+		return ret;
+
+	priv->onecell->hws[id] = &clk->hw;
 
 	return 0;
 }
@@ -2214,10 +2237,18 @@ static int esp32s31_clk_probe(struct platform_device *pdev)
 
 	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_CORDIC, "cordic",
 				     ESP32S31_XTAL_RATE, HP_CORDIC_CTRL0,
-				     HP_CORDIC_APB_CLK_EN | HP_CORDIC_CLK_EN,
-				     HP_CORDIC_APB_RST_EN | HP_CORDIC_CLK_SRC_SEL, 0);
+				     HP_CORDIC_APB_CLK_EN |
+				     HP_CORDIC_SYS_CLK_EN |
+				     HP_CORDIC_CLK_EN,
+				     HP_CORDIC_APB_RST_EN |
+				     HP_CORDIC_SYS_RST_EN |
+				     HP_CORDIC_CORE_RST_EN |
+				     HP_CORDIC_CLK_SRC_SEL,
+				     HP_CORDIC_FORCE_NORST);
 	if (ret)
 		return ret;
+	/* Match IDF cordic_ll_reset_module_register() after CLK_IS_CRITICAL enables CORDIC. */
+	esp32s31_reset(&priv->rcdev, ESP32S31_RST_CORDIC);
 
 	ret = esp32s31_register_gate(dev, priv, ESP32S31_CLK_PARLIO_BUS, "parlio-bus",
 				     sys_rate, HP_PARLIO_BUS_CTRL0,
