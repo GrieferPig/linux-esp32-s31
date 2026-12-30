@@ -5317,6 +5317,9 @@ static int p4_futex_acquire_write_locked(struct mm_struct *mm,
 	*out_kp = ptr;
 	*out_ctx = ctx;
 	*out_flags = flags;
+	/* Locks remain held by the caller until it calls raw_spin_unlock(). */
+	__release(&p4_hw_lock);
+	__release(&ctx->lock);
 	return 0;
 }
 
@@ -5337,6 +5340,8 @@ int esp32p4_mmu_futex_atomic_op(int op, int oparg, int *oval, u32 __user *uaddr)
 	ret = p4_futex_acquire_write_locked(mm, addr, &ctx, &flags, &kp, &scratch);
 	if (ret)
 		return ret;
+	__acquire(&ctx->lock);
+	__acquire(&p4_hw_lock);
 
 	switch (op) {
 	case FUTEX_OP_SET:
@@ -5384,6 +5389,8 @@ int esp32p4_mmu_futex_cmpxchg(u32 *uval, u32 __user *uaddr, u32 oldval, u32 newv
 	ret = p4_futex_acquire_write_locked(mm, addr, &ctx, &flags, &kp, &scratch);
 	if (ret)
 		return ret;
+	__acquire(&ctx->lock);
+	__acquire(&p4_hw_lock);
 
 	asm volatile(
 		"1: lr.w %[v], (%[p])\n\t"

@@ -664,7 +664,6 @@ use_cached_plan:
 		u32 prev_map_gen = tc->cls_map_gen;
 		u32 prev_perm_gen = tc->cls_perm_gen;
 		u32 prev_hw_gen = tc->cls_hw_gen;
-		u32 prev_va_gen = tc->cls_va_resv_gen;
 		u32 hw_delta = p4_pmac_hw_gen - prev_hw_gen;
 		bool hw_ring_ok = hw_delta <= P4_HW_RING_SIZE &&
 				  (s32)(p4_hw_full_gen - prev_hw_gen) <= 0;
