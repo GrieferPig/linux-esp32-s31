@@ -52,6 +52,7 @@ SECTIONS
 		TEXT_UNLIKELY
 		. = ALIGN(PAGE_SIZE);
 		TEXT_HOT
+#ifdef CONFIG_ESP32P4_HOT_SRAM
 		*(EXCLUDE_FILE(
 			*arch/riscv/lib/memcpy.o
 			*arch/riscv/lib/memset.o
@@ -69,6 +70,9 @@ SECTIONS
 			*lib/zlib_inflate/inflate.o
 			*kernel/sched/core.o
 		) TEXT_MAIN)
+#else
+		*(TEXT_MAIN)
+#endif
 		*(.text.fixup)
 		NOINSTR_TEXT
 		*(.ref.text)
@@ -228,6 +232,7 @@ SECTIONS
 	.p4_sram.text ESP32P4_SRAM_TEXT_BASE : AT(__p4_sram_text_load - CONFIG_ESP32P4_XIP_PHYS_ADDR) {
 		__p4_sram_text_start = .;
 		*(.p4_sram.text)
+#ifdef CONFIG_ESP32P4_HOT_SRAM
 		*arch/riscv/lib/memcpy.o(TEXT_MAIN)
 		*arch/riscv/lib/memset.o(TEXT_MAIN)
 		*arch/riscv/lib/strlen.o(TEXT_MAIN)
@@ -243,6 +248,7 @@ SECTIONS
 		*lib/zlib_inflate/inffast.o(TEXT_MAIN)
 		*lib/zlib_inflate/inflate.o(TEXT_MAIN)
 		*kernel/sched/core.o(TEXT_MAIN)
+#endif
 		. = ALIGN(4);
 		__p4_sram_text_end = .;
 	}

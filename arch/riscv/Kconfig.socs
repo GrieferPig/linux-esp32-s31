@@ -132,6 +132,17 @@ config ESP32P4_XIP_PHYS_ADDR
 	# Linear NOR aperture at 0x40000000, Linux partition at offset 0x040000.
 	default 0x40040000
 
+config ESP32P4_HOT_SRAM
+	bool "Place hot ESP32-P4 MM/VFS/scheduler paths in HP L2MEM SRAM"
+	default y
+	depends on ESP32P4_XIP
+	depends on !UBSAN && !KASAN && !PROVE_LOCKING && !GCOV_KERNEL && !KCOV
+	help
+	  Copy selected latency-sensitive MM, VFS, zlib, string, and scheduler
+	  objects into the 172 KiB HP L2MEM window alongside .p4_sram.text.
+	  This is a performance optimization; code-expanding instrumentation
+	  such as PROVE_LOCKING or UBSAN overflows the DMA pool boundary.
+
 config ESP32P4_MMU
 	def_bool y
 	select SWIOTLB
