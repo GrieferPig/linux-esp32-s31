@@ -314,8 +314,10 @@ static void esp32s31_axi_config_pair(struct esp32s31_axi_chan *chan,
 	rx_conf = FIELD_PREP(ESP32S31_AXI_RX_BURST_SIZE, burst_sel) |
 		  ESP32S31_AXI_RX_DSCR_BURST_EN;
 
-	if (bitscrambler) {
-		/* IDF bitscrambler_loopback_create() uses one routed AXI pair. */
+	if (bitscrambler ||
+	    (direction == DMA_MEM_TO_MEM &&
+	     chan->request_id <= ESPRESSIF_GDMA_AXI_PERIPH_MAX)) {
+		/* Routed peripheral TX+RX on one AXI pair (bitscrambler or AES). */
 		rx_periph = chan->request_id;
 		tx_periph = chan->request_id;
 	} else if (direction == DMA_MEM_TO_MEM) {
