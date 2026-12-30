@@ -5867,8 +5867,52 @@ static const struct isp_reg_val isp_j171a_power_on[] = {
 	{ 0x1aa8004, 0x41 },
 };
 
+/*
+ * iPad Air 3 (J217, platform 0xb4):
+ * - Rear (ch 0, sensor 0x229): 0 3264x2456@30, 1 3264x1844@30,
+ *   2 1632x924@120 (binned), 3 1632x1228@60 (binned), 4 1280x720@30.
+ * - Front (ch 2, IMX314 ES2, no boot_file): 0 3856x2340@30, 1 3120x2336@30,
+ *   2 3840x2160@30, 3 3088x2320@30, 4 3088x1170@60.
+ */
+static const struct isp_mode isp_j217_rear_modes[] = {
+	{ 1280, 720, 4, 30, 192, 160, true },
+	{ 640, 360, 4, 30, 192, 160 },
+	{ 1632, 924, 2, 30, 192, 160, true },
+	{ 1632, 1228, 3, 30, 192, 160, true },
+	{ 1600, 1200, 3, 30, 192, 160 },
+	{ 1024, 768, 3, 30, 192, 160 },
+	{ 640, 480, 3, 30, 192, 160 },
+	{ 1920, 1080, 1, 30, 192, 176 },
+	{ 3264, 1844, 1, 30, 192, 176, true },
+	{ 3264, 2456, 0, 30, 192, 200, true },
+};
+
+static const struct isp_mode isp_j217_front_modes[] = {
+	{ 1280, 720, 2, 30, 192, 160 },
+	{ 640, 360, 2, 30, 192, 160 },
+	{ 1920, 1080, 2, 30, 192, 160 },
+	{ 1600, 1200, 1, 30, 192, 160 },
+	{ 1024, 768, 1, 30, 192, 160 },
+	{ 640, 480, 1, 30, 192, 160 },
+	{ 3088, 2320, 3, 30, 192, 200, true },
+	{ 3856, 2340, 0, 30, 192, 200, true },
+};
+
+static const struct isp_cam isp_j217_cams[] = {
+	{ .name = "rear", .label = "Rear camera", .ch = 0, .shutdown = 0,
+	  .modes = isp_j217_rear_modes, .n_modes = ARRAY_SIZE(isp_j217_rear_modes) },
+	{ .name = "front", .label = "Front camera", .ch = 2, .shutdown = 2, .front = true,
+	  .modes = isp_j217_front_modes, .n_modes = ARRAY_SIZE(isp_j217_front_modes) },
+};
+
 static const struct isp_board isp_t8020_boards[] = {
 	{ 0x2c, isp_j171a_cams, ARRAY_SIZE(isp_j171a_cams),	/* J171a, iPad 8 */
+	  .refclk = { 0x8200001e, 0x8200001e, 0x83000001 },
+	  .power_on = isp_j171a_power_on, .n_power_on = ARRAY_SIZE(isp_j171a_power_on),
+	  .pad_off = 0x1aa8004,
+	  .rails = isp_j171a_rails, .n_rails = ARRAY_SIZE(isp_j171a_rails),
+	  .fabric_drain = true },
+	{ 0xb4, isp_j217_cams, ARRAY_SIZE(isp_j217_cams),	/* J217, iPad Air 3 */
 	  .refclk = { 0x8200001e, 0x8200001e, 0x83000001 },
 	  .power_on = isp_j171a_power_on, .n_power_on = ARRAY_SIZE(isp_j171a_power_on),
 	  .pad_off = 0x1aa8004,
