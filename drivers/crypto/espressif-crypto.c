@@ -51,6 +51,7 @@
 #define S31_SHA_CONTINUE	0x014
 #define S31_SHA_BUSY		0x018
 #define S31_SHA_DMA_BLOCK_NUM	0x00c
+#define S31_SHA_DMA_MAX_BLOCKS	63U
 #define S31_SHA_DMA_START	0x01c
 #define S31_SHA_DMA_CONTINUE	0x020
 #define S31_SHA_H_MEM		0x040
@@ -449,17 +450,15 @@ static int s31_sha_process_dma(struct s31_sha_ctx *ctx, const u8 *data,
 	dma_cookie_t cookie;
 	unsigned int words = ctx->blocksize == SHA512_BLOCK_SIZE ? 16 : 8;
 	unsigned int len = blocks * ctx->blocksize;
+	unsigned int off = 0;
 	u32 busy;
 	int i, ret = 0;
 
-	if (!dev || !dev->sha_dma || blocks > U16_MAX)
+	if (!dev || !dev->sha_dma)
 		return -ENODEV;
 	dma = dma_map_single(dev->dev, (void *)data, len, DMA_TO_DEVICE);
 	if (dma_mapping_error(dev->dev, dma))
 		return -EIO;
-	sg_init_table(&sg, 1);
-	sg_dma_address(&sg) = dma;
-	sg_dma_len(&sg) = len;
 
 	/* The crypto engines share state, so keep the transaction contiguous. */
 	/* GDMA completion is reported from an IRQ, so do not mask it here. */
@@ -469,32 +468,48 @@ static int s31_sha_process_dma(struct s31_sha_ctx *ctx, const u8 *data,
 	if (!ctx->first)
 		for (i = 0; i < words; i++)
 			writel(ctx->state[i], sha + S31_SHA_H_MEM + i * sizeof(u32));
-	desc = dmaengine_prep_slave_sg(dev->sha_dma, &sg, 1, DMA_MEM_TO_DEV,
-				       DMA_CTRL_ACK);
-	if (!desc) {
-		ret = -EIO;
-		goto out_unlock;
+
+	while (blocks) {
+		unsigned int chunk = min(blocks, S31_SHA_DMA_MAX_BLOCKS);
+		unsigned int clen = chunk * ctx->blocksize;
+
+		sg_init_table(&sg, 1);
+		sg_dma_address(&sg) = dma + off;
+		sg_dma_len(&sg) = clen;
+		desc = dmaengine_prep_slave_sg(dev->sha_dma, &sg, 1,
+					       DMA_MEM_TO_DEV, DMA_CTRL_ACK);
+		if (!desc) {
+			ret = -EIO;
+			goto out_unlock;
+		}
+		cookie = dmaengine_submit(desc);
+		if (dma_submit_error(cookie)) {
+			ret = -EIO;
+			goto out_unlock;
+		}
+		dma_async_issue_pending(dev->sha_dma);
+		/* TRM ch.32: SHA_DMA_BLOCK_NUM_REG is 6 bits (max 63 blocks). */
+		writel(chunk, sha + S31_SHA_DMA_BLOCK_NUM);
+		writel(1, sha + (ctx->first ? S31_SHA_DMA_START :
+					      S31_SHA_DMA_CONTINUE));
+		ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy,
+						dma_async_is_tx_complete(dev->sha_dma,
+									 cookie, NULL,
+									 NULL) ==
+						DMA_COMPLETE,
+						0, 10000);
+		if (ret) {
+			dmaengine_terminate_async(dev->sha_dma);
+			goto out_unlock;
+		}
+		ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy,
+						!busy, 0, 10000);
+		if (ret)
+			goto out_unlock;
+		ctx->first = false;
+		off += clen;
+		blocks -= chunk;
 	}
-	cookie = dmaengine_submit(desc);
-	if (dma_submit_error(cookie)) {
-		ret = -EIO;
-		goto out_unlock;
-	}
-	dma_async_issue_pending(dev->sha_dma);
-	writel(blocks, sha + S31_SHA_DMA_BLOCK_NUM);
-	writel(1, sha + (ctx->first ? S31_SHA_DMA_START : S31_SHA_DMA_CONTINUE));
-	ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy,
-				       dma_async_is_tx_complete(dev->sha_dma, cookie,
-						       NULL, NULL) == DMA_COMPLETE,
-				       0, 10000);
-	if (ret) {
-		dmaengine_terminate_async(dev->sha_dma);
-		goto out_unlock;
-	}
-	ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy, !busy, 0, 10000);
-	if (ret)
-		goto out_unlock;
-	ctx->first = false;
 	for (i = 0; i < words; i++)
 		ctx->state[i] = readl(sha + S31_SHA_H_MEM + i * sizeof(u32));
 out_unlock:
@@ -506,7 +521,7 @@ out_unlock:
 static int s31_sha_process(struct s31_sha_ctx *ctx, const u8 *data,
 			   unsigned int blocks)
 {
-	if (READ_ONCE(s31_crypto) && READ_ONCE(s31_crypto)->sha_dma)
+	if (blocks >= 4 && READ_ONCE(s31_crypto) && READ_ONCE(s31_crypto)->sha_dma)
 		return s31_sha_process_dma(ctx, data, blocks);
 	return s31_sha_process_pio(ctx, data, blocks);
 }
@@ -1353,6 +1368,14 @@ static int p4_crypto_setup(struct platform_device *pdev,
 
 	/* TRM ch.28 AES, Typical AES Working Mode - AES_DMA_ENABLE must be 0. */
 	writel(0, dev->base + P4_AES_DMA_ENABLE);
+	dev->sha_dma = dma_request_chan(&pdev->dev, "sha");
+	if (IS_ERR(dev->sha_dma)) {
+		ret = PTR_ERR(dev->sha_dma);
+		dev->sha_dma = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(&pdev->dev, "SHA DMA unavailable (%d), using PIO\n", ret);
+	}
 	if (!dev->variant->rsa)
 		return 0;
 
