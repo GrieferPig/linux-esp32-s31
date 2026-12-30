@@ -359,6 +359,7 @@ static unsigned int __init p4_pmp_detect_slots(void)
 static DECLARE_BITMAP(p4_hw_installed_bm, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_hw_verified_bm, P4_MMU_USER_SLOT_CAP);
 static DECLARE_BITMAP(p4_hw_installed_writable, P4_MMU_USER_SLOT_CAP);
+static DECLARE_BITMAP(p4_hw_installed_pinned, P4_MMU_USER_SLOT_CAP);
 static u16 p4_hw_installed_phys[P4_MMU_USER_SLOT_CAP];
 static u16 p4_phys_alias_cnt[P4_MMU_LINEAR_SLOTS];
 static DECLARE_BITMAP(p4_phys_linear_clean_bm, P4_MMU_LINEAR_SLOTS);
@@ -1514,7 +1515,8 @@ static int p4_hw_user_unmap_locked_impl(u32 slot, bool skip_local_revoke)
 		if (!p4_phys_alias_cnt[phys_page])
 			clear_bit(phys_page, p4_phys_linear_clean_bm);
 	}
-	put_page(p4_resident_page(phys_page));
+	if (test_and_clear_bit(slot, p4_hw_installed_pinned))
+		put_page(p4_resident_page(phys_page));
 	return 0;
 }
 
@@ -1594,6 +1596,7 @@ static int p4_hw_user_map_impl_locked(u32 slot, u16 phys_page, bool writable,
 	struct page *page = p4_resident_page(phys_page);
 	bool already_mapped;
 	bool had_ro_alias = false;
+	bool pinned = false;
 	unsigned int s;
 	int ret;
 
@@ -1612,8 +1615,22 @@ static int p4_hw_user_map_impl_locked(u32 slot, u16 phys_page, bool writable,
 		return ret;
 
 	/* Keep the backing frame alive through an IRQ-off deferred unmap. */
-	if (!already_mapped && !get_page_unless_zero(&page_folio(page)->page))
-		return -EAGAIN;
+	if (!already_mapped) {
+		if (get_page_unless_zero(&page_folio(page)->page)) {
+			pinned = true;
+		} else if (owner_ctx &&
+			   !test_bit(slot, owner_ctx->trusted_user_bm)) {
+			/*
+			 * Non-compound tail pages from dma_alloc_noncontiguous()
+			 * mapped with remap_pfn_range()/pte_special have refcount 0;
+			 * their lifetime is owned by the VMA/driver. Do not pin or
+			 * call put_page() on unmap.
+			 */
+			pinned = false;
+		} else {
+			return -EAGAIN;
+		}
+	}
 
 	/*
 	 * TRM ch.9.3.3.1-3 System and Memory — External Memory Address Mapping
@@ -1684,6 +1701,7 @@ static int p4_hw_user_map_impl_locked(u32 slot, u16 phys_page, bool writable,
 	p4_hw_installed_phys[slot] = phys_page;
 	p4_eff_perm_ctx = NULL;
 	__set_bit(slot, p4_hw_installed_bm);
+	__assign_bit(slot, p4_hw_installed_pinned, pinned);
 	p4_hw_gen_bump_slot(slot);
 	if (phys_page < P4_MMU_LINEAR_SLOTS)
 		p4_phys_alias_cnt[phys_page]++;
@@ -1695,7 +1713,7 @@ static int p4_hw_user_map_impl_locked(u32 slot, u16 phys_page, bool writable,
 		atomic_inc(&st_ro_alias_shares);
 	return 0;
 put:
-	if (!already_mapped)
+	if (!already_mapped && pinned)
 		put_page(page);
 	return ret;
 }
