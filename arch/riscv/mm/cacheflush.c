@@ -152,9 +152,9 @@ void flush_icache_mm(struct mm_struct *mm, bool local)
 void flush_icache_pte(struct mm_struct *mm, pte_t pte)
 {
 	unsigned long pfn = pte_pfn(pte);
-	struct folio *folio;
 
 #ifdef CONFIG_ESP32S31_CACHE
+	struct folio *folio;
 	/*
 	 * ESP32-S31: the split, non-coherent SoC ICache/DCache are out of fence.i's
 	 * reach, so I-cache sync is delegated to OpenSBI. Flash XIP pages (no struct
@@ -183,10 +183,13 @@ void flush_icache_pte(struct mm_struct *mm, pte_t pte)
 	}
 
 #ifndef CONFIG_ESP32P4_MMU
-	folio = page_folio(pfn_to_page(pfn));
-	if (!test_bit(PG_dcache_clean, &folio->flags.f)) {
-		flush_icache_mm(mm, false);
-		set_bit(PG_dcache_clean, &folio->flags.f);
+	{
+		struct folio *folio = page_folio(pfn_to_page(pfn));
+
+		if (!test_bit(PG_dcache_clean, &folio->flags.f)) {
+			flush_icache_mm(mm, false);
+			set_bit(PG_dcache_clean, &folio->flags.f);
+		}
 	}
 #endif
 #endif
