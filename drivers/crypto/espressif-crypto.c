@@ -209,33 +209,29 @@ static void s31_read_words(void __iomem *base, unsigned int offset,
 	}
 }
 
-static int s31_aes_block(struct s31_aes_ctx *ctx, const u8 *src, u8 *dst,
-			 bool encrypt)
+#define S31_AES_BATCH_BLOCKS	64
+
+static int s31_aes_block_locked(void __iomem *aes, const u8 *src, u8 *dst)
 {
-	struct s31_crypto_dev *dev = READ_ONCE(s31_crypto);
-	void __iomem *aes;
-	unsigned long flags;
-	u32 state, mode;
+	u32 state;
 	int ret;
 
-	if (!dev)
-		return -ENODEV;
-	mode = (encrypt ? 0 : BIT(2)) + ctx->keylen / 8 - 2;
-	raw_spin_lock_irqsave(&dev->lock, flags);
-	aes = dev->base;
-	s31_write_words(aes, S31_AES_KEY, ctx->key, ctx->keylen);
-	writel(mode, aes + S31_AES_MODE);
 	s31_write_words(aes, S31_AES_TEXT_IN, src, AES_BLOCK_SIZE);
 	writel(1, aes + S31_AES_TRIGGER);
 	ret = readl_poll_timeout_atomic(aes + S31_AES_STATE, state,
-				       state == S31_AES_IDLE, 1, 1000);
+					state == S31_AES_IDLE, 0, 1000);
 	if (!ret)
 		s31_read_words(aes, S31_AES_TEXT_OUT, dst, AES_BLOCK_SIZE);
-	/* Keys must not survive another tenant's request in the shared engine. */
-	for (state = 0; state < AES_MAX_KEY_SIZE; state += sizeof(u32))
-		writel(0, aes + S31_AES_KEY + state);
-	raw_spin_unlock_irqrestore(&dev->lock, flags);
 	return ret;
+}
+
+static void s31_aes_scrub_key_locked(void __iomem *aes)
+{
+	unsigned int off;
+
+	/* Keys must not survive another tenant's request in the shared engine. */
+	for (off = 0; off < AES_MAX_KEY_SIZE; off += sizeof(u32))
+		writel(0, aes + S31_AES_KEY + off);
 }
 
 static int s31_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
@@ -256,44 +252,111 @@ static int s31_aes_crypt(struct skcipher_request *req, bool encrypt,
 {
 	struct s31_aes_ctx *ctx = crypto_skcipher_ctx(
 		crypto_skcipher_reqtfm(req));
+	struct s31_crypto_dev *dev = READ_ONCE(s31_crypto);
+	struct skcipher_walk walk;
 	u8 input[AES_BLOCK_SIZE], output[AES_BLOCK_SIZE], iv[AES_BLOCK_SIZE];
-	unsigned int offset, n;
-	int ret = 0;
+	void __iomem *aes;
+	unsigned long flags;
+	u32 hw_mode;
+	int ret;
 
+	if (!dev)
+		return -ENODEV;
 	if (!ctx->keylen)
 		return -ENOKEY;
 	if (mode != S31_AES_CTR && req->cryptlen & (AES_BLOCK_SIZE - 1))
 		return -EINVAL;
-	if (mode != S31_AES_ECB)
-		memcpy(iv, req->iv, AES_BLOCK_SIZE);
+	if (!req->cryptlen)
+		return 0;
 
-	for (offset = 0; offset < req->cryptlen; offset += n) {
-		n = min_t(unsigned int, AES_BLOCK_SIZE, req->cryptlen - offset);
-		scatterwalk_map_and_copy(input, req->src, offset, n, 0);
-		if (mode == S31_AES_CTR) {
-			ret = s31_aes_block(ctx, iv, output, true);
-			if (!ret) {
-				crypto_xor(output, input, n);
-				crypto_inc(iv, AES_BLOCK_SIZE);
-			}
-		} else if (mode == S31_AES_CBC && encrypt) {
-			crypto_xor(input, iv, AES_BLOCK_SIZE);
-			ret = s31_aes_block(ctx, input, output, true);
-			memcpy(iv, output, AES_BLOCK_SIZE);
-		} else if (mode == S31_AES_CBC) {
-			ret = s31_aes_block(ctx, input, output, false);
-			if (!ret)
-				crypto_xor(output, iv, AES_BLOCK_SIZE);
-			memcpy(iv, input, AES_BLOCK_SIZE);
-		} else {
-			ret = s31_aes_block(ctx, input, output, encrypt);
-		}
-		if (ret)
-			break;
-		scatterwalk_map_and_copy(output, req->dst, offset, n, 1);
-	}
+	/* CTR always runs the AES core in encrypt mode. */
+	hw_mode = ((mode == S31_AES_CTR || encrypt) ? 0 : BIT(2)) +
+		  ctx->keylen / 8 - 2;
+	aes = dev->base;
+
+	ret = skcipher_walk_virt(&walk, req, false);
+	if (ret)
+		return ret;
+
 	if (mode != S31_AES_ECB)
-		memcpy(req->iv, iv, AES_BLOCK_SIZE);
+		memcpy(iv, walk.iv, AES_BLOCK_SIZE);
+
+	while (walk.nbytes > 0) {
+		const u8 *src = walk.src.virt.addr;
+		u8 *dst = walk.dst.virt.addr;
+		unsigned int nbytes = walk.nbytes;
+		unsigned int done = 0;
+
+		while (done < nbytes) {
+			unsigned int batch = 0;
+
+			raw_spin_lock_irqsave(&dev->lock, flags);
+			s31_write_words(aes, S31_AES_KEY, ctx->key, ctx->keylen);
+			writel(hw_mode, aes + S31_AES_MODE);
+
+			while (done < nbytes && batch < S31_AES_BATCH_BLOCKS) {
+				unsigned int n = min_t(unsigned int,
+						       AES_BLOCK_SIZE,
+						       nbytes - done);
+
+				if (mode == S31_AES_CTR) {
+					ret = s31_aes_block_locked(aes, iv,
+								   output);
+					if (ret)
+						break;
+					crypto_xor_cpy(dst + done, src + done,
+						       output, n);
+					crypto_inc(iv, AES_BLOCK_SIZE);
+				} else if (n < AES_BLOCK_SIZE) {
+					break;
+				} else if (mode == S31_AES_CBC && encrypt) {
+					crypto_xor_cpy(input, src + done, iv,
+						       AES_BLOCK_SIZE);
+					ret = s31_aes_block_locked(aes, input,
+								   dst + done);
+					if (ret)
+						break;
+					memcpy(iv, dst + done, AES_BLOCK_SIZE);
+				} else if (mode == S31_AES_CBC) {
+					memcpy(input, src + done,
+					       AES_BLOCK_SIZE);
+					ret = s31_aes_block_locked(aes, input,
+								   output);
+					if (ret)
+						break;
+					crypto_xor_cpy(dst + done, output, iv,
+						       AES_BLOCK_SIZE);
+					memcpy(iv, input, AES_BLOCK_SIZE);
+				} else {
+					ret = s31_aes_block_locked(aes,
+								   src + done,
+								   dst + done);
+					if (ret)
+						break;
+				}
+				done += n;
+				batch++;
+			}
+
+			s31_aes_scrub_key_locked(aes);
+			raw_spin_unlock_irqrestore(&dev->lock, flags);
+
+			if (ret) {
+				skcipher_walk_abort(&walk);
+				goto out;
+			}
+			if (mode != S31_AES_CTR && nbytes - done < AES_BLOCK_SIZE)
+				break;
+		}
+
+		ret = skcipher_walk_done(&walk, nbytes - done);
+		if (ret)
+			goto out;
+	}
+
+	if (mode != S31_AES_ECB)
+		memcpy(walk.iv, iv, AES_BLOCK_SIZE);
+out:
 	memzero_explicit(input, sizeof(input));
 	memzero_explicit(output, sizeof(output));
 	memzero_explicit(iv, sizeof(iv));
@@ -362,7 +425,7 @@ static int s31_sha_process_pio(struct s31_sha_ctx *ctx, const u8 *data,
 				ctx->blocksize);
 		writel(1, sha + (ctx->first ? S31_SHA_START : S31_SHA_CONTINUE));
 		ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy, !busy,
-					       1, 1000);
+						0, 1000);
 		if (ret)
 			goto out;
 		ctx->first = false;
@@ -423,12 +486,12 @@ static int s31_sha_process_dma(struct s31_sha_ctx *ctx, const u8 *data,
 	ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy,
 				       dma_async_is_tx_complete(dev->sha_dma, cookie,
 						       NULL, NULL) == DMA_COMPLETE,
-				       1, 10000);
+				       0, 10000);
 	if (ret) {
 		dmaengine_terminate_async(dev->sha_dma);
 		goto out_unlock;
 	}
-	ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy, !busy, 1, 10000);
+	ret = readl_poll_timeout_atomic(sha + S31_SHA_BUSY, busy, !busy, 0, 10000);
 	if (ret)
 		goto out_unlock;
 	ctx->first = false;
