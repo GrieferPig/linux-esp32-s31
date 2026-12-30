@@ -22,3 +22,20 @@
 &aop {
 	apple,has-baseband;
 };
+
+/* Leave ISP disabled on J218 until its ADT sensor-type is verified. */
+&isp {
+	status = "disabled";
+};
+
+&dart_isp0 {
+	status = "disabled";
+};
+
+&dart_isp1 {
+	status = "disabled";
+};
+
+&dart_isp2 {
+	status = "disabled";
+};

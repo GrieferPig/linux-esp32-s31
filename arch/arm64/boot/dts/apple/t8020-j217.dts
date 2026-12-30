@@ -26,3 +26,8 @@
 &bluetooth0 {
 	brcm,board-type = "apple,nemoa";
 };
+
+/* ADT isp sensor-type */
+&isp {
+	apple,platform-id = <0xb4>;
+};

@@ -110,6 +110,22 @@
 		touch_ldo: touch-ldo {
 			regulator-name = "touch-ldo";
 		};
+
+		cam_avdd: cam-avdd {
+			regulator-name = "cam-avdd";
+		};
+
+		cam_avdd2: cam-avdd2 {
+			regulator-name = "cam-avdd2";
+		};
+
+		cam0: cam0 {
+			regulator-name = "cam0";
+		};
+
+		cam1: cam1 {
+			regulator-name = "cam1";
+		};
 	};
 };
 
@@ -410,4 +426,48 @@
 			f7 05 00 28 00 84 00 12 01 33 2a 03 ff 03 02 00 02 00 01 0c
 		];
 	};
+};
+
+/*
+ * Camera ISP (ADT /arm-io/isp, "isp,t8020"):
+ * four SMC LDO rails (rLDb, rLDd, rLDi, rLDh), two sensor reference clock
+ * pads (GPIOs 174 and 195), and rear/front shutdown lines (GPIOs 161, 173).
+ * Each board sets apple,platform-id from its ADT sensor-type.
+ */
+&pinctrl_ap {
+	isp_refclk_gpio: isp-refclk-gpio-pins {
+		pinmux = <APPLE_PINMUX(174, 0)>,
+			 <APPLE_PINMUX(195, 0)>;
+	};
+
+	isp_refclk_f1: isp-refclk-f1-pins {
+		pinmux = <APPLE_PINMUX(174, 1)>,
+			 <APPLE_PINMUX(195, 1)>;
+	};
+};
+
+&dart_isp0 {
+	status = "okay";
+};
+
+&dart_isp1 {
+	status = "okay";
+};
+
+&dart_isp2 {
+	status = "okay";
+};
+
+&isp {
+	pinctrl-names = "default", "func1";
+	pinctrl-0 = <&isp_refclk_gpio>;
+	pinctrl-1 = <&isp_refclk_f1>;
+	cam-avdd-supply = <&cam_avdd>;
+	cam-avdd2-supply = <&cam_avdd2>;
+	cam0-supply = <&cam0>;
+	cam1-supply = <&cam1>;
+	rear-shutdown-gpios = <&pinctrl_ap 161 GPIO_ACTIVE_HIGH>;
+	front-shutdown-gpios = <&pinctrl_ap 173 GPIO_ACTIVE_HIGH>;
+	firmware-name = "apple/isp-t8020-j2x.bin";
+	status = "okay";
 };
