@@ -34,6 +34,8 @@ enum sm_peer_mode { SM_PEER_LEGACY, SM_PEER_HT, SM_PEER_HE };
 
 static int sm_data_tx_mcs = 9;
 module_param(sm_data_tx_mcs, int, 0644);
+MODULE_PARM_DESC(sm_data_tx_mcs,
+		 "TX MCS index 0..9 for new BA sessions and non-AMPDU HT frames");
 #define SM_TX_AMPDU 32
 #define SM_TX_PENDING_LIMIT S31_SOFTMAC_PENDING
 static_assert(SM_TX_PENDING_LIMIT >= SM_TX_AMPDU);
@@ -168,6 +170,8 @@ struct s31_sm {
 	/* Replay identity, owned only by mac80211's serialized interface hooks. */
 	struct ieee80211_vif *vif;
 	bool tx_ba_requested, tx_ba_operational, tx_native_peer, tx_ba_flushing;
+	bool tx_ba_he;
+	u8 tx_ba_mcs;
 
 	u8 channel;
 	int tx_power;
@@ -637,15 +641,13 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 		    ieee80211_is_data(((struct ieee80211_hdr *)skb->data)->frame_control) &&
 		    !is_multicast_ether_addr(((struct ieee80211_hdr *)skb->data)->addr1)) {
 			header.reserved[0] = 1;
-			header.rate_index = min(sm_data_tx_mcs, 7);
+			header.rate_index = clamp_t(int, READ_ONCE(sm_data_tx_mcs), 0, 7);
 		}
 		if (header.reserved[0] &&
-		    (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_AMPDU))
+		    (IEEE80211_SKB_CB(skb)->flags & IEEE80211_TX_CTL_AMPDU)) {
 			header.reserved[1] = 1;
-		if (header.reserved[1] &&
-		    (unsigned long)IEEE80211_SKB_CB(skb)->rate_driver_data[1] == SM_PEER_HE) {
-			header.reserved[0] = 2;
-			header.rate_index = sm_data_tx_mcs;
+			header.reserved[0] = READ_ONCE(sm->tx_ba_he) ? 2 : 1;
+			header.rate_index = READ_ONCE(sm->tx_ba_mcs);
 		}
 		header.reserved[2] = (unsigned long)IEEE80211_SKB_CB(skb)->rate_driver_data[0];
 		ret = esp32s31_radio_softmac_send_skb(&header, skb);
@@ -1484,6 +1486,8 @@ static int sm_start(struct ieee80211_hw *hw)
 	eth_zero_addr(sm->tx_peer_mac);
 	sm->tx_ba_requested = sm->tx_ba_operational = sm->tx_native_peer = false;
 	sm->tx_ba_flushing = false;
+	sm->tx_ba_he = false;
+	sm->tx_ba_mcs = 0;
 
 	memcpy(ctl.mac, hw->wiphy->perm_addr, ETH_ALEN);
 	ctl.channel = sm->channel ?: 1;
@@ -2294,16 +2298,22 @@ static noinline int sm_tx_ba_action_locked(struct s31_sm *sm, struct ieee80211_v
 		if (!sm->tx_ba_requested || !ether_addr_equal(sm->tx_peer_mac, p->sta->addr))
 			return -EOPNOTSUPP;
 		if (!sm->tx_native_peer) {
+			int mcs = clamp_t(int, READ_ONCE(sm_data_tx_mcs), 0,
+					  mode == SM_PEER_HE ? 9 : 7);
+
 			c.operation = S31_WIFI_SOFTMAC_TX_PEER_ADD;
 			c.offset = vif->type == NL80211_IFTYPE_AP ? p->sta->aid : vif->cfg.aid;
-			c.field = mode == SM_PEER_HE ? sm_data_tx_mcs : min(sm_data_tx_mcs, 7);
+			c.field = mcs;
 			c.total = p->sta->deflink.ht_cap.ampdu_factor;
 			c.length = p->sta->deflink.ht_cap.ampdu_density;
 			c.dtim_period = SM_TX_AMPDU;
 			c.hidden = mode == SM_PEER_HE;
 			ret = esp32s31_radio_wifi_control(&c);
-			if (!ret)
+			if (!ret) {
 				sm->tx_native_peer = true;
+				WRITE_ONCE(sm->tx_ba_mcs, mcs);
+				WRITE_ONCE(sm->tx_ba_he, mode == SM_PEER_HE);
+			}
 		}
 		if (!ret) ret = IEEE80211_AMPDU_TX_START_IMMEDIATE;
 		break;
@@ -2419,6 +2429,8 @@ static int sm_sta_remove_locked(struct ieee80211_hw *hw,
 		spin_lock_irqsave(&sm->lock, flags);
 		sm->tx_native_peer = false;
 		sm->tx_ba_requested = false;
+		sm->tx_ba_he = false;
+		sm->tx_ba_mcs = 0;
 		eth_zero_addr(sm->tx_peer_mac);
 		spin_unlock_irqrestore(&sm->lock, flags);
 	}
