@@ -36,7 +36,13 @@
  * RSA uses the common MPI registers (TRM ch.31). ECC layout and
  * clock setup differ by SoC. The SHA DMA path is for S31.
  */
+#define P4_AES_IV_MEM		0x050
 #define P4_AES_DMA_ENABLE	0x090
+#define P4_AES_BLOCK_MODE	0x094
+#define P4_AES_BLOCK_NUM	0x098
+#define P4_AES_INC_SEL		0x09c
+#define P4_AES_DMA_EXIT		0x0b8
+#define P4_AES_STATE_WORK	1
 #define S31_AES_KEY		0x000
 #define S31_AES_TEXT_IN		0x020
 #define S31_AES_TEXT_OUT	0x030
@@ -134,6 +140,7 @@ struct s31_crypto_dev {
 	void __iomem *rsa;
 	void __iomem *ecc;
 	struct dma_chan *sha_dma;
+	struct dma_chan *aes_dma;
 	raw_spinlock_t lock;
 };
 
@@ -248,6 +255,119 @@ static int s31_aes_setkey(struct crypto_skcipher *tfm, const u8 *key,
 	return 0;
 }
 
+static void p4_aes_ctr_add(u8 *iv, u64 blocks)
+{
+	u64 lo = get_unaligned_be64(iv + 8);
+	u64 hi = get_unaligned_be64(iv);
+	u64 nlo = lo + blocks;
+
+	if (nlo < lo)
+		hi++;
+	put_unaligned_be64(hi, iv);
+	put_unaligned_be64(nlo, iv + 8);
+}
+
+static int p4_aes_crypt_dma(struct s31_crypto_dev *dev,
+			    const struct s31_aes_ctx *ctx, const u8 *src,
+			    u8 *dst, unsigned int len, u8 *iv, bool encrypt,
+			    enum s31_aes_mode mode, u32 hw_mode)
+{
+	struct dma_async_tx_descriptor *desc;
+	void __iomem *aes = dev->base;
+	dma_addr_t src_dma, dst_dma;
+	dma_cookie_t cookie;
+	u8 next_iv[AES_BLOCK_SIZE];
+	unsigned int blocks = len / AES_BLOCK_SIZE;
+	bool inplace = src == dst;
+	u32 block_mode, state;
+	int ret;
+
+	if (mode == S31_AES_CBC && !encrypt)
+		memcpy(next_iv, src + len - AES_BLOCK_SIZE, AES_BLOCK_SIZE);
+
+	if (inplace) {
+		src_dma = dma_map_single(dev->dev, dst, len, DMA_BIDIRECTIONAL);
+		if (dma_mapping_error(dev->dev, src_dma))
+			return -EIO;
+		dst_dma = src_dma;
+	} else {
+		src_dma = dma_map_single(dev->dev, (void *)src, len,
+					 DMA_TO_DEVICE);
+		if (dma_mapping_error(dev->dev, src_dma))
+			return -EIO;
+		dst_dma = dma_map_single(dev->dev, dst, len, DMA_FROM_DEVICE);
+		if (dma_mapping_error(dev->dev, dst_dma)) {
+			dma_unmap_single(dev->dev, src_dma, len, DMA_TO_DEVICE);
+			return -EIO;
+		}
+	}
+
+	block_mode = mode == S31_AES_ECB ? 0 : (mode == S31_AES_CBC ? 1 : 3);
+
+	/* GDMA completion is reported from an IRQ, so do not mask it here. */
+	raw_spin_lock(&dev->lock);
+	s31_write_words(aes, S31_AES_KEY, ctx->key, ctx->keylen);
+	writel(hw_mode, aes + S31_AES_MODE);
+	writel(1, aes + P4_AES_DMA_ENABLE);
+	writel(block_mode, aes + P4_AES_BLOCK_MODE);
+	writel(blocks, aes + P4_AES_BLOCK_NUM);
+	if (mode == S31_AES_CTR)
+		writel(1, aes + P4_AES_INC_SEL);
+	if (mode != S31_AES_ECB)
+		s31_write_words(aes, P4_AES_IV_MEM, iv, AES_BLOCK_SIZE);
+
+	desc = dmaengine_prep_dma_memcpy(dev->aes_dma, dst_dma, src_dma, len,
+					 DMA_CTRL_ACK);
+	if (!desc) {
+		ret = -EIO;
+		goto out_reset;
+	}
+	cookie = dmaengine_submit(desc);
+	if (dma_submit_error(cookie)) {
+		ret = -EIO;
+		goto out_reset;
+	}
+	dma_async_issue_pending(dev->aes_dma);
+	writel(1, aes + S31_AES_TRIGGER);
+
+	ret = readl_poll_timeout_atomic(aes + S31_AES_STATE, state,
+					dma_async_is_tx_complete(dev->aes_dma,
+								 cookie, NULL,
+								 NULL) ==
+					DMA_COMPLETE,
+					0, 50000);
+	if (ret) {
+		dmaengine_terminate_async(dev->aes_dma);
+		goto out_reset;
+	}
+	ret = readl_poll_timeout_atomic(aes + S31_AES_STATE, state,
+					state != P4_AES_STATE_WORK, 0, 10000);
+out_reset:
+	writel(1, aes + P4_AES_DMA_EXIT);
+	readl_poll_timeout_atomic(aes + S31_AES_STATE, state,
+				  state == S31_AES_IDLE, 0, 10000);
+	writel(0, aes + P4_AES_DMA_ENABLE);
+	s31_aes_scrub_key_locked(aes);
+	raw_spin_unlock(&dev->lock);
+
+	if (inplace) {
+		dma_unmap_single(dev->dev, dst_dma, len, DMA_BIDIRECTIONAL);
+	} else {
+		dma_unmap_single(dev->dev, dst_dma, len, DMA_FROM_DEVICE);
+		dma_unmap_single(dev->dev, src_dma, len, DMA_TO_DEVICE);
+	}
+
+	if (!ret) {
+		if (mode == S31_AES_CBC)
+			memcpy(iv, encrypt ? dst + len - AES_BLOCK_SIZE : next_iv,
+			       AES_BLOCK_SIZE);
+		else if (mode == S31_AES_CTR)
+			p4_aes_ctr_add(iv, blocks);
+	}
+	memzero_explicit(next_iv, sizeof(next_iv));
+	return ret;
+}
+
 static int s31_aes_crypt(struct skcipher_request *req, bool encrypt,
 			 enum s31_aes_mode mode)
 {
@@ -287,6 +407,20 @@ static int s31_aes_crypt(struct skcipher_request *req, bool encrypt,
 		u8 *dst = walk.dst.virt.addr;
 		unsigned int nbytes = walk.nbytes;
 		unsigned int done = 0;
+
+		if (dev->aes_dma && nbytes >= 4 * AES_BLOCK_SIZE &&
+		    IS_ALIGNED((unsigned long)src, 4) &&
+		    IS_ALIGNED((unsigned long)dst, 4)) {
+			unsigned int dlen = round_down(nbytes, AES_BLOCK_SIZE);
+
+			ret = p4_aes_crypt_dma(dev, ctx, src, dst, dlen, iv,
+					       encrypt, mode, hw_mode);
+			if (ret) {
+				skcipher_walk_abort(&walk);
+				goto out;
+			}
+			done = dlen;
+		}
 
 		while (done < nbytes) {
 			unsigned int batch = 0;
@@ -1325,6 +1459,14 @@ static int s31_crypto_setup(struct platform_device *pdev,
 			return ret;
 		dev_warn(&pdev->dev, "SHA DMA unavailable (%d), using PIO\n", ret);
 	}
+	dev->aes_dma = dma_request_chan(&pdev->dev, "aes");
+	if (IS_ERR(dev->aes_dma)) {
+		ret = PTR_ERR(dev->aes_dma);
+		dev->aes_dma = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(&pdev->dev, "AES DMA unavailable (%d), using PIO\n", ret);
+	}
 	value = readl(clkrst);
 	writel(value | S31_CRYPTO_SYS_CLK | S31_CRYPTO_AES_CLK |
 	       S31_CRYPTO_SHA_CLK | S31_CRYPTO_RSA_CLK | S31_CRYPTO_ECC_CLK,
@@ -1375,6 +1517,14 @@ static int p4_crypto_setup(struct platform_device *pdev,
 		if (ret == -EPROBE_DEFER)
 			return ret;
 		dev_warn(&pdev->dev, "SHA DMA unavailable (%d), using PIO\n", ret);
+	}
+	dev->aes_dma = dma_request_chan(&pdev->dev, "aes");
+	if (IS_ERR(dev->aes_dma)) {
+		ret = PTR_ERR(dev->aes_dma);
+		dev->aes_dma = NULL;
+		if (ret == -EPROBE_DEFER)
+			return ret;
+		dev_warn(&pdev->dev, "AES DMA unavailable (%d), using PIO\n", ret);
 	}
 	if (!dev->variant->rsa)
 		return 0;
@@ -1450,11 +1600,14 @@ static int s31_crypto_probe(struct platform_device *pdev)
 	}
 	platform_set_drvdata(pdev, dev);
 	if (variant->rsa)
-		dev_info(&pdev->dev, "AES PIO, SHA %s, RSA/MPI and %s providers registered\n",
+		dev_info(&pdev->dev, "AES %s, SHA %s, RSA/MPI and %s providers registered\n",
+			 dev->aes_dma ? "DMA" : "PIO",
 			 dev->sha_dma ? "DMA" : "PIO",
 			 variant->num_ecdh > 1 ? "P-256/P-384 ECDH" : "P-256 ECDH");
 	else
-		dev_info(&pdev->dev, "AES and SHA PIO providers registered\n");
+		dev_info(&pdev->dev, "AES %s and SHA %s providers registered\n",
+			 dev->aes_dma ? "DMA" : "PIO",
+			 dev->sha_dma ? "DMA" : "PIO");
 	return 0;
 
 unregister_kpps:
@@ -1468,6 +1621,8 @@ unregister_aes:
 clear_device:
 	WRITE_ONCE(s31_crypto, NULL);
 release_dma:
+	if (dev->aes_dma)
+		dma_release_channel(dev->aes_dma);
 	if (dev->sha_dma)
 		dma_release_channel(dev->sha_dma);
 	return ret;
@@ -1487,6 +1642,8 @@ static void s31_crypto_remove(struct platform_device *pdev)
 	crypto_unregister_shashes(variant->sha, ARRAY_SIZE(s31_sha_algs));
 	crypto_unregister_skciphers(variant->aes, ARRAY_SIZE(s31_aes_algs));
 	WRITE_ONCE(s31_crypto, NULL);
+	if (dev->aes_dma)
+		dma_release_channel(dev->aes_dma);
 	if (dev->sha_dma)
 		dma_release_channel(dev->sha_dma);
 }
