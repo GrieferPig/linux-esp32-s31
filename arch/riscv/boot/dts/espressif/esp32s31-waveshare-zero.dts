@@ -20,7 +20,7 @@
 		 * and the sole serial console.
 		 */
 		stdout-path = "usbserial0:115200n8";
-		bootargs = "earlycon console=tty0 console=ttyGS0,115200n8 rootfstype=squashfs ro irqaffinity=1 esp32s31_idle=wfi";
+		bootargs = "earlycon console=tty0 console=ttyGS0,115200n8 rootfstype=squashfs ro irqaffinity=1 esp32s31_idle=wfi uio_pdrv_genirq.of_id=espressif,esp32s31-cordic";
 	};
 };
 
