@@ -282,9 +282,9 @@ static int apple_hsic_bb_hub_control(struct usb_hcd *hcd, u16 typeReq,
 		phy_sts = readl(bb->phy + HSIC_PHY_STS);
 		spin_unlock_irqrestore(&ehci->lock, flags);
 
-		dev_info_ratelimited(bb->dev,
-				     "port reset start: before=%#010x after=%#010x phy_sts=%#x\n",
-				     before, after, phy_sts);
+		dev_dbg(bb->dev,
+			"port reset start: before=%#010x after=%#010x phy_sts=%#x\n",
+			before, after, phy_sts);
 		return 0;
 	}
 
@@ -313,9 +313,9 @@ static int apple_hsic_bb_hub_control(struct usb_hcd *hcd, u16 typeReq,
 			phy_sts = readl(bb->phy + HSIC_PHY_STS);
 			spin_unlock_irqrestore(&ehci->lock, flags);
 
-			dev_info_ratelimited(bb->dev,
-					     "port reset end: before=%#010x hs=%d after=%#010x phy_sts=%#x\n",
-					     before, hs_ret, after, phy_sts);
+			dev_dbg(bb->dev,
+				"port reset end: before=%#010x hs=%d after=%#010x phy_sts=%#x\n",
+				before, hs_ret, after, phy_sts);
 			reset_completed = true;
 		} else {
 			spin_unlock_irqrestore(&ehci->lock, flags);
@@ -681,6 +681,8 @@ static int apple_hsic_bb_probe(struct platform_device *pdev)
 	if (ret)
 		return ret;
 
+	platform_set_drvdata(pdev, hcd);
+
 	bb = hcd_to_bb(hcd);
 	bb->dev = dev;
 	bb->hcd = hcd;
@@ -794,15 +796,15 @@ static int apple_hsic_bb_probe(struct platform_device *pdev)
 		return ret;
 	}
 
-	dev_info(dev,
-		 "initial regs: usb_ctl=%#010x,%#010x hsic_phy=%#010x,%#010x,%#010x,%#010x insn08=%#010x\n",
-		 readl(bb->ctl + USB_CTL_CLK),
-		 readl(bb->ctl + USB_CTL_CFG_INCR),
-		 readl(bb->phy + HSIC_PHY_CTRL),
-		 readl(bb->phy + HSIC_PHY_STS),
-		 readl(bb->phy + HSIC_PHY_CFG),
-		 readl(bb->phy + 0x0c),
-		 readl(bb->ehci + EHCI_SYNOPSYS_INSNREG08));
+	dev_dbg(dev,
+		"initial regs: usb_ctl=%#010x,%#010x hsic_phy=%#010x,%#010x,%#010x,%#010x insn08=%#010x\n",
+		readl(bb->ctl + USB_CTL_CLK),
+		readl(bb->ctl + USB_CTL_CFG_INCR),
+		readl(bb->phy + HSIC_PHY_CTRL),
+		readl(bb->phy + HSIC_PHY_STS),
+		readl(bb->phy + HSIC_PHY_CFG),
+		readl(bb->phy + 0x0c),
+		readl(bb->ehci + EHCI_SYNOPSYS_INSNREG08));
 
 	bb->device_ready_irq = gpiod_to_irq(bb->device_ready);
 	if (bb->device_ready_irq > 0) {
