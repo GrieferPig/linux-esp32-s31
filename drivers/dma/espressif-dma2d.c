@@ -814,6 +814,8 @@ static irqreturn_t esp_dma2d_irq(int irq, void *data)
 	if (esp_dma2d_stop(chan)) {
 		dev_err_ratelimited(chan->vc.chan.device->dev,
 				    "channel %d did not quiesce\n", chan->vc.chan.chan_id);
+		writel(U32_MAX, chan->tx + D2D_INT_CLR);
+		writel(U32_MAX, chan->rx + D2D_INT_CLR);
 		goto unlock;
 	}
 
