@@ -702,6 +702,8 @@
 				 <&periphclk ESP32P4_CLK_RSA>,
 				 <&periphclk ESP32P4_CLK_ECC>;
 			clock-names = "aes-sha", "rsa", "ecc";
+			dmas = <&axi_dma 0 5>, <&axi_dma 1 4>;
+			dma-names = "sha", "aes";
 			status = "disabled";
 		};
 
