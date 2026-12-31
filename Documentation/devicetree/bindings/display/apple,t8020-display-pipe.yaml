@@ -21,18 +21,27 @@ properties:
     const: apple,t8020-display-pipe
 
   reg:
+    minItems: 2
     items:
       - description: the block's read view
       - description: its write view
+      - description: the DisplayPort transmitter registers (eDP panels)
 
   reg-names:
+    minItems: 2
     items:
       - const: read
       - const: write
+      - const: dptx
+
+  interrupts:
+    maxItems: 1
+    description: The frame interrupt (used with eDP panels).
 
   power-domains:
     minItems: 1
     maxItems: 8
+    description: Display pipe power domains, including dp for eDP panels.
 
   power-domain-names:
     minItems: 1
