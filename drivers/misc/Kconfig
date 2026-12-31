@@ -661,12 +661,13 @@ source "drivers/misc/mchp_pci1xxxx/Kconfig"
 source "drivers/misc/keba/Kconfig"
 source "drivers/misc/amd-sbi/Kconfig"
 source "drivers/misc/rp1/Kconfig"
-config ESP32P4_PARLIO
-	tristate "Espressif ESP32-P4 parallel I/O controller"
-	depends on OF && DMA_ENGINE && COMMON_CLK
-	depends on RISCV || COMPILE_TEST
+config ESPRESSIF_PARLIO
+	tristate "Espressif ESP32-P4 / ESP32-S31 parallel I/O controller"
+	depends on (SOC_ESP32P4 || SOC_ESP32S31 || COMPILE_TEST)
+	depends on OF && DMA_ENGINE && COMMON_CLK && RESET_CONTROLLER
 	help
-	  Expose the ESP32-P4 parallel I/O controller as a framed DMA device.
+	  Expose the Espressif parallel I/O controller on ESP32-P4 and
+	  ESP32-S31 as a framed DMA device.
 
 config ESP32S31_BITSCRAMBLER
 	tristate "ESP32-S31 BitScrambler"
@@ -681,13 +682,6 @@ config ESP32S31_ETM
 	help
 	  Route timer compare events to GPIO tasks using the ESP32-S31
 	  Event Task Matrix. Routes can be set in DT or through a misc device.
-
-config ESP32S31_PARLIO
-	tristate "Espressif ESP32-S31 parallel I/O controller"
-	depends on SOC_ESP32S31 && OF && DMA_ENGINE && COMMON_CLK
-	depends on RESET_CONTROLLER
-	help
-	  Expose the ESP32-S31 parallel I/O controller as a framed DMA device.
 
 config ESP32S31_CORDIC
 	tristate "Espressif ESP32-S31 CORDIC accelerator"
