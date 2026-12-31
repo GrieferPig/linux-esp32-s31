@@ -48,32 +48,22 @@ static void dwc2_set_his_params(struct dwc2_hsotg *hsotg)
 	p->power_down = DWC2_POWER_DOWN_PARAM_NONE;
 }
 
+static void dwc2_set_espressif_utmi_params(struct dwc2_core_params *p)
+{
+	p->phy_type = DWC2_PHY_TYPE_PARAM_UTMI;
+	p->phy_utmi_width = 16;
+	p->host_dma = true;
+	p->power_down = DWC2_POWER_DOWN_PARAM_NONE;
+	p->ahbcfg = GAHBCFG_HBSTLEN_SINGLE << GAHBCFG_HBSTLEN_SHIFT;
+	p->host_rx_fifo_size = 512;
+}
+
 static void dwc2_set_esp32s31_params(struct dwc2_hsotg *hsotg)
 {
 	struct dwc2_core_params *p = &hsotg->params;
 
-	p->phy_type = DWC2_PHY_TYPE_PARAM_UTMI;
-	p->phy_utmi_width = 16;
-	p->host_dma = true;
-	/*
-	 * The core advertises partial power-down, but the S31 UTMI wrapper does
-	 * not latch HPRT0.SUSP through that sequence.  The generic restore path
-	 * then leaves a level interrupt asserted.  Keep the host controller and
-	 * PHY context live for bus-level suspend.  The S31 platform PM callback
-	 * performs a full PHY/controller reset when suspend-to-RAM powers down the
-	 * HP logic domains.
-	 */
-	p->power_down = DWC2_POWER_DOWN_PARAM_NONE;
-	/* PCGCCTL clock gating also loses the wrapper's forced-host state. */
+	dwc2_set_espressif_utmi_params(p);
 	p->no_clock_gating = true;
-	/* ESP-IDF uses SINGLE transfers when enabling this DWC2 AHB master. */
-	p->ahbcfg = GAHBCFG_HBSTLEN_SINGLE << GAHBCFG_HBSTLEN_SHIFT;
-	/*
-	 * S31 implements 896 FIFO words.  The generic DWC2 minimum assumes
-	 * enough RAM for two maximum packets plus high-bandwidth periodic
-	 * traffic and would otherwise program 1556 words past the SRAM end.
-	 */
-	p->host_rx_fifo_size = 512;
 	p->host_nperio_tx_fifo_size = 128;
 	p->host_perio_tx_fifo_size = 256;
 }
@@ -82,22 +72,7 @@ static void dwc2_set_esp32p4_params(struct dwc2_hsotg *hsotg)
 {
 	struct dwc2_core_params *p = &hsotg->params;
 
-	p->phy_type = DWC2_PHY_TYPE_PARAM_UTMI;
-	p->phy_utmi_width = 16;
-	p->host_dma = true;
-	/* TRM ch.54 USB 2.0 High-Speed OTG: scatter/gather DMA. */
-	p->dma_desc_enable = true;
-	p->host_ddma_no_sof = true;
-	/*
-	 * TRM v1.3 ch.47, USB 2.0 High-Speed OTG. After partial power
-	 * down, GINTSTS.CURMODE reports device mode during host resume.
-	 * Keep HPRT0 bus suspend and use the DWC2 clock-gating path.
-	 */
-	p->power_down = DWC2_POWER_DOWN_PARAM_NONE;
-	/* SINGLE is the AHB burst used by the P4 IDF USB host. */
-	p->ahbcfg = GAHBCFG_HBSTLEN_SINGLE << GAHBCFG_HBSTLEN_SHIFT;
-	/* TRM ch.54 USB 2.0 High-Speed OTG - the 896-word FIFO RAM. */
-	p->host_rx_fifo_size = 512;
+	dwc2_set_espressif_utmi_params(p);
 	p->host_nperio_tx_fifo_size = 256;
 	p->host_perio_tx_fifo_size = 128;
 }
