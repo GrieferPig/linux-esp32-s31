@@ -588,7 +588,7 @@
 		};
 
 		usbhs: usb@50000000 {
-			compatible = "espressif,esp32p4-dwc2";
+			compatible = "espressif,esp32p4-dwc2", "snps,dwc2";
 			reg = <0x50000000 0x1000>;
 			clocks = <&periphclk ESP32P4_CLK_USBHS>;
 			clock-names = "otg";
@@ -618,7 +618,7 @@
 		};
 
 		usbfs: usb@50040000 {
-			compatible = "espressif,esp32p4-fs-dwc2";
+			compatible = "espressif,esp32p4-fs-dwc2", "snps,dwc2";
 			reg = <0x50040000 0x1000>;
 			interrupt-parent = <&{/soc/interrupt-controller@20800000}>;
 			interrupts = <103 4>;
