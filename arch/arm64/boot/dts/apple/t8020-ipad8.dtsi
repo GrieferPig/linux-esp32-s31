@@ -36,62 +36,16 @@
 / {
 	aliases {
 		bluetooth0 = &bluetooth;
-		wifi0 = &wifi0;
-	};
-
-	wlan_vdd: regulator-wlan-vdd {
-		compatible = "regulator-fixed";
-		regulator-name = "wlan-vdd";
-		gpio = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
-		enable-active-high;
-		off-on-delay-us = <2500>;
 	};
 };
 
-&pcie0 {
-	iommu-map = <0x100 &dart_apcie2 0 1>;
-	iommu-map-mask = <0xff00>;
-	pinctrl-0 = <&wifi_clkreq>;
-	pinctrl-names = "default";
-	status = "okay";
-
-	port02: pci@2,0 {
-		device_type = "pci";
-		reg = <0x1000 0x0 0x0 0x0 0x0>;
-		bus-range = <1 1>;
-		max-link-speed = <1>;
-		reset-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_LOW>;
-
-		#address-cells = <3>;
-		#size-cells = <2>;
-		ranges;
-
-		interrupt-controller;
-		#interrupt-cells = <1>;
-		interrupt-map-mask = <0 0 0 7>;
-		interrupt-map = <0 0 0 1 &port02 0 0 0 0>,
-				<0 0 0 2 &port02 0 0 0 1>,
-				<0 0 0 3 &port02 0 0 0 2>,
-				<0 0 0 4 &port02 0 0 0 3>;
-
-		wifi0: wifi@0,0 {
-			compatible = "pci14e4,43dc";
-			reg = <0x10000 0x0 0x0 0x0 0x0>;
-			device-wake-gpios = <&pinctrl_ap 40 GPIO_ACTIVE_HIGH>;
-			vdd-supply = <&wlan_vdd>;
-			brcm,ccode-map-trivial;
-		};
-	};
+&port02 {
+	max-link-speed = <1>;
 };
 
-&dart_apcie2 {
-	status = "okay";
-};
-
-&pinctrl_ap {
-	wifi_clkreq: wifi-clkreq-pins {
-		pinmux = <APPLE_PINMUX(101, 1)>;
-	};
+&wifi0 {
+	compatible = "pci14e4,43dc";
+	device-wake-gpios = <&pinctrl_ap 40 GPIO_ACTIVE_HIGH>;
 };
 
 /*
@@ -139,46 +93,10 @@
  */
 &aop {
 	firmware-name = "apple/aop-ipad11b.bin";
-
-	/*
-	 * The audio service. There is no codec, so it has no clock to give;
-	 * its child is the two PDM microphones the firmware captures (ADT
-	 * aop-audio/audio-pdm2, alc0/audio-leap-mic), whose samples SmartIO
-	 * carries on endpoint 0x8d. Their LEAP block's clock and power words
-	 * are in the mini PMGR.
-	 */
-	aop-audio {
-		compatible = "apple,t8020-aop-audio";
-
-		microphones {
-			compatible = "apple,t8020-aop-mic";
-			apple,pmgr = <&pmgr_mini>;
-			dmas = <&sio 0x8d>;
-			dma-names = "rx";
-		};
-	};
 };
 
-/ {
-	reserved-memory {
-		/*
-		 * SmartIO reaches the AOP's audio DMA shim and the mini PMGR
-		 * with its own bus accesses, through its DART, at the low 32
-		 * bits of their addresses (ADT mapper-sio pio-range). Without
-		 * these mappings the microphones' channel cannot run.
-		 */
-		sio_pio_aaud: sio-pio@24ab00000 {
-			reg = <0x2 0x4ab00000 0x0 0x100000>;
-			iommu-addresses = <&sio 0x0 0x4ab00000 0x0 0x100000>;
-			no-map;
-		};
-
-		sio_pio_mini: sio-pio@23d200000 {
-			reg = <0x2 0x3d200000 0x0 0x100000>;
-			iommu-addresses = <&sio 0x0 0x3d200000 0x0 0x100000>;
-			no-map;
-		};
-	};
+&aop_microphones {
+	compatible = "apple,t8020-aop-mic";
 };
 
 /*
@@ -189,25 +107,8 @@
  * from the PMGR touch clock. SPI3 sends through SmartIO, endpoint 0x1a.
  * The firmware's SPI configuration sets mode 3; its clock period is 41 ns.
  */
-/ {
-	aliases {
-		/* m1n1 copies the ADT's touch calibrations here */
-		touchscreen0 = &touchscreen;
-	};
-};
-
 &smc {
 	regulators {
-		compatible = "apple,t8020-smc-regulator";
-
-		touch_ana: touch-ana {
-			regulator-name = "touch-ana";
-		};
-
-		touch_ldo: touch-ldo {
-			regulator-name = "touch-ldo";
-		};
-
 		cam_avdd: cam-avdd {
 			regulator-name = "cam-avdd";
 		};
@@ -226,48 +127,11 @@
 	};
 };
 
-&pinctrl_ap {
-	touch_display_sync_active: touch-display-sync-active-pins {
-		pinmux = <APPLE_PINMUX(57, 2)>,
-			 <APPLE_PINMUX(58, 2)>;
-	};
-};
-
-&spi3 {
-	cs-gpios = <&pinctrl_ap 51 GPIO_ACTIVE_LOW>;
-	dmas = <&sio 0x1a>;
-	dma-names = "tx";
-	status = "okay";
-
-	touchscreen: touchscreen@0 {
-		compatible = "apple,j171a-touchscreen";
-		reg = <0>;
-		/*
-		 * SPI3 runs from the 24 MHz reference, so K1F19,9's 24 MHz
-		 * gives the smallest divider, 12 MHz on the wire: with a finger
-		 * down, reads pick up stray 1 bits and one-bit slips, and the
-		 * controller ends up answering only zeros. Divider 9 reads
-		 * cleanly.
-		 */
-		spi-max-frequency = <2666667>;
-		spi-cpol;
-		spi-cpha;
-		apple,z2-no-init-ack;
-		/* dr1408: its long result reads need it; it breaks the XR's touch */
-		apple,spi-full-duplex-descriptor;
-		interrupts-extended = <&pinctrl_ap 208 IRQ_TYPE_EDGE_FALLING>;
-		reset-gpios = <&pinctrl_ap 27 GPIO_ACTIVE_LOW>;
-		pinctrl-names = "display-sync-active";
-		pinctrl-0 = <&touch_display_sync_active>;
-		display-sync-gpios = <&pinctrl_ap 57 GPIO_ACTIVE_HIGH>;
-		display-sync1-gpios = <&pinctrl_ap 58 GPIO_ACTIVE_HIGH>;
-		ana-supply = <&touch_ana>;
-		core-supply = <&touch_ldo>;
-		clocks = <&touchclk>;
-		firmware-name = "apple/dfrmtfw-j17xa-k1f19-9.bin";
-		touchscreen-size-x = <1620>;
-		touchscreen-size-y = <2160>;
-	};
+&touchscreen {
+	compatible = "apple,j171a-touchscreen";
+	firmware-name = "apple/dfrmtfw-j17xa-k1f19-9.bin";
+	touchscreen-size-x = <1620>;
+	touchscreen-size-y = <2160>;
 };
 
 /*
@@ -312,10 +176,6 @@
  * samples are 32-bit). Endpoint 0x8d needs more than 128 channels.
  */
 &sio {
-	/* The loader appends the firmware's regions */
-	memory-region = <&sio_pio_aaud>, <&sio_pio_mini>;
-	memory-region-names = "pio-aaud", "pio-mini";
-	dma-channels = <256>;
 	apple,dma-configs = <0x2c 0x21 0x0 0x180 0xcc 0x0 0x0 0x0>,
 			    <0x8d 0x22 0x0 0x3c0 0x180 0x0 0x0 0x0>;
 };

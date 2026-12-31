@@ -96,3 +96,156 @@
 	apple,aop-memory-alignment = <0x80>;
 	status = "okay";
 };
+
+/*
+ * Shared A12 iPad peripheral wiring (iPad 8, iPad Air 3): Wi-Fi supply
+ * and PCIe port 2 skeleton, touch rails and SPI3 controller, SmartIO PIO
+ * windows, and the AOP microphone node. Each model file fills in its own
+ * compatibles, firmware names, sizes, wake GPIO, link speed, and DMAs.
+ */
+/ {
+	aliases {
+		wifi0 = &wifi0;
+		/* m1n1 copies the ADT's touch calibrations here */
+		touchscreen0 = &touchscreen;
+	};
+
+	wlan_vdd: regulator-wlan-vdd {
+		compatible = "regulator-fixed";
+		regulator-name = "wlan-vdd";
+		gpio = <&smc_gpio 19 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		off-on-delay-us = <2500>;
+	};
+
+	reserved-memory {
+		/*
+		 * SmartIO reaches the AOP's audio DMA shim and the mini PMGR
+		 * with its own bus accesses, through its DART, at the low 32
+		 * bits of their addresses (ADT mapper-sio pio-range). Without
+		 * these mappings the microphones' channel cannot run.
+		 */
+		sio_pio_aaud: sio-pio@24ab00000 {
+			reg = <0x2 0x4ab00000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x4ab00000 0x0 0x100000>;
+			no-map;
+		};
+
+		sio_pio_mini: sio-pio@23d200000 {
+			reg = <0x2 0x3d200000 0x0 0x100000>;
+			iommu-addresses = <&sio 0x0 0x3d200000 0x0 0x100000>;
+			no-map;
+		};
+	};
+};
+
+&pinctrl_ap {
+	wifi_clkreq: wifi-clkreq-pins {
+		pinmux = <APPLE_PINMUX(101, 1)>;
+	};
+
+	touch_display_sync_active: touch-display-sync-active-pins {
+		pinmux = <APPLE_PINMUX(57, 2)>,
+			 <APPLE_PINMUX(58, 2)>;
+	};
+};
+
+&dart_apcie2 {
+	status = "okay";
+};
+
+&pcie0 {
+	iommu-map = <0x100 &dart_apcie2 0 1>;
+	iommu-map-mask = <0xff00>;
+	pinctrl-0 = <&wifi_clkreq>;
+	pinctrl-names = "default";
+	status = "okay";
+
+	port02: pci@2,0 {
+		device_type = "pci";
+		reg = <0x1000 0x0 0x0 0x0 0x0>;
+		bus-range = <1 1>;
+		reset-gpios = <&pinctrl_ap 106 GPIO_ACTIVE_LOW>;
+
+		#address-cells = <3>;
+		#size-cells = <2>;
+		ranges;
+
+		interrupt-controller;
+		#interrupt-cells = <1>;
+		interrupt-map-mask = <0 0 0 7>;
+		interrupt-map = <0 0 0 1 &port02 0 0 0 0>,
+				<0 0 0 2 &port02 0 0 0 1>,
+				<0 0 0 3 &port02 0 0 0 2>,
+				<0 0 0 4 &port02 0 0 0 3>;
+
+		wifi0: wifi@0,0 {
+			reg = <0x10000 0x0 0x0 0x0 0x0>;
+			vdd-supply = <&wlan_vdd>;
+			brcm,ccode-map-trivial;
+		};
+	};
+};
+
+&smc {
+	regulators {
+		compatible = "apple,t8020-smc-regulator";
+
+		touch_ana: touch-ana {
+			regulator-name = "touch-ana";
+		};
+
+		touch_ldo: touch-ldo {
+			regulator-name = "touch-ldo";
+		};
+	};
+};
+
+&spi3 {
+	cs-gpios = <&pinctrl_ap 51 GPIO_ACTIVE_LOW>;
+	dmas = <&sio 0x1a>;
+	dma-names = "tx";
+	status = "okay";
+
+	touchscreen: touchscreen@0 {
+		reg = <0>;
+		/*
+		 * SPI3 runs from the 24 MHz reference; divider 9 (2.67 MHz)
+		 * reads cleanly on K1F19,x without bit slips.
+		 */
+		spi-max-frequency = <2666667>;
+		spi-cpol;
+		spi-cpha;
+		apple,z2-no-init-ack;
+		/* dr1408: its long result reads need it; it breaks the XR's touch */
+		apple,spi-full-duplex-descriptor;
+		interrupts-extended = <&pinctrl_ap 208 IRQ_TYPE_EDGE_FALLING>;
+		reset-gpios = <&pinctrl_ap 27 GPIO_ACTIVE_LOW>;
+		pinctrl-names = "display-sync-active";
+		pinctrl-0 = <&touch_display_sync_active>;
+		display-sync-gpios = <&pinctrl_ap 57 GPIO_ACTIVE_HIGH>;
+		display-sync1-gpios = <&pinctrl_ap 58 GPIO_ACTIVE_HIGH>;
+		ana-supply = <&touch_ana>;
+		core-supply = <&touch_ldo>;
+		clocks = <&touchclk>;
+	};
+};
+
+&sio {
+	/* The loader appends the firmware's regions */
+	memory-region = <&sio_pio_aaud>, <&sio_pio_mini>;
+	memory-region-names = "pio-aaud", "pio-mini";
+	dma-channels = <256>;
+};
+
+&aop {
+	aop-audio {
+		compatible = "apple,t8020-aop-audio";
+
+		aop_microphones: microphones {
+			apple,pmgr = <&pmgr_mini>;
+			dmas = <&sio 0x8d>;
+			dma-names = "rx";
+		};
+	};
+};
