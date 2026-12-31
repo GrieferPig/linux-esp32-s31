@@ -973,7 +973,13 @@ static void apple_h11p_pipe_disable(struct drm_simple_display_pipe *pipe)
 	 * and the transmitter must not stall while the chain is still clocked.
 	 */
 	if (!h11p->panel_supply) {
-		if (h11p->soc->screen_off_power) {
+		/*
+		 * On eDP without a panel supply switch (dptx mapped), stopping
+		 * plane 0 while the timing generator and link stay clocked can
+		 * underrun the pipe (IRQ_STATUS bit 3) and leave the panel
+		 * stuck on the solid red fill colour.
+		 */
+		if (h11p->soc->screen_off_power && !h11p->tx) {
 			apple_h11p_scanout(h11p, false);
 			apple_h11p_commit(h11p);
 		}
@@ -1393,6 +1399,11 @@ static int apple_h11p_probe(struct platform_device *pdev)
 					 ret);
 			}
 		}
+	}
+	/* Select eDP timing, format (0x3dc8000), and PM when dptx is mapped. */
+	if (h11p->tx) {
+		soc = &apple_h11p_t8027;
+		h11p->soc = soc;
 	}
 
 	/*
