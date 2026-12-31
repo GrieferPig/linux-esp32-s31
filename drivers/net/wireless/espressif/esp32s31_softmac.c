@@ -26,8 +26,10 @@ static const unsigned int sm_io_cpu = 1;
 static_assert(S31_SOFTMAC_PENDING &&
               !(S31_SOFTMAC_PENDING & (S31_SOFTMAC_PENDING - 1)));
 
-static unsigned int sm_data_tx_rate = 11;
+static unsigned int sm_data_tx_rate = 4;
 module_param(sm_data_tx_rate, uint, 0644);
+MODULE_PARM_DESC(sm_data_tx_rate,
+		 "legacy non-HT/non-HE unicast data rate index (default 4 = 6 Mbps)");
 enum sm_peer_mode { SM_PEER_LEGACY, SM_PEER_HT, SM_PEER_HE };
 
 static int sm_data_tx_mcs = 9;
@@ -605,9 +607,12 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 		if (!sm->tx_ba_operational)
 			IEEE80211_SKB_CB(skb)->flags &= ~IEEE80211_TX_CTL_AMPDU;
 
-		/* RX may be HT/HE aggregated. Initial QoS TX remains unaggregated
-		 * legacy OFDM; never interpret an MCS index as a legacy rate index. */
-		if (ieee80211_is_data(((struct ieee80211_hdr *)skb->data)->frame_control))
+		/* Keep control-port (EAPOL), min-rate, and broadcast/multicast
+		 * data frames (e.g. ARP/DHCP) at the basic legacy rate chosen
+		 * in .tx instead of overriding them with bulk data rates.
+		 */
+		if (ieee80211_is_data(((struct ieee80211_hdr *)skb->data)->frame_control) &&
+		    !IEEE80211_SKB_CB(skb)->rate_driver_data[2])
 			rate = clamp_t(unsigned int, READ_ONCE(sm_data_tx_rate), 0, 11);
 		if (rate < 0 || rate >= ARRAY_SIZE(sm->rates)) {
 			sm_tx_retire_locked(sm);
@@ -1644,6 +1649,11 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 	enum sm_peer_mode mode = sm_peer_mode(ctl->sta);
 	struct ieee80211_tx_info *txinfo = IEEE80211_SKB_CB(skb);
 	u8 key_token = txinfo->control.hw_key ? txinfo->control.hw_key->hw_key_idx : 0;
+	bool is_data = skb->len >= 24 && ieee80211_is_data(hdr->frame_control);
+	bool robust = (txinfo->flags & IEEE80211_TX_CTL_USE_MINRATE) ||
+		      (txinfo->control.flags & IEEE80211_TX_CTRL_PORT_CTRL_PROTO) ||
+		      skb->protocol == cpu_to_be16(ETH_P_PAE) ||
+		      (skb->len >= 24 && is_multicast_ether_addr(hdr->addr1));
 
 	/* A station normally sends even Ethernet multicast via its AP/PTK
 	 * (unicast RA). Under no circumstances send a TKIP GTK TX lease. */
@@ -1665,7 +1675,8 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 	/* .tx owns the driver area. Preserve rates, but never retain/dereference
 	 * a key_conf pointer after this callback or after key removal. */
 	txinfo->rate_driver_data[0] = (void *)(unsigned long)key_token;
-	txinfo->rate_driver_data[1] = (void *)(unsigned long)mode;
+	txinfo->rate_driver_data[1] = (void *)(unsigned long)(robust ? SM_PEER_LEGACY : mode);
+	txinfo->rate_driver_data[2] = (void *)(unsigned long)(is_data && robust);
 
 	if (skb->len < 24 || skb->len > S31_SOFTMAC_FRAME_MAX ||
 	    (!ieee80211_is_mgmt(hdr->frame_control) &&
@@ -1679,11 +1690,10 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 		return;
 	}
 	spin_lock_irqsave(&sm->lock, flags);
-	if (sm->associated && mode != SM_PEER_LEGACY && !sm->tx_ba_flushing &&
+	if (sm->associated && mode != SM_PEER_LEGACY && !robust && !sm->tx_ba_flushing &&
 	    ctl->sta->wme && !sm->tx_ba_requested &&
 	    ieee80211_is_data_qos(hdr->frame_control) &&
-	    !(*ieee80211_get_qos_ctl(hdr) & IEEE80211_QOS_CTL_TID_MASK) &&
-	    skb->protocol != cpu_to_be16(ETH_P_PAE)) {
+	    !(*ieee80211_get_qos_ctl(hdr) & IEEE80211_QOS_CTL_TID_MASK)) {
 		ether_addr_copy(sm->tx_peer_mac, ctl->sta->addr);
 		sm->tx_ba_requested = true;
 		request_ba = true;
