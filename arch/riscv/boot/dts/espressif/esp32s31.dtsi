@@ -409,9 +409,12 @@
 			dmas = <&axi_gdma 0 5>;
 			dma-names = "sha";
 			/* The closed Wi-Fi stack owns the same AES island (IDF source 55)
-			 * while associated.  Do not register an independent Linux Crypto
-			 * API owner until arbitration with the blob gate exists. */
-			status = "disabled";
+			 * while associated/connecting; espressif-crypto returns -EAGAIN
+			 * for AES operations during Wi-Fi association (-EBUSY is reserved
+			 * for async Crypto API backlog).  SHA/RSA/ECC on this island
+			 * remain unarbitrated against DS/ECDSA/radio-hmac.
+			 */
+			status = "okay";
 		};
 
 		digital_signature: digital-signature {
