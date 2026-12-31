@@ -84,28 +84,6 @@ MODULE_PARM_DESC(phyaddr, "Physical device address");
 #define STMMAC_TX_XSK_AVAIL		16
 #define STMMAC_RX_FILL_BATCH		16
 
-static void *stmmac_alloc_desc(struct stmmac_priv *priv, size_t size,
-			       dma_addr_t *dma_addr, void **alloc)
-{
-	if (priv->plat->alloc_desc)
-		return priv->plat->alloc_desc(priv->device, size, dma_addr,
-					      alloc);
-
-	return dma_alloc_coherent(priv->device, size, dma_addr, GFP_KERNEL);
-}
-
-static void stmmac_free_desc(struct stmmac_priv *priv, size_t size,
-			     void *addr, dma_addr_t dma_addr, void *alloc)
-{
-	if (priv->plat->free_desc) {
-		priv->plat->free_desc(priv->device, size, addr, dma_addr,
-				      alloc);
-		return;
-	}
-
-	dma_free_coherent(priv->device, size, addr, dma_addr);
-}
-
 #define STMMAC_XDP_PASS		0
 #define STMMAC_XDP_CONSUMED	BIT(0)
 #define STMMAC_XDP_TX		BIT(1)
@@ -1485,7 +1463,7 @@ static int stmmac_init_rx_buffers(struct stmmac_priv *priv,
 	if (priv->dma_cap.host_dma_width <= 32)
 		gfp |= GFP_DMA32;
 
-	if (!rx_q->coherent_rx && !buf->page) {
+	if (!buf->page) {
 		buf->page = page_pool_alloc_pages(rx_q->page_pool, gfp);
 		if (!buf->page)
 			return -ENOMEM;
@@ -1504,10 +1482,7 @@ static int stmmac_init_rx_buffers(struct stmmac_priv *priv,
 		stmmac_set_desc_sec_addr(priv, p, buf->sec_addr, false);
 	}
 
-	if (rx_q->coherent_rx)
-		buf->addr = rx_q->coherent_rx_dma + i * dma_conf->dma_buf_sz;
-	else
-		buf->addr = page_pool_get_dma_addr(buf->page) + buf->page_offset;
+	buf->addr = page_pool_get_dma_addr(buf->page) + buf->page_offset;
 
 	stmmac_set_desc_addr(priv, p, buf->addr);
 	if (dma_conf->dma_buf_sz == BUF_SIZE_16KiB)
@@ -1963,28 +1938,18 @@ static void __free_dma_rx_desc_resources(struct stmmac_priv *priv,
 	else
 		dma_free_rx_skbufs(priv, dma_conf, queue);
 
-	if (rx_q->coherent_rx) {
-		dma_free_coherent(priv->device,
-				  dma_conf->dma_rx_size * dma_conf->dma_buf_sz,
-				  rx_q->coherent_rx, rx_q->coherent_rx_dma);
-		rx_q->coherent_rx = NULL;
-	}
-
 	rx_q->buf_alloc_num = 0;
 	rx_q->xsk_pool = NULL;
 
 	/* Free DMA regions of consistent memory previously allocated */
 	if (!priv->extend_desc)
-		stmmac_free_desc(priv, dma_conf->dma_rx_size *
-					 sizeof(struct dma_desc),
-					 rx_q->dma_rx, rx_q->dma_rx_phy,
-					 rx_q->dma_rx_alloc);
+		dma_free_coherent(priv->device, dma_conf->dma_rx_size *
+				  sizeof(struct dma_desc),
+				  rx_q->dma_rx, rx_q->dma_rx_phy);
 	else
-		stmmac_free_desc(priv, dma_conf->dma_rx_size *
-					 sizeof(struct dma_extended_desc),
-					 rx_q->dma_erx, rx_q->dma_rx_phy,
-					 rx_q->dma_rx_alloc);
-	rx_q->dma_rx_alloc = NULL;
+		dma_free_coherent(priv->device, dma_conf->dma_rx_size *
+				  sizeof(struct dma_extended_desc),
+				  rx_q->dma_erx, rx_q->dma_rx_phy);
 
 	if (xdp_rxq_info_is_reg(&rx_q->xdp_rxq))
 		xdp_rxq_info_unreg(&rx_q->xdp_rxq);
@@ -2021,12 +1986,6 @@ static void __free_dma_tx_desc_resources(struct stmmac_priv *priv,
 
 	/* Release the DMA TX socket buffers */
 	dma_free_tx_skbufs(priv, dma_conf, queue);
-	if (tx_q->coherent_tx) {
-		dma_free_coherent(priv->device,
-				  dma_conf->dma_tx_size * STMMAC_COHERENT_TX_SLOT_SIZE,
-				  tx_q->coherent_tx, tx_q->coherent_tx_dma);
-		tx_q->coherent_tx = NULL;
-	}
 
 	if (priv->extend_desc) {
 		size = sizeof(struct dma_extended_desc);
@@ -2041,9 +2000,7 @@ static void __free_dma_tx_desc_resources(struct stmmac_priv *priv,
 
 	size *= dma_conf->dma_tx_size;
 
-	stmmac_free_desc(priv, size, addr, tx_q->dma_tx_phy,
-				 tx_q->dma_tx_alloc);
-	tx_q->dma_tx_alloc = NULL;
+	dma_free_coherent(priv->device, size, addr, tx_q->dma_tx_phy);
 
 	kfree(tx_q->tx_skbuff_dma);
 	kfree(tx_q->tx_skbuff);
@@ -2090,8 +2047,7 @@ static int __alloc_dma_rx_desc_resources(struct stmmac_priv *priv,
 	rx_q->priv_data = priv;
 	rx_q->napi_skb_frag_size = num_pages * PAGE_SIZE;
 
-	if (!priv->plat->rx_coherent_slots)
-		pp_params.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV;
+	pp_params.flags = PP_FLAG_DMA_MAP | PP_FLAG_DMA_SYNC_DEV;
 	pp_params.pool_size = dma_conf->dma_rx_size;
 	pp_params.order = order_base_2(num_pages);
 	pp_params.nid = dev_to_node(priv->device);
@@ -2118,30 +2074,21 @@ static int __alloc_dma_rx_desc_resources(struct stmmac_priv *priv,
 	if (!rx_q->buf_pool)
 		return -ENOMEM;
 
-	if (priv->plat->rx_coherent_slots) {
-		size_t size = dma_conf->dma_rx_size * dma_conf->dma_buf_sz;
-
-		rx_q->coherent_rx = dma_alloc_coherent(priv->device, size,
-					      &rx_q->coherent_rx_dma, GFP_KERNEL);
-		if (!rx_q->coherent_rx)
-			return -ENOMEM;
-	}
-
 	if (priv->extend_desc) {
-		rx_q->dma_erx = stmmac_alloc_desc(priv,
+		rx_q->dma_erx = dma_alloc_coherent(priv->device,
 						   dma_conf->dma_rx_size *
 						   sizeof(struct dma_extended_desc),
 						   &rx_q->dma_rx_phy,
-						   &rx_q->dma_rx_alloc);
+						   GFP_KERNEL);
 		if (!rx_q->dma_erx)
 			return -ENOMEM;
 
 	} else {
-		rx_q->dma_rx = stmmac_alloc_desc(priv,
+		rx_q->dma_rx = dma_alloc_coherent(priv->device,
 						  dma_conf->dma_rx_size *
 						  sizeof(struct dma_desc),
 						  &rx_q->dma_rx_phy,
-						  &rx_q->dma_rx_alloc);
+						  GFP_KERNEL);
 		if (!rx_q->dma_rx)
 			return -ENOMEM;
 	}
@@ -2227,8 +2174,8 @@ static int __alloc_dma_tx_desc_resources(struct stmmac_priv *priv,
 
 	size *= dma_conf->dma_tx_size;
 
-	addr = stmmac_alloc_desc(priv, size, &tx_q->dma_tx_phy,
-					 &tx_q->dma_tx_alloc);
+	addr = dma_alloc_coherent(priv->device, size,
+				  &tx_q->dma_tx_phy, GFP_KERNEL);
 	if (!addr)
 		return -ENOMEM;
 
@@ -2238,14 +2185,6 @@ static int __alloc_dma_tx_desc_resources(struct stmmac_priv *priv,
 		tx_q->dma_entx = addr;
 	else
 		tx_q->dma_tx = addr;
-
-	if (priv->plat->tx_coherent_slots) {
-		size = dma_conf->dma_tx_size * STMMAC_COHERENT_TX_SLOT_SIZE;
-		tx_q->coherent_tx = dma_alloc_coherent(priv->device, size,
-					      &tx_q->coherent_tx_dma, GFP_KERNEL);
-		if (!tx_q->coherent_tx)
-			return -ENOMEM;
-	}
 
 	return 0;
 }
@@ -2480,11 +2419,6 @@ static void stmmac_dma_operation_mode(struct stmmac_priv *priv)
 	} else {
 		txmode = tc;
 		rxmode = SF_DMA_MODE;
-	}
-
-	if (priv->plat->force_tx_sf_rx_thresh_mode) {
-		txmode = SF_DMA_MODE;
-		rxmode = tc;
 	}
 
 	/* configure all channels */
@@ -3950,7 +3884,7 @@ stmmac_setup_dma_desc(struct stmmac_priv *priv, unsigned int mtu)
 	if (!dma_conf->dma_tx_size)
 		dma_conf->dma_tx_size = DMA_DEFAULT_TX_SIZE;
 	if (!dma_conf->dma_rx_size)
-		dma_conf->dma_rx_size = priv->plat->rx_coherent_slots ?: DMA_DEFAULT_RX_SIZE;
+		dma_conf->dma_rx_size = DMA_DEFAULT_RX_SIZE;
 
 	/* Earlier check for TBS */
 	for (chan = 0; chan < priv->plat->tx_queues_to_use; chan++) {
@@ -4572,10 +4506,6 @@ static netdev_tx_t stmmac_xmit(struct sk_buff *skb, struct net_device *dev)
 	txq_stats = &priv->xstats.txq_stats[queue];
 	first_tx = tx_q->cur_tx;
 
-	if (tx_q->coherent_tx &&
-	    (skb->len > STMMAC_COHERENT_TX_SLOT_SIZE || skb_is_nonlinear(skb)))
-		goto max_sdu_err;
-
 	if (priv->tx_path_in_lpi_mode && priv->eee_sw_timer_en)
 		stmmac_stop_sw_lpi(priv);
 
@@ -4745,8 +4675,7 @@ static netdev_tx_t stmmac_xmit(struct sk_buff *skb, struct net_device *dev)
 		print_pkt(skb->data, skb->len);
 	}
 
-	if (unlikely(stmmac_tx_avail(priv, queue) <=
-		     (tx_q->coherent_tx ? 1 : MAX_SKB_FRAGS + 1))) {
+	if (unlikely(stmmac_tx_avail(priv, queue) <= (MAX_SKB_FRAGS + 1))) {
 		netif_dbg(priv, hw, priv->dev, "%s: stop transmitted packets\n",
 			  __func__);
 		netif_tx_stop_queue(netdev_get_tx_queue(priv->dev, queue));
@@ -4768,26 +4697,12 @@ static netdev_tx_t stmmac_xmit(struct sk_buff *skb, struct net_device *dev)
 	if (likely(!is_jumbo)) {
 		bool last_segment = (nfrags == 0);
 
-		if (tx_q->coherent_tx) {
-			size_t offset = first_entry * STMMAC_COHERENT_TX_SLOT_SIZE;
+		des = dma_map_single(priv->device, skb->data,
+				     nopaged_len, DMA_TO_DEVICE);
+		if (dma_mapping_error(priv->device, des))
+			goto dma_map_err;
 
-#if IS_ENABLED(CONFIG_DWMAC_ESP32P4)
-			if (priv->plat->tx_coherent_copy)
-				priv->plat->tx_coherent_copy(tx_q->coherent_tx + offset,
-							    skb->data, nopaged_len);
-			else
-#endif
-				memcpy(tx_q->coherent_tx + offset, skb->data,
-				       nopaged_len);
-			dma_wmb();
-			des = tx_q->coherent_tx_dma + offset;
-		} else {
-			des = dma_map_single(priv->device, skb->data,
-					     nopaged_len, DMA_TO_DEVICE);
-			if (dma_mapping_error(priv->device, des))
-				goto dma_map_err;
-			tx_q->tx_skbuff_dma[first_entry].buf = des;
-		}
+		tx_q->tx_skbuff_dma[first_entry].buf = des;
 		tx_q->tx_skbuff_dma[first_entry].buf_type = STMMAC_TXBUF_T_SKB;
 		tx_q->tx_skbuff_dma[first_entry].map_as_page = false;
 
@@ -4880,7 +4795,7 @@ static inline void stmmac_rx_refill(struct stmmac_priv *priv, u32 queue)
 		else
 			p = rx_q->dma_rx + entry;
 
-		if (!rx_q->coherent_rx && !buf->page) {
+		if (!buf->page) {
 			buf->page = page_pool_alloc_pages(rx_q->page_pool, gfp);
 			if (!buf->page)
 				break;
@@ -4894,11 +4809,7 @@ static inline void stmmac_rx_refill(struct stmmac_priv *priv, u32 queue)
 			buf->sec_addr = page_pool_get_dma_addr(buf->sec_page);
 		}
 
-		if (rx_q->coherent_rx)
-			buf->addr = rx_q->coherent_rx_dma +
-				    entry * priv->dma_conf.dma_buf_sz;
-		else
-			buf->addr = page_pool_get_dma_addr(buf->page) + buf->page_offset;
+		buf->addr = page_pool_get_dma_addr(buf->page) + buf->page_offset;
 
 		stmmac_set_desc_addr(priv, p, buf->addr);
 		if (priv->sph)
@@ -4923,13 +4834,8 @@ static inline void stmmac_rx_refill(struct stmmac_priv *priv, u32 queue)
 		entry = STMMAC_GET_ENTRY(entry, priv->dma_conf.dma_rx_size);
 	}
 	rx_q->dirty_rx = entry;
-	if (priv->extend_desc)
-		rx_q->rx_tail_addr = rx_q->dma_rx_phy +
-				    (rx_q->dirty_rx *
-				     sizeof(struct dma_extended_desc));
-	else
-		rx_q->rx_tail_addr = rx_q->dma_rx_phy +
-				    (rx_q->dirty_rx * sizeof(struct dma_desc));
+	rx_q->rx_tail_addr = rx_q->dma_rx_phy +
+			    (rx_q->dirty_rx * sizeof(struct dma_desc));
 	stmmac_set_rx_tail_ptr(priv, priv->ioaddr, rx_q->rx_tail_addr, queue);
 }
 
@@ -5498,36 +5404,6 @@ read_again:
  * Description :  this the function called by the napi poll method.
  * It gets all the frames inside the ring.
  */
-static void stmmac_coherent_rx_copy(void *dst, const void *src, unsigned int len)
-{
-	const u32 *in = src;
-	unsigned long daddr = (unsigned long)dst;
-
-	if (likely(((unsigned long)src & 3) == 0 && (daddr & 3) == 2 && len >= 6)) {
-		u16 *out16 = dst;
-		u32 *out32;
-		u32 prev = *in++;
-
-		*out16++ = (u16)prev;
-		out32 = (u32 *)out16;
-		len -= 2;
-		while (len >= 6) {
-			u32 cur = *in++;
-
-			*out32++ = (prev >> 16) | (cur << 16);
-			prev = cur;
-			len -= 4;
-		}
-		out16 = (u16 *)out32;
-		*out16++ = (u16)(prev >> 16);
-		len -= 2;
-		if (len)
-			memcpy(out16, in, len);
-		return;
-	}
-	memcpy(dst, src, len);
-}
-
 static int stmmac_rx(struct stmmac_priv *priv, int limit, u32 queue)
 {
 	u32 rx_errors = 0, rx_dropped = 0, rx_bytes = 0, rx_packets = 0;
@@ -5650,48 +5526,11 @@ read_again:
 			}
 		}
 
-		if (rx_q->coherent_rx) {
-			size_t slot_size = priv->dma_conf.dma_buf_sz;
-
-			/*
-			 * TRM ch.57 EMAC: frames are staged in coherent
-			 * HP SRAM. Copy directly into a right-sized skb
-			 * with aligned 32-bit accesses so 64 KiB page_pool
-			 * truesize does not collapse the TCP receive window.
-			 */
-			if (likely(!skb && buf1_len)) {
-				skb = napi_alloc_skb(&ch->rx_napi, buf1_len);
-				if (unlikely(!skb)) {
-					rx_dropped++;
-					count++;
-					goto drain_data;
-				}
-				dma_rmb();
-				stmmac_coherent_rx_copy(skb_put(skb, buf1_len),
-							rx_q->coherent_rx + entry * slot_size,
-							buf1_len);
-			} else if (skb && buf1_len) {
-				if (unlikely(skb_tailroom(skb) < buf1_len)) {
-					dev_kfree_skb(skb);
-					skb = NULL;
-					rx_dropped++;
-					count++;
-					goto drain_data;
-				}
-				dma_rmb();
-				memcpy(skb_put(skb, buf1_len),
-				       rx_q->coherent_rx + entry * slot_size,
-				       buf1_len);
-			}
-			goto drain_data;
-		}
-
 		if (!skb) {
 			unsigned int pre_len, sync_len;
 
-			if (!rx_q->coherent_rx)
-				dma_sync_single_for_cpu(priv->device, buf->addr,
-						       buf1_len, dma_dir);
+			dma_sync_single_for_cpu(priv->device, buf->addr,
+						buf1_len, dma_dir);
 			net_prefetch(page_address(buf->page) +
 				     buf->page_offset);
 
@@ -5769,9 +5608,8 @@ read_again:
 			skb_mark_for_recycle(skb);
 			buf->page = NULL;
 		} else if (buf1_len) {
-			if (!rx_q->coherent_rx)
-				dma_sync_single_for_cpu(priv->device, buf->addr,
-						       buf1_len, dma_dir);
+			dma_sync_single_for_cpu(priv->device, buf->addr,
+						buf1_len, dma_dir);
 			skb_add_rx_frag(skb, skb_shinfo(skb)->nr_frags,
 					buf->page, buf->page_offset, buf1_len,
 					priv->dma_conf.dma_buf_sz);
@@ -6826,9 +6664,6 @@ static int stmmac_bpf(struct net_device *dev, struct netdev_bpf *bpf)
 {
 	struct stmmac_priv *priv = netdev_priv(dev);
 
-	if (priv->plat->tx_coherent_slots)
-		return -EOPNOTSUPP;
-
 	switch (bpf->command) {
 	case XDP_SETUP_PROG:
 		return stmmac_xdp_set_prog(priv, bpf->prog, bpf->extack);
@@ -7329,9 +7164,6 @@ static int stmmac_hw_init(struct stmmac_priv *priv)
 		else
 			priv->plat->tx_coe = priv->dma_cap.tx_coe;
 
-		if (priv->plat->disable_tx_coe)
-			priv->plat->tx_coe = 0;
-
 		/* In case of GMAC4 rx_coe is from HW cap register. */
 		priv->plat->rx_coe = priv->dma_cap.rx_coe;
 
@@ -7339,9 +7171,6 @@ static int stmmac_hw_init(struct stmmac_priv *priv)
 			priv->plat->rx_coe = STMMAC_RX_COE_TYPE2;
 		else if (priv->dma_cap.rx_coe_type1)
 			priv->plat->rx_coe = STMMAC_RX_COE_TYPE1;
-
-		if (priv->plat->disable_rx_coe)
-			priv->plat->rx_coe = STMMAC_RX_COE_NONE;
 
 	} else {
 		dev_info(priv->device, "No HW DMA feature register supported\n");
@@ -7674,11 +7503,6 @@ int stmmac_dvr_probe(struct device *device,
 			    NETIF_F_RXCSUM;
 	ndev->xdp_features = NETDEV_XDP_ACT_BASIC | NETDEV_XDP_ACT_REDIRECT |
 			     NETDEV_XDP_ACT_XSK_ZEROCOPY;
-	if (priv->plat->tx_coherent_slots) {
-		priv->dma_conf.dma_tx_size = priv->plat->tx_coherent_slots;
-		ndev->hw_features &= ~NETIF_F_SG;
-		ndev->xdp_features = 0;
-	}
 
 	ret = stmmac_tc_init(priv, priv);
 	if (!ret) {
@@ -7736,12 +7560,6 @@ int stmmac_dvr_probe(struct device *device,
 	}
 
 	ndev->features |= ndev->hw_features | NETIF_F_HIGHDMA;
-	if (priv->plat->disable_features) {
-		ndev->hw_features &= ~priv->plat->disable_features;
-		ndev->features &= ~priv->plat->disable_features;
-		if (priv->plat->disable_features & (NETIF_F_TSO | NETIF_F_TSO6))
-			priv->tso = false;
-	}
 	ndev->watchdog_timeo = msecs_to_jiffies(watchdog);
 #ifdef STMMAC_VLAN_TAG_USED
 	/* Both mac100 and gmac support receive VLAN tag detection */
