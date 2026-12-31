@@ -524,19 +524,27 @@ static bool sm_tx_rate_is_he(unsigned int rate)
 {
  return (rate & ~15U) == S31_SOFTMAC_TX_HE_RATE && (rate & 15) <= 9;
 }
+
+#define SM_RATE_UNKNOWN 0xff
+
 static void sm_prepare_status(struct sk_buff *skb, bool ack, u8 attempts, u8 rate)
 {
 	struct ieee80211_tx_info *info = IEEE80211_SKB_CB(skb);
 
 	ieee80211_tx_info_clear_status(info);
 	info->status.status_driver_data[0] = NULL;
-	info->status.rates[0].idx = rate & ~S31_SOFTMAC_TX_HT_RATE;
-	if (sm_tx_rate_is_he(rate)) {
-		info->status.status_driver_data[0] = (void *)(unsigned long)rate;
-		info->status.rates[0].idx = -1; /* HE is reported by tx_status_ext. */
+	if (rate == SM_RATE_UNKNOWN) {
+		info->status.rates[0].idx = -1;
+	} else {
+		info->status.rates[0].idx = rate & ~S31_SOFTMAC_TX_HT_RATE;
+		if (sm_tx_rate_is_he(rate)) {
+			info->status.status_driver_data[0] = (void *)(unsigned long)rate;
+			info->status.rates[0].idx = -1; /* HE is reported by tx_status_ext. */
+		}
+		info->status.rates[0].flags = (rate & S31_SOFTMAC_TX_HT_RATE) ?
+			IEEE80211_TX_RC_MCS : 0;
+		info->status.rates[0].count = max_t(u8, 1, attempts);
 	}
-	info->status.rates[0].flags = (rate & S31_SOFTMAC_TX_HT_RATE) ? IEEE80211_TX_RC_MCS : 0;
-	info->status.rates[0].count = max_t(u8, 1, attempts);
 	info->status.rates[1].idx = -1;
 	if (ack && !(info->flags & IEEE80211_TX_CTL_NO_ACK))
 		info->flags |= IEEE80211_TX_STAT_ACK;
@@ -621,7 +629,7 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 		if (rate < 0 || rate >= ARRAY_SIZE(sm->rates)) {
 			sm_tx_retire_locked(sm);
 			spin_unlock_irqrestore(&sm->lock, flags);
-			sm_status(sm, skb, false, 1, 0);
+			sm_status(sm, skb, false, 1, SM_RATE_UNKNOWN);
 			continue;
 		}
 
@@ -670,7 +678,7 @@ static void __aligned(64) sm_submit_queued(struct s31_sm *sm)
 
 			spin_unlock_irqrestore(&sm->lock, flags);
 			if (ret != -ENOSPC)
-				sm_status(sm, skb, false, 1, rate);
+				sm_status(sm, skb, false, 1, SM_RATE_UNKNOWN);
 			if (ret == -ENOSPC)
 				break;
 		}
@@ -793,7 +801,7 @@ static void sm_io(struct work_struct *work)
 		skb = sm->pending[i].skb;
 		ack = sm->pending[i].done && sm->pending[i].ack;
 		attempts = sm->pending[i].attempts;
-		rate = sm->pending[i].rate;
+		rate = sm->pending[i].done ? sm->pending[i].rate : SM_RATE_UNKNOWN;
 		sm_pending_clear(sm, i);
 		sm_tx_retire_locked(sm);
 
@@ -886,12 +894,12 @@ static void sm_napi_status(struct s31_sm *sm, struct sk_buff *skb)
  unsigned int rate = (unsigned long)info->status.status_driver_data[0];
  if (sm_tx_rate_is_he(rate)) {
   pr_info_once("esp32s31-softmac: HE TX completion MCS%u GI0.8\n", rate & 15);
-  struct ieee80211_rate_status rs = {
-   .rate_idx = { .flags = RATE_INFO_FLAGS_HE_MCS, .mcs = rate & 15,
-                 .nss = 1, .bw = RATE_INFO_BW_20,
-                 .he_gi = NL80211_RATE_INFO_HE_GI_0_8 },
-   .try_count = info->status.rates[0].count,
-  };
+		struct ieee80211_rate_status rs = {
+			.rate_idx = { .flags = RATE_INFO_FLAGS_HE_MCS, .mcs = rate & 15,
+				      .nss = 1, .bw = RATE_INFO_BW_20,
+				      .he_gi = NL80211_RATE_INFO_HE_GI_0_8 },
+			.try_count = info->status.rates[0].count,
+		};
   struct ieee80211_tx_status st = {
    .info = info, .skb = skb, .rates = &rs, .n_rates = 1,
   };
@@ -1199,7 +1207,8 @@ static bool sm_tx_status_locked(struct s31_sm *sm, struct s31_softmac_tx_status 
 		return false;
 	pending->ack = status.success;
 	pending->attempts = status.attempts;
-	if (status.rate < ARRAY_SIZE(sm->rates) ||
+	if (status.rate == SM_RATE_UNKNOWN ||
+	    status.rate < ARRAY_SIZE(sm->rates) ||
 	    ((status.rate & ~7U) == S31_SOFTMAC_TX_HT_RATE) ||
 	    sm_tx_rate_is_he(status.rate))
 		pending->rate = status.rate;
@@ -1411,12 +1420,8 @@ out:
 
 	/* Restore IRQs before the final preempt-enable, as irqrestore normally
 	 * does, so a higher-priority wakeup is not left until another interrupt. */
-	if (capture_locked) {
-		spin_unlock(&sm->lock);
-		spin_unlock_irqrestore(&sm->rx_capture_lock, flags);
-	} else {
-		spin_unlock_irqrestore(&sm->lock, flags);
-	}
+	spin_unlock(&sm->lock);
+	spin_unlock_irqrestore(&sm->rx_capture_lock, flags);
 
 }
 static void sm_wakeup(void *context)
@@ -1664,7 +1669,7 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 	 * (unicast RA). Under no circumstances send a TKIP GTK TX lease. */
 	if (sm->tkip_group_rx && unlikely(txinfo->control.hw_key &&
 		     txinfo->control.hw_key->cipher == WLAN_CIPHER_SUITE_TKIP)) {
-		sm_status(sm, skb, false, 1, 0);
+		sm_status(sm, skb, false, 1, SM_RATE_UNKNOWN);
 		return;
 	}
 	{
@@ -1691,7 +1696,7 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 	    ieee80211_has_a4(hdr->frame_control) ||
 	    ieee80211_has_morefrags(hdr->frame_control) ||
 	    (le16_to_cpu(hdr->seq_ctrl) & IEEE80211_SCTL_FRAG)) {
-		sm_status(sm, skb, false, 1, 0);
+		sm_status(sm, skb, false, 1, SM_RATE_UNKNOWN);
 		return;
 	}
 	spin_lock_irqsave(&sm->lock, flags);
@@ -1728,7 +1733,7 @@ static void __aligned(64) sm_tx(struct ieee80211_hw *hw,
 		spin_unlock_irqrestore(&sm->lock, flags);
 	}
 	if (!accepted)
-		sm_status(sm, skb, false, 1, 0);
+		sm_status(sm, skb, false, 1, SM_RATE_UNKNOWN);
 	else if (!defer_submit)
 		sm_submit_queued(sm);
 }
