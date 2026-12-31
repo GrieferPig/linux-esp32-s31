@@ -1,20 +1,26 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * ESP32-S31 V4L2 M2M JPEG encoder and decoder (grayscale and color).
- * S31 TRM ch.35 JPEG Codec, ch.6 2D-DMA, and ESP-IDF esp_driver_jpeg /
- * esp_hal_jpeg/esp32s31/jpeg_ll.h.
+ * Espressif ESP32-P4 / ESP32-S31 JPEG hardware encoder and decoder (V4L2 M2M).
+ *
+ * Supports baseline JPEG decode and encode for GREY, RGB565, and RGB24
+ * using 2D-DMA macro-block reorder and RX BT.601 YUV->RGB CSC.
+ *
+ * Hardware reference:
+ *   - ESP32-P4 rev1.3 TRM ch.33 JPEG / IDF hw_ver1/soc/jpeg_reg.h
+ *   - ESP32-S31 TRM ch.35 JPEG Codec / IDF esp32s31/jpeg_ll.h
  */
-
 #include <linux/bitfield.h>
 #include <linux/bits.h>
 #include <linux/clk.h>
 #include <linux/completion.h>
+#include <linux/dma-direct.h>
 #include <linux/dma-mapping.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/property.h>
 #include <linux/reset.h>
 #include <linux/sizes.h>
 #include <linux/workqueue.h>
@@ -26,9 +32,12 @@
 #include <media/v4l2-mem2mem.h>
 #include <media/videobuf2-dma-contig.h>
 
+#ifdef CONFIG_ESP32P4_MMU
+#include <asm/esp32p4_mmu.h>
+#endif
+
 #include "../../../dma/espressif-dma2d.h"
 
-/* S31 TRM ch.35 JPEG Codec / IDF soc/esp32s31/register/soc/jpeg_reg.h. */
 #define JPEG_CONFIG		0x00
 #define JPEG_DQT_INFO		0x04
 #define JPEG_PIC_SIZE		0x08
@@ -41,10 +50,12 @@
 #define JPEG_C1			0x28
 #define JPEG_C2			0x2c
 #define JPEG_DHT_INFO		0x34
+#define JPEG_IRQ_RAW		0x38
 #define JPEG_IRQ_ENA		0x3c
 #define JPEG_IRQ_ST		0x40
 #define JPEG_IRQ_CLR		0x44
 #define JPEG_DC0_COUNT		0x58
+/* DHT FIFOs are ordered DC0, AC0, DC1, AC1. */
 #define JPEG_AC0_COUNT		0x60
 #define JPEG_DC1_COUNT		0x68
 #define JPEG_AC1_COUNT		0x70
@@ -56,10 +67,6 @@
 #define JPEG_START		BIT(1)
 #define JPEG_FF_CHECK_EN	BIT(3)
 #define JPEG_SAMPLE_SEL		GENMASK(5, 4)
-#define JPEG_QNR_FIFO_EN	BIT(7)
-#define JPEG_LQNR_TBL_SEL	GENMASK(9, 8)
-#define JPEG_CQNR_TBL_SEL	GENMASK(11, 10)
-#define JPEG_COLOR_SPACE	GENMASK(14, 12)
 #define JPEG_DHT_FIFO_EN	BIT(15)
 #define JPEG_DEC_TIMEOUT_THRES	GENMASK(22, 17)
 #define JPEG_DEC_TIMEOUT_DEF	FIELD_PREP(JPEG_DEC_TIMEOUT_THRES, 32)
@@ -70,15 +77,95 @@
 #define JPEG_DONE		BIT(0)
 #define JPEG_ENC_ERRORS		(BIT(1) | BIT(16))
 #define JPEG_DEC_ERRORS		(GENMASK(8, 2) | GENMASK(15, 13) | GENMASK(24, 18))
-#define JPEG_DEC_IRQS		(JPEG_DONE | JPEG_DEC_ERRORS)
-#define JPEG_ENC_IRQS		(JPEG_ENC_ERRORS)
 
 #define JPEG_TIMEOUT_MS		500
 #define JPEG_MIN_EDGE		8
-#define JPEG_MAX_EDGE		1024
 #define JPEG_MAX_BS		SZ_2M
 
-/* Standard JPEG Annex K.1 / K.2 quantization and K.3 / K.4 / K.5 Huffman tables. */
+struct espressif_jpeg_cfg {
+	const char *name;
+	const char *card;
+	u32 max_edge;
+	u32 qnr_fifo_bit;
+	u8 lqnr_shift;
+	u8 cqnr_shift;
+	u32 color_space_mask;
+	u32 fifo_rst_bit;
+	bool qnr_raster_order;
+	bool decode_full_range;
+	bool decode_ff_check;
+	bool decode_check_irq_raw;
+	bool decode_yuv422;
+	bool decode_round_up_mcu;
+	bool decode_preserve_dec_conf_hi;
+	bool decode_dqt_info_per_table;
+	bool sync_p4_mmu_aliases;
+	u8 decode_rgb24_scramble;
+	u8 decode_blk_w_gray;
+	u8 decode_blk_w_444;
+	u8 decode_blk_w_422;
+	u8 decode_blk_w_420;
+	u8 encode_blk_w_gray;
+	u8 encode_blk_w_565;
+	u8 encode_blk_w_888;
+};
+
+static const struct espressif_jpeg_cfg esp32p4_jpeg_cfg = {
+	.name = "esp32p4-jpeg",
+	.card = "ESP32-P4 JPEG Codec",
+	.max_edge = 1920,
+	.qnr_fifo_bit = BIT(8),
+	.lqnr_shift = 9,
+	.cqnr_shift = 11,
+	.color_space_mask = GENMASK(14, 13),
+	.fifo_rst_bit = BIT(25),
+	.qnr_raster_order = false,
+	.decode_full_range = true,
+	.decode_ff_check = false,
+	.decode_check_irq_raw = true,
+	.decode_yuv422 = false,
+	.decode_round_up_mcu = false,
+	.decode_preserve_dec_conf_hi = false,
+	.decode_dqt_info_per_table = false,
+	.sync_p4_mmu_aliases = true,
+	.decode_rgb24_scramble = 5,
+	.decode_blk_w_gray = 8,
+	.decode_blk_w_444 = 8,
+	.decode_blk_w_422 = 16,
+	.decode_blk_w_420 = 16,
+	.encode_blk_w_gray = 8,
+	.encode_blk_w_565 = 16,
+	.encode_blk_w_888 = 16,
+};
+
+static const struct espressif_jpeg_cfg esp32s31_jpeg_cfg = {
+	.name = "esp32s31-jpeg",
+	.card = "ESP32-S31 JPEG Codec",
+	.max_edge = 1024,
+	.qnr_fifo_bit = BIT(7),
+	.lqnr_shift = 8,
+	.cqnr_shift = 10,
+	.color_space_mask = GENMASK(14, 12),
+	.fifo_rst_bit = 0,
+	.qnr_raster_order = true,
+	.decode_full_range = false,
+	.decode_ff_check = true,
+	.decode_check_irq_raw = false,
+	.decode_yuv422 = true,
+	.decode_round_up_mcu = true,
+	.decode_preserve_dec_conf_hi = true,
+	.decode_dqt_info_per_table = true,
+	.decode_rgb24_scramble = 0,
+	.decode_blk_w_gray = 96,
+	.decode_blk_w_444 = 40,
+	.decode_blk_w_422 = 32,
+	.decode_blk_w_420 = 32,
+	.encode_blk_w_gray = 128,
+	.encode_blk_w_565 = 48,
+	.encode_blk_w_888 = 32,
+};
+
+/* Standard JPEG Annex K.1 / K.2 quantization (raster) and zigzag map. */
 static const u8 zigzag_order[64] = {
 	 0,  1,  8, 16,  9,  2,  3, 10,
 	17, 24, 32, 25, 18, 11,  4,  5,
@@ -152,14 +239,15 @@ static const u8 std_ac_chroma[16 + 162] = {
 	0xf9, 0xfa,
 };
 
-static const u32 s31_jpeg_formats[] = {
+static const u32 esp_jpeg_formats[] = {
 	V4L2_PIX_FMT_JPEG,
 	V4L2_PIX_FMT_GREY,
 	V4L2_PIX_FMT_RGB565,
 	V4L2_PIX_FMT_RGB24,
 };
 
-struct s31_jpeg {
+struct esp_jpeg {
+	const struct espressif_jpeg_cfg *cfg;
 	void __iomem *base;
 	struct device *dev;
 	struct v4l2_device v4l2;
@@ -167,36 +255,36 @@ struct s31_jpeg {
 	struct v4l2_m2m_dev *m2m;
 	struct mutex lock;
 	struct work_struct work;
-	struct s31_jpeg_ctx *running;
-	struct completion codec_done;
+	struct esp_jpeg_ctx *running;
 	struct completion dma_done;
 	enum dmaengine_tx_result dma_result;
 	u32 codec_status;
 	int irq;
+	bool decode_active;
 	bool disconnected;
 };
 
-struct s31_jpeg_ctx {
+struct esp_jpeg_ctx {
 	struct v4l2_fh fh;
 	struct v4l2_ctrl_handler ctrls;
-	struct s31_jpeg *jpeg;
+	struct esp_jpeg *jpeg;
 	struct v4l2_pix_format source;
 	struct v4l2_pix_format target;
 	u32 quality;
 };
 
-static struct s31_jpeg_ctx *to_s31_ctx(struct file *file)
+static struct esp_jpeg_ctx *to_esp_ctx(struct file *file)
 {
-	return container_of(file->private_data, struct s31_jpeg_ctx, fh);
+	return container_of(file->private_data, struct esp_jpeg_ctx, fh);
 }
 
-static struct v4l2_pix_format *s31_jpeg_fmt(struct s31_jpeg_ctx *ctx,
+static struct v4l2_pix_format *esp_jpeg_fmt(struct esp_jpeg_ctx *ctx,
 					    enum v4l2_buf_type type)
 {
 	return V4L2_TYPE_IS_OUTPUT(type) ? &ctx->source : &ctx->target;
 }
 
-static u32 s31_jpeg_bpp(u32 fourcc)
+static u32 esp_jpeg_bpp(u32 fourcc)
 {
 	switch (fourcc) {
 	case V4L2_PIX_FMT_GREY:
@@ -210,94 +298,98 @@ static u32 s31_jpeg_bpp(u32 fourcc)
 	}
 }
 
-static void s31_jpeg_bound_fmt(struct v4l2_pix_format *pix, bool output)
+static void esp_jpeg_bound_fmt(struct esp_jpeg *jpeg, struct v4l2_pix_format *pix,
+			       bool output)
 {
-	u32 bpp;
+	u32 align, bpp;
 
-	if (pix->pixelformat != V4L2_PIX_FMT_JPEG &&
-	    pix->pixelformat != V4L2_PIX_FMT_GREY &&
-	    pix->pixelformat != V4L2_PIX_FMT_RGB565 &&
-	    pix->pixelformat != V4L2_PIX_FMT_RGB24)
+	if (pix->pixelformat != V4L2_PIX_FMT_JPEG && !esp_jpeg_bpp(pix->pixelformat))
 		pix->pixelformat = output ? V4L2_PIX_FMT_JPEG : V4L2_PIX_FMT_RGB565;
 
-	pix->width = round_up(clamp(pix->width, (u32)JPEG_MIN_EDGE, (u32)JPEG_MAX_EDGE), 8);
-	pix->height = round_up(clamp(pix->height, (u32)JPEG_MIN_EDGE, (u32)JPEG_MAX_EDGE), 8);
+	bpp = esp_jpeg_bpp(pix->pixelformat);
+	align = (bpp > 1 && (output || !jpeg->cfg->decode_round_up_mcu)) ? 16 : 8;
+	pix->width = round_up(clamp_t(u32, pix->width ?: 64,
+				      JPEG_MIN_EDGE, jpeg->cfg->max_edge), align);
+	pix->height = round_up(clamp_t(u32, pix->height ?: 64,
+				       JPEG_MIN_EDGE, jpeg->cfg->max_edge), align);
 	pix->field = V4L2_FIELD_NONE;
-	bpp = s31_jpeg_bpp(pix->pixelformat);
+	pix->colorspace = V4L2_COLORSPACE_JPEG;
+	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
+	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
+	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
+
 	if (bpp) {
 		pix->bytesperline = pix->width * bpp;
 		pix->sizeimage = ALIGN(pix->bytesperline * pix->height, ARCH_DMA_MINALIGN);
 	} else {
 		pix->bytesperline = 0;
-		pix->sizeimage = ALIGN(clamp(pix->sizeimage ?: pix->width * pix->height * 2 + SZ_4K,
-					     (u32)SZ_4K, (u32)JPEG_MAX_BS),
+		pix->sizeimage = ALIGN(clamp_t(u32, pix->sizeimage ?: pix->width * pix->height * 3 + SZ_4K,
+					       SZ_4K, JPEG_MAX_BS),
 				       ARCH_DMA_MINALIGN);
 	}
-	pix->colorspace = V4L2_COLORSPACE_JPEG;
-	pix->ycbcr_enc = V4L2_YCBCR_ENC_DEFAULT;
-	pix->quantization = V4L2_QUANTIZATION_FULL_RANGE;
-	pix->xfer_func = V4L2_XFER_FUNC_DEFAULT;
 }
 
-static int s31_jpeg_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
+static int esp_jpeg_querycap(struct file *file, void *fh, struct v4l2_capability *cap)
 {
-	struct s31_jpeg *jpeg = video_drvdata(file);
+	struct esp_jpeg *jpeg = video_drvdata(file);
 
-	strscpy(cap->driver, "esp32s31-jpeg", sizeof(cap->driver));
-	strscpy(cap->card, jpeg->video.name, sizeof(cap->card));
+	strscpy(cap->driver, jpeg->cfg->name, sizeof(cap->driver));
+	strscpy(cap->card, jpeg->cfg->card, sizeof(cap->card));
 	snprintf(cap->bus_info, sizeof(cap->bus_info), "platform:%s", dev_name(jpeg->dev));
 	return 0;
 }
 
-static int s31_jpeg_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *fmt)
+static int esp_jpeg_enum_fmt(struct file *file, void *fh, struct v4l2_fmtdesc *fmt)
 {
-	if (fmt->index >= ARRAY_SIZE(s31_jpeg_formats))
+	if (fmt->index >= ARRAY_SIZE(esp_jpeg_formats))
 		return -EINVAL;
-	fmt->pixelformat = s31_jpeg_formats[fmt->index];
+	fmt->pixelformat = esp_jpeg_formats[fmt->index];
 	return 0;
 }
 
-static int s31_jpeg_try_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
+static int esp_jpeg_try_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
 {
-	s31_jpeg_bound_fmt(&fmt->fmt.pix, V4L2_TYPE_IS_OUTPUT(fmt->type));
+	struct esp_jpeg_ctx *ctx = to_esp_ctx(file);
+
+	esp_jpeg_bound_fmt(ctx->jpeg, &fmt->fmt.pix, V4L2_TYPE_IS_OUTPUT(fmt->type));
 	return 0;
 }
 
-static int s31_jpeg_get_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
+static int esp_jpeg_get_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
 {
-	fmt->fmt.pix = *s31_jpeg_fmt(to_s31_ctx(file), fmt->type);
+	fmt->fmt.pix = *esp_jpeg_fmt(to_esp_ctx(file), fmt->type);
 	return 0;
 }
 
-static int s31_jpeg_set_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
+static int esp_jpeg_set_fmt(struct file *file, void *fh, struct v4l2_format *fmt)
 {
-	struct s31_jpeg_ctx *ctx = to_s31_ctx(file);
+	struct esp_jpeg_ctx *ctx = to_esp_ctx(file);
 
 	if (vb2_is_busy(v4l2_m2m_get_vq(ctx->fh.m2m_ctx, fmt->type)))
 		return -EBUSY;
-	s31_jpeg_bound_fmt(&fmt->fmt.pix, V4L2_TYPE_IS_OUTPUT(fmt->type));
-	*s31_jpeg_fmt(ctx, fmt->type) = fmt->fmt.pix;
+	esp_jpeg_bound_fmt(ctx->jpeg, &fmt->fmt.pix, V4L2_TYPE_IS_OUTPUT(fmt->type));
+	*esp_jpeg_fmt(ctx, fmt->type) = fmt->fmt.pix;
 	return 0;
 }
 
-static int s31_jpeg_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *req)
+static int esp_jpeg_reqbufs(struct file *file, void *fh, struct v4l2_requestbuffers *req)
 {
 	if (req->count && req->memory == V4L2_MEMORY_MMAP)
 		req->flags |= V4L2_MEMORY_FLAG_NON_COHERENT;
 	return v4l2_m2m_ioctl_reqbufs(file, fh, req);
 }
 
-static const struct v4l2_ioctl_ops s31_jpeg_ioctls = {
-	.vidioc_querycap = s31_jpeg_querycap,
-	.vidioc_enum_fmt_vid_cap = s31_jpeg_enum_fmt,
-	.vidioc_enum_fmt_vid_out = s31_jpeg_enum_fmt,
-	.vidioc_try_fmt_vid_cap = s31_jpeg_try_fmt,
-	.vidioc_try_fmt_vid_out = s31_jpeg_try_fmt,
-	.vidioc_g_fmt_vid_cap = s31_jpeg_get_fmt,
-	.vidioc_g_fmt_vid_out = s31_jpeg_get_fmt,
-	.vidioc_s_fmt_vid_cap = s31_jpeg_set_fmt,
-	.vidioc_s_fmt_vid_out = s31_jpeg_set_fmt,
-	.vidioc_reqbufs = s31_jpeg_reqbufs,
+static const struct v4l2_ioctl_ops esp_jpeg_ioctls = {
+	.vidioc_querycap = esp_jpeg_querycap,
+	.vidioc_enum_fmt_vid_cap = esp_jpeg_enum_fmt,
+	.vidioc_enum_fmt_vid_out = esp_jpeg_enum_fmt,
+	.vidioc_try_fmt_vid_cap = esp_jpeg_try_fmt,
+	.vidioc_try_fmt_vid_out = esp_jpeg_try_fmt,
+	.vidioc_g_fmt_vid_cap = esp_jpeg_get_fmt,
+	.vidioc_g_fmt_vid_out = esp_jpeg_get_fmt,
+	.vidioc_s_fmt_vid_cap = esp_jpeg_set_fmt,
+	.vidioc_s_fmt_vid_out = esp_jpeg_set_fmt,
+	.vidioc_reqbufs = esp_jpeg_reqbufs,
 	.vidioc_querybuf = v4l2_m2m_ioctl_querybuf,
 	.vidioc_qbuf = v4l2_m2m_ioctl_qbuf,
 	.vidioc_dqbuf = v4l2_m2m_ioctl_dqbuf,
@@ -305,9 +397,9 @@ static const struct v4l2_ioctl_ops s31_jpeg_ioctls = {
 	.vidioc_streamoff = v4l2_m2m_ioctl_streamoff,
 };
 
-static int s31_jpeg_s_ctrl(struct v4l2_ctrl *ctrl)
+static int esp_jpeg_s_ctrl(struct v4l2_ctrl *ctrl)
 {
-	struct s31_jpeg_ctx *ctx = container_of(ctrl->handler, struct s31_jpeg_ctx, ctrls);
+	struct esp_jpeg_ctx *ctx = container_of(ctrl->handler, struct esp_jpeg_ctx, ctrls);
 
 	if (ctrl->id == V4L2_CID_JPEG_COMPRESSION_QUALITY) {
 		ctx->quality = ctrl->val;
@@ -316,16 +408,16 @@ static int s31_jpeg_s_ctrl(struct v4l2_ctrl *ctrl)
 	return -EINVAL;
 }
 
-static const struct v4l2_ctrl_ops s31_jpeg_ctrl_ops = {
-	.s_ctrl = s31_jpeg_s_ctrl,
+static const struct v4l2_ctrl_ops esp_jpeg_ctrl_ops = {
+	.s_ctrl = esp_jpeg_s_ctrl,
 };
 
-static int s31_jpeg_queue_setup(struct vb2_queue *q, unsigned int *buffers,
+static int esp_jpeg_queue_setup(struct vb2_queue *q, unsigned int *buffers,
 				unsigned int *planes, unsigned int sizes[],
 				struct device *alloc_devs[])
 {
-	struct s31_jpeg_ctx *ctx = vb2_get_drv_priv(q);
-	unsigned int size = s31_jpeg_fmt(ctx, q->type)->sizeimage;
+	struct esp_jpeg_ctx *ctx = vb2_get_drv_priv(q);
+	unsigned int size = esp_jpeg_fmt(ctx, q->type)->sizeimage;
 
 	if (*planes)
 		return *planes == 1 && sizes[0] >= size ? 0 : -EINVAL;
@@ -334,11 +426,11 @@ static int s31_jpeg_queue_setup(struct vb2_queue *q, unsigned int *buffers,
 	return 0;
 }
 
-static int s31_jpeg_buf_prepare(struct vb2_buffer *buf)
+static int esp_jpeg_buf_prepare(struct vb2_buffer *buf)
 {
 	struct vb2_queue *q = buf->vb2_queue;
-	struct s31_jpeg_ctx *ctx = vb2_get_drv_priv(q);
-	unsigned int size = s31_jpeg_fmt(ctx, q->type)->sizeimage;
+	struct esp_jpeg_ctx *ctx = vb2_get_drv_priv(q);
+	unsigned int size = esp_jpeg_fmt(ctx, q->type)->sizeimage;
 	unsigned int payload = vb2_get_plane_payload(buf, 0);
 
 	if (vb2_plane_size(buf, 0) < size)
@@ -348,16 +440,16 @@ static int s31_jpeg_buf_prepare(struct vb2_buffer *buf)
 	return 0;
 }
 
-static void s31_jpeg_buf_queue(struct vb2_buffer *buf)
+static void esp_jpeg_buf_queue(struct vb2_buffer *buf)
 {
-	struct s31_jpeg_ctx *ctx = vb2_get_drv_priv(buf->vb2_queue);
+	struct esp_jpeg_ctx *ctx = vb2_get_drv_priv(buf->vb2_queue);
 
 	v4l2_m2m_buf_queue(ctx->fh.m2m_ctx, to_vb2_v4l2_buffer(buf));
 }
 
-static void s31_jpeg_stop_streaming(struct vb2_queue *q)
+static void esp_jpeg_stop_streaming(struct vb2_queue *q)
 {
-	struct s31_jpeg_ctx *ctx = vb2_get_drv_priv(q);
+	struct esp_jpeg_ctx *ctx = vb2_get_drv_priv(q);
 	struct vb2_v4l2_buffer *buf;
 
 	for (;;) {
@@ -370,16 +462,16 @@ static void s31_jpeg_stop_streaming(struct vb2_queue *q)
 	}
 }
 
-static const struct vb2_ops s31_jpeg_vb2_ops = {
-	.queue_setup = s31_jpeg_queue_setup,
-	.buf_prepare = s31_jpeg_buf_prepare,
-	.buf_queue = s31_jpeg_buf_queue,
-	.stop_streaming = s31_jpeg_stop_streaming,
+static const struct vb2_ops esp_jpeg_vb2_ops = {
+	.queue_setup = esp_jpeg_queue_setup,
+	.buf_prepare = esp_jpeg_buf_prepare,
+	.buf_queue = esp_jpeg_buf_queue,
+	.stop_streaming = esp_jpeg_stop_streaming,
 };
 
-static int s31_jpeg_queue_init(void *data, struct vb2_queue *src, struct vb2_queue *dst)
+static int esp_jpeg_queue_init(void *data, struct vb2_queue *src, struct vb2_queue *dst)
 {
-	struct s31_jpeg_ctx *ctx = data;
+	struct esp_jpeg_ctx *ctx = data;
 	int ret;
 
 	*src = (struct vb2_queue) {
@@ -387,7 +479,7 @@ static int s31_jpeg_queue_init(void *data, struct vb2_queue *src, struct vb2_que
 		.io_modes = VB2_MMAP,
 		.drv_priv = ctx,
 		.buf_struct_size = sizeof(struct v4l2_m2m_buffer),
-		.ops = &s31_jpeg_vb2_ops,
+		.ops = &esp_jpeg_vb2_ops,
 		.mem_ops = &vb2_dma_contig_memops,
 		.timestamp_flags = V4L2_BUF_FLAG_TIMESTAMP_COPY,
 		.lock = &ctx->jpeg->lock,
@@ -402,10 +494,10 @@ static int s31_jpeg_queue_init(void *data, struct vb2_queue *src, struct vb2_que
 	return vb2_queue_init(dst);
 }
 
-static int s31_jpeg_open(struct file *file)
+static int esp_jpeg_open(struct file *file)
 {
-	struct s31_jpeg *jpeg = video_drvdata(file);
-	struct s31_jpeg_ctx *ctx;
+	struct esp_jpeg *jpeg = video_drvdata(file);
+	struct esp_jpeg_ctx *ctx;
 	int ret;
 
 	ctx = kzalloc(sizeof(*ctx), GFP_KERNEL);
@@ -418,11 +510,11 @@ static int s31_jpeg_open(struct file *file)
 	ctx->source.pixelformat = V4L2_PIX_FMT_JPEG;
 	ctx->target = ctx->source;
 	ctx->target.pixelformat = V4L2_PIX_FMT_RGB565;
-	s31_jpeg_bound_fmt(&ctx->source, true);
-	s31_jpeg_bound_fmt(&ctx->target, false);
+	esp_jpeg_bound_fmt(jpeg, &ctx->source, true);
+	esp_jpeg_bound_fmt(jpeg, &ctx->target, false);
 
 	v4l2_ctrl_handler_init(&ctx->ctrls, 1);
-	v4l2_ctrl_new_std(&ctx->ctrls, &s31_jpeg_ctrl_ops,
+	v4l2_ctrl_new_std(&ctx->ctrls, &esp_jpeg_ctrl_ops,
 			  V4L2_CID_JPEG_COMPRESSION_QUALITY, 1, 100, 1, 80);
 	if (ctx->ctrls.error) {
 		ret = ctx->ctrls.error;
@@ -431,7 +523,7 @@ static int s31_jpeg_open(struct file *file)
 
 	v4l2_fh_init(&ctx->fh, video_devdata(file));
 	ctx->fh.ctrl_handler = &ctx->ctrls;
-	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(jpeg->m2m, ctx, s31_jpeg_queue_init);
+	ctx->fh.m2m_ctx = v4l2_m2m_ctx_init(jpeg->m2m, ctx, esp_jpeg_queue_init);
 	if (IS_ERR(ctx->fh.m2m_ctx)) {
 		ret = PTR_ERR(ctx->fh.m2m_ctx);
 		v4l2_fh_exit(&ctx->fh);
@@ -447,9 +539,9 @@ err_ctrl:
 	return ret;
 }
 
-static int s31_jpeg_release(struct file *file)
+static int esp_jpeg_release(struct file *file)
 {
-	struct s31_jpeg_ctx *ctx = to_s31_ctx(file);
+	struct esp_jpeg_ctx *ctx = to_esp_ctx(file);
 
 	v4l2_m2m_ctx_release(ctx->fh.m2m_ctx);
 	v4l2_fh_del(&ctx->fh, file);
@@ -459,16 +551,16 @@ static int s31_jpeg_release(struct file *file)
 	return 0;
 }
 
-static const struct v4l2_file_operations s31_jpeg_fops = {
+static const struct v4l2_file_operations esp_jpeg_fops = {
 	.owner = THIS_MODULE,
-	.open = s31_jpeg_open,
-	.release = s31_jpeg_release,
+	.open = esp_jpeg_open,
+	.release = esp_jpeg_release,
 	.poll = v4l2_m2m_fop_poll,
 	.unlocked_ioctl = video_ioctl2,
 	.mmap = v4l2_m2m_fop_mmap,
 };
 
-static void s31_jpeg_write_huff(void __iomem *base, const u8 *table,
+static void esp_jpeg_write_huff(void __iomem *base, const u8 *table,
 				u32 count_reg, u32 min_reg)
 {
 	unsigned int i, total = 0, code = 0;
@@ -483,7 +575,7 @@ static void s31_jpeg_write_huff(void __iomem *base, const u8 *table,
 		writel(table[16 + i], base + count_reg + 4);
 }
 
-static int s31_jpeg_parse_dht(const struct v4l2_jpeg_header *header,
+static int esp_jpeg_parse_dht(const struct v4l2_jpeg_header *header,
 			      const u8 *tables[4])
 {
 	unsigned int i;
@@ -520,33 +612,33 @@ static int s31_jpeg_parse_dht(const struct v4l2_jpeg_header *header,
 	return 0;
 }
 
-static irqreturn_t s31_jpeg_irq(int irq, void *data)
+static irqreturn_t esp_jpeg_irq(int irq, void *data)
 {
-	struct s31_jpeg *jpeg = data;
+	struct esp_jpeg *jpeg = data;
 	u32 status = readl(jpeg->base + JPEG_IRQ_ST);
 
 	if (!status)
 		return IRQ_NONE;
 	jpeg->codec_status |= status;
 	writel(status, jpeg->base + JPEG_IRQ_CLR);
-	complete(&jpeg->codec_done);
-	if (status & (JPEG_DEC_ERRORS | JPEG_ENC_ERRORS))
+	if (READ_ONCE(jpeg->decode_active))
 		complete(&jpeg->dma_done);
 	return IRQ_HANDLED;
 }
 
-static void s31_jpeg_dma_cb(void *data, const struct dmaengine_result *result)
+static void esp_jpeg_dma_cb(void *data, const struct dmaengine_result *result)
 {
-	struct s31_jpeg *jpeg = data;
+	struct esp_jpeg *jpeg = data;
 
-	jpeg->dma_result = result->result;
+	WRITE_ONCE(jpeg->dma_result, result->result);
 	complete(&jpeg->dma_done);
 }
 
-static int s31_jpeg_decode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
+static int esp_jpeg_decode(struct esp_jpeg_ctx *ctx, struct vb2_buffer *src,
 			   struct vb2_buffer *dst, u32 *out_bytes)
 {
-	struct s31_jpeg *jpeg = ctx->jpeg;
+	struct esp_jpeg *jpeg = ctx->jpeg;
+	const struct espressif_jpeg_cfg *cfg = jpeg->cfg;
 	void __iomem *base = jpeg->base;
 	struct v4l2_jpeg_reference quant[4] = {};
 	struct v4l2_jpeg_scan_header scan = {};
@@ -586,7 +678,7 @@ static int s31_jpeg_decode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		mcu_w = 8;
 		mcu_h = 8;
 		dcfg.mb_size = ESP_DMA2D_MB_8X8;
-		dcfg.block_w = 96;
+		dcfg.block_w = cfg->decode_blk_w_gray;
 		dcfg.block_h = 8;
 		dcfg.pbyte = 1;
 		dcfg.rx_csc = ESP_DMA2D_RX_CSC_NONE;
@@ -599,56 +691,58 @@ static int s31_jpeg_decode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		    ctx->target.pixelformat != V4L2_PIX_FMT_RGB24)
 			return -EINVAL;
 		if (h0 == 1 && v0 == 1) {
-			/* YUV444 */
 			mcu_w = 8;
 			mcu_h = 8;
 			dcfg.mb_size = ESP_DMA2D_MB_8X8;
-			dcfg.block_w = 40;
+			dcfg.block_w = cfg->decode_blk_w_444;
 			dcfg.block_h = 8;
 			dcfg.rx_csc = (ctx->target.pixelformat == V4L2_PIX_FMT_RGB565) ?
 				      ESP_DMA2D_RX_CSC_YUV444_TO_RGB565_601 :
 				      ESP_DMA2D_RX_CSC_YUV444_TO_RGB888_601;
-		} else if (h0 == 2 && v0 == 1) {
-			/* YUV422 */
+		} else if (cfg->decode_yuv422 && h0 == 2 && v0 == 1) {
 			mcu_w = 16;
 			mcu_h = 8;
 			dcfg.mb_size = ESP_DMA2D_MB_8X16;
-			dcfg.block_w = 32;
+			dcfg.block_w = cfg->decode_blk_w_422;
 			dcfg.block_h = 8;
 			dcfg.rx_csc = (ctx->target.pixelformat == V4L2_PIX_FMT_RGB565) ?
 				      ESP_DMA2D_RX_CSC_YUV420_TO_RGB565_601 :
 				      ESP_DMA2D_RX_CSC_YUV420_TO_RGB888_601;
 		} else if (h0 == 2 && v0 == 2) {
-			/* YUV420 */
 			mcu_w = 16;
 			mcu_h = 16;
 			dcfg.mb_size = ESP_DMA2D_MB_16X16;
-			dcfg.block_w = 32;
+			dcfg.block_w = cfg->decode_blk_w_420;
 			dcfg.block_h = 16;
 			dcfg.rx_csc = (ctx->target.pixelformat == V4L2_PIX_FMT_RGB565) ?
 				      ESP_DMA2D_RX_CSC_YUV420_TO_RGB565_601 :
 				      ESP_DMA2D_RX_CSC_YUV420_TO_RGB888_601;
 		} else {
-			return -EINVAL;
+			return -EOPNOTSUPP;
 		}
+		dcfg.rx_full_range = cfg->decode_full_range;
 		if (ctx->target.pixelformat == V4L2_PIX_FMT_RGB565) {
 			dcfg.pbyte = 3;
-			dcfg.rx_post_scramble = 0; /* BYTE2_1_0 -> little-endian V4L2_PIX_FMT_RGB565 */
+			dcfg.rx_post_scramble = 0;
 		} else {
 			dcfg.pbyte = 4;
-			dcfg.rx_post_scramble = 0; /* BYTE2_1_0 -> V4L2_PIX_FMT_RGB24 (R,G,B) */
+			dcfg.rx_post_scramble = cfg->decode_rgb24_scramble;
 		}
 	}
 
-	proc_w = round_up(header.frame.width, mcu_w);
-	proc_h = round_up(header.frame.height, mcu_h);
+	if (cfg->decode_round_up_mcu) {
+		proc_w = round_up(header.frame.width, mcu_w);
+		proc_h = round_up(header.frame.height, mcu_h);
+	} else {
+		proc_w = header.frame.width;
+		proc_h = header.frame.height;
+	}
 	if (proc_w != ctx->target.width || proc_h != ctx->target.height)
 		return -EINVAL;
 
-	ret = s31_jpeg_parse_dht(&header, tables);
+	ret = esp_jpeg_parse_dht(&header, tables);
 	if (ret)
 		return ret;
-	/* Fall back to standard Annex K Huffman tables when DHT is omitted. */
 	if (!tables[0])
 		tables[0] = std_dc_luma;
 	if (!tables[1])
@@ -657,6 +751,19 @@ static int s31_jpeg_decode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		tables[2] = std_ac_luma;
 	if (!tables[3])
 		tables[3] = std_ac_chroma;
+
+	for (i = 0; i < nf; i++) {
+		const struct v4l2_jpeg_frame_component_spec *c = &header.frame.component[i];
+		const struct v4l2_jpeg_scan_component_spec *sc = &scan.component[i];
+		unsigned int q = c->quantization_table_selector;
+		unsigned int dc = sc->dc_entropy_coding_table_selector;
+		unsigned int ac = sc->ac_entropy_coding_table_selector;
+
+		if (sc->component_selector != c->component_identifier ||
+		    q >= ARRAY_SIZE(quant) || quant[q].length != 64 ||
+		    dc > 1 || ac > 1)
+			return -EINVAL;
+	}
 
 	offset = header.sos.start - input - 2;
 	if (offset >= bytes || header.ecs_offset >= bytes)
@@ -680,7 +787,7 @@ static int s31_jpeg_decode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		ret = -ENOMEM;
 		goto release_dma;
 	}
-	desc->callback_result = s31_jpeg_dma_cb;
+	desc->callback_result = esp_jpeg_dma_cb;
 	desc->callback_param = jpeg;
 	cookie = dmaengine_submit(desc);
 	ret = dma_submit_error(cookie);
@@ -689,71 +796,85 @@ static int s31_jpeg_decode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 
 	config = readl(base + JPEG_CONFIG) & ~(JPEG_SOFT_RST | JPEG_START);
 	writel(config | JPEG_SOFT_RST, base + JPEG_CONFIG);
-	/*
-	 * S31 TRM ch.35 JPEG_CONFIG_REG: preserve JPEG_DECODE_TIMEOUT_THRES=32
-	 * (0 sets timeout to 2^0 - 1 = 0 cycles and immediately triggers
-	 * DECODE_TIMEOUT). Clear PIC_SIZE before loading new dimensions
-	 * (IDF jpeg_decode.c:820 digital issue).
-	 */
-	config = JPEG_DECODE | JPEG_DEC_TIMEOUT_DEF | JPEG_QNR_FIFO_EN |
-		 JPEG_DHT_FIFO_EN | JPEG_FF_CHECK_EN;
-	writel(config, base + JPEG_CONFIG);
-	writel(0, base + JPEG_PIC_SIZE);
+	if (!cfg->decode_ff_check)
+		writel(config, base + JPEG_CONFIG);
 
-	/* IDF jpeg_parse_marker.c:110 — un-zigzag DQT to raster order for T0..T3QNR. */
+	config = JPEG_DECODE | JPEG_DEC_TIMEOUT_DEF | cfg->qnr_fifo_bit |
+		 JPEG_DHT_FIFO_EN | (cfg->decode_ff_check ? JPEG_FF_CHECK_EN : 0);
+	writel(config, base + JPEG_CONFIG);
+	if (cfg->decode_ff_check)
+		writel(0, base + JPEG_PIC_SIZE);
+
+	if (!cfg->decode_dqt_info_per_table)
+		writel(0x03020100, base + JPEG_DQT_INFO);
 	for (i = 0; i < 4; i++) {
-		if (quant[i].length == 64) {
+		if (quant[i].length != 64)
+			continue;
+		if (cfg->decode_dqt_info_per_table) {
+			dqt_info |= (i << (i * 8));
+			writel(dqt_info, base + JPEG_DQT_INFO);
+		}
+		if (cfg->qnr_raster_order) {
 			u8 qtbl[64];
 
 			for (j = 0; j < 64; j++)
 				qtbl[zigzag_order[j]] = quant[i].start[j];
-			dqt_info |= (i << (i * 8));
-			writel(dqt_info, base + JPEG_DQT_INFO);
 			for (j = 0; j < 64; j++)
 				writel(qtbl[j], base + JPEG_T0QNR + i * 4);
+		} else {
+			for (j = 0; j < 64; j++)
+				writel(quant[i].start[j], base + JPEG_T0QNR + i * 4);
 		}
 	}
 
-	writel((proc_w << 16) | proc_h, base + JPEG_PIC_SIZE);
-	/* Preserve default DEZIGZAG_READY_CTL / SOS_CHECK / RST_CHECK bits [31:24]. */
-	writel((readl(base + JPEG_DEC_CONF) & ~GENMASK(23, 0)) |
-	       (nf << 16) | header.restart_interval, base + JPEG_DEC_CONF);
+	writel(((u32)proc_w << 16) | proc_h, base + JPEG_PIC_SIZE);
+	if (cfg->decode_preserve_dec_conf_hi)
+		writel((readl(base + JPEG_DEC_CONF) & ~GENMASK(23, 0)) |
+		       (nf << 16) | header.restart_interval, base + JPEG_DEC_CONF);
+	else
+		writel((nf << 16) | header.restart_interval, base + JPEG_DEC_CONF);
+
 	for (i = 0; i < nf; i++) {
 		const struct v4l2_jpeg_frame_component_spec *c = &header.frame.component[i];
-		u32 val = ((u32)c->component_identifier << 16) |
-			  ((u32)c->horizontal_sampling_factor << 12) |
-			  ((u32)c->vertical_sampling_factor << 8) |
-			  c->quantization_table_selector;
+		u32 sf = (c->horizontal_sampling_factor << 4) | c->vertical_sampling_factor;
 
-		writel(val, base + JPEG_C0 + i * 4);
+		writel(((u32)c->component_identifier << 16) | (sf << 8) |
+		       c->quantization_table_selector, base + JPEG_C0 + i * 4);
 	}
 
-	writel(0 | (1 << 4) | (0 << 8) | (1 << 12), base + JPEG_DHT_INFO);
-	s31_jpeg_write_huff(base, tables[0], JPEG_DC0_COUNT, JPEG_DC0_MIN);
-	s31_jpeg_write_huff(base, tables[2], JPEG_AC0_COUNT, JPEG_AC0_MIN);
+	/* Map table IDs 0 and 1 for both DC and AC classes. */
+	writel(0x1010, base + JPEG_DHT_INFO);
+	esp_jpeg_write_huff(base, tables[0], JPEG_DC0_COUNT, JPEG_DC0_MIN);
+	esp_jpeg_write_huff(base, tables[2], JPEG_AC0_COUNT, JPEG_AC0_MIN);
 	if (nf == 3) {
-		s31_jpeg_write_huff(base, tables[1], JPEG_DC1_COUNT, JPEG_DC1_MIN);
-		s31_jpeg_write_huff(base, tables[3], JPEG_AC1_COUNT, JPEG_AC1_MIN);
+		esp_jpeg_write_huff(base, tables[1], JPEG_DC1_COUNT, JPEG_DC1_MIN);
+		esp_jpeg_write_huff(base, tables[3], JPEG_AC1_COUNT, JPEG_AC1_MIN);
 	}
 
-	reinit_completion(&jpeg->codec_done);
+	/*
+	 * TRM JPEG_INT_RAW: JPEG_DONE is raised by the encoder, not the decoder.
+	 * Use 2D-DMA RX EOF for completion and codec IRQ only to abort on error.
+	 */
 	reinit_completion(&jpeg->dma_done);
 	jpeg->codec_status = 0;
-	/* IDF jpeg_decode.c: enable error IRQs; completion is signaled by 2D-DMA RX EOF. */
-	writel(JPEG_DEC_IRQS, base + JPEG_IRQ_CLR);
+	WRITE_ONCE(jpeg->dma_result, DMA_TRANS_ABORTED);
+	WRITE_ONCE(jpeg->decode_active, true);
+	writel(JPEG_DEC_ERRORS | JPEG_DONE, base + JPEG_IRQ_CLR);
 	writel(JPEG_DEC_ERRORS, base + JPEG_IRQ_ENA);
 	dma_async_issue_pending(dma);
 	writel(config | JPEG_START, base + JPEG_CONFIG);
 
 	if (!wait_for_completion_timeout(&jpeg->dma_done, msecs_to_jiffies(JPEG_TIMEOUT_MS)))
 		ret = -ETIMEDOUT;
-	else if (jpeg->codec_status & JPEG_DEC_ERRORS)
-		ret = -EIO;
-	else if (jpeg->dma_result != DMA_TRANS_NOERROR)
-		ret = -EIO;
 
 	writel(0, base + JPEG_IRQ_ENA);
 	synchronize_irq(jpeg->irq);
+	WRITE_ONCE(jpeg->decode_active, false);
+	if (cfg->decode_check_irq_raw)
+		jpeg->codec_status |= readl(base + JPEG_IRQ_RAW) & JPEG_DEC_ERRORS;
+	if ((jpeg->codec_status & JPEG_DEC_ERRORS) ||
+	    (!ret && READ_ONCE(jpeg->dma_result) != DMA_TRANS_NOERROR))
+		ret = -EIO;
 	if (ret) {
 		dev_err_ratelimited(jpeg->dev,
 				    "decode failed: %d, status=%#x, dma=%d\n",
@@ -762,7 +883,7 @@ static int s31_jpeg_decode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		writel(config, base + JPEG_CONFIG);
 		dmaengine_terminate_sync(dma);
 	} else {
-		*out_bytes = proc_w * proc_h * s31_jpeg_bpp(ctx->target.pixelformat);
+		*out_bytes = proc_w * proc_h * esp_jpeg_bpp(ctx->target.pixelformat);
 	}
 
 release_dma:
@@ -770,19 +891,16 @@ release_dma:
 	return ret;
 }
 
-static void s31_jpeg_scale_qtable(u8 dst[64], const u8 base_tbl[64], u32 quality)
+static void esp_jpeg_scale_qtable(u8 dst[64], const u8 base_tbl[64], u32 quality)
 {
 	int scale = (quality < 50) ? (5000 / quality) : (200 - quality * 2);
 	unsigned int i;
 
-	for (i = 0; i < 64; i++) {
-		int v = (base_tbl[i] * scale + 50) / 100;
-
-		dst[i] = clamp(v, 1, 255);
-	}
+	for (i = 0; i < 64; i++)
+		dst[i] = clamp_t(int, (base_tbl[i] * scale + 50) / 100, 1, 255);
 }
 
-static size_t s31_jpeg_emit_header(u8 *buf, size_t max_len, u16 w, u16 h,
+static size_t esp_jpeg_emit_header(u8 *buf, size_t max_len, u16 w, u16 h,
 				   bool gray, const u8 luma_q[64], const u8 chroma_q[64])
 {
 	size_t pos = 0;
@@ -820,7 +938,6 @@ static size_t s31_jpeg_emit_header(u8 *buf, size_t max_len, u16 w, u16 h,
 	if (gray) {
 		EMIT_B(1); EMIT_B(0x11); EMIT_B(0);
 	} else {
-		/* YUV420 (2x2 luma, 1x1 Cb/Cr) */
 		EMIT_B(1); EMIT_B(0x22); EMIT_B(0);
 		EMIT_B(2); EMIT_B(0x11); EMIT_B(1);
 		EMIT_B(3); EMIT_B(0x11); EMIT_B(1);
@@ -834,7 +951,7 @@ static size_t s31_jpeg_emit_header(u8 *buf, size_t max_len, u16 w, u16 h,
 		EMIT_DHT(0x11, std_ac_chroma, 162);
 	}
 
-	/* COM padding so (header_len) is ARCH_DMA_MINALIGN (64B) aligned per IDF emit_com_marker(). */
+	/* COM padding so header_len ends on a 64-byte DMA alignment boundary. */
 	align_target = ALIGN(pos + 4 + sos_len, ARCH_DMA_MINALIGN);
 	com_pad = align_target - pos - 4 - sos_len;
 	EMIT_B(0xff); EMIT_B(0xfe); EMIT_W(com_pad + 2);
@@ -855,10 +972,11 @@ static size_t s31_jpeg_emit_header(u8 *buf, size_t max_len, u16 w, u16 h,
 	return pos;
 }
 
-static int s31_jpeg_encode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
+static int esp_jpeg_encode(struct esp_jpeg_ctx *ctx, struct vb2_buffer *src,
 			   struct vb2_buffer *dst, u32 *out_bytes)
 {
-	struct s31_jpeg *jpeg = ctx->jpeg;
+	struct esp_jpeg *jpeg = ctx->jpeg;
+	const struct espressif_jpeg_cfg *cfg = jpeg->cfg;
 	void __iomem *base = jpeg->base;
 	struct esp_dma2d_jpeg_cfg dcfg = {};
 	struct dma_async_tx_descriptor *desc;
@@ -869,8 +987,7 @@ static int s31_jpeg_encode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 	dma_addr_t out_dma = vb2_dma_contig_plane_dma_addr(dst, 0);
 	size_t dst_cap = vb2_plane_size(dst, 0);
 	size_t hdr_len;
-	u32 rx_bytes = 0;
-	u32 config, cs, sample_sel;
+	u32 rx_bytes = 0, config, cs, sample_sel;
 	bool gray = (ctx->source.pixelformat == V4L2_PIX_FMT_GREY);
 	unsigned int i;
 	int ret = 0;
@@ -879,42 +996,41 @@ static int s31_jpeg_encode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		return -EFAULT;
 
 	if (gray) {
-		cs = 3; /* JPEG_ENC_SRC_GRAY */
+		cs = 3;
 		sample_sel = 0;
 		dcfg.mb_size = ESP_DMA2D_MB_8X8;
-		dcfg.block_w = 128;
+		dcfg.block_w = cfg->encode_blk_w_gray;
 		dcfg.block_h = 8;
 		dcfg.pbyte = 1;
 	} else if (ctx->source.pixelformat == V4L2_PIX_FMT_RGB565) {
 		if (!IS_ALIGNED(ctx->source.width | ctx->source.height, 16))
 			return -EINVAL;
-		cs = 2; /* JPEG_ENC_SRC_RGB565 */
-		sample_sel = 2; /* YUV420 */
+		cs = 2;
+		sample_sel = 2;
 		dcfg.mb_size = ESP_DMA2D_MB_16X16;
-		dcfg.block_w = 48;
+		dcfg.block_w = cfg->encode_blk_w_565;
 		dcfg.block_h = 16;
 		dcfg.pbyte = 3;
 	} else if (ctx->source.pixelformat == V4L2_PIX_FMT_RGB24) {
 		if (!IS_ALIGNED(ctx->source.width | ctx->source.height, 16))
 			return -EINVAL;
-		cs = 0; /* JPEG_ENC_SRC_RGB888 */
-		sample_sel = 2; /* YUV420 */
+		cs = 0;
+		sample_sel = 2;
 		dcfg.mb_size = ESP_DMA2D_MB_16X16;
-		dcfg.block_w = 32;
+		dcfg.block_w = cfg->encode_blk_w_888;
 		dcfg.block_h = 16;
 		dcfg.pbyte = 4;
 	} else {
 		return -EINVAL;
 	}
 
-	s31_jpeg_scale_qtable(luma_q, std_luma_qtable, ctx->quality);
-	s31_jpeg_scale_qtable(chroma_q, std_chroma_qtable, ctx->quality);
-	hdr_len = s31_jpeg_emit_header(out_vaddr, dst_cap, ctx->source.width,
+	esp_jpeg_scale_qtable(luma_q, std_luma_qtable, ctx->quality);
+	esp_jpeg_scale_qtable(chroma_q, std_chroma_qtable, ctx->quality);
+	hdr_len = esp_jpeg_emit_header(out_vaddr, dst_cap, ctx->source.width,
 				       ctx->source.height, gray, luma_q, chroma_q);
-	if (!hdr_len || hdr_len >= dst_cap)
+	if (!hdr_len || hdr_len + 64 >= dst_cap)
 		return -ENOSPC;
 
-	/* Flush CPU-written JFIF header before DQBUF invalidates the capture buffer. */
 	dma_sync_single_for_device(jpeg->dev, out_dma, hdr_len, DMA_TO_DEVICE);
 
 	dma = dma_request_chan(jpeg->dev, "codec");
@@ -937,37 +1053,38 @@ static int s31_jpeg_encode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		ret = -ENOMEM;
 		goto release_dma;
 	}
-	desc->callback_result = s31_jpeg_dma_cb;
+	desc->callback_result = esp_jpeg_dma_cb;
 	desc->callback_param = jpeg;
 	cookie = dmaengine_submit(desc);
 	ret = dma_submit_error(cookie);
 	if (ret)
 		goto release_dma;
 
-	/* IDF jpeg_encode.c: soft reset, encoder mode, color space, sample mode, QNR tables. */
-	writel(JPEG_SOFT_RST, base + JPEG_CONFIG);
-	config = JPEG_FF_CHECK_EN | JPEG_QNR_FIFO_EN | JPEG_TAILER_EN |
+	config = JPEG_FF_CHECK_EN | cfg->qnr_fifo_bit | JPEG_TAILER_EN |
 		 FIELD_PREP(JPEG_SAMPLE_SEL, sample_sel) |
-		 FIELD_PREP(JPEG_LQNR_TBL_SEL, 0) |
-		 FIELD_PREP(JPEG_CQNR_TBL_SEL, 1) |
-		 FIELD_PREP(JPEG_COLOR_SPACE, cs);
+		 (0U << cfg->lqnr_shift) | (1U << cfg->cqnr_shift) |
+		 ((cs << __ffs(cfg->color_space_mask)) & cfg->color_space_mask);
+	writel(config | JPEG_SOFT_RST | cfg->fifo_rst_bit, base + JPEG_CONFIG);
 	writel(config, base + JPEG_CONFIG);
 	writel(((u32)ctx->source.width << 16) | ctx->source.height, base + JPEG_PIC_SIZE);
 
-	/* Hardware T0QNR/T1QNR take raster-order quantization coefficients (IDF jpeg_hal.c). */
-	writel(0 | (1 << 8), base + JPEG_DQT_INFO);
+	if (cfg->decode_dqt_info_per_table)
+		writel(0 | (1 << 8), base + JPEG_DQT_INFO);
 	for (i = 0; i < 64; i++)
-		writel(luma_q[i], base + JPEG_T0QNR);
+		writel(cfg->qnr_raster_order ? luma_q[i] : luma_q[zigzag_order[i]],
+		       base + JPEG_T0QNR);
 	if (!gray) {
 		for (i = 0; i < 64; i++)
-			writel(chroma_q[i], base + JPEG_T1QNR);
+			writel(cfg->qnr_raster_order ? chroma_q[i] : chroma_q[zigzag_order[i]],
+			       base + JPEG_T1QNR);
 	}
 
-	reinit_completion(&jpeg->codec_done);
 	reinit_completion(&jpeg->dma_done);
 	jpeg->codec_status = 0;
-	writel(JPEG_ENC_IRQS | JPEG_DONE, base + JPEG_IRQ_CLR);
-	writel(JPEG_ENC_IRQS, base + JPEG_IRQ_ENA);
+	WRITE_ONCE(jpeg->dma_result, DMA_TRANS_ABORTED);
+	writel(JPEG_DONE | JPEG_ENC_ERRORS, base + JPEG_IRQ_CLR);
+	writel(cfg->decode_check_irq_raw ? (JPEG_DONE | JPEG_ENC_ERRORS) : JPEG_ENC_ERRORS,
+	       base + JPEG_IRQ_ENA);
 	dma_async_issue_pending(dma);
 	writel(config | JPEG_START, base + JPEG_CONFIG);
 
@@ -975,7 +1092,7 @@ static int s31_jpeg_encode(struct s31_jpeg_ctx *ctx, struct vb2_buffer *src,
 		ret = -ETIMEDOUT;
 	else if (jpeg->codec_status & JPEG_ENC_ERRORS)
 		ret = -EIO;
-	else if (jpeg->dma_result != DMA_TRANS_NOERROR || !rx_bytes)
+	else if (READ_ONCE(jpeg->dma_result) != DMA_TRANS_NOERROR || !rx_bytes)
 		ret = -EIO;
 
 	writel(0, base + JPEG_IRQ_ENA);
@@ -996,10 +1113,28 @@ release_dma:
 	return ret;
 }
 
-static void s31_jpeg_worker(struct work_struct *work)
+static int esp_jpeg_sync_mmap(struct esp_jpeg *jpeg, struct vb2_buffer *buf,
+			      bool for_device)
 {
-	struct s31_jpeg *jpeg = container_of(work, struct s31_jpeg, work);
-	struct s31_jpeg_ctx *ctx = jpeg->running;
+#ifdef CONFIG_ESP32P4_MMU
+	if (jpeg->cfg->sync_p4_mmu_aliases &&
+	    buf->memory == VB2_MEMORY_MMAP &&
+	    !(for_device ? buf->skip_cache_sync_on_prepare :
+			   buf->skip_cache_sync_on_finish)) {
+		dma_addr_t addr = vb2_dma_contig_plane_dma_addr(buf, 0);
+		size_t bytes = vb2_plane_size(buf, 0);
+
+		return esp32p4_mmu_sync_dma_aliases(dma_to_phys(jpeg->dev, addr),
+						    bytes, for_device);
+	}
+#endif
+	return 0;
+}
+
+static void esp_jpeg_worker(struct work_struct *work)
+{
+	struct esp_jpeg *jpeg = container_of(work, struct esp_jpeg, work);
+	struct esp_jpeg_ctx *ctx = jpeg->running;
 	struct v4l2_m2m_ctx *m2m = ctx->fh.m2m_ctx;
 	struct vb2_v4l2_buffer *src = v4l2_m2m_next_src_buf(m2m);
 	struct vb2_v4l2_buffer *dst = v4l2_m2m_next_dst_buf(m2m);
@@ -1007,14 +1142,21 @@ static void s31_jpeg_worker(struct work_struct *work)
 	int ret = -ENODEV;
 
 	if (!READ_ONCE(jpeg->disconnected)) {
-		if (ctx->source.pixelformat == V4L2_PIX_FMT_JPEG &&
-		    ctx->target.pixelformat != V4L2_PIX_FMT_JPEG)
-			ret = s31_jpeg_decode(ctx, &src->vb2_buf, &dst->vb2_buf, &out_bytes);
-		else if (ctx->source.pixelformat != V4L2_PIX_FMT_JPEG &&
-			 ctx->target.pixelformat == V4L2_PIX_FMT_JPEG)
-			ret = s31_jpeg_encode(ctx, &src->vb2_buf, &dst->vb2_buf, &out_bytes);
-		else
-			ret = -EINVAL;
+		ret = esp_jpeg_sync_mmap(jpeg, &src->vb2_buf, true);
+		if (!ret)
+			ret = esp_jpeg_sync_mmap(jpeg, &dst->vb2_buf, true);
+		if (!ret) {
+			if (ctx->source.pixelformat == V4L2_PIX_FMT_JPEG &&
+			    ctx->target.pixelformat != V4L2_PIX_FMT_JPEG)
+				ret = esp_jpeg_decode(ctx, &src->vb2_buf, &dst->vb2_buf, &out_bytes);
+			else if (ctx->source.pixelformat != V4L2_PIX_FMT_JPEG &&
+				 ctx->target.pixelformat == V4L2_PIX_FMT_JPEG)
+				ret = esp_jpeg_encode(ctx, &src->vb2_buf, &dst->vb2_buf, &out_bytes);
+			else
+				ret = -EINVAL;
+		}
+		if (!ret)
+			ret = esp_jpeg_sync_mmap(jpeg, &dst->vb2_buf, false);
 	}
 
 	vb2_set_plane_payload(&dst->vb2_buf, 0, ret ? 0 : out_bytes);
@@ -1024,36 +1166,41 @@ static void s31_jpeg_worker(struct work_struct *work)
 					 ret ? VB2_BUF_STATE_ERROR : VB2_BUF_STATE_DONE);
 }
 
-static void s31_jpeg_device_run(void *data)
+static void esp_jpeg_device_run(void *data)
 {
-	struct s31_jpeg_ctx *ctx = data;
+	struct esp_jpeg_ctx *ctx = data;
 
 	ctx->jpeg->running = ctx;
 	schedule_work(&ctx->jpeg->work);
 }
 
-static const struct v4l2_m2m_ops s31_jpeg_m2m_ops = {
-	.device_run = s31_jpeg_device_run,
+static const struct v4l2_m2m_ops esp_jpeg_m2m_ops = {
+	.device_run = esp_jpeg_device_run,
 };
 
-static void s31_jpeg_video_release(struct video_device *video)
+static void esp_jpeg_video_release(struct video_device *video)
 {
-	struct s31_jpeg *jpeg = video_get_drvdata(video);
+	struct esp_jpeg *jpeg = video_get_drvdata(video);
 
 	v4l2_m2m_release(jpeg->m2m);
 	v4l2_device_unregister(&jpeg->v4l2);
 	kfree(jpeg);
 }
 
-static int s31_jpeg_probe(struct platform_device *pdev)
+static int esp_jpeg_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
+	const struct espressif_jpeg_cfg *cfg;
 	struct reset_control *reset;
-	struct s31_jpeg *jpeg;
+	struct esp_jpeg *jpeg;
 	void __iomem *base;
 	struct dma_chan *dma;
 	struct clk *clk;
 	int ret, irq;
+
+	cfg = device_get_match_data(dev);
+	if (!cfg)
+		return -ENODEV;
 
 	base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(base))
@@ -1081,35 +1228,36 @@ static int s31_jpeg_probe(struct platform_device *pdev)
 	jpeg = kzalloc(sizeof(*jpeg), GFP_KERNEL);
 	if (!jpeg)
 		return -ENOMEM;
+	jpeg->cfg = cfg;
 	jpeg->dev = dev;
 	jpeg->base = base;
 	jpeg->irq = irq;
 	mutex_init(&jpeg->lock);
-	init_completion(&jpeg->codec_done);
 	init_completion(&jpeg->dma_done);
-	INIT_WORK(&jpeg->work, s31_jpeg_worker);
+	INIT_WORK(&jpeg->work, esp_jpeg_worker);
 
-	ret = request_irq(irq, s31_jpeg_irq, 0, dev_name(dev), jpeg);
+	ret = request_irq(irq, esp_jpeg_irq, 0, dev_name(dev), jpeg);
 	if (ret)
 		goto free_jpeg;
 	ret = v4l2_device_register(dev, &jpeg->v4l2);
 	if (ret)
 		goto free_irq;
-	jpeg->m2m = v4l2_m2m_init(&s31_jpeg_m2m_ops);
+	jpeg->m2m = v4l2_m2m_init(&esp_jpeg_m2m_ops);
 	if (IS_ERR(jpeg->m2m)) {
 		ret = PTR_ERR(jpeg->m2m);
 		goto unregister;
 	}
 	jpeg->video = (struct video_device) {
-		.name = "esp32s31-jpeg",
+		.name = "",
 		.v4l2_dev = &jpeg->v4l2,
-		.fops = &s31_jpeg_fops,
-		.ioctl_ops = &s31_jpeg_ioctls,
-		.release = s31_jpeg_video_release,
+		.fops = &esp_jpeg_fops,
+		.ioctl_ops = &esp_jpeg_ioctls,
+		.release = esp_jpeg_video_release,
 		.lock = &jpeg->lock,
 		.vfl_dir = VFL_DIR_M2M,
 		.device_caps = V4L2_CAP_VIDEO_M2M | V4L2_CAP_STREAMING,
 	};
+	strscpy(jpeg->video.name, cfg->name, sizeof(jpeg->video.name));
 	video_set_drvdata(&jpeg->video, jpeg);
 	ret = video_register_device(&jpeg->video, VFL_TYPE_VIDEO, -1);
 	if (ret)
@@ -1130,9 +1278,9 @@ free_jpeg:
 	return ret;
 }
 
-static void s31_jpeg_remove(struct platform_device *pdev)
+static void esp_jpeg_remove(struct platform_device *pdev)
 {
-	struct s31_jpeg *jpeg = platform_get_drvdata(pdev);
+	struct esp_jpeg *jpeg = platform_get_drvdata(pdev);
 
 	mutex_lock(&jpeg->lock);
 	WRITE_ONCE(jpeg->disconnected, true);
@@ -1143,21 +1291,22 @@ static void s31_jpeg_remove(struct platform_device *pdev)
 	video_unregister_device(&jpeg->video);
 }
 
-static const struct of_device_id s31_jpeg_of_match[] = {
-	{ .compatible = "espressif,esp32s31-jpeg" },
+static const struct of_device_id esp_jpeg_of_match[] = {
+	{ .compatible = "espressif,esp32p4-jpeg", .data = &esp32p4_jpeg_cfg },
+	{ .compatible = "espressif,esp32s31-jpeg", .data = &esp32s31_jpeg_cfg },
 	{ }
 };
-MODULE_DEVICE_TABLE(of, s31_jpeg_of_match);
+MODULE_DEVICE_TABLE(of, esp_jpeg_of_match);
 
-static struct platform_driver s31_jpeg_driver = {
-	.probe = s31_jpeg_probe,
-	.remove = s31_jpeg_remove,
+static struct platform_driver esp_jpeg_driver = {
+	.probe = esp_jpeg_probe,
+	.remove = esp_jpeg_remove,
 	.driver = {
-		.name = "esp32s31-jpeg",
-		.of_match_table = s31_jpeg_of_match,
+		.name = "espressif-jpeg",
+		.of_match_table = esp_jpeg_of_match,
 	},
 };
-module_platform_driver(s31_jpeg_driver);
+module_platform_driver(esp_jpeg_driver);
 
-MODULE_DESCRIPTION("ESP32-S31 V4L2 M2M JPEG encoder and decoder");
+MODULE_DESCRIPTION("Espressif ESP32-P4 / ESP32-S31 V4L2 M2M JPEG encoder and decoder");
 MODULE_LICENSE("GPL");
