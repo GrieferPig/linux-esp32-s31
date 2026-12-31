@@ -20,6 +20,7 @@
 #include <linux/clk.h>
 #include <linux/dma-mapping.h>
 #include <linux/dmaengine.h>
+#include <linux/esp32s31-radio.h>
 #include <linux/io.h>
 #include <linux/iopoll.h>
 #include <linux/module.h>
@@ -385,10 +386,18 @@ static int s31_aes_crypt(struct skcipher_request *req, bool encrypt,
 		return -ENODEV;
 	if (!ctx->keylen)
 		return -ENOKEY;
+	/*
+	 * Do not return -EBUSY here: the Linux Crypto API reserves -EBUSY
+	 * (and -EINPROGRESS) for queued async backlog requests, so callers
+	 * using crypto_wait_req() (including AF_ALG) sleep forever waiting
+	 * for a completion callback.  Return -EAGAIN to fail immediately.
+	 */
 	if (mode != S31_AES_CTR && req->cryptlen & (AES_BLOCK_SIZE - 1))
 		return -EINVAL;
 	if (!req->cryptlen)
 		return 0;
+	if (dev->variant->s31 && !esp32s31_radio_aes_try_get())
+		return -EAGAIN;
 
 	/* CTR always runs the AES core in encrypt mode. */
 	hw_mode = ((mode == S31_AES_CTR || encrypt) ? 0 : BIT(2)) +
@@ -397,7 +406,7 @@ static int s31_aes_crypt(struct skcipher_request *req, bool encrypt,
 
 	ret = skcipher_walk_virt(&walk, req, false);
 	if (ret)
-		return ret;
+		goto out_put;
 
 	if (mode != S31_AES_ECB)
 		memcpy(iv, walk.iv, AES_BLOCK_SIZE);
@@ -495,6 +504,9 @@ out:
 	memzero_explicit(input, sizeof(input));
 	memzero_explicit(output, sizeof(output));
 	memzero_explicit(iv, sizeof(iv));
+out_put:
+	if (dev->variant->s31)
+		esp32s31_radio_aes_put();
 	return ret;
 }
 
@@ -1574,6 +1586,10 @@ static int s31_crypto_probe(struct platform_device *pdev)
 	if (ret)
 		goto release_dma;
 	if (variant->rsa) {
+		if (variant->s31 && esp32s31_radio_wifi_associated()) {
+			ret = -EPROBE_DEFER;
+			goto release_dma;
+		}
 		ret = esp_crypto_asymmetric_selftest(dev);
 		if (ret) {
 			dev_err_probe(&pdev->dev, ret, "RSA/MPI or ECC hardware self-test failed\n");
