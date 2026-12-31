@@ -7,6 +7,7 @@
 #include <linux/spinlock.h>
 #include <linux/types.h>
 
+struct espressif_rmt_data;
 struct rc_dev;
 
 struct esp32s31_rmt {
@@ -24,6 +25,8 @@ struct esp32s31_rmt {
 	bool rx_active_low;
 	int tx_result;
 	int irq;
+	const struct espressif_rmt_data *data;
+	unsigned int tx_blocks;
 };
 
 #endif

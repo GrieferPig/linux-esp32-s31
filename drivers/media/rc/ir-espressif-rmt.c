@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /*
- * ESP32-S31 RMT pulse transmitter and receiver using two disjoint RAM banks.
- * S31 TRM ch.52 Remote Control Peripheral (RMT) and IDF esp_hal_rmt/esp32s31/rmt_ll.h.
+ * Espressif ESP32-P4 / ESP32-S31 RMT pulse transmitter and receiver using two
+ * disjoint RAM banks.
  */
 
 #include <linux/bitfield.h>
@@ -13,14 +13,22 @@
 #include <linux/jiffies.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
+#include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/property.h>
 #include <linux/reset.h>
 #include <linux/spinlock.h>
 #include <media/rc-core.h>
 
-/* S31 TRM ch.52 RMT and IDF esp32s31.peripherals.ld (RMTMEM = 0x20355800). */
+/*
+ * P4 TRM ch.62 / S31 TRM ch.52 RMT: CH0/CH4 FIFO and configuration registers.
+ * P4 accesses RMT RAM via the APB FIFO window (APB_FIFO_MASK = 0); S31 uses
+ * direct RMTMEM access (APB_FIFO_MASK = 1).
+ */
+#define RMT_TX_FIFO		0x00
+#define RMT_RX_FIFO		0x10
 #define RMT_TX_CONF		0x20
 #define RMT_RX_CONF0		0x30
 #define RMT_RX_CONF1		0x34
@@ -68,7 +76,6 @@
 #define RMT_RAM_ON		BIT(3)
 #define RMT_REG_CLOCK		BIT(31)
 
-/* IDF soc_caps.h: SOC_RMT_MEM_WORDS_PER_CHANNEL = 48; 4 TX + 4 RX blocks. */
 #define RMT_RAM_BLOCK_WORDS	48
 #define RMT_BANK_BLOCKS		4
 #define RMT_BANK_WORDS		(RMT_RAM_BLOCK_WORDS * RMT_BANK_BLOCKS)
@@ -77,14 +84,21 @@
 #define RMT_LEVEL		BIT(15)
 #define RMT_DEFAULT_TIMEOUT	20000
 
-static void esp32s31_rmt_rx_stop(struct esp32s31_rmt *rmt)
+struct espressif_rmt_data {
+	const char *device_name;
+	const char *driver_name;
+	bool direct_mem;
+};
+
+
+static void espressif_rmt_rx_stop(struct esp32s31_rmt *rmt)
 {
 	/* Transfer memory ownership from the receiver to the APB bus. */
 	writel(0, rmt->base + RMT_RX_CONF1);
 	writel(RMT_RX_UPDATE, rmt->base + RMT_RX_CONF1);
 }
 
-static void esp32s31_rmt_rx_arm(struct esp32s31_rmt *rmt)
+static void espressif_rmt_rx_arm(struct esp32s31_rmt *rmt)
 {
 	u32 conf = FIELD_PREP(RMT_RX_DIV, rmt->clock_div & 0xff) |
 		   FIELD_PREP(RMT_RX_IDLE_THRES, rmt->rx_timeout) |
@@ -98,7 +112,7 @@ static void esp32s31_rmt_rx_arm(struct esp32s31_rmt *rmt)
 	writel(RMT_RX_OWNER | RMT_RX_EN | RMT_RX_UPDATE, rmt->base + RMT_RX_CONF1);
 }
 
-static void esp32s31_rmt_rx_frame(struct esp32s31_rmt *rmt, bool overflow)
+static void espressif_rmt_rx_frame(struct esp32s31_rmt *rmt, bool overflow)
 {
 	unsigned int words, address, i;
 	u32 word = 0;
@@ -117,10 +131,14 @@ static void esp32s31_rmt_rx_frame(struct esp32s31_rmt *rmt, bool overflow)
 	for (i = 0; i < 2 * words; i++) {
 		struct ir_raw_event event = {};
 
-		if (!(i & 1))
-			word = readl(rmt->base + RMT_RX_MEM_BASE + (i / 2) * 4);
-		else
+		if (!(i & 1)) {
+			if (rmt->data->direct_mem)
+				word = readl(rmt->base + RMT_RX_MEM_BASE + (i / 2) * 4);
+			else
+				word = readl(rmt->base + RMT_RX_FIFO);
+		} else {
 			word >>= 16;
+		}
 
 		event.duration = FIELD_GET(RMT_DURATION, word);
 		if (!event.duration)
@@ -128,6 +146,11 @@ static void esp32s31_rmt_rx_frame(struct esp32s31_rmt *rmt, bool overflow)
 		event.pulse = !!(word & RMT_LEVEL) ^ rmt->rx_active_low;
 		ir_raw_event_store_with_filter(rmt->rc, &event);
 	}
+	/*
+	 * RMT RX_END records the idle interval in hardware. Commit it as a
+	 * space so rc-core flushes the last pulse before emitting a timeout.
+	 * Setting idle directly would mark the last pulse itself as a timeout.
+	 */
 	if (!rmt->rc->idle) {
 		struct ir_raw_event idle = { .duration = rmt->rx_timeout };
 
@@ -135,7 +158,7 @@ static void esp32s31_rmt_rx_frame(struct esp32s31_rmt *rmt, bool overflow)
 	}
 }
 
-static irqreturn_t esp32s31_rmt_irq(int irq, void *data)
+static irqreturn_t espressif_rmt_irq(int irq, void *data)
 {
 	struct esp32s31_rmt *rmt = data;
 	bool deliver = false;
@@ -154,9 +177,9 @@ static irqreturn_t esp32s31_rmt_irq(int irq, void *data)
 		complete(&rmt->tx_done);
 	}
 	if ((status & RMT_RX_IRQS) && rmt->rx_enabled) {
-		esp32s31_rmt_rx_stop(rmt);
-		esp32s31_rmt_rx_frame(rmt, status & RMT_RX_ERR);
-		esp32s31_rmt_rx_arm(rmt);
+		espressif_rmt_rx_stop(rmt);
+		espressif_rmt_rx_frame(rmt, status & RMT_RX_ERR);
+		espressif_rmt_rx_arm(rmt);
 		deliver = true;
 	}
 	spin_unlock(&rmt->lock);
@@ -166,7 +189,7 @@ static irqreturn_t esp32s31_rmt_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static int esp32s31_rmt_open(struct rc_dev *rc)
+static int espressif_rmt_open(struct rc_dev *rc)
 {
 	struct esp32s31_rmt *rmt = rc->priv;
 	unsigned long flags;
@@ -174,13 +197,13 @@ static int esp32s31_rmt_open(struct rc_dev *rc)
 	spin_lock_irqsave(&rmt->lock, flags);
 	writel(RMT_RX_IRQS, rmt->base + RMT_INT_CLR);
 	rmt->rx_enabled = true;
-	esp32s31_rmt_rx_arm(rmt);
+	espressif_rmt_rx_arm(rmt);
 	writel(RMT_TX_IRQS | RMT_RX_IRQS, rmt->base + RMT_INT_ENA);
 	spin_unlock_irqrestore(&rmt->lock, flags);
 	return 0;
 }
 
-static void esp32s31_rmt_close(struct rc_dev *rc)
+static void espressif_rmt_close(struct rc_dev *rc)
 {
 	struct esp32s31_rmt *rmt = rc->priv;
 	unsigned long flags;
@@ -188,13 +211,13 @@ static void esp32s31_rmt_close(struct rc_dev *rc)
 	spin_lock_irqsave(&rmt->lock, flags);
 	writel(RMT_TX_IRQS, rmt->base + RMT_INT_ENA);
 	rmt->rx_enabled = false;
-	esp32s31_rmt_rx_stop(rmt);
+	espressif_rmt_rx_stop(rmt);
 	writel(RMT_RX_IRQS, rmt->base + RMT_INT_CLR);
 	spin_unlock_irqrestore(&rmt->lock, flags);
 	synchronize_irq(rmt->irq);
 }
 
-static int esp32s31_rmt_set_carrier(struct rc_dev *rc, u32 carrier)
+static int espressif_rmt_set_carrier(struct rc_dev *rc, u32 carrier)
 {
 	struct esp32s31_rmt *rmt = rc->priv;
 	u32 cycles;
@@ -210,7 +233,7 @@ static int esp32s31_rmt_set_carrier(struct rc_dev *rc, u32 carrier)
 	return 0;
 }
 
-static int esp32s31_rmt_set_duty(struct rc_dev *rc, u32 duty)
+static int espressif_rmt_set_duty(struct rc_dev *rc, u32 duty)
 {
 	struct esp32s31_rmt *rmt = rc->priv;
 
@@ -222,7 +245,7 @@ static int esp32s31_rmt_set_duty(struct rc_dev *rc, u32 duty)
 	return 0;
 }
 
-static int esp32s31_rmt_set_timeout(struct rc_dev *rc, unsigned int timeout)
+static int espressif_rmt_set_timeout(struct rc_dev *rc, unsigned int timeout)
 {
 	struct esp32s31_rmt *rmt = rc->priv;
 	unsigned long flags;
@@ -233,18 +256,19 @@ static int esp32s31_rmt_set_timeout(struct rc_dev *rc, unsigned int timeout)
 	rmt->rx_timeout = timeout;
 	rc->timeout = timeout;
 	if (rmt->rx_enabled) {
-		esp32s31_rmt_rx_stop(rmt);
+		espressif_rmt_rx_stop(rmt);
 		writel(RMT_RX_IRQS, rmt->base + RMT_INT_CLR);
-		esp32s31_rmt_rx_arm(rmt);
+		espressif_rmt_rx_arm(rmt);
 	}
 	spin_unlock_irqrestore(&rmt->lock, flags);
 	return 0;
 }
 
-static int esp32s31_rmt_tx(struct rc_dev *rc, unsigned int *durations, unsigned int n)
+static int espressif_rmt_tx(struct rc_dev *rc, unsigned int *durations, unsigned int n)
 {
 	struct esp32s31_rmt *rmt = rc->priv;
 	u32 words[RMT_BANK_WORDS] = {};
+	unsigned int tx_words = RMT_RAM_BLOCK_WORDS * rmt->tx_blocks;
 	unsigned int i, entries = 0, elapsed = 0;
 	unsigned long flags;
 	u32 conf;
@@ -260,7 +284,7 @@ static int esp32s31_rmt_tx(struct rc_dev *rc, unsigned int *durations, unsigned 
 			u32 symbol = part | ((i & 1) ? 0 : RMT_LEVEL);
 
 			/* The final zero half-word is the hardware end marker. */
-			if (entries == 2 * RMT_BANK_WORDS - 1)
+			if (entries == 2 * tx_words - 1)
 				return -EMSGSIZE;
 			words[entries / 2] |= symbol << (16 * (entries & 1));
 			elapsed += part;
@@ -273,7 +297,7 @@ static int esp32s31_rmt_tx(struct rc_dev *rc, unsigned int *durations, unsigned 
 
 	mutex_lock(&rmt->tx_lock);
 	conf = FIELD_PREP(RMT_TX_DIV, rmt->clock_div & 0xff) |
-	       FIELD_PREP(RMT_TX_BLOCKS, RMT_BANK_BLOCKS) | RMT_TX_IDLE_ENABLE;
+	       FIELD_PREP(RMT_TX_BLOCKS, rmt->tx_blocks) | RMT_TX_IDLE_ENABLE;
 	if (rmt->carrier) {
 		u32 cycles = DIV_ROUND_CLOSEST(rmt->clk_rate, rmt->carrier);
 		u32 high = clamp_t(u32, DIV_ROUND_CLOSEST(cycles * rmt->duty_cycle, 100),
@@ -291,8 +315,12 @@ static int esp32s31_rmt_tx(struct rc_dev *rc, unsigned int *durations, unsigned 
 	writel(conf, rmt->base + RMT_TX_CONF);
 	writel(conf | RMT_TX_UPDATE, rmt->base + RMT_TX_CONF);
 	writel(BIT(0), rmt->base + RMT_REF_CNT_RST);
-	for (i = 0; i <= entries / 2; i++)
-		writel(words[i], rmt->base + RMT_TX_MEM_BASE + i * 4);
+	for (i = 0; i <= entries / 2; i++) {
+		if (rmt->data->direct_mem)
+			writel(words[i], rmt->base + RMT_TX_MEM_BASE + i * 4);
+		else
+			writel(words[i], rmt->base + RMT_TX_FIFO);
+	}
 	writel(conf | RMT_TX_START, rmt->base + RMT_TX_CONF);
 	spin_unlock_irqrestore(&rmt->lock, flags);
 
@@ -310,18 +338,23 @@ static int esp32s31_rmt_tx(struct rc_dev *rc, unsigned int *durations, unsigned 
 	return ret ? ret : n;
 }
 
-static int esp32s31_rmt_probe(struct platform_device *pdev)
+
+static int espressif_rmt_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
 	struct esp32s31_rmt *rmt;
 	struct reset_control *reset;
 	struct rc_dev *rc;
 	struct clk *clk;
+	u32 sys_conf;
 	int ret;
 
 	rmt = devm_kzalloc(dev, sizeof(*rmt), GFP_KERNEL);
 	if (!rmt)
 		return -ENOMEM;
+	rmt->data = device_get_match_data(dev);
+	if (!rmt->data)
+		return -EINVAL;
 	rmt->base = devm_platform_ioremap_resource(pdev, 0);
 	if (IS_ERR(rmt->base))
 		return PTR_ERR(rmt->base);
@@ -355,56 +388,79 @@ static int esp32s31_rmt_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	rmt->rc = rc;
 	rc->priv = rmt;
-	rc->device_name = "ESP32-S31 RMT";
-	rc->driver_name = "esp32s31-rmt";
+	rc->device_name = rmt->data->device_name;
+	rc->driver_name = rmt->data->driver_name;
 	rc->map_name = RC_MAP_EMPTY;
 	rc->allowed_protocols = RC_PROTO_BIT_ALL_IR_DECODER;
 	rc->rx_resolution = 1;
 	rc->timeout = RMT_DEFAULT_TIMEOUT;
 	rc->min_timeout = 1000;
 	rc->max_timeout = FIELD_MAX(RMT_DURATION);
-	rc->open = esp32s31_rmt_open;
-	rc->close = esp32s31_rmt_close;
-	rc->s_timeout = esp32s31_rmt_set_timeout;
-	rc->tx_ir = esp32s31_rmt_tx;
-	rc->s_tx_carrier = esp32s31_rmt_set_carrier;
-	rc->s_tx_duty_cycle = esp32s31_rmt_set_duty;
+	rc->open = espressif_rmt_open;
+	rc->close = espressif_rmt_close;
+	rc->s_timeout = espressif_rmt_set_timeout;
+	rc->tx_ir = espressif_rmt_tx;
+	rc->s_tx_carrier = espressif_rmt_set_carrier;
+	rc->s_tx_duty_cycle = espressif_rmt_set_duty;
 
-	/* IDF rmt_hal_init(): RMT_SYS_CONF.APB_FIFO_MASK=1 for direct RMTMEM access. */
-	writel(RMT_REG_CLOCK | RMT_RAM_ON | RMT_RAM_CLOCK | RMT_APB_FIFO_MASK,
-	       rmt->base + RMT_SYS_CONF);
+	sys_conf = RMT_REG_CLOCK | RMT_RAM_ON | RMT_RAM_CLOCK;
+	if (rmt->data->direct_mem)
+		sys_conf |= RMT_APB_FIFO_MASK;
+	writel(sys_conf, rmt->base + RMT_SYS_CONF);
 	writel(0, rmt->base + RMT_INT_ENA);
 	writel(RMT_TX_IRQS | RMT_RX_IRQS, rmt->base + RMT_INT_CLR);
 	rmt->irq = platform_get_irq(pdev, 0);
 	if (rmt->irq < 0)
 		return rmt->irq;
-	ret = devm_request_irq(dev, rmt->irq, esp32s31_rmt_irq, 0, dev_name(dev), rmt);
+	ret = devm_request_irq(dev, rmt->irq, espressif_rmt_irq, 0, dev_name(dev), rmt);
 	if (ret)
 		return ret;
 
+	rmt->tx_blocks = RMT_BANK_BLOCKS;
+	for_each_available_child_of_node_scoped(dev->of_node, child) {
+		u32 ch;
+
+		if (!of_property_read_u32(child, "reg", &ch) &&
+		    ch >= 1 && ch < rmt->tx_blocks)
+			rmt->tx_blocks = ch;
+	}
+
+	platform_set_drvdata(pdev, rmt);
 	writel(RMT_TX_IRQS, rmt->base + RMT_INT_ENA);
 	ret = devm_rc_register_device(dev, rc);
 	if (ret)
 		return ret;
 
-	dev_set_drvdata(dev, rmt);
 	return devm_of_platform_populate(dev);
 }
 
-static const struct of_device_id esp32s31_rmt_of_match[] = {
-	{ .compatible = "espressif,esp32s31-rmt" },
+static const struct espressif_rmt_data esp32p4_rmt_data = {
+	.device_name = "ESP32-P4 RMT",
+	.driver_name = "esp32p4-rmt",
+	.direct_mem = false,
+};
+
+static const struct espressif_rmt_data esp32s31_rmt_data = {
+	.device_name = "ESP32-S31 RMT",
+	.driver_name = "esp32s31-rmt",
+	.direct_mem = true,
+};
+
+static const struct of_device_id espressif_rmt_of_match[] = {
+	{ .compatible = "espressif,esp32p4-rmt", .data = &esp32p4_rmt_data },
+	{ .compatible = "espressif,esp32s31-rmt", .data = &esp32s31_rmt_data },
 	{ }
 };
-MODULE_DEVICE_TABLE(of, esp32s31_rmt_of_match);
+MODULE_DEVICE_TABLE(of, espressif_rmt_of_match);
 
-static struct platform_driver esp32s31_rmt_driver = {
-	.probe = esp32s31_rmt_probe,
+static struct platform_driver espressif_rmt_driver = {
+	.probe = espressif_rmt_probe,
 	.driver = {
-		.name = "esp32s31-rmt",
-		.of_match_table = esp32s31_rmt_of_match,
+		.name = "espressif-rmt",
+		.of_match_table = espressif_rmt_of_match,
 	},
 };
-module_platform_driver(esp32s31_rmt_driver);
+module_platform_driver(espressif_rmt_driver);
 
-MODULE_DESCRIPTION("ESP32-S31 RMT pulse transmitter and receiver");
+MODULE_DESCRIPTION("Espressif ESP32-P4 / ESP32-S31 RMT pulse transmitter and receiver");
 MODULE_LICENSE("GPL");
