@@ -21,6 +21,7 @@
 #include <linux/sched.h>
 #include <linux/sched/mm.h>
 #include <linux/sched/signal.h>
+#include <linux/cpu.h>
 #include <linux/smp.h>
 #include <linux/delay.h>
 #include <linux/ktime.h>
@@ -283,7 +284,7 @@ static bool p4_trusted_covers(const struct p4_cpu_state *state, u32 slot)
 	return state->trusted_wide && slot < P4_MMU_USER_SLOTS &&
 	       test_bit(slot, state->trusted_covered);
 }
-static unsigned long p4_pmac_gap_verified[P4_PMAC_GAP_NR] __ro_after_init;
+static unsigned long p4_pmac_gap_verified[P4_PMAC_GAP_NR];
 static atomic_t p4_pmac_rw_installs = ATOMIC_INIT(0);
 static atomic_t p4_pmac_rw_wide_installs = ATOMIC_INIT(0);
 static atomic_t p4_pmac_data_gap_installs = ATOMIC_INIT(0);
@@ -5962,13 +5963,29 @@ static u32 p4_xip_read_pma(unsigned int slot, bool address)
 	}
 }
 
-static void __init p4_pmac_verify_gap_cpu(void *unused)
+static void p4_pmac_verify_gap_cpu(void *unused)
 {
 	struct p4_cpu_state *state = &p4_cpus[smp_processor_id()];
 	unsigned int i;
 
 	for (i = 0; i < state->pmac_trusted_nr; i++)
 		set_bit(smp_processor_id(), &p4_pmac_gap_verified[i]);
+}
+
+static int p4_pmac_gap_cpu_online(unsigned int cpu)
+{
+	if (p4_cpus[cpu].pmac_trusted_nr)
+		p4_pmac_verify_gap_cpu(NULL);
+	return 0;
+}
+
+static int p4_pmac_gap_cpu_offline(unsigned int cpu)
+{
+	unsigned int i;
+
+	for (i = 0; i < P4_PMAC_GAP_NR; i++)
+		clear_bit(cpu, &p4_pmac_gap_verified[i]);
+	return 0;
 }
 
 /*
@@ -6264,10 +6281,21 @@ static void __init p4_pmac_discover_trusted_cpu(void *unused)
 
 static int __init p4_pmac_verify_gap(void)
 {
+	int ret;
+
 	on_each_cpu(p4_pmac_discover_trusted_cpu, NULL, 1);
-	if (IS_ENABLED(CONFIG_HOTPLUG_CPU) || num_online_cpus() != 2)
-		return 0;
-	on_each_cpu(p4_pmac_verify_gap_cpu, NULL, 1);
+	if (IS_ENABLED(CONFIG_HOTPLUG_CPU)) {
+		ret = cpuhp_setup_state(CPUHP_AP_ONLINE_DYN,
+					"riscv/esp32p4-pmac-gap:online",
+					p4_pmac_gap_cpu_online,
+					p4_pmac_gap_cpu_offline);
+		if (ret < 0)
+			pr_warn("esp32p4-pmac-gap: cpuhp setup failed: %d\n", ret);
+	} else {
+		if (num_online_cpus() != 2)
+			return 0;
+		on_each_cpu(p4_pmac_verify_gap_cpu, NULL, 1);
+	}
 	/* Per-CPU verified PMAC slots (CPU0=2, CPU1=15). */
 	pr_info("esp32p4-pmac-gap: verified harts %#lx aux %#lx\n",
 		p4_pmac_gap_verified[0], p4_pmac_gap_verified[1]);
