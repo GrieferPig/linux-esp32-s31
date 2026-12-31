@@ -1620,7 +1620,7 @@ static int p4_hw_user_map_impl_locked(u32 slot, u16 phys_page, bool writable,
 		if (get_page_unless_zero(&page_folio(page)->page)) {
 			pinned = true;
 		} else if (owner_ctx &&
-			   !test_bit(slot, owner_ctx->trusted_user_bm)) {
+				!test_bit(slot, owner_ctx->trusted_user_bm)) {
 			/*
 			 * Non-compound tail pages from dma_alloc_noncontiguous()
 			 * mapped with remap_pfn_range()/pte_special have refcount 0;
@@ -2433,7 +2433,7 @@ static __always_inline u32 p4_ctz32(u32 x)
 	if (p4_has_zbb) {
 		u32 r;
 		asm(".option push\n\t.option arch, +zbb\n\tctz %0, %1\n\t.option pop"
-		    : "=r"(r) : "r"(x));
+			: "=r"(r) : "r"(x));
 		return r;
 	}
 	return __ffs(x);
@@ -2444,7 +2444,7 @@ static __always_inline u32 p4_clz32(u32 x)
 	if (p4_has_zbb) {
 		u32 r;
 		asm(".option push\n\t.option arch, +zbb\n\tclz %0, %1\n\t.option pop"
-		    : "=r"(r) : "r"(x));
+			: "=r"(r) : "r"(x));
 		return r;
 	}
 	return 31U - __fls(x);
@@ -2455,7 +2455,7 @@ static __always_inline u32 p4_cpop32(u32 x)
 	if (p4_has_zbb) {
 		u32 r;
 		asm(".option push\n\t.option arch, +zbb\n\tcpop %0, %1\n\t.option pop"
-		    : "=r"(r) : "r"(x));
+			: "=r"(r) : "r"(x));
 		return r;
 	}
 	return hweight32(x);
@@ -2466,7 +2466,7 @@ static __always_inline u32 p4_andn32(u32 a, u32 b)
 	if (p4_has_zbb) {
 		u32 r;
 		asm(".option push\n\t.option arch, +zbb\n\tandn %0, %1, %2\n\t.option pop"
-		    : "=r"(r) : "r"(a), "r"(b));
+			: "=r"(r) : "r"(a), "r"(b));
 		return r;
 	}
 	return a & ~b;
@@ -2559,8 +2559,8 @@ static __p4_sram_text unsigned int p4_tbm_find_next_bit(const unsigned long *bm,
 }
 
 static __p4_sram_text unsigned int p4_tbm_find_next_zero_bit(const unsigned long *bm,
-							     unsigned int end_bit,
-							     unsigned int start_bit)
+									unsigned int end_bit,
+									unsigned int start_bit)
 {
 	unsigned int w, w1 = p4_user_bm_end_word;
 	u32 word;
@@ -2606,7 +2606,7 @@ p4_trusted_classify_slot(struct esp32p4_mmu_ctx *ctx, u32 slot)
 	if (!(perms & P4_PMP_R))
 		return P4_TSLOT_NONE;
 	if (!test_bit(slot, ctx->trusted_user_bm) ||
-	    !p4_slot_matches_perms_locked(slot, ctx->slot_phys[slot], perms))
+		!p4_slot_matches_perms_locked(slot, ctx->slot_phys[slot], perms))
 		return P4_TSLOT_COW_OTHER;
 	if (perms & P4_PMP_W)
 		return P4_TSLOT_NONE;
@@ -2635,13 +2635,13 @@ static __always_inline u32 p4_trusted_napot_pages(u32 slot, u32 remaining)
 }
 
 static __p4_sram_text bool p4_trusted_program(struct p4_cpu_state *state, unsigned int index,
-			       const struct p4_trusted_entry *entry)
+					const struct p4_trusted_entry *entry)
 {
 	unsigned int slot = state->pmp_slots[index];
 
 	p4_pmp_set(slot, entry->addr, entry->cfg);
 	return p4_read_pmpaddr(slot) == entry->addr &&
-	       p4_pmp_read_byte(slot) == entry->cfg;
+			p4_pmp_read_byte(slot) == entry->cfg;
 }
 
 /*
@@ -2757,7 +2757,7 @@ static __p4_sram_text unsigned int p4_trusted_plan_runs(unsigned int nr,
 				if (total <= budget)
 					p4_trusted_plan[out] = (struct p4_trusted_entry) {
 						p4_pmp_napot_addr(P4_MMU_USER_START + (first << PAGE_SHIFT),
-								  pages << PAGE_SHIFT),
+									pages << PAGE_SHIFT),
 						P4_PMP_A_NAPOT | r->perms,
 					};
 				out++;
@@ -2775,9 +2775,9 @@ static __p4_sram_text unsigned int p4_trusted_plan_runs(unsigned int nr,
 }
 
 static void p4_trusted_record_sample(unsigned int cpu, struct p4_trusted_sample row,
-				     const unsigned long *media_deny,
-				     const unsigned long *cow,
-				     const unsigned long *valid)
+						const unsigned long *media_deny,
+						const unsigned long *cow,
+						const unsigned long *valid)
 {
 	unsigned int s;
 
@@ -2827,16 +2827,16 @@ static int p4_trusted_samples_show(struct seq_file *m, void *unused)
 		const struct p4_trusted_sample *r = &samples[i];
 
 		seq_printf(m, "%llu %u %u %u %u %u %u %u %u %u %u %u %u %u %u\n",
-			   r->ns, r->cpu, r->old, r->packed, r->budget, r->deny, r->ro,
-			   r->anchors, r->kernel, r->holes, r->unknown, r->zero,
-			   r->anon_shared, r->file, r->other_ro);
+				r->ns, r->cpu, r->old, r->packed, r->budget, r->deny, r->ro,
+				r->anchors, r->kernel, r->holes, r->unknown, r->zero,
+				r->anon_shared, r->file, r->other_ro);
 	}
 	kfree(samples);
 	return 0;
 }
 
 static __p4_sram_text int p4_pmac_alloc_chain(const struct p4_cpu_state *state,
-					      u32 used_bm, unsigned int len)
+							u32 used_bm, unsigned int len)
 {
 	unsigned int j, k;
 
@@ -2851,7 +2851,7 @@ static __p4_sram_text int p4_pmac_alloc_chain(const struct p4_cpu_state *state,
 				break;
 			}
 			if (k > 0 && state->pmac_trusted_slots[j + k] !=
-			    state->pmac_trusted_slots[j + k - 1] + 1) {
+				state->pmac_trusted_slots[j + k - 1] + 1) {
 				ok = false;
 				break;
 			}
@@ -2904,7 +2904,7 @@ static __p4_sram_text bool p4_tcache_run_remove_one(struct p4_trusted_ctx_cache 
 }
 
 static __p4_sram_text bool p4_tcache_run_insert_range(struct p4_trusted_ctx_cache *tc,
-						      u16 f, u16 e, u8 perms)
+								u16 f, u16 e, u8 perms)
 {
 	u16 idx = 0;
 	bool merge_left, merge_right;
@@ -2914,9 +2914,9 @@ static __p4_sram_text bool p4_tcache_run_insert_range(struct p4_trusted_ctx_cach
 	while (idx < tc->nr_runs && tc->runs[idx].first < e)
 		idx++;
 	merge_left = idx > 0 && tc->runs[idx - 1].end == f &&
-		     tc->runs[idx - 1].perms == perms;
+				tc->runs[idx - 1].perms == perms;
 	merge_right = idx < tc->nr_runs && tc->runs[idx].first == e &&
-		      tc->runs[idx].perms == perms;
+				tc->runs[idx].perms == perms;
 	if (merge_left && merge_right) {
 		tc->runs[idx - 1].end = tc->runs[idx].end;
 		tc->runs[idx - 1].napot = p4_trusted_napot_count(tc->runs[idx - 1].first,
@@ -2947,8 +2947,8 @@ static __p4_sram_text bool p4_tcache_run_insert_range(struct p4_trusted_ctx_cach
 }
 
 static __p4_sram_text void p4_tcache_update_slot_runs(struct p4_trusted_ctx_cache *tc,
-						      u16 ds, bool in_resv, bool old_v, bool old_c,
-						      bool new_v, bool new_c)
+								u16 ds, bool in_resv, bool old_v, bool old_c,
+								bool new_v, bool new_c)
 {
 	bool ok = true;
 	u8 old_g = old_v ? (old_c ? 2 : 0) : (in_resv ? 1 : 0);
@@ -2967,7 +2967,7 @@ static __p4_sram_text void p4_tcache_update_slot_runs(struct p4_trusted_ctx_cach
 }
 
 static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct esp32p4_mmu_ctx *ctx,
-					      u32 hint_slot, bool keep_wide)
+							u32 hint_slot, bool keep_wide)
 {
 	struct p4_cpu_state *state = &p4_cpus[cpu];
 	struct esp32p4_mmu_ctx *other = NULL;
@@ -2992,12 +2992,12 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 
 	(void)peer;
 	if (!p4_trusted_enabled || READ_ONCE(p4_trusted_stopping) ||
-	    !READ_ONCE(ctx->layout_ready) ||
-	    !cpumask_empty(&p4_pending_harts) ||
-	    state->pmp_nr_slots < 5 ||
-	    state->pmp_slots[state->pmp_nr_slots - 1] !=
-		    state->pmp_slots[state->pmp_nr_slots - 2] + 1 ||
-	    (keep_wide && !state->trusted_wide))
+		!READ_ONCE(ctx->layout_ready) ||
+		!cpumask_empty(&p4_pending_harts) ||
+		state->pmp_nr_slots < 5 ||
+		state->pmp_slots[state->pmp_nr_slots - 1] !=
+			state->pmp_slots[state->pmp_nr_slots - 2] + 1 ||
+		(keep_wide && !state->trusted_wide))
 		return false;
 
 	/* Top 2 PMP slots hold bounding-box TOR RWX umbrella [first_valid, last_valid); reserve 2 for XIP/sigreturn. */
@@ -3013,18 +3013,18 @@ static __p4_sram_text bool p4_trusted_install_locked(unsigned int cpu, struct es
 		struct p4_trusted_cpu_plan *cplan = &ctx->tcache.plan[cpu];
 
 		if (cplan->valid &&
-		    cplan->map_gen == ctx->map_gen &&
-		    cplan->perm_gen == ctx->perm_gen &&
-		    cplan->hw_gen == p4_pmac_hw_gen &&
-		    cplan->pmp_budget == pmp_budget &&
-		    cplan->pmac_nr == state->pmac_trusted_nr) {
+			cplan->map_gen == ctx->map_gen &&
+			cplan->perm_gen == ctx->perm_gen &&
+			cplan->hw_gen == p4_pmac_hw_gen &&
+			cplan->pmp_budget == pmp_budget &&
+			cplan->pmac_nr == state->pmac_trusted_nr) {
 use_cached_plan:
 			if (!cplan->ok) {
 				atomic_inc(&p4_trusted_budget_fallbacks);
 				return false;
 			}
 			if (hint_slot < P4_MMU_USER_SLOTS &&
-			    !test_bit(hint_slot, ctx->tcache.valid_bm)) {
+				!test_bit(hint_slot, ctx->tcache.valid_bm)) {
 				p4_trusted_uncertified(P4_TRUSTED_INVALID_HINT);
 				return false;
 			}
@@ -3036,10 +3036,10 @@ use_cached_plan:
 			deny = cplan->deny_slots;
 			if (pmp_ng)
 				memcpy(p4_trusted_pmp_plan, cplan->pmp_plan,
-				       pmp_ng * sizeof(p4_trusted_pmp_plan[0]));
+						pmp_ng * sizeof(p4_trusted_pmp_plan[0]));
 			if (state->pmac_trusted_nr)
 				memcpy(p4_trusted_pmac_plan, cplan->pmac_plan,
-				       state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0]));
+						state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0]));
 			p4_tbm_copy(p4_t_pmac_deny, cplan->pmac_deny_bm);
 			p4_tbm_copy(p4_t_pmac_ro, cplan->pmac_ro_bm);
 			p4_tbm_copy(valid, ctx->tcache.valid_bm);
@@ -3061,7 +3061,7 @@ use_cached_plan:
 		u32 prev_hw_gen = tc->cls_hw_gen;
 		u32 hw_delta = p4_pmac_hw_gen - prev_hw_gen;
 		bool hw_ring_ok = hw_delta <= P4_HW_RING_SIZE &&
-				  (s32)(p4_hw_full_gen - prev_hw_gen) <= 0;
+					(s32)(p4_hw_full_gen - prev_hw_gen) <= 0;
 		bool va_changed = false;
 		bool inc_ok = tc->cls_valid && !tc->dirty_all && hw_ring_ok;
 
@@ -3105,7 +3105,7 @@ use_cached_plan:
 
 						if (!test_bit(ds, p4_hw_verified_bm)) {
 							want = p4_hw_installed_phys[ds] |
-							       P4_MMU_ACCESS_BIT | P4_MMU_VALID_BIT;
+									P4_MMU_ACCESS_BIT | P4_MMU_VALID_BIT;
 							writel(P4_MMU_USER_SLOT_BASE + ds, P4_MMU_ITEM_INDEX);
 							hw = readl(P4_MMU_ITEM_CONTENT);
 							if (hw != want) {
@@ -3137,13 +3137,13 @@ use_cached_plan:
 					if (new_v != old_v || new_c != old_c) {
 						if (tc->runs_valid) {
 							if (tc->first_valid >= tc->last_valid ||
-							    ds < tc->first_valid || ds >= tc->last_valid ||
-							    (old_v && !new_v &&
-							     (ds == tc->first_valid || ds + 1 == tc->last_valid))) {
+								ds < tc->first_valid || ds >= tc->last_valid ||
+								(old_v && !new_v &&
+									(ds == tc->first_valid || ds + 1 == tc->last_valid))) {
 								tc->runs_valid = false;
 							} else {
 								p4_tcache_update_slot_runs(tc, (u16)ds, true,
-											   old_v, old_c, new_v, new_c);
+												old_v, old_c, new_v, new_c);
 							}
 						}
 						num_changed++;
@@ -3164,11 +3164,11 @@ use_cached_plan:
 				struct p4_trusted_cpu_plan *cplan = &ctx->tcache.plan[cpu];
 
 				if (cplan->valid &&
-				    cplan->map_gen == prev_map_gen &&
-				    cplan->perm_gen == prev_perm_gen &&
-				    cplan->hw_gen == prev_hw_gen &&
-				    cplan->pmp_budget == pmp_budget &&
-				    cplan->pmac_nr == state->pmac_trusted_nr) {
+					cplan->map_gen == prev_map_gen &&
+					cplan->perm_gen == prev_perm_gen &&
+					cplan->hw_gen == prev_hw_gen &&
+					cplan->pmp_budget == pmp_budget &&
+					cplan->pmac_nr == state->pmac_trusted_nr) {
 					cplan->map_gen = ctx->map_gen;
 					cplan->perm_gen = ctx->perm_gen;
 					cplan->hw_gen = p4_pmac_hw_gen;
@@ -3183,39 +3183,39 @@ use_cached_plan:
 			 * umbrella, patch that one PMP slot in place without re-planning or shifting.
 			 */
 			if (num_changed == 1 && !va_changed && keep_wide && state->trusted_wide &&
-			    state->admitted_ctx == ctx &&
-			    tc->runs_valid && cpu < P4_TRUSTED_CACHE_CPUS &&
-			    !test_bit(ch_slot, state->pmac_trusted_deny) &&
-			    !test_bit(ch_slot, state->pmac_trusted_ro) &&
-			    ch_slot >= tc->first_valid && ch_slot < tc->last_valid &&
-			    !(ch_old_v && !ch_new_v && (ch_slot == tc->first_valid || ch_slot + 1 == tc->last_valid)) &&
-			    state->trusted_base_first == tc->first_valid &&
-			    state->trusted_base_end == tc->last_valid &&
-			    (hint_slot >= P4_MMU_USER_SLOTS || test_bit(hint_slot, tc->valid_bm))) {
+				state->admitted_ctx == ctx &&
+				tc->runs_valid && cpu < P4_TRUSTED_CACHE_CPUS &&
+				!test_bit(ch_slot, state->pmac_trusted_deny) &&
+				!test_bit(ch_slot, state->pmac_trusted_ro) &&
+				ch_slot >= tc->first_valid && ch_slot < tc->last_valid &&
+				!(ch_old_v && !ch_new_v && (ch_slot == tc->first_valid || ch_slot + 1 == tc->last_valid)) &&
+				state->trusted_base_first == tc->first_valid &&
+				state->trusted_base_end == tc->last_valid &&
+				(hint_slot >= P4_MMU_USER_SLOTS || test_bit(hint_slot, tc->valid_bm))) {
 				struct p4_trusted_cpu_plan *cplan = &ctx->tcache.plan[cpu];
 
 				if (cplan->valid && cplan->ok &&
-				    cplan->map_gen == prev_map_gen &&
-				    cplan->perm_gen == prev_perm_gen &&
-				    cplan->hw_gen == prev_hw_gen &&
-				    cplan->pmp_budget == pmp_budget &&
-				    cplan->pmac_nr == state->pmac_trusted_nr &&
-				    cplan->pmp_ng == state->trusted_guards) {
+					cplan->map_gen == prev_map_gen &&
+					cplan->perm_gen == prev_perm_gen &&
+					cplan->hw_gen == prev_hw_gen &&
+					cplan->pmp_budget == pmp_budget &&
+					cplan->pmac_nr == state->pmac_trusted_nr &&
+					cplan->pmp_ng == state->trusted_guards) {
 					u32 want_addr = p4_pmp_napot_addr(
 						P4_MMU_USER_START + (ch_slot << PAGE_SHIFT), PAGE_SIZE);
 					unsigned int p;
 
 					if (ch_new_v && !ch_new_c &&
-					    ((!ch_old_v && !ch_old_c) || (ch_old_v && ch_old_c))) {
+						((!ch_old_v && !ch_old_c) || (ch_old_v && ch_old_c))) {
 						u8 want_cfg = (!ch_old_v) ? P4_PMP_A_NAPOT :
-							      (P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X);
+									(P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X);
 
 						for (p = 0; p < state->trusted_guards; p++) {
 							if (state->trusted_guard_plan[p].cfg != want_cfg ||
-							    state->trusted_guard_plan[p].addr != want_addr)
+								state->trusted_guard_plan[p].addr != want_addr)
 								continue;
 							if (p + 1 < state->trusted_guards &&
-							    (state->trusted_guard_plan[p + 1].cfg & P4_PMP_A_MASK) == P4_PMP_A_TOR)
+								(state->trusted_guard_plan[p + 1].cfg & P4_PMP_A_MASK) == P4_PMP_A_TOR)
 								continue;
 							p4_pmp_clear_slot(state->pmp_slots[p]);
 							state->trusted_guard_plan[p] = (struct p4_trusted_entry){ 0, 0 };
@@ -3248,17 +3248,17 @@ use_cached_plan:
 							return true;
 						}
 					} else if (ch_old_v && !ch_old_c &&
-						   (!ch_new_v || (ch_new_v && ch_new_c))) {
+							(!ch_new_v || (ch_new_v && ch_new_c))) {
 						u8 new_cfg = (!ch_new_v) ? P4_PMP_A_NAPOT :
-							     (P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X);
+									(P4_PMP_A_NAPOT | P4_PMP_R | P4_PMP_X);
 						struct p4_trusted_entry ent = { want_addr, new_cfg };
 
 						for (p = 0; p < state->trusted_guards; p++) {
 							if (state->trusted_guard_plan[p].cfg != 0 ||
-							    state->trusted_guard_plan[p].addr != 0)
+								state->trusted_guard_plan[p].addr != 0)
 								continue;
 							if (p + 1 < state->trusted_guards &&
-							    (state->trusted_guard_plan[p + 1].cfg & P4_PMP_A_MASK) == P4_PMP_A_TOR)
+								(state->trusted_guard_plan[p + 1].cfg & P4_PMP_A_MASK) == P4_PMP_A_TOR)
 								continue;
 							if (!p4_trusted_program(state, p, &ent))
 								goto readback_failure;
@@ -3297,33 +3297,33 @@ use_cached_plan:
 			 * single PMAC slot in-place with zero bitmap scan and zero full repack.
 			 */
 			if (num_changed == 1 && !va_changed && keep_wide && state->trusted_wide &&
-			    state->admitted_ctx == ctx &&
-			    tc->runs_valid && cpu < P4_TRUSTED_CACHE_CPUS &&
-			    state->pmac_trusted_nr &&
-			    ch_slot >= tc->first_valid && ch_slot < tc->last_valid &&
-			    !(ch_old_v && !ch_new_v && (ch_slot == tc->first_valid || ch_slot + 1 == tc->last_valid)) &&
-			    state->trusted_base_first == tc->first_valid &&
-			    state->trusted_base_end == tc->last_valid &&
-			    (hint_slot >= P4_MMU_USER_SLOTS || test_bit(hint_slot, tc->valid_bm))) {
+				state->admitted_ctx == ctx &&
+				tc->runs_valid && cpu < P4_TRUSTED_CACHE_CPUS &&
+				state->pmac_trusted_nr &&
+				ch_slot >= tc->first_valid && ch_slot < tc->last_valid &&
+				!(ch_old_v && !ch_new_v && (ch_slot == tc->first_valid || ch_slot + 1 == tc->last_valid)) &&
+				state->trusted_base_first == tc->first_valid &&
+				state->trusted_base_end == tc->last_valid &&
+				(hint_slot >= P4_MMU_USER_SLOTS || test_bit(hint_slot, tc->valid_bm))) {
 				struct p4_trusted_cpu_plan *cplan = &ctx->tcache.plan[cpu];
 
 				if (cplan->valid && cplan->ok &&
-				    cplan->map_gen == prev_map_gen &&
-				    cplan->perm_gen == prev_perm_gen &&
-				    cplan->hw_gen == prev_hw_gen &&
-				    cplan->pmp_budget == pmp_budget &&
-				    cplan->pmac_nr == state->pmac_trusted_nr) {
+					cplan->map_gen == prev_map_gen &&
+					cplan->perm_gen == prev_perm_gen &&
+					cplan->hw_gen == prev_hw_gen &&
+					cplan->pmp_budget == pmp_budget &&
+					cplan->pmac_nr == state->pmac_trusted_nr) {
 					u32 want_addr = p4_pmp_napot_addr(
 						P4_MMU_USER_START + (ch_slot << PAGE_SHIFT), PAGE_SIZE);
 					unsigned int p;
 
 					if (!ch_old_v && ch_new_v && !ch_new_c &&
-					    test_bit(ch_slot, state->pmac_trusted_deny)) {
+						test_bit(ch_slot, state->pmac_trusted_deny)) {
 						for (p = 0; p < state->pmac_trusted_nr; p++) {
 							if (state->pmac_trusted_plan[p].cfg == P4_PMAC_GAP_DENY &&
-							    state->pmac_trusted_plan[p].addr == want_addr) {
+								state->pmac_trusted_plan[p].addr == want_addr) {
 								if (!p4_pmac_set_slot(state->pmac_trusted_slots[p],
-										      P4_PMAC_GAP_OFF, 0))
+												P4_PMAC_GAP_OFF, 0))
 									goto readback_failure;
 								state->pmac_trusted_plan[p] = (struct p4_pmac_entry){ 0, P4_PMAC_GAP_OFF };
 								cplan->pmac_plan[p] = (struct p4_pmac_entry){ 0, P4_PMAC_GAP_OFF };
@@ -3352,12 +3352,12 @@ use_cached_plan:
 							}
 						}
 					} else if (ch_old_v && ch_old_c && ch_new_v && !ch_new_c &&
-						   test_bit(ch_slot, state->pmac_trusted_ro)) {
+							test_bit(ch_slot, state->pmac_trusted_ro)) {
 						for (p = 0; p < state->pmac_trusted_nr; p++) {
 							if (state->pmac_trusted_plan[p].cfg == P4_PMAC_GAP_RX &&
-							    state->pmac_trusted_plan[p].addr == want_addr) {
+								state->pmac_trusted_plan[p].addr == want_addr) {
 								if (!p4_pmac_set_slot(state->pmac_trusted_slots[p],
-										      P4_PMAC_GAP_OFF, 0))
+												P4_PMAC_GAP_OFF, 0))
 									goto readback_failure;
 								state->pmac_trusted_plan[p] = (struct p4_pmac_entry){ 0, P4_PMAC_GAP_OFF };
 								cplan->pmac_plan[p] = (struct p4_pmac_entry){ 0, P4_PMAC_GAP_OFF };
@@ -3386,14 +3386,14 @@ use_cached_plan:
 							}
 						}
 					} else if ((cplan->pmac_active || state->trusted_guards >= pmp_budget) &&
-						   ch_old_v && !ch_old_c &&
-						   (!ch_new_v || (ch_new_v && ch_new_c))) {
+							ch_old_v && !ch_old_c &&
+							(!ch_new_v || (ch_new_v && ch_new_c))) {
 						u32 new_cfg = (!ch_new_v) ? P4_PMAC_GAP_DENY : P4_PMAC_GAP_RX;
 						for (p = 0; p < state->pmac_trusted_nr; p++) {
 							if (state->pmac_trusted_plan[p].cfg == P4_PMAC_GAP_OFF &&
-							    state->pmac_trusted_plan[p].addr == 0) {
+								state->pmac_trusted_plan[p].addr == 0) {
 								if (!p4_pmac_set_slot(state->pmac_trusted_slots[p],
-										      new_cfg, want_addr))
+												new_cfg, want_addr))
 									goto readback_failure;
 								state->pmac_trusted_plan[p] = (struct p4_pmac_entry){ want_addr, new_cfg };
 								cplan->pmac_plan[p] = (struct p4_pmac_entry){ want_addr, new_cfg };
@@ -3467,8 +3467,8 @@ use_cached_plan:
 	p4_tbm_zero(valid);
 	p4_tbm_zero(cow);
 	for (s = p4_tbm_find_next_bit(p4_hw_installed_bm, P4_MMU_USER_SLOTS, 0);
-	     s < P4_MMU_USER_SLOTS;
-	     s = p4_tbm_find_next_bit(p4_hw_installed_bm, P4_MMU_USER_SLOTS, s + 1)) {
+			s < P4_MMU_USER_SLOTS;
+			s = p4_tbm_find_next_bit(p4_hw_installed_bm, P4_MMU_USER_SLOTS, s + 1)) {
 		bool in_ctx = p4_pmp_perm_map_test(&ctx->perm_map, s);
 		bool in_other = other && p4_pmp_perm_map_test(&other->perm_map, s);
 		bool ctx_match = in_ctx && ctx->slot_phys[s] == p4_hw_installed_phys[s];
@@ -3572,11 +3572,11 @@ have_classified:
 	 * Everything else (empty gaps, foreign processes' pages) stays unguarded.
 	 */
 	p4_tbm_build_guards(p4_t_demand_holes, p4_t_guard_union,
-			    first_valid, last_valid, valid, cow);
+				first_valid, last_valid, valid, cow);
 
 	for (s = p4_tbm_find_next_bit(p4_t_guard_union, P4_MMU_USER_SLOTS, 0);
-	     s < P4_MMU_USER_SLOTS;
-	     s = p4_tbm_find_next_bit(p4_t_guard_union, P4_MMU_USER_SLOTS, s)) {
+			s < P4_MMU_USER_SLOTS;
+			s = p4_tbm_find_next_bit(p4_t_guard_union, P4_MMU_USER_SLOTS, s)) {
 		struct p4_trusted_run *r = &p4_trusted_runs[nr];
 		u32 end;
 		u8 perms;
@@ -3643,7 +3643,7 @@ have_runs:
 				u32 pmac_cfg;
 
 				if (r->first == r->end ||
-				    (r->perms != 0 && r->perms != (P4_PMP_R | P4_PMP_X)))
+					(r->perms != 0 && r->perms != (P4_PMP_R | P4_PMP_X)))
 					continue;
 				/* Never restrict kernel or media VAs in PMAC (PMAC applies to M-mode). */
 				for (chk = r->first; chk < r->end; chk++) {
@@ -3669,7 +3669,7 @@ have_runs:
 							break;
 						p4_trusted_pmac_plan[pos] = (struct p4_pmac_entry){
 							.addr = p4_pmp_napot_addr(P4_MMU_USER_START + (f << PAGE_SHIFT),
-										  pages << PAGE_SHIFT),
+											pages << PAGE_SHIFT),
 							.cfg = pmac_cfg,
 						};
 						pmac_used_bm |= BIT(pos);
@@ -3683,7 +3683,7 @@ have_runs:
 					}
 					if (f > r->first)
 						bitmap_set(r->perms ? p4_t_pmac_ro : p4_t_pmac_deny,
-							   r->first, f - r->first);
+								r->first, f - r->first);
 					r->first = f;
 				}
 			}
@@ -3713,7 +3713,7 @@ have_runs:
 	}
 	for (s = 0; s < ng; s++) {
 		if ((p4_trusted_plan[s].cfg & P4_PMP_A_MASK) == P4_PMP_A_TOR &&
-		    (!pmp_ng || state->pmp_slots[pmp_ng] != state->pmp_slots[pmp_ng - 1] + 1))
+			(!pmp_ng || state->pmp_slots[pmp_ng] != state->pmp_slots[pmp_ng - 1] + 1))
 			goto no_budget;
 		p4_trusted_pmp_plan[pmp_ng++] = p4_trusted_plan[s];
 	}
@@ -3735,10 +3735,10 @@ have_runs:
 		cplan->pmac_nr = state->pmac_trusted_nr;
 		if (pmp_ng)
 			memcpy(cplan->pmp_plan, p4_trusted_pmp_plan,
-			       pmp_ng * sizeof(p4_trusted_pmp_plan[0]));
+					pmp_ng * sizeof(p4_trusted_pmp_plan[0]));
 		if (state->pmac_trusted_nr)
 			memcpy(cplan->pmac_plan, p4_trusted_pmac_plan,
-			       state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0]));
+					state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0]));
 		bitmap_copy(cplan->pmac_deny_bm, p4_t_pmac_deny, P4_MMU_USER_SLOTS);
 		bitmap_copy(cplan->pmac_ro_bm, p4_t_pmac_ro, P4_MMU_USER_SLOTS);
 		cplan->ok = true;
@@ -3755,15 +3755,15 @@ apply_plan:
 		P4_PMP_A_TOR | P4_PMP_R | P4_PMP_W | P4_PMP_X,
 	};
 	base_changed = !keep_wide ||
-		       state->trusted_base_first != first_valid ||
-		       state->trusted_base_end != last_valid;
+				state->trusted_base_first != first_valid ||
+				state->trusted_base_end != last_valid;
 	same_pmp = keep_wide && pmp_ng == old_ng &&
-		   (!pmp_ng || !memcmp(state->trusted_guard_plan, p4_trusted_pmp_plan,
-				       pmp_ng * sizeof(p4_trusted_pmp_plan[0])));
+			(!pmp_ng || !memcmp(state->trusted_guard_plan, p4_trusted_pmp_plan,
+						pmp_ng * sizeof(p4_trusted_pmp_plan[0])));
 	same_pmac = keep_wide &&
-		    (!state->pmac_trusted_nr ||
-		     !memcmp(state->pmac_trusted_plan, p4_trusted_pmac_plan,
-			     state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0])));
+			(!state->pmac_trusted_nr ||
+				!memcmp(state->pmac_trusted_plan, p4_trusted_pmac_plan,
+					state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0])));
 
 	if (keep_wide && !same_pmp && pmp_ng != old_ng) {
 		/* Clear dynamic XIP/sigreturn slots if PMP guard count shifted. */
@@ -3777,8 +3777,8 @@ apply_plan:
 	if (!same_pmp) {
 		for (s = 0; s < pmp_ng; s++) {
 			if (keep_wide && s < old_ng &&
-			    state->trusted_guard_plan[s].addr == p4_trusted_pmp_plan[s].addr &&
-			    state->trusted_guard_plan[s].cfg == p4_trusted_pmp_plan[s].cfg)
+				state->trusted_guard_plan[s].addr == p4_trusted_pmp_plan[s].addr &&
+				state->trusted_guard_plan[s].cfg == p4_trusted_pmp_plan[s].cfg)
 				continue;
 			if (!p4_trusted_program(state, s, &p4_trusted_pmp_plan[s]))
 				goto readback_failure;
@@ -3788,15 +3788,15 @@ apply_plan:
 	if (!same_pmac) {
 		for (s = 0; s < state->pmac_trusted_nr; s++) {
 			if (p4_trusted_pmac_plan[s].cfg == P4_PMAC_GAP_OFF &&
-			    p4_trusted_pmac_plan[s].addr == 0)
+				p4_trusted_pmac_plan[s].addr == 0)
 				continue;
 			if (keep_wide &&
-			    state->pmac_trusted_plan[s].addr == p4_trusted_pmac_plan[s].addr &&
-			    state->pmac_trusted_plan[s].cfg == p4_trusted_pmac_plan[s].cfg)
+				state->pmac_trusted_plan[s].addr == p4_trusted_pmac_plan[s].addr &&
+				state->pmac_trusted_plan[s].cfg == p4_trusted_pmac_plan[s].cfg)
 				continue;
 			if (!p4_pmac_set_slot(state->pmac_trusted_slots[s],
-					      p4_trusted_pmac_plan[s].cfg,
-					      p4_trusted_pmac_plan[s].addr))
+							p4_trusted_pmac_plan[s].cfg,
+							p4_trusted_pmac_plan[s].addr))
 				goto readback_failure;
 			atomic_inc(&p4_trusted_pmac_writes);
 		}
@@ -3806,7 +3806,7 @@ apply_plan:
 	if (base_changed) {
 		asm volatile("fence iorw, iorw" ::: "memory");
 		if (!p4_trusted_program(state, base_idx, &base_lo) ||
-		    !p4_trusted_program(state, base_idx + 1, &base_hi))
+			!p4_trusted_program(state, base_idx + 1, &base_hi))
 			goto readback_failure;
 	}
 
@@ -3819,24 +3819,24 @@ apply_plan:
 		}
 		if (pmp_ng)
 			memcpy(state->trusted_guard_plan, p4_trusted_pmp_plan,
-			       pmp_ng * sizeof(p4_trusted_pmp_plan[0]));
+					pmp_ng * sizeof(p4_trusted_pmp_plan[0]));
 	}
 	if (!same_pmac) {
 		for (s = 0; s < state->pmac_trusted_nr; s++) {
 			if (p4_trusted_pmac_plan[s].cfg != P4_PMAC_GAP_OFF ||
-			    p4_trusted_pmac_plan[s].addr != 0)
+				p4_trusted_pmac_plan[s].addr != 0)
 				continue;
 			if (state->pmac_trusted_plan[s].cfg == P4_PMAC_GAP_OFF &&
-			    state->pmac_trusted_plan[s].addr == 0)
+				state->pmac_trusted_plan[s].addr == 0)
 				continue;
 			if (!p4_pmac_set_slot(state->pmac_trusted_slots[s],
-					      P4_PMAC_GAP_OFF, 0))
+							P4_PMAC_GAP_OFF, 0))
 				goto readback_failure;
 			atomic_inc(&p4_trusted_pmac_writes);
 		}
 		if (state->pmac_trusted_nr)
 			memcpy(state->pmac_trusted_plan, p4_trusted_pmac_plan,
-			       state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0]));
+					state->pmac_trusted_nr * sizeof(p4_trusted_pmac_plan[0]));
 	}
 
 	state->trusted_guards = pmp_ng;
@@ -3864,7 +3864,7 @@ apply_plan:
 	atomic_inc(&p4_trusted_hart_activations[cpu]);
 	p4_trusted_max_range_pages = P4_MMU_USER_SLOTS;
 	atomic_add(ctx->tcache.cls_valid ? ctx->tcache.valid_pages :
-		   bitmap_weight(valid, P4_MMU_USER_SLOTS), &p4_trusted_pages);
+			bitmap_weight(valid, P4_MMU_USER_SLOTS), &p4_trusted_pages);
 	if (other)
 		atomic_add(bitmap_weight(foreign, P4_MMU_USER_SLOTS), &p4_trusted_foreign_pages);
 	atomic_add(ro, &p4_trusted_guard_installs);
@@ -6044,7 +6044,7 @@ slow_fault:
 }
 
 int phys_mem_access_prot_allowed(struct file *file, unsigned long pfn,
-				 unsigned long size, pgprot_t *vma_prot)
+					unsigned long size, pgprot_t *vma_prot)
 {
 	unsigned long end_pfn;
 	u16 phys_page;
@@ -6057,7 +6057,7 @@ int phys_mem_access_prot_allowed(struct file *file, unsigned long pfn,
 
 	/* Allow /dev/mem mmap only for apertures P4's PMP can map to U-mode. */
 	if (pfn >= (P4_MMU_FLASH_XIP_START >> PAGE_SHIFT) &&
-	    end_pfn <= (P4_MMU_FLASH_XIP_END >> PAGE_SHIFT))
+		end_pfn <= (P4_MMU_FLASH_XIP_END >> PAGE_SHIFT))
 		return 1;
 	while (pfn < end_pfn) {
 		if (!p4_pfn_to_psram_page(pfn, &phys_page))
