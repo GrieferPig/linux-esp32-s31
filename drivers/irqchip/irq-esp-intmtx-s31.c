@@ -247,6 +247,17 @@ static int esp_intmtx_request_resources(struct irq_data *data)
 	return ret;
 }
 
+static inline int esp_intmtx_set_affinity_locked(struct irq_data *data,
+						 const struct cpumask *mask,
+						 bool force)
+{
+#ifdef CONFIG_SMP
+	return irq_set_affinity_locked(data, mask, force);
+#else
+	return cpumask_test_cpu(0, mask) ? 0 : -EINVAL;
+#endif
+}
+
 static void esp_intmtx_release_resources(struct irq_data *data)
 {
 	struct esp_intmtx_radio_claim *claim = esp_intmtx_claim(data);
@@ -266,7 +277,7 @@ static void esp_intmtx_release_resources(struct irq_data *data)
 	saved = claim->status;
 	claim->owner = NULL;
 	if (radio) {
-		ret = irq_set_affinity_locked(data, &claim->affinity, false);
+		ret = esp_intmtx_set_affinity_locked(data, &claim->affinity, false);
 		WARN_ON_ONCE(ret);
 	}
 	raw_spin_unlock_irqrestore(&desc->lock, flags);
@@ -297,7 +308,7 @@ int esp_intmtx_radio_bind(struct irq_data *data, void *owner)
 	    data->hwirq > INTMTX_MAX_SRC || claim->owner)
 		return -EINVAL;
 	claim->owner = owner;
-	ret = irq_set_affinity_locked(data, cpumask_of(0), false);
+	ret = esp_intmtx_set_affinity_locked(data, cpumask_of(0), false);
 	if (ret || !cpumask_equal(irq_data_get_effective_affinity_mask(data),
 				 cpumask_of(0))) {
 		/* The exclusive action still owns its failed admission attempt.
@@ -339,7 +350,7 @@ int esp_intmtx_radio_isolation_validate(void)
 				if (irqd_affinity_is_managed(data))
 					ret = -EBUSY;
 				else
-					ret = irq_set_affinity_locked(data,
+					ret = esp_intmtx_set_affinity_locked(data,
 						irq_data_get_affinity_mask(data), false);
 				if (!ret && !cpumask_equal(
 					irq_data_get_effective_affinity_mask(data), cpumask_of(1)))
@@ -383,7 +394,7 @@ static int esp_intmtx_cpu_online(unsigned int cpu)
 		    cpumask_test_cpu(cpu, irq_data_get_affinity_mask(data)) &&
 		    !cpumask_equal(irq_data_get_effective_affinity_mask(data),
 				   cpumask_of(cpu))) {
-			ret = irq_set_affinity_locked(data,
+			ret = esp_intmtx_set_affinity_locked(data,
 					irq_data_get_affinity_mask(data), false);
 			if (!ret && !cpumask_equal(
 				    irq_data_get_effective_affinity_mask(data),
@@ -619,11 +630,11 @@ static int __init esp_intmtx_init(struct device_node *node,
 		return -ENOMEM;
 	}
 
-	if (IS_ENABLED(CONFIG_SMP)) {
+	{
 		int ret = esp32s31_smp_irq_init();
 
 		if (ret) {
-			pr_err("esp-intmtx: failed to initialize SMP local IRQs: %d\n",
+			pr_err("esp-intmtx: failed to initialize local IRQs: %d\n",
 			       ret);
 			return ret;
 		}

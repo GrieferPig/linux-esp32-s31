@@ -57,7 +57,9 @@
 #define ESP32S31_SBI_CLIC_MIE		3
 #define ESP32S31_SBI_CLIC_WFI		4
 
+#ifdef CONFIG_SMP
 static void __iomem *esp32s31_doorbells;
+#endif
 /* Keep real WFI command-line gated so older OpenSBI images fail safe. */
 static bool esp32s31_idle_requested;
 static bool esp32s31_idle_proxy_ready;
@@ -146,6 +148,7 @@ void noinstr esp32s31_sbi_wfi(void)
 	raw_local_irq_disable();
 }
 
+#ifdef CONFIG_SMP
 static unsigned int esp32s31_doorbell_offset(unsigned int cpu)
 {
 	return cpu ? ESP32S31_IPI_TO_CPU1_OFF : ESP32S31_IPI_TO_CPU0_OFF;
@@ -156,6 +159,7 @@ static unsigned int esp32s31_ipi_source(unsigned int cpu)
 	return cpu ? ESP32S31_IPI_TO_CPU1_SOURCE :
 		     ESP32S31_IPI_TO_CPU0_SOURCE;
 }
+#endif
 
 static unsigned int esp32s31_timer_source(unsigned int cpu)
 {
@@ -163,6 +167,7 @@ static unsigned int esp32s31_timer_source(unsigned int cpu)
 		     ESP32S31_SYSTIMER_CPU0_SOURCE;
 }
 
+#ifdef CONFIG_SMP
 static void esp32s31_ipi_send(unsigned int cpu)
 {
 	if (WARN_ON_ONCE(!esp32s31_doorbells || cpu >= nr_cpu_ids))
@@ -172,9 +177,11 @@ static void esp32s31_ipi_send(unsigned int cpu)
 	wmb();
 	writel(1, esp32s31_doorbells + esp32s31_doorbell_offset(cpu));
 }
+#endif
 
 #include "irq-esp-tlb-fence-s31.inc"
 
+#ifdef CONFIG_SMP
 static void esp32s31_ipi_chained(struct irq_desc *desc)
 {
 
@@ -199,6 +206,7 @@ static void esp32s31_ipi_chained(struct irq_desc *desc)
 	}
 	chained_irq_exit(chip, desc);
 }
+#endif
 
 static void esp32s31_timer_chained(struct irq_desc *desc)
 {
@@ -234,6 +242,7 @@ static void esp32s31_irq_poll_dispatch(struct pt_regs *regs)
 
 	irq_enter();
 
+#ifdef CONFIG_SMP
 	if (pass->ipi_pending) {
 		do {
 			writel(0, esp32s31_doorbells + pass->off);
@@ -242,6 +251,7 @@ static void esp32s31_irq_poll_dispatch(struct pt_regs *regs)
 			smp_mb();
 		} while (readl(esp32s31_doorbells + pass->off) || ipi_mux_pending());
 	}
+#endif
 	if (pass->timer_pending)
 		esp32s31_riscv_timer_interrupt();
 	if (pass->device_pending)
@@ -258,11 +268,17 @@ void esp32s31_irq_poll(void)
 	unsigned long flags;
 
 	pass.cpu = raw_smp_processor_id();
-	if (unlikely(!esp32s31_doorbells || pass.cpu > 1))
+	if (unlikely(pass.cpu > 1))
+		return;
+#ifdef CONFIG_SMP
+	if (unlikely(!esp32s31_doorbells))
 		return;
 	pass.off = esp32s31_doorbell_offset(pass.cpu);
+#endif
 	local_irq_save(flags);
+#ifdef CONFIG_SMP
 	pass.ipi_pending = readl(esp32s31_doorbells + pass.off);
+#endif
 	pass.timer_pending = esp32s31_systimer_irq_pending(pass.cpu);
 	pass.device_pending = esp_clic_pending_mask(pass.cpu);
 	if (!pass.ipi_pending && !pass.timer_pending && !pass.device_pending)
@@ -281,6 +297,7 @@ out:
 }
 EXPORT_SYMBOL_GPL(esp32s31_irq_poll);
 
+#ifdef CONFIG_SMP
 static int esp32s31_local_irq_starting(unsigned int cpu)
 {
 	if (cpu > 1)
@@ -303,6 +320,7 @@ static int esp32s31_local_irq_dying(unsigned int cpu)
 	writel(0, esp32s31_doorbells + esp32s31_doorbell_offset(cpu));
 	return 0;
 }
+#endif
 
 int esp32s31_systimer_irq_starting(unsigned int cpu)
 {
@@ -329,39 +347,51 @@ int esp32s31_systimer_irq_dying(unsigned int cpu)
 
 int __init esp32s31_smp_irq_init(void)
 {
-	int ret, virq;
+	int ret;
 
-	esp32s31_doorbells = ioremap(ESP32S31_IPI_DOORBELL_BASE,
-				      ESP32S31_IPI_DOORBELL_SIZE);
-	if (!esp32s31_doorbells)
-		return -ENOMEM;
-	esp32s31_tlb_fence_init();
-	ret = esp_clic_install_local(ESP32S31_CLIC_IPI_SLOT,
-				     esp32s31_ipi_chained, NULL);
-	if (ret)
-		return ret;
 	ret = esp_clic_install_local(ESP32S31_CLIC_TIMER_SLOT,
 				     esp32s31_timer_chained, NULL);
 	if (ret)
 		return ret;
 
-	virq = ipi_mux_create(BITS_PER_BYTE, esp32s31_ipi_send);
-	if (virq <= 0)
-		return virq < 0 ? virq : -ENOMEM;
-	riscv_ipi_set_virq_range(virq, BITS_PER_BYTE);
+#ifdef CONFIG_SMP
+	{
+		int virq;
 
-	ret = cpuhp_setup_state_nocalls(CPUHP_AP_IRQ_RISCV_SBI_IPI_STARTING,
-					 "irqchip/esp32s31:starting",
-					 esp32s31_local_irq_starting,
-					 esp32s31_local_irq_dying);
-	if (ret)
-		return ret;
+		esp32s31_doorbells = ioremap(ESP32S31_IPI_DOORBELL_BASE,
+					     ESP32S31_IPI_DOORBELL_SIZE);
+		if (!esp32s31_doorbells)
+			return -ENOMEM;
+		esp32s31_tlb_fence_init();
+		ret = esp_clic_install_local(ESP32S31_CLIC_IPI_SLOT,
+					     esp32s31_ipi_chained, NULL);
+		if (ret)
+			return ret;
 
-	ret = esp32s31_local_irq_starting(0);
-	if (ret)
-		return ret;
+		virq = ipi_mux_create(BITS_PER_BYTE, esp32s31_ipi_send);
+		if (virq <= 0)
+			return virq < 0 ? virq : -ENOMEM;
+		riscv_ipi_set_virq_range(virq, BITS_PER_BYTE);
 
-	pr_info("esp32s31-smp: hart-local IPI slot %u, direct timer slot %u\n",
-		ESP32S31_CLIC_IPI_SLOT, ESP32S31_CLIC_TIMER_SLOT);
+		ret = cpuhp_setup_state_nocalls(CPUHP_AP_IRQ_RISCV_SBI_IPI_STARTING,
+						"irqchip/esp32s31:starting",
+						esp32s31_local_irq_starting,
+						esp32s31_local_irq_dying);
+		if (ret)
+			return ret;
+
+		ret = esp32s31_local_irq_starting(0);
+		if (ret)
+			return ret;
+
+		pr_info("esp32s31-smp: hart-local IPI slot %u, direct timer slot %u\n",
+			ESP32S31_CLIC_IPI_SLOT, ESP32S31_CLIC_TIMER_SLOT);
+		return 0;
+	}
+#else
+	esp32s31_clic_log_state(0);
+	pr_info("esp32s31-smp: direct timer slot %u (UP)\n",
+		ESP32S31_CLIC_TIMER_SLOT);
 	return 0;
+#endif
 }

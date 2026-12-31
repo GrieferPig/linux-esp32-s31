@@ -104,6 +104,6 @@ bool esp32s31_tlb_flush_remote(const struct cpumask *mask)
  return true;
 }
 #else
-static void esp32s31_tlb_fence_init(void) { }
-static void esp32s31_tlb_cpu_ready(unsigned int cpu, bool ready) { }
+static inline void esp32s31_tlb_fence_init(void) { }
+static inline void esp32s31_tlb_cpu_ready(unsigned int cpu, bool ready) { }
 #endif
