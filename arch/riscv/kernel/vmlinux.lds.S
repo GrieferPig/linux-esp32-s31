@@ -191,6 +191,9 @@ SECTIONS
 	.sdata : {
 		__global_pointer$ = . + 0x800;
 		*(.sdata*)
+#ifdef CONFIG_ESP32P4_XIP
+		*(.sbss*)
+#endif
 	}
 
 	.got : { *(.got*) }
