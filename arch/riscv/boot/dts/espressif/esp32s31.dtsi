@@ -943,7 +943,7 @@
 		};
 
 		emac: ethernet@20350000 {
-			compatible = "espressif,esp32s31-gmac", "snps,dwmac";
+			compatible = "espressif,esp32s31-gmac";
 			/* MAC (0x0), PTP (0x700), and DMA (0x1000) register banks. */
 			reg = <0x20350000 0x2000>;
 			interrupt-parent = <&intmtx>;
