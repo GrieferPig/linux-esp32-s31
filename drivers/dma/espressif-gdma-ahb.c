@@ -33,6 +33,7 @@
 #define AHB_DESC_MAX			4095U
 /* The M2M datapath ignores the low two buffer-address bits. */
 #define AHB_MEMCPY_DESC_MAX		4092U
+#define AHB_MEMSET_PATTERN_SIZE		1024U
 #define AHB_DESC_SIZE			12U
 #define AHB_RX_INT(ch)			((ch) * 0x10)
 #define AHB_RX_RAW			0x00
@@ -130,7 +131,11 @@ static const struct ahb_layout esp32s31_ahb_layout = {
  */
 static const struct ahb_layout esp32p4_ahb_layout = {
 	.num_channels = 3,
-	.memcpy_first = 1, /* TRM ch.6 AHB_DMA_MEM_TRANS_EN (channels 1 and 2). */
+	/*
+	 * TRM ch.6 AHB_DMA_MEM_TRANS_EN covers ch 1 and 2, but ch 0/1 carry
+	 * I2S0 RX/TX on ESP32-P4 boards. Reserve ch 2 for general M2M/MEMSET.
+	 */
+	.memcpy_first = 2,
 	.channel_stride = 0xc0,
 	.link_addr_stride = 4,
 	.misc_conf = 0x64,
@@ -457,6 +462,74 @@ esp32s31_ahb_prep_memcpy(struct dma_chan *dchan, dma_addr_t dst,
 		src += chunk;
 		dst += chunk;
 		remaining -= chunk;
+	}
+	return vchan_tx_prep(&chan->vc, &desc->vd, flags);
+}
+
+static struct dma_async_tx_descriptor *
+esp32s31_ahb_prep_memset(struct dma_chan *dchan, dma_addr_t dst, int value,
+			 size_t len, unsigned long flags)
+{
+	struct esp32s31_ahb_chan *chan = to_ahb_chan(dchan);
+	struct esp32s31_ahb_desc *desc;
+	unsigned int tx_count, rx_count, i;
+	size_t tx_rem = len, rx_rem = len;
+	size_t desc_bytes, pattern_off;
+	dma_addr_t pool_dma, pattern_dma;
+	unsigned long pool;
+	void __iomem *pattern;
+
+	if (chan->id < chan->gdma->layout->memcpy_first ||
+	    !len || !IS_ALIGNED(dst, 4) || !IS_ALIGNED(len, 4) ||
+	    upper_32_bits(dst))
+		return NULL;
+	tx_count = DIV_ROUND_UP(len, AHB_MEMSET_PATTERN_SIZE);
+	rx_count = DIV_ROUND_UP(len, AHB_MEMCPY_DESC_MAX);
+	desc_bytes = (tx_count + rx_count) * AHB_DESC_SIZE;
+	pattern_off = ALIGN(desc_bytes, 16);
+
+	desc = kzalloc(sizeof(*desc), GFP_NOWAIT);
+	if (!desc)
+		return NULL;
+	desc->pool_len = pattern_off + AHB_MEMSET_PATTERN_SIZE;
+	pool = gen_pool_alloc(chan->gdma->pool, desc->pool_len);
+	if (!pool) {
+		kfree(desc);
+		return NULL;
+	}
+	desc->pool = (void __iomem *)pool;
+	desc->len = len;
+	desc->direction = DMA_MEM_TO_MEM;
+	pool_dma = gen_pool_virt_to_phys(chan->gdma->pool, pool);
+	desc->tx_dma = pool_dma;
+	desc->rx_dma = pool_dma + tx_count * AHB_DESC_SIZE;
+	pattern = desc->pool + pattern_off;
+	pattern_dma = pool_dma + pattern_off;
+	memset_io(desc->pool, 0, desc_bytes);
+	memset_io(pattern, (u8)value, AHB_MEMSET_PATTERN_SIZE);
+
+	for (i = 0; i < tx_count; i++) {
+		void __iomem *tx = desc->pool + i * AHB_DESC_SIZE;
+		size_t chunk = min_t(size_t, tx_rem, AHB_MEMSET_PATTERN_SIZE);
+		u32 control = espressif_gdma_desc_ctl(chunk, chunk,
+						      i + 1 == tx_count);
+		dma_addr_t next_tx = i + 1 == tx_count ? 0 :
+				     desc->tx_dma + (i + 1) * AHB_DESC_SIZE;
+
+		espressif_gdma_write_desc(tx, control, pattern_dma, next_tx);
+		tx_rem -= chunk;
+	}
+	for (i = 0; i < rx_count; i++) {
+		void __iomem *rx = desc->pool +
+				   (tx_count + i) * AHB_DESC_SIZE;
+		size_t chunk = min_t(size_t, rx_rem, AHB_MEMCPY_DESC_MAX);
+		u32 control = espressif_gdma_desc_ctl(chunk, chunk, false);
+		dma_addr_t next_rx = i + 1 == rx_count ? 0 :
+				     desc->rx_dma + (i + 1) * AHB_DESC_SIZE;
+
+		espressif_gdma_write_desc(rx, control, dst, next_rx);
+		dst += chunk;
+		rx_rem -= chunk;
 	}
 	return vchan_tx_prep(&chan->vc, &desc->vd, flags);
 }
@@ -1188,9 +1261,11 @@ static int esp32s31_ahb_probe(struct platform_device *pdev)
 	dma_dev->dev = dev;
 	INIT_LIST_HEAD(&dma_dev->channels);
 	dma_cap_set(DMA_MEMCPY, dma_dev->cap_mask);
+	dma_cap_set(DMA_MEMSET, dma_dev->cap_mask);
 	dma_cap_set(DMA_SLAVE, dma_dev->cap_mask);
 	dma_cap_set(DMA_CYCLIC, dma_dev->cap_mask);
 	dma_dev->copy_align = DMAENGINE_ALIGN_4_BYTES;
+	dma_dev->fill_align = DMAENGINE_ALIGN_4_BYTES;
 	dma_dev->directions = BIT(DMA_MEM_TO_MEM) | BIT(DMA_MEM_TO_DEV) |
 			       BIT(DMA_DEV_TO_MEM);
 	dma_dev->src_addr_widths = BIT(DMA_SLAVE_BUSWIDTH_1_BYTE) |
@@ -1204,6 +1279,7 @@ static int esp32s31_ahb_probe(struct platform_device *pdev)
 		dma_dev->device_alloc_chan_resources = esp32s31_ahb_alloc_resources;
 	}
 	dma_dev->device_prep_dma_memcpy = esp32s31_ahb_prep_memcpy;
+	dma_dev->device_prep_dma_memset = esp32s31_ahb_prep_memset;
 	dma_dev->device_config = esp32s31_ahb_slave_config;
 	dma_dev->device_prep_slave_sg = esp32s31_ahb_prep_slave_sg;
 	dma_dev->device_prep_dma_cyclic = esp32s31_ahb_prep_dma_cyclic;
@@ -1217,8 +1293,10 @@ static int esp32s31_ahb_probe(struct platform_device *pdev)
 		gdma->slave_dev = *dma_dev;
 		INIT_LIST_HEAD(&gdma->slave_dev.channels);
 		dma_cap_clear(DMA_MEMCPY, gdma->slave_dev.cap_mask);
+		dma_cap_clear(DMA_MEMSET, gdma->slave_dev.cap_mask);
 		gdma->slave_dev.directions &= ~BIT(DMA_MEM_TO_MEM);
 		gdma->slave_dev.device_prep_dma_memcpy = NULL;
+		gdma->slave_dev.device_prep_dma_memset = NULL;
 	}
 
 	for (i = 0; i < gdma->layout->num_channels; i++) {
