@@ -22,10 +22,8 @@
 #include <linux/io-64-nonatomic-lo-hi.h>
 #include <linux/interrupt.h>
 #include <linux/of_irq.h>
-#include <linux/of.h>
 #include <linux/limits.h>
 #include <clocksource/timer-riscv.h>
-#include <linux/clocksource/timer-espressif-systimer.h>
 #include <asm/smp.h>
 #include <asm/cpufeature.h>
 #include <asm/sbi.h>
@@ -36,11 +34,6 @@ static bool riscv_timer_cannot_wake_cpu;
 
 static void riscv_clock_event_stop(void)
 {
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31)) {
-		esp32s31_systimer_stop();
-		return;
-	}
-
 	if (static_branch_likely(&riscv_sstc_available)) {
 		csr_write(CSR_STIMECMP, ULONG_MAX);
 		if (IS_ENABLED(CONFIG_32BIT))
@@ -53,9 +46,6 @@ static void riscv_clock_event_stop(void)
 static int riscv_clock_next_event(unsigned long delta,
 		struct clock_event_device *ce)
 {
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31))
-		return esp32s31_systimer_set_next_event(delta);
-
 	u64 next_tval = get_cycles64() + delta;
 
 	if (static_branch_likely(&riscv_sstc_available)) {
@@ -127,24 +117,20 @@ static int riscv_timer_starting_cpu(unsigned int cpu)
 		ce->features |= CLOCK_EVT_FEAT_C3STOP;
 	if (static_branch_likely(&riscv_sstc_available))
 		ce->rating = 450;
-	clockevents_config_and_register(ce,
-		IS_ENABLED(CONFIG_SOC_ESP32S31) ? ESPRESSIF_SYSTIMER_RATE :
-						   riscv_timebase,
-		100, ULONG_MAX);
+	clockevents_config_and_register(ce, riscv_timebase, 100, ULONG_MAX);
 
 	enable_percpu_irq(riscv_clock_event_irq,
 			  irq_get_trigger_type(riscv_clock_event_irq));
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31))
-		return esp32s31_systimer_irq_starting(cpu);
 	return 0;
 }
 
 static int riscv_timer_dying_cpu(unsigned int cpu)
 {
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31))
-		esp32s31_systimer_irq_dying(cpu);
-	else
-		riscv_clock_event_stop();
+	/*
+	 * Stop the timer when the cpu is going to be offline otherwise
+	 * the timer interrupt may be pending while performing power-down.
+	 */
+	riscv_clock_event_stop();
 	disable_percpu_irq(riscv_clock_event_irq);
 
 	return 0;
@@ -167,13 +153,6 @@ static irqreturn_t riscv_timer_interrupt(int irq, void *dev_id)
 
 	return IRQ_HANDLED;
 }
-
-#ifdef CONFIG_SOC_ESP32S31
-void esp32s31_riscv_timer_interrupt(void)
-{
-	riscv_timer_interrupt(riscv_clock_event_irq, NULL);
-}
-#endif
 
 static int __init riscv_timer_init_common(void)
 {
@@ -200,16 +179,7 @@ static int __init riscv_timer_init_common(void)
 		return error;
 	}
 
-	/*
-	 * ESP32-S31: rdtime/CSR_TIME is the CPU-clocked CLINT MTIME, which freezes
-	 * in WFI. Suppress this registration so the always-on systimer
-	 * (timer-espressif-systimer) can own sched_clock. sched_clock_register keeps
-	 * the HIGHER rate, so this 320 MHz one would otherwise win over the
-	 * systimer's 16 MHz and reject it -- hence the hard skip rather than relying
-	 * on rate arbitration.
-	 */
-	if (!IS_ENABLED(CONFIG_ESP32S31_SYSTIMER))
-		sched_clock_register(riscv_sched_clock, 64, riscv_timebase);
+	sched_clock_register(riscv_sched_clock, 64, riscv_timebase);
 
 	error = request_percpu_irq(riscv_clock_event_irq,
 				    riscv_timer_interrupt,

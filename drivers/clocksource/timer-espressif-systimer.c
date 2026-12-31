@@ -36,7 +36,10 @@
 #endif
 
 #ifdef CONFIG_ESP32S31_SYSTIMER
+#include <linux/irqdomain.h>
+#include <asm/csr.h>
 #include <asm/fixmap.h>
+#include <asm/irq.h>
 #endif
 
 
@@ -604,8 +607,65 @@ static struct clocksource s31_systimer_clocksource = {
 	.vdso_clock_mode = VDSO_CLOCKMODE_NONE,
 };
 
+static unsigned int s31_timer_irq;
+static DEFINE_PER_CPU(struct clock_event_device, s31_clock_event);
+
+static int s31_ce_next_event(unsigned long delta, struct clock_event_device *ce)
+{
+	return esp32s31_systimer_set_next_event(delta);
+}
+
+static int s31_ce_shutdown(struct clock_event_device *ce)
+{
+	esp32s31_systimer_stop();
+	return 0;
+}
+
+void esp32s31_riscv_timer_interrupt(void)
+{
+	struct clock_event_device *ce = this_cpu_ptr(&s31_clock_event);
+
+	esp32s31_systimer_stop();
+	if (likely(ce->event_handler))
+		ce->event_handler(ce);
+}
+
+static irqreturn_t s31_timer_interrupt(int irq, void *dev_id)
+{
+	esp32s31_riscv_timer_interrupt();
+	return IRQ_HANDLED;
+}
+
+static int s31_timer_starting_cpu(unsigned int cpu)
+{
+	struct clock_event_device *ce = per_cpu_ptr(&s31_clock_event, cpu);
+
+	ce->name = "esp32s31_systimer";
+	ce->features = CLOCK_EVT_FEAT_ONESHOT;
+	ce->rating = 450;
+	ce->set_next_event = s31_ce_next_event;
+	ce->set_state_shutdown = s31_ce_shutdown;
+	ce->cpumask = cpumask_of(cpu);
+	ce->irq = s31_timer_irq;
+
+	esp32s31_systimer_stop();
+	clockevents_config_and_register(ce, ESPRESSIF_SYSTIMER_RATE, 100,
+					ULONG_MAX);
+	enable_percpu_irq(s31_timer_irq, irq_get_trigger_type(s31_timer_irq));
+	return esp32s31_systimer_irq_starting(cpu);
+}
+
+static int s31_timer_dying_cpu(unsigned int cpu)
+{
+	esp32s31_systimer_irq_dying(cpu);
+	disable_percpu_irq(s31_timer_irq);
+	esp32s31_systimer_stop();
+	return 0;
+}
+
 static int __init s31_systimer_init(struct device_node *np)
 {
+	struct irq_domain *domain;
 	int ret;
 
 	s31_systimer_ensure_mmio();
@@ -617,7 +677,32 @@ static int __init s31_systimer_init(struct device_node *np)
 	}
 	sched_clock_register(esp_systimer_sched_clock, 52,
 			     ESPRESSIF_SYSTIMER_RATE);
-	pr_info("ESP32-S31 registered 16 MHz unit1 always-on clocksource\n");
+
+	domain = irq_find_matching_fwnode(riscv_get_intc_hwnode(),
+					  DOMAIN_BUS_ANY);
+	if (!domain) {
+		pr_err("failed to find root intc domain for S31 timer\n");
+		return -ENODEV;
+	}
+	s31_timer_irq = irq_create_mapping(domain, RV_IRQ_TIMER);
+	if (!s31_timer_irq) {
+		pr_err("failed to map RV_IRQ_TIMER\n");
+		return -ENODEV;
+	}
+	ret = request_percpu_irq(s31_timer_irq, s31_timer_interrupt,
+				 "esp32s31-systimer", &s31_clock_event);
+	if (ret) {
+		pr_err("failed to request S31 timer IRQ: %d\n", ret);
+		return ret;
+	}
+	ret = cpuhp_setup_state(CPUHP_AP_RISCV_TIMER_STARTING,
+				"clockevents/esp32s31:starting",
+				s31_timer_starting_cpu, s31_timer_dying_cpu);
+	if (ret) {
+		pr_err("failed to register S31 timer cpuhp: %d\n", ret);
+		return ret;
+	}
+	pr_info("ESP32-S31 registered 16 MHz unit1 clocksource and clockevent\n");
 	register_syscore_ops(&s31_systimer_syscore_ops);
 	return 0;
 }

@@ -12,7 +12,6 @@
 #include <linux/cpu.h>
 #include <linux/irq.h>
 #include <linux/irqchip.h>
-#include <linux/irqchip/irq-esp-clic-s31.h>
 #include <linux/irqdomain.h>
 #include <linux/interrupt.h>
 #include <linux/module.h>
@@ -31,8 +30,6 @@ static void riscv_intc_irq(struct pt_regs *regs)
 {
 	unsigned long cause = regs->cause & ~CAUSE_IRQ_FLAG;
 
-	if (IS_ENABLED(CONFIG_ESP32S31_CLIC) && esp_clic_handle_direct(cause))
-		return;
 	if (generic_handle_domain_irq(intc_domain, cause))
 		pr_warn_ratelimited("Failed to handle interrupt (cause: %ld)\n", cause);
 }
@@ -54,12 +51,6 @@ static void riscv_intc_aia_irq(struct pt_regs *regs)
 
 static void riscv_intc_irq_mask(struct irq_data *d)
 {
-	/* ESP32-S31 uses CLIC memory-mapped enables for every active source.
-	 * The inactive sie/sieh CSRs trap on this revision; the CLIC child and
-	 * SMP-local layer own clicintie instead. */
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31))
-		return;
-
 	if (IS_ENABLED(CONFIG_32BIT) && d->hwirq >= BITS_PER_LONG)
 		csr_clear(CSR_IEH, BIT(d->hwirq - BITS_PER_LONG));
 	else
@@ -68,9 +59,6 @@ static void riscv_intc_irq_mask(struct irq_data *d)
 
 static void riscv_intc_irq_unmask(struct irq_data *d)
 {
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31))
-		return;
-
 	if (IS_ENABLED(CONFIG_32BIT) && d->hwirq >= BITS_PER_LONG)
 		csr_set(CSR_IEH, BIT(d->hwirq - BITS_PER_LONG));
 	else
@@ -196,9 +184,6 @@ static int __init riscv_intc_init_common(struct fwnode_handle *fn, struct irq_ch
 		pr_err("unable to add IRQ domain\n");
 		return -ENXIO;
 	}
-
-	if (IS_ENABLED(CONFIG_SOC_ESP32S31))
-		riscv_intc_nr_irqs = 48;
 
 	if (riscv_isa_extension_available(NULL, SxAIA)) {
 		riscv_intc_nr_irqs = 64;

@@ -46,6 +46,9 @@
 #include <linux/slab.h>
 #include <linux/smp.h>
 #include <linux/syscore_ops.h>
+#include <asm/csr.h>
+#include <asm/irq.h>
+#include <asm/ptrace.h>
 
 #include "irq-esp-clic.h"
 #include "irq-esp-smp-s31.h"
@@ -766,3 +769,70 @@ static int __init esp_clic_init(struct device_node *node,
 }
 
 IRQCHIP_DECLARE(esp32s31_clic, "espressif,esp32s31-clic", esp_clic_init);
+
+static struct irq_domain *esp_clic_intc_domain;
+static struct fwnode_handle *esp_clic_intc_fwnode;
+
+static struct fwnode_handle *esp_clic_get_intc_hwnode(void)
+{
+	return esp_clic_intc_fwnode;
+}
+
+static void esp_clic_intc_noop(struct irq_data *d)
+{
+}
+
+static struct irq_chip esp_clic_intc_chip = {
+	.name		= "ESP32-S31 CLIC INTC",
+	.irq_mask	= esp_clic_intc_noop,
+	.irq_unmask	= esp_clic_intc_noop,
+};
+
+static int esp_clic_intc_map(struct irq_domain *d, unsigned int irq,
+			     irq_hw_number_t hwirq)
+{
+	irq_set_percpu_devid(irq);
+	irq_domain_set_info(d, irq, hwirq, &esp_clic_intc_chip, d->host_data,
+			    handle_percpu_devid_irq, NULL, NULL);
+	return 0;
+}
+
+static const struct irq_domain_ops esp_clic_intc_domain_ops = {
+	.map	= esp_clic_intc_map,
+	.xlate	= irq_domain_xlate_onecell,
+};
+
+static asmlinkage void esp_clic_intc_irq(struct pt_regs *regs)
+{
+	unsigned long cause = regs->cause & ~CAUSE_IRQ_FLAG;
+
+	if (esp_clic_handle_direct(cause))
+		return;
+	if (unlikely(cause >= 64))
+		return;
+	generic_handle_domain_irq(esp_clic_intc_domain, cause);
+}
+
+static int __init esp_clic_intc_init(struct device_node *node,
+				     struct device_node *parent)
+{
+	if (esp_clic_intc_domain)
+		return 0;
+
+	esp_clic_intc_fwnode = of_fwnode_handle(node);
+	esp_clic_intc_domain = irq_domain_create_linear(esp_clic_intc_fwnode,
+							64,
+							&esp_clic_intc_domain_ops,
+							NULL);
+	if (!esp_clic_intc_domain)
+		return -ENOMEM;
+
+	irq_set_default_domain(esp_clic_intc_domain);
+	riscv_set_intc_hwnode_fn(esp_clic_get_intc_hwnode);
+	set_handle_irq(esp_clic_intc_irq);
+	pr_info("esp-clic: registered root CLIC INTC on %pOF\n", node);
+	return 0;
+}
+
+IRQCHIP_DECLARE(esp32s31_clic_intc, "espressif,esp32s31-clic-intc",
+		esp_clic_intc_init);
