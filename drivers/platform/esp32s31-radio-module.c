@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0-only
 /* Shared load boundary for the ESP32-S31 radio runtime and IDF payload. */
 
+#include <linux/atomic.h>
+#include <linux/spinlock.h>
+#include <linux/wait.h>
 #include <linux/init.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -25,6 +28,79 @@ static struct device *s31_radio_device;
 static bool s31_radio_removing;
 static u32 s31_radio_configured_features;
 static u32 s31_radio_generation;
+static DEFINE_SPINLOCK(s31_aes_coex_lock);
+static DECLARE_WAIT_QUEUE_HEAD(s31_aes_idle_wq);
+static bool s31_radio_wifi_assoc;
+static unsigned int s31_aes_inflight;
+
+void esp32s31_radio_set_wifi_associated(bool associated)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&s31_aes_coex_lock, flags);
+	s31_radio_wifi_assoc = associated;
+	spin_unlock_irqrestore(&s31_aes_coex_lock, flags);
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_set_wifi_associated);
+
+void esp32s31_radio_wait_aes_idle(void)
+{
+	wait_event(s31_aes_idle_wq, ({
+		unsigned long flags;
+		bool idle;
+
+		spin_lock_irqsave(&s31_aes_coex_lock, flags);
+		idle = s31_aes_inflight == 0;
+		spin_unlock_irqrestore(&s31_aes_coex_lock, flags);
+		idle;
+	}));
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_wait_aes_idle);
+
+bool esp32s31_radio_wifi_associated(void)
+{
+	unsigned long flags;
+	bool assoc;
+
+	spin_lock_irqsave(&s31_aes_coex_lock, flags);
+	assoc = s31_radio_wifi_assoc;
+	spin_unlock_irqrestore(&s31_aes_coex_lock, flags);
+	return assoc;
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_wifi_associated);
+
+bool esp32s31_radio_aes_try_get(void)
+{
+	unsigned long flags;
+	bool acquired = false;
+
+	spin_lock_irqsave(&s31_aes_coex_lock, flags);
+	if (!s31_radio_wifi_assoc) {
+		s31_aes_inflight++;
+		acquired = true;
+	}
+	spin_unlock_irqrestore(&s31_aes_coex_lock, flags);
+	return acquired;
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_aes_try_get);
+
+void esp32s31_radio_aes_put(void)
+{
+	unsigned long flags;
+	bool wake = false;
+
+	spin_lock_irqsave(&s31_aes_coex_lock, flags);
+	if (WARN_ON(!s31_aes_inflight)) {
+		spin_unlock_irqrestore(&s31_aes_coex_lock, flags);
+		return;
+	}
+	if (--s31_aes_inflight == 0)
+		wake = true;
+	spin_unlock_irqrestore(&s31_aes_coex_lock, flags);
+	if (wake)
+		wake_up_all(&s31_aes_idle_wq);
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_aes_put);
 
 u32 esp32s31_radio_get_generation(void)
 {

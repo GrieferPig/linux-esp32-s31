@@ -169,4 +169,34 @@ void esp32s31_radio_wifi_rx_complete(void);
 int esp32s31_radio_wifi_rx_dequeue(u8 *frame, size_t capacity);
 int esp32s31_radio_bt_enable(void);
 int esp32s31_radio_bt_disable(void);
+
+#if IS_ENABLED(CONFIG_ESP32S31_RADIO_SMODE_DRIVER)
+void esp32s31_radio_set_wifi_associated(bool associated);
+void esp32s31_radio_wait_aes_idle(void);
+bool esp32s31_radio_wifi_associated(void);
+bool esp32s31_radio_aes_try_get(void);
+void esp32s31_radio_aes_put(void);
+#else
+static inline void esp32s31_radio_set_wifi_associated(bool associated)
+{
+}
+
+static inline void esp32s31_radio_wait_aes_idle(void)
+{
+}
+
+static inline bool esp32s31_radio_wifi_associated(void)
+{
+	return false;
+}
+
+static inline bool esp32s31_radio_aes_try_get(void)
+{
+	return true;
+}
+
+static inline void esp32s31_radio_aes_put(void)
+{
+}
+#endif
 #endif /* _LINUX_ESP32S31_RADIO_H */
