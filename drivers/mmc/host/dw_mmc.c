@@ -19,7 +19,6 @@
 #include <linux/ioport.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
-#include <linux/sizes.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
 #include <linux/prandom.h>
@@ -51,7 +50,6 @@
 #define DW_MCI_SEND_STATUS	1
 #define DW_MCI_RECV_STATUS	2
 #define DW_MCI_DMA_THRESHOLD	16
-#define DW_MCI_S31_IRQ_POLL_NS	500000
 
 #define DW_MCI_FREQ_MAX	200000000	/* unit: HZ */
 #define DW_MCI_FREQ_MIN	100000		/* unit: HZ */
@@ -61,10 +59,7 @@
 				 SDMMC_IDMAC_INT_FBE | SDMMC_IDMAC_INT_RI | \
 				 SDMMC_IDMAC_INT_TI)
 
-static unsigned int dw_mci_ring_bytes(const struct dw_mci *host)
-{
-	return host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE ? SZ_4K : PAGE_SIZE;
-}
+#define DESC_RING_BUF_SZ	PAGE_SIZE
 
 struct idmac_desc_64addr {
 	u32		des0;	/* Control Descriptor */
@@ -108,51 +103,6 @@ struct idmac_desc {
 
 /* Each descriptor can transfer up to 4KB of data in chained mode */
 #define DW_MCI_DESC_DATA_LENGTH	0x1000
-
-static bool dw_mci_idmac_desc_noncoherent(struct dw_mci *host)
-{
-	return host->quirks & DW_MMC_QUIRK_IDMAC_DESC_NONCOHERENT;
-}
-
-static bool dw_mci_lost_irq_poll(struct dw_mci *host)
-{
-	return host->quirks & DW_MMC_QUIRK_LOST_IRQ_POLL;
-}
-
-static void dw_mci_idmac_sync_for_cpu(struct dw_mci *host)
-{
-	if (dw_mci_idmac_desc_noncoherent(host))
-		dma_sync_single_for_cpu(host->dev, host->sg_dma,
-					dw_mci_ring_bytes(host), DMA_BIDIRECTIONAL);
-}
-
-static void dw_mci_idmac_sync_for_device(struct dw_mci *host)
-{
-	if (dw_mci_idmac_desc_noncoherent(host))
-		dma_sync_single_for_device(host->dev, host->sg_dma,
-					   dw_mci_ring_bytes(host), DMA_BIDIRECTIONAL);
-}
-
-static void dw_mci_idmac_sync_desc_for_cpu(struct dw_mci *host,
-					   const void *desc, size_t size)
-{
-	unsigned long offset;
-
-	if (!dw_mci_idmac_desc_noncoherent(host))
-		return;
-
-	offset = (const u8 *)desc - (const u8 *)host->sg_cpu;
-	dma_sync_single_range_for_cpu(host->dev, host->sg_dma, offset, size,
-				      DMA_BIDIRECTIONAL);
-}
-
-static void dw_mci_idmac_unmap(void *data)
-{
-	struct dw_mci *host = data;
-
-	dma_unmap_single(host->dev, host->sg_dma, dw_mci_ring_bytes(host),
-			 DMA_BIDIRECTIONAL);
-}
 
 #if defined(CONFIG_DEBUG_FS)
 static int dw_mci_req_show(struct seq_file *s, void *v)
@@ -473,11 +423,6 @@ static void dw_mci_start_command(struct dw_mci *host,
 	mci_writel(host, CMD, SDMMC_CMD_CARD_NUM(host->slot->id) |
 		   cmd_flags | SDMMC_CMD_START);
 
-	if (dw_mci_lost_irq_poll(host))
-		hrtimer_start(&host->irq_poll_timer,
-			      ns_to_ktime(DW_MCI_S31_IRQ_POLL_NS),
-			      HRTIMER_MODE_REL);
-
 	/* response expected command only */
 	if (cmd_flags & SDMMC_CMD_RESP_EXP)
 		dw_mci_set_cto(host);
@@ -571,27 +516,24 @@ static int dw_mci_idmac_init(struct dw_mci *host)
 {
 	int i;
 
-	/* dma_map_single() initially hands the ring to the device. */
-	dw_mci_idmac_sync_for_cpu(host);
-	memset(host->sg_cpu, 0, dw_mci_ring_bytes(host));
-
 	if (host->dma_64bit_address == 1) {
 		struct idmac_desc_64addr *p;
 		/* Number of descriptors in the ring buffer */
 		host->ring_size =
-			dw_mci_ring_bytes(host) / (sizeof(struct idmac_desc_64addr) * 4);
+			DESC_RING_BUF_SZ / sizeof(struct idmac_desc_64addr);
 
 		/* Forward link the descriptor list */
 		for (i = 0, p = host->sg_cpu; i < host->ring_size - 1;
-								i++, p += 4) {
+								i++, p++) {
 			p->des6 = (host->sg_dma +
 					(sizeof(struct idmac_desc_64addr) *
-							((i + 1) * 4))) & 0xffffffff;
+							(i + 1))) & 0xffffffff;
 
 			p->des7 = (u64)(host->sg_dma +
 					(sizeof(struct idmac_desc_64addr) *
-							((i + 1) * 4))) >> 32;
+							(i + 1))) >> 32;
 			/* Initialize reserved and buffer size fields to "0" */
+			p->des0 = 0;
 			p->des1 = 0;
 			p->des2 = 0;
 			p->des3 = 0;
@@ -606,25 +548,22 @@ static int dw_mci_idmac_init(struct dw_mci *host)
 		struct idmac_desc *p;
 		/* Number of descriptors in the ring buffer */
 		host->ring_size =
-			dw_mci_ring_bytes(host) / (sizeof(struct idmac_desc) * 4);
+			DESC_RING_BUF_SZ / sizeof(struct idmac_desc);
 
 		/* Forward link the descriptor list */
 		for (i = 0, p = host->sg_cpu;
 		     i < host->ring_size - 1;
-		     i++, p += 4) {
+		     i++, p++) {
 			p->des3 = cpu_to_le32(host->sg_dma +
-					(sizeof(struct idmac_desc) * ((i + 1) * 4)));
+					(sizeof(struct idmac_desc) * (i + 1)));
+			p->des0 = 0;
 			p->des1 = 0;
 		}
 
 		/* Set the last descriptor as the end-of-ring descriptor */
 		p->des3 = cpu_to_le32(host->sg_dma);
-		p->des1 = 0;
 		p->des0 = cpu_to_le32(IDMAC_DES0_ER);
 	}
-
-	/* Publish the chain before programming DBADDR/DBADDRL. */
-	dw_mci_idmac_sync_for_device(host);
 
 	dw_mci_idmac_reset(host);
 
@@ -667,7 +606,7 @@ static inline int dw_mci_prepare_desc64(struct dw_mci *host,
 
 		u64 mem_addr = sg_dma_address(&data->sg[i]);
 
-		for ( ; length ; desc += 4) {
+		for ( ; length ; desc++) {
 			desc_len = (length <= DW_MCI_DESC_DATA_LENGTH) ?
 				   length : DW_MCI_DESC_DATA_LENGTH;
 
@@ -679,30 +618,17 @@ static inline int dw_mci_prepare_desc64(struct dw_mci *host,
 			 * isn't still owned by IDMAC as IDMAC's write
 			 * ops and CPU's read ops are asynchronous.
 			 */
-			if (dw_mci_idmac_desc_noncoherent(host)) {
-				int retries = 10000;
-
-				do {
-					dw_mci_idmac_sync_desc_for_cpu(host, desc,
-								 sizeof(*desc));
-					val = READ_ONCE(desc->des0);
-					if (!(val & IDMAC_DES0_OWN))
-						break;
-					udelay(10);
-				} while (--retries);
-				if (!retries)
-					goto err_own_bit;
-			} else if (readl_poll_timeout_atomic(&desc->des0, val,
-						       !(val & IDMAC_DES0_OWN),
-						       10, 100 * USEC_PER_MSEC)) {
+			if (readl_poll_timeout_atomic(&desc->des0, val,
+						!(val & IDMAC_DES0_OWN),
+						10, 100 * USEC_PER_MSEC))
 				goto err_own_bit;
-			}
 
 			/*
 			 * Set the OWN bit and disable interrupts
 			 * for this descriptor
 			 */
-			desc->des0 = IDMAC_DES0_OWN | IDMAC_DES0_CH;
+			desc->des0 = IDMAC_DES0_OWN | IDMAC_DES0_DIC |
+						IDMAC_DES0_CH;
 
 			/* Buffer length */
 			IDMAC_64ADDR_SET_BUFFER1_SIZE(desc, desc_len);
@@ -722,16 +648,15 @@ static inline int dw_mci_prepare_desc64(struct dw_mci *host,
 	/* Set first descriptor */
 	desc_first->des0 |= IDMAC_DES0_FD;
 
-	/* Set last descriptor - keep CH set for chained mode */
-	desc_last->des0 &= ~IDMAC_DES0_DIC;
+	/* Set last descriptor */
+	desc_last->des0 &= ~(IDMAC_DES0_CH | IDMAC_DES0_DIC);
 	desc_last->des0 |= IDMAC_DES0_LD;
-
-	dw_mci_idmac_sync_for_device(host);
 
 	return 0;
 err_own_bit:
 	/* restore the descriptor chain as it's polluted */
 	dev_dbg(host->dev, "descriptor is still owned by IDMAC.\n");
+	memset(host->sg_cpu, 0, DESC_RING_BUF_SZ);
 	dw_mci_idmac_init(host);
 	return -EINVAL;
 }
@@ -753,7 +678,7 @@ static inline int dw_mci_prepare_desc32(struct dw_mci *host,
 
 		u32 mem_addr = sg_dma_address(&data->sg[i]);
 
-		for ( ; length ; desc += 4) {
+		for ( ; length ; desc++) {
 			desc_len = (length <= DW_MCI_DESC_DATA_LENGTH) ?
 				   length : DW_MCI_DESC_DATA_LENGTH;
 
@@ -765,31 +690,18 @@ static inline int dw_mci_prepare_desc32(struct dw_mci *host,
 			 * isn't still owned by IDMAC as IDMAC's write
 			 * ops and CPU's read ops are asynchronous.
 			 */
-			if (dw_mci_idmac_desc_noncoherent(host)) {
-				int retries = 10000;
-
-				do {
-					dw_mci_idmac_sync_desc_for_cpu(host, desc,
-								 sizeof(*desc));
-					val = le32_to_cpu(READ_ONCE(desc->des0));
-					if (!(val & IDMAC_DES0_OWN))
-						break;
-					udelay(10);
-				} while (--retries);
-				if (!retries)
-					goto err_own_bit;
-			} else if (readl_poll_timeout_atomic(&desc->des0, val,
-						       IDMAC_OWN_CLR64(val),
-						       10,
-						       100 * USEC_PER_MSEC)) {
+			if (readl_poll_timeout_atomic(&desc->des0, val,
+						      IDMAC_OWN_CLR64(val),
+						      10,
+						      100 * USEC_PER_MSEC))
 				goto err_own_bit;
-			}
 
 			/*
 			 * Set the OWN bit and disable interrupts
 			 * for this descriptor
 			 */
 			desc->des0 = cpu_to_le32(IDMAC_DES0_OWN |
+						 IDMAC_DES0_DIC |
 						 IDMAC_DES0_CH);
 
 			/* Buffer length */
@@ -809,16 +721,16 @@ static inline int dw_mci_prepare_desc32(struct dw_mci *host,
 	/* Set first descriptor */
 	desc_first->des0 |= cpu_to_le32(IDMAC_DES0_FD);
 
-	/* Set last descriptor - keep CH set for chained mode */
-	desc_last->des0 &= cpu_to_le32(~IDMAC_DES0_DIC);
+	/* Set last descriptor */
+	desc_last->des0 &= cpu_to_le32(~(IDMAC_DES0_CH |
+				       IDMAC_DES0_DIC));
 	desc_last->des0 |= cpu_to_le32(IDMAC_DES0_LD);
-
-	dw_mci_idmac_sync_for_device(host);
 
 	return 0;
 err_own_bit:
 	/* restore the descriptor chain as it's polluted */
 	dev_dbg(host->dev, "descriptor is still owned by IDMAC.\n");
+	memset(host->sg_cpu, 0, DESC_RING_BUF_SZ);
 	dw_mci_idmac_init(host);
 	return -EINVAL;
 }
@@ -990,17 +902,7 @@ static int dw_mci_pre_dma_transfer(struct dw_mci *host,
 	 * non-word-aligned buffers or lengths. Also, we don't bother
 	 * with all the DMA setup overhead for short transfers.
 	 */
-	/*
-	 * The Espressif IDMAC implementations can transfer the SD card's 8-byte SCR,
-	 * as ESP-IDF does. Keep the existing PIO threshold for all other
-	 * short commands and the alignment tests below for every transfer.
-	 */
-	if (data->blocks * data->blksz < DW_MCI_DMA_THRESHOLD &&
-	    !((host->quirks & DW_MMC_QUIRK_IDMAC_SHORT_SCR) &&
-	      host->use_dma == TRANS_MODE_IDMAC && data->blocks == 1 &&
-	      data->blksz == 8 && (data->flags & MMC_DATA_READ) &&
-	      data->mrq && data->mrq->cmd &&
-	      data->mrq->cmd->opcode == SD_APP_SEND_SCR))
+	if (data->blocks * data->blksz < DW_MCI_DMA_THRESHOLD)
 		return -EINVAL;
 
 	if (data->blksz & 3)
@@ -1671,7 +1573,8 @@ static void dw_mci_set_ios(struct mmc_host *mmc, struct mmc_ios *ios)
 
 			/* A slot power cycle must not reset another live card. */
 			if (host->num_slots == 1)
-				dw_mci_ctrl_reset(host, SDMMC_CTRL_ALL_RESET_FLAGS);
+				dw_mci_ctrl_reset(host,
+						  SDMMC_CTRL_ALL_RESET_FLAGS);
 		}
 
 		/* Adjust clock / bus width after power is up */
@@ -2157,13 +2060,7 @@ static int dw_mci_data_complete(struct dw_mci *host, struct mmc_data *data)
 			data->error = -EILSEQ;
 		}
 
-		dev_err(host->dev,
-			"data error: mintsts=0x%08x idsts=0x%08x "
-			"rintsts=0x%08x hwstatus=0x%08x\n",
-			status,
-			mci_readl(host, IDSTS),
-			mci_readl(host, RINTSTS),
-			mci_readl(host, STATUS));
+		dev_dbg(host->dev, "data error, status 0x%08x\n", status);
 
 		/*
 		 * After an error, there may be data lingering
@@ -2992,7 +2889,7 @@ static void dw_mci_handle_cd(struct dw_mci *host)
 	}
 }
 
-static irqreturn_t dw_mci_interrupt_once(int irq, void *dev_id)
+static irqreturn_t dw_mci_interrupt(int irq, void *dev_id)
 {
 	struct dw_mci *host = dev_id;
 	u32 pending;
@@ -3114,28 +3011,9 @@ static irqreturn_t dw_mci_interrupt_once(int irq, void *dev_id)
 	if (host->use_dma != TRANS_MODE_IDMAC)
 		return IRQ_HANDLED;
 
-	/*
-	 * ESP32-S31's SDIO_HOST matrix source remains asserted by the raw FIFO
-	 * request bits even though RXDR/TXDR are masked in INTMASK for IDMAC
-	 * operation.  IDMAC has already drained the FIFO; clear those stale raw
-	 * bits so the physical level interrupt can deassert.
-	 */
-	if (dw_mci_idmac_desc_noncoherent(host))
-		mci_writel(host, RINTSTS, SDMMC_INT_RXDR | SDMMC_INT_TXDR);
-
 	/* Handle IDMA interrupts */
 	if (host->dma_64bit_address == 1) {
 		pending = mci_readl(host, IDSTS64);
-		if (pending & (SDMMC_IDMAC_INT_FBE |
-			       SDMMC_IDMAC_INT_DU |
-			       SDMMC_IDMAC_INT_CES))
-			dev_err_ratelimited(host->dev,
-				"IDMAC error: idsts=0x%08x dscaddr=0x%08x "
-				"bufaddr=0x%08x dbaddr=0x%08x\n",
-				pending,
-				mci_readl(host, DSCADDR),
-				mci_readl(host, BUFADDR),
-				mci_readl(host, DBADDR));
 		if (pending & (SDMMC_IDMAC_INT_TI | SDMMC_IDMAC_INT_RI)) {
 			mci_writel(host, IDSTS64, SDMMC_IDMAC_INT_TI |
 							SDMMC_IDMAC_INT_RI);
@@ -3155,84 +3033,6 @@ static irqreturn_t dw_mci_interrupt_once(int irq, void *dev_id)
 	}
 
 	return IRQ_HANDLED;
-}
-
-/*
- * On ESP32-S31, CMD_DONE and DATA_OVER can become pending back-to-back while
- * the interrupt is being serviced.  Drain every enabled controller/IDMAC
- * status before returning; the lost-edge poll uses this same serialized path.
- */
-static irqreturn_t dw_mci_interrupt(int irq, void *dev_id)
-{
-	struct dw_mci *host = dev_id;
-	u32 idsts, idinten;
-	unsigned long flags;
-	int budget = 32;
-
-	spin_lock_irqsave(&host->irq_handler_lock, flags);
-
-	do {
-		dw_mci_interrupt_once(irq, dev_id);
-
-		if (mci_readl(host, MINTSTS))
-			continue;
-
-		if (host->use_dma != TRANS_MODE_IDMAC)
-			break;
-
-		idinten = host->dma_64bit_address ?
-			  mci_readl(host, IDINTEN64) : mci_readl(host, IDINTEN);
-		idsts = host->dma_64bit_address ?
-			mci_readl(host, IDSTS64) : mci_readl(host, IDSTS);
-		if (!(idsts & idinten))
-			break;
-	} while (--budget);
-
-	if (!budget)
-		dev_warn_ratelimited(host->dev,
-				     "interrupt status did not quiesce\n");
-
-	spin_unlock_irqrestore(&host->irq_handler_lock, flags);
-
-	return IRQ_HANDLED;
-}
-
-/*
- * The ESP32-S31 interrupt-matrix-to-CLIC edge can disappear while another
- * peripheral interrupt is active even though DW-MSHC completion status is
- * still asserted.  Poll only while an MMC request is active.  The normal IRQ
- * remains the fast path; this timer merely drains status that survived a lost
- * edge.
- */
-static enum hrtimer_restart dw_mci_irq_poll_timer(struct hrtimer *timer)
-{
-	struct dw_mci *host = container_of(timer, struct dw_mci,
-					   irq_poll_timer);
-	u32 idsts = 0, idinten = 0;
-	u32 mintsts, rintsts;
-
-	if (!READ_ONCE(host->mrq))
-		return HRTIMER_NORESTART;
-
-	mintsts = mci_readl(host, MINTSTS);
-	rintsts = mci_readl(host, RINTSTS);
-
-	if (host->use_dma == TRANS_MODE_IDMAC) {
-		idinten = host->dma_64bit_address ?
-			  mci_readl(host, IDINTEN64) : mci_readl(host, IDINTEN);
-		idsts = host->dma_64bit_address ?
-			mci_readl(host, IDSTS64) : mci_readl(host, IDSTS);
-	}
-
-	if (mintsts || (idsts & idinten) ||
-	    (rintsts & (SDMMC_INT_RXDR | SDMMC_INT_TXDR)))
-		dw_mci_interrupt(host->irq, host);
-
-	if (!READ_ONCE(host->mrq))
-		return HRTIMER_NORESTART;
-
-	hrtimer_forward_now(timer, ns_to_ktime(DW_MCI_S31_IRQ_POLL_NS));
-	return HRTIMER_RESTART;
 }
 
 static int dw_mci_init_slot_caps(struct dw_mci_slot *slot)
@@ -3388,7 +3188,7 @@ static void dw_mci_cleanup_slot(struct dw_mci_slot *slot)
 
 static void dw_mci_init_dma(struct dw_mci *host)
 {
-	int addr_config, ret;
+	int addr_config;
 	struct device *dev = host->dev;
 
 	/*
@@ -3418,8 +3218,7 @@ static void dw_mci_init_dma(struct dw_mci *host)
 		* Check ADDR_CONFIG bit in HCON to find
 		* IDMAC address bus width
 		*/
-		addr_config = host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE ? 0 :
-			SDMMC_GET_ADDR_CONFIG(mci_readl(host, HCON));
+		addr_config = SDMMC_GET_ADDR_CONFIG(mci_readl(host, HCON));
 
 		if (addr_config == 1) {
 			/* host supports IDMAC in 64-bit address mode */
@@ -3436,34 +3235,10 @@ static void dw_mci_init_dma(struct dw_mci *host)
 				 "IDMAC supports 32-bit address mode.\n");
 		}
 
-		/*
-		 * Sv32 has no PTE memory-type bits, so DMA_DIRECT_REMAP cannot
-		 * make dma_alloc_coherent() uncached on ESP32-S31.  Avoid the
-		 * resulting cached alias and use an explicitly synchronized
-		 * streaming mapping for the descriptor ring.
-		 */
-		if (dw_mci_idmac_desc_noncoherent(host)) {
-			host->sg_cpu = devm_kzalloc(dev, dw_mci_ring_bytes(host),
-						    GFP_KERNEL);
-			if (host->sg_cpu) {
-				host->sg_dma = dma_map_single(dev, host->sg_cpu,
-							      dw_mci_ring_bytes(host),
-							      DMA_BIDIRECTIONAL);
-				if (dma_mapping_error(dev, host->sg_dma)) {
-					host->sg_cpu = NULL;
-				} else {
-					ret = devm_add_action_or_reset(dev,
-							dw_mci_idmac_unmap, host);
-					if (ret)
-						host->sg_cpu = NULL;
-				}
-			}
-		} else {
-			host->sg_cpu = dmam_alloc_coherent(dev,
-							   dw_mci_ring_bytes(host),
-							   &host->sg_dma,
-							   GFP_KERNEL);
-		}
+		/* Alloc memory for sg translation */
+		host->sg_cpu = dmam_alloc_coherent(host->dev,
+						   DESC_RING_BUF_SZ,
+						   &host->sg_dma, GFP_KERNEL);
 		if (!host->sg_cpu) {
 			dev_err(host->dev,
 				"%s: could not alloc DMA memory\n",
@@ -3775,14 +3550,11 @@ int dw_mci_probe(struct dw_mci *host)
 	timer_setup(&host->cmd11_timer, dw_mci_cmd11_timer, 0);
 	timer_setup(&host->cto_timer, dw_mci_cto_timer, 0);
 	timer_setup(&host->dto_timer, dw_mci_dto_timer, 0);
-	hrtimer_setup(&host->irq_poll_timer, dw_mci_irq_poll_timer,
-		      CLOCK_MONOTONIC, HRTIMER_MODE_REL);
 
 	spin_lock_init(&host->lock);
 	mutex_init(&host->ios_lock);
 	init_waitqueue_head(&host->idle_wait);
 	spin_lock_init(&host->irq_lock);
-	spin_lock_init(&host->irq_handler_lock);
 	INIT_LIST_HEAD(&host->queue);
 
 	dw_mci_init_fault(host);
@@ -3791,8 +3563,7 @@ int dw_mci_probe(struct dw_mci *host)
 	 * Get the host data width - this assumes that HCON has been set with
 	 * the correct values.
 	 */
-	i = host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE ? 1 :
-		SDMMC_GET_HDATA_WIDTH(mci_readl(host, HCON));
+	i = SDMMC_GET_HDATA_WIDTH(mci_readl(host, HCON));
 	if (!i) {
 		host->push_data = dw_mci_push_data16;
 		host->pull_data = dw_mci_pull_data16;
@@ -3839,9 +3610,7 @@ int dw_mci_probe(struct dw_mci *host)
 	 * FIFO threshold settings  RxMark  = fifo_size / 2 - 1,
 	 *                          Tx Mark = fifo_size / 2 DMA Size = 8
 	 */
-	if (host->quirks & DW_MMC_QUIRK_ESP32P4_PROFILE) {
-		fifo_size = 512;
-	} else if (!host->pdata->fifo_depth) {
+	if (!host->pdata->fifo_depth) {
 		/*
 		 * Power-on value of RX_WMark is FIFO_DEPTH-1, but this may
 		 * have been overwritten by the bootloader, just like we're
@@ -3905,6 +3674,7 @@ int dw_mci_probe(struct dw_mci *host)
 			goto err_slots;
 		}
 	}
+
 	/* Now that slots are all setup, we can enable card detect */
 	dw_mci_enable_cd(host);
 
@@ -3935,7 +3705,6 @@ void dw_mci_remove(struct dw_mci *host)
 	unsigned int i;
 
 	dev_dbg(host->dev, "remove slot\n");
-	hrtimer_cancel(&host->irq_poll_timer);
 	for (i = 0; i < host->num_slots; i++)
 		if (host->slots[i])
 			dw_mci_cleanup_slot(host->slots[i]);
@@ -3977,8 +3746,6 @@ static bool dw_mci_biu_needed(struct dw_mci *host)
 int dw_mci_runtime_suspend(struct device *dev)
 {
 	struct dw_mci *host = dev_get_drvdata(dev);
-
-	hrtimer_cancel(&host->irq_poll_timer);
 
 	if (host->use_dma && host->dma_ops->exit)
 		host->dma_ops->exit(host);

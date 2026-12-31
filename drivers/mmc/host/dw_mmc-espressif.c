@@ -11,6 +11,7 @@
 #include <linux/module.h>
 #include <linux/of.h>
 #include <linux/of_platform.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
 
 #include "dw_mmc.h"
@@ -21,6 +22,7 @@
 #define ESP32S31_SDMMC_SAMPLE_PHASE	GENMASK(20, 15)
 #define ESP32S31_SDMMC_TAPS		64
 #define ESP32S31_SDMMC_ALL_INT_CLR	0x1ffff
+#define ESP32P4_SDMMC_MAX_SEGS		64
 
 static int dw_mci_espressif_slots_init(struct dw_mci *host)
 {
@@ -28,7 +30,8 @@ static int dw_mci_espressif_slots_init(struct dw_mci *host)
 	u32 num_slots = 1;
 
 	of_property_read_u32(host->dev->of_node, "espressif,slot-id", &slot_id);
-	of_property_read_u32(host->dev->of_node, "espressif,num-slots", &num_slots);
+	of_property_read_u32(host->dev->of_node, "espressif,num-slots",
+			     &num_slots);
 	if (slot_id > 1)
 		return dev_err_probe(host->dev, -EINVAL,
 				     "invalid physical slot %u\n", slot_id);
@@ -44,13 +47,7 @@ static int dw_mci_espressif_slots_init(struct dw_mci *host)
 
 static int dw_mci_esp32s31_priv_init(struct dw_mci *host)
 {
-	int ret = dw_mci_espressif_slots_init(host);
-
-	if (ret)
-		return ret;
-	host->quirks |= DW_MMC_QUIRK_IDMAC_DESC_NONCOHERENT |
-			DW_MMC_QUIRK_LOST_IRQ_POLL | DW_MMC_QUIRK_IDMAC_SHORT_SCR;
-	return 0;
+	return dw_mci_espressif_slots_init(host);
 }
 
 static void dw_mci_esp32p4_remove_slot_device(void *data)
@@ -76,7 +73,8 @@ static struct device *dw_mci_esp32p4_slot_device(struct dw_mci *host,
 		if (of_property_read_u32(child, "reg", &reg) || reg != slot)
 			continue;
 
-		snprintf(name, sizeof(name), "%s.slot%u", dev_name(host->dev), slot);
+		snprintf(name, sizeof(name), "%s.slot%u", dev_name(host->dev),
+			 slot);
 		pdev = of_platform_device_create(child, name, host->dev);
 		if (!pdev)
 			return ERR_PTR(-ENODEV);
@@ -90,7 +88,13 @@ static struct device *dw_mci_esp32p4_slot_device(struct dw_mci *host,
 	if (host->num_slots == 1)
 		return host->dev;
 	return ERR_PTR(dev_err_probe(host->dev, -EINVAL,
-				     "missing node for physical slot %u\n", slot));
+				     "missing node for physical slot %u\n",
+				     slot));
+}
+
+static void dw_mci_esp32p4_release_dma(void *data)
+{
+	of_reserved_mem_device_release(data);
 }
 
 static int dw_mci_esp32p4_priv_init(struct dw_mci *host)
@@ -100,14 +104,51 @@ static int dw_mci_esp32p4_priv_init(struct dw_mci *host)
 	if (ret)
 		return ret;
 
-	host->quirks |= DW_MMC_QUIRK_SDIO_EDGE_IRQ | DW_MMC_QUIRK_ESP32P4_PROFILE |
-			DW_MMC_QUIRK_IDMAC_SHORT_SCR;
+	if (of_property_present(host->dev->of_node, "memory-region")) {
+		ret = of_reserved_mem_device_init(host->dev);
+		if (ret)
+			return ret;
+		ret = devm_add_action_or_reset(host->dev,
+					       dw_mci_esp32p4_release_dma,
+					       host->dev);
+		if (ret)
+			return ret;
+	}
+	host->quirks |= DW_MMC_QUIRK_SDIO_EDGE_IRQ;
 	return 0;
 }
 
+static void dw_mci_esp32p4_set_ios(struct dw_mci *host, struct mmc_ios *ios)
+{
+	unsigned int i;
+
+	/*
+	 * Upstream dw_mmc sizes the IDMAC ring to PAGE_SIZE (4096 descriptors
+	 * on 64 KiB-page P4), which makes mmc_mq_init_request() allocate a
+	 * 64 KiB scatterlist per blk-mq request (~12.2 MiB in kmalloc-64k).
+	 * Cap max_segs on every slot before card discovery creates its queue.
+	 */
+	for (i = 0; i < host->num_slots; i++) {
+		struct dw_mci_slot *slot = host->slots[i];
+		struct mmc_host *mmc = slot ? slot->mmc : NULL;
+
+		if (mmc && mmc->max_segs > ESP32P4_SDMMC_MAX_SEGS) {
+			mmc->max_segs = ESP32P4_SDMMC_MAX_SEGS;
+			mmc->max_req_size = min_t(unsigned int,
+						  mmc->max_req_size,
+						  mmc->max_seg_size *
+						  ESP32P4_SDMMC_MAX_SEGS);
+			mmc->max_blk_count = min_t(unsigned int,
+						   mmc->max_blk_count,
+						   mmc->max_req_size / 512);
+		}
+	}
+}
+
 static const struct dw_mci_drv_data esp32p4_drv_data = {
-	.init = dw_mci_esp32p4_priv_init,
-	.slot_device = dw_mci_esp32p4_slot_device,
+	.init		= dw_mci_esp32p4_priv_init,
+	.slot_device	= dw_mci_esp32p4_slot_device,
+	.set_ios	= dw_mci_esp32p4_set_ios,
 };
 
 static void dw_mci_esp32s31_set_sample_tap(struct dw_mci *host,

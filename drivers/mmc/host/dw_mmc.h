@@ -17,9 +17,9 @@
 #include <linux/fault-inject.h>
 #include <linux/hrtimer.h>
 #include <linux/interrupt.h>
-#include <linux/workqueue.h>
 #include <linux/mutex.h>
 #include <linux/wait.h>
+#include <linux/workqueue.h>
 
 enum dw_mci_state {
 	STATE_IDLE = 0,
@@ -99,9 +99,9 @@ struct dw_mci_dma_slave {
  *	processed.
  * @state: BH work state.
  * @queue: List of slots waiting for access to the controller.
- * @current_speed: Configured rate of a single-slot controller.
  * @bus_hz: The rate of @mck in Hz. This forms the basis for MMC bus
  *	rate and timeout calculations.
+ * @current_speed: Configured rate of the controller.
  * @minimum_speed: Stored minimum rate of the controller.
  * @fifoth_val: The value of FIFOTH register.
  * @verid: Denote Version ID.
@@ -123,13 +123,13 @@ struct dw_mci_dma_slave {
  * @push_data: Pointer to FIFO push function.
  * @pull_data: Pointer to FIFO pull function.
  * @quirks: Set of quirks that apply to specific versions of the IP.
+ * @vqmmc_enabled: Status of vqmmc, should be true or false.
  * @irq_flags: The flags to be passed to request_irq.
  * @irq: The irq value to be passed to request_irq.
  * @sdio_id0: Number of slot0 in the SDIO interrupt registers.
  * @cmd11_timer: Timer for SD3.0 voltage switch over scheme.
  * @cto_timer: Timer for broken command transfer over scheme.
  * @dto_timer: Timer for broken data transfer over scheme.
- * @irq_poll_timer: Short S31 fallback timer for lost peripheral IRQ edges.
  *
  * Locking
  * =======
@@ -162,7 +162,6 @@ struct dw_mci_dma_slave {
 struct dw_mci {
 	spinlock_t		lock;
 	spinlock_t		irq_lock;
-	spinlock_t		irq_handler_lock;
 	void __iomem		*regs;
 	void __iomem		*fifo_reg;
 	u32			data_addr_override;
@@ -207,8 +206,8 @@ struct dw_mci {
 	wait_queue_head_t	idle_wait;
 	bool			ios_busy;
 
-	u32			current_speed;
 	u32			bus_hz;
+	u32			current_speed;
 	u32			minimum_speed;
 	u32			fifoth_val;
 	u16			verid;
@@ -247,7 +246,6 @@ struct dw_mci {
 	struct timer_list       cmd11_timer;
 	struct timer_list       cto_timer;
 	struct timer_list       dto_timer;
-	struct hrtimer		irq_poll_timer;
 
 #ifdef CONFIG_FAULT_INJECTION
 	struct fault_attr	fail_data_crc;
@@ -294,11 +292,8 @@ struct dw_mci_board {
 #define DW_MMC_QUIRK_EXTENDED_TMOUT            BIT(0)
 /* Force 32-bit access to the FIFO */
 #define DW_MMC_QUIRK_FIFO64_32                 BIT(1)
-#define DW_MMC_QUIRK_IDMAC_DESC_NONCOHERENT    BIT(2)
-#define DW_MMC_QUIRK_LOST_IRQ_POLL             BIT(3)
-#define DW_MMC_QUIRK_SDIO_EDGE_IRQ              BIT(4)
-#define DW_MMC_QUIRK_ESP32P4_PROFILE            BIT(5)
-#define DW_MMC_QUIRK_IDMAC_SHORT_SCR            BIT(6)
+/* Keep SDIO clock active and clear raw DAT1 IRQ after release */
+#define DW_MMC_QUIRK_SDIO_EDGE_IRQ             BIT(2)
 
 #define DW_MMC_240A		0x240a
 #define DW_MMC_280A		0x280a
