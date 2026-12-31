@@ -35,18 +35,16 @@ config VIDEO_ESPRESSIF_JPEG
 	  through the Espressif JPEG codec and 2D-DMA using V4L2 M2M on
 	  ESP32-P4 and ESP32-S31.
 
-config VIDEO_ESP32P4_LCDCAM
-	bool "ESP32-P4 LCD_CAM parallel LCD and DVP camera capture"
-	depends on SOC_ESP32P4 && VIDEO_DEV && ESPRESSIF_GDMA_AXI && FB
-	select VIDEOMODE_HELPERS
-	select FB_IOMEM_HELPERS
-	select FB_SYSMEM_HELPERS_DEFERRED if ESP32P4_MMU && HIGHMEM
+config VIDEO_ESPRESSIF_CAM
+	tristate "Espressif ESP32-P4 / ESP32-S31 LCD_CAM DVP camera capture"
+	depends on (SOC_ESP32P4 || SOC_ESP32S31) && VIDEO_DEV && ESPRESSIF_GDMA_AXI
 	select GENERIC_ALLOCATOR if ESP32P4_MMU
 	select VIDEOBUF2_DMA_CONTIG
 	select VIDEOBUF2_V4L2
 	help
-	  Parallel RGB/I80 LCD output and V4L2 DVP camera capture through
-	  the ESP32-P4 LCD_CAM controller and AXI-GDMA.
+	  Unified V4L2 video capture driver for the ESP32-P4 and ESP32-S31
+	  LCD_CAM parallel DVP camera receiver using AXI-GDMA. Parallel RGB
+	  LCD output is provided by DRM_ESPRESSIF_RGB.
 
 config VIDEO_ESP32P4_ISP
 	bool "ESP32-P4 ISP control interface"
@@ -64,12 +62,3 @@ config VIDEO_ESP32P4_H264
 	help
 	  V4L2 memory-to-memory H.264 baseline encoder through the
 	  ESP32-P4 H.264 core and dedicated H264 2D-DMA.
-
-config VIDEO_ESP32S31_CAM
-	tristate "ESP32-S31 LCD_CAM DVP camera capture"
-	depends on SOC_ESP32S31 && VIDEO_DEV && ESPRESSIF_GDMA_AXI
-	select VIDEOBUF2_DMA_CONTIG
-	select VIDEOBUF2_V4L2
-	help
-	  V4L2 video capture driver for the ESP32-S31 LCD_CAM parallel DVP
-	  camera receiver using AXI-GDMA.
