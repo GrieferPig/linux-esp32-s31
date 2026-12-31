@@ -59,7 +59,6 @@ void arch_tlbbatch_flush(struct arch_tlbflush_unmap_batch *batch)
 	esp32p4_mmu_flush_tlb_all();
 }
 #else
-// SPDX-License-Identifier: GPL-2.0
 
 #include <linux/mm.h>
 #include <linux/smp.h>
