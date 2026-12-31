@@ -1537,6 +1537,11 @@ static void sm_restart_rx_ring(struct s31_sm *sm)
 	sm->head = sm->tail;
 }
 
+static void sm_sync_wifi_crypto_state(struct s31_sm *sm)
+{
+	esp32s31_radio_set_wifi_associated(sm->associated || sm->connecting);
+}
+
 static void sm_stop(struct ieee80211_hw *hw, bool suspend)
 {
 	struct s31_sm *sm = hw->priv;
@@ -1554,6 +1559,7 @@ static void sm_stop(struct ieee80211_hw *hw, bool suspend)
  sm->associated = false;
  sm->scanning = false;
  sm->connecting = false;
+		sm_sync_wifi_crypto_state(sm);
 	spin_unlock_irqrestore(&sm->lock, flags);
 	/* A reserved head may be copying without the shared ring lock. Join it
 	 * before disabling NAPI, stopping firmware or resetting retained buffers.
@@ -1881,6 +1887,8 @@ static void sm_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 		sm->beacon_enabled = false;
 		sm->ap_mode = false;
 		sm->associated = false;
+		sm->connecting = false;
+		sm_sync_wifi_crypto_state(sm);
 		sm->vif = NULL;
 		sm->has_vif = false;
 		spin_unlock_irqrestore(&sm->lock, flags);
@@ -2017,9 +2025,11 @@ static void sm_mgd_prepare_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif
  spin_lock_irqsave(&sm->lock, flags);
  if (!sm->associated) {
   sm->connecting = true;
+		sm_sync_wifi_crypto_state(sm);
   sm_queue_filter_locked(sm);
  }
  spin_unlock_irqrestore(&sm->lock, flags);
+	esp32s31_radio_wait_aes_idle();
  flush_work(&sm->filter_io);
 }
 static void sm_mgd_complete_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
@@ -2034,6 +2044,7 @@ static void sm_mgd_complete_tx(struct ieee80211_hw *hw, struct ieee80211_vif *vi
      info->subtype != IEEE80211_STYPE_REASSOC_REQ)) return;
  spin_lock_irqsave(&sm->lock, flags);
  sm->connecting = false;
+	sm_sync_wifi_crypto_state(sm);
  sm_queue_filter_locked(sm);
  spin_unlock_irqrestore(&sm->lock, flags);
  flush_work(&sm->filter_io);
@@ -2101,9 +2112,12 @@ static void sm_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
 		if (!is_valid_ether_addr(sm->bssid))
 			sm->connecting = false;
 	}
+	sm_sync_wifi_crypto_state(sm);
 	if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc)
 		sm_queue_filter_locked(sm);
 	spin_unlock_irqrestore(&sm->lock, flags);
+	if (esp32s31_radio_wifi_associated())
+		esp32s31_radio_wait_aes_idle();
 	if (changed & BSS_CHANGED_ASSOC)
 		sm_set_idle_poll(vif->cfg.assoc && READ_ONCE(sm->running));
 	if ((changed & BSS_CHANGED_ASSOC) && !vif->cfg.assoc)
@@ -2479,6 +2493,7 @@ static int sm_sta_state(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
   spin_lock_irqsave(&sm->lock, flags);
   sm->connecting = !sm->ap_mode && new != IEEE80211_STA_AUTHORIZED &&
                    new != IEEE80211_STA_NOTEXIST && sm->associated;
+		sm_sync_wifi_crypto_state(sm);
   sm_queue_filter_locked(sm);
   spin_unlock_irqrestore(&sm->lock, flags);
   flush_work(&sm->filter_io);
