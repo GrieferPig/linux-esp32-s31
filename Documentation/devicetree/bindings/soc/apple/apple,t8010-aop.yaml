@@ -230,11 +230,13 @@ properties:
       microphones:
         type: object
         description:
-          A12X/Z and the iPad 8. The PDM microphones the firmware captures
-          (the Apple device tree's alc0), whose samples SmartIO carries.
+          A12X/Z, the iPad 8, and A12 iPads running ipad11aop firmware.
+          The PDM microphones the firmware captures (the Apple device
+          tree's alc0), whose samples SmartIO carries.
         properties:
           compatible:
             enum:
+              - apple,ipad11aop-mic
               - apple,t8020-aop-mic
               - apple,t8027-aop-mic
           apple,pmgr:
