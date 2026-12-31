@@ -3751,6 +3751,7 @@ unlock:
 	return ret;
 }
 
+#ifndef CONFIG_ESP32P4_SLUB_SUBPAGE
 static bool zero_pipe_buf_get(struct pipe_inode_info *pipe,
 			      struct pipe_buffer *buf)
 {
@@ -3907,6 +3908,7 @@ static ssize_t shmem_file_splice_read(struct file *in, loff_t *ppos,
 	file_accessed(in);
 	return total_spliced ? total_spliced : error;
 }
+#endif /* !CONFIG_ESP32P4_SLUB_SUBPAGE */
 
 static loff_t shmem_file_llseek(struct file *file, loff_t offset, int whence)
 {

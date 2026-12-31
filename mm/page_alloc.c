@@ -5898,6 +5898,7 @@ static int zone_batchsize(struct zone *zone)
 }
 
 static int percpu_pagelist_high_fraction;
+#ifndef CONFIG_ARCH_COMPACT_PCP_LISTS
 static int zone_highsize(struct zone *zone, int batch, int cpu_online,
 			 int high_fraction)
 {
@@ -5946,6 +5947,7 @@ static int zone_highsize(struct zone *zone, int batch, int cpu_online,
 	return 0;
 #endif
 }
+#endif /* !CONFIG_ARCH_COMPACT_PCP_LISTS */
 
 /*
  * pcp->high and pcp->batch values are related and generally batch is lower
