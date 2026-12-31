@@ -412,6 +412,8 @@ config DRM_HYPERV
 
 	 If M is selected the module will be called hyperv_drm.
 
+source "drivers/gpu/drm/espressif/Kconfig"
+
 # Separate option as not all DRM drivers use it
 config DRM_PANEL_BACKLIGHT_QUIRKS
 	tristate

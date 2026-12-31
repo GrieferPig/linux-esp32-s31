@@ -1,0 +1,18 @@
+# SPDX-License-Identifier: GPL-2.0-only
+config DRM_ESP32P4_DSI
+	bool "ESP32-P4 MIPI DSI DRM/KMS driver"
+	depends on DRM && OF && SOC_ESP32P4
+	depends on !MMU || (ESP32P4_MMU && ESP32P4_XIP && OF_RESERVED_MEM)
+	depends on BACKLIGHT_CLASS_DEVICE
+	select DRM_KMS_HELPER
+	select DRM_GEM_DMA_HELPER
+	select DRM_MIPI_DSI
+	select DRM_PANEL
+	select DRM_PANEL_BRIDGE
+	select DRM_CLIENT_SELECTION
+	select DRM_FBDEV_EMULATION
+	select FB_SYSMEM_HELPERS_DEFERRED
+	help
+	  DRM/KMS driver for the ESP32-P4 MIPI DSI host, bridge and VDMA
+	  scanout engine. Uses standard struct mipi_dsi_host and drm_panel
+	  drivers (such as panel-ilitek-ili9881c and panel-fitipower-ek79007).
