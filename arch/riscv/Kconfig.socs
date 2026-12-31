@@ -198,4 +198,18 @@ config ESP32S31_RADIO_SMODE
 	  leaves are shared by every address space. Native radio IRQ execution
 	  leases CPU0's independent Linux IRQ stack in internal SRAM.
 
+config ESP32S31_HOT_SRAM
+	bool "Place hot ESP32-S31 Wi-Fi and network paths in 64 KiB HP SRAM"
+	default y
+	depends on SOC_ESP32S31 && XIP_KERNEL && ESP32S31_RADIO_SMODE
+	depends on !UBSAN && !KASAN && !PROVE_LOCKING && !GCOV_KERNEL && !KCOV
+	help
+	  Copy selected latency-sensitive Wi-Fi, radio, mac80211, TCP, GRO,
+	  and checksum routines into the 64 KiB HP SRAM window mapped by the
+	  S-mode radio XIP loader. This is a performance optimization; none of
+	  these routines require cache-disabled execution. Disabled automatically
+	  when S-mode radio XIP mapping is absent or when code-expanding
+	  sanitizers or lockdep are enabled so the 64 KiB HP SRAM budget is
+	  not exceeded.
+
 endmenu # "SoC selection"

@@ -29,6 +29,9 @@ endif
 
 # Preserve selected S31 network text before the relocatable link merges
 # per-function sections and loses input-object identity.
+ifeq ($(CONFIG_ESP32S31_HOT_SRAM),y)
+initcalls-lds += $(srctree)/arch/riscv/kernel/s31-hot-sram.lds
+endif
 ifeq ($(CONFIG_SOC_ESP32S31)$(CONFIG_XIP_KERNEL),yy)
 initcalls-lds += $(srctree)/arch/riscv/kernel/s31-rx-ram.lds
 endif

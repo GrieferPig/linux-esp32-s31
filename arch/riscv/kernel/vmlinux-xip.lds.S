@@ -91,23 +91,41 @@ SECTIONS
 	}
 	_exiprom = .;			/* End of XIP ROM area */
 
+#if defined(CONFIG_SOC_ESP32S31) && defined(CONFIG_XIP_KERNEL)
+	__s31_kernel_data_vma = ALIGN(SECTION_ALIGN);
 #ifdef CONFIG_ESP32S31_RADIO_BLOBS
 	/*
 	 * Store the initialized SRAM image directly after all ordinary XIP
 	 * read-only sections.  The radio driver copies it before the first blob
 	 * entry and clears the adjacent NOLOAD BSS.
 	 */
-	__s31_kernel_data_vma = ALIGN(SECTION_ALIGN);
 	__s31_radio_data_load = ALIGN(_exiprom, 8);
+#endif
 #endif
 
 
 /*
  * From this point, stuff is considered writable and will be copied to RAM
  */
+#if defined(CONFIG_SOC_ESP32S31) && defined(CONFIG_XIP_KERNEL)
 #ifdef CONFIG_ESP32S31_RADIO_BLOBS
-	__data_loc = ALIGN(__s31_radio_data_load +
+	__s31_hot_sram_load = ALIGN(__s31_radio_data_load +
 		SIZEOF(.s31_radio.data), PAGE_SIZE);
+#else
+	__s31_hot_sram_load = ALIGN(_exiprom, PAGE_SIZE);
+#endif
+	.s31_hot_sram.text 0xbe440000 : AT(__s31_hot_sram_load - KERNEL_LINK_ADDR) {
+		__s31_hot_sram_start = .;
+		*(.s31_hot_sram.text)
+		. = ALIGN(PAGE_SIZE);
+		__s31_hot_sram_end = .;
+	}
+	ASSERT(SIZEOF(.s31_hot_sram.text) <= 0x10000, "S31 hot SRAM overflow (>64 KiB)")
+#endif
+
+#if defined(CONFIG_SOC_ESP32S31) && defined(CONFIG_XIP_KERNEL)
+	__data_loc = ALIGN(__s31_hot_sram_load +
+		SIZEOF(.s31_hot_sram.text), PAGE_SIZE);
 	. = __s31_kernel_data_vma;
 #else
 	__data_loc = ALIGN(PAGE_SIZE);		/* location in file */

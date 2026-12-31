@@ -846,6 +846,9 @@ static uintptr_t __meminit best_map_size(phys_addr_t pa, uintptr_t va, phys_addr
 #ifdef CONFIG_XIP_KERNEL
 #define phys_ram_base  (*(phys_addr_t *)XIP_FIXUP(&phys_ram_base))
 extern char _xiprom[], _exiprom[], __data_loc;
+#ifdef CONFIG_SOC_ESP32S31
+extern char __s31_hot_sram_load[], __s31_hot_sram_start[], __s31_hot_sram_end[];
+#endif
 
 /* called from head.S with MMU off */
 asmlinkage void __init __copy_data(void)
@@ -860,6 +863,14 @@ asmlinkage void __init __copy_data(void)
 	memcpy(to, from, data_sz);
 	memset(to + data_sz, 0, bss_sz);
 	memcpy(to + percpu_off, from + percpu_off, percpu_sz);
+#ifdef CONFIG_SOC_ESP32S31
+	{
+		size_t hot_sz = (size_t)((uintptr_t)(&__s31_hot_sram_end) -
+					 (uintptr_t)(&__s31_hot_sram_start));
+		if (hot_sz)
+			memcpy((void *)0x2f06b000UL, (void *)(&__s31_hot_sram_load), hot_sz);
+	}
+#endif
 }
 #endif
 

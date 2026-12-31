@@ -209,6 +209,40 @@ static int __init esp32s31_radio_xip_init(void)
 		S31_XIP_WIFI_IRAM_BASE + S31_XIP_WIFI_IRAM_MAP_SIZE);
 	esp32s31_radio_wifi_iram_mapping = area->addr;
 
+	/* Map kernel hot Wi-Fi/radio SRAM code (copied in __copy_data) ROX. */
+	if (IS_ENABLED(CONFIG_ESP32S31_HOT_SRAM)) {
+		area = __get_vm_area_caller(S31_HOT_SRAM_SIZE, VM_IOREMAP,
+			S31_HOT_SRAM_BASE,
+			S31_HOT_SRAM_BASE + S31_HOT_SRAM_SIZE + PAGE_SIZE,
+			__builtin_return_address(0));
+		if (!area || (unsigned long)area->addr != S31_HOT_SRAM_BASE) {
+			pr_err("esp32s31-radio: cannot reserve hot SRAM alias\n");
+			if (area)
+				free_vm_area(area);
+			return -ENOMEM;
+		}
+		area->phys_addr = S31_HOT_SRAM_PHYS;
+		ret = ioremap_page_range(S31_HOT_SRAM_BASE,
+			S31_HOT_SRAM_BASE + S31_HOT_SRAM_SIZE,
+			S31_HOT_SRAM_PHYS, PAGE_KERNEL);
+		if (!ret)
+			ret = set_memory_ro(S31_HOT_SRAM_BASE,
+					    S31_HOT_SRAM_SIZE >> PAGE_SHIFT);
+		if (!ret)
+			ret = set_memory_x(S31_HOT_SRAM_BASE,
+					   S31_HOT_SRAM_SIZE >> PAGE_SHIFT);
+		if (ret) {
+			pr_err("esp32s31-radio: hot SRAM mapping failed: %d\n", ret);
+			vunmap_range(S31_HOT_SRAM_BASE,
+				     S31_HOT_SRAM_BASE + S31_HOT_SRAM_SIZE);
+			free_vm_area(area);
+			return ret;
+		}
+		flush_tlb_kernel_range(S31_HOT_SRAM_BASE,
+			S31_HOT_SRAM_BASE + S31_HOT_SRAM_SIZE);
+		flush_icache_all();
+	}
+
 	s31_xip_window_ready = true;
 	return 0;
 }
