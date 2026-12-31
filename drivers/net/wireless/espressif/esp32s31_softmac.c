@@ -1215,7 +1215,7 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
 	unsigned long flags;
 	unsigned int next;
 	struct s31_softmac_rx_header meta = {0};
-	bool borrowed = false, capture_locked;
+	bool borrowed = false;
 
 	if (interface == S31_WIFI_IF_SOFTMAC_VIEW) {
 		const struct s31_softmac_rx_view *view = (const void *)frame;
@@ -1234,27 +1234,28 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
 	/* One IRQ-mask span, and no vendor execution gate. TX status needs only
 	 * the short ring lock. RX holds its resource lock across the borrowed
 	 * copy so another producer and .stop cannot reuse the reserved skb. */
-	capture_locked = interface == S31_WIFI_IF_SOFTMAC;
-	local_irq_save(flags);
-	if (capture_locked) spin_lock(&sm->rx_capture_lock);
+	if (interface == S31_WIFI_IF_TX_STATUS) {
+		struct s31_softmac_tx_status status;
+
+		if (length != sizeof(status))
+			return;
+		memcpy(&status, frame, sizeof(status));
+		spin_lock_irqsave(&sm->lock, flags);
+		if (sm->running && sm_tx_status_locked(sm, status))
+			sm_schedule_rx_locked(sm);
+		spin_unlock_irqrestore(&sm->lock, flags);
+		return;
+	}
+	if (interface != S31_WIFI_IF_SOFTMAC)
+		return;
+
+	spin_lock_irqsave(&sm->rx_capture_lock, flags);
 	spin_lock(&sm->lock);
 
 	if (!sm->running)
 		goto out;
-	if (interface == S31_WIFI_IF_TX_STATUS) {
-		bool matched = false;
-		struct s31_softmac_tx_status status;
-		if (length != sizeof(status))
-			goto out;
-		memcpy(&status, frame, sizeof(status));
-		matched = sm_tx_status_locked(sm, status);
-		if (matched) {
-			sm_schedule_rx_locked(sm);
-			goto out;
-		}
-	} else if (interface == S31_WIFI_IF_SOFTMAC &&
-		   length >= sizeof(struct s31_softmac_rx_header) + 24 &&
-		   length <= sizeof(struct s31_softmac_rx_header) + S31_SOFTMAC_FRAME_MAX &&
+	if (length >= sizeof(struct s31_softmac_rx_header) + 24 &&
+	    length <= sizeof(struct s31_softmac_rx_header) + S31_SOFTMAC_FRAME_MAX &&
 		   meta.encoding <= 2 && meta.rate_index < (meta.encoding == 1 ? 8 : meta.encoding == 2 ? 10 : ARRAY_SIZE(sm->rates)) &&
 		   channel >= 1 && channel <= ARRAY_SIZE(sm->channels)) {
 		u8 rate = meta.rate_index;
@@ -1306,7 +1307,7 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
               (ieee80211_is_beacon(hdr->frame_control) ||
                ieee80211_is_probe_resp(hdr->frame_control))) ||
              (!own && !group) ||
-             (!sm->ap_mode && selected && ieee80211_is_data(hdr->frame_control) && group &&
+	     (!sm->ap_mode && selected && ieee80211_is_data(hdr->frame_control) && group &&
               !ether_addr_equal(hdr->addr2, sm->bssid)) ||
              (selected && !(sm->filter_flags & FIF_BCN_PRBRESP_PROMISC) &&
               (ieee80211_is_beacon(hdr->frame_control) ||
@@ -1381,8 +1382,8 @@ static void __aligned(64) sm_aux(void *context, u8 interface, const u8 *frame,
          sm->rx_capture_active = true;
          spin_unlock(&sm->lock);
 
-         skb->ip_summed = s31_sm_rx_copy_verified(skb_put(skb, length),
-                                                  frame, length, phy_flags);
+	 skb->ip_summed = s31_sm_rx_copy_verified(skb_put(skb, length),
+						  frame, length, phy_flags);
          spin_lock(&sm->lock);
          sm->rx_capture_active = false;
 
