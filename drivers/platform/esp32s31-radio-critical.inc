@@ -183,8 +183,10 @@ u32 s31_linux_critical_enter(void)
 	struct s31_critical_state *state;
 	unsigned long flags;
 	state = s31_critical_guard(&flags);
-	if (!state->legacy_depth)
+	if (!state->legacy_depth) {
 		raw_spin_lock(&s31_critical_lock);
+		__release(&s31_critical_lock);
+	}
 	state->legacy_depth++;
 	s31_critical_acquired(state, flags);
 	return state->flags;
@@ -199,8 +201,10 @@ void s31_linux_critical_exit(u32 unused_flags)
 	state = s31_critical_guard(&flags);
 	if (!state->depth || !state->legacy_depth)
 		panic("esp32s31-radio: legacy critical exit without owner");
-	if (!--state->legacy_depth)
+	if (!--state->legacy_depth) {
+		__acquire(&s31_critical_lock);
 		raw_spin_unlock(&s31_critical_lock);
+	}
 	s31_critical_released(state);
 }
 
@@ -233,6 +237,7 @@ void s31_linux_critical_suspend(void)
 		panic("esp32s31-radio: sleeping/escaping while portMUX is held");
 	/* Transitional legacy-only suspension is preserved. Object portMUX
 	 * ownership is never silently released by a blocking bridge. */
+	__acquire(&s31_critical_lock);
 	raw_spin_unlock(&s31_critical_lock);
 	state->suspended = true;
 
@@ -258,6 +263,7 @@ void s31_linux_critical_resume(void)
 	local_irq_save(flags);
 
 	raw_spin_lock(&s31_critical_lock);
+	__release(&s31_critical_lock);
 	state->flags = flags;
 	state->suspended = false;
 }

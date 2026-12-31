@@ -15,7 +15,6 @@
 #include "esp32s31-radio-xip.h"
 extern u8 esp32s31_radio_xip_ram[S31_XIP_RAM_SIZE];
 extern void *esp32s31_radio_wifi_iram_get(void);
-extern const unsigned long _mtvt_table[48];
 
 struct s31_fw_import {
 	const char *name;
@@ -64,9 +63,13 @@ struct s31_radio_fw_exports {
 extern const struct s31_fw_import s31_fw_import_table[];
 extern const u32 s31_fw_import_count;
 
+struct s31_sha256_ops {
+	int (*compress)(__be32 state[8], const u32 block[16]);
+};
+
 static struct s31_radio_fw_exports s31_fw;
-typedef int (*s31_sha256_compress_fn)(__be32 state[8], const u32 block[16]);
-static s31_sha256_compress_fn __rcu s31_sha256_compress;
+static struct s31_sha256_ops s31_sha256_ops_inst;
+static struct s31_sha256_ops __rcu *s31_sha256_ops;
 static DEFINE_PER_CPU(bool, s31_sha256_call);
 
 bool s31_radio_fw_sha256_in_call(void)
@@ -79,25 +82,26 @@ bool s31_radio_fw_sha256_enable(void)
 {
 	if (!s31_fw.sha256_compress)
 		return false;
-	rcu_assign_pointer(s31_sha256_compress, s31_fw.sha256_compress);
+	s31_sha256_ops_inst.compress = s31_fw.sha256_compress;
+	rcu_assign_pointer(s31_sha256_ops, &s31_sha256_ops_inst);
 	return true;
 }
 
 void s31_radio_fw_sha256_disable(void)
 {
-	rcu_assign_pointer(s31_sha256_compress, NULL);
+	rcu_assign_pointer(s31_sha256_ops, NULL);
 	synchronize_rcu();
 }
 
 int s31_radio_fw_sha256_block(__be32 state[8], const u32 block[16])
 {
-	s31_sha256_compress_fn compress;
+	struct s31_sha256_ops *ops;
 	unsigned long flags;
 	int ret = -ENODEV;
 
 	rcu_read_lock();
-	compress = rcu_dereference(s31_sha256_compress);
-	if (compress && !in_nmi()) {
+	ops = rcu_dereference(s31_sha256_ops);
+	if (ops && ops->compress && !in_nmi()) {
 		local_irq_save(flags);
 		ret = -EBUSY;
 		if (!this_cpu_read(s31_sha256_call)) {
@@ -106,7 +110,7 @@ int s31_radio_fw_sha256_block(__be32 state[8], const u32 block[16])
 			 * Its Linux caller has no schedulable radio identity.
 			 */
 			this_cpu_write(s31_sha256_call, true);
-			ret = compress(state, block);
+			ret = ops->compress(state, block);
 			this_cpu_write(s31_sha256_call, false);
 		}
 		local_irq_restore(flags);

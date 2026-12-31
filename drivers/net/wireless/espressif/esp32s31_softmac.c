@@ -2882,8 +2882,7 @@ static int s31_wifi_probe(struct platform_device *pdev)
 		sm->iftype.he_cap.he_mcs_nss_supp.tx_mcs_160 = cpu_to_le16(0xffff);
 		sm->iftype.he_cap.he_mcs_nss_supp.rx_mcs_80p80 = cpu_to_le16(0xffff);
 		sm->iftype.he_cap.he_mcs_nss_supp.tx_mcs_80p80 = cpu_to_le16(0xffff);
-		sm->band.iftype_data = &sm->iftype;
-		sm->band.n_iftype_data = 1;
+		_ieee80211_set_sband_iftype_data(&sm->band, &sm->iftype, 1);
 	}
 	hw->wiphy->bands[NL80211_BAND_2GHZ] = &sm->band;
 	hw->wiphy->interface_modes = BIT(NL80211_IFTYPE_STATION) | BIT(NL80211_IFTYPE_AP);

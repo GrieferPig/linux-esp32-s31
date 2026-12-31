@@ -935,15 +935,6 @@ enum s31_tx_timing_kind {
 #define S31_TX_TIMING_SLOTS 1
 #define S31_RADIO_WORKER_NICE (-10)
 
-static const char * const s31_tx_kind_name[S31_TX_KIND_COUNT] = {
-	[S31_TX_OTHER] = "other",
-	[S31_TX_IPV4] = "ipv4",
-	[S31_TX_TCP_ACK] = "tcp-ack",
-	[S31_TX_DHCP] = "dhcp",
-	[S31_TX_ARP] = "arp",
-	[S31_TX_IPV6] = "ipv6",
-};
-
 static u8 s31_radio_tx_kind(const u8 *frame, u16 length)
 {
 	u16 ethertype;
@@ -1531,7 +1522,6 @@ void s31_radio_wifi_intr_configure(u32 source, u32 logical_intr, u32 priority)
 
 	u8 ctl;
 	unsigned long irqflags;
-	bool enabled;
 	unsigned int level=priority ?: 1;
 
 	if (s31_irq_level_control(level,&ctl)) {
@@ -1567,7 +1557,6 @@ void s31_radio_wifi_intr_configure(u32 source, u32 logical_intr, u32 priority)
 	 * registration instead of leaving logical_intr at UINT_MAX. */
 	registration->logical_intr = logical_intr;
 	WRITE_ONCE(registration->prio_level,level);
-	enabled=registration->enabled;
 	raw_spin_unlock_irqrestore(&s31_irq_registry_lock,irqflags);
 	/* A reused mapping must apply a changed request even without a new ISR. */
 	s31_radio_control_kick();
@@ -2047,8 +2036,6 @@ failed:
 static void s31_radio_sync_one_irq(struct s31_idf_irq_registration *registration)
 {
 	struct device_node *intmtx_node;
-	struct irq_data *irqd;
-	irq_hw_number_t clic_slot = 0;
 	struct irq_fwspec fwspec = { };
 	u32 generation = READ_ONCE(registration->enable_generation);
 	int virq, ret;
@@ -2184,9 +2171,6 @@ static void s31_radio_sync_one_irq(struct s31_idf_irq_registration *registration
 			return;
 		}
 		registration->install_pending = false;
-		irqd = irq_get_irq_data(virq);
-		if (irqd && irqd->parent_data)
-			clic_slot = irqd->parent_data->hwirq;
 
 	}
 
@@ -4883,7 +4867,6 @@ static void s31_radio_workfn(struct kthread_work *work)
 	if (!READ_ONCE(s31_radio_hw_checked)) {
 		void __iomem *rom;
 		u32 identity_word, ioremap_word;
-		unsigned int cpu_mhz;
 		ret = s31_radio_initialize_rtos();
 		if (ret) {
 			pr_err("esp32s31-radio: core0 compatibility bootstrap failed: %d\n", ret);
@@ -4905,7 +4888,7 @@ static void s31_radio_workfn(struct kthread_work *work)
 		}
 		/* This ROM routine is side-effect free and proves execute
 		 * permission. */
-		cpu_mhz = ((s31_rom_cpu_freq_t)S31_ROM_CPU_FREQ)();
+		((s31_rom_cpu_freq_t)S31_ROM_CPU_FREQ)();
 
 		if (xTaskCreatePinnedToCore(s31_radio_stack_task, "radio-init",
 					    8192,

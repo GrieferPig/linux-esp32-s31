@@ -81,6 +81,8 @@ int s31_radio_wifi_frontend_suspend(void);
 int s31_radio_wifi_frontend_resume(void);
 int s31_radio_btdm_frontend_suspend(void);
 int s31_radio_btdm_frontend_resume(void);
+#include <linux/esp32s31-radio.h>
+
 struct device_node;
 int s31_radio_fw_load(struct device *device);
 int s31_radio_fw_register_extent(enum esp32s31_radio_role role, struct device_node *np);
@@ -116,6 +118,7 @@ bool s31_radio_softmac_tx_repair_cancelled(void);
 bool s31_radio_softmac_tx_repair_end(void);
 
 /* Private link boundary between the Linux core and localized IDF payload. */
+extern const unsigned long _mtvt_table[48];
 extern void s31_radio_stack_task(void *arg);
 extern void s31_radio_bt_enable_task(void *arg);
 extern void s31_radio_bt_disable_task(void *arg);
@@ -167,7 +170,7 @@ uint64_t s31_linux_time_ns(void);
 /* Actual Linux hard/soft IRQ context; creation admission only. */
 int32_t s31_linux_in_interrupt(void);
 int32_t s31_linux_current_cpu(void);
-void s31_linux_vprintf(const char *fmt, void *arguments);
+__printf(1, 0) void s31_linux_vprintf(const char *fmt, void *arguments);
 u64 s31_linux_wall_time_seconds(void);
 void *s31_linux_sync_create(void);
 unsigned long s31_linux_sync_owner(void *sync, u32 op);

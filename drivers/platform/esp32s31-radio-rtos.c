@@ -1129,7 +1129,7 @@ int32_t s31_linux_current_cpu(void)
 	return raw_smp_processor_id();
 }
 
-void s31_linux_vprintf(const char *fmt, void *arguments)
+__printf(1, 0) void s31_linux_vprintf(const char *fmt, void *arguments)
 {
     va_list args = arguments;
 
@@ -1316,8 +1316,6 @@ static void *s31_task_create_admitted_on_linux_stack(void (*entry)(void *), cons
 				    s32 core_id, void (*finalize)(void *), void **ready_slot)
 {
 	struct s31_linux_task *task;
-	struct sched_param param = { };
-	bool realtime_task;
 	int fp_error;
 	struct s31_stack_lease *lease;
 
@@ -1398,13 +1396,9 @@ static void *s31_task_create_admitted_on_linux_stack(void (*entry)(void *), cons
 	s31_task_list = task;
 	spin_unlock(&s31_task_list_lock);
 	/* Every managed task uses the radio RR role on CPU0. */
-	{
-		if (esp32s31_radio_set_rr_interval(task->thread, 10) ||
-		    esp32s31_sched_setscheduler(task->thread, SCHED_RR, priority + 1))
-			panic("esp32s31-radio: native task scheduling admission failed");
-		realtime_task = true;
-		param.sched_priority = priority + 1;
-	}
+	if (esp32s31_radio_set_rr_interval(task->thread, 10) ||
+	    esp32s31_sched_setscheduler(task->thread, SCHED_RR, priority + 1))
+		panic("esp32s31-radio: native task scheduling admission failed");
 
     wake_up_process(task->thread);
 	/* Join only the child's startup publication, not its vendor body. */
@@ -2023,6 +2017,7 @@ void s31_linux_sync_lock(void *opaque)
 		task->sync_lock_depth++;
 	}
 	raw_spin_lock(&sync->lock);
+	__release(&sync->lock);
 }
 
 void s31_linux_sync_unlock(void *opaque)
@@ -2033,6 +2028,7 @@ void s31_linux_sync_unlock(void *opaque)
 
 	if (!sync)
 		return;
+	__acquire(&sync->lock);
 	raw_spin_unlock(&sync->lock);
 	if (task) {
 		unsigned long flags = 0;
