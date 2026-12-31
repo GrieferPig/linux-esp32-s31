@@ -4438,6 +4438,12 @@ int esp32s31_radio_wifi_control(const struct s31_wifi_control *control)
 }
 EXPORT_SYMBOL_GPL(esp32s31_radio_wifi_control);
 
+int esp32s31_radio_wifi_control_reply(struct s31_wifi_control *control)
+{
+	return s31_radio_control(control, control, NULL);
+}
+EXPORT_SYMBOL_GPL(esp32s31_radio_wifi_control_reply);
+
 int esp32s31_radio_security_control(struct s31_wifi_control *control)
 {
 	if (control->operation < S31_RADIO_SECURITY_CAP ||

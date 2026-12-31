@@ -144,6 +144,7 @@ bool esp32s31_radio_softmac_tx_cancel(u32 cookie, u32 epoch);
 /* Sleepable cold drain; callers close/join submitters before calling. */
 void esp32s31_radio_softmac_tx_quiesce(u32 epoch);
 int esp32s31_radio_wifi_control(const struct s31_wifi_control *control);
+int esp32s31_radio_wifi_control_reply(struct s31_wifi_control *control);
 int esp32s31_radio_security_control(struct s31_wifi_control *control);
 int esp32s31_radio_ds_sign(struct s31_radio_ds_payload *payload,
 			       u32 slot, u32 bytes);

@@ -214,6 +214,7 @@ struct s31_sm {
 	bool tx_ba_requested, tx_ba_operational, tx_native_peer, tx_ba_flushing;
 
 	u8 channel;
+	int tx_power;
 	u16 coex_beacon_interval;
 	u16 coex_aid;
 	struct ieee80211_channel channels[13];
@@ -1552,12 +1553,21 @@ static int sm_start(struct ieee80211_hw *hw)
 	if (ret)
 		return ret;
 	WRITE_ONCE(sm->tx_native_stopped, false);
-	{
-		napi_enable(&sm->napi);
-		sm->napi_active = true;
+	/* mac80211 may replay the same power limit without CHANGE_POWER. */
+	if (sm->tx_power) {
+		ctl = (struct s31_wifi_control) {
+			.operation = S31_WIFI_SET_TX_POWER,
+			.field = sm->tx_power * 4,
+		};
+		ret = esp32s31_radio_wifi_control(&ctl);
+		if (ret) {
+			sm_stop(hw, false);
+			return ret;
+		}
 	}
+	napi_enable(&sm->napi);
+	sm->napi_active = true;
 	WRITE_ONCE(sm->running, true);
-
 	sm->rx_ba_mask = 0;
 	spin_lock_irqsave(&sm->lock, flags);
 	sm->rx_last_data = jiffies;
@@ -1790,22 +1800,50 @@ static void sm_remove(struct ieee80211_hw *hw, struct ieee80211_vif *vif)
 		sm->has_vif = false;
 	}
 }
+static int sm_get_txpower(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
+			  unsigned int link_id, int *dbm)
+{
+	struct s31_wifi_control ctl = { .operation = S31_WIFI_GET_TX_POWER };
+	int ret;
+
+	ret = esp32s31_radio_wifi_control_reply(&ctl);
+	if (ret)
+		return ret;
+	if (ctl.field < 8 || ctl.field > 84)
+		return -ERANGE;
+	*dbm = ctl.field / 4;
+	return 0;
+}
+
 static int sm_config(struct ieee80211_hw *hw, int radio_idx, u32 changed)
 {
 	struct s31_sm *sm = hw->priv;
 	struct s31_wifi_control ctl = { .operation = S31_WIFI_SET_CHANNEL };
-	int ret;
+	int ret = 0;
 
-	if (!(changed & IEEE80211_CONF_CHANGE_CHANNEL))
-		return 0;
-	if (!hw->conf.chandef.chan ||
-	    (hw->conf.chandef.width != NL80211_CHAN_WIDTH_20_NOHT &&
-	     hw->conf.chandef.width != NL80211_CHAN_WIDTH_20))
-		return -EOPNOTSUPP;
-	ctl.channel = hw->conf.chandef.chan->hw_value;
-	ret = esp32s31_radio_wifi_control(&ctl);
-	if (!ret)
+	if (changed & IEEE80211_CONF_CHANGE_CHANNEL) {
+		if (!hw->conf.chandef.chan ||
+		    (hw->conf.chandef.width != NL80211_CHAN_WIDTH_20_NOHT &&
+		     hw->conf.chandef.width != NL80211_CHAN_WIDTH_20))
+			return -EOPNOTSUPP;
+		ctl.channel = hw->conf.chandef.chan->hw_value;
+		ret = esp32s31_radio_wifi_control(&ctl);
+		if (ret)
+			return ret;
 		sm->channel = ctl.channel;
+	}
+	/* mac80211 already combines channel, user and per-vif limits. */
+	if (changed & IEEE80211_CONF_CHANGE_POWER) {
+		int dbm = min(hw->conf.power_level, 20);
+
+		if (dbm < 2)
+			return -ERANGE;
+		ctl.operation = S31_WIFI_SET_TX_POWER;
+		ctl.field = dbm * 4;
+		ret = esp32s31_radio_wifi_control(&ctl);
+		if (!ret)
+			sm->tx_power = dbm;
+	}
 	return ret;
 }
 /* configure_filter can run atomically. Native register changes therefore
@@ -1992,6 +2030,17 @@ static void sm_bss_changed(struct ieee80211_hw *hw, struct ieee80211_vif *vif,
   if (esp32s31_radio_wifi_control(&ctl))
    pr_warn("esp32s31-softmac: HE BSS setup failed\n");
  }
+	if ((changed & BSS_CHANGED_TXPOWER) && READ_ONCE(sm->running) &&
+	    info->txpower != INT_MIN) {
+		int dbm = clamp(info->txpower, 2, 20);
+		struct s31_wifi_control ctl = {
+			.operation = S31_WIFI_SET_TX_POWER,
+			.field = dbm * 4,
+		};
+
+		if (!esp32s31_radio_wifi_control(&ctl))
+			sm->tx_power = dbm;
+	}
  spin_lock_irqsave(&sm->lock,flags);
  sm_queue_filter_locked(sm);
  spin_unlock_irqrestore(&sm->lock,flags);
@@ -2453,7 +2502,7 @@ static bool sm_can_aggregate(struct ieee80211_hw *hw, struct sk_buff *head,
 static const struct ieee80211_ops sm_ops = {
 	.tx = sm_tx, .start = sm_start, .stop = sm_stop,
 	.add_interface = sm_add, .remove_interface = sm_remove,
-	.config = sm_config, .configure_filter = sm_filter,
+	.config = sm_config, .get_txpower = sm_get_txpower, .configure_filter = sm_filter,
  .sw_scan_start = sm_sw_scan_start, .sw_scan_complete = sm_sw_scan_complete,
  .mgd_prepare_tx = sm_mgd_prepare_tx, .mgd_complete_tx = sm_mgd_complete_tx,
 	.bss_info_changed = sm_bss_changed,
