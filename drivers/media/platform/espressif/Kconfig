@@ -1,16 +1,16 @@
 config VIDEO_ESPRESSIF_CSI
-	bool "ESP32-P4 CSI/ISP with OV5647"
-	depends on SOC_ESP32P4 && I2C && VIDEO_DEV
+	bool "ESP32-P4 MIPI CSI-2 / ISP V4L2 capture"
+	depends on SOC_ESP32P4 && VIDEO_DEV
 	depends on !MMU || ESP32P4_MMU
+	select V4L2_ASYNC
+	select V4L2_FWNODE
 	select VIDEOBUF2_CORE
 	select VIDEOBUF2_V4L2
 	select VIDEOBUF2_MEMOPS
 	help
-	  IRQ-driven RGB565 capture using the ESP32-P4 Linux CSI, ISP and VDMA
-	  drivers with an OV5647 on the Waveshare 15-pin CSI connector.
-	  On the native P4 MMU, capture uses read() from a reserved PSRAM
-	  pool mapped while buffers are queued. MMAP streaming is available
-	  only on NOMMU.
+	  Standard V4L2 capture driver using v4l2_async_notifier and OF graph
+	  to bind any v4l2_subdev sensor (e.g. upstream ovti,ov5647) with the
+	  ESP32-P4 MIPI CSI-2 host, bridge, ISP, and VDMA.
 
 config VIDEO_ESP32P4_PPA
 	bool "ESP32-P4 Pixel Processing Accelerator"
