@@ -245,7 +245,159 @@ static bool s31_native_sync_enabled(void *opaque)
 	return opaque && ((struct s31_linux_sync *)opaque)->native_mutex;
 }
 
-#include "esp32s31-radio-sync-owner.inc"
+/* Included after the sync definition. All token mutations are serialized by
+ * this native lock; callers also serialize their payload object state. A task
+ * reference, rather than cookie bytes or a per-CPU identity, prevents ABA. */
+static DEFINE_RAW_SPINLOCK(s31_sync_owner_lock);
+static LIST_HEAD(s31_sync_owned);
+static unsigned long s31_sync_owner_claims, s31_sync_owner_releases;
+static unsigned long s31_sync_owner_abandons, s31_sync_owner_active;
+
+enum {
+	S31_SYNC_OWNER_CLAIM = 0,
+	S31_SYNC_OWNER_MATCH = 1,
+	S31_SYNC_OWNER_COOKIE = 2,
+	S31_SYNC_OWNER_DROP = 3,
+	S31_SYNC_OWNER_ABANDON = 4,
+	S31_SYNC_OWNER_ALIVE = 5,
+	S31_SYNC_OWNER_FORCE_DROP = 6,
+	S31_SYNC_OWNER_FATAL = 7,
+	S31_SYNC_MUX_ENTER = 8,
+	S31_SYNC_MUX_EXIT = 9,
+	S31_SYNC_CRITICAL_DEPTH = 10,
+	S31_SYNC_OWNER_FOREIGN_TOKEN = 11,
+	S31_SYNC_ERRNO_REGISTER = 16,
+	S31_SYNC_NATIVE_MODE = 17,
+	S31_SYNC_NATIVE_INIT = 18,
+	S31_SYNC_NATIVE_BEGIN = 19,
+	S31_SYNC_NATIVE_END = 20,
+	S31_SYNC_NATIVE_BUSY = 21,
+	S31_SYNC_NATIVE_AVAILABLE = 22,
+	S31_SYNC_NATIVE_TAKE = 23,
+	S31_SYNC_NATIVE_RELEASE = 24,
+	S31_SYNC_NATIVE_DELETE = 25,
+	S31_SYNC_NATIVE_DESTROY = 26,
+	S31_SYNC_NATIVE_EFFECTIVE = 27,
+	S31_SYNC_NATIVE_BASE = 28,
+	S31_SYNC_NATIVE_BASE_QUERY = 29,
+	S31_SYNC_STACK_RECLAIM = 36,
+	S31_SYNC_TIMER_CHANGED = 39,
+	S31_SYNC_TX_LOCK_BIND = 40,
+	S31_SYNC_TX_FLIGHT_RETURN = 41,
+	S31_SYNC_STACK_RAW_MINIMUM = 42,
+	S31_SYNC_STACK_ALLOC = 43,
+	S31_SYNC_STACK_FREE = 44,
+	S31_SYNC_SOFTMAC_TX_COPY = 45,
+	S31_SYNC_TX_REPAIR_CAP = 47,
+	S31_SYNC_TX_POOL_BIND = 48,
+	S31_SYNC_AUX_CONTEXT = 49,
+	S31_SYNC_NATIVE_META_ENTER = 51,
+	S31_SYNC_NATIVE_SETTLED_LEAVE = 52,
+	S31_SYNC_NATIVE_GIVE_LEAVE = 53,
+	S31_SYNC_NATIVE_TRANSACTION_ABI = 54,
+	S31_SYNC_NATIVE_TRY_BEGIN = 55,
+};
+#define S31_NATIVE_META_ENTERED 1U
+#define S31_NATIVE_META_OWNER 2U
+
+static unsigned long s31_sync_owner_operation(struct s31_linux_sync *sync,
+	u32 op, struct task_struct *thread, void *cookie)
+{
+	struct task_struct *release = NULL;
+	unsigned long flags, result = 0;
+	bool live;
+
+	if (!sync)
+		return 0;
+	if (sync->native_mutex)
+		return s31_native_mutex_owner_op(sync, op);
+	raw_spin_lock_irqsave(&s31_sync_owner_lock, flags);
+	live = sync->owner_thread && !sync->owner_abandoned &&
+		!(READ_ONCE(sync->owner_thread->flags) & PF_EXITING);
+	switch (op) {
+	case S31_SYNC_OWNER_CLAIM:
+		if (!sync->owner_thread && !sync->owner_abandoned &&
+		    !(READ_ONCE(thread->flags) & PF_EXITING)) {
+			get_task_struct(thread);
+			sync->owner_thread = thread;
+			sync->owner_cookie = cookie;
+			list_add(&sync->owner_node, &s31_sync_owned);
+			s31_sync_owner_claims++;
+			s31_sync_owner_active++;
+			result = 1;
+		}
+		break;
+	case S31_SYNC_OWNER_MATCH:
+		result = live && sync->owner_thread == thread &&
+			(!sync->owner_cookie || sync->owner_cookie == cookie);
+		break;
+	case S31_SYNC_OWNER_COOKIE:
+		result = live ? (unsigned long)sync->owner_cookie : 0;
+		break;
+	case S31_SYNC_OWNER_ALIVE:
+		result = live;
+		break;
+	case S31_SYNC_OWNER_DROP:
+	case S31_SYNC_OWNER_ABANDON:
+		/* Only the owner may return or retire its lease. A dead owner can
+		 * still run its own final continuation before Linux PF_EXITING. */
+		if (sync->owner_thread != thread ||
+		    (sync->owner_cookie && sync->owner_cookie != cookie))
+			break;
+		fallthrough;
+	case S31_SYNC_OWNER_FORCE_DROP:
+		if (sync->owner_thread) {
+			release = sync->owner_thread;
+			s31_sync_owner_releases++;
+			s31_sync_owner_active--;
+			if (op == S31_SYNC_OWNER_ABANDON) s31_sync_owner_abandons++;
+			list_del_init(&sync->owner_node);
+		}
+		sync->owner_thread = NULL;
+		sync->owner_cookie = NULL;
+		if (op == S31_SYNC_OWNER_ABANDON)
+			sync->owner_abandoned = true;
+		result = 1;
+		break;
+	default:
+		break;
+	}
+	raw_spin_unlock_irqrestore(&s31_sync_owner_lock, flags);
+	if (release)
+		put_task_struct(release);
+	return result;
+}
+
+/* Called after every task, worker and IRQ is joined, before the private SRAM
+ * pool is reclaimed. Retained IDF objects must not retain Linux task pins. */
+void s31_linux_sync_owners_retire_all(void)
+{
+	struct s31_linux_sync *sync;
+	struct task_struct *release;
+	unsigned long flags;
+
+	for (;;) {
+		raw_spin_lock_irqsave(&s31_sync_owner_lock, flags);
+		if (list_empty(&s31_sync_owned)) {
+			raw_spin_unlock_irqrestore(&s31_sync_owner_lock, flags);
+			break;
+		}
+		sync = list_first_entry(&s31_sync_owned, struct s31_linux_sync, owner_node);
+		release = sync->owner_thread;
+		s31_sync_owner_releases++;
+		s31_sync_owner_active--;
+		list_del_init(&sync->owner_node);
+		sync->owner_thread = NULL;
+		sync->owner_cookie = NULL;
+		sync->owner_abandoned = true;
+		raw_spin_unlock_irqrestore(&s31_sync_owner_lock, flags);
+		put_task_struct(release);
+	}
+	s31_native_mutex_retire_all();
+	/* Teardown has joined every caller; report retained task-pin accounting. */
+	WARN_ON_ONCE(s31_sync_owner_active || s31_sync_owner_claims != s31_sync_owner_releases);
+
+}
 
 static struct s31_blob_context *s31_blob_context_current(void);
 
@@ -857,7 +1009,76 @@ static void s31_blob_set_active(bool active)
 
 /* Native task banks follow Linux scheduling; foreign windows and nested IRQs
  * retain explicit installation/checkpoint boundaries. */
-#include "esp32s31-radio-errno.inc"
+/* Native domain tasks bank Picolibc's relocated cell at real Linux context
+ * switches. Foreign windows retain their fenced enter/leave protocol. IRQ
+ * nesting preserves the interrupted cell independently of either task kind. */
+static int *s31_errno_current_bank(void);
+
+static void s31_errno_enter(struct s31_blob_context *context)
+{
+	int *slot = READ_ONCE(s31_errno_slot);
+
+	if (!slot)
+		return; /* Runtime startup before registration. */
+	if (!s31_linux_blob_held_by_current() || context->errno_active)
+		panic("esp32s31-radio: invalid errno installation");
+	if (esp32s31_radio_task_errno_native(READ_ONCE(s31_native_domain))) {
+		context->errno_native = true;
+		context->errno_active = true;
+		return;
+	}
+	context->errno_bank = s31_errno_current_bank();
+	WRITE_ONCE(*slot, READ_ONCE(*context->errno_bank));
+	context->errno_active = true;
+}
+
+static void s31_errno_leave(struct s31_blob_context *context)
+{
+	if (!context->errno_active)
+		return;
+	if (!s31_linux_blob_held_by_current() || !s31_errno_slot)
+		panic("esp32s31-radio: errno checkpoint lost owner");
+	if (context->errno_native) {
+		if (context->errno_bank ||
+		    !esp32s31_radio_task_errno_native(READ_ONCE(s31_native_domain)))
+			panic("esp32s31-radio: native errno checkpoint lost owner");
+		context->errno_native = false;
+		context->errno_active = false;
+		return;
+	}
+	if (!context->errno_bank)
+		panic("esp32s31-radio: errno checkpoint lost bank");
+	WRITE_ONCE(*context->errno_bank, READ_ONCE(*s31_errno_slot));
+	context->errno_active = false;
+	context->errno_bank = NULL;
+}
+
+static void s31_errno_register(int *slot, struct s31_blob_context *context)
+{
+	struct esp32s31_radio_domain *domain = READ_ONCE(s31_native_domain);
+
+	if (!domain)
+		panic("esp32s31-radio: native errno registration has no domain");
+	if (!s31_radio_fw_errno_slot_valid(slot) ||
+	    !context || !context->stack_switched || !s31_linux_blob_held_by_current() ||
+	    READ_ONCE(s31_errno_slot))
+		panic("esp32s31-radio: invalid errno cell registration");
+	if (esp32s31_radio_domain_bind_errno(domain, slot))
+		panic("esp32s31-radio: native errno binding rejected");
+	WRITE_ONCE(s31_errno_slot, slot);
+	s31_errno_enter(context);
+}
+
+static int s31_errno_irq_save(void)
+{
+	return s31_errno_slot ? READ_ONCE(*s31_errno_slot) : 0;
+}
+
+static void s31_errno_irq_restore(int value)
+{
+	if (s31_errno_slot)
+		WRITE_ONCE(*s31_errno_slot, value);
+}
 
 static void s31_blob_install_context(struct s31_blob_context *context)
 {
@@ -1858,8 +2079,327 @@ void *s31_linux_sync_create(void)
 
 static unsigned long s31_critical_mux_operation(void *opaque, u32 op);
 
-#include "esp32s31-radio-foreign-owner.inc"
-#include "esp32s31-radio-service-priority.inc"
+/* Native owner lifetime. All fallible storage preparation runs on Linux SP.
+ * The generic task-exit callback completes AFTER module code returns. */
+struct s31_foreign_owner {
+ struct list_head node;
+ struct task_struct *thread;
+ struct task_exit_work exit;
+ refcount_t refs;
+ bool retiring;
+ bool control_only, control_sealed;
+ int errno_value;
+ struct esp32s31_radio_domain *domain;
+};
+static LIST_HEAD(s31_foreign_owners);
+static DEFINE_SPINLOCK(s31_foreign_owners_lock);
+static DEFINE_MUTEX(s31_foreign_prepare_lock);
+static bool s31_foreign_owners_closing;
+
+static void s31_foreign_owner_put(struct s31_foreign_owner *owner)
+{
+ if (!owner || !refcount_dec_and_test(&owner->refs))
+  return;
+ if (WARN_ON_ONCE(!completion_done(&owner->exit.done)))
+  panic("esp32s31-radio: freeing unfinished foreign owner");
+ put_task_struct(owner->thread);
+ s31_native_domain_put(owner->domain, ESP32S31_RADIO_DOMAIN_FOREIGN);
+ kfree(owner);
+}
+
+static struct s31_foreign_owner *s31_foreign_owner_get(struct task_struct *thread)
+{
+ struct s31_foreign_owner *owner, *found = NULL;
+ unsigned long flags;
+
+ spin_lock_irqsave(&s31_foreign_owners_lock, flags);
+ list_for_each_entry(owner, &s31_foreign_owners, node)
+  if (owner->thread == thread) {
+   refcount_inc(&owner->refs);
+   found = owner;
+   break;
+  }
+ spin_unlock_irqrestore(&s31_foreign_owners_lock, flags);
+ return found;
+}
+
+static bool s31_foreign_owner_retiring(struct task_struct *thread)
+{
+ struct s31_foreign_owner *owner = s31_foreign_owner_get(thread);
+ bool retiring = owner && READ_ONCE(owner->retiring);
+
+ s31_foreign_owner_put(owner);
+ return retiring;
+}
+
+/* prepare_lock serializes registry mutation. A lookup takes its own ref under
+ * the list lock, so completion observers remain valid across removal. No
+ * completed history or task pin is retained merely for a future unload. */
+static void s31_foreign_owners_reap(void)
+{
+ struct s31_foreign_owner *owner, *next;
+ unsigned long flags;
+ LIST_HEAD(retired);
+
+ list_for_each_entry_safe(owner, next, &s31_foreign_owners, node) {
+  if (!completion_done(&owner->exit.done))
+   continue;
+  spin_lock_irqsave(&s31_foreign_owners_lock, flags);
+  list_move(&owner->node, &retired);
+  spin_unlock_irqrestore(&s31_foreign_owners_lock, flags);
+ }
+ list_for_each_entry_safe(owner, next, &retired, node) {
+  list_del(&owner->node);
+  s31_foreign_owner_put(owner); /* drop registry ref on ordinary Linux SP */
+ }
+}
+
+static void s31_foreign_owner_exit(struct task_exit_work *work)
+{
+ struct s31_foreign_owner *owner = container_of(work, struct s31_foreign_owner, exit);
+
+ if (owner->thread != current || !owner->control_only || in_interrupt() ||
+     irqs_disabled() || preempt_count() || s31_linux_current_task() ||
+     s31_linux_blob_held_by_current() || current->migration_disabled ||
+     s31_blob_active())
+  panic("esp32s31-radio: control retirement outside native continuation");
+ WRITE_ONCE(owner->retiring, true);
+ s31_native_mutex_assert_current_quiescent();
+
+}
+
+static int s31_foreign_owner_prepare_impl(void)
+{
+ struct s31_foreign_owner *owner;
+ unsigned long flags;
+ int ret = 0;
+
+ /* This registry contains only the private Linux control executor. */
+ if (s31_linux_current_task() || s31_current_service()) return 0;
+ if (!(current->flags & PF_KTHREAD) || in_interrupt() || in_atomic() || irqs_disabled())
+  return -EWOULDBLOCK;
+ /* Native exit callbacks run on this same owner after the window ends.
+  * A wide affinity could move retirement to core1; refuse before allocating
+  * or publishing storage. Never change a shared pool worker's affinity. */
+ if (raw_smp_processor_id() != 0 ||
+     !cpumask_equal(current->cpus_ptr, cpumask_of(0)))
+  return -EXDEV;
+ owner = s31_foreign_owner_get(current);
+ if (owner && !READ_ONCE(owner->retiring)) {
+  ret = owner->control_only ? 0 : -EINVAL;
+  s31_foreign_owner_put(owner);
+  return ret;
+ }
+ s31_foreign_owner_put(owner);
+ mutex_lock(&s31_foreign_prepare_lock);
+ if (s31_foreign_owners_closing) { ret = -ESHUTDOWN; goto out; }
+ s31_foreign_owners_reap();
+ owner = s31_foreign_owner_get(current);
+ if (owner) {
+  if (READ_ONCE(owner->retiring)) ret = -EBUSY;
+  else if (!owner->control_only) ret = -EINVAL;
+  s31_foreign_owner_put(owner);
+  goto out;
+ }
+ owner = kzalloc(sizeof(*owner), GFP_KERNEL);
+ if (!owner) { ret = -ENOMEM; goto out; }
+ owner->control_only = true;
+
+ owner->thread = current;
+ ret = s31_native_domain_get(ESP32S31_RADIO_DOMAIN_FOREIGN, &owner->domain);
+ if (ret) {
+  kfree(owner);
+  goto out;
+ }
+ refcount_set(&owner->refs, 1); /* registry reference */
+ get_task_struct(current);
+ ret = task_exit_work_add(current, &owner->exit, s31_foreign_owner_exit);
+ if (ret) {
+  put_task_struct(current);
+  s31_native_domain_put(owner->domain, ESP32S31_RADIO_DOMAIN_FOREIGN);
+  kfree(owner);
+  goto out;
+ }
+ spin_lock_irqsave(&s31_foreign_owners_lock, flags);
+ list_add(&owner->node, &s31_foreign_owners);
+ spin_unlock_irqrestore(&s31_foreign_owners_lock, flags);
+out:
+ mutex_unlock(&s31_foreign_prepare_lock);
+ return ret;
+}
+
+int s31_foreign_owner_prepare_control(void)
+{
+ if ((current != s31_service_context.thread))
+  return -EINVAL;
+ return s31_foreign_owner_prepare_impl();
+}
+
+int s31_linux_control_bootstrap_enter(struct s31_blob_context *context)
+{
+ struct s31_foreign_owner *owner;
+ unsigned long flags;
+ int ret = 0;
+
+ if (!context || (unsigned long)context < PAGE_OFFSET ||
+     !s31_task_create_kernel_context() || current->migration_disabled ||
+     READ_ONCE(s31_errno_slot) || !READ_ONCE(s31_native_domain) ||
+     this_cpu_read(s31_foreign_installed))
+  return -EWOULDBLOCK;
+ owner = s31_foreign_owner_get(current);
+ if (!owner || !owner->control_only || owner->control_sealed ||
+     owner->retiring || current != s31_service_context.thread) {
+  s31_foreign_owner_put(owner);
+  return -EINVAL;
+ }
+ mutex_lock(&s31_task_start_lock);
+ /* Keep ordinary Linux tasks from borrowing the CPU-local cold window;
+  * timer/IPI handling remains enabled. This scope cannot sleep or create a
+  * managed task. Publish under the factory lock before reopening it.
+  */
+ preempt_disable();
+ spin_lock_irqsave(&s31_task_list_lock, flags);
+ if (!s31_tasks_accepting || s31_task_list ||
+     atomic_read(&s31_tasks_creating) || s31_linux_control_bootstrap_active())
+  ret = -EBUSY;
+ spin_unlock_irqrestore(&s31_task_list_lock, flags);
+ spin_lock_irqsave(&s31_foreign_owners_lock, flags);
+ if (!list_is_singular(&s31_foreign_owners)) ret = -EBUSY;
+ spin_unlock_irqrestore(&s31_foreign_owners_lock, flags);
+ if (!s31_radio_control_bootstrap_quiescent()) ret = -EBUSY;
+ if (!ret) {
+  WRITE_ONCE(s31_control_bootstrap_context, context);
+  smp_store_release(&s31_control_bootstrap_thread, current);
+ }
+ mutex_unlock(&s31_task_start_lock);
+ s31_foreign_owner_put(owner);
+ if (ret) {
+  preempt_enable();
+  return ret;
+ }
+ s31_linux_blob_enter(context);
+ return 0;
+}
+
+void s31_linux_control_bootstrap_leave(struct s31_blob_context *context)
+{
+ if (!s31_control_bootstrap_owns(context))
+  panic("esp32s31-radio: exclusive bootstrap owner mismatch");
+ s31_linux_blob_leave(context);
+ if (this_cpu_read(s31_foreign_installed) || context->preempt_fenced ||
+     context->errno_active || context->stack_switched ||
+     current->migration_disabled)
+  panic("esp32s31-radio: exclusive bootstrap leaked context");
+
+ WRITE_ONCE(s31_control_bootstrap_context, NULL);
+ smp_store_release(&s31_control_bootstrap_thread, NULL);
+ preempt_enable();
+
+}
+
+int s31_foreign_owner_seal_control_current(void)
+{
+ struct s31_foreign_owner *owner;
+
+ if (!s31_task_create_kernel_context() || s31_blob_active() ||
+     s31_linux_blob_held_by_current() || current->migration_disabled)
+  return -EWOULDBLOCK;
+ owner = s31_foreign_owner_get(current);
+ if (!owner || !owner->control_only || READ_ONCE(owner->retiring)) {
+  s31_foreign_owner_put(owner);
+  return -EINVAL;
+ }
+ WRITE_ONCE(owner->control_sealed, true);
+ s31_foreign_owner_put(owner);
+
+ return 0;
+}
+
+static void s31_control_owner_assert_vendor_entry(struct s31_blob_context *context)
+{
+ struct s31_foreign_owner *owner;
+ bool sealed, control_only;
+
+ /* Only the explicitly prepared private control thread can have this role.
+  * Managed tasks and genuine foreign callers avoid a registry lookup here.
+  */
+ if (current != READ_ONCE(s31_service_context.thread)) return;
+ owner = s31_foreign_owner_get(current);
+ sealed = owner && READ_ONCE(owner->control_sealed);
+ control_only = owner && owner->control_only;
+ s31_foreign_owner_put(owner);
+ if (sealed)
+  panic("esp32s31-radio: sealed Linux control owner attempted vendor entry");
+ if (control_only && !s31_control_bootstrap_owns(context))
+  panic("esp32s31-radio: control owner entered outside exclusive bootstrap");
+}
+
+/* Dedicated executors retire on their own Linux stack while init_mm is
+ * still borrowed. Complete the exact owner callback before stopping them. */
+int s31_foreign_owner_finish_current(void)
+{
+ struct s31_foreign_owner *owner = s31_foreign_owner_get(current);
+ int ret;
+
+ if (!owner) return 0;
+ ret = task_exit_work_finish_current(&owner->exit);
+ s31_foreign_owner_put(owner);
+ return ret;
+}
+
+void s31_foreign_owners_close(void)
+{
+ struct s31_foreign_owner *owner, *next;
+ unsigned long flags;
+ LIST_HEAD(retired);
+
+ mutex_lock(&s31_foreign_prepare_lock);
+ s31_foreign_owners_closing = true;
+ list_for_each_entry(owner, &s31_foreign_owners, node)
+  if (task_exit_work_request(owner->thread, &owner->exit))
+   panic("esp32s31-radio: cannot request foreign owner teardown");
+ list_for_each_entry(owner, &s31_foreign_owners, node)
+  wait_for_completion(&owner->exit.done);
+ spin_lock_irqsave(&s31_foreign_owners_lock, flags);
+ list_splice_init(&s31_foreign_owners, &retired);
+ spin_unlock_irqrestore(&s31_foreign_owners_lock, flags);
+ list_for_each_entry_safe(owner, next, &retired, node) {
+  list_del(&owner->node);
+  s31_foreign_owner_put(owner);
+ }
+ s31_foreign_owners_closing = false;
+ mutex_unlock(&s31_foreign_prepare_lock);
+}
+/* Cold single-executor ownership only. The control worker retains its
+ * fixed admitted RR priority; no runtime urgency policy or vendor gate. */
+static DEFINE_RAW_SPINLOCK(s31_service_priority_lock);
+static struct task_struct *s31_service_priority_thread;
+
+static int s31_service_priority_setup(struct task_struct *thread)
+{
+	unsigned long flags;
+	int ret = 0;
+
+	raw_spin_lock_irqsave(&s31_service_priority_lock, flags);
+	if (s31_service_priority_thread)
+		ret = -EBUSY;
+	else {
+		s31_service_priority_thread = thread;
+	}
+	raw_spin_unlock_irqrestore(&s31_service_priority_lock, flags);
+	return ret;
+}
+
+static void s31_service_priority_retire_current(void)
+{
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&s31_service_priority_lock, flags);
+	if (s31_service_priority_thread == current) {
+		s31_service_priority_thread = NULL;
+	}
+	raw_spin_unlock_irqrestore(&s31_service_priority_lock, flags);
+}
 
 static int *s31_errno_current_bank(void)
 {
@@ -1875,7 +2415,98 @@ static int *s31_errno_current_bank(void)
  s31_foreign_owner_put(owner);
  return bank;
 }
-#include "esp32s31-radio-service-context.inc"
+/* Cold admission follows exclusive metadata bootstrap. The private control
+ * identity and exit-work lifetime remain until owner-side retirement. */
+struct s31_blob_context *s31_linux_radio_service_context(void)
+{
+    return s31_current_service() ? &s31_service_context.blob : NULL;
+}
+
+int s31_linux_radio_service_admit_current(void)
+{
+    struct s31_foreign_owner *owner;
+    struct esp32s31_radio_domain *domain;
+    int initial_errno, ret;
+
+    if ((current != s31_service_context.thread))
+        return 0;
+    if (s31_service_context.admitted) {
+        if (!s31_current_service())
+            panic("esp32s31-radio: service admission lost architecture identity");
+
+        return 0;
+    }
+    if (!READ_ONCE(s31_errno_slot)) return 0; /* Exclusive metadata bootstrap is not done. */
+    if (!s31_task_create_kernel_context() || s31_blob_active() ||
+        s31_linux_blob_held_by_current() || current->migration_disabled)
+        return -EWOULDBLOCK;
+    domain = READ_ONCE(s31_native_domain);
+    if (!domain) return -EINVAL;
+    owner = s31_foreign_owner_get(current);
+    if (!owner) return -EINVAL;
+    if (READ_ONCE(owner->retiring)) {
+        s31_foreign_owner_put(owner);
+        return -ESHUTDOWN;
+    }
+    initial_errno = READ_ONCE(owner->errno_value);
+    s31_foreign_owner_put(owner);
+    s31_service_context.domain = domain;
+    /* Initialize the driver role before kernel publication. A preempting
+     * IRQ after publication can query it before this API returns. No role
+     * is observable through the kernel until attach actually succeeds. */
+    s31_service_context.admitted = true;
+    ret = esp32s31_radio_domain_current_attach(domain, &s31_service_context,
+                                              initial_errno);
+    if (ret) {
+        s31_service_context.admitted = false;
+        s31_service_context.domain = NULL;
+        return ret;
+    }
+
+    return 0;
+}
+
+int s31_linux_radio_service_retire_current(void)
+{
+    struct s31_foreign_owner *owner;
+    struct esp32s31_radio_domain *domain;
+    bool foreign_finished;
+    int ret;
+
+    if ((current != s31_service_context.thread)) {
+        s31_service_priority_retire_current();
+        return 0;
+    }
+    if (!s31_service_context.admitted) {
+        s31_service_context.thread = NULL;
+        s31_service_priority_retire_current();
+        return 0;
+    }
+    if (!s31_current_service() || !s31_task_create_kernel_context() ||
+        s31_blob_active() || s31_linux_blob_held_by_current() ||
+        current->migration_disabled || s31_service_context.blob.preempt_fenced ||
+        s31_service_context.blob.errno_active ||
+        s31_service_context.blob.stack_switched)
+        return -EBUSY;
+    owner = s31_foreign_owner_get(current);
+    if (!owner) return -EINVAL;
+    foreign_finished = completion_done(&owner->exit.done) &&
+                       READ_ONCE(owner->retiring) && owner->control_only;
+    s31_foreign_owner_put(owner);
+    if (!foreign_finished) return -EBUSY;
+    s31_native_mutex_assert_current_quiescent();
+    domain = s31_service_context.domain;
+    ret = esp32s31_blob_fp_detach(current);
+    if (ret) return ret;
+    ret = esp32s31_radio_domain_task_retire(domain);
+    if (ret) panic("esp32s31-radio: detached service retirement failed (%d)", ret);
+    s31_service_context.admitted = false;
+    s31_service_context.thread = NULL;
+    s31_service_context.domain = NULL;
+    s31_service_priority_retire_current();
+
+    return 0;
+}
 static unsigned long s31_native_mutex_tx_credit_bind(void *opaque);
 static unsigned long s31_native_mutex_transaction(void *opaque, u32 op);
 
@@ -2309,7 +2940,458 @@ bool s31_linux_native_rx_pressure_wait(void (*entry)(void *), void *arg)
  return s31_task_native_linux_call(s31_linux_current_task(), entry, arg);
 }
 
-#include "esp32s31-radio-native-object.inc"
+/* Canonical PI state is globally mapped. The list tracks allocations only;
+ * ordinary claims/gives never take a global owner-registry lock or task pin.
+ * Payload admissions retain the sync and cancellation flag through every
+ * native wait, reservation handoff and same-owner unwind.
+ */
+struct s31_native_mutex {
+	struct rt_mutex lock;
+	atomic_t cancelled;
+	atomic_t attempts;
+	struct list_head allocations;
+	/* Linux rejects self/cyclic rtmutex waits with EDEADLK. Preserve the
+	 * caller's cancelable timeout semantics on this exceptional path only;
+	 * it neither acquires nor donates through a second acquisition queue.
+	 */
+	wait_queue_head_t deadlock_wait;
+	bool reserved;
+	bool published;
+	bool tx_credit;
+};
+
+static unsigned long s31_native_mutex_tx_credit_bind(void *opaque)
+{
+	struct s31_linux_sync *sync = opaque;
+
+	if (!sync || !sync->native_mutex || !sync->native)
+		return 0;
+	WRITE_ONCE(sync->native->tx_credit, true);
+	return 1;
+}
+
+static LIST_HEAD(s31_native_mutexes);
+static DEFINE_RAW_SPINLOCK(s31_native_mutex_alloc_lock);
+static unsigned long s31_native_mutex_created, s31_native_mutex_freed;
+static unsigned long s31_native_atomic_calls, s31_native_atomic_created;
+
+static struct s31_critical_state *s31_critical_state_current(void);
+
+static struct task_struct *s31_native_mutex_owner(struct s31_native_mutex *mutex)
+{
+	return rt_mutex_owner(&mutex->lock.rtmutex);
+}
+
+static void s31_native_mutex_notify(struct s31_native_mutex *mutex)
+{
+	rt_mutex_wake_waiters(&mutex->lock);
+	wake_up_all(&mutex->deadlock_wait);
+}
+
+static bool s31_native_mutex_release(struct s31_native_mutex *mutex)
+{
+	/* Ownership alone is not a reservation: a failed normal self-take still
+	 * owns its older published span, which this unwind must not release.
+	 */
+	if (s31_native_mutex_owner(mutex) != current || !mutex->reserved ||
+	    mutex->published)
+		return false;
+	mutex->reserved = false;
+	if (atomic_read_acquire(&mutex->cancelled))
+		s31_native_mutex_notify(mutex);
+	{
+
+		rt_mutex_unlock(&mutex->lock);
+	}
+	if (READ_ONCE(mutex->tx_credit))
+		s31_radio_tx_credit_return(S31_TX_CREDIT_LOCK);
+	return true;
+}
+
+/* Short metadata operations execute under the payload object's lock, except
+ * END (the same admitted caller after its final unwind). No scheduler wait,
+ * allocation, global owner lock, or SRAM TCB dereference happens here.
+ */
+static unsigned long s31_native_mutex_owner_op(struct s31_linux_sync *sync, u32 op)
+{
+
+	struct s31_native_mutex *mutex = sync->native;
+	struct task_struct *owner = s31_native_mutex_owner(mutex);
+	struct s31_linux_task *task;
+
+	switch (op) {
+	case S31_SYNC_NATIVE_BEGIN:
+		if (atomic_read_acquire(&mutex->cancelled))
+			return 0;
+		atomic_inc(&mutex->attempts);
+		return 1;
+	case S31_SYNC_NATIVE_END:
+		if (atomic_dec_return(&mutex->attempts) < 0)
+			panic("esp32s31-radio: native mutex admission underflow");
+		return 1;
+	case S31_SYNC_NATIVE_BUSY:
+		return atomic_read_acquire(&mutex->cancelled) ||
+			atomic_read(&mutex->attempts) || mutex->published ||
+			mutex->reserved || rt_mutex_base_is_locked(&mutex->lock.rtmutex);
+	case S31_SYNC_NATIVE_AVAILABLE:
+		return !atomic_read_acquire(&mutex->cancelled) &&
+			!rt_mutex_base_is_locked(&mutex->lock.rtmutex);
+	case S31_SYNC_OWNER_CLAIM:
+		/* Managed body stops cancel publication. Foreign calls only poll;
+		 * their registered same-owner TLS continuation remains allowed to
+		 * acquire fresh locks after kthread_stop has requested retirement.
+		 */
+		task = s31_linux_current_task();
+		if (owner != current || !mutex->reserved || mutex->published ||
+		    atomic_read_acquire(&mutex->cancelled) ||
+		    (task && !task->finalizing &&
+		     (kthread_should_stop() || atomic_read(&task->stopping))))
+			return 0;
+		mutex->published = true;
+		mutex->reserved = false;
+		return 1;
+	case S31_SYNC_OWNER_MATCH:
+		return owner == current && mutex->published;
+	case S31_SYNC_OWNER_ALIVE:
+		return owner && mutex->published;
+	case S31_SYNC_OWNER_DROP:
+	case S31_SYNC_OWNER_ABANDON:
+		if (owner != current || !mutex->published || mutex->reserved)
+			return 0;
+		if (op == S31_SYNC_OWNER_ABANDON)
+			atomic_set_release(&mutex->cancelled, 1);
+		mutex->published = false;
+		mutex->reserved = true; /* Release is joined before its lease drops. */
+		return 1;
+	case S31_SYNC_OWNER_COOKIE:
+		/* Native payload metadata already owns its guarded TCB association. */
+		return 0;
+	default:
+		panic("esp32s31-radio: invalid native mutex identity operation %u", op);
+	}
+}
+
+static bool s31_native_mutex_quiescent(struct s31_native_mutex *mutex)
+{
+	return !atomic_read(&mutex->attempts) && !mutex->reserved &&
+		!mutex->published && !rt_mutex_base_is_locked(&mutex->lock.rtmutex) &&
+		RB_EMPTY_ROOT(&mutex->lock.rtmutex.waiters.rb_root) &&
+		!waitqueue_active(&mutex->deadlock_wait);
+}
+
+static void s31_native_mutex_destroy(struct s31_linux_sync *sync)
+{
+	struct s31_native_mutex *mutex = sync->native;
+	unsigned long flags;
+
+	if (!s31_native_mutex_quiescent(mutex))
+		panic("esp32s31-radio: native mutex freed before quiescence");
+	raw_spin_lock_irqsave(&s31_native_mutex_alloc_lock, flags);
+	list_del(&mutex->allocations);
+	s31_native_mutex_freed++;
+	raw_spin_unlock_irqrestore(&s31_native_mutex_alloc_lock, flags);
+	sync->native = NULL;
+	sync->native_mutex = false;
+	kfree(mutex);
+}
+
+/* Same-owner structured exit must prove this before PF_EXITING. No scan is
+ * on the claim/give hot path. The allocation lock stabilizes globally mapped
+ * objects, not vendor code, q->owner metadata, or another owner's lifetime.
+ */
+static void s31_native_mutex_assert_current_quiescent(void)
+{
+	struct s31_native_mutex *mutex;
+	unsigned long flags;
+
+	raw_spin_lock_irqsave(&s31_native_mutex_alloc_lock, flags);
+	list_for_each_entry(mutex, &s31_native_mutexes, allocations)
+		if (s31_native_mutex_owner(mutex) == current)
+			panic("esp32s31-radio: thread exit retains native mutex ownership");
+	raw_spin_unlock_irqrestore(&s31_native_mutex_alloc_lock, flags);
+}
+
+/* All producers/callbacks/tasks have joined. Retained IDF objects end with
+ * their firmware heap; release their kernel sidecars before that heap resets.
+ */
+static void s31_native_mutex_retire_all(void)
+{
+	struct s31_native_mutex *mutex, *next;
+	unsigned long retained = 0;
+
+	list_for_each_entry_safe(mutex, next, &s31_native_mutexes, allocations) {
+		if (!s31_native_mutex_quiescent(mutex))
+			panic("esp32s31-radio: retained native mutex remains live");
+		list_del(&mutex->allocations);
+		kfree(mutex);
+		s31_native_mutex_freed++;
+		retained++;
+	}
+	if (s31_native_mutex_created != s31_native_mutex_freed)
+		panic("esp32s31-radio: native mutex sidecar leak");
+
+}
+
+struct s31_native_object_args {
+	struct s31_linux_sync *sync;
+	struct s31_linux_task *task;
+	u32 op, ticks;
+	ktime_t deadline;
+	long result;
+	bool atomic_call;
+};
+
+static long s31_native_mutex_take(struct s31_native_mutex *mutex, u32 ticks,
+				  ktime_t deadline)
+{
+
+	long result;
+	bool acquired;
+
+	if (atomic_read_acquire(&mutex->cancelled))
+		return -EIDRM;
+	/* Uncontended finalizer acquisitions remain legal after stop. The slow
+	 * wait cancels immediately if stop is already pending, as before.
+	 */
+	acquired = rt_mutex_trylock(&mutex->lock);
+	if (acquired)
+		result = 0;
+	else if (!ticks)
+		result = -EBUSY;
+	else {
+		result = rt_mutex_lock_kthread_until_cancel(&mutex->lock, deadline,
+							   &mutex->cancelled);
+	}
+	if (result == -EDEADLK) {
+		/* Preserve a normal self/cycle wait's deadline and cancellation.
+		 * The old published owner remains live; no new reservation exists.
+		 */
+		if (deadline == KTIME_MAX)
+			result = wait_event_interruptible(mutex->deadlock_wait,
+				atomic_read_acquire(&mutex->cancelled) || kthread_should_stop());
+		else
+			result = wait_event_interruptible_hrtimeout(mutex->deadlock_wait,
+				atomic_read_acquire(&mutex->cancelled) || kthread_should_stop(),
+				ktime_sub(deadline, ktime_get()));
+		if (kthread_should_stop())
+			result = -EINTR;
+		else if (atomic_read_acquire(&mutex->cancelled))
+			result = -EIDRM;
+		else
+			result = result ? result == -ETIME ? -ETIMEDOUT : result : -ETIMEDOUT;
+	}
+	if (!result) {
+		if (mutex->published || mutex->reserved ||
+		    s31_native_mutex_owner(mutex) != current)
+			panic("esp32s31-radio: native acquisition has no new reservation");
+		mutex->reserved = true;
+	}
+	return result;
+}
+
+static void s31_native_object_on_kernel_stack(void *opaque)
+{
+
+	struct s31_native_object_args *args = opaque;
+	struct s31_native_mutex *mutex;
+	unsigned long flags;
+
+	if (args->atomic_call) {
+		/* Keep the caller's portMUX, IRQ state, gate and FP bank intact.
+		 * Only the physical SP changes; none of these operations may sleep. */
+		if (!irqs_disabled() || !object_is_on_stack(&flags))
+			panic("esp32s31-radio: atomic native operation escaped its fence");
+		s31_native_atomic_calls++;
+	} else if (!s31_task_create_kernel_context()) {
+		panic("esp32s31-radio: native object operation outside Linux stack");
+	}
+	if (args->op == S31_SYNC_NATIVE_INIT) {
+		mutex = kzalloc(sizeof(*mutex), args->atomic_call ? GFP_ATOMIC : GFP_KERNEL);
+		args->result = mutex ? 1 : 0;
+		if (mutex) {
+			if (args->atomic_call)
+				s31_native_atomic_created++;
+			rt_mutex_init(&mutex->lock);
+			atomic_set(&mutex->cancelled, 0);
+			atomic_set(&mutex->attempts, 0);
+			init_waitqueue_head(&mutex->deadlock_wait);
+			raw_spin_lock_irqsave(&s31_native_mutex_alloc_lock, flags);
+			list_add(&mutex->allocations, &s31_native_mutexes);
+			s31_native_mutex_created++;
+			raw_spin_unlock_irqrestore(&s31_native_mutex_alloc_lock, flags);
+			args->sync->native = mutex;
+			args->sync->native_mutex = true;
+		}
+	} else if (args->op == S31_SYNC_NATIVE_BASE) {
+		struct task_struct *target = (void *)args->sync;
+
+		/* A native target is already RR. Never enter the sleeping
+		 * DEADLINE/cpuset transition from a retained portMUX section. */
+		args->result = READ_ONCE(target->flags) & PF_EXITING ? -ESRCH :
+			args->atomic_call && READ_ONCE(target->policy) != SCHED_RR ? -EINVAL :
+			esp32s31_sched_setscheduler(target, SCHED_RR, args->ticks + 1);
+	} else {
+		mutex = args->sync->native;
+		switch (args->op) {
+		case S31_SYNC_NATIVE_TAKE:
+			args->result = s31_native_mutex_take(mutex,
+					args->atomic_call ? 0 : args->ticks,
+					args->deadline);
+			if (args->atomic_call && args->result == -EBUSY) {
+
+				args->result = -EWOULDBLOCK;
+			}
+			/* Stop cannot longjmp out of a held portMUX. Publication
+			 * still refuses a stopped body and unwinds any reservation;
+			 * normal stop cleanup runs at the next legal boundary. */
+			if (!args->atomic_call && args->task && !args->task->finalizing &&
+			    (kthread_should_stop() || atomic_read(&args->task->stopping))) {
+				s31_native_mutex_release(mutex);
+				if (!args->task->finalizing) {
+					s31_linux_task_exit_current();
+					unreachable();
+				}
+				args->result = -EINTR;
+			}
+			break;
+		case S31_SYNC_NATIVE_RELEASE:
+			args->result = s31_native_mutex_release(mutex);
+			break;
+		case S31_SYNC_NATIVE_DELETE:
+			atomic_set_release(&mutex->cancelled, 1);
+			s31_native_mutex_notify(mutex);
+			args->result = 1;
+			break;
+		case S31_SYNC_NATIVE_DESTROY:
+			s31_native_mutex_destroy(args->sync);
+			args->result = 1;
+			break;
+		default:
+			panic("esp32s31-radio: invalid native object call %u", args->op);
+		}
+	}
+}
+
+static long s31_native_object_call(struct s31_linux_sync *sync, u32 op, u32 ticks)
+{
+
+	struct s31_linux_task *task = s31_linux_current_task();
+	struct s31_native_object_args args = {
+		.sync = sync, .task = task, .op = op, .ticks = ticks,
+	};
+	unsigned long flags;
+	bool on_linux = object_is_on_stack(&args);
+	long rejected = op == S31_SYNC_NATIVE_TAKE || op == S31_SYNC_NATIVE_BASE ? -EWOULDBLOCK : 0;
+
+	if (in_interrupt() || (task && task->sync_lock_depth) || !on_linux)
+		return rejected;
+	/* An ordinary Linux cleanup/setup caller needs no vendor context.
+	 * A foreign installed vendor window cannot acquire a blocking ABI. */
+	if (!task && s31_blob_active())
+		return rejected;
+	/* A zero-time take cannot sleep, so it needs no clock read/deadline.
+	 * Finite blocking takes still capture their deadline before trylock. */
+	if (op == S31_SYNC_NATIVE_TAKE && ticks)
+		args.deadline = s31_native_tick_deadline(ticks);
+	/* Atomic object operations are part of the native contract, including
+	 * ordinary IDF critical sections as well as portMUX. Preserve exclusion,
+	 * use atomic allocation/trylock, and never suspend or pivot the caller. */
+	if (in_atomic() || irqs_disabled()) {
+		args.atomic_call = true;
+		local_irq_save(flags);
+		s31_native_object_on_kernel_stack(&args);
+		local_irq_restore(flags);
+		return args.result;
+	}
+	if (task) {
+		if (!s31_task_native_linux_call(task, s31_native_object_on_kernel_stack,
+			&args)) {
+			return rejected;
+  }
+	} else {
+		s31_native_object_on_kernel_stack(&args);
+	}
+	return args.result;
+}
+
+/* Coalesce existing metadata/primitive operations at the ABI boundary.
+ * The payload still admits and pins its descriptor, and publishes the same
+ * owner/call cleanup leases. These leaf transactions cannot cancel or exit
+ * the current task: END and metadata unlock cannot sleep; RELEASE uses the
+ * original guarded, nonblocking release entry (only TAKE has a stop exit).
+ * Consequently the caller can select its settled cleanup before this call.
+ * No raw metadata lock is held over the rtmutex release or its wakeups.
+ */
+static unsigned long s31_native_mutex_transaction(void *opaque, u32 op)
+{
+	struct s31_linux_sync *sync = opaque;
+
+	if (!s31_native_sync_enabled(sync) || in_interrupt())
+		return 0;
+	if (op == S31_SYNC_NATIVE_META_ENTER) {
+		s31_linux_sync_lock(sync);
+		return S31_NATIVE_META_ENTERED |
+			(s31_native_mutex_owner_op(sync, S31_SYNC_OWNER_MATCH) ?
+			 S31_NATIVE_META_OWNER : 0);
+	}
+	if (op == S31_SYNC_NATIVE_TRY_BEGIN) {
+		struct s31_native_mutex *mutex = sync->native;
+		struct s31_linux_task *task;
+		unsigned long on_stack;
+
+		/* The durable payload call node already pins this object. Admit
+		 * before trying its canonical Linux PI mutex; a miss keeps that
+		 * same admission for the normal blocking/cancelable wait below.
+		 * Bit 0 is admission, bit 1 a new unpublished reservation.
+		 */
+		if (!s31_native_mutex_owner_op(sync, S31_SYNC_NATIVE_BEGIN))
+			return 0;
+		task = s31_linux_current_task();
+		if (!task || !task->blob_active || task->blob.preempt_fenced ||
+		    task->critical.depth || task->critical.suspended ||
+		    task->critical.mux_depth || task->sync_lock_depth != 1 ||
+		    current->stack != task->payload_stack ||
+		    !object_is_on_stack(&on_stack) || !irqs_disabled() ||
+		    (!task->finalizing && (kthread_should_stop() ||
+					 atomic_read(&task->stopping))))
+			return 1;
+
+		if (task_stack_end_corrupted(current))
+			panic("esp32s31-radio: native try stack guard exhausted");
+		/* rt_mutex_trylock is explicitly legal in an atomic thread
+		 * region. Metadata masks IRQs, so there is no sleeping primitive
+		 * or reentrant vendor handler and no Linux-call marker to enter.
+		 * Linux still owns owner/waiter bits, PI and the contended path.
+		 */
+		{
+			bool acquired;
+
+			acquired = rt_mutex_trylock(&mutex->lock);
+			if (!acquired)
+				return 1;
+		}
+		if (mutex->published || mutex->reserved ||
+		    s31_native_mutex_owner(mutex) != current)
+			panic("esp32s31-radio: native try has no new reservation");
+		mutex->reserved = true;
+		return 3;
+	}
+	if (op == S31_SYNC_NATIVE_GIVE_LEAVE) {
+		if (!s31_native_mutex_owner_op(sync, S31_SYNC_OWNER_DROP))
+			panic("esp32s31-radio: native give lost published ownership");
+		s31_linux_sync_unlock(sync);
+		if (!s31_native_object_call(sync, S31_SYNC_NATIVE_RELEASE, 0))
+			panic("esp32s31-radio: native give failed release");
+		s31_native_mutex_owner_op(sync, S31_SYNC_NATIVE_END);
+		return 1;
+	}
+	if (op == S31_SYNC_NATIVE_SETTLED_LEAVE) {
+		s31_native_mutex_owner_op(sync, S31_SYNC_NATIVE_END);
+		s31_linux_sync_unlock(sync);
+		return 1;
+	}
+	panic("esp32s31-radio: invalid native mutex transaction %u", op);
+}
 
 static noinline int32_t s31_linux_queue_wait(struct s31_linux_sync *sync,
  struct s31_linux_task *task, u32 sequence, u32 ticks, bool tx_repair)
@@ -2388,7 +3470,274 @@ static u32 s31_mux_cycle_count(void)
 {
     return (u32)csr_read(CSR_CYCLE);
 }
-#include "esp32s31-radio-critical.inc"
+/* Native IRQ/preemption fence, with distinct legacy and portMUX domains.
+ * The actual IDF mux owner/count layout is retained. No allocation or sleep. */
+struct s31_idf_mux {
+	u32 owner, count;
+};
+struct s31_mux_enter_args {
+	void *mux;
+	s32 timeout_cycles;
+};
+#define S31_MUX_FREE 0xb33fffffU
+#define S31_MUX_CPU0 0xcdcdU
+#define S31_MUX_CPU1 0xababU
+
+static DEFINE_PER_CPU(struct s31_critical_state, s31_foreign_critical);
+static DEFINE_PER_CPU(struct s31_critical_state, s31_irq_critical);
+
+static bool s31_irq_critical_quiescent(void)
+{
+	return !this_cpu_read(s31_irq_critical.depth);
+}
+
+static struct s31_critical_state *s31_critical_state_current(void)
+{
+	struct s31_linux_task *task;
+	if (in_interrupt())
+		return this_cpu_ptr(&s31_irq_critical);
+	task = s31_linux_current_task();
+	return task ? &task->critical : this_cpu_ptr(&s31_foreign_critical);
+}
+
+/* The selected critical state is canonical. IRQ admission, sleep admission
+ * and retirement read this same record; do not republish duplicate flags or
+ * rediscover the task on each lock/unlock. Local IRQ/preemption exclusion
+ * already covers every mutation below. */
+/* Caller owns the temporary preemption/IRQ guard. Keep exactly one outer
+ * guard regardless of recursion or mixing the two exclusion domains. Every
+ * temporary preempt_enable below still leaves the retained outer reference;
+ * only the final IRQ restore/outer enable can make this invocation schedulable. */
+static void s31_critical_acquired(struct s31_critical_state *state,
+	unsigned long flags)
+{
+	if (!state->depth) {
+		state->thread = current;
+		state->flags = flags;
+	} else {
+		preempt_enable();
+	}
+	state->depth++;
+}
+
+static void s31_critical_released(struct s31_critical_state *state)
+{
+	unsigned long flags;
+	if (--state->depth) {
+		preempt_enable(); /* temporary exit guard only */
+		return;
+	}
+	flags = state->flags;
+	state->flags = 0;
+	state->thread = NULL;
+	preempt_enable(); /* temporary exit guard */
+
+	local_irq_restore(flags);
+	preempt_enable(); /* outer acquisition guard */
+	s31_radio_blob_run_pending_isrs();
+}
+
+static struct s31_critical_state *s31_critical_guard(unsigned long *flags)
+{
+	struct s31_critical_state *state;
+	if (in_nmi())
+		panic("esp32s31-radio: NMI critical entry unsupported");
+	preempt_disable();
+	local_irq_save(*flags);
+
+	state = s31_critical_state_current();
+	if (state->suspended || (state->depth && state->thread != current) ||
+	    state->depth == U32_MAX)
+		panic("esp32s31-radio: invalid critical invocation ownership");
+	return state;
+}
+
+static u32 s31_mux_owner_cpu(void)
+{
+	u32 cpu = raw_smp_processor_id();
+	if (cpu > 1)
+		panic("esp32s31-radio: unsupported portMUX hart");
+	return cpu ? S31_MUX_CPU1 : S31_MUX_CPU0;
+}
+
+static bool s31_mux_take(struct s31_idf_mux *mux,
+	struct s31_critical_state *state, s32 timeout)
+{
+	u32 owner = s31_mux_owner_cpu(), observed, start;
+	observed = READ_ONCE(mux->owner);
+	if (observed == owner) {
+		/* Recursion is legal only while this invocation has a live fence.
+		 * A CPU-encoded owner alone is not a reusable Linux task identity. */
+		if (!state->depth || !state->mux_depth ||
+		    !READ_ONCE(mux->count) || READ_ONCE(mux->count) >= 0xff)
+			panic("esp32s31-radio: unmatched/overflowed recursive portMUX");
+		WRITE_ONCE(mux->count, READ_ONCE(mux->count) + 1);
+		return true;
+	}
+	if (observed != S31_MUX_FREE && observed != S31_MUX_CPU0 &&
+	    observed != S31_MUX_CPU1)
+		panic("esp32s31-radio: corrupt portMUX owner");
+	if (cmpxchg(&mux->owner, S31_MUX_FREE, owner) != S31_MUX_FREE) {
+		if (!timeout)
+			return false; /* exactly one attempt, no cycle read */
+		start = s31_mux_cycle_count();
+		do {
+			if (cmpxchg(&mux->owner, S31_MUX_FREE, owner) == S31_MUX_FREE)
+				goto acquired;
+		} while (timeout == -1 ||
+			 (u32)(s31_mux_cycle_count() - start) <= (u32)timeout);
+		return false;
+	}
+acquired:
+	if (READ_ONCE(mux->count))
+		panic("esp32s31-radio: free portMUX has nonzero count");
+	WRITE_ONCE(mux->count, 1);
+	return true;
+}
+
+static unsigned long s31_critical_mux_operation(void *opaque, u32 op)
+{
+	struct s31_critical_state *state;
+	struct s31_idf_mux *mux;
+	struct s31_mux_enter_args *args;
+	unsigned long flags;
+	u32 count;
+	if (op == S31_SYNC_CRITICAL_DEPTH) {
+		if (in_nmi()) return U32_MAX;
+		preempt_disable();
+		local_irq_save(flags);
+
+		state = s31_critical_state_current();
+		count = state->depth;
+
+		local_irq_restore(flags);
+		preempt_enable();
+		return count;
+	}
+	if (op == S31_SYNC_MUX_ENTER) {
+		args = opaque;
+		mux = args ? args->mux : NULL;
+		if (!mux || (unsigned long)mux & 3)
+			return 0;
+		state = s31_critical_guard(&flags);
+
+		if (!s31_mux_take(mux, state, args->timeout_cycles)) {
+
+		local_irq_restore(flags);
+			preempt_enable();
+			return 0;
+		}
+		state->mux_depth++;
+		s31_critical_acquired(state, flags);
+		return 1;
+	}
+	if (op != S31_SYNC_MUX_EXIT)
+		return 0;
+	mux = opaque;
+	state = s31_critical_guard(&flags);
+	if (!mux || (unsigned long)mux & 3 || !state->depth ||
+	    !state->mux_depth || READ_ONCE(mux->owner) != s31_mux_owner_cpu() ||
+	    !READ_ONCE(mux->count))
+		panic("esp32s31-radio: portMUX exit without matching owner");
+	count = READ_ONCE(mux->count) - 1;
+	WRITE_ONCE(mux->count, count);
+	if (!count)
+		smp_store_release(&mux->owner, S31_MUX_FREE);
+	state->mux_depth--;
+	s31_critical_released(state);
+	return 1;
+}
+
+u32 s31_linux_critical_enter(void)
+{
+
+	struct s31_critical_state *state;
+	unsigned long flags;
+	state = s31_critical_guard(&flags);
+	if (!state->legacy_depth) {
+		raw_spin_lock(&s31_critical_lock);
+		__release(&s31_critical_lock);
+	}
+	state->legacy_depth++;
+	s31_critical_acquired(state, flags);
+	return state->flags;
+}
+
+void s31_linux_critical_exit(u32 unused_flags)
+{
+
+	struct s31_critical_state *state;
+	unsigned long flags;
+	(void)unused_flags; /* native invocation owns the outer IRQ state */
+	state = s31_critical_guard(&flags);
+	if (!state->depth || !state->legacy_depth)
+		panic("esp32s31-radio: legacy critical exit without owner");
+	if (!--state->legacy_depth) {
+		__acquire(&s31_critical_lock);
+		raw_spin_unlock(&s31_critical_lock);
+	}
+	s31_critical_released(state);
+}
+
+void s31_linux_critical_suspend(void)
+{
+	struct s31_linux_task *task = s31_linux_current_task();
+	struct s31_critical_state *state;
+	unsigned long flags;
+	if (in_nmi())
+		panic("esp32s31-radio: NMI critical suspension unsupported");
+	if (!task || in_interrupt()) {
+		/* Foreign/IRQ callers have no managed legacy suspension protocol.
+		 * Reject a held span before a bridge can release the blob gate. */
+		preempt_disable();
+		local_irq_save(flags);
+
+		state = s31_critical_state_current();
+		if (state->depth)
+			panic("esp32s31-radio: foreign/IRQ critical sleep or escape");
+
+		local_irq_restore(flags);
+		preempt_enable();
+		return;
+	}
+	state = &task->critical;
+	if (!state->depth || state->suspended)
+		return;
+	if (state->thread != current || state->mux_depth ||
+	    state->depth != state->legacy_depth)
+		panic("esp32s31-radio: sleeping/escaping while portMUX is held");
+	/* Transitional legacy-only suspension is preserved. Object portMUX
+	 * ownership is never silently released by a blocking bridge. */
+	__acquire(&s31_critical_lock);
+	raw_spin_unlock(&s31_critical_lock);
+	state->suspended = true;
+
+	local_irq_restore(state->flags);
+	preempt_enable();
+	s31_radio_blob_run_pending_isrs();
+}
+
+void s31_linux_critical_resume(void)
+{
+	struct s31_linux_task *task = s31_linux_current_task();
+	struct s31_critical_state *state;
+	unsigned long flags;
+	if (!task || in_interrupt())
+		return;
+	state = &task->critical;
+	if (!state->depth || !state->suspended)
+		return;
+	if (state->thread != current || state->mux_depth ||
+	    state->depth != state->legacy_depth)
+		panic("esp32s31-radio: invalid legacy critical resume");
+	preempt_disable();
+	local_irq_save(flags);
+
+	raw_spin_lock(&s31_critical_lock);
+	__release(&s31_critical_lock);
+	state->flags = flags;
+	state->suspended = false;
+}
 
 void s31_linux_blob_enter(struct s31_blob_context *ctx)
 {
