@@ -8,9 +8,13 @@
 
 LDFLAGS_vmlinux := -z norelro
 ifeq ($(CONFIG_SOC_ESP32S31),y)
-	# ESP-IDF radio objects carry relaxation records produced by the ESP
-	# toolchain.  Keep the final kernel linker from rewriting those sequences.
+ifeq ($(CONFIG_ESP32S31_RADIO_XIP),y)
+	# The radio is linked separately. Allow kernel call relaxation, but
+	# avoid gp-relative accesses during early XIP startup.
+	LDFLAGS_vmlinux += $(call ld-option,--no-relax-gp,--no-relax)
+else
 	LDFLAGS_vmlinux += --no-relax
+endif
 endif
 ifeq ($(CONFIG_RELOCATABLE),y)
 	LDFLAGS_vmlinux += -shared -Bsymbolic -z notext
