@@ -12,6 +12,7 @@
 #include <linux/device.h>
 #include <linux/dma-mapping.h>
 #include <linux/of.h>
+#include <linux/of_reserved_mem.h>
 #include <linux/mutex.h>
 #include <linux/platform_device.h>
 #include <linux/phy/phy.h>
@@ -424,6 +425,11 @@ int dwc2_check_core_version(struct dwc2_hsotg *hsotg)
 	return 0;
 }
 
+static void dwc2_release_dma_memory(void *data)
+{
+	of_reserved_mem_device_release(data);
+}
+
 /**
  * dwc2_driver_probe() - Called when the DWC_otg core is bound to the DWC_otg
  * driver
@@ -457,6 +463,16 @@ static int dwc2_driver_probe(struct platform_device *dev)
 	if (retval) {
 		dev_err(&dev->dev, "can't set coherent DMA mask: %d\n", retval);
 		return retval;
+	}
+
+	if (of_property_present(dev->dev.of_node, "memory-region")) {
+		retval = of_reserved_mem_device_init(&dev->dev);
+		if (retval)
+			return dev_err_probe(&dev->dev, retval, "could not attach DMA pool\n");
+		retval = devm_add_action_or_reset(&dev->dev,
+						 dwc2_release_dma_memory, &dev->dev);
+		if (retval)
+			return retval;
 	}
 
 	hsotg->regs = devm_platform_get_and_ioremap_resource(dev, 0, &res);
