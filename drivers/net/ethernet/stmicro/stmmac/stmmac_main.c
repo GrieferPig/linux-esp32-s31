@@ -2421,6 +2421,12 @@ static void stmmac_dma_operation_mode(struct stmmac_priv *priv)
 		rxmode = SF_DMA_MODE;
 	}
 
+	/* Small RX FIFOs cannot hold an entire frame, unlike the TX FIFO. */
+	if (priv->plat->force_tx_sf_rx_thresh_mode) {
+		txmode = SF_DMA_MODE;
+		rxmode = tc;
+	}
+
 	/* configure all channels */
 	for (chan = 0; chan < rx_channels_count; chan++) {
 		struct stmmac_rx_queue *rx_q = &priv->dma_conf.rx_queue[chan];

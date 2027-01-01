@@ -228,6 +228,7 @@ struct plat_stmmacenet_data {
 	int pmt;
 	int force_sf_dma_mode;
 	int force_thresh_dma_mode;
+	bool force_tx_sf_rx_thresh_mode;
 	int riwt_off;
 	int max_speed;
 	int maxmtu;

@@ -64,8 +64,10 @@ static void esp32p4_dwmac_set_speed(void *data, int speed, unsigned int mode)
 		dev_err(dwmac->dev, "failed to set RMII rate %lu: %d\n", rate, ret);
 }
 
-static int esp32p4_dwmac_netdev_event(struct notifier_block *notifier,
-				      unsigned long event, void *ptr)
+#endif
+
+static int espressif_dwmac_netdev_event(struct notifier_block *notifier,
+					unsigned long event, void *ptr)
 {
 	struct espressif_dwmac *dwmac = container_of(notifier, struct espressif_dwmac,
 						     netdev_notifier);
@@ -79,8 +81,8 @@ static int esp32p4_dwmac_netdev_event(struct notifier_block *notifier,
 	if (event == NETDEV_PRE_UP) {
 		/*
 		 * Set ring sizes before stmmac_open() calls stmmac_setup_dma_desc():
-		 * on 64 KiB-page P4, the 512-entry default exceeds the 128 KiB
-		 * HP SRAM emac_dma pool and 30 MiB PSRAM budget.
+		 * the 512-entry defaults exceed the SRAM descriptor pools.
+		 * Streaming packet buffers remain in PSRAM.
 		 */
 		priv->dma_conf.dma_rx_size = 16;
 		priv->dma_conf.dma_tx_size = 16;
@@ -99,18 +101,42 @@ static int esp32p4_dwmac_netdev_event(struct notifier_block *notifier,
 	return NOTIFY_DONE;
 }
 
-static void esp32p4_dwmac_unregister_notifier(void *data)
+static void espressif_dwmac_unregister_notifier(void *data)
 {
 	struct espressif_dwmac *dwmac = data;
 
 	unregister_netdevice_notifier(&dwmac->netdev_notifier);
 }
 
-static void esp32p4_dwmac_release_dma(void *data)
+static void espressif_dwmac_release_dma(void *data)
 {
 	of_reserved_mem_device_release(data);
 }
 
+static int espressif_dwmac_setup_dma(struct espressif_dwmac *dwmac)
+{
+	struct device *dev = dwmac->dev;
+	int ret;
+
+	if (of_property_present(dev->of_node, "memory-region")) {
+		ret = of_reserved_mem_device_init(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "could not attach EMAC DMA pool\n");
+
+		ret = devm_add_action_or_reset(dev, espressif_dwmac_release_dma, dev);
+		if (ret)
+			return ret;
+	}
+
+	dwmac->netdev_notifier.notifier_call = espressif_dwmac_netdev_event;
+	ret = register_netdevice_notifier(&dwmac->netdev_notifier);
+	if (ret)
+		return dev_err_probe(dev, ret, "could not register netdev notifier\n");
+
+	return devm_add_action_or_reset(dev, espressif_dwmac_unregister_notifier, dwmac);
+}
+
+#if IS_ENABLED(CONFIG_DWMAC_ESP32P4)
 static int esp32p4_dwmac_setup(struct platform_device *pdev,
 			       struct espressif_dwmac *dwmac,
 			       struct plat_stmmacenet_data *plat)
@@ -129,22 +155,7 @@ static int esp32p4_dwmac_setup(struct platform_device *pdev,
 	plat->force_thresh_dma_mode = 1;
 	plat->maxmtu = ETH_DATA_LEN;
 
-	if (of_property_present(dev->of_node, "memory-region")) {
-		ret = of_reserved_mem_device_init(dev);
-		if (ret)
-			return dev_err_probe(dev, ret, "could not attach EMAC DMA pool\n");
-
-		ret = devm_add_action_or_reset(dev, esp32p4_dwmac_release_dma, dev);
-		if (ret)
-			return ret;
-	}
-
-	dwmac->netdev_notifier.notifier_call = esp32p4_dwmac_netdev_event;
-	ret = register_netdevice_notifier(&dwmac->netdev_notifier);
-	if (ret)
-		return dev_err_probe(dev, ret, "could not register netdev notifier\n");
-
-	return devm_add_action_or_reset(dev, esp32p4_dwmac_unregister_notifier, dwmac);
+	return 0;
 }
 
 static const struct espressif_dwmac_ops esp32p4_dwmac_ops = {
@@ -182,6 +193,7 @@ static int esp32s31_dwmac_setup(struct platform_device *pdev,
 	plat_dat->tx_coe = 0;
 	plat_dat->rx_coe = 0;
 	plat_dat->force_thresh_dma_mode = 1;
+	plat_dat->force_tx_sf_rx_thresh_mode = true;
 	plat_dat->force_sf_dma_mode = 0;
 
 	if (plat_dat->dma_cfg) {
@@ -232,6 +244,10 @@ static int espressif_dwmac_probe(struct platform_device *pdev)
 	plat->fix_mac_speed = ops->fix_mac_speed;
 
 	ret = ops->setup(pdev, dwmac, plat);
+	if (ret)
+		return ret;
+
+	ret = espressif_dwmac_setup_dma(dwmac);
 	if (ret)
 		return ret;
 
