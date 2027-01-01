@@ -57,7 +57,6 @@ allOf:
           maxItems: 1
         interrupt-names:
           const: macirq
-        memory-region: false
 
 properties:
   compatible:
@@ -72,7 +71,7 @@ properties:
 
   memory-region:
     maxItems: 1
-    description: Coherent HP L2 SRAM for the DMA descriptor rings and frame buffers.
+    description: Coherent HP L2 SRAM for DMA descriptor rings.
 
   sram:
     $ref: /schemas/types.yaml#/definitions/phandle
