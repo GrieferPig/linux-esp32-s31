@@ -657,10 +657,14 @@ static void le_conn_timeout(struct work_struct *work)
 		/* Disable LE Advertising */
 		le_disable_advertising(hdev);
 		hci_dev_lock(hdev);
-		hci_conn_failed(conn, HCI_ERROR_ADVERTISING_TIMEOUT);
+		if (hci_conn_valid(hdev, conn))
+			hci_conn_failed(conn, HCI_ERROR_ADVERTISING_TIMEOUT);
 		hci_dev_unlock(hdev);
 		return;
 	}
+
+	if (!hci_conn_valid(hdev, conn))
+		return;
 
 	hci_abort_conn(conn, HCI_ERROR_REMOTE_USER_TERM);
 }
