@@ -121,6 +121,25 @@
 		};
 	};
 
+	reserved-memory {
+		#address-cells = <1>;
+		#size-cells = <1>;
+		ranges;
+
+		/* Sv32 cannot make cached PSRAM coherent through PTE attributes. */
+		emac_dma: dma-pool@2f067000 {
+			compatible = "shared-dma-pool";
+			reg = <0x2f067000 0x2000>;
+			no-map;
+		};
+
+		usb_dma: dma-pool@2f069000 {
+			compatible = "shared-dma-pool";
+			reg = <0x2f069000 0x2000>;
+			no-map;
+		};
+	};
+
 	xtal: oscillator {
 		compatible = "fixed-clock";
 		#clock-cells = <0>;
@@ -141,7 +160,8 @@
 		};
 
 		/*
-		 * 32 KiB contiguous free HP SRAM pool (0x2f063000..0x2f06b000),
+		 * 16 KiB contiguous free HP SRAM pool (0x2f063000..0x2f067000),
+		 * followed by dedicated Ethernet and USB coherent DMA pools,
 		 * strictly below the 64 KiB kernel .s31_hot_sram.text reservation
 		 * (0x2f06b000..0x2f07b000), the 4 KiB WPAN (ZB_MAC) DMA arena
 		 * (0x2f07b000..0x2f07c000), and ROM stack/legacy data (0x2f07cfb0..0x2f07ffff).
@@ -149,10 +169,10 @@
 		 */
 		hp_sram: sram@2f063000 {
 			compatible = "mmio-sram";
-			reg = <0x2f063000 0x8000>;
+			reg = <0x2f063000 0x4000>;
 			#address-cells = <1>;
 			#size-cells = <1>;
-			ranges = <0 0x2f063000 0x8000>;
+			ranges = <0 0x2f063000 0x4000>;
 		};
 
 		axi_gdma: dma-controller@20348000 {
@@ -966,7 +986,7 @@
 			/* Match IDF esp_read_mac(ESP_MAC_ETH): factory base + 3. */
 			nvmem-cells = <&factory_mac 3>;
 			nvmem-cell-names = "mac-address";
-			sram = <&hp_sram>;
+			memory-region = <&emac_dma>;
 			status = "disabled";
 		};
 
@@ -984,6 +1004,7 @@
 
 		usb_otghs: usb@20300000 {
 			compatible = "espressif,esp32s31-dwc2", "snps,dwc2";
+			memory-region = <&usb_dma>;
 			/* 64-byte local-memory window after the GDMA descriptor pools. */
 			reg = <0x20300000 0x1000>, <0x2f011000 0x40>;
 			reg-names = "core", "local-mem";
