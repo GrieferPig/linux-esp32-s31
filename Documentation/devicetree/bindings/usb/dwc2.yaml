@@ -43,6 +43,9 @@ allOf:
           - clock-names
 
 properties:
+  memory-region:
+    maxItems: 1
+
   compatible:
     oneOf:
       - items:
