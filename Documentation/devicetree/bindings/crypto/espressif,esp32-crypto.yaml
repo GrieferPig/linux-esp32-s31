@@ -28,11 +28,13 @@ oneOf:
         items:
           - description: AES, SHA, RSA and ECC accelerator registers
           - description: Clock and reset register
+          - description: HP system ECC memory power control register
 
       reg-names:
         items:
           - const: crypto
           - const: clkrst
+          - const: ecc-power
 
       dmas:
         maxItems: 1

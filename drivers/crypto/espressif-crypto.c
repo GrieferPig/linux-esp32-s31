@@ -110,6 +110,8 @@
 #define S31_CRYPTO_SHA_CLK	BIT(6)
 #define S31_CRYPTO_RSA_CLK	BIT(8)
 #define S31_CRYPTO_ECC_CLK	BIT(12)
+#define S31_ECC_MEM_LP_EN	BIT(2)
+#define S31_ECC_MEM_LP_FORCE_CTRL	BIT(3)
 
 enum s31_aes_mode {
 	S31_AES_ECB,
@@ -1454,13 +1456,23 @@ static const struct esp_crypto_variant esp32p4_crypto = {
 static int s31_crypto_setup(struct platform_device *pdev,
 			    struct s31_crypto_dev *dev)
 {
-	void __iomem *clkrst;
+	void __iomem *clkrst, *ecc_power;
 	u32 value;
 	int ret;
 
 	clkrst = devm_platform_ioremap_resource(pdev, 1);
 	if (IS_ERR(clkrst))
 		return PTR_ERR(clkrst);
+	ecc_power = devm_platform_ioremap_resource_byname(pdev, "ecc-power");
+	if (IS_ERR(ecc_power))
+		return PTR_ERR(ecc_power);
+	/*
+	 * The boot firmware can leave ECC SRAM powered down. Take software
+	 * control before loading operands, as in ESP-IDF ecc_ll_power_up().
+	 */
+	value = readl(ecc_power);
+	writel((value & ~S31_ECC_MEM_LP_EN) | S31_ECC_MEM_LP_FORCE_CTRL,
+	       ecc_power);
 	dev->rsa = dev->base + S31_RSA_BASE;
 	dev->ecc = dev->base + S31_ECC_BASE;
 	dev->sha_dma = dma_request_chan(&pdev->dev, "sha");

@@ -424,8 +424,9 @@
 		crypto: crypto@20508000 {
 			compatible = "espressif,esp32s31-crypto";
 			/* AES, SHA, RSA/MPI and ECC are one HP crypto register island. */
-			reg = <0x20508000 0x4000>, <0x20587058 0x4>;
-			reg-names = "crypto", "clkrst";
+			reg = <0x20508000 0x4000>, <0x20587058 0x4>,
+			      <0x20586218 0x4>;
+			reg-names = "crypto", "clkrst", "ecc-power";
 			dmas = <&axi_gdma 0 5>;
 			dma-names = "sha";
 			/* The closed Wi-Fi stack owns the same AES island (IDF source 55)
